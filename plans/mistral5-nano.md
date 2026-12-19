@@ -329,11 +329,13 @@ A third family would copy the adapter, and a second frontend would have to fork 
 
 **Refactor, in order (each step is a commit with its own checks):**
 
-1. Lift the adapter out of `targets/qwen4/impl/engine` into shared runtime code templated on the
-   Program type, with the Qwen4-only parts (expert flex demand and refill, helper reporting, DFlash
-   metadata, the n-gram fingerprint) as Program-provided hooks that a Program without them
-   answers trivially. The per-leaf macro instantiation stays where a leaf needs it. Check: the
-   Qwen4-35B Engine tests and greedy output unchanged (Flash-Next builds; no artifact here).
+1. Lift the adapter out of `targets/qwen4/impl/engine` into shared runtime code compiled per leaf
+   against a documented Program contract, with the Qwen4-only parts (option mapping, startup
+   report, DFlash/n-gram/select-budget disk identity, helper memory report) as hooks in the
+   family's program adapter header. Check: the Qwen4-35B Engine tests unchanged (Flash-Next
+   builds; no artifact here). Done (2026-12-19): `runtime/engine/paged_program/` holds the
+   surface and its definitions; `targets/qwen4/impl/engine/program_adapter.h` holds the Qwen4
+   hooks; the 17 Qwen4-35B tests (Program, Engine, retained, RAM, disk and live tiers) pass.
 2. Make the frontend vocabulary model-neutral: the shared frontend module keeps `PreparedPrompt`,
    `OutputSession`, `PublishedOutput` and recovery, and its tokenizer, renderer and output framing
    become one of two closed dialects chosen when the frontend is built (Qwen: the existing BPE,

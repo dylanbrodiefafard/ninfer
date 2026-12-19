@@ -1069,7 +1069,7 @@ both leaves link into one binary. The helper code (placement, mirrors, residency
 `NINFER_QWEN4_EXPERT_HELPER` (the trait in a HIP build); `config.h` rejects the trait for any
 geometry other than Flash-Next's. F3 flex refill is gated at compile time on
 `kMoe.f3_records`. Adaptive DFlash2 width is the shared online picker
-(`runtime/generation/adaptive_draft.h`), so no leaf carries speculation data. The EngineProgram surface (`engine/engine_program_surface.inc`) is declared
+(`runtime/generation/adaptive_draft.h`), so no leaf carries speculation data. The EngineProgram surface (`runtime/engine/paged_program/engine_program_surface.inc`) is declared
 by each leaf's package header in the leaf namespace, and each leaf's registry entry
 (`construct_qwen3_8_flash_next` in `qwen3_8_flash_next/impl/registry_entry.cpp`) compiles with
 its leaf, so `registry.cpp` and every other Engine file include no family header.

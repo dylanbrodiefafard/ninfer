@@ -13,7 +13,8 @@
 //   NINFER_QWEN4_LEAF_MODEL     for a leaf with a binder, the header of its LoadedModel, the
 //                               resident model the Program reads;
 //   NINFER_QWEN4_LEAF_PACKAGE   for a registered leaf, its package header, which declares the
-//                               leaf's EngineProgram (engine/engine_program_surface.inc).
+//                               leaf's EngineProgram
+//                               (runtime/engine/paged_program/engine_program_surface.inc).
 //
 // Distinct namespaces make each leaf's instantiation a distinct set of entities, so several
 // leaves link into one binary without an ODR conflict.

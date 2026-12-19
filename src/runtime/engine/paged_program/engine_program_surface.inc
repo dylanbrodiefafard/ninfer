@@ -1,13 +1,15 @@
-// The Qwen4-family EngineProgram surface: RequestBasePlan, RequestPlan and EngineProgram, the
-// adapter through which the Engine's ConcurrentExecutor drives a leaf's family Program
-// (targets/qwen4/impl/runtime/program.h). Its definitions are family code
-// (targets/qwen4/impl/engine/engine_program_impl.h), compiled once per leaf.
+// The paged-Program EngineProgram surface: RequestBasePlan, RequestPlan and EngineProgram, the
+// adapter through which the Engine's ConcurrentExecutor drives the family Program of a target whose
+// model state is one shared paged KV pool plus a fixed-size continuation image per lane (the Qwen4
+// family, targets/qwen4/impl/runtime/program.h). Its definitions
+// (runtime/engine/paged_program/engine_program_impl.h) are compiled once per leaf against the
+// Program contract that impl header documents.
 //
 // This file is included once per leaf from that leaf's package header, with
-// NINFER_QWEN4_SURFACE_NS defined as the leaf's namespace under ninfer::targets; it declares the
-// surface in that namespace, so a translation unit may include several leaves' packages (the
-// target registry does). It therefore has no include guard: the leaf's package header guards it.
-// It names no geometry and no other family macro.
+// NINFER_PAGED_PROGRAM_SURFACE_NS defined as the leaf's namespace under ninfer::targets; it
+// declares the surface in that namespace, so a translation unit may include several leaves'
+// packages (the target registry does). It therefore has no include guard: the leaf's package
+// header guards it. It names no geometry and no family macro.
 //
 // Adapter mapping (executor call -> Program call, or the fixed answer for a feature the target
 // lacks). Executor lanes and Program lanes are distinct indices: an executor lane maps to the
@@ -26,27 +28,27 @@
 //   decode_batch                               mask arming and one compact decode_round(); rows
 //                                              with no eligible token close and report an error
 //   resolve_prefill_lane, resolve_pending_batch authoritative licensed prefix publication; native
-//                                              DFlash, including K0, defers model/count commits
-//                                              and preserves state on zero publication
+//                                              speculation, including K0, defers model/count
+//                                              commits and preserves state on zero publication
 //   abort_lane                                 close_lane
 //   set_suppressed_tokens_lane & co.           set_sampling before the next sampled token
 //   score                                      Program::score (prefill schedule only)
 //   memory_summary / kv_gpu_snapshot           Program::memory / reserved pages
 //   retained lanes, prefix reuse               current frontier, typed frontend rewrite and one
 //                                              occupy rollback image; exact token prefix at that
-//                                              frontier, complete GDN/PLE/tail state, no LCP
+//                                              frontier, complete continuation state, no LCP
 //                                              rollback
 //   fork_retained_lane                         independent page/continuation copy, source unchanged
-//   RAM/disk tiers                             shared FIFO/pack store, exact QSA and complete
-//                                              target-owned continuation images
+//   RAM/disk tiers                             shared FIFO/pack store, exact KV pages and
+//                                              complete target-owned continuation images
 //   windows, live suspension                   funded output windows, secured complete-state RAM
 //                                              images with request and sampling history preserved
-//   speculation                                optional native DFlash2, chain K0..7, full shared
-//                                              head; complete context and request-stat transport
+//   speculation                                the Program's optional native chain drafter;
+//                                              complete context and request-stat transport
 //   context checkpoints                        absent (rejected at startup)
 
-#ifndef NINFER_QWEN4_SURFACE_NS
-#    error "define NINFER_QWEN4_SURFACE_NS as the leaf namespace before including this surface"
+#ifndef NINFER_PAGED_PROGRAM_SURFACE_NS
+#    error "define NINFER_PAGED_PROGRAM_SURFACE_NS as the leaf namespace before including this surface"
 #endif
 
 #include "core/arena.h"
@@ -72,14 +74,14 @@ namespace ninfer {
 
 struct DeviceContext;
 
-namespace targets::NINFER_QWEN4_SURFACE_NS {
+namespace targets::NINFER_PAGED_PROGRAM_SURFACE_NS {
 
 class LoadedModel;
 class EngineProgram;
 
 /**
  * A request's plan, independent of the lane it runs on. Its summary carries the executor's
- * admission accounting: one lane and QSA pages of the prompt plus the funded output window
+ * admission accounting: one lane and KV pages of the prompt plus the funded output window
  * (full completion with RAM off). The last sampled token is never appended. There are no backend
  * pages or request-transient bytes.
  */
@@ -236,7 +238,7 @@ public:
                                 const ResolvedSamplingParameters& sampling,
                                 std::optional<FinishReason> reason) noexcept;
     [[nodiscard]] std::uint32_t prefill_remaining_tokens(std::uint32_t lane) const;
-    // Every lane's prompt state (GDN, QSA, PLE and n-gram history) is its own, so a suspended
+    // Every lane's prompt state (KV pages and continuation state) is its own, so a suspended
     // owner resumes with nothing to restage.
     [[nodiscard]] bool prefill_suspendable(std::uint32_t lane) const;
     void resume_prefill_lane(std::uint32_t lane) const;
@@ -377,5 +379,5 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace targets::NINFER_QWEN4_SURFACE_NS
+} // namespace targets::NINFER_PAGED_PROGRAM_SURFACE_NS
 } // namespace ninfer

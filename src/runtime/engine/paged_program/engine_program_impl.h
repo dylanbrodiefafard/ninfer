@@ -1,16 +1,38 @@
 #pragma once
 
-// Definitions of the Qwen4-family EngineProgram declared by engine_program_surface.inc: its Impl,
+// Definitions of the paged-Program EngineProgram declared by engine_program_surface.inc: its Impl,
 // which owns the leaf's family Program, and every member. Each leaf's engine_program.cpp includes
-// this file once, compiled with that leaf's selection macros (targets/qwen4/impl/leaf.h).
+// this file once, after its program adapter header, compiled as that leaf.
+//
+// The program adapter header (targets/qwen4/impl/engine/program_adapter.h for the Qwen4 family)
+// defines NINFER_PAGED_PROGRAM_LEAF_NS, the leaf namespace that holds the leaf's package, its
+// EngineProgram surface and its family types, and declares there the Program contract this file
+// relies on by unqualified name:
+//
+//   types       Package (model_id), LoadedModel (materialization_stats), Program, State, Lane,
+//               LaneSampling, ProgramOptions (kv_capacity_tokens, kv_capacity_headroom_bytes),
+//               ProgramMemory, PrefillStep, PrefillTail, RestorePhase, SpeculationLogRecord and
+//               the speculation-log records it holds;
+//   constants   kMaxLanes (equal to kMaximumConcurrency), kTopLogprobs, kVocabRows, kTokenDomain,
+//               kAllowedTokenWords, kRoundWidth (the widest per-lane decode round: the draft chain
+//               plus one) and kPageTokens (tokens of one KV page);
+//   hooks       make_program_options(EngineOptions), continuation_bytes(EngineOptions) (the
+//               continuation image size before the State exists), log_program_startup,
+//               complete_disk_fingerprint (target-owned disk-tier identity) and
+//               complete_memory_summary (target-owned memory report fields).
+//
+// The Program owns the paged pool and per-lane continuation state behind open/close/reuse/
+// restore/resize_lane, prefill_step/finish_prompt, decode_round/resolve_round, set_sampling,
+// set_allowed_tokens, flush_context, score and memory. State packs and unpacks the continuation
+// image, copies a lane's prefix, settles deferred recurrent state (settle_recurrent) and exposes
+// the pool and the per-lane sampling counts. extents() orders tier copies against KV pages lent
+// to an expert cache, and flex_demand() states that cache's demand for them (zero for a target
+// that lends none).
 
-#include NINFER_QWEN4_LEAF_PACKAGE
+#ifndef NINFER_PAGED_PROGRAM_LEAF_NS
+#    error "include the leaf's program adapter header, which defines NINFER_PAGED_PROGRAM_LEAF_NS"
+#endif
 
-#include "targets/qwen4/impl/config.h"
-#include NINFER_QWEN4_LEAF_MODEL
-#include "targets/qwen4/impl/runtime/continuation_metadata.h"
-#include "targets/qwen4/impl/runtime/graph_memory.h"
-#include "targets/qwen4/impl/runtime/program.h"
 #include "runtime/engine/idle_lane_policy.h"
 #include "targets/startup_options.h"
 
@@ -20,7 +42,6 @@
 #include "artifact/reader.h"
 #include "targets/qwen3_6/impl/runtime/kv_ram_cache.h"
 #include "targets/qwen3_6/impl/runtime/kv_disk_cache.h"
-#include <openssl/evp.h>
 #include "runtime/contract/typical_cycle.h"
 #include "targets/qwen3_6/impl/runtime/score_index.h"
 #include <ninfer/targets/qwen3_6/generation_recovery.h>
@@ -31,9 +52,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <fstream>
 #include <future>
-#include <iostream>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -43,7 +62,7 @@
 #include <vector>
 #include <unordered_map>
 
-namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {
+namespace ninfer::targets::NINFER_PAGED_PROGRAM_LEAF_NS {
 namespace {
 
 using Clock    = std::chrono::steady_clock;
@@ -52,40 +71,6 @@ namespace tier = qwen3_6::detail;
 // Error text prefixed with the leaf's model identity.
 [[nodiscard]] std::string leaf_message(std::string_view text) {
     return std::string(Package::model_id) + ' ' + std::string(text);
-}
-
-// The external table is immutable while the Engine runs. Disk reuse binds its complete contents,
-// not a pathname or timestamps, because any changed row changes the represented model inputs.
-[[nodiscard]] std::string table_content_identity(const std::filesystem::path& path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) { throw std::runtime_error("cannot fingerprint n-gram table: " + path.string()); }
-    const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> hash(EVP_MD_CTX_new(),
-                                                                       EVP_MD_CTX_free);
-    if (!hash || EVP_DigestInit_ex(hash.get(), EVP_sha256(), nullptr) != 1) {
-        throw std::runtime_error("cannot initialize n-gram SHA-256");
-    }
-    std::vector<char> buffer(std::size_t{4} << 20);
-    while (file) {
-        file.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-        const auto count = file.gcount();
-        if (count > 0 &&
-            EVP_DigestUpdate(hash.get(), buffer.data(), static_cast<std::size_t>(count)) != 1) {
-            throw std::runtime_error("cannot update n-gram SHA-256");
-        }
-    }
-    if (!file.eof()) { throw std::runtime_error("cannot read n-gram table fingerprint"); }
-    std::array<unsigned char, 32> digest{};
-    unsigned bytes = 0;
-    if (EVP_DigestFinal_ex(hash.get(), digest.data(), &bytes) != 1 || bytes != digest.size()) {
-        throw std::runtime_error("cannot finish n-gram SHA-256");
-    }
-    constexpr std::string_view hex = "0123456789abcdef";
-    std::string result             = "sha256:";
-    for (const auto value : digest) {
-        result += hex[value >> 4];
-        result += hex[value & 15U];
-    }
-    return result;
 }
 
 // Expiry polls a deferred capture (a direct disk spill of a few gigabytes, a RAM reclaim, a busy
@@ -100,7 +85,7 @@ constexpr double kPrefillTailWindowSeconds = 1.0;
 }
 
 [[nodiscard]] std::uint32_t pages_for_tokens(std::uint32_t tokens) noexcept {
-    constexpr auto kPage = static_cast<std::uint32_t>(ops::kQsaPageTokens);
+    constexpr auto kPage = static_cast<std::uint32_t>(kPageTokens);
     return tokens / kPage + (tokens % kPage != 0 ? 1U : 0U);
 }
 
@@ -118,100 +103,10 @@ void validate_sampling(const ResolvedSamplingParameters& sampling) {
     }
 }
 
-[[nodiscard]] ops::QsaKvFormat qsa_kv_format(KvCacheStorage storage) {
-    switch (storage) {
-    case KvCacheStorage::Nvfp4:
-        return ops::QsaKvFormat::NVFP4G16;
-    case KvCacheStorage::BFloat16:
-        return ops::QsaKvFormat::BF16;
-    case KvCacheStorage::Int8Group64:
-        break;
-    }
-    throw std::invalid_argument(leaf_message("stores QSA state only as nvfp4 or bf16"));
-}
-
-[[nodiscard]] ops::QsaSelectBudget qsa_select_budget(std::optional<QsaSelectBudget> budget) {
-    switch (budget.value_or(QsaSelectBudget::Blocks512)) {
-    case QsaSelectBudget::Blocks512:
-        return ops::QsaSelectBudget::Blocks512;
-    case QsaSelectBudget::Blocks1024:
-        return ops::QsaSelectBudget::Blocks1024;
-    case QsaSelectBudget::Blocks2048:
-        return ops::QsaSelectBudget::Blocks2048;
-    }
-    throw std::invalid_argument("invalid QSA select budget");
-}
-
-[[nodiscard]] ops::MoeActivationProfile moe_activation_profile(ExpertPrefillActivation activation) {
-    switch (activation) {
-    case ExpertPrefillActivation::A8:
-        return ops::MoeActivationProfile::A8;
-    case ExpertPrefillActivation::A16:
-        return ops::MoeActivationProfile::A16;
-    }
-    throw std::invalid_argument("invalid expert prefill activation");
-}
-
 // Continuation images per lane in the checkpoint slab: the rewrite and rollback images, plus the
 // tier image a RAM tier stages through.
 [[nodiscard]] std::uint32_t checkpoint_images_per_lane(const EngineOptions& options) noexcept {
     return options.kv_ram_capacity_bytes == 0 ? 2U : 3U;
-}
-
-[[nodiscard]] ProgramOptions make_program_options(const EngineOptions& options) {
-    ProgramOptions out;
-    out.ngram_table                                 = options.ngram_table_path;
-    out.ngram_ram_capacity_bytes                    = options.ngram_ram_capacity_bytes;
-    out.expert_route_profile_path                   = options.expert_route_profile_path;
-    out.speculation_log_path                        = options.speculation_log_path;
-    out.expert_helper_pci                           = options.expert_helper_pci;
-    const ninfer::ExpertResidencyOptions& residency = options.expert_residency;
-    if ((residency.mode == ninfer::ExpertResidency::Adaptive || residency.tuned()) &&
-        !options.expert_helper_pci) {
-        throw std::invalid_argument("--expert-residency needs --expert-helper-pci");
-    }
-    if (residency.tuned() && residency.mode != ninfer::ExpertResidency::Adaptive) {
-        throw std::invalid_argument("--expert-residency-* parameters need --expert-residency "
-                                    "adaptive");
-    }
-#ifdef NINFER_QWEN4_EXPERT_HELPER
-    out.expert_residency           = residency.mode == ninfer::ExpertResidency::Adaptive
-                                         ? ExpertResidencyMode::Adaptive
-                                         : ExpertResidencyMode::Static;
-    ExpertMovementParams& movement = out.expert_movement;
-    if (residency.half_life_lookups) {
-        movement.half_life_lookups = *residency.half_life_lookups;
-        movement.guard_lookups     = *residency.half_life_lookups / 4;
-    }
-    if (residency.hysteresis) { movement.hysteresis = *residency.hysteresis; }
-    if (residency.gen5_starts) { movement.gen5_starts = *residency.gen5_starts; }
-    if (residency.x4_starts) { movement.x4_starts = *residency.x4_starts; }
-    if (residency.criticality_gate) { movement.criticality_gate = *residency.criticality_gate; }
-    movement.validate();
-#endif
-    out.load_progress  = options.load_progress.callback;
-    out.context_tokens = static_cast<std::int32_t>(options.max_context);
-    out.lanes          = static_cast<std::int32_t>(options.max_concurrency);
-    if (options.kv_capacity.mode == KvCapacityMode::Explicit) {
-        out.kv_capacity_tokens = options.kv_capacity.explicit_tokens;
-    }
-    out.speculative              = options.speculative;
-    out.kv_format                = qsa_kv_format(options.kv_cache);
-    out.forward.max_chunk_tokens = static_cast<std::int32_t>(options.prefill_chunk);
-#ifdef NINFER_QWEN4_RESIDENT_EXPERTS
-    // Resident records stream no expert windows, so a layer-major super-chunk would amortize
-    // nothing while holding its four-stream residual and n-gram rows (about 22 KiB per token); one
-    // sub-chunk per prefill step also lets a short request interrupt at every chunk.
-    out.forward.super_chunk_tokens = out.forward.max_chunk_tokens;
-    if (options.kv_capacity.mode == KvCapacityMode::Automatic) {
-        out.kv_capacity_headroom_bytes = options.kv_capacity.automatic_headroom_bytes;
-    }
-#endif
-    out.forward.select_budget = qsa_select_budget(options.qsa_select_budget);
-    if (options.expert_prefill_activation) {
-        out.forward.prefill_activation = moe_activation_profile(*options.expert_prefill_activation);
-    }
-    return out;
 }
 
 [[noreturn]] void unsupported(const char* operation) {
@@ -243,37 +138,18 @@ public:
         if (program.lanes() != static_cast<std::int32_t>(options.max_concurrency)) {
             throw std::logic_error(leaf_message("Program lanes differ from the Engine's"));
         }
-        std::clog << "qwen4 routed-expert prefill activation: "
-                  << (program_options.forward.prefill_activation == ops::MoeActivationProfile::A8
-                          ? "A8"
-                          : "A16")
-                  << '\n';
         const std::int64_t extent_tokens =
-            std::int64_t{program.extents().extent_pages()} * ops::kQsaPageTokens;
+            std::int64_t{program.extents().extent_pages()} * kPageTokens;
         idle_headroom_extents = (idle_headroom_tokens + extent_tokens - 1) / extent_tokens;
-        if (idle_lanes.enabled()) {
-            std::clog << "idle KV eviction: ";
-#ifndef NINFER_QWEN4_RESIDENT_EXPERTS
-            const FlexDemand& demand = program.flex_demand();
-            std::clog << "expert cache flex demand " << demand.slots
-                      << " F3 records = " << demand.extents << " extents = " << demand.tokens
-                      << " KV tokens, ";
-            constexpr std::string_view region = "flex region";
-#else
-            constexpr std::string_view region = "pool";
-#endif
-            std::clog << "headroom " << idle_headroom_tokens
-                      << " tokens = " << idle_headroom_extents << " extents of " << extent_tokens
-                      << " tokens, " << region << ' ' << program.extents().extents()
-                      << " extents\n";
-        }
+        log_program_startup(program, program_options, idle_lanes.enabled(), idle_headroom_tokens,
+                            idle_headroom_extents);
         const std::size_t image_bytes = program.state().continuation_bytes();
         // start_host_arenas sized the slab from the static image size before the State existed.
         if (host.checkpoint_slab == nullptr ||
             host.checkpoint_slab->capacity() !=
                 std::size_t{image_slots} * options.max_concurrency * image_bytes ||
             (host.kv_ram != nullptr) != (options.kv_ram_capacity_bytes != 0)) {
-            throw std::logic_error("qwen4 host arenas differ from the Program's state");
+            throw std::logic_error(leaf_message("host arenas differ from the Program's state"));
         }
         for (std::uint32_t lane = 0; lane < options.max_concurrency; ++lane) {
             bind_images(records.at(lane), lane);
@@ -296,14 +172,8 @@ public:
                 reader.identity().model_id, reader.identity().weights_id,
                 reader.tensor_content_identity(tensors), options.kv_cache,
                 options.speculative.backend, program.state().pool(), nullptr, nullptr, nullptr);
-            if (options.speculative.backend == SpeculativeBackend::DFlash) {
-                fingerprint.snapshot_version = dflash_metadata::kVersion;
-            }
             fingerprint.flash_next_state_bytes = image_bytes;
-            fingerprint.flash_next_ngram_identity =
-                table_content_identity(options.ngram_table_path);
-            fingerprint.flash_next_select_budget =
-                static_cast<std::uint32_t>(program_options.forward.select_budget);
+            complete_disk_fingerprint(fingerprint, options, program_options);
             tier::DiskOpenConfig config;
             config.location           = options.kv_disk_location;
             config.capacity_bytes     = options.kv_disk_capacity_bytes;
@@ -383,7 +253,7 @@ public:
         bool typical_cycle_reasoning = false;
         // Committed output tokens; the last one is the next decode round's input while Ready.
         std::vector<TokenId> generated;
-        std::array<TokenId, kDflashWidth> sampled_tokens{};
+        std::array<TokenId, kRoundWidth> sampled_tokens{};
         std::uint32_t sampled_count = 0;
         TokenId pending_input       = -1;
         bool pending_deferred       = false;
@@ -651,7 +521,7 @@ public:
                 disk->wait_device_spill_idle();
                 ticket = disk->begin_device_spill(source);
                 if (ticket == 0) {
-                    throw std::logic_error("qwen4 direct disk spill slot stayed busy");
+                    throw std::logic_error(leaf_message("direct disk spill slot stayed busy"));
                 }
             }
             entry.disk_spill          = ticket;
@@ -743,12 +613,12 @@ public:
                     system ? State::HazardEvidence::Checkpoint : State::HazardEvidence::Preserve;
                 if (snapshot_mode == CaptureSnapshot::CopyStream) {
                     // Snapshot and page D2H can share the copy stream without making any
-                    // subsequent decode wait on either transfer. A deferred GDN prefix is
-                    // settled on the compute stream first, so the copy stream records no GDN
+                    // subsequent decode wait on either transfer. A deferred recurrent prefix is
+                    // settled on the compute stream first, so the copy stream records no recurrent
                     // write that later compute would wait for.
                     const std::int32_t lane = *entry.lane;
-                    program.state().settle_gdn(std::span<const std::int32_t>(&lane, 1),
-                                               device.stream);
+                    program.state().settle_recurrent(std::span<const std::int32_t>(&lane, 1),
+                                                     device.stream);
                     device.order_copy_after_compute();
                     program.state().pack_continuation(*entry.lane, entry.tier_image,
                                                       device.copy_stream, hazards);
@@ -864,7 +734,8 @@ public:
         const auto started      = Clock::now();
         PrefillStep step;
         // Checkpoint boundaries are internal numerical boundaries, never scheduling boundaries.
-        // Preserve the complete remaining suffix so ordinary super-chunks keep n-gram lookahead.
+        // Pass the complete remaining suffix, so a Program that reads ahead (the Qwen4 n-gram
+        // lookahead) sees it across checkpoint boundaries.
         do {
             const auto remaining = std::span<const TokenId>(entry.prompt).subspan(entry.appended);
             std::size_t stop     = end;
@@ -888,7 +759,7 @@ public:
             entry.appended += static_cast<std::size_t>(step.consumed);
             if (entry.system_capture && entry.appended == *entry.system_capture) {
                 (void)this->capture(entry, nullptr, true, {}, true);
-                // A partial final QSA page may be written by the next segment.
+                // A partial final KV page may be written by the next segment.
                 CUDA_CHECK(cudaStreamWaitEvent(device.stream, entry.capture_done, 0));
                 entry.system_capture.reset();
             }
@@ -985,7 +856,7 @@ public:
     std::vector<std::uint32_t> mask_words =
         std::vector<std::uint32_t>(static_cast<std::size_t>(kAllowedTokenWords));
     // The Program call of a decode round over its compacted rows.
-    static constexpr std::size_t kRoundTokens     = std::size_t{kMaximumConcurrency} * kDflashWidth;
+    static constexpr std::size_t kRoundTokens     = std::size_t{kMaximumConcurrency} * kRoundWidth;
     static constexpr std::size_t kRoundTopEntries = kRoundTokens * kMaximumTopLogprobs;
     std::array<Lane, kMaximumConcurrency> decode_lanes{};
     std::array<TokenId, kMaximumConcurrency> decode_inputs{};
@@ -1012,18 +883,15 @@ static_assert(static_cast<std::size_t>(kTokenDomain) == qwen3_6::kTokenDomain);
 
 std::future<EngineProgram::HostArenas>
 EngineProgram::start_host_arenas(const EngineOptions& options, const DeviceContext& device) {
-    const DflashExecution dflash   = options.speculative.backend == SpeculativeBackend::DFlash
-                                         ? DflashExecution::Enabled
-                                         : DflashExecution::Disabled;
     const std::size_t slab_bytes   = std::size_t{checkpoint_images_per_lane(options)} *
-                                     options.max_concurrency * State::continuation_bytes(dflash);
+                                     options.max_concurrency * continuation_bytes(options);
     const std::size_t ram_bytes    = options.kv_ram_capacity_bytes;
     const std::uint64_t host_bytes = std::uint64_t{slab_bytes} + ram_bytes;
     if (const HostMemoryBudget budget = host_memory_budget();
         host_bytes > budget.bytes() || kHostMemoryHeadroomBytes > budget.bytes() - host_bytes) {
         constexpr std::uint64_t kMiB = std::uint64_t{1} << 20;
         throw std::runtime_error(
-            "qwen4 checkpoint and RAM arenas of " + std::to_string(host_bytes / kMiB) +
+            leaf_message("checkpoint and RAM arenas of ") + std::to_string(host_bytes / kMiB) +
             " MiB must leave " + std::to_string(kHostMemoryHeadroomBytes / kMiB) + " MiB of the " +
             std::to_string(budget.bytes() / kMiB) + " MiB of host memory available (MemAvailable " +
             std::to_string(budget.mem_available_bytes / kMiB) + " MiB, cgroup headroom " +
@@ -1054,7 +922,7 @@ RequestBasePlan EngineProgram::plan_request_base(const PreparedPrompt& prompt,
     if (data.token_ids.size() > impl_->capacity) {
         throw std::invalid_argument("prompt exceeds configured context capacity");
     }
-    if (data.has_media()) { throw std::invalid_argument("the Qwen4 family has no Vision"); }
+    if (data.has_media()) { throw std::invalid_argument(leaf_message("has no Vision")); }
     for (const TokenId id : data.token_ids) {
         if (id < 0 || id >= kTokenDomain) {
             throw std::invalid_argument("prompt contains a token outside the " +
@@ -1088,7 +956,8 @@ RequestBasePlan EngineProgram::plan_request_base(const PreparedPrompt& prompt,
     };
     if (impl_->ram && summary.effective_output_tokens != 0 &&
         options.reservation_window_tokens == 0) {
-        throw std::invalid_argument("qwen4 RAM-on admission needs a positive output window");
+        throw std::invalid_argument(
+            leaf_message("RAM-on admission needs a positive output window"));
     }
     const auto window_tokens =
         impl_->ram ? std::min(summary.effective_output_tokens, options.reservation_window_tokens)
@@ -1224,7 +1093,7 @@ bool EngineProgram::can_admit_lane(std::uint32_t lane, const RequestPlan& plan) 
     if (!empty && !(consuming && entry.phase == Impl::Phase::Retained)) { return false; }
     const std::int64_t credit = consuming ? pages_for_tokens(entry.reserve_tokens) : 0;
     return pages_for_tokens(plan.base_.reserve_tokens_) <=
-           impl_->program.kv_free_tokens() / ops::kQsaPageTokens + credit;
+           impl_->program.kv_free_tokens() / kPageTokens + credit;
 }
 
 bool EngineProgram::can_admit_lane_after_releasing(
@@ -1262,7 +1131,7 @@ bool EngineProgram::kv_fits_after_releasing(
         const auto& record = impl_->records.at(at);
         return record.lane ? pages_for_tokens(record.reserve_tokens) : 0;
     };
-    std::int64_t available = impl_->program.kv_free_tokens() / ops::kQsaPageTokens + reserved(lane);
+    std::int64_t available = impl_->program.kv_free_tokens() / kPageTokens + reserved(lane);
     std::array<bool, kMaximumConcurrency> counted{};
     counted.at(lane) = true;
     for (const auto victim : release_lanes) {
@@ -1302,12 +1171,12 @@ runtime::AdmissionResources EngineProgram::admission_capacity() const noexcept {
     return runtime::AdmissionResources{
         .active_lanes = static_cast<std::uint32_t>(impl_->program.lanes()),
         .main_kv_pages =
-            static_cast<std::uint32_t>(impl_->program.kv_capacity_tokens() / ops::kQsaPageTokens),
+            static_cast<std::uint32_t>(impl_->program.kv_capacity_tokens() / kPageTokens),
         .backend_kv_pages = 0,
     };
 }
 
-#include "targets/qwen4/impl/engine/execution_windows_impl.h"
+#include "runtime/engine/paged_program/execution_windows_impl.h"
 
 runtime::PrefillStepResult
 EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, RequestPlan&& plan,
@@ -1349,13 +1218,13 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
     const bool tier_restored = entry.tier_restored;
     if (tier_restored) {
         if (!host_reuse || reuse == 0 || !entry.lane) {
-            throw std::logic_error("qwen4 host restore lost its winning plan");
+            throw std::logic_error(leaf_message("host restore lost its winning plan"));
         }
         wait_kv_ram_copies_on_compute();
         image = entry.tier_image;
     } else if (reuse != 0 && base.cache_write_) {
         if (!entry.lane || entry.phase != Impl::Phase::Retained) {
-            throw std::logic_error("qwen4 retained plan lost its source");
+            throw std::logic_error(leaf_message("retained plan lost its source"));
         }
         if (owned.summary().disk_reuse_path == PrefixReusePath::RestoreTurnRollback) {
             image = entry.rollback_image;
@@ -1457,7 +1326,9 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
         (!request_ids.empty() && request_ids.size() != lanes.size())) {
         throw std::invalid_argument(leaf_message("decode membership is invalid"));
     }
-    if (self.pending_size != 0) { throw std::logic_error("qwen4 decode packet is unresolved"); }
+    if (self.pending_size != 0) {
+        throw std::logic_error(leaf_message("decode packet is unresolved"));
+    }
     runtime::BatchedGeneratedRound round;
     self.round_counts.fill(0);
     bool logprobs = false;
@@ -1529,7 +1400,7 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
             self.pending_members[pending_rows]        = lanes[row];
             self.pending_program_rows[pending_rows++] = sampled;
             if (count < 1 || count > packet.width) {
-                throw std::logic_error("qwen4 returned an invalid licensed packet extent");
+                throw std::logic_error(leaf_message("returned an invalid licensed packet extent"));
             }
             entry.pending_input    = self.decode_inputs[sampled];
             entry.pending_deferred = deferred;
@@ -1543,7 +1414,7 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
                 const auto to       = row * width + column;
                 const TokenId token = packet.tokens[from];
                 if (token < 0 || token >= kTokenDomain) {
-                    throw std::logic_error("qwen4 sampled outside the token domain");
+                    throw std::logic_error(leaf_message("sampled outside the token domain"));
                 }
                 entry.sampled_tokens[column] = token;
                 self.round_tokens[to]        = token;
@@ -1682,7 +1553,8 @@ void EngineProgram::resolve_pending_batch(std::span<const std::uint32_t> lanes,
     }
     Impl& self = *impl_;
     if (lanes.size() != self.pending_size) {
-        throw std::logic_error("qwen4 resolution differs from its compact pending membership");
+        throw std::logic_error(
+            leaf_message("resolution differs from its compact pending membership"));
     }
     std::array<std::int32_t, kMaximumConcurrency> counts{};
     for (std::size_t row = 0; row < lanes.size(); ++row) {
@@ -1695,7 +1567,7 @@ void EngineProgram::resolve_pending_batch(std::span<const std::uint32_t> lanes,
             (cancelled[row] != 0 && terminal[row] == 0) ||
             (discard && (!entry.pending_deferred || terminal[row] != 0 || cancelled[row] != 0)) ||
             (count == 0 && cancelled[row] == 0 && !discard)) {
-            throw std::logic_error("qwen4 publication is not a valid licensed prefix");
+            throw std::logic_error(leaf_message("publication is not a valid licensed prefix"));
         }
         counts[self.pending_program_rows[row]] = static_cast<std::int32_t>(count);
     }
@@ -1833,7 +1705,7 @@ void EngineProgram::fork_retained_lane(std::uint32_t destination, std::uint32_t 
     if (destination == source || !has_retained_lane(source) || to.lane || plan.base_.cache_write_ ||
         frontier == 0 || plan.lane_ != source) {
         throw std::logic_error(
-            "qwen4 fork requires an independent destination and retained source");
+            leaf_message("fork requires an independent destination and retained source"));
     }
     // A fork only reads the immutable retained source, so an expiry capture already claimed for
     // it stays valid; releasing it would make the later expiry store a duplicate entry, which
@@ -1842,7 +1714,7 @@ void EngineProgram::fork_retained_lane(std::uint32_t destination, std::uint32_t 
     try {
         to.lane = impl_->program.open_lane(plan.base_.reserve_tokens_, LaneSampling{});
         if (!to.lane) {
-            throw std::logic_error("qwen4 admitted fork cannot allocate its destination");
+            throw std::logic_error(leaf_message("admitted fork cannot allocate its destination"));
         }
         impl_->program.state().copy_prefix(to.lane.value(), from.lane.value(),
                                            static_cast<std::int32_t>(frontier),
@@ -1945,13 +1817,13 @@ std::optional<std::uint32_t> EngineProgram::expire_idle_lane() {
     return lane;
 }
 
-#include "targets/qwen4/impl/engine/kv_tiers_impl.h"
+#include "runtime/engine/paged_program/kv_tiers_impl.h"
 
 qwen3_6::detail::KvGpuSnapshot EngineProgram::kv_gpu_snapshot() const noexcept {
     const std::int64_t capacity = impl_->program.kv_capacity_tokens();
     const std::int64_t free     = impl_->program.kv_free_tokens();
     const auto pages            = [](std::int64_t tokens) {
-        return static_cast<std::uint32_t>(tokens / ops::kQsaPageTokens);
+        return static_cast<std::uint32_t>(tokens / kPageTokens);
     };
     qwen3_6::detail::KvGpuSnapshot out;
     out.main.page_group_count = pages(capacity);
@@ -1995,30 +1867,17 @@ MemorySummary EngineProgram::memory_summary() const noexcept {
     out.cuda_graph_allowance_bytes = memory.graph_allowance_bytes;
     // The automatic ceiling, every lane's whole context; an explicit pool is its own ceiling.
     const std::uint64_t lane_pages =
-        (std::uint64_t{impl_->capacity} + ops::kQsaPageTokens - 1) / ops::kQsaPageTokens;
+        (std::uint64_t{impl_->capacity} + kPageTokens - 1) / kPageTokens;
     out.kv_capacity_max_page_groups =
         impl_->program_options.kv_capacity_tokens.has_value()
-            ? out.kv_capacity / static_cast<std::uint32_t>(ops::kQsaPageTokens)
+            ? out.kv_capacity / static_cast<std::uint32_t>(kPageTokens)
             : static_cast<std::uint32_t>(lane_pages *
                                          static_cast<std::uint64_t>(impl_->program.lanes()));
     out.kv_capacity_headroom_bytes = impl_->program_options.kv_capacity_headroom_bytes;
     out.expert_flex_region_extents = static_cast<std::uint32_t>(impl_->program.extents().extents());
     out.expert_flex_demand_extents =
         static_cast<std::uint32_t>(impl_->program.flex_demand().extents);
-#ifdef NINFER_QWEN4_EXPERT_HELPER
-    if (memory.helper) {
-        const auto& helper = *memory.helper;
-        out.expert_helper  = ExpertHelperMemorySummary{
-            .free_at_start_bytes    = helper.free_at_start_bytes,
-            .reserve_bytes          = helper.reserve_bytes,
-            .record_bytes           = helper.record_bytes,
-            .nonrecord_device_bytes = helper.nonrecord_device_bytes,
-            .cuda_device_bytes      = helper.cuda_device_bytes,
-            .mailbox_host_bytes     = helper.mailbox_host_bytes,
-            .record_counts          = helper.record_counts,
-        };
-    }
-#endif
+    complete_memory_summary(memory, out);
     out.checkpoint_image_host_bytes = impl_->host.checkpoint_slab->capacity();
     return out;
 }
@@ -2059,4 +1918,4 @@ ScoreResult EngineProgram::score(PreparedPrompt&& prompt, RequestPlan&& plan,
     return result;
 }
 
-} // namespace ninfer::targets::NINFER_QWEN4_LEAF_NS
+} // namespace ninfer::targets::NINFER_PAGED_PROGRAM_LEAF_NS

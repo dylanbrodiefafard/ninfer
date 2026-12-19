@@ -371,7 +371,7 @@ Tensor State::tail_logits(std::int32_t lane) const {
 void State::pack_continuation(std::int32_t lane, void* destination, cudaStream_t stream,
                               HazardEvidence hazards) {
     static_cast<void>(open_lane(lane));
-    settle_gdn(std::span<const std::int32_t>(&lane, 1), stream);
+    settle_recurrent(std::span<const std::int32_t>(&lane, 1), stream);
     auto* bytes            = static_cast<std::byte*>(destination);
     const std::size_t conv = gdn_.conv_host_image_bytes();
     order_after_gdn_writes(stream);
@@ -478,7 +478,7 @@ void State::copy_prefix(std::int32_t destination, std::int32_t source, std::int3
     if (destination == source || frontier < 1 || frontier > from.committed) {
         throw std::out_of_range("qwen4 prefix copy has an invalid source extent");
     }
-    settle_gdn(std::span<const std::int32_t>(&source, 1), stream);
+    settle_recurrent(std::span<const std::int32_t>(&source, 1), stream);
     auto& to = lane_states_.at(static_cast<std::size_t>(destination));
     discard_gdn_pending(to);
     copy_paged_kv_allocation(from.pages, to.pages, *pool_,
@@ -606,7 +606,7 @@ void State::discard_gdn_pending(LaneState& lane) noexcept {
     lane.gdn_ambiguous  = false;
 }
 
-void State::settle_gdn(std::span<const std::int32_t> lanes, cudaStream_t stream) {
+void State::settle_recurrent(std::span<const std::int32_t> lanes, cudaStream_t stream) {
     // Bank row r was written for gdn_bank_lanes_[r]; those lanes are distinct, so every fold row
     // names a distinct slot, and rows that settle nothing are the Op's strict no-ops.
     std::array<ops::GdnReplayFoldRow, kMaxLanes> rows{};

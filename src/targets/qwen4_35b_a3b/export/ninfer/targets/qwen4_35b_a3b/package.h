@@ -1,13 +1,13 @@
 #pragma once
 
 // The registered qwen4-35b-a3b/nvfp4-fp8 package: identity, Engine option checks, loading, the
-// shared Qwen3.6 frontend, and the Qwen4-35B-A3B instantiation of the Qwen4-family EngineProgram
-// (targets/qwen4/impl/engine/engine_program_surface.inc), the adapter through which the Engine's
+// shared Qwen3.6 frontend, and the Qwen4-35B-A3B instantiation of the paged-Program EngineProgram
+// (runtime/engine/paged_program/engine_program_surface.inc), the adapter through which the Engine's
 // ConcurrentExecutor drives the family Program.
 
-#define NINFER_QWEN4_SURFACE_NS qwen4_35b_a3b
-#include "targets/qwen4/impl/engine/engine_program_surface.inc"
-#undef NINFER_QWEN4_SURFACE_NS
+#define NINFER_PAGED_PROGRAM_SURFACE_NS qwen4_35b_a3b
+#include "runtime/engine/paged_program/engine_program_surface.inc"
+#undef NINFER_PAGED_PROGRAM_SURFACE_NS
 
 #include <ninfer/targets/qwen3_6/frontend.h>
 #include <ninfer/targets/qwen3_6/prepared_prompt.h>

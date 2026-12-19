@@ -214,8 +214,8 @@ void Forward::prepare_verify(std::span<const std::int32_t> lanes,
             absent[absent_count++] = lane;
         }
     }
-    state_.settle_gdn(std::span<const std::int32_t>(absent).first(absent_count),
-                      fold_stream_.value().get());
+    state_.settle_recurrent(std::span<const std::int32_t>(absent).first(absent_count),
+                            fold_stream_.value().get());
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         ingress.pending[row] = state_.gdn_pending(lanes[row]);
     }

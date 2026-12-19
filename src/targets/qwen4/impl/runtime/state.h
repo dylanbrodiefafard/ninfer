@@ -79,9 +79,9 @@ namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {
  * that one round, whose width the bank rows use. The convolution history, PLE, logits and the
  * frontier are always current; `committed` counts the pending tokens. The prefix is applied either
  * by the next verification that includes the lane (gated_delta_net_replay_record_pending, then
- * consume_gdn_pending) or by settle_gdn, a Recurrence fold of the lane's bank row. This class is
- * the materialization point of every other GDN consumer: pack_continuation and copy_prefix settle
- * their source first; close, unpack_continuation and the copy_prefix destination discard the
+ * consume_gdn_pending) or by settle_recurrent, a Recurrence fold of the lane's bank row. This class
+ * is the materialization point of every other GDN consumer: pack_continuation and copy_prefix
+ * settle their source first; close, unpack_continuation and the copy_prefix destination discard the
  * replaced prefix, and a rewinding resize drops the prefix beyond its new frontier (keeping any
  * ambiguity until an image replaces the slot), so no image, fork or restore ever carries a pending
  * prefix. A lane whose prefix
@@ -225,7 +225,7 @@ public:
     void mark_gdn_ambiguous(std::int32_t lane) noexcept;
     // Folds the pending prefixes of `lanes` (lanes without one are skipped) into their slots on
     // `stream`, ordered after every earlier GDN write and recorded as the latest one.
-    void settle_gdn(std::span<const std::int32_t> lanes, cudaStream_t stream);
+    void settle_recurrent(std::span<const std::int32_t> lanes, cudaStream_t stream);
     // Orders `consumer` after the writes of the latest record_gdn_writes (a no-op before the
     // first). While `consumer` captures a graph, the wait is an external event wait node, which
     // waits for the latest record made before each launch of the graph.

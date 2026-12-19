@@ -182,7 +182,8 @@ block into one residual `[hidden,T]`, its leaf set is fixed to attention project
 projection and a dense post-mixer, its `ModelView` has fixed dense norms and MTP/DFlash/Vision
 members, and family scheduling forbids target-dependent branches. Its Program is the Qwen4-family
 runtime (`src/targets/qwen4/impl/runtime/`: `State`, `Forward`, `Program`, `ExpertHostStore`,
-`ExpertResidency`, `PleRowFeeder`; `impl/engine/`: `EngineProgram`), which Flash-Next instantiates
+`ExpertResidency`, `PleRowFeeder`; `impl/engine/program_adapter.h`: its side of the shared
+`EngineProgram` in `src/runtime/engine/paged_program/`), which Flash-Next instantiates
 at its compile-time geometry with the expert-helper trait (`src/targets/qwen4/impl/leaf.h`,
 `src/targets/qwen3_8_flash_next/impl/geometry.h`). It reuses `LinearAttentionStatePool` (same GDN geometry), `DecodeGraph`, the arenas
 and layout builders, `ops::sample`, and the Qwen3.6 frontend if the artifact embeds its resources.
@@ -2668,9 +2669,9 @@ at 8192. Perplexity changed by less than 1%. Consequences here:
 
 - **Follow-up inherited from FX1 (`fdfe442b2`):** retained-lane reclaim can block despite
   `may_block=false`. In merge `cddf6e0a1`, `src/runtime/engine/concurrent_executor.h:2143`
-  requests non-blocking reclaim, but `src/targets/qwen4/impl/engine/kv_tiers_impl.h:34`
+  requests non-blocking reclaim, but `src/runtime/engine/paged_program/kv_tiers_impl.h`
   selects `CaptureSnapshot::ComputeStream`. An unpacked retained image reaches
-  `src/targets/qwen4/impl/engine/engine_program_impl.h:556,737`, which synchronizes the
+  `src/runtime/engine/paged_program/engine_program_impl.h` (`snapshot`, `capture`), which synchronizes the
   compute stream after the snapshot D2H copy. A request that needs pages from a just-retained
   long conversation can delay another request that is ready to decode. Use a fenced
   asynchronous snapshot when peers can run and verify that the source stays retained until

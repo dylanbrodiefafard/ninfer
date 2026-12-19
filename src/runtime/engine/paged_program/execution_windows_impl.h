@@ -7,7 +7,7 @@ runtime::AdmissionResources
 EngineProgram::completion_resources(const RequestBasePlan& base,
                                     std::uint32_t prompt_token_bound) const {
     if (prompt_token_bound < base.summary().prompt_tokens) {
-        throw std::invalid_argument("qwen4 completion bound is shorter than its prompt");
+        throw std::invalid_argument(leaf_message("completion bound is shorter than its prompt"));
     }
     return impl_->execution_window(prompt_token_bound, base.summary().effective_output_tokens)
         .admission;
@@ -17,7 +17,7 @@ runtime::ExecutionWindow EngineProgram::plan_window(std::uint32_t lane,
                                                     std::uint32_t output_tokens) const {
     const auto& entry = impl_->record(lane);
     if (!entry.lane || output_tokens > entry.effective_output_tokens) {
-        throw std::logic_error("qwen4 window exceeds its request lifetime");
+        throw std::logic_error(leaf_message("window exceeds its request lifetime"));
     }
     return impl_->execution_window(static_cast<std::uint32_t>(entry.prompt.size()), output_tokens,
                                    static_cast<std::uint32_t>(entry.tokens.size()));
@@ -28,7 +28,7 @@ runtime::ExecutionWindow EngineProgram::plan_suspended_window(std::uint64_t owne
     const auto& parked = impl_->suspended.at(owner);
     if (parked.phase != Impl::Suspended::Phase::Parked ||
         output_tokens > parked.request.effective_output_tokens) {
-        throw std::logic_error("qwen4 suspended window exceeds its request lifetime");
+        throw std::logic_error(leaf_message("suspended window exceeds its request lifetime"));
     }
     return impl_->execution_window(static_cast<std::uint32_t>(parked.request.prompt.size()),
                                    output_tokens,
@@ -65,7 +65,7 @@ bool EngineProgram::grant_window(std::uint32_t lane, const runtime::ExecutionWin
     }
     const auto old_pages = pages_for_tokens(entry.reserve_tokens);
     if (window.admission.main_kv_pages >
-        old_pages + impl_->program.kv_free_tokens() / ops::kQsaPageTokens) {
+        old_pages + impl_->program.kv_free_tokens() / kPageTokens) {
         return false;
     }
     const auto extent =
@@ -90,7 +90,7 @@ bool EngineProgram::start_suspend(std::uint32_t lane, std::uint64_t owner) {
     auto& entry = impl_->record(lane);
     if (!impl_->ram || entry.phase != Impl::Phase::Ready || !entry.lane ||
         impl_->suspended.contains(owner)) {
-        throw std::logic_error("qwen4 suspension requires a settled active continuation");
+        throw std::logic_error(leaf_message("suspension requires a settled active continuation"));
     }
     const auto [position, inserted] = impl_->suspended.try_emplace(owner);
     if (!inserted) { throw std::logic_error(leaf_message("suspension owner is duplicated")); }
@@ -126,7 +126,7 @@ void EngineProgram::finish_suspend(std::uint32_t lane, std::uint64_t owner) {
     auto& saved = impl_->suspended.at(owner);
     if (saved.phase != Impl::Suspended::Phase::Saving || saved.physical_lane != lane ||
         !suspension_ready(owner)) {
-        throw std::logic_error("qwen4 suspension has not settled");
+        throw std::logic_error(leaf_message("suspension has not settled"));
     }
     auto& entry = impl_->record(lane);
     impl_->program.extents().wait_tier_copy(entry.capture_done);
@@ -202,7 +202,7 @@ bool EngineProgram::resume_ready(std::uint64_t owner) const {
 void EngineProgram::finish_resume(std::uint32_t lane, std::uint64_t owner) {
     auto& saved = impl_->suspended.at(owner);
     if (saved.physical_lane != lane || !resume_ready(owner)) {
-        throw std::logic_error("qwen4 resume has not settled");
+        throw std::logic_error(leaf_message("resume has not settled"));
     }
     auto& entry = impl_->record(lane);
     impl_->ram->wait_entry_copies_on_stream(saved.image_id, impl_->device.stream);
@@ -211,7 +211,7 @@ void EngineProgram::finish_resume(std::uint32_t lane, std::uint64_t owner) {
     const auto [block, count] = impl_->ram->live_credit_view(owner);
     if (saved.sampling_counts_offset > count ||
         Impl::kSamplingCountsBytes > count - saved.sampling_counts_offset) {
-        throw std::logic_error("qwen4 saved sampling counts exceed the secured credit");
+        throw std::logic_error(leaf_message("saved sampling counts exceed the secured credit"));
     }
     const auto* counts = static_cast<const std::byte*>(block) + saved.sampling_counts_offset;
     CUDA_CHECK(cudaMemcpyAsync(impl_->program.state().token_counts(entry.lane.value()), counts,

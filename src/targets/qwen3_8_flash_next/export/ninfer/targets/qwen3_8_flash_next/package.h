@@ -1,13 +1,13 @@
 #pragma once
 
 // The registered qwen3.8-flash-next/f3-fp8-nvfp4 package: identity, Engine option checks, loading,
-// the shared Qwen3.6 frontend, and the Flash-Next instantiation of the Qwen4-family EngineProgram
-// (targets/qwen4/impl/engine/engine_program_surface.inc), the adapter through which the Engine's
+// the shared Qwen3.6 frontend, and the Flash-Next instantiation of the paged-Program EngineProgram
+// (runtime/engine/paged_program/engine_program_surface.inc), the adapter through which the Engine's
 // ConcurrentExecutor drives the family Program.
 
-#define NINFER_QWEN4_SURFACE_NS qwen3_8_flash_next
-#include "targets/qwen4/impl/engine/engine_program_surface.inc"
-#undef NINFER_QWEN4_SURFACE_NS
+#define NINFER_PAGED_PROGRAM_SURFACE_NS qwen3_8_flash_next
+#include "runtime/engine/paged_program/engine_program_surface.inc"
+#undef NINFER_PAGED_PROGRAM_SURFACE_NS
 
 #include <ninfer/targets/qwen3_6/frontend.h>
 #include <ninfer/targets/qwen3_6/prepared_prompt.h>

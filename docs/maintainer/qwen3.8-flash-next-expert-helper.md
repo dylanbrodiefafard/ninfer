@@ -56,7 +56,7 @@ expert-read kernel is not a useful compute cost model.
 | Core | New `src/core/hip_device.{h,cpp}`, `expert_mailbox.{h,cpp,cu,hip}`: checked PCI selection, HIP device/stream/event/graph/device-buffer RAII; CUDA allocation/HIP registration and both aliases; bounded raw publish/acquire/copy/ack operations. No expert IDs, placement policy or model scheduling in core. |
 | Ops | The concurrent Op owner's HIP expert contract/implementation under `include/ninfer/ops/` and `src/ops/`; CUDA expert partition/pack, local partial and final join contracts in that same ownership boundary. Cache eligibility belongs to `moe_expert_cache`. No mathematical kernels in the target or core. |
 | Flash-Next Program | New `impl/runtime/expert_helper.{h,cpp}` and `expert_helper_profile.h`: placement, immutable helper banks, metadata upload, per-round HIP graph construction/submission (one per round shape) and lifecycle. `Program` owns it; `Forward` receives a non-owning view. `ExpertResidency` owns only the remaining CUDA cache. |
-| EngineProgram | `impl/engine/engine_program.cpp::make_program_options`, startup diagnostics and request-error propagation. No HIP scheduling in `ConcurrentExecutor`, no helper lane state. |
+| EngineProgram | `impl/engine/program_adapter.h::make_program_options`, startup diagnostics and request-error propagation. No HIP scheduling in `ConcurrentExecutor`, no helper lane state. |
 | Product | `include/ninfer/types.h::EngineOptions`, `apps/cli/{options.h,options.cpp,main.cpp}`, `src/serve/{serve_options.h,serve_options.cpp,generation_service.cpp}`: one startup option, forwarded to Engine. |
 
 The Op/CMake owner already working in this checkout owns the opt-in build option and HIP build
@@ -96,7 +96,7 @@ helper ordinal selection, automatic device discovery policy or HTTP JSON field.
 
 The [artifact](qwen3.8-flash-next-artifact.md#6-routed-experts) has codec, codebook and matrix-scale
 tables, **not route counts**. `ProgramOptions::calib_counts` exists for private diagnostics;
-`EngineProgram::make_program_options` does not populate it and production `lanes-bench` rejects
+`make_program_options` (`impl/engine/program_adapter.h`) does not populate it and production `lanes-bench` rejects
 `--calib-counts`. Do not pretend the codec map is a routing profile or require an undocumented
 runtime sidecar.
 

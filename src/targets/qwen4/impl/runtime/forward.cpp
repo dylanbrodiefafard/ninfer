@@ -867,7 +867,7 @@ std::int32_t Forward::prefill_step(std::int32_t lane, std::span<const std::int32
         feeder_.begin(lane, chunk, options_.max_chunk_tokens);
     }
     // The GDN mixer advances the slot itself, so a deferred prefix must be in it first.
-    state_.settle_gdn(std::span<const std::int32_t>(&lane, 1), stream_);
+    state_.settle_recurrent(std::span<const std::int32_t>(&lane, 1), stream_);
     state_.order_after_gdn_writes(stream_);
     run_super_chunk(lane, chunk, next, n == remaining.size() || tail == PrefillTail::Capture, sink,
                     observer, {});
@@ -907,7 +907,7 @@ std::vector<float> Forward::score(std::int32_t lane, std::span<const std::int32_
     }
     const auto span = static_cast<std::size_t>(options_.super_chunk_tokens);
     std::vector<float> out(inputs.size());
-    state_.settle_gdn(std::span<const std::int32_t>(&lane, 1), stream_);
+    state_.settle_recurrent(std::span<const std::int32_t>(&lane, 1), stream_);
     state_.order_after_gdn_writes(stream_);
     feeder_.cancel();
     feeder_.begin(lane, inputs.first(std::min(span, inputs.size())), options_.max_chunk_tokens);
@@ -1538,7 +1538,7 @@ SampledRows Forward::decode(std::span<const std::int32_t> lanes,
     feature_offset_  = 0;
     feature_columns_ = batch;
     // Decode snapshots read and rewrite the slots, so deferred prefixes are folded first.
-    state_.settle_gdn(lanes, stream_);
+    state_.settle_recurrent(lanes, stream_);
     state_.order_after_gdn_writes(stream_);
     try {
 #ifdef NINFER_QWEN4_EXPERT_HELPER

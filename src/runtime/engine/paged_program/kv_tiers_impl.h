@@ -3,7 +3,7 @@
 
 void EngineProgram::retarget_plan_to_ram(RequestPlan& plan, std::uint64_t entry_id) {
     if (!impl_->ram || entry_id == 0) {
-        throw std::logic_error("qwen4 RAM retarget has no source");
+        throw std::logic_error(leaf_message("RAM retarget has no source"));
     }
     plan.base_.summary_.reuse_source = PrefixReuseSource::HostRam;
     plan.base_.summary_.ram_entry_id = entry_id;
@@ -42,14 +42,16 @@ void EngineProgram::restore_ram_entry(std::uint32_t lane, std::uint64_t entry_id
     if (!impl_->ram || plan.summary().ram_entry_id != entry_id ||
         plan.summary().reuse_source != PrefixReuseSource::HostRam ||
         plan.summary().reusable_prompt_tokens == 0) {
-        throw std::logic_error("qwen4 RAM restore requires a winning complete-state plan");
+        throw std::logic_error(leaf_message("RAM restore requires a winning complete-state plan"));
     }
     auto& entry = impl_->record(lane);
-    if (entry.lane) { throw std::logic_error("qwen4 RAM restore needs an empty lane"); }
+    if (entry.lane) { throw std::logic_error(leaf_message("RAM restore needs an empty lane")); }
     const auto frontier = plan.summary().reusable_prompt_tokens;
     try {
         entry.lane = impl_->program.open_lane(plan.base_.reserve_tokens_, LaneSampling{});
-        if (!entry.lane) { throw std::logic_error("qwen4 RAM restore lost its reservation"); }
+        if (!entry.lane) {
+            throw std::logic_error(leaf_message("RAM restore lost its reservation"));
+        }
         auto& state = impl_->program.state();
         tier::RamRestoreTarget target;
         target.text_dst_pages      = pages_for_tokens(frontier);
@@ -76,7 +78,7 @@ void EngineProgram::restore_ram_entry(std::uint32_t lane, std::uint64_t entry_id
             if (head.kind == tier::ContextCheckpointKind::TurnRollback &&
                 head.frontier <= frontier) {
                 if (head.flash_next_state.size() != state.continuation_bytes()) {
-                    throw std::logic_error("qwen4 RAM rollback image is incomplete");
+                    throw std::logic_error(leaf_message("RAM rollback image is incomplete"));
                 }
                 const HostCopy copy{entry.rollback_image, head.flash_next_state.data(),
                                     head.flash_next_state.size()};
@@ -93,7 +95,7 @@ void EngineProgram::restore_ram_entry(std::uint32_t lane, std::uint64_t entry_id
         impl_->device.synchronize_all();
         impl_->close(entry);
         throw runtime::CacheRestoreFailure(
-            "qwen4 RAM restore metadata allocation failed",
+            leaf_message("RAM restore metadata allocation failed"),
             runtime::CacheRestoreFailureKind::DestinationUnavailable);
     } catch (...) {
         impl_->device.synchronize_all();
@@ -107,18 +109,23 @@ void EngineProgram::restore_disk_entry(std::uint32_t lane, std::uint64_t entry_i
     if (!impl_->disk || plan.summary().disk_entry_id != entry_id ||
         plan.summary().reuse_source != PrefixReuseSource::HostDisk ||
         plan.summary().reusable_prompt_tokens == 0) {
-        throw std::logic_error("qwen4 disk restore requires a winning complete-state plan");
+        throw std::logic_error(leaf_message("disk restore requires a winning complete-state plan"));
     }
     auto& entry = impl_->record(lane);
     if (entry.lane || impl_->pending_disk_ticket != 0) {
-        throw std::logic_error("qwen4 disk restore needs an empty lane and no pending restore");
+        throw std::logic_error(
+            leaf_message("disk restore needs an empty lane and no pending restore"));
     }
     const auto frontier = plan.summary().reusable_prompt_tokens;
     try {
         auto host = impl_->disk->load_host(entry_id, plan.summary().disk_committed_generation);
-        if (!host) { throw runtime::CacheRestoreFailure("qwen4 disk source is unavailable"); }
+        if (!host) {
+            throw runtime::CacheRestoreFailure(leaf_message("disk source is unavailable"));
+        }
         entry.lane = impl_->program.open_lane(plan.base_.reserve_tokens_, LaneSampling{});
-        if (!entry.lane) { throw std::logic_error("qwen4 disk restore lost its reservation"); }
+        if (!entry.lane) {
+            throw std::logic_error(leaf_message("disk restore lost its reservation"));
+        }
         auto& state = impl_->program.state();
         tier::DiskRestoreTarget target;
         target.text_dst_pages       = pages_for_tokens(frontier);
@@ -164,7 +171,7 @@ void EngineProgram::restore_disk_entry(std::uint32_t lane, std::uint64_t entry_i
         impl_->device.synchronize_all();
         impl_->close(entry);
         throw runtime::CacheRestoreFailure(
-            "qwen4 disk restore metadata allocation failed",
+            leaf_message("disk restore metadata allocation failed"),
             runtime::CacheRestoreFailureKind::DestinationUnavailable);
     } catch (...) {
         cancel_disk_restore();
@@ -240,7 +247,7 @@ void EngineProgram::pump_disk_restore() {
         cancel_disk_restore();
         impl_->device.synchronize_all();
         throw runtime::CacheRestoreFailure(
-            "qwen4 disk copy metadata allocation failed",
+            leaf_message("disk copy metadata allocation failed"),
             runtime::CacheRestoreFailureKind::DestinationUnavailable);
     }
 }
