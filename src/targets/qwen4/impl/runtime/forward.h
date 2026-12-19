@@ -15,6 +15,7 @@
 #include "targets/qwen4/impl/runtime/state.h"
 
 #include "core/arena.h"
+#include "runtime/engine/paged_program/program_types.h"
 #include "core/decode_graph.h"
 #include "core/gdn_replay_records.h"
 #include "core/tensor.h"
@@ -48,8 +49,8 @@ namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {
 
 class Dflash;
 
-// Whether an internal prefill boundary needs a tail distribution for exact continuation.
-enum class PrefillTail : std::uint8_t { Skip, Capture };
+using runtime::paged_program::PrefillTail;
+using runtime::paged_program::RoundLogprobs;
 
 /** Which token columns of a chunk produce vocabulary logits. */
 enum class LogitColumns : std::uint8_t {
@@ -178,9 +179,6 @@ inline constexpr std::int32_t kReportedAlternatives = 20;
 
 /** How decode runs a round: by replaying the captured graph of its batch size, or eagerly. */
 enum class DecodeExecution : std::uint8_t { Graph, Eager };
-
-/** Whether a decode round evaluates its rows' log probabilities and ranked alternatives. */
-enum class RoundLogprobs : std::uint8_t { Report, Skip };
 
 /**
  * One sampled token per row of a sampling call, valid until the next prefill_step, sample_last or

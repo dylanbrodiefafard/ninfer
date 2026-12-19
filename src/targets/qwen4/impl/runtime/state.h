@@ -11,6 +11,7 @@
 #include "targets/qwen4/impl/runtime/cuda_event.h"
 
 #include "core/arena.h"
+#include "runtime/engine/paged_program/program_types.h"
 #include "runtime/generation/adaptive_draft.h"
 #include "core/cyclic_kv_cache.h"
 #include "core/gdn_replay_records.h"
@@ -173,8 +174,9 @@ public:
     };
 
     [[nodiscard]] ImageRange continuation_tail_logits() const noexcept;
-    // Settles the lane's pending GDN prefix first, so the image is canonical.
-    enum class HazardEvidence : std::uint8_t { Preserve, Checkpoint };
+    // Settles the lane's pending GDN prefix first, so the image is canonical. A Checkpoint image
+    // leaves the adaptive drafting evidence zero.
+    using HazardEvidence = runtime::paged_program::HazardEvidence;
     void pack_continuation(std::int32_t lane, void* destination, cudaStream_t stream,
                            HazardEvidence hazards = HazardEvidence::Preserve);
     void unpack_continuation(std::int32_t lane, const void* source, cudaStream_t stream);

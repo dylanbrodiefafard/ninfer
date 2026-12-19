@@ -9,17 +9,24 @@
 // EngineProgram surface and its family types, and declares there the Program contract this file
 // relies on by unqualified name:
 //
-//   types       Package (model_id), LoadedModel (materialization_stats), Program, State, Lane,
-//               LaneSampling, ProgramOptions (kv_capacity_tokens, kv_capacity_headroom_bytes),
-//               ProgramMemory, PrefillStep, PrefillTail, RestorePhase, SpeculationLogRecord and
-//               the speculation-log records it holds;
-//   constants   kMaxLanes (equal to kMaximumConcurrency), kTopLogprobs, kVocabRows, kTokenDomain,
+//   types       Package (model_id), LoadedModel (materialization_stats), Program, State (with
+//               State::HazardEvidence), Lane, ProgramOptions (kv_capacity_tokens,
+//               kv_capacity_headroom_bytes), ProgramMemory, and the contract vocabulary of
+//               program_types.h (LaneSampling, PrefillStep, PrefillTail, RestorePhase,
+//               RoundLogprobs, kTopLogprobs);
+//   constants   kMaxLanes (equal to kMaximumConcurrency), kVocabRows, kTokenDomain,
 //               kAllowedTokenWords, kRoundWidth (the widest per-lane decode round: the draft chain
 //               plus one) and kPageTokens (tokens of one KV page);
 //   hooks       make_program_options(EngineOptions), continuation_bytes(EngineOptions) (the
 //               continuation image size before the State exists), log_program_startup,
-//               complete_disk_fingerprint (target-owned disk-tier identity) and
-//               complete_memory_summary (target-owned memory report fields).
+//               complete_disk_fingerprint (target-owned disk-tier identity),
+//               complete_memory_summary (target-owned memory report fields), and
+//               program_speculation_logging(Program) and log_program_request (whether the Program
+//               writes a speculation log, and the request-completion record it writes there).
+//
+// decode_round returns the round's packet: width (columns per row), tokens and counts (row-major,
+// width per row), row_errors (empty, or one per row), and logprobs, top_ids and top_logprobs,
+// read when the round reports them.
 //
 // The Program owns the paged pool and per-lane continuation state behind open/close/reuse/
 // restore/resize_lane, prefill_step/finish_prompt, decode_round/resolve_round, set_sampling,
@@ -1459,25 +1466,14 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
 }
 
 bool EngineProgram::speculation_logging() const noexcept {
-    return impl_->program.speculation_log() != nullptr;
+    return program_speculation_logging(impl_->program);
 }
 
 void EngineProgram::log_request_completion(std::uint64_t request, std::uint32_t prompt_tokens,
                                            std::size_t output_tokens,
                                            const ResolvedSamplingParameters& sampling,
                                            std::optional<FinishReason> reason) noexcept {
-    if (auto* log = impl_->program.speculation_log()) {
-        const SpeculationLogRecord record = LoggedSpeculationRequest{
-            .request       = request,
-            .prompt_tokens = prompt_tokens,
-            .output_tokens = output_tokens,
-            .sampler       = logged_sampler(sampling.temperature, sampling.p_less),
-            .temperature   = sampling.temperature,
-            .outcome       = !reason                              ? LoggedOutcome::Failed
-                             : *reason == FinishReason::Cancelled ? LoggedOutcome::Cancelled
-                                                                  : LoggedOutcome::Completed};
-        log->submit(std::span(&record, 1));
-    }
+    log_program_request(impl_->program, request, prompt_tokens, output_tokens, sampling, reason);
 }
 
 std::uint32_t EngineProgram::prefill_remaining_tokens(std::uint32_t lane) const {

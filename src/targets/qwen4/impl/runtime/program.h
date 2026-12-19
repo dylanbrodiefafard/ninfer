@@ -19,6 +19,7 @@
 #include "targets/qwen4/impl/runtime/dflash.h"
 #include "ninfer/types.h"
 #include "targets/qwen4/impl/runtime/state.h"
+#include "runtime/engine/paged_program/program_types.h"
 #include "runtime/generation/adaptive_draft.h"
 
 #include "core/device.h"
@@ -153,47 +154,11 @@ void validate_speculative_options(const SpeculativeOptions& options);
 
 // A lane: one admitted request's slot, in [0, lanes).
 using Lane = std::int32_t;
-// Prefix reuse resumes prompt execution; a live continuation resumes decode without sampling.
-enum class RestorePhase : std::uint8_t { Prompt, AppendTurn, Decoding };
-
-// Ranked alternatives a sampled token reports when LaneSampling::top_logprobs is set.
-inline constexpr std::int32_t kTopLogprobs = 20;
-
-/**
- * A lane's sampling of the tokens prefill_step and decode produce, applied by ops::sample over the
- * token domain [0, kTokenDomain) with the Program's per-lane token counts (penalties, counting the
- * tokens the lane sampled at positive temperature since open_lane). temperature <= 0 is greedy
- * (lowest id on ties).
- */
-struct LaneSampling {
-    float temperature       = 0.0F;
-    std::int32_t top_k      = 0;
-    float top_p             = 1.0F;
-    float min_p             = 0.0F;
-    float presence_penalty  = 0.0F;
-    float frequency_penalty = 0.0F;
-    bool p_less             = false;
-    std::uint64_t seed      = 0;
-    // Tokens never sampled (at most ops::SamplingConfig::kMaximumSuppressedTokens).
-    std::vector<std::int32_t> suppressed_tokens;
-    // Cycle-exit continuation excluded from the typical set, or -1.
-    std::int32_t typical_exclude = -1;
-    // Whether prefill_step and decode report the kTopLogprobs ranked alternatives.
-    bool top_logprobs = false;
-};
-
-/** Result of one prefill_step: the prompt tokens it appended, and the first sampled token once
- *  the whole prompt is in. */
-struct PrefillStep {
-    std::int32_t consumed   = 0;
-    bool complete           = false;
-    std::int32_t next_token = -1;   // valid when complete
-    float next_logprob      = 0.0F; // log p(next_token) under the unmodified distribution
-    // When complete and the lane's sampling sets top_logprobs: the kTopLogprobs most probable ids
-    // of the unmodified distribution, descending (lower id on ties), and their log probabilities.
-    std::array<std::int32_t, kTopLogprobs> top_ids{};
-    std::array<float, kTopLogprobs> top_logprobs{};
-};
+// The paged-Program contract's vocabulary (runtime/engine/paged_program/program_types.h).
+using runtime::paged_program::kTopLogprobs;
+using runtime::paged_program::LaneSampling;
+using runtime::paged_program::PrefillStep;
+using runtime::paged_program::RestorePhase;
 
 /** Where the last decode round's time went (tooling). */
 struct RoundTiming {

@@ -27,6 +27,7 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -211,6 +212,30 @@ inline void complete_disk_fingerprint(qwen3_6::detail::DiskFingerprint& fingerpr
     fingerprint.flash_next_ngram_identity = table_content_identity(options.ngram_table_path);
     fingerprint.flash_next_select_budget =
         static_cast<std::uint32_t>(program_options.forward.select_budget);
+}
+
+// Whether the Program writes the --speculation-log, which takes the Engine's request ids.
+[[nodiscard]] inline bool program_speculation_logging(const Program& program) noexcept {
+    return program.speculation_log() != nullptr;
+}
+
+// Writes a finished request's record to the speculation log, if the Program writes one.
+inline void log_program_request(Program& program, std::uint64_t request,
+                                std::uint32_t prompt_tokens, std::size_t output_tokens,
+                                const ResolvedSamplingParameters& sampling,
+                                std::optional<FinishReason> reason) noexcept {
+    if (auto* log = program.speculation_log()) {
+        const SpeculationLogRecord record = LoggedSpeculationRequest{
+            .request       = request,
+            .prompt_tokens = prompt_tokens,
+            .output_tokens = output_tokens,
+            .sampler       = logged_sampler(sampling.temperature, sampling.p_less),
+            .temperature   = sampling.temperature,
+            .outcome       = !reason                              ? LoggedOutcome::Failed
+                             : *reason == FinishReason::Cancelled ? LoggedOutcome::Cancelled
+                                                                  : LoggedOutcome::Completed};
+        log->submit(std::span(&record, 1));
+    }
 }
 
 // The expert helper's memory report, when the leaf compiles the helper and one is attached.
