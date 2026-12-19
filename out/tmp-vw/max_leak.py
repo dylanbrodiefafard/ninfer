@@ -18,8 +18,9 @@ LEAK_CAP = 6144
 LOOP_CAP = 65536
 MAX_CONTEXT = 262144
 WIDTH = 8
-BLOCK_ESTIMATE = 25 * 60
-BLOCK_CAP = 3 * BLOCK_ESTIMATE
+# Round up 5 min startup/teardown + 12 min incident work + S37 deadlines.
+BLOCK_ESTIMATES = (34 * 60, 34 * 60, 29 * 60, 29 * 60)
+CAMPAIGN_ESTIMATE = sum(BLOCK_ESTIMATES)
 STALL = 20 * 60
 BLOCKS = (("decomp", 0), ("cal1", 0), ("cal1", 1), ("decomp", 1))
 ORIGINAL_SEEDS = (2026121605, 2026121602, 2026121603)
@@ -160,22 +161,23 @@ def loop_sample(port, request, prompt_tokens, seconds):
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
         connection.close()
-    if complete:
+    require(
+        not complete or (finish in ("stop", "length", "tool_calls") and usage is not None),
+        "invalid loop finish or missing usage",
+    )
+    if usage is not None:
         require(
-            finish in ("stop", "length", "tool_calls")
-            and usage is not None
-            and usage["prompt_tokens"] == prompt_tokens
-            and 0 <= usage["completion_tokens"] <= LOOP_CAP,
-            "invalid loop finish or usage",
+            usage["prompt_tokens"] == prompt_tokens and 0 <= usage["completion_tokens"] <= LOOP_CAP,
+            "invalid loop usage",
         )
     repeated = any(repetition("".join(parts), complete) for parts in channels.values())
-    cap_hit = complete and finish == "length" and usage["completion_tokens"] == LOOP_CAP
+    cap_hit = finish == "length" and usage is not None and usage["completion_tokens"] == LOOP_CAP
     return dict(
         repeated=int(repeated),
         cap_hit=int(cap_hit),
         deadline=int(not complete),
         outcome=1 if repeated or cap_hit else (0 if complete else None),
-        completion_tokens=usage["completion_tokens"] if complete else None,
+        completion_tokens=usage["completion_tokens"] if usage is not None else None,
     )
 
 
@@ -190,7 +192,7 @@ def collect(index, port, request, loops, capture, vocabulary, progress, settle):
                 vocabulary,
                 capture.PROMPT_TOKENS,
                 180,
-                time.monotonic() + BLOCK_CAP,
+                time.monotonic() + 3 * BLOCK_ESTIMATES[index],
             ),
             seed=seed,
         )
@@ -242,7 +244,7 @@ def seal_path(root, index):
     return root / f"block-{index + 1:02d}.json"
 
 
-def read_prefix(root):
+def read_prefix(root, executable):
     prefix = []
     for index, (arm, group) in enumerate(BLOCKS):
         path = seal_path(root, index)
@@ -253,13 +255,13 @@ def read_prefix(root):
             index == len(prefix)
             and row["block"] == index
             and row["arm"] == arm
+            and row.get("executable") == executable
             and [x["seed"] for x in row["leak"]] == list(schedule(group))
             and [(x["trial"], x["seed"]) for x in row["loop"]]
             == [(i, LOOP_TRIALS[i][1]) for i in loop_indices(group)],
             "invalid sealed ABBA block or missing predecessor",
         )
         prefix.append(row)
-    require(len({row["server_sha256"] for row in prefix}) <= 1, "server build changed")
     for arm in ("decomp", "cal1"):
         require(
             len({row["placement"] for row in prefix if row["arm"] == arm}) <= 1,
@@ -273,7 +275,13 @@ def paired(candidate, control):
     counts = Counter((candidate[k], control[k]) for k in candidate)
     a, b = counts[1, 0], counts[0, 1]
     n = a + b
+    observed = n + counts[1, 1] + counts[0, 0]
     return dict(
+        common_observed=observed,
+        paired_risk_difference=(a - b) / observed if observed else None,
+        candidate_missing_only=counts[None, 0] + counts[None, 1],
+        cal1_missing_only=counts[0, None] + counts[1, None],
+        both_missing=counts[None, None],
         both_flagged=counts[1, 1],
         neither=counts[0, 0],
         candidate_only=a,
@@ -308,8 +316,25 @@ def report(blocks):
     loop_a, loop_b = (
         outcomes(arm, "loop", "trial", lambda r: r["outcome"]) for arm in ("decomp", "cal1")
     )
+    bounds = [
+        sum(
+            (fill if x is None else x) - (1 - fill if y is None else y)
+            for x, y in zip(loop_a.values(), (loop_b[key] for key in loop_a), strict=True)
+        )
+        / len(loop_a)
+        for fill in (0, 1)
+    ]
     return dict(
         status=status,
+        interpretation="single-host incident screen; not an inferential release claim",
+        mcnemar_assumption="conditional on independent exchangeable discordance signs",
+        visits=[
+            {
+                key: block[key]
+                for key in ("block", "arm", "attempt", "started_unix_ns", "ended_unix_ns")
+            }
+            for block in blocks
+        ],
         leak=dict(
             pairs=len(candidate),
             decomp_failed=sum(candidate.values()),
@@ -317,6 +342,16 @@ def report(blocks):
             decomp_tools=tools[0],
             cal1_tools=tools[1],
             **paired(candidate, cal1),
+            by_group=[
+                dict(
+                    group=group,
+                    **paired(
+                        {seed: candidate[seed] for seed in schedule(group)},
+                        {seed: cal1[seed] for seed in schedule(group)},
+                    ),
+                )
+                for group in (0, 1)
+            ],
         ),
         loop=dict(
             trials=len(loop_a),
@@ -325,6 +360,7 @@ def report(blocks):
             historical_cal1_flagged=0,
             historical_1017_flagged=2,
             historical_trials=9,
+            scheduled_risk_difference_bounds=bounds,
             **paired(loop_a, loop_b),
         ),
     )

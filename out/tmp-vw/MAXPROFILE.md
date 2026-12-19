@@ -52,7 +52,7 @@ out/tmp-vw/3-max-numerics.sh --execute-reviewed --keep "$keep" --image local/nin
 out/tmp-vw/4-max-qualify.sh --execute-reviewed --keep "$keep" "$id"
 # After 4a PASS, with both independently approved private inputs:
 out/tmp-vw/4-max-leak.sh --execute-reviewed --keep "$keep" \
-  --request-sha256 "$approved_875_sha" --loop-panel-sha256 "$approved_loop_sha" "$id"
+  --request-sha256 "${approved_875_sha:?}" --loop-panel-sha256 "${approved_loop_sha:?}" "$id"
 ```
 
 Run serially and check each verdict. Book the local 5090/Hot/Cold set exclusively for GPU stages;
@@ -81,7 +81,7 @@ inputs and ablation options. This tests prerequisites, not protection or hardwar
 | 2. Pack | Verify that same seal against the actual snapshot supplied to the converter. Pack native planes losslessly and non-native extras with the pinned CPU quantizer. Validate packed row and overlay IDs and exact inherited cal1/DSpark descriptors and payloads. The IQ2_XS overlays are same-input diagnostics, not a served profile. Recheck the packed keep, overlay and mirror floor against the collection seal before each GPU qualification stage. | 3–6 CPU h; reserve ~110 GB free. |
 | 3. Production admission and speed sentinel, then numerics | Start **decomp first** at 16 lanes, max context 262,144, 2,970,000 requested KV tokens (46,407 pages), 6 GiB KV RAM with 16 system prompts, 4 GiB Engram RAM, replay, adaptive DSpark, and both static helpers. Require Engine health, resolved roles, actual per-card usable/native/IQ/mirror/spare bytes and 224/320 buckets, with no tail or KV shrink. On the same settings run paired C1 short/C8 long sampler waves in decomp/cal1/cal1/decomp order, with warmups. Reject if both pairs in a cell have decode-window or whole-request throughput below 0.90×, or both have p95 SSE gap above 1.10×. The emission-window rate is a streaming estimate, not GPU kernel timing; the sentinel cannot pass the release speed gate. Then run CUDA oracles/sanitizers, both HIP dense/sparse 47/48 mailbox checks, profile retention and DSpark logprobs, cal1 production identity, and separate P5 stocked-copy/graph checks. | 15–30 min sentinel plus 1.5–2.5 h numerics. |
 | 4a. Full served speed/smoke, then reference quality | Stable placement on each arm and **every pair** at ≥0.97 throughput and ≤1.03 p95 SSE gap for C1/8/12/16 short and C8 long, plus code/tool/loop smoke. Require live server nice −10 before serving any timed wave. Then require the packed BOS gate below, the protected same-input damage screen and paired Work/Decomp KL with lower family CI95 bounds beating cal1. | 3–6 GPU h. |
-| 4b. Single-host leak and loop panels | Four fresh visits in decomp/cal1/cal1/decomp order; 100 paired incident seeds and nine paired S37 loop trials. After all seals exist, require decomp ≤1 incident failure, cal1 ≥3, and decomp tool finishes no more than 5 percentage points lower. Report exact paired McNemar tests; the small loop panel is diagnostic. | Budget 25 min per visit, 100 min total on one host. |
+| 4b. Single-host incident screen | Four fresh visits in decomp/cal1/cal1/decomp order; 100 paired incident seeds and nine paired S37 loop trials. Require decomp ≤1 incident failure, cal1 ≥3, and decomp tool finishes no more than 5 percentage points lower. S37 is diagnostic and not part of the automated verdict. Neither panel supports an inferential release claim. | About 26–33 min for each of the first two visits and 21–28 min for each of the last two; allow extra time for tails. |
 
 **Packed BOS release gate:** Reproduce the 14 captured BOS inputs with the packed artifact using the
 native reference forward for the packed codecs, replaying only position zero of each matching
@@ -123,30 +123,51 @@ if Docker cannot yet confirm removal.
 
 | Block | Profile | Incident seed offsets from `875 << 24` | S37 trial indices (zero-based) | GPU budget |
 |---:|---|---|---|---:|
-| 1 | decomp | 1–50 | 0, 2, 4, 6, 8 | 25 min |
-| 2 | cal1 | 1–50 | 0, 2, 4, 6, 8 | 25 min |
-| 3 | cal1 | 51–100 | 1, 3, 5, 7 | 25 min |
-| 4 | decomp | 51–100 | 1, 3, 5, 7 | 25 min |
+| 1 | decomp | 1–50 | 0, 2, 4, 6, 8 | 26:25–33:25 |
+| 2 | cal1 | 1–50 | 0, 2, 4, 6, 8 | 26:25–33:25 |
+| 3 | cal1 | 51–100 | 1, 3, 5, 7 | 21:05–28:05 |
+| 4 | decomp | 51–100 | 1, 3, 5, 7 | 21:05–28:05 |
 
-The budget allows about 3–5 min for startup/teardown, 7–12 min for incident prefill, warmup and
-decode (about 2,000 output tokens/request at ~400 aggregate tok/s plus low-width tails), and
-4–9 min for serial loop trials. Actual runtime depends on startup, cache warmth and runaways.
-The hard cap is 75 min per block and 300 min for the attempt, including queue wait (three times
-budget). Startup has a separate 10 min health limit, incident SSE a 180 s socket idle timeout;
-the 20 min stall watchdog requires completed requests/trials or a server lifecycle milestone,
-not a live server or incoming SSE. A block seals atomically only after its server exits and all
-its trials are accounted for. On interruption, rerun with the same inputs, ID and the next
-`--attempt`: earlier seals are reused, only the unfinished block is lost. Input or build changes
-require a new campaign; a completed statistical failure is not resampled by retrying.
+This is a component estimate, not a demonstrated slot length: 3–5 min startup/teardown,
+7–12 min incident prefill, warmup and decode (about 2,000 output tokens/request at ~400 aggregate
+tok/s plus low-width tails), and the full serial loop deadlines (16:25 or 11:05), before loop
+cancellation settle time. Round the high ends up to 34/29 min for budgeting. Caps are 102 min
+for visits 1–2, 87 min for visits 3–4, and 378 min per supervisor attempt (three times the rounded
+estimates). The attempt timer starts after launcher preflight and includes queue wait and packed
+verification. Startup has a separate nominal 10 min health limit and incident SSE a 180 s socket
+idle timeout. The 20 min stall watchdog tracks completed requests/trials or a changed heartbeat,
+including server spawn, readiness and exit, not incoming SSE.
+
+The launcher resolves the selected runner to an immutable Docker image ID, hashes
+`apps/ninfer-serve` from the mounted build without GPU devices, and uses that image ID for every
+visit. The input binding and every block seal record the image ID, ELF SHA-256 and build
+directory. The worker checks the binary again before and after its visit. Even a fully sealed
+resume rechecks the binding. Before warmup, an attempt/block settings receipt records the live
+sampler/DSpark and geometry readbacks, inferred profile from the startup inventory, and actual
+placement. A block seals only after the owned server is still running at the shutdown check,
+responds to TERM with exit status zero, and all trials are accounted for. Handled failures leave
+an attempt/block numeric receipt: phase 1 input/executable, 2 startup/settings, 3 capture,
+4 pre-TERM exit, 5 shutdown, or 6 sealing; `status` is the process return code when available.
+
+On interruption, rerun with the same inputs, executable environment, ID and the next `--attempt`.
+Earlier seals are reused; the report retains visit timestamps and attempt numbers so gaps and
+resumed visits are visible. Changed inputs or executable environment cannot resume the sealed
+prefix. A completed FAIL or inconclusive screen is not resampled by retrying.
 
 **Incident panel.** Supply the independently approved private context-875 JSON (`--request`,
 default `$p/turnctl-replay/request-a.json`) and digest. It must have 82 messages, nine tools and
 about 50k prompt tokens. Each visit has a matched streaming capture warmup excluded from scoring;
 then matched fixed waves of up to eight requests use a 6,144-token cap. The existing visible-only
 post-answer deliberation detector and `length` finish are ORed once per completed request.
-Report the matched 2×2 table and two-sided exact McNemar p-value; the existing count/tool criteria
-are an incident screen, not a significance cutoff. Cal1 below three failures is inconclusive.
-Neither zero in 100 nor a small p-value establishes a population leak rate below 1%.
+Report the matched 2×2 table and paired risk difference (decomp minus cal1) pooled and by visit
+pair. Exact McNemar p-values are conditional on independent, exchangeable discordance signs.
+Fixed waves match offered load, not realized batch shapes or runtime state. ABBA balances a linear time trend,
+not visit shocks or interruptions. These are not 100 independent visit replicates. The count/tool
+criteria are an incident screen, not a significance or noninferiority test; cal1 below three
+failures is inconclusive. The archived replay had cal1 10/94 vs 1017 0/90 for the detector alone
+(9 vs 0 discordances among 88 jointly observed); that is a sizing scenario, not an assumed effect
+for decomp or for the current detector-or-`length` endpoint. Zero in 100 does not establish a
+population leak rate below 1%.
 
 **Loop panel.** Supply the three independently approved private S37 request bodies as a JSON
 array (`--loop-panel`, default `$p/turnctl-replay/loop-panel.json`) and its digest. Each record
@@ -156,15 +177,44 @@ reconstruct them. In that fixture order, trial indices 0–2 use original seeds 
 2026121602 and 2026121603; indices 3–5 use 2026121901 and 6–8 use 2026121902. Keep the original
 65,536-token cap and 320 s original/115 s added-seed deadlines. The S37 detector flags 20
 consecutive normalized lines or 10 matching normalized paragraphs in either channel, or a
-confirmed cap hit. Partial streams with evidence count as loops; otherwise deadline streams
-are censored and excluded from McNemar pairs, not treated as clean. Transport errors or missing
-trials block the seal. Compare live decomp against live cal1; show historical cal1 **0/9** and
+confirmed cap hit. A terminal `length` plus matching cap-sized usage counts even if `[DONE]` has
+not arrived at deadline. Other partial streams count only if they contain positive repetition
+evidence; otherwise they are censored, not clean. Report the common-observed denominator, paired
+missingness (decomp only, cal1 only, both), and the range of scheduled paired risk differences
+under all unresolved outcomes. Slower execution can hide evidence before cutoff. Transport
+errors or missing trials block the seal. Compare live decomp against live cal1; show historical cal1 **0/9** and
 1017 **2/9** descriptively (not paired with the live runs, and the historical max context was
 larger). Review any new loop; nine cases do not justify a statistical pass threshold.
 
-Only IDs, counts, flags, log probabilities and numeric capture evidence are persisted. Request
-bodies are read from the private store; generated transcript text is only used in memory, with
-server logs unlinked inside the private store. Do not copy private inputs to the checkout.
+**Provisioned inputs.** Both files are mode `0600` under `$p/turnctl-replay/`. Use these pinned
+SHA-256 digests, not hashes taken from an arbitrary new launch input:
+
+| File | SHA-256 |
+|---|---|
+| `request-a.json` | `ce87807980afc8549f042b3cc5790947b345bf916549b1664852e9712515c093` |
+| `loop-panel.json` | `2ac17ea7061675da3fa0ce18ea0b6e66bf9e5503cb9174a9274f8a652e82f36e` |
+
+- The context-875 request is the exact `deepseek-loops/out/tmp-loops/replay-a/request-a.json`
+  from the approved 1017/cal1 replay, byte-verified against its `preflight.json` (about 50k cal1
+  prompt tokens). The private archive is untracked in `deepseek-loops` at `1c9cf6dd8`. The
+  replay launcher is the untracked `out/tmp-prod/replay-a.py` of the main checkout at
+  `53dc7895f`, SHA-256 `927caa5a0fe5ee32ef7d7744afca255db4a5cd6115bd6133751c0a37dc9a28ea`.
+- The panel exports the three original `trials()` bodies from
+  `deepseek-engram-fp8/out/tmp-engram/replay.py` at `395e2bb4e`, using the
+  `deepseek-loop-prod/out/tmp-loopprod/progress_replay.py` adapter last changed in `3e8d0a7a3`.
+  Source fixtures are `deepseek-loops/out/tmp-loops/replay/requests/loopa.json` at
+  `1c9cf6dd8` and `deepseek-loop-progress/out/tmp-progress/requests/{loopb,loopc}.json`
+  at `0664087f7` (untracked input files). The nine-trial schedule follows
+  `out/tmp-1214w/gpu_gate.py` at `2e8fb3b6e`.
+- CPU counts for the S37 bodies are **about 100k / about 120k / about 130k** in fixture order. They were
+  counted independently of stream completion with the existing replay-a `count-cal1` on the
+  deployed 1214 cal1 artifact and frontend (`deepseek-1214-prod` at `2502f9a8b`). Its untracked
+  source is `out/tmp-prod/replay-a-count.cpp`, SHA-256
+  `5fce8d527c09236e365398b965c0e24fa797be2c8f8506ff5decad518f005920`.
+
+Only IDs, counts, flags, log probabilities, startup settings and numeric capture evidence are
+persisted. Keep request bodies in private storage. The worker reads startup output into memory
+before warmup and discards server output thereafter. It does not log generated transcript text.
 
 ## Capacity and deferred work
 

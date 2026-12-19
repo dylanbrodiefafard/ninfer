@@ -12,8 +12,8 @@ import signal
 import socket
 import subprocess as sp
 import sys
-import tempfile
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
@@ -47,14 +47,10 @@ def ready(process, tag):
 
 
 @contextmanager
-def serve(command, tag, *, debugger_pid=None, priority=None, private_dir=None):
+def serve(command, tag, *, debugger_pid=None, priority=None):
     with ExitStack() as stack:
-        if private_dir is None:
-            path = gpu.WORK / f"{tag}.server.log"
-            log = stack.enter_context(path.open("x"))
-        else:
-            log = stack.enter_context(tempfile.TemporaryFile(dir=private_dir))
-            path = Path(f"/proc/self/fd/{log.fileno()}")
+        path = gpu.WORK / f"{tag}.server.log"
+        log = stack.enter_context(path.open("x"))
         job = stack.enter_context(sp.Popen(command, stdout=log, stderr=sp.STDOUT))
         gpu.note()
         try:
@@ -148,11 +144,14 @@ def admission(log, placement, frozen):
     )
 
 
-@contextmanager
-def speed_server(profile, engram, tag, *, frozen=None, private_dir=None):
+def speed_command(profile, engram):
     adjustment = gpu.SERVER_NICE - os.getpriority(os.PRIO_PROCESS, 0)
-    command = ["nice", "-n", str(adjustment), *gpu.server_command(profile, engram)]
-    with serve(command, tag, priority=gpu.SERVER_NICE, private_dir=private_dir) as path:
+    return ["nice", "-n", str(adjustment), *gpu.server_command(profile, engram)]
+
+
+@contextmanager
+def speed_server(profile, engram, tag, *, frozen=None):
+    with serve(speed_command(profile, engram), tag, priority=gpu.SERVER_NICE) as path:
         log = path.read_text()
         ids = unique_match(
             r"deepseek expert placement owner=([0-9a-f]{16}) hot=([0-9a-f]{16}) cold=([0-9a-f]{16})",
@@ -448,48 +447,176 @@ def settle_loop():
     raise RuntimeError("loop trial did not settle")
 
 
+class LeakServerExit(RuntimeError):
+    def __init__(self, phase, status):
+        super().__init__("leak server did not shut down cleanly")
+        self.phase, self.status = phase, status
+
+
+def stop_leak_server(job):
+    if (status := job.poll()) is not None:
+        raise LeakServerExit(4, status)
+    job.terminate()
+    try:
+        status = job.wait(timeout=60)
+    except sp.TimeoutExpired:
+        job.kill()
+        raise LeakServerExit(5, job.wait()) from None
+    # The ready server catches SIGTERM and returns zero from main after shutting down.
+    if status != 0:
+        raise LeakServerExit(5, status)
+
+
+def startup_output(stream, startup):
+    lines = []
+    try:
+        for line in stream:
+            lines.append(line)
+            if b"listening on http://127.0.0.1:" in line:
+                startup.set_result(b"".join(lines).decode(errors="replace"))
+                break
+        else:
+            startup.set_exception(RuntimeError("missing leak server startup readback"))
+            return
+        # Drain runtime output without reading it into a log or retaining any lines.
+        while stream.read(65536):
+            pass
+    except OSError as error:
+        if not startup.done():
+            startup.set_exception(error)
+        else:
+            raise
+
+
+@contextmanager
+def leak_server(profile, engram, tag):
+    with (
+        sp.Popen(speed_command(profile, engram), stdout=sp.PIPE, stderr=sp.STDOUT) as job,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        startup = Future()
+        drain = pool.submit(startup_output, job.stdout, startup)
+        try:
+            gpu.note()
+            ready(job, tag)
+            log = startup.result(timeout=5)
+            gpu.verify_helper_startup(log.splitlines())
+            gpu.need(
+                os.getpriority(os.PRIO_PROCESS, job.pid) == gpu.SERVER_NICE, "wrong server nice"
+            )
+            gpu.note()
+            yield log
+        finally:
+            try:
+                stop_leak_server(job)
+            finally:
+                drain.result()
+    gpu.note()
+
+
+def leak_settings(arm, log):
+    with gpu.request("/metrics.json", timeout=3) as response:
+        metrics = json.load(response)
+    expected = dict(p_less="false", adaptive_draft="true", spec="dspark", max_context_tokens=262144)
+    engine = {key: metrics["engine"][key] for key in expected}
+    lanes = metrics["scheduler"]["max_concurrency"]
+    gpu.need(engine == expected and lanes == 16, "unexpected live leak settings")
+    placement = "/".join(
+        unique_match(
+            r"deepseek expert placement owner=([0-9a-f]{16}) hot=([0-9a-f]{16}) cold=([0-9a-f]{16})",
+            log,
+        )
+    )
+    if arm == "decomp":
+        inventory = unique_match(
+            r"deepseek decomp durable bytes primary=(\d+) hot=(\d+) cold=(\d+) mirrors hot=(\d+) cold=(\d+)",
+            log,
+        )
+    else:
+        gpu.need(
+            not re.search(r"^deepseek (?:decomp durable|code:)", log, re.MULTILINE), "not cal1"
+        )
+        inventory = unique_match(
+            r"deepseek expert owner map=[\w-]+ primary=\d+/(\d+)B hot=\d+/(\d+)B cold=\d+/(\d+)B core_digest=[0-9a-f]{16}",
+            log,
+        )
+    return dict(
+        engine=engine,
+        lanes=lanes,
+        profile=arm,
+        placement=placement,
+        placement_bytes=list(map(int, inventory)),
+    )
+
+
+def server_sha256():
+    with (BUILD / "apps/ninfer-serve").open("rb") as binary:
+        return hashlib.file_digest(binary, "sha256").hexdigest()
+
+
 def leak_block(args):
     from tools.reference.deepseek_v4_1_flash import leak_gate_1214 as capture
 
+    index = args.block
+    arm, _ = leak.BLOCKS[index]
+    started = time.time_ns()
+    receipt = args.leak_out / f"attempt-{args.attempt}-block-{index + 1:02d}"
+    phase = 1
     try:
-        index = args.block
-        arm, _ = leak.BLOCKS[index]
         request, loops = leak.inputs(
             args.request, args.request_sha256, args.loop_panel, args.loop_panel_sha256
         )
         vocabulary = capture.token_ids(Path("/input/tokenizer.json"))
-        with (BUILD / "apps/ninfer-serve").open("rb") as binary:
-            build = hashlib.file_digest(binary, "sha256").hexdigest()
-        prefix = leak.read_prefix(args.leak_out)
+        executable = dict(
+            image_id=args.image_id, build_dir=str(BUILD), server_sha256=server_sha256()
+        )
+        binding = json.loads((args.leak_out / "inputs.json").read_bytes())
+        gpu.need(binding["executable"] == executable, "worker executable environment changed")
+        prefix = leak.read_prefix(args.leak_out, executable)
         gpu.need(len(prefix) == index, "unexpected existing block")
-        gpu.need(not prefix or prefix[0]["server_sha256"] == build, "server build changed")
+        phase = 2
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", gpu.PORT))
-        with speed_server(arm, args.engram, f"leak-{index}", private_dir=args.leak_out) as (
-            _,
-            placement,
-        ):
+        with leak_server(arm, args.engram, f"leak-{index}") as log:
+            settings = leak_settings(arm, log)
+            placement = settings["placement"]
             gpu.need(
                 all(row["placement"] == placement for row in prefix if row["arm"] == arm),
                 "placement changed within an arm",
             )
+            leak.write_seal(receipt.with_suffix(".settings.json"), settings)
+            phase = 3
             leak_rows, loop_rows = leak.collect(
                 index, gpu.PORT, request, loops, capture, vocabulary, gpu.note, settle_loop
             )
+        phase = 6
+        gpu.need(
+            server_sha256() == executable["server_sha256"], "server binary changed during visit"
+        )
         leak.write_seal(
             leak.seal_path(args.leak_out, index),
             dict(
                 block=index,
                 arm=arm,
                 placement=placement,
-                server_sha256=build,
+                executable=executable,
+                settings=settings,
+                attempt=args.attempt,
+                started_unix_ns=started,
+                ended_unix_ns=time.time_ns(),
                 leak=leak_rows,
                 loop=loop_rows,
             ),
         )
-    except Exception:
-        # HTTP/JSON exceptions may contain private payload bytes. Server output is unlinked.
-        raise RuntimeError("private leak/loop block failed; no payload logged") from None
+    except Exception as error:
+        # HTTP/JSON exceptions may contain private payload bytes. Publish only phase and status.
+        status = None
+        if isinstance(error, LeakServerExit):
+            phase, status = error.phase, error.status
+        leak.write_seal(receipt.with_suffix(".failure.json"), dict(phase=phase, status=status))
+        raise RuntimeError(
+            f"private leak/loop block failed (phase={phase}, status={status})"
+        ) from None
 
 
 def main():
@@ -505,6 +632,9 @@ def main():
     parser.add_argument("--cal1-kv", type=int, default=KV)
     parser.add_argument("--port", type=int, default=gpu.PORT)
     parser.add_argument("--block", type=int, choices=range(len(leak.BLOCKS)))
+    parser.add_argument("--image-id")
+    parser.add_argument("--attempt", type=int)
+    parser.add_argument("--server-sha256", action="store_true")
     parser.add_argument("--request", type=Path)
     parser.add_argument("--request-sha256")
     parser.add_argument("--loop-panel", type=Path)
@@ -512,7 +642,9 @@ def main():
     parser.add_argument("--leak-out", type=Path)
     args = parser.parse_args()
     gpu.PORT = args.port
-    if args.dry_run:
+    if args.server_sha256:
+        print(server_sha256())
+    elif args.dry_run:
         dry_run(args.step, args.require_gdb)
     elif args.step == 3:
         sentinel(args.engram)

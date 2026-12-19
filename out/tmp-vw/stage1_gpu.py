@@ -143,17 +143,21 @@ def dry_run(step):
         )
 
 
-def verify_helper_roles(log_path):
-    with log_path.open() as log:
-        roles = [
-            re.findall(r"\bhelper\d+=([\da-f:.]+) role=(hot|cold)\b", line)
-            for line in log
-            if line.startswith("expert-helper roles:")
-        ]
+def verify_helper_startup(lines):
+    roles = [
+        re.findall(r"\bhelper\d+=([\da-f:.]+) role=(hot|cold)\b", line)
+        for line in lines
+        if line.startswith("expert-helper roles:")
+    ]
     need(
         len(roles) == 1 and sorted(roles[0]) == sorted([(HOT, "hot"), (COLD, "cold")]),
-        f"unexpected resolved helper roles: {log_path.name}",
+        "unexpected resolved helper roles",
     )
+
+
+def verify_helper_roles(log_path):
+    with log_path.open() as log:
+        verify_helper_startup(log)
 
 
 def numeric(base, engram):

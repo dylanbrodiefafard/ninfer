@@ -5,18 +5,24 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
+import max_gpu as gpu
 import max_leak as leak
 import max_profile as profile
 import pytest
 
+EXECUTABLE = dict(image_id="sha256:" + "a" * 64, server_sha256="b" * 64, build_dir=profile.BUILD)
 
-def block(index):
+
+def block(index, *, attempt=1):
     arm, group = leak.BLOCKS[index]
     return dict(
         block=index,
         arm=arm,
-        server_sha256="same-build",
+        executable=EXECUTABLE,
         placement=arm,
+        attempt=attempt,
+        started_unix_ns=index * 10,
+        ended_unix_ns=index * 10 + 9,
         leak=[
             dict(seed=seed, failure=int(arm == "cal1" and seed <= leak.FIRST_SEED + 6), finish=0)
             for seed in leak.schedule(group)
@@ -25,7 +31,9 @@ def block(index):
             dict(
                 trial=i,
                 seed=leak.LOOP_TRIALS[i][1],
-                outcome=None if i == 0 else int(i == 1 and arm == "decomp"),
+                outcome=None
+                if i == 0 or (i == 2 and arm == "cal1")
+                else int(i == 1 and arm == "decomp"),
             )
             for i in leak.loop_indices(group)
         ],
@@ -39,8 +47,13 @@ def test_paired_scores_and_censored_loop_trials():
     assert result["leak"]["pairs"] == 100
     assert result["leak"]["cal1_only"] == 6
     assert result["leak"]["mcnemar_exact_p"] == 0.03125
-    assert result["loop"]["censored_pairs"] == 1
-    assert result["loop"]["neither"] == 7
+    assert [row["cal1_only"] for row in result["leak"]["by_group"]] == [6, 0]
+    assert result["loop"]["common_observed"] == 7
+    assert result["loop"]["cal1_missing_only"] == 1
+    assert result["loop"]["both_missing"] == 1
+    assert result["loop"]["censored_pairs"] == 2
+    assert result["loop"]["neither"] == 6
+    assert result["loop"]["scheduled_risk_difference_bounds"] == pytest.approx([-1 / 9, 2 / 9])
     assert result["loop"]["candidate_only"] == 1
     assert result["loop"]["mcnemar_exact_p"] == 1.0
     for row in blocks[1]["leak"]:
@@ -64,7 +77,9 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
     ).items():
         monkeypatch.setattr(profile, key, value)
     monkeypatch.setattr(profile, "check_idle", lambda *_: None)
-    monkeypatch.setattr(profile, "container", lambda *_: ["test-container"])
+    monkeypatch.setattr(profile, "container", lambda *_, image_id: ["test-container", image_id])
+    environment = dict(EXECUTABLE)
+    monkeypatch.setattr(profile, "leak_executable", lambda *_: dict(environment))
     root = tmp_path / "private-seals"
     args = SimpleNamespace(
         leak_out=root,
@@ -73,28 +88,43 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
         port=18077,
         loop_panel=Path("private-loop"),
         loop_panel_sha256="S37",
+        attempt=1,
     )
     visits = []
 
     def run(command, fds, **kwargs):
         assert fds == [4, 5] and kwargs["container"]
-        assert kwargs["cap"] == 3 * leak.BLOCK_ESTIMATE
         index = int(command[command.index("--block") + 1])
+        assert kwargs["cap"] == 3 * leak.BLOCK_ESTIMATES[index]
+        assert command[1] == command[command.index("--image-id") + 1] == EXECUTABLE["image_id"]
         visits.append(index)
         if visits == [0, 1]:
             (root / "unpublished").write_text('{"block":1')
             raise RuntimeError("interrupted")
-        leak.write_seal(leak.seal_path(root, index), block(index))
+        leak.write_seal(leak.seal_path(root, index), block(index, attempt=args.attempt))
 
-    guard = SimpleNamespace(run=run)
+    guard = SimpleNamespace(run=run, check=lambda: None)
     with pytest.raises(RuntimeError, match="interrupted"):
         profile.leak_campaign(args, campaign / "attempt-1", guard, None, [4, 5])
     assert not (root / "summary.json").exists()
+    args.attempt = 2
+    environment["image_id"] = "sha256:" + "c" * 64
+    with pytest.raises(RuntimeError, match="environment changed"):
+        profile.leak_campaign(args, campaign / "attempt-2", guard, None, [4, 5])
+    assert visits == [0, 1]
+    environment.update(EXECUTABLE)
     profile.leak_campaign(args, campaign / "attempt-2", guard, None, [4, 5])
     assert visits == [0, 1, 1, 2, 3]
-    assert json.loads((root / "summary.json").read_bytes())["status"] == "pass"
+    result = json.loads((root / "summary.json").read_bytes())
+    assert result["status"] == "pass"
+    assert [visit["attempt"] for visit in result["visits"]] == [1, 2, 2, 2]
+    for key in EXECUTABLE:
+        environment[key] = "changed"
+        with pytest.raises(RuntimeError, match="environment changed"):
+            profile.leak_campaign(args, campaign / "attempt-3", guard, None, [4, 5])
+        environment.update(EXECUTABLE)
     args.loop_panel_sha256 = "changed"
-    with pytest.raises(RuntimeError, match="inputs changed"):
+    with pytest.raises(RuntimeError, match="inputs or executable environment changed"):
         profile.leak_campaign(args, campaign / "attempt-3", guard, None, [4, 5])
 
 
@@ -112,6 +142,14 @@ def test_loop_stream_deadline_preserves_only_completed_repetition_boundaries():
                 prefix += "\n"
             event = {"choices": [{"index": 0, "delta": {"reasoning_content": prefix}}]}
             self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
+            if request.get("cap_hit"):
+                end = {"choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]}
+                usage = {
+                    "choices": [],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": leak.LOOP_CAP},
+                }
+                for part in (end, usage):
+                    self.wfile.write(b"data: " + json.dumps(part).encode() + b"\n\n")
             time.sleep(0.5)
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
@@ -123,7 +161,27 @@ def test_loop_stream_deadline_preserves_only_completed_repetition_boundaries():
                 assert row["deadline"] == 1
                 assert row["outcome"] == expected
                 assert "Synthetic" not in json.dumps(row)
+            row = leak.loop_sample(server.server_port, {"closed": False, "cap_hit": True}, 1, 0.2)
+            assert row["deadline"] == row["cap_hit"] == row["outcome"] == 1
+            assert row["repeated"] == 0
         finally:
             server.shutdown()
             thread.join()
     assert leak.repetition("\n\n".join(["Synthetic block"] * 10), complete=True)
+
+
+@pytest.mark.parametrize(
+    "pre_term,status,phase", [(0, 0, 4), (7, 7, 4), (None, 7, 5), (None, 0, None)]
+)
+def test_leak_requires_owned_clean_shutdown(pre_term, status, phase):
+    term = []
+    job = SimpleNamespace(
+        poll=lambda: pre_term, terminate=lambda: term.append(True), wait=lambda **_: status
+    )
+    if phase is None:
+        gpu.stop_leak_server(job)
+    else:
+        with pytest.raises(gpu.LeakServerExit) as error:
+            gpu.stop_leak_server(job)
+        assert (error.value.phase, error.value.status) == (phase, status)
+    assert bool(term) == (pre_term is None)

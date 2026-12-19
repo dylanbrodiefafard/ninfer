@@ -42,7 +42,7 @@ from stage1 import (
 BUILD = "/build/deepseek-1214-maxprofile"
 TURNCTL = WT.with_name("deepseek-1214-turnctl")
 PROD = ROOT / "models/deepseek-v4.1-flash-1214-cal1/deepseek-v4.1-flash-1214-cal1-dspark.ninfer"
-ESTIMATES = (1800, 10_800, 21_600, 10_800, 21_600, len(leak.BLOCKS) * leak.BLOCK_ESTIMATE)
+ESTIMATES = (1800, 10_800, 21_600, 10_800, 21_600, leak.CAMPAIGN_ESTIMATE)
 MODE = {0: "step0", 1: "step1", 2: "step2", 3: "step3", 4: "step4", 5: "step4-leak"}
 PACK_ENV = f"{WT}:{LLAMA}:{LLAMA}/gguf-py"
 REFERENCE_ENV = f"{MEASURE}:{REFERENCE}:{LLAMA}/gguf-py"
@@ -97,7 +97,7 @@ def predecessor(work, args):
     return False
 
 
-def container(args, work, live):
+def container(args, work, live, *, image_id=None):
     mounts = ["-v", f"{WT}:/repo:ro", "-e", "PYTHONPATH=/repo"]
     if args.step == 3 and live:
         mounts += [
@@ -137,7 +137,7 @@ def container(args, work, live):
         build=BUILD,
         worker="max_gpu.py",
         mounts=mounts,
-        image=args.image,
+        image=image_id if image_id is not None else args.image,
         volume_subpath=Path(BUILD).name,
         speed_priority=True,
     )
@@ -212,8 +212,11 @@ def preflight(args, work):
             read_file(PROD)
         if args.dry_run or args.step == 3:
             check_gdb = ["--require-gdb"] if not args.dry_run else []
+            image_id = leak_executable(args, work)["image_id"] if args.step == 5 else None
             sp.run(
-                [*container(args, work, False), "--dry-run", *check_gdb], check=True, timeout=120
+                [*container(args, work, False, image_id=image_id), "--dry-run", *check_gdb],
+                check=True,
+                timeout=120,
             )
         if args.step == 4:
             from stage1_kl import panel_receipt
@@ -245,19 +248,47 @@ def freeze_inputs(args, work):
     )
 
 
+def leak_executable(args, work):
+    image_id = sp.check_output(
+        ["docker", "image", "inspect", "--format", "{{.Id}}", args.image], text=True, timeout=15
+    ).strip()
+    require(re.fullmatch(r"sha256:[0-9a-f]{64}", image_id), "invalid runner image ID")
+    server_sha = (
+        sp.check_output(
+            [*container(args, work, False, image_id=image_id), "--server-sha256"],
+            text=True,
+            timeout=120,
+        )
+        .rstrip()
+        .rpartition("\n")[2]
+    )  # The image entrypoint may print a startup banner.
+    require(re.fullmatch(r"[0-9a-f]{64}", server_sha), "invalid server binary SHA-256")
+    return dict(image_id=image_id, build_dir=BUILD, server_sha256=server_sha)
+
+
 def leak_campaign(args, work, guard, watch, fds):
     root = args.leak_out
     root.mkdir(mode=0o700, exist_ok=True)
     private_path(root)
     # Bind resumes to the same inputs and measurement code without rereading the full weights.
-    config = dict(request_sha256=args.request_sha256, loop_panel_sha256=args.loop_panel_sha256)
+    executable = leak_executable(args, work)
+    guard.check()
+    config = dict(
+        request_sha256=args.request_sha256,
+        loop_panel_sha256=args.loop_panel_sha256,
+        port=args.port,
+        executable=executable,
+    )
     for name, path in (("artifact", work.parent / "step2/superset.ninfer"), ("engram", ENGRAM)):
         info = path.stat()
         config[name] = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
     for path in (
+        HERE / "max_profile.py",
         HERE / "max_leak.py",
         HERE / "max_gpu.py",
+        HERE / "stage1.py",
         HERE / "stage1_gpu.py",
+        HERE / "stage1_container.py",
         SOURCE / "tokenizer.json",
         TURNCTL / "tools/reference/deepseek_v4_1_flash/leak_gate_1214.py",
         TURNCTL / "tools/reference/deepseek_v4_1_flash/post_answer_deliberation.py",
@@ -266,11 +297,11 @@ def leak_campaign(args, work, guard, watch, fds):
             config[path.name] = hashlib.file_digest(stream, "sha256").hexdigest()
     binding = root / "inputs.json"
     if binding.exists():
-        require(load(binding) == config, "sealed replay inputs changed; use a new campaign ID")
+        require(load(binding) == config, "sealed replay inputs or executable environment changed")
     else:
-        require(not leak.read_prefix(root), "sealed blocks have no input binding")
+        require(not leak.read_prefix(root, executable), "sealed blocks have no input binding")
         leak.write_seal(binding, config)
-    prefix = leak.read_prefix(root)
+    prefix = leak.read_prefix(root, executable)
     if len(prefix) < len(leak.BLOCKS):
         check_idle(watch, 25 * GIB)
     for index in range(len(prefix), len(leak.BLOCKS)):
@@ -280,7 +311,11 @@ def leak_campaign(args, work, guard, watch, fds):
         )
         guard.run(
             [
-                *container(args, work, True),
+                *container(args, work, True, image_id=executable["image_id"]),
+                "--image-id",
+                executable["image_id"],
+                "--attempt",
+                str(args.attempt),
                 "--block",
                 str(index),
                 "--port",
@@ -299,10 +334,11 @@ def leak_campaign(args, work, guard, watch, fds):
             fds,
             progress=work / "heartbeat",
             container=True,
-            cap=leak.BLOCK_CAP,
+            cap=3 * leak.BLOCK_ESTIMATES[index],
         )
-        require(len(leak.read_prefix(root)) == index + 1, "block exited without a seal")
-    result = leak.report(leak.read_prefix(root))
+        prefix = leak.read_prefix(root, executable)
+        require(len(prefix) == index + 1, "block exited without a seal")
+    result = leak.report(prefix)
     leak.write_seal(root / "summary.json", result)
     print(json.dumps(result, sort_keys=True), flush=True)
     require(result["status"] == "pass", f"leak gate {result['status']}")
