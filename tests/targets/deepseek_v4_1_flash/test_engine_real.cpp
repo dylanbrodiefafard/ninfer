@@ -1557,6 +1557,10 @@ void expert_profile_tiers(const char* artifact, const char* engram, ninfer::Pref
     auto options = tier_options(artifact, engram, directory.path, mode);
     require(options.expert_helper_pcis.size() == 2 && stable_arithmetic(options),
             "expert profile test requires a static ordered pair");
+    // Live VRAM can change after the first Engine loads kernels. Pin all three planner inputs
+    // so owner and mirror selection cannot change the BF16 partials being compared on restart.
+    options.deepseek_expert_pair_budget = ninfer::DeepSeekExpertPairBudget{
+        .primary_bytes = 17'700'000'000, .hot_bytes = 32'600'000'000, .cold_bytes = 32'600'000'000};
     options.kv_capacity              = ninfer::KvCapacityPolicy::explicit_capacity(2'970'048);
     options.speculative.backend      = ninfer::SpeculativeBackend::DSpark;
     options.speculative.draft_tokens = 3;

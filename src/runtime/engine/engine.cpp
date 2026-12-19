@@ -45,6 +45,10 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
 
 EngineOptions checked_startup_options(EngineOptions options) {
     targets::validate_expert_helper_build(options.expert_helper_pcis, options.expert_helper_roles);
+    if (options.deepseek_expert_pair_budget &&
+        options.expert_helper_pcis.size() != kMaxExpertHelpers) {
+        throw std::invalid_argument("DeepSeek expert pair budget requires two helpers");
+    }
     if (options.expert_helper_pcis.size() == kMaxExpertHelpers) {
         // Two-address admission is host-only, even for callers bypassing CLI/server preflight.
         const artifact::Reader metadata(options.artifact_path);
@@ -52,6 +56,8 @@ EngineOptions checked_startup_options(EngineOptions options) {
             static_cast<void>(targets::validate_expert_helper_option(options.expert_helper_pcis,
                                                                      options.expert_helper_roles,
                                                                      metadata.identity().model_id));
+        } else if (options.deepseek_expert_pair_budget) {
+            throw std::invalid_argument("Fixed expert pair budgets are only supported by DeepSeek");
         }
     }
     return options;

@@ -85,6 +85,7 @@ ProgramOptions program_options(const EngineOptions& options) {
                                       ? ExpertPairPlacementMode::RankedBand
                                   : adaptive ? ExpertPairPlacementMode::SymmetricMirrors
                                              : ExpertPairPlacementMode::RankedMirrors,
+        .expert_pair_budget     = options.deepseek_expert_pair_budget,
         .expert_flex_mirrors    = options.expert_flex_mirrors,
         .expert_residency       = adaptive ? runtime::expert_offload::ExpertResidencyMode::Adaptive
                                            : runtime::expert_offload::ExpertResidencyMode::Static,

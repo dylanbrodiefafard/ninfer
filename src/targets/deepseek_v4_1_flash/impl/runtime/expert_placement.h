@@ -224,6 +224,7 @@ struct ExpertHelperStartup {
     std::uint64_t primary_budget_bytes;
     PairExpertPlacementModel pair_model;
     ExpertPairPlacementMode mode;
+    std::optional<DeepSeekExpertPairBudget> fixed_budget;
 };
 
 [[nodiscard]] ExpertPlacementPlan make_expert_placement_plan(const PairExpertPlacement& pair);

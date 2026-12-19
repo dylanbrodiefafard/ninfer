@@ -303,6 +303,14 @@ inline void parse_expert_residency_flag(ExpertResidencyOptions& options, std::st
     }
 }
 
+// Fixed planning inputs for in-tree DeepSeek pair qualification. These budgets cover routed IQ
+// records (durable and mirrored) after all other reservations, in primary/Hot/Cold role order.
+struct DeepSeekExpertPairBudget {
+    std::uint64_t primary_bytes;
+    std::uint64_t hot_bytes;
+    std::uint64_t cold_bytes;
+};
+
 struct EngineOptions {
     std::filesystem::path artifact_path;
     int device                         = 0;
@@ -364,7 +372,7 @@ struct EngineOptions {
     // file's hot rows), loaded at startup; 0 keeps every row on the SSD. Unset selects the
     // target's default (Flash-Next 0, DeepSeek 4 GiB). Other targets reject a value.
     std::optional<std::uint64_t> ngram_ram_capacity_bytes;
-    // Flash-Next only: stem for a private timestamped per-start directory of cumulative
+    // Flash-Next and DeepSeek: stem for a private timestamped per-start directory of cumulative
     // routes-<sequence>-<unix seconds>.json snapshots. The stem itself is untouched. A snapshot
     // is added at startup, at settled five-minute boundaries and at clean shutdown.
     std::filesystem::path expert_route_profile_path;
@@ -378,6 +386,9 @@ struct EngineOptions {
     // With two expert helper addresses only: the role rule (ExpertHelperRoles); unset selects
     // Auto. A value with fewer than two addresses is rejected.
     std::optional<ExpertHelperRoles> expert_helper_roles;
+    // Qualification only. When set, startup requires these exact planning budgets to fit;
+    // otherwise it plans from the live available VRAM. Not exposed by CLI or serving.
+    std::optional<DeepSeekExpertPairBudget> deepseek_expert_pair_budget;
     // Experimental DeepSeek-V4.1-Flash only: loans whole free KV extents to primary mirrors
     // of helper-owned records. KV reclaims the copies on reservation.
     bool expert_flex_mirrors = false;

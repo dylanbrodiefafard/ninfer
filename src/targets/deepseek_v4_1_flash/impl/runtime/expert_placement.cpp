@@ -1059,8 +1059,22 @@ ExpertPlacementPlan plan_pair_startup(const ExpertHelperStartup& startup,
         }
         return available - spare_bytes;
     };
-    const std::array budgets{budget(startup.primary_budget_bytes), budget(usable_bank_bytes(hot)),
-                             budget(usable_bank_bytes(cold))};
+    const std::array available{budget(startup.primary_budget_bytes), budget(usable_bank_bytes(hot)),
+                               budget(usable_bank_bytes(cold))};
+    auto budgets = available;
+    if (startup.fixed_budget) {
+        const auto& fixed = *startup.fixed_budget;
+        budgets           = {fixed.primary_bytes, fixed.hot_bytes, fixed.cold_bytes};
+        constexpr std::array roles{"primary", "hot", "cold"};
+        for (std::size_t side = 0; side < roles.size(); ++side) {
+            if (budgets[side] > available[side]) {
+                throw std::invalid_argument(std::string("DeepSeek fixed expert budget: ") +
+                                            roles[side] + " requires " +
+                                            std::to_string(budgets[side]) + " bytes, only " +
+                                            std::to_string(available[side]) + " available");
+            }
+        }
+    }
     std::fprintf(stderr, "deepseek expert usable bytes primary=%llu hot=%llu cold=%llu\n",
                  static_cast<unsigned long long>(budgets[0]),
                  static_cast<unsigned long long>(budgets[1]),

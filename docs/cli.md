@@ -357,10 +357,12 @@ durable assignment and ranked single-direction moves. DeepSeek's adaptive pair s
 same prior and can exchange durable records and mirror them on the peer bank. With
 `--expert-flex-mirrors`, static helpers or the adaptive pair can also mirror records in wholly
 unreserved primary KV extents. Prefill uses durable records only. `--expert-route-profile PATH`
-writes statistics and is **not** a helper placement input flag.
-There is no runtime profile JSON sidecar. Startup verifies byte-preserving uploads and a
-cross-device nonce before readiness; missing/unsupported devices, allocation, registration or
-exchange errors fail startup without CUDA-only fallback. Startup sizes the helper's expert bank
+writes statistics and is **not** a helper placement input flag. The pair plans from live usable
+VRAM on all three devices, so even static ownership and mirrors can differ between starts with
+identical flags if the available budgets differ. There is no runtime profile JSON sidecar.
+Startup verifies byte-preserving uploads and a cross-device nonce before readiness;
+missing/unsupported devices, allocation, registration or exchange errors fail startup without
+CUDA-only fallback. Startup sizes the helper's expert bank
 from the R9700 memory its own allocations and a no-work run of every helper kernel take, and
 fails when another process frees R9700 memory during that measurement; start the helper on an
 otherwise idle R9700. The first prefill and each wider decode round log `expert-helper

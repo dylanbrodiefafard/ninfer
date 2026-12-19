@@ -109,6 +109,7 @@ struct ProgramOptions {
     std::optional<ExpertHelperRoles> expert_helper_roles;
     // Qualification selects the durable interleave with or without upload-seeded peer copies.
     ExpertPairPlacementMode pair_placement = ExpertPairPlacementMode::RankedBand;
+    std::optional<DeepSeekExpertPairBudget> expert_pair_budget;
     // Experimental: mirror helper records in wholly unreserved KV extents.
     bool expert_flex_mirrors       = false;
     MirrorDispatch mirror_dispatch = MirrorDispatch::UseCopies;

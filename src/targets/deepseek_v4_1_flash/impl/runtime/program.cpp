@@ -124,6 +124,13 @@ ProgramOptions validated(const ProgramOptions& options, const LoadedModel& model
             std::to_string(kMaxContext) + ") and a KV pool that holds max context in at most " +
             std::to_string(kMaxKvPages) + " pages are required");
     }
+    if (options.expert_pair_budget && (options.expert_helper_pcis.size() != kMaxExpertHelpers ||
+                                       options.expert_pair_budget->primary_bytes == 0 ||
+                                       options.expert_pair_budget->hot_bytes == 0 ||
+                                       options.expert_pair_budget->cold_bytes == 0)) {
+        throw std::invalid_argument("DeepSeek program: fixed pair budgets require two helpers and "
+                                    "three positive byte counts");
+    }
     if (options.pair_placement != ExpertPairPlacementMode::RankedBand &&
         options.expert_helper_pcis.size() != kMaxExpertHelpers) {
         throw std::invalid_argument("DeepSeek program: pair placement requires two helpers");
@@ -379,13 +386,14 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
     if (!options_.dspark) { records.dspark.reset(); }
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (pair_model) {
-        experts_ =
-            std::make_unique<ExpertPlacement>(records,
-                                              ExpertHelperStartup{.primary_budget_bytes = budget,
-                                                                  .pair_model = *pair_model,
-                                                                  .mode = options_.pair_placement},
-                                              device, options_.expert_residency, helpers,
-                                              placement_counts, 0, flex ? state_.get() : nullptr);
+        experts_ = std::make_unique<ExpertPlacement>(
+            records,
+            ExpertHelperStartup{.primary_budget_bytes = budget,
+                                .pair_model           = *pair_model,
+                                .mode                 = options_.pair_placement,
+                                .fixed_budget         = options_.expert_pair_budget},
+            device, options_.expert_residency, helpers, placement_counts, 0,
+            flex ? state_.get() : nullptr);
     } else if (helpers != nullptr) {
         const auto& helper = helpers->hot();
         // With adaptive residency the RAM pool's registration takes helper VRAM, and a smaller
