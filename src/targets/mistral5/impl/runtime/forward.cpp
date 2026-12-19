@@ -1,6 +1,7 @@
 #include "targets/mistral5/impl/runtime/forward.h"
 
 #include "core/device.h"
+#include "core/device_copy.h"
 #include "ninfer/ops/bf16_projection.h"
 #include "ninfer/ops/causal_conv1d_silu.h"
 #include "ninfer/ops/clamped_relu2.h"
@@ -337,11 +338,11 @@ void Forward::route(const MoeWeights& w, Activations& a) {
                    Tensor(), 1, stream_);
     const std::size_t id_bytes =
         sizeof(std::int32_t) * static_cast<std::size_t>(kMoe.top_k) * static_cast<std::size_t>(t);
-    CUDA_CHECK(cudaEventRecord(routed_.get(), stream_));
-    CUDA_CHECK(cudaStreamWaitEvent(control_.get(), routed_.get(), 0));
-    CUDA_CHECK(cudaMemcpyAsync(host_expert_ids_.data(), a.expert_ids.data, id_bytes,
-                               cudaMemcpyDeviceToHost, control_.get()));
-    CUDA_CHECK(cudaEventRecord(ids_ready_.get(), control_.get()));
+    // A kernel writes the ids into the mapped host buffer: a device-to-host DMA would queue behind
+    // the residency's record evictions on the same copy engine.
+    copy_device_rows_async(host_expert_ids_.data(), id_bytes, a.expert_ids.data, id_bytes, id_bytes,
+                           1, stream_);
+    CUDA_CHECK(cudaEventRecord(ids_ready_.get(), stream_));
     ops::linear(a.x_shortcut, w.latent_down, a.latent, stream_);
 }
 
@@ -352,7 +353,7 @@ void Forward::routed_experts(const MoeWeights& w, std::int32_t layer, ExpertTraf
     const std::span<const std::int32_t> ids(
         static_cast<const std::int32_t*>(host_expert_ids_.data()),
         static_cast<std::size_t>(kMoe.top_k) * static_cast<std::size_t>(t));
-    const PreparedExperts prepared = experts.prepare(layer, ids, traffic, stream_, control_.get());
+    const PreparedExperts prepared = experts.prepare(layer, ids, traffic, stream_);
     const ops::MoeExpertBank bank{
         .expert_table         = prepared.table,
         .matrix_scales        = w.matrix_scales,

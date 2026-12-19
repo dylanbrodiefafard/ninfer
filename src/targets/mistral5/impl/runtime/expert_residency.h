@@ -4,13 +4,16 @@
 // record has exactly one in-memory copy, in a VRAM slot or in a slot of one pinned, device-mapped
 // host pool, and the artifact file is the home of every record. VRAM is a recency cache over the
 // bank: a routed record that lives in the host pool is read by moe_experts through its mapped
-// address, or, in a decode-width call, promoted into a spare VRAM slot on the copy stream while
-// the block's mixer runs (the router reads the block-start streams, so the routed set is known one
-// mixer early) and read from there through moe_experts' deferral. The least recently used VRAM
-// record that the call does not route then moves into the host slot the promoted record vacated,
-// so the two tiers stay exclusive. When the host pool holds the whole remainder of the bank
-// (vram + host slots >= records), the file is read only at startup; a smaller pool drops its least
-// recently used record to make room for a record read from the file.
+// address, or, in a decode-width call, promoted into a spare VRAM slot on the promotion stream
+// while the block's mixer runs (the router reads the block-start streams, so the routed set is
+// known one mixer early) and read from there through moe_experts' deferral. The least recently used
+// VRAM record that the call does not route then moves into the host slot the promoted record
+// vacated, on the eviction stream, so the two tiers stay exclusive. The two streams use the copy
+// engines of both PCIe directions at once, and no stream waits for an eviction unless it reads
+// what that eviction writes: a host slot it filled, or the VRAM slot it freed. When the host pool
+// holds the whole remainder of the bank (vram + host slots >= records), the file is read only at
+// startup; a smaller pool drops its least recently used record to make room for a record read
+// from the file.
 
 #include "targets/mistral5/impl/model_view.h"
 #include "targets/mistral5/impl/runtime/cuda_event.h"
@@ -25,6 +28,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <span>
 #include <vector>
 
@@ -74,13 +78,12 @@ public:
      * slots, the next host_slots in the host pool, the rest in the file only. Requires
      * kSpareSlots < vram_slots, kExperts <= host_slots (so a call's routed records outside VRAM
      * fit the pool at once), and prior of size 0 or kRecords; throws
-     * std::invalid_argument otherwise. Opens its own Reader on file.path; `copy_stream` (a
-     * non-blocking stream that outlives this object) carries promotions and evictions. Throws
+     * std::invalid_argument otherwise. Opens its own Reader on file.path. Throws
      * artifact::ArtifactError on a short or failed read and propagates allocation and CUDA
      * failures. Returns after every placed record is in place.
      */
     ExpertResidency(const ExpertRecordFile& file, std::int32_t vram_slots, std::int32_t host_slots,
-                    std::span<const std::uint32_t> prior, cudaStream_t copy_stream);
+                    std::span<const std::uint32_t> prior);
     ~ExpertResidency();
 
     ExpertResidency(const ExpertResidency&)            = delete;
@@ -92,22 +95,21 @@ public:
      * Geometry::mtp_routed_layer for the MTP head) and returns its moe_experts operands; `traffic`
      * says whether the call promotes records and updates recency (ExpertTraffic).
      * Records read from the file land in the host pool before this returns; promotions and the
-     * evictions they cause are enqueued on the copy stream. The expert table and deferral slots
-     * are copied on `upload_stream`, so the copy engine's latency stays out of `stream`, which
-     * waits for those copies and for the previous call's evictions.
+     * evictions they cause are enqueued on the residency's own streams. A kernel on `stream`
+     * copies the expert table and deferral slots from pinned staging, since a DMA would queue
+     * behind the promotions on the host-to-device copy engine; `stream` waits for an eviction
+     * only when the call reads a host slot that the eviction writes.
      *
-     * Preconditions: every earlier reader of the bank, the table and the deferral slots has
-     * completed, and so has the previous call's upload. The forward pass guarantees both by
-     * calling this after synchronizing on the call's routed ids, which `upload_stream` copies
-     * after the previous upload and after `stream` has routed the call, which follows every
+     * Preconditions: every earlier reader of the bank, the operands and their staging on `stream`
+     * has completed. The forward pass guarantees it by calling this after synchronizing on the
+     * call's routed ids, which `stream` writes after routing the call, which follows every
      * earlier moe_experts. The returned operands are passed to the one moe_experts call enqueued
      * on `stream` before the next prepare. Throws std::invalid_argument for an id or layer out of
      * range and propagates read and CUDA failures.
      */
     [[nodiscard]] PreparedExperts prepare(std::int32_t layer,
                                           std::span<const std::int32_t> expert_ids,
-                                          ExpertTraffic traffic, cudaStream_t stream,
-                                          cudaStream_t upload_stream);
+                                          ExpertTraffic traffic, cudaStream_t stream);
 
     [[nodiscard]] std::int32_t vram_slots() const noexcept { return vram_slots_; }
 
@@ -149,6 +151,17 @@ private:
         std::int32_t slot = -1;
     };
 
+    // Evictions are numbered in batches, one per call that evicts, from 1; batch b's completion is
+    // recorded in eviction_events_[b % kEvictionEvents]. A batch more than kEvictionEvents behind
+    // the latest has completed: an event is re-recorded only after the batch it held completes.
+    static constexpr std::uint64_t kEvictionEvents = 16;
+
+    // Makes `stream` wait for eviction batch `batch` (0 names none) unless it is known complete.
+    void wait_for_eviction(cudaStream_t stream, std::uint64_t batch) const;
+    // Records the completion of eviction batch eviction_batches_ + 1, whose copies are enqueued on
+    // the eviction stream, and makes it the latest.
+    void record_eviction_batch();
+
     [[nodiscard]] std::byte* vram_address(std::int32_t slot) const;
     [[nodiscard]] std::byte* host_address(std::int32_t slot) const;
     // Reads `records` (global indices) from the file into the matching `destinations`, each a
@@ -162,26 +175,32 @@ private:
 
     artifact::Reader reader_;
     artifact::FileRange records_;
-    cudaStream_t copy_stream_ = nullptr;
-    std::int32_t vram_slots_  = 0;
-    std::int32_t host_slots_  = 0;
+    CudaStream promotion_stream_; // host-to-device promotions
+    CudaStream eviction_stream_;  // device-to-host evictions
+    std::int32_t vram_slots_ = 0;
+    std::int32_t host_slots_ = 0;
     DeviceBuffer vram_records_;
     PinnedHostBuffer host_records_;
     std::vector<Location> location_;       // per record
     std::vector<std::int64_t> vram_owner_; // per VRAM slot: record, or -1 when spare
     std::vector<std::int64_t> host_owner_; // per host slot: record, or -1 when free
-    std::vector<std::int32_t> spare_slots_;
+    // Per host slot: the eviction batch that last wrote it, 0 for none.
+    std::vector<std::uint64_t> host_written_by_;
+    // Per VRAM slot: the eviction batch that freed it, 0 for none; meaningful while it is spare.
+    std::vector<std::uint64_t> vram_freed_by_;
+    // Spare VRAM slots, oldest freed first, so a promotion takes the one whose eviction is the
+    // most likely to have completed.
+    std::deque<std::int32_t> spare_slots_;
     std::vector<std::int32_t> free_host_slots_;
     SlotOrder vram_order_;
     SlotOrder host_order_;
-    DeviceBuffer table_;
-    DeviceBuffer deferral_slots_;
-    // Host staging of the table and the deferral slots, I64 [E] each, pinned for the copies.
+    // The moe_experts operands, I64 [2,E]: the expert table, then the deferral slots.
+    DeviceBuffer operands_;
+    // Their pinned host staging, in the same layout.
     PinnedHostBuffer staging_;
     CudaEvent promoted_{cudaEventDisableTiming};
-    CudaEvent evicted_{cudaEventDisableTiming};
-    CudaEvent uploaded_{cudaEventDisableTiming};
-    bool eviction_pending_ = false;
+    std::array<CudaEvent, kEvictionEvents> eviction_events_;
+    std::uint64_t eviction_batches_ = 0;
     std::vector<std::uint64_t> lookup_counts_;
     ExpertResidencyStats stats_;
 };

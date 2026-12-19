@@ -507,7 +507,7 @@ commit and the shared adaptive picker (choosing K0–K3) are reused. The Qwen3.6
 | S5 | Artifact contract, converter (exact MXFP4 repack, MXFP8 quantization from the stored scales), binder, identity registration, frontend (Section 7) | exact codec oracle on every converted tensor class; binder contract tests; the real artifact binds; tokenizer and template goldens from the fork. Contract (`docs/maintainer/mistral5-nano-artifact.md`), converter and both formats in the Python and C++ readers done: `mistral5-nano-mxfp4-mxfp8.ninfer` (54.7 GB, 850 objects) validated against its sources (every MXFP8 code against an FP64 oracle, every expert byte exactly); binder, registration and frontend open |
 | S6 | Text path | teacher-forced parity against the harness on the same weights; chunked prefill against single steps; retrieval at 32K, 128K, 260K, 600K and 1M |
 | S7 | MTP drafter (Section 8) and the contract change; NVFP4 draft head | done except the NVFP4 draft head (Section 9.7): greedy speculative output equals solo greedy output, fixed and adaptive, alone and batched; a discarded round leaves the continuation image byte-identical; retained, RAM, SSD and live-suspension suites pass with the drafter; teacher-forced acceptance 2.689 tokens per round against the harness's 2.700 |
-| S8 | Measure workspace and graph memory, finalize fixed/flex split, placement prior, KV default | Section 5 table replaced by measurement; p-less decode speed at C1–C4 and prefill at 4K–128K |
+| S8 | Measure workspace and graph memory, finalize fixed/flex split, placement prior, KV default | in progress (Section 9.8): control transfers off the copy engines; Section 5 table replaced by measurement; p-less decode speed at C1–C4 and prefill at 4K–128K |
 | S9 | Serving: reasoning effort, tool calls | fork parser goldens; OpenAI and Anthropic schema tests |
 
 Vision is not in this plan; it can follow S9 as its own stage if wanted.
@@ -820,8 +820,36 @@ distinct experts of one token, and about half the records sit in host memory beh
 The picker therefore settles at K0, about 3% below `--spec none`, mostly the bootstrap rounds.
 Drafting pays only once a verification round's expert traffic grows much more slowly than its
 width (S8: prefetch of the routed set known one block ahead, wider promotion, or more records in
-VRAM). Until then the NVFP4 draft head, which speeds up only the draft steps, has no measurable
-effect at C1.
+VRAM). Section 9.8 measures the full pinned pool, where drafting pays.
+
+### 9.8 S8 decode speed with the full pinned pool (2026-12-19)
+
+Measured with every record outside VRAM pinned (7,474 VRAM slots, 7,394 host slots; nothing else
+large on the host), RTX 5090, C1, greedy, 512 tokens of a code-and-prose answer at reasoning
+effort low, `--max-context 4096`.
+
+| configuration | before S8 | control transfers on SMs |
+|---|---|---|
+| `--spec none` | 148.6 | 151.4 |
+| fixed K3 (2.42 tokens per round) | 165.5 | 174.8 |
+| fixed K1 (1.71) | 174.0 | 181.9 |
+| adaptive K0-3 (2.19) | 176.5 | 185.7 |
+
+With the whole remainder of the bank pinned, a verification round's host records cost one
+PCIe crossing each and no file read, so drafting pays: adaptive MTP is 23% above `--spec none`.
+
+**Control transfers.** A K3 round's trace (Nsight Systems) showed the GPU idle for 2.7 ms of a
+14.0 ms round, always just before an MoE call. A copy engine serves one direction's DMAs in
+order, so the 4 KiB expert-table upload waited behind the call's 3.2 MiB promotions (about 60 us
+each) and the routed-id readback behind the evictions. The ids are now written to the pinned host
+buffer, and the table and deferral slots read from pinned staging, by the row-copy kernel on the
+compute stream; evictions run on their own device-to-host stream, and a stream waits for an
+eviction only when it reads a host slot that the eviction fills or reuses the VRAM slot it freed.
+
+**Where a K3 round goes (13.3 ms).** Verification 9.6 ms, of which 1.7 ms waits for promotions
+the mixer window (about 80 us between a route and its experts) does not cover: a call that
+promotes three records needs 180 us of PCIe. The three draft steps take 3.7 ms, of which the BF16
+draft head is 2.85 ms; the NVFP4 draft head (Section 8) addresses that.
 
 ## 10. Risks
 

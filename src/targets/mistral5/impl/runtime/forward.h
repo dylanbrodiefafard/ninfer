@@ -330,8 +330,8 @@ private:
     // BF16 [H,B] to `out` (which may be the stem's hidden input).
     void mtp_finish(const Pass& pass, Activations& a, ExpertResidency& experts, Tensor& out);
     void relu_ffn(const ReluFfnWeights& w, const Tensor& x, Tensor& hidden, Tensor& update);
-    // Routes the block from the shortcut read and copies the ids to the host on the control
-    // stream (ids_ready_).
+    // Routes the block from the shortcut read and writes the ids to the pinned host buffer
+    // (ids_ready_).
     void route(const MoeWeights& w, Activations& a);
     // Waits for the routed ids, prepares the residency for routed layer `layer` and computes the
     // routed update.
@@ -376,10 +376,7 @@ private:
     PinnedHostBuffer egress_;
     PinnedHostBuffer tokens_;          // I32 [max_columns]: the uploaded token ids
     PinnedHostBuffer host_expert_ids_; // I32 [k,max_columns]
-    // Carries the small per-call transfers (routed ids down, expert tables up) so that the copy
-    // engine's latency does not stall the compute stream, which only waits on events.
-    CudaStream control_;
-    CudaEvent routed_{cudaEventDisableTiming};
+    // Completes when a route's ids are in host_expert_ids_.
     CudaEvent ids_ready_{cudaEventDisableTiming};
     CudaEvent uploaded_{cudaEventDisableTiming};
 };
