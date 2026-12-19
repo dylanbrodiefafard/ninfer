@@ -73,6 +73,7 @@ struct IqExpertsOperands {
     IqExpertRouting routing            = IqExpertRouting::Target;
     IqExpertCodecPair codecs           = {};
     const std::uint32_t* local_experts = nullptr; // null: every entry is computed
+    const std::uint32_t* native        = nullptr; // Target-only, always local MXFP4 slots
     float* y                           = nullptr;
     std::int32_t tokens                = 0;
     std::int32_t width                 = 0;

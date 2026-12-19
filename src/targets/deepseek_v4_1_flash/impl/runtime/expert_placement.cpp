@@ -55,6 +55,7 @@ constexpr std::size_t kDsparkRecords = static_cast<std::size_t>(kDsparkStages) *
 constexpr auto kDsparkRecordBytes =
     static_cast<std::uint64_t>(ops::iq_expert_record_bytes(kDsparkCodecs));
 static_assert(kDsparkRecordBytes % ops::kIqRecordAlignment == 0);
+constexpr auto kNativeRecordBytes = kDsparkRecordBytes;
 
 constexpr bool same_pair(ops::IqExpertCodecPair a, ops::IqExpertCodecPair b) {
     return a.gate_up == b.gate_up && a.down == b.down;
@@ -122,24 +123,32 @@ struct HitModel {
     std::vector<double> column_probability;
 };
 
+using LayerWidths          = std::array<std::size_t, kLayers>;
+constexpr auto kCoreWidths = [] {
+    LayerWidths widths{};
+    widths.fill(kExperts);
+    return widths;
+}();
+
 HitModel hit_model(std::span<const std::uint64_t> counts,
-                   const std::array<HelperPlacementModel::Round, kRounds>& rounds) {
+                   const std::array<HelperPlacementModel::Round, kRounds>& rounds,
+                   const LayerWidths& widths = kCoreWidths) {
     HitModel m;
-    m.hits.resize(kRecords);
-    m.weighted.assign(kRecords, 0.0);
-    m.column_probability.resize(kRecords);
-    for (std::int32_t layer = 0; layer < kLayers; ++layer) {
-        const auto first = static_cast<std::size_t>(layer) * kExperts;
-        double total     = 0.0;
-        for (std::size_t e = 0; e < static_cast<std::size_t>(kExperts); ++e) {
-            total += static_cast<double>(counts[first + e]);
+    m.hits.resize(counts.size());
+    m.weighted.assign(counts.size(), 0.0);
+    m.column_probability.resize(counts.size());
+    std::size_t first = 0;
+    for (const auto width : widths) {
+        double total = 0.0;
+        for (const auto count : counts.subspan(first, width)) {
+            total += static_cast<double>(count);
         }
-        for (std::size_t e = 0; e < static_cast<std::size_t>(kExperts); ++e) {
+        for (std::size_t e = 0; e < width; ++e) {
             // A layer without counts routes uniformly.
             const double q =
                 total > 0.0
                     ? std::min(1.0, kRoutes * static_cast<double>(counts[first + e]) / total)
-                    : static_cast<double>(kRoutes) / kExperts;
+                    : static_cast<double>(kRoutes) / static_cast<double>(width);
             m.column_probability[first + e] = q;
             for (std::size_t r = 0; r < kRounds; ++r) {
                 const double h       = 1.0 - std::pow(1.0 - q, rounds[r].columns);
@@ -147,6 +156,7 @@ HitModel hit_model(std::span<const std::uint64_t> counts,
                 m.weighted[first + e] += rounds[r].weight * h;
             }
         }
+        first += width;
     }
     return m;
 }
@@ -322,23 +332,29 @@ struct BankPrefix {
 
 struct RankedLayer {
     std::uint64_t record_bytes = 0;
-    std::array<BankPrefix, kExperts + 1> prefixes{};
+    std::vector<BankPrefix> prefixes;
 };
 
 using LayerCuts = std::array<std::int32_t, kLayers>;
 
 struct RankedExperts {
-    explicit RankedExperts(const HitModel& hits) {
+    RankedExperts(const HitModel& hits, const LayerWidths& widths)
+        : order(hits.weighted.size()), bytes(order.size() + 1), before(order.size() + 1),
+          layers(kLayers), layer_of(order.size()) {
         std::iota(order.begin(), order.end(), std::size_t{0});
         std::ranges::stable_sort(order, [&](std::size_t a, std::size_t b) {
             return hits.weighted[a] > hits.weighted[b];
         });
+        std::size_t first = 0;
         for (std::size_t i = 0; i < layers.size(); ++i) {
             layers[i].record_bytes = record_bytes(static_cast<std::int32_t>(i));
+            layers[i].prefixes.resize(widths[i] + 1);
+            std::ranges::fill(std::span{layer_of}.subspan(first, widths[i]), i);
+            first += widths[i];
         }
         for (std::size_t i = 0; i < order.size(); ++i) {
             const std::size_t record = order[i];
-            const std::size_t layer  = record / kExperts;
+            const std::size_t layer  = layer_of[record];
             before[i + 1]            = before[i];
             const auto previous      = static_cast<std::size_t>(before[i + 1][layer]++);
             const auto& model        = layers[layer];
@@ -355,10 +371,11 @@ struct RankedExperts {
         }
     }
 
-    std::vector<std::size_t> order   = std::vector<std::size_t>(kRecords);
-    std::vector<std::uint64_t> bytes = std::vector<std::uint64_t>(kRecords + 1);
-    std::vector<LayerCuts> before    = std::vector<LayerCuts>(kRecords + 1);
-    std::vector<RankedLayer> layers  = std::vector<RankedLayer>(kLayers);
+    std::vector<std::size_t> order;
+    std::vector<std::uint64_t> bytes;
+    std::vector<LayerCuts> before;
+    std::vector<RankedLayer> layers;
+    std::vector<std::size_t> layer_of;
 };
 
 struct BankCoverage {
@@ -424,7 +441,8 @@ public:
         const double hot_per_column  = hot.reaches(1.0);
         const double cold_per_column = cold.reaches(1.0);
         PairTime time{
-            .prefill = prefill_seconds(bytes, first_cold - first_remote, end_remote - first_cold)};
+            .prefill = prefill_seconds(bytes, static_cast<std::int32_t>(layer.prefixes.size() - 1),
+                                       first_cold - first_remote, end_remote - first_cold)};
         for (std::size_t r = 0; r < kRounds; ++r) {
             const double columns = rounds_[r].columns;
             const double primary =
@@ -446,11 +464,12 @@ public:
     }
 
 private:
-    [[nodiscard]] double prefill_seconds(double bytes, std::int32_t hot, std::int32_t cold) const {
+    [[nodiscard]] double prefill_seconds(double bytes, std::int32_t width, std::int32_t hot,
+                                         std::int32_t cold) const {
         // Current DMA sends full-width packets on participating layers. Model one read of the
         // bank per sub-chunk; divide by the column count before comparing with decode seconds.
         const double per_column = bytes / kMaxForwardTokens;
-        const double primary    = (kExperts - hot - cold) * per_column * read_seconds_per_byte_[0] +
+        const double primary    = (width - hot - cold) * per_column * read_seconds_per_byte_[0] +
                                   (static_cast<int>(hot != 0) + static_cast<int>(cold != 0)) *
                                       wire_seconds_per_column_[0];
         return std::max({primary,
@@ -479,7 +498,7 @@ RankedPairCut best_ranked_pair(const RankedExperts& inventory, const PairCost& c
     const std::uint64_t total                            = bytes.back();
     std::optional<RankedPairCut> best;
     std::size_t c = 0;
-    for (std::size_t a = 0; a + 2 <= kRecords && bytes[a] <= primary_budget; ++a) {
+    for (std::size_t a = 0; a + 2 <= inventory.order.size() && bytes[a] <= primary_budget; ++a) {
         // P = [0, a) union [c, N), with c advancing monotonically as its prefix grows.
         c = std::max(c, a + 2);
         while (total - bytes[c] > primary_budget - bytes[a]) { ++c; }
@@ -505,7 +524,7 @@ RankedPairCut best_ranked_pair(const RankedExperts& inventory, const PairCost& c
         PairTime time = sum_layer_costs(layer_costs);
         for (std::size_t b = b0; b < end; ++b) {
             if (b > b0) {
-                const auto layer = inventory.order[b - 1] / kExperts;
+                const auto layer = inventory.layer_of[inventory.order[b - 1]];
                 time -= layer_costs[layer];
                 layer_costs[layer] = layer_seconds(layer, b);
                 time += layer_costs[layer];
@@ -538,8 +557,9 @@ LayerCuts greedy_cold_pair(const RankedExperts& inventory, const PairCost& cost,
                            const std::array<std::uint64_t, 3>& budgets, double prefill_weight) {
     const auto& a = inventory.before[band.first_remote];
     const auto& c = inventory.before[band.end_remote];
-    std::array<std::array<PairTime, kExperts + 1>, kLayers> seconds{};
+    std::array<std::vector<PairTime>, kLayers> seconds;
     for (std::size_t layer = 0; layer < seconds.size(); ++layer) {
+        seconds[layer].resize(static_cast<std::size_t>(c[layer] - a[layer]) + 1);
         for (std::int32_t n = 0; n <= c[layer] - a[layer]; ++n) {
             seconds[layer][static_cast<std::size_t>(n)] =
                 cost.layer_seconds(inventory.layers[layer], a[layer], c[layer] - n, c[layer]);
@@ -602,34 +622,40 @@ LayerCuts greedy_cold_pair(const RankedExperts& inventory, const PairCost& cost,
 
 } // namespace
 
-PairExpertPlacement plan_iq_helper_pair(std::span<const std::uint64_t> counts,
-                                        const std::array<std::uint64_t, 3>& budgets,
-                                        const PairExpertPlacementModel& model,
-                                        ExpertPairPlacementMode mode) {
-    if (counts.size() != kRecords) {
-        throw std::invalid_argument("expert pair placement: counts must be [40 * 192]");
-    }
+namespace {
+
+PairExpertPlacement
+plan_ranked_pair(std::span<const std::uint64_t> counts, const LayerWidths& widths,
+                 const std::array<std::uint64_t, 3>& budgets, const PairExpertPlacementModel& model,
+                 ExpertPairPlacementMode mode, std::uint64_t hot_mirror_min_bytes = 0) {
     validate_pair_model(model);
-    const auto hits = hit_model(counts, model.rounds);
-    const RankedExperts inventory(hits);
+    auto durable_budgets = budgets;
+    if (hot_mirror_min_bytes > budgets[1]) {
+        throw std::invalid_argument("expert pair placement: unfunded Hot mirror floor");
+    }
+    durable_budgets[1] -= hot_mirror_min_bytes;
+    const auto hits = hit_model(counts, model.rounds, widths);
+    const RankedExperts inventory(hits, widths);
     const PairCost cost(model);
-    const auto fastest = best_ranked_pair(inventory, cost, budgets, 0.0);
+    const auto fastest = best_ranked_pair(inventory, cost, durable_budgets, 0.0);
     // Relative to the fastest decode band, even zero prefill time must not buy more
     // than 1% of decode time. Every accepted map also improves on the band's blended score.
     constexpr double max_decode_tradeoff = 0.01;
     const double prefill_weight =
         std::min(model.prefill_columns_per_decode_round,
                  max_decode_tradeoff * fastest.time.decode / fastest.time.prefill);
-    const auto band =
-        prefill_weight > 0.0 ? best_ranked_pair(inventory, cost, budgets, prefill_weight) : fastest;
+    const auto band       = prefill_weight > 0.0
+                                ? best_ranked_pair(inventory, cost, durable_budgets, prefill_weight)
+                                : fastest;
     const bool interleave = mode == ExpertPairPlacementMode::Interleaved ||
                             mode == ExpertPairPlacementMode::SymmetricMirrors;
     const auto first_cold =
-        interleave ? LayerCuts{} : greedy_cold_pair(inventory, cost, band, budgets, prefill_weight);
-    PairExpertPlacement plan{.tiers = std::vector(kRecords, PairExpertTier::Primary)};
-    for (std::size_t i = 0; i < kRecords; ++i) {
+        interleave ? LayerCuts{}
+                   : greedy_cold_pair(inventory, cost, band, durable_budgets, prefill_weight);
+    PairExpertPlacement plan{.tiers = std::vector(counts.size(), PairExpertTier::Primary)};
+    for (std::size_t i = 0; i < inventory.order.size(); ++i) {
         const std::size_t record = inventory.order[i];
-        const auto layer         = record / kExperts;
+        const auto layer         = inventory.layer_of[record];
         const auto bytes         = inventory.layers[layer].record_bytes;
         auto tier                = PairExpertTier::Primary;
         if (i >= band.first_remote && i < band.end_remote) {
@@ -655,7 +681,7 @@ PairExpertPlacement plan_iq_helper_pair(std::span<const std::uint64_t> counts,
     if (mode == ExpertPairPlacementMode::SymmetricMirrors ||
         mode == ExpertPairPlacementMode::RankedMirrors) {
         const auto bytes_of = [&](std::size_t record) {
-            return inventory.layers[record / kExperts].record_bytes;
+            return inventory.layers[inventory.layer_of[record]].record_bytes;
         };
         const bool peer_only = mode == ExpertPairPlacementMode::SymmetricMirrors;
         auto copy_order      = inventory.order;
@@ -668,8 +694,8 @@ PairExpertPlacement plan_iq_helper_pair(std::span<const std::uint64_t> counts,
                                         model.cold.read_bytes_per_second};
             const std::array wire_seconds{0.0, kColumnLinkBytes / model.hot.link_bytes_per_second,
                                           kColumnLinkBytes / model.cold.link_bytes_per_second};
-            std::vector<double> density(kRecords);
-            for (std::size_t r = 0; r < kRecords; ++r) {
+            std::vector<double> density(counts.size());
+            for (std::size_t r = 0; r < counts.size(); ++r) {
                 const auto side = static_cast<std::size_t>(plan.tiers[r]);
                 density[r] =
                     hits.weighted[r] * (1.0 / read_rates[side] +
@@ -681,7 +707,7 @@ PairExpertPlacement plan_iq_helper_pair(std::span<const std::uint64_t> counts,
         }
         for (std::size_t dst = 0; dst < kMaxExpertHelpers; ++dst) {
             auto& mirror = plan.mirrors[dst];
-            mirror.resize(kRecords);
+            mirror.resize(counts.size());
             const auto local = static_cast<PairExpertTier>(dst + 1);
             const auto slack = budgets[dst + 1] - plan.bytes[dst + 1];
             for (const std::size_t record : copy_order) {
@@ -697,10 +723,22 @@ PairExpertPlacement plan_iq_helper_pair(std::span<const std::uint64_t> counts,
     return plan;
 }
 
-ExpertPlacementPlan make_expert_placement_plan(const PairExpertPlacement& pair) {
-    if (pair.tiers.size() != kRecords) {
-        throw std::invalid_argument("expert placement: the pair must cover [40 * 192] records");
+} // namespace
+
+// Retain the serving startup boundary for the exact owner/mirror parity readback.
+[[gnu::noinline]] PairExpertPlacement
+plan_iq_helper_pair(std::span<const std::uint64_t> counts,
+                    const std::array<std::uint64_t, 3>& budgets,
+                    const PairExpertPlacementModel& model, ExpertPairPlacementMode mode) {
+    if (counts.size() != kRecords) {
+        throw std::invalid_argument("expert pair placement: counts must be [40 * 192]");
     }
+    return plan_ranked_pair(counts, kCoreWidths, budgets, model, mode);
+}
+
+namespace {
+
+ExpertPlacementPlan pair_plan(const PairExpertPlacement& pair, const LayerWidths& widths) {
     ExpertPlacementPlan plan;
     plan.tiers.reserve(pair.tiers.size());
     plan.mirrors           = pair.mirrors;
@@ -708,23 +746,89 @@ ExpertPlacementPlan make_expert_placement_plan(const PairExpertPlacement& pair) 
     plan.device_bytes      = pair.bytes[static_cast<std::size_t>(PairExpertTier::Primary)];
     plan.helper_bytes      = pair.bytes[static_cast<std::size_t>(PairExpertTier::Hot)];
     plan.cold_helper_bytes = pair.bytes[static_cast<std::size_t>(PairExpertTier::Cold)];
-    for (std::size_t i = 0; i < pair.tiers.size(); ++i) {
-        const std::size_t layer = i / kExperts;
-        switch (pair.tiers[i]) {
-        case PairExpertTier::Primary:
-            plan.tiers.push_back(ExpertTier::Device);
-            ++plan.device_records[layer];
-            break;
-        case PairExpertTier::Hot:
-            plan.tiers.push_back(ExpertTier::Helper);
-            ++plan.helper_records[layer];
-            break;
-        case PairExpertTier::Cold:
-            plan.tiers.push_back(ExpertTier::ColdHelper);
-            break;
+    std::size_t first      = 0;
+    for (std::size_t layer = 0; layer < widths.size(); ++layer) {
+        for (const auto tier : std::span{pair.tiers}.subspan(first, widths[layer])) {
+            switch (tier) {
+            case PairExpertTier::Primary:
+                plan.tiers.push_back(ExpertTier::Device);
+                ++plan.device_records[layer];
+                break;
+            case PairExpertTier::Hot:
+                plan.tiers.push_back(ExpertTier::Helper);
+                ++plan.helper_records[layer];
+                break;
+            case PairExpertTier::Cold:
+                plan.tiers.push_back(ExpertTier::ColdHelper);
+                break;
+            }
         }
+        first += widths[layer];
     }
     return plan;
+}
+
+} // namespace
+
+ExpertPlacementPlan make_expert_placement_plan(const PairExpertPlacement& pair) {
+    if (pair.tiers.size() != kRecords) {
+        throw std::invalid_argument("expert placement: the pair must cover [40 * 192] records");
+    }
+    return pair_plan(pair, kCoreWidths);
+}
+
+ExpertPlacementPlan plan_decomp_placement(const ExpertRecordFiles& files,
+                                          std::span<const std::uint64_t> counts,
+                                          const std::array<std::uint64_t, 3>& budgets,
+                                          const PairExpertPlacementModel& model,
+                                          ExpertPairPlacementMode mode) {
+    LayerWidths widths{};
+    std::vector<std::uint64_t> iq_counts;
+    iq_counts.reserve(counts.size());
+    std::size_t row = 0;
+    for (std::size_t layer = 0; layer < widths.size(); ++layer) {
+        for (const auto& record : files.active[layer].records) {
+            if (row == counts.size()) {
+                throw std::invalid_argument("expert placement: missing active-row route prior");
+            }
+            if (record.native_slot < 0) {
+                iq_counts.push_back(counts[row]);
+                ++widths[layer];
+            }
+            ++row;
+        }
+    }
+    if (row != counts.size()) {
+        throw std::invalid_argument("expert placement: decomp counts must cover all active rows");
+    }
+    const auto native_bytes = (row - iq_counts.size()) * kNativeRecordBytes;
+    if (native_bytes > budgets[0] || iq_counts.size() < 2) {
+        throw std::invalid_argument("expert placement: primary cannot fund source MXFP4 overlay");
+    }
+    auto remaining = budgets;
+    remaining[0] -= native_bytes;
+    auto pair =
+        plan_ranked_pair(iq_counts, widths, remaining, model, mode, files.hot_mirror_min_bytes);
+    // Source records are primary-only. Reinsert them in compact router order before mapping.
+    PairExpertPlacement active{
+        .tiers = {}, .bytes = pair.bytes, .mirrors = {}, .mirror_bytes = pair.mirror_bytes};
+    active.tiers.reserve(row);
+    active.bytes[0] += native_bytes;
+    std::size_t slot = 0;
+    for (std::size_t layer = 0; layer < widths.size(); ++layer) {
+        widths[layer] = files.active[layer].records.size();
+        for (const auto& record : files.active[layer].records) {
+            const bool native = record.native_slot >= 0;
+            active.tiers.push_back(native ? PairExpertTier::Primary : pair.tiers[slot]);
+            for (std::size_t bank = 0; bank < active.mirrors.size(); ++bank) {
+                if (!pair.mirrors[bank].empty()) {
+                    active.mirrors[bank].push_back(!native && pair.mirrors[bank][slot]);
+                }
+            }
+            slot += static_cast<std::size_t>(!native);
+        }
+    }
+    return pair_plan(active, widths);
 }
 
 void require_profile_capacity(const ExpertPlacementPlan& plan,
@@ -780,7 +884,16 @@ ExpertOwnership expert_ownership(const ExpertPlacementPlan& plan, std::size_t he
         const auto expert     = record - first;
         const auto word       = layer * kMaskStrideWords + expert / 32;
         const auto bit        = std::uint32_t{1} << (expert % 32);
-        const auto bytes      = record_bytes(static_cast<std::int32_t>(layer));
+        const bool native =
+            files != nullptr && files->active[layer].records[expert].native_slot >= 0;
+        const auto bytes =
+            native ? kNativeRecordBytes : record_bytes(static_cast<std::int32_t>(layer));
+        if (native && (tier != ExpertTier::Device ||
+                       std::ranges::any_of(plan.mirrors, [record](const auto& mask) {
+                           return !mask.empty() && mask[record];
+                       }))) {
+            throw std::invalid_argument("expert placement: source MXFP4 must be primary-only");
+        }
         static_assert(ops::kIqRecordAlignment == 256);
         if (bytes % ops::kIqRecordAlignment != 0) {
             throw std::logic_error("expert placement: record size breaks the record alignment");
@@ -917,6 +1030,18 @@ private:
     runtime::expert_offload::ExpertHelperSet* helpers_;
 };
 
+void report_pair_maps(const ExpertPlacementPlan& plan) {
+    constexpr std::uint64_t basis = 0xcbf29ce484222325ULL;
+    constexpr std::uint64_t prime = 0x100000001b3ULL;
+    const auto digest             = [](const auto& map) {
+        std::uint64_t hash = basis;
+        for (const auto item : map) { hash = (hash ^ static_cast<std::uint8_t>(item)) * prime; }
+        return static_cast<unsigned long long>(hash);
+    };
+    std::fprintf(stderr, "deepseek expert placement owner=%016llx hot=%016llx cold=%016llx\n",
+                 digest(plan.tiers), digest(plan.mirrors[0]), digest(plan.mirrors[1]));
+}
+
 ExpertPlacementPlan plan_pair_startup(const ExpertHelperStartup& startup,
                                       eo::ExpertHelperSet& helpers,
                                       std::span<const std::uint64_t> counts,
@@ -935,6 +1060,24 @@ ExpertPlacementPlan plan_pair_startup(const ExpertHelperStartup& startup,
     };
     const std::array budgets{budget(startup.primary_budget_bytes), budget(usable_bank_bytes(hot)),
                              budget(usable_bank_bytes(cold))};
+    std::fprintf(stderr, "deepseek expert usable bytes primary=%llu hot=%llu cold=%llu\n",
+                 static_cast<unsigned long long>(budgets[0]),
+                 static_cast<unsigned long long>(budgets[1]),
+                 static_cast<unsigned long long>(budgets[2]));
+    if (files.profile == "decomp") {
+        auto plan = plan_decomp_placement(files, counts, budgets, startup.pair_model, startup.mode);
+        require_profile_capacity(plan, budgets, files.profile, files.hot_mirror_min_bytes);
+        std::fprintf(stderr,
+                     "deepseek decomp durable bytes primary=%llu hot=%llu cold=%llu "
+                     "mirrors hot=%llu cold=%llu\n",
+                     static_cast<unsigned long long>(plan.device_bytes),
+                     static_cast<unsigned long long>(plan.helper_bytes),
+                     static_cast<unsigned long long>(plan.cold_helper_bytes),
+                     static_cast<unsigned long long>(plan.mirror_bytes[0]),
+                     static_cast<unsigned long long>(plan.mirror_bytes[1]));
+        report_pair_maps(plan);
+        return plan;
+    }
     const auto pair = plan_iq_helper_pair(counts, budgets, startup.pair_model, startup.mode);
     constexpr std::array map_ids{"ranked", "interleaved", "symmetric-mirrors",
                                  "served-ranked-mirrors"};
@@ -975,7 +1118,10 @@ ExpertPlacementPlan plan_pair_startup(const ExpertHelperStartup& startup,
         static_cast<unsigned long long>(budgets[1] - pair.bytes[1] - pair.mirror_bytes[0]),
         static_cast<unsigned long long>(budgets[2] - pair.bytes[2] - pair.mirror_bytes[1]));
     auto core = make_expert_placement_plan(pair);
-    if (!files.expanded()) { return core; }
+    if (!files.expanded()) {
+        report_pair_maps(core);
+        return core;
+    }
 
     ExpertPlacementPlan active;
     active.device_bytes      = core.device_bytes;
@@ -1037,6 +1183,7 @@ ExpertPlacementPlan plan_pair_startup(const ExpertHelperStartup& startup,
         static_cast<unsigned long long>(active.mirror_bytes[0]),
         static_cast<unsigned long long>(active.cold_helper_bytes),
         static_cast<unsigned long long>(active.mirror_bytes[1]));
+    report_pair_maps(active);
     return active;
 }
 
@@ -1248,19 +1395,30 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
             first = end;
         }
     };
+    ExpertOwnership::Masks native_mask{};
+    std::array<bool, kLayers> has_native{};
     for (std::size_t layer = 0; layer < files.layers.size(); ++layer) {
-        const auto& active     = files.active[layer];
-        const auto& extra      = files.extra_layers[layer];
-        const auto extra_slots = active.records.size() - kExperts;
-        std::vector<std::size_t> slots(kExperts + extra_slots,
-                                       std::numeric_limits<std::size_t>::max());
+        const auto& active = files.active[layer];
+        std::array<std::size_t, kExperts> core_slots;
+        core_slots.fill(std::numeric_limits<std::size_t>::max());
+        std::vector<std::size_t> iq_extras, native_slots;
         for (const auto& ref : active.records) {
-            slots.at(ref.physical_slot) =
-                static_cast<std::size_t>(active.active_offset) + ref.router_row;
+            const auto row  = static_cast<std::size_t>(ref.router_row);
+            const auto slot = static_cast<std::size_t>(active.active_offset) + row;
+            if (ref.native_slot >= 0) {
+                native_slots.push_back(slot);
+                native_mask[layer * kMaskStrideWords + row / 32] |= std::uint32_t{1} << (row % 32);
+                has_native[layer] = true;
+            } else if (ref.physical_slot < kExperts) {
+                core_slots[ref.physical_slot] = slot;
+            } else {
+                // Extra planes omit native IDs and otherwise follow source-ID order.
+                iq_extras.push_back(slot);
+            }
         }
-        const auto map = std::span<const std::size_t>{slots};
-        append(files.layers[layer], map.first(kExperts));
-        if (extra_slots != 0) { append(extra, map.subspan(kExperts)); }
+        append(files.layers[layer], core_slots);
+        if (!iq_extras.empty()) { append(files.extra_layers[layer], iq_extras); }
+        if (!native_slots.empty()) { append(files.native_layers[layer], native_slots); }
     }
     if (dspark) {
         std::array<std::size_t, kDsparkExperts> slots{};
@@ -1456,6 +1614,9 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
         return buffer;
     };
     local_experts_ = upload_mask(ownership.local);
+    if (std::ranges::any_of(has_native, std::identity{})) {
+        native_experts_ = upload_mask(native_mask);
+    }
     if (adaptive_pair || primary_mirrors_ || plan_.mirror_bytes[0] != 0 ||
         plan_.mirror_bytes[1] != 0) {
         eligibility_ = DeviceBuffer(sizeof(ownership.eligibility));
@@ -1473,6 +1634,11 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
                 Tensor(static_cast<std::int64_t*>(addresses_.p) + table_offsets[layer], DType::I64,
                        {static_cast<std::int32_t>(files.active[layer].records.size())}),
             .codecs = expert_codecs(layer),
+            .native = has_native[static_cast<std::size_t>(layer)]
+                          ? Tensor(static_cast<std::int32_t*>(native_experts_.p) +
+                                       static_cast<std::size_t>(layer) * kMaskStrideWords,
+                                   DType::I32, {ops::kIqExpertMaskWords})
+                          : Tensor{},
         };
     }
     if (primary_mirrors_ || adaptive_pair) {

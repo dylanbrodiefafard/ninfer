@@ -15,8 +15,13 @@ import numpy as np
 import torch
 
 from tools.artifact.container import Artifact, ArtifactWriter, TensorSpec
-from tools.artifact.ggml_layouts import encode_iq_lane_tiles_plane
-from tools.reference.deepseek_v4_1_flash.extras_audit_1214 import IMATRIX, RECIPE, digest
+from tools.artifact.ggml_layouts import encode_iq_lane_tiles_plane, mxfp4_e2m1_segments
+from tools.reference.deepseek_v4_1_flash.extras_audit_1214 import (
+    IMATRIX,
+    MAX_RECIPE,
+    MIN_EXPERT_ROWS,
+    RECIPE,
+)
 
 from .append_dspark import inventory as dspark_inventory
 from .convert import check_block_scales, gate_up_lane_plane
@@ -34,18 +39,15 @@ from .profiles import (
     layer_prefix,
     profile_specs,
     read_keep,
+    read_native_keep,
     router_stride,
     validate_profile_directory,
 )
 
-MIN_EXPERT_ROWS = 32
-DECOMP_RECIPE = "1214-decomp-counted-llama-collector-unweighted-down-v1"
-
 
 def audited_row_count(args, keep, imatrix):
-    worker = (
-        Path(__file__).resolve().parents[2] / "reference/deepseek_v4_1_flash/extras_audit_1214.py"
-    )
+    verifier = "max_audit_1214.py" if args.profile == DECOMP.name else "extras_audit_1214.py"
+    worker = Path(__file__).resolve().parents[2] / "reference/deepseek_v4_1_flash" / verifier
     authority = Path(__file__).resolve().parents[4] / "deepseek-1214-measure"
     return int(
         subprocess.check_output(
@@ -71,7 +73,7 @@ def audited_row_count(args, keep, imatrix):
     )
 
 
-def routed_importance(tensors, name, columns, keep, extras):
+def routed_importance(tensors, name, columns, keep, extras, *, prior_rows=0):
     """GGUF collector row order is the receipt's selected source IDs, not cal1 order."""
     sums, counts = (tensors[name + suffix] for suffix in (".in_sum2", ".counts"))
     if (
@@ -84,6 +86,21 @@ def routed_importance(tensors, name, columns, keep, extras):
     slots = {source: row for row, source in enumerate(keep)}
     take = [slots[e] for e in extras]
     square, n = sums.data[take], counts.data[take]
+    if prior_rows:
+        full_square, full_n = sums.data, counts.data
+        if (
+            not np.isfinite(full_square).all()
+            or not np.isfinite(full_n).all()
+            or (full_square < 0).any()
+            or (full_n < 0).any()
+            or np.any((full_n == 0) & full_square.any(axis=1))
+            or full_n.sum(dtype=np.float64) == 0
+        ):
+            raise ValueError(f"{name}: invalid layer prior statistics")
+        mean = full_square.sum(axis=0, dtype=np.float64) / full_n.sum(dtype=np.float64)
+        if not mean.any():
+            raise ValueError(f"{name}: zero layer prior")
+        return (square + prior_rows * mean).astype(np.float32), n + prior_rows
     if (
         not np.isfinite(square).all()
         or not np.isfinite(n).all()
@@ -106,7 +123,9 @@ def select_imatrix(reader, layer, keep, extras, path, recipe):
     support = None
     for name, (_, dims) in layer_spec(layer, len(extras), False).items():
         if name.endswith("_exps.weight"):
-            square, counts = routed_importance(tensors, name, dims[0], keep, extras)
+            square, counts = routed_importance(
+                tensors, name, dims[0], keep, extras, prior_rows=128 if recipe == MAX_RECIPE else 0
+            )
             full_counts = tensors[name + ".counts"].data
             if (
                 not np.isfinite(full_counts).all()
@@ -170,6 +189,35 @@ def layer_payloads(path, layer, count, gate_up_spec, down_spec):
     return gate_up(), down()
 
 
+def source_mxfp4(source, layer, expert, matrix):
+    """Lossless layout change of the checkpoint E2M1 codes and E8M0 words."""
+    n, k = (HIDDEN, INTERMEDIATE) if matrix == "w2" else (INTERMEDIATE, HIDDEN)
+    stem = f"layers.{layer}.ffn.experts.{expert}.{matrix}"
+    arrays = []
+    for part, dtype, columns in (("weight", "I8", k // 2), ("scale", "F8_E8M0", k // 32)):
+        name = stem + "." + part
+        descriptor = source.descriptor(name)
+        if descriptor.dtype != dtype or tuple(descriptor.shape) != (n, columns):
+            raise ValueError(f"{name}: invalid native MXFP4 plane")
+        arrays.append(source.raw(name).view(np.uint8).reshape(n, columns))
+    return mxfp4_e2m1_segments(*arrays)
+
+
+def native_payloads(source, layer, ids):
+    def gate_up():
+        for e in ids:
+            gate, up = (source_mxfp4(source, layer, e, p) for p in ("w1", "w3"))
+            yield memoryview(gate_up_lane_plane(gate, up, "MXFP4_E2M1"))
+
+    def down():
+        for e in ids:
+            yield memoryview(
+                encode_iq_lane_tiles_plane(source_mxfp4(source, layer, e, "w2"), "MXFP4_E2M1")
+            )
+
+    return gate_up(), down()
+
+
 def base_specs(artifact):
     companion = (
         [entry.spec for entry in dspark_inventory()]
@@ -185,48 +233,20 @@ def chunks(payload):
         yield payload[start : start + (16 << 20)].tobytes()
 
 
-def decomp_row_count(args, keep, imatrix):
-    # The calibration producer binds the actual shard inventory and the ordered keep used
-    # for collection. The imatrix itself labels rows only by local ordinal.
-    receipt = json.loads(args.imatrix_receipt.read_text())
-    index_path = args.source / "model.safetensors.index.json"
-    shards = sorted(set(json.loads(index_path.read_text())["weight_map"].values()))
-    expected = {
-        "checkpoint": "1214",
-        "recipe": DECOMP_RECIPE,
-        "index_sha256": digest(index_path),
-        "shards": {name: shard_identity(args.source / name) for name in shards},
-        "imatrix_sha256": digest(imatrix),
-        "kept_experts": keep,
-    }
-    rows = receipt.pop("counted_rows", None)
-    if type(rows) is not int or rows <= 0 or receipt != expected:
-        raise ValueError("decomp imatrix receipt does not bind the source, keep, recipe and stats")
-    return rows
-
-
-def shard_identity(path):
-    stat = path.stat()
-    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
-
-
 def pack(args):
     if args.out.exists():
         raise FileExistsError(args.out)
     profile = next(p for p in PROFILES if p.name == args.profile)
+    if control := getattr(args, "iq2_control", None):
+        control.mkdir(mode=0o700)
     keep = read_keep(args.keep, profile)
     with tempfile.TemporaryDirectory(prefix=f"1214-{profile.name}-", dir=args.out.parent) as tmp:
         work = Path(tmp)
         # Verify the private snapshot the quantizer will use, not a caller-owned pathname.
         imatrix = work / "sealed-imatrix.gguf"
-        if profile == CODE:
-            shutil.copyfile(args.collection / IMATRIX, imatrix)
-            recipe = RECIPE
-            counted_rows = audited_row_count(args, keep, imatrix)
-        else:
-            shutil.copyfile(args.imatrix, imatrix)
-            recipe = DECOMP_RECIPE
-            counted_rows = decomp_row_count(args, keep, imatrix)
+        shutil.copyfile(args.collection / IMATRIX, imatrix)
+        recipe = RECIPE if profile == CODE else MAX_RECIPE
+        counted_rows = audited_row_count(args, keep, imatrix)
         reader = gguf.GGUFReader(imatrix)
         if (
             reader.fields["general.architecture"].contents() != "imatrix"
@@ -260,24 +280,29 @@ def assemble(args, base, native, reader, keep, output, profile, recipe):
     if profile == DECOMP:
         new.append(TensorSpec(DECOMP_MIRROR_FLOOR, (2,), "I32", CONTIGUOUS))
     selections = []
+    native_keep = read_native_keep(getattr(args, "native_keep", None))
     for layer, ids in enumerate(keep):
         extra, rows = directory_rows(core[layer], ids)
-        layer_specs = profile_specs(layer, profile, len(ids))
+        native_ids = native_keep[layer]
+        if not set(native_ids) <= set(ids):
+            raise ValueError(f"layer {layer}: source MXFP4 IDs are not selected")
+        iq = sorted(set(extra) - set(native_ids))
+        layer_specs = profile_specs(layer, profile, len(ids), len(native_ids), len(extra) - len(iq))
         if any(spec.name in existing_names for spec in layer_specs):
             raise ValueError(f"base already contains the {profile.name} profile")
         new.extend(layer_specs)
         importance = None
-        if extra:
+        if iq:
             importance = work / f"importance-{layer}.gguf"
-            select_imatrix(reader, layer, ids, extra, importance, recipe)
-        selections.append((extra, rows, layer_specs, importance))
+            select_imatrix(reader, layer, ids, iq, importance, recipe)
+        selections.append((extra, iq, native_ids, rows, layer_specs, importance))
     with ArtifactWriter(output, base.identity, existing + new) as writer:
         for spec in existing:
             with base.payload(spec.name) as payload:
                 writer.write(spec.name, chunks(payload))
         if profile == DECOMP:
             writer.write(DECOMP_MIRROR_FLOOR, args.hot_mirror_min_bytes.to_bytes(8, "little"))
-        for layer, (ids, (extra, rows, layer_specs, importance)) in enumerate(
+        for layer, (ids, (extra, iq, native_ids, rows, layer_specs, importance)) in enumerate(
             zip(keep, selections, strict=True)
         ):
             if extra:
@@ -302,7 +327,7 @@ def assemble(args, base, native, reader, keep, output, profile, recipe):
                     args,
                     native,
                     layer,
-                    extra,
+                    iq,
                     work,
                     False,
                     work / "metadata.gguf",
@@ -310,11 +335,35 @@ def assemble(args, base, native, reader, keep, output, profile, recipe):
                     routed_only=True,
                 )
                 importance.unlink()
+                iq_specs = specs[3:5]
                 for spec, planes in zip(
-                    specs[3:], layer_payloads(part, layer, len(extra), *specs[3:]), strict=True
+                    iq_specs, layer_payloads(part, layer, len(iq), *iq_specs), strict=True
                 ):
                     writer.write(spec.name, planes)
                 part.unlink()
+            if native_ids:
+                if control := getattr(args, "iq2_control", None):
+                    comparison = work / f"control-{layer}.gguf"
+                    select_imatrix(reader, layer, ids, native_ids, comparison, recipe)
+                    convert_layer(
+                        args,
+                        native,
+                        layer,
+                        native_ids,
+                        control,
+                        False,
+                        work / "metadata.gguf",
+                        imatrix=comparison,
+                        routed_only=True,
+                        routed_codec="IQ2_XS",
+                    )
+                    comparison.unlink()
+                native_spec, *planes = specs[-3:]
+                writer.write(native_spec.name, np.asarray(native_ids, dtype="<i4").tobytes())
+                for spec, payload in zip(
+                    planes, native_payloads(native, layer, native_ids), strict=True
+                ):
+                    writer.write(spec.name, payload)
 
 
 def main():
@@ -322,23 +371,25 @@ def main():
     for option in ("base", "source", "keep", "out"):
         parser.add_argument("--" + option, required=True, type=Path)
     parser.add_argument("--profile", choices=[p.name for p in PROFILES], default=CODE.name)
-    for option in ("collection", "manifest", "audit-receipt", "imatrix", "imatrix-receipt"):
-        parser.add_argument("--" + option, type=Path)
+    for option in ("collection", "manifest", "audit-receipt"):
+        parser.add_argument("--" + option, required=True, type=Path)
     parser.add_argument("--hot-mirror-min-bytes", type=int)
+    parser.add_argument("--native-keep", type=Path, help="40-row selected source MXFP4 overlay")
+    parser.add_argument(
+        "--iq2-control", type=Path, help="diagnostic-only IQ2_XS copies of the overlay"
+    )
     parser.add_argument("--quantizer", type=Path, default=LLAMA / "build-cpu/bin/llama-quantize")
     parser.add_argument("--threads", type=int, choices=range(1, 17), default=8)
     args = parser.parse_args()
-    code_inputs = (args.collection, args.manifest, args.audit_receipt)
-    decomp_inputs = (args.imatrix, args.imatrix_receipt, args.hot_mirror_min_bytes)
     if args.profile == CODE.name:
-        if not all(code_inputs) or any(value is not None for value in decomp_inputs):
-            parser.error("code requires --collection, --manifest and --audit-receipt only")
-    elif (
-        any(code_inputs)
-        or any(value is None for value in decomp_inputs)
-        or not 0 <= args.hot_mirror_min_bytes < 1 << 63
-    ):
-        parser.error("decomp requires --imatrix, --imatrix-receipt and --hot-mirror-min-bytes")
+        if (
+            args.hot_mirror_min_bytes is not None
+            or args.native_keep is not None
+            or args.iq2_control
+        ):
+            parser.error("code does not select a Hot mirror floor or native overlay")
+    elif args.hot_mirror_min_bytes is None or not 0 <= args.hot_mirror_min_bytes < 1 << 63:
+        parser.error("decomp requires an explicit nonnegative --hot-mirror-min-bytes")
     pack(args)
 
 

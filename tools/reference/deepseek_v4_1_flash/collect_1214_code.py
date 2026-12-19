@@ -34,7 +34,7 @@ def run_watchdog(directory, worker):
     )
 
 
-def prepare(root, args):
+def prepare(root, args, *, worker_name="calibrate_1214_code.py"):
     """Create a fresh private collection directory and return the watchdog and worker inputs."""
     run = gate.private_path(root, args.out).resolve()
     run.mkdir(mode=0o700)
@@ -42,7 +42,7 @@ def prepare(root, args):
     watchdog.mkdir(mode=0o700)
     worker = [
         sys.executable,
-        str(Path(__file__).resolve().with_name("calibrate_1214_code.py")),
+        str(Path(__file__).resolve().with_name(worker_name)),
         "--source",
         str(args.source),
         "--keep",
@@ -57,7 +57,7 @@ def prepare(root, args):
     return watchdog, worker
 
 
-def seal(root, run):
+def seal(root, run, *, consumer=CONSUMER):
     """Seal only a successful worker and its report from the measurement watchdog."""
     run = gate.private_path(root, run).resolve()
     bindings, receipt = completed_run(run, run / IMATRIX)
@@ -73,7 +73,7 @@ def seal(root, run):
         {
             "version": gate.VERSION,
             "invocation": gate.invocation(
-                CONSUMER, receipt["source"], receipt["manifest"], {"output": str(run)}, {}
+                consumer, receipt["source"], receipt["manifest"], {"output": str(run)}, {}
             ),
             "summary": {"passed": 1},
             "outputs": outputs,

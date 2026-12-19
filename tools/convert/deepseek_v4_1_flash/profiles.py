@@ -125,7 +125,7 @@ def router_stride(width):
     return CODE.max_width if width <= CODE.max_width else DECOMP.max_width
 
 
-def profile_specs(layer, profile, width):
+def profile_specs(layer, profile, width, native_count=0, native_extras=0):
     p = layer_prefix(layer)
     router = p + f"router/{profile.name}/"
     extra_path = p + profile.extra_path
@@ -136,24 +136,27 @@ def profile_specs(layer, profile, width):
         TensorSpec(router + "gate", (stride, HIDDEN), "BF16", CONTIGUOUS),
         TensorSpec(router + "bias", (stride,), "FP32", CONTIGUOUS),
     )
-    if not extra:
-        return routers
-    return (
-        TensorSpec(extra_path + "source_ids", (extra,), "I32", CONTIGUOUS),
-        *routers,
-        TensorSpec(
-            extra_path + "gate_up",
-            (extra, 2 * INTERMEDIATE, HIDDEN),
-            "GGML_" + gate_up_codec(layer),
-            "iq-lane-tiles-v1",
-        ),
-        TensorSpec(
-            extra_path + "down",
-            (extra, HIDDEN, INTERMEDIATE),
-            "GGML_" + down_codec(layer),
-            "iq-lane-tiles-v1",
-        ),
-    )
+    specs = (TensorSpec(extra_path + "source_ids", (extra,), "I32", CONTIGUOUS),) if extra else ()
+    specs += routers
+
+    def planes(prefix, count, gate_up, down):
+        return (
+            TensorSpec(
+                prefix + "gate_up", (count, 2 * INTERMEDIATE, HIDDEN), gate_up, "iq-lane-tiles-v1"
+            ),
+            TensorSpec(prefix + "down", (count, HIDDEN, INTERMEDIATE), down, "iq-lane-tiles-v1"),
+        )
+
+    iq_count = extra - native_extras
+    if iq_count:
+        specs += planes(
+            extra_path, iq_count, "GGML_" + gate_up_codec(layer), "GGML_" + down_codec(layer)
+        )
+    if native_count:
+        native_path = extra_path + "native/"
+        specs += (TensorSpec(native_path + "source_ids", (native_count,), "I32", CONTIGUOUS),)
+        specs += planes(native_path, native_count, "MXFP4_E2M1", "MXFP4_E2M1")
+    return specs
 
 
 def object_spec(obj):
@@ -212,6 +215,35 @@ def validate_profile_directory(artifact: Artifact) -> set[TensorSpec]:
     return extension_specs
 
 
+def read_native_keep(path):
+    """Optional source-precision IDs, not an expanded router keep and not a cal1 directory."""
+    table = json.loads(path.read_text()) if path else [[] for _ in range(LAYERS)]
+    if not isinstance(table, list) or len(table) != LAYERS:
+        raise ValueError("native keep must be a 40-row numeric table")
+    for row in table:
+        if (
+            not isinstance(row, list)
+            or any(type(e) is not int or not 0 <= e < 384 for e in row)
+            or row != sorted(set(row))
+        ):
+            raise ValueError("invalid sorted unique native source IDs")
+    return table
+
+
+def native_ids(artifact, layer, profile):
+    if profile != DECOMP:
+        return []
+    name = layer_prefix(layer) + profile.extra_path + "native/source_ids"
+    try:
+        raw = artifact.payload(name)
+    except KeyError:
+        return []
+    ids = np.frombuffer(bytes(raw), "<i4").tolist()
+    if not ids or ids != sorted(set(ids)):
+        raise ValueError(f"{name}: expected nonempty, sorted distinct IDs")
+    return ids
+
+
 def validate_profile(artifact, objects, profile, core):
     bound = set()
     if profile == DECOMP:
@@ -232,15 +264,18 @@ def validate_profile(artifact, objects, profile, core):
         ):
             raise ValueError(f"{rows_name}: missing or invalid profile width")
         width = obj.shape[0]
-        specs = profile_specs(layer, profile, width)
+        native = native_ids(artifact, layer, profile)
+        rows = np.frombuffer(bytes(artifact.payload(rows_name)), "<i4").reshape(-1, 3)
+        extra, expected = directory_rows(keep, rows[:, 0].tolist())
+        if not set(native) <= set(rows[:, 0]):
+            raise ValueError(f"{rows_name}: source MXFP4 IDs must be active")
+        specs = profile_specs(layer, profile, width, len(native), len(set(native) & set(extra)))
         for spec in specs:
             checked_spec(objects, spec)
         bound.update(specs)
         has_extra = width > EXPERTS
         ids = np.frombuffer(bytes(artifact.payload(specs[0].name)), "<i4") if has_extra else []
-        rows_spec, gate, bias = specs[int(has_extra) : int(has_extra) + 3]
-        rows = np.frombuffer(bytes(artifact.payload(rows_spec.name)), "<i4").reshape(-1, 3)
-        extra, expected = directory_rows(keep, rows[:, 0].tolist())
+        _, gate, bias = specs[int(has_extra) : int(has_extra) + 3]
         if not np.array_equal(ids, extra) or not np.array_equal(rows, expected):
             raise ValueError(f"layer {layer}: inconsistent physical slots and router rows")
         ordered.append(rows[:, 0])

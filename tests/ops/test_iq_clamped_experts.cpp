@@ -137,12 +137,15 @@ struct Bank {
     IqExpertRouting routing = IqExpertRouting::Target;
     int experts             = 0;
     std::vector<int> map;
+    std::vector<std::uint32_t> native;
     std::vector<std::vector<float>> gate, up, down; // [kDistinct] row-major decoded matrices
     std::unique_ptr<DeviceBuffer> records;
     std::unique_ptr<MappedHostBuffer> host_records;
     std::unique_ptr<DeviceBuffer> table;      // device-resident records
     std::unique_ptr<DeviceBuffer> host_table; // the same records in mapped host memory
 };
+
+constexpr IqExpertCodecPair kDsparkPair{IqExpertCodec::Mxfp4, IqExpertCodec::Mxfp4};
 
 using ExpertSource =
     std::function<void(int d, test::iq_record::Expert& expert, std::vector<std::uint8_t>& record)>;
@@ -156,7 +159,7 @@ ExpertSource random_experts(IqExpertCodecPair pair, std::uint64_t seed) {
 }
 
 Bank make_bank(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t seed,
-               const ExpertSource& source, int width = 0) {
+               const ExpertSource& source, int width = 0, int native_records = 0) {
     Bank bank;
     bank.pair              = pair;
     bank.routing           = routing;
@@ -166,9 +169,12 @@ Bank make_bank(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t se
     bank.gate.resize(kDistinct);
     bank.up.resize(kDistinct);
     bank.down.resize(kDistinct);
-    const auto record_bytes  = static_cast<std::size_t>(ops::iq_expert_record_bytes(pair));
-    const std::size_t stride = (record_bytes + ops::kIqRecordAlignment - 1) /
-                               ops::kIqRecordAlignment * ops::kIqRecordAlignment;
+    const auto record_bytes = static_cast<std::size_t>(ops::iq_expert_record_bytes(pair));
+    const auto native_bytes = static_cast<std::size_t>(ops::iq_expert_record_bytes(kDsparkPair));
+    const auto max_bytes =
+        native_records == 0 ? record_bytes : std::max(record_bytes, native_bytes);
+    const std::size_t stride = (max_bytes + ops::kIqRecordAlignment - 1) / ops::kIqRecordAlignment *
+                               ops::kIqRecordAlignment;
     bank.records             = std::make_unique<DeviceBuffer>(stride * kDistinct);
     bank.host_records        = std::make_unique<MappedHostBuffer>(stride * kDistinct);
     std::vector<std::vector<std::uint8_t>> packed(kDistinct);
@@ -179,8 +185,12 @@ Bank make_bank(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t se
         workers.emplace_back([&, d] {
             try {
                 test::iq_record::Expert expert;
-                source(d, expert, packed[d]);
-                if (packed[d].size() != record_bytes) {
+                if (d < native_records) {
+                    random_experts(kDsparkPair, seed)(d, expert, packed[d]);
+                } else {
+                    source(d, expert, packed[d]);
+                }
+                if (packed[d].size() != (d < native_records ? native_bytes : record_bytes)) {
                     throw std::runtime_error("expert record size");
                 }
                 bank.gate[d] = test::iq_record::dequantize(expert.gate);
@@ -194,9 +204,9 @@ Bank make_bank(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t se
         if (e) { std::rethrow_exception(e); }
     }
     for (int d = 0; d < kDistinct; ++d) {
-        bank.records->copy_from_host(packed[d].data(), record_bytes, stride * d);
+        bank.records->copy_from_host(packed[d].data(), packed[d].size(), stride * d);
         std::memcpy(static_cast<std::uint8_t*>(bank.host_records->data()) + stride * d,
-                    packed[d].data(), record_bytes);
+                    packed[d].data(), packed[d].size());
     }
     std::mt19937_64 rng(seed);
     std::vector<int> ids(expert_count);
@@ -204,6 +214,13 @@ Bank make_bank(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t se
     std::shuffle(ids.begin(), ids.end(), rng);
     for (int e = 256; e < expert_count; ++e) {
         if (ids[e] == ids[e - 256]) { ids[e] = (ids[e] + 1) % kDistinct; }
+    }
+    if (native_records != 0) {
+        ids.back() = 0;
+        bank.native.resize(ops::kIqExpertMaskWords);
+        for (int e = 0; e < expert_count; ++e) {
+            if (ids[e] < native_records) { bank.native[e / 32] |= std::uint32_t{1} << (e % 32); }
+        }
     }
     std::vector<std::uint64_t> table(expert_count);
     std::vector<std::uint64_t> host_table(expert_count);
@@ -382,8 +399,15 @@ std::vector<float> run(const Bank& bank, const Call& call, const DeviceBuffer* r
     if (records == nullptr) {
         records = call.host_records ? bank.host_table.get() : bank.table.get();
     }
+    Tensor native;
+    if (!bank.native.empty()) {
+        native = operands.alloc(DType::I32, {ops::kIqExpertMaskWords});
+        cuda_check(cudaMemcpy(native.data, bank.native.data(),
+                              bank.native.size() * sizeof(std::uint32_t), cudaMemcpyHostToDevice),
+                   "source MXFP4 mask");
+    }
     const ops::IqExpertTable table{Tensor(records->p, DType::I64, {expert_count}), bank.pair,
-                                   bank.routing};
+                                   bank.routing, native};
     WorkspaceArena workspace(ops::iq_clamped_experts_workspace_capacity_bytes(bank.routing, n));
     ops::iq_clamped_experts(x, ids, weights, table, call.local.empty() ? nullptr : &local, y,
                             workspace, nullptr);
@@ -655,6 +679,33 @@ std::vector<int> uniform_experts(std::mt19937_64& rng, int experts, int routes) 
 }
 
 // The full sweep of one codec pair at `routing`. `extents` are the router-like call widths.
+void run_mixed(Totals& totals) {
+    constexpr IqExpertCodecPair pair{IqExpertCodec::Iq1M, IqExpertCodec::Iq1M};
+    constexpr int width          = ops::kIqExpertsPerLayer;
+    constexpr std::uint64_t seed = 1214;
+    const auto bank =
+        make_bank(pair, IqExpertRouting::Target, seed, random_experts(pair, seed), width, 2);
+    std::mt19937_64 rng(seed);
+    for (const int n : {1, 48, 49}) {
+        Call call;
+        call.tokens = n;
+        fill_activations(call, rng);
+        auto remote = 0;
+        while ((bank.native[remote / 32] & (1U << (remote % 32))) != 0) { ++remote; }
+        std::vector<int> routes{width - 1, remote};
+        for (int e = remote + 1; routes.size() < ops::kIqExpertRoutesPerToken; ++e) {
+            if ((bank.native[e / 32] & (1U << (e % 32))) == 0) { routes.push_back(e); }
+        }
+        fill_uniform_routes(call, rng, routes);
+        call.local.assign(ops::kIqExpertMaskWords, ~std::uint32_t{0});
+        call.local[remote / 32] &= ~(1U << (remote % 32));
+        const auto y = run(bank, call);
+        Verdict v;
+        check_numeric(bank, call, y, sample_tokens(n, 3), v);
+        report(totals, "mixed native MXFP4 and IQ1_M T=" + std::to_string(n), v);
+    }
+}
+
 void run_pair(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t seed,
               const std::vector<int>& extents, const std::vector<int>& per_expert, Totals& totals) {
     const std::string pair_name =
@@ -918,8 +969,6 @@ constexpr std::array<IqExpertCodecPair, 8> kPairs = {{
 }};
 
 // The DSpark records.
-constexpr IqExpertCodecPair kDsparkPair{IqExpertCodec::Mxfp4, IqExpertCodec::Mxfp4};
-
 } // namespace
 
 int main(int argc, char** argv) {
@@ -955,6 +1004,7 @@ int main(int argc, char** argv) {
                 }
             }
         } else if (test::sanitizer_scope(argc, argv)) {
+            run_mixed(totals);
             // Every codec in both projections, each kernel route once.
             const std::array<std::pair<IqExpertCodecPair, IqExpertRouting>, 4> pairs = {{
                 {{IqExpertCodec::Iq1M, IqExpertCodec::Iq2Xxs}, IqExpertRouting::Target},
@@ -986,6 +1036,7 @@ int main(int argc, char** argv) {
             run_special({IqExpertCodec::Iq2Xs, IqExpertCodec::Iq1M}, IqExpertRouting::Target, seed,
                         totals, SpecialScope::Sanitizer);
         } else {
+            run_mixed(totals);
             const std::vector<int> full     = {1,  2,  3,  4,  5,   6,   8,   12,  16,   24,  36,
                                                48, 49, 64, 96, 128, 129, 200, 512, 1000, 4096};
             const std::vector<int> brief    = {1, 4, 8, 48, 49, 4096};

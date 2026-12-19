@@ -358,15 +358,18 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
         pair_model ? Workspace::Pair : (flex ? Workspace::PrimaryMirrors : Workspace::Fixed);
     // Each expert address slice starts on a 16-byte boundary, including the companion.
     std::size_t table_slots = options_.dspark ? kDsparkStages * kDsparkExperts : 0;
+    bool native_records     = false;
     for (const auto& layer : model.expert_records().active) {
         table_slots += (layer.records.size() + 1) / 2 * 2;
+        native_records |=
+            std::ranges::any_of(layer.records, [](const auto& r) { return r.native_slot >= 0; });
     }
     const std::uint64_t other =
         Forward::workspace_bytes(model.view(), *state_, options_.prefill_chunk, head_columns,
                                  capture, workspace, options_.prefill_mode,
                                  options_.measure_prefill_phases && helpers != nullptr) +
         dspark_bytes + options_.device_reserve_bytes + table_slots * sizeof(std::uint64_t) +
-        sizeof(ExpertOwnership::Masks) +
+        sizeof(ExpertOwnership::Masks) + (native_records ? sizeof(ExpertOwnership::Masks) : 0) +
         (counted && model.expert_records().expanded() ? (kLayers + 1) * sizeof(std::int32_t) : 0) +
         (pair_model ? kMaxExpertHelpers * sizeof(ExpertOwnership::Masks) : 0) +
         (pair_model || flex ? sizeof(ExpertOwnership::Eligibility) : 0);

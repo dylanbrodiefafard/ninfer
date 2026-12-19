@@ -35,6 +35,9 @@ inline constexpr std::int32_t kIqExpertMaskWords = iq_expert_mask_words(IqExpert
  *   codecs   the codec pair: GGUF IQ codecs for Target routing, {Mxfp4, Mxfp4} for Dspark;
  *            passed by value, so a captured CUDA Graph keeps it.
  *   routing  the grouping geometry: Target (320-row capacity, 6 routes) or DSpark (64, 3).
+ *   native   optional Target-only I32 [10] bitset for source MXFP4 records. These records
+ *            must all be locally executable, even when local_experts was built by a helper split.
+ *            The IQ pair applies to the unmarked slots. Both groups merge in original slot order.
  *
  * Table and records are read on the device when the call executes and must not change until it
  * completes.
@@ -43,6 +46,7 @@ struct IqExpertTable {
     Tensor records;
     IqExpertCodecPair codecs;
     IqExpertRouting routing = IqExpertRouting::Target;
+    Tensor native           = {};
 };
 
 /**

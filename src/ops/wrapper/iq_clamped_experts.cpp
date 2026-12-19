@@ -127,6 +127,12 @@ void iq_clamped_experts(const I8G32Activation& x, const Tensor& expert_ids,
          {&x.codes, &x.group_params, &expert_ids, &route_weights, &experts.records}) {
         require(!overlaps(y, *input), "y must be disjoint from every input");
     }
+    if (experts.native.data != nullptr) {
+        require(routing == IqExpertRouting::Target, "native override is Target-only");
+        require_tensor(experts.native, DType::I32, kIqExpertMaskWords, 1,
+                       "native expert mask must be aligned contiguous I32 [10]");
+        require(!overlaps(y, experts.native), "y must be disjoint from the native mask");
+    }
     if (local_experts != nullptr) {
         require_tensor(*local_experts, DType::I32, iq_expert_mask_words(routing), 1,
                        "local_experts must be aligned contiguous I32 [E / 32]");
@@ -163,6 +169,7 @@ void iq_clamped_experts(const I8G32Activation& x, const Tensor& expert_ids,
     operands.codecs        = experts.codecs;
     operands.local_experts =
         local_experts != nullptr ? static_cast<const std::uint32_t*>(local_experts->data) : nullptr;
+    operands.native = static_cast<const std::uint32_t*>(experts.native.data);
     operands.y      = static_cast<float*>(y.data);
     operands.tokens = tokens;
     operands.width  = width;

@@ -1,5 +1,8 @@
 # DeepSeek 1214 stage-one overnight qualification
 
+Historical code-profile campaign. Do not queue its pack or qualification for the protected
+max profile; use the verdict chain in [MAXPROFILE.md](MAXPROFILE.md).
+
 **Calibration privacy.** Use the measurement authority's existing audited v4 fit receipt for
 steps 1 and 2. The stock collector, watchdog, packer and audit verifiers may process private
 files in place, including hashing, tokenizing and verifying them. Transcript text must never

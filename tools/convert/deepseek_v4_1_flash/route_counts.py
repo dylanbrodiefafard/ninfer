@@ -15,6 +15,8 @@ Use one input kind; token counts and distinct served-round lookups are not mixed
 - `--calibration DIR --kept-experts PATH`: 1214 teacher-forced pruned counts at every
   position (one column per position), joined by source expert ID to the packed keep order.
   There is no served-round deduplication or recency weighting.
+- `--full-1214 DIR`: sealed v4 full-model teacher-forced counts, indexed by source ID.
+  The expanded planner restricts this prior to its selected router rows.
 
 The header holds count[layer][expert]. The counts are placement policy only, not model weights.
 
@@ -179,6 +181,42 @@ def read_calibration(directory: Path, keep_path: Path) -> tuple[list[int], list[
     return counts, kept, sources
 
 
+def read_full_1214(directory: Path) -> tuple[list[int], list[str]]:
+    summary = (directory / "summary.json").resolve(strict=True)
+    raw = summary.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    seal = json.loads((directory / "manifest-audit-result.json").read_bytes())
+    data = json.loads(raw)
+    if (
+        not (directory / "gate-passed").is_file()
+        or seal["summary"]["passed"] != 1
+        or seal["bindings"].get(str(summary)) != digest
+        or data["status"] != "complete"
+        or data["variants"] != ["full"]
+    ):
+        raise ValueError("expected sealed 1214 full-model routing counts")
+    counts = [0] * (LAYERS * SOURCE_EXPERTS)
+    rows = 0
+    for group in data["routing_mass"].values():
+        matrix = group["counts_by_source_expert"]
+        n = group["positions"]
+        if type(n) is not int or n < 0 or len(matrix) != LAYERS:
+            raise ValueError("invalid full routing group")
+        for layer, row in enumerate(matrix):
+            if (
+                len(row) != SOURCE_EXPERTS
+                or any(type(x) is not int or not 0 <= x <= n for x in row)
+                or sum(row) != n * TOPK
+            ):
+                raise ValueError("expected six full-model routes per counted row")
+            for expert, x in enumerate(row):
+                counts[layer * SOURCE_EXPERTS + expert] += x
+        rows += n
+    if rows != 983_091:
+        raise ValueError("expected the audited v4 fit population")
+    return counts, [f"// Audited v4 full/summary.json, {rows} rows, SHA-256:", f"// {digest}"]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--dump", type=Path, action="append", default=[])
@@ -186,10 +224,11 @@ def main() -> None:
     parser.add_argument("--profile-half-life-hours", type=float, default=24)
     parser.add_argument("--calibration", type=Path)
     parser.add_argument("--kept-experts", type=Path)
+    parser.add_argument("--full-1214", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if sum(map(bool, (args.dump, args.profile, args.calibration))) != 1:
-        parser.error("give one of --dump, --profile or --calibration")
+    if sum(map(bool, (args.dump, args.profile, args.calibration, args.full_1214))) != 1:
+        parser.error("give one of --dump, --profile, --calibration or --full-1214")
     if bool(args.calibration) != bool(args.kept_experts):
         parser.error("--calibration and --kept-experts must be given together")
 
@@ -211,6 +250,11 @@ def main() -> None:
             counts, kept, sources = read_calibration(args.calibration, args.kept_experts)
         except (ValueError, OSError, KeyError, TypeError) as error:
             parser.error(str(error))
+    if args.full_1214:
+        try:
+            counts, sources = read_full_1214(args.full_1214)
+        except (ValueError, OSError, KeyError, TypeError) as error:
+            parser.error(str(error))
     recipe = " ".join(
         ["python3 -I tools/convert/deepseek_v4_1_flash/route_counts.py"]
         + [f"--dump {shlex.quote(str(d))}" for d in args.dump]
@@ -224,6 +268,7 @@ def main() -> None:
             if args.calibration
             else []
         )
+        + (["--full-1214 <audited-v4-full-dir>"] if args.full_1214 else [])
         + [f"--output {shlex.quote(str(args.output))}"]
     )
     description = (
@@ -239,6 +284,8 @@ def main() -> None:
             "// tools/convert/deepseek_v4_1_flash/route_counts.py.",
         ]
     )
+    if args.full_1214:
+        description = ["// Full 1214 teacher-forced route counts by layer and native source ID."]
     lines = [
         "#pragma once",
         "",
@@ -254,7 +301,12 @@ def main() -> None:
             line = "//"
         line += " " + word
     lines.append(line)
-    name = "kExpertRouteCounts1214" if kept else "kExpertRouteCounts"
+    name = (
+        "kFullRouteCounts1214"
+        if args.full_1214
+        else ("kExpertRouteCounts1214" if kept else "kExpertRouteCounts")
+    )
+    width = SOURCE_EXPERTS if args.full_1214 else EXPERTS
     lines += [
         "",
         "#include <array>",
@@ -262,7 +314,7 @@ def main() -> None:
         "",
         "namespace ninfer::targets::deepseek_v4_1_flash {",
         "",
-        f"inline constexpr std::array<std::uint64_t, {LAYERS} * {EXPERTS}> {name} = {{",
+        f"inline constexpr std::array<std::uint64_t, {LAYERS} * {width}> {name} = {{",
     ]
     flat = [f"{int(v)}ULL," for v in counts]
     for i in range(0, len(flat), 8):

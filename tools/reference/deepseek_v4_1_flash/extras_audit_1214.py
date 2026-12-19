@@ -11,6 +11,8 @@ from pathlib import Path
 import numpy as np
 
 RECIPE = "1214-v4-code-counted-llama-collector-unweighted-down-v1"
+MAX_RECIPE = "1214-v4-max-counted-with-turn-control-unweighted-down-v1"
+MIN_EXPERT_ROWS = 32
 KEEP_DIGEST = "a555b610fff6ff33c4774db47aea2eeecd49eb2a8a6e5e634ad68b5ba37bf081"
 PRIVATE_ROOT = Path.home() / "ai/deepseek-1214-calib/private"
 CONSUMER = "code-extras"
@@ -99,21 +101,32 @@ def completed_run(run, imatrix):
     return bindings, receipt
 
 
-def verify_collection(root, audit, source, manifest, keep, run, imatrix):
+def verify_collection(
+    root,
+    audit,
+    source,
+    manifest,
+    keep,
+    run,
+    imatrix,
+    *,
+    inputs_for=validated_inputs,
+    consumer=CONSUMER,
+):
     from tools.reference.deepseek_v4_1_flash import manifest_audit_1214 as gate
 
     run = gate.private_path(root, run).resolve(strict=True)
     outputs = [run / name for name in (PASSED, WATCHDOG_REPORT, WORKER_RECEIPT, IMATRIX)]
-    seal = gate.result_receipt(root, run / SEAL, CONSUMER, run, outputs)
+    seal = gate.result_receipt(root, run / SEAL, consumer, run, outputs)
     # Hash the private snapshot in place of the collection path: these are the bytes packed.
     actual, receipt = completed_run(run, imatrix)
     actual[str(run / PASSED)] = gate.digest(run / PASSED)
     if any(seal["bindings"].get(path) != sha for path, sha in actual.items()):
         raise ValueError("extras run output differs from the watchdog seal")
-    inputs = validated_inputs(root, audit, source, manifest, keep)
+    inputs = inputs_for(root, audit, source, manifest, keep)
     if receipt != {**inputs, "imatrix_sha256": actual[str(run / IMATRIX)]}:
         raise ValueError("sealed extras run does not match the audited collection inputs")
-    return inputs["counted_rows"]
+    return inputs.get("imatrix_rows", inputs["counted_rows"])
 
 
 def main():

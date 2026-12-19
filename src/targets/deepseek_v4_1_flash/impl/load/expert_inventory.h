@@ -55,6 +55,7 @@ struct ExpertReference {
     std::int32_t source_id;
     std::int32_t physical_slot; // Core planes first; extra planes start at kExperts.
     std::int32_t router_row;
+    std::int32_t native_slot = -1; // Selected source MXFP4 overlay, if any.
 };
 
 struct LayerExperts {

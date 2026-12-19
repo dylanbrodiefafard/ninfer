@@ -856,6 +856,7 @@ void run_artifact_layer(const artifact::Reader& reader, int layer, Totals& total
 // paths on either side of the Split48 DMA boundary. No padded record pointers are allocated.
 void check_compact_mailbox(Totals& totals) {
     constexpr int kCapacity = static_cast<int>(kExpertMailboxDmaTokens);
+
     struct Packet {
         ExpertWireControl control;
         ExpertWireCancellation cancellation;
@@ -868,10 +869,11 @@ void check_compact_mailbox(Totals& totals) {
         alignas(16) std::array<float, kCapacity * kRoutes> weights;
         alignas(16) std::array<std::uint16_t, kCapacity * kHidden> partial;
     };
+
     static_assert(offsetof(Packet, scales) - offsetof(Packet, codes) == kCapacity * kHidden);
     const HipPinnedBuffer storage(sizeof(Packet));
     auto* const host = std::construct_at(static_cast<Packet*>(storage.data()));
-    void* mapped = nullptr;
+    void* mapped     = nullptr;
     hip_check(hipHostGetDevicePointer(&mapped, host, 0), "map compact mailbox packet");
     auto* const alias = static_cast<Packet*>(mapped);
     // The Mapped import uses an agent-scope handoff in VRAM, not in the host packet.
@@ -882,20 +884,20 @@ void check_compact_mailbox(Totals& totals) {
         zero.synchronize();
     }
     ExpertMailboxView view{};
-    view.control = &alias->control;
-    view.cancellation = &alias->cancellation;
-    view.failure = &alias->failure;
-    view.peer_failure = &alias->peer_failure;
-    view.hip_times = &alias->times;
-    view.slots[0] = {&alias->request, &alias->response, alias->codes.data(), alias->ids.data(),
-                     alias->weights.data(), alias->partial.data(), host->codes.data(),
-                     host->ids.data(), host->weights.data()};
-    view.capacity = kCapacity;
-    view.geometry.layers = 1;
-    view.geometry.routes = kRoutes;
-    view.geometry.scale_bytes = kGroups * sizeof(float);
+    view.control               = &alias->control;
+    view.cancellation          = &alias->cancellation;
+    view.failure               = &alias->failure;
+    view.peer_failure          = &alias->peer_failure;
+    view.hip_times             = &alias->times;
+    view.slots[0]              = {&alias->request,    &alias->response,      alias->codes.data(),
+                                  alias->ids.data(),  alias->weights.data(), alias->partial.data(),
+                                  host->codes.data(), host->ids.data(),      host->weights.data()};
+    view.capacity              = kCapacity;
+    view.geometry.layers       = 1;
+    view.geometry.routes       = kRoutes;
+    view.geometry.scale_bytes  = kGroups * sizeof(float);
     view.geometry.result_bytes = kHidden * sizeof(std::uint16_t);
-    view.ring = ExpertDecodeRing::Primary;
+    view.ring                  = ExpertDecodeRing::Primary;
     constexpr IqExpertCodecPair kPair{IqExpertCodec::Iq2Xxs, IqExpertCodec::Iq1M};
     std::mt19937_64 rng(1214);
     DeviceCall dev(kCapacity);
@@ -904,24 +906,46 @@ void check_compact_mailbox(Totals& totals) {
         const auto seed = static_cast<std::uint64_t>(width);
         const Bank bank = make_bank(kPair, seed, random_experts(kPair, seed), width);
         const ops::IqHelperExpertBank records{bank.table->as<std::uint64_t>(), bank.pair, width};
-        for (const auto& [route, extent] : {
-                 std::pair{ExpertImportRoute::Split48, kCapacity - 1},
-                 std::pair{ExpertImportRoute::Split48, kCapacity},
-                 std::pair{ExpertImportRoute::Mapped, kCapacity - 1},
-                 std::pair{ExpertImportRoute::Mapped, kCapacity}}) {
+
+        struct Cell {
+            ExpertImportRoute route;
+            int extent;
+            int tokens;
+        };
+
+        constexpr std::array cells{
+            Cell{ExpertImportRoute::Split48, kCapacity - 1, 5},
+            Cell{ExpertImportRoute::Split48, kCapacity, 5},
+            Cell{ExpertImportRoute::Mapped, kCapacity - 1, 5},
+            Cell{ExpertImportRoute::Mapped, kCapacity, 5},
+            Cell{ExpertImportRoute::Split48, kCapacity - 1, kCapacity - 1},
+            Cell{ExpertImportRoute::Split48, kCapacity, kCapacity},
+            Cell{ExpertImportRoute::Mapped, kCapacity - 1, kCapacity - 1},
+            Cell{ExpertImportRoute::Mapped, kCapacity, kCapacity},
+        };
+        const auto selected = std::span{cells}.first(width == 320 ? cells.size() : 4);
+        for (const auto& [route, extent, tokens] : selected) {
             view.import_route = route;
             view.import_flags = route == ExpertImportRoute::Mapped
                                     ? static_cast<std::uint64_t*>(import_flag.data())
                                     : nullptr;
             Call call;
-            call.tokens = 5;
+            call.tokens = tokens;
             fill_activations(call, rng);
-            fill_uniform_routes(call, rng, {width - 1, 0, 7, 31, 129, 190});
-            const auto n = static_cast<std::uint32_t>(call.tokens);
-            const auto t = static_cast<std::uint32_t>(extent);
+            if (tokens == extent) {
+                // Exercise the multi-batch scale copy and ensure the final live row reaches
+                // the highest slot rather than passing on data from the small prefix.
+                fill_uniform_routes(call, rng, {191, 0, 7, 31, 129, 190});
+                call.experts[static_cast<std::size_t>(tokens - 1) * kRoutes] = width - 1;
+            } else {
+                fill_uniform_routes(call, rng, {width - 1, 0, 7, 31, 129, 190});
+            }
+            const auto n        = static_cast<std::uint32_t>(call.tokens);
+            const auto t        = static_cast<std::uint32_t>(extent);
             const auto sequence = static_cast<std::uint64_t>(
-                4 * width + 2 * static_cast<int>(route == ExpertImportRoute::Mapped) +
-                extent - (kCapacity - 1));
+                8 * width + 4 * static_cast<int>(tokens == extent) +
+                2 * static_cast<int>(route == ExpertImportRoute::Mapped) + extent -
+                (kCapacity - 1));
             host->control = {.sequence = sequence, .tokens = t, .first_tokens = 0};
             std::ranges::copy(call.codes, host->codes.begin());
             std::ranges::copy(call.scales, host->scales.begin());
@@ -931,22 +955,24 @@ void check_compact_mailbox(Totals& totals) {
             const auto word = expert_decode_word(sequence, 0, ExpertDecodeStatus::Work, t, n);
             __atomic_store_n(&host->request.word, word, __ATOMIC_RELEASE);
             const ops::IqHelperDecodeStaging staging{
-                dev.codes.as<std::int8_t>(), dev.experts.as<std::int32_t>(), dev.weights.as<float>(),
-                dev.tokens.as<std::uint32_t>(), dev.signal_value.as<std::uint64_t>()};
+                dev.codes.as<std::int8_t>(), dev.experts.as<std::int32_t>(),
+                dev.weights.as<float>(), dev.tokens.as<std::uint32_t>(),
+                dev.signal_value.as<std::uint64_t>()};
             try {
                 if (extent < kCapacity) {
-                    ops::iq_clamped_experts_mailbox(view, 0, t, staging, records, dev.workspace, stream);
+                    ops::iq_clamped_experts_mailbox(view, 0, t, staging, records, dev.workspace,
+                                                    stream);
                 } else {
                     expert_mailbox_hip_import(view, 0, staging.codes, dev.scales.as<float>(),
                                               staging.ids, staging.weights, staging.count,
                                               staging.publication, t, stream);
                     ops::iq_clamped_experts_helper(
-                        {.tokens = dev.tokens.as<std::int32_t>(),
+                        {.tokens     = dev.tokens.as<std::int32_t>(),
                          .max_tokens = extent,
-                         .x = {staging.codes, dev.scales.as<float>()},
-                         .routes = {staging.ids, staging.weights},
-                         .bank = records,
-                         .y = alias->partial.data(),
+                         .x          = {staging.codes, dev.scales.as<float>()},
+                         .routes     = {staging.ids, staging.weights},
+                         .bank       = records,
+                         .y          = alias->partial.data(),
                          .completion = {&alias->response.word, staging.publication}},
                         dev.workspace, static_cast<hipStream_t>(stream.get()));
                 }
@@ -964,7 +990,10 @@ void check_compact_mailbox(Totals& totals) {
             check_rows(call, y, kCapacity, v);
             check_numeric(bank, call, y, sample_tokens(call.tokens, call.tokens), v);
             const std::string path = route == ExpertImportRoute::Split48 ? "Split48" : "Mapped";
-            report(totals, path + " width=" + std::to_string(width) + " T=" + std::to_string(t), v);
+            report(totals,
+                   path + " width=" + std::to_string(width) + " T=" + std::to_string(t) +
+                       " live=" + std::to_string(n),
+                   v);
         }
     }
 }

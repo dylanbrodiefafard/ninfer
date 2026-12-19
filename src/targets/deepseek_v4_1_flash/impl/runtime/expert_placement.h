@@ -78,7 +78,7 @@ enum class ExpertTier : std::uint8_t { Device, Helper, Host, ColdHelper };
 
 // The records of every tier: the plan alone, so it can be computed and checked on the host.
 struct ExpertPlacementPlan {
-    // tiers[layer * 192 + expert]
+    // Layer-major in the selected router's active-row order.
     std::vector<ExpertTier> tiers;
     // Optional upload-only peer mirrors, indexed by destination bank, then record code.
     std::array<std::vector<bool>, kMaxExpertHelpers> mirrors;
@@ -264,8 +264,16 @@ struct PrefillSchedule {
 
 [[nodiscard]] std::array<PrefillSchedule, 3> prefill_schedules(const ExpertOwnership& ownership);
 
-// Reject an expanded plan unless every selected durable record and any retained cold copies
-// fit the usable aligned budgets. Hot copies are admitted only after reserving its durables.
+// Price all active rows together, including extras, in primary/Hot/Cold order. Counts are
+// in the bound router's compact order. Reserve the Hot mirror floor before searching for a
+// no-tail durable cut, then stock mirrors from remaining helper space. Throws if unfunded.
+[[nodiscard]] ExpertPlacementPlan
+plan_decomp_placement(const ExpertRecordFiles& files, std::span<const std::uint64_t> counts,
+                      const std::array<std::uint64_t, 3>& budgets,
+                      const PairExpertPlacementModel& model,
+                      ExpertPairPlacementMode mode = ExpertPairPlacementMode::RankedMirrors);
+
+// Every selected durable record, mirror and the Hot mirror floor must fit the usable budgets.
 void require_profile_capacity(const ExpertPlacementPlan& plan,
                               const std::array<std::uint64_t, 3>& budgets, std::string_view profile,
                               std::uint64_t hot_mirror_min_bytes);
@@ -475,6 +483,7 @@ private:
     // [40, 8]: bitsets, six words per layer at a 32-byte stride.
     DeviceBuffer addresses_;
     DeviceBuffer local_experts_;
+    DeviceBuffer native_experts_;
     std::array<DeviceBuffer, kMaxExpertHelpers> helper_excluded_;
     std::array<PrefillSchedule, 3> prefill_schedules_{};
     std::size_t helper_count_ = 0;

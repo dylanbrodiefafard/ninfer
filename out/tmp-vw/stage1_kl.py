@@ -1,4 +1,4 @@
-"""Paired native-position KL of the actual packed cal1 and code weights to 1214 full.
+"""Paired native-position KL of the actual packed cal1 and expanded weights to 1214 full.
 
 The measurement reference supplies the teacher-forced forward and KL head. Both arms use its
 common source Engram and reference arithmetic; the served gate separately tests the runtime.
@@ -12,7 +12,12 @@ from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 
-from stage1 import GIB, PRIVATE, SOURCE, V4, load, require
+from stage1 import GIB, MEASURE, PRIVATE, SOURCE, V4, load, require
+
+import tools.reference
+
+# Keep artifact tools from the executing checkout and take the audited forward from measurement.
+tools.reference.__path__.insert(0, str(MEASURE / "tools/reference"))
 
 
 def panel_receipt(view):
@@ -82,16 +87,11 @@ def load_panel(view):
     return sessions, indices, groups[indices]
 
 
-def replay(work):
+def replay(work, keep_path=None, *, candidate="code", exclude=None):
     import numpy as np
     import torch
-    from stage1 import KEEP, MEASURE
-
-    import tools.reference
-
-    # Use this checkout's artifact codecs and the measurement checkout's reference forward.
-    tools.reference.__path__.insert(0, str(MEASURE / "tools/reference"))
-    from stage1_kl_weights import PackedWeights
+    from stage1 import KEEP
+    from stage1_kl_weights import PackedLayerWeights, PackedWeights
     from tools.reference.deepseek_v4_1_flash.measure_sensitivity import paired_reduction
     from tools.reference.deepseek_v4_1_flash.measure_watchdog import note_progress
     from tools.reference.deepseek_v4_1_flash.measure_weights import (
@@ -102,7 +102,7 @@ def replay(work):
 
     from tools.artifact.container import Artifact
     from tools.convert.deepseek_v4_1_flash.profiles import (
-        CODE,
+        PROFILES,
         core_keep,
         read_keep,
         validate_profile_directory,
@@ -114,7 +114,7 @@ def replay(work):
     )
 
     # Without a promotion bank, both reference variants use the same packed codecs and head.
-    # Their ordered route lists select cal1 and code from one native-ID bank, and both KLs
+    # Their ordered route lists select cal1 and the candidate from one native-ID bank, and both KLs
     # consume the very same full distribution within each scored tile.
     variants = ("full", "quantized", "promoted")
     pairs = [("full", "quantized"), ("full", "promoted")]
@@ -130,21 +130,30 @@ def replay(work):
     os.environ["NINFER_MEASURE_HEARTBEAT"] = str(work / "heartbeat")
     device = ref.gated_device()
     reports = {}
-    with ReadFiles() as files, Artifact.open(work.parent / "step2/superset.ninfer") as artifact:
+    with ExitStack() as bind:
+        original = ref.LayerWeights
+        ref.LayerWeights = PackedLayerWeights
+        bind.callback(setattr, ref, "LayerWeights", original)
+        files = bind.enter_context(ReadFiles())
+        artifact = bind.enter_context(Artifact.open(work.parent / "step2/superset.ninfer"))
         source = Source(SOURCE, files)
         ref.check_source(source, range(ref.ref.N_LAYERS))
         token_map, _ = build_compressed_token_map(SOURCE / "tokenizer.json")
         constants = derive_constants(np.asarray(token_map, dtype=np.int64))
         validate_profile_directory(artifact)
-        cal1, code = core_keep(artifact), read_keep(KEEP, CODE)
-        packed = PackedWeights(artifact, source, code)
+        profile = next(p for p in PROFILES if p.name == candidate)
+        cal1, selected = core_keep(artifact), read_keep(keep_path or KEEP, profile)
+        packed = PackedWeights(artifact, source, selected, profile)
         routes = {
-            v: dict(enumerate(rows)) for (_, v), rows in zip(pairs, (cal1, code), strict=True)
+            v: dict(enumerate(rows)) for (_, v), rows in zip(pairs, (cal1, selected), strict=True)
         }
         native_ids = [list(range(SOURCE_EXPERTS))] * ref.ref.N_LAYERS
         capacity = ref.tile_capacity(args, len(variants))
         for view in ("work", "decomp"):
             sessions, indices, groups = load_panel(view)
+            if exclude:
+                include = ~np.isin(groups, exclude[view])
+                indices, groups = indices[include], groups[include]
             plan = list(ref.sweeps(sessions, len(variants), 32 * GIB, capacity))
             require(plan and not any(s.disk for s in plan), "native KL requires RAM-only sweeps")
             metrics = np.full(
@@ -178,14 +187,15 @@ def replay(work):
                         pairs,
                         metrics,
                         alternate_ids=routes,
+                        promoted=packed,
                         score_rows=indices,
                     )
             require(np.isfinite(metrics).all(), "native KL has unscored positions")
             _, families = np.unique(groups, return_inverse=True)
             counts = np.bincount(families)
             # The reference head emits one entropy per stream, then KL and agreement per pair.
-            cal1_kl, code_kl = metrics[:, len(variants) :: 2].astype(np.float64).T
-            delta = cal1_kl - code_kl
+            cal1_kl, candidate_kl = metrics[:, len(variants) :: 2].astype(np.float64).T
+            delta = cal1_kl - candidate_kl
             means = np.bincount(families, weights=delta) / counts
             require(len(means) >= 2, "not enough scored families for a paired CI")
             mean, ci, _ = paired_reduction(

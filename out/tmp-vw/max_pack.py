@@ -1,0 +1,238 @@
+"""Preflight the max-size keep and pack its sealed, candidate-native delta."""
+
+import argparse
+import hashlib
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+from stage1 import BASE, GIB, MANIFEST, SOURCE, V4, require
+
+from tools.artifact.container import Artifact
+from tools.artifact.layouts import encoded_size
+from tools.convert.deepseek_v4_1_flash.pack_1214_delta import LLAMA, PIN, base_specs
+from tools.convert.deepseek_v4_1_flash.profiles import (
+    DECOMP,
+    core_keep,
+    object_spec,
+    profile_specs,
+    read_keep,
+    read_native_keep,
+    router_stride,
+    validate_profile_directory,
+)
+
+EXTRA_CAP = 16_352_501_760
+NATIVE_BYTES = 3 * 5120 * 2304 * 17 // 32
+
+
+def size(spec):
+    return encoded_size(spec.layout, spec.format, spec.shape)
+
+
+def layer_cost(layer):
+    return sum(map(size, profile_specs(layer, DECOMP, 193)[-2:]))
+
+
+def fit_keep(args):
+    """Freeze the exact IQ/MXFP4 inventory; only discretionary proposal extras may be dropped."""
+    with Artifact.open(BASE) as base:
+        core = core_keep(base)
+    kept = read_keep(args.keep, DECOMP)
+    protected = read_keep(args.protected, DECOMP)
+    must = json.loads(args.confirmation.read_bytes())["must_keep"]
+    precision = read_native_keep(args.native_keep)
+    required, native = [], []
+    reserve = 0
+    for layer, (baseline, selected, protect, super_ids, upgrades) in enumerate(
+        zip(core, kept, protected, must, precision, strict=True)
+    ):
+        overlay = (set(protect) - set(baseline)) | set(super_ids) | set(upgrades)
+        minimum = set(baseline) | overlay
+        require(
+            set(protect) <= set(selected) and set(upgrades) <= set(selected),
+            f"layer {layer}: proposal must contain the selector's protected IDs",
+        )
+        require(len(minimum) <= 320, f"layer {layer}: protected set overflows the 320-row bucket")
+        required.append(minimum)
+        native.append(sorted(overlay))
+        reserve += len(overlay) * NATIVE_BYTES - len(overlay & set(baseline)) * layer_cost(layer)
+    require(
+        reserve <= EXTRA_CAP, "native protected inventory alone exceeds the routed byte envelope"
+    )
+    summary = V4 / "full/summary.json"
+    raw = summary.read_bytes()
+    seal = json.loads((summary.parent / "manifest-audit-result.json").read_bytes())
+    require(
+        seal["bindings"][str(summary)] == hashlib.sha256(raw).hexdigest(), "stale full-count fit"
+    )
+    mass = json.loads(raw)["routing_mass"]
+    value = np.zeros((40, 384))
+    for domain, share in (("work", 0.8), ("decomp", 0.2)):
+        groups = [
+            np.asarray(mass[f"{domain}/{r}"]["mass_by_source_expert"])
+            for r in ("context", "reasoning", "text", "tool_call")
+        ]
+        score = groups[0] + 4 * sum(groups[1:])
+        require(np.isfinite(score).all() and np.all(score.sum(axis=1) > 0), "invalid fit mass")
+        value += share * score / score.sum(axis=1, keepdims=True)
+    # The supplied keep defines the candidate pool. If an addition displaces usage records,
+    # retain the most valuable affordable proposal records and skip oversized records.
+    costs = [layer_cost(i) for i in range(40)]
+    candidates = sorted(
+        (-value[layer, expert] / costs[layer], layer, expert)
+        for layer, ids in enumerate(kept)
+        for expert in ids
+        if expert not in required[layer]
+    )
+    for _, layer, expert in candidates:
+        if len(required[layer]) < 320 and reserve + costs[layer] <= EXTRA_CAP:
+            required[layer].add(expert)
+            reserve += costs[layer]
+    for name, table in (("keep.json", [sorted(ids) for ids in required]), ("native.json", native)):
+        payload = {"kept_experts": dict(enumerate(table))} if name == "keep.json" else table
+        with (args.work / name).open("x") as stream:
+            json.dump(payload, stream)
+    print(
+        f"frozen routed bytes over cal1: {reserve}; source-precision records: {sum(map(len, native))}"
+    )
+
+
+def inventory(keep, protected, work, *, fitting=False, native_keep=None):
+    with Artifact.open(BASE) as base:
+        base_specs(base)
+        core = core_keep(base)
+        require(
+            not validate_profile_directory(base), "max pack requires the plain cal1 + DSpark base"
+        )
+    rows = read_keep(keep, DECOMP)
+    required = read_keep(protected, DECOMP) if protected else core
+    require(
+        all(set(a) <= set(b) <= set(c) for a, b, c in zip(core, required, rows, strict=True)),
+        "keep must contain the calibrated core and all protected records",
+    )
+    native = read_native_keep(native_keep)
+    layers = []
+    replaced_core = 0
+    for i, (baseline, ids, overlay) in enumerate(zip(core, rows, native, strict=True)):
+        require(set(overlay) <= set(ids), f"layer {i}: unselected native IDs")
+        from_core = len(set(overlay) & set(baseline))
+        replaced_core += from_core * layer_cost(i)
+        layers.append(profile_specs(i, DECOMP, len(ids), len(overlay), len(overlay) - from_core))
+    added = sum(
+        size(s)
+        for specs in layers
+        for s in specs
+        if "/decomp_extra/" in s.name and s.name.endswith(("/gate_up", "/down"))
+    )
+    extras = added - replaced_core
+    require(
+        0 < extras <= EXTRA_CAP or (fitting and extras > 0),
+        f"routed extra bytes {extras} exceed the approved S-fill envelope or are zero",
+    )
+    need = BASE.stat().st_size + added + 12 * GIB
+    filesystem = next(path for path in (work, *work.parents) if path.is_dir())
+    require(shutil.disk_usage(filesystem).free >= need, f"pack needs {need} free bytes")
+    return rows, extras, layers
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--keep", required=True, type=Path)
+    parser.add_argument("--protected", type=Path)
+    parser.add_argument("--native-keep", type=Path)
+    parser.add_argument("--confirmation", type=Path)
+    parser.add_argument("--work", required=True, type=Path)
+    parser.add_argument("--audit", type=Path)
+    parser.add_argument("--collection", type=Path)
+    parser.add_argument("--hot-mirror-min-bytes", type=int, default=0)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--before-fit", action="store_true")
+    args = parser.parse_args()
+    if args.confirmation:
+        fit_keep(args)
+        return
+    rows, extras, layers = inventory(
+        args.keep, args.protected, args.work, fitting=args.before_fit, native_keep=args.native_keep
+    )
+    print(
+        json.dumps(
+            {
+                "routed_extra_bytes": extras,
+                "extra_records": sum(len(r) - 192 for r in rows),
+                "widths": list(map(len, rows)),
+                "wide_layers": sum(router_stride(len(r)) == 320 for r in rows),
+            }
+        ),
+        flush=True,
+    )
+    quantizer = LLAMA / "build-cpu/bin/llama-quantize"
+    require(
+        quantizer.is_file()
+        and subprocess.check_output(["git", "-C", LLAMA, "rev-parse", "HEAD"], text=True).strip()
+        == PIN,
+        "missing pinned cal1 CPU quantizer",
+    )
+    if args.dry_run:
+        return
+    output = args.work / "superset.ninfer"
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tools.convert.deepseek_v4_1_flash.pack_1214_delta",
+            "--profile",
+            "decomp",
+            "--base",
+            BASE,
+            "--source",
+            SOURCE,
+            "--keep",
+            args.keep,
+            "--manifest",
+            MANIFEST,
+            "--audit-receipt",
+            args.audit,
+            "--collection",
+            args.collection,
+            "--out",
+            output,
+            "--threads",
+            "4",
+            "--hot-mirror-min-bytes",
+            str(args.hot_mirror_min_bytes),
+            *(
+                ["--native-keep", args.native_keep, "--iq2-control", args.work / "iq2-control"]
+                if args.native_keep
+                else []
+            ),
+        ],
+        check=True,
+    )
+    with Artifact.open(BASE) as base, Artifact.open(output) as candidate:
+        validate_profile_directory(candidate)
+        require(
+            len(candidate.objects) == len(base.objects) + 1 + sum(map(len, layers)),
+            "unexpected max-profile inventory",
+        )
+        for obj in base.objects:
+            retained = candidate.find(obj.name)
+            require(
+                object_spec(retained) == object_spec(obj) and retained.bytes == obj.bytes,
+                f"retained descriptor differs: {obj.name}",
+            )
+            with base.payload(obj) as left, candidate.payload(retained) as right:
+                for start in range(0, obj.bytes, 16 << 20):
+                    chunk = slice(start, start + (16 << 20))
+                    require(left[chunk] == right[chunk], f"retained payload differs: {obj.name}")
+                    (args.work / "heartbeat").touch()
+        print(
+            f"{len(base.objects)} retained payloads exact; {extras} added routed bytes", flush=True
+        )
+
+
+if __name__ == "__main__":
+    main()

@@ -20,6 +20,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace ninfer::targets::deepseek_v4_1_flash {
 
@@ -37,6 +38,7 @@ struct ExpertRecordFiles {
     std::filesystem::path artifact;
     std::array<ExpertLayerFiles, kLayers> layers;
     std::array<ExpertLayerFiles, kLayers> extra_layers;
+    std::array<ExpertLayerFiles, kLayers> native_layers;
     std::array<LayerExperts, kLayers> active;
     std::string_view profile           = "native";
     std::uint64_t hot_mirror_min_bytes = 0;
@@ -110,7 +112,7 @@ private:
                 artifact::LoadProgress* progress, BoundModel bound);
 
     Checkpoint checkpoint_;
-    std::span<const std::uint64_t> expert_counts_;
+    std::vector<std::uint64_t> expert_counts_;
     artifact::MaterializedArtifact dense_;
     ModelView view_{};
     EngramHash engram_hash_;

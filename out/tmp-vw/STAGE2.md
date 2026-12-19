@@ -1,5 +1,9 @@
 # DeepSeek 1214 variable width — stage 2 handoff
 
+For the protected max profile, use [MAXPROFILE.md](MAXPROFILE.md). That campaign replaces the
+Hot-only decomp allocation and restores the incumbent prior for cal1 identity. The stage-two
+placement estimates and legacy control instructions below describe the handoff, not max admission.
+
 ## Delivered
 
 - `cal1` keeps its 192 packed rows and `code` keeps the audited 193–201 live rows in its 224-row bucket. `decomp` selects an artifact-provided ordered keep of 192–320 rows per layer, using the 224-row bucket where it fits and the 320-row bucket otherwise. It has no compiled keep. It shares the cal1 core, not another profile's calibrated extra encodings. The default stays `code` when present; a decomp-only superset defaults to `cal1`.

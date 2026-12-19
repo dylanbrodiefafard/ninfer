@@ -308,14 +308,30 @@ def verify_delta_staging(source, layer, keep, path):
 
 
 def convert_layer(
-    args, source, layer, keep, folder, roots, metadata_path, *, imatrix, routed_only=False
+    args,
+    source,
+    layer,
+    keep,
+    folder,
+    roots,
+    metadata_path,
+    *,
+    imatrix,
+    routed_only=False,
+    routed_codec=None,
 ):
     final = folder / f"layer-{layer:02d}.gguf"
     spec = layer_spec(layer, len(keep), roots)
     if routed_only:
         if imatrix is None or roots:
             raise ValueError("routed-only packing requires explicit importance and no dense roots")
-        spec = {name: value for name, value in spec.items() if name.endswith("_exps.weight")}
+        spec = {
+            name: (routed_codec or codec, dims)
+            for name, (codec, dims) in spec.items()
+            if name.endswith("_exps.weight")
+        }
+    elif routed_codec is not None:
+        raise ValueError("expert codec overrides require a routed-only comparison")
     if final.exists():
         require_inventory(final, spec)
         return final

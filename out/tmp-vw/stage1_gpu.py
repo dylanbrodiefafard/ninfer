@@ -374,6 +374,7 @@ def wave(model, c, repeat, long):
             "max_tokens": 512,
             "temperature": 1.0,
             "top_p": 1.0,
+            "top_k": 0,
             "seed": 5371 + lane + 31 * repeat,
         }
         barrier.wait(timeout=30)
@@ -416,7 +417,7 @@ def wave(model, c, repeat, long):
     }
 
 
-def smoke(model):
+def smoke(model, *, temperature):
     tool = {
         "type": "function",
         "function": {
@@ -438,7 +439,9 @@ def smoke(model):
             {
                 "model": model,
                 "messages": messages,
-                "temperature": 0,
+                "temperature": temperature,
+                "top_p": 1.0,
+                "top_k": 0,
                 "seed": 1214,
                 "max_tokens": 12288,
                 **fields,
@@ -504,23 +507,23 @@ def smoke(model):
     print(f"served code/tool/identical-result polling smoke passed ({seen} polls)", flush=True)
 
 
-def qualify(engram, repeats):
+def qualify(engram, repeats, *, candidate="code", serve_arm=serve, sampled_smoke=False):
     bands_ok = True
     cells = [(c, False) for c in (1, 8, 12, 16)] + [(8, True)]
     with (WORK / "speed.jsonl").open("x", buffering=1) as out:
         for c, long in cells:
             cell = f"c{c}-{'long' if long else 'short'}"
-            rows = {arm: {} for arm in ("cal1", "code")}
-            digests = []
+            rows = {arm: {} for arm in ("cal1", candidate)}
+            digests = {arm: [] for arm in rows}
             for first in range(1, repeats + 1, 2):
                 for arm, repeat in (
                     ("cal1", first),
-                    ("code", first),
-                    ("code", first + 1),
+                    (candidate, first),
+                    (candidate, first + 1),
                     ("cal1", first + 1),
                 ):
-                    with serve(arm, engram, f"{cell}-{repeat}-{arm}") as (model, digest):
-                        digests.append(digest)
+                    with serve_arm(arm, engram, f"{cell}-{repeat}-{arm}") as (model, digest):
+                        digests[arm].append(digest)
                         for trial in (0, repeat):
                             sample = wave(model, c, trial, long)
                             print(
@@ -530,11 +533,13 @@ def qualify(engram, repeats):
                             note()
                         rows[arm][repeat] = sample
             paired = {
-                key: [rows["code"][r][key] / rows["cal1"][r][key] for r in range(1, repeats + 1)]
+                key: [rows[candidate][r][key] / rows["cal1"][r][key] for r in range(1, repeats + 1)]
                 for key in ("completion_tok_s", "p95_sse_ms")
             }
             # A straddling observed range is inconclusive, not evidence for promotion.
-            matched = len(set(digests)) == 1
+            matched = all(len(set(ids)) == 1 for ids in digests.values())
+            if candidate == "code":
+                matched &= digests[candidate][0] == digests["cal1"][0]
             passes = (
                 matched
                 and min(paired["completion_tok_s"]) >= 0.97
@@ -546,15 +551,17 @@ def qualify(engram, repeats):
                         "cell": cell,
                         "passed": passes,
                         "ratios": paired,
-                        "core_digests": digests,
+                        "placements": digests,
                         "median": {key: statistics.median(vals) for key, vals in paired.items()},
                     }
                 ),
                 file=out,
             )
             bands_ok &= passes
-    with serve("code", engram, "smoke") as (model, _):
-        smoke(model)
+    arms = ("cal1", candidate) if sampled_smoke else (candidate,)
+    for arm in arms:
+        with serve_arm(arm, engram, f"{arm}-smoke") as (model, _):
+            smoke(model, temperature=1.0 if sampled_smoke else 0.0)
     if bands_ok:
         (WORK / "speed.pass").touch()
 

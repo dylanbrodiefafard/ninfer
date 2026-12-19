@@ -141,9 +141,11 @@ The converter checks that the multipliers are odd and at most `(2^63 - 1) / 99,0
 product fits int64), that the head offsets are the prefix sums of the head sizes, that the two
 Engram layers hold 384,006,168 and 384,016,682 rows, and that `token_map` spans the 99,092
 compressed ids. `kept_experts` records the source ID of each packed router slot. For 1214, the
-binder checks the exact ordered IDs before applying the compiled calibration prior; a different
-keep list (including the dry build's 1017 list) uses uniform placement counts. The 1017 artifact
-keeps its served prior. The counts themselves are not stored in the artifact.
+binder checks the exact ordered IDs before applying the incumbent assistant-generated prior to
+cal1 and the teacher-forced pruned prior to code. Decomp uses audited full-model teacher-forced
+counts joined by source ID to the active rows. An unrecognized native 1214 keep (including the dry
+build's 1017 list) uses uniform counts. The 1017 artifact keeps its served prior. Counts are
+placement policy, not stored in the artifact.
 
 ### 5.1. 1214 expert profiles
 
@@ -157,21 +159,29 @@ projection stride `S` is 224 for widths up to 224 and 320 for wider layers:
 
 | Name | Shape | Format and layout |
 |---|---|---|
-| `routed_experts/X/source_ids` | `[E-192]` | I32 contiguous, source IDs in extra-plane order |
-| `routed_experts/X/gate_up` | `[E-192,4608,5120]` | Same IQ codec and lane tiles as the core layer |
-| `routed_experts/X/down` | `[E-192,5120,2304]` | Same IQ codec and lane tiles as the core layer |
+| `routed_experts/X/source_ids` | `[E-192]` | I32 contiguous, all extra source IDs in increasing order |
+| `routed_experts/X/gate_up` | `[IQ_extras,4608,5120]` | Same IQ codec and lane tiles as the core layer |
+| `routed_experts/X/down` | `[IQ_extras,5120,2304]` | Same IQ codec and lane tiles as the core layer |
+| `routed_experts/decomp_extra/native/source_ids` | `[N]` | Optional I32 contiguous, selected source IDs in increasing order |
+| `routed_experts/decomp_extra/native/gate_up` | `[N,4608,5120]` | Source `MXFP4_E2M1` in `iq-lane-tiles-v1` |
+| `routed_experts/decomp_extra/native/down` | `[N,5120,2304]` | Source `MXFP4_E2M1` in `iq-lane-tiles-v1` |
 | `router/P/rows` | `[E,3]` | I32 contiguous, triples of source ID, physical slot, router row |
 | `router/P/gate` | `[S,5120]` | BF16 contiguous text router rows and zero padding |
 | `router/P/bias` | `[S]` | FP32 contiguous text bias rows and zero padding |
 
 The audited `code` keep has widths `E` of 193–201 and 181 extra records (1,499,996,160
 encoded bytes). `decomp` accepts an externally selected keep with widths from 192 to 320; omit
-its three extra-plane tensors for layers without extras. A physical slot below 192 names the
-core plane; otherwise subtract 192 to get the selected profile's extra-plane index. The router lists unique source IDs in ascending order and includes every
-core expert. True width, not the padded projection stride, bounds the stable biased top six;
+its extra ID tensor when there are no extras, the IQ planes when all extras use source MXFP4,
+and the native directory when `N = 0`. A logical physical slot below 192 names a core ID;
+otherwise subtract 192 to index the extra IDs. A matching native source ID replaces its core or
+extra IQ record only in decomp. The IQ extra planes omit native IDs and otherwise follow the
+extra ID order. Router rows list unique source IDs in ascending order and include every core expert. True width, not the padded projection stride, bounds the stable biased top six;
 only the six unbiased sqrt-softplus scores are normalized. DSpark is unchanged. Inactive
 records stay on disk. Both expanded profiles require two static helpers without flex mirrors.
-The startup planner places extras on Hot before allocating mirrors. The required decomp policy
+Code puts extras on Hot before stocking mirrors. Decomp prices the ragged IQ inventory across
+all three banks and allocates optional static helper mirrors last. Source MXFP4 replacements are
+primary-only and never mirrored; the 5090 computes separate IQ and native job groups into the
+same per-route contribution slots and merges in router order. The required decomp policy
 tensor `text/routed_experts/decomp_hot_mirror_min_bytes` (`I32 [2]`, one nonnegative little-endian
 signed 64-bit value) sets the minimum post-durable Hot budget for mirrors. This is a space floor,
 not a claim about usefully mirrored records; an explicit zero allows a capacity-ceiling run.
@@ -187,17 +197,16 @@ seal convention used by the measurement tools. A worker receipt alone is not pac
 Packing verifies the private imatrix snapshot it will quantize and revalidates the measurement
 audit, source, recipe and selected expert order.
 
-For `--profile decomp`, supply the chosen ordered `--keep`, `--imatrix`, `--imatrix-receipt` and
-`--hot-mirror-min-bytes`. The trusted local calibration producer must use the exact candidate
-keep and unweighted down input and label its single counted imatrix chunk
-`1214-decomp-counted-llama-collector-unweighted-down-v1`. Its JSON receipt contains that `recipe`,
-`checkpoint: "1214"`, positive `counted_rows`, `kept_experts` as 40 ordered arrays,
-`index_sha256` for the source safetensors index, `shards` mapping each source index filename to
-`[device, inode, size, mtime_ns, ctime_ns]`, and `imatrix_sha256` for the exact GGUF bytes.
-The packer checks this provenance, the six-route population, common gate/up/down support and
-minimum sampled support for every encoded extra. The code and decomp extra planes are independent:
-a shared source ID can have different candidate-calibrated encodings. A profile may be appended
-to a canonical cal1 artifact or one already containing the other profile.
+For `--profile decomp`, use the sealed `--collection` from `calibrate_1214_max.py`, the approved
+v4 `--manifest` and `--audit-receipt`, the exact frozen `--keep` and an explicit
+`--hot-mirror-min-bytes`. `--native-keep` names the optional 40-row table of source-MXFP4 IDs.
+The audited worker captures gate/up input and **unweighted** down input under the final router;
+exact turn-control rows contribute four times to both sums and counts. The packer checks the
+sealed population, ordered IDs, and shared gate/up/down support. For IQ extras it pools each
+layer's activation-square mean and adds 128 pseudo-observations of that mean to each record's
+sums and count. Unobserved records use that mean rather than fictional samples or a code imatrix.
+The code and decomp encodings are independent. A profile may be appended to a canonical cal1
+artifact or one already containing the other profile.
 
 The packer quantizes only the introduced experts with the cal1 quantizer and codec map, and
 assembles the selected routers with chunked byte copies of the cal1 payloads, including a DSpark

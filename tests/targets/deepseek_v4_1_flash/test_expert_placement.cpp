@@ -217,17 +217,17 @@ void check_pair(const Inventory& inventory, const std::array<std::uint64_t, 3>& 
 
 void check_calibrated_pair(const Inventory& inventory) {
     const auto keep = std::as_bytes(std::span{ds::kExpertKeep1214});
-    require(std::ranges::equal(ds::expert_route_prior(ds::Checkpoint::V1017, keep),
+    require(std::ranges::equal(ds::expert_route_prior(ds::Checkpoint::V1017, keep, "native"),
                                ds::kExpertRouteCounts),
             "1017 must keep its byte-exact served counts regardless of keep provenance");
     auto other_keep = ds::kExpertKeep1214;
     std::swap(other_keep[0], other_keep[1]);
-    const auto unmatched =
-        ds::expert_route_prior(ds::Checkpoint::V1214, std::as_bytes(std::span{other_keep}));
+    const auto unmatched = ds::expert_route_prior(ds::Checkpoint::V1214,
+                                                  std::as_bytes(std::span{other_keep}), "native");
     require(unmatched.size() == kRecords &&
                 std::ranges::all_of(unmatched, [](auto count) { return count == 1; }),
             "unmatched 1214 packed order must use uniform counts");
-    const auto counts = ds::expert_route_prior(ds::Checkpoint::V1214, keep);
+    const auto counts = ds::expert_route_prior(ds::Checkpoint::V1214, keep, "code");
     require(std::ranges::equal(counts, ds::kExpertRouteCounts1214),
             "matched 1214 keep order must use the calibrated prior");
     for (std::size_t layer = 0; layer < inventory.size(); ++layer) {
@@ -596,6 +596,54 @@ void check_profile_directory(bool wide) {
         require(rejects([&] { ds::require_profile_capacity(plan, short_bank, profile, reserve); }),
                 "profile must fund all durable records and Hot mirror headroom without spill");
     }
+    if (wide) {
+        // Keep the aggregate budget tight while withholding most extra space from Hot.
+        // Rank the compact rows by source ID to catch linear indexing across variable widths.
+        const auto bytes = plan.device_bytes + plan.helper_bytes + plan.cold_helper_bytes;
+        const std::array<std::uint64_t, 3> budgets{24'000'000'000, 23'000'000'000,
+                                                   bytes - 47'000'000'000 + 300'000'000};
+        files.hot_mirror_min_bytes = 100'000'000;
+        auto& native               = files.active.front().records.back();
+        native.native_slot         = 0;
+        std::vector<std::uint64_t> counts;
+        for (const auto& layer : files.active) {
+            for (const auto& ref : layer.records) {
+                counts.push_back(1 + static_cast<std::uint64_t>(ref.source_id));
+            }
+        }
+        const auto distributed = ds::plan_decomp_placement(files, counts, budgets, {});
+        ds::require_profile_capacity(distributed, budgets, profile, files.hot_mirror_min_bytes);
+        const auto distribution = ds::expert_ownership(distributed, 2, &files);
+        const auto native_row   = static_cast<std::size_t>(native.router_row);
+        require(distributed.tiers[native_row] == ds::ExpertTier::Device &&
+                    !distributed.mirrors[0][native_row] && !distributed.mirrors[1][native_row],
+                "source MXFP4 is primary-local and never enters an IQ helper bank");
+        constexpr auto native_bytes = ninfer::ops::iq_expert_record_bytes(
+            {ninfer::ops::IqExpertCodec::Mxfp4, ninfer::ops::IqExpertCodec::Mxfp4});
+        require(distributed.device_bytes + distributed.helper_bytes +
+                        distributed.cold_helper_bytes ==
+                    bytes - bytes_of(0) + native_bytes,
+                "durable budgets include the exact source MXFP4 replacement bytes");
+        std::array<std::size_t, 3> extras{};
+        for (const auto& layer : files.active) {
+            for (const auto& ref : layer.records) {
+                if (ref.physical_slot < ds::kExperts) { continue; }
+                const auto slot = layer.active_offset + ref.router_row;
+                const bool hot  = distribution.banks[0].durable[slot];
+                const bool cold = distribution.banks[1].durable[slot];
+                ++extras[hot ? 1 : cold ? 2 : 0];
+            }
+        }
+        require(std::ranges::all_of(extras, [](auto n) { return n != 0; }),
+                "active extras use all three devices when Hot is constrained");
+        auto short_budgets = budgets;
+        short_budgets[2] -= 303'000'000;
+        require(rejects([&] {
+                    static_cast<void>(ds::plan_decomp_placement(files, counts, short_budgets, {}));
+                }),
+                "underfunded wide inventory cannot spill to the host");
+        native.native_slot = -1;
+    }
     const auto owner = ds::expert_ownership(plan, 2, &files);
     for (const auto& layer : files.active) {
         for (const auto& ref : layer.records) {
@@ -619,6 +667,11 @@ void check_profile_directory(bool wide) {
 
 int main() {
     try {
+        const auto keep   = std::as_bytes(std::span{ds::kExpertKeep1214});
+        const auto cal1   = ds::expert_route_prior(ds::Checkpoint::V1214, keep, "cal1");
+        const auto native = ds::expert_route_prior(ds::Checkpoint::V1214, keep, "native");
+        require(cal1.front() == 1076 && std::ranges::equal(cal1, native),
+                "cal1 and its native incumbent use the assistant-generated prior");
         check_profile_directory(false);
         check_profile_directory(true);
         // The bring-up plan: no helper records.

@@ -150,9 +150,11 @@ keep list and flat importance; the calibrated build uses an explicit 1214 keep l
 importance statistics. A 1214 superset can store the calibrated cal1 core, the audited +1.5 GB
 code extras and a data-selected decomp inventory. `--expert-profile cal1|code|decomp` selects one
 at startup, defaulting to `code` if present or `cal1` on a decomp-only superset. Both expanded
-profiles require two static helpers, no flex mirrors and no host tail, with extras admitted on
-Hot before its mirrors. Decomp requires its artifact's minimum Hot mirror headroom at the
-requested KV capacity. Code uses true widths 193–201 in a 224-row router bucket; decomp also
+profiles require two static helpers, no flex mirrors and no host tail. Code admits extras on
+Hot before its mirrors. Decomp places the IQ core and extras jointly across the three cards and
+reserves the artifact's minimum Hot mirror headroom at the requested KV capacity. Optional
+per-record source MXFP4 replacements are primary-only and are never mirrored; the primary
+reserves their exact bytes before placing the IQ records. Code uses true widths 193–201 in a 224-row router bucket; decomp also
 uses that bucket where it fits and the 320-row bucket otherwise. Cal1 keeps its 192 packed rows. SSD namespaces
 distinguish profiles by selected numerical content. The expanded profiles await GPU qualification. The artifact's exact output-norm identity selects the
 checkpoint's frontend profile and expected Engram source SHA-256; the DSpark appender also
@@ -162,8 +164,9 @@ ranked rows in unlocked host RAM. Each routed record has exactly one durable cop
 slot, a bank of its optional `--expert-helper-pci` gfx1201 helpers (HIP-enabled build) or a
 startup-pinned host tail. Startup placement balances the participating GPUs' modelled busy times
 from compiled routing counts. The 1017 prior uses recency-weighted served decode/verification
-lookups; 1214 uses teacher-forced pruned counts when its packed keep IDs match the calibration,
-and uniform counts otherwise. The counts are placement policy, not artifact metadata or
+lookups. Canonical 1214 cal1 uses the production assistant-generated prior; code uses its
+teacher-forced pruned prior; decomp joins audited full-model teacher-forced counts to its
+active source IDs. Unmatched native 1214 keeps use uniform counts. The counts are placement policy, not artifact metadata or
 continuation state. Static pair residency packs both helper
 banks' remaining budget with copies of records owned by another GPU, ordered by expected service
 relieved at the durable owner per encoded byte and skipping records that do not fit. Each decode/verify layer starts from its

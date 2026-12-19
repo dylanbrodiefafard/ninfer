@@ -1,5 +1,6 @@
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
 
+#include "targets/deepseek_v4_1_flash/impl/runtime/expert_route_counts_1214_full.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/expert_route_prior.h"
 
 #include "targets/deepseek_v4_1_flash/impl/config.h"
@@ -165,10 +166,9 @@ struct LayerPlan {
 };
 
 ExpertLayerFiles bind_expert_planes(artifact::Binder& binder, const std::string& prefix,
-                                    std::int32_t layer, std::int32_t count) {
-    const auto codecs = expert_codecs(layer);
-    const auto plane  = [&](std::string_view part, ops::IqExpertCodec codec, std::int32_t rows,
-                            std::int32_t columns, std::int64_t plane_bytes) {
+                                    ops::IqExpertCodecPair codecs, std::int32_t count) {
+    const auto plane = [&](std::string_view part, ops::IqExpertCodec codec, std::int32_t rows,
+                           std::int32_t columns, std::int64_t plane_bytes) {
         const auto handle = artifact::bind_tensor(
             binder, prefix + std::string(part), iq_format(codec),
             {u64(count), u64(rows), u64(columns)}, artifact::TensorPlacement::ValidateOnly);
@@ -292,7 +292,7 @@ bind_layer(artifact::Binder& binder, std::int32_t layer, ExpertLayerFiles& exper
     l.shared_up   = bind_weight(binder, p + "shared_expert/up", Q5K, kIntermediate, kHidden);
     l.shared_down = bind_weight(binder, p + "shared_expert/down", Q5K, kHidden, kIntermediate);
 
-    experts = bind_expert_planes(binder, p + "routed_experts/", layer, kExperts);
+    experts = bind_expert_planes(binder, p + "routed_experts/", expert_codecs(layer), kExperts);
     return l;
 }
 
@@ -514,12 +514,10 @@ BoundModel bind_model(const artifact::Reader& reader, std::string_view expert_pr
             const auto rows  = host_tensor(rows_name, {u64(width), 3});
             std::vector<std::int32_t> extra(count), refs(3 * static_cast<std::size_t>(width));
             std::memcpy(refs.data(), rows.data(), rows.size());
+            const auto extra_prefix = prefix + std::string(profile.extra_path);
             if (count != 0) {
-                const auto extra_prefix = prefix + std::string(profile.extra_path);
-                const auto ids          = host_tensor(extra_prefix + "source_ids", {u64(count)});
+                const auto ids = host_tensor(extra_prefix + "source_ids", {u64(count)});
                 std::memcpy(extra.data(), ids.data(), ids.size());
-                const auto planes = bind_expert_planes(binder, extra_prefix, layer, count);
-                if (experts.profile == profile.name) { experts.extra_layers[index] = planes; }
             }
             if (profile.name == "code") {
                 if (width != kCodeWidths[index] ||
@@ -530,7 +528,43 @@ BoundModel bind_model(const artifact::Reader& reader, std::string_view expert_pr
                 }
                 code_extra_offset += static_cast<std::size_t>(count);
             }
-            profiles[i] = bind_profile_layer(core, extra, refs, width, offset);
+            auto bound_profile       = bind_profile_layer(core, extra, refs, width, offset);
+            auto iq_extras           = count;
+            const auto native_prefix = extra_prefix + "native/";
+            if (profile.name == "decomp" && binder.contains(native_prefix + "source_ids")) {
+                const auto* native = std::get_if<artifact::TensorDescriptor>(
+                    binder.find(native_prefix + "source_ids"));
+                if (native == nullptr || native->shape.size() != 1 || native->shape[0] == 0 ||
+                    native->shape[0] > u64(width)) {
+                    throw artifact::ArtifactError("invalid source MXFP4 overlay width");
+                }
+                const auto data = host_tensor(native_prefix + "source_ids", {native->shape[0]});
+                std::vector<std::int32_t> ids(native->shape[0]);
+                std::memcpy(ids.data(), data.data(), data.size());
+                auto& records = bound_profile.records;
+                auto next     = records.begin();
+                for (std::size_t j = 0; j < ids.size(); ++j) {
+                    next = std::ranges::find(std::ranges::subrange(next, records.end()), ids[j],
+                                             &ExpertReference::source_id);
+                    if (next == records.end()) {
+                        throw artifact::ArtifactError(
+                            "invalid or unsorted source MXFP4 overlay ID");
+                    }
+                    next->native_slot = static_cast<std::int32_t>(j);
+                    iq_extras -= static_cast<std::int32_t>(next->physical_slot >= kExperts);
+                    ++next;
+                }
+                const auto planes = bind_expert_planes(
+                    binder, native_prefix, {ops::IqExpertCodec::Mxfp4, ops::IqExpertCodec::Mxfp4},
+                    static_cast<std::int32_t>(ids.size()));
+                if (experts.profile == profile.name) { experts.native_layers[index] = planes; }
+            }
+            if (iq_extras != 0) {
+                const auto planes =
+                    bind_expert_planes(binder, extra_prefix, expert_codecs(layer), iq_extras);
+                if (experts.profile == profile.name) { experts.extra_layers[index] = planes; }
+            }
+            profiles[i] = std::move(bound_profile);
             if (experts.profile == profile.name) { selected = i; }
         }
         bound.layers[index] =
@@ -593,10 +627,34 @@ std::string LoadedModel::continuation_content_identity(const artifact::Reader& r
     return reader.tensor_content_identity(selected);
 }
 
+namespace {
+
+std::vector<std::uint64_t> selected_route_prior(Checkpoint checkpoint, const BoundModel& bound) {
+    if (bound.experts.profile != "decomp") {
+        const auto counts =
+            expert_route_prior(checkpoint, bound.expert_keep, bound.experts.profile);
+        return {counts.begin(), counts.end()};
+    }
+    constexpr std::size_t source_width = kCheckpointExperts;
+    std::vector<std::uint64_t> counts;
+    const auto& active = bound.experts.active;
+    counts.reserve(static_cast<std::size_t>(active.back().active_offset) +
+                   active.back().records.size());
+    for (std::size_t layer = 0; layer < active.size(); ++layer) {
+        for (const auto& record : active[layer].records) {
+            counts.push_back(kFullRouteCounts1214[layer * source_width +
+                                                  static_cast<std::size_t>(record.source_id)]);
+        }
+    }
+    return counts;
+}
+
+} // namespace
+
 LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
                          artifact::LoadProgress* progress, BoundModel bound)
     : checkpoint_(artifact_checkpoint(reader)),
-      expert_counts_(expert_route_prior(checkpoint_, bound.expert_keep)),
+      expert_counts_(selected_route_prior(checkpoint_, bound)),
       dense_(artifact::materialize(reader, bound.plan, device, progress)),
       engram_hash_(std::move(bound.token_map), bound.multipliers, bound.head_sizes,
                    bound.head_offsets),

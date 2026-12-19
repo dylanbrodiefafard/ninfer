@@ -122,14 +122,8 @@ void launch_routing(const IqExpertsOperands& operands, const IqExpertsWorkspace&
     const std::int32_t max_jobs    = iq_experts_max_jobs(operands.routing, tokens);
     const std::int64_t assignments = static_cast<std::int64_t>(tokens) * G::kSlots;
 
-    moe_group_kernel<G><<<1, G::kThreads, 0, stream>>>(
-        operands.expert_ids, nullptr, operands.local_experts, tokens, token_tile, workspace.sorted,
-        workspace.jobs, workspace.schedule, operands.width);
-    CUDA_CHECK(cudaGetLastError());
-
     IqKernelParams params{};
     params.records            = operands.records;
-    params.down_offset        = iq_gate_up_plane_bytes(operands.codecs.gate_up);
     params.jobs               = workspace.jobs;
     params.schedule           = workspace.schedule;
     params.sorted             = workspace.sorted;
@@ -145,6 +139,31 @@ void launch_routing(const IqExpertsOperands& operands, const IqExpertsWorkspace&
     params.contributions      = workspace.contributions;
     params.contributions_bf16 = workspace.contributions_bf16;
 
+    if constexpr (std::is_same_v<G, TargetGrouping>) {
+        if (operands.native != nullptr) {
+            // Source records are primary-local. Their disjoint job pass writes only their
+            // original contribution slots. Reuse grouping and intermediate scratch before
+            // merging the IQ and native contributions together in router order.
+            moe_group_kernel<G><<<1, G::kThreads, 0, stream>>>(
+                operands.expert_ids, nullptr, operands.native, tokens, token_tile, workspace.sorted,
+                workspace.jobs, workspace.schedule, operands.width);
+            CUDA_CHECK(cudaGetLastError());
+            params.down_offset = iq_gate_up_plane_bytes(IqExpertCodec::Mxfp4);
+            launch_gate_up<G, IqLaneMxfp4>(params, token_tile, max_jobs, stream);
+            launch_down<IqLaneMxfp4>(params, token_tile, max_jobs, stream);
+            moe_group_kernel<G, true><<<1, G::kThreads, 0, stream>>>(
+                operands.expert_ids, nullptr, operands.local_experts, tokens, token_tile,
+                workspace.sorted, workspace.jobs, workspace.schedule, operands.width,
+                operands.native);
+        }
+    }
+    if (operands.native == nullptr) {
+        moe_group_kernel<G><<<1, G::kThreads, 0, stream>>>(
+            operands.expert_ids, nullptr, operands.local_experts, tokens, token_tile,
+            workspace.sorted, workspace.jobs, workspace.schedule, operands.width);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    params.down_offset = iq_gate_up_plane_bytes(operands.codecs.gate_up);
     with_codec<G>(operands.codecs.gate_up, [&]<class Codec>() {
         launch_gate_up<G, Codec>(params, token_tile, max_jobs, stream);
     });

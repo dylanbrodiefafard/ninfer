@@ -167,15 +167,27 @@ def check_idle(watchdog, floor, group_floor=None):
         time.sleep(max(0, sample + 1 - time.monotonic()))
 
 
-def docker_command(work, step, gpu):
+def docker_command(
+    work,
+    step,
+    gpu,
+    *,
+    build=BUILD,
+    worker="stage1_gpu.py",
+    mounts=(),
+    network="none",
+    image=IMAGE,
+    volume_subpath=None,
+):
     python = Path(sys.executable).resolve()
+    subpath = f",volume-subpath={volume_subpath}" if volume_subpath else ""
     cmd = [
         "docker",
         "create" if gpu else "run",
         "--pull=never",
         *([] if gpu else ["--rm"]),
         "--init",
-        "--network=none",
+        f"--network={network}",
         "--user",
         f"{os.getuid()}:{os.getgid()}",
         "--ulimit",
@@ -187,13 +199,13 @@ def docker_command(work, step, gpu):
         "-e",
         "PYTHONDONTWRITEBYTECODE=1",
         "-v",
-        f"{HERE / 'stage1_gpu.py'}:/stage1_gpu.py:ro",
+        f"{HERE / worker}:/{worker}:ro",
         "-v",
         f"{python.parents[1]}:{python.parents[1]}:ro",
         "--mount",
-        f"type=volume,source=ninfer-dylan-varwidth-build,target={BUILD},volume-nocopy,readonly",
+        f"type=volume,source=ninfer-dylan-varwidth-build,target={build}{subpath},volume-nocopy,readonly",
     ]
-    if step == 4:
+    if step >= 4:
         # RLIMIT_NICE uses 20 minus the lowest nice value allowed to the non-root server.
         cmd += ["--ulimit", "nice=30:30"]
     if step == 3:
@@ -236,26 +248,29 @@ def docker_command(work, step, gpu):
     else:
         # The build image has the CUDA link stub, but no libcuda.so.1 alias without CDI.
         cmd += ["--runtime=runc", "-e", "NVIDIA_VISIBLE_DEVICES=void"]
-    cmd += [IMAGE]
+        for key in GPU_OFF:
+            cmd += ["-e", f"{key}="]
+    cmd += [*mounts, image]
     if not gpu:
         cmd += [
             "sh",
             "-ec",
             (
                 "ln -s /usr/local/cuda/lib64/stubs/libcuda.so /tmp/libcuda.so.1; "
-                'export LD_LIBRARY_PATH=/tmp:$LD_LIBRARY_PATH; exec "$@"'
+                'export LD_LIBRARY_PATH=/tmp:$LD_LIBRARY_PATH; exec nice -n 19 "$@"'
             ),
             "preflight",
         ]
-    return [*cmd, str(python), "/stage1_gpu.py"]
+    return [*cmd, str(python), f"/{worker}"]
 
 
 class Supervisor:
-    def __init__(self, work, step):
+    def __init__(self, work, step, *, estimate=None, stall=None):
         self.work, self.step = work, step
         self.cancelled = None
         self.measurement = None
-        self.deadline = time.monotonic() + 3 * ESTIMATES[step - 1]
+        self.deadline = time.monotonic() + 3 * (estimate or ESTIMATES[step - 1])
+        self.stall = stall or STALLS[step - 1]
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, self.cancel)
 
@@ -306,7 +321,7 @@ class Supervisor:
                         stamp = path.stat().st_mtime_ns
                         if stamp != stamps.get(path):
                             stamps[path], last = stamp, time.monotonic()
-                require(time.monotonic() - last < STALLS[self.step - 1], "workload stalled")
+                require(time.monotonic() - last < self.stall, "workload stalled")
                 check_ram(20 * GIB)
                 if job.poll() is not None:
                     require(job.returncode == 0, f"workload exit {job.returncode}")
@@ -325,12 +340,12 @@ class Supervisor:
             elif job.poll() is None or watch.group_rss(job.pid):
                 watch.stop(job)
 
-    def calibration(self, args, fds):
+    def calibration(self, args, fds, *, worker_name="calibrate_1214_code.py"):
         import collect_1214_code
 
         from tools.reference.deepseek_v4_1_flash import measure_watchdog as watch
 
-        directory, worker = collect_1214_code.prepare(PRIVATE, args)
+        directory, worker = collect_1214_code.prepare(PRIVATE, args, worker_name=worker_name)
         with (self.work / "peak-ram-bytes").open("x+") as plan:
             self.run(
                 [*worker, "--print-peak-ram-bytes"],
@@ -362,7 +377,7 @@ class Supervisor:
         job = sp.Popen(worker, env=env, start_new_session=True, pass_fds=fds, stdin=sp.DEVNULL)
         status, reason = 1, "watchdog failed"
         try:
-            status, reason = gate.monitor(job, UUID, self.deadline, heartbeat, STALLS[0], started)
+            status, reason = gate.monitor(job, UUID, self.deadline, heartbeat, self.stall, started)
         finally:
             try:
                 if job.poll() is None or watch.group_rss(job.pid):
@@ -372,7 +387,8 @@ class Supervisor:
                 with (directory / "watchdog.json").open("x") as report:
                     json.dump(dict(exit_status=status, reason=reason, **gate.peaks), report)
         require(status == 0, f"measurement watchdog: {reason}")
-        self.run([MPY, REFERENCE / "collect_1214_code.py", "--seal-only", "--out", args.out], fds)
+        sealer = "collect_1214_code.py" if worker_name == "calibrate_1214_code.py" else worker_name
+        self.run([MPY, REFERENCE / sealer, "--seal-only", "--out", args.out], fds)
 
 
 def preflight(args, work, dry):

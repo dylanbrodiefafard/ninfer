@@ -294,7 +294,9 @@ def test_delta_pack_publishes_only_a_closed_valid_artifact(tmp_path, monkeypatch
             assert bytes(published.payload(specs[-2].name)) == b"G"
 
 
-@pytest.mark.parametrize("fault", [None, "slot", "padding", "core", "missing-down", "floor"])
+@pytest.mark.parametrize(
+    "fault", [None, "slot", "padding", "core", "missing-down", "floor", "native-id"]
+)
 def test_code_and_decomp_directories_are_independent(fault, monkeypatch):
     core = list(range(383, 0, -2))
     widths = (309, 320, 192, 215)
@@ -316,11 +318,21 @@ def test_code_and_decomp_directories_are_independent(fault, monkeypatch):
     declared = {objects[floor]}
     for layer, keep in enumerate(decomp):
         for profile, ids in ((profiles.CODE, code), (profiles.DECOMP, keep)):
-            specs = profiles.profile_specs(layer, profile, len(ids))
+            # Promote both a core and (where present) an extra. The latter is omitted
+            # from the IQ planes, while the former's cal1 bytes are unchanged.
+            overlay = [core[0], 0] if profile == profiles.DECOMP and layer == 0 else []
+            overlay.sort()
+            specs = profiles.profile_specs(
+                layer, profile, len(ids), len(overlay), int(bool(overlay))
+            )
             for spec in specs:
                 objects[spec.name] = spec
             declared.update(specs)
             extras, rows = directory_rows(core, ids)
+            if overlay:
+                native_spec = specs[-3]
+                words = [0, 382] if fault == "native-id" else overlay
+                payloads[native_spec.name] = np.asarray(words, dtype="<i4").tobytes()
             if extras:
                 payloads[specs[0].name] = np.asarray(extras, dtype="<i4").tobytes()
                 if fault == "missing-down" and profile == profiles.DECOMP and layer == 0:
@@ -344,7 +356,9 @@ def test_code_and_decomp_directories_are_independent(fault, monkeypatch):
                     if fault == "core":
                         router[ids.index(core[0]), 0] = 0
                 payloads[spec.name] = router.tobytes()
-    artifact = SimpleNamespace(objects=objects.values(), find=objects.get, payload=payloads.get)
+    artifact = SimpleNamespace(
+        objects=objects.values(), find=objects.__getitem__, payload=payloads.__getitem__
+    )
     if fault:
         with pytest.raises(ValueError):
             profiles.validate_profile_directory(artifact)
@@ -352,47 +366,38 @@ def test_code_and_decomp_directories_are_independent(fault, monkeypatch):
         assert profiles.validate_profile_directory(artifact) == declared
 
 
-def test_decomp_importance_receipt_binds_candidate_and_source(tmp_path):
+def test_source_overlay_preserves_every_mxfp4_word(monkeypatch):
     pytest.importorskip("conversion")
+    from tools.artifact.ggml_layouts import decode_iq_lane_tiles_plane
     from tools.convert.deepseek_v4_1_flash import pack_1214_delta as delta
 
-    index = tmp_path / "model.safetensors.index.json"
-    index.write_text(json.dumps({"weight_map": {"x": "part.safetensors"}}))
-    shard = tmp_path / "part.safetensors"
-    shard.write_bytes(b"fixture")
-    imatrix = tmp_path / "stats.gguf"
-    imatrix.write_bytes(b"numeric fixture")
-    receipt = tmp_path / "receipt.json"
-    keep = [list(range(309))]
-    stat = shard.stat()
-    receipt.write_text(
-        json.dumps(
-            {
-                "checkpoint": "1214",
-                "recipe": delta.DECOMP_RECIPE,
-                "index_sha256": hashlib.sha256(index.read_bytes()).hexdigest(),
-                "shards": {
-                    shard.name: [
-                        stat.st_dev,
-                        stat.st_ino,
-                        stat.st_size,
-                        stat.st_mtime_ns,
-                        stat.st_ctime_ns,
-                    ]
-                },
-                "imatrix_sha256": hashlib.sha256(imatrix.read_bytes()).hexdigest(),
-                "kept_experts": keep,
-                "counted_rows": 1024,
-            }
-        )
+    monkeypatch.setattr(delta, "HIDDEN", 256)
+    monkeypatch.setattr(delta, "INTERMEDIATE", 256)
+    rng = np.random.default_rng(1214)
+    words = {
+        p: (rng.integers(0, 256, (256, 128), np.uint8), rng.integers(100, 130, (256, 8), np.uint8))
+        for p in ("w1", "w2", "w3")
+    }
+
+    def raw(name):
+        part, field = name.rsplit(".", 2)[-2:]
+        return words[part][field == "scale"]
+
+    source = SimpleNamespace(
+        raw=raw,
+        descriptor=lambda name: SimpleNamespace(
+            shape=raw(name).shape,
+            dtype="I8" if name.endswith("weight") else "F8_E8M0",
+        ),
     )
-    args = SimpleNamespace(source=tmp_path, imatrix_receipt=receipt)
-    assert delta.decomp_row_count(args, keep, imatrix) == 1024
-    with pytest.raises(ValueError, match="does not bind"):
-        delta.decomp_row_count(args, [[*keep[0][:-1], 319]], imatrix)
-    imatrix.write_bytes(b"different stats")
-    with pytest.raises(ValueError, match="does not bind"):
-        delta.decomp_row_count(args, keep, imatrix)
+    fused, down = delta.native_payloads(source, 0, [319])
+    gu = decode_iq_lane_tiles_plane(np.frombuffer(next(fused), np.uint8), "MXFP4_E2M1", 512, 256)
+    dw = decode_iq_lane_tiles_plane(np.frombuffer(next(down), np.uint8), "MXFP4_E2M1", 256, 256)
+    split = gu.reshape(32, 2, 8, 136)
+    for name, decoded in (("w1", split[:, 0]), ("w2", dw), ("w3", split[:, 1])):
+        rows = decoded.reshape(256, 136)
+        np.testing.assert_array_equal(rows[:, :8], words[name][1])
+        np.testing.assert_array_equal(rows[:, 8:], words[name][0])
 
 
 def test_extras_importance_uses_candidate_order_and_support():
@@ -410,5 +415,11 @@ def test_extras_importance_uses_candidate_order_and_support():
     np.testing.assert_array_equal(got_sq, sq[[2, 3]])
     np.testing.assert_array_equal(got_n, [100, 503])
     n[2] = 0
+    sq[2] = 0
     with pytest.raises(ValueError, match="insufficient"):
         routed_importance(tensors, "w", 3, keep, [190, 383])
+    shrunk, count = routed_importance(tensors, "w", 3, keep, [190, 383], prior_rows=128)
+    pooled = sq.sum(axis=0, dtype=np.float64) / n.sum()
+    np.testing.assert_allclose(
+        shrunk / count[:, None], (sq[[2, 3]] + 128 * pooled) / (n[[2, 3], None] + 128)
+    )
