@@ -13,7 +13,7 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 
-from tools.artifact import dequantize_row_split
+from tools.artifact.layouts import dequantize_row_split
 from tools.artifact.numeric import QUANT_FORMATS
 from tools.reference.qwen3_6.common.frontend import Frontend
 from tools.reference.qwen3_6.common.multimodal import MultimodalBatch, load_messages

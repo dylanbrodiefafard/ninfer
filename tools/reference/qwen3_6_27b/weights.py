@@ -6,7 +6,7 @@ import warnings
 
 import torch
 
-from tools.artifact import decode_direct, dequantize_row_split
+from tools.artifact.layouts import decode_direct, dequantize_row_split
 
 from .bindings import CONTIGUOUS, PhysicalBlock, VisionArtifactBinding
 

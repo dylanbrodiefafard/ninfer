@@ -28,12 +28,12 @@ import numpy as np
 import torch
 
 from tools.artifact.container import Artifact, ResourceObject, ResourceSpec, TensorObject
+from tools.artifact.geometry import expert_tiles_geometry
 from tools.artifact.layouts import (
     decode_direct,
     decode_expert_tiles_record,
     decode_fp8_row_scaled_words,
     decode_nvfp4_words,
-    expert_tiles_geometry,
 )
 from tools.artifact.numeric import decode_e2m1_word, decode_e4m3fn_word
 from tools.convert.common.safetensors import ShardReader

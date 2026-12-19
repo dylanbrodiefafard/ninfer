@@ -15,128 +15,24 @@ independent value decoders of the layout live in
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
 from functools import cache
-from math import prod
 
 import numpy as np
 
-from .numeric import (
-    GGML_BLOCK_FORMATS,
-    MICROSCALING_FORMATS,
-    GgmlBlockFormat,
-    MicroscalingFormat,
-    get_format,
+from .geometry import (
+    MXFP4_SEGMENT_BYTES,
+    SUPER_K,
+    TILE_ROWS,
+    _tile_format,
+    iq_lane_tiles_geometry,
 )
 
-SUPER_K = 256
-TILE_ROWS = 16
 LANES = 32
 SUB_BLOCKS = 8  # 32-weight sub-blocks per super-block
 
-IQ_TILE_FORMATS = frozenset(("GGML_IQ1_M", "GGML_IQ2_XXS", "GGML_IQ2_XS", "MXFP4_E2M1"))
-BLOCK_ROW_FORMATS = frozenset(("GGML_Q5_K",))
-# Bytes of one MXFP4_E2M1 row segment (Section 8.6): eight UE8M0 scales, then 128 code bytes.
-MXFP4_SEGMENT_BYTES = 136
 # tensor-formats.md Section 3.7: the largest admitted UE8M0 word, so every value is finite in
 # binary32 (6 * 2^(252 - 127) = 1.5 * 2^127).
 MXFP4_MAX_SCALE_WORD = 252
-
-
-@dataclass(frozen=True, slots=True)
-class IqLaneTilesGeometry:
-    """Byte geometry of `iq-lane-tiles-v1` for ``[experts, rows, K]``."""
-
-    experts: int
-    rows: int
-    k: int
-    block_bytes: int
-    tiles: int
-    k_blocks: int
-    chunk_bytes: int
-    plane_bytes: int
-    payload_bytes: int
-
-
-@dataclass(frozen=True, slots=True)
-class GgmlBlockRowsGeometry:
-    """Byte geometry of `ggml-block-rows-v1` for ``[..., rows, K]``."""
-
-    rows: int  # product of every dimension but K
-    k: int
-    block_bytes: int
-    row_bytes: int
-    payload_bytes: int
-
-
-def _ggml_format(format: str | GgmlBlockFormat, allowed: frozenset[str], layout: str):
-    spec = get_format(format) if isinstance(format, str) else format
-    if not isinstance(spec, GgmlBlockFormat) or spec.name not in allowed:
-        raise ValueError(f"{layout} requires one of {sorted(allowed)}")
-    if GGML_BLOCK_FORMATS[spec.name] != spec:
-        raise ValueError(f"numeric format does not match registered {spec.name!r}")
-    return spec
-
-
-def _tile_format(format: str | GgmlBlockFormat | MicroscalingFormat) -> tuple[str, int]:
-    """The name and row segment bytes of a format `iq-lane-tiles-v1` admits."""
-    spec = get_format(format) if isinstance(format, str) else format
-    if isinstance(spec, MicroscalingFormat):
-        if spec.name not in IQ_TILE_FORMATS or MICROSCALING_FORMATS[spec.name] != spec:
-            raise ValueError(f"iq-lane-tiles-v1 requires one of {sorted(IQ_TILE_FORMATS)}")
-        return spec.name, MXFP4_SEGMENT_BYTES
-    spec = _ggml_format(spec, IQ_TILE_FORMATS, "iq-lane-tiles-v1")
-    return spec.name, spec.block_bytes
-
-
-def _positive_shape(shape: Sequence[int], ranks: tuple[int, ...], layout: str) -> tuple[int, ...]:
-    dims = tuple(int(d) for d in shape)
-    if len(dims) not in ranks or any(d <= 0 for d in dims):
-        raise ValueError(f"{layout} requires a positive shape of rank {ranks}")
-    return dims
-
-
-def iq_lane_tiles_geometry(
-    format: str | GgmlBlockFormat | MicroscalingFormat, shape: Sequence[int]
-) -> IqLaneTilesGeometry:
-    _, block_bytes = _tile_format(format)
-    experts, rows, k = _positive_shape(shape, (3,), "iq-lane-tiles-v1")
-    if rows % TILE_ROWS or k % SUPER_K:
-        raise ValueError("iq-lane-tiles-v1 requires rows divisible by 16 and K divisible by 256")
-    tiles, k_blocks = rows // TILE_ROWS, k // SUPER_K
-    chunk_bytes = TILE_ROWS * block_bytes
-    plane_bytes = tiles * k_blocks * chunk_bytes
-    return IqLaneTilesGeometry(
-        experts=experts,
-        rows=rows,
-        k=k,
-        block_bytes=block_bytes,
-        tiles=tiles,
-        k_blocks=k_blocks,
-        chunk_bytes=chunk_bytes,
-        plane_bytes=plane_bytes,
-        payload_bytes=experts * plane_bytes,
-    )
-
-
-def ggml_block_rows_geometry(
-    format: str | GgmlBlockFormat, shape: Sequence[int]
-) -> GgmlBlockRowsGeometry:
-    spec = _ggml_format(format, BLOCK_ROW_FORMATS, "ggml-block-rows-v1")
-    dims = _positive_shape(shape, (2, 3), "ggml-block-rows-v1")
-    k = dims[-1]
-    if k % spec.block_elems:
-        raise ValueError(f"ggml-block-rows-v1 requires K divisible by {spec.block_elems}")
-    rows = prod(dims[:-1])
-    row_bytes = k // spec.block_elems * spec.block_bytes
-    return GgmlBlockRowsGeometry(
-        rows=rows,
-        k=k,
-        block_bytes=spec.block_bytes,
-        row_bytes=row_bytes,
-        payload_bytes=rows * row_bytes,
-    )
 
 
 # --- iq-lane-tiles-v1 chunk permutation ---------------------------------------------------------

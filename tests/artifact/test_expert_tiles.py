@@ -5,13 +5,12 @@ from __future__ import annotations
 import pytest
 import torch
 
+from tools.artifact.geometry import encoded_size, expert_tiles_geometry
 from tools.artifact.layouts import (
     ExpertMatrixWords,
     ExpertRecordWords,
     decode_expert_tiles_record,
     encode_expert_tiles_record,
-    encoded_size,
-    expert_tiles_geometry,
 )
 
 FORMATS = (("F3G32_E4M3FN", 3, 32), ("E2M1G16_E4M3FN", 4, 16))

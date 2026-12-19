@@ -15,7 +15,7 @@ from max_leak import write_seal
 from stage1 import BASE, GIB, MANIFEST, SOURCE, V4, require
 
 from tools.artifact.container import Artifact, TensorSpec
-from tools.artifact.layouts import encoded_size
+from tools.artifact.geometry import encoded_size
 from tools.convert.deepseek_v4_1_flash.pack_1214_delta import (
     BF16_EMBEDDING,
     EMBEDDING_NAME,

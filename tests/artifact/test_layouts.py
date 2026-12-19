@@ -5,10 +5,10 @@ import struct
 import pytest
 import torch
 
+from tools.artifact.geometry import block_scale_geometry, encoded_size, row_split_geometry
 from tools.artifact.layouts import (
     RowPlanes,
     assemble_row_planes,
-    block_scale_geometry,
     decode_direct,
     decode_nvfp4_words,
     decode_row_split_codes,
@@ -16,9 +16,7 @@ from tools.artifact.layouts import (
     encode_direct,
     encode_nvfp4,
     encode_row_split,
-    encoded_size,
     gather_row_planes,
-    row_split_geometry,
     split_row_planes,
 )
 

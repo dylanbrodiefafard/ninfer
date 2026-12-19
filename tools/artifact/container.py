@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeAlias
 
-from .layouts import align_up, encoded_size, get_layout
+from .geometry import align_up, encoded_size, get_layout
 
 MAGIC = b"NINFER\x00\x02"
 _V1_MAGIC = b"NINFER\x00\x01"

@@ -10,13 +10,8 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from tools.artifact.ggml_layouts import (
-    decode_iq_lane_tiles_plane,
-    encode_iq_lane_tiles_plane,
-    ggml_block_rows_geometry,
-    iq_lane_tiles_geometry,
-)
-from tools.artifact.layouts import encoded_size
+from tools.artifact.geometry import encoded_size, ggml_block_rows_geometry, iq_lane_tiles_geometry
+from tools.artifact.ggml_layouts import decode_iq_lane_tiles_plane, encode_iq_lane_tiles_plane
 
 BLOCK = {"GGML_IQ2_XXS": 66, "GGML_IQ2_XS": 74, "GGML_IQ1_M": 56, "MXFP4_E2M1": 136}
 

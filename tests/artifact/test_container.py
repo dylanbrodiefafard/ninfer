@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 import struct
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -16,8 +19,8 @@ from tools.artifact.container import (
     TensorSpec,
     write_artifact,
 )
+from tools.artifact.geometry import align_up, encoded_size
 from tools.artifact.inspect import artifact_summary
-from tools.artifact.layouts import align_up, encoded_size
 
 
 def _small_specs():
@@ -78,6 +81,36 @@ def test_v2_round_trip_covers_every_registered_storage(tmp_path):
             "W8G32_F16S": 1,
             "NVFP4": 1,
         }
+
+
+def test_read_resource_with_stdlib_only(tmp_path):
+    path = tmp_path / "small.ninfer"
+    specs = [
+        ResourceSpec("frontend/tokenizer.json", "raw-bytes-v1", 2),
+        TensorSpec("experts/iq", (1, 16, 256), "GGML_IQ2_XXS", "iq-lane-tiles-v1"),
+    ]
+    write_artifact(
+        path,
+        ArtifactIdentity("test-model", "test-weights"),
+        [(spec, _payload(spec)) for spec in specs],
+    )
+    subprocess.run(
+        [
+            sys.executable,
+            "-ES",
+            "-c",
+            """
+import sys
+from tools.artifact.container import Artifact
+
+with Artifact.open(sys.argv[1]) as artifact:
+    assert bytes(artifact.payload('frontend/tokenizer.json')) == b'{}'
+""",
+            str(path),
+        ],
+        cwd=Path(__file__).resolve().parents[2],
+        check=True,
+    )
 
 
 def _write_raw(
