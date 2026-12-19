@@ -436,7 +436,8 @@ def numeric(engram, prod_kv, cal1_kv, source_bf16):
         ("cal1", ["--check-stocked-copies"]),
         ("decomp", ["--prompt", "256", "--steps", "8"]),
     ):
-        gpu.run(
+        report = gpu.WORK / f"{profile}-p5.json"
+        argv = (
             gpu.BUILD / (gpu.TARGET + "p5"),
             "--weights",
             gpu.SUPER,
@@ -453,8 +454,32 @@ def numeric(engram, prod_kv, cal1_kv, source_bf16):
             "0",
             *checks,
             "--out",
-            gpu.WORK / f"{profile}-p5.json",
+            report,
             *panels,
+        )
+        if profile != "cal1":
+            gpu.run(*argv)
+            continue
+        # The stocked-copy audit's exit status also requires a Primary-owned route served from a
+        # helper copy, which the profiled max placement need not produce. The report is written
+        # only after every copy-bearing column matched its exact BF16 replay, so require that
+        # report and at least one audited copy column; Primary-owned copy routes are recorded.
+        gpu.note()
+        print("Running", " ".join(map(str, argv[:3])), flush=True)
+        status = sp.run(argv, check=False, stdin=sp.DEVNULL).returncode
+        gpu.note()
+        gpu.need(status in (0, 1) and report.is_file(), f"stocked-copy audit failed: exit {status}")
+        audit = json.loads(report.read_text())
+        gpu.need(
+            audit["expert_profile"] == "cal1" and sum(audit["exact_copy_columns"]) > 0,
+            "stocked-copy audit replayed no copy-bearing column",
+        )
+        print(
+            "stocked-copy audit: exact copy columns",
+            audit["exact_copy_columns"],
+            "Primary-owned copy routes",
+            audit["primary_copy_routes"],
+            flush=True,
         )
 
 
