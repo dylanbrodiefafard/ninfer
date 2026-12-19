@@ -283,16 +283,31 @@ def debugger(command, tag):
     return ["gdb", "--nx", "--batch", "-x", script, "--args", *command], pid, maps
 
 
-def check_rounds(path):
+def check_rounds(path, outputs):
+    """Require both collected identity requests to have verified live DSpark rounds.
+
+    The server's startup warmup request also appears in the speculation log, so the two client
+    requests are identified by their recorded prompt and completion token counts.
+    """
     with path.open() as stream:
         records = [json.loads(line) for line in stream]
-    requests = {row["id"] for row in records if row["type"] == "round"}
+    expected = sorted((row["prompt_tokens"], row["completion_tokens"]) for row in outputs)
+    client = [
+        row
+        for row in records
+        if row["type"] == "request" and (row["prompt_tokens"], row["output_tokens"]) in expected
+    ]
+    gpu.need(
+        len(outputs) == 2
+        and sorted((row["prompt_tokens"], row["output_tokens"]) for row in client) == expected,
+        "speculation log must record exactly the two identity requests",
+    )
     verified = {
         row["id"]
         for row in records
         if row["type"] == "round" and row["k"] > 0 and row["extent"] > 0
     }
-    gpu.need(len(requests) == 2 and requests == verified, "both requests must verify live DSpark")
+    gpu.need({row["id"] for row in client} <= verified, "both requests must verify live DSpark")
 
 
 def identity(engram, prod_kv, cal1_kv, *, source_bf16):
@@ -364,7 +379,7 @@ def identity(engram, prod_kv, cal1_kv, *, source_bf16):
                 if reference_outputs is not None:
                     gpu.need(output == reference_outputs, f"{mode}: token IDs or logprobs differ")
                 reference_maps, reference_outputs = packed, output
-            check_rounds(spec)
+            check_rounds(spec, json.loads(output))
 
 
 def numeric(engram, prod_kv, cal1_kv, source_bf16):
