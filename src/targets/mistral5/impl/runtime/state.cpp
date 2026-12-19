@@ -1,0 +1,362 @@
+#include "targets/mistral5/impl/runtime/state.h"
+
+#include "core/device.h"
+#include "core/layout.h"
+
+#include <algorithm>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS {
+namespace {
+
+constexpr std::size_t kAlignment = 256;
+// I32 entries per lane id: each id starts its own 16-byte group, the alignment the DSA Ops require
+// of a lanes selector.
+constexpr std::int32_t kLaneIdStride = 4;
+constexpr auto kPageTokens           = static_cast<std::int64_t>(ops::kDsaPageTokens);
+constexpr auto kAttentionBlocks      = static_cast<std::int32_t>(Geometry::attention_blocks.size());
+constexpr std::int32_t kConvHistory  = Geometry::gdp_conv_kernel - 1;
+
+constexpr LinearAttentionStatePoolSpec gdp_spec(std::int32_t lanes) {
+    return LinearAttentionStatePoolSpec{.layers         = Geometry::gdp_blocks,
+                                        .conv_channels  = Geometry::gdp_conv_channels,
+                                        .conv_width     = kConvHistory,
+                                        .value_heads    = ops::kGdpControlHeads,
+                                        .value_head_dim = ops::kGdpValueDim,
+                                        .key_head_dim   = ops::kGdpKeyDim,
+                                        .slot_count     = lanes,
+                                        .conv_dtype     = DType::BF16};
+}
+
+struct StateLayout {
+    LinearAttentionStatePoolLayout gdp;
+    PagedKVPoolLayout dsa;
+    TensorRegion lane_ids;
+    TensorRegion token_counts;
+    TensorRegion allowed;
+    TensorRegion tail_logits;
+    std::size_t bytes = 0;
+};
+
+// Pages of `tokens` tokens, rounded up; tokens >= 1.
+std::int64_t pages_of(std::int64_t tokens) { return (tokens + kPageTokens - 1) / kPageTokens; }
+
+StateLayout plan_state(std::int32_t lanes, std::int32_t lane_capacity, std::int64_t pool_pages) {
+    LayoutBuilder builder;
+    StateLayout layout;
+    layout.gdp = plan_linear_attention_state_pool(builder, gdp_spec(lanes));
+    const std::vector<PagedKVPlaneSpec> block_planes = ops::dsa_paged_plane_specs();
+    PagedKVPoolSpec spec{
+        .page_group_count      = static_cast<std::uint32_t>(pool_pages),
+        .logical_page_capacity = static_cast<std::uint32_t>(lane_capacity / ops::kDsaPageTokens),
+        .table_rows            = lanes,
+        .plane_order           = PagedKVPlaneOrder::PageMajor,
+        .planes                = {},
+    };
+    spec.planes.reserve(block_planes.size() * kAttentionBlocks);
+    for (std::int32_t block = 0; block < kAttentionBlocks; ++block) {
+        spec.planes.insert(spec.planes.end(), block_planes.begin(), block_planes.end());
+    }
+    layout.dsa = plan_paged_kv_pool(builder, spec);
+    layout.lane_ids =
+        builder.add_tensor(DType::I32, {kLaneIdStride, lanes}, kAlignment, "lane ids");
+    layout.token_counts =
+        builder.add_tensor(DType::I32, {kVocabRows, lanes}, kAlignment, "sampling token counts");
+    // U32 words held as I32 storage (DType has no U32).
+    layout.allowed = builder.add_tensor(DType::I32, {State::kAllowedTokenWordStride, lanes},
+                                        kAlignment, "token eligibility bitsets");
+    layout.tail_logits =
+        builder.add_tensor(DType::BF16, {kVocabRows, lanes}, kAlignment, "retained tail logits");
+    layout.bytes = builder.finish(kAlignment, "Mistral 5 lane state");
+    return layout;
+}
+
+// Binds attention block `block`'s planes, in dsa_paged_plane_specs order, from the pool. A
+// PageMajor plane is [lead, 64, 1, P] (one head); the DSA Ops take the same bytes as [lead, 64, P].
+ops::DsaPagedState dsa_view(const PagedKVPool& pool, std::int32_t block) {
+    const std::size_t per_block = ops::dsa_paged_plane_specs().size();
+    const std::size_t base      = static_cast<std::size_t>(block) * per_block;
+    const auto plane            = [&](std::size_t index) {
+        const Tensor& full = pool.plane(base + index);
+        return Tensor(full.data, full.dtype, {full.ne[0], full.ne[1], full.ne[3]});
+    };
+    return ops::DsaPagedState{.k_codes      = plane(0),
+                              .v_codes      = plane(1),
+                              .k_scales     = plane(2),
+                              .v_scales     = plane(3),
+                              .index_codes  = plane(4),
+                              .index_scales = plane(5),
+                              .block_tables = pool.block_tables()};
+}
+
+// Validates the constructor arguments and returns one lane's capacity: the context in whole DSA
+// pages.
+std::int32_t checked_lane_capacity(std::int32_t lanes, std::int32_t context_tokens,
+                                   std::int64_t pool_tokens) {
+    if (lanes < 1 || lanes > kMaxLanes) {
+        throw std::invalid_argument("mistral5 State: lanes must be in [1, " +
+                                    std::to_string(kMaxLanes) + "]");
+    }
+    if (context_tokens < 1 || context_tokens > ops::kDsaMaximumCapacity) {
+        throw std::invalid_argument("mistral5 State: the context must be in [1, " +
+                                    std::to_string(ops::kDsaMaximumCapacity) + "]");
+    }
+    if (pool_tokens < 1 || pages_of(pool_tokens) > ops::kDsaMaximumPages) {
+        throw std::invalid_argument("mistral5 State: the DSA pool must hold 1 to 2^24 pages");
+    }
+    // kDsaMaximumCapacity is a page multiple, so the rounded context stays within it.
+    return static_cast<std::int32_t>(pages_of(context_tokens) * kPageTokens);
+}
+
+} // namespace
+
+std::size_t State::device_bytes(std::int32_t lanes, std::int32_t context_tokens,
+                                std::int64_t pool_tokens) {
+    const std::int32_t lane_capacity = checked_lane_capacity(lanes, context_tokens, pool_tokens);
+    return plan_state(lanes, lane_capacity, pages_of(pool_tokens)).bytes;
+}
+
+State::State(std::int32_t lanes, std::int32_t context_tokens, std::int64_t pool_tokens)
+    : lanes_(lanes), lane_capacity_(checked_lane_capacity(lanes, context_tokens, pool_tokens)) {
+    const StateLayout layout = plan_state(lanes, lane_capacity_, pages_of(pool_tokens));
+    backing_                 = DeviceBuffer(layout.bytes);
+    const DeviceSpan span{backing_.p, backing_.bytes};
+    gdp_  = LinearAttentionStatePool(span, layout.gdp);
+    pool_ = std::make_unique<PagedKVPool>(span, layout.dsa);
+    for (std::int32_t block = 0; block < kAttentionBlocks; ++block) {
+        dsa_.at(static_cast<std::size_t>(block)) = dsa_view(*pool_, block);
+    }
+    lane_ids_     = layout.lane_ids.bind(span);
+    token_counts_ = layout.token_counts.bind(span);
+    allowed_      = layout.allowed.bind(span);
+    tail_logits_  = layout.tail_logits.bind(span);
+    lane_states_.resize(static_cast<std::size_t>(lanes));
+    // Host tiers size their slabs from the static image size; it must equal the bound image.
+    if (gdp_.conv_host_image_bytes() + gdp_.recurrent_host_image_bytes() +
+            tail_logits_.slice(1, 0, 1).bytes() !=
+        continuation_bytes()) {
+        throw std::logic_error("mistral5 State: the bound continuation image differs from the "
+                               "static size");
+    }
+
+    // Every lane starts closed: zero state and every block-table entry unmapped (-1).
+    backing_.fill(0);
+    const Tensor& tables = pool_->block_tables();
+    CUDA_CHECK(cudaMemset(tables.data, 0xff, tables.bytes()));
+    std::vector<std::int32_t> ids(static_cast<std::size_t>(kLaneIdStride) *
+                                  static_cast<std::size_t>(lanes));
+    for (std::int32_t lane = 0; lane < lanes; ++lane) {
+        ids[static_cast<std::size_t>(kLaneIdStride) * static_cast<std::size_t>(lane)] = lane;
+    }
+    CUDA_CHECK(cudaMemcpy(lane_ids_.data, ids.data(), ids.size() * sizeof(std::int32_t),
+                          cudaMemcpyHostToDevice));
+}
+
+std::int64_t State::pool_tokens() const noexcept {
+    return static_cast<std::int64_t>(pool_->page_group_count()) * kPageTokens;
+}
+
+std::int64_t State::free_tokens() const noexcept {
+    return static_cast<std::int64_t>(pool_->page_group_count() - pool_->entitled_pages()) *
+           kPageTokens;
+}
+
+bool State::can_open(std::int64_t reserve_tokens) const noexcept {
+    if (reserve_tokens < 1 || reserve_tokens > lane_capacity_) { return false; }
+    const bool free_lane = std::any_of(lane_states_.begin(), lane_states_.end(),
+                                       [](const LaneState& lane) { return !lane.open; });
+    return free_lane && pool_->can_reserve(static_cast<std::uint32_t>(pages_of(reserve_tokens)));
+}
+
+std::optional<std::int32_t> State::open(std::int64_t reserve_tokens, cudaStream_t stream) {
+    if (!can_open(reserve_tokens)) { return std::nullopt; }
+    std::int32_t lane = 0;
+    while (lane_states_.at(static_cast<std::size_t>(lane)).open) { ++lane; }
+    const auto pages             = static_cast<std::uint32_t>(pages_of(reserve_tokens));
+    PagedKVAllocation allocation = pool_->reserve(pages);
+    allocation.materialize_pages(pages, stream);
+    allocation.bind_row(lane, stream);
+    gdp_.zero_slot(lane, stream);
+    reset_sampling_counts(lane, stream);
+    lane_states_[static_cast<std::size_t>(lane)] = LaneState{.open            = true,
+                                                             .committed       = 0,
+                                                             .reserved_tokens = reserve_tokens,
+                                                             .pages = std::move(allocation)};
+    return lane;
+}
+
+void State::close(std::int32_t lane, cudaStream_t stream) {
+    static_cast<void>(open_lane(lane));
+    // The row is unmapped in stream order, after every enqueued reader of the lane.
+    const Tensor row = pool_->block_table_row(lane);
+    CUDA_CHECK(cudaMemsetAsync(row.data, 0xff, row.bytes(), stream));
+    lane_states_[static_cast<std::size_t>(lane)] = LaneState{};
+}
+
+const State::LaneState& State::open_lane(std::int32_t lane) const {
+    if (lane < 0 || lane >= lanes_ || !lane_states_[static_cast<std::size_t>(lane)].open) {
+        throw std::out_of_range("mistral5 State: lane " + std::to_string(lane) + " is not open");
+    }
+    return lane_states_[static_cast<std::size_t>(lane)];
+}
+
+bool State::is_open(std::int32_t lane) const noexcept {
+    return lane >= 0 && lane < lanes_ && lane_states_[static_cast<std::size_t>(lane)].open;
+}
+
+std::int32_t State::committed(std::int32_t lane) const { return open_lane(lane).committed; }
+
+std::int64_t State::reserved_tokens(std::int32_t lane) const {
+    return open_lane(lane).reserved_tokens;
+}
+
+void State::advance(std::int32_t lane, std::int32_t tokens) {
+    const LaneState& checked = open_lane(lane);
+    if (tokens < 0 || tokens > checked.reserved_tokens - checked.committed) {
+        throw std::out_of_range("mistral5 State: " + std::to_string(tokens) +
+                                " tokens exceed lane " + std::to_string(lane) +
+                                "'s remaining reservation of " +
+                                std::to_string(checked.reserved_tokens - checked.committed));
+    }
+    lane_states_[static_cast<std::size_t>(lane)].committed += tokens;
+}
+
+void State::resize(std::int32_t lane, std::int32_t frontier, std::int64_t reserve_tokens,
+                   cudaStream_t stream) {
+    const LaneState& checked = open_lane(lane);
+    if (frontier < 0 || reserve_tokens < 1 || reserve_tokens > lane_capacity_ ||
+        frontier > reserve_tokens || frontier > checked.committed) {
+        throw std::out_of_range("mistral5 resize exceeds the lane's valid extent");
+    }
+    LaneState& state     = lane_states_[static_cast<std::size_t>(lane)];
+    const auto pages     = static_cast<std::uint32_t>(pages_of(reserve_tokens));
+    const auto old_pages = state.pages.mapped_page_count();
+    const PagedKVResize change{.allocation       = &state.pages,
+                               .mapped_pages     = std::min(old_pages, pages),
+                               .page_entitlement = pages};
+    resize_paged_kv_bundle(std::span(&change, 1));
+    state.pages.materialize_pages(pages, stream);
+    if (pages < old_pages) {
+        auto* table = static_cast<std::int32_t*>(pool_->block_table_row(lane).data);
+        CUDA_CHECK(cudaMemsetAsync(
+            table + pages, 0xff, static_cast<std::size_t>(old_pages - pages) * sizeof(std::int32_t),
+            stream));
+    }
+    state.pages.publish_mapping(stream);
+    state.committed       = frontier;
+    state.reserved_tokens = reserve_tokens;
+}
+
+void State::reset_sampling(std::int32_t lane, cudaStream_t stream) {
+    static_cast<void>(open_lane(lane));
+    reset_sampling_counts(lane, stream);
+}
+
+void State::reset_sampling_counts(std::int32_t lane, cudaStream_t stream) const {
+    const Tensor counts = token_counts_.slice(1, lane, 1);
+    CUDA_CHECK(cudaMemsetAsync(counts.data, 0, counts.bytes(), stream));
+}
+
+PagedKVAllocation& State::pages(std::int32_t lane) {
+    static_cast<void>(open_lane(lane));
+    return lane_states_[static_cast<std::size_t>(lane)].pages;
+}
+
+std::size_t State::continuation_bytes() noexcept {
+    constexpr std::size_t gdp_block = static_cast<std::size_t>(Geometry::gdp_conv_channels) *
+                                          kConvHistory * sizeof(std::uint16_t) +
+                                      static_cast<std::size_t>(ops::kGdpKeyDim) *
+                                          ops::kGdpValueDim * ops::kGdpControlHeads * sizeof(float);
+    return static_cast<std::size_t>(Geometry::gdp_blocks) * gdp_block +
+           static_cast<std::size_t>(kVocabRows) * sizeof(std::uint16_t);
+}
+
+Tensor State::tail_logits(std::int32_t lane) const {
+    static_cast<void>(open_lane(lane));
+    return tail_logits_.slice(1, lane, 1);
+}
+
+void State::pack_continuation(std::int32_t lane, void* destination, cudaStream_t stream,
+                              HazardEvidence /*hazards*/) const {
+    static_cast<void>(open_lane(lane));
+    auto* bytes            = static_cast<std::byte*>(destination);
+    const std::size_t conv = gdp_.conv_host_image_bytes();
+    gdp_.pack_slot_to_host(lane, bytes, bytes + conv, stream);
+    bytes += conv + gdp_.recurrent_host_image_bytes();
+    const Tensor logits = tail_logits(lane);
+    CUDA_CHECK(cudaMemcpyAsync(bytes, logits.data, logits.bytes(), cudaMemcpyDeviceToHost, stream));
+}
+
+void State::unpack_continuation(std::int32_t lane, const void* source, cudaStream_t stream) {
+    static_cast<void>(open_lane(lane));
+    const auto* bytes      = static_cast<const std::byte*>(source);
+    const std::size_t conv = gdp_.conv_host_image_bytes();
+    gdp_.unpack_slot_from_host(lane, bytes, bytes + conv, stream);
+    bytes += conv + gdp_.recurrent_host_image_bytes();
+    const Tensor logits = tail_logits(lane);
+    CUDA_CHECK(cudaMemcpyAsync(logits.data, bytes, logits.bytes(), cudaMemcpyHostToDevice, stream));
+}
+
+void State::copy_prefix(std::int32_t destination, std::int32_t source, std::int32_t frontier,
+                        cudaStream_t stream) {
+    const LaneState& from = open_lane(source);
+    static_cast<void>(open_lane(destination));
+    if (destination == source || frontier < 1 || frontier > from.committed) {
+        throw std::out_of_range("mistral5 prefix copy has an invalid source extent");
+    }
+    LaneState& to = lane_states_[static_cast<std::size_t>(destination)];
+    copy_paged_kv_allocation(from.pages, to.pages, *pool_,
+                             static_cast<std::uint32_t>(pages_of(frontier)), stream);
+    gdp_.copy_slot(source, destination, stream);
+    const Tensor logits_from = tail_logits(source);
+    const Tensor logits_to   = tail_logits(destination);
+    CUDA_CHECK(cudaMemcpyAsync(logits_to.data, logits_from.data, logits_from.bytes(),
+                               cudaMemcpyDeviceToDevice, stream));
+    to.committed = frontier;
+}
+
+void State::settle_recurrent(std::span<const std::int32_t> lanes, cudaStream_t /*stream*/) const {
+    for (const std::int32_t lane : lanes) { static_cast<void>(open_lane(lane)); }
+}
+
+Tensor State::gdp_convolution_pool(std::int32_t gdp_block) const {
+    return gdp_.conv.at(static_cast<std::size_t>(gdp_block));
+}
+
+Tensor State::gdp_recurrent_pool(std::int32_t gdp_block) const {
+    return gdp_.recurrent.at(static_cast<std::size_t>(gdp_block));
+}
+
+Tensor State::gdp_convolution(std::int32_t gdp_block, std::int32_t lane) const {
+    return gdp_.conv_slot(static_cast<std::uint32_t>(gdp_block), lane);
+}
+
+Tensor State::gdp_recurrent(std::int32_t gdp_block, std::int32_t lane) const {
+    return gdp_.recurrent_slot(static_cast<std::uint32_t>(gdp_block), lane);
+}
+
+ops::DsaPagedState& State::dsa(std::int32_t attention_block) {
+    return dsa_.at(static_cast<std::size_t>(attention_block));
+}
+
+Tensor State::lane_id(std::int32_t lane) const {
+    if (lane < 0 || lane >= lanes_) {
+        throw std::out_of_range("mistral5 State: lane " + std::to_string(lane) +
+                                " is outside the lanes");
+    }
+    return Tensor(lane_ids_.slice(1, lane, 1).data, DType::I32, {1});
+}
+
+std::int32_t* State::token_counts(std::int32_t lane) const {
+    static_cast<void>(lane_id(lane)); // validates the lane
+    return static_cast<std::int32_t*>(token_counts_.slice(1, lane, 1).data);
+}
+
+std::uint32_t* State::allowed_tokens(std::int32_t lane) const {
+    static_cast<void>(lane_id(lane)); // validates the lane
+    return static_cast<std::uint32_t*>(allowed_.slice(1, lane, 1).data);
+}
+
+} // namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS

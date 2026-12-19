@@ -19,7 +19,8 @@ llama.cpp within llama.cpp's own numerical noise (Section 9.1). S2 (2026-12-18):
 (2026-12-19). M1 (2026-12-19): an eager single-sequence forward pass over the artifact matches
 the S1 panels (Section 9.4); DSA sparse attention replaces its dense attention and lifts the
 2048-position bound (Section 9.5); its chunked-prefill and long-context retrieval gates of S6
-pass on the eager forward (Section 9.6); the identity is not registered with the Engine yet.
+pass on the eager forward (Section 9.6). Engine registration (Section 7.1): the shared adapter,
+the Mistral frontend dialect and the lane Program are done; the identity is not registered yet.
 Settled so far:
 
 - MTP execution is supported for this identity (user decision, 2026-12-18; Section 8).
@@ -372,6 +373,42 @@ A third family would copy the adapter, and a second frontend would have to fork 
    super-chunk prefill, score, and KV-extent lending to the VRAM expert tier. Check: the S6
    panels through the Engine, lane-batched decode against single-lane decode, and continuation
    round trips (retained, RAM, SSD) byte-identical.
+
+   Done without the lending (2026-12-19): `targets/mistral5/impl/runtime/{state,forward,program}`.
+   The State holds one allocation: the 32 GDP slots per lane (`LinearAttentionStatePool`), a
+   PageMajor pool of the 8 attention blocks' DSA planes, sampling counts, eligibility masks and
+   BF16 tail logits; a continuation image is the lane's GDP slots and tail logits (16.9 MB). The
+   Forward appends one lane's chunk with the in-place convolution and GDP Ops on its slots, and a
+   decode round of B lanes as B columns with `causal_conv1d_silu_snapshot_split` (new: the fused
+   convolution writing the q/k/v partition directly) and `gated_delta_product_snapshot` over the
+   slot pools, both reading and rewriting each lane's own slot, and the DSA Ops over each lane's
+   block-table row. The Program follows the Qwen4 non-speculative semantics (a round runs at once,
+   `resolve_round` only settles it). Decisions:
+   - The head is BF16 into the tail logits (`bf16_projection` at K = 3072 now outputs BF16 for
+     every N but 512); sampling and log probabilities read them.
+   - Forward calls take the `ExpertResidency` per call, so the Program measures free memory after
+     the State and Forward allocate and gives the VRAM slots everything beyond
+     `Program::kDeviceReserveBytes` (1 GiB) and the `--kv-capacity-headroom` bytes. The automatic
+     pool is every lane's context; `expert_host_bytes` caps the pinned host pool (needed while
+     host RAM is shared).
+   - Prefill interrupts at `prefill_chunk_tokens` boundaries (one forward call each). Decode width
+     is 1 until MTP (S7).
+   - The contract's vocabulary types moved to `runtime/engine/paged_program/program_types.h`, and
+     the speculation-log and per-request log lines became hooks
+     (`program_speculation_logging`, `log_program_request`).
+   - **4b, deferred: KV-extent lending.** `KvExtents` keeps every whole 256-page extent with the
+     pool (Qwen4-resident style: idle-eviction measure and tier-copy fences only) and
+     `flex_demand()` is zero. Lending idle extents to the expert tier needs the residency to
+     accept slots that come and go; it follows registration.
+
+   Checks (RTX 5090, `--host-gib 10`): greedy generation through `prefill_step`/`decode_round`
+   reproduces llama.cpp's 48 prose tokens exactly (66 tok/s; 4 lanes in shared rounds give the
+   same tokens on every lane); the 4K teacher-forced panel's hidden states are bitwise identical
+   to the eager forward's (`m1/dsa-4k`), so the S6 results carry over;
+   `ninfer_mistral5_nano_program_real_test` passes: a lane decoding teacher-forced among two
+   others keeps the solo argmax at every step within 0.0075 of the step's largest logit, and a
+   fork (`copy_prefix`) and a rewind from a packed image (`reuse_lane`) repeat the solo
+   continuation bitwise. RAM and SSD round trips run through the Engine in step 5.
 5. Registration: package, binder hook-up, registry entry, CLI/serve validation, `README.md`,
    `docs/cli.md`, `AGENTS.md` contract and ownership table. Check: Engine tests with the Nano
    artifact; OpenAI/Anthropic schema tests.

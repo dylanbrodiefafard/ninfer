@@ -176,6 +176,13 @@ ninfer_qwen4_leaf(ninfer_qwen4_35b_a3b_bind_real_test qwen4_35b_a3b MODEL)
 target_include_directories(ninfer_qwen4_35b_a3b_bind_real_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export)
 set_tests_properties(ninfer_qwen4_35b_a3b_bind_real_test PROPERTIES SKIP_RETURN_CODE 77)
+# The Mistral 5 Nano Program's lane lifecycle on the real artifact: batched against solo decode,
+# forks and continuation-image reuse (tests/targets/mistral5_nano/test_program_real.cpp).
+ninfer_add_test(ninfer_mistral5_nano_program_real_test
+  SOURCES targets/mistral5_nano/test_program_real.cpp
+  LIBRARIES ninfer_mistral5_nano)
+ninfer_mistral5_leaf(ninfer_mistral5_nano_program_real_test mistral5_nano)
+set_tests_properties(ninfer_mistral5_nano_program_real_test PROPERTIES SKIP_RETURN_CODE 77)
 # The real-artifact Engine and Program suite again as the Qwen4-35B-A3B leaf (its helper, mirror
 # and F3 modes compile only for Flash-Next, its resident-tail and automatic-pool modes only for
 # this leaf). Only the

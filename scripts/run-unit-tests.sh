@@ -44,6 +44,7 @@ WEIGHT_VARS=(
   NINFER_QWEN3_8_FLASH_NEXT_NGRAM_TABLE
   NINFER_QWEN4_35B_A3B_WEIGHTS
   NINFER_QWEN4_35B_A3B_NGRAM_TABLE
+  NINFER_MISTRAL5_NANO_WEIGHTS
 )
 
 while [[ $# -gt 0 ]]; do
@@ -109,6 +110,9 @@ weight_filenames() {
     NINFER_QWEN4_35B_A3B_WEIGHTS)
       printf '%s\n' qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer qwen4-35b-a3b-nvfp4-fp8.ninfer
       ;;
+    NINFER_MISTRAL5_NANO_WEIGHTS)
+      printf '%s\n' mistral5-nano-mxfp4-mxfp8.ninfer
+      ;;
     NINFER_QWEN4_35B_A3B_NGRAM_TABLE)
       # Set explicitly (environment or models/weights.env): the file shares Flash-Next's table
       # filename, so it is never discovered by name.
@@ -127,6 +131,9 @@ weight_tests() {
       ;;
     NINFER_QWEN4_35B_A3B_WEIGHTS)
       echo "ninfer_qwen4_35b_a3b_bind_real_test"
+      ;;
+    NINFER_MISTRAL5_NANO_WEIGHTS)
+      echo "ninfer_mistral5_nano_program_real_test"
       ;;
     NINFER_QWEN4_35B_A3B_NGRAM_TABLE)
       echo "the ninfer_qwen4_35b_a3b DFlash2 and verify-parity real tests (with the weights)"
