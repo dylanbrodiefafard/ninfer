@@ -885,8 +885,33 @@ accepts under half the solo lane's drafts.
 **Next-block route prediction (study, reference trunk, oracle A, the S1 prose and code chains,
 1,612 tokens).** Applying MoE block b+1's shortcut reader and router to block b's start streams
 recovers 70.8% of block b+1's top-10 with ten guesses, 83.1% with sixteen and 87.0% with twenty
-(worst block 55-65%); from block b's post-mixer streams 74.0 / 85.6 / 88.7%. A prefetch one block
-ahead could therefore start most promotions a whole block before their call instead of one mixer.
+(worst block 55-65%); from block b's post-mixer streams 74.0 / 85.6 / 88.7%.
+
+**Next-block prefetch (measured, rejected).** An engine prototype ranked the next MoE block's
+experts at every decode-width MoE block (that block's shortcut read and router over the current
+streams, then the 16 best keys per token) and, after the block's own prepare, promoted the
+best-ranked host records of the next block, at most L per call, each with its eviction; a call
+waited only for the prefetch copies it read. The predictions are good: 70-77% of prefetched
+records were routed, and at L = 1 demand promotions fell by 40% (L = 4: by two thirds). C1 greedy
+decode, 96 spare slots (20 measure the same):
+
+| configuration | `--spec none` | fixed K3 |
+|---|---|---|
+| no prediction | 150.4 | 205.2 |
+| prediction, L = 0 | 141.8 | 200.1 |
+| L = 1 | 141.3 | 200.4 |
+| L = 2 | 138.6 | 192.6 |
+| L = 4 | 135.1 | 168.7 |
+
+The prediction costs 6% at K0 and 2.5% at K3 on the compute stream, and prefetching recovers
+none of it: at L = 1 the traced expert-matmul stall falls from 352 to 247 us per token but compute
+time rises by 48 us, and every larger L is slower. Each prefetch is a host-to-device copy plus a
+device-to-host eviction (the tiers are exclusive) on copy engines that serve in order; with
+prefetching the eviction queue's median delay doubles (250 to 490 us) and the promotions' p90
+queueing delay triples (123 to 389 us), so the demand copies that remain wait about as long as the
+prefetched ones saved. Even free prediction would leave L = 1 within 0.2% of no prediction at K3.
+The prefetch therefore stays out; the decode stall is bounded by the copy engines, not by how early
+records are requested.
 
 ### 9.9 S10 p-less temperature (planned)
 
