@@ -18,16 +18,22 @@ from typing import TypeAlias
 
 import torch
 
+# The sealed DeepSeek measurement reference imports two layout identifiers and its sizing
+# helpers here. Keep their definitions in the Torch-free geometry module.
 from .geometry import (
+    CONTIGUOUS_LE_V1,
     EXPERT_CHUNK_K,
     EXPERT_CHUNK_LANES,
     EXPERT_CHUNK_ROWS,
     EXPERT_GATE_UP_TILE_ROWS,
     F3_UNIT_CODES,
+    IQ_LANE_TILES_V1,
     RowSplitGeometry,
     _format,
     _shape,
+    align_up,
     block_scale_geometry,
+    encoded_size,
     expert_tiles_geometry,
     row_scale_geometry,
     row_split_geometry,
@@ -1060,9 +1066,12 @@ def decode_expert_tiles_record(
 
 
 __all__ = [
+    "CONTIGUOUS_LE_V1",
+    "IQ_LANE_TILES_V1",
     "ExpertMatrixWords",
     "ExpertRecordWords",
     "RowPlanes",
+    "align_up",
     "assemble_row_planes",
     "decode_direct",
     "decode_expert_tiles_record",
@@ -1076,6 +1085,7 @@ __all__ = [
     "encode_fp8_row_scaled",
     "encode_nvfp4",
     "encode_row_split",
+    "encoded_size",
     "gather_row_planes",
     "split_row_planes",
     "swizzle_nvfp4_scales",
