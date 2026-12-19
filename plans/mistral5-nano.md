@@ -503,13 +503,14 @@ commit and the shared adaptive picker (choosing K0–K3) are reused. The Qwen3.6
 | S0 | Download the checkpoint (63.3 GB) to `/srv/bulk/ai-models/mistral5`; read the fork's MTP proposer and tokenizer/template code; read `qsa` and decide the sparse-attention Op split; survey upstream NInfer and other engines | done: spec Sections 6.1 and 9, Sections 2, 3.1, 4.1, 7 and 8 here; checkpoint SHA-256 verified |
 | S1 | Layer-streamed PyTorch reference harness from the spec (served-function oracle A: MXFP8 linears, exact MXFP4 experts; and BF16 oracle B): teacher logits, residual dumps, route counts, MTP acceptance | done (Section 9.1): oracle B within llama.cpp's self-noise; no fork golden run, so oracle A's MXFP8 function is checked only through its exact scale rule (the limitation) |
 | S2 | Format study (Section 4): FP8 GDP projections and head, NVFP4 against FP8 KV, MXFP8 activation profile | done (Section 9.2): MXFP8 GDP and latent projections adopted, FP8 KV kept, A8 and A16 both qualified, BF16 head input |
-| S3 | Ops of Section 3.1 at Nano shapes (Section 9.3) | independent FP64 oracle per Op, exact codec oracle for MXFP4/MXFP8, compute-sanitizer memcheck and racecheck on new kernels, `tools.kdev` speed sanity |
-| S4 | Extract the routed-expert residency from `src/targets/qwen4` into a shared module; add single-copy placement without a helper and the block-start fill window | Qwen4 greedy output and continuation tests bitwise identical; Flash-Next likewise on a machine with its artifact (none here); Nano residency unit tests |
-| S5 | Artifact contract, converter (exact MXFP4 repack, MXFP8 quantization from the stored scales), binder, identity registration, frontend (Section 7) | exact codec oracle on every converted tensor class; binder contract tests; the real artifact binds; tokenizer and template goldens from the fork. Contract (`docs/maintainer/mistral5-nano-artifact.md`), converter and both formats in the Python and C++ readers done: `mistral5-nano-mxfp4-mxfp8.ninfer` (54.7 GB, 850 objects) validated against its sources (every MXFP8 code against an FP64 oracle, every expert byte exactly); binder, registration and frontend open |
-| S6 | Text path | teacher-forced parity against the harness on the same weights; chunked prefill against single steps; retrieval at 32K, 128K, 260K, 600K and 1M |
+| S3 | Ops of Section 3.1 at Nano shapes (Section 9.3) | done except the GDP chunked prefill and MXFP8 A8 prefill routes (Section 9.3): independent FP64 oracle per Op, exact codec oracle for MXFP4/MXFP8, compute-sanitizer memcheck and racecheck on new kernels |
+| S4 | Extract the routed-expert residency from `src/targets/qwen4` into a shared module; add single-copy placement without a helper and the block-start fill window | superseded (Section 6.1): Qwen4's cache keeps every record in host memory, so Nano owns its single-copy two-tier residency in `src/targets/mistral5`; the block-start fill window is in place |
+| S5 | Artifact contract, converter (exact MXFP4 repack, MXFP8 quantization from the stored scales), binder, identity registration, frontend (Section 7) | done: exact codec oracle on every converted tensor class, binder contract tests, the real artifact binds (recipe `-v3`, 56.96 GB), tokenizer and template goldens (Section 7.1) |
+| S6 | Text path | done (Sections 9.4-9.6): teacher-forced parity against the harness, chunked prefill against single steps, retrieval at 32K, 128K, 260K, 600K and 1M |
 | S7 | MTP drafter (Section 8) and the contract change; NVFP4 draft head | done; the NVFP4 draft head landed with S8 (Section 9.8): greedy speculative output equals solo greedy output, fixed and adaptive, alone and batched; a discarded round leaves the continuation image byte-identical; retained, RAM, SSD and live-suspension suites pass with the drafter; teacher-forced acceptance 2.689 tokens per round against the harness's 2.700 |
 | S8 | Measure workspace and graph memory, finalize fixed/flex split, placement prior, KV default | in progress (Section 9.8): control transfers off the copy engines, NVFP4 draft head, MTP placement; Section 5 table replaced by measurement; p-less decode speed at C1–C4 and prefill at 4K–128K |
 | S9 | Serving: reasoning effort, tool calls | fork parser goldens; OpenAI and Anthropic schema tests |
+| S10 | P-less temperature by the ladder benchmark (Section 9.9) | a recommended p-less temperature from the ladder's plateau rule, the model-card sampler compared on the same items, Nano's ladder positions recorded beside Qwen3.8-27B's in `docs/maintainer/ladder-benchmark.md` |
 
 Vision is not in this plan; it can follow S9 as its own stage if wanted.
 
@@ -886,6 +887,36 @@ accepts under half the solo lane's drafts.
 recovers 70.8% of block b+1's top-10 with ten guesses, 83.1% with sixteen and 87.0% with twenty
 (worst block 55-65%); from block b's post-mixer streams 74.0 / 85.6 / 88.7%. A prefetch one block
 ahead could therefore start most promotions a whole block before their call instead of one mixer.
+
+### 9.9 S10 p-less temperature (planned)
+
+The CLI and server default p-less to T = 1.5, which the ladder benchmark
+(`docs/maintainer/ladder-benchmark.md`) chose for Qwen3.8-27B as the top of a plateau from greedy
+to 1.5. Nano is a different model with a different reasoning style, so S10 measures its own
+plateau with the same instrument and records the result where the other models' results are.
+
+- **Preconditions.** The ladder caps every trial's reasoning with `thinking_token_budget`; the
+  Mistral dialect counts reasoning tokens by ID (`[THINK]` 34, `[/THINK]` 35), but the Engine's
+  forced close has not been exercised on Nano, so a capped request must first be shown to emit
+  `[/THINK]` at the cap and then answer. MTP under p-less verifies its greedy drafts as one-hot
+  proposals, so the sampled distribution is exact; the run reports draft acceptance per arm.
+- **Configuration.** `eval/configs/ladder-mistral5_nano.yaml`, derived from
+  `ladder-qwen3_8_27b.yaml`: the same five families, the same 4,096-token reasoning cap inside
+  5,120 output tokens (ladder positions are comparable only at a shared cap), reasoning effort
+  `high` (the identity's default) stated in every request, twelve lanes, adaptive MTP, FP8 KV.
+  Nano is placed by its own placement stage, so its level solved half the time per family is its
+  score on the same ladder as Qwen3.8-27B's.
+- **Arms.** P-less at greedy, T = 1.0, 1.5, 1.75 and 2.0 (the 27B grid; the report's quadratic
+  guide decides whether another arm is needed), then a `--no-p-less-sampling` job with the model
+  card's sampler (T = 1.0, top-p 1.0, min-p 0.005) on the same items. A llama.cpp reference phase
+  with the same sampler is optional: llama.cpp runs Nano with its MTP head (#35028, #35052) from
+  the S1 GGUF.
+- **Result.** If the plateau rule recommends a temperature other than 1.5, Nano registers its own
+  p-less default; otherwise the shared default stands. The results join the ladder document's
+  measured results (accuracy by arm, ladder positions against Qwen3.8-27B's, throughput at each
+  concurrency).
+- **Order.** After S8's decode work, since the campaign is hours of twelve-lane decode and a
+  faster Engine makes it proportionally cheaper; it does not depend on S9.
 
 ## 10. Risks
 
