@@ -21,11 +21,66 @@ that users notice concentrates in a few rare decisions and a few rare tensors:
 - **Usage-ranked selection is blind to both.** Counting router mass on calibration traffic ranks
   experts by how often they fire, not by what breaks without them.
 
-Every protection below is therefore found by its own mechanism and verified by its own gate.
+Every protection below is therefore found by its own mechanism and verified against the
+behaviour it is meant to preserve. A mechanistic signal is evidence only once restoring it is
+shown to move that behaviour. For example, removing 52 confirmed super experts from
+DeepSeek-V4.1-Flash collapsed the first-token peak by 98% but moved next-token KL no more than
+a random expert set did.
 
 ## Process
 
-Run the steps in order; each feeds the keep list or the codec map of the next.
+The process starts from the failing behaviour and works back to the weights. Activation
+screens (massive activations, super weights) generate hypotheses; a hypothesis enters the
+protected set only when restoring it measurably moves the behavioural metric, or as a recorded
+precautionary budget. Run in this order:
+
+1. Formats and baseline (step 1 below), plus an engine check: the served batched log
+   probabilities against single-sequence decoding on identical text.
+2. **Behavioural metric.** For each failure class, define a teacher-forced log-probability gap
+   at labelled decision tokens (for example think-close and end-of-turn at the end of the
+   answer and at the reasoning close), plus a continuous precursor such as the per-row maximum
+   probability of a masked control token in content. Score it on continuations sampled from
+   the **compressed** build, because the full model may never enter the failure state.
+   *Accept:* at least 20 contexts and 200 decision positions, with reasoning-channel log
+   probabilities captured, and a null arm (the full model against itself under the served
+   batching) as the noise floor.
+3. **Gap decomposition.** Arms: full; pruned at source precision; pruned with low-bit experts
+   and source dense tensors; fully packed. *Accept:* the steps sum to the full-to-packed gap
+   within the noise floor. A step below the floor is closed and needs no search.
+4. **Dominant-route census** over every recorded routing row, by token class and layer, before
+   every freeze. *Accept:* no pruned expert holds more than half of a row's gate mass in any
+   class with at least 10 rows; report the 99.9th percentile of displaced gate mass per class,
+   and protect or justify each exception. This is cheap (CPU only, over existing route logs)
+   and would have caught every missed first-token expert in the DeepSeek record.
+5. **Behaviour-anchored attribution** from the packed state (attribution patching on the
+   metric of item 2, then verified add-back) over routed records and every dense tensor class.
+   *Accept:* restoring the verified set recovers at least 90% of the gap on a held-out half of
+   the decision positions; if the linear estimate and the measured add-back correlate below
+   0.8, do not trust the estimate for the remainder.
+6. **Activation screens as hypothesis generators** (steps 2 and 3 below). Use ‖Δ‖ / ‖update‖
+   for both removal and quantization, on all positions, flagging above the 99.9th percentile of
+   a random-route null instead of fixed 5%/10% thresholds, and report the top outlier channels,
+   not only the maximum. Long-context and state-path coverage is part of this step: contexts
+   beyond any attention window, tool-output boundaries, repeated delimiters, and, for
+   index-selected attention, the overlap of the full and packed selected sets at decision
+   positions.
+7. **Validate or retire each mechanistic proxy** (for example the first-token peak). A proxy
+   gates release only if patching it moves the item-2 metric beyond the noise floor, and its
+   tolerance is the dose at which the metric leaves the floor. Otherwise it is reported, not
+   gating.
+8. Turn-control experts and calibration weighting (step 4 below), with the turn-control share
+   of the importance mass decided by an A/B on the item-2 metric.
+9. Keep and codec map, small tensors and byte trades (steps 5–7 below), scored on the decision
+   metric first and mean KL second.
+10. Gates (step 8 below), with the teacher-forced decision-metric gap inside the noise floor
+    added before the sampled incident screen.
+11. **Completeness statement and stopping rule.** After protection, the residual gap of item 3
+    is inside the noise floor on held-out contexts. The sampled incident screen covers at least
+    10 contexts, with enough rows that the candidate's precursor rate has a 95% upper bound
+    within the full model's bound plus a declared margin (0 events in 300 rows bounds a rate
+    at 1%). State that the claim covers the measured decision classes, not all behaviour.
+
+The numbered sections below describe the original steps, which items 1 and 6–10 reuse.
 
 ### 1. Establish the formats and the baseline
 

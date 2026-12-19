@@ -257,6 +257,39 @@ path and log the peak reserved memory.
 5. Re-gate 4b's tool-call rule against the full model's rate (hosted 7/100) rather than cal1's,
    with the owner's approval.
 
+## Process review (Fable, 2026-12-19, `out/tmp-vw/REVIEW-DAMAGE-PROCESS.md`)
+
+Verdict: the process was not sufficient to claim it found everything that matters. The generic
+guide is revised to the behaviour-anchored order. The findings that apply here:
+
+- **The proxy is unvalidated.** Ablating all 52 confirmed super experts cost 0.0018 nats against
+  0.0019 for a random set: the peak fell 98% and KL did not move. The link from peak to leak
+  is unproven.
+- **Architecture doubt.** Attention is a 128-row window plus up to 512 index-selected
+  compressed rows with a learned sink, and the leak decisions sit about 47k tokens after BOS.
+  Whether position 0 is attended there has never been measured.
+- **The running screen's regime.** Six synthetic sequences, 697 tokens in total, with one
+  think-close-in-content position. It cannot certify long context, index selection, tool
+  boundaries or the real leak state, so it serves as a hypothesis generator only.
+- **Attribution shape.** One-at-a-time and linear, from the full model with routing fixed.
+  Shipped damage is joint, and pruning 14:199 raises its substitutes' weight about fivefold,
+  which nothing attributes. A CPU dominant-route census over the existing route logs would
+  have found 14:199, 16:3 and 18:350 before candidate 2 was packed.
+- **Data.** The full model never enters the leak state, so full-model selectors cannot see its
+  routes. Behaviour must be measured on the compressed build's own trajectories.
+- **Screen criteria.** The 10% norm criterion is quadratically insensitive and blind to codec
+  noise. Dense tensors were cleared by weight RMSE, with no index top-k check. Turn anchors are
+  only 0.24% of the importance mass. The batched top-1 question is still open under 4b.
+
+Decisions (2026-12-19):
+- Candidate 3 adds 14:199, 16:3 and 18:350 (56 MB, harmless).
+- Hold further protected additions from the running screen, and any claim that candidate 3
+  repairs the leak, until these have run (about 2–3 GPU h):
+  - the position-0 patch test on the think-close logit at the leak positions;
+  - the row-0 attention measurement at those positions;
+  - the gap decomposition (full / source-pruned / IQ experts / packed).
+- Run the CPU route census before the freeze.
+
 ## Open items
 
 - Fantasy Life hosted-1214 holdout coverage check. Intake done: 127 runs, 89 functions, no
