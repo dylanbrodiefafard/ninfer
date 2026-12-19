@@ -9,6 +9,7 @@ import os
 import sys
 from argparse import Namespace
 from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -154,7 +155,18 @@ def replay(work, keep_path=None, *, candidate="code", exclude=None):
             if exclude:
                 include = ~np.isin(groups, exclude[view])
                 indices, groups = indices[include], groups[include]
-            plan = list(ref.sweeps(sessions, len(variants), 32 * GIB, capacity))
+            # Keep whole causal prefixes for scored sessions; sessions without an included
+            # score cannot affect them. Rebase only the flat spool and score coordinates.
+            replay_sessions, replay_indices, offset = [], [], 0
+            for session in sessions:
+                lo, hi = np.searchsorted(indices, (session.offset, session.offset + session.length))
+                if lo != hi:
+                    replay_sessions.append(replace(session, offset=offset))
+                    replay_indices.append(indices[lo:hi] - session.offset + offset)
+                    offset += session.length
+            require(replay_sessions, "no sessions with release scores")
+            indices = np.concatenate(replay_indices)
+            plan = list(ref.sweeps(replay_sessions, len(variants), 32 * GIB, capacity))
             require(plan and not any(s.disk for s in plan), "native KL requires RAM-only sweeps")
             metrics = np.full(
                 (len(indices), len(variants) + 2 * len(pairs)), np.nan, dtype=np.float32

@@ -43,9 +43,12 @@ from .profiles import (
     router_stride,
     validate_profile_directory,
 )
+from .profiles import (
+    native_ids as packed_native_ids,
+)
 
 
-def audited_row_count(args, keep, imatrix):
+def audited_row_count(args, keep, imatrix, *, native_path=None):
     verifier = "max_audit_1214.py" if args.profile == DECOMP.name else "extras_audit_1214.py"
     worker = Path(__file__).resolve().parents[2] / "reference/deepseek_v4_1_flash" / verifier
     authority = Path(__file__).resolve().parents[4] / "deepseek-1214-measure"
@@ -63,6 +66,18 @@ def audited_row_count(args, keep, imatrix):
                         args.collection,
                         imatrix,
                     )
+                ),
+                *(
+                    [
+                        "--freeze",
+                        str(args.freeze.absolute()),
+                        "--native-keep",
+                        str(native_path.absolute()),
+                        "--hot-mirror-min-bytes",
+                        str(args.hot_mirror_min_bytes),
+                    ]
+                    if args.profile == DECOMP.name
+                    else []
                 ),
             ],
             cwd=authority,
@@ -246,7 +261,12 @@ def pack(args):
         imatrix = work / "sealed-imatrix.gguf"
         shutil.copyfile(args.collection / IMATRIX, imatrix)
         recipe = RECIPE if profile == CODE else MAX_RECIPE
-        counted_rows = audited_row_count(args, keep, imatrix)
+        native_path = None
+        if profile == DECOMP:
+            native_path = work / "sealed-native.json"
+            native_path.write_bytes(args.native_keep.read_bytes())
+        overlay = read_native_keep(native_path)
+        counted_rows = audited_row_count(args, keep, imatrix, native_path=native_path)
         reader = gguf.GGUFReader(imatrix)
         if (
             reader.fields["general.architecture"].contents() != "imatrix"
@@ -265,13 +285,31 @@ def pack(args):
         native = Source(args.source)
         output = work / "assembled.ninfer"
         with Artifact.open(args.base) as base:
-            assemble(args, base, native, reader, keep, output, profile, recipe)
+            assemble(args, base, native, reader, keep, output, profile, recipe, overlay)
         with Artifact.open(output) as assembled:
             validate_profile_directory(assembled)
+            if profile == DECOMP:
+                check_decomp_selection(assembled, keep, overlay, args.hot_mirror_min_bytes)
         os.link(output, args.out)  # Atomic create-only publication, on the same filesystem.
 
 
-def assemble(args, base, native, reader, keep, output, profile, recipe):
+def check_decomp_selection(artifact, keep, overlay, hot_floor):
+    if int.from_bytes(artifact.payload(DECOMP_MIRROR_FLOOR), "little", signed=True) != hot_floor:
+        raise ValueError("packed Hot mirror floor differs from the frozen campaign")
+    for layer, ids in enumerate(keep):
+        rows = np.frombuffer(
+            bytes(artifact.payload(layer_prefix(layer) + "router/decomp/rows")), "<i4"
+        )
+        if (
+            rows[::3].tolist() != ids
+            or packed_native_ids(artifact, layer, DECOMP) != overlay[layer]
+        ):
+            raise ValueError(
+                f"layer {layer}: packed router or MXFP4 overlay differs from the frozen campaign"
+            )
+
+
+def assemble(args, base, native, reader, keep, output, profile, recipe, native_keep):
     work = output.parent
     core = core_keep(base)
     existing = base_specs(base)
@@ -280,7 +318,6 @@ def assemble(args, base, native, reader, keep, output, profile, recipe):
     if profile == DECOMP:
         new.append(TensorSpec(DECOMP_MIRROR_FLOOR, (2,), "I32", CONTIGUOUS))
     selections = []
-    native_keep = read_native_keep(getattr(args, "native_keep", None))
     for layer, ids in enumerate(keep):
         extra, rows = directory_rows(core[layer], ids)
         native_ids = native_keep[layer]
@@ -375,6 +412,7 @@ def main():
         parser.add_argument("--" + option, required=True, type=Path)
     parser.add_argument("--hot-mirror-min-bytes", type=int)
     parser.add_argument("--native-keep", type=Path, help="40-row selected source MXFP4 overlay")
+    parser.add_argument("--freeze", type=Path, help="sealed decomp campaign inputs")
     parser.add_argument(
         "--iq2-control", type=Path, help="diagnostic-only IQ2_XS copies of the overlay"
     )
@@ -386,10 +424,17 @@ def main():
             args.hot_mirror_min_bytes is not None
             or args.native_keep is not None
             or args.iq2_control
+            or args.freeze
         ):
             parser.error("code does not select a Hot mirror floor or native overlay")
-    elif args.hot_mirror_min_bytes is None or not 0 <= args.hot_mirror_min_bytes < 1 << 63:
-        parser.error("decomp requires an explicit nonnegative --hot-mirror-min-bytes")
+    elif (
+        not (args.freeze and args.native_keep)
+        or args.hot_mirror_min_bytes is None
+        or not 0 <= args.hot_mirror_min_bytes < 1 << 63
+    ):
+        parser.error(
+            "decomp requires --freeze, --native-keep and a nonnegative --hot-mirror-min-bytes"
+        )
     pack(args)
 
 

@@ -34,7 +34,7 @@ def run_watchdog(directory, worker):
     )
 
 
-def prepare(root, args, *, worker_name="calibrate_1214_code.py"):
+def prepare(root, args, *, worker_name="calibrate_1214_code.py", worker_inputs=()):
     """Create a fresh private collection directory and return the watchdog and worker inputs."""
     run = gate.private_path(root, args.out).resolve()
     run.mkdir(mode=0o700)
@@ -53,6 +53,7 @@ def prepare(root, args, *, worker_name="calibrate_1214_code.py"):
         str(args.audit_receipt),
         "--out",
         str(run / "worker"),
+        *worker_inputs,
     ]
     return watchdog, worker
 

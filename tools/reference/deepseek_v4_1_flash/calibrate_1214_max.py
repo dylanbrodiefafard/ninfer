@@ -48,7 +48,11 @@ def population(calibration, audited_rows):
     # Use the two accumulator partitions for ordinary and exact turn-control input rows.
     # Capture each owned anchor once; apply its explicit weight to sums and support after replay.
     population = np.where(counted, 0, -1).astype(np.int8)
-    for session, (row, path, bits, *_unused) in zip(
+    support = dict.fromkeys(
+        ("eot_after_visible", "eot_after_tool", "think_close", "dsml_start", "final_answer_start"),
+        0,
+    )
+    for session, (row, path, bits, preceding, _ids, transitions) in zip(
         calibration.sessions, module.masks("calibration"), strict=True
     ):
         if path != session.path or row["length"] != session.length or len(bits) != session.length:
@@ -57,12 +61,22 @@ def population(calibration, audited_rows):
         if np.any(span[bits != 0] < 0):
             raise ValueError("turn-control anchor lies outside the audited fit population")
         span[bits != 0] = 1
+        eot = (bits & 1) != 0
+        support["eot_after_visible"] += int(
+            np.count_nonzero(eot & (preceding == module.Role.ASSISTANT_TEXT))
+        )
+        support["eot_after_tool"] += int(
+            np.count_nonzero(eot & (preceding == module.Role.ASSISTANT_TOOL_CALL))
+        )
+        support["think_close"] += int(np.count_nonzero(bits & 2))
+        support["dsml_start"] += int(np.count_nonzero(bits & 8))
+        support["final_answer_start"] += int(np.count_nonzero(transitions & module.FINAL_ANSWER))
     if np.count_nonzero(population == 1) != TURN_ROWS:
         raise ValueError("the audited fit must cover all exact turn-control rows")
-    return population
+    return population, support
 
 
-def publish(out, stats, keep, population, inputs):
+def publish(out, stats, keep, population, anchor_support, inputs):
     rows = int(np.count_nonzero(population >= 0))
     expected = np.array([rows - TURN_ROWS, TURN_ROWS]) * base.ref.TOP_K
     coverage = []
@@ -87,14 +101,22 @@ def publish(out, stats, keep, population, inputs):
     imatrix = out / "imatrix-llama-collector.gguf"
     write_imatrix(imatrix, archive, inputs["imatrix_rows"], dataset=MAX_RECIPE)
     (out / "support.json").write_text(
-        json.dumps({"ordinary_and_turn_routes": coverage, "support": support}) + "\n"
+        json.dumps(
+            {
+                "ordinary_and_turn_routes": coverage,
+                "anchor_rows": anchor_support,
+                "weighted_anchor_rows": {key: TURN_WEIGHT * n for key, n in anchor_support.items()},
+                "support": support,
+            }
+        )
+        + "\n"
     )
     (out / "extras.receipt.json").write_text(json.dumps(worker_receipt(inputs, imatrix)) + "\n")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for opt in ("source", "keep", "manifest", "audit-receipt", "out"):
+    for opt in ("source", "keep", "manifest", "audit-receipt", "out", "freeze", "native-keep"):
         parser.add_argument("--" + opt, type=Path)
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--print-peak-ram-bytes", action="store_true")
@@ -113,7 +135,28 @@ def main():
     core = read_keep(args.manifest.parents[1] / "v4-candidates/keeps/cal1.json", max_experts=192)
     if any(not set(a) <= set(b) for a, b in zip(core, keep, strict=True)):
         raise ValueError("max keep must contain the cal1 core")
-    inputs = max_inputs(root, args.audit_receipt, args.source, args.manifest, keep)
+    if not args.dry_run and not (args.freeze and args.native_keep):
+        parser.error("collection requires the frozen inputs and native overlay")
+
+    def bound_inputs():
+        return max_inputs(
+            root,
+            args.audit_receipt,
+            args.source,
+            args.manifest,
+            keep,
+            freeze=args.freeze,
+            native_keep=args.native_keep,
+        )
+
+    # Before step zero, dry-run the audited router/replay without claiming a final freeze.
+    if args.dry_run and args.freeze is None:
+        from extras_audit_1214 import validated_inputs
+
+        inputs = validated_inputs(root, args.audit_receipt, args.source, args.manifest, keep)
+        inputs["imatrix_rows"] = inputs["counted_rows"] + (TURN_WEIGHT - 1) * TURN_ROWS
+    else:
+        inputs = bound_inputs()
     calibration = calibration_input(args.manifest)
     plan = list(base.sweeps(calibration.sessions, 1, RAM, TILE))
     if any(sweep.disk for sweep in plan):
@@ -123,7 +166,7 @@ def main():
         if args.print_peak_ram_bytes:
             print(sum(host_ram_plan(source, plan).values()))
             return
-        membership = population(calibration, inputs["counted_rows"])
+        membership, anchor_support = population(calibration, inputs["counted_rows"])
         if args.dry_run:
             print(
                 json.dumps(
@@ -131,6 +174,7 @@ def main():
                         "fit_rows": inputs["counted_rows"],
                         "turn_rows": TURN_ROWS,
                         "turn_weight": TURN_WEIGHT,
+                        "anchor_rows": anchor_support,
                         "imatrix_rows": inputs["imatrix_rows"],
                         "ram_sweeps": [s.tokens for s in plan],
                     }
@@ -151,9 +195,9 @@ def main():
                 collect_sweep(
                     source, sweep, membership, keep, constants, timing, pages, decode, stats
                 )
-        if max_inputs(root, args.audit_receipt, args.source, args.manifest, keep) != inputs:
+        if bound_inputs() != inputs:
             raise ValueError("audited collection inputs changed during the sweep")
-        publish(args.out, stats, keep, membership, inputs)
+        publish(args.out, stats, keep, membership, anchor_support, inputs)
 
 
 if __name__ == "__main__":

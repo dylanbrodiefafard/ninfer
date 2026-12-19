@@ -178,6 +178,7 @@ def docker_command(
     network="none",
     image=IMAGE,
     volume_subpath=None,
+    speed_priority=False,
 ):
     python = Path(sys.executable).resolve()
     subpath = f",volume-subpath={volume_subpath}" if volume_subpath else ""
@@ -205,7 +206,7 @@ def docker_command(
         "--mount",
         f"type=volume,source=ninfer-dylan-varwidth-build,target={build}{subpath},volume-nocopy,readonly",
     ]
-    if step >= 4:
+    if step >= 4 or speed_priority:
         # RLIMIT_NICE uses 20 minus the lowest nice value allowed to the non-root server.
         cmd += ["--ulimit", "nice=30:30"]
     if step == 3:
@@ -297,7 +298,9 @@ class Supervisor:
             fds.append(fd)
         return fds
 
-    def run(self, args, fds, *, env=None, progress=None, stdout=None, container=False):
+    def run(
+        self, args, fds, *, env=None, progress=None, completed=None, stdout=None, container=False
+    ):
         from tools.reference.deepseek_v4_1_flash import measure_watchdog as watch
 
         self.check()
@@ -321,6 +324,8 @@ class Supervisor:
                         stamp = path.stat().st_mtime_ns
                         if stamp != stamps.get(path):
                             stamps[path], last = stamp, time.monotonic()
+                if completed is not None and completed():
+                    last = time.monotonic()
                 require(time.monotonic() - last < self.stall, "workload stalled")
                 check_ram(20 * GIB)
                 if job.poll() is not None:
@@ -340,12 +345,14 @@ class Supervisor:
             elif job.poll() is None or watch.group_rss(job.pid):
                 watch.stop(job)
 
-    def calibration(self, args, fds, *, worker_name="calibrate_1214_code.py"):
+    def calibration(self, args, fds, *, worker_name="calibrate_1214_code.py", worker_inputs=()):
         import collect_1214_code
 
         from tools.reference.deepseek_v4_1_flash import measure_watchdog as watch
 
-        directory, worker = collect_1214_code.prepare(PRIVATE, args, worker_name=worker_name)
+        directory, worker = collect_1214_code.prepare(
+            PRIVATE, args, worker_name=worker_name, worker_inputs=worker_inputs
+        )
         with (self.work / "peak-ram-bytes").open("x+") as plan:
             self.run(
                 [*worker, "--print-peak-ram-bytes"],

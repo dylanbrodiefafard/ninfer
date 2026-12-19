@@ -9,11 +9,19 @@ import sys
 from pathlib import Path
 
 import numpy as np
+from max_confirmation import digest
 from stage1 import BASE, GIB, MANIFEST, SOURCE, V4, require
 
 from tools.artifact.container import Artifact
 from tools.artifact.layouts import encoded_size
-from tools.convert.deepseek_v4_1_flash.pack_1214_delta import LLAMA, PIN, base_specs
+from tools.convert.deepseek_v4_1_flash.pack_1214_delta import (
+    IMATRIX,
+    LLAMA,
+    PIN,
+    audited_row_count,
+    base_specs,
+    check_decomp_selection,
+)
 from tools.convert.deepseek_v4_1_flash.profiles import (
     DECOMP,
     core_keep,
@@ -43,19 +51,34 @@ def fit_keep(args):
         core = core_keep(base)
     kept = read_keep(args.keep, DECOMP)
     protected = read_keep(args.protected, DECOMP)
-    must = json.loads(args.confirmation.read_bytes())["must_keep"]
-    precision = read_native_keep(args.native_keep)
+    screen = json.loads(args.confirmation.read_bytes())
+    report = json.loads(args.selector_report.read_bytes())
+    require(
+        digest(args.keep) == screen["ablation"]["inputs"]["s-fill-protected.json"]
+        and digest(args.protected) == screen["ablation"]["inputs"]["PROTECTED.json"]
+        and digest(args.selector_report) == screen["ablation"]["inputs"]["report.json"],
+        "selector inputs changed after step zero",
+    )
+    # PROTECTED contains the entire core, not a precision annotation. The selector's missed-mass
+    # protection can only nominate outside cal1. The intrinsic and explicit sets cover in-core IDs.
+    sources = {
+        "selector_protected_extras": [
+            sorted(set(p) - set(c)) for p, c in zip(protected, core, strict=True)
+        ],
+        "selector_unfunded_stable": report["protected"]["unfunded_stable"],
+        "confirmed_super": screen["ablation"]["confirmed_super"],
+        "fit_extremes": screen["fit_extremes"],
+        "diverse_extremes": screen["diverse_extremes"],
+        "explicit_upgrades": read_native_keep(args.native_keep),
+    }
     required, native = [], []
     reserve = 0
-    for layer, (baseline, selected, protect, super_ids, upgrades) in enumerate(
-        zip(core, kept, protected, must, precision, strict=True)
-    ):
-        overlay = (set(protect) - set(baseline)) | set(super_ids) | set(upgrades)
+    require(all(len(rows) == len(core) for rows in sources.values()), "invalid protection rows")
+    for layer, (baseline, protect) in enumerate(zip(core, protected, strict=True)):
+        overlay = set().union(*(rows[layer] for rows in sources.values()))
+        require(all(type(e) is int and 0 <= e < 384 for e in overlay), "invalid protected ID")
         minimum = set(baseline) | overlay
-        require(
-            set(protect) <= set(selected) and set(upgrades) <= set(selected),
-            f"layer {layer}: proposal must contain the selector's protected IDs",
-        )
+        require(set(baseline) <= set(protect) <= minimum, "invalid selector protection")
         require(len(minimum) <= 320, f"layer {layer}: protected set overflows the 320-row bucket")
         required.append(minimum)
         native.append(sorted(overlay))
@@ -96,6 +119,24 @@ def fit_keep(args):
         payload = {"kept_experts": dict(enumerate(table))} if name == "keep.json" else table
         with (args.work / name).open("x") as stream:
             json.dump(payload, stream)
+    with (args.work / "freeze.json").open("x") as stream:
+        json.dump(
+            {
+                "ordered_keep": [sorted(ids) for ids in required],
+                "native_sha256": digest(args.work / "native.json"),
+                "screen_sha256": digest(args.confirmation),
+                "protection": sources,
+                "native_core": [
+                    sorted(set(row) & set(c)) for row, c in zip(native, core, strict=True)
+                ],
+                "native_bytes": sum(map(len, native)) * NATIVE_BYTES,
+                "durable_bytes": reserve
+                + sum(len(c) * cost for c, cost in zip(core, costs, strict=True)),
+                "wide_layers": sum(router_stride(len(r)) == 320 for r in required),
+                "hot_mirror_min_bytes": args.hot_mirror_min_bytes,
+            },
+            stream,
+        )
     print(
         f"frozen routed bytes over cal1: {reserve}; source-precision records: {sum(map(len, native))}"
     )
@@ -145,15 +186,32 @@ def main():
     parser.add_argument("--protected", type=Path)
     parser.add_argument("--native-keep", type=Path)
     parser.add_argument("--confirmation", type=Path)
+    parser.add_argument("--selector-report", type=Path)
+    parser.add_argument("--freeze", type=Path)
+    parser.add_argument("--check-packed", type=Path)
     parser.add_argument("--work", required=True, type=Path)
-    parser.add_argument("--audit", type=Path)
+    parser.add_argument("--audit-receipt", type=Path)
     parser.add_argument("--collection", type=Path)
     parser.add_argument("--hot-mirror-min-bytes", type=int, default=0)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--before-fit", action="store_true")
     args = parser.parse_args()
-    if args.confirmation:
+    if args.selector_report:
         fit_keep(args)
+        return
+    if args.freeze:
+        frozen = json.loads(args.freeze.read_bytes())
+        args.hot_mirror_min_bytes = frozen["hot_mirror_min_bytes"]
+        require(digest(args.native_keep) == frozen["native_sha256"], "native overlay changed")
+        require(digest(args.confirmation) == frozen["screen_sha256"], "confirmation screen changed")
+    if args.check_packed:
+        args.profile, args.source, args.manifest = DECOMP.name, SOURCE, MANIFEST
+        keep = read_keep(args.keep, DECOMP)
+        audited_row_count(args, keep, args.collection / IMATRIX, native_path=args.native_keep)
+        with Artifact.open(args.check_packed) as artifact:
+            check_decomp_selection(
+                artifact, keep, read_native_keep(args.native_keep), args.hot_mirror_min_bytes
+            )
         return
     rows, extras, layers = inventory(
         args.keep, args.protected, args.work, fitting=args.before_fit, native_keep=args.native_keep
@@ -195,7 +253,9 @@ def main():
             "--manifest",
             MANIFEST,
             "--audit-receipt",
-            args.audit,
+            args.audit_receipt,
+            "--freeze",
+            args.freeze,
             "--collection",
             args.collection,
             "--out",

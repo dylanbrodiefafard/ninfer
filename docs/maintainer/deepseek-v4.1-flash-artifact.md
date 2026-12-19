@@ -198,8 +198,11 @@ Packing verifies the private imatrix snapshot it will quantize and revalidates t
 audit, source, recipe and selected expert order.
 
 For `--profile decomp`, use the sealed `--collection` from `calibrate_1214_max.py`, the approved
-v4 `--manifest` and `--audit-receipt`, the exact frozen `--keep` and an explicit
-`--hot-mirror-min-bytes`. `--native-keep` names the optional 40-row table of source-MXFP4 IDs.
+v4 `--manifest` and `--audit-receipt`, the exact frozen `--keep`, the campaign `--freeze`, the
+40-row `--native-keep` table of source MXFP4 IDs, and the frozen `--hot-mirror-min-bytes`. An
+empty overlay uses 40 empty rows. The collection receipt binds the freeze and exact native table
+bytes. The packer verifies the overlay snapshot before packing and checks its ordered IDs in the
+assembled artifact before publication.
 The audited worker captures gate/up input and **unweighted** down input under the final router;
 exact turn-control rows contribute four times to both sums and counts. The packer checks the
 sealed population, ordered IDs, and shared gate/up/down support. For IQ extras it pools each

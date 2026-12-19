@@ -1,8 +1,7 @@
-"""Small audited native ablation and max-profile quantization-damage screens."""
+"""Audited diverse intrinsic scan and max-profile quantization-damage screen."""
 
 import argparse
 import json
-import random
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -14,17 +13,16 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 from max_audit_1214 import MASK
+from max_confirmation import check_bos, digest
 from stage1 import SOURCE, require
 from stage1_kl import load_panel
 from tools.reference.deepseek_v4_1_flash.measure_forward import Block, LayerWeights, gather_experts
 from tools.reference.deepseek_v4_1_flash.measure_math import mm
-from tools.reference.deepseek_v4_1_flash.measure_roles import role_file
 from tools.reference.deepseek_v4_1_flash.measure_watchdog import note_progress
 from tools.reference.deepseek_v4_1_flash.measure_weights import (
     SOURCE_EXPERTS,
     read_keep,
 )
-from torch.overrides import TorchFunctionMode
 
 from tools.reference.deepseek_v4_1_flash import measure_1214 as base
 from tools.reference.deepseek_v4_1_flash.engram import build_compressed_token_map, derive_constants
@@ -107,56 +105,6 @@ def panel():
         remaining -= length
     require(all(picked.values()), "confirmation needs both audited views")
     return sessions, {view: sorted(ids) for view, ids in picked.items()}, readouts
-
-
-class FirstTokenMass(TorchFunctionMode):
-    """Tap the real attention softmax; do not change any represented forward value."""
-
-    def __init__(self, first_position, device):
-        self.first_position = first_position
-        self.rows = 0
-        self.sums = torch.zeros(3, device=device, dtype=torch.float64)
-
-    def __torch_function__(self, func, types, args=(), kwargs=None):
-        result = func(*args, **(kwargs or {}))
-        if (
-            func is torch.Tensor.softmax
-            and result.ndim == 3
-            and result.shape[1] == base.ref.N_HEADS
-            and result.shape[2] >= base.ref.WINDOW + 1
-        ):
-            pos = torch.arange(
-                self.first_position + self.rows,
-                self.first_position + self.rows + len(result),
-                device=result.device,
-            )
-            n = base.ref.WINDOW - 1 - pos
-            valid = n >= 0
-            # Slot zero of the causal input stream is not the learned zero-value sink.
-            p = result[torch.arange(len(result), device=result.device), :, n.clamp_min(0)]
-            self.sums += torch.stack(
-                (
-                    (p * valid[:, None]).sum(dtype=torch.float64),
-                    (result[..., -1] * valid[:, None]).sum(dtype=torch.float64),
-                    (valid.sum() * result.shape[1]).to(torch.float64),
-                )
-            )
-            self.rows += len(result)
-        return result
-
-
-class TappedBlock(Block):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.sink = torch.zeros(3, device=self.bank.device, dtype=torch.float64)
-
-    def attention(self, x, pos, swa, *args):
-        tap = FirstTokenMass(swa.position, x.device)
-        with tap:
-            result = super().attention(x, pos, swa, *args)
-        require(tap.rows == len(x), "first-token attention tap did not cover the window")
-        self.sink += tap.sums
-        return result
 
 
 def intrinsic(
@@ -252,68 +200,24 @@ def iq2_bank(path, layer, ids):
     return gather
 
 
-def repetition_onset(predictions):
-    # This is a propensity in the teacher-forced argmax trace, not a generated roll-out.
-    for i in range(len(predictions)):
-        for period in range(1, 9):
-            if i + 1 >= period * 3:
-                a = i + 1 - 3 * period
-                if (
-                    predictions[a : a + period]
-                    == predictions[a + period : a + 2 * period]
-                    == (predictions[a + 2 * period : i + 1])
-                ):
-                    return a
-    return None
-
-
 def compare_head(states, sweep, source, quant, device, turn):
     norm = source.weight("norm.weight", device).float()
     head = source.weight("head.weight", device)
-    qhead = quant.dense("output.weight", device, torch.bfloat16) if quant else None
-    qnorm = quant.dense("output_norm.weight", device) if quant else None
-    if quant:
-        require(torch.equal(norm, qnorm), "packed output norm differs from the native checkpoint")
+    qhead = quant.dense("output.weight", device, torch.bfloat16)
+    qnorm = quant.dense("output_norm.weight", device)
+    require(torch.equal(norm, qnorm), "packed output norm differs from the native checkpoint")
     boundaries = [1, 16, 30, 339, 1018, 10699, 128822, 128825]
-    result = {
-        v: {
-            "nll_delta": [],
-            "kl": [],
-            "agreement": [],
-            "role": [],
-            "onset": [],
-            "anchor_nll": [[] for _ in range(5)],
-            "matched_keep_nll": [[] for _ in range(5)],
-            "head_delta": [],
-        }
-        for v in states
-        if v != "full"
-    }
+    result = {"matched_keep_nll": [[] for _ in range(5)], "head_delta": []}
     for s in sweep.sessions:
         tokens = np.fromfile(s.path, dtype="<u4", count=s.length + 1)
-        if turn is None:
-            sidecar = role_file(s.path.parent.parent / "roles", s.path)
-            roles = np.fromfile(sidecar, dtype=np.uint8, offset=1, count=s.length)
-            require(len(roles) == s.length, "short audited roles")
-            rows = np.unique(
-                np.concatenate(
-                    [
-                        np.arange(min(s.length, 128)),
-                        np.arange(max(0, s.length - 128), s.length),
-                        *(np.flatnonzero(roles == role)[:128] for role in (1, 2, 3)),
-                    ]
-                )
-            )
-        else:
-            rows = np.flatnonzero(turn[s.path][: s.length])
-        predictions = {v: [] for v in states}
+        rows = np.flatnonzero(turn[s.path][: s.length])
         for start in range(0, len(rows), 128):
             indices = rows[start : start + 128]
             target = torch.from_numpy(tokens[indices + 1].astype(np.int64)).to(device)
             laws = {}
             head_delta = None
-            for variant, state in states.items():
-                weight, n = (qhead, qnorm) if variant == "promoted" else (head, norm)
+            for variant, weight, n in (("pruned", head, norm), ("promoted", qhead, qnorm)):
+                state = states[variant]
                 # Read only adjacent runs of needed hidden states; long causal prefixes have
                 # already been replayed and do not require vocabulary projection at every row.
                 spans = np.split(indices, np.flatnonzero(np.diff(indices) != 1) + 1)
@@ -321,51 +225,21 @@ def compare_head(states, sweep, source, quant, device, turn):
                     [base.head_input(state, s.offset + int(r[0]), len(r), n) for r in spans]
                 )
                 logits = mm(h, weight.T).float()
-                if quant and variant == "pruned":
+                if variant == "pruned":
                     head_delta = (mm(h, qhead[boundaries].T).float() - logits[:, boundaries]).abs()
                     head_delta = head_delta.amax(dim=0).cpu().tolist()
                 logp = logits.log_softmax(dim=1)
                 require(torch.isfinite(logp).all().item(), "nonfinite head score")
                 laws[variant] = logp
-                predictions[variant].extend(logp.argmax(dim=1).cpu().tolist())
-            ref = laws["full"]
-            for v, report in result.items():
-                delta = ref - laws[v]
-                nll = delta.gather(1, target[:, None]).squeeze(1).cpu().tolist()
-                report["nll_delta"].extend(nll)
-                report["kl"].extend((ref.exp() * delta).sum(dim=1).cpu().tolist())
-                report["agreement"].extend(
-                    (ref.argmax(dim=1) == laws[v].argmax(dim=1)).cpu().tolist()
+            matched = (laws["pruned"] - laws["promoted"]).gather(1, target[:, None])
+            matched = matched.squeeze(1).cpu().tolist()
+            result["head_delta"].append(head_delta)
+            for bit, scores in enumerate(result["matched_keep_nll"]):
+                scores.extend(
+                    value
+                    for i, value in zip(indices, matched, strict=True)
+                    if turn[s.path][i] & (1 << bit)
                 )
-                if head_delta is not None:
-                    report["head_delta"].append(head_delta)
-                if turn is None:
-                    report["role"].extend(roles[indices].tolist())
-                else:
-                    matched = (laws.get("pruned", ref) - laws[v]).gather(1, target[:, None])
-                    matched = matched.squeeze(1).cpu().tolist()
-                    for bit in range(5):
-                        report["anchor_nll"][bit].extend(
-                            value
-                            for i, value in zip(indices, nll, strict=True)
-                            if turn[s.path][i] & (1 << bit)
-                        )
-                        report["matched_keep_nll"][bit].extend(
-                            value
-                            for i, value in zip(indices, matched, strict=True)
-                            if turn[s.path][i] & (1 << bit)
-                        )
-        if turn is None:
-            for v, report in result.items():
-                # Beginning and end are separate contiguous windows, even for long prefixes.
-                for window in (
-                    np.arange(min(s.length, 128)),
-                    np.arange(max(128, s.length - 128), s.length),
-                ):
-                    where = np.searchsorted(rows, window)
-                    report["onset"].append(
-                        [repetition_onset([predictions[a][j] for j in where]) for a in ("full", v)]
-                    )
     return result
 
 
@@ -376,7 +250,6 @@ def forward(
     constants,
     *,
     masks=None,
-    edits=None,
     quant=None,
     protected=None,
     overlays=None,
@@ -384,16 +257,14 @@ def forward(
     scan=False,
     iq2_dir=None,
 ):
-    """One shared layer bank; each native/ablated/quantized stream has independent causal state."""
+    """One shared layer bank; each native/quantized stream has independent causal state."""
     device = base.gated_device()
     capacity = base.tile_capacity(SimpleNamespace(chunk=CHUNK, tile=TILE), len(variants))
     peaks = np.zeros((base.ref.N_LAYERS, SOURCE_EXPERTS))
-    residuals = {v: [] for v in variants}
     bos = {v: [] for v in variants}
-    sinks = {v: [] for v in variants}
     damage = np.zeros((*peaks.shape, 3))
     sensitivity = np.zeros_like(damage)
-    head = {}
+    head = {"matched_keep_nll": [[] for _ in range(5)], "head_delta": []}
     sweeps = list(base.sweeps(sessions, len(variants), 32 * (1 << 30), capacity))
     for sweep in sweeps:
         require(not sweep.disk, "max screen requires RAM backing")
@@ -421,17 +292,12 @@ def forward(
                     if iq2_dir and overlays[layer]
                     else None
                 )
-                blocks = {}
-                for v in variants:
-                    selected = NATIVE if v == "full" else keep
-                    if edits and layer in edits.get(v, {}):
-                        selected = [e for e in keep if e not in edits[v][layer]]
-                    blocks[v] = TappedBlock(bank, v, timed=timing.span, source_ids=selected)
+                blocks = {
+                    v: Block(bank, v, timed=timing.span, source_ids=NATIVE if v == "full" else keep)
+                    for v in variants
+                }
                 carries = dict.fromkeys(variants)
                 finite = torch.ones((), device=device, dtype=torch.bool)
-                layer_peaks = {
-                    v: torch.zeros(base.ref.HC * base.ref.DIM, device=device) for v in variants
-                }
                 layer_bos = {v: [] for v in variants}
                 batches = (
                     tile for group in sweep.groups for tile in base.tiles(group, CHUNK, capacity)
@@ -462,7 +328,7 @@ def forward(
                         )
                     if scan:
                         intrinsic(tiles["full"].routes, peak=peaks[layer])
-                    if quant:
+                    if quant and turn is not None:
                         turn_rows = (
                             torch.from_numpy(
                                 np.concatenate(
@@ -487,11 +353,8 @@ def forward(
                         residual = base.ref.hc_post(
                             tile.routes.out, tile.residual, post, mix
                         ).bfloat16()
-                        layer_peaks[v] = torch.maximum(
-                            layer_peaks[v], residual.flatten(1).abs().amax(0)
-                        )
                         for w, lo, hi in zip(windows, tile.cuts[:-1], tile.cuts[1:], strict=True):
-                            if w.lo == 0:
+                            if quant and w.lo == 0:
                                 layer_bos[v].append(residual[lo].flatten())
                             finite &= (
                                 residual[lo:hi].isfinite().all()
@@ -504,23 +367,20 @@ def forward(
                 ring.settle()
                 timing.settle()
                 require(finite.item(), "nonfinite screen state")
-                for v, block in blocks.items():
-                    residuals[v].append(layer_peaks[v].cpu().tolist())
-                    sinks[v].append(block.sink.cpu().tolist())
-                    bos[v].append(torch.stack(layer_bos[v]).float().cpu().numpy())
-                del block, blocks, bank
+                if quant:
+                    for v in variants:
+                        bos[v].append(torch.stack(layer_bos[v]).float().cpu().numpy())
+                del blocks, bank
                 note_progress()
                 print(f"screen layer {layer:02d}", flush=True)
-            metrics = compare_head(states, sweep, source, quant, device, turn)
-            for v, values in metrics.items():
-                target = head.setdefault(v, {name: [] for name in values})
-                for name, rows in values.items():
-                    if name in ("anchor_nll", "matched_keep_nll") and len(target[name]):
-                        for merged, part in zip(target[name], rows, strict=True):
-                            merged.extend(part)
-                    else:
-                        target[name].extend(rows)
-    return peaks, residuals, sinks, damage, head, bos, sensitivity
+            if quant and turn is not None:
+                metrics = compare_head(states, sweep, source, quant, device, turn)
+                head["head_delta"].extend(metrics["head_delta"])
+                for dest, rows in zip(
+                    head["matched_keep_nll"], metrics["matched_keep_nll"], strict=True
+                ):
+                    dest.extend(rows)
+    return peaks, damage, head, bos, sensitivity
 
 
 def load_turn_masks():
@@ -530,91 +390,64 @@ def load_turn_masks():
     return module
 
 
-def by_role(report):
-    roles = np.asarray(report["role"])
-    return {
-        int(role): {
-            "rows": int(np.count_nonzero(roles == role)),
-            **{
-                name: float(np.mean(np.asarray(report[name])[roles == role]))
-                for name in ("nll_delta", "kl", "agreement")
-            },
-        }
-        for role in np.unique(roles)
-    }
-
-
-def confirmation(args, source, constants, sessions, reserved, strata):
-    raw = json.loads(args.outliers.read_bytes())
-    fit_threshold = raw["intrinsic_threshold"]
+def diverse_scan(args, source, constants, sessions, reserved, strata):
+    ablation = json.loads(args.ablation.read_bytes())
+    require(
+        digest(args.outliers) == ablation["inputs"]["outlier-report.json"], "outlier input changed"
+    )
+    report = json.loads(args.outliers.read_bytes())
+    fit_threshold = report["intrinsic_threshold"]
+    require(np.isfinite(fit_threshold) and fit_threshold > 0, "invalid intrinsic threshold")
     fit = [
-        {
-            e["id"]
-            for e in layer["experts"]
-            if e["id"] < SOURCE_EXPERTS
-            and (
-                e["taps"]["intrinsic"]["max_abs"] > fit_threshold
-                or e["id"] in layer["super_candidates"]["weighted"]
-            )
-        }
-        for layer in raw["layers"]
-    ]
-    peaks, residual, _, _, _, _, _ = forward(source, sessions, ("full",), constants, scan=True)
-    require(len(residual["full"]) == base.ref.N_LAYERS, "confirmation panel exceeds one RAM sweep")
-    diverse = [set(np.flatnonzero(layer > fit_threshold).tolist()) for layer in peaks]
-    candidates = [(layer, e) for layer, ids in enumerate(fit) for e in sorted(ids | diverse[layer])]
-    summary = []
-    rng = random.Random(1214)
-    for layer, expert in candidates:
-        control = rng.choice(sorted(set(NATIVE) - fit[layer] - diverse[layer]))
-        edits = {"minus": {layer: {expert}}, "random": {layer: {control}}}
-        _, res, mass, _, reports, bos, _ = forward(
-            source, sessions, ("full", *edits), constants, edits=edits
-        )
-        v = "minus"
-        head = reports[v]
-        before = np.abs(np.asarray(bos["full"])[layer:])
-        after = np.abs(np.asarray(bos[v])[layer:])
-        random_after = np.abs(np.asarray(bos["random"])[layer:])
-        affected = (before > 100) & (after < 0.8 * before) & (random_after >= 0.8 * before)
-        random_kl = float(np.mean(reports["random"]["kl"]))
-        kl = float(np.mean(head["kl"]))
-        a = np.asarray(mass["full"])[layer:].sum(axis=0)
-        b = np.asarray(mass[v])[layer:].sum(axis=0)
-        summary.append(
+        sorted(
             {
-                "layer": layer,
-                "expert": expert,
-                "random_expert": control,
-                "loss_delta": float(np.mean(head["nll_delta"])),
-                "random_loss_delta": float(np.mean(reports["random"]["nll_delta"])),
-                "kl": kl,
-                "random_kl": random_kl,
-                "top1_agreement": float(np.mean(head["agreement"])),
-                "random_agreement": float(np.mean(reports["random"]["agreement"])),
-                "by_role": by_role(head),
-                "random_by_role": by_role(reports["random"]),
-                "attenuated_massive_channels": int(affected.sum()),
-                "bos_peaks": [float(before.max()), float(after.max()), float(random_after.max())],
-                "residual_peaks": [float(np.max(res[a])) for a in ("full", "minus", "random")],
-                "first_token_mass": [float(a[0] / a[2]), float(b[0] / b[2])],
-                "learned_sink_mass": [float(a[1] / a[2]), float(b[1] / b[2])],
-                "argmax_repeat_onsets": head["onset"],
-                "random_repeat_onsets": reports["random"]["onset"],
-                "confirmed": bool(affected.any() and kl >= max(1e-3, 10 * random_kl)),
-                "diverse_intrinsic_peak": peaks[layer, expert],
+                e["id"]
+                for e in layer["experts"]
+                if e["id"] < SOURCE_EXPERTS
+                and (
+                    e["taps"]["intrinsic"]["max_abs"] > fit_threshold
+                    or e["id"] in layer["super_candidates"]["weighted"]
+                )
             }
         )
-    protected = [set(ids) for ids in diverse]
-    for row in summary:
-        if row["confirmed"]:
-            protected[row["layer"]].add(row["expert"])
+        for layer in report["layers"]
+    ]
+    peaks, *_ = forward(source, sessions, ("full",), constants, scan=True)
+    for view, groups in reserved.items():
+        reserved[view] = sorted(set(groups) | set(ablation["reserved_families"][view]))
+        _, _, all_groups = load_panel(view)
+        require(len(set(all_groups) - set(reserved[view])) >= 2, "not enough release families")
     return {
         "reserved_families": reserved,
         "strata": strata,
-        "ablation": summary,
-        "must_keep": [sorted(ids) for ids in protected],
+        "ablation": ablation,
+        "fit_extremes": fit,
+        "diverse_extremes": [np.flatnonzero(layer > fit_threshold).tolist() for layer in peaks],
     }
+
+
+def bos_gate(args, source, constants, keep, quant, ablation):
+    # Each row is position zero of an independent causal sequence. Later tokens in the
+    # confirmation entries cannot change these residuals, so replay just their BOS inputs.
+    sessions, _, _ = load_panel("work")
+    entries = ablation["bos_entry_indices"]
+    panel = [replace(sessions[i], offset=j, length=1, base=True) for j, i in enumerate(entries)]
+    require(
+        ablation["bos_token_ids"]
+        == [int(np.fromfile(s.path, dtype="<u4", count=1)[0]) for s in panel],
+        "packed BOS panel differs from the ablation capture",
+    )
+    _, _, _, bos, _ = forward(source, panel, ("promoted",), constants, masks=keep, quant=quant)
+    first = np.asarray(bos["promoted"])
+    require(
+        first.shape == (40, len(panel), base.ref.HC * base.ref.DIM), "incomplete packed BOS replay"
+    )
+    reference = np.asarray(ablation["bos_peaks_by_arm"], dtype=np.float64)[:, 0]
+    receipt = check_bos(reference, np.abs(first).max(axis=(1, 2)))
+    receipt["residual_rows_sha256"] = ablation["residual_rows_sha256"]
+    with args.out.with_name("bos.json").open("x") as stream:
+        json.dump(receipt, stream, allow_nan=False)
+    require(receipt["passed"], "packed BOS residual peak is outside 10% of full; see bos.json")
 
 
 def damage_gate(args, source, constants):
@@ -623,12 +456,13 @@ def damage_gate(args, source, constants):
     from tools.artifact.container import Artifact
     from tools.convert.deepseek_v4_1_flash.profiles import DECOMP
 
+    screen = json.loads(args.confirmation.read_bytes())
     turn = load_turn_masks()
     sessions, bits = [], {}
     offset = 0
     for view in ("work", "decomp"):
         bound, scored, groups = load_panel(view)
-        excluded = json.loads(args.confirmation.read_bytes())["reserved_families"][view]
+        excluded = screen["reserved_families"][view]
         for s, (_, path, mask, *_unused) in zip(bound, turn.masks(view), strict=True):
             lo, hi = np.searchsorted(scored, (s.offset, s.offset + s.length))
             require(s.path == path and s.length == len(mask), "invalid turn holdout alignment")
@@ -650,7 +484,8 @@ def damage_gate(args, source, constants):
             "packed source precision differs from frozen protection",
         )
         quant = PackedWeights(artifact, source, keep, DECOMP)
-        _, _, _, damage, report, bos, sensitivity = forward(
+        bos_gate(args, source, constants, keep, quant, screen["ablation"])
+        _, damage, report, bos, sensitivity = forward(
             source,
             sessions,
             ("full", "pruned", "promoted"),
@@ -668,7 +503,7 @@ def damage_gate(args, source, constants):
         for e, (peak, native, packed) in enumerate(row)
         if peak >= 100 and not 0.8 <= packed / native <= 1.25
     ]
-    families = report["promoted"]["matched_keep_nll"]
+    families = report["matched_keep_nll"]
     means = [float(np.mean(rows)) if rows else None for rows in families]
     sink_channels, changed = 0, []
     for i, (full, packed) in enumerate(zip(bos["full"], bos["promoted"], strict=True)):
@@ -696,9 +531,7 @@ def damage_gate(args, source, constants):
         "outlier_damage": severe,
         "turn_rows": [len(r) for r in families],
         "head_token_ids": [1, 16, 30, 339, 1018, 10699, 128822, 128825],
-        "head_same_input_max_abs_logit_delta": np.max(
-            report["promoted"]["head_delta"], axis=0
-        ).tolist(),
+        "head_same_input_max_abs_logit_delta": np.max(report["head_delta"], axis=0).tolist(),
         "output_norm_exact": 1,
         "iq2_vs_source_turn_expert_rmse": local_iq2,
         "turn_quant_nll_delta_nats": means,
@@ -715,6 +548,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--outliers", type=Path)
+    parser.add_argument("--ablation", type=Path)
     parser.add_argument("--dry-run", action="store_true")
     for name in ("keep", "native-keep", "artifact", "confirmation"):
         parser.add_argument("--" + name, type=Path)
@@ -732,7 +566,7 @@ def main():
         if args.artifact:
             payload = damage_gate(args, source, constants)
         else:
-            payload = confirmation(args, source, constants, sessions, reserved, strata)
+            payload = diverse_scan(args, source, constants, sessions, reserved, strata)
     with args.out.open("x") as stream:
         json.dump(payload, stream, allow_nan=False)
     require(payload.get("passed", True), "protected precision gate failed; see numeric report")

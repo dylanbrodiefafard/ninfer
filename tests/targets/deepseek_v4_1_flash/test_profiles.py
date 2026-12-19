@@ -72,6 +72,9 @@ def test_router_uses_native_text_rows_and_zero_padding(stride):
         "missing-marker",
         "watchdog",
         "watchdog-failure",
+        "max-overlay-valid",
+        "max-overlay-changed",
+        "max-overlay-refrozen",
     ],
 )
 def test_extras_collection_revalidates_watchdog_seal(change, tmp_path, monkeypatch):
@@ -98,7 +101,30 @@ def test_extras_collection_revalidates_watchdog_seal(change, tmp_path, monkeypat
     (source / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": {"x": shard.name}})
     )
+    max_profile = change is not None and change.startswith("max-overlay-")
+    consumer, inputs_for = extras.CONSUMER, extras.validated_inputs
     manifest, sidecar, audit = (tmp_path / name for name in ("manifest", "sidecar", "audit"))
+    if max_profile:
+        from max_audit_1214 import CONSUMER, MASK, max_inputs
+
+        if not MASK.is_file():
+            pytest.skip("turn-mask authority checkout unavailable")
+        v4 = tmp_path / "corrected-calib-1214-v4"
+        manifest = v4 / "calibration/manifest.json"
+        audit = v4 / "audit/calibration.receipt.json"
+        manifest.parent.mkdir(parents=True)
+        audit.parent.mkdir()
+        consumer = CONSUMER
+        freeze, native = tmp_path / "freeze.json", tmp_path / "native.json"
+
+        def inputs_for(*args):
+            return max_inputs(*args, freeze=freeze, native_keep=native)
+
+        def refreeze():
+            freeze.write_text(
+                json.dumps({"ordered_keep": keep, "native_sha256": extras.digest(native)})
+            )
+
     run = tmp_path / "collection"
     stats = run / extras.IMATRIX
     worker = run / extras.WORKER_RECEIPT
@@ -123,7 +149,10 @@ def test_extras_collection_revalidates_watchdog_seal(change, tmp_path, monkeypat
     }
     keep = [[1, 190, 191, 383]]
     gate.publish(tmp_path, audit, receipt)
-    inputs = extras.validated_inputs(tmp_path, audit, source, manifest, keep)
+    if max_profile:
+        native.write_text("[[190]]")
+        refreeze()
+    inputs = inputs_for(tmp_path, audit, source, manifest, keep)
 
     def write_outputs(status):
         stats.parent.mkdir()
@@ -144,7 +173,8 @@ def test_extras_collection_revalidates_watchdog_seal(change, tmp_path, monkeypat
     launch = SimpleNamespace(
         out=run, source=source, manifest=manifest, keep=tmp_path / "keep", audit_receipt=audit
     )
-    monkeypatch.setattr(collector.subprocess, "run", watchdog)
+    if not max_profile:
+        monkeypatch.setattr(collector.subprocess, "run", watchdog)
     if change == "watchdog-failure":
         with pytest.raises(subprocess.CalledProcessError):
             collector.collect(tmp_path, launch)
@@ -156,6 +186,10 @@ def test_extras_collection_revalidates_watchdog_seal(change, tmp_path, monkeypat
         report.parent.mkdir()
         write_outputs(0)
         (run / extras.PASSED).touch()  # A marker alone cannot substitute for a result receipt.
+    elif max_profile:
+        collector.prepare(tmp_path, launch)
+        write_outputs(0)
+        collector.seal(tmp_path, run, consumer=consumer)
     else:
         collector.collect(tmp_path, launch)
     if change == "opaque":
@@ -192,7 +226,16 @@ def test_extras_collection_revalidates_watchdog_seal(change, tmp_path, monkeypat
     if change == "snapshot":
         snapshot.write_bytes(b"456")
     args = tmp_path, audit, source, manifest, keep, run, snapshot
-    if change is None:
+    if max_profile:
+        if change == "max-overlay-valid":
+            assert extras.verify_collection(*args, inputs_for=inputs_for, consumer=consumer) == 1835
+            return
+        native.write_text("[[]]")
+        if change == "max-overlay-refrozen":
+            refreeze()
+        with pytest.raises(ValueError, match=r"frozen campaign|sealed extras run"):
+            extras.verify_collection(*args, inputs_for=inputs_for, consumer=consumer)
+    elif change is None:
         assert extras.verify_collection(*args) == 32
     elif change in ("self-attested", "missing-marker"):
         with pytest.raises(FileNotFoundError):
@@ -247,7 +290,7 @@ def test_delta_pack_publishes_only_a_closed_valid_artifact(tmp_path, monkeypatch
     monkeypatch.setattr(delta, "core_keep", lambda _: [core])
     monkeypatch.setattr(delta, "base_specs", lambda _: [spec for spec, _ in entries])
     monkeypatch.setattr(delta, "profile_specs", lambda *_: specs)
-    monkeypatch.setattr(delta, "audited_row_count", lambda *_: 32)
+    monkeypatch.setattr(delta, "audited_row_count", lambda *_, **__: 32)
     metadata = {
         "general.architecture": "imatrix",
         "imatrix.datasets": [delta.RECIPE],

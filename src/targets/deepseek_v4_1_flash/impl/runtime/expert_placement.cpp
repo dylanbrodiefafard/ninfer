@@ -624,17 +624,17 @@ LayerCuts greedy_cold_pair(const RankedExperts& inventory, const PairCost& cost,
 
 namespace {
 
-PairExpertPlacement
-plan_ranked_pair(std::span<const std::uint64_t> counts, const LayerWidths& widths,
-                 const std::array<std::uint64_t, 3>& budgets, const PairExpertPlacementModel& model,
-                 ExpertPairPlacementMode mode, std::uint64_t hot_mirror_min_bytes = 0) {
+PairExpertPlacement plan_ranked_pair(const HitModel& hits, const LayerWidths& widths,
+                                     const std::array<std::uint64_t, 3>& budgets,
+                                     const PairExpertPlacementModel& model,
+                                     ExpertPairPlacementMode mode,
+                                     std::uint64_t hot_mirror_min_bytes = 0) {
     validate_pair_model(model);
     auto durable_budgets = budgets;
     if (hot_mirror_min_bytes > budgets[1]) {
         throw std::invalid_argument("expert pair placement: unfunded Hot mirror floor");
     }
     durable_budgets[1] -= hot_mirror_min_bytes;
-    const auto hits = hit_model(counts, model.rounds, widths);
     const RankedExperts inventory(hits, widths);
     const PairCost cost(model);
     const auto fastest = best_ranked_pair(inventory, cost, durable_budgets, 0.0);
@@ -652,7 +652,7 @@ plan_ranked_pair(std::span<const std::uint64_t> counts, const LayerWidths& width
     const auto first_cold =
         interleave ? LayerCuts{}
                    : greedy_cold_pair(inventory, cost, band, durable_budgets, prefill_weight);
-    PairExpertPlacement plan{.tiers = std::vector(counts.size(), PairExpertTier::Primary)};
+    PairExpertPlacement plan{.tiers = std::vector(hits.hits.size(), PairExpertTier::Primary)};
     for (std::size_t i = 0; i < inventory.order.size(); ++i) {
         const std::size_t record = inventory.order[i];
         const auto layer         = inventory.layer_of[record];
@@ -694,8 +694,8 @@ plan_ranked_pair(std::span<const std::uint64_t> counts, const LayerWidths& width
                                         model.cold.read_bytes_per_second};
             const std::array wire_seconds{0.0, kColumnLinkBytes / model.hot.link_bytes_per_second,
                                           kColumnLinkBytes / model.cold.link_bytes_per_second};
-            std::vector<double> density(counts.size());
-            for (std::size_t r = 0; r < counts.size(); ++r) {
+            std::vector<double> density(plan.tiers.size());
+            for (std::size_t r = 0; r < density.size(); ++r) {
                 const auto side = static_cast<std::size_t>(plan.tiers[r]);
                 density[r] =
                     hits.weighted[r] * (1.0 / read_rates[side] +
@@ -707,7 +707,7 @@ plan_ranked_pair(std::span<const std::uint64_t> counts, const LayerWidths& width
         }
         for (std::size_t dst = 0; dst < kMaxExpertHelpers; ++dst) {
             auto& mirror = plan.mirrors[dst];
-            mirror.resize(counts.size());
+            mirror.resize(plan.tiers.size());
             const auto local = static_cast<PairExpertTier>(dst + 1);
             const auto slack = budgets[dst + 1] - plan.bytes[dst + 1];
             for (const std::size_t record : copy_order) {
@@ -733,7 +733,7 @@ plan_iq_helper_pair(std::span<const std::uint64_t> counts,
     if (counts.size() != kRecords) {
         throw std::invalid_argument("expert pair placement: counts must be [40 * 192]");
     }
-    return plan_ranked_pair(counts, kCoreWidths, budgets, model, mode);
+    return plan_ranked_pair(hit_model(counts, model.rounds), kCoreWidths, budgets, model, mode);
 }
 
 namespace {
@@ -782,33 +782,35 @@ ExpertPlacementPlan plan_decomp_placement(const ExpertRecordFiles& files,
                                           const std::array<std::uint64_t, 3>& budgets,
                                           const PairExpertPlacementModel& model,
                                           ExpertPairPlacementMode mode) {
-    LayerWidths widths{};
-    std::vector<std::uint64_t> iq_counts;
-    iq_counts.reserve(counts.size());
+    LayerWidths widths{}, iq_widths{};
+    for (std::size_t layer = 0; layer < widths.size(); ++layer) {
+        widths[layer] = files.active[layer].records.size();
+    }
+    if (std::accumulate(widths.begin(), widths.end(), std::size_t{0}) != counts.size()) {
+        throw std::invalid_argument("expert placement: decomp counts must cover all active rows");
+    }
+    // Native rows consume some of the six routes even though they cannot enter an IQ band.
+    const auto full = hit_model(counts, model.rounds, widths);
+    HitModel iq;
     std::size_t row = 0;
     for (std::size_t layer = 0; layer < widths.size(); ++layer) {
         for (const auto& record : files.active[layer].records) {
-            if (row == counts.size()) {
-                throw std::invalid_argument("expert placement: missing active-row route prior");
-            }
             if (record.native_slot < 0) {
-                iq_counts.push_back(counts[row]);
-                ++widths[layer];
+                iq.hits.push_back(full.hits[row]);
+                iq.weighted.push_back(full.weighted[row]);
+                iq.column_probability.push_back(full.column_probability[row]);
+                ++iq_widths[layer];
             }
             ++row;
         }
     }
-    if (row != counts.size()) {
-        throw std::invalid_argument("expert placement: decomp counts must cover all active rows");
-    }
-    const auto native_bytes = (row - iq_counts.size()) * kNativeRecordBytes;
-    if (native_bytes > budgets[0] || iq_counts.size() < 2) {
+    const auto native_bytes = (row - iq.hits.size()) * kNativeRecordBytes;
+    if (native_bytes > budgets[0] || iq.hits.size() < 2) {
         throw std::invalid_argument("expert placement: primary cannot fund source MXFP4 overlay");
     }
     auto remaining = budgets;
     remaining[0] -= native_bytes;
-    auto pair =
-        plan_ranked_pair(iq_counts, widths, remaining, model, mode, files.hot_mirror_min_bytes);
+    auto pair = plan_ranked_pair(iq, iq_widths, remaining, model, mode, files.hot_mirror_min_bytes);
     // Source records are primary-only. Reinsert them in compact router order before mapping.
     PairExpertPlacement active{
         .tiers = {}, .bytes = pair.bytes, .mirrors = {}, .mirror_bytes = pair.mirror_bytes};
@@ -816,7 +818,6 @@ ExpertPlacementPlan plan_decomp_placement(const ExpertRecordFiles& files,
     active.bytes[0] += native_bytes;
     std::size_t slot = 0;
     for (std::size_t layer = 0; layer < widths.size(); ++layer) {
-        widths[layer] = files.active[layer].records.size();
         for (const auto& record : files.active[layer].records) {
             const bool native = record.native_slot >= 0;
             active.tiers.push_back(native ? PairExpertTier::Primary : pair.tiers[slot]);
@@ -1075,6 +1076,16 @@ ExpertPlacementPlan plan_pair_startup(const ExpertHelperStartup& startup,
                      static_cast<unsigned long long>(plan.cold_helper_bytes),
                      static_cast<unsigned long long>(plan.mirror_bytes[0]),
                      static_cast<unsigned long long>(plan.mirror_bytes[1]));
+        std::size_t native_records = 0;
+        std::size_t wide_layers    = 0;
+        for (const auto& layer : files.active) {
+            native_records += static_cast<std::size_t>(std::ranges::count_if(
+                layer.records, [](const auto& record) { return record.native_slot >= 0; }));
+            wide_layers += static_cast<std::size_t>(layer.router_stride == kWideRouterStride);
+        }
+        const auto native_bytes = native_records * kNativeRecordBytes;
+        std::fprintf(stderr, "deepseek decomp native bytes primary=%zu wide layers=%zu\n",
+                     native_bytes, wide_layers);
         report_pair_maps(plan);
         return plan;
     }

@@ -1,199 +1,142 @@
 # DeepSeek 1214 protected max profile
 
-**Status:** CPU-prepared, not GPU-qualified. This campaign uses `--expert-profile decomp` as the
-existing 320-row execution identity. The +1.5 GB code campaign is not on this path. All launches
-below are for operator-approved bookings, not a production cutover. No step starts, stops, or
-reconfigures production. Keep other worktrees read-only: their code and numeric receipts are
-inputs, not scratch space.
+**Status:** The pooled ablation confirmed the source of the massive first-token activation.
+The protected candidate is not yet packed or GPU-qualified. Use the existing `decomp` execution
+profile and keep serving cal1 unless every release gate passes. No command below changes production.
+CPU replay of the freeze calculation without the pending diverse scan verified all 52 native
+keeps, including all 31 replacements. Six launcher dry runs, 39 focused Python tests, two host-only
+CTests and changed-line clang-tidy passed. Step 3 still needs the approved GDB runner.
 
-## Start here
+## Approved input and first GPU step
 
-Book the local 5090/Hot/Cold set exclusively for GPU steps. The two locks are acquired in queue,
-then device order, and all three cards must be idle. Workers have deadlines, progress and RAM
-checks; disposable containers are removed before releasing the locks. Packing takes no GPU lock
-and uses four CPU threads at idle I/O priority; schedule it away from active weight streaming.
+Use the completed three-sweep selector and its independent pooled ablation. The launcher requires
+that ablation's zero-exit `watchdog.json`, checks the completed summary and residual capture, and
+binds the selection and all three deletion keeps to the audited Work panel. An absent or failed
+watchdog receipt blocks step 0 without consuming a campaign attempt. It never reads an in-flight
+capture or prints private text.
 
-Use the selector output **after** the sink-row fix (including its `PROTECTED.json` and
-`outlier-report.json`); the campaign does not rerun or modify the selector. Use one new ID and the
-same proposal path throughout. The campaign writes private numeric receipts and atomic verdicts;
-only `PASS` opens the next step. A missing verdict, failed gate, or inconclusive result cannot
-qualify the candidate. The IQ2 contrast files are diagnostic packed weights, not a second served
-profile.
+The decision is **mechanistic, not a next-token KL win**. At each of layers 20, 25 and 39, pooled
+removal must cut the maximum absolute first-token residual across the captured sessions, lanes and
+channels by at least half. Uniform-random removal and the sink-exposure control must each retain
+that peak within 10% of full. This confirms the **cohort**, not each member's individual causal
+contribution. The 2,962 scored holdout rows give full-to-minus/random/sink KL of approximately
+0.0018/0.0019/0.0016 nats; those are diagnostics, not the confirmation criterion.
+
+| Layer | Full | Cal1 | Minus 52 | Uniform random | Sink exposure |
+|---:|---:|---:|---:|---:|---:|
+| 20 | 39,936 | 10,304 | 2,752 | 39,936 | 39,936 |
+| 25 | 139,264 | 58,880 | 2,848 | 139,264 | 139,264 |
+| 39 | 235,520 | 94,208 | 5,728 | 235,520 | 238,592 |
+
+Protect **all 52 distinct source IDs by layer in native MXFP4**: the 31 already in cal1 are
+replacements, and the 21 absent from cal1 are additions whether or not the S-fill proposal has
+room for them. Do not rerun individual ablations. On the first GPU booking, do only the small
+native full-model diversity scan. It retains credible outliers beyond the measured deletion set,
+including in-core extremes, without using the release families for scoring. The audited scan has
+work/decomp delimiter and long context slices; no fitting non-Latin slice was found. After also
+excluding the ablation families, release KL has 11 Work families (19,675 rows) and nine Decomp
+families (6,508 rows) for this panel selection.
 
 ```bash
 cd /ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-1214-maxprofile
 umask 077
 p=$HOME/ai/deepseek-1214-calib/private
-s=$p/turnctl-keeps                        # Use the reviewed selector's actual output directory.
+keep=$p/turnctl-keeps/s-fill-protected.json
 id=max-1214-protected-01
-keep=$s/s-fill-protected.json
-out/tmp-vw/0-confirm.sh --execute-reviewed --keep "$keep" --protected "$s/PROTECTED.json" \
-  --outliers "$s/outlier-report.json" "$id"
-# After step0 PASS, review screen.json, in particular coverage and paired control readouts.
-out/tmp-vw/1-max-collect.sh --execute-reviewed --keep "$keep" --protected "$s/PROTECTED.json" "$id"
+out/tmp-vw/0-confirm.sh --execute-reviewed --keep "$keep" \
+  --ablation-watchdog "$p/turnctl-confirmation.watchdog.I4T7nj8T/watchdog.json" "$id"
+# Only after step0 PASS:
+out/tmp-vw/1-max-collect.sh --execute-reviewed --keep "$keep" "$id"
 out/tmp-vw/2-max-pack.sh --execute-reviewed --keep "$keep" "$id"
 out/tmp-vw/3-max-numerics.sh --execute-reviewed --keep "$keep" --image local/ninfer-maxprofile:gdb "$id"
 out/tmp-vw/4-max-qualify.sh --execute-reviewed --keep "$keep" "$id"
-# The last gate requires a separate, concurrent cal1 installation. See below.
+# Only with the matching concurrent cal1 endpoint and an approved request digest:
 out/tmp-vw/4-max-leak.sh --execute-reviewed --keep "$keep" --control-port 18078 \
   --control-receipt "$p/turnctl-replay/cal1-control.json" --request-sha256 "$approved_875_sha" "$id"
 ```
 
-Work is under `out/tmp-vw/runs/max-<id>/`; the calibration seal is under
-`$p/max-profile-<id>/`; the context-875 receipts are under `$p/max-leak-<id>/`. The launchers
-require explicit execution review. Run commands **serially after checking the previous verdict**;
-do not queue the block blindly. No automatic promotion, KV reduction or fallback. If a step ≥3 fails, rerun just that step with
-`--attempt 2` (or increment the failed attempt number), then pass `--previous-attempt 2` to
-its successor. The sealed collection and packed artifact are unchanged. The launchers
-use a HIP-enabled build of this branch in the `deepseek-1214-maxprofile` subdirectory of the
-`ninfer-dylan-varwidth-build` builder volume. Step 3 additionally needs **Python-enabled GDB** and
-ptrace of its own child in the runner image (the default image does not contain GDB). Use an
-approved local derivative of `local/ninfer-builder:dual-gpu` with GDB installed; pass it with
-`--image`. For example, provision it separately with `docker build --pull=false -t
-local/ninfer-maxprofile:gdb - < out/tmp-vw/Dockerfile.maxprofile` (no build context). The incumbent
-executable comes from the existing read-only build mount.
+Run serially and check each verdict. Book the local 5090/Hot/Cold set exclusively for GPU stages;
+GPU workers acquire queue then device locks and fence container removal before unlocking. Provision
+the second matching three-card host and the runner with Python-enabled GDB before booking the long
+stages. Step 3 needs ptrace of its own child and reads the incumbent build from a read-only mount.
+The branch build lives in `/build/deepseek-1214-maxprofile` in the `ninfer-dylan-varwidth-build`
+volume. Provision the approved GDB image separately, for example `docker build --pull=false -t
+local/ninfer-maxprofile:gdb - < out/tmp-vw/Dockerfile.maxprofile`.
 
-For a CPU-only preflight, replace `--execute-reviewed` with `--dry-run` and use the audited but
-**unprotected** `$p/corrected-calib-1214-v4/v4-candidates/keeps/s-fill.json`; omit `--protected`,
-`--outliers` and leak control arguments. No candidate, watchdog, request replay, or GPU locks are
-used by a dry run. The placeholder has 1,946 extras, maximum width 309, 27 wide layers and
-16,352,501,760 routed bytes. It must not be deployed in place of the protected keep.
+The run directory is `out/tmp-vw/runs/max-<id>/`. The sealed collection is under
+`$p/max-profile-<id>/`; the leak receipts are under `$p/max-leak-<id>/`. Stages 3 and later support
+immutable retries (`--attempt 2`, then name the successful predecessor with `--previous-attempt 2`).
+A watchdog stop keeps numeric files and logs already written. The unchanged leak client does not
+merge partial samples across attempts. Packing is CPU-only, at `nice 19`, idle I/O priority and
+four quantizer threads. For a CPU-only preflight, use `--dry-run`, pass the unprotected audited
+`$p/corrected-calib-1214-v4/v4-candidates/keeps/s-fill.json` as `--keep`, and omit ablation and
+leak control options. This tests prerequisites, not the protection verdict or hardware admission.
 
-## Gates and time
+## Freeze and qualification order
 
-| Step | What passes | Booking estimate |
+| Step | Required evidence | Booking estimate |
 |---|---|---|
-| 0. Confirm | One full-model outlier scan over small audited work/decomp causal prefixes, then one 384-vs-383 ablation per nominee, each with a same-layer, same-size random ablation. Capture intrinsic outputs even for rare routes, BOS residual channels, first-key and learned-sink mass, NLL/KL and top-1 agreement, and repeated spans in the **teacher-forced argmax** trace. The latter is a propensity, not generated repetition onset. Protect full-removal effects separated from random and extreme experts discovered on the diverse slice even if the ablation is inconclusive. | Budget 15–25 min for scan/setup plus roughly 8–15 min per nominee (three streams on ~33k rows; shared layer staging). About 1.5–3 h for ten nominees; use the actual count/timing, not the small pooled-ablation estimate. |
-| 1. Freeze + collect | Freeze the selector's proposal plus cal1, selector protection, confirmed super experts, and diverse-only extreme experts. Fund the source overlays before discretionary usage extras; reprioritize only the unprotected proposal pool by sealed 4× native 80/20 work/decomp mass per encoded byte. Never drop cal1 or protected IDs; fail on excess protected width or bytes. Replay each fit prefix once per sweep under this **final** router. | 1.7–2.7 GPU h. The archived code step 1 took ~84 min on 5090; wider banks and more routes per tile selection add staging/grouping cost, not a second forward for every expert. |
-| 2. Pack | Same pinned CPU quantizer and IQ map for non-native extras; lossless MXFP4 plane layout for protected records. Pack the same-imatrix IQ2_XS diagnostics only for the native set. Validate complete dictionaries/plane counts and exact retained cal1 + DSpark descriptors and bytes. | 0 GPU h; plan 3–6 CPU h at `nice 19`, four threads, including retained reread. Exact time depends on mix, I/O competition and number of controls. Reserve ~110 GB free. |
-| 3. Numerics/admission | CUDA oracles and memcheck/racecheck; dense and sparse HIP compact 47/48 packets on both R9700s; full/replay profile retention and DSpark logprobs; actual stocked-copy control plus decomp P5 graph/verify. Require live admission at production geometry. | 1.5–2.5 GPU h including production identity. |
-| 4a. Precision, KL, speed + smoke | Compare full, native kept, and packed kept states. Full's BOS massive values (`abs > 100`) must retain sign and magnitude within 20% on the candidate, at the same layer/channel/session. Check each source-protected expert's peak-channel damage, same-input IQ2_XS vs native on routed turn rows, bit-exact output norm, and Q5_K head logit deltas at stop/think/tool boundary IDs. Quantized-vs-native-kept family mean NLL increase must not exceed 0.25 nats on observed turn-control families. Both work/decomp paired family KL lower 95% bounds must beat cal1 on unreserved holdout families. Served C1/8/12/16 short waves and long C8 compare completion tok/s (≥0.97) and p95 SSE gap (≤1.03) in every matched pair, plus code/tool/loop smoke. Compare each arm's stable maps across visits, not the cal1 and decomp maps to each other. Both are static; expanded does **not** use flex mirrors. | ~3–6 GPU h: 1.2–2.5 h precision/turn replay, 1–2 h KL, 0.75–1.5 h speed/smoke. These are planning ranges, not results. |
-| 4b. Concurrent leak | In-memory context-875 replay with the turn-control checkout's unchanged numeric-only client. First require byte-exact live streaming preflight. Then 100 paired seeds; candidate ≤1 failure, cal1 ≥3 failures, candidate tool finishes no more than 5 percentage points lower. A length finish or detector flag counts once. | ~20–45 min on **each** pair of endpoints including startup. A passing screen is not a <1% population claim. |
+| 0. Confirm + scan | Consume the completed pooled ablation and scan whole causal prefixes for additional intrinsic extremes. Seal the numeric verdict, source capture hash, 14 BOS entry identities and full per-layer peak references into the campaign input. | 15–30 min GPU. |
+| 1. Freeze + collect | Require cal1 as a keep, not a blanket precision promotion. Union selector-protected additions and any unfunded stable nominations, all 52 confirmed IDs, fit/diverse extremes, and any explicitly approved `--native-keep` upgrades into the native overlay. Record each source set and the exact subset already in cal1. Fund these first; only discretionary proposal IQ extras may be trimmed by the audited 80/20 mass-per-byte rank. Reject overflow instead of dropping protection. Collect once under the final keep; seal the ordered router, `native.json` bytes, protection sets, confirmation screen and imatrix. | 1.7–2.7 GPU h. |
+| 2. Pack | Verify that same seal against the actual snapshot supplied to the converter. Pack native planes losslessly and non-native extras with the pinned CPU quantizer. Validate packed row and overlay IDs and exact inherited cal1/DSpark descriptors and payloads. The IQ2_XS overlays are same-input diagnostics, not a served profile. Recheck the packed keep, overlay and mirror floor against the collection seal before each GPU qualification stage. | 3–6 CPU h; reserve ~110 GB free. |
+| 3. Production admission and speed sentinel, then numerics | Start **decomp first** at 16 lanes, max context 262,144, 2,970,000 requested KV tokens (46,407 pages), 6 GiB KV RAM with 16 system prompts, 4 GiB Engram RAM, replay, adaptive DSpark, and both static helpers. Require Engine health, resolved roles, actual per-card usable/native/IQ/mirror/spare bytes and 224/320 buckets, with no tail or KV shrink. On the same settings run paired C1 short/C8 long sampler waves in decomp/cal1/cal1/decomp order, with warmups. Reject if both pairs in a cell have decode-window or whole-request throughput below 0.90×, or both have p95 SSE gap above 1.10×. The emission-window rate is a streaming estimate, not GPU kernel timing; the sentinel cannot pass the release speed gate. Then run CUDA oracles/sanitizers, both HIP dense/sparse 47/48 mailbox checks, profile retention and DSpark logprobs, cal1 production identity, and separate P5 stocked-copy/graph checks. | 15–30 min sentinel plus 1.5–2.5 h numerics. |
+| 4a. Full served speed/smoke, then reference quality | Stable placement on each arm and **every pair** at ≥0.97 throughput and ≤1.03 p95 SSE gap for C1/8/12/16 short and C8 long, plus code/tool/loop smoke. Require live server nice −10 before serving any timed wave. Then require the packed BOS gate below, the protected same-input damage screen and paired Work/Decomp KL with lower family CI95 bounds beating cal1. | 3–6 GPU h. |
+| 4b. Live parallel leak screen | First run the matching streaming preflight, then 100 paired seeds: candidate ≤1 failure, cal1 ≥3 failures, and candidate tool finishes no more than 5 percentage points lower. A length finish or detector flag counts once. Check completed numeric receipts on either arm for the 20 min stall watchdog; a live process alone is not progress. The client has a separate 10,800 s deadline; the outer cap is 16,200 s. | 20–45 min on both hosts including startup. |
 
-The step-0 panel selects audited families by token IDs and numeric geometry: BOS at the beginning
-of each prefix, delimiter-rich selections, a long context, and non-Latin script tokens if present
-within a fitting prefix. Script is a vocabulary-based proxy, not a language label. The CPU
-preflight selected 32,768 causal rows (work/decomp delimiter slices and a long work slice); no
-non-Latin slice met the bounded selection. Families used by selection are excluded from release
-KL and turn-control scoring; the placeholder excludes 15,167 work and 329 decomp scored rows.
-The collector replay remains the full audited v4 fit. Neither the confirmation panel nor the
-context-875 incident enters imatrix calibration.
+**Packed BOS release gate:** Reproduce the 14 captured BOS inputs with the packed artifact using the
+native reference forward for the packed codecs, replaying only position zero of each matching
+sequence. Future tokens cannot affect that position. For each of the 40 layers, take the maximum
+absolute packed post-MoE residual over the same sessions, hidden lanes and channels. It must be
+within **10%** of the full-model column of `residual_rows.npz` independently at every layer; no
+averaging can hide a failure. `bos.json` records the two peaks, relative error and failing layer IDs.
+This gate is distinct from the disjoint diverse panel's per-channel 20% massive-value and local
+IQ2_XS damage checks. On that disjoint panel retain the 0.25-nat packed-vs-native-same-keep mean NLL
+limit per observed turn-control family; this comparison alone does not prove improvement over cal1.
 
-**Calibration:** 983,091 real counted rows include all 601 owned turn-control anchors. Each
-anchor contributes weight 4 to both the squared sums and support. The imatrix's logical weighted
-row count is 984,894. Collection emits raw ordinary/turn counts as well as the combined sums. The
-packer consumes **plain unweighted SwiGLU down input**, not the gate-weighted down product; gates
-still affect the candidate's causal activations normally. At pack time each expert's normalized
-importance is `(weighted_sum + 128 × pooled_layer_mean) / (weighted_count + 128)`, separately for
-gate/up and down. Zero observations are visible, and use the layer prior. This stabilizes rare
-records without claiming that the pseudo-counts are observations. The sealed PASS from the
-varwidth step-1 run does **not** supply reusable rows: changing the keep changes winners and gate
-normalization, hidden states and down inputs even for common experts; the new 4× mask also changes
-sums and counts. Neither the old corpus receipt nor per-ID overlap proves exact reuse.
+**Calibration:** 983,091 real counted rows, including 601 owned turn anchors, produce 984,894
+weighted rows. The fourfold turn weight applies to sums and support. Report actual and weighted
+support separately, including EOS after visible output vs EOS after tools, think close, DSML start
+and final-answer start. The per-layer 128 padded observations used for shrinkage are not evidence.
+The imatrix changes extras, not retained cal1 IQ bytes. A changed keep changes winning routes,
+normalization and downstream states, so the archived code imatrix or a different freeze cannot be
+reused. Independent sessions with no release score are skipped, but scored sessions replay their
+whole causal prefixes.
 
-**Production identity:** unchanged incumbent `2502f9a8b` + production cal1 DSpark artifact versus
-this branch + the superset explicitly selecting cal1. Both now use the incumbent compiled
-assistant-generated counts for the exact cal1 keep; decomp uses the full-model teacher-forced
-prior (joined by source ID), not those counts. Before scoring, capture the two mirror bitmaps
-and durable owner vector from the live planner return (960/960/7,680 bytes), verify actual Hot
-and Cold roles/RankedMirrors, and require all three maps byte-identical. Compare published token IDs
-and serialized logprobs exactly, full and replay, greedy fixed K4, with live verification on both
-requests. Mismatched maps or ambiguous token bytes are inconclusive. `--prod-kv`/`--cal1-kv` can
-be adjusted for the **identity control only**; record the reason and never shrink the production
-candidate's capacity to pass a gate.
+**Production identity scope:** Compare incumbent `2502f9a8b` plus cal1 DSpark against this build
+explicitly selecting cal1, full and replay, greedy fixed K4. Capture the exact live 7,680-byte
+owner map and both 960-byte mirror maps; require both stocked placement and live DSpark verify
+rounds on both requests, and byte-identical published IDs and serialized log probabilities. This
+proves served identity under matching stocked maps, **not** that a particular verification packet
+used a mirror on either build. The candidate-build P5 check separately exercises actual stocked
+copy dispatch in joined decode; it is not cross-build verification-packet evidence. Identity-only
+KV arguments may align the maps; they never change the decomp admission or speed geometry.
 
-**Sampler:** every sampled speed wave, code/tool smoke, repeated-result loop and leak request
-uses the registered DeepSeek regular sampler on both arms: `--no-p-less-sampling`, temperature
-1.0, top-p 1.0, top-k 0 and min-p 0. The smoke and wave clients set the request knobs they expose;
-min-p stays at the startup preset. The production-identity and numerical oracle checks remain
-greedy; the teacher-forced KL/precision checks sample nothing.
+**Sampled control:** Use the regular sampler in both arms: `--no-p-less-sampling`, temperature
+1.0, top-p 1.0, top-k 0 and registered min-p 0. For the leak screen, dedicate a second matching
+5090/two-R9700 host with cal1, the same DSpark companion, Engram, static pair, replay and capacity.
+Use trusted loopback forwarding to port 18078 if needed, with the candidate on 18077. The private
+control receipt must attest `profile: "cal1"`, the port, the approved request digest, and
+`verified_matching_settings: true`. Record build/artifact identity and matching settings, not
+transcripts. The approved context-875 request must arrive independently; the launcher does not
+reconstruct it. Do not substitute a sequential control or infer a population leak rate from this
+incident screen (even zero in 100 does not establish a rate below 1%).
 
-**Concurrent control:** the max profile fills the local machine, so use a second independently
-reserved matching 5090/two-R9700 host for cal1 (same branch build, exact cal1 core and companion,
-Engram, static residency, replay, capacity, and plain sampling). A trusted loopback forward may
-bring that control's loopback port to 18078. The candidate is 18077, on loopback only; the client
-uses no production endpoint. The operator supplies a private JSON control attestation with
-`profile: "cal1"`, `port: 18078`, the independently approved `request_sha256`, and
-`verified_matching_settings: true`. Include build/artifact identity, helper placement and launch
-settings in the private attestation, with no transcripts. Use the existing approved private
-`turnctl-replay/request-a.json` (rendered IDs verified live); the
-launcher does not reconstruct or approve that request. If the second rig or reconstruction is
-unavailable, run 4a off-hours but **do not claim release readiness**. A sequential A/B is no
-substitute.
+## Capacity and deferred work
 
-## Per-device plan and source precision — runtime review focus
+The routed ceiling is 82,389,196,800 B: 66,036,695,040 B calibrated IQ core plus at most
+16,352,501,760 B of extras and net replacements. The 5090 first funds lane/KV/DSpark, workspace,
+mailboxes and router tables, then reserves exactly 18,800,640 B per source MXFP4 record before
+placing IQ. The two R9700s use independently measured bank budgets after registration and margin;
+Hot also reserves the sealed mirror floor (zero by default). Native records are primary-only with
+no mirrors; core IQ replacements remain on disk for cal1 only. At an illustrative 32.466 GB usable
+on each helper, full ceiling needs at least 17.457 GB routed primary headroom before Hot mirror
+floor and record-fit slack. That is a rejection threshold, not an admission claim. IQ placement
+probabilities normalize on the whole active layer before native rows leave the IQ ranking; the
+planner does not estimate native kernel service. If the live per-card plan is unfunded or slow,
+retain cal1; a smaller envelope is a separately approved freeze.
 
-The calibrated IQ core is **66,036,695,040 B**. The routed envelope over cal1 is
-**16,352,501,760 B**, including native replacements, for at most **82,389,196,800 B** of durable
-routed records (not artifact size or total allocated VRAM). Stage 2's nominal Hot usable
-32.466 GB minus its old 15.924 GB core ownership minus the S-fill delta leaves only 0.190 GB,
-before new reservations. Hot-only extras are no longer the decomp policy.
-
-| Device | Fund before admitting mirrors |
-|---|---|
-| 5090 | Dense/Engram controls, DSpark, lane/KV state at 16 × 262,144 max context with 2,970,000 pooled tokens (46,407 pages / 2,970,048 rounded tokens), mailboxes, workspace, padded 224/320 router and aligned address/mask tables, device reserve. From the remaining routed budget, fund exact source MXFP4 bytes first, then the ranked IQ primary band. |
-| Hot R9700 | Use the post-registration aligned bank budget less its helper reserve and 512 MiB contiguous-bank margin. Hold out the explicit mirror floor (default **0 B** for max), then fund Hot durables. Fill spare bank bytes with useful static IQ mirrors only after durable assignment. |
-| Cold R9700 | Use its independently measured aligned budget after the same margin. Fund the colder IQ band before static IQ mirrors; no host tail. Account for the slower Cold link in ranked placement. |
-
-For example, **if** both helpers reported 32.466 GB usable, primary routed headroom must be at
-least **17.457 GB** at the ceiling, *before* any nonzero mirror floor or record-fit slack. This is
-a budget threshold, not a startup measurement. The planner ranks the whole compact IQ inventory
-by fitted route access, prices read/packet bandwidth and per-layer first-packet service, and prints
-actual usable, durable and mirror bytes for each device. The native overlay's bytes are reserved
-exactly; the IQ performance model ranks the remaining IQ routes and does not predict the native
-kernel's full cost. Take the real per-device readbacks at production KV in step 3; a width or
-aggregate capacity calculation alone is not an admission pass.
-
-Native 1214 MXFP4 is E2M1 + one E8M0 scale per 32, exactly **18,800,640 B (17.93 MiB)** per
-gate/up/down record. There is no requantization or Q8_0 routed-expert work. Replacing a protected
-record in the low-bit layers costs **11,059,200 B** over the 7,741,440 B IQ1_M pair; at an 8,663,040 B
-IQ record it costs 10,137,600 B. Ten early replacements cost ~111 MB more than their IQ forms;
-charge the actual layer-specific difference for the real protected set. A protected core record
-keeps its original IQ bytes on disk for cal1 but has one native durable copy when decomp is active.
-Protected extra records have no IQ duplicate in the artifact. The primary groups native and IQ
-assignments separately and merges once in original route order. Native records are always primary
-and ineligible for helper mirrors, so neither R9700 needs a mixed-codec bank or kernel; HIP remains
-homogeneous IQ per layer. No IQ2_XS interim is needed in this design, pending GPU validation.
-The temporary IQ2_XS diagnostic bank quantifies same-input turn damage; it is not a license to
-remove protection for a rare expert absent on that panel.
-
-## Byte trade study — decision only, not on the critical path
-
-Hold mandatory protection fixed. Use matched families/positions and paired reference distributions;
-report `ΔKL(full || arm)`, turn target NLL/top-1, BOS peak preservation, matrix error on ablated
-rows, `Δencoded B`, primary/helper peak B at production KV, distinct-read `ΔB/output token` at
-C1/8/12/16, and served rate/p95. Compare slopes on both holdouts, not only work. A 0/100 leak
-result alone cannot price a quality trade. Budget ~2–4 GPU h for initial paired KL/promotion study
-then repeat speed/leak only for an operator-selected release candidate.
-
-| Move | VRAM charge | Measurement and decision |
-|---|---:|---|
-| Retain tail usage extras | Last nested 2–5 GB of IQ records | Remove nested lowest-value discretionary extras (no protection changes). Measure KL slope at actual selected routing; route count stays six but owner/read traffic can change. |
-| Promote IQ1_M early routed layers | Exact codec delta × promoted records | Measure per-layer and per-matrix paired sensitivity, first layers 0–6. Compare the best 3–5 GB of promotions against the same amount of omitted tail extras; charge hit-weighted read bytes at each concurrency before ranking. |
-| Promote optional sensitive experts to source MXFP4 | 18,800,640 B minus that slot's IQ record | Rank held-out down/output sensitivity per incremental byte, use routed read frequency as an independent cost; validate a new frozen proposal on disjoint data. Pass approved extra source IDs via the step-1 `--native-keep` option; never silently trade away protected slots. |
-| Shared expert Q5_K → Q8_0 | ~+0.53 GB | Reference-only A/B, same routed arms and head; score all and turn rows, BOS residual and shared-down damage. Charge unconditional shared reads each decode column. |
-| Output head Q5_K → Q8_0 | ~+0.25 GB | Compare same normalized hidden vectors and full distributions, explicit stop/think/tool logits plus paired KL. Charge actual head GEMM/verification read time. Norm stays FP32. |
-
-An equal-byte comparison alone cannot authorize a change: retain only Pareto-feasible moves at
-both the device budgets and decode traffic/speed ceilings. The user chooses from that table.
-No shared expert, head or per-layer codec upgrade is part of this first profile.
-
-## Critical path and evidence
-
-Collector already running (~3–4 h) → reviewed protected keep and full-minus confirmation → one
-candidate-native imatrix → CPU pack → real per-card admission, CUDA/HIP/Engine numerics and exact
-production-cal1 identity → precision/KL/speed/smoke → simultaneous leak screen → operator decision.
-After the current collector, plan roughly **8–15 GPU h** plus **3–6 CPU h** in sequence for the
-stated nominee range. Overlap booking/provisioning the second rig and GDB image with collection and
-packing, not two GPU jobs on the same machine. If any numeric/capacity gate fails, retain cal1 and
-review the receipt before a fresh booking.
-
-CPU-only verification used the audited S-fill placeholder, the 5090-target CUDA 13.1/gfx1201 HIP
-build in `ninfer-builder-dylan`, and the CUDA driver ABI stub for host tests. The placement test
-covers wide ragged records distributed on all three devices, native replacements priced by their
-true size, rejection without a host tail, and the cal1 prior. All six CPU launcher dry runs,
-32 focused Python tests, three host CTests, and changed-line clang-tidy (27 translation units,
-zero diagnostics) passed. The mixed CUDA and dense HIP oracle binaries were built but require
-hardware. No GPU runs, production replay, or artifact publication
-were performed. Neither real protected keep, device admission, nor a concurrent cal1 endpoint
-was available for qualification.
+Defer shared and head Q8_0, routed bits-vs-extras comparisons, helper-native dispatch, mirror
+buyback, and new workload collection. Keep the current dense codecs and spend no additional
+calibration pass on those alternatives. Only consider a second candidate after observing the
+binding capacity, quality or decode constraint. The max-profile gates support an operator decision,
+not an automatic promotion.

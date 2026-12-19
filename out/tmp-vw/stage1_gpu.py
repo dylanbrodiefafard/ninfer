@@ -355,7 +355,7 @@ def serve(profile, engram, tag):
     note()
 
 
-def wave(model, c, repeat, long):
+def wave(model, c, repeat, long, *, decode_timing=False):
     barrier = threading.Barrier(c)
 
     def one(lane):
@@ -409,12 +409,17 @@ def wave(model, c, repeat, long):
     gaps = sorted(b - a for _, _, s in rows for a, b in pairwise(s))
     wall = max(s[-1] for _, _, s in rows) - min(start for _, start, _ in rows)
     tokens = sum(n for n, _, _ in rows)
-    return {
+    result = {
         "repeat": repeat,
         "completion_tokens": tokens,
         "completion_tok_s": tokens / wall,
         "p95_sse_ms": 1000 * gaps[math.ceil(0.95 * len(gaps)) - 1],
     }
+    if decode_timing:
+        # Streaming exposes emission times and final usage, not per-token GPU timestamps.
+        emitted_s = max(s[-1] for _, _, s in rows) - min(s[0] for _, _, s in rows)
+        result["decode_tok_s"] = tokens / emitted_s
+    return result
 
 
 def smoke(model, *, temperature):

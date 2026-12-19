@@ -44,13 +44,18 @@ def ready(process, tag):
 
 
 @contextmanager
-def serve(command, tag, *, debugger_pid=None):
+def serve(command, tag, *, debugger_pid=None, priority=None):
     path = gpu.WORK / f"{tag}.server.log"
     gpu.note()
     with path.open("x") as log, sp.Popen(command, stdout=log, stderr=sp.STDOUT) as job:
         try:
             ready(job, tag)
             gpu.verify_helper_roles(path)
+            if priority is not None:
+                gpu.need(
+                    os.getpriority(os.PRIO_PROCESS, job.pid) == priority,
+                    "live server has the wrong scheduler priority",
+                )
             yield path
         finally:
             if job.poll() is None:
@@ -69,18 +74,126 @@ def serve(command, tag, *, debugger_pid=None):
     gpu.note()
 
 
-@contextmanager
-def speed_server(profile, engram, tag):
-    command = [*gpu.NICE_SERVER, *gpu.server_command(profile, engram)]
-    with serve(command, tag) as log:
-        ids = re.findall(
-            r"^deepseek expert placement owner=([0-9a-f]{16}) "
-            r"hot=([0-9a-f]{16}) cold=([0-9a-f]{16})$",
-            log.read_text(),
-            re.MULTILINE,
+def unique_match(pattern, log):
+    values = re.findall(f"^{pattern}$", log, re.MULTILINE)
+    gpu.need(len(values) == 1, f"missing or ambiguous startup readback: {pattern}")
+    return values[0]
+
+
+def admission(log, placement, frozen):
+    budgets = tuple(
+        map(
+            int,
+            unique_match(r"deepseek expert usable bytes primary=(\d+) hot=(\d+) cold=(\d+)", log),
         )
-        gpu.need(len(ids) == 1, "missing full placement fingerprint for speed arm")
-        yield "deepseek", "/".join(ids[0])
+    )
+    primary, hot, cold, hot_copy, cold_copy = map(
+        int,
+        unique_match(
+            r"deepseek decomp durable bytes primary=(\d+) hot=(\d+) cold=(\d+) mirrors hot=(\d+) cold=(\d+)",
+            log,
+        ),
+    )
+    native, wide = map(
+        int, unique_match(r"deepseek decomp native bytes primary=(\d+) wide layers=(\d+)", log)
+    )
+    gpu.need(
+        native == frozen["native_bytes"]
+        and wide == frozen["wide_layers"]
+        and sum((primary, hot, cold)) == frozen["durable_bytes"]
+        and primary >= native
+        and hot > 0
+        and cold > 0,
+        "live expert inventory differs from the frozen routed inventory",
+    )
+    cards = {}
+    for name, usable, source, iq, mirrors, floor in zip(
+        ("primary", "hot", "cold"),
+        budgets,
+        (native, 0, 0),
+        (primary - native, hot, cold),
+        (0, hot_copy, cold_copy),
+        (0, frozen["hot_mirror_min_bytes"], 0),
+        strict=True,
+    ):
+        spare = usable - source - iq - max(mirrors, floor)
+        gpu.need(spare >= 0, f"unfunded live {name} expert bank")
+        cards[name] = dict(
+            usable=usable, native=source, iq=iq, mirrors=mirrors, floor=floor, spare=spare
+        )
+    return dict(
+        cards=cards,
+        placement=placement,
+        lanes=16,
+        max_context=262144,
+        kv_tokens=KV,
+        kv_pages=(KV + 63) // 64,
+        wide_layers=wide,
+        router_layers={224: 40 - wide, 320: wide},
+        residency="static",
+        prefill="replay",
+        speculation="dspark-adaptive",
+        kv_ram_mib=6144,
+        kv_ram_system_prompts=16,
+        engram_ram_mib=4096,
+    )
+
+
+@contextmanager
+def speed_server(profile, engram, tag, *, frozen=None):
+    adjustment = gpu.SERVER_NICE - os.getpriority(os.PRIO_PROCESS, 0)
+    command = ["nice", "-n", str(adjustment), *gpu.server_command(profile, engram)]
+    with serve(command, tag, priority=gpu.SERVER_NICE) as path:
+        log = path.read_text()
+        ids = unique_match(
+            r"deepseek expert placement owner=([0-9a-f]{16}) hot=([0-9a-f]{16}) cold=([0-9a-f]{16})",
+            log,
+        )
+        placement = "/".join(ids)
+        if profile == "decomp" and frozen is not None:
+            receipt = admission(log, placement, frozen)
+            with (gpu.WORK / f"{tag}.admission.json").open("x") as out:
+                json.dump(receipt, out)
+        yield "deepseek", placement
+
+
+def sentinel(engram):
+    frozen = json.loads(Path("/input/freeze.json").read_bytes())
+    cells = {"c1-short": (1, False), "c8-long": (8, True)}
+    rows = {cell: {} for cell in cells}
+    maps = {"cal1": set(), "decomp": set()}
+    with (gpu.WORK / "sentinel.jsonl").open("x", buffering=1) as out:
+        # First live server must admit decomp at full geometry, before any timed control or
+        # numerical jobs. Reverse the order on the second pair to balance startup/thermal drift.
+        for arm, pair in (("decomp", 1), ("cal1", 1), ("cal1", 2), ("decomp", 2)):
+            with speed_server(arm, engram, f"sentinel-{pair}-{arm}", frozen=frozen) as (
+                model,
+                placement,
+            ):
+                maps[arm].add(placement)
+                for cell, (lanes, long) in cells.items():
+                    for trial, seed in (("warmup", 100 + pair), ("timed", pair)):
+                        result = gpu.wave(model, lanes, seed, long, decode_timing=True)
+                        if trial == "timed":
+                            rows[cell][arm, pair] = result
+                        print(
+                            json.dumps(dict(result, cell=cell, arm=arm, pair=pair, trial=trial)),
+                            file=out,
+                        )
+                        gpu.note()
+        gpu.need(all(len(ids) == 1 for ids in maps.values()), "sentinel placement changed")
+        for cell, data in rows.items():
+            ratios = {
+                key: [data["decomp", r][key] / data["cal1", r][key] for r in (1, 2)]
+                for key in ("decode_tok_s", "completion_tok_s", "p95_sse_ms")
+            }
+            rejected = (
+                max(ratios["decode_tok_s"]) < 0.90
+                or max(ratios["completion_tok_s"]) < 0.90
+                or min(ratios["p95_sse_ms"]) > 1.10
+            )
+            print(json.dumps(dict(cell=cell, ratios=ratios, rejected=rejected)), file=out)
+            gpu.need(not rejected, f"repeated material decode-speed miss: {cell}")
 
 
 def planner_symbol(server):
@@ -300,14 +413,12 @@ def dry_run(step, require_gdb):
             sp.run(["gdb", "--nx", "--batch", "-ex", "python print(1)"], check=True)
         elif shutil.which("gdb") is None:
             print("Step 3 requires an approved runner image with Python-enabled GDB.")
-    else:
-        command = gpu.server_command("decomp", "/in/engram")
-        help_text = sp.check_output([command[0], "--help"], text=True)
-        gpu.need(
-            {s for s in command[2:] if s.startswith("--")}
-            <= set(re.findall(r"--[\w-]+", help_text)),
-            "server lacks an A/B option",
-        )
+    command = gpu.server_command("decomp", "/input/engram")
+    help_text = sp.check_output([command[0], "--help"], text=True)
+    gpu.need(
+        {s for s in command[2:] if s.startswith("--")} <= set(re.findall(r"--[\w-]+", help_text)),
+        "server lacks a production-geometry A/B option",
+    )
 
 
 def main():
@@ -332,7 +443,7 @@ def main():
     if args.dry_run:
         dry_run(args.step, args.require_gdb)
     elif args.step == 3:
-        sp.run(["gdb", "--nx", "--batch", "-ex", "python print(1)"], check=True)
+        sentinel(args.engram)
         numeric(args.engram, args.prod_kv, args.cal1_kv)
     elif args.step == 4:
         gpu.qualify(
@@ -365,7 +476,7 @@ def main():
                 "--timeout",
                 "180",
                 "--deadline",
-                "3600",
+                "10800",
             ]
             env = os.environ | {"PYTHONPATH": "/turnctl"}
             gpu.run(*command, "--preflight", "--out", args.leak_out / "preflight", env=env)

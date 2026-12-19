@@ -1,6 +1,7 @@
 """Reviewed 1214 max-profile campaign; dry runs never acquire GPU locks or use devices."""
 
 import argparse
+import json
 import os
 import re
 import subprocess as sp
@@ -8,6 +9,8 @@ import sys
 from contextlib import ExitStack, suppress
 from pathlib import Path
 
+from max_confirmation import selection_verdict
+from max_progress import receipt_progress
 from stage1 import (
     ENGRAM,
     GIB,
@@ -38,7 +41,7 @@ from stage1 import (
 BUILD = "/build/deepseek-1214-maxprofile"
 TURNCTL = WT.with_name("deepseek-1214-turnctl")
 PROD = ROOT / "models/deepseek-v4.1-flash-1214-cal1/deepseek-v4.1-flash-1214-cal1-dspark.ninfer"
-ESTIMATES = (10_800, 10_800, 21_600, 9000, 21_600, 5400)
+ESTIMATES = (1800, 10_800, 21_600, 10_800, 21_600, 5400)
 MODE = {0: "step0", 1: "step1", 2: "step2", 3: "step3", 4: "step4", 5: "step4-leak"}
 PACK_ENV = f"{WT}:{LLAMA}:{LLAMA}/gguf-py"
 REFERENCE_ENV = f"{MEASURE}:{REFERENCE}:{LLAMA}/gguf-py"
@@ -97,7 +100,14 @@ def predecessor(work, args):
 def container(args, work, live):
     mounts = ["-v", f"{WT}:/repo:ro", "-e", "PYTHONPATH=/repo"]
     if args.step == 3 and live:
-        mounts += ["--cap-add", "SYS_PTRACE", "-v", f"{PROD}:/input/prod.ninfer:ro"]
+        mounts += [
+            "--cap-add",
+            "SYS_PTRACE",
+            "-v",
+            f"{PROD}:/input/prod.ninfer:ro",
+            "-v",
+            f"{work.parent / 'step1/freeze.json'}:/input/freeze.json:ro",
+        ]
     network = "none"
     if args.step == 5 and live:
         network = "host"  # Only the reviewed loopback control and local candidate are contacted.
@@ -125,6 +135,7 @@ def container(args, work, live):
         network=network,
         image=args.image,
         volume_subpath=Path(BUILD).name,
+        speed_priority=True,
     )
     return [
         *command,
@@ -147,7 +158,7 @@ def preflight(args, work):
     chained = predecessor(work, args)
     if args.step <= 1 or args.dry_run:
         keep = args.keep
-        options = pack_options(work, keep, args.protected)
+        options = pack_options(work, keep, None)
         sp.run(
             [*options, "--dry-run", *(["--before-fit"] if args.step <= 1 else [])],
             check=True,
@@ -160,8 +171,6 @@ def preflight(args, work):
                 env=env(REFERENCE_ENV),
                 check=True,
             )
-        else:
-            read_file(args.outliers)
     elif args.step == 1:
         require(not args.collection.exists(), "collection directory already exists")
         if args.dry_run:
@@ -239,30 +248,25 @@ def preflight(args, work):
                 )
 
 
-def validate_keep_snapshot(args, work):
-    step1 = work.parent / "step1"
-    if args.step == 1:
-        # Step zero's holdout discoveries can only add to the selector's protection set.
-        proposal = work / "proposal.json"
-        proposal.write_bytes(args.keep.read_bytes())
-        protected = work / "protected.json"
-        protected.write_bytes(args.protected.read_bytes())
-        sp.run(
-            [
-                *pack_options(work, proposal, protected),
-                "--confirmation",
-                work.parent / "step0/screen.json",
-                *(["--native-keep", args.native_keep] if args.native_keep else []),
-            ],
-            env=env(PACK_ENV),
-            check=True,
-        )
-    else:
-        require(
-            args.keep.read_bytes() == (step1 / "proposal.json").read_bytes(),
-            "proposal differs from the campaign's frozen selection",
-        )
-    return step1 / "keep.json", step1 / "protected.json"
+def freeze_inputs(args, work):
+    proposal = work / "proposal.json"
+    proposal.write_bytes(args.keep.read_bytes())
+    protected = work / "protected.json"
+    protected.write_bytes(private_path(args.keep.parent / "PROTECTED.json").read_bytes())
+    sp.run(
+        [
+            *pack_options(work, proposal, protected),
+            "--confirmation",
+            work.parent / "step0/screen.json",
+            "--selector-report",
+            private_path(args.keep.parent / "report.json"),
+            "--hot-mirror-min-bytes",
+            str(args.hot_mirror_min_bytes),
+            *(["--native-keep", args.native_keep] if args.native_keep else []),
+        ],
+        env=env(PACK_ENV),
+        check=True,
+    )
 
 
 def execute(args, work):
@@ -270,36 +274,47 @@ def execute(args, work):
 
     guard = Supervisor(work, args.step, estimate=ESTIMATES[args.step], stall=1200)
     beat = work / "heartbeat"
-    keep, protected = validate_keep_snapshot(args, work) if args.step else (None, None)
-    if args.step == 2:
-        command = pack_options(work, keep, protected)
-        # Use low I/O priority but no GPU devices or locks for quantization.
+    step1 = work.parent / "step1"
+    confirmation = work.parent / "step0/screen.json"
+    keep = step1 / "keep.json"
+    frozen_args = ("--freeze", step1 / "freeze.json", "--native-keep", step1 / "native.json")
+    if args.step == 1:
+        freeze_inputs(args, work)
+    if args.step >= 2:
+        require(
+            args.keep.read_bytes() == (step1 / "proposal.json").read_bytes(),
+            "proposal differs from the campaign's frozen selection",
+        )
+        supplied = (
+            *pack_options(work, keep, step1 / "protected.json"),
+            *frozen_args,
+            "--confirmation",
+            confirmation,
+            "--audit-receipt",
+            args.audit,
+            "--collection",
+            args.collection,
+        )
+        if args.step == 2:
+            # No GPU devices or locks during quantization.
+            guard.run(["ionice", "-c3", *supplied], [], progress=beat, env=env(PACK_ENV))
+            return
         guard.run(
-            [
-                "ionice",
-                "-c3",
-                *command,
-                "--audit",
-                args.audit,
-                "--collection",
-                args.collection,
-                "--native-keep",
-                work.parent / "step1/native.json",
-                "--hot-mirror-min-bytes",
-                str(args.hot_mirror_min_bytes),
-            ],
+            [*supplied, "--check-packed", work.parent / "step2/superset.ninfer"],
             [],
-            progress=beat,
             env=env(PACK_ENV),
         )
-        return
     with ExitStack() as stack:
         fds = guard.locks(stack)
         if args.step == 1:
-            guard.calibration(collect_options(args, keep), fds, worker_name=COLLECTOR)
+            guard.calibration(
+                collect_options(args, keep),
+                fds,
+                worker_name=COLLECTOR,
+                worker_inputs=list(map(str, frozen_args)),
+            )
             return
-        floor = 61 if args.step == 4 else 45 if args.step == 0 else 25
-        check_idle(watch, floor * GIB, KL_GROUP_FLOOR if args.step == 4 else None)
+        check_idle(watch, (45 if args.step == 0 else 25) * GIB)
         gpu_env = {watch.HEARTBEAT_ENV: str(beat)}
         if args.step == 0:
             guard.run(
@@ -307,7 +322,9 @@ def execute(args, work):
                     MPY,
                     HERE / "max_screen.py",
                     "--outliers",
-                    args.outliers,
+                    args.keep.parent / "outlier-report.json",
+                    "--ablation",
+                    work / "ablation.json",
                     "--out",
                     work / "screen.json",
                 ],
@@ -316,8 +333,11 @@ def execute(args, work):
                 env=env(REFERENCE_ENV, gpu=True) | gpu_env,
             )
             return
-        confirmation = work.parent / "step0/screen.json"
+        command = container(args, work, True)
         if args.step == 4:
+            guard.run(command, fds, progress=beat, container=True)
+            require((work / "speed.pass").is_file(), "speed band not met")
+            check_idle(watch, 61 * GIB, KL_GROUP_FLOOR)
             guard.run(
                 [
                     MPY,
@@ -343,8 +363,8 @@ def execute(args, work):
                 progress=beat,
                 env=env(HYBRID_ENV, gpu=True) | gpu_env,
             )
-            check_idle(watch, 25 * GIB)
-        command = container(args, work, True)
+            return
+        completed = None
         if args.step == 5:
             args.leak_out.mkdir(mode=0o700)
             (args.leak_out / "control.json").write_text(args.control_receipt.read_text())
@@ -362,9 +382,8 @@ def execute(args, work):
                 "--client-python",
                 str(MPY),
             ]
-        guard.run(command, fds, progress=beat, container=True)
-        if args.step == 4:
-            require((work / "speed.pass").is_file(), "speed band not met")
+            completed = receipt_progress(args.leak_out)
+        guard.run(command, fds, progress=beat, completed=completed, container=True)
 
 
 def main():
@@ -374,9 +393,9 @@ def main():
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--execute-reviewed", action="store_true")
     parser.add_argument("--keep", type=Path, required=True)
-    parser.add_argument("--protected", type=Path)
-    parser.add_argument("--native-keep", type=Path, help="optional approved sensitivity upgrades")
-    parser.add_argument("--outliers", type=Path)
+    parser.add_argument("--native-keep", type=Path, help="step-1 approved sensitivity upgrades")
+    parser.add_argument("--ablation-watchdog", type=Path)
+    parser.add_argument("--ablation-output", type=Path, default=PRIVATE / "turnctl-confirmation")
     parser.add_argument("--audit", type=Path, default=V4_RECEIPT)
     parser.add_argument("--image", default=IMAGE)
     parser.add_argument("--hot-mirror-min-bytes", type=int, default=0)
@@ -404,10 +423,10 @@ def main():
     if args.repeats < 4 or args.repeats % 2:
         parser.error("need an even number of matched wave pairs, at least four")
     if args.execute_reviewed:
-        if args.step in (0, 1) and args.protected is None:
-            parser.error("--protected must name the selector's PROTECTED.json")
-        if args.step == 0 and args.outliers is None:
-            parser.error("step 0 needs the selector's --outliers outlier-report.json")
+        if args.step == 0 and args.ablation_watchdog is None:
+            parser.error("step 0 requires the completed --ablation-watchdog watchdog.json")
+        if args.step in (0, 1) and args.keep.name != "s-fill-protected.json":
+            parser.error("steps 0 and 1 require the selector's s-fill-protected.json")
         if args.step == 5 and args.control_receipt is None:
             parser.error("step 4 leak needs a trusted control receipt and concurrent endpoint")
     os.umask(0o077)
@@ -420,7 +439,13 @@ def main():
     )
     os.environ.pop("NINFER_DEEPSEEK_ROUND_TIMING", None)
     args.keep = args.keep.resolve(strict=True)
-    for name in ("protected", "outliers", "control_receipt", "native_keep"):
+    if args.native_keep and args.step != 1:
+        parser.error("only step 1 selects additional native records")
+    if not 0 <= args.hot_mirror_min_bytes < 1 << 63 or (
+        args.step != 1 and args.hot_mirror_min_bytes
+    ):
+        parser.error("only step 1 freezes the Hot mirror floor; it must be nonnegative")
+    for name in ("control_receipt", "native_keep"):
         if path := getattr(args, name):
             setattr(args, name, private_path(path))
     if args.execute_reviewed and args.step == 5:
@@ -441,7 +466,21 @@ def main():
         preflight(args, work)
         print("CPU DRY RUN PASS")
         return 0
+    ablation = None
+    if args.step == 0:
+        watchdog = args.ablation_watchdog
+        require(
+            watchdog.is_file(), "awaiting completed ablation watchdog receipt; retry this command"
+        )
+        watchdog = private_path(watchdog)
+        require(load(watchdog)["exit_status"] == 0, "ablation watchdog did not pass")
+        ablation = selection_verdict(
+            private_path(args.keep.parent), private_path(args.ablation_output), watchdog
+        )
     work.mkdir(mode=0o700, parents=True)
+    if ablation is not None:
+        with (work / "ablation.json").open("x") as stream:
+            json.dump(ablation, stream, allow_nan=False)
     with (work / "stage.log").open("x", buffering=1) as log:
         os.dup2(log.fileno(), 1)
         os.dup2(log.fileno(), 2)
