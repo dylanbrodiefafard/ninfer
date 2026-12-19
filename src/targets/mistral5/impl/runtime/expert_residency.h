@@ -1,13 +1,14 @@
 #pragma once
 
 // The routed-expert residency of the Mistral 5 family (plans/mistral5-nano.md, Section 6): every
-// record has exactly one in-memory copy, in a VRAM slot or in a slot of one pinned, device-mapped
-// host pool, and the artifact file is the home of every record. VRAM is a recency cache over the
-// bank: a routed record that lives in the host pool is read by moe_experts through its mapped
-// address, or, in a decode-width call, promoted into a spare VRAM slot on the promotion stream
-// while the block's mixer runs (the router reads the block-start streams, so the routed set is
-// known one mixer early) and read from there through moe_experts' deferral. The least recently used
-// VRAM record that the call does not route then moves into the host slot the promoted record
+// record has exactly one durable in-memory copy, in a VRAM slot or in a slot of one pinned,
+// device-mapped host pool, and the artifact file is the home of every record. VRAM is a recency
+// cache over the bank: a routed record that lives in the host pool is read by moe_experts through
+// its mapped address, or, in a decode-width call, promoted into a spare VRAM slot on the promotion
+// stream while the block's mixer runs (the router reads the block-start streams, so the routed set
+// is known one mixer early) and read from there through moe_experts' deferral. Wide prefill borrows
+// spare slots for host records with multiple jobs through the same deferral. The least recently
+// used VRAM record that the call does not route then moves into the host slot the promoted record
 // vacated, on the eviction stream, so the two tiers stay exclusive. The two streams use the copy
 // engines of both PCIe directions at once, and no stream waits for an eviction unless it reads
 // what that eviction writes: a host slot it filled, or the VRAM slot it freed. When the host pool
@@ -59,8 +60,8 @@ struct PreparedExperts {
 // What an MoE call is: decode traffic (decode, verification and draft rounds, at most
 // kMaxLanes * kVerifyWidth tokens), whose routed host records are promoted into spare VRAM slots
 // and whose lookups update recency and the lookup counts; or prefill traffic (prompt chunks and
-// scoring), which reads host records in place and leaves both untouched, since it touches most of
-// a layer's experts once and would flush the decode working set.
+// scoring), which reads host records in place or stages them temporarily in spare slots. Prefill
+// leaves the decode recency and lookup counts untouched.
 enum class ExpertTraffic : std::uint8_t { Decode, Prefill };
 
 class ExpertResidency {
@@ -96,7 +97,7 @@ public:
      * Makes every expert in `expert_ids` (the routed ids of one MoE call, k per column, in [0,E),
      * any order) readable for routed layer `layer` (a trunk MoE block, or
      * Geometry::mtp_routed_layer for the MTP head) and returns its moe_experts operands; `traffic`
-     * says whether the call promotes records and updates recency (ExpertTraffic).
+     * selects durable promotions or temporary staging as described by ExpertTraffic.
      * Records read from the file land in the host pool before this returns; promotions and the
      * evictions they cause are enqueued on the residency's own streams. A kernel on `stream`
      * copies the expert table and deferral slots from pinned staging, since a DMA would queue

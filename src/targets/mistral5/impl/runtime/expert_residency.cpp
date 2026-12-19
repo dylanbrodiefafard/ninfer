@@ -14,6 +14,11 @@
 namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS {
 namespace {
 
+constexpr std::size_t kStagePrefillMinTokens = 4096;
+// The A16 wide prefill schedule groups up to 64 token routes into one expert job. Staging
+// a record with more routes lets the later jobs reuse its VRAM copy.
+constexpr std::int32_t kExpertRoutesPerJob = 64;
+
 static_assert(ExpertResidency::kRecordBytes % artifact::Reader::direct_io_alignment == 0,
               "a record is whole direct-I/O blocks, so it is read straight into a host slot");
 
@@ -271,17 +276,22 @@ PreparedExperts ExpertResidency::prepare(std::int32_t layer,
         throw std::invalid_argument("expert residency: routed layer " + std::to_string(layer) +
                                     " out of range");
     }
+    const bool decode_width = traffic == ExpertTraffic::Decode;
+    const bool stage_prefill =
+        !decode_width && expert_ids.size() >= kStagePrefillMinTokens * Geometry::moe.top_k;
     std::array<bool, kExperts> routed{};
+    std::array<std::int32_t, kExperts> route_counts{};
     for (const std::int32_t id : expert_ids) {
         if (id < 0 || id >= kExperts) {
             throw std::invalid_argument("expert residency: expert id " + std::to_string(id) +
                                         " outside [0, " + std::to_string(kExperts) + ")");
         }
-        routed[static_cast<std::size_t>(id)] = true;
+        const auto expert = static_cast<std::size_t>(id);
+        routed[expert]    = true;
+        if (stage_prefill) { ++route_counts[expert]; }
     }
-    const bool decode_width = traffic == ExpertTraffic::Decode;
-    auto* const table       = static_cast<std::int64_t*>(staging_.data());
-    auto* const slots       = table + kExperts;
+    auto* const table = static_cast<std::int64_t*>(staging_.data());
+    auto* const slots = table + kExperts;
 
     struct Promotion {
         std::int64_t record;
@@ -295,10 +305,19 @@ PreparedExperts ExpertResidency::prepare(std::int32_t layer,
     std::uint64_t mapped_after      = 0;
     std::uint64_t promotion_after   = 0;
     const std::int64_t first_record = std::int64_t{layer} * kExperts;
-    for (std::int32_t expert = 0; expert < kExperts; ++expert) {
-        const auto e = static_cast<std::size_t>(expert);
-        table[e]     = 0;
-        slots[e]     = 0;
+    std::array<std::int32_t, kExperts> order;
+    if (stage_prefill) {
+        std::iota(order.begin(), order.end(), 0);
+        std::sort(order.begin(), order.end(), [&](std::int32_t a, std::int32_t b) {
+            return route_counts[static_cast<std::size_t>(a)] >
+                   route_counts[static_cast<std::size_t>(b)];
+        });
+    }
+    for (std::int32_t i = 0; i < kExperts; ++i) {
+        const std::int32_t expert = stage_prefill ? order[static_cast<std::size_t>(i)] : i;
+        const auto e              = static_cast<std::size_t>(expert);
+        table[e]                  = 0;
+        slots[e]                  = 0;
         if (!routed[e]) { continue; }
         const std::int64_t record = first_record + expert;
         if (decode_width) { ++lookup_counts_[static_cast<std::size_t>(record)]; }
@@ -315,13 +334,18 @@ PreparedExperts ExpertResidency::prepare(std::int32_t layer,
             static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(host_address(where.slot)));
         if (decode_width) { host_order_.touch(where.slot); }
         const std::uint64_t writer = host_written_by_[static_cast<std::size_t>(where.slot)];
-        if (!decode_width || spare_slots_.empty()) {
+        if (decode_width ? spare_slots_.empty()
+                         : !stage_prefill || route_counts[e] <= kExpertRoutesPerJob ||
+                               static_cast<std::size_t>(promoted) == spare_slots_.size()) {
             mapped_after = std::max(mapped_after, writer);
             ++stats_.mapped_reads;
             continue;
         }
-        const std::int32_t spare = spare_slots_.front();
-        spare_slots_.pop_front();
+        // Prefill borrows a spare only for this call. The next prepare follows completion of
+        // moe_experts, so the slot is free again and the host record remains its durable copy.
+        const std::int32_t spare =
+            decode_width ? spare_slots_.front() : spare_slots_[static_cast<std::size_t>(promoted)];
+        if (decode_width) { spare_slots_.pop_front(); }
         promotion_after =
             std::max({promotion_after, writer, vram_freed_by_[static_cast<std::size_t>(spare)]});
         slots[e] = static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(vram_address(spare)));
@@ -335,7 +359,6 @@ PreparedExperts ExpertResidency::prepare(std::int32_t layer,
     prepared.table       = Tensor(operands, DType::I64, {kExperts});
     if (promoted > 0) {
         cudaStream_t promotion = promotion_stream_.get();
-        cudaStream_t eviction  = eviction_stream_.get();
         wait_for_eviction(promotion, promotion_after);
         for (std::int32_t i = 0; i < promoted; ++i) {
             const Promotion& p = promotions[static_cast<std::size_t>(i)];
@@ -343,37 +366,42 @@ PreparedExperts ExpertResidency::prepare(std::int32_t layer,
                                        kRecordBytes, cudaMemcpyHostToDevice, promotion));
         }
         CUDA_CHECK(cudaEventRecord(promoted_.get(), promotion));
-        // Each promotion vacates a host slot; the least recently used VRAM record the call does
-        // not route moves into it once the promotions have read it, and its VRAM slot becomes a
-        // spare. Waiting for promoted_ also orders every earlier promotion, so no victim is a
-        // promotion still being written. The victim is not routed by this call, and every
-        // earlier reader of the bank has completed (prepare's precondition), so nothing reads it
-        // after the eviction frees it.
-        CUDA_CHECK(cudaStreamWaitEvent(eviction, promoted_.get(), 0));
-        const std::uint64_t batch = eviction_batches_ + 1;
-        for (std::int32_t i = 0; i < promoted; ++i) {
-            const Promotion& p        = promotions[static_cast<std::size_t>(i)];
-            const std::int32_t victim = vram_order_.oldest([&](std::int32_t candidate) {
-                const std::int64_t owner = vram_owner_[static_cast<std::size_t>(candidate)];
-                return owner / kExperts == layer &&
-                       routed[static_cast<std::size_t>(owner % kExperts)];
-            });
-            if (victim < 0) { throw std::logic_error("expert residency: no VRAM record to evict"); }
-            const std::int64_t evicted = vram_owner_[static_cast<std::size_t>(victim)];
-            CUDA_CHECK(cudaMemcpyAsync(host_address(p.host_slot), vram_address(victim),
-                                       kRecordBytes, cudaMemcpyDeviceToHost, eviction));
-            vram_order_.remove(victim);
-            vram_owner_[static_cast<std::size_t>(victim)]    = -1;
-            vram_freed_by_[static_cast<std::size_t>(victim)] = batch;
-            spare_slots_.push_back(victim);
-            location_[static_cast<std::size_t>(evicted)]       = Location{Tier::Host, p.host_slot};
-            host_owner_[static_cast<std::size_t>(p.host_slot)] = evicted;
-            host_written_by_[static_cast<std::size_t>(p.host_slot)] = batch;
-            vram_owner_[static_cast<std::size_t>(p.vram_slot)]      = p.record;
-            location_[static_cast<std::size_t>(p.record)] = Location{Tier::Vram, p.vram_slot};
-            vram_order_.push_newest(p.vram_slot);
+        if (decode_width) {
+            cudaStream_t eviction = eviction_stream_.get();
+            // Each promotion vacates a host slot; the least recently used VRAM record the call does
+            // not route moves into it once the promotions have read it, and its VRAM slot becomes a
+            // spare. Waiting for promoted_ also orders every earlier promotion, so no victim is a
+            // promotion still being written. The victim is not routed by this call, and every
+            // earlier reader of the bank has completed (prepare's precondition), so nothing reads
+            // it after the eviction frees it.
+            CUDA_CHECK(cudaStreamWaitEvent(eviction, promoted_.get(), 0));
+            const std::uint64_t batch = eviction_batches_ + 1;
+            for (std::int32_t i = 0; i < promoted; ++i) {
+                const Promotion& p        = promotions[static_cast<std::size_t>(i)];
+                const std::int32_t victim = vram_order_.oldest([&](std::int32_t candidate) {
+                    const std::int64_t owner = vram_owner_[static_cast<std::size_t>(candidate)];
+                    return owner / kExperts == layer &&
+                           routed[static_cast<std::size_t>(owner % kExperts)];
+                });
+                if (victim < 0) {
+                    throw std::logic_error("expert residency: no VRAM record to evict");
+                }
+                const std::int64_t evicted = vram_owner_[static_cast<std::size_t>(victim)];
+                CUDA_CHECK(cudaMemcpyAsync(host_address(p.host_slot), vram_address(victim),
+                                           kRecordBytes, cudaMemcpyDeviceToHost, eviction));
+                vram_order_.remove(victim);
+                vram_owner_[static_cast<std::size_t>(victim)]    = -1;
+                vram_freed_by_[static_cast<std::size_t>(victim)] = batch;
+                spare_slots_.push_back(victim);
+                location_[static_cast<std::size_t>(evicted)] = Location{Tier::Host, p.host_slot};
+                host_owner_[static_cast<std::size_t>(p.host_slot)]      = evicted;
+                host_written_by_[static_cast<std::size_t>(p.host_slot)] = batch;
+                vram_owner_[static_cast<std::size_t>(p.vram_slot)]      = p.record;
+                location_[static_cast<std::size_t>(p.record)] = Location{Tier::Vram, p.vram_slot};
+                vram_order_.push_newest(p.vram_slot);
+            }
+            record_eviction_batch();
         }
-        record_eviction_batch();
         prepared.deferral = ops::MoeExpertsDeferral{
             .slots = Tensor(operands + kExperts, DType::I64, {kExperts}),
             .ready = promoted_.get(),
