@@ -234,7 +234,8 @@ void ExpertResidency::load_from_file(std::int64_t record, std::span<const bool> 
 
 PreparedExperts ExpertResidency::prepare(std::int32_t moe_block,
                                          std::span<const std::int32_t> expert_ids,
-                                         std::int32_t tokens, cudaStream_t stream) {
+                                         std::int32_t tokens, cudaStream_t stream,
+                                         cudaStream_t upload_stream) {
     if (moe_block < 0 || moe_block >= Geometry::moe_blocks || tokens < 1) {
         throw std::invalid_argument("expert residency: MoE block " + std::to_string(moe_block) +
                                     " or token count " + std::to_string(tokens) + " out of range");
@@ -326,7 +327,7 @@ PreparedExperts ExpertResidency::prepare(std::int32_t moe_block,
         CUDA_CHECK(cudaEventRecord(evicted_.get(), copy_stream_));
         eviction_pending_ = true;
         CUDA_CHECK(cudaMemcpyAsync(deferral_slots_.p, slots, sizeof(std::int64_t) * kExperts,
-                                   cudaMemcpyHostToDevice, stream));
+                                   cudaMemcpyHostToDevice, upload_stream));
         prepared.deferral = ops::MoeExpertsDeferral{
             .slots = Tensor(deferral_slots_.p, DType::I64, {kExperts}),
             .ready = promoted_.get(),
@@ -334,7 +335,9 @@ PreparedExperts ExpertResidency::prepare(std::int32_t moe_block,
         prepared.deferred = true;
     }
     CUDA_CHECK(cudaMemcpyAsync(table_.p, table, sizeof(std::int64_t) * kExperts,
-                               cudaMemcpyHostToDevice, stream));
+                               cudaMemcpyHostToDevice, upload_stream));
+    CUDA_CHECK(cudaEventRecord(uploaded_.get(), upload_stream));
+    CUDA_CHECK(cudaStreamWaitEvent(stream, uploaded_.get(), 0));
     return prepared;
 }
 

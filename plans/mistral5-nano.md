@@ -267,6 +267,13 @@ Measured greedy decode (code prompt, 399 tokens, 7,304 VRAM records, host pool c
 so 3,840 records still come from the file): 85.7 tok/s, from M1's 11; 15 promotions and 6 file
 reads per token.
 
+The routed ids (down) and the expert tables (up) travel on a control stream, so the copy
+engine's 6-9 us latency per transfer never sits in the compute stream, which waits on events
+only. A decode trace with the host pool capped at 10 GiB (prose prompt, 300 tokens) then shows
+the compute stream busy 6.0 ms of a 9.9 ms token: 3.2 ms of the gaps are host stalls on the
+capped pool's synchronous file reads (about five per token), 0.25 ms waits for the table upload
+and 0.2 ms is the driver's logits read-back. The full pinned tail removes the file reads.
+
 ## 7. Frontend and serving
 
 The Qwen3.6 frontend does not apply. Nano needs its own, specified in spec Section 9 from

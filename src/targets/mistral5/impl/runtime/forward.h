@@ -109,7 +109,8 @@ private:
                          std::int32_t first_position, Activations& a, cudaStream_t stream);
     void relu_ffn(const ReluFfnWeights& w, const Tensor& x, Tensor& hidden, Tensor& update,
                   cudaStream_t stream);
-    // Routes the block from the shortcut read and copies the ids to the host (ids_ready_).
+    // Routes the block from the shortcut read and copies the ids to the host on the control
+    // stream (ids_ready_).
     void route(const MoeWeights& w, Activations& a, cudaStream_t stream);
     // Waits for the routed ids, prepares the residency and computes the routed update.
     void routed_experts(const MoeWeights& w, std::int32_t moe_index, Activations& a,
@@ -127,6 +128,10 @@ private:
     std::vector<ops::MqaFp8Cache> kv_cache_;
     WorkspaceArena workspace_;
     PinnedHostBuffer host_expert_ids_; // I32 [k,max_tokens]
+    // Carries the small per-call transfers (routed ids down, expert tables up) so that the copy
+    // engine's latency does not stall the compute stream, which only waits on events.
+    CudaStream control_;
+    CudaEvent routed_;
     CudaEvent ids_ready_;
 };
 

@@ -212,9 +212,11 @@ void Forward::route(const MoeWeights& w, Activations& a, cudaStream_t stream) {
                    Tensor(), 1, stream);
     const std::size_t id_bytes =
         sizeof(std::int32_t) * static_cast<std::size_t>(kMoe.top_k) * static_cast<std::size_t>(t);
+    CUDA_CHECK(cudaEventRecord(routed_.get(), stream));
+    CUDA_CHECK(cudaStreamWaitEvent(control_.get(), routed_.get(), 0));
     CUDA_CHECK(cudaMemcpyAsync(host_expert_ids_.data(), a.expert_ids.data, id_bytes,
-                               cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaEventRecord(ids_ready_.get(), stream));
+                               cudaMemcpyDeviceToHost, control_.get()));
+    CUDA_CHECK(cudaEventRecord(ids_ready_.get(), control_.get()));
     ops::linear(a.x_shortcut, w.latent_down, a.latent, stream);
 }
 
@@ -225,7 +227,7 @@ void Forward::routed_experts(const MoeWeights& w, std::int32_t moe_index, Activa
     const std::span<const std::int32_t> ids(
         static_cast<const std::int32_t*>(host_expert_ids_.data()),
         static_cast<std::size_t>(kMoe.top_k) * static_cast<std::size_t>(t));
-    const PreparedExperts prepared = experts_.prepare(moe_index, ids, t, stream);
+    const PreparedExperts prepared = experts_.prepare(moe_index, ids, t, stream, control_.get());
     const ops::MoeExpertBank bank{
         .expert_table         = prepared.table,
         .matrix_scales        = w.matrix_scales,

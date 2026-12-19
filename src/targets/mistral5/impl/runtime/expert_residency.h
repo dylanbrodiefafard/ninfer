@@ -85,18 +85,22 @@ public:
      * Makes every expert in `expert_ids` (one MoE call of `tokens` columns: k * tokens ids in
      * [0,E), any order) readable for MoE block `moe_block` and returns its moe_experts operands.
      * Records read from the file land in the host pool before this returns; promotions and the
-     * evictions they cause are enqueued on the copy stream; the expert table and deferral slots
-     * are copied on `stream`, which also waits for the previous call's evictions.
+     * evictions they cause are enqueued on the copy stream. The expert table and deferral slots
+     * are copied on `upload_stream`, so the copy engine's latency stays out of `stream`, which
+     * waits for those copies and for the previous call's evictions.
      *
-     * Preconditions: every earlier reader of the bank on `stream` has completed (the forward pass
-     * calls this after synchronizing on the call's routed ids, which follow every earlier
-     * moe_experts in stream order); the returned operands are passed to the one moe_experts call
-     * enqueued on `stream` before the next prepare. Throws std::invalid_argument for an id, block
-     * or token count out of range and propagates read and CUDA failures.
+     * Preconditions: every earlier reader of the bank, the table and the deferral slots has
+     * completed, and so has the previous call's upload. The forward pass guarantees both by
+     * calling this after synchronizing on the call's routed ids, which `upload_stream` copies
+     * after the previous upload and after `stream` has routed the call, which follows every
+     * earlier moe_experts. The returned operands are passed to the one moe_experts call enqueued
+     * on `stream` before the next prepare. Throws std::invalid_argument for an id, block or token
+     * count out of range and propagates read and CUDA failures.
      */
     [[nodiscard]] PreparedExperts prepare(std::int32_t moe_block,
                                           std::span<const std::int32_t> expert_ids,
-                                          std::int32_t tokens, cudaStream_t stream);
+                                          std::int32_t tokens, cudaStream_t stream,
+                                          cudaStream_t upload_stream);
 
     [[nodiscard]] std::int32_t vram_slots() const noexcept { return vram_slots_; }
 
@@ -169,6 +173,7 @@ private:
     PinnedHostBuffer staging_;
     CudaEvent promoted_;
     CudaEvent evicted_;
+    CudaEvent uploaded_;
     bool eviction_pending_ = false;
     std::vector<std::uint64_t> lookup_counts_;
     ExpertResidencyStats stats_;
