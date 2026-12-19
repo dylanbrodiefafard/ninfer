@@ -39,6 +39,10 @@ IMAGE = "local/ninfer-builder:dual-gpu"
 UUID = "GPU-2c11f547-4542-3c8e-19b2-2ed0ce6fc810"
 PCIS = ("0000:03:00.0", "0000:16:00.0")
 GIB = 1 << 30
+# Minimum room kept below the cgroup memory ceiling at all times.
+GROUP_MARGIN = 4 * GIB
+# Cgroup room the step-4 host KL replay needs before it starts (see REVIEW-RAMFIX).
+KL_GROUP_FLOOR = 40 * GIB
 # Upper planning estimates, not performance claims.
 ESTIMATES = (7920, 4200, 5400, 15000)
 STALLS = (900, 1200, 1200, 1200)
@@ -80,12 +84,18 @@ def verify_calibration(audit):
 
 
 def ram_headroom():
+    """Return (host MemAvailable, headroom under this process's cgroup memory.high/max) in bytes.
+
+    Host-run workers (the step-1 collector) inherit this cgroup, so its ceiling bounds their RSS;
+    container workloads run in Docker's cgroup and are bounded by the host figure only.
+    """
     mem = next(
         line
         for line in Path("/proc/meminfo").read_text().splitlines()
         if line.startswith("MemAvailable:")
     )
-    free = int(mem.split()[1]) * 1024
+    host = int(mem.split()[1]) * 1024
+    group_free = host
     group = next(
         line[4:]
         for line in Path("/proc/self/cgroup").read_text().splitlines()
@@ -103,16 +113,26 @@ def ram_headroom():
             for key in ("memory.high", "memory.max"):
                 ceiling = (scope / key).read_text().strip()
                 if ceiling != "max":
-                    free = min(free, int(ceiling) - usage)
-    return free
+                    group_free = min(group_free, int(ceiling) - usage)
+    return host, group_free
 
 
-def check_ram(floor):
-    free = ram_headroom()
-    require(free >= floor, f"RAM headroom {free / GIB:.1f} GiB < {floor / GIB:.1f} GiB")
+def check_ram(host_floor, group_floor=GROUP_MARGIN):
+    """Require host-wide reserve and, separately, room below the cgroup ceiling.
+
+    The host reserve protects the shared machine; the cgroup ceiling (64 GiB memory.high on
+    user.slice) is smaller than the host reserve plus a host-run worker's peak, so it gets its
+    own floor: the worker's remaining planned growth plus GROUP_MARGIN.
+    """
+    host, group = ram_headroom()
+    require(host >= host_floor, f"host RAM {host / GIB:.1f} GiB < {host_floor / GIB:.1f} GiB")
+    require(
+        group >= group_floor,
+        f"cgroup RAM headroom {group / GIB:.1f} GiB < {group_floor / GIB:.1f} GiB",
+    )
 
 
-def check_idle(watchdog, floor):
+def check_idle(watchdog, floor, group_floor=None):
     # Use the watchdog's complete NVIDIA process list; AMD sysfs checks both named helpers.
     require(watchdog.select_device() == UUID, "unexpected 5090")
     start = time.monotonic()
@@ -141,7 +161,7 @@ def check_idle(watchdog, floor):
                 f"helper {pci} is not idle",
             )
         require(time.monotonic() - sample < 1.5, "GPU idle telemetry is too slow")
-        check_ram(floor)
+        check_ram(floor, GROUP_MARGIN if group_floor is None else group_floor)
         if sample - start >= 5:
             return
         time.sleep(max(0, sample + 1 - time.monotonic()))
@@ -321,7 +341,7 @@ class Supervisor:
             plan.seek(0)
             peak = int(plan.read())
         require(peak >= 0, "negative sweep backing")
-        check_idle(watch, peak + 25 * GIB)
+        check_idle(watch, peak + 25 * GIB, peak + GROUP_MARGIN)
         self.check()
 
         class CalibrationWatchdog(watch.Watchdog):
@@ -471,7 +491,9 @@ def execute(args, work):
             )
             if args.step == 4:
                 guard.check()
-                check_idle(watch, 61 * GIB)
+                # The KL replay is a host child in this cgroup: its largest panel spool is
+                # 31.3 GiB plus the 4 GiB Engram cache, staging and runtime.
+                check_idle(watch, 61 * GIB, KL_GROUP_FLOOR)
                 guard.run(
                     [MPY, HERE / "stage1_kl.py", work],
                     fds,
