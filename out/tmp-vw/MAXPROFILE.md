@@ -88,6 +88,75 @@ quantizer threads. For a CPU-only preflight, use `--dry-run`, pass the unprotect
 inputs and ablation options. For a standalone required 4a dry run without campaign receipts,
 pass `--allow-before-leak`. This tests prerequisites, not protection or hardware admission.
 
+## Candidate 2: protect the four precursor records
+
+`max-1214-protected-02` keeps all 207 candidate-1 native records and promotes L8/E237,
+L10/E102, L10/E278 and L39/E182 from the IQ core. The channel-2455 evidence in
+`out/tmp-prod/SUPER-WEIGHTS.md` distinguishes clipping (up to 31.35% at L8 and 42.70% at L39)
+from grid error (including L10/E278); these are weight measurements, not activation parity.
+The four promotions add 75,202,560 B of native payload and cost 38,522,880 B net of the
+replaced active IQ records. The same fit drops four low-ranked discretionary IQ extras:
+L10/E200, L13/E239, L17/E342 and L37/E107. The result has 211 native records, 1,698 extras
+relative to cal1, 21 wide layers and 82,386,708,480 B of durable routed weights, leaving
+2,488,320 B below the ceiling. The Hot mirror floor remains zero.
+
+Reuse the completed step 0 screen only. Candidate 1 had 6,082,560 B of routed slack, so keeping
+its ordered router is not affordable. The four drops had 8,198 / 5,611 / 7,201 / 6,130 counted
+route hits, respectively, in candidate 1's sealed collection. They affect the native forward
+that generated the imatrix; remapping archived rows would not reconstruct it. Candidate 2
+requires its own GPU collection. The existing exact-keep and overlay seals are unchanged.
+
+The CPU freeze is staged in this worktree, with no step 1 verdict. The following sets the launch
+variables and shows how to recreate the inputs from the approved step 0 screen and verdict:
+
+```bash
+cd /ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-1214-max-c2
+umask 077
+export CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES=
+p=$HOME/ai/deepseek-1214-calib/private
+id=max-1214-protected-02
+keep=$p/turnctl-keeps/s-fill-protected.json
+image=local/ninfer-maxprofile:gdb
+parent=../deepseek-1214-maxprofile/out/tmp-vw/runs/max-max-1214-protected-01
+run=out/tmp-vw/runs/max-$id
+inputs=$p/max-profile-inputs-$id
+native=$inputs/native-precursors.json
+
+# Run this block only to recreate the staged CPU inputs.
+nice -n 19 mkdir -p "$run/step0" "$inputs"
+nice -n 19 install -m 600 "$parent/step0/screen.json" "$parent/step0/verdict" "$run/step0/"
+nice -n 19 python3.11 - "$native" <<'PY'
+import json
+import sys
+
+rows = [[] for _ in range(40)]
+for layer, expert in ((8, 237), (10, 102), (10, 278), (39, 182)):
+    rows[layer].append(expert)
+with open(sys.argv[1], "x") as stream:
+    json.dump(rows, stream)
+PY
+nice -n 19 out/tmp-vw/1-max-collect.sh --freeze-only --keep "$keep" --native-keep "$native" "$id"
+```
+
+`--freeze-only` does not acquire a GPU lock or authorize packing. Live step 1 reproduces and
+compares the staged freeze before collecting. A step 1 dry run with the step 0 PASS checks
+that fit and the collector's final inputs; steps 2–4 dry runs use the frozen inventory when
+present but defer unavailable predecessor evidence. For an offline 4a dry run only, pass
+`--allow-before-leak`.
+
+Run the following in order when the corresponding slot is approved. Start pack only after
+candidate 2's own step 1 PASS. No build is required for the Python-only freeze change.
+
+```bash
+nice -n 19 out/tmp-vw/1-max-collect.sh --execute-reviewed --keep "$keep" --native-keep "$native" "$id"
+nice -n 19 out/tmp-vw/2-max-pack.sh --execute-reviewed --keep "$keep" "$id"
+nice -n 19 out/tmp-vw/3-max-numerics.sh --execute-reviewed --keep "$keep" --image "$image" "$id"
+nice -n 19 out/tmp-vw/4-max-leak.sh --execute-reviewed --keep "$keep" --image "$image" \
+  --request-sha256 ce87807980afc8549f042b3cc5790947b345bf916549b1664852e9712515c093 \
+  --loop-panel-sha256 2ac17ea7061675da3fa0ce18ea0b6e66bf9e5503cb9174a9274f8a652e82f36e "$id"
+nice -n 19 out/tmp-vw/4-max-qualify.sh --execute-reviewed --keep "$keep" --image "$image" "$id"
+```
+
 ## Freeze and qualification order
 
 | Step | Required evidence | Booking estimate |

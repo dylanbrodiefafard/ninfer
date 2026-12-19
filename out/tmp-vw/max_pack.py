@@ -142,14 +142,13 @@ def fit_keep(args):
     )
 
 
-def inventory(keep, protected, work, *, fitting=False, native_keep=None):
+def inventory(rows, protected, work, *, fitting=False, native_keep=None):
     with Artifact.open(BASE) as base:
         base_specs(base)
         core = core_keep(base)
         require(
             not validate_profile_directory(base), "max pack requires the plain cal1 + DSpark base"
         )
-    rows = read_keep(keep, DECOMP)
     required = read_keep(protected, DECOMP) if protected else core
     require(
         all(set(a) <= set(b) <= set(c) for a, b, c in zip(core, required, rows, strict=True)),
@@ -199,14 +198,15 @@ def main():
     if args.selector_report:
         fit_keep(args)
         return
+    keep = read_keep(args.keep, DECOMP)
     if args.freeze:
         frozen = json.loads(args.freeze.read_bytes())
         args.hot_mirror_min_bytes = frozen["hot_mirror_min_bytes"]
         require(digest(args.native_keep) == frozen["native_sha256"], "native overlay changed")
         require(digest(args.confirmation) == frozen["screen_sha256"], "confirmation screen changed")
+        require(keep == frozen["ordered_keep"], "ordered keep changed")
     if args.check_packed:
         args.profile, args.source, args.manifest = DECOMP.name, SOURCE, MANIFEST
-        keep = read_keep(args.keep, DECOMP)
         audited_row_count(args, keep, args.collection / IMATRIX, native_path=args.native_keep)
         with Artifact.open(args.check_packed) as artifact:
             check_decomp_selection(
@@ -214,7 +214,7 @@ def main():
             )
         return
     rows, extras, layers = inventory(
-        args.keep, args.protected, args.work, fitting=args.before_fit, native_keep=args.native_keep
+        keep, args.protected, args.work, fitting=args.before_fit, native_keep=args.native_keep
     )
     print(
         json.dumps(

@@ -1,5 +1,6 @@
 import hashlib
 import json
+import sys
 from argparse import Namespace
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -98,6 +99,51 @@ def test_leak_requires_selected_numerics_attempt_independent_of_quality(tmp_path
     (quality / "verdict").write_text("FAIL\n")
     assert predecessor(work, args)
     assert predecessor_verdict(work, args) == verdict
+
+
+def test_cpu_freeze_does_not_authorize_pack_or_allow_a_different_collection(tmp_path, monkeypatch):
+    monkeypatch.setattr(max_profile, "HERE", tmp_path)
+    monkeypatch.setattr(max_profile, "PRIVATE", tmp_path)
+    monkeypatch.setattr(max_profile, "read_file", lambda _: None)
+    monkeypatch.setattr(max_profile.sp, "run", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(max_profile, "os", SimpleNamespace(umask=lambda _: None, environ={}))
+    monkeypatch.setattr(
+        max_profile, "execute", lambda *_: pytest.fail("CPU freeze or rejected inputs executed")
+    )
+    keep = tmp_path / "s-fill-protected.json"
+    keep.write_text("proposal")
+    native = tmp_path / "precursors.json"
+    native.write_text("approved upgrades")
+    campaign = tmp_path / "runs/max-candidate"
+    zero = campaign / "step0"
+    zero.mkdir(parents=True)
+    (zero / "verdict").write_text("PASS\n")
+
+    def fit(args, output, _confirmation):
+        for name in max_profile.FROZEN_FILES:
+            (output / name).write_bytes(args.native_keep.read_bytes())
+
+    monkeypatch.setattr(max_profile, "freeze_inputs", fit)
+
+    def cli(step, mode, *options):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["max_profile.py", str(step), mode, "--keep", str(keep), *options, "candidate"],
+        )
+        return max_profile.main()
+
+    assert cli(1, "--freeze-only", "--native-keep", str(native)) == 0
+    step1 = campaign / "step1"
+    assert not (step1 / "verdict").exists()
+    with pytest.raises(RuntimeError, match="previous max-profile verdict is required"):
+        predecessor(campaign / "step2", Namespace(step=2, previous_attempt=1, dry_run=False))
+    assert cli(1, "--dry-run", "--native-keep", str(native)) == 0
+    native.write_text("different upgrades")
+    with pytest.raises(RuntimeError, match="differ from the CPU freeze"):
+        cli(1, "--execute-reviewed", "--native-keep", str(native))
+    assert (step1 / "native.json").read_text() == "approved upgrades"
+    assert not (step1 / "verdict").exists()
 
 
 def seal_numerics(verdict):

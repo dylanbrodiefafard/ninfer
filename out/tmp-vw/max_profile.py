@@ -9,6 +9,7 @@ import subprocess as sp
 import sys
 from contextlib import ExitStack, suppress
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import max_leak as leak
 from max_confirmation import selection_verdict
@@ -49,6 +50,7 @@ PACK_ENV = f"{WT}:{LLAMA}:{LLAMA}/gguf-py"
 REFERENCE_ENV = f"{MEASURE}:{REFERENCE}:{LLAMA}/gguf-py"
 HYBRID_ENV = f"{WT}:{MEASURE}:{REFERENCE}:{LLAMA}/gguf-py"
 COLLECTOR = "calibrate_1214_max.py"
+FROZEN_FILES = ("proposal.json", "protected.json", "keep.json", "native.json", "freeze.json")
 
 
 def env(path, *, gpu=False):
@@ -221,11 +223,14 @@ def preflight(args, work):
     for entry in (args.keep, MANIFEST, SOURCE / "model.safetensors.index.json"):
         read_file(entry)
     chained = predecessor(work, args)
-    if args.step <= 1 or args.dry_run:
-        keep = args.keep
-        options = pack_options(work, keep, None)
+    if args.step == 0 or (args.dry_run and args.step >= 2):
+        step1 = work.parent / "step1"
+        options = pack_options(work, args.keep, None)
+        if args.step >= 2 and (step1 / "freeze.json").is_file():
+            require_proposal(args, step1)
+            options = frozen_pack_options(work, step1)
         sp.run(
-            [*options, "--dry-run", *(["--before-fit"] if args.step <= 1 else [])],
+            [*options, "--dry-run", *(["--before-fit"] if args.step == 0 else [])],
             check=True,
             env=env(PACK_ENV),
         )
@@ -238,27 +243,7 @@ def preflight(args, work):
             )
     elif args.step == 1:
         require(not args.collection.exists(), "collection directory already exists")
-        if args.dry_run:
-            call = collect_options(args, args.keep)
-            sp.run(
-                [
-                    MPY,
-                    REFERENCE / COLLECTOR,
-                    "--source",
-                    call.source,
-                    "--keep",
-                    call.keep,
-                    "--manifest",
-                    call.manifest,
-                    "--audit-receipt",
-                    call.audit_receipt,
-                    "--out",
-                    call.out,
-                    "--dry-run",
-                ],
-                check=True,
-                env=env(REFERENCE_ENV),
-            )
+        prepare_step1(args, work, chained)
     elif args.step == 2 and chained:
         for item in (
             "gate-passed",
@@ -287,7 +272,26 @@ def preflight(args, work):
             leak.inputs(args.request, args.request_sha256, args.loop_panel, args.loop_panel_sha256)
 
 
-def freeze_inputs(args, work):
+def require_proposal(args, step1):
+    require(
+        args.keep.read_bytes() == (step1 / "proposal.json").read_bytes(),
+        "proposal differs from the campaign's frozen selection",
+    )
+
+
+def frozen_pack_options(work, step1):
+    return [
+        *pack_options(work, step1 / "keep.json", step1 / "protected.json"),
+        "--freeze",
+        step1 / "freeze.json",
+        "--native-keep",
+        step1 / "native.json",
+        "--confirmation",
+        work.parent / "step0/screen.json",
+    ]
+
+
+def freeze_inputs(args, work, confirmation):
     proposal = work / "proposal.json"
     proposal.write_bytes(args.keep.read_bytes())
     protected = work / "protected.json"
@@ -296,7 +300,7 @@ def freeze_inputs(args, work):
         [
             *pack_options(work, proposal, protected),
             "--confirmation",
-            work.parent / "step0/screen.json",
+            confirmation,
             "--selector-report",
             private_path(args.keep.parent / "report.json"),
             "--hot-mirror-min-bytes",
@@ -305,6 +309,66 @@ def freeze_inputs(args, work):
         ],
         env=env(PACK_ENV),
         check=True,
+    )
+
+
+def prepare_step1(args, work, confirmed):
+    if not confirmed:
+        sp.run(
+            [*pack_options(work, args.keep, None), "--dry-run", "--before-fit"],
+            check=True,
+            env=env(PACK_ENV),
+        )
+        dry_collect(args, args.keep)
+        return
+
+    # Publish only a complete freeze, not a collection verdict. Reproduce it before collecting
+    # so a CPU-reviewed freeze cannot silently select different inputs from the live command.
+    with TemporaryDirectory(dir=work.parent) as temp:
+        frozen = Path(temp) / "step1"
+        frozen.mkdir(mode=0o700)
+        freeze_inputs(args, frozen, work.parent / "step0/screen.json")
+        options = frozen_pack_options(work, frozen)
+        sp.run([*options, "--dry-run"], check=True, env=env(PACK_ENV))
+        if work.exists():
+            require(
+                all(
+                    (work / name).read_bytes() == (frozen / name).read_bytes()
+                    for name in FROZEN_FILES
+                ),
+                "step 1 inputs differ from the CPU freeze",
+            )
+        if args.dry_run:
+            dry_collect(args, frozen / "keep.json", frozen)
+        elif not work.exists():
+            frozen.rename(work)
+
+
+def dry_collect(args, keep, frozen=None):
+    call = collect_options(args, keep)
+    sp.run(
+        [
+            MPY,
+            REFERENCE / COLLECTOR,
+            "--source",
+            call.source,
+            "--keep",
+            call.keep,
+            "--manifest",
+            call.manifest,
+            "--audit-receipt",
+            call.audit_receipt,
+            "--out",
+            call.out,
+            "--dry-run",
+            *(
+                ["--freeze", frozen / "freeze.json", "--native-keep", frozen / "native.json"]
+                if frozen
+                else []
+            ),
+        ],
+        check=True,
+        env=env(REFERENCE_ENV),
     )
 
 
@@ -531,21 +595,11 @@ def execute(args, work):
     guard = Supervisor(work, args.step, estimate=ESTIMATES[args.step], stall=leak.STALL)
     beat = work / "heartbeat"
     step1 = work.parent / "step1"
-    confirmation = work.parent / "step0/screen.json"
     keep = step1 / "keep.json"
-    frozen_args = ("--freeze", step1 / "freeze.json", "--native-keep", step1 / "native.json")
-    if args.step == 1:
-        freeze_inputs(args, work)
     if args.step >= 2:
-        require(
-            args.keep.read_bytes() == (step1 / "proposal.json").read_bytes(),
-            "proposal differs from the campaign's frozen selection",
-        )
+        require_proposal(args, step1)
         supplied = (
-            *pack_options(work, keep, step1 / "protected.json"),
-            *frozen_args,
-            "--confirmation",
-            confirmation,
+            *frozen_pack_options(work, step1),
             "--audit-receipt",
             args.audit,
             "--collection",
@@ -567,7 +621,12 @@ def execute(args, work):
                 collect_options(args, keep),
                 fds,
                 worker_name=COLLECTOR,
-                worker_inputs=list(map(str, frozen_args)),
+                worker_inputs=[
+                    "--freeze",
+                    str(step1 / "freeze.json"),
+                    "--native-keep",
+                    str(step1 / "native.json"),
+                ],
             )
             return
         if args.step == 5:
@@ -613,6 +672,7 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--execute-reviewed", action="store_true")
+    mode.add_argument("--freeze-only", action="store_true", help="publish step 1 inputs on CPU")
     parser.add_argument("--keep", type=Path, required=True)
     parser.add_argument("--native-keep", type=Path, help="step-1 approved sensitivity upgrades")
     parser.add_argument("--ablation-watchdog", type=Path)
@@ -668,7 +728,9 @@ def main():
         parser.error("only step 3 supports --attribute-speed")
     if args.repeats < 4 or args.repeats % 2:
         parser.error("need an even number of matched wave pairs, at least four")
-    if args.execute_reviewed:
+    if args.freeze_only and args.step != 1:
+        parser.error("only step 1 supports --freeze-only")
+    if args.execute_reviewed or args.freeze_only:
         if args.step == 0 and args.ablation_watchdog is None:
             parser.error("step 0 requires the completed --ablation-watchdog watchdog.json")
         if args.step in (0, 1) and args.keep.name != "s-fill-protected.json":
@@ -722,10 +784,21 @@ def main():
         require(retry, "retry requires a failed or interrupted prior attempt")
     if args.step == 4 and not args.speed_only:
         require_leak_completion(work, args)
-    if args.dry_run:
-        require(not work.exists(), "step output already exists")
-        # Preflight does not create a campaign directory, reserve GPUs, or open the leak request.
+    if args.step == 1:
+        require(
+            not any((work / name).exists() for name in ("stage.log", "verdict")),
+            "step 1 collection already started",
+        )
+        if args.freeze_only:
+            require(not work.exists(), "step 1 freeze already exists")
         preflight(args, work)
+        if args.freeze_only:
+            print(f"CPU FREEZE COMPLETE: {work}")
+            return 0
+    elif args.dry_run:
+        require(not work.exists(), "step output already exists")
+        preflight(args, work)
+    if args.dry_run:
         print("CPU DRY RUN PASS")
         return 0
     ablation = None
@@ -739,7 +812,8 @@ def main():
         ablation = selection_verdict(
             private_path(args.keep.parent), private_path(args.ablation_output), watchdog
         )
-    work.mkdir(mode=0o700, parents=True)
+    if args.step != 1:
+        work.mkdir(mode=0o700, parents=True)
     if ablation is not None:
         with (work / "ablation.json").open("x") as stream:
             json.dump(ablation, stream, allow_nan=False)
@@ -749,7 +823,8 @@ def main():
         status = "FAIL"
         verdict = work / "verdict"
         try:
-            preflight(args, work)
+            if args.step != 1:
+                preflight(args, work)
             for key in ("TMPDIR", "CUDA_CACHE_PATH", "TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR"):
                 directory = work / key.lower()
                 directory.mkdir()
