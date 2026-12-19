@@ -26,7 +26,6 @@ BLOCK_ESTIMATES = (34 * 60, 34 * 60, 29 * 60, 29 * 60)
 CAMPAIGN_ESTIMATE = sum(BLOCK_ESTIMATES)
 STALL = 20 * 60
 BLOCKS = (("decomp", 0), ("cal1", 0), ("cal1", 1), ("decomp", 1))
-FINISH_CODES = {"stop": 0, "length": 1, "tool_calls": 2}
 ORIGINAL_SEEDS = (2026121605, 2026121602, 2026121603)
 LOOP_TRIALS = tuple(
     (fixture, original if extra is None else extra, 320 if extra is None else 115)
@@ -155,45 +154,29 @@ class CompletionIds:
         self.vocabulary = vocabulary
         self.ids = []
         self.spans = []
-        self.finish = None
         self.read_error = False
 
-    def event(self, event):
+    def observe(self, choice):
+        if self.read_error:
+            return
         try:
-            for choice in event["choices"]:
-                if (finish := choice.get("finish_reason")) is not None:
-                    self.finish = FINISH_CODES[finish]
-                if self.read_error:
+            logprobs = choice.get("logprobs") or {}
+            for code, channel in enumerate(("reasoning_content", "content")):
+                tokens = logprobs.get(channel)
+                if not tokens:
                     continue
-                logprobs = choice.get("logprobs") or {}
-                for code, channel in enumerate(("reasoning_content", "content")):
-                    tokens = logprobs.get(channel)
-                    if not tokens:
-                        continue
-                    if not self.spans or self.spans[-1][1] != code:
-                        self.spans.append([len(self.ids), code])
-                    self.ids.extend(self.vocabulary.get(bytes(token["bytes"])) for token in tokens)
+                if not self.spans or self.spans[-1][1] != code:
+                    self.spans.append([len(self.ids), code])
+                self.ids.extend(self.vocabulary.get(bytes(token["bytes"])) for token in tokens)
         except TrialDeadline:
             raise
         except Exception:
             self.read_error = True
 
-    def lines(self, response):
-        # Keep the existing incident parser and its verdict inputs independent of this observer.
-        for line in response:
-            if line.startswith(b"data:") and line[5:].strip() != b"[DONE]":
-                try:
-                    self.event(json.loads(line[5:]))
-                except TrialDeadline:
-                    raise
-                except Exception:
-                    self.read_error = True
-            yield line
-
-    def record(self, completion_tokens, *, complete):
+    def record(self, completion_tokens, *, finish, complete):
         known = sum(token is not None for token in self.ids)
         return dict(
-            finish=self.finish,
+            finish=finish,
             stop_token_id=None,  # Chat SSE does not report a stop ID, even on a normal EOT.
             stream_complete=int(complete),
             completion_tokens=completion_tokens,
@@ -209,12 +192,10 @@ class CompletionIds:
 
 def loop_sample(port, request, prompt_tokens, seconds, *, ids=None):
     """Retain partial evidence at the S37 deadline, never the streamed text."""
-    from tools.reference.deepseek_v4_1_flash.leak_gate_1214 import StreamUsage
+    from tools.reference.deepseek_v4_1_flash import leak_gate_1214 as capture
 
-    channels = {"content": [], "reasoning_content": []}
-    finish = None
-    usage_check = StreamUsage()
-    complete = False
+    channels = {channel: [] for channel in capture.CHANNELS}
+    stream = capture.ChatStream()
     connection = http.client.HTTPConnection("127.0.0.1", port)
     previous = signal.signal(signal.SIGALRM, alarm)
     try:
@@ -227,50 +208,35 @@ def loop_sample(port, request, prompt_tokens, seconds, *, ids=None):
         )
         with connection.getresponse() as response:
             require_replay(response.status == 200, Phase3Failure.HTTP_STATUS)
-            for line in response:
-                if not line.startswith(b"data:"):
-                    continue
-                if line[5:].strip() == b"[DONE]":
-                    complete = True
-                    break
-                event = json.loads(line[5:])
-                require_replay("error" not in event, Phase3Failure.LOOP_STREAM)
+            for choice in stream.read(response):
                 if ids is not None:
-                    ids.event(event)
-                require_replay(usage_check.accept(event, finish), Phase3Failure.LOOP_USAGE)
-                for choice in event["choices"]:
-                    require_replay(
-                        choice["index"] == 0 and finish is None, Phase3Failure.LOOP_CHOICE
-                    )
-                    for channel, parts in channels.items():
-                        text = choice["delta"].get(channel)
-                        require_replay(
-                            text is None or isinstance(text, str), Phase3Failure.LOOP_EVENT
-                        )
-                        if text:
-                            parts.append(text)
-                    finish = choice.get("finish_reason")
-                    require_replay(
-                        finish is None or isinstance(finish, str), Phase3Failure.LOOP_EVENT
-                    )
-            require_replay(complete, Phase3Failure.LOOP_FINISH)
+                    ids.observe(choice)
+                for channel, text in choice["delta"].items():
+                    channels[channel].append(text)
     except TrialDeadline:
         pass
-    except (AttributeError, KeyError, TypeError, ValueError):
-        raise ReplayError(Phase3Failure.LOOP_EVENT) from None
+    except capture.CaptureError as error:
+        kind = {
+            capture.CaptureFailure.STREAM_ERROR: Phase3Failure.LOOP_STREAM,
+            capture.CaptureFailure.CHOICE: Phase3Failure.LOOP_CHOICE,
+            capture.CaptureFailure.FINISH_OR_USAGE: Phase3Failure.LOOP_FINISH,
+            capture.CaptureFailure.TERMINATOR: Phase3Failure.LOOP_FINISH,
+            capture.CaptureFailure.DUPLICATE_USAGE: Phase3Failure.LOOP_USAGE,
+        }.get(error.kind, Phase3Failure.LOOP_EVENT)
+        raise ReplayError(kind) from None
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
         connection.close()
-    usage = usage_check.value
-    require_replay(
-        not complete or (finish in FINISH_CODES and usage is not None), Phase3Failure.LOOP_FINISH
-    )
+    finish, usage = stream.finish_usage or (None, None)
+    complete = stream.complete
     completion_tokens = None
     if usage is not None:
         completion_tokens = usage.get("completion_tokens")
+        observed = usage.get("prompt_tokens")
         require_replay(
-            usage.get("prompt_tokens") == prompt_tokens
+            type(observed) is int
+            and observed == prompt_tokens
             and type(completion_tokens) is int
             and 0 <= completion_tokens <= LOOP_CAP,
             Phase3Failure.LOOP_USAGE,
@@ -285,7 +251,9 @@ def loop_sample(port, request, prompt_tokens, seconds, *, ids=None):
         completion_tokens=completion_tokens,
     )
     if ids is not None:
-        row["capture"] = ids.record(completion_tokens, complete=complete)
+        row["capture"] = ids.record(
+            completion_tokens, finish=capture.FINISH.get(finish), complete=complete
+        )
     return row
 
 
@@ -306,16 +274,17 @@ def collect(index, port, request, loops, capture, vocabulary, progress, settle):
             with connection.getresponse() as response:
                 require_replay(response.status == 200, Phase3Failure.HTTP_STATUS)
                 row = capture.receive_sse(
-                    ids.lines(response),
+                    response,
                     vocabulary,
                     prompt_tokens=capture.PROMPT_TOKENS,
                     deadline=deadline,
                     warmup=warmup,
+                    observe=ids.observe,
                 )
         finally:
             connection.close()
         return dict(row, seed=seed), dict(
-            ids.record(row["completion_tokens"], complete=True), seed=seed
+            ids.record(row["completion_tokens"], finish=row["finish"], complete=True), seed=seed
         )
 
     _, warmup_ids = incident(FIRST_SEED + 101 * group, warmup=True)

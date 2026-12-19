@@ -313,59 +313,7 @@ def test_leak_worker_seals_before_optional_capture(tmp_path, monkeypatch, change
             assert digest is None
 
 
-@pytest.mark.parametrize("variant", ["pair", "finish", "trailer", "conflict", "extra", "early"])
-def test_both_readers_accept_only_the_ordered_matching_usage_pair(
-    monkeypatch, turnctl_capture, variant
-):
-    capture = turnctl_capture
-    events = capture.synthetic_events("stop")
-    if variant == "finish":
-        events.pop()
-    elif variant == "trailer":
-        events[-2]["usage"] = None
-    elif variant == "conflict":
-        events[-1] = deepcopy(events[-1])
-        events[-1]["usage"]["prompt_tokens_details"]["ninfer"]["ttft_ms"] += 1
-    elif variant == "extra":
-        events.append(events[-1])
-    elif variant == "early":
-        events.insert(1, events.pop())
-    wire = capture.synthetic_sse(events)
-    vocabulary = {b".": 16}
-
-    def response():
-        stream = io.BytesIO(wire)
-        stream.status = 200
-        return stream
-
-    monkeypatch.setattr(
-        leak.http.client,
-        "HTTPConnection",
-        lambda *_: SimpleNamespace(
-            request=lambda *_: None,
-            getresponse=response,
-            close=lambda: None,
-        ),
-    )
-    ids = leak.CompletionIds(vocabulary)
-    if variant in {"conflict", "extra", "early"}:
-        with pytest.raises(capture.CaptureError) as incident:
-            capture.receive_sse(response(), vocabulary, warmup=True)
-        assert incident.value.kind == capture.CaptureFailure.DUPLICATE_USAGE
-        with pytest.raises(leak.ReplayError) as loop:
-            leak.loop_sample(0, {}, capture.PROMPT_TOKENS, 1, ids=ids)
-        assert loop.value.kind == leak.Phase3Failure.LOOP_USAGE
-    else:
-        incident = capture.receive_sse(response(), vocabulary, warmup=True)
-        assert incident["content_ids"] == [16] and incident["completion_tokens"] == 1
-        loop = leak.loop_sample(0, {}, capture.PROMPT_TOKENS, 1, ids=ids)
-        assert loop["outcome"] == loop["deadline"] == 0
-        assert loop["completion_tokens"] == loop["capture"]["full_count_match"] == 1
-
-
-def test_collect_refuses_empty_warmup_before_scoring(monkeypatch, turnctl_capture):
-    capture = turnctl_capture
-    wire = capture.synthetic_sse(capture.synthetic_events("stop", None))
+def mock_chat_response(monkeypatch, wire):
     calls = []
 
     def response():
@@ -383,9 +331,157 @@ def test_collect_refuses_empty_warmup_before_scoring(monkeypatch, turnctl_captur
             close=lambda: None,
         ),
     )
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("finish", "channel", "total"),
+    [
+        ("stop", "content", 1),
+        ("stop", "reasoning_content", 3),
+        ("length", "reasoning_content", 1),
+        ("tool_calls", None, 48),
+        ("tool_calls", "content", 50),
+    ],
+)
+def test_both_readers_accept_serializer_sequence(
+    monkeypatch, turnctl_capture, finish, channel, total
+):
+    capture = turnctl_capture
+    events = capture.synthetic_events(finish, channel, completion_tokens=total)
+    visible = [16] if channel == "content" else []
+    reasoning = [16] if channel == "reasoning_content" else []
+    if finish == "tool_calls":
+        batch = events[-3]["choices"][0]["delta"]["tool_calls"]
+        batch.append(
+            dict(
+                batch[0],
+                index=1,
+                id="call_second",
+                function=dict(name="second", arguments='{"x": 1}'),
+            )
+        )
+        if channel == "content":
+            # The provider can flush content before the tools without new logprobs.
+            flush = deepcopy(events[1])
+            tokens = events[1]["choices"][0]["logprobs"]["content"]
+            tokens.extend(flush["choices"][0]["logprobs"]["content"])
+            flush["choices"][0]["logprobs"]["content"] = []
+            events.insert(2, flush)
+            visible = [16, 16]
+    wire = capture.synthetic_sse(events)
+    mock_chat_response(monkeypatch, wire)
+    vocabulary = {b".": 16}
+    incident_ids = leak.CompletionIds(vocabulary)
+    incident = capture.receive_sse(
+        io.BytesIO(wire), vocabulary, warmup=True, observe=incident_ids.observe
+    )
+    assert incident["content_ids"] == visible and incident["reasoning_ids"] == reasoning
+    assert incident["completion_tokens"] == total
+    loop = leak.loop_sample(0, {}, capture.PROMPT_TOKENS, 1, ids=leak.CompletionIds(vocabulary))
+    assert loop["outcome"] == loop["deadline"] == 0
+    assert loop["capture"] == incident_ids.record(total, finish=incident["finish"], complete=True)
+    assert loop["capture"]["token_ids"] == reasoning + visible
+    assert loop["capture"]["full_count_match"] == int(total == len(reasoning + visible))
+
+
+@pytest.mark.parametrize(
+    ("variant", "capture_kind", "loop_kind"),
+    [
+        ("finish", "FINISH_OR_USAGE", "LOOP_FINISH"),
+        ("trailer", "FINISH_OR_USAGE", "LOOP_FINISH"),
+        ("conflict", "DUPLICATE_USAGE", "LOOP_USAGE"),
+        ("extra", "DUPLICATE_USAGE", "LOOP_USAGE"),
+        ("early", "DUPLICATE_USAGE", "LOOP_USAGE"),
+        ("usage-on-role", "DUPLICATE_USAGE", "LOOP_USAGE"),
+        ("usage-on-delta", "DUPLICATE_USAGE", "LOOP_USAGE"),
+        ("usage-on-tool", "DUPLICATE_USAGE", "LOOP_USAGE"),
+        ("missing-role", "CHOICE", "LOOP_CHOICE"),
+        ("multichoice", "CHOICE", "LOOP_CHOICE"),
+        ("no-tools", "CHOICE", "LOOP_CHOICE"),
+        ("missing-name", "CHOICE", "LOOP_CHOICE"),
+        ("tool-index", "CHOICE", "LOOP_CHOICE"),
+        ("second-batch", "CHOICE", "LOOP_CHOICE"),
+        ("delta-after-tools", "CHOICE", "LOOP_CHOICE"),
+        ("wrong-tool-finish", "CHOICE", "LOOP_CHOICE"),
+        ("no-done", "TERMINATOR", "LOOP_FINISH"),
+        ("after-done", "TERMINATOR", "LOOP_FINISH"),
+        ("comment", "MALFORMED_EVENT", "LOOP_EVENT"),
+        ("stream-error", "STREAM_ERROR", "LOOP_STREAM"),
+    ],
+)
+def test_both_readers_reject_non_serializer_sequences(
+    monkeypatch, turnctl_capture, variant, capture_kind, loop_kind
+):
+    capture = turnctl_capture
+    events = capture.synthetic_events("tool_calls", "content", completion_tokens=24)
+    if variant == "finish":
+        events.pop()
+    elif variant == "trailer":
+        events[-2]["usage"] = None
+    elif variant == "conflict":
+        events[-1] = deepcopy(events[-1])
+        events[-1]["usage"]["prompt_tokens_details"]["ninfer"]["ttft_ms"] += 1
+    elif variant == "extra":
+        events.append(events[-1])
+    elif variant == "early":
+        events.insert(1, events.pop())
+    elif variant.startswith("usage-on-"):
+        index = ("usage-on-role", "usage-on-delta", "usage-on-tool").index(variant)
+        events[index]["usage"] = events[-1]["usage"]
+    elif variant == "missing-role":
+        events.pop(0)
+    elif variant == "multichoice":
+        events[1]["choices"].append(events[1]["choices"][0])
+    elif variant == "no-tools":
+        events.pop(2)
+    elif variant in {"missing-name", "tool-index"}:
+        call = events[2]["choices"][0]["delta"]["tool_calls"][0]
+        if variant == "missing-name":
+            call["function"]["name"] = ""
+        else:
+            call["index"] = 1
+    elif variant == "second-batch":
+        events.insert(3, events[2])
+    elif variant == "delta-after-tools":
+        events.insert(3, events[1])
+    elif variant == "wrong-tool-finish":
+        events[-2]["choices"][0]["finish_reason"] = "stop"
+    elif variant == "stream-error":
+        events[1:] = [{"error": {"message": "synthetic failure"}}]
+    wire = capture.synthetic_sse(events, done=variant not in {"no-done", "stream-error"})
+    if variant == "after-done":
+        wire += capture.synthetic_sse(events[-1:], done=False)
+    elif variant == "comment":
+        wire = b": synthetic keepalive\n\n" + wire
+    mock_chat_response(monkeypatch, wire)
+    with pytest.raises(capture.CaptureError) as incident:
+        capture.receive_sse(io.BytesIO(wire), {b".": 16})
+    assert incident.value.kind == capture.CaptureFailure[capture_kind]
+    with pytest.raises(leak.ReplayError) as loop:
+        leak.loop_sample(0, {}, capture.PROMPT_TOKENS, 1)
+    assert loop.value.kind == leak.Phase3Failure[loop_kind]
+
+
+@pytest.mark.parametrize(
+    ("finish", "total", "arguments", "kind"),
+    [
+        ("stop", 1, None, "OUTPUT_CAPTURE"),
+        ("tool_calls", 24, '{"x":', "OUTPUT_CAPTURE"),
+        ("tool_calls", 0, "{}", "COMPLETION_USAGE"),
+    ],
+)
+def test_collect_refuses_invalid_warmup_before_scoring(
+    monkeypatch, turnctl_capture, finish, total, arguments, kind
+):
+    capture = turnctl_capture
+    events = capture.synthetic_events(finish, None, completion_tokens=total)
+    if arguments is not None:
+        events[1]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] = arguments
+    calls = mock_chat_response(monkeypatch, capture.synthetic_sse(events))
     with pytest.raises(capture.CaptureError) as warmup:
         leak.collect(0, 0, {}, [], capture, {b".": 16}, lambda: None, lambda: None)
-    assert warmup.value.kind == capture.CaptureFailure.OUTPUT_CAPTURE
+    assert warmup.value.kind == capture.CaptureFailure[kind]
     assert calls == [1]
 
 
@@ -453,15 +549,14 @@ def test_loop_stream_deadline_preserves_only_completed_repetition_boundaries(tur
             prefix = "\n".join(f"Synthetic line {i}" for i in range(20))
             if request["closed"]:
                 prefix += "\n"
-            event = {"choices": [{"index": 0, "delta": {"reasoning_content": prefix}}]}
-            self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
-            if request.get("cap_hit"):
-                finish, _ = turnctl_capture.synthetic_events(
-                    "length", None, completion_tokens=leak.LOOP_CAP
-                )[-2:]
-                # A trial may time out after the finish chunk but before the usage trailer.
-                wire = turnctl_capture.synthetic_sse([finish])
-                self.wfile.write(wire.removesuffix(b"data: [DONE]\n\n"))
+            events = turnctl_capture.synthetic_events(
+                "length", "reasoning_content", completion_tokens=leak.LOOP_CAP
+            )
+            events[1]["choices"][0]["delta"]["reasoning_content"] = prefix
+            events[1]["choices"][0]["logprobs"]["reasoning_content"] = []
+            # A trial can time out before the finish or after it but before the trailer.
+            prefix = events[:-1] if request.get("cap_hit") else events[:-2]
+            self.wfile.write(turnctl_capture.synthetic_sse(prefix, done=False))
             time.sleep(0.5)
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
@@ -492,28 +587,14 @@ def test_loop_stream_deadline_preserves_only_completed_repetition_boundaries(tur
 
 
 def test_completion_ids_capture_stream_order_without_guessing_unpublished_tokens():
-    def event(**channels):
-        return {
-            "choices": [
-                {
-                    "logprobs": {
-                        channel: [{"bytes": list(token)} for token in tokens]
-                        for channel, tokens in channels.items()
-                    }
-                }
-            ]
-        }
-
     ids = leak.CompletionIds({b"a": 1, b"b": 2, b"c": 3})
-    events = [
-        event(reasoning_content=[b"a"]),
-        event(content=[b"b", b"?"]),
-        event(reasoning_content=[b"c"]),
-        {"choices": [{"finish_reason": "tool_calls"}]},
-    ]
-    lines = [b"data: " + json.dumps(value).encode() for value in events] + [b"data: [DONE]"]
-    assert list(ids.lines(lines)) == lines
-    row = ids.record(8, complete=True)
+    for channel, tokens in [
+        ("reasoning_content", [b"a"]),
+        ("content", [b"b", b"?"]),
+        ("reasoning_content", [b"c"]),
+    ]:
+        ids.observe({"logprobs": {channel: [{"bytes": list(token)} for token in tokens]}})
+    row = ids.record(8, finish=2, complete=True)
     assert row["token_ids"] == [1, 2, None, 3]
     assert row["channel_spans"] == [[0, 0], [1, 1], [3, 0]]
     assert row["known_ids"] == 3 and row["finish"] == 2 and not row["full_count_match"]
@@ -521,10 +602,9 @@ def test_completion_ids_capture_stream_order_without_guessing_unpublished_tokens
 
     # A diagnostic decoding error does not discard a subsequently reported finish.
     ids = leak.CompletionIds({})
-    ids.event({"choices": [{"logprobs": {"content": [{}]}}]})
-    assert ids.record(None, complete=False)["finish"] is None
-    ids.event({"choices": [{"finish_reason": "stop"}]})
-    row = ids.record(1, complete=True)
+    ids.observe({"logprobs": {"content": [{}]}})
+    assert ids.record(None, finish=None, complete=False)["finish"] is None
+    row = ids.record(1, finish=0, complete=True)
     assert row["read_error"] == 1 and row["finish"] == 0 and row["stop_token_id"] is None
 
 
