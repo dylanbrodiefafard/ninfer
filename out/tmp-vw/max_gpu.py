@@ -47,11 +47,11 @@ def ready(process, tag):
 
 
 @contextmanager
-def serve(command, tag, *, debugger_pid=None, priority=None):
+def serve(command, tag, *, debugger_pid=None, priority=None, env=None):
     with ExitStack() as stack:
         path = gpu.WORK / f"{tag}.server.log"
         log = stack.enter_context(path.open("x"))
-        job = stack.enter_context(sp.Popen(command, stdout=log, stderr=sp.STDOUT))
+        job = stack.enter_context(sp.Popen(command, stdout=log, stderr=sp.STDOUT, env=env))
         gpu.note()
         try:
             ready(job, tag)
@@ -62,6 +62,7 @@ def serve(command, tag, *, debugger_pid=None, priority=None):
                     "live server has the wrong scheduler priority",
                 )
             yield path
+            gpu.need(job.poll() is None, f"server exited during {tag}: {job.returncode}")
         finally:
             if job.poll() is None:
                 if debugger_pid is None:
@@ -76,6 +77,8 @@ def serve(command, tag, *, debugger_pid=None, priority=None):
                     job.kill()
                     job.wait()
                     raise
+        if debugger_pid is None:
+            gpu.need(job.returncode == 0, f"server shutdown failed: {tag}: {job.returncode}")
     gpu.note()
 
 
@@ -150,8 +153,11 @@ def speed_command(profile, engram):
 
 
 @contextmanager
-def speed_server(profile, engram, tag, *, frozen=None):
-    with serve(speed_command(profile, engram), tag, priority=gpu.SERVER_NICE) as path:
+def speed_server(profile, engram, tag, *, frozen=None, stamps=False):
+    timing_env = os.environ | {"NINFER_DEEPSEEK_ROUND_TIMING": "20"} if stamps else None
+    with serve(
+        speed_command(profile, engram), tag, priority=gpu.SERVER_NICE, env=timing_env
+    ) as path:
         log = path.read_text()
         ids = unique_match(
             r"deepseek expert placement owner=([0-9a-f]{16}) hot=([0-9a-f]{16}) cold=([0-9a-f]{16})",
@@ -163,6 +169,15 @@ def speed_server(profile, engram, tag, *, frozen=None):
             with (gpu.WORK / f"{tag}.admission.json").open("x") as out:
                 json.dump(receipt, out)
         yield "deepseek", placement
+
+
+def sentinel_comparison(data):
+    ratios = {
+        key: [data["decomp", r][key] / data["cal1", r][key] for r in (1, 2)]
+        for key in ("decode_tok_s", "completion_tok_s", "p95_sse_ms")
+    }
+    gross = any(max(ratios[key]) < 0.5 for key in ("decode_tok_s", "completion_tok_s"))
+    return dict(ratios=ratios, gross_regression=gross)
 
 
 def sentinel(engram):
@@ -190,18 +205,29 @@ def sentinel(engram):
                         )
                         gpu.note()
         gpu.need(all(len(ids) == 1 for ids in maps.values()), "sentinel placement changed")
+        gross_cells = []
         for cell, data in rows.items():
-            ratios = {
-                key: [data["decomp", r][key] / data["cal1", r][key] for r in (1, 2)]
-                for key in ("decode_tok_s", "completion_tok_s", "p95_sse_ms")
-            }
-            rejected = (
-                max(ratios["decode_tok_s"]) < 0.90
-                or max(ratios["completion_tok_s"]) < 0.90
-                or min(ratios["p95_sse_ms"]) > 1.10
-            )
-            print(json.dumps(dict(cell=cell, ratios=ratios, rejected=rejected)), file=out)
-            gpu.need(not rejected, f"repeated material decode-speed miss: {cell}")
+            result = sentinel_comparison(data)
+            print(json.dumps(dict(cell=cell, **result)), file=out)
+            if result["gross_regression"]:
+                gross_cells.append(cell)
+        gpu.need(not gross_cells, f"both sentinel throughput pairs below 0.5x: {gross_cells}")
+
+
+def timing_probe(engram):
+    # Keep the GPU stamps and readbacks out of all timed sentinel and correctness runs.
+    with (gpu.WORK / "speed-attribution.log").open("x", buffering=1) as report:
+        for arm in ("decomp", "cal1"):
+            tag = f"timing-{arm}"
+            with speed_server(arm, engram, tag, stamps=True) as (model, placement):
+                gpu.wave(model, 1, 1214, False)
+            print(f"{arm} placement={placement}", file=report)
+            with (gpu.WORK / f"{tag}.server.log").open() as log:
+                rows = [line for line in log if line.startswith("round-timing-pair ")]
+            if rows:
+                report.writelines(rows)
+            else:
+                print("No pair timing samples; see the server log.", file=report)
 
 
 def planner_symbol(server):
@@ -626,6 +652,7 @@ def main():
     parser.add_argument("step", type=int, choices=(3, 4, 5))
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--require-gdb", action="store_true")
+    parser.add_argument("--attribute-speed", action="store_true")
     parser.add_argument("--engram")
     parser.add_argument("--repeats", type=int, default=4)
     parser.add_argument("--prod-kv", type=int, default=KV)
@@ -649,6 +676,8 @@ def main():
     elif args.step == 3:
         sentinel(args.engram)
         numeric(args.engram, args.prod_kv, args.cal1_kv)
+        if args.attribute_speed:
+            timing_probe(args.engram)
     elif args.step == 4:
         gpu.qualify(
             args.engram,

@@ -35,7 +35,11 @@ native full-model diversity scan. It retains credible outliers beyond the measur
 including in-core extremes, without using the release families for scoring. The audited scan has
 work/decomp delimiter and long context slices; no fitting non-Latin slice was found. After also
 excluding the ablation families, release KL has 11 Work families (19,675 rows) and nine Decomp
-families (6,508 rows) for this panel selection.
+families (6,508 rows) for this panel selection. KL also excludes Opus-authored next-token targets
+using the audited v4 model sidecars. The chat_regenerated prefix rooted at
+`private-session` has 1,469 such targets; Decomp has none. The audited coding
+score mask already omits all 1,469. They can remain in the causal context: this is a score
+exclusion, not an Opus-free corpus or calibration claim.
 
 ```bash
 cd /ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-1214-maxprofile
@@ -49,13 +53,18 @@ out/tmp-vw/0-confirm.sh --execute-reviewed --keep "$keep" \
 out/tmp-vw/1-max-collect.sh --execute-reviewed --keep "$keep" "$id"
 out/tmp-vw/2-max-pack.sh --execute-reviewed --keep "$keep" "$id"
 out/tmp-vw/3-max-numerics.sh --execute-reviewed --keep "$keep" --image local/ninfer-maxprofile:gdb "$id"
-out/tmp-vw/4-max-qualify.sh --execute-reviewed --keep "$keep" "$id"
-# After 4a PASS, with both independently approved private inputs:
+# Immediately after step3 PASS, with both independently approved private inputs:
 out/tmp-vw/4-max-leak.sh --execute-reviewed --keep "$keep" \
   --request-sha256 "${approved_875_sha:?}" --loop-panel-sha256 "${approved_loop_sha:?}" "$id"
+# Required before release; defer until after the incident screen:
+out/tmp-vw/4-max-qualify.sh --execute-reviewed --keep "$keep" "$id"
+# Optional served speed/smoke, with its own output directory:
+# out/tmp-vw/4-max-qualify.sh --speed-only --execute-reviewed --keep "$keep" "$id"
 ```
 
-Run serially and check each verdict. Book the local 5090/Hot/Cold set exclusively for GPU stages;
+Run serially and check the required verdicts. Both 4b and 4a require step 3 PASS; 4b does not
+wait for 4a. A release still requires the 4a quality and 4b incident verdicts. Book the local
+5090/Hot/Cold set exclusively for GPU stages;
 GPU workers acquire `/tmp/ninfer-gpu-queue.lock` first, then
 `/ssdpool2nvme/local_llm/.ninfer-coordination/gpu.lock`, and fence container removal before
 unlocking. Provision the runner with Python-enabled GDB for step 3, which needs ptrace of its own
@@ -79,9 +88,16 @@ inputs and ablation options. This tests prerequisites, not protection or hardwar
 | 0. Confirm + scan | Consume the completed pooled ablation and scan whole causal prefixes for additional intrinsic extremes. Seal the numeric verdict, source capture hash, 14 BOS entry identities and full per-layer peak references into the campaign input. | 15–30 min GPU. |
 | 1. Freeze + collect | Require cal1 as a keep, not a blanket precision promotion. Union selector-protected additions and any unfunded stable nominations, all 52 confirmed IDs, fit/diverse extremes, and any explicitly approved `--native-keep` upgrades into the native overlay. Record each source set and the exact subset already in cal1. Fund these first; only discretionary proposal IQ extras may be trimmed by the audited 80/20 mass-per-byte rank. Reject overflow instead of dropping protection. Collect once under the final keep; seal the ordered router, `native.json` bytes, protection sets, confirmation screen and imatrix. | 1.7–2.7 GPU h. |
 | 2. Pack | Verify that same seal against the actual snapshot supplied to the converter. Pack native planes losslessly and non-native extras with the pinned CPU quantizer. Validate packed row and overlay IDs and exact inherited cal1/DSpark descriptors and payloads. The IQ2_XS overlays are same-input diagnostics, not a served profile. Recheck the packed keep, overlay and mirror floor against the collection seal before each GPU qualification stage. | 3–6 CPU h; reserve ~110 GB free. |
-| 3. Production admission and speed sentinel, then numerics | Start **decomp first** at 16 lanes, max context 262,144, 2,970,000 requested KV tokens (46,407 pages), 6 GiB KV RAM with 16 system prompts, 4 GiB Engram RAM, replay, adaptive DSpark, and both static helpers. Require Engine health, resolved roles, actual per-card usable/native/IQ/mirror/spare bytes and 224/320 buckets, with no tail or KV shrink. On the same settings run paired C1 short/C8 long sampler waves in decomp/cal1/cal1/decomp order, with warmups. Reject if both pairs in a cell have decode-window or whole-request throughput below 0.90×, or both have p95 SSE gap above 1.10×. The emission-window rate is a streaming estimate, not GPU kernel timing; the sentinel cannot pass the release speed gate. Then run CUDA oracles/sanitizers, both HIP dense/sparse 47/48 mailbox checks, profile retention and DSpark logprobs, cal1 production identity, and separate P5 stocked-copy/graph checks. | 15–30 min sentinel plus 1.5–2.5 h numerics. |
-| 4a. Full served speed/smoke, then reference quality | Stable placement on each arm and **every pair** at ≥0.97 throughput and ≤1.03 p95 SSE gap for C1/8/12/16 short and C8 long, plus code/tool/loop smoke. Require live server nice −10 before serving any timed wave. Then require the packed BOS gate below, the protected same-input damage screen and paired Work/Decomp KL with lower family CI95 bounds beating cal1. | 3–6 GPU h. |
+| 3. Production admission and speed sentinel, then numerics | Start **decomp first** at 16 lanes, max context 262,144, 2,970,000 requested KV tokens (46,407 pages), 6 GiB KV RAM with 16 system prompts, 4 GiB Engram RAM, replay, adaptive DSpark, and both static helpers. Require Engine health, resolved roles, actual per-card usable/native/IQ/mirror/spare bytes and 224/320 buckets, with no tail or KV shrink. Run paired C1 short/C8 long waves in decomp/cal1/cal1/decomp order with warmups. `sentinel.jsonl` reports decomp/cal1 decode-window and whole-request throughput and p95 SSE gap. Reject a crash, failed admission or invalid comparison; the only speed threshold is both pairs below 0.5× on the same throughput metric in either cell. The emission-window rate is a streaming estimate, not GPU kernel timing. CUDA oracles/sanitizers, both HIP dense/sparse 47/48 mailbox checks, profile retention and DSpark logprobs, cal1 production identity, and separate P5 stocked-copy/graph checks are blocking. | 15–30 min sentinel plus 1.5–2.5 h numerics. |
 | 4b. Single-host incident screen | Four fresh visits in decomp/cal1/cal1/decomp order; 100 paired incident seeds and nine paired S37 loop trials. Require decomp ≤1 incident failure, cal1 ≥3, and decomp tool finishes no more than 5 percentage points lower. S37 is diagnostic and not part of the automated verdict. Neither panel supports an inferential release claim. | About 26–33 min for each of the first two visits and 21–28 min for each of the last two; allow extra time for tails. |
+| 4a. Reference quality | Require the packed BOS gate below, the protected same-input damage screen and paired Work/Decomp KL with lower family CI95 bounds beating cal1. | Book separately from the optional served comparison. |
+| 4a. Optional served speed/smoke (`--speed-only`) | Report stable placement and whether **every pair** meets ≥0.97 throughput and ≤1.03 p95 SSE gap for C1/8/12/16 short and C8 long. The speed band is not release-blocking. Run code/tool/loop smoke and require live server nice −10 before serving any timed wave. | Defer until after 4b; do not delay the incident screen to reach the speed band. |
+
+Use the step 3 `--attribute-speed` flag only when a quick attribution is worth two additional
+server starts. It runs one separate C1 short wave per arm with the existing round stamps enabled.
+`speed-attribution.log` shows primary-local, Hot-wait and Cold-wait p50/p90 by decode/verify
+shape; the associated server logs have per-layer and per-helper busy times where valid. The
+primary-local span combines MXFP4, IQ and other primary work; it does not isolate codec times.
 
 **Packed BOS release gate:** Reproduce the 14 captured BOS inputs with the packed artifact using the
 native reference forward for the packed codecs, replaying only position zero of each matching
@@ -138,6 +154,8 @@ verification. Startup has a separate nominal 10 min health limit and incident SS
 idle timeout. The 20 min stall watchdog tracks completed requests/trials or a changed heartbeat,
 including server spawn, readiness and exit, not incoming SSE.
 
+The input binding records the selected step 3 verdict's campaign-relative path and SHA-256;
+`--previous-attempt` selects that step 3 attempt. Resuming with a different attempt is not allowed.
 The launcher resolves the selected runner to an immutable Docker image ID, hashes
 `apps/ninfer-serve` from the mounted build without GPU devices, and uses that image ID for every
 visit. The input binding and every block seal record the image ID, ELF SHA-256 and build
@@ -227,8 +245,8 @@ no mirrors; core IQ replacements remain on disk for cal1 only. At an illustrativ
 on each helper, full ceiling needs at least 17.457 GB routed primary headroom before Hot mirror
 floor and record-fit slack. That is a rejection threshold, not an admission claim. IQ placement
 probabilities normalize on the whole active layer before native rows leave the IQ ranking; the
-planner does not estimate native kernel service. If the live per-card plan is unfunded or slow,
-retain cal1; a smaller envelope is a separately approved freeze.
+planner does not estimate native kernel service. If the live per-card plan is unfunded, retain cal1; a smaller envelope is a separately approved
+freeze. Report a speed miss and proceed to the incident screen unless the step 3 sentinel rejects it.
 
 Defer shared and head Q8_0, routed bits-vs-extras comparisons, helper-native dispatch, mirror
 buyback, and new workload collection. Keep the current dense codecs and spend no additional

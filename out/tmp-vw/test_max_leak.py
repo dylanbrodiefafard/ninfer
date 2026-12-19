@@ -65,6 +65,9 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
     campaign = tmp_path / "campaign"
     (campaign / "step2").mkdir(parents=True)
     (campaign / "step2/superset.ninfer").touch()
+    for attempt in ("step3", "step3-attempt-2"):
+        (campaign / attempt).mkdir()
+        (campaign / attempt / "verdict").write_text("PASS\n")
     (tmp_path / "tokenizer.json").touch()
     engram = tmp_path / "engram"
     engram.touch()
@@ -88,7 +91,9 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
         port=18077,
         loop_panel=Path("private-loop"),
         loop_panel_sha256="S37",
+        step=5,
         attempt=1,
+        previous_attempt=1,
     )
     visits = []
 
@@ -108,6 +113,10 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
         profile.leak_campaign(args, campaign / "attempt-1", guard, None, [4, 5])
     assert not (root / "summary.json").exists()
     args.attempt = 2
+    args.previous_attempt = 2
+    with pytest.raises(RuntimeError, match="sealed replay inputs"):
+        profile.leak_campaign(args, campaign / "attempt-2", guard, None, [4, 5])
+    args.previous_attempt = 1
     environment["image_id"] = "sha256:" + "c" * 64
     with pytest.raises(RuntimeError, match="environment changed"):
         profile.leak_campaign(args, campaign / "attempt-2", guard, None, [4, 5])

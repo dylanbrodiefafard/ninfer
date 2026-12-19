@@ -1,11 +1,61 @@
-"""Run the paired audited KL gate on families not used for super-expert selection."""
+"""Run paired KL on held-out families and score only non-Opus targets."""
 
+import hashlib
+import json
 import sys
 from pathlib import Path
 
-from stage1 import load
-from stage1_kl import replay
+import numpy as np
+from stage1 import PRIVATE, load, require
+from stage1_kl import panel_receipt, replay
+
+
+def opus_rows(view):
+    from tools.reference.deepseek_v4_1_flash import manifest_audit_1214 as audit
+
+    manifest, receipt = panel_receipt(view)
+    bindings = receipt["bindings"]
+
+    def bound_bytes(path):
+        raw = audit.private_path(PRIVATE, path).read_bytes()
+        require(
+            hashlib.sha256(raw).hexdigest() == bindings.get(str(path)),
+            f"{view}: stale Opus exclusion input",
+        )
+        return raw
+
+    intake = json.loads(bound_bytes(manifest.with_name("intake.json")))["prefixes"]
+    rows = []
+    offset = 0
+    opus = audit.MODELS.index("opus")
+    for session in json.loads(bound_bytes(manifest))["sessions"]:
+        path = Path(intake[session["tokens"]]["models"])
+        length = session["length"]
+        require(path.suffix == ".u8", f"{view}: expected a numeric model sidecar")
+        models = np.frombuffer(bound_bytes(path), dtype=np.uint8)
+        require(
+            len(models) == session["source_length"] == length + 1
+            and np.all(models < len(audit.MODELS)),
+            f"{view}: invalid model sidecar",
+        )
+        # The model tag is at the predicted token, not at the forward position.
+        rows.append(offset + np.flatnonzero(models[1:] == opus))
+        offset += length
+    excluded = np.concatenate(rows)
+    print(f"{view}: {len(excluded):,} Opus-tagged targets masked", flush=True)
+    return excluded
+
+
+def opus_exclusions():
+    return {view: opus_rows(view) for view in ("work", "decomp")}
+
 
 if __name__ == "__main__":
     work, keep, confirmation = map(Path, sys.argv[1:])
-    replay(work, keep, candidate="decomp", exclude=load(confirmation)["reserved_families"])
+    replay(
+        work,
+        keep,
+        candidate="decomp",
+        exclude=load(confirmation)["reserved_families"],
+        exclude_rows=opus_exclusions(),
+    )

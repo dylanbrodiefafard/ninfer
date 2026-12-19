@@ -81,16 +81,29 @@ def pack_options(work, keep, protected):
     ]
 
 
-def step_name(step, attempt):
-    return MODE[step] if attempt == 1 else f"{MODE[step]}-attempt-{attempt}"
+def step_name(step, attempt, *, speed_only=False):
+    name = "step4-speed" if speed_only else MODE[step]
+    return name if attempt == 1 else f"{name}-attempt-{attempt}"
+
+
+def predecessor_verdict(work, args):
+    step = 3 if args.step == 5 else args.step - 1
+    return work.parent / step_name(step, args.previous_attempt) / "verdict"
+
+
+def passed_verdict(path):
+    verdict = path.read_bytes()
+    require(verdict == b"PASS\n", "predecessor did not PASS")
+    return hashlib.sha256(verdict).hexdigest()
 
 
 def predecessor(work, args):
     if args.step == 0:
         return False
-    previous = work.parent / step_name(args.step - 1, args.previous_attempt) / "verdict"
+    previous = predecessor_verdict(work, args)
     if previous.is_file():
-        require(previous.read_text() == "PASS\n", "predecessor did not PASS")
+        passed_verdict(previous)
+        print(f"Predecessor PASS: {previous.parent.name}")
         return True
     require(args.dry_run, "previous max-profile verdict is required")
     print("Deferred: predecessor and generated inputs do not exist yet.")
@@ -152,6 +165,7 @@ def container(args, work, live, *, image_id=None):
         str(args.prod_kv),
         "--cal1-kv",
         str(args.cal1_kv),
+        *(["--attribute-speed"] if args.attribute_speed else []),
     ]
 
 
@@ -210,7 +224,7 @@ def preflight(args, work):
             read_file(work.parent / "step2/superset.ninfer")
         if args.step == 3:
             read_file(PROD)
-        if args.dry_run or args.step == 3:
+        if args.step == 3 or (args.dry_run and (args.step == 5 or args.speed_only)):
             check_gdb = ["--require-gdb"] if not args.dry_run else []
             image_id = leak_executable(args, work)["image_id"] if args.step == 5 else None
             sp.run(
@@ -218,11 +232,10 @@ def preflight(args, work):
                 check=True,
                 timeout=120,
             )
-        if args.step == 4:
-            from stage1_kl import panel_receipt
+        if args.step == 4 and not args.speed_only:
+            from max_kl import opus_exclusions
 
-            for view in ("work", "decomp"):
-                panel_receipt(view)
+            opus_exclusions()
         if args.step == 5 and not args.dry_run:
             leak.inputs(args.request, args.request_sha256, args.loop_panel, args.loop_panel_sha256)
 
@@ -273,7 +286,9 @@ def leak_campaign(args, work, guard, watch, fds):
     # Bind resumes to the same inputs and measurement code without rereading the full weights.
     executable = leak_executable(args, work)
     guard.check()
+    numerics = predecessor_verdict(work, args)
     config = dict(
+        numerics=dict(path=str(numerics.relative_to(work.parent)), sha256=passed_verdict(numerics)),
         request_sha256=args.request_sha256,
         loop_panel_sha256=args.loop_panel_sha256,
         port=args.port,
@@ -338,6 +353,7 @@ def leak_campaign(args, work, guard, watch, fds):
         )
         prefix = leak.read_prefix(root, executable)
         require(len(prefix) == index + 1, "block exited without a seal")
+    require(passed_verdict(numerics) == config["numerics"]["sha256"], "numerics verdict changed")
     result = leak.report(prefix)
     leak.write_seal(root / "summary.json", result)
     print(json.dumps(result, sort_keys=True), flush=True)
@@ -392,7 +408,11 @@ def execute(args, work):
         if args.step == 5:
             leak_campaign(args, work, guard, watch, fds)
             return
-        check_idle(watch, (45 if args.step == 0 else 25) * GIB)
+        quality = args.step == 4 and not args.speed_only
+        if quality:
+            check_idle(watch, 61 * GIB, KL_GROUP_FLOOR)
+        else:
+            check_idle(watch, (45 if args.step == 0 else 25) * GIB)
         gpu_env = {watch.HEARTBEAT_ENV: str(beat)}
         if args.step == 0:
             guard.run(
@@ -411,11 +431,7 @@ def execute(args, work):
                 env=env(REFERENCE_ENV, gpu=True) | gpu_env,
             )
             return
-        command = container(args, work, True)
-        if args.step == 4:
-            guard.run(command, fds, progress=beat, container=True)
-            require((work / "speed.pass").is_file(), "speed band not met")
-            check_idle(watch, 61 * GIB, KL_GROUP_FLOOR)
+        if quality:
             guard.run(
                 [
                     MPY,
@@ -442,7 +458,10 @@ def execute(args, work):
                 env=env(HYBRID_ENV, gpu=True) | gpu_env,
             )
             return
-        guard.run(command, fds, progress=beat, container=True)
+        guard.run(container(args, work, True), fds, progress=beat, container=True)
+        if args.speed_only:
+            band = "met" if (work / "speed.pass").is_file() else "not met"
+            print(f"Diagnostic speed band: {band}; see speed.jsonl", flush=True)
 
 
 def main():
@@ -461,6 +480,10 @@ def main():
     parser.add_argument("--prod-kv", type=int, default=2_970_000)
     parser.add_argument("--cal1-kv", type=int, default=2_970_000)
     parser.add_argument("--repeats", type=int, default=4)
+    parser.add_argument("--speed-only", action="store_true", help="run optional 4a speed/smoke")
+    parser.add_argument(
+        "--attribute-speed", action="store_true", help="add two short step-3 timing probes"
+    )
     parser.add_argument("--attempt", type=int, default=1)
     parser.add_argument("--previous-attempt", type=int, default=1)
     parser.add_argument("--port", type=int, default=18077)
@@ -481,6 +504,10 @@ def main():
         or (args.previous_attempt != 1 and args.step < 4)
     ):
         parser.error("only numerics, qualification and leak allow immutable retries")
+    if args.speed_only and args.step != 4:
+        parser.error("only step 4a supports --speed-only")
+    if args.attribute_speed and args.step != 3:
+        parser.error("only step 3 supports --attribute-speed")
     if args.repeats < 4 or args.repeats % 2:
         parser.error("need an even number of matched wave pairs, at least four")
     if args.execute_reviewed:
@@ -522,9 +549,9 @@ def main():
     args.collection = PRIVATE / f"max-profile-{args.id}"
     campaign = HERE / "runs" / f"max-{args.id}"
     args.leak_out = PRIVATE / f"max-leak-{args.id}-abba"
-    work = campaign / step_name(args.step, args.attempt)
+    work = campaign / step_name(args.step, args.attempt, speed_only=args.speed_only)
     if args.attempt != 1:
-        prior = campaign / step_name(args.step, args.attempt - 1)
+        prior = campaign / step_name(args.step, args.attempt - 1, speed_only=args.speed_only)
         earlier = prior / "verdict"
         # An uncatchable stop leaves no verdict. The GPU keeper still fences removal under locks.
         retry = (

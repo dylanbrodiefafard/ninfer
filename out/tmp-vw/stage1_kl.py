@@ -2,7 +2,7 @@
 
 The measurement reference supplies the teacher-forced forward and KL head. Both arms use its
 common source Engram and reference arithmetic; the served gate separately tests the runtime.
-Only already-audited numeric inputs are replayed. No provenance evidence is reopened.
+Only already-audited numeric inputs are replayed. No raw transcript evidence is reopened.
 """
 
 import os
@@ -88,7 +88,7 @@ def load_panel(view):
     return sessions, indices, groups[indices]
 
 
-def replay(work, keep_path=None, *, candidate="code", exclude=None):
+def replay(work, keep_path=None, *, candidate="code", exclude=None, exclude_rows=None):
     import numpy as np
     import torch
     from stage1 import KEEP
@@ -152,6 +152,11 @@ def replay(work, keep_path=None, *, candidate="code", exclude=None):
         capacity = ref.tile_capacity(args, len(variants))
         for view in ("work", "decomp"):
             sessions, indices, groups = load_panel(view)
+            rows_excluded = 0
+            if exclude_rows is not None:
+                include = ~np.isin(indices, exclude_rows[view])
+                rows_excluded = int(np.count_nonzero(~include))
+                indices, groups = indices[include], groups[include]
             if exclude:
                 include = ~np.isin(groups, exclude[view])
                 indices, groups = indices[include], groups[include]
@@ -220,6 +225,9 @@ def replay(work, keep_path=None, *, candidate="code", exclude=None):
                 "paired_family_ci95_nats": ci.tolist(),
                 "passed": bool(ci[0] > 0),
             }
+            if exclude_rows is not None:
+                reports[view]["targets_excluded"] = len(exclude_rows[view])
+                reports[view]["scored_rows_excluded"] = rows_excluded
             ref.write_json(work / f"kl-{view}.json", reports[view])
     require(
         all(r["passed"] for r in reports.values()),
