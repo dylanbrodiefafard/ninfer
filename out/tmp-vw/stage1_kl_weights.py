@@ -1,18 +1,24 @@
 """Bridge the selected .ninfer weight bytes to the layer-streamed native KL reference."""
 
-from contextlib import ExitStack
 from types import SimpleNamespace
 
 import numpy as np
 import torch
+from iq_bank_decode import decode_bank
 from tools.reference.deepseek_v4_1_flash.measure_forward import LayerWeights
 from tools.reference.deepseek_v4_1_flash.measure_weights import ROUTER, SOURCE_EXPERTS, source_name
 
-from tools.artifact.ggml_layouts import decode_iq_lane_tiles_plane
+from tools.artifact.geometry import TILE_ROWS
 from tools.artifact.layouts import dequantize_row_split
 from tools.convert.deepseek_v4_1_flash.inventory import EXPERTS, build_plan, expected_gguf_tensors
 from tools.convert.deepseek_v4_1_flash.profiles import layer_prefix, native_ids
 from tools.reference.deepseek_v4_1_flash import codecs
+
+
+def _gate_up_tiles(data):
+    # Each 16-row tile stores eight gate rows followed by eight up rows.
+    records, rows, k_blocks, block_bytes = data.shape
+    return data.view(records, rows // TILE_ROWS, 2, TILE_ROWS // 2, k_blocks, block_bytes)
 
 
 class PackedWeights:
@@ -93,111 +99,78 @@ class PackedWeights:
                 raise ValueError(f"unhandled KL weight encoding: {obj.name}")
         return values.reshape(obj.shape)[: shape[0]].reshape(shape).to(device=device, dtype=dtype)
 
+    def _decode_bank(self, obj, device):
+        count, n, k = obj.shape
+        with self.artifact.payload(obj) as raw:
+            # Give Torch writable, owning storage rather than a view of the read-only mapping.
+            host = torch.from_numpy(np.frombuffer(raw, np.uint8).copy()).view(count, -1)
+        return decode_bank(host.to(device, non_blocking=True), obj.format, n, k)
+
     def native(self, layer, device):
         ids = native_ids(self.artifact, layer, self.profile)
         if not ids:
             return None
         prefix = layer_prefix(layer) + self.profile.extra_path + "native/"
         planes = []
-        for part in ("gate_up", "down"):
-            obj = self.artifact.find(prefix + part)
-            n, k = obj.shape[-2:]
-            stride = obj.bytes // len(ids)
-            with self.artifact.payload(obj) as all_rows:
-                data = np.stack(
-                    [
-                        decode_iq_lane_tiles_plane(
-                            np.frombuffer(all_rows[i * stride : (i + 1) * stride], np.uint8),
-                            "MXFP4_E2M1",
-                            n,
-                            k,
-                        )
-                        for i in range(len(ids))
-                    ]
-                )
-            if part == "gate_up":
-                data = data.reshape(len(ids), n // 16, 2, 8, k // 256, 136)
-                planes.extend(
-                    data[:, :, p].reshape(len(ids), n // 2, k // 256, 136) for p in (0, 1)
-                )
-            else:
-                planes.append(data.reshape(len(ids), n, k // 256, 136))
+
+        def split(data, rows):
+            # A segment stores eight UE8M0 scales before its 128 E2M1 code bytes.
+            return (
+                data[..., 8:].reshape(len(ids), rows, -1),
+                data[..., :8].reshape(len(ids), rows, -1),
+            )
+
+        gate_up = self._decode_bank(self.artifact.find(prefix + "gate_up"), device)
+        n = gate_up.shape[1]
+        tiles = _gate_up_tiles(gate_up)
+        planes.extend(split(tiles[:, :, p], n // 2) for p in (0, 1))
+        del gate_up, tiles
+        down = self._decode_bank(self.artifact.find(prefix + "down"), device)
+        planes.append(split(down, down.shape[1]))
         index = torch.full((SOURCE_EXPERTS,), -1, dtype=torch.int32, device=device)
         index[ids] = torch.arange(len(ids), dtype=torch.int32, device=device)
-        return index, [
-            (
-                torch.from_numpy(data[..., 8:].copy().reshape(len(ids), data.shape[1], -1)).to(
-                    device
-                ),
-                torch.from_numpy(data[..., :8].copy().reshape(len(ids), data.shape[1], -1)).to(
-                    device
-                ),
-            )
-            for data in planes
-        ]
+        return index, planes
+
+    def _place_iq_bank(self, obj, part, ids, device, outputs=None):
+        data = self._decode_bank(obj, device)
+        projections = _gate_up_tiles(data).unbind(2) if part == "gate_up" else (data,)
+        if outputs is None:
+            outputs = [
+                torch.zeros((SOURCE_EXPERTS, *view.shape[1:]), dtype=torch.uint8, device=device)
+                for view in projections
+            ]
+        for out, view in zip(outputs, projections, strict=True):
+            out.index_copy_(0, ids, view)
+        return outputs
 
     def experts(self, layer, device):
         pre = layer_prefix(layer)
-        with ExitStack() as stack:
-            with self.artifact.payload(pre + f"router/{self.profile.name}/rows") as raw:
-                rows = np.frombuffer(raw, "<i4").reshape(-1, 3).copy()
-            if rows[:, 0].tolist() != self.keep[layer]:
-                raise ValueError("candidate router order differs from the audited keep")
+        with self.artifact.payload(pre + f"router/{self.profile.name}/rows") as raw:
+            rows = np.frombuffer(raw, "<i4").reshape(-1, 3).copy()
+        if rows[:, 0].tolist() != self.keep[layer]:
+            raise ValueError("candidate router order differs from the audited keep")
 
-            native = set(native_ids(self.artifact, layer, self.profile))
-            iq_ids = [int(i) for i, slot, _ in rows if slot >= EXPERTS and i not in native]
-            iq_slots = {i: slot for slot, i in enumerate(iq_ids)}
+        native = set(native_ids(self.artifact, layer, self.profile))
+        core = rows[rows[:, 1] < EXPERTS]
+        core_ids = torch.as_tensor(core[core[:, 1].argsort(), 0], device=device, dtype=torch.long)
+        extra_ids = [int(i) for i, slot, _ in rows if slot >= EXPERTS and i not in native]
+        extra = torch.tensor(extra_ids, device=device) if extra_ids else None
 
-            def get(part):
-                name = pre + "routed_experts/" + part
-                obj = self.artifact.find(name)
-                core = stack.enter_context(self.artifact.payload(obj))
-                extra = (
-                    stack.enter_context(self.artifact.payload(pre + self.profile.extra_path + part))
-                    if iq_ids
-                    else None
-                )
-                size = obj.bytes // EXPERTS
-                n, k = obj.shape[-2:]
-                fmt = obj.format.removeprefix("GGML_")
-                return core, extra, size, n, k, fmt
-
-            def plane(storage, source, slot):
-                core, extra, size, n, k, fmt = storage
-                bank, i = (core, slot) if slot < EXPERTS else (extra, iq_slots[source])
-                with bank[i * size : (i + 1) * size] as record:
-                    return decode_iq_lane_tiles_plane(
-                        np.frombuffer(record, np.uint8), f"GGML_{fmt}", n, k
-                    )
-
-            gu, down = get("gate_up"), get("down")
-            # Both profile routers address the same packed records by native ID. Rows outside
-            # code are never selected by either profile.
-            gate = np.zeros((SOURCE_EXPERTS, gu[2] // 2), np.uint8)
-            up = np.zeros_like(gate)
-            dw = np.zeros((SOURCE_EXPERTS, down[2]), np.uint8)
-            for i, slot, _ in rows:
-                if i in native and slot >= EXPERTS:
-                    continue
-                packed = plane(gu, i, slot).reshape(-1, 2, 8, gu[4] // 256, codecs.BLOCK[gu[5]][0])
-                gate[i] = packed[:, 0].reshape(-1)
-                up[i] = packed[:, 1].reshape(-1)
-                dw[i] = plane(down, i, slot).reshape(-1)
-            return [
-                (
-                    torch.from_numpy(data).to(device),
-                    SimpleNamespace(ne=(k, n, SOURCE_EXPERTS), type_name=fmt),
-                )
-                for data, (k, n, fmt) in zip(
-                    (gate, up, dw),
-                    (
-                        (gu[4], gu[3] // 2, gu[5]),
-                        (gu[4], gu[3] // 2, gu[5]),
-                        (down[4], down[3], down[5]),
-                    ),
-                    strict=True,
-                )
-            ]
+        # Keep slots indexed by native ID for the existing ExpertDecode/gather_experts path.
+        projections = []
+        for part in ("gate_up", "down"):
+            obj = self.artifact.find(pre + "routed_experts/" + part)
+            outputs = self._place_iq_bank(obj, part, core_ids, device)
+            if extra is not None:
+                obj_extra = self.artifact.find(pre + self.profile.extra_path + part)
+                self._place_iq_bank(obj_extra, part, extra, device, outputs)
+            n, k = obj.shape[-2:]
+            info = SimpleNamespace(
+                ne=(k, n // len(outputs), SOURCE_EXPERTS),
+                type_name=obj.format.removeprefix("GGML_"),
+            )
+            projections.extend((out.flatten(1), info) for out in outputs)
+        return projections
 
 
 class PackedLayerWeights(LayerWeights):

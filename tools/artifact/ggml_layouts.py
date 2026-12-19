@@ -177,7 +177,8 @@ def chunk_bit_source(format_name: str) -> np.ndarray:
 
 
 @cache
-def _chunk_bit_inverse(format_name: str) -> np.ndarray:
+def chunk_bit_inverse(format_name: str) -> np.ndarray:
+    """Read-only map from each row-segment bit to its source bit in the stored chunk."""
     source = chunk_bit_source(format_name)
     inverse = np.empty_like(source)
     inverse[source] = np.arange(source.size)
@@ -221,7 +222,7 @@ def decode_iq_lane_tiles_plane(
     plane = np.ascontiguousarray(plane, dtype=np.uint8).reshape(-1)
     if plane.size != geometry.plane_bytes:
         raise ValueError(f"plane has {plane.size} bytes, expected {geometry.plane_bytes}")
-    chunks = _permute_bits(plane.reshape(-1, geometry.chunk_bytes), _chunk_bit_inverse(name))
+    chunks = _permute_bits(plane.reshape(-1, geometry.chunk_bytes), chunk_bit_inverse(name))
     return (
         chunks.reshape(geometry.tiles, geometry.k_blocks, TILE_ROWS, block_bytes)
         .transpose(0, 2, 1, 3)
