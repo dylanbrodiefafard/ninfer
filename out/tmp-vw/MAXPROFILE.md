@@ -101,8 +101,9 @@ relative to cal1, 21 wide layers and 82,386,708,480 B of durable routed weights,
 2,488,320 B below the ceiling. The Hot mirror floor remains zero. Step 2 selects
 `--source-bf16-embedding` automatically for this campaign. The entire 129,280 × 5,120 table
 is copied from the source checkpoint without conversion. It replaces only `text/token_embedding`, adding 868,761,600 B of mapped pinned host
-storage and no VRAM. The step 2 PASS receipt binds the BF16 bytes to the frozen inputs, and
-steps 3, 4b and 4a verify that binding. Candidate 1 keeps its Q5_K table and verdict format.
+storage and no VRAM. The worker records the BF16 evidence, but only the launcher publishes
+step 2 PASS after supervision accepts the run. The receipt binds the BF16 bytes to the frozen
+inputs; steps 3, 4b and 4a verify that binding. Candidate 1 keeps its Q5_K table and verdict format.
 
 Reuse the completed step 0 screen only. Candidate 1 had 6,082,560 B of routed slack, so keeping
 its ordered router is not affordable. The four drops had 8,198 / 5,611 / 7,201 / 6,130 counted

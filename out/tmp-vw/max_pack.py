@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 from max_confirmation import digest
+from max_inputs import PACK_RESULT
 from max_leak import write_seal
 from stage1 import BASE, GIB, MANIFEST, SOURCE, V4, require
 
@@ -201,7 +202,10 @@ def check_packed_embedding(artifact, freeze, verdict, *, source_bf16):
         require(
             receipt
             == dict(
-                status="PASS", freeze_sha256=digest(freeze), embedding=embedding_binding(artifact)
+                status="PASS",
+                supervised=True,
+                freeze_sha256=digest(freeze),
+                embedding=embedding_binding(artifact),
             ),
             "packed BF16 embedding differs from the pack seal",
         )
@@ -355,9 +359,8 @@ def main():
     if args.source_bf16_embedding:
         require(args.freeze.read_bytes() == freeze_bytes, "collection freeze changed during pack")
         write_seal(
-            args.work / "verdict",
+            args.work / PACK_RESULT,
             dict(
-                status="PASS",
                 freeze_sha256=hashlib.sha256(freeze_bytes).hexdigest(),
                 embedding=embedding,
             ),

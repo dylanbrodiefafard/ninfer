@@ -4,6 +4,8 @@ import hashlib
 import os
 from contextlib import contextmanager
 
+PACK_RESULT = "pack-result.json"
+
 
 def stamp(info):
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]

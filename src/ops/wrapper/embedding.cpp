@@ -186,7 +186,8 @@ void embedding(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t
     if (ids.dtype != DType::I32) { throw std::invalid_argument("embedding: ids must be I32"); }
     if (table.qtype != QType::GGML_Q5_K && out.dtype != DType::BF16 &&
         !(table.qtype == QType::BF16_CTRL && out.dtype == DType::FP32)) {
-        throw std::invalid_argument("embedding: out must be BF16");
+        throw std::invalid_argument(
+            "embedding: output must be BF16, or FP32 for aligned 5120-wide BF16 rows");
     }
 
     (void)numel_allow_zero(ids, "ids");

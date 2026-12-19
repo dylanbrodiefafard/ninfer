@@ -73,6 +73,7 @@ def test_c2_pack_seals_only_the_source_bf16_embedding(tmp_path, monkeypatch):
         verdict,
         dict(
             status="PASS",
+            supervised=True,
             freeze_sha256=hashlib.sha256(freeze.read_bytes()).hexdigest(),
             embedding=dict(
                 format="BF16", bytes=len(source_raw), sha256=hashlib.sha256(source_raw).hexdigest()
@@ -101,6 +102,73 @@ def test_c2_pack_seals_only_the_source_bf16_embedding(tmp_path, monkeypatch):
         freeze.write_bytes(b"altered collection inputs")
         with pytest.raises(RuntimeError, match="differs from the pack seal"):
             max_pack.check_packed_embedding(candidate, freeze, verdict, source_bf16=True)
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+def test_c2_step3_requires_launcher_acceptance_of_pack(tmp_path, monkeypatch, rejected):
+    campaign = tmp_path / "runs" / max_profile.C2_CAMPAIGN
+    pack, numerics = campaign / "step2", campaign / "step3"
+    verdict = pack / "verdict"
+    result = pack / max_profile.PACK_RESULT
+    args = Namespace(step=3, previous_attempt=1, dry_run=False)
+    evidence = dict(freeze_sha256="a" * 64, embedding=dict(format="BF16", bytes=2, sha256="b" * 64))
+    keep = tmp_path / "keep.json"
+    keep.touch()
+    monkeypatch.setattr(max_profile, "HERE", tmp_path)
+    monkeypatch.setattr(max_profile, "preflight", lambda *_: None)
+    monkeypatch.setattr(max_profile, "require_proposal", lambda *_: None)
+    monkeypatch.setattr(
+        max_profile, "os", SimpleNamespace(umask=lambda _: None, dup2=lambda *_: None, environ={})
+    )
+
+    def run(*_args, **_kwargs):
+        max_leak.write_seal(result, evidence)
+        with pytest.raises(RuntimeError, match="previous max-profile verdict is required"):
+            predecessor(numerics, args)
+        if rejected:
+            raise RuntimeError("cancelled (signal 15)")
+
+    monkeypatch.setattr(
+        max_profile, "Supervisor", lambda *_a, **_kw: SimpleNamespace(run=run, check=lambda: None)
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "max_profile.py",
+            "2",
+            "--execute-reviewed",
+            "--keep",
+            str(keep),
+            max_profile.C2_CAMPAIGN.removeprefix("max-"),
+        ],
+    )
+    if rejected:
+        with pytest.raises(RuntimeError, match="cancelled"):
+            max_profile.main()
+        assert verdict.read_bytes() == b"FAIL\n"
+        with pytest.raises(RuntimeError, match="sealed PASS receipt"):
+            predecessor(numerics, args)
+    else:
+        assert max_profile.main() == 0
+        assert json.loads(verdict.read_bytes()) == dict(evidence, status="PASS", supervised=True)
+        assert predecessor(numerics, args)
+    assert not result.exists()
+
+
+def test_c2_rejects_pre_supervision_receipt_but_c1_accepts_plain_pass(tmp_path):
+    args = Namespace(step=3, previous_attempt=1, dry_run=False)
+    c2 = tmp_path / max_profile.C2_CAMPAIGN
+    verdict = c2 / "step2/verdict"
+    verdict.parent.mkdir(parents=True)
+    max_leak.write_seal(verdict, dict(status="PASS", freeze_sha256="a" * 64, embedding={}))
+    with pytest.raises(RuntimeError, match="not published by launcher"):
+        predecessor(c2 / "step3", args)
+    c1 = tmp_path / "max-candidate-1"
+    verdict = c1 / "step2/verdict"
+    verdict.parent.mkdir(parents=True)
+    verdict.write_bytes(b"PASS\n")
+    assert predecessor(c1 / "step3", args)
 
 
 def test_confirmation_requires_collapse_only_in_the_minus_arm():

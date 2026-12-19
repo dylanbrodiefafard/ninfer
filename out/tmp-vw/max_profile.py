@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 
 import max_leak as leak
 from max_confirmation import selection_verdict
-from max_inputs import artifact_identity, file_stamp
+from max_inputs import PACK_RESULT, artifact_identity, file_stamp
 from stage1 import (
     ENGRAM,
     GIB,
@@ -160,7 +160,8 @@ def predecessor(work, args):
         if args.step >= 4:
             numerics_receipt(work, args)
         elif args.step == 3 and source_bf16_embedding(work):
-            pass_receipt(previous.read_bytes())
+            receipt = pass_receipt(previous.read_bytes())
+            require(receipt.get("supervised") is True, "pack PASS was not published by launcher")
         else:
             require(previous.read_bytes() == b"PASS\n", "predecessor did not PASS")
         print(f"Predecessor PASS: {previous.parent.name}")
@@ -628,6 +629,13 @@ def execute(args, work):
         if args.step == 2:
             # No GPU devices or locks during quantization.
             guard.run(["ionice", "-c3", *supplied], [], progress=beat, env=env(PACK_ENV))
+            if source_bf16_embedding(work):
+                result_path = work / PACK_RESULT
+                result = load(result_path)
+                require(result.keys() == {"freeze_sha256", "embedding"}, "invalid pack result")
+                result_path.unlink()
+                guard.check()
+                leak.write_seal(work / "verdict", dict(result, status="PASS", supervised=True))
             return
         guard.run(
             [*supplied, "--check-packed", work.parent / "step2/superset.ninfer"],
@@ -854,10 +862,13 @@ def main():
             execute(args, work)
             status = "PASS"
         finally:
-            if not verdict.exists():
+            if (args.step == 2 and status == "FAIL") or not verdict.exists():
                 staged = work / "verdict.tmp"
                 staged.write_text(status + "\n")
                 staged.rename(verdict)
+            if args.step == 2 and status == "FAIL":
+                with suppress(FileNotFoundError):
+                    (work / PACK_RESULT).unlink()
             with suppress(FileNotFoundError):
                 (work / "heartbeat").unlink()
     return 0
