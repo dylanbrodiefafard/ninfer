@@ -1,6 +1,7 @@
 #include "core/linear_attention_state.h"
 
 #include "core/device.h"
+#include "core/device_copy.h"
 
 #include <limits>
 #include <stdexcept>
@@ -213,9 +214,24 @@ void LinearAttentionStatePool::copy_slot(std::int32_t src, std::int32_t dst, cud
 
 void LinearAttentionStatePool::copy_slot_2d(std::int32_t src, std::int32_t dst,
                                             cudaStream_t stream) {
-    // cudaMemcpy2D D2D treats height*pitch as the bounding box, which includes
-    // the sibling slot in the same layer tensor, so in-pool src/dst overlap.
-    copy_slot(src, dst, stream);
+    validate_layer_slot(*this, 0, src, "LinearAttentionStatePool copy_slot_2d source");
+    validate_layer_slot(*this, 0, dst, "LinearAttentionStatePool copy_slot_2d destination");
+    if (src == dst) { return; }
+    // The layers of each component sit at a constant stride, so one row copy per component moves
+    // the slot in every layer (rows = layers, row pitch = layer stride). cudaMemcpy2D cannot do
+    // this: it treats the pitched bounding boxes, which interleave with the sibling slots, as
+    // overlapping; the row-copy kernel only requires the rows themselves to be disjoint.
+    const LinearAttentionStateAllLayersView view = all_layers_view();
+    const auto copy_component                    = [&](const Tensor& from, const Tensor& to,
+                                                       std::int64_t layer_stride_bytes) {
+        const std::size_t bytes = from.bytes();
+        const std::size_t pitch =
+            layer_count() == 1 ? bytes : static_cast<std::size_t>(layer_stride_bytes);
+        copy_device_rows_async(to.data, pitch, from.data, pitch, bytes, layer_count(), stream);
+    };
+    copy_component(conv_slot(0, src), conv_slot(0, dst), view.conv_layer_stride_bytes);
+    copy_component(recurrent_slot(0, src), recurrent_slot(0, dst),
+                   view.recurrent_layer_stride_bytes);
 }
 
 void LinearAttentionStatePool::zero_slot(std::int32_t slot, cudaStream_t stream) {

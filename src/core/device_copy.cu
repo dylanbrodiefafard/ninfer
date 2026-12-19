@@ -13,15 +13,18 @@ constexpr int kCopyThreads = 256;
 
 // Grid y selects one pitched row; grid x partitions that row into 256-vector tiles. Every
 // thread copies one disjoint vector, with a tail guard. There is no shared memory, asynchronous
-// staging or synchronization. Host validation bounds every byte span below 2^31 and guarantees
-// alignment for Vector. uint4 moves aligned payloads 16 bytes per lane; uint32_t handles the
-// four-byte token-panel pitches. Values are copied bit-for-bit without floating-point casts.
+// staging or synchronization. Host validation bounds each pitch and row below 2^31 bytes, so the
+// column index fits 32 bits; a row's offset is formed in 64 bits, since rows * pitch may exceed
+// 2^31 (a slot of every layer of a large state pool). Host validation also guarantees alignment
+// for Vector. uint4 moves aligned payloads 16 bytes per lane; uint32_t handles the four-byte
+// token-panel pitches. Values are copied bit-for-bit without floating-point casts. The rows read
+// and written are disjoint, so the restrict qualifiers hold even when the spans interleave.
 template <class Vector>
 __global__ void copy_device_rows_kernel(Vector* __restrict__ destination,
                                         const Vector* __restrict__ source, int destination_pitch,
                                         int source_pitch, int row_units) {
     const int column = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    const int row    = static_cast<int>(blockIdx.y);
+    const auto row   = static_cast<std::int64_t>(blockIdx.y);
     if (column < row_units) {
         destination[row * destination_pitch + column] = source[row * source_pitch + column];
     }
@@ -41,10 +44,6 @@ void copy_device_rows_async(void* destination, std::size_t destination_pitch_byt
         row_bytes > destination_pitch_bytes || row_bytes > source_pitch_bytes ||
         destination_pitch_bytes > max_index || source_pitch_bytes > max_index || rows > 65535) {
         throw std::invalid_argument("device row copy has an invalid pointer, alignment or shape");
-    }
-    if (rows - 1 > (max_index - row_bytes) / destination_pitch_bytes ||
-        rows - 1 > (max_index - row_bytes) / source_pitch_bytes) {
-        throw std::overflow_error("device row copy span exceeds INT32_MAX bytes");
     }
     const auto launch = [&]<class Vector>() {
         const auto units = static_cast<int>(row_bytes / sizeof(Vector));
