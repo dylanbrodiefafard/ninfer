@@ -60,7 +60,9 @@ int index_of(std::int32_t id) { return std::clamp(id, 0, ops::kIqExpertsPerLayer
 
 int durable_owner(int expert) {
     if (expert == 1 || expert == 256 || expert == 275 || expert == 308) { return 1; }
-    return expert == 2 || expert == 192 || expert == 200 || expert == 286 || expert == kExperts - 1
+    // Expert 191 wins a route at width 192, keeping Cold active when expert 2 runs on Primary.
+    return expert == 2 || expert == 191 || expert == 192 || expert == 200 || expert == 286 ||
+                   expert == kExperts - 1
                ? 2
                : 0;
 }
@@ -804,14 +806,18 @@ void run(bool cpu) {
                 Input in(tokens, Routes::Both, copy);
                 const auto router = rank_fixture(in, tokens == 1 ? 193 : tokens == 4 ? 201 : 192);
                 const std::array packets{expected_packet(in, 0), expected_packet(in, 1)};
+                const bool check_faults =
+                    tokens == ops::kIqPairRouteMaxTokens && !primary_offload(copy);
+                if (check_faults) {
+                    require(packets[0].count != 0 && packets[1].count != 0,
+                            "ranked fault fixture must reach both banks");
+                }
                 if (device == nullptr) {
                     check_cpu(in, packets);
                 } else {
                     check_device(*device, in, packets, Publish::Separate, Fault::None, &router);
                     check_device(*device, in, packets, Publish::RankedPair, Fault::None, &router);
-                    if (tokens == ops::kIqPairRouteMaxTokens && !primary_offload(copy)) {
-                        require(packets[0].count != 0 && packets[1].count != 0,
-                                "ranked fault fixture must reach both banks");
+                    if (check_faults) {
                         for (const Fault fault :
                              {Fault::HotSealed, Fault::HotInvalidCrossAbort, Fault::ColdInvalid}) {
                             check_device(*device, in, packets, Publish::RankedPair, fault, &router);
