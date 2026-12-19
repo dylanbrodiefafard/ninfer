@@ -302,20 +302,24 @@ Decisions (2026-12-19):
 - the running activation screen, as a hypothesis generator only (still on the old
   thresholds).
 
-**Deferred**, in order. These must happen before any "everything found" claim:
-1. The full behavioural metric (item 1): at least 20 contexts and 200 decision positions, a
-   full-vs-full null arm, and reasoning-channel log probabilities captured in 4b.
-2. Behaviour-anchored attribution and verified add-back (item 5). This needs a backward path
-   in the reference forward.
-3. Rerun the screen with the replaced criteria (item 7): ‖Δ‖/‖update‖ for removal and
-   quantization, thresholds from a random-route null, top outlier channels. It must reproduce
-   14:199, 16:3, 18:350 and the 52.
-4. Long-context, tool-boundary and repeated-delimiter coverage (item 6).
-5. Dense tensors judged by function, including index top-k agreement (P1-3).
-6. The batched top-1 question under the 4b panel (P1-4).
-7. A turn-control importance-weighting A/B (P1-5), and the wider super-weight scan (P1-6).
-8. The completeness statement and stopping rule (item 8): an incident screen over at least
-   10 contexts with the precursor statistic.
+**Reassessed (user, 2026-12-19 evening: agents add the tooling).** Now also scheduled before
+Monday:
+- items 1, 2 and 5 (forward-only greedy add-back) and P1-3, plus the long-context part of item
+  6: the decision-metric agent, on at least 20 contexts and 200 positions, with a null arm;
+- item 7, the corrected-criteria screen (it must reproduce the known 55), and the wider P1-6
+  weight scan (CPU);
+- P1-4: the durable-only control and the first divergent operator against its oracle;
+- item 8: the multi-context incident screen, built and dry-run tonight and run on candidate 3
+  on Sunday, with a hosted full-model arm.
+
+Still deferred:
+- P1-5, the turn-control importance-weighting A/B: it needs two extra quantizer packs (about
+  10 CPU h, disk-heavy, conflicting with the reference forwards' streaming);
+- full backward-pass attribution: greedy add-back stands in for it.
+
+Ordering constraint: the candidate 3 re-pack is disk-heavy and cannot overlap the reference
+forwards, which stream the 476 GB source from the same pool. It starts once the census and the
+add-back verdict fix the protected list.
 
 Candidate 3 ships, if it does, as a measured improvement, not as a completeness claim.
 
