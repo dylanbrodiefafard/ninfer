@@ -105,6 +105,10 @@ add_library(ninfer_ops STATIC
   ops/launcher/sampling.cu
   ops/launcher/grouped_dynamic_conv.cu
   ops/launcher/hyper_connection.cu
+  ops/launcher/wide_residual.cu
+  ops/launcher/gdp_control.cu
+  ops/launcher/clamped_relu2.cu
+  ops/launcher/mqa_attention.cu
   ops/launcher/stream_mean.cu
   ops/launcher/qsa.cu
   ops/launcher/bf16_projection.cu
@@ -251,6 +255,10 @@ add_library(ninfer_ops STATIC
   ops/wrapper/sampling.cpp
   ops/wrapper/grouped_dynamic_conv.cpp
   ops/wrapper/hyper_connection.cpp
+  ops/wrapper/wide_residual.cpp
+  ops/wrapper/gdp_control.cpp
+  ops/wrapper/clamped_relu2.cpp
+  ops/wrapper/mqa_attention.cpp
   ops/wrapper/stream_mean.cpp
   ops/wrapper/qsa.cpp
   ops/wrapper/bf16_projection.cpp

@@ -97,7 +97,7 @@ std::size_t dtype_bytes(DType dtype) { return dtype == DType::BF16 ? 2 : 4; }
 
 void run_rows(const Options& options, std::int32_t rows, std::int32_t max_tokens,
               const DeviceBuffer& x, DeviceBuffer& flush, cudaStream_t stream) {
-    const DType output_dtype          = ops::bf16_projection_output_dtype(rows);
+    const DType output_dtype          = ops::bf16_projection_output_dtype(rows, kInputRows);
     const std::size_t weight_elements = static_cast<std::size_t>(rows) * kInputRows;
     std::vector<DeviceBuffer> weights;
     std::vector<DeviceBuffer> outputs;

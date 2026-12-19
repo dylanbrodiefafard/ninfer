@@ -15,7 +15,7 @@ namespace {
 
 constexpr std::int32_t kInputRows = 2560;
 
-// FP32 outputs. The GEMV (T=1 at N >= 2560): IEEE FP32 fused multiply-adds over 2560 BF16
+// FP32 outputs. The GEMV (T=1 at N >= 2048): IEEE FP32 fused multiply-adds over K BF16
 // products, a few FP32 ulps of the reference norm. The tensor-core MMA routes (every other point):
 // the accumulator absorbs at most 160 K16 partial sums whose additions may truncate rather than
 // round, a consistently signed error of up to about one ulp of the running sum per step; the bound
@@ -28,9 +28,11 @@ constexpr ReductionCriterion gemv_criterion() {
             /*gross_relative_to_max_reference*/ 1.0e-5};
 }
 
-constexpr ReductionCriterion mma_criterion() {
-    return {/*relative_l2*/ 2.0e-5, /*gross_absolute*/ 0.0,
-            /*gross_relative_to_max_reference*/ 1.0e-4};
+// The K = 3072 projections chain 192 K16 partial sums, so their bound scales by 3072/2560.
+constexpr ReductionCriterion mma_criterion(std::int32_t input_rows) {
+    const double steps_scale = input_rows > 2560 ? static_cast<double>(input_rows) / 2560.0 : 1.0;
+    return {/*relative_l2*/ 2.0e-5 * steps_scale, /*gross_absolute*/ 0.0,
+            /*gross_relative_to_max_reference*/ 1.0e-4 * steps_scale};
 }
 
 // BF16 outputs round the FP32 accumulator once: half a BF16 ulp is at most 2^-8 of the magnitude
@@ -83,7 +85,7 @@ int run_case(std::int32_t output_rows, std::int32_t tokens, std::uint32_t seed,
 
     const auto x_bits        = encode_bf16(x);
     const auto weight_bits   = encode_bf16(weight);
-    const DType output_dtype = ops::bf16_projection_output_dtype(output_rows);
+    const DType output_dtype = ops::bf16_projection_output_dtype(output_rows, input_rows);
     const std::size_t y_bytes =
         expected.size() * (output_dtype == DType::BF16 ? sizeof(std::uint16_t) : sizeof(float));
     // The payload follows its leading guard; allocations are 256-byte aligned.
@@ -108,10 +110,10 @@ int run_case(std::int32_t output_rows, std::int32_t tokens, std::uint32_t seed,
         const auto y_words = from_device<float>(device_y.data(), expected.size());
         const std::vector<double> got(y_words.begin(), y_words.end());
         // The GEMV serves T = 1 at the value and key shapes: 2560/10240 rows (K = 2560) and
-        // 2048/8192 rows (K = 2048).
+        // 2048/8192 rows (K = 2048), and at the 262144-row head (K = 3072).
         const bool gemv = tokens == 1 && output_rows >= 2048;
-        failures +=
-            verify_reduction(label, got, expected, gemv ? gemv_criterion() : mma_criterion());
+        failures += verify_reduction(label, got, expected,
+                                     gemv ? gemv_criterion() : mma_criterion(input_rows));
     }
     failures += device_y.verify_guards(label + " y");
     failures += verify_exact((label + " x unchanged").c_str(),
@@ -169,6 +171,17 @@ int main() {
         for (const std::int32_t tokens : {1, 2, 48, 130}) {
             failures += run_case(8192, tokens, 43U + static_cast<std::uint32_t>(tokens),
                                  OperandPlacement::Aligned256, 2048);
+        }
+        // Mistral 5 Nano (K = 3072, FP32): the router [512] on its small-T routes and the GEMM,
+        // and the output head [262144] on the GEMV (T = 1) and a partial GEMM tile.
+        for (const std::int32_t tokens : {1, 2, 16, 17, 33, 48, 300, 385}) {
+            failures += run_case(512, tokens, 61U + static_cast<std::uint32_t>(tokens),
+                                 OperandPlacement::Aligned256, 3072);
+        }
+        failures += run_case(512, 40, 67U, OperandPlacement::Offset16, 3072);
+        for (const std::int32_t tokens : {1, 3}) {
+            failures += run_case(262144, tokens, 71U + static_cast<std::uint32_t>(tokens),
+                                 OperandPlacement::Aligned256, 3072);
         }
         failures += expect_invalid_argument(
             [] {

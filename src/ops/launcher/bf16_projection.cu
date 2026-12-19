@@ -27,6 +27,8 @@ namespace {
 //     (K = 2048); at K = 2560 it reads the weight at 73% and 89% of the sustained DRAM roof;
 //   - the tensor-core GEMM beyond those token counts, and for every T >= 2 at the key shapes, where
 //     it reads the 50 MiB K = 2560 weight at 74% of the roof.
+// Mistral 5 Nano's K = 3072 router [512] takes the 512-row route and its 1.5 GiB output head
+// [262144] the key-shape route (GEMV at T = 1, GEMM beyond), unmeasured.
 // The small-T limits are the measured crossovers. Below them the GEMM launches too few CTAs (one
 // 128-token tile per 32 or 64 output rows: 3 to 40 CTAs) and costs 29-47 us per call whatever T
 // is, which verification batches above 48 tokens (C >= 7 lanes of K >= 6 drafts) and short
@@ -434,7 +436,7 @@ template <class Geometry, class Element>
 void launch_problem(const __nv_bfloat16* x, const __nv_bfloat16* weight, Element* y,
                     std::int32_t tokens, cudaStream_t stream) {
     constexpr int N = Geometry::kOutputRows;
-    if constexpr (N == 10240 || N == 8192) {
+    if constexpr (N == 10240 || N == 8192 || N == 262144) {
         if (tokens == 1) {
             launch_decode<Geometry>(x, weight, y, stream);
         } else {
@@ -485,6 +487,19 @@ void bf16_projection_launch(const std::uint16_t* x, const std::uint16_t* weight,
             return;
         case 8192:
             launch_problem<Bf16GemvGeometry<8192, 2048>>(activation, matrix, y, tokens, stream);
+            return;
+        default:
+            throw std::logic_error(
+                "bf16_projection: unadmitted FP32-output height reached the launcher");
+        }
+    }
+    if (input_rows == 3072) {
+        switch (output_rows) {
+        case 512:
+            launch_problem<Bf16GemvGeometry<512, 3072>>(activation, matrix, y, tokens, stream);
+            return;
+        case 262144:
+            launch_problem<Bf16GemvGeometry<262144, 3072>>(activation, matrix, y, tokens, stream);
             return;
         default:
             throw std::logic_error(
