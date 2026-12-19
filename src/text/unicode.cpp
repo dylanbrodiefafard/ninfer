@@ -106,4 +106,19 @@ bool is_whitespace(std::int32_t codepoint) noexcept {
     }
 }
 
+LetterCase letter_case(std::int32_t codepoint) noexcept {
+    switch (utf8proc_category(codepoint)) {
+    case UTF8PROC_CATEGORY_LU:
+    case UTF8PROC_CATEGORY_LT:
+        return LetterCase::Upper;
+    case UTF8PROC_CATEGORY_LL:
+        return LetterCase::Lower;
+    case UTF8PROC_CATEGORY_LM:
+    case UTF8PROC_CATEGORY_LO:
+        return LetterCase::Uncased;
+    default:
+        return LetterCase::None;
+    }
+}
+
 } // namespace ninfer::text::unicode_internal

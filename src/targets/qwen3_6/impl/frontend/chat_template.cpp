@@ -10,6 +10,8 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -1148,6 +1150,154 @@ RenderedChat render_qwen4(const std::vector<ChatMessage>& messages,
                         .system_prompt_end    = system_prompt_end};
 }
 
+// ---- Mistral v15 ---------------------------------------------------------------------------
+//
+// mistral_common 2.0.0rc1's InstructTokenizerV15 over InstructRequestNormalizerV15. Every control
+// token is a Tekken special token (markup); every text chunk is tokenized separately (segment),
+// so the frontend's tokenizer runs in LiteralSpanTokenization::Segmented mode.
+
+// A text or closed thinking chunk of one aggregated message.
+struct MistralChunk {
+    bool thinking = false;
+    std::string text;
+};
+
+// The normalizer's `_aggregate_content_chunks_impl` over a run of consecutive same-role messages:
+// within a message, text chunks join with "" (v15's chunk separator); the first text of a later
+// message joins with "\n\n" when earlier text is pending; a thinking chunk ends pending text.
+// Empty texts are skipped.
+std::vector<MistralChunk> aggregate_mistral_chunks(std::span<const ChatMessage* const> run) {
+    std::vector<MistralChunk> chunks;
+    std::string pending;
+    const auto flush = [&] {
+        if (!pending.empty()) { chunks.push_back(MistralChunk{.text = std::move(pending)}); }
+        pending.clear();
+    };
+    for (const ChatMessage* message : run) {
+        bool needs_separator = !pending.empty();
+        if (!message->reasoning_content.empty()) {
+            // An OpenAI `reasoning_content` field is one leading closed thinking chunk.
+            flush();
+            chunks.push_back(MistralChunk{.thinking = true, .text = message->reasoning_content});
+        }
+        for (const ChatPart& part : message->parts) {
+            if (part.kind != ChatPartKind::Text) {
+                throw std::invalid_argument("the Mistral v15 prompt format has no media input");
+            }
+            if (part.text.empty()) { continue; }
+            if (!pending.empty() && needs_separator) { pending += "\n\n"; }
+            pending += part.text;
+            needs_separator = false;
+        }
+    }
+    flush();
+    return chunks;
+}
+
+// `[MODEL_SETTINGS]` JSON: the builder's reasoning effort, as Python's json.dumps writes the one
+// key. The public efforts map onto the format's low, high (its default) and max.
+std::string_view mistral_settings_json(const ChatRenderOptions& options) {
+    if (!options.enable_thinking) {
+        throw std::invalid_argument("the Mistral v15 prompt format cannot disable reasoning");
+    }
+    if (!options.reasoning_effort) { return R"({"reasoning_effort": "high"})"; }
+    switch (*options.reasoning_effort) {
+    case ReasoningEffort::Low:
+        return R"({"reasoning_effort": "low"})";
+    case ReasoningEffort::XHigh:
+        return R"({"reasoning_effort": "max"})";
+    case ReasoningEffort::Medium:
+        break;
+    }
+    throw std::invalid_argument(
+        "the Mistral v15 prompt format supports reasoning effort low, high (the default) or max");
+}
+
+RenderedChat render_mistral_v15(const std::vector<ChatMessage>& messages,
+                                const ChatRenderOptions& options) {
+    if (options.add_vision_id) {
+        throw std::invalid_argument("the Mistral v15 prompt format has no media input");
+    }
+    if (!options.tool_jsons.empty()) {
+        throw std::invalid_argument("the Mistral v15 prompt format does not support tools");
+    }
+    const std::string_view settings = mistral_settings_json(options);
+    if (options.add_generation_prompt && messages.back().role != ChatRole::User) {
+        throw std::invalid_argument("a Mistral v15 generation prompt must end with a user message");
+    }
+
+    RenderBuffer rendered;
+    rendered.markup("<s>");
+    std::optional<std::size_t> system_prompt_end;
+    bool leading_instructions = true;
+    bool settings_written     = false;
+    for (std::size_t begin = 0; begin < messages.size();) {
+        const ChatRole role = messages[begin].role;
+        if (is_instruction_role(role)) {
+            // System messages stay in place, one turn each.
+            validate_instruction_message(messages[begin]);
+            const ChatMessage* message = &messages[begin];
+            rendered.markup("[SYSTEM_PROMPT]");
+            for (const MistralChunk& chunk : aggregate_mistral_chunks({&message, 1})) {
+                rendered.segment(chunk.text);
+            }
+            rendered.markup("[/SYSTEM_PROMPT]");
+            if (leading_instructions && options.mark_system_prompt) {
+                system_prompt_end = rendered.size();
+            }
+            ++begin;
+            continue;
+        }
+        leading_instructions = false;
+        if (role != ChatRole::User && role != ChatRole::Assistant) {
+            throw std::invalid_argument("the Mistral v15 prompt format does not support tools");
+        }
+        std::size_t end = begin;
+        std::vector<const ChatMessage*> run;
+        while (end < messages.size() && messages[end].role == role) {
+            if (!messages[end].tool_calls.empty() || !messages[end].tool_call_id.empty()) {
+                throw std::invalid_argument("the Mistral v15 prompt format does not support tools");
+            }
+            run.push_back(&messages[end]);
+            ++end;
+        }
+        const std::vector<MistralChunk> chunks = aggregate_mistral_chunks(run);
+        if (role == ChatRole::User) {
+            if (!settings_written) {
+                rendered.markup("[MODEL_SETTINGS]");
+                rendered.segment(settings);
+                rendered.markup("[/MODEL_SETTINGS]");
+                settings_written = true;
+            }
+            rendered.markup("[INST]");
+            for (const MistralChunk& chunk : chunks) { rendered.segment(chunk.text); }
+            rendered.markup("[/INST]");
+        } else {
+            for (const MistralChunk& chunk : chunks) {
+                if (chunk.thinking) { rendered.markup("[THINK]"); }
+                rendered.segment(chunk.text);
+                if (chunk.thinking) { rendered.markup("[/THINK]"); }
+            }
+            rendered.markup("</s>");
+        }
+        begin = end;
+    }
+
+    // History always carries its reasoning, so a replayed response, `[THINK]...[/THINK]answer`
+    // or the bare answer when the client drops the reasoning, matches this prompt through its
+    // last token: the prompt frontier is the replay checkpoint.
+    std::optional<RewriteCheckpointByteSpec> rewrite_checkpoint;
+    if (options.add_generation_prompt) {
+        rewrite_checkpoint = RewriteCheckpointByteSpec{
+            .kind = RewriteCheckpointKind::ResponseReplay, .offset = rendered.size()};
+    }
+    RenderedFragment fragment = std::move(rendered).take();
+    return RenderedChat{.text               = std::move(fragment.text),
+                        .literal_spans      = std::move(fragment.literal_spans),
+                        .rewrite_checkpoint = rewrite_checkpoint,
+                        .system_prompt_end  = system_prompt_end};
+}
+
 } // namespace
 
 bool ChatMessage::has_media() const noexcept {
@@ -1200,6 +1350,10 @@ CompiledChatTemplate CompiledChatTemplate::resolve(std::string_view source) {
                                 sha256_hex(digest) + ")");
 }
 
+CompiledChatTemplate CompiledChatTemplate::mistral_v15() noexcept {
+    return CompiledChatTemplate(ChatTemplateSemantics::MistralV15);
+}
+
 PromptCapabilities CompiledChatTemplate::capabilities() const noexcept {
     PromptCapabilities result;
     result.enable_thinking = true;
@@ -1208,6 +1362,14 @@ PromptCapabilities CompiledChatTemplate::capabilities() const noexcept {
         result.reasoning_effort.medium         = true;
         result.reasoning_effort.xhigh          = true;
         result.reasoning_effort.default_effort = ReasoningEffort::XHigh;
+    }
+    if (semantics_ == ChatTemplateSemantics::MistralV15) {
+        // Reasoning cannot be disabled. Low and XHigh select the format's low and max; its
+        // default, high, has no public ReasoningEffort value, so no default is advertised.
+        result.enable_thinking        = false;
+        result.reasoning_effort.low   = true;
+        result.reasoning_effort.xhigh = true;
+        return result;
     }
     if (semantics_ == ChatTemplateSemantics::Qwen4) {
         // Qwen4's default effort, high, has no public ReasoningEffort value, so no default is
@@ -1218,7 +1380,8 @@ PromptCapabilities CompiledChatTemplate::capabilities() const noexcept {
     return result;
 }
 
-GenerationFraming CompiledChatTemplate::generation_framing() const noexcept {
+std::optional<GenerationFraming> CompiledChatTemplate::generation_framing() const noexcept {
+    if (semantics_ == ChatTemplateSemantics::MistralV15) { return std::nullopt; }
     if (semantics_ == ChatTemplateSemantics::Qwen4) {
         return GenerationFraming{.thinking_prologue = "<|im_start|>assistant\n<think>",
                                  .content_prologue  = "<|im_start|>assistant\n<think></think>",
@@ -1232,14 +1395,19 @@ GenerationFraming CompiledChatTemplate::generation_framing() const noexcept {
 }
 
 LiteralSpanTokenization CompiledChatTemplate::literal_span_tokenization() const noexcept {
-    return semantics_ == ChatTemplateSemantics::Qwen4 ? LiteralSpanTokenization::Segmented
-                                                      : LiteralSpanTokenization::Contiguous;
+    return semantics_ == ChatTemplateSemantics::Qwen4 ||
+                   semantics_ == ChatTemplateSemantics::MistralV15
+               ? LiteralSpanTokenization::Segmented
+               : LiteralSpanTokenization::Contiguous;
 }
 
 RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messages,
                                           const ChatRenderOptions& options) const {
     if (messages.empty()) { throw std::invalid_argument("chat messages must not be empty"); }
     if (semantics_ == ChatTemplateSemantics::Qwen4) { return render_qwen4(messages, options); }
+    if (semantics_ == ChatTemplateSemantics::MistralV15) {
+        return render_mistral_v15(messages, options);
+    }
 
     const bool effort_template = semantics_ == ChatTemplateSemantics::ReasoningEffort;
     const std::string_view reasoning_instructions =
@@ -1336,6 +1504,9 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
 RenderedFragment CompiledChatTemplate::render_fragment(const std::vector<ChatMessage>& messages,
                                                        const ChatRenderOptions& options) const {
     if (messages.empty()) { return {}; }
+    if (semantics_ == ChatTemplateSemantics::MistralV15) {
+        throw std::logic_error("the Mistral v15 prompt format renders no recovery fragments");
+    }
     RenderBuffer rendered;
     if (semantics_ == ChatTemplateSemantics::Qwen4) {
         append_qwen4_messages(rendered, messages, -1, {});

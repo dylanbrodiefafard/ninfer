@@ -69,10 +69,19 @@ struct AddedToken {
     bool special     = false;
 };
 
+// A Hugging Face tokenizer: byte-level BPE with merges and the Qwen2 pre-tokenizer.
 struct TokenizerResources {
     std::string_view tokenizer_json;
     std::string_view tokenizer_config_json;
     std::string_view generation_config_json;
+};
+
+// A Mistral Tekken tokenizer (`tekken.json`, version v15): the special tokens take ids
+// [0, specials), and BPE rank r takes id specials + r. Ranks are raw byte strings, merged
+// tiktoken-style: the adjacent pair whose concatenation has the lowest rank merges first, and a
+// pre-tokenized word that is itself a rank encodes as that rank.
+struct TekkenResources {
+    std::string_view tekken_json;
 };
 
 struct EncodedText {
@@ -98,9 +107,18 @@ struct AddedTrieNode {
     AddedTrieNode() { next.fill(-1); }
 };
 
+// The pre-tokenizer splitting ordinary text into the words BPE encodes independently.
+enum class PreTokenizer : std::uint8_t {
+    // The Qwen2 split pattern of the Hugging Face tokenizers.
+    Qwen2,
+    // Tekken v15's `config.pattern`: case-aware letter runs and right-aligned three-digit groups.
+    TekkenV15,
+};
+
 class Tokenizer {
 public:
     explicit Tokenizer(TokenizerResources resources, TokenizerOptions options = {});
+    explicit Tokenizer(TekkenResources resources, TokenizerOptions options = {});
 
     std::vector<int> encode(std::string_view text, EncodeOptions options = {},
                             std::span<const ByteSpan> literal_spans = {}) const;
@@ -125,6 +143,13 @@ public:
     [[nodiscard]] bool has_exact_token_domain(std::size_t size) const noexcept;
 
 private:
+    // Builds the added-token classification and match trie from added_tokens_ over a vocabulary
+    // of `vocabulary_size` ids.
+    void build_added_token_tables(std::size_t vocabulary_size, const TokenizerOptions& options);
+    // Records every vocabulary entry whose bytes BPE merges do not reproduce, so that a word equal
+    // to an entry encodes as that entry. Requires the decode and BPE tables.
+    void build_merge_exceptions();
+
     [[nodiscard]] std::optional<std::pair<std::size_t, int>>
     find_leftmost_added(std::string_view text, std::size_t pos,
                         std::span<const ByteSpan> literal_spans) const;
@@ -143,10 +168,11 @@ private:
     bool has_bpe_merges_ = true;
     // tokenizer.json `normalizer`: null applies no normalization, NFC applies NFC.
     bool nfc_normalize_                                = true;
+    PreTokenizer pre_tokenizer_                        = PreTokenizer::Qwen2;
     LiteralSpanTokenization literal_span_tokenization_ = LiteralSpanTokenization::Contiguous;
-    // With `model.ignore_merges`, a pretokenized word that is a vocabulary entry encodes as that
-    // entry. Only the entries whose bytes BPE merges do not reproduce are stored, keyed by their
-    // bytes; every other entry encodes identically through merges.
+    // With `model.ignore_merges`, and always for Tekken, a pretokenized word that is a vocabulary
+    // entry encodes as that entry. Only the entries whose bytes BPE merges do not reproduce are
+    // stored, keyed by their bytes; every other entry encodes identically through merges.
     std::unordered_map<std::string, int, TransparentStringHash, std::equal_to<>>
         merge_exception_ids_;
     std::vector<AddedToken> added_tokens_;

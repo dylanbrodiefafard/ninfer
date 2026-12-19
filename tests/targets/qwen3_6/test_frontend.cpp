@@ -27,6 +27,7 @@
 #include <iostream>
 #include <iterator>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1304,6 +1305,116 @@ int test_qwen4_chat_template() {
                                     fi::ByteSpan{.begin = pre + 11, .end = pre + 14}) !=
                               segmented.literal_spans.end(),
                       "Qwen4 assistant text parts were merged or trimmed incorrectly");
+    return failures;
+}
+
+// tests/fixtures/frontend/mistral5_goldens.json holds token IDs from mistral_common 2.0.0rc1's
+// Tekken v15 tokenizer and chat encoder (tools/reference/mistral5_nano/frontend_goldens.py). The
+// tokenizer must reproduce them exactly from the checkpoint's tekken.json, in the directory
+// NINFER_MISTRAL5_FRONTEND_DIR names.
+int test_mistral5_frontend_goldens() {
+    const char* dir = std::getenv("NINFER_MISTRAL5_FRONTEND_DIR");
+    if (dir == nullptr || dir[0] == '\0') {
+        std::cout << "SKIP test_mistral5_frontend_goldens: NINFER_MISTRAL5_FRONTEND_DIR is unset\n";
+        return 0;
+    }
+    const std::string tekken = read_file((std::string(dir) + "/tekken.json").c_str());
+    const fi::Tokenizer tokenizer(fi::TekkenResources{.tekken_json = tekken});
+    const auto goldens = nlohmann::ordered_json::parse(
+        read_file(NINFER_SOURCE_DIR "/tests/fixtures/frontend/mistral5_goldens.json"));
+
+    int failures = 0;
+    for (const auto& golden : goldens.at("texts")) {
+        const std::string text = golden.at("text").get<std::string>();
+        const auto expected    = golden.at("ids").get<std::vector<int>>();
+        const auto actual = tokenizer.encode(text, fi::EncodeOptions{.parse_added_tokens = false});
+        if (actual != expected) {
+            std::cerr << "Mistral 5 text golden " << golden.at("name").get<std::string>()
+                      << " differs (expected " << expected.size() << " IDs, got " << actual.size()
+                      << ")\n";
+            ++failures;
+        }
+        failures += check(tokenizer.decode(actual) == text,
+                          "Mistral 5 tokenizer does not decode its encoding to the input");
+    }
+    failures += check(tokenizer.has_exact_token_domain(262144),
+                      "Mistral 5 tokenizer does not expose 262,144 token IDs");
+    failures += check(tokenizer.default_stop_token_ids() == std::vector<int>{2},
+                      "Mistral 5 tokenizer must stop at </s>");
+    failures +=
+        check(tokenizer.encode("[THINK]") == std::vector<int>{34} && tokenizer.is_special_token(34),
+              "Mistral 5 tokenizer must match [THINK] as special ID 34");
+
+    const Frontend frontend = ninfer::targets::qwen3_6::make_frontend(
+        ninfer::targets::qwen3_6::MistralFrontendResources{.tekken_json = tekken});
+    for (const auto& golden : goldens.at("chats")) {
+        ninfer::PromptInput input;
+        for (const auto& item : golden.at("messages")) {
+            ninfer::ChatMessage message;
+            const std::string role = item.at("role").get<std::string>();
+            message.role           = role == "system" ? ninfer::ChatRole::System
+                                     : role == "user" ? ninfer::ChatRole::User
+                                                      : ninfer::ChatRole::Assistant;
+            message.parts.push_back({.text = item.at("content").get<std::string>()});
+            message.reasoning_content = item.value("reasoning", "");
+            input.messages.push_back(std::move(message));
+        }
+        const auto& effort = golden.at("reasoning_effort");
+        if (effort == "low") { input.options.reasoning_effort = ninfer::ReasoningEffort::Low; }
+        if (effort == "max") { input.options.reasoning_effort = ninfer::ReasoningEffort::XHigh; }
+        const auto expected = golden.at("ids").get<std::vector<ninfer::TokenId>>();
+        const auto prompt   = frontend.prepare(input);
+        const auto& data    = FrontendFactory::inspect(prompt);
+        if (data.token_ids != expected) {
+            std::cerr << "Mistral 5 chat golden " << golden.at("name").get<std::string>()
+                      << " differs (expected " << expected.size() << " IDs, got "
+                      << data.token_ids.size() << ")\n";
+            ++failures;
+        }
+        failures += check(!data.starts_in_reasoning && !data.generation_recovery,
+                          "Mistral 5 prompts must start in content without recovery");
+        failures += check(frontend.count_tokens(input) == expected.size(),
+                          "Mistral 5 count_tokens diverged from the golden");
+    }
+
+    // The model opens reasoning with [THINK] (34) and closes it with [/THINK] (35); a repeated
+    // [THINK] is absorbed, framing publishes no text, and answer whitespace after the close is
+    // dropped. A framing transition ends its round.
+    ninfer::PromptInput input;
+    input.messages.push_back({.role = ninfer::ChatRole::User, .parts = {{.text = "Hi"}}});
+    const auto prompt = frontend.prepare(input);
+    auto session = frontend.make_output_session(prompt, {},
+                                                ninfer::OutputOptions{.thinking_token_budget = 64});
+    failures += check(!session.in_reasoning(), "Mistral 5 output must start in content");
+    std::vector<ninfer::TokenId> tokens{34};
+    for (const int id : tokenizer.encode("Let me think.")) { tokens.push_back(id); }
+    tokens.push_back(34);
+    tokens.push_back(35);
+    for (const int id : tokenizer.encode(" Answer.")) { tokens.push_back(id); }
+    tokens.push_back(2);
+    std::string reasoning;
+    std::string content;
+    std::size_t at     = 0;
+    int rounds         = 0;
+    auto finish_reason = ninfer::FinishReason::None;
+    while (finish_reason == ninfer::FinishReason::None && at < tokens.size()) {
+        const auto round    = std::span<const ninfer::TokenId>(tokens).subspan(at);
+        const auto decision = session.preview(round, 100, ninfer::FinishReason::OutputLimit);
+        const auto output   = session.commit_preview();
+        reasoning += channel_text(output, ninfer::OutputChannel::Reasoning);
+        content += channel_text(output, ninfer::OutputChannel::Content);
+        at += decision.accepted_tokens;
+        finish_reason = decision.finish_reason;
+        ++rounds;
+    }
+    failures += check(reasoning == "Let me think." && content == "Answer.",
+                      "Mistral 5 output framing split reasoning and content incorrectly");
+    failures += check(finish_reason == ninfer::FinishReason::StopToken && at == tokens.size(),
+                      "Mistral 5 output did not stop at </s>");
+    failures += check(rounds >= 2, "Mistral 5 reasoning open did not end its round");
+    // As for Qwen, every token generated while reasoning is open counts, the close included.
+    failures += check(session.reasoning_tokens() == tokenizer.encode("Let me think.").size() + 2,
+                      "Mistral 5 reasoning count must cover each token inside reasoning");
     return failures;
 }
 
@@ -3882,7 +3993,7 @@ int test_recovery_prompt_splice(const Frontend& frontend) {
         thinking_toggle_template()
             .render_fragment({chat_message(ninfer::ChatRole::System, "x")}, closed)
             .text;
-    const fi::GenerationFraming framing = thinking_toggle_template().generation_framing();
+    const fi::GenerationFraming framing = thinking_toggle_template().generation_framing().value();
     const std::string tail_text =
         std::string(framing.thinking_close) + fragment + std::string(framing.thinking_prologue);
     auto encode = [&](std::string_view text) {
@@ -4018,8 +4129,8 @@ int test_official_recovery_splice() {
     const auto recovery       = ninfer::targets::qwen3_6::GenerationRecoveryContext::analyze(input);
     const auto prepared       = frontend.prepare(recovery->input());
     const auto& prepared_data = FrontendFactory::inspect(prepared);
-    const auto prologue_ids =
-        tokenizer.encode(reasoning_effort_template().generation_framing().thinking_prologue);
+    const auto prologue_ids   = tokenizer.encode(
+        reasoning_effort_template().generation_framing().value().thinking_prologue);
     int failures = check(recovery && !prologue_ids.empty() &&
                              prepared_data.token_ids.size() >= prologue_ids.size() &&
                              std::equal(prologue_ids.begin(), prologue_ids.end(),
@@ -4153,6 +4264,7 @@ int main() {
     failures += test_flash_next_frontend_resources();
     failures += test_qwen4_chat_template();
     failures += test_qwen4_frontend_goldens();
+    failures += test_mistral5_frontend_goldens();
     failures += test_recovery_fragment(thinking_toggle_template(), false);
     failures += test_recovery_fragment(reasoning_effort_template(), true);
     failures += test_recovery_prompt_splice(frontend);

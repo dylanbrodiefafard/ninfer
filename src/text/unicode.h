@@ -22,4 +22,9 @@ bool is_mark(std::int32_t codepoint) noexcept;
 bool is_number(std::int32_t codepoint) noexcept;
 bool is_whitespace(std::int32_t codepoint) noexcept;
 
+// The case class of a codepoint's general category: Lu and Lt are Upper, Ll is Lower, and Lm and
+// Lo are Uncased letters. Every category outside L is None.
+enum class LetterCase : std::uint8_t { None, Upper, Lower, Uncased };
+[[nodiscard]] LetterCase letter_case(std::int32_t codepoint) noexcept;
+
 } // namespace ninfer::text::unicode_internal

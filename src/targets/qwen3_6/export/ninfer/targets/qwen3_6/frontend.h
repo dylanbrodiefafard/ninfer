@@ -18,6 +18,7 @@ namespace ninfer::targets::qwen3_6 {
 inline constexpr std::size_t kTokenDomain = 248077;
 
 struct FrontendResources;
+struct MistralFrontendResources;
 struct PreparedPromptData;
 class Frontend;
 class FrontendTestAccess;
@@ -198,9 +199,13 @@ private:
     friend class FrontendTestAccess;
     friend class EncodedHistoryPrepare;
     friend Frontend make_frontend(const FrontendResources& resources, bool vision_enabled);
+    friend Frontend make_frontend(const MistralFrontendResources& resources);
 };
 
 [[nodiscard]] Frontend make_frontend(const FrontendResources& resources, bool vision_enabled);
+// The Mistral v15 dialect: Tekken tokenizer, v15 instruct format and `[THINK]` reasoning framing.
+// Text only; it declares no tools, takes no output constraint and has no generation recovery.
+[[nodiscard]] Frontend make_frontend(const MistralFrontendResources& resources);
 
 // Diagnostic only for requests without declared tools. Recognizes complete
 // envelopes but never produces executable calls or guesses argument types.

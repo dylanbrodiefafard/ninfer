@@ -22,6 +22,11 @@ Requirements: the Mistral-format checkpoint `mistralai/NemoChonk-Nano-95B-A7B-Pr
   reports KL(llama || reference), top-1 agreement and both perplexities over the scored positions.
 - `encode_prompt.py`: encodes a user message as a chat prompt, or documents as plain text after
   BOS, with mistral_common.
+- `frontend_goldens.py`: writes `tests/fixtures/frontend/mistral5_goldens.json`, mistral_common's
+  token IDs for pre-tokenizer texts and v15 chat prompts, which the frontend test reproduces with
+  `NINFER_MISTRAL5_FRONTEND_DIR` naming the directory that holds `tekken.json`
+  (`python3.11 -m tools.reference.mistral5_nano.frontend_goldens --checkpoint $MODEL --out
+  tests/fixtures/frontend/mistral5_goldens.json`).
 - `llama_greedy.cpp`: greedy continuation of a token prompt with llama.cpp.
 - `acceptance.py`: on prompt and greedy-continuation pairs, the reference's greedy agreement with
   the continuation and the MTP drafter's teacher-forced acceptance, for both MTP shortcut inputs

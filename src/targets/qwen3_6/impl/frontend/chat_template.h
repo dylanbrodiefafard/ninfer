@@ -116,6 +116,10 @@ enum class ChatTemplateSemantics : std::uint8_t {
     // Qwen4-35B-A3B's checkpoint encoder (`Qwen4ChatEncoder` in encoding_qwen4.py): a reasoning
     // effort system turn, tight think blocks, a native tool role, and per-segment tokenization.
     Qwen4,
+    // Mistral 5 Nano's Tekken v15 instruct format (mistral_common's InstructTokenizerV15): control
+    // tokens around system, user and assistant turns, a `[MODEL_SETTINGS]` reasoning effort before
+    // the first user turn, and per-chunk tokenization. It has no Jinja source.
+    MistralV15,
 };
 
 // A template's exact assistant generation prologues and the turn closures that complete each one
@@ -131,16 +135,18 @@ struct GenerationFraming {
 class CompiledChatTemplate {
 public:
     [[nodiscard]] static CompiledChatTemplate resolve(std::string_view source);
+    [[nodiscard]] static CompiledChatTemplate mistral_v15() noexcept;
 
     [[nodiscard]] PromptCapabilities capabilities() const noexcept;
-    [[nodiscard]] GenerationFraming generation_framing() const noexcept;
+    // Null for MistralV15, whose generation has no assistant prologue to splice recovery after.
+    [[nodiscard]] std::optional<GenerationFraming> generation_framing() const noexcept;
     // How the tokenizer must treat RenderedChat literal spans to reproduce the template's tokens.
     [[nodiscard]] LiteralSpanTokenization literal_span_tokenization() const noexcept;
     [[nodiscard]] RenderedChat render(const std::vector<ChatMessage>& messages,
                                       const ChatRenderOptions& options = {}) const;
     // Per-message turns only: no tools preamble, no reasoning-instruction block,
     // and no generation prompt. Assistants are rendered as a suffix after the
-    // conversation's last user query.
+    // conversation's last user query. MistralV15 has none (logic_error).
     [[nodiscard]] RenderedFragment render_fragment(const std::vector<ChatMessage>& messages,
                                                    const ChatRenderOptions& options = {}) const;
 

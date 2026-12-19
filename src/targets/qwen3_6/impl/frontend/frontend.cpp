@@ -39,7 +39,10 @@ using Clock  = std::chrono::steady_clock;
 namespace fi = frontend_internal;
 
 constexpr std::string_view kThinkClose = "</think>";
-// Reasoning and tool framing that output sessions parse from decoded text. Qwen4's tokenizer
+// The Mistral v15 reasoning framing: special tokens that frame reasoning by their IDs alone.
+constexpr std::string_view kMistralThinkOpen  = "[THINK]";
+constexpr std::string_view kMistralThinkClose = "[/THINK]";
+// Reasoning and tool framing that Qwen output sessions parse from decoded text. Qwen4's tokenizer
 // marks these added tokens special, so they decode as text regardless of that flag.
 constexpr std::array<std::string_view, 4> kVisibleFramingTokens = {"<think>", "</think>",
                                                                    "<tool_call>", "</tool_call>"};
@@ -334,7 +337,7 @@ bool enables_tool_output(const PromptInput& input) {
 }
 
 std::unique_ptr<PreparedPromptData> make_text_prompt_data(fi::EncodedChat encoded,
-                                                          const PromptOptions& options,
+                                                          bool starts_in_reasoning,
                                                           bool tool_output_enabled,
                                                           Clock::time_point start) {
     auto prepared              = std::make_unique<PreparedPromptData>();
@@ -346,7 +349,7 @@ std::unique_ptr<PreparedPromptData> make_text_prompt_data(fi::EncodedChat encode
     assign_text_positions(result);
     (void)checked_token_count(result.token_ids.size());
     result.identity.reusable   = true;
-    result.starts_in_reasoning = options.add_generation_prompt && options.enable_thinking;
+    result.starts_in_reasoning = starts_in_reasoning;
     result.tool_output_enabled = tool_output_enabled;
     result.prepare.seconds     = std::chrono::duration<double>(Clock::now() - start).count();
     return prepared;
@@ -524,6 +527,10 @@ std::size_t longest_suffix_prefix(std::string_view text, std::string_view marker
 struct DecoderState {
     std::string utf8_pending;
     std::string think_marker_pending;
+    // Qwen: decoded text `</think>` closes reasoning, whether the dedicated token or ordinary
+    // byte-level tokens spell it. Mistral: only the dedicated `[/THINK]` token does, so reasoning
+    // text is never held as a possible marker prefix.
+    bool textual_reasoning_close = true;
     std::array<std::string, 2> stop_pending;
     bool in_reasoning               = false;
     bool constrained_content        = false;
@@ -753,12 +760,25 @@ void feed_content(DecoderState& state, std::string text, const StopPolicy& polic
                  best_match);
 }
 
+// Ends the reasoning channel at a reasoning close; leading answer whitespace is dropped unless a
+// grammar constrains the content.
+void leave_reasoning(DecoderState& state, PublishedOutput& emitted) {
+    close_channel(state, OutputChannel::Reasoning, emitted);
+    state.in_reasoning          = false;
+    state.strip_content_leading = !state.constrained_content;
+}
+
 void feed_decoded_text(DecoderState& state, std::string_view text, const StopPolicy& policy,
                        PublishedOutput& emitted, std::uint32_t committed_tokens,
                        StopMatch* best_match, bool tool_output_enabled) {
     if (!state.in_reasoning) {
         feed_content(state, std::string(text), policy, emitted, committed_tokens, best_match,
                      tool_output_enabled);
+        return;
+    }
+    if (!state.textual_reasoning_close) {
+        feed_channel(state, OutputChannel::Reasoning, text, policy, emitted, committed_tokens,
+                     best_match);
         return;
     }
 
@@ -768,11 +788,9 @@ void feed_decoded_text(DecoderState& state, std::string_view text, const StopPol
         feed_channel(state, OutputChannel::Reasoning,
                      std::string_view(state.think_marker_pending).substr(0, marker), policy,
                      emitted, committed_tokens, best_match);
-        close_channel(state, OutputChannel::Reasoning, emitted);
         std::string content = state.think_marker_pending.substr(marker + kThinkClose.size());
         state.think_marker_pending.clear();
-        state.in_reasoning          = false;
-        state.strip_content_leading = !state.constrained_content;
+        leave_reasoning(state, emitted);
         feed_content(state, std::move(content), policy, emitted, committed_tokens, best_match,
                      tool_output_enabled);
         return;
@@ -814,6 +832,16 @@ void flush_reasoning_fragments(DecoderState& state, const StopPolicy& policy,
     state.reasoning_marker_tokens = 0;
 }
 
+// A Mistral `[THINK]` must not complete an unfinished UTF-8 sequence of the content before it.
+void flush_content_fragment(DecoderState& state, const StopPolicy& policy, PublishedOutput& emitted,
+                            std::uint32_t committed_tokens, StopMatch* match,
+                            bool tool_output_enabled) {
+    if (state.utf8_pending.empty()) { return; }
+    state.utf8_pending.clear();
+    feed_decoded_text(state, kUtf8Replacement, policy, emitted, committed_tokens, match,
+                      tool_output_enabled);
+}
+
 void charge_reasoning_token(DecoderState& state, std::string_view bytes, bool canonical_close,
                             bool stop_token) {
     auto& limit = state.reasoning_limit;
@@ -821,6 +849,7 @@ void charge_reasoning_token(DecoderState& state, std::string_view bytes, bool ca
         return;
     }
     ++limit.used_tokens;
+    if (!state.textual_reasoning_close) { return; }
     const std::string candidate = state.think_marker_pending + std::string(bytes);
     if (state.utf8_pending.empty() && !candidate.empty() && kThinkClose.starts_with(candidate)) {
         ++state.reasoning_marker_tokens;
@@ -888,10 +917,73 @@ public:
             throw std::invalid_argument("tokenizer must encode the reasoning close as one token");
         }
         reasoning_end_token = closing.front();
+        record_default_stops();
+    }
+
+    // Mistral v15: Tekken tokenizer, the v15 instruct format, and `[THINK]`/`[/THINK]` framing by
+    // special-token ID. It has no Vision.
+    explicit Impl(const MistralFrontendResources& resources)
+        : chat_template(fi::CompiledChatTemplate::mistral_v15()),
+          tokenizer(std::make_shared<const fi::Tokenizer>(
+              fi::TekkenResources{.tekken_json = resources.tekken_json},
+              fi::TokenizerOptions{.literal_spans = chat_template.literal_span_tokenization()})),
+          token_grammar(tokenizer), vision_enabled(false) {
+        const auto special = [&](std::string_view text) {
+            const std::vector<int> ids = tokenizer->encode(text);
+            if (ids.size() != 1 || !tokenizer->is_special_token(ids.front())) {
+                throw std::invalid_argument("tekken.json does not define " + std::string(text) +
+                                            " as a special token");
+            }
+            return static_cast<TokenId>(ids.front());
+        };
+        reasoning_open_token = special(kMistralThinkOpen);
+        reasoning_end_token  = special(kMistralThinkClose);
+        record_default_stops();
+    }
+
+    // Whether a text prompt's generation starts inside reasoning: a Qwen thinking generation
+    // prompt opens it; Mistral output opens it with `[THINK]`.
+    [[nodiscard]] bool starts_in_reasoning(const PromptOptions& options) const noexcept {
+        return reasoning_open_token < 0 && options.add_generation_prompt && options.enable_thinking;
+    }
+
+    // The prepared prompt's token grammar. The Mistral format declares no tools and takes no
+    // output constraint.
+    [[nodiscard]] std::shared_ptr<const TokenGrammarData>
+    compile_grammar(const PromptOptions& options) const {
+        if (reasoning_open_token >= 0) {
+            if (!options.tool_jsons.empty()) {
+                throw std::invalid_argument("the Mistral v15 prompt format does not support tools");
+            }
+            if (options.output_constraint) {
+                throw RequestError(RequestErrorKind::InvalidOutputConstraint,
+                                   "the Mistral v15 prompt format takes no output constraint");
+            }
+            return nullptr;
+        }
+        if (options.output_constraint && !options.add_generation_prompt) {
+            throw RequestError(RequestErrorKind::InvalidOutputConstraint,
+                               "output constraints require a generation prompt");
+        }
+        return options.add_generation_prompt
+                   ? token_grammar.compile(options.tool_jsons, options.enable_thinking,
+                                           options.output_constraint)
+                   : nullptr;
+    }
+
+    // Clean retries splice feedback after the abandoned turn's native generation prologue; a
+    // format without one has no recovery context.
+    [[nodiscard]] std::shared_ptr<const GenerationRecoveryContext>
+    recovery_context(const PromptInput& input) const {
+        return chat_template.generation_framing() ? GenerationRecoveryContext::analyze(input)
+                                                  : nullptr;
+    }
+
+    void record_default_stops() {
         for (const int token : tokenizer->default_stop_token_ids()) {
             if (!tokenizer->is_valid_token(token)) {
                 throw std::invalid_argument(
-                    "generation_config.json contains a stop token outside the vocabulary");
+                    "the tokenizer's default stop token is outside the vocabulary");
             }
             defaults.token_ids.push_back(token);
         }
@@ -903,7 +995,10 @@ public:
     fi::ProcessorOptions processor;
     StopPolicy defaults;
     TokenId reasoning_end_token = -1;
-    bool vision_enabled         = true;
+    // The Mistral `[THINK]` token that opens reasoning from content; -1 for Qwen, whose prompt
+    // opens reasoning.
+    TokenId reasoning_open_token = -1;
+    bool vision_enabled          = true;
 };
 
 class OutputSession::Impl {
@@ -994,14 +1089,16 @@ public:
 
     Impl(std::shared_ptr<const fi::Tokenizer> tokenizer_, StopPolicy policy_, OutputOptions output,
          bool starts_in_reasoning, bool tool_output_enabled_, TokenId reasoning_end_token_,
-         std::span<const TokenId> model_stop_tokens_,
+         TokenId reasoning_open_token_, std::span<const TokenId> model_stop_tokens_,
          std::shared_ptr<const TokenGrammarData> grammar,
          std::shared_ptr<const GenerationRecoveryContext> recovery, bool generation_recovery)
         : tokenizer(std::move(tokenizer_)), policy(std::move(policy_)),
           model_stop_tokens(model_stop_tokens_.begin(), model_stop_tokens_.end()),
           preserve_special(output.raw || output.preserve_special_tokens),
           preserve_model_stops(output.raw || output.preserve_special_tokens), raw(output.raw),
-          tool_output_enabled(tool_output_enabled_), reasoning_end_token(reasoning_end_token_) {
+          tool_output_enabled(tool_output_enabled_), reasoning_end_token(reasoning_end_token_),
+          reasoning_open_token(reasoning_open_token_) {
+        state.textual_reasoning_close       = reasoning_open_token < 0;
         state.reasoning_limit.budget_tokens = output.thinking_token_budget.value_or(0);
         state.in_reasoning                  = starts_in_reasoning && !output.raw;
         state.require_initial_content = !output.raw && (state.in_reasoning || tool_output_enabled);
@@ -1027,11 +1124,14 @@ public:
     std::shared_ptr<const fi::Tokenizer> tokenizer;
     StopPolicy policy;
     std::vector<TokenId> model_stop_tokens;
-    bool preserve_special                      = false;
-    bool preserve_model_stops                  = false;
-    bool raw                                   = false;
-    bool tool_output_enabled                   = false;
-    TokenId reasoning_end_token                = -1;
+    bool preserve_special       = false;
+    bool preserve_model_stops   = false;
+    bool raw                    = false;
+    bool tool_output_enabled    = false;
+    TokenId reasoning_end_token = -1;
+    // See Frontend::Impl::reasoning_open_token. With it, both reasoning framing tokens act by ID
+    // and publish no text.
+    TokenId reasoning_open_token               = -1;
     runtime::ReasoningLimitAction limit_action = runtime::ReasoningLimitAction::Close;
     DecoderState state;
     DecoderState preview_state;
@@ -1244,8 +1344,16 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
             // Never merge post-repair prose/tools with the replay being discarded.
             return complete(count, FinishReason::None);
         }
-        const std::string_view bytes = impl_->tokenizer->decode_token_bytes(
-            token, !impl_->preserve_special || (model_stop && !impl_->preserve_model_stops));
+        // Mistral framing tokens open or close reasoning by ID and publish nothing; a repeated
+        // `[THINK]` or a stray `[/THINK]` is absorbed. Raw output interprets no framing.
+        const bool id_framing =
+            impl_->reasoning_open_token >= 0 && !impl_->raw &&
+            (token == impl_->reasoning_open_token || token == impl_->reasoning_end_token);
+        const std::string_view bytes =
+            id_framing ? std::string_view{}
+                       : impl_->tokenizer->decode_token_bytes(
+                             token, !impl_->preserve_special ||
+                                        (model_stop && !impl_->preserve_model_stops));
         const bool was_reasoning      = impl_->preview_state.in_reasoning;
         const bool was_end_suppressed = suppress_reasoning_end(impl_->preview_state, impl_->raw,
                                                                impl_->grammar_data != nullptr);
@@ -1264,10 +1372,21 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
             flush_reasoning_fragments(impl_->preview_state, impl_->policy, impl_->preview_output,
                                       count, &match, impl_->tool_output_enabled);
         }
-        charge_reasoning_token(impl_->preview_state, bytes, token == impl_->reasoning_end_token,
-                               stop_token);
-        feed_token_bytes(impl_->preview_state, bytes, impl_->policy, impl_->preview_output, count,
-                         &match, impl_->tool_output_enabled);
+        charge_reasoning_token(impl_->preview_state, bytes,
+                               token == impl_->reasoning_end_token || id_framing, stop_token);
+        if (!id_framing) {
+            feed_token_bytes(impl_->preview_state, bytes, impl_->policy, impl_->preview_output,
+                             count, &match, impl_->tool_output_enabled);
+        } else if (token == impl_->reasoning_open_token && !was_reasoning) {
+            flush_content_fragment(impl_->preview_state, impl_->policy, impl_->preview_output,
+                                   count, &match, impl_->tool_output_enabled);
+            close_channel(impl_->preview_state, OutputChannel::Content, impl_->preview_output);
+            impl_->preview_state.in_reasoning = true;
+        } else if (token == impl_->reasoning_end_token && was_reasoning) {
+            flush_reasoning_fragments(impl_->preview_state, impl_->policy, impl_->preview_output,
+                                      count, &match, impl_->tool_output_enabled);
+            leave_reasoning(impl_->preview_state, impl_->preview_output);
+        }
         // A budget replacement needs semantic answer evidence, not diagnostic EOS bytes.
         if (model_stop && stop_token && impl_->preview_state.reasoning_limit.budget_tokens != 0) {
             impl_->preview_state.has_non_whitespace_content = had_content;
@@ -1548,6 +1667,9 @@ bool OutputSession::reasoning_cycle_exclusion_allowed(TokenId token) const {
         impl_->model_stop_tokens.end()) {
         return false;
     }
+    if (!impl_->state.textual_reasoning_close) {
+        return token != impl_->reasoning_end_token && token != impl_->reasoning_open_token;
+    }
     const auto candidate = impl_->state.think_marker_pending +
                            std::string(impl_->tokenizer->decode_token_bytes(token));
     return candidate.find(kThinkClose) == std::string::npos &&
@@ -1763,6 +1885,10 @@ Frontend make_frontend(const FrontendResources& resources, bool vision_enabled) 
     return Frontend(std::make_shared<const Frontend::Impl>(resources, true, vision_enabled));
 }
 
+Frontend make_frontend(const MistralFrontendResources& resources) {
+    return Frontend(std::make_shared<const Frontend::Impl>(resources));
+}
+
 Frontend FrontendTestAccess::create_component(const FrontendResources& resources,
                                               bool vision_enabled) {
     return Frontend(std::make_shared<const Frontend::Impl>(resources, false, vision_enabled));
@@ -1787,17 +1913,9 @@ PreparedPrompt Frontend::prepare(PromptInput input) const {
     const auto start               = Clock::now();
     const PromptOptions& options   = input.options;
     const bool tool_output_enabled = !options.output_constraint && enables_tool_output(input);
-    const auto grammar =
-        options.add_generation_prompt
-            ? impl_->token_grammar.compile(options.tool_jsons, options.enable_thinking,
-                                           options.output_constraint)
-            : nullptr;
-    if (options.output_constraint && !options.add_generation_prompt) {
-        throw RequestError(RequestErrorKind::InvalidOutputConstraint,
-                           "output constraints require a generation prompt");
-    }
-    const auto recovery = GenerationRecoveryContext::analyze(input);
-    const auto finish   = [&](std::unique_ptr<PreparedPromptData> data) {
+    const auto grammar             = impl_->compile_grammar(options);
+    const auto recovery            = impl_->recovery_context(input);
+    const auto finish              = [&](std::unique_ptr<PreparedPromptData> data) {
         data->token_grammar       = grammar;
         data->generation_recovery = recovery;
         return PreparedPrompt(std::move(data));
@@ -1822,7 +1940,8 @@ PreparedPrompt Frontend::prepare(PromptInput input) const {
     const fi::RenderedChat rendered =
         impl_->chat_template.render(messages, render_options(options));
     fi::EncodedChat encoded = fi::encode_rendered_chat(*impl_->tokenizer, rendered);
-    return finish(make_text_prompt_data(std::move(encoded), options, tool_output_enabled, start));
+    return finish(make_text_prompt_data(std::move(encoded), impl_->starts_in_reasoning(options),
+                                        tool_output_enabled, start));
 }
 
 std::uint32_t Frontend::count_tokens(PromptInput input) const {
@@ -1931,7 +2050,11 @@ std::uint32_t Frontend::recovery_prompt_token_bound(const PreparedPrompt& prompt
     if (maximum_attempts == 0) { return original; }
     std::array<std::vector<TokenId>, 2> prologues;
     std::array<std::size_t, 2> closes{};
-    const fi::GenerationFraming framing = impl_->chat_template.generation_framing();
+    const auto native_framing = impl_->chat_template.generation_framing();
+    if (!native_framing) {
+        throw std::invalid_argument("the prompt format has no recovery envelope");
+    }
+    const fi::GenerationFraming& framing = *native_framing;
     const std::array prologue_text{framing.thinking_prologue, framing.content_prologue};
     const std::array close_text{framing.thinking_close, framing.content_close};
     for (std::size_t phase = 0; phase != 2; ++phase) {
@@ -1989,7 +2112,9 @@ std::optional<PreparedPrompt> Frontend::splice_recovery_prompt(
     std::shared_ptr<const GenerationRecoveryContext> recovery, bool enable_thinking) const {
     if (impl_ == nullptr || prefix.empty() || insert.empty()) { return std::nullopt; }
     try {
-        const fi::GenerationFraming framing = impl_->chat_template.generation_framing();
+        const auto native_framing = impl_->chat_template.generation_framing();
+        if (!native_framing) { return std::nullopt; }
+        const fi::GenerationFraming& framing = *native_framing;
         std::string thinking_decoded;
         std::string content_decoded;
         const auto thinking_ids =
@@ -2059,9 +2184,9 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                             const OutputSession* recovery_source,
                                             runtime::ReasoningLimitAction action) const {
     if (prompt.data_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
-    if (output.thinking_token_budget &&
-        (*output.thinking_token_budget == 0 || output.raw ||
-         (!prompt.data_->starts_in_reasoning && !recovery_source))) {
+    if (output.thinking_token_budget && (*output.thinking_token_budget == 0 || output.raw ||
+                                         (!prompt.data_->starts_in_reasoning &&
+                                          impl_->reasoning_open_token < 0 && !recovery_source))) {
         throw std::invalid_argument(
             "thinking_token_budget requires positive budget and thinking output");
     }
@@ -2069,8 +2194,9 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
     if (output.raw) { policy.publish_stop_token = true; }
     auto session                = OutputSession(std::make_unique<OutputSession::Impl>(
         impl_->tokenizer, std::move(policy), output, prompt.data_->starts_in_reasoning,
-        prompt.data_->tool_output_enabled, impl_->reasoning_end_token, impl_->defaults.token_ids,
-        prompt.data_->token_grammar, prompt.data_->generation_recovery, generation_recovery));
+        prompt.data_->tool_output_enabled, impl_->reasoning_end_token, impl_->reasoning_open_token,
+        impl_->defaults.token_ids, prompt.data_->token_grammar, prompt.data_->generation_recovery,
+        generation_recovery));
     session.impl_->limit_action = action;
     if (recovery_source && recovery_source->impl_) {
         session.impl_->state.reasoning_limit = recovery_source->impl_->state.reasoning_limit;
@@ -2105,17 +2231,9 @@ PreparedPrompt EncodedHistoryPrepare::prepare(const Frontend& frontend, PromptIn
     const auto start               = Clock::now();
     const PromptOptions& options   = input.options;
     const bool tool_output_enabled = !options.output_constraint && enables_tool_output(input);
-    const auto grammar =
-        options.add_generation_prompt
-            ? frontend.impl_->token_grammar.compile(options.tool_jsons, options.enable_thinking,
-                                                    options.output_constraint)
-            : nullptr;
-    if (options.output_constraint && !options.add_generation_prompt) {
-        throw RequestError(RequestErrorKind::InvalidOutputConstraint,
-                           "output constraints require a generation prompt");
-    }
-    const auto recovery = GenerationRecoveryContext::analyze(input);
-    const auto finish   = [&](std::unique_ptr<PreparedPromptData> data) {
+    const auto grammar             = frontend.impl_->compile_grammar(options);
+    const auto recovery            = frontend.impl_->recovery_context(input);
+    const auto finish              = [&](std::unique_ptr<PreparedPromptData> data) {
         data->token_grammar       = grammar;
         data->generation_recovery = recovery;
         return PreparedPrompt(std::move(data));
@@ -2142,7 +2260,9 @@ PreparedPrompt EncodedHistoryPrepare::prepare(const Frontend& frontend, PromptIn
     }
     fi::EncodedChat encoded = fi::encode_chat_with_cache(
         *frontend.impl_->tokenizer, frontend.impl_->chat_template, messages, rendering, cache);
-    return finish(make_text_prompt_data(std::move(encoded), options, tool_output_enabled, start));
+    return finish(make_text_prompt_data(std::move(encoded),
+                                        frontend.impl_->starts_in_reasoning(options),
+                                        tool_output_enabled, start));
 }
 
 std::uint32_t EncodedHistoryPrepare::count_tokens(const Frontend& frontend, PromptInput input,

@@ -344,6 +344,28 @@ A third family would copy the adapter, and a second frontend would have to fork 
 3. Mistral dialect: Tekken `v15` tokenizer (special ids, then BPE ranks, its pre-tokenizer
    pattern), the prompt layout with `[MODEL_SETTINGS]` reasoning effort, and `[THINK]` framing;
    goldens from `mistral_common`. Tool calls (`[TOOL_CALLS]...[ARGS]`) follow in S9.
+
+   Steps 2 and 3 done together (2026-12-19). The dialect is chosen by the resources the frontend
+   is built from: `make_frontend(MistralFrontendResources)` (the artifact's `frontend/tekken.json`)
+   builds a Tekken `Tokenizer` (`TekkenResources`, the `TekkenV15` pre-tokenizer, pairs derived
+   from the ranks, whole-word rank lookup as tiktoken does), the `MistralV15` renderer, and output
+   sessions that start in content and frame reasoning by the `[THINK]`/`[/THINK]` token IDs alone,
+   so ordinary text never forms a marker. The executor needed no change: it already speaks only
+   `PreparedPrompt`/`OutputSession`. Decisions:
+   - Reasoning effort maps like Qwen4's: `Low` renders `low`, none renders the format default
+     `high`, `XHigh` renders `max`, `Medium` is rejected; reasoning cannot be disabled. Serving's
+     OpenAI `high`/`max` names are mapped in step 5.
+   - History always carries its reasoning (the reference normalizer never strips it), so the
+     replay checkpoint is the prompt frontier and `preserve_thinking` has no effect.
+   - Tools and output constraints are rejected until S9; generation recovery (clean retries) is
+     off, since the format has no assistant prologue to splice feedback after.
+   - The shared frontend stays in `targets/qwen3_6`; moving it to a neutral module is a pure
+     rename, left to step 5's ownership update.
+
+   Checks: `mistral5_goldens.json` (13 texts, 9 chats from
+   `tools/reference/mistral5_nano/frontend_goldens.py`) reproduce token for token, and a one-off
+   3,000-string randomized mixed-script comparison against `mistral_common` matched; the fast
+   suite and the Qwen4-35B bind and Engine tests pass.
 4. `mistral5` Program and State over the lift's Program contract: one shared `PagedKVPool` with
    the DSA planes, per-lane GDP recurrent and convolution slots and tail logits as the
    continuation image, lane-batched decode (the DSA and GDP Ops are already lane-batched),

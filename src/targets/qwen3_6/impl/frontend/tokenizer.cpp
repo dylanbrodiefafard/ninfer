@@ -676,6 +676,143 @@ void for_each_qwen_word(std::string_view text, Emit&& emit) {
     }
 }
 
+// Tekken v15's `config.pattern`, which tekken_json must carry verbatim; for_each_tekken_word
+// implements exactly this expression.
+constexpr std::string_view kTekkenV15Pattern =
+    R"([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|)"
+    R"([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|)"
+    R"(\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|)"
+    R"(\s*[\r\n]+|\s+(?!\S)|\s+)";
+
+// Character classes of the Tekken pattern, one bit each. kUpperSet is [\p{Lu}\p{Lt}\p{Lm}\p{Lo}
+// \p{M}] and kLowerSet is [\p{Ll}\p{Lm}\p{Lo}\p{M}]; marks are in both but are not letters.
+enum TekkenClass : std::uint8_t {
+    kTekkenLetter   = 1U << 0U,
+    kTekkenUpperSet = 1U << 1U,
+    kTekkenLowerSet = 1U << 2U,
+    kTekkenNumber   = 1U << 3U,
+    kTekkenSpace    = 1U << 4U,
+    kTekkenNewline  = 1U << 5U,
+};
+
+std::uint8_t tekken_class(std::int32_t codepoint) noexcept {
+    std::uint8_t bits = 0;
+    switch (uni::letter_case(codepoint)) {
+    case uni::LetterCase::Upper:
+        bits = kTekkenLetter | kTekkenUpperSet;
+        break;
+    case uni::LetterCase::Lower:
+        bits = kTekkenLetter | kTekkenLowerSet;
+        break;
+    case uni::LetterCase::Uncased:
+        bits = kTekkenLetter | kTekkenUpperSet | kTekkenLowerSet;
+        break;
+    case uni::LetterCase::None:
+        if (uni::is_mark(codepoint)) { bits = kTekkenUpperSet | kTekkenLowerSet; }
+        break;
+    }
+    if (uni::is_number(codepoint)) { bits |= kTekkenNumber; }
+    // tiktoken's regex engine takes \s as the Unicode White_Space property, which adds U+0085 to
+    // the separators and ASCII whitespace that is_whitespace covers.
+    if (uni::is_whitespace(codepoint) || codepoint == 0x85) { bits |= kTekkenSpace; }
+    if (is_newline(codepoint)) { bits |= kTekkenNewline; }
+    return bits;
+}
+
+// Splits text as Tekken's regex does: at each position the first alternative that matches, with
+// the backtracking a greedy regex engine applies. Every codepoint starts a match of some
+// alternative, so the words partition the text.
+template <class Emit>
+void for_each_tekken_word(std::string_view text, Emit&& emit) {
+    const std::vector<uni::CodepointSpan> spans =
+        uni::utf8_codepoints(text, "Tokenizer::encode input");
+    const std::size_t n = spans.size();
+    std::vector<std::uint8_t> classes(n);
+    for (std::size_t i = 0; i < n; ++i) { classes[i] = tekken_class(spans[i].value); }
+
+    const auto run_with = [&](std::size_t i, std::uint8_t mask) {
+        while (i < n && (classes[i] & mask) != 0) { ++i; }
+        return i;
+    };
+    const auto run_without = [&](std::size_t i, std::uint8_t mask) {
+        while (i < n && (classes[i] & mask) == 0) { ++i; }
+        return i;
+    };
+    // [^\r\n\p{L}\p{N}], the optional prefix of the two letter alternatives.
+    const auto letter_prefix = [&](std::size_t i) {
+        return (classes[i] & (kTekkenNewline | kTekkenLetter | kTekkenNumber)) == 0;
+    };
+    // [Upper]*[Lower]+ from `begin`. The greedy upper run gives characters back until one can
+    // start the lower run, which then extends greedily.
+    const auto upper_then_lower = [&](std::size_t begin) -> std::optional<std::size_t> {
+        const std::size_t upper_end = run_with(begin, kTekkenUpperSet);
+        if (upper_end < n && (classes[upper_end] & kTekkenLowerSet) != 0) {
+            return run_with(upper_end, kTekkenLowerSet);
+        }
+        for (std::size_t split = upper_end; split > begin; --split) {
+            if ((classes[split - 1] & kTekkenLowerSet) != 0) {
+                return run_with(split - 1, kTekkenLowerSet);
+            }
+        }
+        return std::nullopt;
+    };
+    // [Upper]+[Lower]* from `begin`.
+    const auto upper_then_any_lower = [&](std::size_t begin) -> std::optional<std::size_t> {
+        const std::size_t upper_end = run_with(begin, kTekkenUpperSet);
+        if (upper_end == begin) { return std::nullopt; }
+        return run_with(upper_end, kTekkenLowerSet);
+    };
+    const auto letter_alternative = [&](std::size_t i, const auto& body) {
+        if (letter_prefix(i)) {
+            if (const auto end = body(i + 1)) { return end; }
+        }
+        return body(i);
+    };
+
+    const auto match_end = [&](std::size_t i) -> std::size_t {
+        if (const auto end = letter_alternative(i, upper_then_lower)) { return *end; }
+        if (const auto end = letter_alternative(i, upper_then_any_lower)) { return *end; }
+        if ((classes[i] & kTekkenNumber) != 0) {
+            // \p{N}{1,3} followed by a multiple of three digits: the first group holds the
+            // run's remainder modulo three, so later groups align to its end. \p{N}{1,2} can
+            // therefore never match.
+            const std::size_t digits = run_with(i, kTekkenNumber) - i;
+            return i + (digits % 3 != 0 ? digits % 3 : 3);
+        }
+        // ` ?[^\s\p{L}\p{N}]+[\r\n/]*`.
+        constexpr std::uint8_t kSymbolExcluded = kTekkenSpace | kTekkenLetter | kTekkenNumber;
+        std::size_t symbols                    = i;
+        if (spans[i].value == ' ' && i + 1 < n && (classes[i + 1] & kSymbolExcluded) == 0) {
+            symbols = i + 1;
+        }
+        if ((classes[symbols] & kSymbolExcluded) == 0) {
+            std::size_t end = run_without(symbols, kSymbolExcluded);
+            while (end < n && (is_newline(spans[end].value) || spans[end].value == '/')) { ++end; }
+            return end;
+        }
+        // Whitespace. `\s*[\r\n]+` ends after the run's last newline; `\s+(?!\S)` leaves the
+        // run's last character to prefix the following word; `\s+` takes a lone space.
+        const std::size_t space_end = run_with(i, kTekkenSpace);
+        if (space_end > i) {
+            for (std::size_t end = space_end; end > i; --end) {
+                if ((classes[end - 1] & kTekkenNewline) != 0) { return end; }
+            }
+            if (space_end == n || space_end - 1 == i) { return space_end; }
+            return space_end - 1;
+        }
+        // Unreachable: a codepoint that is neither letter, mark, number nor whitespace is a
+        // symbol. One codepoint keeps the split total if the class tables ever disagree.
+        return i + 1;
+    };
+
+    for (std::size_t i = 0; i < n;) {
+        const std::size_t end = match_end(i);
+        const std::size_t to  = end < n ? spans[end].offset : text.size();
+        emit(text.substr(spans[i].offset, to - spans[i].offset));
+        i = end;
+    }
+}
+
 bool is_stop_token_id(std::span<const int> stop_token_ids, int id) {
     return std::find(stop_token_ids.begin(), stop_token_ids.end(), id) != stop_token_ids.end();
 }
@@ -813,8 +950,9 @@ using MergeExceptionIds =
 
 // Borrowed views of one Tokenizer's ordinary-text encoding tables.
 struct BpeTables {
-    bool has_bpe_merges = false;
-    bool nfc_normalize  = false;
+    bool has_bpe_merges        = false;
+    bool nfc_normalize         = false;
+    PreTokenizer pre_tokenizer = PreTokenizer::Qwen2;
     const BpePairTable& pair_table;
     const std::array<int, 256>& byte_to_intern_id;
     const std::vector<int>& intern_emit_ids;
@@ -836,7 +974,7 @@ void append_bpe_ids(std::vector<int>& ids, std::string_view text, const BpeTable
         normalized_storage = uni::normalize_nfc(text);
         normalized         = normalized_storage;
     }
-    for_each_qwen_word(normalized, [&](std::string_view word) {
+    const auto encode_word = [&](std::string_view word) {
         if (!tables.merge_exception_ids.empty()) {
             const auto exception = tables.merge_exception_ids.find(word);
             if (exception != tables.merge_exception_ids.end()) {
@@ -846,7 +984,16 @@ void append_bpe_ids(std::vector<int>& ids, std::string_view text, const BpeTable
         }
         append_bpe_word(ids, word, tables.pair_table, tables.byte_to_intern_id,
                         tables.intern_emit_ids, tables.intern_emit_offsets, scratch);
-    });
+    };
+    switch (tables.pre_tokenizer) {
+    case PreTokenizer::Qwen2:
+        for_each_qwen_word(normalized, encode_word);
+        return;
+    case PreTokenizer::TekkenV15:
+        for_each_tekken_word(normalized, encode_word);
+        return;
+    }
+    throw std::logic_error("unknown pre-tokenizer");
 }
 
 // tokenizer.json `normalizer`: absent or null applies none; only NFC is otherwise supported.
@@ -864,6 +1011,71 @@ bool load_nfc_normalizer(const Json& root, std::string_view label) {
 bool load_ignore_merges(const Json& model, std::string_view label) {
     if (!model.contains("ignore_merges")) { return false; }
     return require_bool_field(model, "ignore_merges", label);
+}
+
+// Decodes padded standard base64 (RFC 4648 Section 4), rejecting any other form.
+std::string decode_base64(std::string_view encoded, std::string_view label) {
+    const auto value = [](char c) -> int {
+        if (c >= 'A' && c <= 'Z') { return c - 'A'; }
+        if (c >= 'a' && c <= 'z') { return c - 'a' + 26; }
+        if (c >= '0' && c <= '9') { return c - '0' + 52; }
+        if (c == '+') { return 62; }
+        if (c == '/') { return 63; }
+        return -1;
+    };
+    if (encoded.empty() || encoded.size() % 4 != 0) {
+        throw std::invalid_argument("malformed base64 in " + std::string(label));
+    }
+    std::string decoded;
+    decoded.reserve(encoded.size() / 4 * 3);
+    for (std::size_t group = 0; group < encoded.size(); group += 4) {
+        const bool last           = group + 4 == encoded.size();
+        const std::size_t padding = last ? static_cast<std::size_t>(encoded[group + 3] == '=') +
+                                               static_cast<std::size_t>(encoded[group + 2] == '=')
+                                         : 0;
+        if (padding == 1 && encoded[group + 2] == '=') {
+            throw std::invalid_argument("malformed base64 in " + std::string(label));
+        }
+        std::uint32_t bits = 0;
+        for (std::size_t index = 0; index < 4; ++index) {
+            const int sextet = index >= 4 - padding ? 0 : value(encoded[group + index]);
+            if (sextet < 0) {
+                throw std::invalid_argument("malformed base64 in " + std::string(label));
+            }
+            bits = (bits << 6U) | static_cast<std::uint32_t>(sextet);
+        }
+        const char bytes[3] = {static_cast<char>(bits >> 16U), static_cast<char>(bits >> 8U),
+                               static_cast<char>(bits)};
+        decoded.append(bytes, 3 - padding);
+    }
+    return decoded;
+}
+
+std::int64_t require_integer_field(const Json& object, const char* field, std::string_view label) {
+    if (!object.is_object() || !object.contains(field) || !object.at(field).is_number_integer()) {
+        throw std::invalid_argument("field " + std::string(field) + " must be integer in " +
+                                    std::string(label));
+    }
+    return object.at(field).get<std::int64_t>();
+}
+
+// The ranks of a Tekken vocabulary as raw byte strings, rank r at index r.
+std::vector<std::string> load_tekken_ranks(const Json& root, std::size_t rank_count,
+                                           std::string_view label) {
+    const Json& vocab = require_array_field(root, "vocab", label);
+    if (vocab.size() != rank_count) {
+        throw std::invalid_argument("tekken.json vocab size does not match its configuration");
+    }
+    std::vector<std::string> ranks;
+    ranks.reserve(rank_count);
+    for (const Json& item : vocab) {
+        if (require_integer_field(item, "rank", label) != static_cast<std::int64_t>(ranks.size())) {
+            throw std::invalid_argument("tekken.json vocab ranks must be consecutive from 0");
+        }
+        std::string bytes = decode_base64(require_string_field(item, "token_bytes", label), label);
+        ranks.push_back(std::move(bytes));
+    }
+    return ranks;
 }
 
 } // namespace
@@ -975,8 +1187,168 @@ Tokenizer::Tokenizer(TokenizerResources resources, TokenizerOptions options)
         intern_emit_offsets_.push_back(intern_emit_ids_.size());
     }
 
-    special_token_ids_.assign(id_to_token.size(), 0);
-    added_token_ids_.assign(id_to_token.size(), 0);
+    build_added_token_tables(id_to_token.size(), options);
+
+    const auto byte_decoder = build_byte_level_decoder();
+    decoded_bytes_.clear();
+    decoded_offsets_.assign(id_to_token.size() + 1, 0);
+    for (std::size_t id = 0; id < id_to_token.size(); ++id) {
+        decoded_offsets_[id] = decoded_bytes_.size();
+        if (valid_token_ids_[id] == 0) { continue; }
+        if (added_token_ids_[id] != 0) {
+            decoded_bytes_.append(id_to_token[id]);
+            continue;
+        }
+        const std::vector<uni::CodepointSpan> codepoints =
+            uni::utf8_codepoints(id_to_token[id], "Tokenizer decode table");
+        for (const uni::CodepointSpan& codepoint : codepoints) {
+            const auto byte = byte_decoder.find(static_cast<std::uint32_t>(codepoint.value));
+            if (byte == byte_decoder.end()) {
+                throw std::invalid_argument(
+                    "Tokenizer vocabulary contains a character outside the byte-level alphabet");
+            }
+            decoded_bytes_.push_back(byte->second);
+        }
+    }
+    decoded_offsets_.back() = decoded_bytes_.size();
+
+    if (ignore_merges) { build_merge_exceptions(); }
+
+    default_stop_token_ids_ = load_default_stop_token_ids(resources.generation_config_json);
+}
+
+Tokenizer::Tokenizer(TekkenResources resources, TokenizerOptions options)
+    : nfc_normalize_(false), pre_tokenizer_(PreTokenizer::TekkenV15),
+      literal_span_tokenization_(options.literal_spans) {
+    if (resources.tekken_json.empty()) {
+        throw std::invalid_argument("embedded tokenizer resources are empty");
+    }
+
+    struct ReleaseLoadHeap {
+        ~ReleaseLoadHeap() noexcept {
+#if defined(__GLIBC__)
+            ::malloc_trim(0);
+#endif
+        }
+    } release_load_heap;
+
+    constexpr std::string_view label = "tekken.json";
+    const Json root                  = read_json_asset(resources.tekken_json, label);
+    const Json& config               = require_object_field(root, "config", label);
+    if (require_string_field(config, "version", label) != "v15") {
+        throw std::invalid_argument("Tokenizer supports only Tekken version v15");
+    }
+    if (require_string_field(config, "pattern", label) != kTekkenV15Pattern) {
+        throw std::invalid_argument("tekken.json carries an unsupported pre-tokenizer pattern");
+    }
+    const std::int64_t vocabulary_size = require_integer_field(config, "num_vocab_tokens", label);
+    const std::int64_t special_count =
+        require_integer_field(config, "default_num_special_tokens", label);
+    if (special_count <= 0 || vocabulary_size <= special_count + 256 ||
+        vocabulary_size > kMaxTokenId) {
+        throw std::invalid_argument("tekken.json declares an invalid vocabulary size");
+    }
+    const auto specials   = static_cast<std::size_t>(special_count);
+    const auto rank_count = static_cast<std::size_t>(vocabulary_size - special_count);
+
+    const Json& special_tokens = require_array_field(root, "special_tokens", label);
+    if (special_tokens.size() != specials) {
+        throw std::invalid_argument("tekken.json special token count does not match its "
+                                    "configuration");
+    }
+    added_tokens_.reserve(specials);
+    std::unordered_set<std::string_view> special_contents;
+    for (const Json& item : special_tokens) {
+        const auto id = static_cast<int>(added_tokens_.size());
+        if (require_integer_field(item, "rank", label) != id) {
+            throw std::invalid_argument("tekken.json special token ranks must be consecutive");
+        }
+        AddedToken token;
+        token.id      = id;
+        token.content = require_string_field(item, "token_str", label);
+        token.special = true;
+        validate_supported_added_token(token, label);
+        added_tokens_.push_back(std::move(token));
+    }
+    for (const AddedToken& token : added_tokens_) {
+        if (!special_contents.insert(token.content).second) {
+            throw std::invalid_argument("tekken.json has duplicate special token content");
+        }
+    }
+
+    const std::vector<std::string> ranks = load_tekken_ranks(root, rank_count, label);
+    const auto rank_id = [&](std::size_t rank) { return static_cast<int>(specials + rank); };
+
+    // Interned symbols are ranks: every BPE intermediate of a tiktoken merge is a rank.
+    std::unordered_map<std::string_view, int> rank_of;
+    rank_of.reserve(rank_count);
+    for (std::size_t rank = 0; rank < rank_count; ++rank) {
+        if (ranks[rank].empty() || !rank_of.emplace(ranks[rank], static_cast<int>(rank)).second) {
+            throw std::invalid_argument("tekken.json vocab has an empty or duplicate token");
+        }
+    }
+    byte_to_intern_id_.fill(-1);
+    for (int byte = 0; byte <= std::numeric_limits<unsigned char>::max(); ++byte) {
+        const char symbol = static_cast<char>(static_cast<unsigned char>(byte));
+        const auto found  = rank_of.find(std::string_view(&symbol, 1));
+        if (found == rank_of.end()) {
+            throw std::invalid_argument("tekken.json vocab lacks a single-byte token");
+        }
+        byte_to_intern_id_[static_cast<std::size_t>(byte)] = found->second;
+    }
+
+    // A pair (a, b) merges with the rank of a + b when that concatenation is a rank. Every split
+    // of every rank into two ranks is such a pair, and each pair names exactly one concatenation.
+    std::vector<std::tuple<int, int, int>> pairs;
+    for (std::size_t rank = 0; rank < rank_count; ++rank) {
+        const std::string_view token = ranks[rank];
+        for (std::size_t split = 1; split < token.size(); ++split) {
+            const auto left  = rank_of.find(token.substr(0, split));
+            const auto right = rank_of.find(token.substr(split));
+            if (left != rank_of.end() && right != rank_of.end()) {
+                pairs.emplace_back(left->second, right->second, static_cast<int>(rank));
+            }
+        }
+    }
+    bpe_pair_table_.slots.assign(bpe_table_size(pairs.size()), BpePairSlot{});
+    bpe_pair_table_.mask = bpe_pair_table_.slots.size() - 1;
+    for (const auto& [left, right, rank] : pairs) {
+        insert_bpe_pair(bpe_pair_table_, pack_bpe_pair(left, right), rank, rank);
+    }
+    has_bpe_merges_ = true;
+
+    intern_emit_ids_.resize(rank_count);
+    intern_emit_offsets_.resize(rank_count + 1);
+    for (std::size_t rank = 0; rank < rank_count; ++rank) {
+        intern_emit_ids_[rank]     = rank_id(rank);
+        intern_emit_offsets_[rank] = rank;
+    }
+    intern_emit_offsets_.back() = rank_count;
+
+    const auto vocabulary = static_cast<std::size_t>(vocabulary_size);
+    valid_token_ids_.assign(vocabulary, 1);
+    decoded_offsets_.resize(vocabulary + 1);
+    for (std::size_t id = 0; id < vocabulary; ++id) {
+        decoded_offsets_[id] = decoded_bytes_.size();
+        decoded_bytes_.append(id < specials ? std::string_view(added_tokens_[id].content)
+                                            : std::string_view(ranks[id - specials]));
+    }
+    decoded_offsets_.back() = decoded_bytes_.size();
+    build_added_token_tables(vocabulary, options);
+    build_merge_exceptions();
+
+    const auto eos = std::find_if(added_tokens_.begin(), added_tokens_.end(),
+                                  [](const AddedToken& token) { return token.content == "</s>"; });
+    if (eos == added_tokens_.end()) {
+        throw std::invalid_argument("tekken.json has no </s> special token");
+    }
+    default_stop_token_ids_ = {eos->id};
+}
+
+void Tokenizer::build_added_token_tables(std::size_t vocabulary_size,
+                                         const TokenizerOptions& options) {
+    special_token_ids_.assign(vocabulary_size, 0);
+    added_token_ids_.assign(vocabulary_size, 0);
     for (const AddedToken& token : added_tokens_) {
         const auto index           = static_cast<std::size_t>(token.id);
         added_token_ids_.at(index) = 1;
@@ -1006,47 +1378,22 @@ Tokenizer::Tokenizer(TokenizerResources resources, TokenizerOptions options)
         int& first = added_trie_[static_cast<std::size_t>(node)].token_index;
         if (first < 0) { first = static_cast<int>(token_index); }
     }
+}
 
-    const auto byte_decoder = build_byte_level_decoder();
-    decoded_bytes_.clear();
-    decoded_offsets_.assign(id_to_token.size() + 1, 0);
-    for (std::size_t id = 0; id < id_to_token.size(); ++id) {
-        decoded_offsets_[id] = decoded_bytes_.size();
-        if (valid_token_ids_[id] == 0) { continue; }
-        if (added_token_ids_[id] != 0) {
-            decoded_bytes_.append(id_to_token[id]);
-            continue;
-        }
-        const std::vector<uni::CodepointSpan> codepoints =
-            uni::utf8_codepoints(id_to_token[id], "Tokenizer decode table");
-        for (const uni::CodepointSpan& codepoint : codepoints) {
-            const auto byte = byte_decoder.find(static_cast<std::uint32_t>(codepoint.value));
-            if (byte == byte_decoder.end()) {
-                throw std::invalid_argument(
-                    "Tokenizer vocabulary contains a character outside the byte-level alphabet");
-            }
-            decoded_bytes_.push_back(byte->second);
+void Tokenizer::build_merge_exceptions() {
+    BpeScratch scratch;
+    std::vector<int> merged;
+    for (std::size_t id = 0; id < valid_token_ids_.size(); ++id) {
+        if (valid_token_ids_[id] == 0 || added_token_ids_[id] != 0) { continue; }
+        const std::string_view word(decoded_bytes_.data() + decoded_offsets_[id],
+                                    decoded_offsets_[id + 1] - decoded_offsets_[id]);
+        merged.clear();
+        append_bpe_word(merged, word, bpe_pair_table_, byte_to_intern_id_, intern_emit_ids_,
+                        intern_emit_offsets_, scratch);
+        if (merged.size() != 1 || merged.front() != static_cast<int>(id)) {
+            merge_exception_ids_.emplace(word, static_cast<int>(id));
         }
     }
-    decoded_offsets_.back() = decoded_bytes_.size();
-
-    if (ignore_merges) {
-        BpeScratch scratch;
-        std::vector<int> merged;
-        for (std::size_t id = 0; id < id_to_token.size(); ++id) {
-            if (valid_token_ids_[id] == 0 || added_token_ids_[id] != 0) { continue; }
-            const std::string_view word(decoded_bytes_.data() + decoded_offsets_[id],
-                                        decoded_offsets_[id + 1] - decoded_offsets_[id]);
-            merged.clear();
-            append_bpe_word(merged, word, bpe_pair_table_, byte_to_intern_id_, intern_emit_ids_,
-                            intern_emit_offsets_, scratch);
-            if (merged.size() != 1 || merged.front() != static_cast<int>(id)) {
-                merge_exception_ids_.emplace(word, static_cast<int>(id));
-            }
-        }
-    }
-
-    default_stop_token_ids_ = load_default_stop_token_ids(resources.generation_config_json);
 }
 
 std::optional<std::pair<std::size_t, int>>
@@ -1139,6 +1486,7 @@ EncodedText Tokenizer::encode(std::string_view text, std::optional<std::size_t> 
     BpeScratch scratch;
     const BpeTables tables{.has_bpe_merges      = has_bpe_merges_,
                            .nfc_normalize       = nfc_normalize_,
+                           .pre_tokenizer       = pre_tokenizer_,
                            .pair_table          = bpe_pair_table_,
                            .byte_to_intern_id   = byte_to_intern_id_,
                            .intern_emit_ids     = intern_emit_ids_,

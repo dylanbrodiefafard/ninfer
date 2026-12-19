@@ -45,4 +45,15 @@ FrontendResources take_frontend_resources(artifact::MaterializedArtifact& materi
     };
 }
 
+MistralFrontendResourcePlan bind_mistral_frontend_resources(artifact::Binder& binder) {
+    return MistralFrontendResourcePlan{
+        .tekken_json = artifact::bind_raw_resource(binder, "frontend/tekken.json")};
+}
+
+MistralFrontendResources
+take_mistral_frontend_resources(artifact::MaterializedArtifact& materialized,
+                                const MistralFrontendResourcePlan& plan) {
+    return MistralFrontendResources{.tekken_json = take_string(materialized, plan.tekken_json)};
+}
+
 } // namespace ninfer::targets::qwen3_6
