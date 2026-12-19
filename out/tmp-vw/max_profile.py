@@ -1,13 +1,14 @@
 """Reviewed 1214 max-profile campaign; dry runs never acquire GPU locks or use devices."""
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
 import re
 import subprocess as sp
 import sys
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -54,6 +55,7 @@ REFERENCE_ENV = f"{MEASURE}:{REFERENCE}:{LLAMA}/gguf-py"
 HYBRID_ENV = f"{WT}:{MEASURE}:{REFERENCE}:{LLAMA}/gguf-py"
 COLLECTOR = "calibrate_1214_max.py"
 FROZEN_FILES = ("proposal.json", "protected.json", "keep.json", "native.json", "freeze.json")
+PACK_VERDICT_RECORD = "verdict.pack-record"
 
 
 def env(path, *, gpu=False):
@@ -152,6 +154,50 @@ def require_leak_completion(work, args, numerics=None):
     return binding_sha256
 
 
+@contextmanager
+def pack_publication_lock(work, mode):
+    fd = os.open(work, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError("pack verdict publication is in progress") from error
+        yield
+    finally:
+        os.close(fd)
+
+
+def publish_pack_verdict(work, result, guard):
+    verdict = work / "verdict"
+    record = work / PACK_VERDICT_RECORD
+    with pack_publication_lock(work, fcntl.LOCK_EX):
+        try:
+            guard.check()
+            # The receipt's rename and directory fsync must finish before the verdict is visible.
+            leak.write_seal(record, dict(result, status="PASS", supervised=True))
+            guard.check()
+            # Losing the admission link on a crash leaves the durable receipt inadmissible.
+            os.link(record, verdict)
+            # Readers are fenced until this check settles cancellation during the final link.
+            guard.check()
+        except BaseException:
+            # Invalidate the admission record while readers are still fenced. The launcher
+            # writes FAIL at the public path when it unwinds.
+            record.unlink(missing_ok=True)
+            verdict.unlink(missing_ok=True)
+            raise
+
+
+def require_published_pack(verdict):
+    with pack_publication_lock(verdict.parent, fcntl.LOCK_SH):
+        receipt = pass_receipt(verdict.read_bytes())
+        record = verdict.with_name(PACK_VERDICT_RECORD)
+        require(
+            receipt.get("supervised") is True and record.is_file() and verdict.samefile(record),
+            "pack PASS has no complete launcher publication record",
+        )
+
+
 def predecessor(work, args):
     if args.step == 0:
         return False
@@ -160,8 +206,7 @@ def predecessor(work, args):
         if args.step >= 4:
             numerics_receipt(work, args)
         elif args.step == 3 and source_bf16_embedding(work):
-            receipt = pass_receipt(previous.read_bytes())
-            require(receipt.get("supervised") is True, "pack PASS was not published by launcher")
+            require_published_pack(previous)
         else:
             require(previous.read_bytes() == b"PASS\n", "predecessor did not PASS")
         print(f"Predecessor PASS: {previous.parent.name}")
@@ -634,8 +679,7 @@ def execute(args, work):
                 result = load(result_path)
                 require(result.keys() == {"freeze_sha256", "embedding"}, "invalid pack result")
                 result_path.unlink()
-                guard.check()
-                leak.write_seal(work / "verdict", dict(result, status="PASS", supervised=True))
+                publish_pack_verdict(work, result, guard)
             return
         guard.run(
             [*supplied, "--check-packed", work.parent / "step2/superset.ninfer"],

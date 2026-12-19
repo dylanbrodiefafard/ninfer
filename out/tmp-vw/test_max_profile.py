@@ -1,5 +1,9 @@
+import errno
 import hashlib
 import json
+import os
+import signal
+import stat
 import sys
 from argparse import Namespace
 from contextlib import contextmanager
@@ -104,8 +108,8 @@ def test_c2_pack_seals_only_the_source_bf16_embedding(tmp_path, monkeypatch):
             max_pack.check_packed_embedding(candidate, freeze, verdict, source_bf16=True)
 
 
-@pytest.mark.parametrize("rejected", [False, True])
-def test_c2_step3_requires_launcher_acceptance_of_pack(tmp_path, monkeypatch, rejected):
+@pytest.mark.parametrize("failure", [None, "worker", "file-fsync", "directory-fsync", "link"])
+def test_c2_step3_requires_launcher_acceptance_of_pack(tmp_path, monkeypatch, request, failure):
     campaign = tmp_path / "runs" / max_profile.C2_CAMPAIGN
     pack, numerics = campaign / "step2", campaign / "step3"
     verdict = pack / "verdict"
@@ -117,20 +121,51 @@ def test_c2_step3_requires_launcher_acceptance_of_pack(tmp_path, monkeypatch, re
     monkeypatch.setattr(max_profile, "HERE", tmp_path)
     monkeypatch.setattr(max_profile, "preflight", lambda *_: None)
     monkeypatch.setattr(max_profile, "require_proposal", lambda *_: None)
+    fsync, link = os.fsync, os.link
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        handler = signal.getsignal(sig)
+        request.addfinalizer(lambda sig=sig, handler=handler: signal.signal(sig, handler))
+
+    def during_fsync(fd):
+        directory = stat.S_ISDIR(os.fstat(fd).st_mode)
+        if (failure == "file-fsync" and not directory) or (
+            failure == "directory-fsync" and directory
+        ):
+            assert not verdict.exists()
+            with pytest.raises(RuntimeError, match="previous max-profile verdict is required"):
+                predecessor(numerics, args)
+            if directory:
+                raise OSError(errno.EIO, "injected directory fsync failure")
+            signal.raise_signal(signal.SIGTERM)
+        fsync(fd)
+
+    def during_link(source, target):
+        link(source, target)
+        if failure == "link":
+            signal.raise_signal(signal.SIGTERM)
+            with pytest.raises(RuntimeError, match="publication is in progress"):
+                predecessor(numerics, args)
+
     monkeypatch.setattr(
-        max_profile, "os", SimpleNamespace(umask=lambda _: None, dup2=lambda *_: None, environ={})
+        max_profile,
+        "os",
+        SimpleNamespace(
+            **(
+                vars(os)
+                | dict(umask=lambda _: None, dup2=lambda *_: None, environ={}, link=during_link)
+            )
+        ),
     )
 
     def run(*_args, **_kwargs):
         max_leak.write_seal(result, evidence)
         with pytest.raises(RuntimeError, match="previous max-profile verdict is required"):
             predecessor(numerics, args)
-        if rejected:
+        if failure == "worker":
             raise RuntimeError("cancelled (signal 15)")
+        monkeypatch.setattr(max_leak.os, "fsync", during_fsync)
 
-    monkeypatch.setattr(
-        max_profile, "Supervisor", lambda *_a, **_kw: SimpleNamespace(run=run, check=lambda: None)
-    )
+    monkeypatch.setattr(max_profile.Supervisor, "run", run)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -143,9 +178,14 @@ def test_c2_step3_requires_launcher_acceptance_of_pack(tmp_path, monkeypatch, re
             max_profile.C2_CAMPAIGN.removeprefix("max-"),
         ],
     )
-    if rejected:
-        with pytest.raises(RuntimeError, match="cancelled"):
-            max_profile.main()
+    if failure:
+        if failure == "directory-fsync":
+            with pytest.raises(OSError, match="injected directory fsync failure") as error:
+                max_profile.main()
+            assert error.value.errno == errno.EIO
+        else:
+            with pytest.raises(RuntimeError, match=r"cancelled \(signal 15\)"):
+                max_profile.main()
         assert verdict.read_bytes() == b"FAIL\n"
         with pytest.raises(RuntimeError, match="sealed PASS receipt"):
             predecessor(numerics, args)
@@ -156,13 +196,23 @@ def test_c2_step3_requires_launcher_acceptance_of_pack(tmp_path, monkeypatch, re
     assert not result.exists()
 
 
-def test_c2_rejects_pre_supervision_receipt_but_c1_accepts_plain_pass(tmp_path):
+def test_c2_rejects_incomplete_publication_but_c1_accepts_plain_pass(tmp_path):
     args = Namespace(step=3, previous_attempt=1, dry_run=False)
     c2 = tmp_path / max_profile.C2_CAMPAIGN
     verdict = c2 / "step2/verdict"
     verdict.parent.mkdir(parents=True)
-    max_leak.write_seal(verdict, dict(status="PASS", freeze_sha256="a" * 64, embedding={}))
-    with pytest.raises(RuntimeError, match="not published by launcher"):
+    legacy = dict(
+        status="PASS",
+        freeze_sha256="a" * 64,
+        embedding=dict(format="BF16", bytes=2, sha256="b" * 64),
+    )
+    supervised = dict(legacy, supervised=True)
+    for receipt in (legacy, supervised):
+        max_leak.write_seal(verdict, receipt)
+        with pytest.raises(RuntimeError, match="no complete launcher publication record"):
+            predecessor(c2 / "step3", args)
+    max_leak.write_seal(verdict.with_name(max_profile.PACK_VERDICT_RECORD), supervised)
+    with pytest.raises(RuntimeError, match="no complete launcher publication record"):
         predecessor(c2 / "step3", args)
     c1 = tmp_path / "max-candidate-1"
     verdict = c1 / "step2/verdict"

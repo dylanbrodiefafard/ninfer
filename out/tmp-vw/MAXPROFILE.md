@@ -102,8 +102,11 @@ relative to cal1, 21 wide layers and 82,386,708,480 B of durable routed weights,
 `--source-bf16-embedding` automatically for this campaign. The entire 129,280 × 5,120 table
 is copied from the source checkpoint without conversion. It replaces only `text/token_embedding`, adding 868,761,600 B of mapped pinned host
 storage and no VRAM. The worker records the BF16 evidence, but only the launcher publishes
-step 2 PASS after supervision accepts the run. The receipt binds the BF16 bytes to the frozen
-inputs; steps 3, 4b and 4a verify that binding. Candidate 1 keeps its Q5_K table and verdict format.
+step 2 PASS. It flushes the receipt and its directory entry, checks cancellation, then links
+`verdict` to the receipt. Step 3 requires both names to identify the same file and cannot admit
+it while the launcher settles publication. A failed publication leaves FAIL. The receipt binds
+the BF16 bytes to the frozen inputs; steps 3, 4b and 4a verify that binding. Candidate 1 keeps its
+Q5_K table and plain PASS.
 
 Reuse the completed step 0 screen only. Candidate 1 had 6,082,560 B of routed slack, so keeping
 its ordered router is not affordable. The four drops had 8,198 / 5,611 / 7,201 / 6,130 counted
