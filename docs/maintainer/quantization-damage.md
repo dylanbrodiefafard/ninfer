@@ -51,6 +51,21 @@ Run the steps in order; each feeds the keep list or the codec map of the next.
    do not.
 4. Compare the confirmed set with every shipped build's keep list; a missing super expert
    explains a per-layer peak drop at the layer where it fires.
+5. Screen every layer by **relative** contribution, not absolute size. Early-layer peaks are
+   orders of magnitude smaller than late ones, so a model-wide threshold never nominates an
+   early expert. Yet an early expert that raises its layer's peak by a quarter seeds
+   everything the late chain amplifies. For each layer, record each route's share of that
+   layer's own peak increase. Flag any route whose removal or quantization changes the layer
+   peak by 5% or its own output norm by 10%.
+6. Screen every token class where massive activations or attention sinks form, not only the
+   first token: the first delimiters and newlines, and the chat-template control tokens (role
+   markers, think-open, think-close, end-of-turn, tool-call markers). Include the content
+   positions right after a think-close. Turn-control behavior depends on exactly these
+   positions.
+7. Attribute a peak deficit by swapping one component at a time between the full and packed
+   model (routed experts, shared expert, attention, mixing, router, auxiliary memory), then
+   confirm the fix counterfactually: re-run the packed model with only the proposed additions
+   at source precision and check that the gate passes before re-freezing.
 
 ### 3. Super weights (weight-based search)
 
@@ -74,6 +89,18 @@ amplify. Scan the stored weights directly:
    layers with too little evidence rather than guessing.
 3. Include the turn-control rows with explicit weight in the importance matrix, so the
    quantizer fits the codes those decisions use.
+4. Read the model's own probability at each turn decision before the frontend's mask is
+   applied. A grammar or frontend mask can turn the model's intent into visible failure. For
+   example, if the frontend forbids a second think-close, a model that "wants" to close
+   reasoning after a complete answer keeps deliberating in visible text instead. Classify
+   failures by mechanism (runaway to the length cap; visible deliberation after a stop;
+   missing stop token). Find the decision token where the trajectory leaves a clean ending,
+   and record whether it was a sampling near-tie or a confident wrong choice.
+5. Measure the full model's own rate on the same incident panel (for example through its
+   hosted API, if the owner allows sending that data). The full model is the oracle for
+   which behaviors are compression damage. A failure mode the full model never shows is
+   damage to repair in the weights. A frontend change that blocks it is a mitigation, not
+   the fix.
 
 ### 5. Assemble the protected keep and codec map
 
@@ -124,6 +151,17 @@ codec promotions. Spend remaining bytes where the measured damage per byte is la
    excluding rows produced by other models.
 4. **Speed:** report; block only on gross regression unless speed is the deliverable.
 
+Gate design lessons:
+
+- Base incident-screen thresholds on the full model's rate, not only on the incumbent's. A
+  rule such as "tool-call rate no lower than the incumbent's" misfires when the incumbent's
+  extra calls are themselves unnecessary. Before treating a rate change as a regression,
+  check whether the context needed the behavior.
+- One replayed context, sampled many times, measures one decision point. Add contexts where
+  the behavior is genuinely required before concluding about it in general.
+- Check batched and speculative-verify logits against single-sequence decoding. Served
+  traffic is batched, and a batch-shape effect can look like model damage.
+
 ## Rules that keep the evidence valid
 
 - Calibrate and score on the target model's own generated positions. Text another model wrote
@@ -133,3 +171,11 @@ codec promotions. Spend remaining bytes where the measured damage per byte is la
   resumable. A smaller sample is a decision that needs the owner's approval.
 - Sampled gates run under the production sampler for both arms.
 - Keep a fallback candidate until its replacement passes correctness.
+- Rehearse every gate stage's checking logic on CPU, inside the run image and against real
+  recorded outputs, before the first live run. After a late-stage failure, rerun only that
+  stage, unsealed, until it passes, then run one full sealed run.
+- Inputs a sealed gate binds (worktree revisions, harness files, server binary) are frozen for
+  the campaign. Fixes go to other branches until the campaign ends.
+- Harness readers that validate the server's stream must follow the server's documented
+  contract exactly. Fix any mismatch at the source, and accept a case in the reader only as a
+  narrow, documented exception.

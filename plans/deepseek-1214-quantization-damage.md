@@ -74,6 +74,24 @@ never quoted here; all numbers are aggregates. Times are US Central.
   - cal1's peak matches the full model through L19 and then drops about 4× at L20, where e180
     is missing.
 - **Decision:** all 52 are protected as source MXFP4.
+- **Second blind spot (found 2026-12-19 by candidate 2's 4a BOS gate):** step 0 nominated by
+  absolute output size and only at the first token, so it never screened L0–L14 for relative
+  contributors.
+  - Candidate 2 had **pruned** three dominant first-token routes: 14:199 (router weight 1.242),
+    16:3 (1.359) and 18:350 (1.255). The packed first-token peak missed the full model's
+    L14 rise (1,016 → 1,280; packed 1,012, error 0.21). L16–19 were 13–16% low, L23 failed,
+    and from L28 the error was ≤ 5%.
+  - The component swap puts the entire own-layer loss on those three routes. Engram, mixing,
+    attention, the shared expert and the router contributed 0. L15/17/19/20/23 only inherit
+    the deficit.
+  - Counterfactual: candidate 2 plus the three at source precision brings the worst layer to
+    0.045, and every layer passes.
+  - cal1 lacks the same three plus 21:320; its unquantized step-0 arm is already 74% low at
+    L20.
+  - Report: `out/tmp-vw/DIAG-C2-BOS14.md` (max-c2 worktree).
+  - An all-layer screen over every token class (first token, delimiters, template control
+    tokens including think-close, end-of-turn and DSML, and post-think-close content) is
+    running and sets candidate 3's protected additions (`DIAG-C3-MASSIVE.md`).
 
 ## Step 3: super weights (2026-12-19 01:15)
 
@@ -152,9 +170,92 @@ quality. Speed reports, and blocks only below 0.5×.
 
 | Gate | Content | Status (candidate 2) |
 |---|---|---|
-| Step 3 | admission, speed sentinel, numerics, served smoke; seals artifact, server and image | pending |
-| 4b | one-host ABBA incident screen against cal1: 100 paired seeds + 9 loop trials | pending |
-| 4a | per-layer first-token peak within 10% of full; protected damage screen; paired KL vs cal1 on coding and decomp, Opus rows masked | pending |
+| Step 3 | admission, speed sentinel, numerics, served smoke; seals artifact, server and image | PASS, attempt 9 (2026-12-19 14:51) |
+| 4b | one-host ABBA incident screen against cal1: 100 paired seeds + 9 loop trials | FAIL, attempt 2 (15:45): leaks 3 vs cal1 14 (rule ≤ 1); tool calls 1 vs 9 (rule ≤ 5 points lower) |
+| 4a | per-layer first-token peak within 10% of full; protected damage screen; paired KL vs cal1 on coding and decomp, Opus rows masked | FAIL, attempt 2 (16:20): first-token gate at L14, L16–19 and L23 |
+
+## Candidate 2 results and leak root cause (2026-12-19)
+
+**Step 3.**
+- Attempts 4–8 failed on harness faults:
+  - a torch import;
+  - the server warmup counted in the DSpark check;
+  - a cal1-only copy-coverage check;
+  - the eager cold-helper launch starting too late (fixed in 9b0b7d06f; graph serving is
+    unaffected);
+  - a commit that moved the sealed measurement worktree's bound revision.
+- The decomp P5 batched and verify floors are missed and recorded, not gating: top-1 0.906 at
+  B4/B8, mean KL ≤ 0.013 (`DIAG-C2-P5NUM.md`). Helper copies are ruled out. Whether the B ≥ 4
+  batch-shape effect is legitimate regrouping or a bug is open.
+
+**4b.**
+- Attempt 1 failed on a server bug: logprobs.content listed the 19 bytes of the DSML
+  tool-block opener. The cause is frontend.cpp:559 labeling a token's channel before parsing
+  it. Reader tolerance is in e78cc3fcf; the server fix is queue row 14.
+- Attempt 2 failures by mechanism:
+
+  | | Failures | Runaway to the length cap | Leak after a stop |
+  |---|---:|---:|---:|
+  | Decomp | 3 | 1 | 2 |
+  | cal1 | 14 | 13 | 1 |
+
+  - McNemar p = 0.003, in decomp's favour.
+  - Loops: 0/9 for both.
+- Tool calls: decomp 1, cal1 9. That turn needed no tool (`DIAG-C2-4B-TOOLS.md`): 7 of cal1's
+  calls were ask-user confirmations after a complete answer, and decomp answered completely
+  with a plain-text offer instead.
+
+**Leak root cause** (`DIAG-C2-LEAKS.md`).
+- Every failure in both arms follows the same path: after a complete answer, the model puts
+  high probability on think-close (128822) in content, with EOS ≈ 0. The frontend masked
+  think-close outside reasoning, so the model kept deliberating visibly.
+- The signal (P(think-close) > 0.10 in content) separates the outcomes perfectly:
+
+  | | Rows with the signal | Of those, failed | Rows without it, failed |
+  |---|---:|---:|---:|
+  | Decomp | 3 | 3 | 0 |
+  | cal1 | 28 | 14 | 0 |
+
+- It is a confident choice, not a near-tie. The risk factor is a short reasoning phase (50–150
+  tokens) followed by a draft written as content.
+
+**Hosted full 1214 on the same panel** (`HOSTED-4B.md`; the user allowed this measurement).
+- 0/100 failures: 93 stop, 7 tool calls, 0 length cap.
+- Maximum content P(think-close) 0.025; 0 rows carry the signal, including the 36 rows with
+  short reasoning.
+- **So the confusion is compression damage, not base-model behavior.**
+- Hosted vs decomp leaks: p = 0.12, unpaired.
+
+**4a.**
+- Attempt 1 failed on a harness fault: short codec names were passed to the decoder (fixed in
+  0df9160de).
+- Attempt 2 failed the first-token gate. The cause is the pruned routes above, in step 2.
+- The leak link is plausible but unproven. Leak rate ranks with the first-token deficit: full
+  0, decomp 3, cal1 14. The direct test is a three-arm think-close logit check at decomp's
+  leak positions.
+
+**Mitigation:** frontend commits 6c53ca05d and 5405fb2c3.
+- Think-close after visible answer text ends the turn like EOS: finish "stop", hidden, 1
+  completion token.
+- Reasoning, DSML and constrained modes are unchanged. Review: GO.
+- An unsealed A/B (`EOT-AB.md`) on decomp and cal1, plus a thinking-disabled panel, is pending.
+- Rebuilding /build/deepseek-1214-max-c2 changed the binary that step 3 bound, so candidate 2's
+  sealed receipts cannot be replayed.
+
+**Tooling.** Fast reference decode: packed expert banks are decoded by a torch byte gather on
+the device (ddce56d89; review GO). On first CUDA use, check one IQ2_XXS layer against the CPU
+path and log the peak reserved memory.
+
+## Candidate 3 plan (user agreed 2026-12-19)
+
+1. Run the end-of-turn A/B.
+2. Run the all-layer, all-token-class massive-activation screen, which yields the protected
+   additions.
+3. Candidate 2 plus those additions as protected source MXFP4: at least 14:199, 16:3 and
+   18:350, about 56 MB.
+4. Re-freeze, pack (3–6 CPU h), then step 3 → 4b → 4a.
+5. Re-gate 4b's tool-call rule against the full model's rate (hosted 7/100) rather than cal1's,
+   with the owner's approval.
 
 ## Open items
 

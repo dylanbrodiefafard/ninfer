@@ -1,0 +1,513 @@
+# DeepSeek-V4.1-Flash-1214 quantization for the two-helper setup (plan, 2026-12-16)
+
+Goal: a `.ninfer` artifact of DeepSeek-V4.1-Flash-1214 that runs on the RTX 5090 plus two R9700
+helpers as a drop-in replacement for the current 1017 GSQ-RCO Coder artifact, with fewer
+reasoning/answer loops and no material decode loss.
+
+## Inputs
+
+| Input | Location |
+|---|---|
+| 1214 official checkpoint (510 GB, 85 files) | `/mnt/mediapool/jared_things/local_llm/models/deepseek_v4.1_flash_1214` |
+| 1214 DSpark head, BF16 GGUF (8.5 GB) | `/mnt/mediapool/jared_things/local_llm/models/deepseek_v4.1_flash_1214_dspark/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf` |
+| 1017 GSQ-RCO Coder GGUF (layout and keep-list reference, quality baseline) | `/home/battlefront/ai/deepseek-v4.1-flash-gsq-rco-coder-gguf` |
+| Current artifact | `/home/battlefront/ai/deepseek-v4.1-flash-ninfer/` |
+| Output: 1214 quantized GGUF, `.ninfer` and DSpark artifacts (user, 2026-12-16) | `/home/battlefront/ai/deepseek-v4.1-flash-1214-ninfer/` (root NVMe, mounted in the builder as `/ai`) |
+
+`mediapool` is a mirror of two 24 TB HDDs. Copy the checkpoint to `ssdpool2nvme` (2.3 TB free)
+before measurement so layer streaming is not limited by HDD reads.
+
+Study log (findings, result summaries, plan snapshots; backed up): `/mnt/mediapool/jared_things/local_llm/deepseek-1214-study/`.
+
+## Checkpoint facts (from config.json, the index and a shard header, 2026-12-16)
+
+- `deepseek_v41`: 40 layers, hidden 5120, 384 routed experts (top-6, sqrtsoftplus, noaux_tc,
+  routed scale 1.5) plus one shared expert, expert intermediate 2304, hyper-connections
+  (hc_mult 4), Engram at layers 1 and 14, sparse indexer, compressor, 128-token sliding window,
+  1,048,576 positions (YaRN 16x from 65,536), DSpark/MTP head as `mtp.0..2` (128 experts, top-3,
+  targets layers 37-39), vision tower.
+- Routed experts are stored as **MXFP4**: packed E2M1 in `I8 [2304, 2560]` with an E8M0 scale per
+  32 inputs (4.25 bpw). Our expert kernels already accept MXFP4, so the source experts are
+  directly the reference, with no dequantization model to approximate.
+- Attention, shared experts and the indexer query are FP8 E4M3 with E8M0 scales per 32x32 block;
+  norms, router, compressor and the indexer keys are BF16; hyper-connection and sink terms FP32.
+- `ffn.gate.bias_vl` is not new: the 1017 GGUF carries it as `exp_probs_b_vl.bias` beside `exp_probs_b.bias` in every layer.
+
+## Step 1 findings (out/tmp-1214/STEP1.md, 2026-12-16)
+
+- Text geometry, routing, Engram derivation, tokenizer (byte-identical) and the 1017 keep list
+  (7,680 valid IDs) all carry over. The converter's input format does not: it reads GGUF, so the
+  1214 path produces a GGUF matching the closed Coder inventory (60 metadata keys, 1,043 tensors).
+- Exact 1017 routed codec map. Gate and up: IQ1_M on layers 0-9, 13, 14, 16, 20, 21, 30;
+  IQ2_XS on 17, 19, 27, 34, 35, 38, 39; IQ2_XXS elsewhere. Down: IQ2_XXS on 7, 8, 10, 18, 22, 25,
+  28, 38; IQ2_XS on 23, 26, 33, 39; IQ1_M elsewhere. Any promotion changes the converter
+  inventory and binder contract, deliberately.
+- 1214 Engram embeddings are new values. ggml-org already publishes them as IQ4_NL:
+  `ggml-org/DeepSeek-V4.1-Flash-1214-GGUF` Q2_K shard 5 is one tensor,
+  `per_layer_token_embd.weight [256, 768022850]` IQ4_NL (110.6 GB, same as the 1017 Engram file);
+  downloading to `/home/battlefront/ai/deepseek-v4.1-flash-1214-ninfer/engram/` with shard 1
+  (metadata, for the hash constants). Our Engram converter then rebuilds the paged row store and
+  its hot-row packing; check its metadata/constant inputs against shard 1.
+- 1214 chat template has three changes (tool-result content lists, content_blocks, image
+  placeholder rejection) and a span-aware tokenizer (`encoding.py`) that can change token IDs
+  without changing text; NInfer's frontend needs a check against it.
+- DSpark: use the native `mtp.0-2` shards (identical inventory to 1017's). The supplied BF16
+  GGUF is a mixed-format unpruned export. `append_dspark.py` pins 1017 source identities and
+  needs 1214 identities; reuse the 1017 DSpark keep list as a start and measure acceptance.
+- GSQ: public code does not support DeepSeek-V4.1 or optimize IQ1_M/IQ2_XXS/IQ2_XS, and has no
+  GGUF writer for them. A codec-aware port working one expert at a time is plausible on one
+  5090 but is substantial work. RCO under one 5090 and 60 GB host RAM is not practical.
+  Licences: GSQ/RCO Apache-2.0, papers CC BY 4.0, 1214 MIT.
+- Revised order: imatrix quantization first (baseline), measure; a GSQ-style port only if the
+  baseline plus extra bits does not close the quality gap.
+
+## Decisions (user, 2026-12-16)
+
+- Keep expert pruning at 192 of 384 routed experts per layer; there is not enough VRAM for all.
+- 1214 is the same architecture as 1017 (drop-in for inference engines). Start from 1017's
+  keep list; re-pick a layer's experts only if 1214's routing coverage of that list drops.
+- Do not diagnose 1017 first; measure on 1214, the model that will ship.
+- Spend the Hot R9700's mirror space (17.2 GB today) on bits where measurement shows damage.
+  All IQ1_M matrices to IQ2_XXS costs +5.3 GB; to IQ2_XS costs +9.6 GB (gate/up 16 layers,
+  down 28 layers, 135.9 G weights, 192 experts each).
+
+## Non-uniform expert counts and codecs (user, 2026-12-16)
+
+RCO's 1017 search used one 192-expert budget per layer because GGUF/llama.cpp stores a layer's
+experts as one stacked tensor of one type and fixes the expert count model-wide. NInfer stores
+one record per expert with its own placement, so neither constraint is ours: per-layer expert
+counts (same total bytes) and per-expert or per-layer codecs are possible. Cost: binder,
+router-slice and placement changes, expert-count geometry, and mixed-codec kernel dispatch. A
+uniform 50% cut may hurt some layers far more than others and is a plausible loop contributor.
+Step 4's per-layer routing coverage and pruning-only KL decide whether to use it; the GGUF
+intermediate then stops being the artifact contract.
+
+## Calibration policy (user, 2026-12-16)
+
+- Calibrate on private coding chats only. Function-decomp chats are evaluation only, to measure the cost; add a
+  10-20% decomp share later only if that cost is unacceptable and work quality holds.
+- Split by project and time (hold out whole projects and the latest weeks), cover all
+  projects and task kinds, and keep long contexts at full length where affordable.
+- The chats are private: they are never committed or sent anywhere, and their sources, counts and dates are recorded privately.
+- **Sampling rule.** Calibration uses a stratified subsample of about 3-5 M tokens: every project,
+  weighted by its token share but at least a few sessions each; every task kind; and about a
+  quarter of the budget as long sessions at full length (>= 100k tokens) so long-context layers
+  see real long contexts. Sessions are taken whole or as a contiguous prefix, never as scattered
+  turns. Stop growing the sample when the importance matrix converges (per-matrix column
+  statistics change < 1-2% when the sample grows 50%). Evaluation uses a stratified 0.5-1 M token
+  subsample of the evaluation split plus the looping panel. Record the chosen session IDs and
+  seeds so the sample is reproducible.
+- Next: a quality pass (drop broken, looping, aborted or near-empty sessions and duplicated
+  subagent copies), then render each kept session in the 1214 chat template.
+
+## Steps
+
+1. **Verify and inspect (CPU).** Completeness of all files; `config.json` and the tensor list
+   against the 1017 converter's expectations (layers, 384 experts, d = 5120, i = 2304, routing,
+   Engram, attention, FP8 storage and scales). Any non-value difference changes the plan.
+2. **Reference loader.** Extend the existing DeepSeek layer-streamed reference (`codecs.py`,
+   `forward.py`) to read 1214 safetensors one layer at a time. Measurement runs on the 5090 in
+   FP8/BF16 storage with FP32 accumulation, keeping experts in FP8 and dequantizing per expert;
+   the FP64 path stays the operator oracle only.
+3. **Calibration and evaluation sets.** From local agent traffic (request logs, fantasy_life and
+   work-agent turns), private and git-excluded, split by task. A separate panel of recorded
+   looping turns (`out/tmp-contentloop/private/`).
+4. **Pre-quantization measurements.** Per-layer routing mass of 1214 captured by the 1017 keep
+   list; pruned-BF16 vs full-BF16 KL, top-1 agreement and entropy on both sets.
+   Engram A/B in the same passes: the pruned model with exact FP8 Engram rows (source E4M3
+   with E8M0 per 32, about 8.25 bpw) vs IQ4_NL rows (ggml-org 1214 shard 5), on KL, top-1 and
+   the looping panel. If FP8 clearly helps: add an FP8 or Q8_0 row codec, keep the larger table
+   (~200 GB) on ssdpool2nvme, and weigh a larger RAM tier against the lower rows-per-page (15 vs
+   28) and RAM-tier hit rate. Otherwise keep IQ4_NL.
+5. **Importance matrix.** Computed in the layer-streamed reference (per-column sums of squared
+   expert inputs on the calibration set), written in llama.cpp's imatrix format. Do not run
+   llama-imatrix over the full model.
+6. **Quantize through the trusted path.** Produce a 1214 GGUF in the 1017 GSQ-RCO layout (192
+   experts, matching router rows, the same per-tensor type map as ISTA-DASLab's IQ2_XXS build)
+   so the existing lossless `.ninfer` converter, kernels and runtime apply unchanged. First
+   choice: run **GSQ** ourselves (public: arXiv 2604.18556, github.com/IST-DASLab/GSQ; learns
+   grid assignments and group scales jointly inside standard GGUF types) on our calibration set;
+   first check its compute and memory requirements against one 5090. Fallback: llama.cpp's
+   quantizer with the importance matrix from step 5 and per-tensor type overrides, which is
+   expected to be worse than GSQ at equal bits. Expert selection: reuse 1017's
+   `expert-selection/...kept-experts.json`; **RCO** (arXiv 2605.00649,
+   github.com/IST-DASLab/RCO; KL-optimized selection under per-layer budgets) is the option for
+   re-selecting on 1214 or for our own traffic if step 4 shows coverage loss.
+7. **Bit allocation.** Start at 1017's per-matrix codecs; measure per-layer error against the
+   pruned reference; raise the worst layers first within the budget (+5 to +10 GB). Judge on the
+   looping panel as well as mean KL.
+8. **DSpark head.** Quantize to the current drafter format; measure acceptance against the new
+   model.
+9. **Qualify.** Model gate against the reference, Engine tests, served A/B against 1017 for
+   speed and loop rate on the agent workloads.
+
+## Codec choice
+
+ISTA-DASLab's GSQ targets standard mainline-llama.cpp GGUF types by design; trellis types
+(IQ*_KT) exist only in the ik_llama.cpp fork, and GSQ's learned assignments already recover much
+of the gap to vector quantization at these bit widths.
+
+
+Stay with IQ1_M, IQ2_XXS and IQ2_XS for the first artifact: their CUDA and HIP kernels exist and
+are tuned (expert kernels run at about 63-76% of memory bandwidth), and decode time tracks bytes
+read. Candidates only if measurement shows a few layers need more than IQ2_XS: IQ2_S (2.5 bpw)
+or IQ3_XXS (3.06 bpw), each needing a CUDA and a HIP kernel plus qualification. Trellis codecs
+(IQ2_KT class) give better quality per bit but cost more decode compute and new kernels; not
+planned.
+
+## Findings and decisions, 2026-12-17
+
+Decisions (user):
+- 1214 replaces 1017 in production once ready; it solves code much better and 1017 loops too, so gates are readiness
+  gates, not a quality contest. Qualified 1214 improvements go into the production build without asking; production
+  still starts only on the user's request. The production start script uses `/build/deepseek-1214-prod` with the cal1
+  artifact and 1214 Engram (`DEEPSEEK_SERVE_ARTIFACT` / `DEEPSEEK_SERVE_NGRAM_TABLE`; defaults stay 1017 for rollback).
+- Quality testing: codec sensitivity measurement first; a later shortlist of map candidates may get selective
+  LiveCodeBench comparisons.
+- Decomp: the user approved sending decomp functions to DeepSeek's hosted API and running a local 1214 server for the
+  benchmark. `gateway/deepseek-flash` reaches the hosted API, which now serves 1214. Fire Emblem's 2026-10-22 DeepSeek
+  runs (594 transcripts, 351 functions, `results.jsonl`) used the hosted API, i.e. full unpruned 1017 (local DeepSeek
+  serving only started the week of 2026-12-14). Fantasy Life has only ~2 functions by local 1017.
+- Decomp agents: spend Fantasy Life agent time on progress; an FE score-only rerun setup only if the offline decomp
+  measurement shows damage.
+
+Measurement findings:
+- Per-role damage (CPU backfill of archived per-position metrics, 1db46445b): on assistant-generated positions pruning
+  (1214 keep) costs 0.035 nats, top-1 94.9%; quantization (cal1) adds 0.043, top-1 93.9%; 1017 keep 0.046. Sub-roles
+  prune/quant: reasoning 0.044/0.055, visible text 0.037/0.038, tool call 0.021/0.027. Non-generated text (tool output,
+  user, system; 71% of positions) carries the 1.2-1.8 nat all-position means.
+- Quantization error sits in routed experts (relative RMSE up/gate/down 0.33/0.29/0.27, max 0.44); all else <= 0.07.
+- All IQ codecs are decode-instruction bound at similar fractions of 5090 bandwidth (IQ1_M 67.3%, IQ2_XXS 60.9%,
+  IQ2_XS 67.5%), so time tracks bytes; capacity (all-VRAM placement, no host tier) is the binding constraint for upgrades.
+  The codec map is ISTA-DASLab's 1017 GSQ-RCO Coder allocation, validated on 1017 with their benchmarks; for 1214 the
+  codes are fitted (1214 imatrix) but the per-layer bit allocation is 1017's.
+- Loop-onset probe (deepseek-1214-probe ef16f6b7a, b6c308364): repeat probability mass at the first recurrence
+  full/pruned/quantized 0.75/0.79-0.81/0.81 on the cal1 loop, 0.98/0.96/0.97 on 1017 loop text; pre-onset path
+  likelihood differs by ~0.05 nats/token (the general divergence). Looping is a checkpoint trait; runtime recovery is
+  the lever. Batch 2 held (recovery-rewritten capture passes the filter); batches 3-9 optional.
+- Speed (merged candidate vs 1017 prod-1217): code C1 0.86-0.87x, C4 0.91-0.92x, C12 0.96-0.99x; prose ~parity; long
+  agentic decode 270 vs 352 tok/s. Not the picker (8663c3c8f: 1214's picker mix within 1.5% of its best fixed arm; priors
+  unchanged). Not the DSpark keep list (e623d4c11: 1017 list covers 96.9% of 1214 drafter routes, refit 97.1%). Two
+  causes: lower 1214 drafter acceptance on code (no lever found yet) and helper wait (765c06b97 fixed-shape gate: primary
+  verify time equal or lower, hot+cold helper wait C12K3 15.7 vs 10.2 ms) because the all-position 1214 placement prior
+  predicts ~60% primary routes but serving sees 42% (34-39% at C4/C12). Fix in progress: a placement prior from
+  generated-position routing (61a021814, 104c66c18, 545f92218; GPU counts-only pass 35-55 min).
+- GSQ (out/tmp-gsq/REPORT.md): no drop-in path for our codec map (public branch patches IQ2_XXS/IQ2_XS only, not IQ1_M,
+  scales fixed, weight-MSE-only result worsened end-to-end KL). Deferred; optional one-layer same-byte pilot.
+- Gates on `deepseek-1214-prod` (deepseek-prod-1217 merged, ca84bbcc6): quality gate PASS (loops 0/9 vs 1017 2/9),
+  readiness gate PASS (recovery/EOS, 11 Engine CTests, CUDA/HIP real IQ, smoke incl. S30/S36).
+- Loop-prod arm M9+D rerun on the EOS-fixed build: clean (19 novel calls, 7 known repeats, 1 text answer of 27).
+
+Open items, in order:
+1. Codec sensitivity batch 1 (IQ1_M -> IQ2_XXS, 44,000 stratified assistant positions, paired CI); if the live paired
+   CI resolves the effects, batches 2-10 (~70 min each); budget: Hot R9700 mirror space 17.2 GB.
+2. Generated-position placement prior v2: GPU routing pass, compile, rebuild `deepseek-1214-prod`, served speed A/B.
+3. Decomp evaluation on FE hosted-1017 transcripts (64cfb0d8b; 18 functions, 405k tokens, ~70 min): keep-list coverage,
+   decomp-specific dropped experts, per-role prune/quant KL vs work numbers. If clearly worse: calibration with a 10-20%
+   decomp share (calibration policy above), else no FE rerun setup.
+4. Per-layer pruning damage (unpruned layer groups, KL per extra GB) for the non-uniform expert-count decision
+   (prepared in deepseek-1214-measure, brief-layerprune.md).
+5. Hosted-API decomp benchmark: Fantasy Life runs the pilot (tier_D, gateway/deepseek-flash, thinking off, 3 tries)
+   after the user's go-ahead in that session; matched bands wait for its no-land replay mode; then the same subset on a
+   local 1214 server. Logprob capture skipped in round 1 (needs new logging tooling).
+6. Engram FP8 vs IQ4_NL A/B (step 4 leftover). 7. GSQ one-layer pilot only if bit upgrades disappoint.
+8. Remaining loop-prod arms (E, I, S, R, T, min-p-002, min-p-005, temperature-11) on the EOS-fixed build as GPU filler.
+
+## Status
+
+| Step | Status |
+|---|---|
+| Downloads | done 2026-12-16 ~21:45: 85 files, 510.3 GB; working copy `/ssdpool2nvme/local_llm/models/deepseek_v4.1_flash_1214` |
+| 1 | done 2026-12-16 (STEP1.md) |
+| 2-3 | done 2026-12-17: layer-streamed reference; calibration 1M and evaluation-750k sets (private) |
+| 4 | done 2026-12-17: 1017 keep list covers 58% of 1214 routing; 1214 router-mass top-192 covers 90% (re-picked, `kept-experts-1214-cal1m.json`). Pruning KL on assistant-generated positions 0.035 nats, top-1 94.9% (all positions 1.25; non-generated text dominates). Engram FP8 vs IQ4_NL A/B: open. Per-layer pruning KL (non-uniform counts decision): open |
+| 5 | done 2026-12-17: imatrix from the calibration set with the 1214 keep list |
+| 6 | done 2026-12-17 via the fallback path (llama.cpp quantizer + 1214 imatrix + 1017 codec map) = `deepseek-v4.1-flash-1214-cal1`. Quantization KL on assistant positions 0.043 nats, top-1 93.9%. GSQ: not run (feasibility check open) |
+| 7 | in progress: IQ1_M -> IQ2_XXS sensitivity batches (deepseek-1214-measure 7567fec94/967a78391), batch 1 running 2026-12-17 |
+| 8 | done: native 1214 drafter with the 1017 64-of-128 keep list (covers 96.9% of 1214 drafter routes; refit +0.2 pt, not rebuilt). Code acceptance below 1017 (0.42 vs 0.44 at C1) |
+| 9 | quality + readiness gates PASS on `deepseek-1214-prod` (loops 0/9 vs 1017 2/9). Speed: code C1 -14% (helper wait from a placement prior built on all positions; generated-position prior v2 in progress). Production start script switched to 1214 (user-authorized); production stopped |
+| Loop panel | loop-onset probe: repeat propensity is a checkpoint trait (full model 0.75 at first recurrence on the cal1 loop, 0.98 on 1017 loop text); pruning/quant shift it by a few points |
+| Decomp | evaluation on FE hosted-1017 transcripts prepared (64cfb0d8b); hosted-API benchmark needs the API model id |
+
+### Decision 2026-12-17 16:51: decomp support by adding experts, allocated per layer by need
+
+- Decomp evaluation: 1214 keep list covers 83.5% of decomp routing vs 89.6% of work; pruning KL on assistant decomp
+  positions 0.084 vs 0.035. Decomp-specialist experts (5-14% of a layer's decomp routing) are dropped.
+- User decision: keep the current 192 and ADD experts (helper memory has room) rather than swapping out work experts; allocate
+  extras per layer by measured need (coverage gap x layer sensitivity from the layer-prune screen), fully variable or a few
+  size classes depending on runtime cost. Uniform +8 measured as the comparison at equal bytes.
+- Next: SUPERSET.md (candidates, runtime feasibility, mirror-budget speed cost) -> decomp holdout + work GPU KL run -> if a
+  winner: runtime change for >192/variable, imatrix rerun, rebuild (~4 h), placement prior refit, quality/speed gates.
+
+### Decision 2026-12-17 16:57: decomp baseline first, and a frozen benchmark pack
+
+- Run the current local 1214 cal1 build on the hard decomp functions before any decomp-optimized build, under identical harness
+  settings (cap 96, 3 tries, thinking high), next to hosted full 1214 (ceiling). Then the optimized build as the third arm.
+- Fantasy Life (asked; needs the user's confirmation there) builds a frozen benchmark pack on replay mode: per-function pre-match
+  snapshot + clean task dir, pinned brief/harness/scorer settings, easy/medium/hard spread (~20-30 functions), saved transcripts per
+  model, a fixed-schema runner; record match/publish dates and keep a few unpublished hard functions against training contamination.
+  Reused for future DeepSeek versions.
+- 16:59 FL confirmed with the user: pack built by a Luna job once replay mode lands. Repo is private, so no contamination hold-out;
+  the manifest still records match dates.
+- 17:06 Work-side result: blend10 swaps raise work pruning KL 25% (0.0354 -> 0.0444, CI excludes 0) though work coverage drops
+  only 0.1 pt; specialists (32 swaps) neutral. Swapping work experts is costly; adding is the route. Coverage alone cannot rank allocations.
+
+### Decision 2026-12-17 17:44: native DeepSeek reasoning for calibration
+
+- Private coding chat calibration reasoning came from other models (Qwen 27B raw reasoning, Opus summaries; no DeepSeek): 26.5% of keep-list
+  rows, 55.3% of the work score, 73.5% of v2-prior rows. Drop Opus summaries; Qwen kept only if the routing comparison puts it within
+  DeepSeek's own split-half scale.
+- User approved (full approval, "as much as needed for the highest quality result") sending screened private coding chat prefixes to the hosted
+  DeepSeek API (Gateway deepseek-flash = 1214) to regenerate DeepSeek's own next turn (thinking high). Start with 128 prefixes, scale to
+  the token yield the allocation needs. Credential check runs on final rendered text first.
+- Further native sources: Valcraft (all new Pi jobs on hosted 1214; 10,500 existing Sol sessions for context), Fantasy Life hosted transcripts.
+- 19:48 User set benchmark pack v1 at 100 functions, weighted to the middle band (API matches some tries, not all), plus easy and Sol-unmatched
+  hard; 3 tries, cap 96, thinking high. Local arms are ~300 tries each: plan multi-hour served runs at the C8-C12 concurrency the harness supports.
+
+## Standing recipe: expert selection and calibration for a future DeepSeek version (recorded 2026-12-17)
+
+Principle: old logs are context, not behavior. Expert identities are per model, so routing counts are always recollected on the new
+model. Prompts, files, tool output and user messages carry over to any version; an old model's reasoning and answers never count as the
+new model's generated positions.
+
+1. Keep the inputs (private, under ~/ai/deepseek-1214-calib/private/): the screened private coding prefixes, Valcraft prefixes, the FE/FL decomp
+   sessions, the FL tooling cases and the frozen FL decomp benchmark pack. Re-screen with the standing manifest-audit gate before use.
+2. Native output, cheap first: regenerate at user-turn boundaries on the hosted new model (thinking on, effort high; 1214 cost $0.83 for
+   ~2,400 turns). Yields short opening moves only; the API rejects tool-result continuations without native reasoning.
+3. Native output, deep: run a few real agent jobs per task type on the hosted new model (novel task areas/job types only; repeats add
+   little). Target >= 30 distinct jobs across fixes, reviews, docs, merges, scouts, writing, analysis and each language/domain in use,
+   plus FL decomp and tooling cases. Copy main sessions and DeepSeek-only subagents; exclude sessions that switched model.
+4. Build the calibration: foreign thinking dropped; foreign visible text and tool calls context-only; every causal row counted once
+   (dedup by causal prefix); cohort-balanced task-disjoint halves; a task-disjoint native holdout for coding and decomp; manifest-audit
+   receipt required before any GPU run.
+5. Measure on the full new model: per-(half x domain x role) router mass and counts, then select (uniform and variable width at equal
+   bytes, optional native upweighting), plus the extra-expert supersets the helper memory allows.
+6. Decide on evidence, not similarity: paired native KL (full vs candidate) on coding and decomp holdouts by role; split-half keep
+   stability (each half's keep scored on the native holdout; equal within CI means enough data); aggregate routing similarity
+   (e.g. 0.965) is dominated by heavy experts and says nothing about the cutoff.
+7. Quantize on the same native calibration with the final keep (imatrix with counted rows only), compare quant damage vs the previous
+   build on the native holdout, then the placement prior from native/served traffic, then the standard Engine/smoke/loops gate.
+8. If the architecture changes (expert count, layers, router): retarget the packer, keep format and binder; the data and the method above
+   are unchanged.
+
+## Expert profiles: code first, decomp selectable (user direction 2026-12-18)
+- Priority: code/work quality and speed first, decomp second. The cal1 192 keep (work-mass ranked) stays the core of every profile;
+  native candidates may only add experts on top of it (superset), never swap work experts out (cal2 native-pooled 192 lost on work).
+- Design target: one artifact holding the cal1 192 plus the S-fill extras, and a startup-selected profile that loads a subset and its
+  placement: `code` = cal1 192 + small native extras (keeps hot-helper mirror space, placement from served code traffic); `decomp` =
+  all extras (S-fill), placement from decomp traffic. Switching = restart. Needs the variable-width runtime (widths > 192, subset load,
+  router masked to loaded experts).
+- Production route snapshots (--expert-route-profile, per start, aggregate decode lookups with identity) already feed placement; to
+  separate code from decomp traffic, tag requests (served model id or a request header) and keep one route profile per tag.
+
+## Max-size 96 GB profile with protected critical experts (user direction 2026-12-18 evening)
+
+Goal: the least-pruned 1214 build that fits the 96 GB of the 5090 + two R9700s. Built in this order:
+1. **Protected set (always kept, never pruned by usage):** super experts plus turn-control experts.
+   - Super experts: experts whose output carries massive outliers in a few hidden channels (arXiv 2507.23279). Found by a
+     full-model output-outlier scan over all 384 routed experts and the shared expert, under both definitions (gate-weighted and
+     gate-free output).
+   - Turn-control experts: experts the full model uses at end-of-turn (id 1), think-close (128822), tool-call start,
+     final-answer start (visible text after think-close) and the stop/continue punctuation row ("." 16 vs 339). Ranked by
+     enrichment, gate mass and REAP saliency. Kept only where both audited halves agree under a predeclared bootstrap rule;
+     layers without enough evidence are reported, not guessed.
+2. **Usage core:** the cal1 192 per layer, ranked by work router mass.
+3. **Usage extras:** code/work and function-decompiling experts added on top by measured need (S-fill objective, widths up to
+   320 per layer, stage-2 runtime). Never swap out core or protected experts.
+4. Quantize with an imatrix that covers the final keep, including turn-control rows. Then placement, the standard gates and the
+   leak gate.
+
+Why: 1214 has 384 routed experts per layer, so cal1 prunes half. A replay of a real request on 2026-12-18 (REPLAY-A) showed
+cal1 failing the turn-control decision after closing its thinking: 10/94 failures vs 1017 0/90 (McNemar p=0.004). 9 of the 10 ran
+to the 32k length cap; 1 wrote visible post-answer deliberation. Tool-call finishes were 8 vs 21. Count-based selection and our
+KL panels never score turn-control rows: 0 target end-of-turn, and only 5 of 145 fit end-of-turn rows follow a visible answer.
+On tool-call-start rows the code profile (+1.5 GB) is barely better than cal1 (3.5% top-1 disagreement), while S-fill is at 0.3%.
+Literature and hypotheses: out/tmp-prod/LEAK-RESEARCH.md.
+
+Gates before production:
+- Numerics.
+- The production-placement identity check (stage 2).
+- Speed.
+- The leak gate (leak_gate_1214.py):
+  - Screen: 100 matched samples of the incident context vs a concurrent cal1 control. Failure = length finish or post-answer
+    deliberation. Pass: <=1 failure, the cal1 control showing >=3 failures, and tool-call finishes within 5 points.
+  - "<1%" claim: 0/299 or <=2/628, plus about 400 samples over 15+ other contexts.
+- An optional incident-centered teacher-forced diagnostic (full vs cal1-native vs cal1-quantized) separates base behavior,
+  pruning and quantization.
+
+Status 2026-12-18 18:40:
+- **Turn-control collector:** branch deepseek-1214-turnctl (ab0e8b75a, 068223e19). Collection is one fit pass: 1,755 rows,
+  including 601 anchors, ±2 neighborhoods and final-answer anchors, plus the outlier scan, estimated about 119 GPU min.
+  - Two reviews so far. The second found a host-RAM admission blocker (transient) and five P1s: intrinsic tap, prefix dedupe,
+    final-answer labelling, tile qualification and the bootstrap decline rule. A fix is in progress; a re-review and a
+    one-tile GPU qualification come before the full run.
+- **Code track (stage 1):** step 1 rerun with the label fix (b1aa9e445 / 78a799866: v4 leaves 222,503 rows replay-only). If
+  the protected set changes the code keep, the calibration extends to the added experts.
+- **Work-traffic addendum** (560991342):
+  - Recent private coding chats only. Opus/GPT families and one private session are excluded.
+  - Fit: 835k positions in 5 families. Holdout: 1.19M positions in 2 families.
+  - To be folded in at reduced weight via a nested 205.8-min counts run, after review.
+
+Decision 2026-12-18 20:40 (user): expedite the max-size profile. The +1.5 GB code profile track (stage-1 steps 2-4), the decomp
+screen and standalone placement refits are dropped from the critical path. Step 1's code-extras calibration passed and is reused only if
+exactly equivalent for the shared experts. Critical path: turn-control sweeps -> protected S-fill keep -> extras calibration -> pack
+(<=320 bucket) -> stage-2 numerics and production identity -> speed, KL, smoke and the leak gate. Expanded profiles run with no flex
+mirrors (stage-2 contract), so decode speed versus cal1 is measured, not assumed.
+
+### Must-not-forget quality items for the max profile (user, 2026-12-18 20:55)
+Track each until it is done or measured; do not drop them even if the gap-analysis report omits them.
+- **Super experts:**
+  - Confirm by ablation: run the full model on a holdout with the candidate removed. Check loss/KL, the outlier channels,
+    the first-token attention-sink mass and repetition onset.
+  - Scan diverse inputs: BOS/first token, delimiters, long context, non-English.
+  - Keep them as the untouched source MXFP4 records: the checkpoint's routed experts are natively MXFP4, so this is exactly lossless (Q8/BF16 would add nothing).
+    About 10 experts at ~18.4 MiB each cost under 0.2 GiB.
+- **Turn-control experts:** source MXFP4 (lossless; ~+1.5 GiB for ~160 vs IQ2_XXS). Score turn-control rows at IQ2 vs source MXFP4 and keep
+  the smallest codec that matches the full model.
+- **Imatrix:** include turn-control rows with explicit weight.
+- **Loop check:** test whether the remembered loops came from pruned/low-bit super or turn-control experts.
+  - Earlier probe: the full models continue an existing loop (1214 full 0.75 at first recurrence on cal1's loop text, 0.98
+    on 1017's loop text). It measured continuation, not onset.
+  - The max profile's loop panel (baseline: cal1 0/9, 1017 2/9) and the leak gate test onset directly.
+- Engram FP8 vs IQ4_NL A/B.
+- Incident teacher-forced diagnostic (full vs cal1-native vs cal1-quantized).
+- The quality-gap report (out/tmp-prod/QUALITY-GAPS.md): act on its top items.
+- Gap report 12-18 21:00 (out/tmp-prod/QUALITY-GAPS.md):
+  - Assigned: sink-row super-expert blind spot (fixing); ablation gate plus a sink-row massive-activation gate on the final
+    artifact; mixed codecs per layer for MXFP4 records; imatrix shrinkage for rare experts.
+  - Open decision: trade S-fill extras against per-layer codec upgrades, and Q8_0 for the shared expert (+0.53 GB) and output
+    head (+0.25 GB). Quantization adds 0.043 nats to pruning's 0.035 at cal1.
+  - Later: router recalibration readout, REAP-ranked fill.
+- Sampling (user decision, 12-18 21:26): production uses regular sampling, not p-less. That is `--no-p-less-sampling`, the official DeepSeek preset:
+  T 1.0, top-p 1.0, no truncation. Set in `out/sol/serve/start-deepseek-serve.sh`.
+  - Sampled gates (loop panel, leak gate, smoke, served A/B, speed) run under this sampler for both the candidate and the control.
+  - The earlier production and 1477 replay results were p-less T 1.0.
+- Super experts confirmed 12-18 21:56: removing the 52 candidates collapses the first-token massive activation (L39 235,520 -> 5,728); controls
+  leave it intact; cal1 halves it (94,208). All 52 are protected as source MXFP4. Gate: each layer's first-token peak within 10% of full.
+- Decision (user, 12-18 23:41): this build keeps the protected experts (52 super + turn-control; 207 records) as source MXFP4.
+  Revisit quantizing them only after production shows no looping, stop failures or post-answer reasoning, and then as a
+  measured A/B. Measure: the first-token peak gate plus the leak/loop screen.
+- Order (user, 12-19 00:43): quick obvious speed fixes only. Speed checks report but block only on gross failure (<0.5x). Run 4b (leak/loop screen)
+  right after step 3 correctness. 4a quality (BOS gate, damage screen, KL vs cal1 excluding Opus rows) follows. Being implemented on branch deepseek-1214-max-order.
+- More items (12-19 01:09):
+  - **Already safe:** attn_sinks, router/biases, norms, hyper-connections, indexer and compressor are F32/BF16, and kv/q_a are Q8_0.
+  - **Check:**
+    1. attn_output_a/b (Q5_K) for super weights (in the super-weight scan).
+    2. Exact special-token rows (EOT, think-close, tool-call) in the output head and embedding (needs per-row mixed codec; see the bytetrade head arm).
+    3. KV precision of the sink token: BF16 KV vs the default on the worst leak-screen requests.
+    4. Engram FP8 A/B (already listed).
+- Super-weight scan 12-19 01:15 (out/tmp-prod/SUPER-WEIGHTS.md):
+  - The 207 protected records are bit-exact.
+  - Shared-expert Q5_K outliers lose at most 0.9%; no change.
+  - Strongest unprotected precursor: routed L8/E237. Its channel-2455 peak weights are clipped by IQ2_XXS (worst 31%).
+  - Candidate 2 option: native MXFP4 overlay for L8/E237 (+18.8 MB), then L10/E102 and E278. Trigger: 4a's early-layer BOS
+    peak deviates, or 4b still shows runaways.
+- Decision (user, 12-19 01:24): protect the clipped super-weight precursors now.
+  - Candidate 2 (run max-1214-protected-02) = candidate 1 + native MXFP4 for L8/E237, L10/E102, L10/E278 and L39/E182
+    (about 75 MB). Branch deepseek-1214-max-c2; reuse step-1 statistics if the seals allow.
+  - Plan: the GPU runs bytetrade A-shared while c2 is frozen and packed on CPU. Then step 3 -> 4b -> 4a run on c2, which
+    becomes the release candidate.
+- Status of the extra items (12-19 01:35):
+  1. attn_output: scanned, none flagged.
+  2. Special-token head/embedding rows: direct arm B-special queued after B-head (exact BF16 rows, rest Q5_K).
+  3. Sink KV precision: dropped. DeepSeek KV uses the model-defined format (--kv-dtype selects nothing); attention is SWA 128 +
+     compressed/indexed, with FP32 attn_sinks.
+  4. Engram FP8 vs IQ4_NL: never measured; queued after the bytetrade arms (needs the FP8 table build, ~200 GB).
+- Decision (user, 12-19 01:45): candidate 2 stores the whole token embedding at exact source BF16 (+0.87 GB host RAM, no VRAM, no speed cost). Pack-time change on deepseek-1214-max-c2.
+- Decision (user, 12-19 01:54): FL holdout coverage runs as a stratified sample (all functions, all turn-control rows, ~1.5M tokens). Process record: plans/deepseek-1214-quantization-damage.md on deepseek-1214-prod (839e7ab0f).
+- Decision (user, 12-19 02:01): FL coverage uses a seeded prefix sample (89 function openings ~1.1M + long prefixes ~0.4M); extend with more prefixes later if a result is borderline.
+- Research pass 2 (12-19 03:16, out/tmp-prod/QUALITY-RESEARCH-2.md, Opus with web; all arXiv ids verified):
+  - **Before Monday, report-only:**
+    - 4b saves token ids, for an on-policy stop/KL readout. Pruning, not bit width, is the literature's strongest loop cause
+      (arXiv:2611.20419: pruned IQ2_XXS looped on 44/120 vs 0/120 unpruned).
+    - 4a temperature-grid KL and entropy ratio by row class (TempQuant arXiv:2611.22128).
+    - 4a delimiter-row and channel-529 peaks.
+  - **Later A/B:**
+    - on-policy calibration rows;
+    - ik_llama.cpp re-tuned IQ1_M/IQ2_XS quantizers (check byte compatibility);
+    - served temperature (user decision).
+  - **Skip:**
+    - router recalibration (1214 already renormalizes; refits gain ~0);
+    - expert merging (loses at 50%; breaks exact MXFP4 protection);
+    - AutoRound (no IQ output);
+    - GPTQ-style IQ solver unless the ik test shows quantizer search matters.
+- 12-19 12:21 Candidate 3 note (user discussion): set step-1 routed ceiling from the minimum measured usable budgets across several starts (c2 attempt 6 left ~170 MB total slack: hot 161 MB -> 17 copies, cold 6 MB, primary 2 MB; attempt 3 saw 90 MiB less 5090 VRAM), reclaiming only a few records. Larger levers are trade-offs: KV pool size (~110 records/GB), protected native records (~2 IQ records each).
+
+### Candidate 2 qualification results and leak root cause (2026-12-19 afternoon)
+
+Step 3 (numerics): PASSED at attempt 9 (13:37–14:51).
+- Attempts 4–8 failed on harness faults, not on the model:
+  - an import of torch;
+  - the warmup request being counted in the DSpark check;
+  - a cal1-only copy-coverage check;
+  - an eager cold-helper launch that started too late (fixed in 9b0b7d06f; graph serving is unaffected);
+  - a commit to the sealed measurement worktree that moved its bound revision (reverted; c0ed75961 is parked on deepseek-1214-measure-geomsplit).
+- Decomp P5 batched/verify tolerance floors are missed and recorded, not gating: top-1 0.906 at B4/B8, mean KL ≤ 0.013 (DIAG-C2-P5NUM).
+  - Helper copies are ruled out: a durable-only run shows the same B4 divergence.
+  - Whether the B≥4 batch-shape effect is legitimate regrouping or an operator bug is still open.
+
+4b (leak/loop screen, 100 paired seeds of one replayed 82-message, 9-tool request): FAIL on the gate's rule.
+- Attempt 1 hit a harness fault: the server listed the 19 bytes of the DSML tool-block opener under logprobs.content (frontend.cpp:559 labels a token's channel before parsing it).
+  - Reader tolerance e78cc3fcf works around it.
+  - Server fix queued as queue row 14.
+- Attempt 2:
+  - leak failures: decomp 3/100 (1 length cap, 2 leaks after a stop), cal1 14/100 (13 runaways to the length cap, 1 after a stop). McNemar p 0.003, favouring decomp.
+  - The rule needs decomp ≤ 1, so it fails.
+  - Tool calls: decomp 1, cal1 9. This fails the "no more than 5 points lower" rule.
+  - S37 loops 0/9 for both.
+- The tool-call drop is not a regression (DIAG-C2-4B-TOOLS):
+  - the turn needed no tool call; the recorded reply was a plain answer plus an offer;
+  - 7 of cal1's 9 calls were ask-user confirmations after a complete answer;
+  - decomp answered completely with a plain-text offer instead.
+
+4a (quality), run as a diagnostic with --allow-before-leak.
+- Attempt 1 was a harness fault: stage1_kl_weights passed short codec names to the decoder. Fixed in 0df9160de; a CPU rehearsal decoded all 40 packed layers.
+- Attempt 2 FAILED the packed BOS gate: the per-layer BOS residual peak must be within 10% of full.
+  - Full L14 rises 1016→1280; packed stays at 1012 (error 0.21).
+  - L16–19 are 13–16% low and L23 fails; from L28 the error is ≤ 5%.
+  - No super expert is confirmed at L14; L15 [355] is native.
+  - An Opus diagnosis (DIAG-C2-BOS14) is attributing the missing L14 component and pricing a candidate-3 fix.
+
+Leak root cause (Opus, DIAG-C2-LEAKS; web research cited there).
+- Every failure in both arms follows the same pattern: after a complete answer, the model puts high probability on think-close (128822) in the content channel, with EOS ≈ 0. The frontend masked think-close outside reasoning, so the model kept deliberating in visible text.
+- The signal (P(think-close) > 0.10 in content) separates the outcomes perfectly:
+  - decomp: 3 rows, all 3 failed;
+  - cal1: 28 rows, 14 failed;
+  - rows without the signal: 0 failures.
+- It is a confident choice, not a sampling near-tie (decomp think-close 0.97 / 0.30 / 0.17).
+- The risk factor is short reasoning (50–150 tokens) followed by a draft written as content.
+- The 2 seeds that fail in both arms are coincidence; same-seed trajectories diverge at token 1.
+
+Hosted full 1214 on the same panel (user allowed sending private data to the hosted API for measurement; HOSTED-4B):
+- 0/100 leaks (93 stop, 7 tool calls, 0 length cap);
+- max content P(think-close) 0.025; 0 rows show the signal;
+- short-reasoning rows (36 under 150 tokens) also show 0 failures.
+- **Conclusion:** the think-close-in-content confusion is a compression effect, not base-model behaviour.
+  - Decomp has removed most of it (cal1's runaways are gone) but not all of it.
+  - Hosted vs decomp leaks: p = 0.12 (unpaired). Tool calls hosted 7 vs decomp 1: p = 0.03.
+
+Mitigation: frontend 6c53ca05d (+ follow-up for the review P2s):
+- think-close in the answer phase ends the turn like EOS (finish "stop", hidden from text and logprobs, counted as 1 completion token);
+- admitted only where EOS is, and only after visible answer text;
+- reasoning, DSML and constrained modes are unchanged.
+- Review REVIEW-C2-EOT: GO.
+- This is a mitigation, not the root fix. It also applies to production cal1.
+- Unsealed A/B (EOT-AB): decomp and cal1, 100 seeds each, plus a thinking-disabled panel and an answer-completeness check. Pending.
+- Note: rebuilding /build/deepseek-1214-max-c2 changed the server binary that step 3 bound, so c2's sealed receipts cannot be replayed.
+
+Open, and decisive for candidate 3:
+- what at L14 (and L16–19) the packing loses, and whether restoring it removes the think-close signal;
+- whether the B≥4 drift is a bug;
+- re-gating 4b's tool-call rule against the full model's rate rather than cal1's.
+
+BOS diagnosis result (DIAG-C2-BOS14, 2026-12-19 17:00): the 4a BOS failure comes from **pruning, not precision**.
+- c2 prunes three dominant BOS-routed experts: 14:199 (router weight 1.242), 16:3 (1.359) and 18:350 (1.255).
+- Component swaps put the whole own-layer loss on these routes. Engram, hyper-connection mixing, attention, the shared expert and the router contribute 0.
+- L15, L17, L19, L20 and L23 only inherit the deficit.
+- Counterfactual: c2 plus those three at source precision brings the worst layer from 0.209 to 0.045, and no layer fails.
+- cal1 lacks the same three plus 21:320. Step 0's cal1 arm is already -74% at L20.
+- Step 0 never screened L14–L18 for this, because the confirmed supers start at L15/L20.
+- Candidate-3 fix: protect 14:199, 16:3 and 18:350 as native MXFP4 (about 56 MB).
+- Leak link (BOS deficit ranks with leak rate: full 0, c2 3, cal1 14 failures / 28 signal rows): plausible, unproven.
+  - Next test: a three-arm think-close logit check at the decomp spike positions (full, c2, and c2 with the BOS rows patched), about 30–60 min of GPU per arm.
+- Recipe lesson for a future DeepSeek version: screen BOS-dominant routes at every layer, not only confirmed super experts, before pruning.
