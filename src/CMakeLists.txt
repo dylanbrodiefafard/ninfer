@@ -111,6 +111,7 @@ add_library(ninfer_ops STATIC
   ops/launcher/mqa_attention.cu
   ops/launcher/stream_mean.cu
   ops/launcher/qsa.cu
+  ops/launcher/dsa.cu
   ops/launcher/bf16_projection.cu
   ops/launcher/moe_route.cu
   ops/launcher/moe_expert_cache.cu
@@ -261,6 +262,7 @@ add_library(ninfer_ops STATIC
   ops/wrapper/mqa_attention.cpp
   ops/wrapper/stream_mean.cpp
   ops/wrapper/qsa.cpp
+  ops/wrapper/dsa.cpp
   ops/wrapper/bf16_projection.cpp
   ops/wrapper/moe_route.cpp
   ops/wrapper/moe_expert_cache.cpp

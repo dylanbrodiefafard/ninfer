@@ -627,6 +627,7 @@ set(ninfer_op_tests
   hyper_connection
   stream_mean
   qsa
+  dsa
   bf16_projection
   moe_route
   moe_expert_cache

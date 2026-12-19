@@ -31,8 +31,9 @@ bool bf16_projection_admits(std::int32_t output_rows, std::int32_t input_rows) {
                output_rows == 512 || output_rows == 2048 || output_rows == 8192;
     }
     if (input_rows == 3072) {
-        // Mistral 5 Nano: the MoE router [512] and the output head [262144].
-        return output_rows == 512 || output_rows == 262144;
+        // Mistral 5 Nano: the DSA indexer key [128], the MoE router [512] and the output head
+        // [262144].
+        return output_rows == 128 || output_rows == 512 || output_rows == 262144;
     }
     return input_rows == 2560 &&
            (output_rows == 96 || output_rows == 128 || output_rows == 512 || output_rows == 544 ||
@@ -40,9 +41,9 @@ bool bf16_projection_admits(std::int32_t output_rows, std::int32_t input_rows) {
 }
 
 DType bf16_projection_output_dtype(std::int32_t output_rows, std::int32_t input_rows) {
-    // The QSA indexer query [512] and key [128] projections feed BF16 QSA inputs; every K = 3072
-    // projection is FP32.
-    return input_rows != 3072 && (output_rows == 128 || output_rows == 512) ? DType::BF16
+    // The indexer key projections [128] (QSA and DSA) and the QSA indexer query [512] feed BF16
+    // sparse-attention inputs; the K = 3072 router [512] and head are FP32.
+    return output_rows == 128 || (input_rows != 3072 && output_rows == 512) ? DType::BF16
                                                                             : DType::FP32;
 }
 

@@ -172,13 +172,18 @@ int main() {
             failures += run_case(8192, tokens, 43U + static_cast<std::uint32_t>(tokens),
                                  OperandPlacement::Aligned256, 2048);
         }
-        // Mistral 5 Nano (K = 3072, FP32): the router [512] on its small-T routes and the GEMM,
+        // Mistral 5 Nano (K = 3072): the FP32 router [512] on its small-T routes and the GEMM,
         // and the output head [262144] on the GEMV (T = 1) and a partial GEMM tile.
         for (const std::int32_t tokens : {1, 2, 16, 17, 33, 48, 300, 385}) {
             failures += run_case(512, tokens, 61U + static_cast<std::uint32_t>(tokens),
                                  OperandPlacement::Aligned256, 3072);
         }
         failures += run_case(512, 40, 67U, OperandPlacement::Offset16, 3072);
+        // Its DSA indexer key [128] (BF16) on the small-T route and the GEMM.
+        for (const std::int32_t tokens : {1, 16, 33, 512, 513}) {
+            failures += run_case(128, tokens, 73U + static_cast<std::uint32_t>(tokens),
+                                 OperandPlacement::Aligned256, 3072);
+        }
         for (const std::int32_t tokens : {1, 3}) {
             failures += run_case(262144, tokens, 71U + static_cast<std::uint32_t>(tokens),
                                  OperandPlacement::Aligned256, 3072);
