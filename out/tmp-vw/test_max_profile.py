@@ -1,13 +1,18 @@
 import hashlib
 import json
 from argparse import Namespace
+from contextlib import contextmanager
+from types import SimpleNamespace
 
+import max_gpu
 import max_kl
+import max_leak
+import max_profile
 import numpy as np
 import pytest
 from max_confirmation import check_bos, confirms_massive_activation
 from max_gpu import admission, sentinel_comparison
-from max_profile import passed_verdict, predecessor, predecessor_verdict
+from max_profile import predecessor, predecessor_verdict
 
 
 def test_confirmation_requires_collapse_only_in_the_minus_arm():
@@ -81,13 +86,146 @@ def test_leak_requires_selected_numerics_attempt_independent_of_quality(tmp_path
     numerics.mkdir()
     verdict = numerics / "verdict"
     verdict.write_text("FAIL\n")
-    with pytest.raises(RuntimeError, match="predecessor did not PASS"):
+    with pytest.raises(RuntimeError, match="sealed PASS receipt"):
         predecessor(work, args)
     verdict.write_text("PASS\n")
+    with pytest.raises(RuntimeError, match="sealed PASS receipt"):
+        predecessor(work, args)
+    seal_numerics(verdict)
     (quality / "verdict").write_text("FAIL\n")
     assert predecessor(work, args)
     assert predecessor_verdict(work, args) == verdict
-    assert passed_verdict(verdict) == hashlib.sha256(b"PASS\n").hexdigest()
+
+
+def seal_numerics(verdict):
+    max_leak.write_seal(
+        verdict,
+        dict(
+            status="PASS",
+            artifact=dict(sha256="a" * 64),
+            executable=dict(
+                image_id="sha256:" + "b" * 64,
+                server_sha256="c" * 64,
+                build_dir=max_profile.BUILD,
+            ),
+        ),
+    )
+
+
+def test_required_quality_needs_selected_completed_leak_attempt(tmp_path):
+    args = Namespace(step=4, previous_attempt=1, leak_attempt=2, allow_before_leak=False)
+    work = tmp_path / "step4"
+    numerics = tmp_path / "step3/verdict"
+    numerics.parent.mkdir()
+    seal_numerics(numerics)
+    reference, _ = max_profile.numerics_receipt(work, args)
+    first = tmp_path / "step4-leak/verdict"
+    first.parent.mkdir()
+    complete = dict(
+        status="PASS", incident_status="pass", numerics=reference, binding_sha256="d" * 64
+    )
+    max_leak.write_seal(first, complete)
+    with pytest.raises(RuntimeError, match="completed step4-leak-attempt-2 first"):
+        max_profile.require_leak_completion(work, args)
+    args.allow_before_leak = True
+    max_profile.require_leak_completion(work, args)
+    args.allow_before_leak = False
+    selected = tmp_path / "step4-leak-attempt-2/verdict"
+    selected.parent.mkdir()
+    selected.write_text("FAIL\n")
+    with pytest.raises(RuntimeError, match="did not complete its incident screen"):
+        max_profile.require_leak_completion(work, args)
+    max_leak.write_seal(selected, dict(complete, numerics=dict(reference, sha256="old")))
+    with pytest.raises(RuntimeError, match="different step 3 receipt"):
+        max_profile.require_leak_completion(work, args)
+    for receipt in (complete, dict(complete, status="FAIL", incident_status="inconclusive")):
+        max_leak.write_seal(selected, receipt)
+        max_profile.require_leak_completion(work, args)
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_numerics_worker_seals_only_the_tested_artifact(tmp_path, monkeypatch, replace):
+    artifact = tmp_path / "superset.ninfer"
+    artifact.write_bytes(b"candidate")
+    monkeypatch.setattr(max_gpu.gpu, "SUPER", str(artifact))
+    monkeypatch.setattr(max_gpu.gpu, "WORK", tmp_path)
+    monkeypatch.setattr(max_gpu, "server_sha256", lambda: "a" * 64)
+    monkeypatch.setattr(max_gpu, "sentinel", lambda *_: None)
+
+    def numeric(*_):
+        if replace:
+            artifact.with_suffix(".replacement").write_bytes(b"different")
+            artifact.with_suffix(".replacement").replace(artifact)
+
+    monkeypatch.setattr(max_gpu, "numeric", numeric)
+    args = Namespace(image_id="sha256:" + "b" * 64, engram="engram", prod_kv=1, cal1_kv=1)
+    receipt = tmp_path / "tested-inputs.json"
+    if replace:
+        with pytest.raises(RuntimeError, match="artifact changed during numerics"):
+            max_gpu.qualify_numerics(args, {})
+        assert not receipt.exists()
+    else:
+        max_gpu.qualify_numerics(args, {})
+        sealed = json.loads(receipt.read_bytes())
+        assert sealed["artifact"]["sha256"] == hashlib.sha256(b"candidate").hexdigest()
+        assert sealed["executable"]["server_sha256"] == "a" * 64
+        assert sealed["executable"]["image_id"] == args.image_id
+
+
+def test_attribution_failure_does_not_revoke_numerics_pass(tmp_path, monkeypatch, capsys):
+    image_id = "sha256:" + "a" * 64
+    monkeypatch.setattr(max_profile, "runner_image", lambda _: image_id)
+    monkeypatch.setattr(
+        max_profile, "container", lambda *_, timing=False, **__: ["probe" if timing else "test"]
+    )
+    work = tmp_path / "step3"
+    work.mkdir()
+    artifact = tmp_path / "step2/superset.ninfer"
+    artifact.parent.mkdir()
+    artifact.write_bytes(b"candidate")
+    identity = max_profile.artifact_identity(artifact)
+    tested = dict(artifact=identity, executable=dict(image_id=image_id))
+
+    def run(command, *_args, **_kwargs):
+        if command == ["test", "--image-id", image_id]:
+            assert not (work / "verdict").exists()
+            max_leak.write_seal(work / "tested-inputs.json", tested)
+        else:
+            assert command == ["probe"]
+            assert json.loads((work / "verdict").read_bytes()) == dict(status="PASS", **tested)
+            raise OSError("diagnostic write error")
+
+    max_profile.run_numerics(Namespace(attribute_speed=True), work, SimpleNamespace(run=run), [])
+    assert json.loads((work / "verdict").read_bytes()) == dict(status="PASS", **tested)
+    assert "Diagnostic speed attribution failed: diagnostic write error" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("failing_arm", [None, "cal1", "decomp"])
+def test_sentinel_requires_both_served_smokes(tmp_path, monkeypatch, failing_arm):
+    monkeypatch.setattr(max_gpu.gpu, "WORK", tmp_path)
+    monkeypatch.setattr(
+        max_gpu.gpu, "wave", lambda *_, **__: dict(decode_tok_s=1, completion_tok_s=1, p95_sse_ms=1)
+    )
+
+    @contextmanager
+    def serve(arm, *_args, **_kwargs):
+        yield arm, "placement"
+
+    def smoke(arm, *, temperature):
+        assert temperature == 1.0
+        smoked.append(arm)
+        if arm == failing_arm:
+            raise RuntimeError("smoke assertion")
+
+    smoked = []
+    monkeypatch.setattr(max_gpu, "speed_server", serve)
+    monkeypatch.setattr(max_gpu.gpu, "smoke", smoke)
+    if failing_arm is None:
+        max_gpu.sentinel("engram", {})
+        assert smoked == ["decomp", "cal1"]
+    else:
+        with pytest.raises(RuntimeError, match="smoke assertion"):
+            max_gpu.sentinel("engram", {})
 
 
 def test_opus_exclusion_uses_bound_next_token_tags_and_flat_offsets(tmp_path, monkeypatch):

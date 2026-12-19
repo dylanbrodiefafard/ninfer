@@ -42,7 +42,7 @@ score mask already omits all 1,469. They can remain in the causal context: this 
 exclusion, not an Opus-free corpus or calibration claim.
 
 ```bash
-cd /ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-1214-maxprofile
+cd /ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-1214-max-order
 umask 077
 p=$HOME/ai/deepseek-1214-calib/private
 keep=$p/turnctl-keeps/s-fill-protected.json
@@ -54,16 +54,19 @@ out/tmp-vw/1-max-collect.sh --execute-reviewed --keep "$keep" "$id"
 out/tmp-vw/2-max-pack.sh --execute-reviewed --keep "$keep" "$id"
 out/tmp-vw/3-max-numerics.sh --execute-reviewed --keep "$keep" --image local/ninfer-maxprofile:gdb "$id"
 # Immediately after step3 PASS, with both independently approved private inputs:
-out/tmp-vw/4-max-leak.sh --execute-reviewed --keep "$keep" \
+out/tmp-vw/4-max-leak.sh --execute-reviewed --keep "$keep" --image local/ninfer-maxprofile:gdb \
   --request-sha256 "${approved_875_sha:?}" --loop-panel-sha256 "${approved_loop_sha:?}" "$id"
-# Required before release; defer until after the incident screen:
+# Required before release; the selected incident screen must have completed:
 out/tmp-vw/4-max-qualify.sh --execute-reviewed --keep "$keep" "$id"
-# Optional served speed/smoke, with its own output directory:
+# Optional served speed bands, with their own output directory:
 # out/tmp-vw/4-max-qualify.sh --speed-only --execute-reviewed --keep "$keep" "$id"
 ```
 
-Run serially and check the required verdicts. Both 4b and 4a require step 3 PASS; 4b does not
-wait for 4a. A release still requires the 4a quality and 4b incident verdicts. Book the local
+Run serially and check the required verdicts. Both 4b and 4a require the sealed step 3 PASS;
+4b does not wait for 4a. Required 4a refuses until 4b has completed against the same selected
+step 3 receipt. Use `--leak-attempt N` to select a later 4b attempt (default 1) or
+`--allow-before-leak` to explicitly override order. This override does not waive any release
+verdict. A release still requires both 4a and 4b to pass. Book the local
 5090/Hot/Cold set exclusively for GPU stages;
 GPU workers acquire `/tmp/ninfer-gpu-queue.lock` first, then
 `/ssdpool2nvme/local_llm/.ninfer-coordination/gpu.lock`, and fence container removal before
@@ -79,7 +82,8 @@ support immutable attempt logs (`--attempt 2`; use `--previous-attempt 2` to sel
 PASS on its second attempt). Packing is CPU-only, at `nice 19`, idle I/O priority and four
 quantizer threads. For a CPU-only preflight, use `--dry-run`, pass the unprotected audited
 `$p/corrected-calib-1214-v4/v4-candidates/keeps/s-fill.json` as `--keep`, and omit private replay
-inputs and ablation options. This tests prerequisites, not protection or hardware admission.
+inputs and ablation options. For a standalone required 4a dry run without campaign receipts,
+pass `--allow-before-leak`. This tests prerequisites, not protection or hardware admission.
 
 ## Freeze and qualification order
 
@@ -88,14 +92,15 @@ inputs and ablation options. This tests prerequisites, not protection or hardwar
 | 0. Confirm + scan | Consume the completed pooled ablation and scan whole causal prefixes for additional intrinsic extremes. Seal the numeric verdict, source capture hash, 14 BOS entry identities and full per-layer peak references into the campaign input. | 15–30 min GPU. |
 | 1. Freeze + collect | Require cal1 as a keep, not a blanket precision promotion. Union selector-protected additions and any unfunded stable nominations, all 52 confirmed IDs, fit/diverse extremes, and any explicitly approved `--native-keep` upgrades into the native overlay. Record each source set and the exact subset already in cal1. Fund these first; only discretionary proposal IQ extras may be trimmed by the audited 80/20 mass-per-byte rank. Reject overflow instead of dropping protection. Collect once under the final keep; seal the ordered router, `native.json` bytes, protection sets, confirmation screen and imatrix. | 1.7–2.7 GPU h. |
 | 2. Pack | Verify that same seal against the actual snapshot supplied to the converter. Pack native planes losslessly and non-native extras with the pinned CPU quantizer. Validate packed row and overlay IDs and exact inherited cal1/DSpark descriptors and payloads. The IQ2_XS overlays are same-input diagnostics, not a served profile. Recheck the packed keep, overlay and mirror floor against the collection seal before each GPU qualification stage. | 3–6 CPU h; reserve ~110 GB free. |
-| 3. Production admission and speed sentinel, then numerics | Start **decomp first** at 16 lanes, max context 262,144, 2,970,000 requested KV tokens (46,407 pages), 6 GiB KV RAM with 16 system prompts, 4 GiB Engram RAM, replay, adaptive DSpark, and both static helpers. Require Engine health, resolved roles, actual per-card usable/native/IQ/mirror/spare bytes and 224/320 buckets, with no tail or KV shrink. Run paired C1 short/C8 long waves in decomp/cal1/cal1/decomp order with warmups. `sentinel.jsonl` reports decomp/cal1 decode-window and whole-request throughput and p95 SSE gap. Reject a crash, failed admission or invalid comparison; the only speed threshold is both pairs below 0.5× on the same throughput metric in either cell. The emission-window rate is a streaming estimate, not GPU kernel timing. CUDA oracles/sanitizers, both HIP dense/sparse 47/48 mailbox checks, profile retention and DSpark logprobs, cal1 production identity, and separate P5 stocked-copy/graph checks are blocking. | 15–30 min sentinel plus 1.5–2.5 h numerics. |
+| 3. Production admission and speed sentinel, then numerics | Start **decomp first** at 16 lanes, max context 262,144, 2,970,000 requested KV tokens (46,407 pages), 6 GiB KV RAM with 16 system prompts, 4 GiB Engram RAM, replay, adaptive DSpark, and both static helpers. Require Engine health, resolved roles, actual per-card usable/native/IQ/mirror/spare bytes and 224/320 buckets, with no tail or KV shrink. Run paired C1 short/C8 long waves in decomp/cal1/cal1/decomp order with warmups. `sentinel.jsonl` reports decomp/cal1 decode-window and whole-request throughput and p95 SSE gap. Reject a crash, failed admission or invalid comparison; the only speed threshold is both pairs below 0.5× on the same throughput metric in either cell. The emission-window rate is a streaming estimate, not GPU kernel timing. Both profiles must pass sampled code, tool schema/framing and repeated-result polling smoke outside the timed waves. CUDA oracles/sanitizers, both HIP dense/sparse 47/48 mailbox checks, profile retention and DSpark logprobs, cal1 production identity, and separate P5 stocked-copy/graph checks are blocking. The PASS receipt seals the tested superset SHA-256, server ELF SHA-256 and Docker image ID. | 15–30 min sentinel plus 1.5–2.5 h numerics. |
 | 4b. Single-host incident screen | Four fresh visits in decomp/cal1/cal1/decomp order; 100 paired incident seeds and nine paired S37 loop trials. Require decomp ≤1 incident failure, cal1 ≥3, and decomp tool finishes no more than 5 percentage points lower. S37 is diagnostic and not part of the automated verdict. Neither panel supports an inferential release claim. | About 26–33 min for each of the first two visits and 21–28 min for each of the last two; allow extra time for tails. |
 | 4a. Reference quality | Require the packed BOS gate below, the protected same-input damage screen and paired Work/Decomp KL with lower family CI95 bounds beating cal1. | Book separately from the optional served comparison. |
-| 4a. Optional served speed/smoke (`--speed-only`) | Report stable placement and whether **every pair** meets ≥0.97 throughput and ≤1.03 p95 SSE gap for C1/8/12/16 short and C8 long. The speed band is not release-blocking. Run code/tool/loop smoke and require live server nice −10 before serving any timed wave. | Defer until after 4b; do not delay the incident screen to reach the speed band. |
+| 4a. Optional served speed (`--speed-only`) | Report stable placement and whether **every pair** meets ≥0.97 throughput and ≤1.03 p95 SSE gap for C1/8/12/16 short and C8 long. The speed band is not release-blocking. Require live server nice −10 before serving any timed wave. | Defer until after 4b; do not delay the incident screen to reach the speed band. |
 
 Use the step 3 `--attribute-speed` flag only when a quick attribution is worth two additional
-server starts. It runs one separate C1 short wave per arm with the existing round stamps enabled.
-`speed-attribution.log` shows primary-local, Hot-wait and Cold-wait p50/p90 by decode/verify
+server starts. After sealing step 3 PASS, it runs one separate C1 short wave per arm with the
+existing round stamps enabled. Probe and report failures are diagnostic only and never change
+the verdict. `speed-attribution.log` shows primary-local, Hot-wait and Cold-wait p50/p90 by decode/verify
 shape; the associated server logs have per-layer and per-helper busy times where valid. The
 primary-local span combines MXFP4, IQ and other primary work; it does not isolate codec times.
 
@@ -154,13 +159,14 @@ verification. Startup has a separate nominal 10 min health limit and incident SS
 idle timeout. The 20 min stall watchdog tracks completed requests/trials or a changed heartbeat,
 including server spawn, readiness and exit, not incoming SSE.
 
-The input binding records the selected step 3 verdict's campaign-relative path and SHA-256;
+The input binding records the selected step 3 receipt's campaign-relative path and SHA-256;
 `--previous-attempt` selects that step 3 attempt. Resuming with a different attempt is not allowed.
-The launcher resolves the selected runner to an immutable Docker image ID, hashes
-`apps/ninfer-serve` from the mounted build without GPU devices, and uses that image ID for every
-visit. The input binding and every block seal record the image ID, ELF SHA-256 and build
-directory. The worker checks the binary again before and after its visit. Even a fully sealed
-resume rechecks the binding. Before warmup, an attempt/block settings receipt records the live
+At launch, including a fully sealed resume, 4b hashes the superset and the mounted `apps/ninfer-serve`
+and checks both against the receipt alongside the immutable Docker image ID. Each visit uses that
+same image ID and checks the mounted file snapshots and ELF SHA-256 before serving and again before
+sealing. Each block records the SHA-256 of the exact input binding. The completion receipt is
+published only after all visits and binds the selected step 3 receipt and the input binding,
+whether the incident gate passes or not. Before warmup, an attempt/block settings receipt records the live
 sampler/DSpark and geometry readbacks, inferred profile from the startup inventory, and actual
 placement. A block seals only after the owned server is still running at the shutdown check,
 responds to TERM with exit status zero, and all trials are accounted for. Handled failures leave

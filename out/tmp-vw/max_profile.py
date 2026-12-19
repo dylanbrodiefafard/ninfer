@@ -12,6 +12,7 @@ from pathlib import Path
 
 import max_leak as leak
 from max_confirmation import selection_verdict
+from max_inputs import artifact_identity, file_stamp
 from stage1 import (
     ENGRAM,
     GIB,
@@ -91,10 +92,50 @@ def predecessor_verdict(work, args):
     return work.parent / step_name(step, args.previous_attempt) / "verdict"
 
 
-def passed_verdict(path):
-    verdict = path.read_bytes()
-    require(verdict == b"PASS\n", "predecessor did not PASS")
-    return hashlib.sha256(verdict).hexdigest()
+def pass_receipt(raw):
+    require(raw not in (b"PASS\n", b"FAIL\n"), "expected a sealed PASS receipt")
+    receipt = json.loads(raw)
+    require(receipt["status"] == "PASS", "predecessor did not PASS")
+    return receipt
+
+
+def numerics_receipt(work, args):
+    path = predecessor_verdict(work, args)
+    raw = path.read_bytes()
+    receipt = pass_receipt(raw)
+    artifact = receipt["artifact"]
+    executable = receipt["executable"]
+    require(
+        re.fullmatch(r"[0-9a-f]{64}", artifact["sha256"])
+        and re.fullmatch(r"[0-9a-f]{64}", executable["server_sha256"])
+        and re.fullmatch(r"sha256:[0-9a-f]{64}", executable["image_id"])
+        and executable["build_dir"] == BUILD,
+        "invalid step 3 input identity",
+    )
+    return dict(
+        path=str(path.relative_to(work.parent)), sha256=hashlib.sha256(raw).hexdigest()
+    ), receipt
+
+
+def require_leak_completion(work, args):
+    if args.allow_before_leak:
+        return
+    verdict = work.parent / step_name(5, args.leak_attempt) / "verdict"
+    require(verdict.is_file(), f"required 4a needs completed {verdict.parent.name} first")
+    raw = verdict.read_bytes()
+    require(raw not in (b"PASS\n", b"FAIL\n"), "selected 4b did not complete its incident screen")
+    completion = json.loads(raw)
+    incident = completion["incident_status"]
+    require(
+        incident in ("pass", "fail", "inconclusive")
+        and completion["status"] == ("PASS" if incident == "pass" else "FAIL"),
+        "invalid 4b completion status",
+    )
+    numerics, _ = numerics_receipt(work, args)
+    require(completion["numerics"] == numerics, "selected 4b screened a different step 3 receipt")
+    require(
+        re.fullmatch(r"[0-9a-f]{64}", completion["binding_sha256"]), "invalid 4b binding digest"
+    )
 
 
 def predecessor(work, args):
@@ -102,7 +143,10 @@ def predecessor(work, args):
         return False
     previous = predecessor_verdict(work, args)
     if previous.is_file():
-        passed_verdict(previous)
+        if args.step >= 4:
+            numerics_receipt(work, args)
+        else:
+            require(previous.read_bytes() == b"PASS\n", "predecessor did not PASS")
         print(f"Predecessor PASS: {previous.parent.name}")
         return True
     require(args.dry_run, "previous max-profile verdict is required")
@@ -110,9 +154,9 @@ def predecessor(work, args):
     return False
 
 
-def container(args, work, live, *, image_id=None):
+def container(args, work, live, *, image_id=None, timing=False):
     mounts = ["-v", f"{WT}:/repo:ro", "-e", "PYTHONPATH=/repo"]
-    if args.step == 3 and live:
+    if args.step == 3 and live and not timing:
         mounts += [
             "--cap-add",
             "SYS_PTRACE",
@@ -165,11 +209,13 @@ def container(args, work, live, *, image_id=None):
         str(args.prod_kv),
         "--cal1-kv",
         str(args.cal1_kv),
-        *(["--attribute-speed"] if args.attribute_speed else []),
+        *(["--timing-probe"] if timing else []),
     ]
 
 
 def preflight(args, work):
+    if args.allow_before_leak:
+        print("Operator override: required 4a is not waiting for 4b completion", flush=True)
     read_file(ENGRAM)
     for entry in (args.keep, MANIFEST, SOURCE / "model.safetensors.index.json"):
         read_file(entry)
@@ -226,7 +272,7 @@ def preflight(args, work):
             read_file(PROD)
         if args.step == 3 or (args.dry_run and (args.step == 5 or args.speed_only)):
             check_gdb = ["--require-gdb"] if not args.dry_run else []
-            image_id = leak_executable(args, work)["image_id"] if args.step == 5 else None
+            image_id = runner_executable(args, work)["image_id"] if args.step == 5 else None
             sp.run(
                 [*container(args, work, False, image_id=image_id), "--dry-run", *check_gdb],
                 check=True,
@@ -261,11 +307,16 @@ def freeze_inputs(args, work):
     )
 
 
-def leak_executable(args, work):
+def runner_image(args):
     image_id = sp.check_output(
         ["docker", "image", "inspect", "--format", "{{.Id}}", args.image], text=True, timeout=15
     ).strip()
     require(re.fullmatch(r"sha256:[0-9a-f]{64}", image_id), "invalid runner image ID")
+    return image_id
+
+
+def runner_executable(args, work):
+    image_id = runner_image(args)
     server_sha = (
         sp.check_output(
             [*container(args, work, False, image_id=image_id), "--server-sha256"],
@@ -279,28 +330,61 @@ def leak_executable(args, work):
     return dict(image_id=image_id, build_dir=BUILD, server_sha256=server_sha)
 
 
+def run_numerics(args, work, guard, fds):
+    image_id = runner_image(args)
+    beat = work / "heartbeat"
+    guard.run(
+        [*container(args, work, True, image_id=image_id), "--image-id", image_id],
+        fds,
+        progress=beat,
+        container=True,
+    )
+    tested = load(work / "tested-inputs.json")
+    require(tested["executable"]["image_id"] == image_id, "numerics runner image changed")
+    require(
+        file_stamp(work.parent / "step2/superset.ninfer") == tested["artifact"]["snapshot"],
+        "packed artifact changed after numerics",
+    )
+    leak.write_seal(work / "verdict", dict(status="PASS", **tested))
+    if args.attribute_speed:
+        # The keeper still fences probe teardown under the GPU locks, even after PASS is public.
+        try:
+            guard.run(
+                container(args, work, True, image_id=image_id, timing=True),
+                fds,
+                progress=beat,
+                container=True,
+            )
+        except Exception as error:
+            with suppress(OSError):
+                print(f"Diagnostic speed attribution failed: {error}", flush=True)
+
+
 def leak_campaign(args, work, guard, watch, fds):
+    numerics, tested = numerics_receipt(work, args)
+    executable = runner_executable(args, work)
+    require(executable == tested["executable"], "step 3 executable environment changed")
+    artifact_path = work.parent / "step2/superset.ninfer"
+    artifact = artifact_identity(artifact_path)
+    require(artifact["sha256"] == tested["artifact"]["sha256"], "step 3 packed artifact changed")
+    guard.check()
     root = args.leak_out
     root.mkdir(mode=0o700, exist_ok=True)
     private_path(root)
-    # Bind resumes to the same inputs and measurement code without rereading the full weights.
-    executable = leak_executable(args, work)
-    guard.check()
-    numerics = predecessor_verdict(work, args)
     config = dict(
-        numerics=dict(path=str(numerics.relative_to(work.parent)), sha256=passed_verdict(numerics)),
+        numerics=numerics,
         request_sha256=args.request_sha256,
         loop_panel_sha256=args.loop_panel_sha256,
         port=args.port,
         executable=executable,
+        artifact=artifact,
+        engram=file_stamp(ENGRAM),
     )
-    for name, path in (("artifact", work.parent / "step2/superset.ninfer"), ("engram", ENGRAM)):
-        info = path.stat()
-        config[name] = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
     for path in (
         HERE / "max_profile.py",
         HERE / "max_leak.py",
         HERE / "max_gpu.py",
+        HERE / "max_inputs.py",
         HERE / "stage1.py",
         HERE / "stage1_gpu.py",
         HERE / "stage1_container.py",
@@ -311,12 +395,16 @@ def leak_campaign(args, work, guard, watch, fds):
         with path.open("rb") as stream:
             config[path.name] = hashlib.file_digest(stream, "sha256").hexdigest()
     binding = root / "inputs.json"
-    if binding.exists():
-        require(load(binding) == config, "sealed replay inputs or executable environment changed")
-    else:
-        require(not leak.read_prefix(root, executable), "sealed blocks have no input binding")
+    if not binding.exists():
+        require(
+            not any(leak.seal_path(root, i).exists() for i in range(len(leak.BLOCKS))),
+            "sealed blocks have no input binding",
+        )
         leak.write_seal(binding, config)
-    prefix = leak.read_prefix(root, executable)
+    raw = binding.read_bytes()
+    require(json.loads(raw) == config, "sealed replay inputs or executable environment changed")
+    binding_sha256 = hashlib.sha256(raw).hexdigest()
+    prefix = leak.read_prefix(root, binding_sha256)
     if len(prefix) < len(leak.BLOCKS):
         check_idle(watch, 25 * GIB)
     for index in range(len(prefix), len(leak.BLOCKS)):
@@ -329,6 +417,8 @@ def leak_campaign(args, work, guard, watch, fds):
                 *container(args, work, True, image_id=executable["image_id"]),
                 "--image-id",
                 executable["image_id"],
+                "--binding-sha256",
+                binding_sha256,
                 "--attempt",
                 str(args.attempt),
                 "--block",
@@ -351,13 +441,26 @@ def leak_campaign(args, work, guard, watch, fds):
             container=True,
             cap=3 * leak.BLOCK_ESTIMATES[index],
         )
-        prefix = leak.read_prefix(root, executable)
+        prefix = leak.read_prefix(root, binding_sha256)
         require(len(prefix) == index + 1, "block exited without a seal")
-    require(passed_verdict(numerics) == config["numerics"]["sha256"], "numerics verdict changed")
+    require(numerics_receipt(work, args)[0] == numerics, "numerics verdict changed")
+    require(binding.read_bytes() == raw, "sealed replay input binding changed")
+    require(file_stamp(artifact_path) == artifact["snapshot"], "packed artifact changed")
+    require(file_stamp(ENGRAM) == config["engram"], "Engram changed")
     result = leak.report(prefix)
     leak.write_seal(root / "summary.json", result)
     print(json.dumps(result, sort_keys=True), flush=True)
-    require(result["status"] == "pass", f"leak gate {result['status']}")
+    incident = result["status"]
+    leak.write_seal(
+        work / "verdict",
+        dict(
+            status="PASS" if incident == "pass" else "FAIL",
+            incident_status=incident,
+            numerics=numerics,
+            binding_sha256=binding_sha256,
+        ),
+    )
+    require(incident == "pass", f"leak gate {incident}")
 
 
 def execute(args, work):
@@ -458,10 +561,12 @@ def execute(args, work):
                 env=env(HYBRID_ENV, gpu=True) | gpu_env,
             )
             return
+        if args.step == 3:
+            run_numerics(args, work, guard, fds)
+            return
         guard.run(container(args, work, True), fds, progress=beat, container=True)
-        if args.speed_only:
-            band = "met" if (work / "speed.pass").is_file() else "not met"
-            print(f"Diagnostic speed band: {band}; see speed.jsonl", flush=True)
+        band = "met" if (work / "speed.pass").is_file() else "not met"
+        print(f"Diagnostic speed band: {band}; see speed.jsonl", flush=True)
 
 
 def main():
@@ -480,7 +585,15 @@ def main():
     parser.add_argument("--prod-kv", type=int, default=2_970_000)
     parser.add_argument("--cal1-kv", type=int, default=2_970_000)
     parser.add_argument("--repeats", type=int, default=4)
-    parser.add_argument("--speed-only", action="store_true", help="run optional 4a speed/smoke")
+    parser.add_argument("--speed-only", action="store_true", help="run optional 4a speed bands")
+    parser.add_argument(
+        "--leak-attempt",
+        type=int,
+        help="select the completed 4b attempt for required 4a (default: 1)",
+    )
+    parser.add_argument(
+        "--allow-before-leak", action="store_true", help="override 4b-before-required-4a order"
+    )
     parser.add_argument(
         "--attribute-speed", action="store_true", help="add two short step-3 timing probes"
     )
@@ -506,6 +619,13 @@ def main():
         parser.error("only numerics, qualification and leak allow immutable retries")
     if args.speed_only and args.step != 4:
         parser.error("only step 4a supports --speed-only")
+    if args.leak_attempt is not None or args.allow_before_leak:
+        if args.step != 4 or args.speed_only:
+            parser.error("only required 4a selects or overrides the 4b completion")
+        if args.leak_attempt is not None and (args.leak_attempt < 1 or args.allow_before_leak):
+            parser.error("select a positive --leak-attempt or use --allow-before-leak, not both")
+    if args.leak_attempt is None:
+        args.leak_attempt = 1
     if args.attribute_speed and args.step != 3:
         parser.error("only step 3 supports --attribute-speed")
     if args.repeats < 4 or args.repeats % 2:
@@ -554,12 +674,16 @@ def main():
         prior = campaign / step_name(args.step, args.attempt - 1, speed_only=args.speed_only)
         earlier = prior / "verdict"
         # An uncatchable stop leaves no verdict. The GPU keeper still fences removal under locks.
-        retry = (
-            earlier.read_text() == "FAIL\n"
-            if earlier.is_file()
-            else args.step == 5 and prior.is_dir()
-        )
+        if earlier.is_file():
+            raw = earlier.read_bytes()
+            retry = raw == b"FAIL\n" or (
+                args.step == 5 and raw != b"PASS\n" and json.loads(raw)["status"] == "FAIL"
+            )
+        else:
+            retry = args.step == 5 and prior.is_dir()
         require(retry, "retry requires a failed or interrupted prior attempt")
+    if args.step == 4 and not args.speed_only:
+        require_leak_completion(work, args)
     if args.dry_run:
         require(not work.exists(), "step output already exists")
         # Preflight does not create a campaign directory, reserve GPUs, or open the leak request.
@@ -585,6 +709,7 @@ def main():
         os.dup2(log.fileno(), 1)
         os.dup2(log.fileno(), 2)
         status = "FAIL"
+        verdict = work / "verdict"
         try:
             preflight(args, work)
             for key in ("TMPDIR", "CUDA_CACHE_PATH", "TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR"):
@@ -594,11 +719,12 @@ def main():
             execute(args, work)
             status = "PASS"
         finally:
+            if not verdict.exists():
+                staged = work / "verdict.tmp"
+                staged.write_text(status + "\n")
+                staged.rename(verdict)
             with suppress(FileNotFoundError):
                 (work / "heartbeat").unlink()
-            staged = work / "verdict.tmp"
-            staged.write_text(status + "\n")
-            staged.rename(work / "verdict")
     return 0
 
 

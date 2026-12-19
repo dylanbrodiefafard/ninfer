@@ -516,7 +516,7 @@ def smoke(model, *, temperature):
     print(f"served code/tool/identical-result polling smoke passed ({seen} polls)", flush=True)
 
 
-def qualify(engram, repeats, *, candidate="code", serve_arm=serve, sampled_smoke=False):
+def speed_bands(engram, repeats, *, candidate, serve_arm):
     bands_ok = True
     cells = [(c, False) for c in (1, 8, 12, 16)] + [(8, True)]
     with (WORK / "speed.jsonl").open("x", buffering=1) as out:
@@ -567,10 +567,13 @@ def qualify(engram, repeats, *, candidate="code", serve_arm=serve, sampled_smoke
                 file=out,
             )
             bands_ok &= passes
-    arms = ("cal1", candidate) if sampled_smoke else (candidate,)
-    for arm in arms:
-        with serve_arm(arm, engram, f"{arm}-smoke") as (model, _):
-            smoke(model, temperature=1.0 if sampled_smoke else 0.0)
+    return bands_ok
+
+
+def qualify(engram, repeats):
+    bands_ok = speed_bands(engram, repeats, candidate="code", serve_arm=serve)
+    with serve("code", engram, "code-smoke") as (model, _):
+        smoke(model, temperature=0.0)
     if bands_ok:
         (WORK / "speed.pass").touch()
 

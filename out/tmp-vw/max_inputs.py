@@ -1,0 +1,22 @@
+"""Content and file identities shared by the max qualification launcher and workers."""
+
+import hashlib
+import os
+
+
+def stamp(info):
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def file_stamp(path):
+    return stamp(path.stat())
+
+
+def artifact_identity(path):
+    """Hash the whole packed file and reject changes to the snapshot being read."""
+    with path.open("rb") as stream:
+        snapshot = stamp(os.fstat(stream.fileno()))
+        sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+        if stamp(os.fstat(stream.fileno())) != snapshot or file_stamp(path) != snapshot:
+            raise RuntimeError("packed artifact changed while hashing")
+    return dict(sha256=sha256, snapshot=snapshot)

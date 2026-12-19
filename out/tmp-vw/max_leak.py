@@ -225,7 +225,7 @@ def collect(index, port, request, loops, capture, vocabulary, progress, settle):
 
 
 def write_seal(path, data):
-    """Publish complete numeric results atomically after the server has stopped."""
+    """Atomically publish a complete receipt and flush its directory entry."""
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
         staged = stream.name
         json.dump(data, stream, allow_nan=False, separators=(",", ":"))
@@ -244,7 +244,7 @@ def seal_path(root, index):
     return root / f"block-{index + 1:02d}.json"
 
 
-def read_prefix(root, executable):
+def read_prefix(root, binding_sha256):
     prefix = []
     for index, (arm, group) in enumerate(BLOCKS):
         path = seal_path(root, index)
@@ -255,7 +255,7 @@ def read_prefix(root, executable):
             index == len(prefix)
             and row["block"] == index
             and row["arm"] == arm
-            and row.get("executable") == executable
+            and row.get("binding_sha256") == binding_sha256
             and [x["seed"] for x in row["leak"]] == list(schedule(group))
             and [(x["trial"], x["seed"]) for x in row["loop"]]
             == [(i, LOOP_TRIALS[i][1]) for i in loop_indices(group)],

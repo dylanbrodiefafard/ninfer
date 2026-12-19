@@ -21,6 +21,7 @@ sys.path.insert(0, "/repo/out/tmp-vw")
 import max_leak as leak
 import stage1_gpu as gpu
 import stage2_served as served
+from max_inputs import artifact_identity, file_stamp
 
 BUILD = Path("/build/deepseek-1214-maxprofile")
 PROD = "/input/prod.ninfer"
@@ -180,8 +181,7 @@ def sentinel_comparison(data):
     return dict(ratios=ratios, gross_regression=gross)
 
 
-def sentinel(engram):
-    frozen = json.loads(Path("/input/freeze.json").read_bytes())
+def sentinel(engram, frozen):
     cells = {"c1-short": (1, False), "c8-long": (8, True)}
     rows = {cell: {} for cell in cells}
     maps = {"cal1": set(), "decomp": set()}
@@ -204,6 +204,8 @@ def sentinel(engram):
                             file=out,
                         )
                         gpu.note()
+                if arm == "decomp" and pair == 2:
+                    gpu.smoke(model, temperature=1.0)
         gpu.need(all(len(ids) == 1 for ids in maps.values()), "sentinel placement changed")
         gross_cells = []
         for cell, data in rows.items():
@@ -212,6 +214,9 @@ def sentinel(engram):
             if result["gross_regression"]:
                 gross_cells.append(cell)
         gpu.need(not gross_cells, f"both sentinel throughput pairs below 0.5x: {gross_cells}")
+    # Keep both sampled smoke arms outside the timed waves and their startup order.
+    with speed_server("cal1", engram, "cal1-smoke") as (model, _):
+        gpu.smoke(model, temperature=1.0)
 
 
 def timing_probe(engram):
@@ -580,6 +585,17 @@ def server_sha256():
         return hashlib.file_digest(binary, "sha256").hexdigest()
 
 
+def verify_visit_inputs(binding, engram, executable):
+    gpu.need(binding["executable"] == executable, "worker executable environment changed")
+    # The launcher hashes the file once per attempt. These stamps verify that the mounted
+    # inodes still contain that snapshot, without streaming the weights on every visit.
+    gpu.need(
+        file_stamp(Path(gpu.SUPER)) == binding["artifact"]["snapshot"],
+        "mounted artifact changed",
+    )
+    gpu.need(file_stamp(Path(engram)) == binding["engram"], "mounted Engram changed")
+
+
 def leak_block(args):
     from tools.reference.deepseek_v4_1_flash import leak_gate_1214 as capture
 
@@ -596,9 +612,12 @@ def leak_block(args):
         executable = dict(
             image_id=args.image_id, build_dir=str(BUILD), server_sha256=server_sha256()
         )
-        binding = json.loads((args.leak_out / "inputs.json").read_bytes())
-        gpu.need(binding["executable"] == executable, "worker executable environment changed")
-        prefix = leak.read_prefix(args.leak_out, executable)
+        binding_path = args.leak_out / "inputs.json"
+        raw = binding_path.read_bytes()
+        gpu.need(hashlib.sha256(raw).hexdigest() == args.binding_sha256, "input binding changed")
+        binding = json.loads(raw)
+        verify_visit_inputs(binding, args.engram, executable)
+        prefix = leak.read_prefix(args.leak_out, args.binding_sha256)
         gpu.need(len(prefix) == index, "unexpected existing block")
         phase = 2
         with socket.socket() as probe:
@@ -616,16 +635,15 @@ def leak_block(args):
                 index, gpu.PORT, request, loops, capture, vocabulary, gpu.note, settle_loop
             )
         phase = 6
-        gpu.need(
-            server_sha256() == executable["server_sha256"], "server binary changed during visit"
-        )
+        verify_visit_inputs(binding, args.engram, dict(executable, server_sha256=server_sha256()))
+        gpu.need(binding_path.read_bytes() == raw, "input binding changed during visit")
         leak.write_seal(
             leak.seal_path(args.leak_out, index),
             dict(
                 block=index,
                 arm=arm,
                 placement=placement,
-                executable=executable,
+                binding_sha256=args.binding_sha256,
                 settings=settings,
                 attempt=args.attempt,
                 started_unix_ns=started,
@@ -645,6 +663,18 @@ def leak_block(args):
         ) from None
 
 
+def qualify_numerics(args, frozen):
+    gpu.note()
+    path = Path(gpu.SUPER)
+    artifact = artifact_identity(path)
+    executable = dict(image_id=args.image_id, build_dir=str(BUILD), server_sha256=server_sha256())
+    sentinel(args.engram, frozen)
+    numeric(args.engram, args.prod_kv, args.cal1_kv)
+    gpu.need(file_stamp(path) == artifact["snapshot"], "artifact changed during numerics")
+    gpu.need(server_sha256() == executable["server_sha256"], "server changed during numerics")
+    leak.write_seal(gpu.WORK / "tested-inputs.json", dict(artifact=artifact, executable=executable))
+
+
 def main():
     os.umask(0o077)
     gpu.BUILD = BUILD
@@ -652,7 +682,8 @@ def main():
     parser.add_argument("step", type=int, choices=(3, 4, 5))
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--require-gdb", action="store_true")
-    parser.add_argument("--attribute-speed", action="store_true")
+    parser.add_argument("--timing-probe", action="store_true")
+    parser.add_argument("--binding-sha256")
     parser.add_argument("--engram")
     parser.add_argument("--repeats", type=int, default=4)
     parser.add_argument("--prod-kv", type=int, default=KV)
@@ -673,19 +704,13 @@ def main():
         print(server_sha256())
     elif args.dry_run:
         dry_run(args.step, args.require_gdb)
+    elif args.timing_probe:
+        timing_probe(args.engram)
     elif args.step == 3:
-        sentinel(args.engram)
-        numeric(args.engram, args.prod_kv, args.cal1_kv)
-        if args.attribute_speed:
-            timing_probe(args.engram)
+        qualify_numerics(args, json.loads(Path("/input/freeze.json").read_bytes()))
     elif args.step == 4:
-        gpu.qualify(
-            args.engram,
-            args.repeats,
-            candidate="decomp",
-            serve_arm=speed_server,
-            sampled_smoke=True,
-        )
+        if gpu.speed_bands(args.engram, args.repeats, candidate="decomp", serve_arm=speed_server):
+            (gpu.WORK / "speed.pass").touch()
     else:
         leak_block(args)
 

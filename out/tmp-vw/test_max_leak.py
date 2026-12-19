@@ -1,6 +1,8 @@
+import hashlib
 import json
 import threading
 import time
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,15 +12,17 @@ import max_leak as leak
 import max_profile as profile
 import pytest
 
+from tools.reference import deepseek_v4_1_flash as reference_package
+
 EXECUTABLE = dict(image_id="sha256:" + "a" * 64, server_sha256="b" * 64, build_dir=profile.BUILD)
 
 
-def block(index, *, attempt=1):
+def block(index, *, attempt=1, binding_sha256=None):
     arm, group = leak.BLOCKS[index]
     return dict(
         block=index,
         arm=arm,
-        executable=EXECUTABLE,
+        binding_sha256=binding_sha256,
         placement=arm,
         attempt=attempt,
         started_unix_ns=index * 10,
@@ -64,10 +68,17 @@ def test_paired_scores_and_censored_loop_trials():
 def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
     campaign = tmp_path / "campaign"
     (campaign / "step2").mkdir(parents=True)
-    (campaign / "step2/superset.ninfer").touch()
+    (campaign / "attempt-2").mkdir()
+    artifact = campaign / "step2/superset.ninfer"
+    artifact.write_bytes(b"passed pack")
     for attempt in ("step3", "step3-attempt-2"):
         (campaign / attempt).mkdir()
-        (campaign / attempt / "verdict").write_text("PASS\n")
+        leak.write_seal(
+            campaign / attempt / "verdict",
+            dict(
+                status="PASS", artifact=profile.artifact_identity(artifact), executable=EXECUTABLE
+            ),
+        )
     (tmp_path / "tokenizer.json").touch()
     engram = tmp_path / "engram"
     engram.touch()
@@ -82,7 +93,7 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
     monkeypatch.setattr(profile, "check_idle", lambda *_: None)
     monkeypatch.setattr(profile, "container", lambda *_, image_id: ["test-container", image_id])
     environment = dict(EXECUTABLE)
-    monkeypatch.setattr(profile, "leak_executable", lambda *_: dict(environment))
+    monkeypatch.setattr(profile, "runner_executable", lambda *_: dict(environment))
     root = tmp_path / "private-seals"
     args = SimpleNamespace(
         leak_out=root,
@@ -106,9 +117,19 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
         if visits == [0, 1]:
             (root / "unpublished").write_text('{"block":1')
             raise RuntimeError("interrupted")
-        leak.write_seal(leak.seal_path(root, index), block(index, attempt=args.attempt))
+        binding_sha256 = command[command.index("--binding-sha256") + 1]
+        assert binding_sha256 == hashlib.sha256((root / "inputs.json").read_bytes()).hexdigest()
+        leak.write_seal(
+            leak.seal_path(root, index),
+            block(index, attempt=args.attempt, binding_sha256=binding_sha256),
+        )
 
     guard = SimpleNamespace(run=run, check=lambda: None)
+    artifact.write_bytes(b"wrong pack!")
+    with pytest.raises(RuntimeError, match="step 3 packed artifact changed"):
+        profile.leak_campaign(args, campaign / "attempt-1", guard, None, [4, 5])
+    assert not visits and not root.exists()
+    artifact.write_bytes(b"passed pack")
     with pytest.raises(RuntimeError, match="interrupted"):
         profile.leak_campaign(args, campaign / "attempt-1", guard, None, [4, 5])
     assert not (root / "summary.json").exists()
@@ -122,7 +143,16 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
         profile.leak_campaign(args, campaign / "attempt-2", guard, None, [4, 5])
     assert visits == [0, 1]
     environment.update(EXECUTABLE)
+    first = leak.seal_path(root, 0)
+    original = first.read_bytes()
+    leak.write_seal(first, dict(json.loads(original), binding_sha256="unrelated"))
+    with pytest.raises(RuntimeError, match="invalid sealed ABBA block"):
+        profile.leak_campaign(args, campaign / "attempt-2", guard, None, [4, 5])
+    first.write_bytes(original)
     profile.leak_campaign(args, campaign / "attempt-2", guard, None, [4, 5])
+    completion = json.loads((campaign / "attempt-2/verdict").read_bytes())
+    assert completion["status"] == "PASS" and completion["incident_status"] == "pass"
+    assert completion["numerics"]["path"] == "step3/verdict"
     assert visits == [0, 1, 1, 2, 3]
     result = json.loads((root / "summary.json").read_bytes())
     assert result["status"] == "pass"
@@ -135,6 +165,64 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
     args.loop_panel_sha256 = "changed"
     with pytest.raises(RuntimeError, match="inputs or executable environment changed"):
         profile.leak_campaign(args, campaign / "attempt-3", guard, None, [4, 5])
+
+
+@pytest.mark.parametrize("change", ["before", "during", None])
+def test_leak_worker_checks_mounted_artifact_at_visit_boundaries(tmp_path, monkeypatch, change):
+    artifact = tmp_path / "superset.ninfer"
+    artifact.write_bytes(b"passed pack")
+    engram = tmp_path / "engram"
+    engram.touch()
+    binding = dict(
+        executable=EXECUTABLE,
+        artifact=profile.artifact_identity(artifact),
+        engram=profile.file_stamp(engram),
+    )
+    path = tmp_path / "inputs.json"
+    leak.write_seal(path, binding)
+    args = SimpleNamespace(
+        block=0,
+        attempt=1,
+        leak_out=tmp_path,
+        request=None,
+        request_sha256=None,
+        loop_panel=None,
+        loop_panel_sha256=None,
+        engram=str(engram),
+        image_id=EXECUTABLE["image_id"],
+        binding_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+    )
+    monkeypatch.setattr(gpu.gpu, "SUPER", str(artifact))
+    monkeypatch.setattr(gpu.gpu, "PORT", 0)
+    monkeypatch.setattr(gpu, "server_sha256", lambda: EXECUTABLE["server_sha256"])
+    monkeypatch.setattr(
+        reference_package,
+        "leak_gate_1214",
+        SimpleNamespace(token_ids=lambda _: None),
+        raising=False,
+    )
+    monkeypatch.setattr(leak, "inputs", lambda *_: (None, None))
+    monkeypatch.setattr(leak, "collect", lambda *_: ([], []))
+    monkeypatch.setattr(gpu, "leak_settings", lambda *_: dict(placement="matched"))
+
+    @contextmanager
+    def server(*_):
+        yield ""
+        if change == "during":
+            artifact.write_bytes(b"wrong pack!")
+
+    monkeypatch.setattr(gpu, "leak_server", server)
+    if change == "before":
+        artifact.write_bytes(b"wrong pack!")
+    seal = leak.seal_path(tmp_path, 0)
+    if change is not None:
+        phase = 1 if change == "before" else 6
+        with pytest.raises(RuntimeError, match=f"phase={phase}"):
+            gpu.leak_block(args)
+        assert not seal.exists()
+    else:
+        gpu.leak_block(args)
+        assert json.loads(seal.read_bytes())["binding_sha256"] == args.binding_sha256
 
 
 def test_loop_stream_deadline_preserves_only_completed_repetition_boundaries():
