@@ -45,6 +45,9 @@ from stage1 import (
 BUILD = "/build/deepseek-1214-maxprofile"
 C2_BUILD = "/build/deepseek-1214-max-c2"
 C2_CAMPAIGN = "max-max-1214-protected-02"
+C3_CAMPAIGN = "max-max-1214-protected-03"
+# Campaigns that pack the source BF16 token embedding and run on the c2 build.
+BF16_CAMPAIGNS = (C2_CAMPAIGN, C3_CAMPAIGN)
 C2_IMAGE = "local/ninfer-maxprofile-c2:gdb"
 TURNCTL = WT.with_name("deepseek-1214-turnctl")
 PROD = ROOT / "models/deepseek-v4.1-flash-1214-cal1/deepseek-v4.1-flash-1214-cal1-dspark.ninfer"
@@ -55,6 +58,8 @@ REFERENCE_ENV = f"{MEASURE}:{REFERENCE}:{LLAMA}/gguf-py"
 HYBRID_ENV = f"{WT}:{MEASURE}:{REFERENCE}:{LLAMA}/gguf-py"
 COLLECTOR = "calibrate_1214_max.py"
 FROZEN_FILES = ("proposal.json", "protected.json", "keep.json", "native.json", "freeze.json")
+# Step 1 record of a campaign that adopts another campaign's sealed collection.
+ADOPTED_COLLECTION = "collection.json"
 PACK_VERDICT_RECORD = "verdict.pack-record"
 VERDICT_RECORD = "verdict.record"
 
@@ -91,7 +96,78 @@ def pack_options(work, keep, protected):
 
 
 def source_bf16_embedding(work):
-    return work.parent.name == C2_CAMPAIGN
+    return work.parent.name in BF16_CAMPAIGNS
+
+
+def file_sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def collecting_step1(campaign):
+    return HERE / "runs" / f"max-{campaign}" / "step1"
+
+
+def adopted_collection(step1):
+    """Return the adopted campaign ID and its pack options, or None for an own collection.
+
+    The record binds the adopted campaign's frozen keep, overlay and imatrix bytes. The packer
+    re-audits that sealed collection against those frozen inputs before it reads importance.
+    """
+    path = step1 / ADOPTED_COLLECTION
+    if not path.is_file():
+        return None
+    record = load(path)
+    donor = collecting_step1(record["campaign"])
+    freeze, native = donor / "freeze.json", donor / "native.json"
+    imatrix = PRIVATE / f"max-profile-{record['campaign']}" / "worker/imatrix-llama-collector.gguf"
+    require(
+        record
+        == dict(
+            campaign=record["campaign"],
+            freeze_sha256=file_sha256(freeze),
+            native_sha256=file_sha256(native),
+            imatrix_sha256=file_sha256(imatrix),
+        ),
+        "adopted collection changed after step 1",
+    )
+    return record["campaign"], ["--collection-freeze", freeze, "--collection-native-keep", native]
+
+
+def adopt_collection(args, work, guard):
+    """Publish step 1 without a GPU collection by adopting a sealed sibling collection.
+
+    Every IQ record of this freeze must have been observed by the adopted collection; records
+    present only here are source MXFP4 and never quantized. The adopted routing differs by the
+    freeze delta, which is an explicit operator decision recorded in the campaign notes.
+    """
+    donor = collecting_step1(args.reuse_collection)
+    require((donor / "verdict").read_bytes() == b"PASS\n", "adopted collection did not PASS")
+    freeze, native = donor / "freeze.json", donor / "native.json"
+    record = dict(
+        campaign=args.reuse_collection,
+        freeze_sha256=file_sha256(freeze),
+        native_sha256=file_sha256(native),
+        imatrix_sha256=file_sha256(args.collection / "worker/imatrix-llama-collector.gguf"),
+    )
+    guard.run(
+        [
+            *frozen_pack_options(work.parent / "step2", work),
+            "--audit-receipt",
+            args.audit,
+            "--collection",
+            args.collection,
+            "--collection-freeze",
+            freeze,
+            "--collection-native-keep",
+            native,
+            "--check-collection",
+        ],
+        [],
+        env=env(PACK_ENV),
+    )
+    leak.write_seal(work / ADOPTED_COLLECTION, record)
+    require(adopted_collection(work) is not None, "adopted collection changed during step 1")
 
 
 def build_dir(work):
@@ -298,6 +374,8 @@ def preflight(args, work):
             options = frozen_pack_options(work, step1)
             if source_bf16_embedding(work):
                 options.append("--source-bf16-embedding")
+            if args.payload_source_receipt:
+                options += ["--payload-source-receipt", args.payload_source_receipt]
         sp.run(
             [*options, "--dry-run", *(["--before-fit"] if args.step == 0 else [])],
             check=True,
@@ -311,7 +389,10 @@ def preflight(args, work):
                 check=True,
             )
     elif args.step == 1:
-        require(not args.collection.exists(), "collection directory already exists")
+        require(
+            args.collection.exists() == bool(args.reuse_collection),
+            "collection directory must be absent, or present when adopted",
+        )
         prepare_step1(args, work, chained)
     elif args.step == 2 and chained:
         for item in (
@@ -349,6 +430,7 @@ def require_proposal(args, step1):
 
 
 def frozen_pack_options(work, step1):
+    adopted = adopted_collection(step1)
     return [
         *pack_options(work, step1 / "keep.json", step1 / "protected.json"),
         "--freeze",
@@ -357,6 +439,7 @@ def frozen_pack_options(work, step1):
         step1 / "native.json",
         "--confirmation",
         work.parent / "step0/screen.json",
+        *(adopted[1] if adopted else []),
     ]
 
 
@@ -408,7 +491,8 @@ def prepare_step1(args, work, confirmed):
                 "step 1 inputs differ from the CPU freeze",
             )
         if args.dry_run:
-            dry_collect(args, frozen / "keep.json", frozen)
+            if not args.reuse_collection:
+                dry_collect(args, frozen / "keep.json", frozen)
         elif not work.exists():
             frozen.rename(work)
 
@@ -678,8 +762,13 @@ def execute(args, work):
             args.collection,
         )
         if args.step == 2:
+            copy = (
+                ["--payload-source-receipt", args.payload_source_receipt]
+                if args.payload_source_receipt
+                else []
+            )
             # No GPU devices or locks during quantization.
-            guard.run(["ionice", "-c3", *supplied], [], progress=beat, env=env(PACK_ENV))
+            guard.run(["ionice", "-c3", *supplied, *copy], [], progress=beat, env=env(PACK_ENV))
             if source_bf16_embedding(work):
                 result_path = work / PACK_RESULT
                 result = load(result_path)
@@ -697,6 +786,9 @@ def execute(args, work):
             [],
             env=env(PACK_ENV),
         )
+    if args.step == 1 and args.reuse_collection:
+        adopt_collection(args, work, guard)
+        return
     with ExitStack() as stack:
         fds = guard.locks(stack)
         if args.step == 1:
@@ -761,6 +853,16 @@ def main():
     parser.add_argument("--ablation-watchdog", type=Path)
     parser.add_argument("--ablation-output", type=Path, default=PRIVATE / "turnctl-confirmation")
     parser.add_argument("--audit", type=Path, default=V4_RECEIPT)
+    parser.add_argument(
+        "--reuse-collection",
+        metavar="ID",
+        help="step 1: adopt this campaign's sealed collection instead of collecting on the GPU",
+    )
+    parser.add_argument(
+        "--payload-source-receipt",
+        type=Path,
+        help="step 2: read checkpoint payloads from the copy this source_copy.py receipt proves",
+    )
     parser.add_argument("--image")
     parser.add_argument("--hot-mirror-min-bytes", type=int, default=0)
     parser.add_argument("--prod-kv", type=int, default=2_970_000)
@@ -813,6 +915,15 @@ def main():
         parser.error("need an even number of matched wave pairs, at least four")
     if args.freeze_only and args.step != 1:
         parser.error("only step 1 supports --freeze-only")
+    if args.reuse_collection is not None and (
+        args.step != 1
+        or args.freeze_only
+        or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,47}", args.reuse_collection)
+        or args.reuse_collection == args.id
+    ):
+        parser.error("only a step 1 collection may adopt another valid campaign's collection")
+    if args.payload_source_receipt is not None and args.step != 2:
+        parser.error("only step 2 reads checkpoint payloads from a verified copy")
     if args.execute_reviewed or args.freeze_only:
         if args.step == 0 and args.ablation_watchdog is None:
             parser.error("step 0 requires the completed --ablation-watchdog watchdog.json")
@@ -849,8 +960,11 @@ def main():
     if args.execute_reviewed and args.step == 5:
         args.request = private_path(args.request)
         args.loop_panel = private_path(args.loop_panel)
-    args.collection = PRIVATE / f"max-profile-{args.id}"
     campaign = HERE / "runs" / f"max-{args.id}"
+    adopted = args.reuse_collection
+    if args.step >= 2 and (record := adopted_collection(campaign / "step1")):
+        adopted = record[0]
+    args.collection = PRIVATE / f"max-profile-{adopted or args.id}"
     args.leak_out = PRIVATE / f"max-leak-{args.id}-abba"
     work = campaign / step_name(args.step, args.attempt, speed_only=args.speed_only)
     if args.image is None:

@@ -264,7 +264,9 @@ def test_delta_pack_publishes_only_a_closed_valid_artifact(tmp_path, monkeypatch
         base=tmp_path / "base",
         out=tmp_path / "published",
         source=tmp_path,
+        payload_source=None,
         collection=tmp_path / "collection",
+        collection_freeze=None,
         threads=1,
         source_bf16_embedding=False,
         keep=tmp_path / "keep",
@@ -467,3 +469,27 @@ def test_extras_importance_uses_candidate_order_and_support():
     np.testing.assert_allclose(
         shrunk / count[:, None], (sq[[2, 3]] + 128 * pooled) / (n[[2, 3], None] + 128)
     )
+
+
+def test_adopted_importance_reads_collected_order_and_priors_only_unobserved_controls():
+    pytest.importorskip("conversion")
+    from tools.convert.deepseek_v4_1_flash.pack_1214_delta import Q, routed_importance
+
+    collected = [1, 191, 190, 383]  # The adopted campaign's order, not the packed keep's.
+    n = np.array([201, 211, 100, 503], dtype=np.float32)
+    sq = np.arange(12, dtype=np.float32).reshape(4, 3) + 1
+    tensors = {
+        "w.in_sum2": SimpleNamespace(data=sq, tensor_type=Q.F32),
+        "w.counts": SimpleNamespace(data=n, tensor_type=Q.F32),
+    }
+    with pytest.raises(ValueError, match="no collected importance"):
+        routed_importance(tensors, "w", 3, collected, [190, 7], prior_rows=128)
+    with pytest.raises(ValueError, match="no collected importance"):
+        routed_importance(tensors, "w", 3, collected, [190, 7], unobserved=True)
+    shrunk, count = routed_importance(
+        tensors, "w", 3, collected, [190, 7], prior_rows=128, unobserved=True
+    )
+    pooled = sq.sum(axis=0, dtype=np.float64) / n.sum()
+    np.testing.assert_array_equal(count, [228, 128])
+    np.testing.assert_allclose(shrunk[0], sq[2] + 128 * pooled, rtol=1e-6)
+    np.testing.assert_allclose(shrunk[1], 128 * pooled, rtol=1e-6)

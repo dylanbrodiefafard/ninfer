@@ -12,6 +12,7 @@ import numpy as np
 from max_confirmation import digest
 from max_inputs import PACK_RESULT
 from max_leak import write_seal
+from source_copy import IGNORED, header
 from stage1 import BASE, GIB, MANIFEST, SOURCE, V4, require
 
 from tools.artifact.container import Artifact, TensorSpec
@@ -189,6 +190,61 @@ def inventory(rows, protected, work, *, fitting=False, native_keep=None, source_
     return rows, extras, layers
 
 
+def verified_copy(receipt_path):
+    """Return the checkpoint copy that `source_copy.py` proved byte-identical to SOURCE.
+
+    The receipt hashed every copy file in full. Rebinding each file's size, mtime and inode to
+    that receipt shows the copy has not been rewritten since; the canonical shards keep their own
+    audited stat binding and are compared here only by name, size and safetensors header.
+    """
+    receipt = json.loads(receipt_path.read_bytes())
+    copy = Path(receipt["copy"])
+    require(
+        receipt["identical"] is True and receipt["canonical"] == str(SOURCE),
+        "source copy receipt does not prove identity with the canonical checkpoint",
+    )
+    names = {
+        str(path.relative_to(copy))
+        for path in copy.rglob("*")
+        if path.is_file() and not IGNORED.intersection(path.relative_to(copy).parts)
+    }
+    require(names == set(receipt["files"]), "source copy file set changed after hashing")
+    for name, entry in receipt["files"].items():
+        stat = (copy / name).stat()
+        require(
+            (stat.st_size, stat.st_mtime_ns, stat.st_ino)
+            == (entry["size"], entry["mtime_ns"], entry["inode"])
+            and (SOURCE / name).stat().st_size == entry["size"],
+            f"source copy differs from its identity receipt: {name}",
+        )
+        if name.endswith(".safetensors"):
+            require(header(SOURCE / name) == header(copy / name), f"{name}: header differs")
+    return copy
+
+
+def adopted_collection(args, keep, native):
+    """Verify another campaign's sealed collection, which must observe every IQ record here."""
+    raw = args.collection_freeze.read_bytes()
+    frozen = json.loads(raw)
+    collected = frozen["ordered_keep"]
+    for layer, (ids, overlay, observed) in enumerate(zip(keep, native, collected, strict=True)):
+        require(
+            set(ids) - set(overlay) <= set(observed),
+            f"layer {layer}: the adopted collection did not observe every IQ record",
+        )
+    args.profile, args.source, args.manifest = DECOMP.name, SOURCE, MANIFEST
+    rows = audited_row_count(
+        args,
+        collected,
+        args.collection / IMATRIX,
+        freeze=args.collection_freeze,
+        native_path=args.collection_native_keep,
+        hot_floor=frozen["hot_mirror_min_bytes"],
+    )
+    require(args.collection_freeze.read_bytes() == raw, "adopted freeze changed during audit")
+    return rows
+
+
 def embedding_binding(artifact):
     obj = artifact.find(EMBEDDING_NAME)
     require(object_spec(obj) == BF16_EMBEDDING, "expected packed source BF16 embedding")
@@ -228,6 +284,10 @@ def main():
     parser.add_argument("--work", required=True, type=Path)
     parser.add_argument("--audit-receipt", type=Path)
     parser.add_argument("--collection", type=Path)
+    parser.add_argument("--collection-freeze", type=Path, help="adopted collection's freeze")
+    parser.add_argument("--collection-native-keep", type=Path)
+    parser.add_argument("--check-collection", action="store_true")
+    parser.add_argument("--payload-source-receipt", type=Path)
     parser.add_argument("--hot-mirror-min-bytes", type=int, default=0)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--before-fit", action="store_true")
@@ -235,6 +295,10 @@ def main():
     args = parser.parse_args()
     if args.source_bf16_embedding and (args.selector_report or not args.freeze):
         parser.error("--source-bf16-embedding selects storage after step 1 is frozen")
+    if (args.collection_freeze is None) != (args.collection_native_keep is None) or (
+        args.check_collection and not (args.collection_freeze and args.freeze)
+    ):
+        parser.error("an adopted collection needs its freeze, its overlay and this freeze")
     if args.selector_report:
         fit_keep(args)
         return
@@ -246,9 +310,15 @@ def main():
         require(digest(args.native_keep) == frozen["native_sha256"], "native overlay changed")
         require(digest(args.confirmation) == frozen["screen_sha256"], "confirmation screen changed")
         require(keep == frozen["ordered_keep"], "ordered keep changed")
+    # Packing audits its private snapshot of the adopted collection in pack_1214_delta.
+    if args.collection_freeze and (args.check_collection or args.check_packed):
+        adopted_collection(args, keep, read_native_keep(args.native_keep))
+        if args.check_collection:
+            return
     if args.check_packed:
         args.profile, args.source, args.manifest = DECOMP.name, SOURCE, MANIFEST
-        audited_row_count(args, keep, args.collection / IMATRIX, native_path=args.native_keep)
+        if not args.collection_freeze:
+            audited_row_count(args, keep, args.collection / IMATRIX, native_path=args.native_keep)
         with Artifact.open(args.check_packed) as artifact:
             check_decomp_selection(
                 artifact, keep, read_native_keep(args.native_keep), args.hot_mirror_min_bytes
@@ -268,8 +338,9 @@ def main():
         native_keep=args.native_keep,
         source_bf16=args.source_bf16_embedding,
     )
+    payload = verified_copy(args.payload_source_receipt) if args.payload_source_receipt else SOURCE
     if args.source_bf16_embedding:
-        source_embedding_descriptor(Source(SOURCE))
+        source_embedding_descriptor(Source(payload))
     print(
         json.dumps(
             {
@@ -318,6 +389,17 @@ def main():
             "4",
             "--hot-mirror-min-bytes",
             str(args.hot_mirror_min_bytes),
+            *(["--payload-source", payload] if payload != SOURCE else []),
+            *(
+                [
+                    "--collection-freeze",
+                    args.collection_freeze,
+                    "--collection-native-keep",
+                    args.collection_native_keep,
+                ]
+                if args.collection_freeze
+                else []
+            ),
             *(
                 ["--native-keep", args.native_keep, "--iq2-control", args.work / "iq2-control"]
                 if args.native_keep
@@ -350,7 +432,7 @@ def main():
                     (args.work / "heartbeat").touch()
         if args.source_bf16_embedding:
             embedding = embedding_binding(candidate)
-            desc = source_embedding_descriptor(Source(SOURCE))
+            desc = source_embedding_descriptor(Source(payload))
             require(
                 embedding["sha256"] == hashlib.sha256(desc.mmap_bytes()).hexdigest(),
                 "packed embedding differs from source BF16 bytes",

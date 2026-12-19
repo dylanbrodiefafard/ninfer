@@ -59,7 +59,12 @@ def source_embedding_descriptor(source):
     return desc
 
 
-def audited_row_count(args, keep, imatrix, *, native_path=None):
+def audited_row_count(args, keep, imatrix, *, freeze=None, native_path=None, hot_floor=None):
+    """Verify the sealed collection against the frozen campaign that gathered it.
+
+    `keep`, `freeze`, `native_path` and `hot_floor` describe that collecting campaign, which is
+    the packed campaign itself unless the pack adopts another campaign's sealed collection.
+    """
     verifier = "max_audit_1214.py" if args.profile == DECOMP.name else "extras_audit_1214.py"
     worker = Path(__file__).resolve().parents[2] / "reference/deepseek_v4_1_flash" / verifier
     authority = Path(__file__).resolve().parents[4] / "deepseek-1214-measure"
@@ -81,11 +86,11 @@ def audited_row_count(args, keep, imatrix, *, native_path=None):
                 *(
                     [
                         "--freeze",
-                        str(args.freeze.absolute()),
+                        str((freeze or args.freeze).absolute()),
                         "--native-keep",
                         str(native_path.absolute()),
                         "--hot-mirror-min-bytes",
-                        str(args.hot_mirror_min_bytes),
+                        str(args.hot_mirror_min_bytes if hot_floor is None else hot_floor),
                     ]
                     if args.profile == DECOMP.name
                     else []
@@ -99,8 +104,13 @@ def audited_row_count(args, keep, imatrix, *, native_path=None):
     )
 
 
-def routed_importance(tensors, name, columns, keep, extras, *, prior_rows=0):
-    """GGUF collector row order is the receipt's selected source IDs, not cal1 order."""
+def routed_importance(tensors, name, columns, keep, extras, *, prior_rows=0, unobserved=False):
+    """GGUF collector row order is the receipt's selected source IDs, not cal1 order.
+
+    `keep` is the collecting campaign's ordered keep. With `unobserved`, a requested record the
+    collection never routed receives zero observations, so its importance is the layer prior
+    alone; this is reserved for diagnostic controls and requires the prior.
+    """
     sums, counts = (tensors[name + suffix] for suffix in (".in_sum2", ".counts"))
     if (
         sums.tensor_type != Q.F32
@@ -110,8 +120,14 @@ def routed_importance(tensors, name, columns, keep, extras, *, prior_rows=0):
     ):
         raise ValueError(f"{name}: incompatible candidate collector shape")
     slots = {source: row for row, source in enumerate(keep)}
-    take = [slots[e] for e in extras]
-    square, n = sums.data[take], counts.data[take]
+    missing = [e for e in extras if e not in slots]
+    if missing and not (unobserved and prior_rows):
+        raise ValueError(f"{name}: {len(missing)} records have no collected importance")
+    square = np.zeros((len(extras), columns), dtype=np.float32)
+    n = np.zeros(len(extras), dtype=np.float32)
+    observed = [i for i, e in enumerate(extras) if e in slots]
+    take = [slots[extras[i]] for i in observed]
+    square[observed], n[observed] = sums.data[take], counts.data[take]
     if prior_rows:
         full_square, full_n = sums.data, counts.data
         if (
@@ -139,7 +155,7 @@ def routed_importance(tensors, name, columns, keep, extras, *, prior_rows=0):
     return square, n
 
 
-def select_imatrix(reader, layer, keep, extras, path, recipe):
+def select_imatrix(reader, layer, keep, extras, path, recipe, *, unobserved=False):
     tensors = {t.name: t for t in reader.tensors}
     writer = gguf.GGUFWriter(path=None, arch="imatrix")
     writer.add_array("imatrix.datasets", [recipe])
@@ -150,7 +166,13 @@ def select_imatrix(reader, layer, keep, extras, path, recipe):
     for name, (_, dims) in layer_spec(layer, len(extras), False).items():
         if name.endswith("_exps.weight"):
             square, counts = routed_importance(
-                tensors, name, dims[0], keep, extras, prior_rows=128 if recipe == MAX_RECIPE else 0
+                tensors,
+                name,
+                dims[0],
+                keep,
+                extras,
+                prior_rows=128 if recipe == MAX_RECIPE else 0,
+                unobserved=unobserved,
             )
             full_counts = tensors[name + ".counts"].data
             if (
@@ -277,7 +299,26 @@ def pack(args):
             native_path = work / "sealed-native.json"
             native_path.write_bytes(args.native_keep.read_bytes())
         overlay = read_native_keep(native_path)
-        counted_rows = audited_row_count(args, keep, imatrix, native_path=native_path)
+        collected = keep
+        if args.collection_freeze is None:
+            counted_rows = audited_row_count(args, keep, imatrix, native_path=native_path)
+        else:
+            # The sealed collection belongs to another frozen campaign. Verify it against that
+            # campaign's private snapshots, then read importance rows by source ID in its order.
+            frozen = work / "collection-freeze.json"
+            frozen.write_bytes(args.collection_freeze.read_bytes())
+            collected_native = work / "collection-native.json"
+            collected_native.write_bytes(args.collection_native_keep.read_bytes())
+            adopted = json.loads(frozen.read_bytes())
+            collected = adopted["ordered_keep"]
+            counted_rows = audited_row_count(
+                args,
+                collected,
+                imatrix,
+                freeze=frozen,
+                native_path=collected_native,
+                hot_floor=adopted["hot_mirror_min_bytes"],
+            )
         reader = gguf.GGUFReader(imatrix)
         if (
             reader.fields["general.architecture"].contents() != "imatrix"
@@ -293,10 +334,11 @@ def pack(args):
         ):
             raise ValueError(f"profile extras require the cal1 CPU quantizer at {PIN}")
         torch.set_num_threads(args.threads)
-        native = Source(args.source)
+        # The audit binds the canonical checkpoint; payload bytes may come from a verified copy.
+        native = Source(args.payload_source or args.source)
         output = work / "assembled.ninfer"
         with Artifact.open(args.base) as base:
-            assemble(args, base, native, reader, keep, output, profile, recipe, overlay)
+            assemble(args, base, native, reader, keep, collected, output, profile, recipe, overlay)
         with Artifact.open(output) as assembled:
             validate_profile_directory(assembled)
             if profile == DECOMP:
@@ -320,7 +362,7 @@ def check_decomp_selection(artifact, keep, overlay, hot_floor):
             )
 
 
-def assemble(args, base, native, reader, keep, output, profile, recipe, native_keep):
+def assemble(args, base, native, reader, keep, collected, output, profile, recipe, native_keep):
     work = output.parent
     core = core_keep(base)
     existing = base_specs(base)
@@ -346,7 +388,7 @@ def assemble(args, base, native, reader, keep, output, profile, recipe, native_k
         importance = None
         if iq:
             importance = work / f"importance-{layer}.gguf"
-            select_imatrix(reader, layer, ids, iq, importance, recipe)
+            select_imatrix(reader, layer, collected[layer], iq, importance, recipe)
         selections.append((extra, iq, native_ids, rows, layer_specs, importance))
     with ArtifactWriter(output, base.identity, existing + new) as writer:
         for spec in existing:
@@ -399,7 +441,17 @@ def assemble(args, base, native, reader, keep, output, profile, recipe, native_k
             if native_ids:
                 if control := getattr(args, "iq2_control", None):
                     comparison = work / f"control-{layer}.gguf"
-                    select_imatrix(reader, layer, ids, native_ids, comparison, recipe)
+                    # A protected record absent from an adopted collection has no observed
+                    # rows; its diagnostic control uses the collector's layer prior alone.
+                    select_imatrix(
+                        reader,
+                        layer,
+                        collected[layer],
+                        native_ids,
+                        comparison,
+                        recipe,
+                        unobserved=True,
+                    )
                     convert_layer(
                         args,
                         native,
@@ -432,6 +484,19 @@ def main():
     parser.add_argument("--native-keep", type=Path, help="40-row selected source MXFP4 overlay")
     parser.add_argument("--freeze", type=Path, help="sealed decomp campaign inputs")
     parser.add_argument(
+        "--collection-freeze",
+        type=Path,
+        help="frozen inputs of the decomp campaign whose sealed collection is adopted",
+    )
+    parser.add_argument(
+        "--collection-native-keep", type=Path, help="that campaign's source MXFP4 overlay"
+    )
+    parser.add_argument(
+        "--payload-source",
+        type=Path,
+        help="verified byte-identical copy of --source to read payloads from",
+    )
+    parser.add_argument(
         "--source-bf16-embedding", action="store_true", help="replace the shared token embedding"
     )
     parser.add_argument(
@@ -447,6 +512,7 @@ def main():
             or args.iq2_control
             or args.freeze
             or args.source_bf16_embedding
+            or args.collection_freeze
         ):
             parser.error("code does not select a Hot mirror floor or source-precision tensors")
     elif (
@@ -457,6 +523,8 @@ def main():
         parser.error(
             "decomp requires --freeze, --native-keep and a nonnegative --hot-mirror-min-bytes"
         )
+    if (args.collection_freeze is None) != (args.collection_native_keep is None):
+        parser.error("an adopted collection needs both its freeze and its native overlay")
     pack(args)
 
 
