@@ -228,7 +228,8 @@ int attention_case(std::int32_t context, std::int32_t tokens, float query_scale,
     device_q.copy_from_host(q_bits.data(), device_q.bytes());
     const Tensor q_tensor(device_q.data(), DType::BF16, {kDim, kHeads, tokens});
     Tensor out_tensor(device_out.data(), DType::BF16, {kDim, kHeads, tokens});
-    ops::mqa_fp8_attention(q_tensor, cache.view, first_position, out_tensor, nullptr);
+    WorkspaceArena workspace(ops::mqa_fp8_attention_workspace_bytes());
+    ops::mqa_fp8_attention(q_tensor, cache.view, first_position, out_tensor, workspace, nullptr);
     cuda_synchronize();
 
     // One BF16 output rounding (2^-8 relative) over FP32 scores, exponentials and sums; outputs
@@ -272,7 +273,8 @@ int invalid_argument_cases() {
         [&] {
             const Tensor q(buffer.data(), DType::BF16, {kDim, kHeads, 2});
             Tensor out(cache.k_codes.data(), DType::BF16, {kDim, kHeads, 2});
-            ops::mqa_fp8_attention(q, cache.view, 0, out, nullptr);
+            WorkspaceArena workspace(ops::mqa_fp8_attention_workspace_bytes());
+            ops::mqa_fp8_attention(q, cache.view, 0, out, workspace, nullptr);
         },
         "mqa_fp8_attention accepted an output inside the cache");
     failures += expect_invalid_argument(
@@ -302,6 +304,8 @@ int main(int argc, char** argv) {
             failures += attention_case(301, 1, 1.0F, 11U);
             failures += attention_case(70, 16, 8.0F, 13U);
             failures += attention_case(2048, 1, 4.0F, 17U);
+            // Eight splits of eight tiles, the last ragged, and splits past early tokens' ends.
+            failures += attention_case(2000, 40, 2.0F, 19U);
             failures += invalid_argument_cases();
         }
         std::cout << (failures == 0 ? "OK" : "FAIL") << " mqa_attention\n";

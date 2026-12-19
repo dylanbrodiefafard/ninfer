@@ -13,6 +13,7 @@
 #include "ninfer/ops/rmsnorm.h"
 #include "ninfer/ops/wide_residual.h"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -63,8 +64,9 @@ Forward::Forward(const ModelView& model, ExpertResidency& experts, std::int32_t 
                  std::int32_t max_context)
     : model_(model), experts_(experts), max_tokens_(checked_max_tokens(max_tokens)),
       max_context_(checked_max_context(max_context)),
-      workspace_(ops::moe_experts_workspace_capacity_bytes(kMoe, max_tokens_,
-                                                           ops::MoeActivationProfile::A16)),
+      workspace_(std::max(ops::moe_experts_workspace_capacity_bytes(kMoe, max_tokens_,
+                                                                    ops::MoeActivationProfile::A16),
+                          ops::mqa_fp8_attention_workspace_bytes())),
       host_expert_ids_(sizeof(std::int32_t) * static_cast<std::size_t>(kMoe.top_k) *
                        static_cast<std::size_t>(max_tokens_)) {
     const std::int32_t t  = max_tokens_;
@@ -190,7 +192,7 @@ void Forward::attention_mixer(const AttentionWeights& w, std::int32_t attention_
     ops::linear(a.x_mix, w.key_value, a.attention_kv, stream);
     ops::mqa_fp8_kv_append(a.attention_kv, first_position, cache, stream);
     Tensor heads(a.attention_out.data, DType::BF16, {ops::kMqaHeadDim, ops::kMqaHeads, t});
-    ops::mqa_fp8_attention(a.attention_query, cache, first_position, heads, stream);
+    ops::mqa_fp8_attention(a.attention_query, cache, first_position, heads, workspace_, stream);
     ops::linear(a.attention_out, w.output, a.mixer_update, stream);
 }
 

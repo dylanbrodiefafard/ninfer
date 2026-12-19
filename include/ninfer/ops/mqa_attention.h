@@ -1,9 +1,11 @@
 #pragma once
 
+#include "core/arena.h"
 #include "core/tensor.h"
 
 #include <cuda_runtime.h> // cudaStream_t
 
+#include <cstddef>
 #include <cstdint>
 
 namespace ninfer::ops {
@@ -69,14 +71,21 @@ void mqa_fp8_kv_append(const Tensor& kv, std::int32_t first_position, MqaFp8Cach
  * positions, when the selection is the whole causal prefix. q is BF16 [256,16,T]. Positions
  * [0, first_position + T) must be populated. The oracle evaluates the scores, a stable softmax
  * and the value sum in FP64 from the represented BF16 queries and the exactly decoded cache; the
- * implementation computes in FP32 with an online softmax over 32-position tiles.
+ * implementation computes in FP32 with an online softmax over 32-position tiles. With few query
+ * tokens (decode and verification) each token's causal prefix is split into spans of whole tiles
+ * whose FP32 partials (maximum, sum, unnormalized values) are merged in a second step; the split
+ * is a fixed function of (first_position, T).
  *
  * q and out are contiguous and 16-byte aligned, T >= 1, 0 <= first_position and first_position +
- * T <= C. out is disjoint from q and the cache. No workspace. Invalid arguments throw
- * std::invalid_argument before any work is queued. Asynchronous on stream; graph capture fixes
- * first_position.
+ * T <= C. out is disjoint from q and the cache. Workspace: at most
+ * mqa_fp8_attention_workspace_bytes() from `workspace`, released on return. Invalid arguments
+ * throw std::invalid_argument before any work is queued. Asynchronous on stream; graph capture
+ * fixes first_position.
  */
 void mqa_fp8_attention(const Tensor& q, const MqaFp8Cache& cache, std::int32_t first_position,
-                       Tensor& out, cudaStream_t stream);
+                       Tensor& out, WorkspaceArena& workspace, cudaStream_t stream);
+
+// Workspace bytes of mqa_fp8_attention for every shape, from a 256-byte aligned arena cursor.
+[[nodiscard]] std::size_t mqa_fp8_attention_workspace_bytes();
 
 } // namespace ninfer::ops

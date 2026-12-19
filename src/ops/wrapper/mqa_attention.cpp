@@ -88,8 +88,15 @@ void mqa_fp8_kv_append(const Tensor& kv, std::int32_t first_position, MqaFp8Cach
                                      first_position, static_cast<std::int32_t>(tokens), stream);
 }
 
+std::size_t mqa_fp8_attention_workspace_bytes() {
+    // T * S <= kMqaAttentionSplitCtas whenever S > 1 (detail::mqa_fp8_attention_split).
+    return static_cast<std::size_t>(detail::kMqaAttentionSplitCtas) * kMqaHeads *
+               detail::kMqaPartialWords * sizeof(float) +
+           256;
+}
+
 void mqa_fp8_attention(const Tensor& q, const MqaFp8Cache& cache, std::int32_t first_position,
-                       Tensor& out, cudaStream_t stream) {
+                       Tensor& out, WorkspaceArena& workspace, cudaStream_t stream) {
     constexpr const char* kOp   = "mqa_fp8_attention";
     const std::int64_t capacity = require_cache(kOp, cache);
     const std::int64_t tokens   = q.ne[2];
@@ -99,9 +106,18 @@ void mqa_fp8_attention(const Tensor& q, const MqaFp8Cache& cache, std::int32_t f
     if (overlaps(out, q) || overlaps_cache(out, cache)) {
         reject(kOp, "out overlaps q or the cache");
     }
+    const auto t                          = static_cast<std::int32_t>(tokens);
+    const detail::MqaAttentionSplit split = detail::mqa_fp8_attention_split(first_position, t);
+    const WorkspaceArena::Scope scope     = workspace.scope();
+    float* partials                       = nullptr;
+    if (split.splits > 1) {
+        partials = static_cast<float*>(
+            workspace.alloc(DType::FP32, {detail::kMqaPartialWords, kMqaHeads, split.splits * t})
+                .data);
+    }
     detail::mqa_fp8_attention_launch(static_cast<const std::uint16_t*>(q.data), planes_of(cache),
-                                     first_position, static_cast<std::uint16_t*>(out.data),
-                                     static_cast<std::int32_t>(tokens), stream);
+                                     first_position, static_cast<std::uint16_t*>(out.data), t,
+                                     partials, stream);
 }
 
 } // namespace ninfer::ops

@@ -8,6 +8,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
@@ -91,17 +92,22 @@ static_assert(kThreads == kHeadDim && kHeads * kTile == 2 * kThreads);
 // Key rows are padded to 129 32-bit words, so the 16 rows a half-warp reads in the score loop sit
 // in 16 distinct banks.
 constexpr int kKeyStride = kHeadDim + 2;
+// FP32 words of one (token, split, head) partial: maximum, sum, then the 256 accumulators.
+constexpr int kPartialStride = kMqaPartialWords;
+static_assert(kPartialStride == 2 + kHeadDim);
 
 __device__ __forceinline__ float decode_e4m3(std::uint8_t code) {
     const __half_raw raw = __nv_cvt_fp8_to_halfraw(code, __NV_E4M3);
     return __half2float(__half(raw));
 }
 
-// Grid (T), block 256 (8 warps): one CTA per query token covers all 16 heads, which share the one
-// key/value head. Shared memory: the token's queries qs[16][256] (BF16, 8 KiB), one decoded tile
-// of 32 cache positions, keys ks[32][258] and values vs[32][256] (BF16; an E4M3 code times a
-// power of two is exact in BF16 down to 2^-133), scores[16][32] (FP32), and per head the running
-// maximum, running sum and the tile's rescale factor. Per tile:
+// Grid (T, S), block 256 (8 warps): CTA (t, s) covers all 16 heads of query token t, which share
+// the one key/value head, over split s of the cache positions, [s P, (s + 1) P) cut at the token's
+// causal end, P = span_tiles * 32 (S = 1: the whole causal prefix). Shared memory: the token's
+// queries qs[16][256] (BF16, 8 KiB), one decoded tile of 32 cache positions, keys ks[32][258] and
+// values vs[32][256] (BF16; an E4M3 code times a power of two is exact in BF16 down to 2^-133),
+// scores[16][32] (FP32), and per head the running maximum, running sum and the tile's rescale
+// factor. Per tile:
 //   1. every thread decodes 8 four-code chunks of each plane; positions past the causal end are
 //      zero (barrier);
 //   2. thread j computes head j / 16's scores against positions j % 16 and j % 16 + 16, -inf past
@@ -111,10 +117,15 @@ __device__ __forceinline__ float decode_e4m3(std::uint8_t code) {
 //      stores the head's new maximum, sum and rescale factor (barrier);
 //   4. thread j owns dimension j of every head's FP32 accumulator: it rescales them and adds the
 //      tile's probability-weighted values (barrier before the next tile reuses shared memory).
-// The output is each accumulator divided by its head's running sum, rounded once to BF16.
+// With S = 1 the output is each accumulator divided by its head's running sum, rounded once to
+// BF16. With S > 1 the CTA writes its unnormalized partial to partials[t][s][head]: the running
+// maximum, the running sum and the 256 accumulators, FP32 (an empty split writes -inf, 0 and
+// zeros), and combine_kernel merges the splits.
+template <bool Split>
 __global__ void __launch_bounds__(kThreads)
     attention_kernel(const __nv_bfloat16* __restrict__ q, MqaFp8Planes cache,
-                     std::int32_t first_position, __nv_bfloat16* __restrict__ out) {
+                     std::int32_t first_position, int span_tiles, __nv_bfloat16* __restrict__ out,
+                     float* __restrict__ partials) {
     __shared__ __align__(16) __nv_bfloat16 qs[kHeads][kHeadDim];
     __shared__ __align__(16) __nv_bfloat16 ks[kTile][kKeyStride];
     __shared__ __align__(16) __nv_bfloat16 vs[kTile][kHeadDim];
@@ -127,7 +138,9 @@ __global__ void __launch_bounds__(kThreads)
     const int thread         = static_cast<int>(threadIdx.x);
     const int warp           = thread / kWarpSize;
     const int lane           = thread & (kWarpSize - 1);
-    const int visible        = first_position + static_cast<int>(token) + 1;
+    const int causal_end     = first_position + static_cast<int>(token) + 1;
+    const int split_begin    = static_cast<int>(blockIdx.y) * span_tiles * kTile;
+    const int visible        = min(causal_end, split_begin + span_tiles * kTile);
 
     constexpr int kQueryWords = kHeads * kHeadDim / 8;
     const auto* q_words       = reinterpret_cast<const uint4*>(q + token * kHeads * kHeadDim);
@@ -140,7 +153,7 @@ __global__ void __launch_bounds__(kThreads)
     }
     float accumulator[kHeads] = {};
 
-    for (int tile_begin = 0; tile_begin < visible; tile_begin += kTile) {
+    for (int tile_begin = split_begin; tile_begin < visible; tile_begin += kTile) {
         const int tile_positions = min(kTile, visible - tile_begin);
         constexpr int kChunks    = kTile * kHeadDim / 4;
         for (int chunk = thread; chunk < kChunks; chunk += kThreads) {
@@ -231,11 +244,48 @@ __global__ void __launch_bounds__(kThreads)
         __syncthreads();
     }
 
+    if constexpr (Split) {
+        float* const split = partials + (token * gridDim.y + blockIdx.y) * kHeads * kPartialStride;
 #pragma unroll
-    for (int head = 0; head < kHeads; ++head) {
-        out[(token * kHeads + head) * kHeadDim + thread] =
-            __float2bfloat16_rn(accumulator[head] / running_sum[head]);
+        for (int head = 0; head < kHeads; ++head) {
+            split[head * kPartialStride + 2 + thread] = accumulator[head];
+        }
+        if (thread < kHeads) {
+            split[thread * kPartialStride]     = running_max[thread];
+            split[thread * kPartialStride + 1] = running_sum[thread];
+        }
+    } else {
+#pragma unroll
+        for (int head = 0; head < kHeads; ++head) {
+            out[(token * kHeads + head) * kHeadDim + thread] =
+                __float2bfloat16_rn(accumulator[head] / running_sum[head]);
+        }
     }
+}
+
+// Grid (T, 16), block 256: CTA (t, h) merges head h of token t over its S splits, thread j owning
+// dimension j. With M the largest split maximum (split 0 is never empty, so M is finite),
+//   out = sum_s acc_s exp(m_s - M) / sum_s l_s exp(m_s - M),
+// FP32, rounded once to BF16. No shared memory or barriers.
+__global__ void __launch_bounds__(kThreads)
+    combine_kernel(const float* __restrict__ partials, int splits,
+                   __nv_bfloat16* __restrict__ out) {
+    const std::int64_t token = blockIdx.x;
+    const int head           = static_cast<int>(blockIdx.y);
+    const int thread         = static_cast<int>(threadIdx.x);
+    const float* const first = partials + (token * splits * kHeads + head) * kPartialStride;
+    constexpr std::int64_t kSplitStride = std::int64_t{kHeads} * kPartialStride;
+    float maximum                       = -INFINITY;
+    for (int s = 0; s < splits; ++s) { maximum = fmaxf(maximum, first[s * kSplitStride]); }
+    float sum   = 0.0F;
+    float value = 0.0F;
+    for (int s = 0; s < splits; ++s) {
+        const float* const split = first + s * kSplitStride;
+        const float weight       = expf(split[0] - maximum);
+        sum                      = fmaf(split[1], weight, sum);
+        value                    = fmaf(split[2 + thread], weight, value);
+    }
+    out[(token * kHeads + head) * kHeadDim + thread] = __float2bfloat16_rn(value / sum);
 }
 
 } // namespace
@@ -248,12 +298,35 @@ void mqa_fp8_kv_append_launch(const std::uint16_t* kv, MqaFp8Planes cache,
     CUDA_CHECK(cudaGetLastError());
 }
 
+MqaAttentionSplit mqa_fp8_attention_split(std::int32_t first_position, std::int32_t tokens) {
+    const std::int64_t tiles = (std::int64_t{first_position} + tokens + kTile - 1) / kTile;
+    const std::int64_t wanted =
+        std::min<std::int64_t>(tiles, std::max<std::int64_t>(1, kMqaAttentionSplitCtas / tokens));
+    const auto span_tiles = static_cast<int>((tiles + wanted - 1) / wanted);
+    return MqaAttentionSplit{
+        .splits     = static_cast<int>((tiles + span_tiles - 1) / span_tiles),
+        .span_tiles = span_tiles,
+    };
+}
+
 void mqa_fp8_attention_launch(const std::uint16_t* q, MqaFp8Planes cache,
                               std::int32_t first_position, std::uint16_t* out, std::int32_t tokens,
-                              cudaStream_t stream) {
-    attention_kernel<<<tokens, kThreads, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(q),
-                                                      cache, first_position,
-                                                      reinterpret_cast<__nv_bfloat16*>(out));
+                              float* partials, cudaStream_t stream) {
+    const MqaAttentionSplit split = mqa_fp8_attention_split(first_position, tokens);
+    const auto* queries           = reinterpret_cast<const __nv_bfloat16*>(q);
+    auto* const output            = reinterpret_cast<__nv_bfloat16*>(out);
+    if (split.splits == 1) {
+        attention_kernel<false><<<dim3(static_cast<unsigned>(tokens), 1U), kThreads, 0, stream>>>(
+            queries, cache, first_position, split.span_tiles, output, nullptr);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(split.splits));
+    attention_kernel<true><<<grid, kThreads, 0, stream>>>(queries, cache, first_position,
+                                                          split.span_tiles, output, partials);
+    CUDA_CHECK(cudaGetLastError());
+    combine_kernel<<<dim3(static_cast<unsigned>(tokens), static_cast<unsigned>(kHeads)), kThreads,
+                     0, stream>>>(partials, split.splits, output);
     CUDA_CHECK(cudaGetLastError());
 }
 

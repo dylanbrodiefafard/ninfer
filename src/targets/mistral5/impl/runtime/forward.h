@@ -26,7 +26,8 @@ class Forward {
 public:
     /**
      * Allocates the activations of calls of up to `max_tokens` tokens, the recurrent state and
-     * the FP8 KV caches of a `max_context`-position sequence, and the routed-expert workspace.
+     * the FP8 KV caches of a `max_context`-position sequence, and the routed-expert and attention
+     * workspace.
      * Requires 1 <= max_tokens <= 16384 and 1 <= max_context <= Geometry::index_topk; throws
      * std::invalid_argument otherwise. `model` and `experts` must outlive the object. The state
      * starts empty (reset()).
