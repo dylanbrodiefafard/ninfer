@@ -18,7 +18,8 @@ llama.cpp within llama.cpp's own numerical noise (Section 9.1). S2 (2026-12-18):
 (Section 9.2). S3 (in progress): Op status in Section 9.3. S5: the artifact and converter exist
 (2026-12-19). M1 (2026-12-19): an eager single-sequence forward pass over the artifact matches
 the S1 panels (Section 9.4); DSA sparse attention replaces its dense attention and lifts the
-2048-position bound (Section 9.5); the identity is not registered with the Engine yet.
+2048-position bound (Section 9.5); its chunked-prefill and long-context retrieval gates of S6
+pass on the eager forward (Section 9.6); the identity is not registered with the Engine yet.
 Settled so far:
 
 - MTP execution is supported for this identity (user decision, 2026-12-18; Section 8).
@@ -567,6 +568,44 @@ llama.cpp's top 1024. Greedy decode runs at 99 tok/s (prose) and 87 tok/s (code)
 93 with dense attention: the DSA kernels cost about 0.16 ms per token (attention 12 us per block,
 which splits over the 2048-slot list at short context as well), against about 0.06 ms dense,
 and the eager forward adds 24 launches per token.
+
+### 9.6 S6 gates on the eager forward (2026-12-19)
+
+Both S6 gates that do not need Engine registration pass on the eager single-sequence forward
+(RTX 5090, 10 GiB host pool). Chunked prefill: the 4,096-token panel teacher-forced in calls of
+1, 333 and 1,024 tokens scores KL(llama ‖ NInfer) 0.0232 / 0.0232 / 0.0233 and top-1 93.3% /
+93.4% / 93.6% over positions 2049-4095, and KL(oracle A ‖ NInfer) 0.0068 / 0.0069 / 0.0070; the
+final hidden states of the 1- and 333-token runs differ from the 1,024-token run by a median
+relative error of about 0.04 (p99 0.3-0.4), inside oracle A's own spread against oracle B (median
+0.086, p99 0.50).
+
+Retrieval (`tools/parity/mistral5_nano/needle.py`): a passphrase sentence is placed at a given
+depth of repository text, the chat request asks for it at reasoning effort low, and the greedy
+answer must contain it. 4,096-token prefill chunks:
+
+| prompt tokens | depths | found | prefill | answer |
+|---|---|---|---|---|
+| 32,379 | 0.1, 0.5, 0.9 | 3 / 3 | 36.7 s | short reasoning, then the passphrase |
+| 129,429 | 0.5 | yes | 160 s | quotes the needle with its neighbouring table rows |
+| 259,491 | 0.5 | yes | 338 s | the passphrase alone |
+| 608,649 | 0.5 | yes | 833 s | the passphrase alone |
+| 1,038,759 | 0.5 | yes | 1,572 s | the passphrase alone |
+
+At 1M tokens expert file reads take 1,089 s of the prefill: with the 10 GiB host pool, 6,089
+records live in neither tier. `ninfer_dsa_bench` (cold L2, last W slots of a C-token lane) puts
+the indexer's share below that:
+
+| Op | C=32K | C=128K | C=1M |
+|---|---|---|---|
+| select, W=1 | 33 us | 66 us | 399 us (20% of the DRAM roof) |
+| attention, W=1 | 20 us | 20 us | 22 us |
+| select, W=4096 | 7.0 ms | 33.5 ms | 284 ms (15.5 TFLOP/s) |
+| attention, W=4096 | 1.4 ms | 1.4 ms | 2.1 ms |
+
+The prefill score pass runs on FP32 CUDA cores at about 16 TFLOP/s, so a 1M prefill spends about
+290 s in it across the eight attention blocks. At decode the DSA Ops cost about 0.4 ms per token at
+32K and 3.4 ms at 1M; the drop from 99 tok/s at short context to 54-66 tok/s at 32K-128K is
+therefore mostly expert misses after a long prefill, not attention.
 
 ## 10. Risks
 

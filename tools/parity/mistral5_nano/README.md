@@ -26,7 +26,20 @@ python -m tools.parity.mistral5_nano.compare tokens --llama-logits $M/s1/llama-1
 $RUN $BIN --artifact $ART --tokens $M/m1/panel1k.i32 --sequence-length 1024 --out $M/m1/parity-1k
 python -m tools.parity.mistral5_nano.compare score --llama-logits $M/s1/llama-1k.kld \
   --oracle $M/s1/parity-1k/oracle-a.pt --artifact $ART --hidden $M/m1/parity-1k/hidden.bf16
+
+# Long-context retrieval: a passphrase buried at half depth of about 128K tokens of repository
+# text; the driver answers greedily and `check` looks for the passphrase in the answer.
+CK=$M/NemoChonk-Nano-95B-A7B-Preview
+python -m tools.parity.mistral5_nano.needle build --checkpoint $CK --tokens 131072 --depth 0.5 \
+  --out $M/s6/needle-128k
+$RUN $BIN --artifact $ART --tokens $M/s6/needle-128k.i32 --generate 200 --chunk 4096 \
+  --reserve-gib 5 > $M/s6/needle-128k.log
+python -m tools.parity.mistral5_nano.needle check --checkpoint $CK --prompt $M/s6/needle-128k \
+  --log $M/s6/needle-128k.log
 ```
+
+The DSA state takes about 5.2 KB per token; raise `--reserve-gib` with the context (9-10 GiB at
+1M tokens).
 
 `--expert-slots` fixes the static VRAM expert records (default: whatever fits beside a
 `--reserve-gib` reserve, 3 GiB); every other routed record is read from the artifact per MoE call.
