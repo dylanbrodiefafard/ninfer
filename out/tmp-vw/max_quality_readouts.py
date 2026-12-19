@@ -10,7 +10,7 @@ import torch
 from max_leak import write_seal
 from stage1 import V4
 
-TEMPERATURES = (0.6, 0.7, 0.8, 0.9, 1.0, 1.1)
+TEMPERATURES = (0.60, 0.70, 0.80, 0.85, 0.90, 0.95, 1.00, 1.05, 1.10)
 ARMS = dict(full="full", quantized="cal1", promoted="candidate")
 # Dedicated 1214 template tokens. A role sidecar must also identify a delimiter as framing.
 DELIMITERS = dict(
@@ -98,7 +98,7 @@ class TemperatureGrid:
         n = len(self.indices)
         self.full_entropy = np.full(n, np.nan, np.float32)
         self.values = np.full((2, n, len(TEMPERATURES), 2), np.nan, np.float32)
-        self.flips = np.zeros((2, n), dtype=bool)
+        self.flips = np.zeros(n, dtype=bool)
 
     def tile(self, indices, full, cal1, candidate):
         _, _, entropy, top = full
@@ -109,7 +109,7 @@ class TemperatureGrid:
                 (
                     entropy[:, None],
                     *(temperature_columns(full, law).flatten(1) for law in arms),
-                    *((top != law[3])[:, None] for law in arms),
+                    ((top != cal1[3]) | (top != candidate[3]))[:, None],
                 ),
                 dim=1,
             )
@@ -117,8 +117,8 @@ class TemperatureGrid:
             .numpy()
         )
         self.full_entropy[rows] = reduced[:, 0]
-        self.values[:, rows] = reduced[:, 1:-2].reshape(-1, 2, len(TEMPERATURES), 2).swapaxes(0, 1)
-        self.flips[:, rows] = reduced[:, -2:].T != 0
+        self.values[:, rows] = reduced[:, 1:-1].reshape(-1, 2, len(TEMPERATURES), 2).swapaxes(0, 1)
+        self.flips[rows] = reduced[:, -1] != 0
 
     def report(self):
         if not (np.isfinite(self.values).all() and np.isfinite(self.full_entropy).all()):
@@ -129,7 +129,7 @@ class TemperatureGrid:
             for name, mask in dict(
                 all_assistant=self.scored,
                 **self.classes,
-                top1_flip=self.scored & self.flips[i],
+                top1_flip=self.scored & self.flips,
             ).items():
                 n = int(mask.sum())
                 if not n:
@@ -146,12 +146,18 @@ class TemperatureGrid:
 
 
 class ResidualPeaks:
-    def __init__(self, sessions, tokens, roles, layers):
+    def __init__(self, sessions, tokens, roles, layers, lanes):
         self.positions = {}
         self.counts = dict(bos=len(sessions), non_bos=sum(s.length - 1 for s in sessions))
         self.counts.update(dict.fromkeys(DELIMITERS, 0))
         self.layers = layers
         self.peaks = {}
+        self.tails = {}
+        self.non_bos_samples = self.counts["non_bos"] * lanes
+        # Linear p99.9 is (N - 1) / 1000 ranks down from the maximum. Only
+        # the tail through the lower interpolation endpoint can affect the result.
+        self.tail_rank, self.tail_remainder = divmod(self.non_bos_samples - 1, 1000)
+        self.tail_size = self.tail_rank + 1 + bool(self.tail_remainder)
         for session in sessions:
             ids = tokens[session.path][: session.length]
             positions = first_delimiters(ids, roles[session.path][: session.length])
@@ -169,7 +175,18 @@ class ResidualPeaks:
             accumulate("bos", residual[0].abs().amax())
         start = int(window.lo == 0)
         if len(residual) > start:
-            accumulate("non_bos", residual[start:, :, 529].abs().amax())
+            non_bos = residual[start:]
+            values = torch.stack([non_bos[:, :, c] for c in CHANNELS], dim=-1)
+            values = values.flatten(0, 1).abs()
+            key = (variant, layer)
+            seen, tail = self.tails.get(key, (0, None))
+            seen += len(values)
+            if tail is not None:
+                values = torch.cat((tail, values))
+            self.tails[key] = (
+                seen,
+                values.topk(min(self.tail_size, len(values)), dim=0, sorted=False).values,
+            )
         for name, row in self.positions[window.session.path].items():
             if window.lo <= row < window.hi:
                 lanes = residual[row - window.lo].abs()
@@ -180,16 +197,33 @@ class ResidualPeaks:
     def report(self):
         return dict(
             rows=self.counts,
-            delimiter_columns=("all_channels", "channel_2455", "channel_529"),
+            delimiter_columns=("all_channels", *(f"channel_{c}" for c in CHANNELS)),
+            non_bos_columns=tuple(f"channel_{c}" for c in CHANNELS),
+            non_bos_samples=self.non_bos_samples,
             arms={
                 arm: {
                     "bos": self.by_layer(variant, "bos"),
-                    "non_bos_channel_529": self.by_layer(variant, "non_bos"),
+                    "non_bos": self.non_bos_by_layer(variant),
                     "first_delimiter": {name: self.by_layer(variant, name) for name in DELIMITERS},
                 }
                 for variant, arm in ARMS.items()
             },
         )
+
+    def non_bos_by_layer(self, variant):
+        if not self.non_bos_samples:
+            return dict(p99_9=None, max=None)
+        rows = []
+        for layer in range(self.layers):
+            seen, tail = self.tails[variant, layer]
+            if seen != self.non_bos_samples:
+                raise ValueError("incomplete non-BOS residual readout")
+            ordered = tail.sort(dim=0, descending=True).values
+            rows.append(torch.stack((ordered[0], ordered[self.tail_rank], ordered[-1])))
+        maximum, upper, lower = torch.stack(rows, dim=1).float().cpu().numpy()
+        frac = self.tail_remainder / 1000
+        p99_9 = upper.astype(np.float64) * (1 - frac) + lower.astype(np.float64) * frac
+        return dict(p99_9=p99_9.tolist(), max=maximum.tolist())
 
     def by_layer(self, variant, name):
         if not self.counts[name]:
@@ -220,7 +254,7 @@ def observe(ref, work, view, sessions, indices):
             )
             if not len(tokens[path]) == len(roles[path]) == count:
                 raise ValueError("incomplete diagnostic row evidence")
-        peaks = ResidualPeaks(sessions, tokens, roles, ref.ref.N_LAYERS)
+        peaks = ResidualPeaks(sessions, tokens, roles, ref.ref.N_LAYERS, ref.ref.HC)
 
     publish = ref.publish_tile
     head = ref.output_head

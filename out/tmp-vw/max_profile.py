@@ -597,7 +597,7 @@ def leak_campaign(args, work, guard, watch, fds):
             incident_status=incident,
             numerics=numerics,
             binding_sha256=binding_sha256,
-            completion_ids_sha256=[block.get("completion_ids_sha256") for block in prefix],
+            completion_ids_sha256=[leak.completion_ids_digest(root, i) for i in range(len(prefix))],
         ),
         guard,
     )

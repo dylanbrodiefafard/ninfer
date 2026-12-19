@@ -1,5 +1,8 @@
+import errno
 import hashlib
 import json
+import os
+import stat
 import threading
 import time
 from contextlib import contextmanager
@@ -121,11 +124,11 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
         binding_sha256 = command[command.index("--binding-sha256") + 1]
         assert binding_sha256 == hashlib.sha256((root / "inputs.json").read_bytes()).hexdigest()
         inputs = block(index, attempt=args.attempt, binding_sha256=binding_sha256)
+        leak.write_seal(leak.seal_path(root, index), inputs)
         if index != 2:  # An unavailable diagnostic does not affect completion or the gate.
-            inputs["completion_ids_sha256"] = leak.save_completion_ids(
+            leak.save_completion_ids(
                 root, index, binding_sha256, dict(leak=[], loop=[], warmup=None)
             )
-        leak.write_seal(leak.seal_path(root, index), inputs)
 
     guard = SimpleNamespace(run=run, check=lambda: None)
     artifact.write_bytes(b"wrong pack!")
@@ -177,8 +180,12 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
         profile.leak_campaign(args, campaign / "attempt-3", guard, None, [4, 5])
 
 
-@pytest.mark.parametrize("change", ["before", "during", None])
-def test_leak_worker_checks_mounted_artifact_at_visit_boundaries(tmp_path, monkeypatch, change):
+@pytest.mark.parametrize(
+    ("change", "fault"),
+    [("before", None), ("during", None)]
+    + [(None, fault) for fault in (None, "write", "file-fsync", "replace", "dir-fsync")],
+)
+def test_leak_worker_seals_before_optional_capture(tmp_path, monkeypatch, change, fault):
     artifact = tmp_path / "superset.ninfer"
     artifact.write_bytes(b"passed pack")
     engram = tmp_path / "engram"
@@ -213,7 +220,8 @@ def test_leak_worker_checks_mounted_artifact_at_visit_boundaries(tmp_path, monke
         raising=False,
     )
     monkeypatch.setattr(leak, "inputs", lambda *_: (None, None))
-    monkeypatch.setattr(leak, "collect", lambda *_: ([], [], {}))
+    rows = block(0)
+    monkeypatch.setattr(leak, "collect", lambda *_: (rows["leak"], rows["loop"], dict(warmup=[])))
     monkeypatch.setattr(gpu, "leak_settings", lambda *_: dict(placement="matched"))
 
     @contextmanager
@@ -226,6 +234,42 @@ def test_leak_worker_checks_mounted_artifact_at_visit_boundaries(tmp_path, monke
     if change == "before":
         artifact.write_bytes(b"wrong pack!")
     seal = leak.seal_path(tmp_path, 0)
+    sidecar = leak.completion_ids_path(tmp_path, 0)
+    save = leak.save_completion_ids
+    injected = False
+
+    def no_space(*_):
+        nonlocal injected
+        injected = True
+        raise OSError(errno.ENOSPC, "injected sidecar failure")
+
+    def partial_write(_data, stream, **_):
+        stream.write('{"block":')
+        stream.flush()
+        no_space()
+
+    fsync = os.fsync
+
+    def fsync_fault(fd):
+        directory = stat.S_ISDIR(os.fstat(fd).st_mode)
+        if (fault == "dir-fsync" and directory) or (fault == "file-fsync" and not directory):
+            no_space()
+        fsync(fd)
+
+    def save_after_seal(*capture_args):
+        assert len(leak.read_prefix(tmp_path, args.binding_sha256)) == 1
+        before = set(tmp_path.iterdir())
+        with monkeypatch.context() as patch:
+            if fault == "write":
+                patch.setattr(json, "dump", partial_write)
+            elif fault == "replace":
+                patch.setattr(os, "replace", no_space)
+            elif fault is not None:
+                patch.setattr(os, "fsync", fsync_fault)
+            save(*capture_args)
+        assert set(tmp_path.iterdir()) == before | ({sidecar} if fault is None else set())
+
+    monkeypatch.setattr(leak, "save_completion_ids", save_after_seal)
     if change is not None:
         phase = 1 if change == "before" else 6
         with pytest.raises(RuntimeError, match=f"phase={phase}"):
@@ -233,7 +277,14 @@ def test_leak_worker_checks_mounted_artifact_at_visit_boundaries(tmp_path, monke
         assert not seal.exists()
     else:
         gpu.leak_block(args)
-        assert json.loads(seal.read_bytes())["binding_sha256"] == args.binding_sha256
+        prefix = leak.read_prefix(tmp_path, args.binding_sha256)
+        assert len(prefix) == 1 and prefix[0]["leak"] == rows["leak"]
+        digest = leak.completion_ids_digest(tmp_path, 0)
+        assert injected == (fault is not None)
+        if fault is None:
+            assert digest == hashlib.sha256(sidecar.read_bytes()).hexdigest()
+        else:
+            assert digest is None
 
 
 def test_loop_stream_deadline_preserves_only_completed_repetition_boundaries():

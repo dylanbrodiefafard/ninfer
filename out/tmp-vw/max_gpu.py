@@ -656,9 +656,6 @@ def leak_block(args):
                 attempt=args.attempt,
                 started_unix_ns=started,
                 ended_unix_ns=time.time_ns(),
-                completion_ids_sha256=leak.save_completion_ids(
-                    args.leak_out, index, args.binding_sha256, captures
-                ),
                 leak=leak_rows,
                 loop=loop_rows,
             ),
@@ -672,6 +669,7 @@ def leak_block(args):
         raise RuntimeError(
             f"private leak/loop block failed (phase={phase}, status={status})"
         ) from None
+    leak.save_completion_ids(args.leak_out, index, args.binding_sha256, captures)
 
 
 def qualify_numerics(args, frozen):

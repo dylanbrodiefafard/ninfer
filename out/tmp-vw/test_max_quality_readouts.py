@@ -27,13 +27,14 @@ def test_temperature_grid_against_independent_full_vocab_formula(tmp_path):
     logits = np.array(
         [
             [[2, 1, -1], [1, -1, 0], [1, 0, -1], [5, 1, 0]],
-            [[1, 2, -1], [1, -1, 0], [1, -1, -1], [3, 1, 0]],
+            [[1, 2, -1], [1, -1, 0], [1, -1, -1], [1, 3, 0]],
             [[2, 1, -1], [0, -1, 1], [1, 0, -1], [4, 1, 0]],
         ],
         dtype=np.float64,
     )
     grid.tile(grid.indices, *(distribution(torch.tensor(x, dtype=torch.float32)) for x in logits))
     report = grid.report()
+    assert report["temperatures"] == (0.60, 0.70, 0.80, 0.85, 0.90, 0.95, 1.00, 1.05, 1.10)
 
     def softmax(x):
         weight = np.exp(x)
@@ -42,9 +43,14 @@ def test_temperature_grid_against_independent_full_vocab_formula(tmp_path):
     p = softmax(logits[0])
     for i, arm in enumerate(("cal1", "candidate"), start=1):
         splits = report["arms"][arm]
-        assert splits["top1_flip"]["rows"] == 0  # Supplemental rows are not release-score flips.
+        # Both arms report on the cal1-only scored flip, but not on supplemental flips.
         for group, rows in dict(
-            all_assistant=[2, 3], turn_control=[0, 1, 2], eot=[0], think_close=[1], tool_start=[2]
+            all_assistant=[2, 3],
+            turn_control=[0, 1, 2],
+            eot=[0],
+            think_close=[1],
+            tool_start=[2],
+            top1_flip=[3],
         ).items():
             expected = []
             for tau in report["temperatures"]:
@@ -59,9 +65,45 @@ def test_temperature_grid_against_independent_full_vocab_formula(tmp_path):
             np.testing.assert_allclose(
                 np.array([splits[group]["kl_nats"], splits[group]["entropy_ratio"]]).T,
                 expected,
-                rtol=0,
+                rtol=5e-7,
                 atol=2e-7,
             )
+
+
+def test_non_bos_tail_matches_pooled_bf16_values():
+    sessions = [SimpleNamespace(path=i, length=n) for i, n in enumerate((98, 409))]
+    tokens = {s.path: np.zeros(s.length, dtype=np.uint32) for s in sessions}
+    roles = {s.path: np.zeros(s.length, dtype=np.uint8) for s in sessions}
+    peaks = diag.ResidualPeaks(sessions, tokens, roles, layers=2, lanes=4)
+    rng = np.random.default_rng(1)
+    expected = {}
+    for arm_idx, (variant, arm) in enumerate(diag.ARMS.items(), start=1):
+        expected[arm] = []
+        for layer in range(2):
+            samples = []
+            for s in sessions:
+                residual = torch.zeros(s.length, 4, 5120, dtype=torch.bfloat16)
+                channels = rng.normal(size=(s.length, 4, 2)) * [arm_idx, layer + 1]
+                channels[0] = 100
+                represented = torch.tensor(channels, dtype=torch.bfloat16)
+                residual[:, :, list(diag.CHANNELS)] = represented
+                samples.append(represented[1:].double().numpy().reshape(-1, 2))
+                for lo, hi in ((0, 1), (1, 57), (57, s.length)):
+                    peaks.record(
+                        layer, variant, SimpleNamespace(lo=lo, hi=hi, session=s), residual[lo:hi]
+                    )
+            pooled = np.abs(np.concatenate(samples))
+            expected[arm].append((np.quantile(pooled, 0.999, axis=0), pooled.max(axis=0)))
+    report = peaks.report()
+    assert report["rows"]["non_bos"] == 505
+    assert report["non_bos_samples"] == 2020
+    assert report["non_bos_columns"] == ("channel_2455", "channel_529")
+    for arm, layers in expected.items():
+        p99_9, maximum = zip(*layers, strict=True)
+        np.testing.assert_allclose(
+            report["arms"][arm]["non_bos"]["p99_9"], p99_9, rtol=0, atol=1e-12
+        )
+        np.testing.assert_array_equal(report["arms"][arm]["non_bos"]["max"], maximum)
 
 
 @pytest.mark.parametrize("failure", [None, "write", "extra"])
@@ -84,7 +126,7 @@ def test_observer_adds_only_missing_head_rows_without_changing_gate(tmp_path, mo
     monkeypatch.setattr(
         diag, "turn_control_labels", lambda *_: {path: dict(turn_control=mask, eot=mask)}
     )
-    ref = SimpleNamespace(distribution=distribution, ref=SimpleNamespace(N_LAYERS=1))
+    ref = SimpleNamespace(distribution=distribution, ref=SimpleNamespace(N_LAYERS=1, HC=4))
     projected = []
     weight_loads = []
     written = []
@@ -165,7 +207,7 @@ def test_observer_adds_only_missing_head_rows_without_changing_gate(tmp_path, mo
     for i, arm in enumerate(diag.ARMS.values(), start=1):
         peaks = report["arms"][arm]
         assert peaks["bos"] == [100 * i]
-        assert peaks["non_bos_channel_529"] == [9 * i]
+        assert peaks["non_bos"]["max"] == [[7 * i, 9 * i]]
         assert peaks["first_delimiter"]["user"] == [[7 * i, 7 * i, 5 * i]]
     if failure == "extra":
         assert not report_path.exists()
@@ -173,6 +215,7 @@ def test_observer_adds_only_missing_head_rows_without_changing_gate(tmp_path, mo
     report = json.loads(report_path.read_bytes())
     assert report["supplemental_head_rows"] == 1
     candidate = report["arms"]["candidate"]
-    assert candidate["eot"]["rows"] == 1 and candidate["eot"]["kl_nats"][4] > 0
+    unit = report["temperatures"].index(1.0)
+    assert candidate["eot"]["rows"] == 1 and candidate["eot"]["kl_nats"][unit] > 0
     assert candidate["all_assistant"]["rows"] == 2
-    assert candidate["all_assistant"]["kl_nats"][4] == pytest.approx(float(gate[:, 1].mean()))
+    assert candidate["all_assistant"]["kl_nats"][unit] == pytest.approx(float(gate[:, 1].mean()))

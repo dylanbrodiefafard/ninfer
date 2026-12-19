@@ -207,24 +207,27 @@ limit per observed turn-control family; this comparison alone does not prove imp
 **4a diagnostics.** `temperature-grid-{work,decomp}.json` uses the existing paired head's
 full-vocabulary FP32 distributions, with full held at temperature 1. For candidate and cal1
 separately, it reports row count, mean forward KL in nats and the ratio of mean arm entropy to
-mean full entropy at 0.6, 0.7, 0.8, 0.9, 1.0 and 1.1. All-assistant and arm-specific top-1 flip
-splits still use the original release scores. The other splits use the collector's audited, owned
-next-target anchors within the prefixes the release KL already replays: EOT (including after visible
-text or tools), think-close, after-close transitions (answer, tool or EOT), DSML start and final
-period. Literal delimiters and replay-only overlap are not anchors. The `turn_control` split counts
-each anchor once; the named splits can overlap. Empty splits have null metrics.
+mean full entropy at 0.60, 0.70, 0.80, 0.85, 0.90, 0.95, 1.00, 1.05, and 1.10. Both arms use the
+same rows at every temperature in each split. All-assistant uses the original release score rows;
+top-1 flip is the subset where either arm's top token differs from full. The other splits use the
+collector's audited, owned next-target anchors within the prefixes the release KL already replays:
+EOT (including after visible text or tools), think-close, after-close transitions (answer, tool or
+EOT), DSML start and final period. Literal delimiters and replay-only overlap are not anchors.
+The `turn_control` split counts each anchor once; the named splits can overlap. Empty splits have
+null metrics.
 
 The release head runs with its exact score mask, projection shapes and metrics. For anchors absent
 from that mask, the diagnostic projects only the missing rows through the same three heads, from
 the same live final-layer spools and with the same loaded weights. `supplemental_head_rows` counts
 these rows before multiplying by the three arms. This costs extra selected output-head work and
 spool reads, not another model forward, sweep, or weight load. `residual-peaks-{work,decomp}.json`
-uses those sweeps' already computed BF16
-post-MoE residuals for full, candidate and cal1. It reports absolute per-layer maxima across
-lanes and sessions at BOS and at the first occurrence of each audited template delimiter kind
-per session; it shows the all-channel peak and channels 2455 and 529 at each delimiter. It also
-reports the channel-529 peak across all non-BOS inputs in those causal prefixes. The diagnostic
-BOS panel is not the 14-entry release-gate panel. Neither diagnostic changes a verdict or threshold.
+uses those sweeps' already computed BF16 post-MoE residuals for full, candidate and cal1. It reports
+absolute per-layer maxima across lanes and sessions at BOS and at the first occurrence of each
+audited template delimiter kind per session; it shows the all-channel peak and channels 2455 and
+529 at each delimiter. For those two channels, `non_bos` reports the linearly interpolated p99.9
+and the maximum per layer over absolute values pooled across all non-BOS inputs and hidden lanes
+in those causal prefixes. The diagnostic BOS panel is not the 14-entry release-gate panel. Neither
+diagnostic changes a verdict or threshold.
 
 **Calibration:** 983,091 real counted rows, including 601 owned turn anchors, produce 984,894
 weighted rows. The fourfold turn weight applies to sums and support. Report actual and weighted
@@ -362,7 +365,7 @@ SHA-256 digests, not hashes taken from an arbitrary new launch input:
   source is `out/tmp-prod/replay-a-count.cpp`, SHA-256
   `5fce8d527c09236e365398b965c0e24fa797be2c8f8506ff5decad518f005920`.
 
-**4b completion diagnostic.** Each sealed visit saves `block-NN-completion-ids.json` under its
+**4b completion diagnostic.** Each sealed visit can save `block-NN-completion-ids.json` under its
 private ABBA directory, mode `0600`, with ordered published sampled IDs and the exact SSE
 `finish_reason` encoded as 0 (`stop`), 1 (`length`), 2 (`tool_calls`), or null if no finish arrived.
 This covers warmup, incident responses and S37 trials, including partial S37 captures at deadline.
@@ -382,10 +385,11 @@ reconstructed boundaries, not evidence that those IDs were sampled; a length cut
 stream must not be treated as a completed turn. The capture cannot recover withheld think-close
 or other control tokens, exact native DSML tool-call tokens (parsed tool calls are not captured),
 a suppressed stop-string suffix, or discarded tokens and prompt edits from retries. Matching the
-usage count does not make this an exact on-policy trace; that needs raw Engine capture. The block and 4b
-completion receipts record sidecar SHA-256 values in ABBA order; null means unavailable and is
-not a gate failure. Neither transcript text nor generated IDs are printed or logged. The worker
-reads startup output into memory before warmup and discards server output thereafter.
+usage count does not make this an exact on-policy trace; that needs raw Engine capture. Each block
+receipt is sealed before its optional sidecar is written. The 4b completion receipt records sidecar
+SHA-256 values in ABBA order; null means unavailable and is not a gate failure. Neither transcript
+text nor generated IDs are printed or logged. The worker reads startup output into memory before
+warmup and discards server output thereafter.
 
 ## Capacity and deferred work
 

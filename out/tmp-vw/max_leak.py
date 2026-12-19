@@ -11,7 +11,9 @@ import tempfile
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import suppress
 from math import comb
+from pathlib import Path
 
 FIRST_SEED = 875 << 24
 LEAK_CAP = 6144
@@ -319,31 +321,55 @@ def write_seal(path, data):
     The name is visible before the directory flush succeeds. Admission verdicts must
     use this for a private record and publish the public link only after it returns.
     """
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
-        staged = stream.name
-        json.dump(data, stream, allow_nan=False, separators=(",", ":"))
-        stream.write("\n")
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(staged, path)
-    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    replace_seal(path, data)
+    sync_directory(path.parent)
+
+
+def replace_seal(path, data):
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
+            staged = Path(stream.name)
+            json.dump(data, stream, allow_nan=False, separators=(",", ":"))
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(staged, path)
+    except BaseException:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
+        raise
+
+
+def sync_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
 
 
+def completion_ids_path(root, index):
+    return root / f"block-{index + 1:02d}-completion-ids.json"
+
+
 def save_completion_ids(root, index, binding_sha256, captures):
-    """Seal a mode-0600 diagnostic sidecar. An I/O failure is not a gate result."""
-    path = root / f"block-{index + 1:02d}-completion-ids.json"
-    try:
-        write_seal(
+    """Save a private diagnostic only after the corresponding mandatory block seal."""
+    path = completion_ids_path(root, index)
+    with suppress(OSError, ValueError):
+        replace_seal(
             path, dict(block=index, binding_sha256=binding_sha256, arm=BLOCKS[index][0], **captures)
         )
-        with path.open("rb") as stream:
-            return hashlib.file_digest(stream, "sha256").hexdigest()
-    except (OSError, ValueError):
-        return None
+        try:
+            sync_directory(root)
+        except OSError:
+            path.unlink(missing_ok=True)
+
+
+def completion_ids_digest(root, index):
+    with suppress(OSError), completion_ids_path(root, index).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+    return None
 
 
 def seal_path(root, index):
