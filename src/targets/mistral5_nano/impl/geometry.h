@@ -1,0 +1,95 @@
+#pragma once
+
+// Mistral 5 Nano geometry: the compile-time values with which this leaf instantiates the Mistral 5
+// family runtime (src/targets/mistral5/impl/leaf.h). The Op headers own the shapes their contracts
+// register; this header selects the Nano values and states the model-level ones from the
+// checkpoint's params.json (plans/mistral5-nano.md, Section 1; artifact doc, Section 2).
+
+#include "ninfer/ops/gdp_control.h"
+#include "ninfer/ops/moe_expert_record.h"
+#include "ninfer/ops/mqa_attention.h"
+#include "ninfer/ops/wide_residual.h"
+
+#include <array>
+#include <cstdint>
+
+namespace ninfer::targets::mistral5_nano {
+
+// What a block runs after its mixer.
+enum class FfnKind : std::uint8_t {
+    None,
+    Dense,
+    Moe,
+};
+
+struct Geometry {
+    static constexpr ops::MoeGeometry moe = ops::kNanoMoe;
+
+    static constexpr std::int32_t blocks = 40;
+    static constexpr std::int32_t hidden = ops::kWideResidualHidden;
+    // Rows of the untied embedding and vocabulary head; every row is a tokenizer id.
+    static constexpr std::int32_t vocab_rows = 262144;
+
+    // Blocks whose mixer is sparse MQA; every other block's mixer is GDP.
+    static constexpr std::array<std::int32_t, 8> attention_blocks{3, 7, 12, 17, 22, 27, 32, 36};
+    // Blocks with a dense FFN; blocks without one (dense or MoE) are listed separately and every
+    // other block is MoE.
+    static constexpr std::array<std::int32_t, 4> dense_blocks{0, 1, 38, 39};
+    static constexpr std::array<std::int32_t, 8> no_ffn_blocks{2, 6, 11, 16, 21, 26, 31, 35};
+
+    // GDP input projection rows: q (24 heads x 128) | k (3 x 24 x 128) | v (3 x 24 x 64), the
+    // channels of the causal convolution.
+    static constexpr std::int32_t gdp_query_rows = 3072;
+    static constexpr std::int32_t gdp_key_rows   = 9216;
+    static constexpr std::int32_t gdp_value_rows = 4608;
+    static constexpr std::int32_t gdp_conv_channels =
+        gdp_query_rows + gdp_key_rows + gdp_value_rows;
+    static constexpr std::int32_t gdp_conv_kernel = 4;
+    static constexpr std::int32_t gdp_output_rows =
+        ops::kGdpControlHeads * ops::kGdpControlValueDim;
+
+    // Attention: 16 query heads of 256, one K|V head (key rows 0..255, value rows 256..511).
+    static constexpr std::int32_t attention_query_rows = ops::kMqaHeads * ops::kMqaHeadDim;
+    static constexpr std::int32_t attention_kv_rows    = 2 * ops::kMqaHeadDim;
+    // The DSA indexer: 4 heads of 128 queries, one 128-wide key, 4 head weights (key_weights rows
+    // 128..131).
+    static constexpr std::int32_t indexer_query_rows = 512;
+    static constexpr std::int32_t indexer_key_dim    = 128;
+    static constexpr std::int32_t indexer_key_rows   = indexer_key_dim + 4;
+    // The indexer's top-k: dense attention is the model's attention exactly while every query sees
+    // at most this many positions.
+    static constexpr std::int32_t index_topk = 2048;
+
+    static constexpr std::int32_t dense_intermediate  = 12288;
+    static constexpr std::int32_t shared_intermediate = 4096;
+    // RMSNorm epsilon of every norm outside the Ops that fix their own.
+    static constexpr float norm_eps = 1.0e-5F;
+
+    static constexpr bool is_attention(std::int32_t block) noexcept {
+        for (const std::int32_t b : attention_blocks) {
+            if (b == block) { return true; }
+        }
+        return false;
+    }
+
+    static constexpr FfnKind ffn(std::int32_t block) noexcept {
+        for (const std::int32_t b : dense_blocks) {
+            if (b == block) { return FfnKind::Dense; }
+        }
+        for (const std::int32_t b : no_ffn_blocks) {
+            if (b == block) { return FfnKind::None; }
+        }
+        return FfnKind::Moe;
+    }
+
+    static constexpr std::int32_t moe_blocks =
+        blocks - static_cast<std::int32_t>(dense_blocks.size() + no_ffn_blocks.size());
+    static constexpr std::int32_t gdp_blocks =
+        blocks - static_cast<std::int32_t>(attention_blocks.size());
+};
+
+static_assert(Geometry::moe_blocks == 28 && Geometry::gdp_blocks == 32);
+static_assert(Geometry::gdp_output_rows == ops::kGdpControlGateRows);
+static_assert(Geometry::moe.experts == 512 && Geometry::moe.top_k == 10);
+
+} // namespace ninfer::targets::mistral5_nano

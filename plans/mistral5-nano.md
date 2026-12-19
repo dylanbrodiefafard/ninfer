@@ -15,7 +15,9 @@ matching the revision's published SHA-256. Revision
 `8b1fcd46` is the newest; every commit after the weights' upload (`9cd610c3`) changes only the
 model card. S1 (2026-12-18): the reference harness `tools/reference/mistral5_nano/` agrees with
 llama.cpp within llama.cpp's own numerical noise (Section 9.1). S2 (2026-12-18): formats settled
-(Section 9.2). S3 (in progress): Op status in Section 9.3. No artifact or target code exists yet.
+(Section 9.2). S3 (in progress): Op status in Section 9.3. S5: the artifact and converter exist
+(2026-12-19). M1 (2026-12-19): an eager single-sequence forward pass over the artifact matches
+the S1 panels (Section 9.4); the identity is not registered with the Engine yet.
 Settled so far:
 
 - MTP execution is supported for this identity (user decision, 2026-12-18; Section 8).
@@ -237,6 +239,18 @@ planned: Flash-Next measured host RAM reads at about 51 GB/s with eight AVX-512 
 Gen5 link's 52.9 GB/s, and dropped the lever (`docs/maintainer/qwen3.8-flash-next-plan.md`,
 "PCIe Gen5"); CPU reads would also compete with the mapped tail reads for the same host memory
 bandwidth.
+
+### 6.1 M1 residency (interim)
+
+On 2026-12-19 another process held about 28 GB of this host's RAM, which leaves no room for the
+26-30 GiB pinned tail. The M1 forward pass therefore keeps the one durable copy in the artifact
+file (`src/targets/mistral5/impl/runtime/expert_residency.h`): a fixed set of records is read once
+into static VRAM slots (round-robin over the MoE blocks, since no placement prior exists yet), and
+every other record a MoE call routes to is read with O_DIRECT (`artifact::Reader::stream`) into a
+VRAM miss pool after the host reads the call's routed ids. The records start 4096-aligned and are
+816 whole 4096-byte blocks each, so no record needs edge handling. Measured reads run at 6.7 GB/s
+from this host's NVMe. S4's tail and flex cache replace the per-call reads; the static slots and the
+block-start routing window carry over.
 
 ## 7. Frontend and serving
 
@@ -480,6 +494,34 @@ schedules in `moe_experts.cu`).
 Measured `gated_delta_product` times (RTX 5090, H 24, 2026-12-18): decode snapshot 2.3 us at B 1
 (96 CTAs, latency-bound) and 6.3 us at B 12; verification B 12 x W 4 18 us; sequential prefill
 0.9 us per token while operands stay in L2, 1.4 us at T 4096.
+
+### 9.4 M1 forward pass (2026-12-19)
+
+`src/targets/mistral5` (family: leaf selection, model view, Forward, expert residency) and
+`src/targets/mistral5_nano` (geometry, binder, `LoadedModel`) run the artifact eagerly for one
+sequence: wide residual, GDP mixers (MXFP8 input projections, split convolution, gating,
+`gated_delta_product`, gate-then-norm), dense FP8-KV attention, dense FFNs, and MoE FFNs whose
+routed path reads the block-start shortcut, all with A16 activations. Contexts are bounded by the
+indexer's top-k (2048), where dense attention is the model's attention exactly. The driver and
+scorer are `tools/parity/mistral5_nano` (README there). RTX 5090, CUDA 13.1, 7,043 static records
+(23.5 GB) and a 261-record miss pool:
+
+| check | result |
+|---|---|
+| greedy, `prompt-prose.i32` (45 tokens), 48 tokens | identical to llama.cpp's greedy continuation (`gen-prose.i32`) |
+| teacher-forced 4 x 1024 panel, KL(llama ‖ NInfer), top-1 | mean 0.0197 (p99 0.135), 93.8%; oracle A scores 0.0201, 93.6% |
+| same panel, KL(oracle A ‖ NInfer), top-1 | mean 0.0062 (p99 0.048), 96.2% |
+| final hidden relative error vs oracle A / oracle B | median 0.087 / 0.089, p99 0.53 / 0.51; oracle A vs oracle B: 0.086, 0.50 |
+
+Oracle A is not this artifact's function (it keeps the GDP and latent projections BF16 and
+quantizes activations to MXFP8), so the hidden-state gap is read against the two oracles' own
+spread, which it matches; the tail is routing sensitivity to quantization, not a localized error.
+Speeds are M1 diagnostics, not targets: a 1024-token chunk takes 2.5-3 s, of which 2.5 s is
+reading about 5,000 missed records; greedy decode runs at 11 tok/s with about 145 misses per token.
+
+Open for S6: register the identity (package, Engine program, frontend), paged sparse attention
+beyond 2048 positions, CUDA Graph decode, chunked GDP prefill, MXFP8 A8 prefill, and the S4
+residency.
 
 ## 10. Risks
 

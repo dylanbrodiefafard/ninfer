@@ -357,6 +357,8 @@ add_subdirectory(targets/qwen3_6_27b)
 add_subdirectory(targets/qwen4)
 add_subdirectory(targets/qwen3_8_flash_next)
 add_subdirectory(targets/qwen4_35b_a3b)
+add_subdirectory(targets/mistral5)
+add_subdirectory(targets/mistral5_nano)
 
 target_include_directories(ninfer_engine PRIVATE ${ZSTD_INCLUDE_DIRS})
 if(ZSTD_CFLAGS_OTHER)

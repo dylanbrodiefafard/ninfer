@@ -1,0 +1,32 @@
+# Mistral 5 Nano parity driver
+
+`ninfer_mistral5_nano_parity` runs the eager forward pass of the Mistral 5 family runtime
+(`src/targets/mistral5/impl/runtime/forward.h`) on a `mistral5-nano/mxfp4-mxfp8` artifact, and
+`compare.py` scores its teacher-forced hidden states against the S1 panels
+(`tools/reference/mistral5_nano/README.md`). Contexts are limited to the indexer's top-k (2048), where
+dense attention is the model's attention exactly.
+
+The model directory is not mounted in `ninfer-builder`; run the driver from the build volume in a
+container that mounts it:
+
+```bash
+M=/srv/bulk/ai-models/mistral5
+RUN="docker run --rm --gpus all -v ninfer-build-cache:/build -v $M:$M local/ninfer-builder:5090"
+BIN=/build/src/targets/mistral5_nano/ninfer_mistral5_nano_parity
+ART=$M/mistral5-nano-mxfp4-mxfp8.ninfer
+
+# Greedy generation from an S1 chat prompt; compare with llama.cpp's $M/s1/gen-prose.i32, which
+# holds the prompt followed by llama's greedy continuation.
+$RUN $BIN --artifact $ART --tokens $M/s1/prompt-prose.i32 --generate 48
+
+# Teacher-forced parity on the 4 x 1024-token panel.
+python -m tools.parity.mistral5_nano.compare tokens --llama-logits $M/s1/llama-1k.kld \
+  --out $M/m1/panel1k.i32
+$RUN $BIN --artifact $ART --tokens $M/m1/panel1k.i32 --sequence-length 1024 --out $M/m1/parity-1k
+python -m tools.parity.mistral5_nano.compare score --llama-logits $M/s1/llama-1k.kld \
+  --oracle $M/s1/parity-1k/oracle-a.pt --artifact $ART --hidden $M/m1/parity-1k/hidden.bf16
+```
+
+`--expert-slots` fixes the static VRAM expert records (default: whatever fits beside a
+`--reserve-gib` reserve, 3 GiB); every other routed record is read from the artifact per MoE call.
+The plan's Section 9.4 records the results.
