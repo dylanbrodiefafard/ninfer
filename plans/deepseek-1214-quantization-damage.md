@@ -323,7 +323,42 @@ Monday:
   - If the census or add-back adds experts, W0 is rebuilt with the final list. The weighting
     comparison stays valid.
 
-Still deferred: full backward-pass attribution; greedy add-back stands in for it.
+Full backward-pass attribution (user, 2026-12-19 late evening): no longer deferred.
+- Tooling is built tonight on the CPU: per-layer checkpointed autograd over the streamed
+  reference forward, with replay-prefill semantics, covering routed records (kept, pruned and
+  IQ) with routing redistribution, and every dense tensor class.
+- Validation: a finite-difference check, then estimate vs measured add-back on at least 10
+  candidates (correlation ≥ 0.8).
+- GPU runs Sunday evening, at the lowest priority: at least 10 contexts of ≤ 8k tokens, plus
+  the 50k incident if time allows. Report: `out/tmp-vw/ATTR.md`.
+- A large missed source found after the candidate 3 freeze becomes candidate 4, not a Monday
+  change.
+
+**Review gate (user, 2026-12-19).** Every new driver is reviewed read-only before its first GPU
+run: the peak-link/metric driver, the corrected screen, any new P5 diagnostic code, the
+multi-context harness and the attribution tooling.
+
+**Work in flight and reports (out/tmp-vw/), as of 2026-12-19 late evening:**
+
+| Work | Report | Feeds |
+|---|---|---|
+| Think-close EOT policy A/B (decomp, cal1, thinking-disabled) | `EOT-AB.md` | Monday cal1 fallback mitigation (needs user go-ahead) |
+| All-layer massive-activation screen (old criteria) | `DIAG-C3-MASSIVE.md` | add-back candidates (hypotheses only) |
+| Route census (done) | `DIAG-C3-CENSUS.md`, `c3-census-flagged.json` | the 12 tier-1 additions |
+| Position-0 patch, row-0/sink attention, index overlap | `DIAG-C3-PEAKLINK.md` | proxy validated or retired |
+| Decision metric, gap decomposition, dense-tensor function, greedy add-back, long context | `DIAG-C3-METRIC.md` | the final protected list |
+| Wide stored-weight scan; corrected-criteria screen | `DIAG-C3-WEIGHTSCAN.md`, `DIAG-C3-SCREEN2.md` | candidates; screen acceptance |
+| Batched B ≥ 4 top-1 operator diagnosis | `DIAG-C2-P5OP.md` | P5 verdict (bug or regrouping) |
+| Multi-context incident screen (≥ 10 contexts, hosted arm) | `MULTICTX.md`, `multictx/` | stopping-rule gate, Sunday on candidate 3 |
+| Candidate 3 packs W0 (sealed `max-1214-protected-03`) and W1 (`-tcw`), from the media-pool source | `C3-PACKS.md` | step 3 → 4b → 4a on Sunday; the weighting A/B |
+| Backward attribution | `ATTR.md` | completeness, or candidate 4 |
+
+**Sunday order:**
+1. W0 step 3 → 4b → 4a, with 4b's tool-call rule re-gated against the hosted full-model rate
+   (needs user approval).
+2. The multi-context incident screen on W0, W1 and cal1.
+3. Attribution.
+If greedy add-back adds records beyond the 12, W0 is re-packed before step 3.
 
 **Route census result (`DIAG-C3-CENSUS.md`, 2026-12-19 evening).**
 - Data: the sealed full-model turn-control sweeps, 1.35 M rows. The step-1 collections hold
