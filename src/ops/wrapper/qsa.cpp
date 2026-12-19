@@ -310,7 +310,8 @@ std::size_t qsa_selected_attention_workspace_bytes(const QsaGeometry& geometry,
     require(selected_slots >= 1 &&
                 selected_slots <= qsa_selected_capacity(QsaSelectBudget::Blocks2048),
             kOp, "S must be in [1,8195]");
-    const std::int32_t splits = detail::qsa_attention_splits(queries, selected_slots);
+    const std::int32_t splits =
+        detail::sparse_attention_splits(kQsaKvHeads, queries, selected_slots);
     if (splits == 1) { return 0; }
     return align_up(attention_accumulator_bytes(geometry, queries, splits)) +
            align_up(attention_stats_bytes(geometry, queries, splits));
@@ -352,8 +353,9 @@ void qsa_selected_attention(const Tensor& q, const Tensor& selected_ids,
                      "out must be disjoint from the inputs");
 
     auto scope = workspace.scope();
-    detail::QsaAttentionWorkspace scratch{};
-    const std::int32_t splits = detail::qsa_attention_splits(queries, selected_slots);
+    detail::SparseAttentionWorkspace scratch{};
+    const std::int32_t splits =
+        detail::sparse_attention_splits(kQsaKvHeads, queries, selected_slots);
     if (splits > 1) {
         scratch.accumulators = static_cast<float*>(
             workspace

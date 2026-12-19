@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/ops/qsa.h"
+#include "ops/launcher/sparse_attention.h"
 
 #include <cuda_runtime.h>
 
@@ -72,47 +73,12 @@ void qsa_index_select_launch(const std::uint16_t* index_query, const QsaStatePla
 
 // --- qsa_selected_attention --------------------------------------------------------------------
 
-// Selected ranks one attention CTA processes per tile (16 per warp), and the fewest ranks a split
-// is given.
-inline constexpr std::int32_t kQsaAttentionKeyTile       = 64;
-inline constexpr std::int32_t kQsaAttentionMinSplitSlots = 128;
-// CTAs a launch aims for: two per SM of the 170-SM RTX 5090. Queries are split across CTAs only
-// while W * 2 KV heads falls short of it.
-inline constexpr std::int32_t kQsaAttentionTargetCtas = 340;
-
-// Selected-slot ranks each CTA owns: a multiple of the key tile.
-[[nodiscard]] constexpr std::int32_t qsa_attention_split_slots(std::int32_t width,
-                                                               std::int32_t selected_slots) {
-    const std::int32_t wanted =
-        (kQsaAttentionTargetCtas + kQsaKvHeads * width - 1) / (kQsaKvHeads * width);
-    const std::int32_t most =
-        (selected_slots + kQsaAttentionMinSplitSlots - 1) / kQsaAttentionMinSplitSlots;
-    const std::int32_t splits = std::clamp(wanted, 1, most);
-    const std::int32_t slots  = (selected_slots + splits - 1) / splits;
-    return (slots + kQsaAttentionKeyTile - 1) / kQsaAttentionKeyTile * kQsaAttentionKeyTile;
-}
-
-[[nodiscard]] constexpr std::int32_t qsa_attention_splits(std::int32_t width,
-                                                          std::int32_t selected_slots) {
-    const std::int32_t slots = qsa_attention_split_slots(width, selected_slots);
-    return (selected_slots + slots - 1) / slots;
-}
-
-// Workspace of a split launch (splits > 1), outermost dimension first: accumulators FP32
-// [width][H][splits][256] (unnormalized weighted value sums) and stats FP32
-// [width][H][splits][2], with H the geometry's query heads (running maximum of the base-2 logits
-// dot / 16 * log2(e), softmax denominator). Null for one split.
-struct QsaAttentionWorkspace {
-    float* accumulators = nullptr;
-    float* stats        = nullptr;
-};
-
 // width is the packed column count W*B; geometry is kFlashNextQsa or kQwen4Qsa.
 void qsa_selected_attention_launch(const QsaGeometry& geometry, const std::uint16_t* q,
                                    const std::int32_t* selected_ids,
                                    const std::int32_t* selected_count, const QsaColumns& columns,
                                    QsaKvFormat format, const QsaStatePlanes& state,
                                    std::int32_t selected_slots, std::uint16_t* out,
-                                   const QsaAttentionWorkspace& workspace, cudaStream_t stream);
+                                   const SparseAttentionWorkspace& workspace, cudaStream_t stream);
 
 } // namespace ninfer::ops::detail
