@@ -639,7 +639,7 @@ def leak_block(args):
             )
             leak.write_seal(receipt.with_suffix(".settings.json"), settings)
             phase = 3
-            leak_rows, loop_rows = leak.collect(
+            leak_rows, loop_rows, captures = leak.collect(
                 index, gpu.PORT, request, loops, capture, vocabulary, gpu.note, settle_loop
             )
         phase = 6
@@ -656,6 +656,9 @@ def leak_block(args):
                 attempt=args.attempt,
                 started_unix_ns=started,
                 ended_unix_ns=time.time_ns(),
+                completion_ids_sha256=leak.save_completion_ids(
+                    args.leak_out, index, args.binding_sha256, captures
+                ),
                 leak=leak_rows,
                 loop=loop_rows,
             ),

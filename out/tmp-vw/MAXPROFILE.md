@@ -204,6 +204,20 @@ This gate is distinct from the disjoint diverse panel's per-channel 20% massive-
 IQ2_XS damage checks. On that disjoint panel retain the 0.25-nat packed-vs-native-same-keep mean NLL
 limit per observed turn-control family; this comparison alone does not prove improvement over cal1.
 
+**4a diagnostics.** `temperature-grid-{work,decomp}.json` uses the existing paired head's
+full-vocabulary FP32 distributions, with full held at temperature 1. For candidate and cal1
+separately, it reports row count, mean forward KL in nats and the ratio of mean arm entropy to
+mean full entropy at 0.6, 0.7, 0.8, 0.9, 1.0 and 1.1. Splits are all assistant scores, EOT,
+think-close, DSML block start and top-1 flips against full (the flip subset is arm-specific).
+The row classes use the next target, and empty classes have null metrics. The current score mask
+excludes the EOT and think-close framing targets; those bins have zero support. No rows are added
+or reprojected. `residual-peaks-{work,decomp}.json` uses those sweeps' already computed BF16
+post-MoE residuals for full, candidate and cal1. It reports absolute per-layer maxima across
+lanes and sessions at BOS and at the first occurrence of each audited template delimiter kind
+per session; it shows the all-channel peak and channels 2455 and 529 at each delimiter. It also
+reports the channel-529 peak across all non-BOS inputs in those causal prefixes. The diagnostic
+BOS panel is not the 14-entry release-gate panel. Neither diagnostic changes a verdict or threshold.
+
 **Calibration:** 983,091 real counted rows, including 601 owned turn anchors, produce 984,894
 weighted rows. The fourfold turn weight applies to sums and support. Report actual and weighted
 support separately, including EOS after visible output vs EOS after tools, think close, DSML start
@@ -258,7 +272,18 @@ and checks both against the receipt alongside the immutable Docker image ID. Eac
 same image ID and checks the mounted file snapshots and ELF SHA-256 before serving and again before
 sealing. Each block records the SHA-256 of the exact input binding. The completion receipt is
 published only after all visits and binds the selected step 3 receipt and the input binding,
-whether the incident gate passes or not. Before warmup, an attempt/block settings receipt records the live
+whether the incident gate passes or not. The 4b `inputs.json` binding hashes `max_profile.py`,
+`max_leak.py`, `max_gpu.py`, `max_inputs.py`, `stage1.py`, `stage1_gpu.py`, `stage1_container.py`,
+the source `tokenizer.json`, and the turn-control worktree's `leak_gate_1214.py` and
+`post_answer_deliberation.py`. It also carries the approved request and loop-panel digests and
+binds the superset/server SHA-256, image ID and Engram file stamp. 4a hashes the selected step 3
+verdict and the superset/server, checks the image ID and both workers' superset snapshots, and
+carries the selected 4b binding digest; it does not hash its Python workers or require diagnostic
+sidecars. The diagnostic rollout precedes c2 step 3 and does not change the step 1 freeze or
+collection bindings. Already published candidate-1 verdicts remain admissible; an in-progress
+4b sealed prefix still requires the exact input binding it started with.
+
+Before warmup, an attempt/block settings receipt records the live
 sampler/DSpark and geometry readbacks, inferred profile from the startup inventory, and actual
 placement. A block seals only after the owned server is still running at the shutdown check,
 responds to TERM with exit status zero, and all trials are accounted for. Handled failures leave
@@ -328,9 +353,19 @@ SHA-256 digests, not hashes taken from an arbitrary new launch input:
   source is `out/tmp-prod/replay-a-count.cpp`, SHA-256
   `5fce8d527c09236e365398b965c0e24fa797be2c8f8506ff5decad518f005920`.
 
-Only IDs, counts, flags, log probabilities, startup settings and numeric capture evidence are
-persisted. Keep request bodies in private storage. The worker reads startup output into memory
-before warmup and discards server output thereafter. It does not log generated transcript text.
+**4b completion diagnostic.** Each sealed visit saves `block-NN-completion-ids.json` under its
+private ABBA directory, mode `0600`, with ordered published sampled IDs and finish codes for
+warmup, incident responses and S37 trials on both arms. Codes are 0 (stop), 1 (length), 2 (tool
+calls), or null if no finish arrived. A null in the ID list marks ambiguous or unmapped sampled
+bytes. `channel_spans` entries are zero-based ID offsets and channel codes (0 reasoning, 1 visible).
+The capture records observed counts and stream completeness, including partial S37 evidence
+at deadline. The chat endpoint suppresses hidden framing, stops and native tool-call tokens from
+the published logprobs. The capture does not guess them or re-tokenize text: it is not the raw
+Engine token vector, and a count match does not establish replayability across recovery attempts.
+A later exact on-policy replay of omitted tokens needs a raw Engine capture. The block and 4b
+completion receipts record sidecar SHA-256 values in ABBA order; null means unavailable and is
+not a gate failure. Neither transcript text nor generated IDs are printed or logged. The worker
+reads startup output into memory before warmup and discards server output thereafter.
 
 ## Capacity and deferred work
 

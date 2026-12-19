@@ -423,7 +423,7 @@ def test_admission_requires_completed_verdict_publication(
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()
         monkeypatch.setattr(max_profile, "runner_executable", lambda *_: executable)
-        monkeypatch.setattr(max_leak, "read_prefix", lambda *_: max_leak.BLOCKS)
+        monkeypatch.setattr(max_leak, "read_prefix", lambda *_: [{} for _ in max_leak.BLOCKS])
         monkeypatch.setattr(max_leak, "report", lambda _: {"status": "pass"})
     cli.append(max_profile.C2_CAMPAIGN.removeprefix("max-"))
     monkeypatch.setattr(sys, "argv", cli)

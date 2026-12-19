@@ -52,6 +52,8 @@ def opus_exclusions():
 
 
 if __name__ == "__main__":
+    from max_quality_readouts import observe
+
     work, keep, confirmation = map(Path, sys.argv[1:4])
     replay(
         work,
@@ -59,6 +61,7 @@ if __name__ == "__main__":
         candidate="decomp",
         exclude=load(confirmation)["reserved_families"],
         exclude_rows=opus_exclusions(),
+        diagnostics=observe,
         packed_artifact=open_packed_snapshot(
             work.parent / "step2/superset.ninfer", json.loads(sys.argv[4])
         ),

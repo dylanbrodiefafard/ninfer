@@ -120,10 +120,12 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
             raise RuntimeError("interrupted")
         binding_sha256 = command[command.index("--binding-sha256") + 1]
         assert binding_sha256 == hashlib.sha256((root / "inputs.json").read_bytes()).hexdigest()
-        leak.write_seal(
-            leak.seal_path(root, index),
-            block(index, attempt=args.attempt, binding_sha256=binding_sha256),
-        )
+        inputs = block(index, attempt=args.attempt, binding_sha256=binding_sha256)
+        if index != 2:  # An unavailable diagnostic does not affect completion or the gate.
+            inputs["completion_ids_sha256"] = leak.save_completion_ids(
+                root, index, binding_sha256, dict(leak=[], loop=[], warmup=None)
+            )
+        leak.write_seal(leak.seal_path(root, index), inputs)
 
     guard = SimpleNamespace(run=run, check=lambda: None)
     artifact.write_bytes(b"wrong pack!")
@@ -154,6 +156,13 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
     completion = json.loads((campaign / "attempt-2/verdict").read_bytes())
     assert completion["status"] == "PASS" and completion["incident_status"] == "pass"
     assert completion["numerics"]["path"] == "step3/verdict"
+    for index, digest in enumerate(completion["completion_ids_sha256"]):
+        if index == 2:
+            assert digest is None
+        else:
+            path = root / f"block-{index + 1:02d}-completion-ids.json"
+            assert digest == hashlib.sha256(path.read_bytes()).hexdigest()
+            assert path.stat().st_mode & 0o777 == 0o600
     assert visits == [0, 1, 1, 2, 3]
     result = json.loads((root / "summary.json").read_bytes())
     assert result["status"] == "pass"
@@ -204,7 +213,7 @@ def test_leak_worker_checks_mounted_artifact_at_visit_boundaries(tmp_path, monke
         raising=False,
     )
     monkeypatch.setattr(leak, "inputs", lambda *_: (None, None))
-    monkeypatch.setattr(leak, "collect", lambda *_: ([], []))
+    monkeypatch.setattr(leak, "collect", lambda *_: ([], [], {}))
     monkeypatch.setattr(gpu, "leak_settings", lambda *_: dict(placement="matched"))
 
     @contextmanager
@@ -260,13 +269,44 @@ def test_loop_stream_deadline_preserves_only_completed_repetition_boundaries():
                 assert row["deadline"] == 1
                 assert row["outcome"] == expected
                 assert "Synthetic" not in json.dumps(row)
-            row = leak.loop_sample(server.server_port, {"closed": False, "cap_hit": True}, 1, 0.2)
+            ids = leak.CompletionIds({})
+            row = leak.loop_sample(
+                server.server_port, {"closed": False, "cap_hit": True}, 1, 0.2, ids=ids
+            )
+            assert row["capture"]["finish"] == 1 and not row["capture"]["full_count_match"]
             assert row["deadline"] == row["cap_hit"] == row["outcome"] == 1
             assert row["repeated"] == 0
         finally:
             server.shutdown()
             thread.join()
     assert leak.repetition("\n\n".join(["Synthetic block"] * 10), complete=True)
+
+
+def test_completion_ids_capture_stream_order_without_guessing_unpublished_tokens():
+    def event(**channels):
+        return {
+            "choices": [
+                {
+                    "logprobs": {
+                        channel: [{"bytes": list(token)} for token in tokens]
+                        for channel, tokens in channels.items()
+                    }
+                }
+            ]
+        }
+
+    ids = leak.CompletionIds({b"a": 1, b"b": 2, b"c": 3})
+    events = [
+        event(reasoning_content=[b"a"]),
+        event(content=[b"b", b"?"]),
+        event(reasoning_content=[b"c"]),
+    ]
+    lines = [b"data: " + json.dumps(value).encode() for value in events] + [b"data: [DONE]"]
+    assert list(ids.lines(lines)) == lines
+    row = ids.record(2, 8, complete=True)
+    assert row["token_ids"] == [1, 2, None, 3]
+    assert row["channel_spans"] == [[0, 0], [1, 1], [3, 0]]
+    assert row["known_ids"] == 3 and row["finish"] == 2 and not row["full_count_match"]
 
 
 @pytest.mark.parametrize(

@@ -23,6 +23,7 @@ BLOCK_ESTIMATES = (34 * 60, 34 * 60, 29 * 60, 29 * 60)
 CAMPAIGN_ESTIMATE = sum(BLOCK_ESTIMATES)
 STALL = 20 * 60
 BLOCKS = (("decomp", 0), ("cal1", 0), ("cal1", 1), ("decomp", 1))
+FINISH_CODES = {"stop": 0, "length": 1, "tool_calls": 2}
 ORIGINAL_SEEDS = (2026121605, 2026121602, 2026121603)
 LOOP_TRIALS = tuple(
     (fixture, original if extra is None else extra, 320 if extra is None else 115)
@@ -120,7 +121,60 @@ def alarm(_signal, _frame):
     raise TrialDeadline
 
 
-def loop_sample(port, request, prompt_tokens, seconds):
+class CompletionIds:
+    """Observe published sampled IDs in SSE order without retaining text or guessing framing."""
+
+    def __init__(self, vocabulary):
+        self.vocabulary = vocabulary
+        self.ids = []
+        self.spans = []
+        self.read_error = False
+
+    def event(self, event):
+        if self.read_error:
+            return
+        try:
+            for choice in event["choices"]:
+                logprobs = choice.get("logprobs") or {}
+                for code, channel in enumerate(("reasoning_content", "content")):
+                    tokens = logprobs.get(channel)
+                    if not tokens:
+                        continue
+                    if not self.spans or self.spans[-1][1] != code:
+                        self.spans.append([len(self.ids), code])
+                    self.ids.extend(self.vocabulary.get(bytes(token["bytes"])) for token in tokens)
+        except TrialDeadline:
+            raise
+        except Exception:
+            self.read_error = True
+
+    def lines(self, response):
+        # Keep the existing incident parser and its verdict inputs independent of this observer.
+        for line in response:
+            if not self.read_error and line.startswith(b"data:") and line[5:].strip() != b"[DONE]":
+                try:
+                    self.event(json.loads(line[5:]))
+                except Exception:
+                    self.read_error = True
+            yield line
+
+    def record(self, finish, completion_tokens, *, complete):
+        known = sum(token is not None for token in self.ids)
+        return dict(
+            finish=finish,
+            stream_complete=int(complete),
+            completion_tokens=completion_tokens,
+            token_ids=self.ids,
+            channel_spans=self.spans,
+            known_ids=known,
+            read_error=int(self.read_error),
+            full_count_match=int(
+                complete and not self.read_error and known == len(self.ids) == completion_tokens
+            ),
+        )
+
+
+def loop_sample(port, request, prompt_tokens, seconds, *, ids=None):
     """Retain partial evidence at the S37 deadline, never the streamed text."""
     channels = {"content": [], "reasoning_content": []}
     finish = usage = None
@@ -145,6 +199,8 @@ def loop_sample(port, request, prompt_tokens, seconds):
                     break
                 event = json.loads(line[5:])
                 require("error" not in event, "loop stream reported an error")
+                if ids is not None:
+                    ids.event(event)
                 if event.get("usage") is not None:
                     require(usage is None, "duplicate loop usage")
                     usage = event["usage"]
@@ -172,43 +228,62 @@ def loop_sample(port, request, prompt_tokens, seconds):
         )
     repeated = any(repetition("".join(parts), complete) for parts in channels.values())
     cap_hit = finish == "length" and usage is not None and usage["completion_tokens"] == LOOP_CAP
-    return dict(
+    completion_tokens = usage["completion_tokens"] if usage is not None else None
+    row = dict(
         repeated=int(repeated),
         cap_hit=int(cap_hit),
         deadline=int(not complete),
         outcome=1 if repeated or cap_hit else (0 if complete else None),
-        completion_tokens=usage["completion_tokens"] if usage is not None else None,
+        completion_tokens=completion_tokens,
     )
+    if ids is not None:
+        row["capture"] = ids.record(FINISH_CODES.get(finish), completion_tokens, complete=complete)
+    return row
 
 
 def collect(index, port, request, loops, capture, vocabulary, progress, settle):
     _, group = BLOCKS[index]
 
-    def leak(seed):
-        return dict(
-            capture.sample(
-                port,
-                body(request, seed, LEAK_CAP, alternatives=20),
-                vocabulary,
-                capture.PROMPT_TOKENS,
-                180,
-                time.monotonic() + 3 * BLOCK_ESTIMATES[index],
-            ),
-            seed=seed,
+    def incident(seed):
+        ids = CompletionIds(vocabulary)
+        deadline = time.monotonic() + 3 * BLOCK_ESTIMATES[index]
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=180)
+        try:
+            connection.request(
+                "POST",
+                "/v1/chat/completions",
+                json.dumps(body(request, seed, LEAK_CAP, alternatives=20)),
+                {"Content-Type": "application/json"},
+            )
+            with connection.getresponse() as response:
+                require(response.status == 200, "local endpoint rejected replay")
+                row = capture.receive_sse(
+                    ids.lines(response),
+                    vocabulary,
+                    prompt_tokens=capture.PROMPT_TOKENS,
+                    deadline=deadline,
+                )
+        finally:
+            connection.close()
+        return dict(row, seed=seed), dict(
+            ids.record(row["finish"], row["completion_tokens"], complete=True), seed=seed
         )
 
-    warmup = leak(FIRST_SEED + 101 * group)
+    warmup, warmup_ids = incident(FIRST_SEED + 101 * group)
     require(warmup["content_ids"], "streaming preflight did not capture visible tokens")
     progress()
     seeds = list(schedule(group))
-    rows = []
+    rows, incident_ids = [], []
     with ThreadPoolExecutor(max_workers=WIDTH) as pool:
         for start in range(0, len(seeds), WIDTH):
-            futures = [pool.submit(leak, seed) for seed in seeds[start : start + WIDTH]]
+            futures = [pool.submit(incident, seed) for seed in seeds[start : start + WIDTH]]
             for future in as_completed(futures):
-                rows.append(future.result())
+                row, ids = future.result()
+                del row["content_ids"], row["reasoning_ids"]
+                rows.append(row)
+                incident_ids.append(ids)
                 progress()
-    loop_rows = []
+    loop_rows, loop_ids = [], []
     for i in loop_indices(group):
         fixture, seed, seconds = LOOP_TRIALS[i]
         item = loops[fixture]
@@ -217,11 +292,19 @@ def collect(index, port, request, loops, capture, vocabulary, progress, settle):
             body(item["request"], seed, LOOP_CAP, alternatives=0),
             item["prompt_tokens"],
             seconds,
+            ids=CompletionIds(vocabulary),
         )
         settle()
+        loop_ids.append(dict(row.pop("capture"), trial=i, seed=seed))
         loop_rows.append(dict(row, trial=i, seed=seed))
         progress()
-    return sorted(rows, key=lambda row: row["seed"]), loop_rows
+    return (
+        sorted(rows, key=lambda row: row["seed"]),
+        loop_rows,
+        dict(
+            warmup=warmup_ids, leak=sorted(incident_ids, key=lambda row: row["seed"]), loop=loop_ids
+        ),
+    )
 
 
 def write_seal(path, data):
@@ -242,6 +325,19 @@ def write_seal(path, data):
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def save_completion_ids(root, index, binding_sha256, captures):
+    """Seal a mode-0600 diagnostic sidecar. An I/O failure is not a gate result."""
+    path = root / f"block-{index + 1:02d}-completion-ids.json"
+    try:
+        write_seal(
+            path, dict(block=index, binding_sha256=binding_sha256, arm=BLOCKS[index][0], **captures)
+        )
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+    except (OSError, ValueError):
+        return None
 
 
 def seal_path(root, index):

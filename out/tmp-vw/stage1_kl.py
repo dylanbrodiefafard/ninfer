@@ -89,7 +89,14 @@ def load_panel(view):
 
 
 def replay(
-    work, keep_path=None, *, candidate="code", exclude=None, exclude_rows=None, packed_artifact=None
+    work,
+    keep_path=None,
+    *,
+    candidate="code",
+    exclude=None,
+    exclude_rows=None,
+    packed_artifact=None,
+    diagnostics=None,
 ):
     import numpy as np
     import torch
@@ -184,6 +191,8 @@ def replay(
             )
             totals = [ref.LayerStats() for _ in native_ids]
             with torch.inference_mode(), ExitStack() as stack:
+                if diagnostics is not None:
+                    stack.enter_context(diagnostics(ref, work, view, replay_sessions, indices))
                 timing = ref.Timing(device)
                 pages = ref.PageReads(stack, timing, 4 * GIB, ())
                 decode = ref.ExpertDecode(device)
