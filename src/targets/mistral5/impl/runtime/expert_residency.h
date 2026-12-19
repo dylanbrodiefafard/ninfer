@@ -1,16 +1,24 @@
 #pragma once
 
-// The M1 routed-expert residency of the Mistral 5 family (plans/mistral5-nano.md, Section 6.1):
-// one durable copy of every record stays in the artifact file; a fixed set of records is read once
-// into static VRAM slots, and every other record a MoE call routes to is read from the file with
-// O_DIRECT into a VRAM miss pool just before that call. It serves the eager forward pass of one
-// sequence; the pinned host tail and flex cache of Section 6 replace the per-call reads.
+// The routed-expert residency of the Mistral 5 family (plans/mistral5-nano.md, Section 6): every
+// record has exactly one in-memory copy, in a VRAM slot or in a slot of one pinned, device-mapped
+// host pool, and the artifact file is the home of every record. VRAM is a recency cache over the
+// bank: a routed record that lives in the host pool is read by moe_experts through its mapped
+// address, or, in a decode-width call, promoted into a spare VRAM slot on the copy stream while
+// the block's mixer runs (the router reads the block-start streams, so the routed set is known one
+// mixer early) and read from there through moe_experts' deferral. The least recently used VRAM
+// record that the call does not route then moves into the host slot the promoted record vacated,
+// so the two tiers stay exclusive. When the host pool holds the whole remainder of the bank
+// (vram + host slots >= records), the file is read only at startup; a smaller pool drops its least
+// recently used record to make room for a record read from the file.
 
 #include "targets/mistral5/impl/model_view.h"
+#include "targets/mistral5/impl/runtime/cuda_event.h"
 
 #include "artifact/reader.h"
 #include "core/arena.h"
 #include "core/tensor.h"
+#include "ninfer/ops/moe_experts.h"
 
 #include <cuda_runtime.h>
 
@@ -22,79 +30,148 @@
 
 namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS {
 
-// Cumulative miss reads since construction.
-struct ExpertReadStats {
-    std::uint64_t records = 0;
-    std::uint64_t bytes   = 0;
-    double seconds        = 0.0;
+// Cumulative routed-record lookups by where each was served from.
+struct ExpertResidencyStats {
+    std::uint64_t vram_hits    = 0;
+    std::uint64_t promotions   = 0; // host records copied into VRAM and read there
+    std::uint64_t mapped_reads = 0; // host records read through their mapped address
+    std::uint64_t file_reads   = 0; // records read from the artifact into the host pool
+    double file_seconds        = 0.0;
+};
+
+// One MoE call's operands for moe_experts: the expert table and, when the call promotes records,
+// the deferral that names their VRAM slots and the event that completes their copies.
+struct PreparedExperts {
+    Tensor table;
+    ops::MoeExpertsDeferral deferral;
+    bool deferred = false;
+
+    [[nodiscard]] const ops::MoeExpertsDeferral* deferral_or_null() const noexcept {
+        return deferred ? &deferral : nullptr;
+    }
 };
 
 class ExpertResidency {
 public:
     static constexpr std::int32_t kExperts = Geometry::moe.experts;
+    static constexpr std::int64_t kRecords = std::int64_t{Geometry::moe_blocks} * kExperts;
     static constexpr std::size_t kRecordBytes =
         Geometry::moe.record_bytes(Geometry::moe.base_codec());
+    // VRAM slots kept free as promotion destinations: one decode call promotes at most this many.
+    static constexpr std::int32_t kSpareSlots = 2 * Geometry::moe.top_k;
+    // Calls of more tokens (prefill) neither promote records nor update recency: they touch most
+    // of a block's experts once, which would flush the decode working set.
+    static constexpr std::int32_t kPromotionMaxTokens = 16;
 
     /**
-     * Reads `static_slots` records into one VRAM allocation, assigned round-robin over the MoE
-     * blocks in ascending expert id (record r is MoE block r % moe_blocks, expert r / moe_blocks),
-     * and allocates a miss pool large enough for every remaining expert of the least-covered
-     * block. No placement prior exists yet, so the static set is not chosen by traffic. Requires
-     * 0 <= static_slots <= moe_blocks * E. Opens its own Reader on file.path; throws
+     * Places the records by `prior` (decode lookup counts per record, MoE-block-major; empty
+     * means ascending record order): the vram_slots - kSpareSlots most frequent records in VRAM
+     * slots, the next host_slots in the host pool, the rest in the file only. Requires
+     * kSpareSlots < vram_slots, kExperts <= host_slots (so a call's routed records outside VRAM
+     * fit the pool at once), and prior of size 0 or kRecords; throws
+     * std::invalid_argument otherwise. Opens its own Reader on file.path; `copy_stream` (a
+     * non-blocking stream that outlives this object) carries promotions and evictions. Throws
      * artifact::ArtifactError on a short or failed read and propagates allocation and CUDA
-     * failures. Returns after every static record is in place.
+     * failures. Returns after every placed record is in place.
      */
-    ExpertResidency(const ExpertRecordFile& file, std::int32_t static_slots);
+    ExpertResidency(const ExpertRecordFile& file, std::int32_t vram_slots, std::int32_t host_slots,
+                    std::span<const std::uint32_t> prior, cudaStream_t copy_stream);
+    ~ExpertResidency();
 
     ExpertResidency(const ExpertResidency&)            = delete;
     ExpertResidency& operator=(const ExpertResidency&) = delete;
 
     /**
-     * Makes every expert in `expert_ids` (one MoE call's routed ids, values in [0,E), any order,
-     * duplicates allowed) readable for MoE block `moe_block` and returns the device expert table
-     * I64 [E] for its MoeExpertBank. Records of non-static experts are read from the file into the
-     * miss pool and copied to the device before this returns; the table is copied on `stream`.
+     * Makes every expert in `expert_ids` (one MoE call of `tokens` columns: k * tokens ids in
+     * [0,E), any order) readable for MoE block `moe_block` and returns its moe_experts operands.
+     * Records read from the file land in the host pool before this returns; promotions and the
+     * evictions they cause are enqueued on the copy stream; the expert table and deferral slots
+     * are copied on `stream`, which also waits for the previous call's evictions.
      *
-     * Preconditions: the host synchronized `stream` after the previous call's table copy and
-     * after every reader of the previous call's miss-pool records (the forward pass reads the ids
-     * after such a synchronization). The returned table and pool records stay valid until the next
-     * call. Throws std::invalid_argument for an id or block out of range and propagates read and
-     * CUDA failures.
+     * Preconditions: every earlier reader of the bank on `stream` has completed (the forward pass
+     * calls this after synchronizing on the call's routed ids, which follow every earlier
+     * moe_experts in stream order); the returned operands are passed to the one moe_experts call
+     * enqueued on `stream` before the next prepare. Throws std::invalid_argument for an id, block
+     * or token count out of range and propagates read and CUDA failures.
      */
-    [[nodiscard]] Tensor prepare(std::int32_t moe_block, std::span<const std::int32_t> expert_ids,
-                                 cudaStream_t stream);
+    [[nodiscard]] PreparedExperts prepare(std::int32_t moe_block,
+                                          std::span<const std::int32_t> expert_ids,
+                                          std::int32_t tokens, cudaStream_t stream);
 
-    [[nodiscard]] std::int32_t static_slots() const noexcept { return static_slots_; }
+    [[nodiscard]] std::int32_t vram_slots() const noexcept { return vram_slots_; }
 
-    [[nodiscard]] std::int32_t pool_slots() const noexcept { return pool_slots_; }
+    [[nodiscard]] std::int32_t host_slots() const noexcept { return host_slots_; }
 
-    [[nodiscard]] const ExpertReadStats& read_stats() const noexcept { return stats_; }
+    [[nodiscard]] const ExpertResidencyStats& stats() const noexcept { return stats_; }
+
+    // Decode-width lookups per record since construction, MoE-block-major [moe_blocks, E]: the
+    // source of a compiled placement prior.
+    [[nodiscard]] std::span<const std::uint64_t> lookup_counts() const noexcept {
+        return lookup_counts_;
+    }
 
 private:
-    // `count` consecutive records starting at global record `first`, copied to `destination`.
-    struct RecordRun {
-        std::int64_t first     = 0;
-        std::int64_t count     = 0;
-        std::byte* destination = nullptr;
+    // An intrusive least-recently-used order over slot indices [0, n).
+    class SlotOrder {
+    public:
+        explicit SlotOrder(std::int32_t slots);
+        void push_newest(std::int32_t slot);
+        void remove(std::int32_t slot);
+        void touch(std::int32_t slot);
+        // The oldest slot for which skip(slot) is false, or -1.
+        template <class Skip>
+        [[nodiscard]] std::int32_t oldest(Skip&& skip) const;
+
+    private:
+        std::vector<std::int32_t> prev_;
+        std::vector<std::int32_t> next_;
+        std::vector<bool> linked_;
+        std::int32_t oldest_ = -1;
+        std::int32_t newest_ = -1;
     };
 
-    // Reads every run with Reader::stream and copies each chunk to its destination before the
-    // chunk's slot is reused; returns after every copy has completed.
-    void read_runs(std::span<const RecordRun> runs);
+    // Where a record lives: kind and slot index.
+    enum class Tier : std::uint8_t { File, Vram, Host };
+
+    struct Location {
+        Tier tier         = Tier::File;
+        std::int32_t slot = -1;
+    };
+
+    [[nodiscard]] std::byte* vram_address(std::int32_t slot) const;
+    [[nodiscard]] std::byte* host_address(std::int32_t slot) const;
+    // Reads `records` (global indices) from the file into the matching `destinations`, each a
+    // device or pinned host address of kRecordBytes; returns after every copy has completed.
+    void read_records(std::span<const std::int64_t> records,
+                      std::span<std::byte* const> destinations);
+    // Moves `record` from the file into a host slot, dropping the host pool's least recently used
+    // record that the current call does not route.
+    void load_from_file(std::int64_t record, std::span<const bool> routed_in_call,
+                        std::int32_t moe_block);
 
     artifact::Reader reader_;
     artifact::FileRange records_;
-    std::int32_t static_slots_ = 0;
-    std::int32_t pool_slots_   = 0;
-    DeviceBuffer static_records_;
-    DeviceBuffer pool_records_;
+    cudaStream_t copy_stream_ = nullptr;
+    std::int32_t vram_slots_  = 0;
+    std::int32_t host_slots_  = 0;
+    DeviceBuffer vram_records_;
+    PinnedHostBuffer host_records_;
+    std::vector<Location> location_;       // per record
+    std::vector<std::int64_t> vram_owner_; // per VRAM slot: record, or -1 when spare
+    std::vector<std::int64_t> host_owner_; // per host slot: record, or -1 when free
+    std::vector<std::int32_t> spare_slots_;
+    std::vector<std::int32_t> free_host_slots_;
+    SlotOrder vram_order_;
+    SlotOrder host_order_;
     DeviceBuffer table_;
-    // Per MoE block, each expert's static-slot address, or 0 when it is not static.
-    std::vector<std::array<std::uint64_t, kExperts>> static_address_;
-    // Reader::stream slots and the host table staging, both pinned for asynchronous copies.
-    PinnedHostBuffer stream_slots_;
-    PinnedHostBuffer table_staging_;
-    ExpertReadStats stats_;
+    DeviceBuffer deferral_slots_;
+    // Host staging of the table and the deferral slots, I64 [E] each, pinned for the copies.
+    PinnedHostBuffer staging_;
+    CudaEvent promoted_;
+    CudaEvent evicted_;
+    bool eviction_pending_ = false;
+    std::vector<std::uint64_t> lookup_counts_;
+    ExpertResidencyStats stats_;
 };
 
 } // namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS

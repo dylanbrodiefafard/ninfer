@@ -7,6 +7,7 @@
 // Geometry::index_topk positions, so the context is bounded by that.
 
 #include "targets/mistral5/impl/model_view.h"
+#include "targets/mistral5/impl/runtime/cuda_event.h"
 #include "targets/mistral5/impl/runtime/expert_residency.h"
 
 #include "core/arena.h"
@@ -40,8 +41,9 @@ public:
      * Appends `tokens` (ids in [0, vocab_rows)) at positions [position(), position() + T) and
      * returns the final normed hidden states BF16 [H,T] (device memory, valid until the next call).
      * Requires 1 <= T <= max_tokens and position() + T <= max_context; throws
-     * std::invalid_argument otherwise. Synchronizes `stream` at every MoE block (the residency
-     * reads the routed ids on the host) and leaves the remaining work enqueued; the returned
+     * std::invalid_argument otherwise. At every MoE block the host waits for the block's routed
+     * ids, which the router computes from the block-start streams, after enqueuing the mixer and
+     * the shared expert, so the residency's table and promotions overlap that work; the returned
      * hidden states are complete in `stream` order.
      */
     [[nodiscard]] Tensor run(std::span<const std::int32_t> tokens, cudaStream_t stream);
@@ -106,6 +108,9 @@ private:
                          std::int32_t first_position, Activations& a, cudaStream_t stream);
     void relu_ffn(const ReluFfnWeights& w, const Tensor& x, Tensor& hidden, Tensor& update,
                   cudaStream_t stream);
+    // Routes the block from the shortcut read and copies the ids to the host (ids_ready_).
+    void route(const MoeWeights& w, Activations& a, cudaStream_t stream);
+    // Waits for the routed ids, prepares the residency and computes the routed update.
     void routed_experts(const MoeWeights& w, std::int32_t moe_index, Activations& a,
                         cudaStream_t stream);
 
@@ -121,6 +126,7 @@ private:
     std::vector<ops::MqaFp8Cache> kv_cache_;
     WorkspaceArena workspace_;
     PinnedHostBuffer host_expert_ids_; // I32 [k,max_tokens]
+    CudaEvent ids_ready_;
 };
 
 } // namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS

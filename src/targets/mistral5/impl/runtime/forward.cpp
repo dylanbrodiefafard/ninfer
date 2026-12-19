@@ -202,8 +202,7 @@ void Forward::relu_ffn(const ReluFfnWeights& w, const Tensor& x, Tensor& hidden,
     ops::linear(h, w.down, update, stream);
 }
 
-void Forward::routed_experts(const MoeWeights& w, std::int32_t moe_index, Activations& a,
-                             cudaStream_t stream) {
+void Forward::route(const MoeWeights& w, Activations& a, cudaStream_t stream) {
     const std::int32_t t = a.x_shortcut.ne[1];
     ops::bf16_projection(a.x_shortcut, w.router, a.router_logits, stream);
     Tensor no_shared_scale;
@@ -213,14 +212,20 @@ void Forward::routed_experts(const MoeWeights& w, std::int32_t moe_index, Activa
         sizeof(std::int32_t) * static_cast<std::size_t>(kMoe.top_k) * static_cast<std::size_t>(t);
     CUDA_CHECK(cudaMemcpyAsync(host_expert_ids_.data(), a.expert_ids.data, id_bytes,
                                cudaMemcpyDeviceToHost, stream));
-    // The latent projection overlaps the host's wait for the routed ids.
+    CUDA_CHECK(cudaEventRecord(ids_ready_.get(), stream));
     ops::linear(a.x_shortcut, w.latent_down, a.latent, stream);
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+void Forward::routed_experts(const MoeWeights& w, std::int32_t moe_index, Activations& a,
+                             cudaStream_t stream) {
+    const std::int32_t t = a.latent.ne[1];
+    CUDA_CHECK(cudaEventSynchronize(ids_ready_.get()));
     const std::span<const std::int32_t> ids(
         static_cast<const std::int32_t*>(host_expert_ids_.data()),
         static_cast<std::size_t>(kMoe.top_k) * static_cast<std::size_t>(t));
+    const PreparedExperts prepared = experts_.prepare(moe_index, ids, t, stream);
     const ops::MoeExpertBank bank{
-        .expert_table         = experts_.prepare(moe_index, ids, stream),
+        .expert_table         = prepared.table,
         .matrix_scales        = w.matrix_scales,
         .f3_books             = {},
         .shared_record        = Tensor(),
@@ -231,7 +236,8 @@ void Forward::routed_experts(const MoeWeights& w, std::int32_t moe_index, Activa
     };
     const WorkspaceArena::Scope scope = workspace_.scope();
     ops::moe_experts(a.latent, a.expert_ids, a.route_weights, Tensor(), bank,
-                     ops::MoeActivationProfile::A16, a.latent_mixed, workspace_, stream);
+                     ops::MoeActivationProfile::A16, a.latent_mixed, workspace_, stream,
+                     prepared.deferral_or_null());
     ops::rmsnorm(a.latent_mixed, w.latent_norm, Geometry::norm_eps, false, a.latent_normed, stream);
     ops::linear(a.latent_normed, w.latent_up, a.routed, stream);
 }
@@ -266,12 +272,12 @@ Tensor Forward::run(std::span<const std::int32_t> tokens, cudaStream_t stream) {
         const BlockWeights& w = model_.blocks.at(static_cast<std::size_t>(block));
         const FfnKind ffn     = Geometry::ffn(block);
         ops::wide_residual_read(a.streams, w.mixer_read.logits, w.mixer_read.norm, a.x_mix, stream);
-        // The routed path reads the block-start streams (the shortcut), so it runs before the
-        // mixer changes them.
+        // The router reads the block-start streams (the shortcut), so the routed set is known
+        // before the mixer runs.
         if (ffn == FfnKind::Moe) {
             ops::wide_residual_read(a.streams, w.moe.shortcut_read.logits, w.moe.shortcut_read.norm,
                                     a.x_shortcut, stream);
-            routed_experts(w.moe, moe_index++, a, stream);
+            route(w.moe, a, stream);
         }
         if (Geometry::is_attention(block)) {
             attention_mixer(w.attention, attention_index++, position_, a, stream);
@@ -288,6 +294,7 @@ Tensor Forward::run(std::span<const std::int32_t> tokens, cudaStream_t stream) {
                                      w.ffn_write.retention_logits, a.streams, stream);
         } else {
             relu_ffn(w.moe.shared, a.x_ffn, a.dense_hidden, a.ffn_update, stream);
+            routed_experts(w.moe, moe_index++, a, stream);
             ops::wide_residual_write(a.streams, a.routed, a.ffn_update, w.ffn_write.write_logits,
                                      w.ffn_write.retention_logits, a.streams, stream);
         }

@@ -38,12 +38,13 @@ using Clock    = std::chrono::steady_clock;
 
 constexpr std::string_view kUsage =
     " --artifact PATH --tokens FILE.i32 (--sequence-length L --out DIR | --generate N)\n"
-    "   [--chunk N] [--expert-slots N] [--reserve-gib G]\n"
+    "   [--chunk N] [--reserve-gib G] [--host-gib G] [--route-counts FILE]\n"
     "  --sequence-length L  teacher-forced: the file holds S x L tokens; writes OUT/hidden.bf16\n"
     "  --generate N         greedy: prefill the whole file, then decode up to N tokens\n"
     "  --chunk N            tokens per forward call (default 1024)\n"
-    "  --expert-slots N     static VRAM expert records (default: what fits after the reserve)\n"
-    "  --reserve-gib G      device memory left beside the expert slots and pool (default 3)\n";
+    "  --reserve-gib G      device memory left beside the VRAM expert slots (default 3)\n"
+    "  --host-gib G         pinned host expert pool (default: every record not in VRAM)\n"
+    "  --route-counts FILE  write the decode lookups per record, U64 [28,512], at exit\n";
 
 constexpr std::int32_t kEos = 2; // tekken </s>
 
@@ -54,7 +55,8 @@ struct Options {
     std::int32_t sequence_length = 0;
     std::int32_t generate        = 0;
     std::int32_t chunk           = 1024;
-    std::optional<std::int32_t> expert_slots;
+    std::filesystem::path route_counts;
+    std::optional<double> host_gib;
     double reserve_gib = 3.0;
 };
 
@@ -87,8 +89,10 @@ Options parse(std::span<char*> args) {
             options.generate = parse_int(value, flag);
         } else if (flag == "--chunk") {
             options.chunk = parse_int(value, flag);
-        } else if (flag == "--expert-slots") {
-            options.expert_slots = parse_int(value, flag);
+        } else if (flag == "--host-gib") {
+            options.host_gib = std::stod(std::string(value));
+        } else if (flag == "--route-counts") {
+            options.route_counts = value;
         } else if (flag == "--reserve-gib") {
             options.reserve_gib = std::stod(std::string(value));
         } else {
@@ -117,21 +121,16 @@ std::vector<std::int32_t> read_tokens(const std::filesystem::path& path) {
     return tokens;
 }
 
-// Static slots that leave `reserve` bytes free beside the slots and the miss pool, whose size
-// falls by one slot per moe_blocks static records.
-std::int32_t automatic_expert_slots(double reserve_gib) {
+// VRAM expert slots that leave `reserve_gib` of device memory free.
+std::int32_t automatic_vram_slots(double reserve_gib) {
     std::size_t free_bytes  = 0;
     std::size_t total_bytes = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
     const auto reserve = static_cast<std::size_t>(reserve_gib * double(std::size_t{1} << 30));
-    if (free_bytes <= reserve) { return 0; }
-    const auto records =
-        static_cast<std::int64_t>((free_bytes - reserve) / nano::ExpertResidency::kRecordBytes);
-    const std::int64_t blocks = nano::Geometry::moe_blocks;
-    const std::int64_t slots  = std::max<std::int64_t>(
-        0, (records - nano::ExpertResidency::kExperts) * blocks / (blocks - 1));
-    return static_cast<std::int32_t>(
-        std::min<std::int64_t>(slots, blocks * nano::ExpertResidency::kExperts));
+    if (free_bytes <= reserve) { throw std::runtime_error("no device memory for expert slots"); }
+    return static_cast<std::int32_t>(std::min<std::int64_t>(
+        static_cast<std::int64_t>((free_bytes - reserve) / nano::ExpertResidency::kRecordBytes),
+        nano::ExpertResidency::kRecords));
 }
 
 double seconds_since(Clock::time_point start) {
@@ -152,10 +151,12 @@ void run_chunked(nano::Forward& forward, std::span<const std::int32_t> tokens, s
 }
 
 void report_reads(const nano::ExpertResidency& experts) {
-    const nano::ExpertReadStats& s = experts.read_stats();
-    std::printf("expert misses: %llu records, %.2f GB in %.2f s (%.2f GB/s)\n",
-                static_cast<unsigned long long>(s.records), double(s.bytes) * 1e-9, s.seconds,
-                s.seconds > 0.0 ? double(s.bytes) * 1e-9 / s.seconds : 0.0);
+    const nano::ExpertResidencyStats& s = experts.stats();
+    std::printf("experts: %llu VRAM hits, %llu promoted, %llu mapped, %llu file reads (%.2f s)\n",
+                static_cast<unsigned long long>(s.vram_hits),
+                static_cast<unsigned long long>(s.promotions),
+                static_cast<unsigned long long>(s.mapped_reads),
+                static_cast<unsigned long long>(s.file_reads), s.file_seconds);
 }
 
 void teacher_forced(const Options& options, nano::Forward& forward,
@@ -241,12 +242,22 @@ int main(int argc, char** argv) {
         const nano::LoadedModel model(reader, device);
         std::printf("dense load: %.2f s\n", seconds_since(start));
 
-        const std::int32_t slots =
-            options.expert_slots.value_or(automatic_expert_slots(options.reserve_gib));
+        const std::int32_t vram_slots = automatic_vram_slots(options.reserve_gib);
+        const std::int64_t remainder =
+            nano::ExpertResidency::kRecords - (vram_slots - nano::ExpertResidency::kSpareSlots);
+        const auto host_slots = static_cast<std::int32_t>(
+            options.host_gib
+                ? static_cast<std::int64_t>(*options.host_gib * double(std::size_t{1} << 30) /
+                                            double(nano::ExpertResidency::kRecordBytes))
+                : remainder);
         start = Clock::now();
-        nano::ExpertResidency experts(model.expert_records(), slots);
-        std::printf("expert residency: %d static records in %.2f s, %d pool slots\n",
-                    experts.static_slots(), seconds_since(start), experts.pool_slots());
+        nano::ExpertResidency experts(model.expert_records(), vram_slots, host_slots, {},
+                                      device.copy_stream);
+        std::printf("expert residency: %d VRAM and %d host slots (%lld records in neither) in "
+                    "%.2f s\n",
+                    experts.vram_slots(), experts.host_slots(),
+                    static_cast<long long>(std::max<std::int64_t>(0, remainder - host_slots)),
+                    seconds_since(start));
 
         const auto context = static_cast<std::int32_t>(
             options.sequence_length > 0
@@ -257,6 +268,13 @@ int main(int argc, char** argv) {
             teacher_forced(options, forward, experts, tokens, device.stream);
         } else {
             generate(options, forward, experts, tokens, device.stream);
+        }
+        if (!options.route_counts.empty()) {
+            const std::span<const std::uint64_t> counts = experts.lookup_counts();
+            std::ofstream out(options.route_counts, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(counts.data()),
+                      static_cast<std::streamsize>(counts.size_bytes()));
+            if (!out) { throw std::runtime_error("cannot write " + options.route_counts.string()); }
         }
         return 0;
     } catch (const std::exception& error) {

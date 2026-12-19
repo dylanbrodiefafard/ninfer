@@ -240,17 +240,32 @@ Gen5 link's 52.9 GB/s, and dropped the lever (`docs/maintainer/qwen3.8-flash-nex
 "PCIe Gen5"); CPU reads would also compete with the mapped tail reads for the same host memory
 bandwidth.
 
-### 6.1 M1 residency (interim)
+### 6.1 Two-tier residency (2026-12-19)
 
-On 2026-12-19 another process held about 28 GB of this host's RAM, which leaves no room for the
-26-30 GiB pinned tail. The M1 forward pass therefore keeps the one durable copy in the artifact
-file (`src/targets/mistral5/impl/runtime/expert_residency.h`): a fixed set of records is read once
-into static VRAM slots (round-robin over the MoE blocks, since no placement prior exists yet), and
-every other record a MoE call routes to is read with O_DIRECT (`artifact::Reader::stream`) into a
-VRAM miss pool after the host reads the call's routed ids. The records start 4096-aligned and are
-816 whole 4096-byte blocks each, so no record needs edge handling. Measured reads run at 6.7 GB/s
-from this host's NVMe. S4's tail and flex cache replace the per-call reads; the static slots and the
-block-start routing window carry over.
+The user chose the full pinned tail (2026-12-19): VRAM and one pinned, device-mapped host pool
+hold every record exactly once, so the file is read only at startup; running Nano needs the
+other large RAM user on this host paused. Route traces of 1,064 greedy decode tokens (S1 code and
+prose prompts) replayed against VRAM policies at about 7,000 VRAM records show why VRAM must be a
+cache rather than a fixed placement: a fixed top-7,000 set by the S1 route counts misses 90-107
+records per token, an LRU cache 4-14 once warm. With the host pool as the exclusive victim tier
+(a record leaving VRAM moves into the host slot of the record that replaced it), the replay
+needs 0.3-0.9 ms of PCIe transfer per token and no file reads.
+
+`src/targets/mistral5/impl/runtime/expert_residency.h` implements that: VRAM is a recency cache
+over the bank with 20 spare slots; at a decode-width call (at most 16 tokens) a routed host
+record is copied into a spare slot on the copy stream while the block's mixer and shared expert
+run, and moe_experts reads it there through its deferral; the least recently used VRAM record
+the call does not route moves into the vacated host slot. Wider calls (prefill) read host
+records through their mapped addresses and leave recency alone. The forward pass enqueues the
+router at block start and waits for the routed ids only after enqueuing the mixer and shared
+expert, so the host's table work overlaps them. A host pool smaller than the remainder (used
+while the tail cannot be pinned) drops its least recently used record for a file read.
+Placement does not change any output bit: greedy output is identical at 1,842, 4,412 and 7,304
+VRAM records, and the teacher-forced panel's hidden states equal M1's bit for bit.
+
+Measured greedy decode (code prompt, 399 tokens, 7,304 VRAM records, host pool capped at 10 GiB
+so 3,840 records still come from the file): 85.7 tok/s, from M1's 11; 15 promotions and 6 file
+reads per token.
 
 ## 7. Frontend and serving
 
