@@ -64,7 +64,8 @@ enum class LinearPolicy : std::uint8_t {
  * Text projections run through their fused Ops. Their represented values are signed E4M3FN codes
  * times exact BF16 row multipliers.
  * The MXFP8 (FP8_E4M3FN_G32_UE8M0) problems are the Mistral 5 Nano projections [768,3072],
- * [3072,768], [4096,3072], [3072,4096], [12288,3072], [3072,12288], [3072,1536] and [3072,6144],
+ * [3072,768], [4096,3072], [3072,4096], [12288,3072], [3072,12288], [3072,1536], [3072,6144],
+ * [16896,3072], [1632,3072] and [512,3072],
  * each at every positive T under every policy, all with BF16 activation compute. Their represented
  * values are signed E4M3FN codes times 2^(b-127) for the UE8M0 byte b of the code's row and
  * 32-column group, which the stored weight keeps in [10,246].

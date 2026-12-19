@@ -34,6 +34,9 @@ constexpr std::array kProblems{
     Problem{"dense down", 3072, 12288, Comparison::Sampled},
     Problem{"GDP output", 3072, 1536, Comparison::Full},
     Problem{"MTP projection", 3072, 6144, Comparison::Full},
+    Problem{"GDP q|k|v", 16896, 3072, Comparison::Sampled},
+    Problem{"GDP z|a|b", 1632, 3072, Comparison::Full},
+    Problem{"key|value", 512, 3072, Comparison::Full},
 };
 
 // Every small-T tile tier on both sides of its boundary, consecutive 48-column slices through

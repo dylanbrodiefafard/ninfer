@@ -24,7 +24,8 @@ namespace ninfer::ops::detail {
 namespace {
 
 // The Flash-Next and Qwen4 mixer-output GEMM tiles (fp8_a16_mixer_out.cu): 32x64 through
-// kMxfp8NarrowGemmMaxTokens and 64x64 beyond; both K tiles divide every registered K.
+// kMxfp8NarrowGemmMaxTokens and 64x64 beyond; both K tiles divide every registered K. The 1632-row
+// GDP gate projection is not a multiple of 64 rows and keeps the 32-row tile at every width.
 using Mxfp8A16NarrowGemmSchedule = Fp8A16GemmSchedule<32, 64, 128, 16, 16, 1, 3>;
 using Mxfp8A16WideGemmSchedule   = Fp8A16GemmSchedule<64, 64, 64, 32, 16, 2, 2>;
 
@@ -105,11 +106,15 @@ void launch_problem(const Tensor& x, const Weight& weight, Tensor& out, cudaStre
             Tensor output            = out.slice(1, begin, count);
             launch_small<Geometry>(x.slice(1, begin, count), weight, output, stream);
         }
-    } else if (tokens <= kMxfp8NarrowGemmMaxTokens) {
-        launch_gemm<Geometry, Mxfp8A16NarrowGemmSchedule>(x, weight, out, stream);
-    } else {
-        launch_gemm<Geometry, Mxfp8A16WideGemmSchedule>(x, weight, out, stream);
+        return;
     }
+    if constexpr ((Geometry::kOutputRows % Mxfp8A16WideGemmSchedule::kBlockRows) == 0) {
+        if (tokens > kMxfp8NarrowGemmMaxTokens) {
+            launch_gemm<Geometry, Mxfp8A16WideGemmSchedule>(x, weight, out, stream);
+            return;
+        }
+    }
+    launch_gemm<Geometry, Mxfp8A16NarrowGemmSchedule>(x, weight, out, stream);
 }
 
 } // namespace
@@ -142,6 +147,15 @@ void launch_mxfp8_linear(const Tensor& x, const Weight& weight, Tensor& out, cud
         return;
     case Mxfp8Problem::MtpProject:
         launch_problem<Mxfp8MtpProjectGeometry>(x, weight, out, stream);
+        return;
+    case Mxfp8Problem::GdpQkv:
+        launch_problem<Mxfp8GdpQkvGeometry>(x, weight, out, stream);
+        return;
+    case Mxfp8Problem::GdpGate:
+        launch_problem<Mxfp8GdpGateGeometry>(x, weight, out, stream);
+        return;
+    case Mxfp8Problem::KeyValue:
+        launch_problem<Mxfp8KeyValueGeometry>(x, weight, out, stream);
         return;
     }
     throw std::logic_error("mxfp8 linear: an admitted problem has no route");
