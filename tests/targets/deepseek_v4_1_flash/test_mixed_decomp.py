@@ -90,6 +90,14 @@ def _write_w0(path, core, orphan=False):
             tensors.append((specs[6], np.asarray(native, dtype="<i4").tobytes()))
             for part, spec in zip(("gate_up", "down"), specs[7:], strict=True):
                 tensors.append((spec, b"".join(_payload(layer, s, part, "mxfp4") for s in native)))
+        code_ids = [*core, 383]
+        code_specs = p.profile_specs(layer, p.CODE, len(code_ids))
+        _, code_rows = p.directory_rows(core, code_ids)
+        tensors.extend(zip(code_specs[:2], (b"\x7f\x01\0\0", code_rows.tobytes()), strict=True))
+        for spec, data in zip(code_specs[2:4], _routers(layer, code_ids), strict=True):
+            tensors.append((spec, data.ljust(len(data) * spec.shape[0] // len(code_ids), b"\0")))
+        for part, spec, codec in zip(("gate_up", "down"), code_specs[4:], codecs, strict=True):
+            tensors.append((spec, _payload(layer, 383, part, codec)))
     opaque = TensorSpec("dspark/test", (1,), "I32", p.CONTIGUOUS)
     tensors.append((opaque, b"test"))
     if orphan:
@@ -111,6 +119,9 @@ def test_mixed_pack_projects_independently_and_preserves_compacted_source_bytes(
     monkeypatch.setattr(p, "INTERMEDIATE", 256)
     core = list(range(192))
     monkeypatch.setattr(p, "core_keep", lambda _: [core] * 2)
+    monkeypatch.setattr(p, "CODE_WIDTHS", (193, 193))
+    code_keep = np.asarray([[*core, 383]] * 2, dtype="<i4")
+    monkeypatch.setattr(p, "CODE_KEEP", hashlib.sha256(code_keep.tobytes()).hexdigest())
     w0 = tmp_path / "w0.ninfer"
     _write_w0(w0, core)
     calls = []
@@ -131,6 +142,30 @@ def test_mixed_pack_projects_independently_and_preserves_compacted_source_bytes(
                 supply_plane=supply,
                 audited_inputs={"w0": "fixture"},
             )
+
+    control = tmp_path / "marked-w0.ninfer"
+    pack(w0, control, {})
+    assert calls == []
+    with Artifact.open(w0) as baseline, Artifact.open(control) as marked:
+        for layer in range(2):
+            router_prefix = p.layer_prefix(layer) + "router/decomp/"
+            for name in ("rows", "gate", "bias"):
+                with (
+                    baseline.payload(router_prefix + name) as before,
+                    marked.payload(router_prefix + name) as after,
+                ):
+                    assert before == after
+            extras = [193] if layer == 0 else range(192, 226)
+            groups = [(p.default_pair(layer), extras)]
+            if layer == 0:
+                groups.append((p.NATIVE_PAIR, (7, 192)))
+            for pair, ids in groups:
+                prefix = p.bucket_prefix(layer, pair)
+                with marked.payload(prefix + "source_ids") as members:
+                    assert np.frombuffer(members, "<i4").tolist() == list(ids)
+                for part, codec in zip(("gate_up", "down"), pair, strict=True):
+                    with marked.payload(prefix + part) as plane:
+                        assert plane == b"".join(_payload(layer, s, part, codec) for s in ids)
 
     mixed = tmp_path / "mixed.ninfer"
     gate, down = p.default_pair(0)
@@ -159,10 +194,14 @@ def test_mixed_pack_projects_independently_and_preserves_compacted_source_bytes(
             (0, 194, "down", down),
         ]
     )
-    with Artifact.open(mixed) as result:
+    with Artifact.open(w0) as baseline, Artifact.open(mixed) as result:
         p.validate_profile_directory(result)
-        with result.payload("dspark/test") as untouched:
-            assert bytes(untouched) == b"test"
+        for obj in baseline.objects:
+            if "/router/decomp/" in obj.name or "/routed_experts/decomp_extra/" in obj.name:
+                continue
+            assert p.object_spec(result.find(obj.name)) == p.object_spec(obj)
+            with baseline.payload(obj.name) as before, result.payload(obj.name) as after:
+                assert before == after, obj.name
         for part, codec in (("gate_up", gate), ("down", new_down)):
             name = p.bucket_prefix(0, (gate, new_down)) + part
             with result.payload(name) as payload:
