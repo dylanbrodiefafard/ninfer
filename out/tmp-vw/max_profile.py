@@ -22,7 +22,10 @@ from max_inputs import (
     SWAP_RECEIPT,
     UNBOUND_PACK_SEAL_CAMPAIGN,
     artifact_identity,
+    digest_content,
     file_stamp,
+    pack_content,
+    require_artifact,
     swap_binding,
 )
 from stage1 import (
@@ -259,11 +262,11 @@ def require_leak_completion(work, args, numerics=None):
     require(completion["numerics"] == numerics, "selected 4b screened a different step 3 receipt")
     # Only the judged gate attests its coverage; a publication without it never admits 4a.
     attestation = completion.get("judgement")
-    rule = completion.get("release_rule")
+    rule = completion.get("release_rule", "strict")
     require(
         isinstance(attestation, dict)
         and rule in leak.RELEASE_RULES
-        and attestation.get("release_rule") == rule
+        and attestation.get("release_rule", "strict") == rule
         and all(
             isinstance(attestation.get(key), str)
             and re.fullmatch(r"[0-9a-f]{64}", attestation[key])
@@ -282,7 +285,7 @@ def require_leak_completion(work, args, numerics=None):
         sha256=hashlib.sha256(raw).hexdigest(),
         binding_sha256=binding_sha256,
         release_rule=rule,
-        improved_over_cal1=completion["improved_over_cal1"],
+        improved_over_cal1=completion.get("improved_over_cal1", False),
     )
 
 
@@ -330,28 +333,59 @@ def read_published_verdict(verdict, *, record_name=VERDICT_RECORD):
         return verdict.read_bytes()
 
 
-def require_published_pack(verdict):
-    """Admit only a supervised pack of sealed importance, still the instance it sealed.
+C2_PACK_SHA256 = "d3dc3a1a92c80370ee76b9eef2c7c6b33921e432dbfd1d99e0b5ef1ec49604e1"
 
-    Return the admitted seal bytes, read once, and their parsed receipt. A swap pack's seal must
-    still match the swap receipt beside it, including the imatrix that the swap packed with.
+
+def _published_pack_identity(verdict, raw, receipt):
+    """Resolve the sealed content and refresh its stat cache key after relocation."""
+    path = verdict.with_name("superset.ninfer")
+    sealed = receipt.get("artifact")
+    if verdict.parent.parent.name == UNBOUND_PACK_SEAL_CAMPAIGN:
+        # This pack predates digest records. Its specific supervised numerics run attests it.
+        tested = verdict.parent.parent / "step3-attempt-9/verdict"
+        attested = pass_receipt(read_published_verdict(tested))["artifact"]
+        require(
+            attested["sha256"] == C2_PACK_SHA256,
+            "c2 numerics verdict does not bind the sealed content",
+        )
+        return require_artifact(path, attested)
+    digest = verdict.with_name(PACK_DIGEST)
+    if digest.is_file():
+        return require_artifact(path, digest_content(digest.read_bytes(), raw, receipt))
+    if isinstance(sealed, dict):
+        return require_artifact(path, sealed)
+    # A pre-digest seal can bootstrap from its original file or a numerics receipt for it.
+    for tested in sorted(verdict.parent.parent.glob("step3*/verdict")):
+        if tested.read_bytes() in (b"FAIL\n", b"PASS\n"):
+            continue
+        attested = pass_receipt(read_published_verdict(tested))["artifact"]
+        if attested.get("snapshot") == sealed:
+            return require_artifact(path, attested)
+    require(file_stamp(path) == sealed, "legacy pack has no digest for the relocated artifact")
+    identity = artifact_identity(path)
+    require(identity["snapshot"] == sealed, "legacy pack changed before its digest was recorded")
+    return identity
+
+
+def require_published_pack(verdict):
+    """Admit only the content of a supervised pack of sealed importance.
+
+    Return the exact seal bytes, its receipt and the verified artifact identity. A swap pack's
+    seal must still match the swap receipt beside it, including the imatrix used by the swap.
     """
     raw = read_published_verdict(verdict, record_name=PACK_VERDICT_RECORD)
     receipt = pass_receipt(raw)
     require(receipt.get("supervised") is True, "pack PASS was not supervised")
-    if verdict.parent.parent.name == UNBOUND_PACK_SEAL_CAMPAIGN:
-        return raw, receipt
-    require(
-        receipt.get("importance", {}).get("kind") == SEALED_IMPORTANCE,
-        "the packed artifact used unsealed experimental importance",
-    )
-    require(
-        receipt.get("artifact") == file_stamp(verdict.with_name("superset.ninfer")),
-        "packed artifact is not the instance its pack seal binds",
-    )
+    if verdict.parent.parent.name != UNBOUND_PACK_SEAL_CAMPAIGN:
+        require(
+            receipt.get("importance", {}).get("kind") == SEALED_IMPORTANCE,
+            "the packed artifact used unsealed experimental importance",
+        )
     if "swap" in receipt:
+        identity = receipt["artifact"]
         binding, packed = swap_binding(
-            verdict.with_name(SWAP_RECEIPT).read_bytes(), receipt["artifact"]
+            verdict.with_name(SWAP_RECEIPT).read_bytes(),
+            identity["snapshot"] if isinstance(identity, dict) else identity,
         )
         require(
             binding == receipt["swap"]
@@ -362,7 +396,7 @@ def require_published_pack(verdict):
             ),
             "the swap pack's seal differs from its swap receipt",
         )
-    return raw, receipt
+    return raw, receipt, _published_pack_identity(verdict, raw, receipt)
 
 
 def predecessor(work, args):
@@ -429,7 +463,6 @@ def container(args, work, live, *, image_id=None, timing=False):
         mounts=mounts,
         image=image_id if image_id is not None else args.image,
         volume_subpath=Path(build).name,
-        speed_priority=True,
     )
     return [
         *command,
@@ -525,28 +558,13 @@ def require_proposal(args, step1):
 
 
 def seal_pack_digest(campaign):
-    """Record the SHA-256 of a published pack's sealed artifact instance.
-
-    The pack seal binds the instance by stat identity. The digest is taken through one
-    descriptor whose identity equals the seal's before and after hashing; since a write would
-    change the instance's ctime, it is the content of the sealed instance. A swap from this
-    base must stream exactly these bytes.
-    """
-    require(campaign.name != UNBOUND_PACK_SEAL_CAMPAIGN, "c2's pack seal is not instance-bound")
-    step2 = campaign / "step2"
-    raw, sealed = require_published_pack(step2 / "verdict")
-    record = step2 / PACK_DIGEST
-    require(not record.exists(), "the pack digest is already recorded")
-    hashed = artifact_identity(step2 / "superset.ninfer")
-    require(hashed["snapshot"] == sealed["artifact"], "packed artifact is not the sealed instance")
-    leak.write_seal(
-        record,
-        dict(
-            verdict_sha256=hashlib.sha256(raw).hexdigest(),
-            artifact=sealed["artifact"],
-            sha256=hashed["sha256"],
-        ),
-    )
+    """Record the published pack's content digest for use as a swap base."""
+    require(campaign.name != UNBOUND_PACK_SEAL_CAMPAIGN, "c2 lacks a swap-compatible pack seal")
+    verdict = campaign / "step2/verdict"
+    raw, _, verified = require_published_pack(verdict)
+    record = verdict.with_name(PACK_DIGEST)
+    if not record.exists():
+        leak.write_seal(record, dict(verdict_sha256=hashlib.sha256(raw).hexdigest(), **verified))
 
 
 def swap_pack_seal(work, result, freeze_sha256, admitted):
@@ -601,21 +619,19 @@ def require_derived_swap(args, step1):
 def swap_base_options(args):
     """Bind a swap pack to a sealed base campaign's published step 2 pack and its digest.
 
-    The base's pack seal must be sealed importance on the same artifact instance, and its
-    digest record must bind those seal bytes. The swap converter checks the seal, the digest
+    The base's pack seal must use sealed importance, and its digest record must bind those
+    seal bytes. The swap converter checks the seal, the digest
     record and the streamed bytes itself; the base need not have passed step 3, because the
     swapped candidate runs its own steps 3, 4b and 4a.
     """
     base = HERE / "runs" / f"max-{args.swap_base}"
-    require(base.name != UNBOUND_PACK_SEAL_CAMPAIGN, "a swap base needs an instance-bound seal")
+    require(base.name != UNBOUND_PACK_SEAL_CAMPAIGN, "a swap base needs a swap-compatible seal")
     pack = base / "step2/verdict"
-    raw, sealed = require_published_pack(pack)
+    raw, sealed, verified = require_published_pack(pack)
     digest_raw = (base / "step2" / PACK_DIGEST).read_bytes()
-    record = json.loads(digest_raw)
     require(
-        record["verdict_sha256"] == hashlib.sha256(raw).hexdigest()
-        and record["artifact"] == sealed["artifact"],
-        "the base pack digest does not bind its published seal",
+        pack_content(digest_content(digest_raw, raw, sealed)) == pack_content(verified),
+        "swap base digest changed during admission",
     )
     # The converter reads these paths again and refuses any bytes but the admitted ones.
     args.swap_admitted = dict(
@@ -660,11 +676,11 @@ def freeze_inputs(args, work, confirmation):
     protected = work / "protected.json"
     protected.write_bytes(private_path(args.keep.parent / "PROTECTED.json").read_bytes())
     if args.derive_from:
-        # Derive only from a pack seal bound to its instance, the base a step 2 swap would copy;
+        # Derive only from the sealed pack that a step 2 swap would copy;
         # the packer applies the map only to the freeze bytes that seal binds.
         base = HERE / "runs" / f"max-{args.derive_from}"
         require(base.name != UNBOUND_PACK_SEAL_CAMPAIGN, "a derived freeze needs a bound seal")
-        _, sealed = require_published_pack(base / "step2/verdict")
+        _, sealed, _ = require_published_pack(base / "step2/verdict")
         sp.run(
             [
                 *pack_options(work, proposal, protected),
@@ -781,6 +797,13 @@ def runner_executable(args, work):
     return dict(image_id=image_id, build_dir=args.build_dir, server_sha256=server_sha)
 
 
+def campaign_pack_identity(work):
+    verdict = work.parent / "step2/verdict"
+    if verdict.read_bytes() == b"PASS\n":  # Early Q5_K campaign.
+        return None
+    return require_published_pack(verdict)[2]
+
+
 def run_numerics(args, work, guard, fds):
     executable = runner_executable(args, work)
     image_id = executable["image_id"]
@@ -789,9 +812,11 @@ def run_numerics(args, work, guard, fds):
         "step 3 server SHA-256 differs from the reviewed build",
     )
     beat = work / "heartbeat"
+    expected = campaign_pack_identity(work)
     guard.run(
         [
             *container(args, work, True, image_id=image_id),
+            *(["--artifact-identity", json.dumps(expected)] if expected is not None else []),
             "--image-id",
             image_id,
             "--expected-server-sha256",
@@ -803,10 +828,12 @@ def run_numerics(args, work, guard, fds):
     )
     tested = load(work / "tested-inputs.json")
     require(tested["executable"] == executable, "numerics runner executable changed")
-    require(
-        file_stamp(work.parent / "step2/superset.ninfer") == tested["artifact"]["snapshot"],
-        "packed artifact changed after numerics",
-    )
+    tested["artifact"] = require_artifact(work.parent / "step2/superset.ninfer", tested["artifact"])
+    if expected is not None:
+        require(
+            pack_content(tested["artifact"]) == pack_content(expected),
+            "numerics did not measure the published pack",
+        )
     publish_verdict(work, dict(status="PASS", **tested), guard)
     if args.attribute_speed:
         # The keeper still fences probe teardown under the GPU locks, even after PASS is public.
@@ -825,9 +852,39 @@ def run_numerics(args, work, guard, fds):
 def tested_runner_inputs(args, work, tested, artifact_path):
     executable = runner_executable(args, work)
     require(executable == tested["executable"], "step 3 executable environment changed")
-    artifact = artifact_identity(artifact_path)
-    require(artifact["sha256"] == tested["artifact"]["sha256"], "step 3 packed artifact changed")
+    artifact = require_artifact(artifact_path, tested["artifact"])
     return executable, artifact
+
+
+# These scripts changed operationally, not in the meaning of a captured visit. Accept the exact
+# pre-migration versions so old input bindings and every dependent block digest remain immutable.
+LEGACY_REPLAY_SCRIPTS = {
+    "max_profile.py": {
+        "8360e5687077a3d0bb3ef629a0015760677cc5b142568f49f6cd9fae5c46454a",
+        "7afcea090283976094e5b12b0546c072bf4139fbecb8fce1de4dca7004568f2b",
+        "a869ec025287b61d67bb87619adaa9af900e999eaaae9804374596f72152d6cd",
+    },
+    "max_gpu.py": {"e4ec02bf18bb093102e7e875d57ed4ecbe19ea18f5325ef0d4cc2ef6f436d392"},
+    "max_inputs.py": {"51272a2f4ac456c94f92b8bd2cd40bba7c0998ee5ba03f353db661a1b4311248"},
+    "stage1.py": {"b862d47a74492ab315ded36fec6e6cdad724d57676574448a725cbb15d280f72"},
+    "stage1_gpu.py": {"e0555296735e27330ac6cdd4ca03f8a94544d07b4c18160082b590bcec7b9db4"},
+}
+
+
+def replay_binding_matches(bound, current):
+    compared = dict(bound, artifact=pack_content(bound["artifact"]))
+    expected = dict(current, artifact=pack_content(current["artifact"]))
+    if "release_rule" not in bound:
+        compared["release_rule"] = "strict"
+        if (
+            bound.get("max_leak.py")
+            == "97e0d1f8e39b9d4e03d330351359b98e1b84719e0584e458e6eabaa74b723f83"
+        ):
+            compared["max_leak.py"] = current["max_leak.py"]
+    for key, hashes in LEGACY_REPLAY_SCRIPTS.items():
+        if bound.get(key) in hashes:
+            compared[key] = current[key]
+    return compared == expected
 
 
 def leak_campaign(args, work, guard, fds):
@@ -870,7 +927,10 @@ def leak_campaign(args, work, guard, fds):
         )
         leak.write_seal(binding, config)
     raw = binding.read_bytes()
-    require(json.loads(raw) == config, "sealed replay inputs or executable environment changed")
+    require(
+        replay_binding_matches(json.loads(raw), config),
+        "sealed replay inputs or executable environment changed",
+    )
     binding_sha256 = hashlib.sha256(raw).hexdigest()
     prefix = leak.read_prefix(root, binding_sha256)
     if len(prefix) < len(leak.BLOCKS):
@@ -888,6 +948,8 @@ def leak_campaign(args, work, guard, fds):
                     executable["image_id"],
                     "--binding-sha256",
                     binding_sha256,
+                    "--artifact-identity",
+                    json.dumps(require_artifact(artifact_path, artifact)),
                     "--attempt",
                     str(args.attempt),
                     "--block",
@@ -922,7 +984,7 @@ def leak_campaign(args, work, guard, fds):
             raise AwaitingJudgement("leak gate capture coverage incomplete: block without a seal")
     require(numerics_receipt(work, args)[0] == numerics, "numerics verdict changed")
     require(binding.read_bytes() == raw, "sealed replay input binding changed")
-    require(file_stamp(artifact_path) == artifact["snapshot"], "packed artifact changed")
+    artifact = require_artifact(artifact_path, artifact)
     require(file_stamp(ENGRAM) == config["engram"], "Engram changed")
     try:
         judgement, attestation = leak.read_judgement(root, prefix)
@@ -950,6 +1012,7 @@ def leak_campaign(args, work, guard, fds):
             improved_over_cal1=result["improved_over_cal1"],
             numerics=numerics,
             binding_sha256=binding_sha256,
+            artifact=pack_content(artifact),
             judgement=dict(attestation, release_rule=args.release_rule),
             completion_ids_sha256=[leak.completion_ids_digest(root, i) for i in range(len(prefix))],
         ),
@@ -964,7 +1027,7 @@ def qualify_quality(args, work, guard, fds, gpu_env):
     relative = args.release_rule == "beat-cal1"
     artifact_path = work.parent / "step2/superset.ninfer"
     executable, artifact = tested_runner_inputs(args, work, tested, artifact_path)
-    snapshot = json.dumps(artifact["snapshot"])
+    snapshot = json.dumps(artifact)
     keep = work.parent / "step1/keep.json"
     confirmation = work.parent / "step0/screen.json"
     worker_env = env(HYBRID_ENV, gpu=True) | gpu_env
@@ -989,6 +1052,7 @@ def qualify_quality(args, work, guard, fds, gpu_env):
         fds,
         progress=work / "heartbeat",
         env=worker_env,
+        gpu=True,
     )
     guard.run(
         [
@@ -1003,6 +1067,7 @@ def qualify_quality(args, work, guard, fds, gpu_env):
         fds,
         progress=work / "heartbeat",
         env=worker_env,
+        gpu=True,
     )
     require(runner_executable(args, work) == executable, "executable environment changed during 4a")
     require(numerics_receipt(work, args)[0] == numerics, "numerics verdict changed during 4a")
@@ -1010,7 +1075,7 @@ def qualify_quality(args, work, guard, fds, gpu_env):
         require_leak_completion(work, args, numerics) == screened,
         "selected 4b attestation changed during 4a",
     )
-    require(file_stamp(artifact_path) == artifact["snapshot"], "packed artifact changed during 4a")
+    artifact = require_artifact(artifact_path, artifact)
     bos = load(work / "bos.json")
     readouts = {
         name: file_sha256(work / name)
@@ -1085,11 +1150,13 @@ def execute(args, work):
                     and result["importance"]["kind"] == SEALED_IMPORTANCE,
                     "invalid pack result",
                 )
-                # The packer stamped the instance it verified; publish only that instance.
+                # Bridge the producer's verified descriptor to the first content seal.
+                identity = artifact_identity(work / "superset.ninfer")
                 require(
-                    result["artifact"] == file_stamp(work / "superset.ninfer"),
-                    "packed artifact is not the instance the packer verified",
+                    identity["snapshot"] == result["artifact"],
+                    "packed artifact changed before sealing",
                 )
+                result["artifact"] = identity
                 result_path.unlink()
                 publish_verdict(
                     work,
@@ -1145,6 +1212,7 @@ def execute(args, work):
                 fds,
                 progress=beat,
                 env=env(REFERENCE_ENV, gpu=True) | gpu_env,
+                gpu=True,
             )
             return
         if quality:
@@ -1153,13 +1221,49 @@ def execute(args, work):
         if args.step == 3:
             run_numerics(args, work, guard, fds)
             return
-        guard.run(container(args, work, True), fds, progress=beat, container=True)
+        _, tested = numerics_receipt(work, args)
+        artifact_path = work.parent / "step2/superset.ninfer"
+        executable, artifact = tested_runner_inputs(args, work, tested, artifact_path)
+        guard.run(
+            [
+                *container(args, work, True, image_id=executable["image_id"]),
+                "--artifact-identity",
+                json.dumps(artifact),
+                "--expected-server-sha256",
+                executable["server_sha256"],
+            ],
+            fds,
+            progress=beat,
+            container=True,
+        )
+        require_artifact(artifact_path, artifact)
         band = "met" if (work / "speed.pass").is_file() else "not met"
         print(f"Diagnostic speed band: {band}; see speed.jsonl", flush=True)
 
 
+def verify_deploy_artifact(verdict, artifact):
+    """Verify the actual deployment file against a completed 4a qualification."""
+    require(
+        verdict.name == "verdict"
+        and re.fullmatch(r"step4(?:-attempt-[0-9]+)?", verdict.parent.name),
+        "deployment needs a published 4a verdict",
+    )
+    receipt = pass_receipt(read_published_verdict(verdict))
+    require(receipt.get("leak") and receipt.get("readouts"), "deployment needs a release verdict")
+    return pack_content(require_artifact(artifact, receipt["artifact"]))
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    if sys.argv[1:2] == ["verify-deploy"]:
+        parser = argparse.ArgumentParser(description="Check deployment bytes against a 4a PASS.")
+        parser.add_argument("verdict", type=Path)
+        parser.add_argument("artifact", type=Path)
+        args = parser.parse_args(sys.argv[2:])
+        print(json.dumps(verify_deploy_artifact(args.verdict, args.artifact)))
+        return 0
+    parser = argparse.ArgumentParser(
+        description=__doc__, epilog="Deployment preflight: verify-deploy VERDICT ARTIFACT"
+    )
     parser.add_argument("step", type=int, choices=MODE)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--dry-run", action="store_true")

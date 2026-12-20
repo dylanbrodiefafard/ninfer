@@ -17,12 +17,11 @@ Everything outside the profile (cal1 core, dense tensors, the source BF16 embedd
 copied from the base, which its own pack compared against cal1 and source. The router rows, gate
 and bias are rebuilt from source and checked against the cal1 router, as in a full pack.
 
-The base is the instance that its campaign's published step 2 pack seal (`--base-seal`) binds:
-a supervised PASS of sealed importance whose freeze is the base step 1 freeze, whose imatrix is
-the collection used here, and whose BF16 embedding the base carries. `--base-digest` records the
-SHA-256 of that sealed instance, taken through a descriptor with the seal's stat identity. The
-base file is read once, front to back, through one descriptor whose identity must equal the
-seal's before and after, and the SHA-256 taken while it streams must equal the recorded one.
+The base is the content bound by the campaign's published step 2 pack seal (`--base-seal`): a
+supervised PASS of sealed importance with the base step 1 freeze, the collection's imatrix and
+the source BF16 embedding. `--base-digest` records its size and SHA-256. The base may be a copy:
+the converter streams and hashes it through the same descriptor it uses to map the directory.
+The descriptor must remain stable during that pass, regardless of the original stat cache key.
 
 Every input file the swap reads is copied into a private snapshot when the swap starts, and
 every later read uses the copy; the seal and digest copies must have the SHA-256 the caller
@@ -34,7 +33,8 @@ Every written object's bytes are hashed as they are written, including the rebui
 directory and floor objects. The output is published create-only under `--out` (a hard link,
 after which the private name is removed), then reread through the descriptor that was opened on
 the written file: every object must be in that ledger and match its hash. The receipt records
-the stat identity of that verified instance; a packer seals the output only as that instance.
+the descriptor's stat key so the supervisory packer can bind the verified output to its first
+content seal.
 If verification or the receipt fails, `--out` is removed only while it still names this output.
 
 Importance comes from the collection that the base campaign packed with: its own, or the one
@@ -122,12 +122,7 @@ def sha256(data):
 
 
 def sealed_base(seal_raw, digest_raw, base_freeze_raw):
-    """Check the base's pack seal and digest record; return the seal and the sealed SHA-256.
-
-    The seal is the base campaign's published step 2 verdict: a supervised PASS of sealed
-    importance that binds the base step 1 freeze and the artifact instance by stat identity.
-    The digest record binds those exact seal bytes and that identity to the instance's SHA-256.
-    """
+    """Return the supervised pack seal and the size and SHA-256 it binds."""
     seal = json.loads(seal_raw)
     digest = json.loads(digest_raw)
     if (
@@ -141,14 +136,23 @@ def sealed_base(seal_raw, digest_raw, base_freeze_raw):
     embedding = seal.get("embedding", {})
     if embedding.get("format") != BF16_EMBEDDING.format:
         raise ValueError("base pack seal does not bind a source BF16 embedding")
+    prior = seal.get("artifact")
+    size = digest.get("size")
+    if "artifact" in digest:  # Legacy digest records kept the original stat cache key.
+        size = prior[2] if isinstance(prior, list) and digest["artifact"] == prior else None
     if (
-        set(digest) != {"verdict_sha256", "artifact", "sha256"}
-        or digest["verdict_sha256"] != sha256(seal_raw)
-        or digest["artifact"] != seal.get("artifact")
+        digest["verdict_sha256"] != sha256(seal_raw)
+        or not isinstance(size, int)
+        or size < 0
         or not (len(digest["sha256"]) == 64 and set(digest["sha256"]) <= SHA256_HEX)
+        or (isinstance(prior, list) and size != prior[2])
+        or (
+            isinstance(prior, dict) and (size, digest["sha256"]) != (prior["size"], prior["sha256"])
+        )
+        or prior is None
     ):
-        raise ValueError("base digest record does not bind this pack seal and instance")
-    return seal, digest["sha256"]
+        raise ValueError("base digest record does not bind this pack seal and content")
+    return seal, (size, digest["sha256"])
 
 
 class Snapshot:
@@ -184,7 +188,7 @@ def admit_inputs(args, work):
     """Snapshot the inputs, point `args` at the copies, and check the base seal and digest.
 
     The seal and digest record must be the exact bytes the caller admitted (`--base-seal-sha256`,
-    `--base-digest-sha256`). Return the snapshot, the seal and the base's sealed SHA-256.
+    `--base-digest-sha256`). Return the snapshot, the seal and the base's sealed size and SHA-256.
 
     The manifest and calibration audit receipt stay at their canonical paths: the audit worker
     accepts only those, binds the manifest to the receipt's bindings and the receipt's SHA-256
@@ -564,7 +568,7 @@ def swap(args):
         ExitStack() as stack,
     ):
         work = Path(tmp)
-        snapshot, seal, base_digest = admit_inputs(args, work)
+        snapshot, seal, (base_size, base_digest) = admit_inputs(args, work)
         # One buffer of each private copy serves the checks, the swap and any derivation.
         base_freeze_raw = (args.base_step1 / FREEZE).read_bytes()
         base_native_raw = (args.base_step1 / NATIVE).read_bytes()
@@ -612,12 +616,12 @@ def swap(args):
         torch.set_num_threads(args.threads)
         native = payload_source(args, work)
         output = work / "swapped.ninfer"
-        # The base is the instance its step 2 pack seal binds: one descriptor, checked against
-        # that identity before and after, serves both the mapped directory and the stream.
+        # The mapped directory and streamed digest must come from the same stable descriptor.
         base_fd = os.open(args.base, os.O_RDONLY | os.O_NOFOLLOW)
         stack.callback(os.close, base_fd)
-        if identity(os.fstat(base_fd)) != seal["artifact"]:
-            raise ValueError("base artifact is not the instance its pack seal binds")
+        before = identity(os.fstat(base_fd))
+        if before[2] != base_size:
+            raise ValueError("base artifact size differs from its digest record")
         with Artifact.open(f"/proc/self/fd/{base_fd}") as base:
             if core_keep(base) != core:
                 raise ValueError("base does not carry the canonical cal1 core")
@@ -642,8 +646,7 @@ def swap(args):
             run = Swap(args, work, base, native, reader, collected, recipe, stream, core)
             with ArtifactWriter(output, base.identity, existing + plan) as artifact_writer:
                 writer = LedgerWriter(artifact_writer)
-                # A supervising launcher treats a silent child as stalled, so report progress
-                # through the copy of inherited objects, each layer and the verification.
+                # Report coarse milestones for operators monitoring the long copy and verification.
                 copied = 0
                 for spec in existing:
                     obj = base.find(spec.name)
@@ -665,7 +668,7 @@ def swap(args):
                     )
                     print(f"layer {layer}: written", flush=True)
             base_sha256 = stream.finish()
-        if identity(os.fstat(base_fd)) != seal["artifact"]:
+        if identity(os.fstat(base_fd)) != before:
             raise ValueError("base artifact changed while it was streamed")
         if base_sha256 != base_digest:
             raise ValueError("streamed base differs from the SHA-256 its digest record binds")
@@ -688,7 +691,7 @@ def swap(args):
             receipt = dict(
                 kind=kind,
                 base_sha256=base_sha256,
-                base_identity=seal["artifact"],
+                base_identity=dict(size=base_size, sha256=base_sha256),
                 inputs=dict(sorted(snapshot.digests.items())),
                 imatrix_sha256=imatrix_sha256,
                 collection=json.loads(args.adopted_collection.read_bytes()),
@@ -843,7 +846,10 @@ def main():
         "--base-seal", required=True, type=Path, help="base campaign's published step 2 verdict"
     )
     parser.add_argument(
-        "--base-digest", required=True, type=Path, help="SHA-256 record of the sealed instance"
+        "--base-digest",
+        required=True,
+        type=Path,
+        help="content digest record bound to the published seal",
     )
     parser.add_argument("--base-seal-sha256", required=True, help="admitted seal bytes' SHA-256")
     parser.add_argument("--base-digest-sha256", required=True, help="admitted digest's SHA-256")

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import time
 from contextlib import contextmanager
 
 PACK_RESULT = "pack-result.json"
@@ -10,7 +11,7 @@ PACK_RESULT = "pack-result.json"
 SWAP_RECEIPT = "swap-receipt.json"
 # Object name of the token embedding; a swap receipt's object hashes are keyed by object name.
 EMBEDDING_NAME = "text/token_embedding"
-# Step 2 record of the SHA-256 of a published pack's sealed instance, which a swap base needs.
+# Step 2 content digest bound to the published verdict, which a swap base needs.
 PACK_DIGEST = "pack-digest.json"
 # Pack receipt importance kind of a sealed campaign; every other kind is an experiment.
 SEALED_IMPORTANCE = "sealed"
@@ -25,8 +26,8 @@ def swap_binding(raw, identity):
     The second value names the freeze and imatrix snapshots the swap read; a seal of the swap
     must name the same ones.
 
-    `raw` is a swap receipt; its verified output must be the instance `identity`. The swap field
-    carries the base and the exact base seal and digest record bytes the swap admitted.
+    Compare the output identity recorded at publication, not the live artifact's stat. The swap
+    field carries the base and the exact base seal and digest record bytes the swap admitted.
     """
     receipt = json.loads(raw)
     if receipt["kind"] != "sealed-adoption":
@@ -55,14 +56,71 @@ def file_stamp(path):
     return stamp(path.stat())
 
 
+def pack_content(record):
+    """Extract content identity from a current or legacy gate receipt."""
+    size = record["size"] if "size" in record else record["snapshot"][2]
+    return dict(size=size, sha256=record["sha256"])
+
+
+def digest_content(raw, verdict_raw, sealed):
+    """Validate the digest's binding to the exact published verdict bytes."""
+    record = json.loads(raw)
+    if record["verdict_sha256"] != hashlib.sha256(verdict_raw).hexdigest():
+        raise RuntimeError("the base pack digest does not bind its published seal")
+    prior = sealed.get("artifact")
+    if "artifact" in record:  # Legacy pack-digest.json, whose artifact field was a stat key.
+        if record["artifact"] != prior:
+            raise RuntimeError("the base pack digest does not bind its published seal")
+        record = dict(size=prior[2], sha256=record["sha256"], snapshot=prior)
+    if isinstance(prior, list):
+        if record["size"] != prior[2]:
+            raise RuntimeError("the pack digest differs from its published size")
+    elif not isinstance(prior, dict) or pack_content(record) != pack_content(prior):
+        raise RuntimeError("the pack digest differs from its published content")
+    return record
+
+
+_verified = {}
+
+
+def _identify(stream, expected):
+    observed_ns = time.time_ns()
+    snapshot = stamp(os.fstat(stream.fileno()))
+    key = tuple(snapshot)
+    # Linux filesystems can coalesce multiple writes into the same ctime tick. Only cache
+    # a stat observed after that tick has certainly elapsed; no cache is needed for new files.
+    cacheable = observed_ns - snapshot[4] >= 1_000_000_000
+    sha256 = _verified.get(key) if cacheable else None
+    if sha256 is None:
+        if expected is not None and expected.get("cacheable") and snapshot == expected["snapshot"]:
+            sha256 = expected["sha256"]
+        else:
+            stream.seek(0)
+            sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+    identity = dict(size=snapshot[2], sha256=sha256, snapshot=snapshot)
+    if cacheable:
+        identity["cacheable"] = True
+    if expected is not None and pack_content(identity) != pack_content(expected):
+        raise RuntimeError("packed artifact content changed")
+    if stamp(os.fstat(stream.fileno())) != snapshot:
+        raise RuntimeError("packed artifact changed while hashing")
+    if cacheable:
+        _verified[key] = sha256
+    return identity
+
+
 def artifact_identity(path):
-    """Hash the whole packed file and reject changes to the snapshot being read."""
+    """Hash a stable file, or reuse a hash verified under the same stat cache key."""
+    return require_artifact(path, None)
+
+
+def require_artifact(path, expected):
+    """Verify the path's content and return its identity with a refreshed cache key."""
     with path.open("rb") as stream:
-        snapshot = stamp(os.fstat(stream.fileno()))
-        sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
-        if stamp(os.fstat(stream.fileno())) != snapshot or file_stamp(path) != snapshot:
+        identity = _identify(stream, expected)
+        if file_stamp(path) != identity["snapshot"]:
             raise RuntimeError("packed artifact changed while hashing")
-    return dict(sha256=sha256, snapshot=snapshot)
+    return identity
 
 
 @contextmanager
@@ -80,21 +138,27 @@ def open_verified(path):
         identity = stamp(os.fstat(fd))
         with Artifact.open(f"/proc/self/fd/{fd}") as artifact:
             yield artifact, identity
-        if stamp(os.fstat(fd)) != identity:
+        if stamp(os.fstat(fd)) != identity or file_stamp(path) != identity:
             raise RuntimeError("packed artifact changed while it was verified")
 
 
 @contextmanager
-def open_packed_snapshot(path, snapshot):
-    """Open the hashed inode for a reference worker without rehashing its payload."""
+def verified_stream(path, expected):
+    """Keep the verified descriptor open across a visit, then revalidate it and the path."""
+    with path.open("rb") as stream:
+        identity = _identify(stream, expected)
+        yield stream
+        _identify(stream, identity)
+        require_artifact(path, identity)
+
+
+@contextmanager
+def open_packed_snapshot(path, expected):
+    """Map the content-checked descriptor and verify it again after the worker finishes."""
     from tools.artifact.container import Artifact
 
-    with path.open("rb") as stream:
-        fd = stream.fileno()
-        if stamp(os.fstat(fd)) != snapshot:
-            raise RuntimeError("packed artifact changed before reference worker opened it")
-        # Map the checked descriptor, not a second lookup of the campaign path.
-        with Artifact.open(f"/proc/self/fd/{fd}") as artifact:
-            yield artifact
-        if stamp(os.fstat(fd)) != snapshot:
-            raise RuntimeError("packed artifact changed during reference worker")
+    with (
+        verified_stream(path, expected) as stream,
+        Artifact.open(f"/proc/self/fd/{stream.fileno()}") as artifact,
+    ):
+        yield artifact

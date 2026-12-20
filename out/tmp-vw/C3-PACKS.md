@@ -56,15 +56,13 @@ shard once, checks the descriptor's identity, and maps that descriptor; headers 
 tensors read from the mapping. Closing rechecks every held descriptor and both trees before
 the pack is published.
 
-**Importance provenance.** Every source BF16 pack receipt (`pack-result.json`, then the
-published step 2 verdict) records `importance.kind` (`sealed`, or `unsealed-experiment` for
-reweighting or an adoption without a step 1 record) and the stat identity of the descriptor
-through which the packer mapped and verified the artifact. Step 2 publication requires `sealed`
-and that `superset.ninfer` is still that instance; `max_pack.py --check-packed` compares the
-receipt with the identity of the descriptor it verifies; every later step's predecessor check
-requires the same instance. Both packers refuse reweighting with a step 1
-adoption record and require `--unsealed-experiment` for any unsealed input. c2's pack seal
-predates these fields and is checked in its original form; c2 is never repacked.
+**Importance provenance.** A source BF16 pack receipt records `importance.kind` (`sealed`, or
+`unsealed-experiment` for reweighting or an adoption without a step 1 record). Step 2 publishes
+only sealed importance, pins the packer's verified output during publication, and records its
+size and SHA-256. `max_pack.py --check-packed` and subsequent gates admit those bytes, independent
+of file location. Both packers refuse reweighting with a step 1 adoption record and require
+`--unsealed-experiment` for any unsealed input. c2's old pack seal uses its published numerics
+SHA-256; neither receipt changes.
 
 **Importance.** The campaign uses c2's sealed collection as the coordinator directed.
 MAXPROFILE notes that a changed keep shifts routes, so this is an explicit operator decision,
@@ -88,12 +86,15 @@ to `/ssdpool2nvme/local_llm/ninfer-dylan/models/deepseek-1214-packs/max-<id>/`, 
 container mounts read-only as `/models/deepseek-1214-packs/max-<id>/`. The swap writes, verifies and
 publishes inside the campaign's `step2/`, so its output follows that link. Every Engine open of a
 pack runs a synchronous full-file `O_DIRECT` content fingerprint (about 77 GB for cal1 and 94 GB for
-decomp). On the HDD pool those scans pushed a 03u4m step 3 command past the 20-minute heartbeat
-window (`DIAG-03U4M-STEP3.md`). A pack seal binds the instance by stat identity (device, inode,
-size, mtime, ctime), so a sealed pack cannot be copied, moved to another pool or hard-linked (the
-link changes its ctime) and still pass the gates; build it where it will be gated and served. The
-production launcher verifies no seal. `max-1214-protected-03n` is W0 swapped from its sealed HDD
-instance onto NVMe with no record changes.
+decomp). On HDD these scans can exceed 20 minutes without a heartbeat; the stall watchdog
+counts their disk I/O as progress. A gated pack can be copied, moved or linked and readmitted by
+size and SHA-256 without changing any verdict. Keep the completed verdict publication records
+and `pack-digest.json` (when present) intact. Immediately before deployment, verify the actual
+file against the published 4a PASS; the general production launcher does not perform this check:
+
+```sh
+chrt --idle 0 python3.11 out/tmp-vw/max_profile.py verify-deploy <step4/verdict> <deployed.ninfer>
+```
 
 **Harness commits.** a29c821f1 (reviewed NO-GO), fixes 6960cd209 and ffd64e022 (NO-GO), and
 the combined fix commit for the final W0+W1 re-review.
@@ -197,9 +198,9 @@ the same proposal keep and the audited fit rule.
 
 ## Record swaps from W0
 
-A swap base needs only its published step 2 pack seal (supervised PASS, sealed importance, and
-the artifact instance by stat identity), not step 3. It also needs a recorded SHA-256 of that
-sealed instance, taken once on the CPU through a descriptor that has the seal's identity:
+A swap base needs its published step 2 pack seal (supervised PASS and sealed importance) and
+`pack-digest.json` committing to its size and SHA-256, not step 3. Record the digest without
+changing the verdict:
 
 ```sh
 nice -n 19 ionice -c3 python3 out/tmp-vw/max_profile.py 2 --seal-pack-digest max-1214-protected-03
@@ -215,7 +216,8 @@ The swap converter checks all of the following before it uses the base:
 
 It hashes every object it writes, router objects included. It publishes the output, rereads it
 through one descriptor, and records that instance's identity as `output_identity` in
-`swap-receipt.json`. `max_pack.py` seals only that instance, and only a `sealed-adoption` receipt.
+`swap-receipt.json` for the handoff to the packer. Only a `sealed-adoption` receipt is eligible
+for the supervisor's content seal.
 
 A supervised swap (for example c3b, once it is approved) uses the campaign's own step 1 record:
 

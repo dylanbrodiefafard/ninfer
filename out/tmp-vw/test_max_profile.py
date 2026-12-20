@@ -153,13 +153,13 @@ def test_c2_pack_seals_only_the_source_bf16_embedding(tmp_path, monkeypatch):
             None,
             [],
         )
-        max_pack.check_packed_embedding(
-            base, file_stamp(base_path), freeze, verdict, source_bf16=False
-        )
-        verdict.write_bytes(b"{}")
+        max_pack.check_packed_embedding(base, freeze, None, source_bf16=False)
         with pytest.raises(RuntimeError, match="expected packed source BF16"):
             max_pack.check_packed_embedding(
-                base, file_stamp(base_path), freeze, verdict, source_bf16=True
+                base,
+                freeze,
+                dict(embedding={}, freeze_sha256=hashlib.sha256(freeze.read_bytes()).hexdigest()),
+                source_bf16=True,
             )
     source_raw = source_words.tobytes()
     max_leak.write_seal(
@@ -177,16 +177,6 @@ def test_c2_pack_seals_only_the_source_bf16_embedding(tmp_path, monkeypatch):
     )
     sealed = json.loads(verdict.read_bytes())
     with Artifact.open(output) as candidate:
-        for receipt, message in (
-            (dict(sealed, importance=dict(kind="unsealed-experiment")), "unsealed experimental"),
-            (dict(sealed, artifact=[0, 0, 0, 0, 0]), "not the sealed one"),
-        ):
-            verdict.write_text(json.dumps(receipt))
-            with pytest.raises(RuntimeError, match=message):
-                max_pack.check_packed_embedding(
-                    candidate, file_stamp(output), freeze, verdict, source_bf16=True
-                )
-        verdict.write_text(json.dumps(sealed))
         assert bytes(candidate.payload(name)) == source_raw
         assert bytes(candidate.payload(other.name)) == other_bytes
         # The qualification bridge reads these same packed rows, not source or Q5_K rows.
@@ -197,25 +187,17 @@ def test_c2_pack_seals_only_the_source_bf16_embedding(tmp_path, monkeypatch):
         np.testing.assert_array_equal(
             actual.numpy().view("<u4"), source_words[ids].astype("<u4") << 16
         )
-        max_pack.check_packed_embedding(
-            candidate, file_stamp(output), freeze, verdict, source_bf16=True
-        )
+        max_pack.check_packed_embedding(candidate, freeze, sealed, source_bf16=True)
         with pytest.raises(RuntimeError, match="expected inherited Q5_K"):
-            max_pack.check_packed_embedding(
-                candidate, file_stamp(output), freeze, verdict, source_bf16=False
-            )
+            max_pack.check_packed_embedding(candidate, freeze, sealed, source_bf16=False)
         with pytest.raises(RuntimeError, match="differs from the pack seal"):
             altered = tmp_path / "altered"
             write_artifact(altered, identity, [(bf16, source_raw[::-1])])
             with Artifact.open(altered) as tampered:
-                max_pack.check_packed_embedding(
-                    tampered, file_stamp(output), freeze, verdict, source_bf16=True
-                )
+                max_pack.check_packed_embedding(tampered, freeze, sealed, source_bf16=True)
         freeze.write_bytes(b"altered collection inputs")
         with pytest.raises(RuntimeError, match="differs from the pack seal"):
-            max_pack.check_packed_embedding(
-                candidate, file_stamp(output), freeze, verdict, source_bf16=True
-            )
+            max_pack.check_packed_embedding(candidate, freeze, sealed, source_bf16=True)
 
 
 @pytest.mark.parametrize(
@@ -281,8 +263,9 @@ def test_c2_step3_requires_launcher_acceptance_of_pack(tmp_path, monkeypatch, re
             predecessor(numerics, args)
         if failure == "substitute":
             # Another file replaces the verified artifact before step 2 publishes its seal.
-            (pack / "superset.ninfer").unlink()
-            (pack / "superset.ninfer").write_bytes(b"packed")
+            replacement = pack / "replacement.ninfer"
+            replacement.write_bytes(b"packed")
+            replacement.replace(pack / "superset.ninfer")
         if failure == "worker":
             raise RuntimeError("cancelled (signal 15)")
         monkeypatch.setattr(max_leak.os, "fsync", during_fsync)
@@ -306,7 +289,7 @@ def test_c2_step3_requires_launcher_acceptance_of_pack(tmp_path, monkeypatch, re
                 max_profile.main()
             assert error.value.errno == errno.EIO
         elif failure == "substitute":
-            with pytest.raises(RuntimeError, match="not the instance the packer verified"):
+            with pytest.raises(RuntimeError, match="packed artifact changed before sealing"):
                 max_profile.main()
         else:
             with pytest.raises(RuntimeError, match=r"cancelled \(signal 15\)"):
@@ -316,14 +299,37 @@ def test_c2_step3_requires_launcher_acceptance_of_pack(tmp_path, monkeypatch, re
             predecessor(numerics, args)
     else:
         assert max_profile.main() == 0
-        assert json.loads(verdict.read_bytes()) == dict(evidence, status="PASS", supervised=True)
+        _, sealed, verified = max_profile.require_published_pack(verdict)
+        assert sealed == dict(evidence, artifact=verified, status="PASS", supervised=True)
         assert predecessor(numerics, args)
-        # A replaced artifact is not the instance the pack seal binds.
-        (pack / "superset.ninfer").unlink()
-        (pack / "superset.ninfer").write_bytes(b"packed")
-        with pytest.raises(RuntimeError, match="not the instance its pack seal binds"):
+        path = pack / "superset.ninfer"
+        path.rename(pack / "original.ninfer")
+        path.write_bytes(b"packed")
+        assert predecessor(numerics, args)
+        _, _, relocated = max_profile.require_published_pack(verdict)
+        assert relocated["snapshot"] != verified["snapshot"]
+        assert max_profile.pack_content(relocated) == max_profile.pack_content(verified)
+        path.write_bytes(b"alterd")
+        with pytest.raises(RuntimeError, match="packed artifact content changed"):
             predecessor(numerics, args)
     assert not result.exists()
+
+
+def test_resuming_a_legacy_replay_compares_pack_content_not_its_cache_key():
+    current = {
+        "artifact": dict(size=127, sha256="a" * 64, snapshot=[1, 3, 127, 4, 5]),
+        "executable": dict(server_sha256="b" * 64),
+        "max_profile.py": "c" * 64,
+        "release_rule": "beat-cal1",
+    }
+    bound = current | {
+        "artifact": dict(sha256="a" * 64, snapshot=[1, 2, 127, 4, 5]),
+        "max_profile.py": "a869ec025287b61d67bb87619adaa9af900e999eaaae9804374596f72152d6cd",
+    }
+    assert max_profile.replay_binding_matches(bound, current)
+    assert not max_profile.replay_binding_matches(bound | {"max_profile.py": "d" * 64}, current)
+    bound["artifact"]["sha256"] = "d" * 64
+    assert not max_profile.replay_binding_matches(bound, current)
 
 
 def test_c2_rejects_incomplete_publication_but_c1_accepts_plain_pass(tmp_path):
@@ -528,6 +534,7 @@ def test_admission_requires_completed_verdict_publication(
     artifact = campaign / "step2/superset.ninfer"
     artifact.parent.mkdir(parents=True)
     artifact.write_bytes(b"candidate")
+    artifact.with_name("verdict").write_bytes(b"PASS\n")
     executable = dict(
         image_id="sha256:" + "a" * 64,
         server_sha256="b" * 64,
@@ -823,10 +830,10 @@ def test_required_quality_needs_selected_completed_leak_attempt(tmp_path):
     ("change", "error"),
     [
         (None, None),
-        ("artifact_before", "step 3 packed artifact changed"),
+        ("artifact_before", "packed artifact content changed"),
         ("server_before", "step 3 executable environment changed"),
         ("image_before", "step 3 executable environment changed"),
-        ("artifact_after", "packed artifact changed during 4a"),
+        ("artifact_after", "packed artifact content changed"),
         ("server_after", "executable environment changed during 4a"),
         ("image_after", "executable environment changed during 4a"),
         ("receipt_after", "numerics verdict changed during 4a"),
@@ -875,11 +882,7 @@ def test_required_quality_seals_only_the_tested_inputs(
             ),
         ),
     )
-    hashes, workers = [], []
-
-    def hash_artifact(candidate):
-        hashes.append(candidate)
-        return identify(candidate)
+    workers = []
 
     def runner(*_):
         phase = "after" if workers else "before"
@@ -915,9 +918,8 @@ def test_required_quality_seals_only_the_tested_inputs(
                 path.write_bytes(b"different")
             if change == "receipt_after":
                 step3.write_bytes(step3.read_bytes() + b"\n")
-        assert json.loads(snapshot) == artifact["snapshot"]
+        assert json.loads(snapshot) == artifact
 
-    monkeypatch.setattr(max_profile, "artifact_identity", hash_artifact)
     monkeypatch.setattr(max_profile, "runner_executable", runner)
     if change == "artifact_before":
         # The ordering override must not bypass the input check.
@@ -947,7 +949,6 @@ def test_required_quality_seals_only_the_tested_inputs(
     assert workers == (
         [] if change and change.endswith("_before") else ["max_screen.py", "max_kl.py"]
     )
-    assert hashes == ([] if change in ("server_before", "image_before") else [path])
     if error is None and relative:
         # Two non-inferior views are not enough without an improvement in 4b or KL.
         verdict.unlink()
@@ -960,6 +961,17 @@ def test_required_quality_seals_only_the_tested_inputs(
         gain_intervals["decomp"] = [1, 2]
         max_profile.qualify_quality(args, work, guard, [], {})
         assert json.loads(verdict.read_bytes())["status"] == "PASS"
+    if error is None:
+        deployed = tmp_path / "deployed.ninfer"
+        deployed.write_bytes(path.read_bytes())
+        assert max_profile.verify_deploy_artifact(verdict, deployed) == max_profile.pack_content(
+            artifact
+        )
+        deployed.write_bytes(b"different")
+        with pytest.raises(RuntimeError, match="packed artifact content changed"):
+            max_profile.verify_deploy_artifact(verdict, deployed)
+        with pytest.raises(RuntimeError, match="published 4a verdict"):
+            max_profile.verify_deploy_artifact(step3, path)
 
 
 @pytest.mark.parametrize(
@@ -982,14 +994,14 @@ def test_reference_worker_rejects_a_same_shape_artifact_replacement(tmp_path):
     identity = ArtifactIdentity("test", "test")
     spec = ResourceSpec("data", "raw-bytes-v1", 1)
     write_artifact(path, identity, [(spec, b"a")])
-    snapshot = max_profile.artifact_identity(path)["snapshot"]
+    snapshot = max_profile.artifact_identity(path)
     with open_packed_snapshot(path, snapshot) as artifact:
         assert bytes(artifact.payload("data")) == b"a"
     replacement = tmp_path / "replacement.ninfer"
     write_artifact(replacement, identity, [(spec, b"b")])
     replacement.replace(path)
     with (
-        pytest.raises(RuntimeError, match="packed artifact changed before reference worker"),
+        pytest.raises(RuntimeError, match="packed artifact content changed"),
         open_packed_snapshot(path, snapshot),
     ):
         pytest.fail("opened an untested artifact")
@@ -1020,7 +1032,7 @@ def test_numerics_worker_seals_only_the_tested_artifact(tmp_path, monkeypatch, r
     )
     receipt = tmp_path / "tested-inputs.json"
     if replace:
-        with pytest.raises(RuntimeError, match="artifact changed during numerics"):
+        with pytest.raises(RuntimeError, match="packed artifact content changed"):
             max_gpu.qualify_numerics(args, {})
         assert not receipt.exists()
     else:
@@ -1043,6 +1055,7 @@ def test_attribution_failure_does_not_revoke_numerics_pass(tmp_path, monkeypatch
     artifact = tmp_path / "step2/superset.ninfer"
     artifact.parent.mkdir()
     artifact.write_bytes(b"candidate")
+    artifact.with_name("verdict").write_bytes(b"PASS\n")
     identity = max_profile.artifact_identity(artifact)
     tested = dict(artifact=identity, executable=executable)
 

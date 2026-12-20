@@ -441,7 +441,7 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
 
     guard = SimpleNamespace(run=run, check=lambda: None)
     artifact.write_bytes(b"wrong pack!")
-    with pytest.raises(RuntimeError, match="step 3 packed artifact changed"):
+    with pytest.raises(RuntimeError, match="packed artifact content changed"):
         profile.leak_campaign(args, campaign / "attempt-1", guard, [4, 5])
     assert not visits and not root.exists()
     artifact.write_bytes(b"passed pack")
@@ -450,6 +450,9 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
     with pytest.raises(profile.AwaitingJudgement, match="block 2 visit failed: interrupted"):
         profile.leak_campaign(args, campaign / "attempt-1", guard, [4, 5])
     assert not (root / "summary.json").exists()
+    original_binding = (root / "inputs.json").read_bytes()
+    artifact.rename(artifact.with_suffix(".old"))
+    artifact.write_bytes(b"passed pack")
     args.attempt = 2
     args.previous_attempt = 2
     with pytest.raises(RuntimeError, match="sealed replay inputs"):
@@ -477,6 +480,8 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
     (root / "judged.json").write_text(json.dumps(dict(worklist_sha256=digest, rows=rows)))
     profile.leak_campaign(args, campaign / "attempt-2", guard, [4, 5])
     completion = json.loads((campaign / "attempt-2/verdict").read_bytes())
+    assert (root / "inputs.json").read_bytes() == original_binding
+    assert completion["artifact"] == profile.pack_content(profile.artifact_identity(artifact))
     assert completion["status"] == "PASS" and completion["incident_status"] == "pass"
     assert json.loads((root / "inputs.json").read_bytes())["release_rule"] == "strict"
     assert completion["release_rule"] == completion["judgement"]["release_rule"] == "strict"

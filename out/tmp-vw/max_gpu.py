@@ -23,7 +23,8 @@ if Path(__file__).parent == Path("/"):
 import max_leak as leak
 import stage1_gpu as gpu
 import stage2_served as served
-from max_inputs import artifact_identity, file_stamp
+from max_inputs import artifact_identity, file_stamp, pack_content, require_artifact
+from stage1_priority import gpu_command, is_gpu_priority
 
 DEFAULT_BUILD = Path("/build/deepseek-1214-maxprofile")
 PROD = "/input/prod.ninfer"
@@ -51,20 +52,18 @@ def ready(process, tag):
 
 
 @contextmanager
-def serve(command, tag, *, debugger_pid=None, priority=None, env=None):
+def serve(command, tag, *, debugger_pid=None, env=None):
     with ExitStack() as stack:
         path = gpu.WORK / f"{tag}.server.log"
         log = stack.enter_context(path.open("x"))
-        job = stack.enter_context(sp.Popen(command, stdout=log, stderr=sp.STDOUT, env=env))
+        job = stack.enter_context(
+            sp.Popen(gpu_command(command), stdout=log, stderr=sp.STDOUT, env=env)
+        )
         gpu.note()
         try:
             ready(job, tag)
             gpu.verify_helper_roles(path)
-            if priority is not None:
-                gpu.need(
-                    os.getpriority(os.PRIO_PROCESS, job.pid) == priority,
-                    "live server has the wrong scheduler priority",
-                )
+            gpu.need(is_gpu_priority(job.pid), "live server has the wrong scheduler priority")
             yield path
             gpu.need(job.poll() is None, f"server exited during {tag}: {job.returncode}")
         finally:
@@ -155,17 +154,10 @@ def admission(log, placement, frozen):
     )
 
 
-def speed_command(profile, engram):
-    adjustment = gpu.SERVER_NICE - os.getpriority(os.PRIO_PROCESS, 0)
-    return ["nice", "-n", str(adjustment), *gpu.server_command(profile, engram)]
-
-
 @contextmanager
 def speed_server(profile, engram, tag, *, frozen=None, stamps=False, with_budgets=False):
     timing_env = os.environ | {"NINFER_DEEPSEEK_ROUND_TIMING": "20"} if stamps else None
-    with serve(
-        speed_command(profile, engram), tag, priority=gpu.SERVER_NICE, env=timing_env
-    ) as path:
+    with serve(gpu.server_command(profile, engram), tag, env=timing_env) as path:
         log = path.read_text()
         ids = unique_match(
             r"deepseek expert placement owner=([0-9a-f]{16}) hot=([0-9a-f]{16}) cold=([0-9a-f]{16})",
@@ -476,7 +468,7 @@ def numeric(engram, prod_kv, cal1_kv, source_bf16):
         # report and at least one audited copy column; Primary-owned copy routes are recorded.
         gpu.note()
         print("Running", " ".join(map(str, argv[:3])), flush=True)
-        status = sp.run(argv, check=False, stdin=sp.DEVNULL).returncode
+        status = sp.run(gpu_command(argv), check=False, stdin=sp.DEVNULL).returncode
         gpu.note()
         check_stocked_copy_report(status, report)
 
@@ -508,7 +500,7 @@ def decomp_numerics(argv, report):
     """
     gpu.note()
     print("Running", " ".join(map(str, argv[:3])), flush=True)
-    status = sp.run(argv, check=False, stdin=sp.DEVNULL).returncode
+    status = sp.run(gpu_command(argv), check=False, stdin=sp.DEVNULL).returncode
     gpu.note()
     check_decomp_report(status, report)
 
@@ -655,7 +647,9 @@ def startup_output(stream, startup):
 def leak_server(profile, engram, tag, request_log):
     # The request_done log carries each response's stop cause (eos, content_close, ...), which
     # selects the terminator-stopped rows for the private completeness judgement.
-    command = [*speed_command(profile, engram), "--request-log-jsonl", str(request_log)]
+    command = gpu_command(
+        [*gpu.server_command(profile, engram), "--request-log-jsonl", request_log]
+    )
     with (
         sp.Popen(command, stdout=sp.PIPE, stderr=sp.STDOUT) as job,
         ThreadPoolExecutor(max_workers=1) as pool,
@@ -667,9 +661,7 @@ def leak_server(profile, engram, tag, request_log):
             ready(job, tag)
             log = startup.result(timeout=5)
             gpu.verify_helper_startup(log.splitlines())
-            gpu.need(
-                os.getpriority(os.PRIO_PROCESS, job.pid) == gpu.SERVER_NICE, "wrong server nice"
-            )
+            gpu.need(is_gpu_priority(job.pid), "server has the wrong scheduler priority")
             gpu.note()
             yield log
         finally:
@@ -721,15 +713,12 @@ def server_sha256():
         return hashlib.file_digest(binary, "sha256").hexdigest()
 
 
-def verify_visit_inputs(binding, engram, executable):
+def verify_visit_inputs(binding, engram, executable, artifact):
     gpu.need(binding["executable"] == executable, "worker executable environment changed")
-    # The launcher hashes the file once per attempt. These stamps verify that the mounted
-    # inodes still contain that snapshot, without streaming the weights on every visit.
-    gpu.need(
-        file_stamp(Path(gpu.SUPER)) == binding["artifact"]["snapshot"],
-        "mounted artifact changed",
-    )
+    gpu.need(pack_content(artifact) == pack_content(binding["artifact"]), "wrong pack for visit")
+    verified = require_artifact(Path(gpu.SUPER), artifact)
     gpu.need(file_stamp(Path(engram)) == binding["engram"], "mounted Engram changed")
+    return verified
 
 
 def phase3_diagnostic(error, capture):
@@ -766,7 +755,12 @@ def leak_block(args):
         raw = binding_path.read_bytes()
         gpu.need(hashlib.sha256(raw).hexdigest() == args.binding_sha256, "input binding changed")
         binding = json.loads(raw)
-        verify_visit_inputs(binding, args.engram, executable)
+        artifact = verify_visit_inputs(
+            binding,
+            args.engram,
+            executable,
+            getattr(args, "artifact_identity", None) or binding["artifact"],
+        )
         prefix = leak.read_prefix(args.leak_out, args.binding_sha256)
         gpu.need(len(prefix) == index, "unexpected existing block")
         phase = 2
@@ -789,7 +783,9 @@ def leak_block(args):
                 index, gpu.PORT, request, loops, capture, vocabulary, gpu.note, settle_loop
             )
         phase = 6
-        verify_visit_inputs(binding, args.engram, dict(executable, server_sha256=server_sha256()))
+        verify_visit_inputs(
+            binding, args.engram, dict(executable, server_sha256=server_sha256()), artifact
+        )
         gpu.need(binding_path.read_bytes() == raw, "input binding changed during visit")
         leak.write_seal(
             leak.seal_path(args.leak_out, index),
@@ -827,10 +823,11 @@ def qualify_numerics(args, frozen):
         executable["server_sha256"] == args.expected_server_sha256,
         "mounted step 3 server does not match the launch SHA-256",
     )
-    artifact = artifact_identity(path)
+    expected = getattr(args, "artifact_identity", None)
+    artifact = require_artifact(path, expected) if expected is not None else artifact_identity(path)
     sentinel(args.engram, frozen)
     numeric(args.engram, args.prod_kv, args.cal1_kv, args.source_bf16_embedding)
-    gpu.need(file_stamp(path) == artifact["snapshot"], "artifact changed during numerics")
+    artifact = require_artifact(path, artifact)
     gpu.need(server_sha256() == executable["server_sha256"], "server changed during numerics")
     leak.write_seal(gpu.WORK / "tested-inputs.json", dict(artifact=artifact, executable=executable))
 
@@ -845,6 +842,7 @@ def main():
     parser.add_argument("--require-gdb", action="store_true")
     parser.add_argument("--timing-probe", action="store_true")
     parser.add_argument("--binding-sha256")
+    parser.add_argument("--artifact-identity", type=json.loads)
     parser.add_argument("--engram")
     parser.add_argument("--repeats", type=int, default=4)
     parser.add_argument("--prod-kv", type=int, default=KV)
@@ -872,13 +870,25 @@ def main():
     elif args.step == 3:
         qualify_numerics(args, json.loads(Path("/input/freeze.json").read_bytes()))
     elif args.step == 4:
-        if gpu.speed_bands(
+        path = Path(gpu.SUPER)
+        gpu.need(args.artifact_identity is not None, "speed visit needs a qualified pack identity")
+        artifact = require_artifact(path, args.artifact_identity)
+        executable = server_sha256()
+        gpu.need(executable == args.expected_server_sha256, "wrong speed server executable")
+        passed = gpu.speed_bands(
             args.engram,
             args.repeats,
             candidate="decomp",
             serve_arm=partial(speed_server, with_budgets=True),
             placement_matches=leak.placements_match,
-        ):
+        )
+        artifact = require_artifact(path, artifact)
+        gpu.need(server_sha256() == executable, "server changed during speed visit")
+        leak.write_seal(
+            gpu.WORK / "speed-inputs.json",
+            dict(artifact=pack_content(artifact), server_sha256=executable),
+        )
+        if passed:
             (gpu.WORK / "speed.pass").touch()
     else:
         leak_block(args)

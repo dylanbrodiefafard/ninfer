@@ -32,9 +32,9 @@ def digest(seal_raw, **changes):
 
 def test_sealed_base_returns_the_seal_and_its_recorded_digest():
     raw = seal()
-    sealed, sha256 = sealed_base(raw, digest(raw), FREEZE)
+    sealed, content = sealed_base(raw, digest(raw), FREEZE)
     assert sealed["artifact"] == ARTIFACT
-    assert sha256 == "b" * 64
+    assert content == (ARTIFACT[2], "b" * 64)
 
 
 @pytest.mark.parametrize(
@@ -98,8 +98,8 @@ def test_admission_refuses_seal_bytes_other_than_the_admitted_ones(tmp_path):
     )
     work = tmp_path / "work"
     work.mkdir()
-    snapshot, _, sha256 = admit_inputs(args, work)
-    assert sha256 == "b" * 64
+    snapshot, _, content = admit_inputs(args, work)
+    assert content == (ARTIFACT[2], "b" * 64)
     assert args.base_step1 == work / "inputs/base-step1"
     assert snapshot.digests["base-step1/freeze.json"] == hashlib.sha256(FREEZE).hexdigest()
     args.base_step1 = step1
@@ -376,7 +376,10 @@ def record_bytes(layer, expert, part):
 
 
 @pytest.mark.parametrize("mutate", [False, True])
-def test_swap_publishes_a_verified_output_or_nothing(tmp_path, monkeypatch, mutate):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_swap_accepts_a_relocated_base_but_rejects_changed_content(
+    tmp_path, monkeypatch, mutate, legacy
+):
     """Run a target-map swap through publication on a tiny base; a changed base is refused.
 
     Stubs replace only the heavy or checkpoint-bound parts: cal1 geometry, router and native
@@ -422,7 +425,14 @@ def test_swap_publishes_a_verified_output_or_nothing(tmp_path, monkeypatch, muta
     (collection / "worker").mkdir(parents=True)
     (collection / "worker/imatrix-llama-collector.gguf").write_bytes(b"imatrix")
     stat = os.stat(base)
-    artifact = [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+    original = [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+    content = dict(size=stat.st_size, sha256=sha(base))
+    artifact = original if legacy else dict(content, snapshot=original)
+    relocated = tmp_path / "relocated.ninfer"
+    relocated.write_bytes(base.read_bytes())
+    assert relocated.stat().st_ino != stat.st_ino
+    base.unlink()
+    base = relocated
     seal_raw = json.dumps(
         dict(
             status="PASS",
@@ -435,7 +445,8 @@ def test_swap_publishes_a_verified_output_or_nothing(tmp_path, monkeypatch, muta
     ).encode()
     digest_raw = json.dumps(
         dict(
-            verdict_sha256=hashlib.sha256(seal_raw).hexdigest(), artifact=artifact, sha256=sha(base)
+            verdict_sha256=hashlib.sha256(seal_raw).hexdigest(),
+            **(dict(artifact=original, sha256=content["sha256"]) if legacy else content),
         )
     ).encode()
     (tmp_path / "seal.json").write_bytes(seal_raw)
@@ -450,8 +461,11 @@ def test_swap_publishes_a_verified_output_or_nothing(tmp_path, monkeypatch, muta
         (work / "sealed-imatrix.gguf").write_bytes(b"imatrix")
         if mutate:
             # The base changes after admission; the swap must refuse it and publish nothing.
-            with base.open("ab") as stream:
-                stream.write(b"\0")
+            with Artifact.open(base) as packed:
+                offset = packed.payload_offset + packed.find(swap.EMBEDDING_NAME).offset
+            with base.open("r+b") as stream:
+                stream.seek(offset)
+                stream.write(b"X")
         return None, keep, None, read_native_keep(args.native_keep)
 
     def routers(writer, native, base, layer, ids, rows, specs):
@@ -493,7 +507,7 @@ def test_swap_publishes_a_verified_output_or_nothing(tmp_path, monkeypatch, muta
         ],
     )
     if mutate:
-        with pytest.raises(ValueError, match="not the instance its pack seal binds"):
+        with pytest.raises(ValueError, match="streamed base differs from the SHA-256"):
             swap.main()
         assert sorted(p.name for p in out.iterdir()) == []
         assert not (tmp_path / "freeze").exists()

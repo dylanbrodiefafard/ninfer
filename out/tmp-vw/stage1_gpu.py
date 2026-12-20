@@ -18,6 +18,8 @@ from contextlib import contextmanager
 from itertools import pairwise
 from pathlib import Path
 
+from stage1_priority import GPU_PRIORITIES, gpu_command, is_gpu_priority
+
 BUILD = Path("/build/deepseek-1214-varwidth")
 INCUMBENT = Path("/build/deepseek-1214-prod")
 TARGET = "src/targets/deepseek_v4_1_flash/ninfer_deepseek_v4_1_flash_"
@@ -36,8 +38,6 @@ TESTS = (
 )
 ENGINE = "deepseek_v4_1_flash_engine_real"
 PORT = 18914
-SERVER_NICE = -10
-NICE_SERVER = ("nice", "-n", str(SERVER_NICE))
 
 
 def need(ok, msg):
@@ -56,7 +56,7 @@ def note():
 def run(*argv, **kwargs):
     note()
     print("Running", " ".join(map(str, argv[:3])), flush=True)
-    sp.run(argv, check=True, stdin=sp.DEVNULL, **kwargs)
+    sp.run(gpu_command(argv), check=True, stdin=sp.DEVNULL, **kwargs)
     note()
 
 
@@ -132,8 +132,8 @@ def dry_run(step):
             need(all(flag in help_text for flag in flags), f"unexpected help from {path}")
         sp.run(["compute-sanitizer", "--version"], check=True, timeout=10)
     else:
-        priority = sp.check_output([*NICE_SERVER, "nice"], text=True, timeout=10)
-        need(int(priority) == SERVER_NICE, "cannot set the production server nice level")
+        priority = sp.check_output(gpu_command(["nice"]), text=True, timeout=10)
+        need(int(priority) in GPU_PRIORITIES, "cannot set GPU worker priority")
         command = server_command("code", "/input/engram")
         help_text = sp.check_output([command[0], "--help"], text=True, timeout=10)
         flags = set(re.findall(r"--[\w-]+", help_text))
@@ -306,7 +306,7 @@ def request(path, body=None, timeout=90, expected=(200,)):
 def serve(profile, engram, tag):
     note()
     model = "deepseek"
-    cmd = [*NICE_SERVER, *server_command(profile, engram)]
+    cmd = gpu_command(server_command(profile, engram))
     # No request logging or port publication. This localhost exists only inside the container.
     log_path = WORK / f"{tag}.server.log"
     with (
@@ -331,8 +331,8 @@ def serve(profile, engram, tag):
                     pass
                 time.sleep(1)
             need(
-                os.getpriority(os.PRIO_PROCESS, server.pid) == SERVER_NICE,
-                "server is not running at the production nice level",
+                is_gpu_priority(server.pid),
+                "server has the wrong scheduler priority",
             )
             verify_helper_roles(log_path)
             with log_path.open() as startup:

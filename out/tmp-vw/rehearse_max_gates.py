@@ -23,7 +23,7 @@ def archived_numerics(run, build):
     return launch.numerics_receipt(run / "step4-leak-attempt-2", args)
 
 
-def numerics(run, artifact, build, *, rehash):
+def numerics(run, artifact, build):
     pack = artifact.with_name("verdict")
     launch.require_published_pack(pack)
     subprocess.run(
@@ -52,9 +52,7 @@ def numerics(run, artifact, build, *, rehash):
     _, receipt = archived_numerics(run, build)
     tested = launch.load(stage / "tested-inputs.json")
     assert receipt == dict(status="PASS", **tested)
-    assert launch.file_stamp(artifact) == tested["artifact"]["snapshot"]
-    if rehash:
-        assert launch.artifact_identity(artifact) == tested["artifact"]
+    launch.require_artifact(artifact, tested["artifact"])
     max_gpu.check_stocked_copy_report(1, stage / "cal1-p5.json")
     max_gpu.check_decomp_report(2, stage / "decomp-p5.json")
     print(
@@ -394,7 +392,7 @@ def quality(run, artifact, out, build):
     torch.set_num_interop_threads(1)
     keep = read_keep(run / "step1/keep.json", DECOMP)
     counts = Counter()
-    with open_packed_snapshot(artifact, launch.file_stamp(artifact)) as packed:
+    with open_packed_snapshot(artifact, None) as packed:
         weights = PackedWeights(packed, None, keep, DECOMP)
         names = {obj.name for obj in packed.objects}
         covered = set()
@@ -483,7 +481,6 @@ def main():
     p.add_argument("hosted", type=Path)
     p.add_argument("out", type=Path)
     p.add_argument("build")
-    p.add_argument("--rehash", action="store_true", help="step 3: also reread the entire artifact")
     p.add_argument(
         "--eot",
         type=Path,
@@ -492,7 +489,7 @@ def main():
     )
     a = p.parse_args()
     if a.stage == "3":
-        numerics(a.run, a.artifact, a.build, rehash=a.rehash)
+        numerics(a.run, a.artifact, a.build)
     elif a.stage == "4b":
         ref, _ = archived_numerics(a.run, a.build)
         vocabulary = incident(a.run, a.leak, a.hosted, ref)

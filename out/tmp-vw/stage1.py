@@ -268,7 +268,6 @@ def docker_command(
     network="none",
     image=IMAGE,
     volume_subpath=None,
-    speed_priority=False,
 ):
     python = Path(sys.executable).resolve()
     subpath = f",volume-subpath={volume_subpath}" if volume_subpath else ""
@@ -296,9 +295,10 @@ def docker_command(
         "--mount",
         f"type=volume,source=ninfer-dylan-varwidth-build,target={build}{subpath},volume-nocopy,readonly",
     ]
-    if step >= 4 or speed_priority:
-        # RLIMIT_NICE uses 20 minus the lowest nice value allowed to the non-root server.
-        cmd += ["--ulimit", "nice=30:30"]
+    if gpu:
+        # RLIMIT_NICE uses 20 minus the lowest permitted nice value.
+        cmd += ["--ulimit", "nice=25:25"]
+    cmd += ["-v", f"{HERE / 'stage1_priority.py'}:/stage1_priority.py:ro"]
     if step == 3:
         cmd += [
             "--mount",
@@ -348,11 +348,11 @@ def docker_command(
             "-ec",
             (
                 "ln -s /usr/local/cuda/lib64/stubs/libcuda.so /tmp/libcuda.so.1; "
-                'export LD_LIBRARY_PATH=/tmp:$LD_LIBRARY_PATH; exec nice -n 19 "$@"'
+                'export LD_LIBRARY_PATH=/tmp:$LD_LIBRARY_PATH; exec "$@"'
             ),
             "preflight",
         ]
-    return [*cmd, str(python), f"/{worker}"]
+    return [*cmd, "chrt", "--idle", "0", str(python), f"/{worker}"]
 
 
 def inherited_gpu_locks():
@@ -386,6 +386,8 @@ def inherited_gpu_locks():
 
 
 class Supervisor:
+    POLL_SECONDS = 1
+
     def __init__(self, work, step, *, estimate=None, stall=None):
         self.work, self.step = work, step
         self.cancelled = None
@@ -423,17 +425,37 @@ class Supervisor:
             fds.append(fd)
         return fds
 
-    def run(self, args, fds, *, env=None, progress=None, stdout=None, container=False, cap=None):
+    def run(
+        self,
+        args,
+        fds,
+        *,
+        env=None,
+        progress=None,
+        stdout=None,
+        container=False,
+        cap=None,
+        gpu=False,
+    ):
+        from stage1_priority import gpu_command
+        from stage1_progress import Progress
+
         from tools.reference.deepseek_v4_1_flash import measure_watchdog as watch
 
         self.check()
         last = time.monotonic()
         deadline = None if cap is None else last + cap
-        milestones = (progress, self.work / "stage.log") if self.step == 2 else (progress,)
-        stamps = {path: path.stat().st_mtime_ns for path in milestones if path and path.is_file()}
         identity = self.work / "container-id"
+        if container:
+            identity.unlink(missing_ok=True)
+            args = [MPY, HERE / "stage1_container.py", identity, *args]
+        elif gpu:
+            args = gpu_command(args)
+        tracker = Progress(
+            self.work, progress, identity if container else None, UUID if gpu or container else None
+        )
         job = sp.Popen(
-            [MPY, HERE / "stage1_container.py", identity, *args] if container else args,
+            args,
             start_new_session=True,
             pass_fds=fds,
             env=env,
@@ -444,18 +466,15 @@ class Supervisor:
             while True:
                 self.check()
                 require(deadline is None or time.monotonic() < deadline, "block time cap reached")
-                for path in milestones:
-                    if path and path.is_file():
-                        stamp = path.stat().st_mtime_ns
-                        if stamp != stamps.get(path):
-                            stamps[path], last = stamp, time.monotonic()
-                require(time.monotonic() - last < self.stall, "workload stalled")
-                check_ram(20 * GIB)
                 if job.poll() is not None:
                     require(job.returncode == 0, f"workload exit {job.returncode}")
                     require(not watch.group_rss(job.pid), "workload left live children")
                     return
-                time.sleep(1)
+                if tracker.advanced(job.pid):
+                    last = time.monotonic()
+                require(time.monotonic() - last < self.stall, "workload stalled")
+                check_ram(20 * GIB)
+                time.sleep(self.POLL_SECONDS)
         finally:
             if container:
                 # EOF asks the lock-owning keeper to remove the container, not merely its client.
@@ -504,10 +523,29 @@ class Supervisor:
             "TORCHINDUCTOR_COMPILE_THREADS": "1",
             watch.HEARTBEAT_ENV: str(heartbeat),
         }
-        job = sp.Popen(worker, env=env, start_new_session=True, pass_fds=fds, stdin=sp.DEVNULL)
+        from stage1_priority import gpu_command
+        from stage1_progress import Progress
+
+        tracker = Progress(self.work, heartbeat, None, UUID)
+        job = sp.Popen(
+            gpu_command(worker), env=env, start_new_session=True, pass_fds=fds, stdin=sp.DEVNULL
+        )
+
+        class ProgressClock:
+            # The measurement watchdog consumes a monotonic milestone from a readable object.
+            # Supply the combined clock without writing into the worker's heartbeat file.
+            last = started
+
+            def read_text(self):
+                if tracker.advanced(job.pid):
+                    self.last = time.monotonic()
+                return str(self.last)
+
         status, reason = 1, "watchdog failed"
         try:
-            status, reason = gate.monitor(job, UUID, self.deadline, heartbeat, self.stall, started)
+            status, reason = gate.monitor(
+                job, UUID, self.deadline, ProgressClock(), self.stall, started
+            )
         finally:
             try:
                 if job.poll() is None or watch.group_rss(job.pid):

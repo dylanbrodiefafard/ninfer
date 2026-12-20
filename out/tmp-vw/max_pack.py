@@ -16,7 +16,6 @@ from max_inputs import (
     PACK_RESULT,
     SEALED_IMPORTANCE,
     SWAP_RECEIPT,
-    UNBOUND_PACK_SEAL_CAMPAIGN,
     file_stamp,
     open_verified,
     swap_binding,
@@ -299,38 +298,14 @@ def embedding_binding(artifact):
         return dict(format=obj.format, bytes=obj.bytes, sha256=hashlib.sha256(payload).hexdigest())
 
 
-def check_packed_embedding(artifact, identity, freeze, verdict, *, source_bf16):
-    """Check the pack seal: sealed importance, this artifact instance and its BF16 embedding.
-
-    `identity` is the stat identity of the descriptor `artifact` maps (`open_verified`).
-    """
+def check_packed_embedding(artifact, freeze, receipt, *, source_bf16):
+    """Check the embedding format and, for a content-verified pack, its sealed BF16 bytes."""
     if source_bf16:
-        receipt = json.loads(verdict.read_bytes())
-        sealed = dict(
-            status="PASS",
-            supervised=True,
-            freeze_sha256=digest(freeze),
-            embedding=embedding_binding(artifact),
+        require(
+            receipt["freeze_sha256"] == digest(freeze)
+            and receipt["embedding"] == embedding_binding(artifact),
+            "packed BF16 embedding or freeze differs from the pack seal",
         )
-        if verdict.parent.parent.name != UNBOUND_PACK_SEAL_CAMPAIGN:
-            require(
-                receipt.get("importance", {}).get("kind") == SEALED_IMPORTANCE,
-                "the packed artifact used unsealed experimental importance",
-            )
-            require(receipt.get("artifact") == identity, "packed artifact is not the sealed one")
-            sealed.update(importance=receipt["importance"], artifact=receipt["artifact"])
-            if "swap" in receipt:
-                raw = verdict.with_name(SWAP_RECEIPT).read_bytes()
-                sealed["swap"], packed = swap_binding(raw, identity)
-                require(
-                    packed
-                    == dict(
-                        freeze_sha256=receipt["freeze_sha256"],
-                        imatrix_sha256=receipt["importance"]["imatrix_sha256"],
-                    ),
-                    "the pack seal names another freeze or imatrix than its swap packed with",
-                )
-        require(receipt == sealed, "packed BF16 embedding differs from the pack seal")
     else:
         require(
             object_spec(artifact.find(EMBEDDING_NAME)) == Q5K_EMBEDDING,
@@ -459,16 +434,18 @@ def main():
         args.profile, args.source, args.manifest = DECOMP.name, SOURCE, MANIFEST
         if not args.collection_freeze:
             audited_row_count(args, keep, args.collection / IMATRIX, native_path=args.native_keep)
-        with open_verified(args.check_packed) as (artifact, identity):
+        from max_inputs import open_packed_snapshot
+        from max_profile import require_published_pack
+
+        receipt, expected = None, None
+        if args.source_bf16_embedding:
+            _, receipt, expected = require_published_pack(args.check_packed.with_name("verdict"))
+        with open_packed_snapshot(args.check_packed, expected) as artifact:
             check_decomp_selection(
                 artifact, keep, read_native_keep(args.native_keep), args.hot_mirror_min_bytes
             )
             check_packed_embedding(
-                artifact,
-                identity,
-                args.freeze,
-                args.check_packed.with_name("verdict"),
-                source_bf16=args.source_bf16_embedding,
+                artifact, args.freeze, receipt, source_bf16=args.source_bf16_embedding
             )
         return
     rows, extras, layers = inventory(

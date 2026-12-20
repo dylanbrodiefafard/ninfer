@@ -168,16 +168,16 @@ The other packed-artifact checks, including both live expert-profile arms, use t
 table in the c2 superset.
 
 ```bash
-nice -n 19 out/tmp-vw/1-max-collect.sh --execute-reviewed --keep "$keep" --native-keep "$native" "$id"
+out/tmp-vw/1-max-collect.sh --execute-reviewed --keep "$keep" --native-keep "$native" "$id"
 nice -n 19 out/tmp-vw/2-max-pack.sh --execute-reviewed --keep "$keep" "$id"
 build=/build/deepseek-1214-max-c2
-nice -n 19 out/tmp-vw/3-max-numerics.sh --execute-reviewed --keep "$keep" --image "$image" \
+out/tmp-vw/3-max-numerics.sh --execute-reviewed --keep "$keep" --image "$image" \
   --build-dir "$build" "$id"
-nice -n 19 out/tmp-vw/4-max-leak.sh --execute-reviewed --keep "$keep" --image "$image" \
+out/tmp-vw/4-max-leak.sh --execute-reviewed --keep "$keep" --image "$image" \
   --build-dir "$build" --previous-attempt 7 \
   --request-sha256 ce87807980afc8549f042b3cc5790947b345bf916549b1664852e9712515c093 \
   --loop-panel-sha256 2ac17ea7061675da3fa0ce18ea0b6e66bf9e5503cb9174a9274f8a652e82f36e "$id"
-nice -n 19 out/tmp-vw/4-max-qualify.sh --execute-reviewed --keep "$keep" --image "$image" \
+out/tmp-vw/4-max-qualify.sh --execute-reviewed --keep "$keep" --image "$image" \
   --build-dir "$build" --previous-attempt 7 "$id"
 ```
 
@@ -194,7 +194,7 @@ This selects the 4b receipt independently of 4a's own `--attempt`.
 | 3. Production admission and speed sentinel, then numerics | Start **decomp first** at 16 lanes, max context 262,144, 2,970,000 requested KV tokens (46,407 pages), 6 GiB KV RAM with 16 system prompts, 4 GiB Engram RAM, replay, adaptive DSpark, and both static helpers. Require Engine health, resolved roles, actual per-card usable/native/IQ/mirror/spare bytes and 224/320 buckets, with no tail or KV shrink. Run paired C1 short/C8 long waves in decomp/cal1/cal1/decomp order with warmups. `sentinel.jsonl` reports decomp/cal1 decode-window and whole-request throughput and p95 SSE gap. Reject a crash, failed admission or invalid comparison; the only speed threshold is both pairs below 0.5× on the same throughput metric in either cell. The emission-window rate is a streaming estimate, not GPU kernel timing. Both profiles must pass sampled code, tool schema/framing and repeated-result polling smoke outside the timed waves. CUDA oracles/sanitizers, both HIP dense/sparse 47/48 mailbox checks, profile retention and DSpark logprobs, cal1 production identity, and separate P5 stocked-copy/graph checks are blocking. The PASS receipt seals the tested superset SHA-256, server ELF SHA-256 and Docker image ID. | 15–30 min sentinel plus 1.5–2.5 h numerics. |
 | 4b. Single-host incident screen | Four fresh visits in decomp/cal1/cal1/decomp order; 100 paired incident seeds and nine paired S37 loop trials. Require decomp ≤1 incident failure, cal1 ≥3, and decomp tool finishes no more than 5 percentage points lower. S37 is diagnostic and not part of the automated verdict. Neither panel supports an inferential release claim. | About 26–33 min for each of the first two visits and 21–28 min for each of the last two; allow extra time for tails. |
 | 4a. Reference quality | Require the packed BOS gate below, the protected same-input damage screen and paired Work/Decomp KL with lower family CI95 bounds beating cal1. | Book separately from the optional served comparison. |
-| 4a. Optional served speed (`--speed-only`) | Report per-visit placements and budgets and whether **every pair** meets ≥0.97 throughput and ≤1.03 p95 SSE gap for C1/8/12/16 short and C8 long. The speed band is not release-blocking. Require live server nice −10 before serving any timed wave. | Defer until after 4b; do not delay the incident screen to reach the speed band. |
+| 4a. Optional served speed (`--speed-only`) | Report per-visit placements and budgets and whether **every pair** meets ≥0.97 throughput and ≤1.03 p95 SSE gap for C1/8/12/16 short and C8 long. The speed band is not release-blocking. Run GPU workers at nice −5 with normal I/O priority (warn and use nice 0 if refused). | Defer until after 4b; do not delay the incident screen to reach the speed band. |
 
 Use the step 3 `--attribute-speed` flag only when a quick attribution is worth two additional
 server starts. After sealing step 3 PASS, it runs one separate C1 short wave per arm with the
@@ -282,15 +282,18 @@ cancellation settle time. Round the high ends up to 34/29 min for budgeting. Cap
 for visits 1–2, 87 min for visits 3–4, and 378 min per supervisor attempt (three times the rounded
 estimates). The attempt timer starts after launcher preflight and includes queue wait and packed
 verification. Startup has a separate nominal 10 min health limit and incident SSE a 180 s socket
-idle timeout. The 20 min stall watchdog tracks completed requests/trials or a changed heartbeat,
-including server spawn, readiness and exit, not incoming SSE.
+idle timeout. The 20 min stall window resets on heartbeat, stage-log or temporary-output growth,
+child-tree CPU time or disk I/O, or GPU activity. Silent Engine startup reads count as progress;
+these signals never extend the visit or attempt deadlines. Gate orchestration uses `SCHED_IDLE`,
+while GPU workers use nice −5 with normal I/O priority and a logged nice-0 fallback.
 
 The input binding records the selected step 3 receipt's campaign-relative path and SHA-256;
 `--previous-attempt` selects that step 3 attempt. Resuming with a different attempt is not allowed.
-At launch, including a fully sealed resume, 4b hashes the superset and the mounted `apps/ninfer-serve`
-and checks both against the receipt alongside the immutable Docker image ID. Each visit uses that
-same image ID and checks the mounted file snapshots and ELF SHA-256 before serving and again before
-sealing. Each block records the SHA-256 of the exact input binding. The completion receipt is
+At launch, including a fully sealed resume, 4b verifies the superset and `apps/ninfer-serve`
+against the receipt alongside the immutable Docker image ID. Each visit uses that image and
+rechecks the pack's size and SHA-256 and the server SHA-256 before serving and before sealing.
+The pack stat key only caches a verified digest; relocation with identical bytes does not change
+the evidence. Each block records the SHA-256 of the exact input binding. The completion receipt is
 published only after all visits and binds the selected step 3 receipt and the input binding,
 whether the incident gate passes or not. The 4b `inputs.json` binding hashes `max_profile.py`,
 `max_leak.py`, `max_gpu.py`, `max_inputs.py`, `stage1.py`, `stage1_gpu.py`, `stage1_container.py`,
