@@ -19,7 +19,7 @@ import pytest
 import stage1
 from max_confirmation import check_bos, confirms_massive_activation
 from max_gpu import admission, sentinel_comparison
-from max_inputs import open_packed_snapshot
+from max_inputs import file_stamp, open_packed_snapshot
 from max_profile import predecessor, predecessor_verdict
 
 from tools.artifact.container import (
@@ -152,10 +152,10 @@ def test_c2_pack_seals_only_the_source_bf16_embedding(tmp_path, monkeypatch):
             None,
             [],
         )
-        max_pack.check_packed_embedding(base, freeze, verdict, source_bf16=False)
+        max_pack.check_packed_embedding(base, base_path, freeze, verdict, source_bf16=False)
         verdict.write_bytes(b"{}")
         with pytest.raises(RuntimeError, match="expected packed source BF16"):
-            max_pack.check_packed_embedding(base, freeze, verdict, source_bf16=True)
+            max_pack.check_packed_embedding(base, base_path, freeze, verdict, source_bf16=True)
     source_raw = source_words.tobytes()
     max_leak.write_seal(
         verdict,
@@ -166,9 +166,22 @@ def test_c2_pack_seals_only_the_source_bf16_embedding(tmp_path, monkeypatch):
             embedding=dict(
                 format="BF16", bytes=len(source_raw), sha256=hashlib.sha256(source_raw).hexdigest()
             ),
+            importance=dict(kind="sealed", imatrix_sha256="c" * 64),
+            artifact=file_stamp(output),
         ),
     )
+    sealed = json.loads(verdict.read_bytes())
     with Artifact.open(output) as candidate:
+        for receipt, message in (
+            (dict(sealed, importance=dict(kind="unsealed-experiment")), "unsealed experimental"),
+            (dict(sealed, artifact=[0, 0, 0, 0, 0]), "not the sealed one"),
+        ):
+            verdict.write_text(json.dumps(receipt))
+            with pytest.raises(RuntimeError, match=message):
+                max_pack.check_packed_embedding(
+                    candidate, output, freeze, verdict, source_bf16=True
+                )
+        verdict.write_text(json.dumps(sealed))
         assert bytes(candidate.payload(name)) == source_raw
         assert bytes(candidate.payload(other.name)) == other_bytes
         # The qualification bridge reads these same packed rows, not source or Q5_K rows.
@@ -179,22 +192,22 @@ def test_c2_pack_seals_only_the_source_bf16_embedding(tmp_path, monkeypatch):
         np.testing.assert_array_equal(
             actual.numpy().view("<u4"), source_words[ids].astype("<u4") << 16
         )
-        max_pack.check_packed_embedding(candidate, freeze, verdict, source_bf16=True)
+        max_pack.check_packed_embedding(candidate, output, freeze, verdict, source_bf16=True)
         with pytest.raises(RuntimeError, match="expected inherited Q5_K"):
-            max_pack.check_packed_embedding(candidate, freeze, verdict, source_bf16=False)
+            max_pack.check_packed_embedding(candidate, output, freeze, verdict, source_bf16=False)
         with pytest.raises(RuntimeError, match="differs from the pack seal"):
             altered = tmp_path / "altered"
             write_artifact(altered, identity, [(bf16, source_raw[::-1])])
             with Artifact.open(altered) as tampered:
-                max_pack.check_packed_embedding(tampered, freeze, verdict, source_bf16=True)
+                max_pack.check_packed_embedding(tampered, output, freeze, verdict, source_bf16=True)
         freeze.write_bytes(b"altered collection inputs")
         with pytest.raises(RuntimeError, match="differs from the pack seal"):
-            max_pack.check_packed_embedding(candidate, freeze, verdict, source_bf16=True)
+            max_pack.check_packed_embedding(candidate, output, freeze, verdict, source_bf16=True)
 
 
 @pytest.mark.parametrize("failure", [None, "worker", "file-fsync", "directory-fsync", "link"])
 def test_c2_step3_requires_launcher_acceptance_of_pack(tmp_path, monkeypatch, request, failure):
-    campaign = tmp_path / "runs" / max_profile.C2_CAMPAIGN
+    campaign = tmp_path / "runs" / max_profile.C3_CAMPAIGN
     pack, numerics = campaign / "step2", campaign / "step3"
     verdict = pack / "verdict"
     result = pack / max_profile.PACK_RESULT
@@ -242,6 +255,11 @@ def test_c2_step3_requires_launcher_acceptance_of_pack(tmp_path, monkeypatch, re
     )
 
     def run(*_args, **_kwargs):
+        (pack / "superset.ninfer").write_bytes(b"packed")
+        evidence.update(
+            importance=dict(kind="sealed", imatrix_sha256="c" * 64),
+            artifact=file_stamp(pack / "superset.ninfer"),
+        )
         max_leak.write_seal(result, evidence)
         with pytest.raises(RuntimeError, match="previous max-profile verdict is required"):
             predecessor(numerics, args)
@@ -259,7 +277,7 @@ def test_c2_step3_requires_launcher_acceptance_of_pack(tmp_path, monkeypatch, re
             "--execute-reviewed",
             "--keep",
             str(keep),
-            max_profile.C2_CAMPAIGN.removeprefix("max-"),
+            max_profile.C3_CAMPAIGN.removeprefix("max-"),
         ],
     )
     if failure:
@@ -277,6 +295,11 @@ def test_c2_step3_requires_launcher_acceptance_of_pack(tmp_path, monkeypatch, re
         assert max_profile.main() == 0
         assert json.loads(verdict.read_bytes()) == dict(evidence, status="PASS", supervised=True)
         assert predecessor(numerics, args)
+        # A replaced artifact is not the instance the pack seal binds.
+        (pack / "superset.ninfer").unlink()
+        (pack / "superset.ninfer").write_bytes(b"packed")
+        with pytest.raises(RuntimeError, match="not the instance its pack seal binds"):
+            predecessor(numerics, args)
     assert not result.exists()
 
 
@@ -905,9 +928,11 @@ def test_opus_exclusion_uses_bound_next_token_tags_and_flat_offsets(tmp_path, mo
 @pytest.mark.parametrize(
     "extra",
     [
-        [],
-        ["--unsealed-experiment", "--check-packed", "packed.ninfer"],
+        ["--weighted-importance", "w"],
+        ["--weighted-importance", "w", "--unsealed-experiment", "--check-packed", "p.ninfer"],
         [
+            "--weighted-importance",
+            "w",
             "--unsealed-experiment",
             "--adopted-collection",
             "collection.json",
@@ -916,24 +941,16 @@ def test_opus_exclusion_uses_bound_next_token_tags_and_flat_offsets(tmp_path, mo
             "--collection-native-keep",
             "native.json",
         ],
+        ["--collection-freeze", "freeze.json", "--collection-native-keep", "native.json"],
     ],
 )
-def test_sealed_packs_refuse_reweighted_importance(tmp_path, monkeypatch, extra):
+def test_sealed_packs_refuse_unsealed_importance(tmp_path, monkeypatch, extra):
     pytest.importorskip("conversion")
     import max_pack
 
-    argv = ["max_pack", "--keep", "k", "--work", str(tmp_path), "--weighted-importance", "w"]
-    monkeypatch.setattr(sys, "argv", [*argv, *extra])
+    monkeypatch.setattr(sys, "argv", ["max_pack", "--keep", "k", "--work", str(tmp_path), *extra])
     with pytest.raises(SystemExit):
         max_pack.main()
-
-
-def test_sealed_gates_refuse_an_unsealed_pack(tmp_path):
-    campaign = tmp_path / "max-c"
-    (campaign / "step2").mkdir(parents=True)
-    (campaign / "step2" / max_profile.UNSEALED_MARKER).write_text("weighted\n")
-    with pytest.raises(RuntimeError, match="unsealed experimental importance"):
-        predecessor(campaign / "step3", Namespace(step=3, previous_attempt=None))
 
 
 def _turn_weight_case(tmp_path, monkeypatch):
@@ -1031,4 +1048,15 @@ def test_turn_weighting_requires_the_sealed_run_and_donor_inputs(tmp_path, monke
     seal()
     (run / "worker/partitions.receipt.json").write_text("{}")
     with pytest.raises(ValueError, match="watchdog seal"):
+        tw.reweight(donor, run, 289, tmp_path / "w1")
+
+
+def test_turn_weighting_refuses_symlinks_beneath_private_runs(tmp_path, monkeypatch):
+    tw, donor, run, seal, _ = _turn_weight_case(tmp_path, monkeypatch)
+    seal()
+    outside = tmp_path.parent / f"{tmp_path.name}-outside.json"
+    outside.write_bytes((run / "watchdog/watchdog.json").read_bytes())
+    (run / "watchdog/watchdog.json").unlink()
+    (run / "watchdog/watchdog.json").symlink_to(outside)
+    with pytest.raises(ValueError, match="may not be symlinks"):
         tw.reweight(donor, run, 289, tmp_path / "w1")

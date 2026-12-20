@@ -5,6 +5,11 @@ import os
 from contextlib import contextmanager
 
 PACK_RESULT = "pack-result.json"
+# Pack receipt importance kind of a sealed campaign; every other kind is an experiment.
+SEALED_IMPORTANCE = "sealed"
+# The c2 pack seal predates the importance and artifact-instance fields; c2 is never repacked,
+# so its sealed record is checked in its original form.
+UNBOUND_PACK_SEAL_CAMPAIGN = "max-max-1214-protected-02"
 
 
 def stamp(info):

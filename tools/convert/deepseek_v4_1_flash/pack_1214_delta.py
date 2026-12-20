@@ -50,8 +50,6 @@ from .profiles import (
 from .source_copy import VerifiedSource
 
 EMBEDDING_NAME = "text/token_embedding"
-# Written beside an artifact packed with unsealed importance; sealed launchers refuse it.
-UNSEALED_MARKER = "UNSEALED-EXPERIMENT"
 SOURCE_EMBEDDING = "embed.weight"
 BF16_EMBEDDING = TensorSpec(EMBEDDING_NAME, (VOCAB, HIDDEN), "BF16", CONTIGUOUS)
 
@@ -304,7 +302,7 @@ def pack(args):
             native_path.write_bytes(args.native_keep.read_bytes())
         overlay = read_native_keep(native_path)
         collected = keep
-        if args.adopted_collection is None:
+        if args.collection_freeze is None:
             counted_rows = audited_row_count(args, keep, imatrix, native_path=native_path)
         else:
             # The sealed collection belongs to another frozen campaign. Verify it against that
@@ -318,7 +316,9 @@ def pack(args):
             adopted = json.loads(frozen.read_bytes())
             collected = adopted["ordered_keep"]
             check_adoption(
-                json.loads(args.adopted_collection.read_bytes()),
+                json.loads(args.adopted_collection.read_bytes())
+                if args.adopted_collection
+                else None,
                 frozen,
                 collected_native,
                 imatrix,
@@ -356,7 +356,7 @@ def pack(args):
         torch.set_num_threads(args.threads)
         # The audit binds the canonical checkpoint; payload bytes may come from a verified copy.
         native = (
-            VerifiedSource(args.payload_source_receipt, args.source)
+            VerifiedSource(args.payload_source_receipt, args.source, work / "source")
             if args.payload_source_receipt
             else Source(args.source)
         )
@@ -369,10 +369,6 @@ def pack(args):
                 check_decomp_selection(assembled, keep, overlay, args.hot_mirror_min_bytes)
         if args.payload_source_receipt:
             native.close()  # Every copy file must still be the hashed instance.
-        if args.weighted_importance is not None:
-            args.out.with_name(UNSEALED_MARKER).write_text(
-                f"weighted importance: {args.weighted_importance}\n"
-            )
         os.link(output, args.out)  # Atomic create-only publication, on the same filesystem.
 
 
@@ -405,17 +401,18 @@ def file_sha256(path):
 
 
 def check_adoption(record, donor_freeze, donor_native, imatrix, recipient, keep, native, floor):
-    """Pin the adopted donor snapshots and the recipient selection to the step 1 record.
+    """Check an adopted collection against the recipient selection, pinned when sealed.
 
-    Step 1 sealed the donor's freeze, overlay and imatrix digests together with the recipient
-    freeze. The private snapshots audited and packed here must carry exactly those bytes, the
-    packed keep, overlay and Hot floor must be the recipient freeze's, and every recipient IQ
-    record must be an IQ record of the donor, so each has its own collected importance row.
+    A sealed campaign's step 1 record (`record`) binds the donor's freeze, overlay and imatrix
+    digests together with the recipient freeze; the private snapshots audited and packed here
+    must carry exactly those bytes. An unsealed experiment has no record. Either way, the packed
+    keep, overlay and Hot floor must be the recipient freeze's, and every recipient IQ record
+    must be an IQ record of the donor, so each has its own collected importance row.
     """
     frozen = json.loads(recipient.read_bytes())
     donor = json.loads(donor_freeze.read_bytes())
     donor_overlay = read_native_keep(donor_native)
-    if (
+    if record is not None and (
         file_sha256(donor_freeze) != record["freeze_sha256"]
         or file_sha256(donor_native) != record["native_sha256"]
         or file_sha256(imatrix) != record["imatrix_sha256"]
@@ -589,7 +586,7 @@ def main():
     parser.add_argument(
         "--unsealed-experiment",
         action="store_true",
-        help=f"required with --weighted-importance; marks the output with {UNSEALED_MARKER}",
+        help="required with --weighted-importance or an adoption without a step 1 record",
     )
     parser.add_argument(
         "--adopted-collection",
@@ -629,11 +626,22 @@ def main():
         parser.error(
             "decomp requires --freeze, --native-keep and a nonnegative --hot-mirror-min-bytes"
         )
-    adoption = (args.adopted_collection, args.collection_freeze, args.collection_native_keep)
-    if any(v is None for v in adoption) and any(v is not None for v in adoption):
-        parser.error("an adopted collection needs its record, freeze and native overlay")
-    if (args.weighted_importance is None) != (not args.unsealed_experiment):
-        parser.error("reweighted importance is an unsealed experiment and requires its flag")
+    if (args.collection_freeze is None) != (args.collection_native_keep is None):
+        parser.error("an adopted collection needs its freeze and native overlay")
+    if args.adopted_collection is not None and args.collection_freeze is None:
+        parser.error("an adoption record needs the adopted freeze and native overlay")
+    # Sealed campaigns pin adoption with a step 1 record and never reweight; an adoption
+    # without a record, or any reweighting, is an unsealed experiment and must say so.
+    unsealed = args.weighted_importance is not None or (
+        args.collection_freeze is not None and args.adopted_collection is None
+    )
+    if unsealed != args.unsealed_experiment or (
+        args.weighted_importance is not None and args.adopted_collection is not None
+    ):
+        parser.error(
+            "reweighted importance or unrecorded adoption is an unsealed experiment, "
+            "never a sealed campaign"
+        )
     pack(args)
 
 

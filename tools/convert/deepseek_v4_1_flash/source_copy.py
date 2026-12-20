@@ -21,13 +21,15 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import mmap
 import os
 import struct
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from gguf.utility import SafetensorsLocal
+import numpy as np
+from gguf.utility import LocalTensor, LocalTensorRange
 
 from .pack_1214 import Source
 
@@ -156,37 +158,104 @@ def check_identities(receipt):
                 raise ValueError(f"{root / name}: file differs from the hashed instance")
 
 
-class VerifiedSource(Source):
-    """`Source` over a receipt-proven copy; every shard open is stat-bracketed and header-checked."""
+class MappedTensor(LocalTensor):
+    """A safetensors tensor read from a mapping of a receipt-checked descriptor."""
 
-    def __init__(self, receipt_path, canonical):
+    def __init__(self, local, mapping):
+        super().__init__(local.dtype, local.shape, local.data_range)
+        self.mapping = mapping
+
+    def mmap_bytes(self):
+        # Same contract as LocalTensor.mmap_bytes: a private copy-on-write byte view.
+        return np.frombuffer(self.mapping, np.uint8, self.data_range.size, self.data_range.offset)
+
+
+class VerifiedSource(Source):
+    """`Source` over a receipt-proven copy, read only through descriptors checked against it.
+
+    Every non-shard file (index, config, tokenizer, templates) is read once through a
+    stat-bracketed descriptor, hashed against the receipt and written to the private `snapshot`
+    directory, which becomes `directory` for every path-based reader such as the llama.cpp
+    metadata loader. Each shard is opened once; the descriptor's identity must equal the receipt's,
+    its header is parsed and hashed from a copy-on-write mapping of that descriptor, and every
+    tensor reads the same mapping. A later replacement of a pathname therefore cannot change the
+    bytes read. `close` rechecks every held descriptor and both trees' pathname identities.
+    """
+
+    def __init__(self, receipt_path, canonical, snapshot):
         self.receipt = load_receipt(receipt_path, canonical)
         check_identities(self.receipt)
-        self.directory = Path(self.receipt["copy"])
-        raw = (self.directory / INDEX).read_bytes()
-        if hashlib.sha256(raw).hexdigest() != self.receipt["files"][INDEX]["sha256"]:
-            raise ValueError("copy shard index differs from the receipt")
-        self.index = json.loads(raw)["weight_map"]
+        self.copy = Path(self.receipt["copy"])
+        snapshot.mkdir(mode=0o700)
+        for name, entry in self.receipt["files"].items():
+            if name.endswith(".safetensors"):
+                continue
+            target = snapshot / name
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            target.write_bytes(self._read(name, entry))
+        self.directory = snapshot
+        self.index = json.loads((snapshot / INDEX).read_bytes())["weight_map"]
         self.headers = {}
+        self.descriptors = {}
 
-    def descriptor(self, name):
-        path = self.directory / self.index[name]
-        if path not in self.headers:
-            entry = self.receipt["files"][self.index[name]]
-            self._check(path, entry)
-            local = SafetensorsLocal(path)
-            self._check(path, entry)
-            if hashlib.sha256(header(path)).hexdigest() != entry["header_sha256"]:
-                raise ValueError(f"{path}: safetensors header differs from the receipt")
-            self.headers[path] = local.tensors
-        return self.headers[path][name]
+    def _read(self, name, entry):
+        fd = self._open(name, entry)
+        try:
+            data = bytearray()
+            while chunk := os.read(fd, 16 << 20):
+                data += chunk
+            self._fstat(fd, name, entry)
+        finally:
+            os.close(fd)
+        if hashlib.sha256(data).hexdigest() != entry["sha256"]:
+            raise ValueError(f"{name}: copy bytes differ from the receipt")
+        return bytes(data)
+
+    def _open(self, name, entry):
+        fd = os.open(self.copy / name, os.O_RDONLY | os.O_NOFOLLOW)
+        self._fstat(fd, name, entry)
+        return fd
 
     @staticmethod
-    def _check(path, entry):
-        if identity(os.stat(path)) != entry["copy_stat"]:
-            raise ValueError(f"{path}: copy shard differs from the hashed instance")
+    def _fstat(fd, name, entry):
+        if identity(os.fstat(fd)) != entry["copy_stat"]:
+            raise ValueError(f"{name}: copy file differs from the hashed instance")
+
+    def descriptor(self, name):
+        shard = self.index[name]
+        if shard not in self.headers:
+            entry = self.receipt["files"][shard]
+            fd = self._open(shard, entry)
+            self.descriptors[shard] = fd
+            mapping = mmap.mmap(fd, 0, access=mmap.ACCESS_COPY)
+            (length,) = struct.unpack_from("<Q", mapping, 0)
+            raw = mapping[8 : 8 + length]
+            if hashlib.sha256(raw).hexdigest() != entry["header_sha256"]:
+                raise ValueError(f"{shard}: safetensors header differs from the receipt")
+            self.headers[shard] = {
+                key: MappedTensor(
+                    LocalTensor(
+                        meta["dtype"],
+                        tuple(meta["shape"]),
+                        LocalTensorRange(
+                            self.copy / shard,
+                            8 + length + meta["data_offsets"][0],
+                            meta["data_offsets"][1] - meta["data_offsets"][0],
+                        ),
+                    ),
+                    mapping,
+                )
+                for key, meta in json.loads(raw).items()
+                if key != "__metadata__"
+            }
+        return self.headers[shard][name]
 
     def close(self):
+        """Recheck every mapped descriptor and both trees; the mappings stay valid for views."""
+        for shard, fd in self.descriptors.items():
+            self._fstat(fd, shard, self.receipt["files"][shard])
+            os.close(fd)
+        self.descriptors = {}
         check_identities(self.receipt)
 
 

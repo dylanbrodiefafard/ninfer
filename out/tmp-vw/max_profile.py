@@ -14,7 +14,13 @@ from tempfile import TemporaryDirectory
 
 import max_leak as leak
 from max_confirmation import selection_verdict
-from max_inputs import PACK_RESULT, artifact_identity, file_stamp
+from max_inputs import (
+    PACK_RESULT,
+    SEALED_IMPORTANCE,
+    UNBOUND_PACK_SEAL_CAMPAIGN,
+    artifact_identity,
+    file_stamp,
+)
 from stage1 import (
     ENGRAM,
     GIB,
@@ -61,8 +67,6 @@ COLLECTOR = "calibrate_1214_max.py"
 FROZEN_FILES = ("proposal.json", "protected.json", "keep.json", "native.json", "freeze.json")
 # Step 1 record of a campaign that adopts another campaign's sealed collection.
 ADOPTED_COLLECTION = "collection.json"
-# pack_1214_delta.UNSEALED_MARKER; this launcher runs where that module does not import.
-UNSEALED_MARKER = "UNSEALED-EXPERIMENT"
 PACK_VERDICT_RECORD = "verdict.pack-record"
 VERDICT_RECORD = "verdict.record"
 
@@ -290,21 +294,29 @@ def read_published_verdict(verdict, *, record_name=VERDICT_RECORD):
 
 
 def require_published_pack(verdict):
+    """Admit only a supervised pack of sealed importance, still the instance it sealed."""
     receipt = pass_receipt(read_published_verdict(verdict, record_name=PACK_VERDICT_RECORD))
     require(receipt.get("supervised") is True, "pack PASS was not supervised")
+    if verdict.parent.parent.name == UNBOUND_PACK_SEAL_CAMPAIGN:
+        return
+    require(
+        receipt.get("importance", {}).get("kind") == SEALED_IMPORTANCE,
+        "the packed artifact used unsealed experimental importance",
+    )
+    require(
+        receipt.get("artifact") == file_stamp(verdict.with_name("superset.ninfer")),
+        "packed artifact is not the instance its pack seal binds",
+    )
 
 
 def predecessor(work, args):
     if args.step == 0:
         return False
-    # Reweighted importance is an unsealed experiment; no sealed gate may admit its pack.
-    require(
-        not (work.parent / "step2" / UNSEALED_MARKER).exists(),
-        "the packed artifact used unsealed experimental importance",
-    )
     previous = predecessor_verdict(work, args)
     if previous.is_file():
         if args.step >= 4:
+            # A BF16 campaign's sealed pack must still be the artifact every later step reads.
+            qualification_bf16(work)
             numerics_receipt(work, args)
         elif args.step == 3:
             if not qualification_bf16(work):
@@ -807,7 +819,11 @@ def execute(args, work):
             if source_bf16_embedding(work):
                 result_path = work / PACK_RESULT
                 result = load(result_path)
-                require(result.keys() == {"freeze_sha256", "embedding"}, "invalid pack result")
+                require(
+                    result.keys() == {"freeze_sha256", "embedding", "importance", "artifact"}
+                    and result["importance"]["kind"] == SEALED_IMPORTANCE,
+                    "invalid pack result",
+                )
                 result_path.unlink()
                 publish_verdict(
                     work,

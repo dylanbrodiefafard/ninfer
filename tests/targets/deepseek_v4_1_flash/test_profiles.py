@@ -267,6 +267,7 @@ def test_delta_pack_publishes_only_a_closed_valid_artifact(tmp_path, monkeypatch
         payload_source_receipt=None,
         collection=tmp_path / "collection",
         adopted_collection=None,
+        collection_freeze=None,
         weighted_importance=None,
         threads=1,
         source_bf16_embedding=False,
@@ -599,16 +600,47 @@ def test_verified_source_rejects_unproven_or_changed_copies(tmp_path):
     path = tmp_path / "receipt.json"
     path.write_text(json.dumps(receipt))
     with pytest.raises(ValueError, match="does not prove identity"):
-        source_copy.VerifiedSource(path, canonical)
+        source_copy.VerifiedSource(path, canonical, tmp_path / "unproven")
     for entry in receipt["files"].values():
         entry["etag_match"] = True
     receipt["identical"] = True
     path.write_text(json.dumps(receipt))
-    source = source_copy.VerifiedSource(path, canonical)
-    assert source.descriptor("t").shape == [4] or tuple(source.descriptor("t").shape) == (4,)
-    source.close()
+    snapshots = iter(tmp_path / f"snapshot-{n}" for n in range(8))
+    source = source_copy.VerifiedSource(path, canonical, next(snapshots))
+    assert source.directory != copy and (source.directory / source_copy.INDEX).is_file()
+    assert bytes(source.raw("t").reshape(-1)) == b"abcd"
     with pytest.raises(ValueError, match="does not prove identity"):
-        source_copy.VerifiedSource(path, copy)
-    (copy / "model-1.safetensors").write_bytes((copy / "model-1.safetensors").read_bytes())
+        source_copy.VerifiedSource(path, copy, next(snapshots))
+    # A tensor reads the checked descriptor's mapping, not a later pathname lookup, and the
+    # replaced pathname fails the closing check.
+    shard = copy / "model-1.safetensors"
+    displaced = tmp_path / "displaced"
+    shard.rename(displaced)
+    shard.write_bytes(displaced.read_bytes().replace(b"abcd", b"wxyz"))
+    assert bytes(source.raw("t").reshape(-1)) == b"abcd"
     with pytest.raises(ValueError, match="differs from the hashed instance"):
-        source_copy.VerifiedSource(path, canonical)
+        source.close()
+    with pytest.raises(ValueError, match="differs from the hashed instance"):
+        source_copy.VerifiedSource(path, canonical, next(snapshots))
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--weighted-importance", "w", "--unsealed-experiment", "--adopted-collection", "r"],
+        ["--weighted-importance", "w"],
+        [],
+    ],
+)
+def test_converter_refuses_sealed_reweighting_and_unflagged_experiments(monkeypatch, extra):
+    pytest.importorskip("conversion")
+    import sys
+
+    from tools.convert.deepseek_v4_1_flash import pack_1214_delta as delta
+
+    common = ["--collection-freeze", "f", "--collection-native-keep", "n"]
+    argv = ["pack_1214_delta", "--profile", "decomp", "--freeze", "z", "--native-keep", "n"]
+    monkeypatch.setattr(sys, "argv", [*argv, "--hot-mirror-min-bytes", "0", *common, *extra])
+    monkeypatch.setattr(delta, "pack", lambda _: pytest.fail("refused arguments reached pack"))
+    with pytest.raises(SystemExit):
+        delta.main()

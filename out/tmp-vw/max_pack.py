@@ -6,11 +6,13 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
 from max_confirmation import digest
-from max_inputs import PACK_RESULT
+from max_inputs import PACK_RESULT, SEALED_IMPORTANCE, UNBOUND_PACK_SEAL_CAMPAIGN, file_stamp
 from max_leak import write_seal
 from stage1 import BASE, GIB, MANIFEST, SOURCE, V4, require
 
@@ -22,7 +24,6 @@ from tools.convert.deepseek_v4_1_flash.pack_1214_delta import (
     IMATRIX,
     LLAMA,
     PIN,
-    UNSEALED_MARKER,
     Source,
     audited_row_count,
     base_specs,
@@ -240,19 +241,26 @@ def embedding_binding(artifact):
         return dict(format=obj.format, bytes=obj.bytes, sha256=hashlib.sha256(payload).hexdigest())
 
 
-def check_packed_embedding(artifact, freeze, verdict, *, source_bf16):
+def check_packed_embedding(artifact, path, freeze, verdict, *, source_bf16):
+    """Check the pack seal: sealed importance, this artifact instance and its BF16 embedding."""
     if source_bf16:
         receipt = json.loads(verdict.read_bytes())
-        require(
-            receipt
-            == dict(
-                status="PASS",
-                supervised=True,
-                freeze_sha256=digest(freeze),
-                embedding=embedding_binding(artifact),
-            ),
-            "packed BF16 embedding differs from the pack seal",
+        sealed = dict(
+            status="PASS",
+            supervised=True,
+            freeze_sha256=digest(freeze),
+            embedding=embedding_binding(artifact),
         )
+        if verdict.parent.parent.name != UNBOUND_PACK_SEAL_CAMPAIGN:
+            require(
+                receipt.get("importance", {}).get("kind") == SEALED_IMPORTANCE,
+                "the packed artifact used unsealed experimental importance",
+            )
+            require(
+                receipt.get("artifact") == file_stamp(path), "packed artifact is not the sealed one"
+            )
+            sealed.update(importance=receipt["importance"], artifact=receipt["artifact"])
+        require(receipt == sealed, "packed BF16 embedding differs from the pack seal")
     else:
         require(
             object_spec(artifact.find(EMBEDDING_NAME)) == Q5K_EMBEDDING,
@@ -290,13 +298,22 @@ def main():
         (args.collection_freeze is None) != (args.collection_native_keep is None)
         or (args.check_collection and not (args.collection_freeze and args.freeze))
         or (args.adopted_collection and not args.collection_freeze)
-        or (args.collection_freeze and not (args.check_collection or args.adopted_collection))
     ):
         parser.error("an adopted collection needs its freeze, its overlay and this freeze")
-    if (args.weighted_importance is None) != (not args.unsealed_experiment) or (
-        args.weighted_importance and (args.adopted_collection or args.check_packed)
+    # Same rule as pack_1214_delta: reweighting, or adoption without a step 1 record when
+    # packing, is an unsealed experiment, and sealed checks never accept one.
+    unsealed = args.weighted_importance is not None or bool(
+        args.collection_freeze
+        and not (args.adopted_collection or args.check_collection or args.check_packed)
+    )
+    if unsealed != args.unsealed_experiment or (
+        args.unsealed_experiment
+        and (args.adopted_collection or args.check_collection or args.check_packed)
     ):
-        parser.error("reweighted importance is an unsealed experiment, never a sealed campaign")
+        parser.error(
+            "reweighted importance or unrecorded adoption is an unsealed experiment, "
+            "never a sealed campaign"
+        )
     if args.selector_report:
         fit_keep(args)
         return
@@ -314,10 +331,6 @@ def main():
         if args.check_collection:
             return
     if args.check_packed:
-        require(
-            not args.check_packed.with_name(UNSEALED_MARKER).exists(),
-            "the packed artifact used unsealed experimental importance",
-        )
         args.profile, args.source, args.manifest = DECOMP.name, SOURCE, MANIFEST
         if not args.collection_freeze:
             audited_row_count(args, keep, args.collection / IMATRIX, native_path=args.native_keep)
@@ -327,6 +340,7 @@ def main():
             )
             check_packed_embedding(
                 artifact,
+                args.check_packed,
                 args.freeze,
                 args.check_packed.with_name("verdict"),
                 source_bf16=args.source_bf16_embedding,
@@ -341,13 +355,20 @@ def main():
         source_bf16=args.source_bf16_embedding,
     )
 
+    @contextmanager
     def payload_source():
-        if args.payload_source_receipt:
-            return VerifiedSource(args.payload_source_receipt, SOURCE)
-        return Source(SOURCE)
+        """Yield the payload reader; a verified copy is read through a private snapshot."""
+        if not args.payload_source_receipt:
+            yield Source(SOURCE)
+            return
+        with tempfile.TemporaryDirectory(dir=args.work) as snapshot:
+            reader = VerifiedSource(args.payload_source_receipt, SOURCE, Path(snapshot) / "source")
+            yield reader
+            reader.close()
 
     if args.source_bf16_embedding:
-        source_embedding_descriptor(payload_source())
+        with payload_source() as reader:
+            source_embedding_descriptor(reader)
     print(
         json.dumps(
             {
@@ -402,20 +423,20 @@ def main():
                 else []
             ),
             *(
-                ["--weighted-importance", args.weighted_importance, "--unsealed-experiment"]
+                ["--weighted-importance", args.weighted_importance]
                 if args.weighted_importance
                 else []
             ),
+            *(["--unsealed-experiment"] if args.unsealed_experiment else []),
+            *(["--adopted-collection", args.adopted_collection] if args.adopted_collection else []),
             *(
                 [
-                    "--adopted-collection",
-                    args.adopted_collection,
                     "--collection-freeze",
                     args.collection_freeze,
                     "--collection-native-keep",
                     args.collection_native_keep,
                 ]
-                if args.adopted_collection
+                if args.collection_freeze
                 else []
             ),
             *(
@@ -450,22 +471,33 @@ def main():
                     (args.work / "heartbeat").touch()
         if args.source_bf16_embedding:
             embedding = embedding_binding(candidate)
-            reader = payload_source()
-            desc = source_embedding_descriptor(reader)
-            require(
-                embedding["sha256"] == hashlib.sha256(desc.mmap_bytes()).hexdigest(),
-                "packed embedding differs from source BF16 bytes",
-            )
-            if args.payload_source_receipt:
-                reader.close()
+            with payload_source() as reader:
+                desc = source_embedding_descriptor(reader)
+                require(
+                    embedding["sha256"] == hashlib.sha256(desc.mmap_bytes()).hexdigest(),
+                    "packed embedding differs from source BF16 bytes",
+                )
     print(f"{inherited} retained payloads exact; {extras} added routed bytes", flush=True)
     if args.source_bf16_embedding:
         require(args.freeze.read_bytes() == freeze_bytes, "collection freeze changed during pack")
+        if args.weighted_importance:
+            weighted = json.loads(
+                (args.weighted_importance / "turn-weighted.receipt.json").read_bytes()
+            )
+            imatrix_sha256 = weighted["imatrix_sha256"]
+        else:
+            imatrix_sha256 = digest(args.collection / IMATRIX)
+        importance = dict(
+            kind="unsealed-experiment" if args.unsealed_experiment else SEALED_IMPORTANCE,
+            imatrix_sha256=imatrix_sha256,
+        )
         write_seal(
             args.work / PACK_RESULT,
             dict(
                 freeze_sha256=hashlib.sha256(freeze_bytes).hexdigest(),
                 embedding=embedding,
+                importance=importance,
+                artifact=file_stamp(output),
             ),
         )
 

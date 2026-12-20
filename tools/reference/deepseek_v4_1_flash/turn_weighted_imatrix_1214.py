@@ -21,10 +21,12 @@ Every input and output lies under the private root.
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import gguf
 import numpy as np
+from calibrate_1214_max_partitions import private_tree
 from extras_audit_1214 import IMATRIX, MAX_RECIPE, PRIVATE_ROOT, WORKER_RECEIPT, verify_collection
 from max_audit_1214 import CONSUMER, TURN_ROWS, TURN_WEIGHT
 from tools.reference.deepseek_v4_1_flash.measure_stats import write_imatrix
@@ -86,10 +88,10 @@ def reweight(collection, partitions_run, weight, out):
     from tools.reference.deepseek_v4_1_flash import manifest_audit_1214 as gate
 
     root = PRIVATE_ROOT.resolve(strict=True)
-    collection, partitions_run = (
-        gate.private_path(root, path).resolve(strict=True) for path in (collection, partitions_run)
-    )
+    collection, partitions_run = (private_tree(root, p) for p in (collection, partitions_run))
     out = gate.private_path(root, out)
+    if os.path.realpath(out.parent) != str(out.parent):
+        raise ValueError("the reweighted output must be a real path under the private root")
     sealed_path = collection / IMATRIX
     sealed_sha = digest(sealed_path)
     receipt, archive_path = sealed_partitions(root, collection, partitions_run)

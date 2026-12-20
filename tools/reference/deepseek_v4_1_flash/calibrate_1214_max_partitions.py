@@ -54,6 +54,27 @@ SEAL = "partitions.seal.json"
 WATCHDOG = "watchdog/watchdog.json"
 
 
+def private_tree(root, path):
+    """Return `path` if it and everything beneath it are real, non-symlink private entries.
+
+    Fixed child names (seals, receipts, archives) are opened beneath a checked run directory,
+    so a symlink anywhere below it could redirect a read outside the private root.
+    """
+    path = Path(os.path.abspath(path))
+    if (
+        not path.is_relative_to(root)
+        or path == root
+        or os.path.realpath(path) != str(path)
+        or path.is_symlink()
+    ):
+        raise ValueError(f"{path}: private inputs must be real paths under the private root")
+    for directory, names, files in os.walk(path):
+        for name in (*names, *files):
+            if os.path.islink(os.path.join(directory, name)):
+                raise ValueError(f"{directory}/{name}: private inputs may not be symlinks")
+    return path
+
+
 def digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -61,9 +82,8 @@ def digest(path):
 
 def donor_binding(root, args, keep, inputs):
     """Verify the donor's seal and that it collected exactly this replay's bound inputs."""
-    from tools.reference.deepseek_v4_1_flash import manifest_audit_1214 as gate
 
-    donor = gate.private_path(root, args.donor).resolve(strict=True)
+    donor = private_tree(root, args.donor)
     verify_collection(
         root,
         args.audit_receipt,
@@ -163,10 +183,8 @@ def main():
     args = parser.parse_args()
     root = PRIVATE_ROOT.resolve(strict=True)
     if args.seal_only:
-        from tools.reference.deepseek_v4_1_flash import manifest_audit_1214 as gate
-
         # The launcher passes the run directory; the worker wrote into its `worker` child.
-        seal(gate.private_path(root, args.out).resolve(strict=True))
+        seal(private_tree(root, args.out))
         return
     if not all(
         (
@@ -225,6 +243,7 @@ def main():
         device = base.gated_device()
         from tools.reference.deepseek_v4_1_flash import manifest_audit_1214 as gate
 
+        private_tree(root, args.out.parent)
         gate.private_path(root, args.out).mkdir(mode=0o700)
         token_map, _ = build_compressed_token_map(args.source / "tokenizer.json")
         constants = derive_constants(np.asarray(token_map, dtype=np.int64))
