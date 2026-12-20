@@ -1,0 +1,178 @@
+"""Byte-level tests of mixed decomp assembly from legacy compacted planes."""
+
+import hashlib
+
+import numpy as np
+import pytest
+
+from tools.artifact.container import Artifact, ArtifactIdentity, ArtifactWriter, TensorSpec
+from tools.convert.deepseek_v4_1_flash import mixed_decomp as mix
+from tools.convert.deepseek_v4_1_flash import profiles as p
+
+
+def test_sparse_map(tmp_path):
+    path = tmp_path / "pairs.json"
+    path.write_text(
+        '{"0:4":{"gate_up":"iq1_m","down":"iq2_xs"},'
+        '"1:5":"native","2:6":"inherited","3:7":"dropped"}'
+    )
+    assert mix.read_pair_map(path) == {
+        (0, 4): ("iq1_m", "iq2_xs"),
+        (1, 5): p.NATIVE_PAIR,
+        (2, 6): "inherited",
+        (3, 7): "dropped",
+    }
+    for text in (
+        '{"0:4":"native","0:4":"dropped"}',
+        '{"00:4":"native"}',
+        '{"40:4":"native"}',
+        '{"0:384":"native"}',
+        '{"0:4":{"gate_up":"mxfp4","down":"iq2_xs"}}',
+    ):
+        path.write_text(text)
+        with pytest.raises(ValueError):
+            mix.read_pair_map(path)
+
+
+def _payload(layer, source, part, codec):
+    byte = (layer + 3 * source + list(p.PLANE_FORMAT).index(codec) * 41 + len(part)) % 251
+    return bytes([byte]) * mix.plane_bytes(codec, part)
+
+
+def _router(layer, source, part):
+    width = p.HIDDEN if part == "gate" else 1
+    dtype = "<u2" if part == "gate" else "<u4"
+    return np.full(width, 1 + layer + source, dtype=dtype).tobytes()
+
+
+def _routers(layer, ids):
+    return [b"".join(_router(layer, source, part) for source in ids) for part in ("gate", "bias")]
+
+
+def _write_w0(path, core, orphan=False):
+    floor = TensorSpec(p.DECOMP_MIRROR_FLOOR, (2,), "I32", p.CONTIGUOUS)
+    tensors = [(floor, (600).to_bytes(8, "little"))]
+    for layer, extras in enumerate(([192, 193], list(range(192, 226)))):
+        prefix = p.layer_prefix(layer)
+        core_router = (
+            TensorSpec(prefix + "router/gate", (192, p.HIDDEN), "BF16", p.CONTIGUOUS),
+            TensorSpec(prefix + "router/bias", (192,), "FP32", p.CONTIGUOUS),
+        )
+        tensors.extend(zip(core_router, _routers(layer, core), strict=True))
+        native = [192] if layer == 0 else []
+        ids = core + extras
+        specs = p.profile_specs(layer, p.DECOMP, len(ids), len(native), len(native))
+        _, rows = p.directory_rows(core, ids)
+        tensors.extend(
+            zip(specs[:2], (np.asarray(extras, dtype="<i4").tobytes(), rows.tobytes()), strict=True)
+        )
+        for spec, data in zip(specs[2:4], _routers(layer, ids), strict=True):
+            tensors.append((spec, data.ljust(len(data) * spec.shape[0] // len(ids), b"\0")))
+        for part, spec, codec in zip(
+            ("gate_up", "down"), specs[4:6], p.default_pair(layer), strict=True
+        ):
+            tensors.append(
+                (spec, b"".join(_payload(layer, s, part, codec) for s in extras if s not in native))
+            )
+        if native:
+            tensors.append((specs[6], np.asarray(native, dtype="<i4").tobytes()))
+            for part, spec in zip(("gate_up", "down"), specs[7:], strict=True):
+                tensors.append((spec, _payload(layer, native[0], part, "mxfp4")))
+    opaque = TensorSpec("dspark/test", (1,), "I32", p.CONTIGUOUS)
+    tensors.append((opaque, b"test"))
+    if orphan:
+        spec = TensorSpec(
+            p.bucket_prefix(0, p.NATIVE_PAIR) + "source_ids", (1,), "I32", p.CONTIGUOUS
+        )
+        tensors.append((spec, b"\xc0\0\0\0"))
+    with ArtifactWriter(
+        path, ArtifactIdentity("deepseek", "test"), [s for s, _ in tensors]
+    ) as writer:
+        for spec, data in tensors:
+            writer.write(spec.name, data)
+
+
+def test_mixed_pack_projects_independently_and_preserves_compacted_source_bytes(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(p, "HIDDEN", 256)
+    monkeypatch.setattr(p, "INTERMEDIATE", 256)
+    core = list(range(192))
+    monkeypatch.setattr(p, "core_keep", lambda _: [core] * 2)
+    w0 = tmp_path / "w0.ninfer"
+    _write_w0(w0, core)
+    calls = []
+
+    def supply(layer, source, part, codec):
+        calls.append((layer, source, part, codec))
+        return _payload(layer, source, part, codec), {"fixture": "encoder"}
+
+    def pack(base, output, changes, ceiling_bytes=2**30):
+        with Artifact.open(base) as artifact:
+            return mix.assemble_mixed_decomp(
+                artifact,
+                output,
+                changes,
+                protected={(0, 192)},
+                ceiling_bytes=ceiling_bytes,
+                restore_router=_router,
+                supply_plane=supply,
+                audited_inputs={"w0": "fixture"},
+            )
+
+    mixed = tmp_path / "mixed.ninfer"
+    gate, down = p.default_pair(0)
+    new_gate = next(codec for codec in p.IQ_SLUGS if codec != gate)
+    new_down = next(codec for codec in reversed(p.IQ_SLUGS) if codec != down)
+    receipt = pack(
+        w0, mixed, {(0, 193): (gate, new_down), (0, 194): (new_gate, down), (1, 192): "dropped"}
+    )
+    assert sorted(calls) == sorted(
+        [
+            (0, 193, "down", new_down),
+            (0, 194, "gate_up", new_gate),
+            (0, 194, "down", down),
+        ]
+    )
+    with Artifact.open(mixed) as result:
+        p.validate_profile_directory(result)
+        with result.payload("dspark/test") as untouched:
+            assert bytes(untouched) == b"test"
+        for part, codec in (("gate_up", gate), ("down", new_down)):
+            name = p.bucket_prefix(0, (gate, new_down)) + part
+            with result.payload(name) as payload:
+                assert bytes(payload) == _payload(0, 193, part, codec)
+            rec = receipt["layers"][0]["records"]["193"][part]
+            assert rec["sha256"] == hashlib.sha256(_payload(0, 193, part, codec)).hexdigest()
+        assert receipt["layers"][0]["records"]["193"]["gate_up"]["provenance"]["w0_slot"] == 0
+        with result.payload(p.layer_prefix(0) + "router/decomp/gate") as router:
+            assert router[194 * 512 : 195 * 512] == _router(0, 194, "gate")
+        with result.payload(p.layer_prefix(1) + "router/decomp/rows") as router:
+            assert np.frombuffer(router, "<i4")[3 * 192] == 193
+        marker = result.find(p.DECOMP_CODEC_VERSION.name)
+        bucket = result.find(p.bucket_prefix(0, (new_gate, down)) + "source_ids")
+        payload_start = result.payload_offset
+    for spec, bad_word, message in (
+        (marker, 2, "unknown decomp codec inventory version"),
+        (bucket, 193, "invalid codec bucket members"),  # Duplicate across distinct buckets.
+        (bucket, 195, "invalid codec bucket members"),  # Inactive source.
+        (bucket, 3, "missing codec buckets"),  # Valid core override, uncovered extra.
+    ):
+        changed = tmp_path / "corrupt.ninfer"
+        changed.write_bytes(mixed.read_bytes())
+        with changed.open("r+b") as file:
+            file.seek(payload_start + spec.offset)
+            file.write(bad_word.to_bytes(4, "little"))
+        with Artifact.open(changed) as artifact, pytest.raises(ValueError, match=message):
+            p.validate_profile_directory(artifact)
+    rejected = tmp_path / "refused.ninfer"
+    with pytest.raises(ValueError, match="cannot drop"):
+        pack(w0, rejected, {(0, 192): "dropped"})
+    with pytest.raises(ValueError, match="campaign ceiling"):
+        pack(w0, rejected, {}, receipt["durable_bytes"] // 2)
+    assert not rejected.exists()
+
+    hybrid = tmp_path / "hybrid.ninfer"
+    _write_w0(hybrid, core, orphan=True)
+    with pytest.raises(ValueError, match="unknown decomp profile object"):
+        pack(hybrid, rejected, {})
