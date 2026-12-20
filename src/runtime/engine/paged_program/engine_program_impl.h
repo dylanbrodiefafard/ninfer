@@ -1878,6 +1878,15 @@ MemorySummary EngineProgram::memory_summary() const noexcept {
         static_cast<std::uint32_t>(impl_->program.flex_demand().extents);
     complete_memory_summary(memory, out);
     out.checkpoint_image_host_bytes = impl_->host.checkpoint_slab->capacity();
+    const tier::KvRamSnapshot ram   = impl_->ram ? impl_->ram->snapshot() : tier::KvRamSnapshot{};
+    out.kv_ram_capacity_bytes       = ram.capacity_bytes;
+    out.kv_ram_used_bytes           = ram.used_bytes;
+    out.kv_ram_entry_count          = ram.entry_count;
+    const tier::KvDiskSnapshot disk =
+        impl_->disk ? impl_->disk->snapshot() : tier::KvDiskSnapshot{};
+    out.kv_disk_capacity_bytes = disk.capacity_bytes;
+    out.kv_disk_used_bytes     = disk.used_bytes;
+    out.kv_disk_entry_count    = disk.entry_count;
     return out;
 }
 

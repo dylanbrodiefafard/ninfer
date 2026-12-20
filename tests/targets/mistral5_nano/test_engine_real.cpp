@@ -326,6 +326,11 @@ void tier_suite(const std::filesystem::path& artifact, bool disk) {
             options.kv_disk_compress       = ninfer::KvDiskCompress::Zstd;
         }
         ninfer::Engine engine(options);
+        // The startup report reads the tier capacities from the memory summary.
+        const ninfer::MemorySummary memory = engine.memory_summary();
+        require(memory.kv_ram_capacity_bytes == options.kv_ram_capacity_bytes &&
+                    memory.kv_disk_capacity_bytes == options.kv_disk_capacity_bytes,
+                "the memory summary does not report the KV tier capacities");
         const Tokens prefix = prompt_tokens(512, 1701);
         Tokens extended     = prefix;
         const auto suffix   = prompt_tokens(65, 1702);
