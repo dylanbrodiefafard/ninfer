@@ -608,6 +608,75 @@ precision in the bands that matter. W0 is 4 MB below the ceiling, each IQ → MX
 about 10 MB, and the c3b drops free about 0.5 GB. That funds roughly 50 upgrades for the Monday
 swap.
 
+## Monday candidate gates and loop recovery (2026-12-20)
+
+**Candidates on NVMe.** Packs live under `models/deepseek-1214-packs/`; production mounts them read-only at `/models/deepseek-1214-packs/`.
+
+- 03u4n is B-with-margin, byte-identical to 03u4m (sha `9ed34711…`).
+- 03n is W0 (sha `bd0ddde7…`).
+- Every Engine open runs a 94 GB fingerprint scan. On HDD packs that made the expert-profile stage of step 3 exceed the stall window, so candidates are gated on NVMe.
+
+**Gate results.** Both 03u4n and 03n passed step 3 on NVMe (attempt 1).
+
+03u4n passed 4b under beat-cal1, at 100 paired seeds and 9 loop trials:
+
+| Measure | 03u4n | cal1 |
+|---|---|---|
+| Judged leaks (blind private judgement) | 3 | 13 |
+| Spikes | 1 | 13 |
+| Tool calls | 3 | 5 |
+| Broken calls | 0 | 0 |
+| Loops | 0 | 0 |
+| Server recoveries | 0 | 1 (on a loop trial scored non-loop) |
+
+4a, BOS stage: passed outright, within 10% at every layer. The protected damage screen first ran to completion on this candidate; its OOM fix is commit 24f2b68c7.
+
+**Loop recovery was hidden in the multi-context screen.**
+
+- The server's repeated-reasoning recovery publishes one unlogged blank-line reasoning delta. The harness failed those draws on its byte check and silently redrew the seed until recovery did not fire.
+- That biases the screen toward the candidate, because the hosted arm has no server recovery.
+- Fixed in 7612ed3c9, dc3c9fdc6 and f4b1db2ce. A recovery draw is now a scored row, archived first draws are reclassified, and the report separates:
+  - visible loops, comparable across all arms;
+  - server repeated-reasoning retries, local candidate vs local cal1 only.
+- 4b has no such filter: a byte mismatch fails the whole block, visibly.
+
+03u4n multi-context results (279/300 rows, unjudged):
+
+| Measure | 03u4n | Hosted full model |
+|---|---|---|
+| Server repeated-reasoning recoveries | 31 rows (11%), 165k discarded reasoning tokens | none (no server recovery) |
+| Visible loops | 33 | 18 |
+
+- Both arms concentrate their loops in tool contexts 6–8.
+- Outcomes of 03u4n's 31 recoveries: 28 valid tool calls, 2 answers, 1 length.
+- Outcomes of the hosted model's 18 loops: 14 ran to the length cap with no output, 4 ended in a valid tool call.
+- So the full model loops on these contexts too. Ours mostly settles, at a latency cost.
+- The open question is 03u4n's recovery rate against cal1's on the same panel (local cal1 arm).
+
+**Two targets for the next codec raises (mixed codec, 3-bit, MXFP4 experts).**
+
+1. Turn control: reasoning close, EOS after a complete answer, tool-call emission. Attribution localised the damage to the L10–29 experts. Measures:
+   - attribution rows/tc and rows/eos;
+   - 4b judged leaks.
+2. Looping at or near the full model's incidence. Measures:
+   - visible loops against the hosted arm;
+   - server repeated-reasoning retries against cal1.
+
+   Loops cluster in long tool contexts, which in served mode depend on the decoder layers L20–39. They may need their own targeting, so measure both targets separately for every candidate.
+
+Neither target may regress paired KL (4a), tool-call accuracy or answer completeness.
+
+**Incident capture.** From Monday the production launcher writes private request logs by default (bf1dadf6d; `out/tmp-vw/INCIDENT-REPLAY.md`). They feed real loop and leak cases into this week's panels. Exact token capture for internal retries and withheld reasoning needs a server change, planned for the next re-qualified server build (`out/tmp-vw/INCIDENT-CAPTURE.md`).
+
+**Gate tooling.** Branch `deepseek-1214-gate-tooling` (41e2b9a62) passed four reviews. It merges after 03u4n's chain.
+
+- Pack identity is content-addressed: size plus sha256, rehashed on every step.
+- The watchdog is progress-based, with bounded probes, and fails closed on missing safety samples.
+- GPU children run at nice −5, with a fallback.
+- Duplicate scan job lines are deduplicated.
+
+The multi-context `inner.sh` teardown loop kept holding the GPU locks after its container was gone; it was killed by PID. Fixing it is an open item.
+
 ## Open items
 
 - Score `iqb0`–`iqb3` in `b2r` on the R9700 pair and the `gctxa` classes in `c-875` and `a`.
@@ -621,3 +690,6 @@ swap.
 - Incident teacher-forced diagnostic: full vs cal1 unquantized vs cal1 quantized.
 - Per-turn producer labels at the next data intake.
 - Decomp KL reported separately for Fantasy Life (1214) and Fire Emblem (1017).
+- Multi-context: local cal1 arm, 03u4n missing-row fill, then private judging of both arms. Compare repeated-reasoning recovery rates for 03u4n vs cal1 per context.
+- Every later candidate reports both targets, turn control and looping (visible loops plus server recoveries), on the same panels.
+- Fix `multictx/inner.sh` teardown: it reports the container present after removal and holds the locks.

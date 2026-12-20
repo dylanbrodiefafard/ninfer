@@ -511,3 +511,15 @@ BOS diagnosis result (DIAG-C2-BOS14, 2026-12-19 17:00): the 4a BOS failure comes
 - Leak link (BOS deficit ranks with leak rate: full 0, c2 3, cal1 14 failures / 28 signal rows): plausible, unproven.
   - Next test: a three-arm think-close logit check at the decomp spike positions (full, c2, and c2 with the BOS rows patched), about 30–60 min of GPU per arm.
 - Recipe lesson for a future DeepSeek version: screen BOS-dominant routes at every layer, not only confirmed super experts, before pruning.
+
+### Monday candidate status (2026-12-20 16:00)
+
+- Release rule for 2026-12-21 is beat-cal1: no worse than cal1 everywhere, better somewhere. Gates are guidance: numbers with intervals, and the owner picks. Step 3 correctness still blocks.
+- **03u4n** (B-with-margin on NVMe, sha `9ed34711…`):
+  - step 3 PASS;
+  - 4b PASS (judged leaks 3 vs cal1 13, spikes 1 vs 13, tool calls 3 vs 5, loops 0/0);
+  - 4a attempt 2 running (BOS within 10%);
+  - multi-context candidate arm done; server loop recovery fired on 11% of draws, mostly in tool contexts 6–8, almost all settling to valid tool calls.
+- **03n** (W0 on NVMe, sha `bd0ddde7…`): step 3 PASS; fallback.
+- Next: cal1 local multi-context arm, the recovery-rate comparison, then the pick.
+- Details: `plans/deepseek-1214-quantization-damage.md` § "Monday candidate gates and loop recovery".

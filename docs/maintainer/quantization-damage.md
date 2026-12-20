@@ -249,6 +249,20 @@ Gate design lessons:
 - Harness readers that validate the server's stream must follow the server's documented
   contract exactly. Fix any mismatch at the source, and accept a case in the reader only as a
   narrow, documented exception.
+- Never redraw a sample because the server intervened, for example a loop-recovery retry. A
+  redraw that seals only clean draws filters out exactly the behavior under test, and it
+  biases any comparison against a reference without that intervention. Score the
+  intervention as an event, and keep the first draw.
+- Measure two targets for every precision raise, separately:
+  - turn control: reasoning close, end of turn after a complete answer, tool-call emission;
+  - looping incidence: visible repetition against the full model, and server loop recoveries
+    against the current production model on the same server.
+
+  They can come from different layers. Measure looping against the full model's own rate on
+  the same contexts: the full model also loops on hard tool contexts, so zero is not the bar.
+- Store candidate packs on the storage the gates and production read, at full speed. Bind gate
+  results to content (size plus sha256), not to a file instance, so a pack can move without
+  re-gating.
 
 ## Scheduling measurement jobs
 
