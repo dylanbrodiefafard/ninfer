@@ -512,6 +512,20 @@ BOS diagnosis result (DIAG-C2-BOS14, 2026-12-19 17:00): the 4a BOS failure comes
   - Next test: a three-arm think-close logit check at the decomp spike positions (full, c2, and c2 with the BOS rows patched), about 30–60 min of GPU per arm.
 - Recipe lesson for a future DeepSeek version: screen BOS-dominant routes at every layer, not only confirmed super experts, before pruning.
 
+### Decisions (user, 2026-12-20)
+
+- **Monday release rule, "beat-cal1".** A 1214 candidate replaces cal1 on 2026-12-21 if it is no worse than cal1 everywhere and better somewhere. Strict rules return for this week's iterations.
+  - 4b: judged leaks ≤ cal1's, tool calls within 5 points of cal1's, loops no worse.
+  - 4a: the first-token peak check is report-only; the protected damage screen is unchanged; paired KL must be no worse than cal1 (CI upper bound ≥ 0).
+  - Step 3 and the multi-context screen are unchanged.
+  - Candidate order: B-with-margin (03u4m, now 03u4n), else W0.
+- **Gates are guidance.** Report numbers with intervals and a recommendation. When the evidence is underpowered, the owner may pick a candidate by judgement. Step 3 correctness (numerics, crashes, broken output) still blocks.
+- **Candidate packs live on NVMe**, under `models/deepseek-1214-packs/`. Production mounts them read-only at `/models/deepseek-1214-packs/`. HDD packs made every Engine open's 94 GB fingerprint scan stall step 3; the rule is recorded in `out/tmp-vw/C3-PACKS.md`.
+- **Gate seals bind content, not file instance.** Identity is size plus sha256, rehashed every step. The gate tooling is also made progress-watchdog based, with GPU work at nice −5. Branch `deepseek-1214-gate-tooling` merges after 03u4n's gate chain.
+- **Monday production collects incidents.** Private request logging is on by default (bf1dadf6d). Real loop and leak cases from Monday feed this week's panels; exact token capture comes with the next re-qualified server build.
+- **This week:** layer-vs-expert localisation and mixed-codec experiments come first. Then 3-bit, prefill host tail and new quantization formats (queue items PM1–PM5).
+- **Process.** pi workers do all work and reviews by default. Claude subagents are used only where needed: web research, private-text judging, Fable reviews.
+
 ### Monday candidate status (2026-12-20 16:00)
 
 - Release rule for 2026-12-21 is beat-cal1: no worse than cal1 everywhere, better somewhere. Gates are guidance: numbers with intervals, and the owner picks. Step 3 correctness still blocks.
