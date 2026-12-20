@@ -127,7 +127,8 @@ ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t 
     }
     {
         const auto phase = a.scope();
-        if (expert == Forward::ExpertWorkspace::Pair) {
+        if (expert == Forward::ExpertWorkspace::Pair ||
+            expert == Forward::ExpertWorkspace::MixedPair) {
             for (Tensor& map : b.prefill_maps) { map = a.alloc(DType::I32, {t}); }
         }
         if (expert != Forward::ExpertWorkspace::Fixed) {
@@ -141,8 +142,10 @@ ForwardBuffers layout(Allocator& a, std::int32_t t, std::int32_t h, std::size_t 
         b.shared_hidden_i8 = ops::allocate_i8g32_activation(a, kIntermediate, t);
         b.shared_output    = a.alloc(DType::FP32, {kHidden, t});
         b.routed_output    = a.alloc(DType::FP32, {kHidden, t});
-        b.expert_workspace = a.alloc_bytes(
-            ops::iq_clamped_experts_workspace_capacity_bytes(ops::IqExpertRouting::Target, t));
+        b.expert_workspace = a.alloc_bytes(ops::iq_clamped_experts_workspace_capacity_bytes(
+            ops::IqExpertRouting::Target, t,
+            expert == Forward::ExpertWorkspace::MixedPair ? ops::IqExpertSchedule::Mixed
+                                                          : ops::IqExpertSchedule::Homogeneous));
     }
     {
         const auto phase  = a.scope();
@@ -260,7 +263,8 @@ std::int32_t router_workspace_stride(const ModelView& model) {
 
 Forward::ExpertWorkspace expert_workspace(const ExpertPlacement& experts) {
     if (experts.prefill_request_counts(LayerSpan::All).size() == kMaxExpertHelpers) {
-        return Forward::ExpertWorkspace::Pair;
+        return experts.mixed_inventory() ? Forward::ExpertWorkspace::MixedPair
+                                         : Forward::ExpertWorkspace::Pair;
     }
     return experts.mirror_eligibility(0).data != nullptr ? Forward::ExpertWorkspace::PrimaryMirrors
                                                          : Forward::ExpertWorkspace::Fixed;

@@ -156,6 +156,16 @@ struct ExpertHelperExecution::Impl {
         return !moe() || tokens <= static_cast<std::uint32_t>(ops::kMoeHelperPersistentMaxTokens);
     }
 
+    static ops::IqHelperExpertBank iq_bank(const IqHelperBank& bank,
+                                           const IqHelperBank::Schedule& phase) {
+        return {.records          = bank.records,
+                .codecs           = phase.codecs,
+                .width            = bank.width,
+                .row_codecs       = phase.row_codecs,
+                .gate_up_eligible = phase.gate_up,
+                .down_eligible    = phase.down};
+    }
+
     // The helper Op over `tokens` columns of the decode staging, into ring slot `layer`'s
     // payload, with the compact count read from `compact_tokens` on the device.
     void enqueue_experts(const ExpertMailboxView& ring, std::uint32_t layer, std::uint32_t tokens,
@@ -190,7 +200,7 @@ struct ExpertHelperExecution::Impl {
                                .scales = static_cast<const float*>(scales.data())},
                 .routes     = {.experts = static_cast<const std::int32_t*>(ids.data()),
                                .weights = static_cast<const float*>(weights.data())},
-                .bank       = {.records = bank.records, .codecs = bank.codecs, .width = bank.width},
+                .bank       = iq_bank(bank, bank.decode),
                 .y          = static_cast<std::uint16_t*>(ring.slots[layer].partial),
                 .completion = signal},
             *iq_workspace, queue);
@@ -209,10 +219,10 @@ struct ExpertHelperExecution::Impl {
                     .max_tokens = static_cast<std::int32_t>(max_tokens),
                     .x          = {.codes  = static_cast<const std::int8_t*>(prefill_x.data()),
                                    .scales = static_cast<const float*>(prefill_scales.data())},
-                    .routes = {.experts = static_cast<const std::int32_t*>(prefill_ids.data()),
-                               .weights = static_cast<const float*>(prefill_weights.data())},
-                    .bank   = {.records = bank.records, .codecs = bank.codecs, .width = bank.width},
-                    .y      = static_cast<std::uint16_t*>(result)},
+                    .routes     = {.experts = static_cast<const std::int32_t*>(prefill_ids.data()),
+                                   .weights = static_cast<const float*>(prefill_weights.data())},
+                    .bank       = iq_bank(bank, bank.prefill),
+                    .y          = static_cast<std::uint16_t*>(result)},
                 *iq_prefill_workspace, queue);
             return;
         }
@@ -240,9 +250,9 @@ struct ExpertHelperExecution::Impl {
             *moe_prefill_workspace, queue);
     }
 
-    void enqueue_mapped_iq(const ExpertMailboxView& ring, std::uint32_t layer,
-                           std::uint32_t tokens) {
-        const auto& bank = std::get<std::vector<IqHelperBank>>(banks)[layer];
+    void enqueue_mapped_iq(const ExpertMailboxView& ring, std::uint32_t layer, std::uint32_t tokens,
+                           std::uint32_t bank_layer) {
+        const auto& bank = std::get<std::vector<IqHelperBank>>(banks)[bank_layer];
         ops::iq_clamped_experts_mailbox(
             ring, layer, tokens,
             {.codes       = static_cast<std::int8_t*>(x.data()),
@@ -250,7 +260,7 @@ struct ExpertHelperExecution::Impl {
              .weights     = static_cast<float*>(weights.data()),
              .count       = static_cast<std::uint32_t*>(count.data()),
              .publication = static_cast<std::uint64_t*>(publication.data())},
-            {.records = bank.records, .codecs = bank.codecs, .width = bank.width}, *iq_workspace, stream);
+            iq_bank(bank, bank.decode), *iq_workspace, stream);
     }
 
     // A round graph is the layer programs in publication order, then the round-end stamp.
@@ -262,7 +272,7 @@ struct ExpertHelperExecution::Impl {
     // reused by the next program in stream order.
     void enqueue_layer(const ExpertMailboxView& ring, std::uint32_t layer, std::uint32_t tokens) {
         if (!moe() && tokens < kExpertMailboxDmaTokens) {
-            enqueue_mapped_iq(ring, layer, tokens);
+            enqueue_mapped_iq(ring, layer, tokens, layer);
             return;
         }
         const bool signal  = signalled(tokens);
@@ -281,7 +291,8 @@ struct ExpertHelperExecution::Impl {
 
     // Prime the fused kernel on the largest mapped grid without touching the live mailbox.
     // A valid Skip executes the same dispatch without requiring a publisher or any payload.
-    void warm_up_mapped_iq(const ExpertMailboxView& live, std::uint32_t tokens) {
+    void warm_up_mapped_iq(const ExpertMailboxView& live, std::uint32_t tokens,
+                           std::uint32_t layer) {
         struct Packet {
             ExpertWireControl control;
             ExpertWireCancellation cancellation;
@@ -316,7 +327,7 @@ struct ExpertHelperExecution::Impl {
         ring.import_route    = live.import_route;
         try {
             hip_copy_to_device(dummy, &idle, sizeof(idle), stream);
-            enqueue_mapped_iq(ring, 0, tokens);
+            enqueue_mapped_iq(ring, 0, tokens, layer);
             stream.synchronize();
         } catch (...) {
             try {
@@ -343,7 +354,8 @@ struct ExpertHelperExecution::Impl {
     // the startup nonce and the export warm-up; the fused IQ import runs on a private Skip packet.
     // The publish, round-end and prefill import kernels share a code object and are single-thread
     // launches. The instantiated graphs are already uploaded.
-    void warm_up_kernels(ExpertMailboxView mailbox, const std::set<std::uint32_t>& packet_tokens) {
+    void warm_up_kernels(ExpertMailboxView mailbox, const std::set<std::uint32_t>& packet_tokens,
+                         bool mixed_envelope) {
         const auto* zero_decode  = static_cast<const std::int32_t*>(count.data());
         const auto* zero_prefill = static_cast<const std::uint32_t*>(prefill_counts.data());
         if (moe()) {
@@ -356,22 +368,52 @@ struct ExpertHelperExecution::Impl {
         } else {
             const auto first_dma = packet_tokens.lower_bound(kExpertMailboxDmaTokens);
             if (first_dma != packet_tokens.begin()) {
-                warm_up_mapped_iq(mailbox, *std::prev(first_dma));
+                warm_up_mapped_iq(mailbox, *std::prev(first_dma), 0);
             }
             std::set<std::uint32_t> decode = iq_kernel_widths(capacity);
             decode.insert(packet_tokens.begin(), packet_tokens.end());
             const std::set<std::uint32_t> prefill_widths = iq_kernel_widths(prefill_capacity);
-            const auto& layers = std::get<std::vector<IqHelperBank>>(banks);
-            std::set<std::pair<ops::IqExpertCodec, ops::IqExpertCodec>> pairs;
-            for (std::uint32_t layer = 0; layer < layers.size(); ++layer) {
-                const auto codecs = layers[layer].codecs;
-                if (!pairs.insert({codecs.gate_up, codecs.down}).second) { continue; }
-                for (const std::uint32_t tokens : decode) {
+            auto& layers    = std::get<std::vector<IqHelperBank>>(banks);
+            const auto warm = [&](std::uint32_t layer) {
+                for (const auto tokens : decode) {
                     enqueue_experts(mailbox, layer, tokens, zero_decode, {});
                 }
-                for (const std::uint32_t tokens : prefill_widths) {
+                for (const auto tokens : prefill_widths) {
                     enqueue_prefill_experts(layer, tokens, true, zero_prefill, prefill_y.data());
                 }
+            };
+            const auto clear_decode = [&] { hip_zero(count.data(), count.size(), stream); };
+            using Codec             = ops::IqExpertCodec;
+            std::set<std::pair<Codec, Codec>> pairs;
+            for (std::uint32_t layer = 0; layer < layers.size(); ++layer) {
+                const auto& bank  = layers[layer];
+                const auto codecs = bank.decode.codecs;
+                const bool mixed =
+                    bank.decode.row_codecs != nullptr || bank.prefill.row_codecs != nullptr;
+                if (!mixed && bank.prefill.codecs.gate_up == codecs.gate_up &&
+                    bank.prefill.codecs.down == codecs.down &&
+                    !pairs.insert({codecs.gate_up, codecs.down}).second) {
+                    continue;
+                }
+                if (mixed && first_dma != packet_tokens.begin()) {
+                    warm_up_mapped_iq(mailbox, *std::prev(first_dma), layer);
+                    clear_decode();
+                }
+                warm(layer);
+                // All envelope layers install the same maximal projection grids.
+                if (mixed_envelope) { break; }
+            }
+            if (mixed_envelope) {
+                // A final bank can keep a homogeneous schedule, whose projection kernels
+                // (and down epilogue) are separate code objects from the mixed kernels.
+                auto& representative = layers.front();
+                const auto saved     = representative;
+                for (const auto codec : {Codec::Iq1M, Codec::Iq2Xxs, Codec::Iq2Xs}) {
+                    representative.decode  = {.codecs = {codec, codec}};
+                    representative.prefill = representative.decode;
+                    warm(0);
+                }
+                representative = saved;
             }
         }
         stream.synchronize();
@@ -380,7 +422,7 @@ struct ExpertHelperExecution::Impl {
     Impl(ExpertMailboxView mailbox, std::optional<ExpertMailboxView> split,
          ExpertPrefillView prefill_view, const ExpertHelperBanks& bank_table, std::int32_t lanes,
          std::int32_t round_width, HelperPipeline pipeline, const HipStream& queue,
-         const HipStream& response_queue)
+         const HipStream& response_queue, bool mixed_envelope)
         : stream(queue), response_stream(response_queue), geometry(mailbox.geometry),
           capacity(mailbox.capacity), x(capacity * kExpertActivationBytes),
           scales(std::max<std::size_t>(std::size_t{capacity} * geometry.scale_bytes, 16)),
@@ -400,10 +442,19 @@ struct ExpertHelperExecution::Impl {
             moe_prefill_workspace = std::make_unique<ops::MoeHelperExpertsWorkspace>(
                 static_cast<std::int32_t>(prefill_capacity));
         } else {
+            if (mixed_envelope) { ops::validate_iq_mixed_import(mailbox.import_route, capacity); }
+            const auto& layers  = std::get<std::vector<IqHelperBank>>(banks);
+            const auto schedule = [&](auto phase) {
+                return std::ranges::any_of(
+                           layers,
+                           [&](const auto& bank) { return (bank.*phase).row_codecs != nullptr; })
+                           ? ops::IqExpertSchedule::Mixed
+                           : ops::IqExpertSchedule::Homogeneous;
+            };
             iq_workspace = std::make_unique<ops::IqClampedExpertsHelperWorkspace>(
-                static_cast<std::int32_t>(capacity));
+                static_cast<std::int32_t>(capacity), schedule(&IqHelperBank::decode));
             iq_prefill_workspace = std::make_unique<ops::IqClampedExpertsHelperWorkspace>(
-                static_cast<std::int32_t>(prefill_capacity));
+                static_cast<std::int32_t>(prefill_capacity), schedule(&IqHelperBank::prefill));
         }
         try {
             for (auto* p : {&x, &scales, &ids, &weights, &count, &publication, &prefill_x,
@@ -473,7 +524,7 @@ struct ExpertHelperExecution::Impl {
                 graph->instantiate();
                 graphs.emplace(std::pair{t, first}, std::move(graph));
             }
-            warm_up_kernels(mailbox, packet_tokens);
+            warm_up_kernels(mailbox, packet_tokens, mixed_envelope);
         } catch (...) {
             try {
                 stream.synchronize();
@@ -483,13 +534,11 @@ struct ExpertHelperExecution::Impl {
     }
 };
 
-ExpertHelperExecution::ExpertHelperExecution(ExpertMailboxView mailbox,
-                                             std::optional<ExpertMailboxView> split,
-                                             ExpertPrefillView prefill,
-                                             const ExpertHelperBanks& banks, std::int32_t lanes,
-                                             std::int32_t round_width, HelperPipeline pipeline,
-                                             const HipStream& stream,
-                                             const HipStream& prefill_response_stream) {
+ExpertHelperExecution::ExpertHelperExecution(
+    ExpertMailboxView mailbox, std::optional<ExpertMailboxView> split, ExpertPrefillView prefill,
+    const ExpertHelperBanks& banks, std::int32_t lanes, std::int32_t round_width,
+    HelperPipeline pipeline, const HipStream& stream, const HipStream& prefill_response_stream,
+    bool mixed_envelope) {
     const bool moe = std::holds_alternative<std::vector<ExpertHelperBank>>(banks);
     const auto max_lanes =
         moe ? kExpertRoundMaxRows : static_cast<std::int32_t>(kMaximumConcurrency);
@@ -515,7 +564,7 @@ ExpertHelperExecution::ExpertHelperExecution(ExpertMailboxView mailbox,
         throw std::invalid_argument("expert helper pipelined rounds serve the MoE family only");
     }
     impl_ = std::make_unique<Impl>(mailbox, split, prefill, banks, lanes, round_width, pipeline,
-                                   stream, prefill_response_stream);
+                                   stream, prefill_response_stream, mixed_envelope);
 }
 
 ExpertHelperExecution::~ExpertHelperExecution() {
@@ -589,6 +638,10 @@ std::size_t ExpertHelperExecution::prefill_device_bytes() const noexcept {
 }
 
 void ExpertHelperExecution::retire_joined_round() noexcept { impl_->pending = false; }
+
+const IqHelperBank& ExpertHelperExecution::iq_decode_bank(std::uint32_t layer) const {
+    return std::get<std::vector<IqHelperBank>>(impl_->banks).at(layer);
+}
 
 void ExpertHelperExecution::join() {
     if (impl_->pending) {

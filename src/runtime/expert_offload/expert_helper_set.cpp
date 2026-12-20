@@ -312,7 +312,8 @@ void ExpertHelperSet::place_banks(
     const ExpertOffloadModel& model, const std::array<std::vector<bool>, kMaxExpertHelpers>& banks,
     std::size_t primary_flex_slots,
     const std::array<std::size_t, kMaxExpertHelpers>& registration_bytes,
-    std::span<std::byte> upload_source, std::size_t upload_fences, std::size_t iq_spare_bytes) {
+    std::span<std::byte> upload_source, std::size_t upload_fences, std::size_t iq_spare_bytes,
+    std::span<const std::vector<bool>> iq_durable) {
     if (!upload_registration_) {
         prepare_upload(upload_source);
     } else if (upload_registration_->host().data() != upload_source.data() ||
@@ -325,7 +326,8 @@ void ExpertHelperSet::place_banks(
         attributed(index, [&] {
             helpers_[index]->place(model, banks[index], primary_flex_slots,
                                    registration_bytes[index], upload_source, upload_fences,
-                                   iq_readback_staging(), iq_spare_bytes);
+                                   iq_readback_staging(), iq_spare_bytes,
+                                   iq_durable.empty() ? nullptr : &iq_durable[index]);
         });
     }
 }

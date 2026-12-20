@@ -45,13 +45,18 @@ struct MoeExpertRecords {
 };
 
 // The IQ record family (DeepSeek-V4.1-Flash), served by ops::iq_clamped_experts_helper.
-// Every record of a layer uses that layer's codec pair, so a layer is one byte
-// class (ninfer/ops/iq_expert_record.h). One entry per layer, at most kExpertMailboxMaxLayers.
+// Legacy IQ layers are homogeneous. Marked decomp supplies an active-row pair table, including
+// primary-only native rows that are never members of a helper bank.
 // A record is uploaded as two parts, its gate|up plane and its down plane, which the artifact
 // stores in separate tensors.
 struct IqExpertRecords {
     std::vector<ops::IqExpertCodecPair> layers;
     std::vector<std::size_t> ends; // Exclusive active-record prefixes; empty for uniform core.
+    std::vector<ops::IqExpertCodecPair> row_pairs; // Mixed only, flattened in router order.
+
+    [[nodiscard]] ops::IqExpertCodecPair pair_for(std::size_t record) const {
+        return row_pairs.empty() ? layers.at(layer_of(record)) : row_pairs.at(record);
+    }
 
     [[nodiscard]] std::size_t begin(std::size_t layer) const noexcept {
         return ends.empty() ? layer * ops::kIqCoreExpertsPerLayer
@@ -111,7 +116,7 @@ struct ExpertOffloadModel {
         return static_cast<std::size_t>(ops::moe_expert_record_bytes(moe->codecs[index]));
     }
     const auto& iq = std::get<IqExpertRecords>(model.records);
-    return static_cast<std::size_t>(ops::iq_expert_record_bytes(iq.layers[iq.layer_of(index)]));
+    return static_cast<std::size_t>(ops::iq_expert_record_bytes(iq.pair_for(index)));
 }
 
 // The byte offsets of a record's upload parts: the whole record (MoE), or the gate|up plane at 0
@@ -128,7 +133,7 @@ struct ExpertRecordParts {
         return {.parts = 1, .offsets = {0, expert_record_bytes(model, index)}};
     }
     const auto& iq   = std::get<IqExpertRecords>(model.records);
-    const auto pair  = iq.layers[iq.layer_of(index)];
+    const auto pair  = iq.pair_for(index);
     const auto first = static_cast<std::size_t>(ops::iq_gate_up_plane_bytes(pair.gate_up));
     return {.parts   = 2,
             .offsets = {0, first,

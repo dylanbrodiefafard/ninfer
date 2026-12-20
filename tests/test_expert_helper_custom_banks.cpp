@@ -20,7 +20,7 @@ using Banks    = std::array<std::vector<bool>, ninfer::kMaxExpertHelpers>;
 using Reserves = std::array<std::size_t, ninfer::kMaxExpertHelpers>;
 
 struct Allocation {
-    Banks banks;
+    Banks banks, durable;
     Reserves reserves{};
     std::span<std::byte> source;
     std::size_t fences      = 0;
@@ -48,7 +48,8 @@ void ExpertHelperSet::place_banks(const ExpertOffloadModel& model, const Banks& 
                                   std::size_t primary_flex_slots,
                                   const Reserves& registration_bytes,
                                   std::span<std::byte> upload_source, std::size_t upload_fences,
-                                  std::size_t iq_spare_bytes) {
+                                  std::size_t iq_spare_bytes,
+                                  std::span<const std::vector<bool>> iq_durable) {
     require(!placed_ && primary_flex_slots == 0 && banks[0].size() == expert_record_count(model),
             "wrong IQ allocation request");
     allocation = {.banks       = banks,
@@ -56,7 +57,8 @@ void ExpertHelperSet::place_banks(const ExpertOffloadModel& model, const Banks& 
                   .source      = upload_source,
                   .fences      = upload_fences,
                   .spare_bytes = iq_spare_bytes};
-    placed_    = true;
+    std::ranges::copy(iq_durable, allocation.durable.begin());
+    placed_ = true;
 }
 } // namespace ninfer::runtime::expert_offload
 
@@ -122,6 +124,20 @@ int main() {
         pair.place(model, durable, mirrors, reserves, source, fences, spare);
         require(allocation.banks == Banks{both, both} && allocation.spare_bytes == spare,
                 "adaptive startup lost a mirror or the reserved bank tail");
+        auto mixed = model;
+        auto& rows = std::get<eo::IqExpertRecords>(mixed.records).row_pairs;
+        rows.resize(records, {Codec::Iq1M, Codec::Iq2Xxs});
+        rows[1]               = {Codec::Iq2Xs, Codec::Iq1M};
+        rows[5]               = {Codec::Iq1M, Codec::Iq1M};
+        const auto hot_parts  = eo::expert_record_parts(mixed, 1);
+        const auto cold_parts = eo::expert_record_parts(mixed, 5);
+        require(hot_parts.offsets == std::array<std::size_t, 3>{0, 6'819'840, 9'400'320} &&
+                    cold_parts.offsets == std::array<std::size_t, 3>{0, 5'160'960, 7'741'440},
+                "different gate sizes must select the correct down byte offsets");
+        eo::ExpertHelperSet mixed_pair(mixed, options, nullptr);
+        mixed_pair.place(mixed, durable, mirrors, reserves, source, fences);
+        require(allocation.banks == Banks{both, both} && allocation.durable == durable,
+                "mixed helper capture lost the phase-specific eligibility masks");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "expert helper custom banks: %s\n", error.what());

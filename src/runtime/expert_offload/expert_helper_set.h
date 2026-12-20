@@ -267,7 +267,8 @@ private:
                      std::size_t primary_flex_slots,
                      const std::array<std::size_t, kMaxExpertHelpers>& registration_bytes,
                      std::span<std::byte> upload_source, std::size_t upload_fences,
-                     std::size_t iq_spare_bytes = 0);
+                     std::size_t iq_spare_bytes                    = 0,
+                     std::span<const std::vector<bool>> iq_durable = {});
     // Runs one startup step of the helper of role index `owner` (its construction or placement,
     // or the read slots' registration) and charges every drop of another helper's free VRAM
     // during it to that helper: as foreign use on a shared device, as registration use on a

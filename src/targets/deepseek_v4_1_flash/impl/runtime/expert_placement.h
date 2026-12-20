@@ -223,11 +223,19 @@ plan_iq_helper_pair(std::span<const std::uint64_t> counts,
 
 // The primary budget and the pair's link model are known before registration. A pair samples
 // its bank budgets only after the upload pool has been registered on both devices.
+// P5-only placement input. A same-content legacy/marked comparison fixes exact router-row
+// assignment, not just matching capacities. Startup recomputes the complete byte ledger.
+struct ExpertPairAssignment {
+    std::vector<PairExpertTier> owners;
+    std::array<std::vector<bool>, kMaxExpertHelpers> mirrors;
+};
+
 struct ExpertHelperStartup {
     std::uint64_t primary_budget_bytes;
     PairExpertPlacementModel pair_model;
     ExpertPairPlacementMode mode;
     std::optional<DeepSeekExpertPairBudget> fixed_budget;
+    const ExpertPairAssignment* pinned = nullptr;
 };
 
 [[nodiscard]] ExpertPlacementPlan make_expert_placement_plan(const PairExpertPlacement& pair);
@@ -332,6 +340,13 @@ public:
 
     // The layer's record table: device and host records' addresses, 0 for helper records (the
     // local bitset keeps the expert Op from reading them).
+    // Per-layer tables use the 320-row allocation stride to align every captured view.
+    static constexpr std::size_t kMixedMetadataRows = std::size_t{kLayers} * kWideRouterStride;
+    static constexpr std::size_t kMixedMetadataBytes =
+        kMixedMetadataRows * 4 * sizeof(std::uint32_t);
+
+    [[nodiscard]] bool mixed_inventory() const noexcept { return row_codecs_.p != nullptr; }
+
     [[nodiscard]] const ops::IqExpertTable& table(std::int32_t layer) const {
         return tables_.at(static_cast<std::size_t>(layer));
     }
@@ -487,7 +502,7 @@ private:
     // [40, 8]: bitsets, six words per layer at a 32-byte stride.
     DeviceBuffer addresses_;
     DeviceBuffer local_experts_;
-    DeviceBuffer native_experts_;
+    DeviceBuffer native_experts_, row_codecs_, row_read_costs_;
     std::array<DeviceBuffer, kMaxExpertHelpers> helper_excluded_;
     std::array<PrefillSchedule, 3> prefill_schedules_{};
     std::size_t helper_count_ = 0;

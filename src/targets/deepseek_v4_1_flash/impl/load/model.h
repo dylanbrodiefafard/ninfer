@@ -7,6 +7,7 @@
 
 #include "targets/deepseek_v4_1_flash/impl/engram/hash.h"
 #include "targets/deepseek_v4_1_flash/impl/load/expert_inventory.h"
+#include "targets/deepseek_v4_1_flash/impl/load/expert_record_file.h"
 #include "targets/deepseek_v4_1_flash/impl/model_view.h"
 
 #include "artifact/materializer.h"
@@ -23,13 +24,6 @@
 #include <vector>
 
 namespace ninfer::targets::deepseek_v4_1_flash {
-
-// The exact two disjoint file ranges and codecs of one selected router row.
-struct ExpertRecordFile {
-    artifact::FileRange gate_up;
-    artifact::FileRange down;
-    ops::IqExpertCodecPair codecs;
-};
 
 // Where layer L's routed-expert records lie in the artifact: the gate|up and down tensors
 // (`routed_experts/gate_up` [192, 4608, 5120] and `routed_experts/down` [192, 5120, 2304]), each

@@ -339,17 +339,19 @@ struct ProjectionCounts {
 
 double mixed_launch_seconds(const PairExpertPlacementModel& model, std::size_t side,
                             const ProjectionCounts& codecs) {
-    // The incumbent already launches the native overlay separately. Only additional IQ
-    // projection classes and the helper's split reduction/publication are incremental.
+    // Decode and verify run fixed projection grids even on Skip. The homogeneous schedule
+    // launches two IQ projections, plus two separate native projections when it has an overlay.
     constexpr auto iq = static_cast<std::size_t>(ops::IqExpertCodec::Mxfp4);
     const auto open   = [](std::span<const std::int32_t> counts) {
         return std::ranges::count_if(counts, [](auto n) { return n > 0; });
     };
-    const auto gates = open(std::span{codecs.gate_up}.first<iq>());
-    const auto downs = open(std::span{codecs.down}.first<iq>());
-    if (gates <= 1 && downs <= 1) { return 0.0; }
-    return static_cast<double>(gates + downs - 2) * model.mixed_projection_launch_seconds[side] +
-           (side == 0 ? 0.0 : model.mixed_helper_epilogue_seconds[side - 1]);
+    const auto gates         = open(std::span{codecs.gate_up}.first<iq>());
+    const auto downs         = open(std::span{codecs.down}.first<iq>());
+    const bool heterogeneous = gates > 1 || downs > 1;
+    const auto native        = codecs.gate_up[iq] > 0 ? 2 : 0;
+    const auto projections   = (heterogeneous ? gates + downs : 2) + native;
+    return static_cast<double>(projections) * model.mixed_projection_launch_seconds[side] +
+           (heterogeneous && side != 0 ? model.mixed_helper_epilogue_seconds[side - 1] : 0.0);
 }
 
 // Layer-local totals, also used as prefixes in global rank order. Certain hits are
@@ -573,9 +575,10 @@ public:
         std::array<double, 3> fixed{}, prefill{};
         const std::array present{false, banks[1].bytes > 0, banks[2].bytes > 0};
         for (std::size_t side = 0; side < banks.size(); ++side) {
-            fixed[side]   = mixed_launch_seconds(model_, side, banks[side].codecs);
+            fixed[side]               = mixed_launch_seconds(model_, side, banks[side].codecs);
+            const auto prefill_launch = side == 0 || present[side] ? fixed[side] : 0.0;
             prefill[side] = (static_cast<double>(banks[side].bytes) * read_seconds_per_byte_[side] +
-                             fixed[side]) /
+                             prefill_launch) /
                             kMaxForwardTokens;
         }
         prefill[0] += (static_cast<int>(present[1]) + static_cast<int>(present[2])) *
@@ -1305,6 +1308,11 @@ expert_offload_model(std::span<const std::uint64_t> counts, const ExpertRecordFi
     runtime::expert_offload::IqExpertRecords records;
     for (std::int32_t layer = 0; layer < kLayers; ++layer) {
         records.layers.push_back(expert_codecs(layer));
+        if (files != nullptr && files->mixed_layers) {
+            for (const auto& record : files->mixed_layers->at(layer)) {
+                records.row_pairs.push_back(record.codecs);
+            }
+        }
         if (files != nullptr && files->expanded()) {
             const auto& active = files->active[layer];
             records.ends.push_back(static_cast<std::size_t>(active.active_offset) +
@@ -1362,6 +1370,34 @@ void report_pair_maps(const ExpertPlacementPlan& plan) {
                  digest(plan.tiers), digest(plan.mirrors[0]), digest(plan.mirrors[1]));
 }
 
+ExpertPlacementPlan pinned_decomp_plan(const ExpertRecordFiles& files,
+                                       const ExpertPairAssignment& pinned) {
+    PairExpertPlacement plan{.tiers = pinned.owners, .mirrors = pinned.mirrors};
+    LayerWidths widths{};
+    std::size_t slot = 0;
+    for (std::size_t layer = 0; layer < files.active.size(); ++layer) {
+        const auto records_on_layer = files.layer_records(layer);
+        widths[layer]               = records_on_layer.size();
+        for (const auto& record : records_on_layer) {
+            const auto owner = static_cast<std::size_t>(plan.tiers.at(slot));
+            const auto bytes = record.gate_up.bytes + record.down.bytes;
+            plan.bytes.at(owner) += bytes;
+            for (std::size_t bank = 0; bank < plan.mirrors.size(); ++bank) {
+                if (!plan.mirrors[bank].empty() && plan.mirrors[bank].at(slot)) {
+                    plan.mirror_bytes[bank] += bytes;
+                }
+            }
+            ++slot;
+        }
+    }
+    if (slot != plan.tiers.size() || std::ranges::any_of(plan.mirrors, [slot](const auto& mask) {
+            return !mask.empty() && mask.size() != slot;
+        })) {
+        throw std::invalid_argument("DeepSeek qualification map must cover every active row");
+    }
+    return pair_plan(plan, widths);
+}
+
 ExpertPlacementPlan plan_pair_startup(const ExpertHelperStartup& startup,
                                       eo::ExpertHelperSet& helpers,
                                       std::span<const std::uint64_t> counts,
@@ -1399,7 +1435,10 @@ ExpertPlacementPlan plan_pair_startup(const ExpertHelperStartup& startup,
                  static_cast<unsigned long long>(budgets[1]),
                  static_cast<unsigned long long>(budgets[2]));
     if (files.profile == "decomp") {
-        auto plan = plan_decomp_placement(files, counts, budgets, startup.pair_model, startup.mode);
+        auto plan =
+            startup.pinned != nullptr
+                ? pinned_decomp_plan(files, *startup.pinned)
+                : plan_decomp_placement(files, counts, budgets, startup.pair_model, startup.mode);
         require_profile_capacity(plan, budgets, files.profile, files.hot_mirror_min_bytes);
         std::fprintf(stderr,
                      "deepseek decomp durable bytes primary=%llu hot=%llu cold=%llu "
@@ -1411,10 +1450,12 @@ ExpertPlacementPlan plan_pair_startup(const ExpertHelperStartup& startup,
                      static_cast<unsigned long long>(plan.mirror_bytes[1]));
         std::size_t native_records = 0;
         std::size_t wide_layers    = 0;
-        for (const auto& layer : files.active) {
-            native_records += static_cast<std::size_t>(std::ranges::count_if(
-                layer.records, [](const auto& record) { return record.native_slot >= 0; }));
-            wide_layers += static_cast<std::size_t>(layer.router_stride == kWideRouterStride);
+        for (std::size_t layer = 0; layer < files.active.size(); ++layer) {
+            for (std::size_t row = 0; row < files.active[layer].records.size(); ++row) {
+                native_records += static_cast<std::size_t>(files.native_record(layer, row));
+            }
+            wide_layers +=
+                static_cast<std::size_t>(files.active[layer].router_stride == kWideRouterStride);
         }
         const auto native_bytes = native_records * kNativeRecordBytes;
         std::fprintf(stderr, "deepseek decomp native bytes primary=%zu wide layers=%zu\n",
@@ -1560,6 +1601,30 @@ ops::IqPairRoundCost pair_layer_cost(const PairExpertPlacementModel& model, std:
                             model.cold.exchange_seconds),
             .host_extra_record_ns = std::max(mapped, primary.record_ns) - primary.record_ns};
 }
+
+// Mixed pricing keeps distinct reads separate from unconditional launch and first-packet costs.
+std::uint32_t mixed_ns(double seconds, bool round_up) {
+    const auto ns = round_up ? std::ceil(seconds * 1e9) : std::round(seconds * 1e9);
+    if (!std::isfinite(ns) || ns < 0.0 || ns > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::invalid_argument("expert placement: mixed round cost is out of bounds");
+    }
+    return static_cast<std::uint32_t>(ns);
+}
+
+ops::IqPairRoundCost mixed_pair_cost(const PairExpertPlacementModel& model,
+                                     const std::array<ProjectionCounts, 3>& eligible) {
+    const auto wire = [](double rate, double fixed) {
+        return ops::IqPairRoundCost::Side{.column_ns = mixed_ns(kColumnLinkBytes / rate, true),
+                                          .fixed_ns  = mixed_ns(fixed, false)};
+    };
+    return {.primary =
+                wire(model.primary_link_bytes_per_second, model.shared_expert_seconds / kLayers),
+            .hot       = wire(model.hot.link_bytes_per_second, model.hot.exchange_seconds),
+            .cold      = wire(model.cold.link_bytes_per_second, model.cold.exchange_seconds),
+            .launch_ns = {mixed_ns(mixed_launch_seconds(model, 0, eligible[0]), false),
+                          mixed_ns(mixed_launch_seconds(model, 1, eligible[1]), false),
+                          mixed_ns(mixed_launch_seconds(model, 2, eligible[2]), false)}};
+}
 } // namespace
 #endif
 
@@ -1569,7 +1634,12 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
                                  runtime::expert_offload::ExpertHelperSet* helpers,
                                  std::span<const std::uint64_t> counts,
                                  std::size_t registration_reserve_bytes, const State* flex_pool) {
-    const bool adaptive      = residency == eo::ExpertResidencyMode::Adaptive;
+    const bool adaptive = residency == eo::ExpertResidencyMode::Adaptive;
+    if (files.mixed_layers && (adaptive || flex_pool != nullptr ||
+                               !std::holds_alternative<ExpertHelperStartup>(placement))) {
+        throw std::invalid_argument(
+            "mixed decomp requires two static helpers without flex mirrors");
+    }
     const bool adaptive_pair = adaptive && std::holds_alternative<ExpertHelperStartup>(placement);
     const auto sizes         = pair_class_bytes();
     const auto spare_bytes =
@@ -1605,8 +1675,8 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
         staging.emplace();
         const auto& startup = std::get<ExpertHelperStartup>(placement);
         plan_ = plan_pair_startup(startup, *helpers, counts, staging->block(), spare_bytes, files);
-        if (adaptive_pair || flex_pool != nullptr || plan_.mirror_bytes[0] != 0 ||
-            plan_.mirror_bytes[1] != 0) {
+        if (!files.mixed_layers && (adaptive_pair || flex_pool != nullptr ||
+                                    plan_.mirror_bytes[0] != 0 || plan_.mirror_bytes[1] != 0)) {
             for (std::size_t layer = 0; layer < pair_costs_.size(); ++layer) {
                 pair_costs_[layer] =
                     pair_layer_cost(startup.pair_model, static_cast<std::int32_t>(layer));
@@ -1743,6 +1813,44 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
     std::array<bool, kLayers> has_native{};
     for (std::size_t layer = 0; layer < files.layers.size(); ++layer) {
         const auto& active = files.active[layer];
+        if (files.mixed_layers) {
+            // Physical order reconstructs the homogeneous runs directly from the selected
+            // file slices. An overridden core slot is absent and terminates such a run.
+            const auto& selected = files.mixed_layers->at(layer);
+            std::vector<std::size_t> order(selected.size());
+            std::iota(order.begin(), order.end(), std::size_t{0});
+            std::ranges::sort(order, [&](std::size_t a, std::size_t b) {
+                return selected[a].gate_up.offset < selected[b].gate_up.offset;
+            });
+            for (std::size_t first = 0; first < order.size();) {
+                const auto& file = selected[order[first]];
+                std::vector<std::size_t> slots;
+                std::size_t end = first;
+                while (end < order.size()) {
+                    const auto row   = order[end];
+                    const auto& next = selected[row];
+                    if (!same_pair(file.codecs, next.codecs) ||
+                        next.gate_up.offset !=
+                            file.gate_up.offset + slots.size() * file.gate_up.bytes ||
+                        next.down.offset != file.down.offset + slots.size() * file.down.bytes) {
+                        break;
+                    }
+                    slots.push_back(static_cast<std::size_t>(active.active_offset) + row);
+                    if (files.native_record(layer, row)) {
+                        native_mask[layer * kMaskStrideWords + row / 32] |= std::uint32_t{1}
+                                                                            << (row % 32);
+                        has_native[layer] = true;
+                    }
+                    ++end;
+                }
+                append({{file.gate_up.offset, slots.size() * file.gate_up.bytes},
+                        {file.down.offset, slots.size() * file.down.bytes},
+                        file.codecs},
+                       slots);
+                first = end;
+            }
+            continue;
+        }
         std::array<std::size_t, kExperts> core_slots;
         core_slots.fill(std::numeric_limits<std::size_t>::max());
         std::vector<std::size_t> iq_extras, native_slots;
@@ -1985,6 +2093,65 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
                           : Tensor{},
         };
     }
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (files.mixed_layers) {
+        const auto& model = std::get<ExpertHelperStartup>(placement).pair_model;
+        const std::array read_rates{model.primary_read_bytes_per_second,
+                                    model.hot.read_bytes_per_second,
+                                    model.cold.read_bytes_per_second};
+        std::vector<std::int32_t> tags(kMixedMetadataRows);
+        std::vector<std::uint32_t> service(3 * kMixedMetadataRows);
+        row_codecs_     = DeviceBuffer(tags.size() * sizeof(tags[0]));
+        row_read_costs_ = DeviceBuffer(service.size() * sizeof(service[0]));
+        for (std::size_t layer = 0; layer < tables_.size(); ++layer) {
+            const auto base              = layer * kWideRouterStride;
+            const auto& records_on_layer = files.mixed_layers->at(layer);
+            std::array<ProjectionCounts, 3> eligible{};
+            auto& table = tables_[layer];
+            std::optional<ops::IqExpertCodecPair> primary_iq;
+            bool mixed = false;
+            for (std::size_t row = 0; row < records_on_layer.size(); ++row) {
+                const auto slot = static_cast<std::size_t>(files.active[layer].active_offset) + row;
+                const auto& file = records_on_layer[row];
+                tags[base + row] = ops::iq_expert_codec_tag(file.codecs);
+                const auto bytes = static_cast<double>(file.gate_up.bytes + file.down.bytes);
+                for (std::size_t side = 0; side < read_rates.size(); ++side) {
+                    service[3 * (base + row) + side] = mixed_ns(bytes / read_rates[side], true);
+                }
+                if (plan_.tiers[slot] == ExpertTier::Device) {
+                    eligible[0].add(file.codecs, 1);
+                    if (!files.native_record(layer, row)) {
+                        if (primary_iq) {
+                            mixed |= !same_pair(*primary_iq, file.codecs);
+                        } else {
+                            primary_iq = file.codecs;
+                        }
+                    }
+                }
+                for (std::size_t bank = 0; bank < kMaxExpertHelpers; ++bank) {
+                    if (helper_bank(plan_.tiers[slot]) == bank ||
+                        (!plan_.mirrors[bank].empty() && plan_.mirrors[bank][slot])) {
+                        eligible[bank + 1].add(file.codecs, 1);
+                    }
+                }
+            }
+            if (mixed) {
+                table.row_codecs       = Tensor(static_cast<std::int32_t*>(row_codecs_.p) + base,
+                                                DType::I32, {table.records.ne[0]});
+                table.gate_up_eligible = eligible[0].gate_up;
+                table.down_eligible    = eligible[0].down;
+                table.native           = {};
+            } else if (primary_iq) {
+                table.codecs = *primary_iq;
+            }
+            pair_costs_[layer] = mixed_pair_cost(model, eligible);
+            pair_costs_[layer].mixed_record_ns =
+                static_cast<const std::uint32_t*>(row_read_costs_.p) + 3 * base;
+        }
+        row_codecs_.copy_from_host(tags.data(), row_codecs_.bytes);
+        row_read_costs_.copy_from_host(service.data(), row_read_costs_.bytes);
+    }
+#endif
     if (primary_mirrors_ || adaptive_pair) {
         eligibility_shadow_ = ownership.eligibility;
         table_shadow_.assign(words.begin(), words.begin() + static_cast<std::ptrdiff_t>(kRecords));

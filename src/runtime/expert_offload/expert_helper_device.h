@@ -28,9 +28,15 @@ struct ExpertHelperBank {
 
 // One IQ layer's compact record-address table (0 outside the bank) and its codec pair.
 struct IqHelperBank {
+    struct Schedule {
+        ops::IqExpertCodecPair codecs;
+        const std::int32_t* row_codecs = nullptr;
+        std::array<std::int32_t, 3> gate_up{}, down{};
+    };
+
     const std::uint64_t* records = nullptr;
-    ops::IqExpertCodecPair codecs;
-    std::int32_t width = ops::kIqExpertsPerLayer;
+    std::int32_t width           = ops::kIqExpertsPerLayer;
+    Schedule decode, prefill;
 };
 
 // Every geometry layer's bank, of the model's family.
@@ -73,7 +79,8 @@ public:
     ExpertHelperExecution(ExpertMailboxView mailbox, std::optional<ExpertMailboxView> split,
                           ExpertPrefillView prefill, const ExpertHelperBanks& banks,
                           std::int32_t lanes, std::int32_t round_width, HelperPipeline pipeline,
-                          const HipStream& stream, const HipStream& prefill_response_stream);
+                          const HipStream& stream, const HipStream& prefill_response_stream,
+                          bool mixed_envelope = false);
     ~ExpertHelperExecution();
     ExpertHelperExecution(const ExpertHelperExecution&)            = delete;
     ExpertHelperExecution& operator=(const ExpertHelperExecution&) = delete;
@@ -90,6 +97,7 @@ public:
     [[nodiscard]] std::size_t device_bytes() const noexcept;
     // Device bytes of the prefill workspace and planes.
     [[nodiscard]] std::size_t prefill_device_bytes() const noexcept;
+    [[nodiscard]] const IqHelperBank& iq_decode_bank(std::uint32_t layer) const;
     // Joins a sealed round's completion event; no CPU polling tax.
     void join();
     // All streams used by the round must already have synchronized successfully. Retires

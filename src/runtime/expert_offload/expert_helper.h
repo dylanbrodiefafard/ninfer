@@ -20,9 +20,11 @@
 namespace ninfer::runtime::expert_offload {
 struct ExpertOffloadModel;
 struct ExpertSlotPlan;
+struct IqHelperBank;
 
 // Borrowed operands and BF16 result of a settled A8 mailbox packet, in compact-column order.
 struct JoinedA8Packet {
+    std::uint32_t extent = 0; // Uncompacted round width selecting the helper item profile.
     std::span<const std::int8_t> codes;
     std::span<const float> scales;
     std::span<const std::int32_t> ids;
@@ -213,7 +215,8 @@ public:
     void place(const ExpertOffloadModel& model, const std::vector<bool>& owned,
                std::size_t primary_flex_slots, std::size_t registration_reserve_bytes,
                std::span<std::byte> upload_source, std::size_t upload_fences,
-               std::span<std::byte> iq_readback_staging = {}, std::size_t iq_spare_bytes = 0);
+               std::span<std::byte> iq_readback_staging = {}, std::size_t iq_spare_bytes = 0,
+               const std::vector<bool>* iq_durable = nullptr);
     // Destruction calls settle_for_teardown and retains every resource of the helper until
     // process exit when it fails.
     ~ExpertHelper();
@@ -367,6 +370,10 @@ public:
     // decode round. Borrowed until the next round begins. Throws on a wrong boundary, malformed
     // packet, or out-of-range layer.
     [[nodiscard]] JoinedA8Packet joined_a8_packet(std::uint32_t layer) const;
+    // Qualification only: the immutable bank view and exact resident bytes at a settled
+    // boundary. The caller owns the pinned output and retains the helper until replay joins.
+    [[nodiscard]] const IqHelperBank& iq_decode_bank(std::uint32_t layer) const;
+    void read_iq_record(std::size_t record, std::span<std::byte> pinned_output) const;
     // Both cards' timing of the last decode round finish_round joined, of `shape` (its rows,
     // packed columns per row and split, as begun): the 5090's stamps `cuda` (which its CUDA
     // mailbox views wrote), demand `tail` and event span replay_ms, with the mailbox's HIP stamps,
