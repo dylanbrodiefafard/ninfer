@@ -384,6 +384,13 @@ multi-context harness and the attribution tooling.
 - Core cal1 records can be promoted to native but never dropped.
 - Target: under 30 min per swap, then step 3 → 4b → 4a.
 
+**Precision upgrades (user, 2026-12-19 evening).**
+- Candidate 3 and its swap iterations promote only to native MXFP4. Any remaining failure is
+  then not caused by the precision of the restored experts.
+- Mixed per-record IQ codecs (branch deepseek-1214-mixcodec, plan
+  plans/deepseek-1214-mixcodec.md) are implemented now, with no GPU time, and qualify later
+  in the week for candidate 4 or later.
+
 **Sunday order:**
 1. W0 step 3 → 4b → 4a, with 4b's tool-call rule re-gated against the hosted full-model rate
    (needs user approval).
