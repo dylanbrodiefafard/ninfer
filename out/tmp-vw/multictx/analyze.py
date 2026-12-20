@@ -2,7 +2,8 @@
 
 usage: analyze.py ROOT --arms A[,B...] [--candidate ARM --full ARM]
   Local arms: ROOT/arms/<arm>/<context>/seed-<seed>.sse sealed with seed-<seed>.json, for exactly
-  the manifest's seeds; hosted arms: sample-000..024.sse sealed with .meta.json.
+  the manifest's seeds, with earlier recovery draws reclassified from failed captures in place;
+  hosted arms: sample-000..024.sse sealed with .meta.json. Analyze only finished arms.
   Tool-need labels: ROOT/labels.json, the private adjudication
   {"<context key>": "tool" | "answer" | "either"} for every context. It is frozen when the
   candidate arm starts (the worker binds its sha256 into the arm config); a missing, partial or
@@ -27,6 +28,7 @@ import os
 import statistics
 import sys
 from collections import Counter
+from math import isfinite
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -38,6 +40,26 @@ sys.path += [str(c.TURNCTL), str(c.TMPVW), str(c.CLIENT_PACKAGES)]
 from tools.reference.deepseek_v4_1_flash import leak_gate_1214 as capture  # noqa: E402
 
 LABELS = ("tool", "answer", "either")
+
+
+def first_recovery(directory, attempts, sealed_start_ms, tools, vocab):
+    """Return the earliest scorable archived retry preceding the seal, without rewriting it."""
+    first = None
+    for stamp, name in sorted(attempts):
+        if not c.private_file(directory, name).exists():
+            continue  # Transport failures have sidecars but no stream.
+        raw = c.read_private(directory, name)
+        try:
+            row = c.parse_local(raw.splitlines(keepends=True), tools, vocab)
+        except c.RowError:
+            continue  # Still not a scorable response under the strict parser.
+        if (
+            row["recovery_retried"]
+            and first is None
+            and (sealed_start_ms is None or stamp <= sealed_start_ms)
+        ):
+            first = name, raw, row
+    return first
 
 
 def score_arm(root, arm, manifest, manifest_sha, vocab):
@@ -66,11 +88,15 @@ def score_arm(root, arm, manifest, manifest_sha, vocab):
     for item in manifest["contexts"]:
         tools = c.load_context(root, item)["tools"]
         directory = arm_dir / item["key"]
+        attempts = {}
         if directory.exists():
             directory = c.private_dir(directory)
             for path in sorted(directory.glob("*.failed-*.json")):
                 record = json.loads(c.read_private(directory, path.name))
                 failed_attempts[c.reason_code(record.get("reason"))] += 1
+                name, stamp = path.stem.rsplit(".failed-", 1)
+                if not hosted and stamp.isascii() and stamp.isdecimal():
+                    attempts.setdefault(name, []).append((int(stamp), f"{path.stem}.sse"))
         names = (
             [f"sample-{k:03d}" for k in range(c.SEEDS_PER_CONTEXT)]
             if hosted
@@ -78,29 +104,47 @@ def score_arm(root, arm, manifest, manifest_sha, vocab):
         )
         for k, name in enumerate(names):
             meta_name = f"{name}.meta.json" if hosted else f"{name}.json"
-            if not directory.exists() or not all(
-                c.private_file(directory, n).exists() for n in (f"{name}.sse", meta_name)
-            ):
-                missing += 1
-                continue
-            # One read: the bytes scored are the bytes hashed, and the judge sees the same digest.
-            raw = c.read_private(directory, f"{name}.sse")
-            capture_sha256 = hashlib.sha256(raw).hexdigest()
+            filename = f"{name}.sse"
+            sealed = directory.exists() and all(
+                c.private_file(directory, n).exists() for n in (filename, meta_name)
+            )
             parsed = None
             try:
-                lines = raw.splitlines(keepends=True)
-                meta = json.loads(c.read_private(directory, meta_name))
-                if hosted:
-                    row = c.parse_hosted(lines, tools, meta, cap=config.get("cap", c.CAP))
-                    c.hosted_response_id(lines, seen_ids)
-                else:
+                meta = json.loads(c.read_private(directory, meta_name)) if sealed else {}
+                archived = attempts.get(name, ())
+                sealed_start_ms = None
+                if sealed and not hosted:
                     if (meta.get("context"), meta.get("seed"), meta.get("warmup")) != (
                         item["key"],
                         item["seeds"][k],
                         False,
                     ):
                         raise c.RowError("row_identity")
-                    row = parsed = c.parse_local(lines, tools, vocab)
+                    if archived:
+                        # The failure name records completion in Unix ms; the sidecar records
+                        # the sealed draw's start in Unix seconds. They can share a millisecond.
+                        started = meta.get("t_send")
+                        if type(started) not in (int, float) or not isfinite(started):
+                            raise c.RowError("row_identity")
+                        sealed_start_ms = int(started * 1000)
+                recovery = first_recovery(directory, archived, sealed_start_ms, tools, vocab)
+                if recovery is not None:
+                    filename, raw, parsed = recovery
+                elif sealed:
+                    raw = c.read_private(directory, filename)
+                else:
+                    missing += 1
+                    continue
+                # Hash exactly the bytes scored, including when the first draw was archived.
+                capture_sha256 = hashlib.sha256(raw).hexdigest()
+                capture_file = f"{item['key']}/{filename}"
+                lines = raw.splitlines(keepends=True)
+                if hosted:
+                    row = c.parse_hosted(lines, tools, meta, cap=config.get("cap", c.CAP))
+                    c.hosted_response_id(lines, seen_ids)
+                else:
+                    row = parsed if parsed is not None else c.parse_local(lines, tools, vocab)
+                    parsed = row
                     row["stop_cause"] = (
                         c.stop_cause(lines, completions, seen_ids) if mode == "log" else None
                     )
@@ -122,11 +166,17 @@ def score_arm(root, arm, manifest, manifest_sha, vocab):
                         key=item["key"],
                         sample=k,
                         capture_sha256=capture_sha256,
+                        capture_file=capture_file,
                         invalid_reason=error.reason,
                     )
                 continue
             row.update(
-                context=item["index"], key=item["key"], sample=k, capture_sha256=capture_sha256
+                context=item["index"],
+                key=item["key"],
+                sample=k,
+                capture_sha256=capture_sha256,
+                capture_file=capture_file,
+                reclassified=int(recovery is not None),
             )
             rows[(item["key"], k)] = row
     return rows, dict(
@@ -160,25 +210,18 @@ def load_labels(root, manifest):
     return labels, hashlib.sha256(raw).hexdigest(), None
 
 
-def judge(out, arm, rows, info, manifest):
+def judge(out, arm, rows, info):
     """Write the arm's judging work list and attach any judgement that covers it exactly.
 
     Unattributable stream errors are listed too: each needs a rerun (the worker and hosted.py
     refetch such rows) or an explicit judgement. A judged local stream error becomes a scored
     row (an event and a broken call); a hosted one has no scorable stream and stays invalid."""
-    seeds = {item["key"]: item["seeds"] for item in manifest["contexts"]}
     listed = rows | info["stream_errors"]
     worklist = c.build_worklist(listed)
     for item in worklist:
-        name = (
-            f"sample-{item['sample']:03d}.sse"
-            if info["hosted"]
-            else f"seed-{seeds[item['key']][item['sample']]}.sse"
-        )
-        item["file"] = f"{item['key']}/{name}"
-        # The digest of the bytes scored: a replaced capture changes the work list's digest and
-        # no longer matches the code bound to it.
-        item["capture_sha256"] = listed[item["key"], item["sample"]]["capture_sha256"]
+        row = listed[item["key"], item["sample"]]
+        item["file"] = row["capture_file"]
+        item["capture_sha256"] = row["capture_sha256"]
     digest = c.worklist_sha256(worklist)
     c.write_private(
         c.private_file(out, f"{arm}-worklist.json"),
@@ -253,6 +296,9 @@ def summarize(rows, info, manifest, labels):
         leaks=sum(r["leak"] for r in usable),
         gate_leaks=sum(r["leak"] for r in gate),
         loops=sum(r["loop"] for r in usable),
+        recovery_retried=sum(r.get("recovery_retried", 0) for r in usable),
+        discarded_reasoning_tokens=sum(r.get("discarded_reasoning_tokens", 0) for r in usable),
+        reclassified=sum(r.get("reclassified", 0) for r in usable),
         precursor_p50_p90_p99_max=[
             round(q[49], 4),
             round(q[89], 4),
@@ -337,7 +383,7 @@ def main():
     for arm in arms:
         rows, info = score_arm(root, arm, manifest, manifest_sha, vocab)
         infos[arm] = info
-        judge(out, arm, rows, info, manifest)
+        judge(out, arm, rows, info)
         summary = summarize(rows, info, manifest, labels)
         summaries[arm] = (summary, rows)
         c.write_private(

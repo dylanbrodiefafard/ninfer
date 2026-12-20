@@ -70,7 +70,11 @@ parses; the SSE file is written last and is the commit point.
 - Local: the 4b `leak_gate_1214` `ChatStream` contract (one choice, one usage, `[DONE]`
   terminator, no events after it, logprobs on every published token, byte agreement of content
   and reasoning with their logprobs), exactly 20 finite alternatives per entry, every token in
-  the vocabulary, usage ≥ published tokens, reasoning telemetry present.
+  the vocabulary, usage ≥ published tokens, reasoning telemetry present. A finish with
+  `recovery.outcome == "retried"` allows one standalone reasoning `\n\n` delta with no logprob:
+  it is server framing, not a token. The parser removes it before comparing bytes. Zero
+  separators is also valid on a retry; two separators or one without a retry are invalid.
+  A valid in-stream retry is sealed on that draw, not redrawn by the worker.
 - Hosted: JSON events with `:` heartbeat lines skipped; any error event, event after `[DONE]`,
   missing terminator, second choice or second finish rejects the row. The route omits
   `reasoning_tokens` when the model did not reason, so that field is optional there.
@@ -90,8 +94,11 @@ parses; the SSE file is written last and is the commit point.
   `cut_mid_call`, and the opener's entries never reach the precursor either way. Hosted rows
   publish about 2 opener bytes before tool calls; the same trim applies.
 - `leak`: `finish == length` or `post_answer_deliberation.flagged(content)`, as in 4b.
-- `loop`: the S37 repetition rule on either channel, or uniq8 < 0.5 over the last 2,000
-  content tokens when there are at least 200 content tokens.
+- `loop`: one event per row if the server retried (`recovery_retried=1`), the S37 repetition
+  rule fires on either channel, or uniq8 < 0.5 over the last 2,000 content tokens when there
+  are at least 200 content tokens. A retry counts even if the final text does not repeat.
+  The arm summary counts retry rows and sums `discarded_reasoning_tokens` from the usage
+  recovery records. Hosted rows have no such records.
 - Finish mechanism: `stop`, `tool_calls`, `length_content`, `length_reasoning`, hosted
   `client_cap`, or `stream_error`.
 - Tool calls: count and validity (name declared; arguments a JSON object with every required key
@@ -143,6 +150,15 @@ incomplete.
 - A `content_close` row is a precursor **event** (the close itself was sampled) and is on the
   judging work list (terminator stop). On the EOT A/B (ctxa) there were 3/100 (decomp) and
   23/100 (cal1) such stops.
+
+**Reclassifying finished local arms (CPU only).** Run the normal `analyze.py ROOT --arms ARM`
+command after the arm finishes. It re-parses each archived failed capture for each measured seed.
+If a strictly valid recovery draw precedes the sealed draw, the earliest such draw (numeric failure
+timestamp, then filename) replaces the redraw in analysis. It also fills a missing seal if the
+archived draw is valid. The selected capture must still join its own stop-cause record; a failed
+join is not a reason to prefer the redraw. The rows and judging work list identify the selected
+file and digest, and the summary reports `reclassified` separately from the historical failed
+attempts. Neither the archived capture nor the redraw is changed.
 
 **Judging stage (after each arm, before the verdict).** The terminator hides the close token but
 not the leak: in the EOT A/B, 12 of the 26 terminator stops end a visible post-answer

@@ -571,6 +571,8 @@ def _score(
     *,
     broken,
     censored,
+    recovery_retried=False,
+    discarded_reasoning_tokens=0,
 ):
     """Common statistics over validated, opener-trimmed entries."""
     import max_leak
@@ -626,7 +628,9 @@ def _score(
         leak=int(finish == "length" or deliberation),
         deliberation=deliberation,
         markers=markers,
-        loop=int(repeated or (len(keys) >= 200 and u8 < 0.5)),
+        loop=int(recovery_retried or repeated or (len(keys) >= 200 and u8 < 0.5)),
+        recovery_retried=int(recovery_retried),
+        discarded_reasoning_tokens=discarded_reasoning_tokens,
         s37_repetition=repeated,
         uniq8=round(u8, 3),
         tool_calls=len(calls),
@@ -680,8 +684,9 @@ def parse_local(lines, tools, vocab):
 
     - Every published token needs a finite log probability and exactly 20 alternatives, so a
       zero precursor means zero probability above the top-20 floor, not absent telemetry.
-    - Visible text must equal the logprob bytes. The only allowed excess is a held DSML opener
-      tail (reserved framing labelled as content before parsing). Opener-only entries are
+    - Visible text must equal the logprob bytes, excluding one unlogged reasoning separator on
+      a server retry. The logprob bytes may include a held DSML opener tail (reserved framing
+      labelled as content before parsing). Opener-only entries are
       dropped as in 4b; a token straddling answer bytes and the opener stays. A held opener is
       a normal tool_calls finish, a cut-off call at length, and a discarded call at stop.
     - A server stream error is a scored row with broken_call `stream_error` (framing failures
@@ -692,14 +697,18 @@ def parse_local(lines, tools, vocab):
     stream = capture.ChatStream()
     entries = {"reasoning_content": [], "content": []}
     text = {"reasoning_content": [], "content": []}
+    separators = []
     try:
         for choice in stream.read(lines):
             delta = choice["delta"]
+            logprobs = choice.get("logprobs") or {}
+            if delta.get("reasoning_content") == "\n\n" and not any(logprobs.values()):
+                separators.append(len(text["reasoning_content"]))
             for channel in text:
                 if isinstance(delta.get(channel), str):
                     text[channel].append(delta[channel])
             for channel in entries:
-                for token in (choice.get("logprobs") or {}).get(channel) or ():
+                for token in logprobs.get(channel) or ():
                     entry = _entry(
                         token,
                         lambda a: vocab.get(bytes(a.get("bytes") or b"")) == THINK_CLOSE,
@@ -722,6 +731,8 @@ def parse_local(lines, tools, vocab):
                 precursor=None,
                 leak=0,
                 loop=0,
+                recovery_retried=0,
+                discarded_reasoning_tokens=0,
                 tool_calls=0,
                 tool_calls_valid=0,
                 action="error",
@@ -737,9 +748,23 @@ def parse_local(lines, tools, vocab):
     finish, usage = stream.finish_usage
     if finish not in FINISHES or not _usage_ok(usage):
         raise RowError("finish_or_usage")
+    prompt_details = usage.get("prompt_tokens_details") or {}
+    ninfer = prompt_details.get("ninfer", {}) if isinstance(prompt_details, dict) else None
+    recovery = ninfer.get("recovery", {}) if isinstance(ninfer, dict) else None
+    if not isinstance(recovery, dict):
+        raise RowError("malformed_event")
+    retried = recovery.get("outcome") == "retried"
+    discarded = recovery.get("discarded_reasoning_tokens", 0)
+    if type(discarded) is not int or discarded < 0:
+        raise RowError("malformed_event")
+    if separators:
+        if not retried or len(separators) != 1:
+            raise RowError("reasoning_byte_mismatch")
+        # Retry start publishes a framing delta, not a sampled token.
+        del text["reasoning_content"][separators[0]]
     content, reasoning = "".join(text["content"]), "".join(text["reasoning_content"])
-    raw = {c: b"".join(e[0] for e in entries[c]) for c in entries}
-    if not capture._text_matches_bytes(reasoning, raw["reasoning_content"], finish):
+    raw = b"".join(e[0] for e in entries["reasoning_content"])
+    if not capture._text_matches_bytes(reasoning, raw, finish):
         raise RowError("reasoning_byte_mismatch")
     broken = None
     content_entries, held = _trim_opener(entries["content"], content, finish)
@@ -771,6 +796,8 @@ def parse_local(lines, tools, vocab):
         usage,
         broken=broken,
         censored=False,
+        recovery_retried=retried,
+        discarded_reasoning_tokens=discarded,
     )
 
 
