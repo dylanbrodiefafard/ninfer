@@ -283,6 +283,73 @@ def chunks(payload):
         yield payload[start : start + (16 << 20)].tobytes()
 
 
+def sealed_importance(args, keep, profile, work):
+    """Snapshot and audit the sealed collection; return its reader, order, recipe and overlay.
+
+    `collected` is the collecting campaign's ordered keep, by which importance rows are read.
+    The pinned CPU quantizer is checked here because every caller encodes with it.
+    """
+    # Verify the private snapshot the quantizer will use, not a caller-owned pathname.
+    imatrix = work / "sealed-imatrix.gguf"
+    shutil.copyfile(args.collection / IMATRIX, imatrix)
+    recipe = RECIPE if profile == CODE else MAX_RECIPE
+    native_path = None
+    if profile == DECOMP:
+        native_path = work / "sealed-native.json"
+        native_path.write_bytes(args.native_keep.read_bytes())
+    overlay = read_native_keep(native_path)
+    collected = keep
+    if args.collection_freeze is None:
+        counted_rows = audited_row_count(args, keep, imatrix, native_path=native_path)
+    else:
+        # The sealed collection belongs to another frozen campaign. Verify it against that
+        # campaign's private snapshots, then read importance rows by source ID in its order.
+        frozen = work / "collection-freeze.json"
+        frozen.write_bytes(args.collection_freeze.read_bytes())
+        collected_native = work / "collection-native.json"
+        collected_native.write_bytes(args.collection_native_keep.read_bytes())
+        recipient = work / "recipient-freeze.json"
+        recipient.write_bytes(args.freeze.read_bytes())
+        adopted = json.loads(frozen.read_bytes())
+        collected = adopted["ordered_keep"]
+        check_adoption(
+            json.loads(args.adopted_collection.read_bytes()) if args.adopted_collection else None,
+            frozen,
+            collected_native,
+            imatrix,
+            recipient,
+            keep,
+            native_path,
+            args.hot_mirror_min_bytes,
+        )
+        counted_rows = audited_row_count(
+            args,
+            collected,
+            imatrix,
+            freeze=frozen,
+            native_path=collected_native,
+            hot_floor=adopted["hot_mirror_min_bytes"],
+        )
+    if args.weighted_importance is not None:
+        imatrix, counted_rows = weighted_importance(
+            args.weighted_importance, imatrix, counted_rows, work
+        )
+    reader = gguf.GGUFReader(imatrix)
+    if (
+        reader.fields["general.architecture"].contents() != "imatrix"
+        or reader.fields["imatrix.datasets"].contents() != [recipe]
+        or reader.fields["imatrix.chunk_count"].contents() != 1
+        or reader.fields["imatrix.chunk_size"].contents() != counted_rows
+    ):
+        raise ValueError("imatrix metadata does not describe the audited collection")
+    if (
+        subprocess.check_output(["git", "-C", LLAMA, "rev-parse", "HEAD"], text=True).strip() != PIN
+        or args.quantizer.resolve() != (LLAMA / "build-cpu/bin/llama-quantize").resolve()
+    ):
+        raise ValueError(f"profile extras require the cal1 CPU quantizer at {PIN}")
+    return reader, collected, recipe, overlay
+
+
 def pack(args):
     if args.out.exists():
         raise FileExistsError(args.out)
@@ -292,67 +359,7 @@ def pack(args):
     keep = read_keep(args.keep, profile)
     with tempfile.TemporaryDirectory(prefix=f"1214-{profile.name}-", dir=args.out.parent) as tmp:
         work = Path(tmp)
-        # Verify the private snapshot the quantizer will use, not a caller-owned pathname.
-        imatrix = work / "sealed-imatrix.gguf"
-        shutil.copyfile(args.collection / IMATRIX, imatrix)
-        recipe = RECIPE if profile == CODE else MAX_RECIPE
-        native_path = None
-        if profile == DECOMP:
-            native_path = work / "sealed-native.json"
-            native_path.write_bytes(args.native_keep.read_bytes())
-        overlay = read_native_keep(native_path)
-        collected = keep
-        if args.collection_freeze is None:
-            counted_rows = audited_row_count(args, keep, imatrix, native_path=native_path)
-        else:
-            # The sealed collection belongs to another frozen campaign. Verify it against that
-            # campaign's private snapshots, then read importance rows by source ID in its order.
-            frozen = work / "collection-freeze.json"
-            frozen.write_bytes(args.collection_freeze.read_bytes())
-            collected_native = work / "collection-native.json"
-            collected_native.write_bytes(args.collection_native_keep.read_bytes())
-            recipient = work / "recipient-freeze.json"
-            recipient.write_bytes(args.freeze.read_bytes())
-            adopted = json.loads(frozen.read_bytes())
-            collected = adopted["ordered_keep"]
-            check_adoption(
-                json.loads(args.adopted_collection.read_bytes())
-                if args.adopted_collection
-                else None,
-                frozen,
-                collected_native,
-                imatrix,
-                recipient,
-                keep,
-                native_path,
-                args.hot_mirror_min_bytes,
-            )
-            counted_rows = audited_row_count(
-                args,
-                collected,
-                imatrix,
-                freeze=frozen,
-                native_path=collected_native,
-                hot_floor=adopted["hot_mirror_min_bytes"],
-            )
-        if args.weighted_importance is not None:
-            imatrix, counted_rows = weighted_importance(
-                args.weighted_importance, imatrix, counted_rows, work
-            )
-        reader = gguf.GGUFReader(imatrix)
-        if (
-            reader.fields["general.architecture"].contents() != "imatrix"
-            or reader.fields["imatrix.datasets"].contents() != [recipe]
-            or reader.fields["imatrix.chunk_count"].contents() != 1
-            or reader.fields["imatrix.chunk_size"].contents() != counted_rows
-        ):
-            raise ValueError("imatrix metadata does not describe the audited collection")
-        if (
-            subprocess.check_output(["git", "-C", LLAMA, "rev-parse", "HEAD"], text=True).strip()
-            != PIN
-            or args.quantizer.resolve() != (LLAMA / "build-cpu/bin/llama-quantize").resolve()
-        ):
-            raise ValueError(f"profile extras require the cal1 CPU quantizer at {PIN}")
+        reader, collected, recipe, overlay = sealed_importance(args, keep, profile, work)
         torch.set_num_threads(args.threads)
         # The audit binds the canonical checkpoint; payload bytes may come from a verified copy.
         native = (
@@ -449,6 +456,69 @@ def check_decomp_selection(artifact, keep, overlay, hot_floor):
             )
 
 
+def write_routers(writer, native, base, layer, ids, rows, specs):
+    """Write the profile's router rows, gate and bias; `base` must carry the cal1 router."""
+    writer.write(specs[0].name, rows.tobytes())
+    for spec, name in zip(specs[1:3], ("gate", "bias"), strict=True):
+        data = router_payload(native, layer, ids, name, router_stride(len(ids)))
+        width = data.dtype.itemsize * (HIDDEN if name == "gate" else 1)
+        with base.payload(layer_prefix(layer) + "router/" + name) as baseline:
+            for source_id, slot, row in rows:
+                if (
+                    slot < EXPERTS
+                    and data[row].tobytes() != baseline[slot * width : (slot + 1) * width]
+                ):
+                    raise ValueError(
+                        f"layer {layer}: source router {name}[{source_id}] differs from cal1"
+                    )
+        writer.write(spec.name, data.tobytes())
+
+
+def encode_iq(args, native, reader, layer, collected, iq, work, recipe, iq_specs):
+    """Quantize `iq` (sorted source IDs) at the layer codec; return the GGUF and per-slot planes.
+
+    llama-quantize encodes each expert slice of the 3D tensor from that expert's own source
+    weights and imatrix row only, so a record's bytes do not depend on which other records are
+    encoded with it. The caller unlinks the returned GGUF after consuming both planes.
+    """
+    importance = work / f"importance-{layer}.gguf"
+    select_imatrix(reader, layer, collected, iq, importance, recipe)
+    part = convert_layer(
+        args,
+        native,
+        layer,
+        iq,
+        work,
+        False,
+        work / "metadata.gguf",
+        imatrix=importance,
+        routed_only=True,
+    )
+    importance.unlink()
+    return part, layer_payloads(part, layer, len(iq), *iq_specs)
+
+
+def write_iq2_control(args, native, reader, layer, collected, native_ids, work, recipe, control):
+    """Write the diagnostic IQ2_XS copies of a layer's source MXFP4 overlay into `control`."""
+    comparison = work / f"control-{layer}.gguf"
+    # A protected record absent from an adopted collection has no observed rows; its
+    # diagnostic control uses the collector's layer prior alone.
+    select_imatrix(reader, layer, collected, native_ids, comparison, recipe, unobserved=True)
+    convert_layer(
+        args,
+        native,
+        layer,
+        native_ids,
+        control,
+        False,
+        work / "metadata.gguf",
+        imatrix=comparison,
+        routed_only=True,
+        routed_codec="IQ2_XS",
+    )
+    comparison.unlink()
+
+
 def assemble(args, base, native, reader, keep, collected, output, profile, recipe, native_keep):
     work = output.parent
     core = core_keep(base)
@@ -472,11 +542,7 @@ def assemble(args, base, native, reader, keep, collected, output, profile, recip
         if any(spec.name in existing_names for spec in layer_specs):
             raise ValueError(f"base already contains the {profile.name} profile")
         new.extend(layer_specs)
-        importance = None
-        if iq:
-            importance = work / f"importance-{layer}.gguf"
-            select_imatrix(reader, layer, collected[layer], iq, importance, recipe)
-        selections.append((extra, iq, native_ids, rows, layer_specs, importance))
+        selections.append((extra, iq, native_ids, rows, layer_specs))
     with ArtifactWriter(output, base.identity, existing + new) as writer:
         for spec in existing:
             if embedding is not None and spec.name == EMBEDDING_NAME:
@@ -486,72 +552,33 @@ def assemble(args, base, native, reader, keep, collected, output, profile, recip
                     writer.write(spec.name, chunks(payload))
         if profile == DECOMP:
             writer.write(DECOMP_MIRROR_FLOOR, args.hot_mirror_min_bytes.to_bytes(8, "little"))
-        for layer, (ids, (extra, iq, native_ids, rows, layer_specs, importance)) in enumerate(
+        for layer, (ids, (extra, iq, native_ids, rows, layer_specs)) in enumerate(
             zip(keep, selections, strict=True)
         ):
             if extra:
                 writer.write(layer_specs[0].name, np.asarray(extra, dtype="<i4").tobytes())
             specs = layer_specs[int(bool(extra)) :]
-            writer.write(specs[0].name, rows.tobytes())
-            for spec, name in zip(specs[1:3], ("gate", "bias"), strict=True):
-                data = router_payload(native, layer, ids, name, router_stride(len(ids)))
-                width = data.dtype.itemsize * (HIDDEN if name == "gate" else 1)
-                with base.payload(layer_prefix(layer) + "router/" + name) as baseline:
-                    for source_id, slot, row in rows:
-                        if (
-                            slot < EXPERTS
-                            and data[row].tobytes() != baseline[slot * width : (slot + 1) * width]
-                        ):
-                            raise ValueError(
-                                f"layer {layer}: source router {name}[{source_id}] differs from cal1"
-                            )
-                writer.write(spec.name, data.tobytes())
-            if importance is not None:
-                part = convert_layer(
-                    args,
-                    native,
-                    layer,
-                    iq,
-                    work,
-                    False,
-                    work / "metadata.gguf",
-                    imatrix=importance,
-                    routed_only=True,
+            write_routers(writer, native, base, layer, ids, rows, specs)
+            if iq:
+                part, planes = encode_iq(
+                    args, native, reader, layer, collected[layer], iq, work, recipe, specs[3:5]
                 )
-                importance.unlink()
-                iq_specs = specs[3:5]
-                for spec, planes in zip(
-                    iq_specs, layer_payloads(part, layer, len(iq), *iq_specs), strict=True
-                ):
-                    writer.write(spec.name, planes)
+                for spec, plane in zip(specs[3:5], planes, strict=True):
+                    writer.write(spec.name, plane)
                 part.unlink()
             if native_ids:
                 if control := getattr(args, "iq2_control", None):
-                    comparison = work / f"control-{layer}.gguf"
-                    # A protected record absent from an adopted collection has no observed
-                    # rows; its diagnostic control uses the collector's layer prior alone.
-                    select_imatrix(
+                    write_iq2_control(
+                        args,
+                        native,
                         reader,
                         layer,
                         collected[layer],
                         native_ids,
-                        comparison,
+                        work,
                         recipe,
-                        unobserved=True,
-                    )
-                    convert_layer(
-                        args,
-                        native,
-                        layer,
-                        native_ids,
                         control,
-                        False,
-                        work / "metadata.gguf",
-                        imatrix=comparison,
-                        routed_only=True,
-                        routed_codec="IQ2_XS",
                     )
-                    comparison.unlink()
                 native_spec, *planes = specs[-3:]
                 writer.write(native_spec.name, np.asarray(native_ids, dtype="<i4").tobytes())
                 for spec, payload in zip(
