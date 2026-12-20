@@ -25,16 +25,16 @@ tiers and live suspension. S7 (2026-12-19): the MTP drafter runs through the Eng
 adaptive K0-3, and drafts what the harness drafts (Section 9.7). S8 (in progress): C1 greedy decode
 211 tok/s with adaptive MTP and the NVFP4 draft head, 151 without drafting; long prefill with 128
 staging spares, a compiled placement prior, sub-chunked 16,384-token chunks and the MXFP8 A8
-projection route takes 32K tokens in 3.8 s and 128K in 17.5 s (Section 9.8, 2026-12-20). S9: native
+projection route takes 32K tokens in 3.8 s and 128K in 17.5 s (Section 9.8, 2026-12-20); MTP verification replays its GDP records at settlement instead of writing state snapshots (Section 9.7). S9: native
 prompt rendering, JSON responses and tool calls are done (Section 7). KV-extent lending is done
 (Section 6.2, 2026-12-19): idle KV pages hold expert copies, so a 1M-token pool no longer slows
 C1 decode. S12 (2026-12-19): forced tool choice for every target and single-call requests
 rejected (Section 7.2); its real-model checks pass (2026-12-20) after an XGrammar mask-cache fix
 that also repairs single-tool S9 requests. S10 (2026-12-20): the ladder campaign
 is done (Section 9.9): p-less beats the model card's sampler by 6-9 points and Nano places above
-Qwen3.8-27B on every family. The p-less temperature is a registered per-model value, Nano's still the
-Qwen3.8-27B 1.5 until S10 sets it. S11 (2026-12-20): the precision audit is done (Section 11.1);
-S11 needs higher-precision expert weights that the checkpoint does not hold. The serve concurrency
+Qwen3.8-27B on every family. The p-less temperature is a registered per-model value; Nano registers T = 1.0. S11 is closed
+(user decision, 2026-12-20): the precision audit (Section 11.1) found that the checkpoint holds no
+higher-precision expert weights, so it reopens only if Mistral publishes them. The serve concurrency
 benchmark runs on Nano, for S8's decode measurements at C1-C4.
 Settled so far:
 
@@ -200,7 +200,7 @@ MTP by default) on the RTX 5090 (31.84 GiB), from the server's start record and 
 |---|---:|
 | CUDA context, driver and other processes (0.51 GiB of them in use before the server started) | 1.36 |
 | dense weights: MXFP8 GDP, attention, indexer, shared experts, dense FFNs and latents; BF16 router and output head; NVFP4 draft head; MTP dense weights | 5.30 |
-| sequence: 256K-token FP8 DSA pool with the MTP plane set, four lanes of GDP state with four verification snapshot slots each, per-lane buffers | 1.95 |
+| sequence: 256K-token FP8 DSA pool with the MTP plane set, four lanes of GDP state with four verification snapshot slots each, per-lane buffers (before the replay records of Section 9.7 replaced the snapshot slots, about 0.4 GiB less at four lanes) | 1.95 |
 | workspace | 1.20 |
 | CUDA graphs (Nano runs without them) | 0.00 |
 | **allocated before experts** | **9.81** |
@@ -701,10 +701,10 @@ commit and the shared adaptive picker (choosing K0–K3) are reused. The Qwen3.6
 | S5 | Artifact contract, converter (exact MXFP4 repack, MXFP8 quantization from the stored scales), binder, identity registration, frontend (Section 7) | done: exact codec oracle on every converted tensor class, binder contract tests, the real artifact binds (recipe `-v3`, 56.96 GB), tokenizer and template goldens (Section 7.1) |
 | S6 | Text path | done (Sections 9.4-9.6): teacher-forced parity against the harness, chunked prefill against single steps, retrieval at 32K, 128K, 260K, 600K and 1M |
 | S7 | MTP drafter (Section 8) and the contract change; NVFP4 draft head | done; the NVFP4 draft head landed with S8 (Section 9.8): greedy speculative output equals solo greedy output, fixed and adaptive, alone and batched; a discarded round leaves the continuation image byte-identical; retained, RAM, SSD and live-suspension suites pass with the drafter; teacher-forced acceptance 2.689 tokens per round against the harness's 2.700 |
-| S8 | Measure workspace and graph memory, finalize fixed/flex split, placement prior, KV default | in progress (Section 9.8): control transfers off the copy engines, NVFP4 draft head, MTP placement; Section 5 measured (2026-12-20); p-less decode by batch size C1-C12 for every arm and prefill at 4K-128K measured; 128 prefill staging spares, a compiled placement prior, sub-chunked prefill and MXFP8 A8 prefill projections (2026-12-20); open: the drafting policy by batch size (user decision) |
+| S8 | Measure workspace and graph memory, finalize fixed/flex split, placement prior, KV default | in progress (Section 9.8): control transfers off the copy engines, NVFP4 draft head, MTP placement; Section 5 measured (2026-12-20); p-less decode by batch size C1-C12 for every arm and prefill at 4K-128K measured; 128 prefill staging spares, a compiled placement prior, sub-chunked prefill and MXFP8 A8 prefill projections (2026-12-20); the 16,384-token `--prefill-chunk` default, 128 spares and A8 prefill projections kept (user decisions, 2026-12-20); GDP verification by replay records instead of snapshot slots (2026-12-20: 1.18 GiB less MTP runtime memory at twelve lanes, fixed K3 C12 decode +21%); next: the shared picker fix for drafting at high batch sizes (`plans/adaptive-draft-picker.md`) |
 | S9 | Serving: reasoning effort, tool calls | done (Section 7): native prompt rendering, JSON responses and tool calls under mistral-common's grammar; frontend goldens and regressions, OpenAI and Anthropic schema tests, and real-model tool calls with and without MTP |
-| S10 | P-less temperature by the ladder benchmark (Section 9.9) | done (Section 9.9); the default awaits the user's choice among the plateau arms: a recommended p-less temperature from the ladder's plateau rule, the model-card sampler compared on the same items, Nano's ladder positions recorded beside Qwen3.8-27B's in `docs/maintainer/ladder-benchmark.md` |
-| S11 | Identify super experts and test selective higher precision (Section 11) | a reproducible held-out quality gain over native MXFP4 and a same-budget control, within the RTX 5090 memory and latency budgets; audit done (Section 11.1): the stored format shows no super-expert signature and the checkpoint holds no higher-precision expert weights |
+| S10 | P-less temperature by the ladder benchmark (Section 9.9) | done (Section 9.9): Nano registers T = 1.0, the user's choice among the plateau arms; a recommended p-less temperature from the ladder's plateau rule, the model-card sampler compared on the same items, Nano's ladder positions recorded beside Qwen3.8-27B's in `docs/maintainer/ladder-benchmark.md` |
+| S11 | Identify super experts and test selective higher precision (Section 11) | closed (user decision, 2026-12-20): the audit (Section 11.1) found no super-expert signature in the stored format and no higher-precision expert weights in the checkpoint; reopens only if Mistral publishes MXFP8 or BF16 expert weights |
 | S12 | Forced tool choice for every target; single-call requests rejected (Section 7.2) | done (Section 7.2; real-model checks 2026-12-20 after the XGrammar mask-cache fix): `required` and named choices return a call on Qwen and Mistral dialects (mask tests and one real-model check each); `parallel_tool_calls: false` and `disable_parallel_tool_use: true` return 400 on every protocol; Chat, Anthropic and Responses schema tests and `docs/serving.md` updated together |
 
 Vision is not in this plan; it can follow S9 as its own stage if wanted.
@@ -816,6 +816,7 @@ formats every linear needs, then the expert, routing and residual Ops, then spar
 | Op | Status |
 |---|---|
 | `gated_delta_product` (in-place, distinct-state) and `gated_delta_product_snapshot` (B <= 12, W <= 16) | done: sequential route, sharing GDN's register-tile transition; FP64 oracle at H 24, T 1 to 300, partitions, B 1 to 12 snapshots and own-slot writes; worst output 75% and state 8% of their criteria; sanitizers clean |
+| `gated_delta_product_batch`, `gated_delta_product_fold` and `causal_conv1d_silu_batch_split` (verification by replay records) | done (2026-12-20): the batch forms are the snapshot forms without publication; the fold replays each row's accepted columns of the recorded keys, values, decays and betas through the same transition code and appends the recorded convolution inputs to the window, for every GDP layer in one launch. FP64 oracle for outputs and folded states, bit equality with the snapshot forms' outputs and with their state after the same column, exact windows, rows accepting 0 to W columns at B 1 to 12 and W 1 to 16; two fold mutations each caught; memcheck, racecheck and synccheck clean |
 | GDP chunked prefill route | open: the FP32 sequential prefill schedule now uses 16-lane reductions at T ≥ 16 (Section 9.8). A chunked route over the interleaved 3T sequence with dv 64 stripes still needs to meet the state criterion |
 | `FP8_E4M3FN_G32_UE8M0` format and its A16 Linear routes | done: the eight plain projections at every T (small-T MMA through T 96, A16 GEMM beyond), the FP8 small-T and GEMM kernels taking a row or group scale policy; FP64 oracle over the exact decode at every tile tier and GEMM boundary, a fixture whose scales differ per row and group (three scale-misapplication mutations each caught); FP8 row-scaled tests unchanged; sanitizers clean |
 | MXFP8 A8 prefill route | done (2026-12-20): `LinearPolicy::AllowA8` takes A8 from T=192 on every problem but the 1632-row GDP z\|a\|b: a per-32 MXFP8 activation quantizer (the DSA codec's exponent rule, now shared in `ops/common/ue8m0.cuh`) and a GEMM on `kind::mxf8f6f4.block_scale.scale_vec::1X` (`mxfp8_a8_mma.cuh`, the FP8 A8 kernel's 128x128x128 cp.async tiling with each row's four scale bytes per K tile staged as one word, no epilogue rescale). Canonical FP64 oracle with the repository's A8 criterion and exact-codec attribution with the A16 criterion at T 192 to 4096 on all ten A8 problems, over activations whose 32-column groups carry unrelated power-of-two magnitudes; a wrong scale row and a wrong scale byte are each caught; memcheck, racecheck, synccheck and initcheck clean. T 4096, cold L2, quantization included: GDP q\|k\|v 2.50 -> 0.84 ms (509 TFLOP/s), dense up 1.83 -> 0.64 ms, dense down 1.91 -> 0.87 ms, shared up 0.64 -> 0.25 ms, the 768-, 1536- and 512-row problems 2.0-2.5x |
@@ -967,8 +968,10 @@ trunk counterparts, and the 512 MTP experts as routed layer 28 of the same recor
 (`[14848,768,4096]`, 56.5 GB in all; `docs/maintainer/mistral5-nano-artifact.md`). The residency
 caches them like the trunk's.
 
-**State.** With the drafter the GDP pool holds `kVerifyWidth` = 4 snapshot slots per lane after the
-lane slots (28.4 MB each). The shared DSA pool gets a ninth plane set: the MTP head's FP8 K/V and
+**State.** With the drafter the State holds one round of GDP replay records (`ops::GdpFoldRecords`)
+for every GDP block: the convolution inputs, keys, values, decays and betas of `kVerifyWidth` x
+lanes columns, 62.2 KB per column and block, 7.96 MB per lane, where four snapshot slots per lane
+held 113.6 MB. The shared DSA pool gets a ninth plane set: the MTP head's FP8 K/V and
 indexer-key rows. The harness measured FP8 MTP KV at 2.700 tokens per round against 2.694 for BF16
 (oracle A, both chains, 1,432 tokens). Each lane also holds its pending hidden column BF16 `[3072]`. The continuation
 image appends that column and the lane's adaptive evidence; a Checkpoint image drops the evidence.
@@ -979,17 +982,20 @@ image appends that column and the lane's adaptive evidence; a Checkpoint image d
    attention, MoE, the output norm and an argmax of the BF16 head; then depth steps at `n .. n + K
    - 2`, each feeding back the normed output with the previous draft.
 2. Verification: K + 1 columns per row (ids from `speculative_prepare_verify_ids`, slots `n + j`
-   for valid columns, padding past the row's extent), GDP and convolution states written to the
-   snapshot slots, so the lane slot keeps its pre-round state.
+   for valid columns, padding past the row's extent). The GDP blocks read the lane slots and
+   publish nothing (`causal_conv1d_silu_batch_split`, `gated_delta_product_batch`): the
+   projection, gating and convolution write the round's convolution inputs, decays, betas, keys
+   and values straight into the replay records, so the lane slot keeps its pre-round state.
 3. Acceptance: `speculative_accept_greedy_drafts` with one-hot drafts (or `sample` at K0), then
    `token_logprobs` over the licensed columns.
 4. History rows: the stem and K/V/indexer-key projections only, for the verified columns, paired
    with the previous column's hidden state (the pending column for column 0, which the seed row
    already wrote when K > 0).
 
-`settle_round(counts)` copies snapshot `c - 1` into the lane slot (two row-copy launches for every
-GDP block: `LinearAttentionStatePool::copy_slot_2d`), and the column's tail logits and hidden
-column into the lane. A count of 0 changes nothing. Prompt chunks write the history rows for
+`settle_round(counts)` folds each row's first `c` recorded columns into its lane slot with one
+`gated_delta_product_fold` over every GDP block (bit-identical to the state the snapshot form wrote
+after column `c - 1`), and copies the column's tail logits and hidden column into the lane. A count
+of 0 changes nothing. Prompt chunks write the history rows for
 their columns the same way; scoring skips them. The MoE call is typed `ExpertTraffic::Decode`
 (decode, verification and draft) or `Prefill`; only decode traffic promotes records.
 
@@ -1226,9 +1232,9 @@ is 4.49 s at `--prefill-chunk 4096` and 3.81 s at 16,384. Decode at 4,096 tokens
 with all three changes: ordinary 160.9 / 482.6 / 974.1 and adaptive MTP 228.2 / 578.0 / 756.2
 tok/s at C1 / C4 / C12. Since the start of
 2026-12-20 the 32K prompt went from 8.08 s to 4.49 s and the 128K prompt from 34.39 s to 20.52 s
-(spares, prior and a 16,384-token chunk). The `--prefill-chunk` default stays 4,096 for every
-identity; a 16,384 default for Nano would hold other requests' decode for about 2.3 s per step
-instead of 0.6 s, which is the user's trade.
+(spares, prior and a 16,384-token chunk). Nano's `--prefill-chunk` default is 16,384 (user
+decision, 2026-12-20; `product::resolve_prefill_chunk_startup`), which holds other requests'
+decode for about 2.3 s per step instead of 0.6 s; every other identity keeps 4,096.
 
 **MXFP8 A8 prefill (2026-12-20).** The forward pass's MXFP8 projections run under
 `LinearPolicy::AllowA8`, so prefill sub-chunks of at least 192 tokens take the block-scaled A8
@@ -1285,19 +1291,27 @@ twelve-lane rounds. Two causes, from a diagnostic trace of its estimates (not ke
   depends on which arm ran before it.
 
 Adjacent timing probes (`adaptive_probe_chain`, the helper-mode Qwen4 policy) did not change the
-mix (K0 in 75-84% of row-rounds, 724-777 tokens/s over three runs). MTP mode also reserves 1.39
+mix (K0 in 75-84% of row-rounds, 724-777 tokens/s over three runs). MTP mode reserved 1.39
 GiB more runtime memory at twelve lanes (2.67 against 1.28 GiB), about 119 MiB per lane, of
-which the four GDP snapshot slots per lane hold about 108 MiB (28 MB of FP32 recurrent and BF16
-convolution state each); that leaves about 410 fewer expert slots, so even a K0-only MTP server
-trails `--spec none` at high concurrency. A batch-size ceiling like Flash-Next's FX1 table (K2
-at C1-C4, no drafting from C8) would capture the best measured arm at every batch size, but it
-changes the identity's picker contract and awaits the user (handoff, 2026-12-20).
+which the four GDP snapshot slots per lane held about 108 MiB (28 MB of FP32 recurrent and BF16
+convolution state each), about 410 fewer expert slots. Replay records replaced the snapshot slots
+(Section 9.7): twelve-lane MTP runtime fell to 1.49 GiB, with 6,891 VRAM expert slots
+against 6,512, and the per-column state writes and per-row settle copies are gone. Same
+benchmark, fixed K3, pre-change binary against replay records: C1 232.0 -> 234.2, C4 555.5 ->
+574.8, C12 480.2 -> 579.2 tokens/s (`profiles/bench/s8-replay-20261220`; the C12 baseline
+differs from the table's 517.1 because the table predates the T1.0 default). A batch-size ceiling like Flash-Next's FX1 table (K2
+at C1-C4, no drafting from C8) would capture the best measured arm at every batch size, but the
+user chose to fix the shared online picker instead, so that it chooses well for any model
+without a per-identity table (user decision, 2026-12-20). The design is
+`plans/adaptive-draft-picker.md`: arms compared by settled round cost relative to the incumbent,
+with uncertainty-driven probe blocks; normalizing round times for expert-cache misses is rejected
+there.
 
-### 9.9 S10 p-less temperature (done 2026-12-20; the default awaits a decision)
+### 9.9 S10 p-less temperature (done 2026-12-20)
 
-Each model registers its p-less temperature (`SamplingPreset::p_less_temperature`); Nano's is
-Qwen3.8-27B's 1.5, which the ladder benchmark (`docs/maintainer/ladder-benchmark.md`) chose for
-that model as the top of a plateau from greedy to 1.5. Nano is a different model with a different reasoning style, so S10 measures its own
+Each model registers its p-less temperature (`SamplingPreset::p_less_temperature`). Before S10
+Nano registered Qwen3.8-27B's 1.5, which the ladder benchmark (`docs/maintainer/ladder-benchmark.md`)
+chose for that model as the top of a plateau from greedy to 1.5. Nano is a different model with a different reasoning style, so S10 measures its own
 plateau with the same instrument and records the result where the other models' results are.
 
 - **Reasoning cap.** The ladder caps every trial's reasoning with `thinking_token_budget`.
@@ -1335,9 +1349,8 @@ plateau with the same instrument and records the result where the other models' 
   more shared items per arm). Every p-less arm is on the plateau, but accuracy falls with
   temperature (-2.2 points per unit of T, [-4.5, +0.15]). The report's rule recommends greedy
   decoding; the reading that kept Qwen3.8-27B at 1.5 (the highest temperature not measured
-  below the best) gives 2.0. The rule does not settle Nano's default, so Nano keeps the registered
-  1.5 until the user chooses (options: greedy, T = 1.0, 1.5 or 2.0; T = 1.0 is the warmest arm
-  within one point of the best).
+  below the best) gives 2.0. The rule does not settle Nano's default; the user chose T = 1.0, the
+  warmest arm within one point of the best, which keeps sampling. Nano's package registers it.
 - **Speed finding for S8.** From eight lanes on, the adaptive picker barely drafts (1.04 to 1.09
   tokens per request-round), and twelve-lane decode fell from 740-790 tokens/s during placement
   to 590-640 for the four-hour main stage at an unchanged KV footprint.
@@ -1354,7 +1367,7 @@ plateau with the same instrument and records the result where the other models' 
 - **Preview weights.** The release is labelled preview; a later checkpoint may change formats,
   which the converter's exact checks would catch.
 
-## 11. S11 selective precision for super experts (planned)
+## 11. S11 selective precision for super experts (closed 2026-12-20)
 
 - **Identify candidates.** Collect per-layer expert routing counts and routing-weight mass on a
   representative prompt set. Use teacher-forced ablations to identify experts that make unusually
@@ -1383,8 +1396,8 @@ sampled expert. Output: `/srv/bulk/ai-models/mistral5/s11/expert-audit.json`.
 - **No source to recover precision from.** The checkpoint ships the routed experts in MXFP4
   only, and the model card describes an MXFP4 release of a model trained at MXFP8. Widening the
   stored values preserves them exactly, so the "test the smallest useful subset" step has no
-  genuine higher-precision weights until Mistral publishes them. This is the S11 limit, and the
-  decision whether to pursue S11 without them is the user's.
+  genuine higher-precision weights until Mistral publishes them. The user closed S11 on this
+  limit (2026-12-20); it reopens with the remaining steps above if such weights are published.
 - **The stored format is uniform across experts.** Every block uses at least code magnitude 4
   (no block uses half the range or less), consistent with OCP floor scaling. 56% (`w1`) and 59%
   (`w2`) of blocks reach code 6, the only blocks that could have clipped, within 36-63% for every
