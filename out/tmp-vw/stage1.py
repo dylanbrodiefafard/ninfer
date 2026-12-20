@@ -405,7 +405,9 @@ class Supervisor:
         require(time.monotonic() < self.deadline, "3x estimate cap reached")
 
     def locks(self, stack):
-        if self.step >= 3 and (inherited := inherited_gpu_locks()):
+        # A blocking `flock` wrapper queues FIFO with every other GPU job; a launcher started
+        # under one holds both locks already and must not poll for them again.
+        if inherited := inherited_gpu_locks():
             self.check()
             return inherited
         fds = []
