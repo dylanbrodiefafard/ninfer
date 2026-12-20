@@ -392,10 +392,8 @@ Two reference behaviours matter for the Engine:
   `fcall = [TOOL_CALLS] SAFE_WS? name [ARGS] SAFE_WS? %json SAFE_WS?` as one structural tag
   (`or`/`plus` over token, const-string and JSON-schema elements). Policy follows the reference:
   only a `strict` tool's schema is enforced (relaxed as for Qwen, properties in any order);
-  others take any JSON object. Parallel calls are always allowed (NInfer rejects
-  `parallel_tool_calls: false`); `tool_choice` keeps the shared serving behavior (`none` drops
-  the tools, a named choice keeps only that tool), so the reference's `required` grammar is not
-  used. The output session frames calls by ID: `[TOOL_CALLS]` ends reasoning or text and opens a
+  others take any JSON object. Parallel calls are always allowed; single-call requests and
+  forced tool choices are S12 (Section 7.2). The output session frames calls by ID: `[TOOL_CALLS]` ends reasoning or text and opens a
   call whose bytes are never published; `ToolPublication` decodes each call from the round's
   tokens and completes the last one only at EOS. Without declared tools the two tokens are
   ordinary specials. Evidence: frontend regression (parallel calls with reasoning and text, an
@@ -405,10 +403,85 @@ Two reference behaviours matter for the Engine:
   result); a live server returned parallel calls on Chat (plain and streamed), a `tool_use`
   block on Anthropic Messages and a `function_call` item on Responses, and answered a streamed
   follow-up with reordered results.
-- Open: the reference's `tool_choice: required` and named-tool grammars (`think? fcalls`) would
-  need a typed tool choice in `PromptOptions` for every target. The shared serving layer passes
-  none to the Engine today: Chat Completions narrows the tools for a named choice and does not
-  enforce `required`, and Responses rejects both.
+- Forced tool choice is S12 (Section 7.2).
+
+### 7.2 Forced tool choice (S12, implemented 2026-12-19; real-model checks pending)
+
+User decision (2026-12-19): enforce a forced tool call for every target, not only Nano. Before
+S12 no protocol enforced one: Chat Completions and Anthropic ran `required`/`any` as `auto` and
+narrowed the prompt's tools for a named choice, and Responses rejected both; every tool grammar
+admitted a text-only answer.
+
+The reference (mistral-common's grammar factory) forces calls by grammar alone: `required` and
+`any` give `think? content? fcall+`; a named choice narrows a local copy of the tools for the
+grammar only, while the prompt encoder still sees every tool; `none` gives `think? content`. vLLM
+likewise forces tool choice with constrained decoding.
+
+Design:
+
+- **Engine interface.** `ninfer::ToolChoice` (`Auto`, `Required`, `Named` with
+  `function_name`) is a `PromptOptions` field in `include/ninfer/types.h`; `none` stays "no
+  tools". Invalid choices are typed `invalid_tool_schema` errors (no tools, an undeclared or
+  empty name, a name on a non-named choice, no generation prompt); tools with a JSON response
+  stay `invalid_output_constraint`.
+- **A named choice narrows the grammar, not the prompt.** Serving passes every tool and the
+  choice; the compiler validates every declaration and compiles only the named one. This
+  matches the reference and OpenAI's documentation and keeps the rendered prompt, and so the KV
+  prefix an agent reuses across turns, independent of the choice.
+- **One compiler, two dialects.** All four targets build their tool grammar in the shared
+  `TokenGrammarCompiler`; the frontend passes the choice on every compile, recovery splices
+  included. Mistral (ID framing): the reference's `think? content? fcall+`. Qwen (text framing):
+  reasoning stays free and keeps excluding `<tool_call`; after the reasoning close the answer is
+  one or more `<tool_call>` blocks, each after up to two whitespace characters (the close's LFs
+  before the first; Qwen3.6 templates put one LF between calls and Qwen4 none), then up to four.
+  A reasoning close forced by `thinking_token_budget` leads straight into a call; EOS is allowed
+  only after a complete call.
+- **Serving.** Chat Completions and Anthropic pass the choice through; Responses accepts
+  `required` and `{"type":"function","name":...}`, echoes the choice, and still rejects hosted,
+  MCP, custom and `allowed_tools` choices (`tool_choice_not_supported`). The schema tests and
+  `docs/serving.md` change together, since these are external contracts.
+- **Interrupted calls.** A forced call cut off by the output limit publishes no call and finishes
+  with `length`, as an interrupted call under `auto` does.
+- **Single-call requests are rejected, not enforced** (user decision, 2026-12-19).
+  `parallel_tool_calls: false` (Chat Completions, Responses) and Anthropic
+  `tool_choice.disable_parallel_tool_use: true` return HTTP 400
+  `parallel_tool_calls_not_supported` whenever they are sent, with or without tools; `true` and
+  an omitted field are accepted, and parallel calls stay the only mode. Enforcement (one call
+  instead of one or more in the grammar) costs no decode speed but has no client here: pi never
+  sends the field and runs multiple calls itself.
+
+Coverage added with it (the user asked for strong grammar and tool-speed coverage, since tool
+use has regressed before):
+
+- The Mistral framing, JSON-response and tool-call frontend tests skipped unless
+  `NINFER_MISTRAL5_FRONTEND_DIR` was set, so the fast suite never ran them. They now run on
+  `tests/fixtures/frontend/mistral5_small_tekken.json` (94 KB: the checkpoint's 1,000 special
+  tokens and first 1,024 ranks, `tools/reference/mistral5_nano/small_tekken.py`) and on the real
+  `tekken.json` when the variable is set; both pass. A call directly after `[/THINK]`, which the
+  reference admits, is now covered too.
+- Forced grammars: compiler-level Qwen cases (both separators, prose and EOS rejected, named
+  narrowing, the mask after a committed reasoning close, typed errors); frontend Qwen and Mistral
+  cases (prompt identity across choices, root and post-close masks, the budget-forced close,
+  publication of a forced call, rejection of a text-only answer and of an unnamed tool). Mutation
+  check: ignoring `forced` in either dialect or dropping the named narrowing fails both layers.
+- `ninfer_qwen3_6_tool_grammar_cost_test` (0.9 s): pi 1.0.2's eight tool declarations
+  (`tests/fixtures/frontend/pi_coding_tools.json`) on synthetic tokenizers at full vocabulary
+  size (Qwen 248K, Mistral 262K). It bounds first compiles (5 s), repeated compiles (below a
+  quarter of the first, so a cache miss fails even where a recompile is cheap), compiled size
+  (64 MiB), and per-round mask host time for the root and a K7 chain (1 ms and 4 ms, and no
+  growth from 64 to 16,384 committed tokens) in free text and in a `write` content argument
+  under `auto`, `required` and named. Measured: first compiles 45 ms (`auto`), 6-8 ms
+  (`required`), 2-3 ms (named), repeats 0.1-0.5 ms, 0.1-2.7 MiB; Qwen rounds 2-3 us (K7
+  16-22 us); Mistral rounds 6 us in text and 27-38 us in a JSON string (K7 0.2-0.3 ms).
+- With the real Tekken tokenizer a Mistral draft node inside a JSON string costs about 21 us
+  (6 us in text), about 85 us of host time per lane and round at K3, about 1.5% of a C1 round.
+  Not a regression; noted as the largest host cost of Mistral tool use.
+- `ninfer_mistral5_nano_engine_real_test --tool-calls` adds a probe the model answers in text
+  under `auto`, then `required`, `get_time` named, and `required` with a one-token reasoning
+  budget, each greedy at K0 and fixed K3 with identical tokens.
+
+Pending (the S10 ladder holds the GPU): the real-model checks (Nano `--tool-calls`; one Qwen
+artifact through the server), the fast suite's GPU tests, and the Engine tests.
 
 ### 7.1 Engine registration (design, 2026-12-19)
 
@@ -612,6 +685,7 @@ commit and the shared adaptive picker (choosing K0–K3) are reused. The Qwen3.6
 | S9 | Serving: reasoning effort, tool calls | fork parser goldens; OpenAI and Anthropic schema tests |
 | S10 | P-less temperature by the ladder benchmark (Section 9.9) | a recommended p-less temperature from the ladder's plateau rule, the model-card sampler compared on the same items, Nano's ladder positions recorded beside Qwen3.8-27B's in `docs/maintainer/ladder-benchmark.md` |
 | S11 | Identify super experts and test selective higher precision (Section 11) | a reproducible held-out quality gain over native MXFP4 and a same-budget control, within the RTX 5090 memory and latency budgets |
+| S12 | Forced tool choice for every target; single-call requests rejected (Section 7.2) | `required` and named choices return a call on Qwen and Mistral dialects (mask tests and one real-model check each); `parallel_tool_calls: false` and `disable_parallel_tool_use: true` return 400 on every protocol; Chat, Anthropic and Responses schema tests and `docs/serving.md` updated together |
 
 Vision is not in this plan; it can follow S9 as its own stage if wanted.
 

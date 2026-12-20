@@ -548,7 +548,17 @@ TokenGrammarCompiler::TokenGrammarCompiler(std::shared_ptr<const Tokenizer> toke
 
 std::shared_ptr<const TokenGrammarData>
 TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in_reasoning,
-                              const std::optional<OutputConstraint>& constraint) {
+                              const std::optional<OutputConstraint>& constraint,
+                              const ToolChoice& choice) {
+    const bool forced = choice.kind != ToolChoiceKind::Auto;
+    if ((choice.kind == ToolChoiceKind::Named) == choice.function_name.empty()) {
+        throw RequestError(RequestErrorKind::InvalidToolSchema,
+                           "a named tool choice names a function, and no other choice does");
+    }
+    if (forced && tools.empty()) {
+        throw RequestError(RequestErrorKind::InvalidToolSchema,
+                           "a required or named tool choice needs tools");
+    }
     if (tools.empty() && !constraint) { return {}; }
     if (id_grammar_ && (starts_in_reasoning ||
                         (constraint && constraint->kind == OutputConstraintKind::Grammar))) {
@@ -578,19 +588,25 @@ TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in
                 !names.insert(name).second) {
                 throw std::invalid_argument("invalid or duplicate tool name: " + name);
             }
+            // A Named choice validates every declaration but compiles only its tool.
+            const bool compiled_tool =
+                choice.kind != ToolChoiceKind::Named || name == choice.function_name;
             // mistral-common enforces only a strict tool's schema; others take any JSON object.
             const auto strict = function.find("strict");
             if (id_grammar_ &&
                 (strict == function.end() || !strict->is_boolean() || !strict->get<bool>())) {
                 const Json schema{{"type", "object"}};
-                definitions.push_back({name, schema, std::nullopt});
-                tags.push_back(id_call_format(id_grammar_->framing, name, schema));
+                if (compiled_tool) {
+                    definitions.push_back({name, schema, std::nullopt});
+                    tags.push_back(id_call_format(id_grammar_->framing, name, schema));
+                }
                 continue;
             }
             Json schema = function.value("parameters", Json{{"type", "object"}});
             relax_schema(schema);
             check_schema(schema);
             name_required_properties(schema);
+            if (!compiled_tool) { continue; }
             definitions.push_back({name, schema, std::nullopt});
             if (id_grammar_) {
                 tags.push_back(id_call_format(id_grammar_->framing, name, schema));
@@ -610,6 +626,10 @@ TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in
             throw RequestError(RequestErrorKind::InvalidToolSchema, error.what());
         }
     }
+    if (choice.kind == ToolChoiceKind::Named && definitions.empty()) {
+        throw RequestError(RequestErrorKind::InvalidToolSchema,
+                           "tool choice names an undeclared tool: " + choice.function_name);
+    }
     // After a complete call, triggered_tags returns to free text. Reserve
     // protocol prefixes, not only complete tags: otherwise malformed variants
     // such as </invoke\n or </function = null> escape as "prose". Exclusions apply only to
@@ -623,18 +643,31 @@ TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in
                  {"</invoke", "</parameter", "</function", "</tool_call", "<invoke", "<parameter",
                   "<function", "</think>"}}};
     if (id_grammar_ && !tags.empty()) {
-        // mistral-common's `think? (content | fcalls)` with `fcalls: content? fcall+`.
+        // mistral-common's `think? (content | fcalls)` with `fcalls: content? fcall+`, or
+        // `think? fcalls` for a forced choice.
         const Json calls{{"type", "plus"}, {"content", Json{{"type", "or"}, {"elements", tags}}}};
-        const Json body{
-            {"type", "or"},
+        const Json fcalls{
+            {"type", "sequence"},
             {"elements",
-             Json::array({id_grammar_->text,
-                          Json{{"type", "sequence"},
-                               {"elements", Json::array({Json{{"type", "optional"},
-                                                              {"content", id_grammar_->text}},
-                                                         calls})}}})}};
+             Json::array({Json{{"type", "optional"}, {"content", id_grammar_->text}}, calls})}};
+        const Json body =
+            forced ? fcalls
+                   : Json{{"type", "or"}, {"elements", Json::array({id_grammar_->text, fcalls})}};
         format =
             Json{{"type", "sequence"}, {"elements", Json::array({id_grammar_->thinking, body})}};
+    } else if (forced) {
+        // No free text: each call follows up to two whitespace characters (the reasoning
+        // close's framing LFs before the first; Qwen3.6 templates put one LF between calls and
+        // Qwen4 none), and the answer ends with the short whitespace tail a call-close token can
+        // fuse.
+        const Json call{
+            {"type", "sequence"},
+            {"elements", Json::array({Json{{"type", "regex"}, {"pattern", "[ \\t\\r\\n]{0,2}"}},
+                                      Json{{"type", "or"}, {"elements", tags}}})}};
+        format = Json{
+            {"type", "sequence"},
+            {"elements", Json::array({Json{{"type", "plus"}, {"content", call}},
+                                      Json{{"type", "regex"}, {"pattern", "[ \\t\\r\\n]{0,4}"}}})}};
     }
     if (constraint) {
         try {

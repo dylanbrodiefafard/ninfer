@@ -91,11 +91,13 @@ The endpoint supports:
   [Token log probabilities](#token-log-probabilities);
 - non-streaming responses and server-sent event streams;
 - `stream_options.include_usage`;
-- function tools, tool choices, assistant tool-call history, and tool-result messages.
+- function tools, tool choices (`auto`, `none`, `required` and named functions; see
+  [Forced tool choice](#forced-tool-choice)), assistant tool-call history, and tool-result messages.
   Engine-owned constrained generation produces `tool_calls` only when the request includes
   current tool declarations and `tool_choice` is not `none`. Tool history alone does not
   authorize a new function. Markup on a
   tools-off request stays in `content` and ninfer-serve logs a warning.
+  `parallel_tool_calls: false` is rejected (see the same section).
 - the top-level `reasoning_effort` field;
 - the `enable_thinking` extension and optional `thinking_token_budget` cap;
 - `chat_template_kwargs.preserve_thinking` and the top-level `preserve_thinking` alias.
@@ -343,6 +345,28 @@ request's `save_ms` / `load_ms` (and disk `h2d_ms`). Process occupancy and lifet
 counters are on `GET /metrics`, not on the OpenAI usage object. The objects are omitted when this
 request did not copy.
 
+### Forced tool choice
+
+`tool_choice: "required"` (Chat Completions and Responses), Anthropic `{"type": "any"}`, and a
+named choice (`{"type": "function", "function": {"name": ...}}` in Chat Completions,
+`{"type": "function", "name": ...}` in Responses, `{"type": "tool", "name": ...}` in Anthropic)
+constrain the answer to tool calls. The prompt still declares every tool, as under `auto`, so the
+choice changes neither the prompt nor the KV prefix it reuses: only the output grammar narrows,
+and a named choice admits calls to that function alone. Reasoning stays unconstrained. In the
+Qwen formats the answer after the reasoning close is one or more `<tool_call>` blocks and nothing
+else, with up to two whitespace characters before each call and up to four after the last; in
+the Mistral v15 format it is mistral-common's `think? content? fcall+`, optional text followed by
+one or more calls. End of turn is admitted only after a complete call, and a reasoning close
+forced by `thinking_token_budget` leads straight into the answer's calls. A forced call cut off by
+the output limit, cancellation or a caller stop publishes no call, as an interrupted call under
+`auto` does. As with every tool request, a JSON response format is rejected.
+
+Calls are generated one or more per turn. A request that limits a turn to one call
+(`parallel_tool_calls: false` in Chat Completions and Responses, or Anthropic
+`tool_choice.disable_parallel_tool_use: true`) returns HTTP 400 with
+`code: parallel_tool_calls_not_supported` rather than being ignored; `parallel_tool_calls: true`,
+`disable_parallel_tool_use: false`, and an omitted field are accepted.
+
 ### Token log probabilities
 
 `logprobs: true` adds `choices[0].logprobs` to the response, and `top_logprobs: N` adds the `N`
@@ -470,7 +494,7 @@ wire response contains typed `output` Items.
 | `ninfer.thinking_token_budget` | positive uint32 reasoning-body cap; omitted inherits the server default, explicit null disables it |
 | `text.format` | `text`, `json_object`, or flattened `json_schema`; see constrained output above |
 | `tools` | flat Responses function definitions; see below |
-| `tool_choice` | `auto` or `none` |
+| `tool_choice` | `auto`, `none`, `required`, or `{"type":"function","name":...}` naming a declared function; see [Forced tool choice](#forced-tool-choice) |
 | `parallel_tool_calls` | omitted or `true` |
 | `truncation` | omitted or `disabled`; overlong input fails instead of silently dropping Items |
 | `top_logprobs` | integer in `[0,20]`: ranked alternatives per output-text token; a positive value also enables the logprob report |
@@ -552,8 +576,8 @@ rejected during preparation, with HTTP 400, `code: invalid_tool_schema`, and
 `param: tools` on the OpenAI error surface. Malformed schemas, patterns and unresolved
 references use the same classification and retain the compiler diagnostic.
 This is not full JSON Schema or OpenAI strict-tool parity:
-`strict:true`, `tool_choice:required`, named tool choice,
-hosted tools, MCP tools, and custom free-form tools are rejected.
+`strict:true`, hosted tools, MCP tools, custom free-form tools, and hosted, MCP, custom or
+`allowed_tools` tool choices are rejected.
 
 The Mistral v15 format (mistral5-nano) renders the tools in its `[AVAILABLE_TOOLS]` block and
 follows mistral-common's grammar: after an optional `[THINK]` block, the answer is text, or
@@ -854,7 +878,9 @@ curl http://127.0.0.1:8080/v1/messages \
 
 The endpoint supports top-level system text, ordered mid-conversation system messages,
 user/assistant history, text and image blocks, thinking blocks, tool-use history, tool results,
-client-defined tools, non-streaming responses, and Anthropic SSE events.
+client-defined tools, non-streaming responses, and Anthropic SSE events. Tool choices `auto`, `any`,
+`tool` and `none` follow [Forced tool choice](#forced-tool-choice), which also covers the rejected
+`disable_parallel_tool_use: true`.
 Mid-conversation system messages remain at their `messages` array position and are not merged into
 the top-level system instruction. A system section must follow a user/tool-result message and be
 final or immediately precede an assistant message; it cannot interrupt a tool-use/tool-result pair.

@@ -499,31 +499,54 @@ void parse_tools(const Json& body, ResponsesRequest& out) {
     }
 }
 
+// `auto`, `none`, `required`, or `{"type": "function", "name": ...}` for a declared function.
+// Hosted-tool, MCP, custom and `allowed_tools` choices name nothing the server runs.
 void parse_tool_choice(const Json& body, ResponsesRequest& out) {
     if (!body.contains("tool_choice") || body.at("tool_choice").is_null()) {
         out.tool_choice = "auto";
         return;
     }
     const Json& choice = body.at("tool_choice");
+    ToolChoice& parsed = out.generation.tool_choice;
     if (choice.is_string()) {
         const std::string value = choice.get<std::string>();
         if (value == "auto") {
-            out.generation.tool_choice.mode = ToolChoiceMode::Auto;
+            parsed.mode = ToolChoiceMode::Auto;
         } else if (value == "none") {
-            out.generation.tool_choice.mode = ToolChoiceMode::None;
+            parsed.mode = ToolChoiceMode::None;
         } else if (value == "required") {
-            bad_request("tool_choice 'required' is not supported", "tool_choice",
-                        "tool_choice_not_supported");
+            parsed.mode = ToolChoiceMode::Required;
         } else {
-            bad_request("tool_choice must be 'auto' or 'none'", "tool_choice");
+            bad_request("tool_choice must be 'auto', 'none', 'required' or a function choice",
+                        "tool_choice");
         }
-        out.tool_choice = value;
     } else if (choice.is_object()) {
-        bad_request("named tool_choice is not supported", "tool_choice",
-                    "tool_choice_not_supported");
+        if (!choice.contains("type") || !choice.at("type").is_string()) {
+            bad_request("tool_choice object must have a string type", "tool_choice");
+        }
+        if (choice.at("type").get<std::string>() != "function") {
+            bad_request("only function tool_choice objects are supported", "tool_choice",
+                        "tool_choice_not_supported");
+        }
+        if (!choice.contains("name") || !choice.at("name").is_string() ||
+            choice.at("name").get<std::string>().empty()) {
+            bad_request("function tool_choice must name a function", "tool_choice");
+        }
+        parsed.mode       = ToolChoiceMode::Named;
+        parsed.name       = choice.at("name").get<std::string>();
+        const auto& tools = out.generation.tools;
+        if (std::none_of(tools.begin(), tools.end(),
+                         [&](const ToolDefinition& tool) { return tool.name == parsed.name; })) {
+            bad_request("tool_choice references unknown function: " + parsed.name, "tool_choice");
+        }
     } else {
         bad_request("tool_choice must be a string or object", "tool_choice");
     }
+    if (parsed.mode != ToolChoiceMode::None && parsed.mode != ToolChoiceMode::Auto &&
+        out.generation.tools.empty()) {
+        bad_request("tool_choice requires tools", "tool_choice");
+    }
+    out.tool_choice = choice;
 }
 
 void parse_reasoning(const Json& body, ResponsesRequest& out) {

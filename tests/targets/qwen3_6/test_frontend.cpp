@@ -1460,9 +1460,31 @@ int test_mistral5_frontend_goldens() {
         }
     }
 
-    // The model opens reasoning with [THINK] (34) and closes it with [/THINK] (35); a repeated
-    // [THINK] is absorbed, framing publishes no text, and answer whitespace after the close is
-    // dropped. A framing transition ends its round.
+    return failures;
+}
+
+// The Mistral v15 frontend's Tekken resources for grammar and framing tests: the checkpoint's
+// tekken.json when NINFER_MISTRAL5_FRONTEND_DIR names its directory, else
+// tests/fixtures/frontend/mistral5_small_tekken.json (tools/reference/mistral5_nano/
+// small_tekken.py), which keeps the checkpoint's special-token IDs and its first 1,024 ranks.
+// Ordinary text tokenizes differently in the two, so these tests take token IDs only from the
+// tokenizer they build.
+std::string mistral5_grammar_tekken() {
+    const char* dir = std::getenv("NINFER_MISTRAL5_FRONTEND_DIR");
+    return dir != nullptr && dir[0] != '\0'
+               ? read_file((std::string(dir) + "/tekken.json").c_str())
+               : read_file(NINFER_SOURCE_DIR "/tests/fixtures/frontend/mistral5_small_tekken.json");
+}
+
+// The model opens reasoning with [THINK] (34) and closes it with [/THINK] (35); a repeated
+// [THINK] is absorbed, framing publishes no text, and answer whitespace after the close is
+// dropped. A framing transition ends its round. JSON responses follow an optional thinking block.
+int test_mistral5_output_framing() {
+    const std::string tekken = mistral5_grammar_tekken();
+    const fi::Tokenizer tokenizer(fi::TekkenResources{.tekken_json = tekken});
+    const Frontend frontend = ninfer::targets::qwen3_6::make_frontend(
+        ninfer::targets::qwen3_6::MistralFrontendResources{.tekken_json = tekken});
+    int failures = 0;
     ninfer::PromptInput input;
     input.messages.push_back({.role = ninfer::ChatRole::User, .parts = {{.text = "Hi"}}});
     const auto prompt = frontend.prepare(input);
@@ -1501,7 +1523,7 @@ int test_mistral5_frontend_goldens() {
 
     auto capped =
         frontend.make_output_session(prompt, {}, ninfer::OutputOptions{.thinking_token_budget = 1});
-    constexpr std::size_t words = 262144 / 32;
+    const std::size_t words = (tokenizer.token_domain_size() + 31) / 32;
     const std::array<ninfer::TokenId, 4> nodes{0, 34, tokenizer.encode("Hi").front(), 35};
     const std::array<std::int32_t, 4> parents{-1, 0, 1, 2};
     std::vector<std::uint32_t> masks(nodes.size() * words);
@@ -1585,12 +1607,7 @@ int test_mistral5_frontend_goldens() {
 // are any JSON object. The output session publishes the text and decodes each call from its
 // tokens, completing the last one only at EOS.
 int test_mistral5_tool_output() {
-    const char* dir = std::getenv("NINFER_MISTRAL5_FRONTEND_DIR");
-    if (dir == nullptr || dir[0] == '\0') {
-        std::cout << "SKIP test_mistral5_tool_output: NINFER_MISTRAL5_FRONTEND_DIR is unset\n";
-        return 0;
-    }
-    const std::string tekken = read_file((std::string(dir) + "/tekken.json").c_str());
+    const std::string tekken = mistral5_grammar_tekken();
     const fi::Tokenizer tokenizer(fi::TekkenResources{.tekken_json = tekken});
     const Frontend frontend = ninfer::targets::qwen3_6::make_frontend(
         ninfer::targets::qwen3_6::MistralFrontendResources{.tekken_json = tekken});
@@ -1671,6 +1688,21 @@ int test_mistral5_tool_output() {
                           parallel.calls[1].arguments_json == R"({"zone": "CET", "extra": [1, 2]})",
                       "Mistral parallel calls must publish text, reasoning and both decoded calls");
 
+    // The reference grammar's `fcalls` text is optional: a call may directly follow reasoning.
+    std::vector<ninfer::TokenId> direct{think_open};
+    append(direct, "One lookup.");
+    direct.push_back(think_close);
+    direct.push_back(tool_calls);
+    append(direct, "get_weather");
+    direct.push_back(arguments);
+    append(direct, R"({"city": "Paris"})");
+    direct.push_back(eos);
+    const auto immediate = publish(direct, 1000);
+    failures += check(immediate.finish == ninfer::FinishReason::StopToken &&
+                          immediate.accepted == direct.size() && immediate.content.empty() &&
+                          immediate.calls.size() == 1 && immediate.calls[0].name == "get_weather",
+                      "a Mistral call must be able to follow reasoning directly");
+
     // An output limit inside the last call's arguments publishes no partial call.
     const std::vector<ninfer::TokenId> cut(answer.begin(), answer.end() - 3);
     const auto interrupted = publish(cut, static_cast<std::uint32_t>(cut.size()));
@@ -1680,7 +1712,7 @@ int test_mistral5_tool_output() {
 
     // Masks: node 1 is [TOOL_CALLS]; two branches from it spell `get_weather[ARGS]{"` and
     // `get_time[ARGS]{"`.
-    constexpr std::size_t words = 262144 / 32;
+    const std::size_t words = (tokenizer.token_domain_size() + 31) / 32;
     std::vector<ninfer::TokenId> nodes{0, tool_calls};
     std::vector<std::int32_t> parents{-1, 0};
     const auto add_path = [&](std::size_t parent, std::string_view name) {
@@ -1716,6 +1748,154 @@ int test_mistral5_tool_output() {
                       "a strict Mistral tool's arguments must follow its schema");
     failures += check(allowed(time_key, other_key) && !allowed(time_key, tool_calls),
                       "a non-strict Mistral tool's arguments must accept any object key");
+    return failures;
+}
+
+// A forced tool choice follows mistral-common's `think? content? fcall+`: the prompt keeps every
+// tool, EOS is admitted only after a complete call, a named choice admits only its tool, and a
+// reasoning close forced by the thinking budget leads into text or a call. Invalid choices are
+// typed request errors.
+int test_mistral5_forced_tool_choice() {
+    const std::string tekken = mistral5_grammar_tekken();
+    const fi::Tokenizer tokenizer(fi::TekkenResources{.tekken_json = tekken});
+    const Frontend frontend = ninfer::targets::qwen3_6::make_frontend(
+        ninfer::targets::qwen3_6::MistralFrontendResources{.tekken_json = tekken});
+    constexpr ninfer::TokenId think_open  = 34;
+    constexpr ninfer::TokenId think_close = 35;
+    constexpr ninfer::TokenId tool_calls  = 9;
+    constexpr ninfer::TokenId arguments   = 32;
+    constexpr ninfer::TokenId eos         = 2;
+    const auto append = [&](std::vector<ninfer::TokenId>& tokens, std::string_view text) {
+        for (const int id : tokenizer.encode(text)) { tokens.push_back(id); }
+    };
+
+    ninfer::PromptInput input;
+    input.messages.push_back(
+        {.role = ninfer::ChatRole::User, .parts = {{.text = "Weather in Paris and the time?"}}});
+    input.options.tool_jsons = {
+        R"({"type":"function","function":{"name":"get_weather","strict":true,"parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}}})",
+        R"({"type":"function","function":{"name":"get_time","parameters":{"type":"object"}}})",
+    };
+    const auto with_choice = [&](ninfer::ToolChoice choice) {
+        auto copy                = input;
+        copy.options.tool_choice = std::move(choice);
+        return copy;
+    };
+    const ninfer::ToolChoice required{.kind          = ninfer::ToolChoiceKind::Required,
+                                      .function_name = {}};
+    const ninfer::ToolChoice named{.kind          = ninfer::ToolChoiceKind::Named,
+                                   .function_name = "get_time"};
+    const auto auto_prompt     = frontend.prepare(input);
+    const auto required_prompt = frontend.prepare(with_choice(required));
+    const auto named_prompt    = frontend.prepare(with_choice(named));
+    int failures               = check(FrontendFactory::inspect(required_prompt).token_ids ==
+                                               FrontendFactory::inspect(auto_prompt).token_ids &&
+                                           FrontendFactory::inspect(named_prompt).token_ids ==
+                                               FrontendFactory::inspect(auto_prompt).token_ids,
+                                       "a forced Mistral tool choice changed the rendered prompt");
+
+    // Masks: [THINK] text [/THINK], then text after the close.
+    const std::size_t words = (tokenizer.token_domain_size() + 31) / 32;
+    const auto text_token   = tokenizer.encode("Checking").front();
+    const std::array<ninfer::TokenId, 5> nodes{0, think_open, text_token, think_close, text_token};
+    const std::array<std::int32_t, 5> parents{-1, 0, 1, 2, 3};
+    std::vector<std::uint32_t> masks(nodes.size() * words);
+    const auto allowed = [&](std::size_t row, ninfer::TokenId id) {
+        return (masks[row * words + static_cast<std::size_t>(id) / 32] >> (id % 32) & 1U) != 0;
+    };
+    auto required_masks = frontend.make_output_session(required_prompt, {}, {});
+    required_masks.fill_token_masks(nodes, parents, masks);
+    failures += check(allowed(0, think_open) && allowed(0, text_token) && allowed(0, tool_calls) &&
+                          !allowed(0, eos) && !allowed(0, arguments),
+                      "a required Mistral answer must open with thinking, text or a call");
+    failures += check(allowed(3, tool_calls) && allowed(3, text_token) && !allowed(3, eos) &&
+                          allowed(4, tool_calls) && !allowed(4, eos),
+                      "a required Mistral answer must not end before a call");
+
+    auto budgeted = frontend.make_output_session(required_prompt, {},
+                                                 ninfer::OutputOptions{.thinking_token_budget = 1});
+    budgeted.fill_token_masks(nodes, parents, masks);
+    failures += check(allowed(2, think_close) && !allowed(2, tool_calls) &&
+                          allowed(3, tool_calls) && !allowed(3, eos),
+                      "a budget-forced reasoning close must lead into a required call");
+
+    // Publication: a call completes at EOS; a text-only answer and a call to another tool than
+    // the named one are rejected by the grammar, which the sampler's masks enforce.
+    const auto call = [&](std::string_view name, std::string_view json) {
+        std::vector<ninfer::TokenId> tokens{think_open};
+        append(tokens, "Plan.");
+        tokens.push_back(think_close);
+        tokens.push_back(tool_calls);
+        append(tokens, name);
+        tokens.push_back(arguments);
+        append(tokens, json);
+        tokens.push_back(eos);
+        return tokens;
+    };
+
+    struct Outcome {
+        bool rejected               = false;
+        ninfer::FinishReason finish = ninfer::FinishReason::None;
+        std::vector<ninfer::ToolCall> calls;
+    };
+
+    const auto publish = [&](const ninfer::targets::qwen3_6::PreparedPrompt& prompt,
+                             std::span<const ninfer::TokenId> tokens) {
+        auto session = frontend.make_output_session(prompt, {}, {});
+        Outcome outcome;
+        std::size_t at = 0;
+        try {
+            while (outcome.finish == ninfer::FinishReason::None && at < tokens.size()) {
+                const auto decision =
+                    session.preview(tokens.subspan(at), 1000, ninfer::FinishReason::OutputLimit);
+                (void)session.commit_preview();
+                at += decision.accepted_tokens;
+                outcome.finish = decision.finish_reason;
+            }
+        } catch (const std::logic_error&) { outcome.rejected = true; }
+        const auto calls = session.tool_calls();
+        outcome.calls.assign(calls.begin(), calls.end());
+        return outcome;
+    };
+    const auto weather = call("get_weather", R"({"city": "Paris"})");
+    const auto forced  = publish(required_prompt, weather);
+    failures += check(!forced.rejected && forced.finish == ninfer::FinishReason::StopToken &&
+                          forced.calls.size() == 1 && forced.calls[0].name == "get_weather",
+                      "a required Mistral call must complete at EOS");
+    std::vector<ninfer::TokenId> text_only{think_open};
+    append(text_only, "Plan.");
+    text_only.push_back(think_close);
+    append(text_only, "No call.");
+    text_only.push_back(eos);
+    failures += check(publish(required_prompt, text_only).rejected &&
+                          !publish(auto_prompt, text_only).rejected,
+                      "only a required Mistral choice must reject a text-only answer");
+    const auto time = publish(named_prompt, call("get_time", R"({"zone": "CET"})"));
+    failures +=
+        check(!time.rejected && time.calls.size() == 1 && time.calls[0].name == "get_time" &&
+                  publish(named_prompt, weather).rejected,
+              "a named Mistral choice must admit only its tool");
+
+    const auto error_kind = [&](ninfer::PromptInput request) {
+        try {
+            (void)frontend.prepare(std::move(request));
+        } catch (const ninfer::RequestError& error) { return std::optional{error.kind()}; }
+        return std::optional<ninfer::RequestErrorKind>{};
+    };
+    auto toolless               = with_choice(required);
+    toolless.options.tool_jsons = {};
+    auto undeclared             = with_choice(
+        ninfer::ToolChoice{.kind = ninfer::ToolChoiceKind::Named, .function_name = "missing"});
+    auto constrained                            = with_choice(required);
+    constrained.options.output_constraint       = ninfer::OutputConstraint{};
+    auto no_generation                          = with_choice(required);
+    no_generation.options.add_generation_prompt = false;
+    failures +=
+        check(error_kind(toolless) == ninfer::RequestErrorKind::InvalidToolSchema &&
+                  error_kind(undeclared) == ninfer::RequestErrorKind::InvalidToolSchema &&
+                  error_kind(constrained) == ninfer::RequestErrorKind::InvalidOutputConstraint &&
+                  error_kind(no_generation) == ninfer::RequestErrorKind::InvalidToolSchema,
+              "an invalid forced Mistral tool choice must be a typed request error");
     return failures;
 }
 
@@ -4151,6 +4331,51 @@ int test_declared_tool_publication() {
         check(call_decision.finish_reason == ninfer::FinishReason::StopString &&
                   stopped_call.commit_preview().empty() && stopped_call.tool_calls().size() == 1,
               "caller stop lost a preceding complete tool call");
+
+    // A forced choice keeps the prompt (and so its reusable KV prefix) and admits only calls:
+    // the root admits the call opener but neither prose nor EOS, and the call alone completes.
+    const auto forced_input = [&](ninfer::ToolChoice choice) {
+        ninfer::PromptInput forced;
+        forced.messages.push_back(
+            {.role  = ninfer::ChatRole::User,
+             .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "x"}}});
+        forced.options.enable_thinking = false;
+        forced.options.tool_jsons.push_back(
+            R"({"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{},"additionalProperties":false}}})");
+        forced.options.tool_jsons.push_back(
+            R"({"type":"function","function":{"name":"g","parameters":{"type":"object"}}})");
+        forced.options.tool_choice = std::move(choice);
+        return forced;
+    };
+    const auto auto_prompt = frontend.prepare(forced_input({}));
+    for (const ninfer::ToolChoice& choice :
+         {ninfer::ToolChoice{.kind = ninfer::ToolChoiceKind::Required, .function_name = {}},
+          ninfer::ToolChoice{.kind = ninfer::ToolChoiceKind::Named, .function_name = "f"}}) {
+        const auto forced_prompt = frontend.prepare(forced_input(choice));
+        failures += check(FrontendFactory::inspect(forced_prompt).token_ids ==
+                              FrontendFactory::inspect(auto_prompt).token_ids,
+                          "a forced tool choice changed the rendered prompt");
+        auto forced_output = frontend.make_output_session(forced_prompt, {});
+        std::vector<std::uint32_t> root_mask(fi::TokenGrammarState::mask_words);
+        forced_output.fill_token_masks(std::array<ninfer::TokenId, 1>{0},
+                                       std::array<std::int32_t, 1>{-1}, root_mask);
+        const auto admits = [&](ninfer::TokenId id) {
+            return (root_mask[static_cast<std::size_t>(id) / 32] >> (id % 32) & 1U) != 0;
+        };
+        failures += check(admits(16) && !admits(22) && !admits(6),
+                          "a forced tool choice admitted prose or EOS before a call");
+        for (const auto token : std::span(tokens).subspan(1)) {
+            (void)forced_output.preview(std::span<const ninfer::TokenId>(&token, 1), 100,
+                                        ninfer::FinishReason::OutputLimit);
+            (void)forced_output.commit_preview();
+        }
+        const auto forced_end = forced_output.preview(eos, 100, ninfer::FinishReason::OutputLimit);
+        (void)forced_output.commit_preview();
+        failures += check(forced_end.finish_reason == ninfer::FinishReason::StopToken &&
+                              forced_output.tool_calls().size() == 1 &&
+                              forced_output.tool_calls()[0].name == "f",
+                          "a forced tool call did not complete at EOS");
+    }
     const std::string literal =
         "<tool_call>\n</invoke>\n</parameter>\n</function>\n</tool_call>" + std::string(5000, 'a');
     ninfer::PromptInput embedded_input;
@@ -4566,7 +4791,9 @@ int main() {
     failures += test_qwen4_chat_template();
     failures += test_qwen4_frontend_goldens();
     failures += test_mistral5_frontend_goldens();
+    failures += test_mistral5_output_framing();
     failures += test_mistral5_tool_output();
+    failures += test_mistral5_forced_tool_choice();
     failures += test_recovery_fragment(thinking_toggle_template(), false);
     failures += test_recovery_fragment(reasoning_effort_template(), true);
     failures += test_recovery_prompt_splice(frontend);

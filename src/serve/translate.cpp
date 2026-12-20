@@ -83,21 +83,27 @@ ninfer::SamplingOverrides resolve_sampling_overrides(const SamplingParams& reque
     return sampling;
 }
 
-std::vector<std::string> effective_tool_jsons(const GenerationRequest& request) {
+// Every declared tool reaches the prompt; a named choice narrows only the output grammar, so
+// the prompt and its reusable KV prefix do not depend on the choice.
+std::vector<std::string> prompt_tool_jsons(const GenerationRequest& request) {
     std::vector<std::string> tools;
     if (!request.uses_tools()) { return tools; }
-    if (request.tool_choice.mode == ToolChoiceMode::Named) {
-        for (const ToolDefinition& tool : request.tools) {
-            if (tool.name == request.tool_choice.name) {
-                tools.push_back(tool.definition_json);
-                break;
-            }
-        }
-        return tools;
-    }
     tools.reserve(request.tools.size());
     for (const ToolDefinition& tool : request.tools) { tools.push_back(tool.definition_json); }
     return tools;
+}
+
+ninfer::ToolChoice prompt_tool_choice(const ToolChoice& choice) {
+    switch (choice.mode) {
+    case ToolChoiceMode::Auto:
+    case ToolChoiceMode::None:
+        return {};
+    case ToolChoiceMode::Required:
+        return {.kind = ninfer::ToolChoiceKind::Required, .function_name = {}};
+    case ToolChoiceMode::Named:
+        return {.kind = ninfer::ToolChoiceKind::Named, .function_name = choice.name};
+    }
+    throw std::logic_error("unknown tool choice mode");
 }
 
 void apply_leading_system_prepend(std::vector<ninfer::ChatMessage>& messages,
@@ -251,7 +257,8 @@ ninfer::PromptInput to_prompt_input(const GenerationRequest& request,
     input.options.reasoning_effort      = semantics.reasoning_effort;
     input.options.preserve_thinking     = semantics.preserve_thinking;
     input.options.add_vision_id         = false;
-    input.options.tool_jsons            = effective_tool_jsons(request);
+    input.options.tool_jsons            = prompt_tool_jsons(request);
+    input.options.tool_choice           = prompt_tool_choice(request.tool_choice);
     input.options.output_constraint     = request.output_constraint;
     apply_leading_system_prepend(input.messages, system_prepend);
     return input;

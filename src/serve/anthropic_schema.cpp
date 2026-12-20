@@ -193,6 +193,21 @@ void parse_tool_choice(const Json& body, GenerationRequest& out) {
     } else {
         bad_request("unsupported tool_choice type: " + type, "tool_choice");
     }
+    // Tool grammars admit one or more calls per turn; a limit of one is not enforced, so asking
+    // for it is an error rather than ignored.
+    if (choice.contains("disable_parallel_tool_use") &&
+        !choice.at("disable_parallel_tool_use").is_null()) {
+        const Json& disable = choice.at("disable_parallel_tool_use");
+        if (!disable.is_boolean()) {
+            bad_request("tool_choice.disable_parallel_tool_use must be a boolean",
+                        "tool_choice.disable_parallel_tool_use");
+        }
+        if (disable.get<bool>()) {
+            bad_request("tool_choice.disable_parallel_tool_use=true cannot be enforced",
+                        "tool_choice.disable_parallel_tool_use",
+                        "parallel_tool_calls_not_supported");
+        }
+    }
     if (out.tool_choice.mode != ToolChoiceMode::None && out.tools.empty()) {
         bad_request("tool_choice requires tools", "tool_choice");
     }

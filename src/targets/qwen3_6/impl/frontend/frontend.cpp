@@ -997,6 +997,10 @@ public:
     // response, and both it and tool calls follow an optional reasoning block.
     [[nodiscard]] std::shared_ptr<const TokenGrammarData>
     compile_grammar(const PromptOptions& options) const {
+        if (options.tool_choice.kind != ToolChoiceKind::Auto && !options.add_generation_prompt) {
+            throw RequestError(RequestErrorKind::InvalidToolSchema,
+                               "a required or named tool choice requires a generation prompt");
+        }
         if (id_framing) {
             if (options.output_constraint &&
                 (!options.add_generation_prompt ||
@@ -1006,7 +1010,8 @@ public:
                                    "and a generation prompt");
             }
             return options.add_generation_prompt
-                       ? token_grammar.compile(options.tool_jsons, false, options.output_constraint)
+                       ? token_grammar.compile(options.tool_jsons, false, options.output_constraint,
+                                               options.tool_choice)
                        : nullptr;
         }
         if (options.output_constraint && !options.add_generation_prompt) {
@@ -1015,7 +1020,7 @@ public:
         }
         return options.add_generation_prompt
                    ? token_grammar.compile(options.tool_jsons, options.enable_thinking,
-                                           options.output_constraint)
+                                           options.output_constraint, options.tool_choice)
                    : nullptr;
     }
 
@@ -2328,7 +2333,8 @@ std::optional<PreparedPrompt> Frontend::splice_recovery_prompt(
         data->tool_output_enabled =
             !source.options.output_constraint && insert_enables_tool_output(source, insert);
         data->token_grammar = impl_->token_grammar.compile(
-            source.options.tool_jsons, enable_thinking, source.options.output_constraint);
+            source.options.tool_jsons, enable_thinking, source.options.output_constraint,
+            source.options.tool_choice);
         data->generation_recovery = std::move(recovery);
         data->prepare.seconds     = std::chrono::duration<double>(Clock::now() - start).count();
         return PreparedPrompt(std::move(data));

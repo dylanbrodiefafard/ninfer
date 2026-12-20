@@ -108,9 +108,18 @@ public:
     // schema; another tool's are any JSON object. It takes no EBNF grammar.
     TokenGrammarCompiler(std::shared_ptr<const Tokenizer> tokenizer, IdFraming framing);
 
+    // The output grammar of one request: nothing without tools or a constraint, else its tool
+    // calls under `choice` or its constrained answer. Every declaration is validated; a Named
+    // choice compiles only its tool. A forced choice (Required or Named) admits no answer
+    // without a call: in a Qwen format the answer after the reasoning close is one or more
+    // `<tool_call>` blocks, each after up to two whitespace characters, then up to four; in the
+    // ID-framed format it is mistral-common's `think? content? fcall+`.
+    // Throws RequestError (InvalidToolSchema or InvalidOutputConstraint) for a client error,
+    // std::logic_error for a combination its frontend never requests.
     [[nodiscard]] std::shared_ptr<const TokenGrammarData>
     compile(std::span<const std::string> tools, bool starts_in_reasoning,
-            const std::optional<OutputConstraint>& constraint = std::nullopt);
+            const std::optional<OutputConstraint>& constraint = std::nullopt,
+            const ToolChoice& choice                          = {});
 
 private:
     std::shared_ptr<const Tokenizer> tokenizer_;

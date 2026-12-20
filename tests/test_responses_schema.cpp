@@ -342,12 +342,37 @@ int test_explicit_rejections() {
                           "strict_tools_not_supported",
                       "strict tools rejected explicitly");
 
-    Json required           = base;
-    required["tools"]       = Json::array({Json{{"type", "function"}, {"name", "f"}}});
+    Json required     = base;
+    required["tools"] = Json::array(
+        {Json{{"type", "function"}, {"name", "f"}}, Json{{"type", "function"}, {"name", "g"}}});
     required["tool_choice"] = "required";
-    failures += check(api_code([&] { (void)parse_responses_request(required, limits()); }) ==
+    const auto forced_any   = parse_responses_request(required, limits());
+    failures += check(forced_any.generation.tool_choice.mode == ToolChoiceMode::Required &&
+                          forced_any.tool_choice == "required",
+                      "required tool choice accepted and echoed");
+    Json named           = required;
+    named["tool_choice"] = Json{{"type", "function"}, {"name", "g"}};
+    const auto forced_g  = parse_responses_request(named, limits());
+    failures += check(forced_g.generation.tool_choice.mode == ToolChoiceMode::Named &&
+                          forced_g.generation.tool_choice.name == "g" &&
+                          forced_g.tool_choice == named["tool_choice"],
+                      "named function tool choice accepted and echoed");
+    named["tool_choice"] = Json{{"type", "function"}, {"name", "missing"}};
+    failures += check(throws_api([&] { (void)parse_responses_request(named, limits()); }),
+                      "named tool choice of an undeclared function rejected");
+    named["tool_choice"] = Json{{"type", "allowed_tools"}, {"mode", "auto"}};
+    failures += check(api_code([&] { (void)parse_responses_request(named, limits()); }) ==
                           "tool_choice_not_supported",
-                      "required tool choice rejected explicitly");
+                      "allowed_tools tool choice rejected explicitly");
+    Json toolless           = base;
+    toolless["tool_choice"] = "required";
+    failures += check(throws_api([&] { (void)parse_responses_request(toolless, limits()); }),
+                      "required tool choice without tools rejected");
+    Json single                   = required;
+    single["parallel_tool_calls"] = false;
+    failures += check(api_code([&] { (void)parse_responses_request(single, limits()); }) ==
+                          "parallel_tool_calls_not_supported",
+                      "parallel_tool_calls=false rejected as unenforceable");
 
     Json structured    = base;
     structured["text"] = Json{{"format", Json{{"type", "json_schema"}}}};

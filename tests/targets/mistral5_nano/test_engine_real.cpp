@@ -585,6 +585,16 @@ void tool_call_suite(const std::filesystem::path& artifact) {
     auto request                        = greedy(512);
     request.stop.include_model_defaults = true;
 
+    // A request the model answers in text under auto, for the forced choices.
+    ninfer::PromptInput chat = prompt;
+    chat.messages            = {{.role  = ninfer::ChatRole::User,
+                                 .parts = {{.text = "Reply with the single word: hello."}}}};
+    const ninfer::ToolChoice required{.kind          = ninfer::ToolChoiceKind::Required,
+                                      .function_name = {}};
+    const ninfer::ToolChoice named{.kind          = ninfer::ToolChoiceKind::Named,
+                                   .function_name = "get_time"};
+    std::array<Tokens, 3> forced_baselines;
+
     Tokens baseline;
     ninfer::ToolCall call;
     for (const std::uint32_t k : {0U, 3U}) {
@@ -629,6 +639,46 @@ void tool_call_suite(const std::filesystem::path& artifact) {
         std::cout << "K" << k << ": " << result.generated_token_ids.size() << " generated, "
                   << result.speculative.drafted_tokens << " drafted, "
                   << result.speculative.accepted_tokens << " accepted\n";
+
+        // Forced choices turn the text answer into calls, also through drafted rounds and a
+        // reasoning close forced by a one-token budget.
+        if (k == 0) {
+            const auto text = engine.generate(engine.prepare(chat), request);
+            require(text.finish_reason == ninfer::FinishReason::StopToken &&
+                        text.tool_calls.empty() && !text.content.empty(),
+                    "the model must answer the forced-choice probe in text under auto");
+            std::cout << "auto: " << text.content << '\n';
+        }
+        std::size_t index = 0;
+        for (const auto& [choice, budget] :
+             {std::pair{required, std::uint32_t{0}}, std::pair{named, std::uint32_t{0}},
+              std::pair{required, std::uint32_t{1}}}) {
+            ninfer::PromptInput forced_prompt = chat;
+            forced_prompt.options.tool_choice = choice;
+            auto forced_request               = request;
+            if (budget != 0) { forced_request.output.thinking_token_budget = budget; }
+            const auto forced = engine.generate(engine.prepare(forced_prompt), forced_request);
+            require(forced.finish_reason == ninfer::FinishReason::StopToken &&
+                        !forced.tool_calls.empty() &&
+                        std::ranges::all_of(forced.tool_calls,
+                                            [&](const ninfer::ToolCall& made) {
+                                                return choice.kind !=
+                                                           ninfer::ToolChoiceKind::Named ||
+                                                       made.name == choice.function_name;
+                                            }),
+                    "a forced tool choice must end in calls to an admitted tool");
+            if (k == 0) {
+                forced_baselines.at(index) = forced.generated_token_ids;
+                std::cout << "forced " << index << ": " << forced.tool_calls.size() << " call(s), "
+                          << forced.tool_calls[0].name << forced.tool_calls[0].arguments_json
+                          << ", reasoning closes forced " << forced.reasoning_limit.forced_closes
+                          << '\n';
+            } else {
+                require_equal(forced.generated_token_ids, forced_baselines.at(index),
+                              "greedy forced tool call with MTP");
+            }
+            ++index;
+        }
     }
 }
 

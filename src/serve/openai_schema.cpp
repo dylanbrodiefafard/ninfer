@@ -346,6 +346,22 @@ void parse_tools(const Json& body, GenerationRequest& out) {
     }
 }
 
+// Tool grammars admit one or more calls per turn; a limit of one is not enforced, so asking for
+// it is an error rather than ignored.
+void parse_parallel_tool_calls(const Json& body) {
+    if (!body.contains("parallel_tool_calls") || body.at("parallel_tool_calls").is_null()) {
+        return;
+    }
+    const Json& value = body.at("parallel_tool_calls");
+    if (!value.is_boolean()) {
+        bad_request("parallel_tool_calls must be a boolean", "parallel_tool_calls");
+    }
+    if (!value.get<bool>()) {
+        bad_request("parallel_tool_calls=false cannot be enforced", "parallel_tool_calls",
+                    "parallel_tool_calls_not_supported");
+    }
+}
+
 void parse_tool_choice(const Json& body, GenerationRequest& out) {
     if (!body.contains("tool_choice") || body.at("tool_choice").is_null()) { return; }
     const Json& choice = body.at("tool_choice");
@@ -963,6 +979,7 @@ GenerationRequest parse_chat_completion_request(const Json& body, const RequestL
 
     parse_tools(body, out);
     parse_tool_choice(body, out);
+    parse_parallel_tool_calls(body);
     if (body.contains("response_format") && !body.at("response_format").is_null()) {
         out.output_constraint =
             parse_output_format(body.at("response_format"), true, "response_format");

@@ -749,17 +749,49 @@ int test_parse_function_tools_and_choices() {
     failures += check(!test_request_options(req, default_server()).output.preserve_special_tokens,
                       "disabled tools do not preserve special tokens");
 
-    Json required           = base;
-    required["tool_choice"] = "required";
-    req                     = parse_chat_completion_request(required, default_limits());
+    // A second tool shows that a forced choice keeps every declaration in the prompt.
+    Json two_tools            = base;
+    Json other                = tool;
+    other["function"]["name"] = "get_time";
+    two_tools["tools"]        = Json::array({tool, other});
+    Json required             = two_tools;
+    required["tool_choice"]   = "required";
+    req                       = parse_chat_completion_request(required, default_limits());
+    const ninfer::PromptInput forced_any = translate(req);
     failures +=
         check(req.tool_choice.mode == ToolChoiceMode::Required, "tool_choice required parsed");
+    failures += check(forced_any.options.tool_choice.kind == ninfer::ToolChoiceKind::Required &&
+                          forced_any.options.tool_choice.function_name.empty() &&
+                          forced_any.options.tool_jsons.size() == 2,
+                      "required tool_choice reaches the Engine with every tool");
 
-    Json named           = base;
+    Json named           = two_tools;
     named["tool_choice"] = Json{{"type", "function"}, {"function", Json{{"name", "get_weather"}}}};
     req                  = parse_chat_completion_request(named, default_limits());
     failures += check(req.tool_choice.mode == ToolChoiceMode::Named, "named tool_choice parsed");
     failures += check(req.tool_choice.name == "get_weather", "named tool_choice name parsed");
+    const ninfer::PromptInput forced_one = translate(req);
+    failures += check(forced_one.options.tool_choice.kind == ninfer::ToolChoiceKind::Named &&
+                          forced_one.options.tool_choice.function_name == "get_weather" &&
+                          forced_one.options.tool_jsons == forced_any.options.tool_jsons,
+                      "a named tool_choice narrows the grammar, not the prompt's tools");
+    failures += check(translate(parse_chat_completion_request(two_tools, default_limits()))
+                              .options.tool_choice.kind == ninfer::ToolChoiceKind::Auto,
+                      "an omitted tool_choice reaches the Engine as auto");
+
+    Json single                   = base;
+    single["parallel_tool_calls"] = false;
+    failures += check(api_code([&] {
+                          (void)parse_chat_completion_request(single, default_limits());
+                      }) == "parallel_tool_calls_not_supported",
+                      "parallel_tool_calls=false rejected as unenforceable");
+    single["parallel_tool_calls"] = true;
+    failures += check(parse_chat_completion_request(single, default_limits()).uses_tools(),
+                      "parallel_tool_calls=true accepted");
+    single["parallel_tool_calls"] = "false";
+    failures +=
+        check(throws_api([&] { (void)parse_chat_completion_request(single, default_limits()); }),
+              "non-boolean parallel_tool_calls rejected");
 
     Json unknown           = base;
     unknown["tool_choice"] = Json{{"type", "function"}, {"function", Json{{"name", "missing"}}}};

@@ -644,6 +644,28 @@ struct OutputConstraint {
     bool strict = true;
 };
 
+enum class ToolChoiceKind : std::uint8_t {
+    // Text, or optional text followed by one or more calls.
+    Auto,
+    // One or more calls, after optional reasoning (and, in the Mistral v15 format, optional
+    // text, as mistral-common's grammar admits).
+    Required,
+    // As Required, but every call names `ToolChoice::function_name`.
+    Named,
+};
+
+// Which calls a request with tools must make. The prompt declares every tool of
+// `PromptOptions::tool_jsons` whatever the choice, as the reference formats do: only the output
+// grammar narrows, so the rendered prompt and the KV prefix it reuses do not depend on the
+// choice. A choice other than Auto requires tools, no output constraint and a generation prompt;
+// preparation rejects a violation, or a Named choice of an undeclared tool, with
+// InvalidToolSchema.
+struct ToolChoice {
+    ToolChoiceKind kind = ToolChoiceKind::Auto;
+    // The forced tool's name for Named; empty otherwise.
+    std::string function_name;
+};
+
 struct PromptOptions {
     bool add_generation_prompt = true;
     bool enable_thinking       = true;
@@ -651,6 +673,7 @@ struct PromptOptions {
     bool preserve_thinking = false;
     bool add_vision_id     = false;
     std::vector<std::string> tool_jsons;
+    ToolChoice tool_choice;
     std::optional<OutputConstraint> output_constraint;
 };
 

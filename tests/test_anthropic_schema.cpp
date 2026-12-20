@@ -402,10 +402,36 @@ int test_tools_and_choice() {
                           named_req.tool_choice.name == "get_weather",
                       "tool+name -> Named");
 
+    failures +=
+        check(translate(named_req).options.tool_choice.kind == ninfer::ToolChoiceKind::Named &&
+                  translate(named_req).options.tool_choice.function_name == "get_weather",
+              "a named tool choice reaches the Engine");
+    failures +=
+        check(translate(parse_messages_request(any, default_limits())).options.tool_choice.kind ==
+                  ninfer::ToolChoiceKind::Required,
+              "any reaches the Engine as a required tool choice");
+
     Json unknown           = body;
     unknown["tool_choice"] = Json{{"type", "tool"}, {"name", "nope"}};
     failures += check(throws_api([&] { (void)parse_messages_request(unknown, default_limits()); }),
                       "unknown named tool rejected");
+
+    for (const char* type : {"auto", "any"}) {
+        Json single           = body;
+        single["tool_choice"] = Json{{"type", type}, {"disable_parallel_tool_use", true}};
+        failures += check(api_code([&] {
+                              (void)parse_messages_request(single, default_limits());
+                          }) == "parallel_tool_calls_not_supported",
+                          "disable_parallel_tool_use=true rejected as unenforceable");
+        single["tool_choice"]["disable_parallel_tool_use"] = false;
+        failures += check(parse_messages_request(single, default_limits()).uses_tools(),
+                          "disable_parallel_tool_use=false accepted");
+    }
+    Json malformed           = body;
+    malformed["tool_choice"] = Json{{"type", "auto"}, {"disable_parallel_tool_use", 1}};
+    failures +=
+        check(throws_api([&] { (void)parse_messages_request(malformed, default_limits()); }),
+              "non-boolean disable_parallel_tool_use rejected");
 
     Json server_tool     = body;
     server_tool["tools"] = Json::array({Json{{"type", "bash_20250124"}, {"name", "bash"}}});

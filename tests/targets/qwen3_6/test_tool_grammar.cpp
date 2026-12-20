@@ -5,6 +5,8 @@
 #include <memory>
 #include <fstream>
 #include <future>
+#include <initializer_list>
+#include <string_view>
 #include <chrono>
 #include <algorithm>
 #include <array>
@@ -1265,6 +1267,99 @@ int main(int argc, char** argv) {
         }
         check(long_round <= 4 * short_round + 50e-6,
               "per-round grammar host time grew with the committed output length");
+    }
+    {
+        // A forced choice admits only an answer of one or more calls: no prose, no EOS before a
+        // call and no prose after one. Each call follows at most two whitespace characters, so
+        // the reasoning close's framing LFs and both template separators (Qwen3.6 one LF, Qwen4
+        // none) match. A Named choice compiles only its tool, and Auto keeps its prose answers.
+        const std::vector<std::string> two_tools{
+            tools[0],
+            R"({"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"content":{"type":"string"}},"required":["content"]}}})"};
+        const ninfer::ToolChoice required{.kind          = ninfer::ToolChoiceKind::Required,
+                                          .function_name = {}};
+        const ninfer::ToolChoice named{.kind          = ninfer::ToolChoiceKind::Named,
+                                       .function_name = "write"};
+        const auto read_call  = envelope("read", {{"filePath", "notes"}, {"limit", "2"}});
+        const auto write_call = envelope("write", {{"content", "text"}});
+        // Whether the grammar accepts the concatenated parts and then EOS.
+        const auto complete = [](const auto& grammar,
+                                 std::initializer_list<std::string_view> parts) {
+            std::string text;
+            for (const auto part : parts) { text.append(part); }
+            xgrammar::GrammarMatcher matcher(grammar->compiled);
+            return matcher.AcceptString(text) && matcher.AcceptToken(7);
+        };
+        for (const bool reasoning : {false, true}) {
+            const std::string close = reasoning ? "Reasoning about a call.</think>" : "";
+            const auto forced = compiler.compile(two_tools, reasoning, std::nullopt, required);
+            const auto open   = compiler.compile(two_tools, reasoning);
+            check(complete(forced, {close, "\n\n", read_call}) &&
+                      complete(forced, {close, read_call, "\n", write_call}) &&
+                      complete(forced, {close, read_call, write_call, "\n"}) &&
+                      forced->decode_call(read_call).has_value(),
+                  "a required tool choice rejected a call answer");
+            check(!complete(forced, {close}) && !complete(forced, {close, "abc"}) &&
+                      !complete(forced, {close, "abc", read_call}) &&
+                      !complete(forced, {close, read_call, "\nabc"}) &&
+                      !complete(forced, {close, "\n\n\n", read_call}),
+                  "a required tool choice admitted an answer without a call or with prose");
+            check(complete(open, {close, "abc"}) && complete(open, {close, "abc", read_call}),
+                  "an auto tool choice lost its prose answers");
+            const auto only_write = compiler.compile(two_tools, reasoning, std::nullopt, named);
+            check(complete(only_write, {close, write_call}) &&
+                      !complete(only_write, {close, read_call}) &&
+                      only_write->definitions.size() == 1 &&
+                      only_write->decode_call(write_call).has_value() &&
+                      !only_write->decode_call(read_call).has_value(),
+                  "a named tool choice admitted another tool");
+        }
+        {
+            // After a reasoning close, the forced one of a thinking budget included, only a call
+            // may begin.
+            fi::TokenGrammarState state(compiler.compile(two_tools, true, std::nullopt, required));
+            state.preview(
+                std::array{piece_id("Reasoning about a call."), piece_id("</think>\n\n")});
+            state.commit_preview();
+            std::vector<std::uint32_t> mask(fi::TokenGrammarState::mask_words);
+            state.fill_masks(std::array{ninfer::TokenId{0}}, std::array<std::int32_t, 1>{-1}, mask);
+            const auto admits = [&](ninfer::TokenId id) {
+                return (mask[static_cast<std::size_t>(id) / 32] >> (id % 32) & 1U) != 0;
+            };
+            check(admits(piece_id("<tool_")) && !admits(7) && !admits(piece_id("abc")) &&
+                      !admits(piece_id("Synthetic")) && !admits(piece_id(std::string(64, ' '))),
+                  "after a required reasoning close something other than a call could begin");
+        }
+        const auto error_kind = [&](std::span<const std::string> declared,
+                                    const std::optional<ninfer::OutputConstraint>& constraint,
+                                    const ninfer::ToolChoice& choice) {
+            try {
+                (void)compiler.compile(declared, false, constraint, choice);
+            } catch (const ninfer::RequestError& error) { return std::optional{error.kind()}; }
+            return std::optional<ninfer::RequestErrorKind>{};
+        };
+        auto malformed = Json::parse(tools[0]);
+        malformed["function"].erase("name");
+        const std::vector<std::string> with_malformed{two_tools[1], malformed.dump()};
+        check(error_kind({}, std::nullopt, required) == ninfer::RequestErrorKind::InvalidToolSchema,
+              "a required tool choice without tools was accepted");
+        check(error_kind(two_tools, std::nullopt,
+                         {.kind = ninfer::ToolChoiceKind::Named, .function_name = "missing"}) ==
+                  ninfer::RequestErrorKind::InvalidToolSchema,
+              "a named tool choice of an undeclared tool was accepted");
+        check(error_kind(two_tools, std::nullopt,
+                         {.kind = ninfer::ToolChoiceKind::Named, .function_name = {}}) ==
+                      ninfer::RequestErrorKind::InvalidToolSchema &&
+                  error_kind(two_tools, std::nullopt,
+                             {.kind = ninfer::ToolChoiceKind::Auto, .function_name = "read"}) ==
+                      ninfer::RequestErrorKind::InvalidToolSchema,
+              "a tool choice's function name disagreed with its kind");
+        check(error_kind(two_tools, ninfer::OutputConstraint{}, required) ==
+                  ninfer::RequestErrorKind::InvalidOutputConstraint,
+              "a required tool choice was combined with an output constraint");
+        check(error_kind(with_malformed, std::nullopt, named) ==
+                  ninfer::RequestErrorKind::InvalidToolSchema,
+              "a named tool choice skipped validating another declaration");
     }
     std::cout << "tool grammar failures=" << failures << '\n';
     return failures ? 1 : 0;
