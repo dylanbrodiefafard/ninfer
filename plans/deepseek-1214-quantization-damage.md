@@ -406,6 +406,20 @@ multi-context harness and the attribution tooling.
   tool-need labels are judged privately in place.
 - The broken-call 4b diff (`multictx/max_leak-broken-call.diff`) is in re-review.
 
+**Think-close end-of-turn A/B (`EOT-AB.md`, 2026-12-19 evening).** Server 9c5b135e (5405fb2c3),
+4b incident context.
+- **decomp, 100 seeds:** failures 3 → 1. Seed 71 still deliberates before the old spike;
+  81 and 96 are clean. 3 terminator stops, none empty, tool calls 1 → 1.
+- **cal1, 100 seeds:** failures 14 → 0, with 0 length caps (previously 13). There are 23
+  terminator stops (17 of them on old-clean seeds), tool calls 9 → 7. One possibly premature
+  stop (seed 31: last line not terminal), and 2 rows cut by 6 and 13 tokens.
+- **decomp, thinking disabled, 30 seeds:** 0 failures, 0 terminator stops, no early stops.
+- Conclusion: the mitigation works and stays in every build. cal1 relies on it heavily (23 of
+  100 turns end on think-close), which shows its damage is masked, not repaired. Monday still
+  targets candidate 3 (user decision).
+- Terminator stops were attributed by gdb timing for this A/B. Per-request stop-cause logging
+  replaces that for the later gates.
+
 **Sunday order:**
 1. W0 step 3 → 4b → 4a, with 4b's tool-call rule re-gated against the hosted full-model rate
    (needs user approval).
