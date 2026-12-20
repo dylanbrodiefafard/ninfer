@@ -181,8 +181,11 @@ outer process limit with explicit teardown/PASS. Do not treat fault delivery as 
 ## F. Speed isolation and attribution
 
 After correctness, run same-content pinned-map W0 ABBA in each mode with identical warms and
-teacher-forced B1/4/8/12/16 (64 rounds, including warmup); compare every resulting map to B's
-map. Keep fixed verify extents below/at/above 48 and matched prefill timing. Measure fixed-route
+teacher-forced B1/4/8/12/16 (64 rounds, including warmup). Pass `--mirror-dispatch durable` to
+P5 on both legacy and marked arms, keeping mirrors stocked but routing only to the durable owners,
+and require every resulting owner/stocked map to match B's map. This isolates format and schedule
+overhead from mirror selection and link traffic. Keep fixed verify extents below/at/above 48 and
+matched prefill timing. Measure fixed-route
 graph replay of one-codec and second/third-group costs on CUDA and one gfx1201 at matched
 logical shapes, including empty buckets, rare experts and realistic occupancy. Use the already
 qualified routes; record encoded bytes separately from time.
