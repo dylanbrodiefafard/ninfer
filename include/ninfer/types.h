@@ -733,6 +733,9 @@ enum class FinishReason : std::uint8_t {
     Cancelled,
 };
 
+// The origin of a StopToken finish; Other also covers caller-selected token IDs.
+enum class StopTokenKind : std::uint8_t { Other, Eos, ContentClose };
+
 struct TokenAlternative {
     TokenId token = 0;
     float logprob = 0.0F;
@@ -1022,6 +1025,7 @@ struct GenerationResult {
     ReasoningLimitStats reasoning_limit;
     std::uint32_t reasoning_tokens     = 0;
     FinishReason finish_reason         = FinishReason::None;
+    StopTokenKind stop_token_kind      = StopTokenKind::Other;
     std::uint32_t reused_prompt_tokens = 0;
     // Tokens restored from a retained system-prefix RAM entry.
     std::uint32_t system_prompt_cache_hit_tokens = 0;

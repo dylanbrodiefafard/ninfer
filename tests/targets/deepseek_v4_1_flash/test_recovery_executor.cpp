@@ -1648,6 +1648,7 @@ void cycle_at_reasoning_limit(const ds::Frontend& frontend, const fi::Tokenizer&
               closed.result.reasoning_limit.used_tokens == cap &&
               closed.widest_decode_round_tokens == 4 &&
               closed.result.finish_reason == ninfer::FinishReason::StopToken &&
+              closed.result.stop_token_kind == ninfer::StopTokenKind::ContentClose &&
               closed.result.generated_token_ids == content_close &&
               closed.result.reasoning_limit.forced_tokens.size() == 1 &&
               closed.result.reasoning_limit.forced_tokens.front().generated_token_index == cap,
@@ -2550,7 +2551,8 @@ void reasoning_limit(const ds::Frontend& frontend, const fi::Tokenizer& tokenize
                                 thinking_limit, nullptr, {}, growth.original_output);
     const ninfer::GenerationResult& result = outcome.result;
     check(outcome.error.empty(), "reasoning limit: request failed: " + outcome.error);
-    check(result.finish_reason == ninfer::FinishReason::StopToken && result.content == "Four." &&
+    check(result.finish_reason == ninfer::FinishReason::StopToken &&
+              result.stop_token_kind == ninfer::StopTokenKind::Eos && result.content == "Four." &&
               result.recovery.attempts == 1 && result.reasoning_limit.retries == 1 &&
               result.reasoning_limit.used_tokens == 0 && result.reasoning_limit.limit_reached &&
               result.reasoning_tokens == 3,

@@ -78,11 +78,12 @@ struct GenerationOutcome {
     std::vector<TokenLogprobEntry> content_logprobs;
     // One entry per reasoning-body token, in order, for protocols that report it on request.
     std::vector<TokenLogprobEntry> reasoning_logprobs;
-    int prompt_tokens                  = 0;
-    int completion_tokens              = 0;
-    int reasoning_tokens               = 0;
-    std::size_t streamed_content_bytes = 0;
-    ninfer::FinishReason finish_reason = ninfer::FinishReason::OutputLimit;
+    int prompt_tokens                     = 0;
+    int completion_tokens                 = 0;
+    int reasoning_tokens                  = 0;
+    std::size_t streamed_content_bytes    = 0;
+    ninfer::FinishReason finish_reason    = ninfer::FinishReason::OutputLimit;
+    ninfer::StopTokenKind stop_token_kind = ninfer::StopTokenKind::Other;
     GenerationMetrics metrics;
 };
 

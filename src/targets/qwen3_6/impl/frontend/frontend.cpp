@@ -1378,7 +1378,9 @@ runtime::OutputDecision OutputSession::preview_round(std::span<const TokenId> to
             }
             terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, count,
                         impl_->tool_output_enabled);
-            return complete(count, FinishReason::StopToken);
+            auto decision = complete(count, FinishReason::StopToken);
+            if (model_stop) { decision.stop_token_kind = StopTokenKind::Eos; }
+            return decision;
         }
 
         if (at_reasoning_limit || forced_close) {

@@ -497,7 +497,8 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
     Impl::State& s = m.preview_state;
 
     const auto complete = [&](std::uint32_t count, FinishReason reason,
-                              std::optional<TokenId> grammar_stop = {}) {
+                              std::optional<TokenId> grammar_stop = {},
+                              StopTokenKind stop_token_kind       = StopTokenKind::Other) {
         m.preview_channels.resize(count);
         // Every accepted token was sampled under the grammar's mask; a violation is a broken
         // invariant (std::logic_error).
@@ -520,7 +521,8 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
         m.preview_ready = true;
         return runtime::OutputDecision{.accepted_tokens        = count,
                                        .finish_reason          = reason,
-                                       .reject_generated_round = count == 0};
+                                       .reject_generated_round = count == 0,
+                                       .stop_token_kind        = stop_token_kind};
     };
 
     for (std::size_t index = 0; index < tokens.size(); ++index) {
@@ -561,7 +563,10 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
                 fi::append_valid_utf8(text, m.tokenizer->token_bytes(token));
                 publish(m.preview_output, OutputChannel::Content, std::move(text));
             }
-            return complete(count, FinishReason::StopToken, grammar_stop);
+            const auto kind = content_close            ? StopTokenKind::ContentClose
+                              : token == fi::kEosToken ? StopTokenKind::Eos
+                                                       : StopTokenKind::Other;
+            return complete(count, FinishReason::StopToken, grammar_stop, kind);
         }
         bool matched = false;
         if (m.raw) {

@@ -79,7 +79,8 @@ struct OutputDecision {
     FinishReason finish_reason    = FinishReason::None;
     bool reject_generated_round   = false;
     // Resolve the licensed prefix, then fail the request without publishing the preview.
-    bool invalid_tool_output = false;
+    bool invalid_tool_output      = false;
+    StopTokenKind stop_token_kind = StopTokenKind::Other;
 
     [[nodiscard]] bool finished() const noexcept {
         return invalid_tool_output || finish_reason != FinishReason::None;

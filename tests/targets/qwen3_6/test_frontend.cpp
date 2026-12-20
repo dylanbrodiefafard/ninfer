@@ -2767,8 +2767,9 @@ int test_utf8_and_hidden_eos(const Frontend& frontend) {
     const auto eos_decision = eos_session.preview(std::array<ninfer::TokenId, 1>{6}, 2,
                                                   ninfer::FinishReason::OutputLimit);
     failures += check(eos_decision.accepted_tokens == 1 &&
-                          eos_decision.finish_reason == ninfer::FinishReason::StopToken,
-                      "default EOS token did not end generation");
+                          eos_decision.finish_reason == ninfer::FinishReason::StopToken &&
+                          eos_decision.stop_token_kind == ninfer::StopTokenKind::Eos,
+                      "default EOS token did not end generation as EOS");
     const auto eos = eos_session.commit_preview();
     failures += check(eos.empty(), "default EOS token was published");
 

@@ -1157,7 +1157,8 @@ private:
 
     // The request is taken by value for the same slot-aliasing reason as complete_error().
     // NOLINTNEXTLINE(performance-unnecessary-value-param): the copy keeps the request alive.
-    void complete_success(std::shared_ptr<Request> request, FinishReason reason) {
+    void complete_success(std::shared_ptr<Request> request, FinishReason reason,
+                          StopTokenKind stop_token_kind = StopTokenKind::Other) {
         auto replacement = std::move(request->withheld_replacement);
         request->withheld_replacement.clear();
         request->withheld_content_tokens = 0;
@@ -1195,6 +1196,7 @@ private:
         result.reasoning_tokens =
             request->previous_reasoning_tokens + request->output.reasoning_tokens();
         result.finish_reason           = reason;
+        result.stop_token_kind         = stop_token_kind;
         result.timings.prepare_seconds = request->prepare_seconds;
         if (request->begin) {
             result.reused_prompt_tokens           = request->begin->reused_prompt_tokens;
@@ -2117,7 +2119,8 @@ private:
         return true;
     }
 
-    void finish_generation(const std::shared_ptr<Request>& request, FinishReason reason) {
+    void finish_generation(const std::shared_ptr<Request>& request, FinishReason reason,
+                           StopTokenKind stop_token_kind) {
         if (request->tool_escalation) {
             if (generation_recovery_allowed_at_finish(reason, request->generated,
                                                       request->options.stop)) {
@@ -2136,7 +2139,7 @@ private:
                 set_recovery_outcome(*request, RecoveryOutcome::ToolFreeAnswer,
                                      request->recovery_cause, request->recovery_tool_cycle);
             }
-            complete_success(request, reason);
+            complete_success(request, reason, stop_token_kind);
             return;
         }
         if (request->reasoning_limit_recovery &&
@@ -2149,7 +2152,7 @@ private:
         }
         if (!generation_recovery_allowed_at_finish(reason, request->generated,
                                                    request->options.stop)) {
-            complete_success(request, reason);
+            complete_success(request, reason, stop_token_kind);
             return;
         }
         const auto calls = request->output.tool_calls();
@@ -2226,7 +2229,7 @@ private:
             queue_recovery(request);
             return;
         }
-        complete_success(request, reason);
+        complete_success(request, reason, stop_token_kind);
     }
 
     void record_tool_diagnostic(const std::shared_ptr<Request>& request,
@@ -2361,7 +2364,7 @@ private:
         }
         append_output(request, std::move(published), !decision.finished());
         if (decision.finished()) {
-            finish_generation(request, decision.finish_reason);
+            finish_generation(request, decision.finish_reason, decision.stop_token_kind);
             return true;
         }
         return false;
@@ -4968,6 +4971,7 @@ private:
         std::array<std::uint8_t, kMaximumConcurrency> rejected{};
         std::array<std::uint8_t, kMaximumConcurrency> invalid_tool_output{};
         std::array<FinishReason, kMaximumConcurrency> finish_reasons{};
+        std::array<StopTokenKind, kMaximumConcurrency> stop_token_kinds{};
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             if (failed[row]) { continue; }
             const std::uint32_t lane = lanes[row];
@@ -5008,6 +5012,7 @@ private:
             invalid_tool_output[row] = decision.invalid_tool_output ? 1 : 0;
             terminal[row]            = decision.finished() && !decision.invalid_tool_output ? 1 : 0;
             finish_reasons[row]      = decision.finish_reason;
+            stop_token_kinds[row]    = decision.stop_token_kind;
         }
 
         // The target holds no pending round for a failed row, so only the others resolve.
@@ -5104,7 +5109,7 @@ private:
             if (recover_persistent_reasoning(request, published, finish_reasons[row])) { continue; }
             append_output(request, std::move(published), terminal[row] == 0);
             if (terminal[row]) {
-                finish_generation(request, finish_reasons[row]);
+                finish_generation(request, finish_reasons[row], stop_token_kinds[row]);
             } else {
                 (void)fail_repeated_content(request);
             }

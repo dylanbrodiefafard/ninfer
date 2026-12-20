@@ -1494,7 +1494,7 @@ is also rejected if it resolves to the model artifact.
 ```
 
 Every line is one `ninfer_serve_request_log` JSON event. `schema_version` applies to each event;
-this server writes v24. Appending to an older file mixes versions without rewriting its existing
+this server writes v25. Appending to an older file mixes versions without rewriting its existing
 events. Use a new file if a consumer requires a uniform version. All events carry
 `timestamp_unix_ms` and a process-unique `server_instance_id`; request IDs are monotonic only within
 that server instance.
@@ -1510,6 +1510,15 @@ that server instance.
 | `tool_grammar` | one line per rejected or truncated DeepSeek tool block: `request.id`, failure cause, tool and parameter, error, byte and excerpt offsets, bounded block excerpt and token window, mask verdict, token source, attempt, outcome and retry disposition |
 | `request_error` | the resolved request configuration and generation error message |
 | `throughput` | interval token deltas and rates, scheduler occupancy including GPU KV pages and absolute `kv_cache_fallbacks`, interval `timings_seconds` for RAM/disk copy and disk `kv_disk_h2d`, and decode-round batch statistics |
+
+Join `request_done.request.response_id` to the top-level OpenAI Chat Completions `id`, the
+OpenAI Responses object `id`, or the Anthropic message `id`. This is separate from the server's
+numeric `request.request_id`. `request_done.result.finish_reason` retains the Engine finish reason;
+`result.stop_cause` is `tool_calls` when the result contains tool calls, `eos` for a model EOS stop,
+`content_close` for a sampled DeepSeek answer-phase think-close stop, `stop_string` for a matched
+stop string, `length` for an output or context limit, or `other` (for example, cancellation or a
+caller-selected non-EOS stop token). These fields are local telemetry, not additions to either
+HTTP API.
 
 `request_done.timings_seconds` contains `prepare`, `prepare_cpu`, `media_wait`, `media_fetch`,
 `queued`, `copy_hold`, `ttft`, `vision`, `prefill`, `decode`, `total`, `recovery_prepare`,

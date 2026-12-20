@@ -585,6 +585,7 @@ GenerationService::run(PreparedRequest& prepared, std::uint64_t request_id, cons
     outcome.completion_tokens       = static_cast<int>(result.generated_token_ids.size());
     outcome.reasoning_tokens        = static_cast<int>(result.reasoning_tokens);
     outcome.finish_reason           = result.finish_reason;
+    outcome.stop_token_kind         = result.stop_token_kind;
     outcome.metrics.recovery        = result.recovery;
     outcome.metrics.reasoning_limit = result.reasoning_limit;
 

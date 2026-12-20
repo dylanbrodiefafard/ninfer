@@ -256,8 +256,28 @@ Json overrides_json(const ninfer::SamplingOverrides& overrides) {
     return result;
 }
 
+const char* stop_cause_name(const GenerationOutcome& outcome) {
+    if (!outcome.tool_calls.empty()) { return "tool_calls"; }
+    switch (outcome.finish_reason) {
+    case FinishReason::StopToken:
+        if (outcome.stop_token_kind == StopTokenKind::Eos) { return "eos"; }
+        if (outcome.stop_token_kind == StopTokenKind::ContentClose) { return "content_close"; }
+        return "other";
+    case FinishReason::StopString:
+        return "stop_string";
+    case FinishReason::OutputLimit:
+    case FinishReason::ContextCapacity:
+        return "length";
+    case FinishReason::None:
+    case FinishReason::Cancelled:
+        return "other";
+    }
+    return "other";
+}
+
 Json request_json(const RequestLogContext& context) {
     return Json{{"request_id", context.id},
+                {"response_id", context.response_id},
                 {"protocol", context.protocol},
                 {"model", context.model},
                 {"stream", context.stream},
@@ -532,12 +552,13 @@ std::string_view RequestClientLog::json() const noexcept {
     return R"({"headers":{},"tool_names":[],"system_instruction":null,"truncated":true})";
 }
 
-RequestLogContext make_request_log_context(std::uint64_t id, std::string protocol,
-                                           const GenerationRequest& request,
+RequestLogContext make_request_log_context(std::uint64_t id, std::string response_id,
+                                           std::string protocol, const GenerationRequest& request,
                                            const PreparedRequest& prepared,
                                            double synchronous_prepare_seconds) {
     RequestLogContext context;
     context.id                                 = id;
+    context.response_id                        = std::move(response_id);
     context.protocol                           = std::move(protocol);
     context.model                              = request.model;
     context.stream                             = request.stream;
@@ -1076,6 +1097,7 @@ std::string format_request_done_json(const std::string& server_instance_id,
     record["request"] = request_json(context);
     record["result"] =
         Json{{"finish_reason", finish_reason_name(outcome.finish_reason)},
+             {"stop_cause", stop_cause_name(outcome)},
              {"prompt_tokens", outcome.prompt_tokens},
              {"completion_tokens", outcome.completion_tokens},
              {"computed_prefill_tokens",

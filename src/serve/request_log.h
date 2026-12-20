@@ -22,7 +22,7 @@ struct Request;
 
 namespace ninfer::serve {
 
-inline constexpr int kRequestLogSchemaVersion        = 24;
+inline constexpr int kRequestLogSchemaVersion        = 25;
 inline constexpr const char* kRequestLogArtifactType = "ninfer_serve_request_log";
 
 [[nodiscard]] inline const char* finish_reason_name(ninfer::FinishReason reason) {
@@ -119,6 +119,7 @@ private:
 
 struct RequestLogContext {
     std::uint64_t id = 0;
+    std::string response_id;
     std::string protocol;
     std::string model;
     bool stream                             = false;
@@ -189,8 +190,8 @@ struct ThroughputReport {
     double kv_disk_h2d_seconds         = 0;
 };
 
-RequestLogContext make_request_log_context(std::uint64_t id, std::string protocol,
-                                           const GenerationRequest& request,
+RequestLogContext make_request_log_context(std::uint64_t id, std::string response_id,
+                                           std::string protocol, const GenerationRequest& request,
                                            const PreparedRequest& prepared,
                                            double synchronous_prepare_seconds);
 RequestRejectionLogContext make_request_rejection_log_context(std::uint64_t id,

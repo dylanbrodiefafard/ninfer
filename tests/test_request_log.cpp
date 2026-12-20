@@ -295,7 +295,7 @@ int main() {
                       "server record artifact type mismatch");
     failures += check(server.at("schema_version") == kRequestLogSchemaVersion,
                       "server record schema mismatch");
-    failures += check(kRequestLogSchemaVersion == 24, "request-log schema is not version 24");
+    failures += check(kRequestLogSchemaVersion == 25, "request-log schema is not version 25");
     failures += check(server.at("event") == "server_start", "server event mismatch");
     failures += check(server.at("server").at("public_model_id") == "deployment-alias",
                       "resolved public model id missing");
@@ -393,9 +393,9 @@ int main() {
     prepared.sampling.frequency_penalty        = 0.0F;
     prepared.sampling.seed                     = 7632647173703958409ULL;
 
-    request.cache_write = false;
-    const RequestLogContext context =
-        make_request_log_context(7, "openai_chat_completions", request, prepared, 13.25);
+    request.cache_write             = false;
+    const RequestLogContext context = make_request_log_context(
+        7, "chatcmpl-test", "openai_chat_completions", request, prepared, 13.25);
     const RequestPreparationLogContext preparing{.id            = 7,
                                                  .protocol      = "openai_chat_completions",
                                                  .body_bytes    = 8192,
@@ -447,8 +447,8 @@ int main() {
     PreparedRequest capped_prepared;
     capped_prepared.enable_thinking       = effective.enable_thinking;
     capped_prepared.thinking_token_budget = effective.thinking_token_budget;
-    const auto capped_context =
-        make_request_log_context(8, "openai_chat_completions", inherited, capped_prepared, 0.0);
+    const auto capped_context             = make_request_log_context(
+        8, "chatcmpl-capped", "openai_chat_completions", inherited, capped_prepared, 0.0);
     const auto inherited_log =
         Json::parse(format_request_start_json("serve-test", 2000, capped_context, no_client));
     failures += check(inherited_log.at("request").at("thinking_token_budget") == 16384 &&
@@ -528,8 +528,24 @@ int main() {
                               std::string::npos,
                       "system-prefix cache token count missing from request logs");
 
-    failures +=
-        check(done.at("result").at("finish_reason") == "output_limit", "finish reason missing");
+    failures += check(done.at("request").at("response_id") == "chatcmpl-test" &&
+                          done.at("result").at("finish_reason") == "output_limit" &&
+                          done.at("result").at("stop_cause") == "length",
+                      "request_done must join the client ID to the finish and stop cause");
+    for (const auto& [kind, cause] :
+         {std::pair{ninfer::StopTokenKind::Eos, "eos"},
+          std::pair{ninfer::StopTokenKind::ContentClose, "content_close"},
+          std::pair{ninfer::StopTokenKind::Other, "other"}}) {
+        GenerationOutcome stopped;
+        stopped.finish_reason   = ninfer::FinishReason::StopToken;
+        stopped.stop_token_kind = kind;
+        const Json record =
+            Json::parse(format_request_done_json("serve-test", 3000, context, stopped));
+        failures +=
+            check(record.at("result").at("finish_reason") == "stop_token" &&
+                      record.at("result").at("stop_cause") == cause,
+                  "request_done must distinguish token stops without changing finish reason");
+    }
     failures += check(done.at("result").at("prompt_tokens") == 401, "prompt tokens missing");
     failures += check(done.at("result").at("computed_prefill_tokens") == 300,
                       "computed prefill tokens missing");
