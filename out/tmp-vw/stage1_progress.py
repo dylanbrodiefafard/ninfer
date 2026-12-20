@@ -1,15 +1,90 @@
 """Progress signals for host and Docker qualification workloads (no payload reads)."""
 
+import json
 import os
 import subprocess as sp
 import time
+from concurrent.futures import Future
 from contextlib import suppress
 from pathlib import Path
+from threading import Thread
 
 PROC = Path("/proc")
-HELPER_BUSY = tuple(
-    Path(f"/sys/bus/pci/devices/0000:{slot}:00.0/gpu_busy_percent") for slot in ("03", "16")
-)
+PROBE_TIMEOUT = 2
+
+
+class Probe:
+    """Poll one in-flight sample without waiting, even if the subprocess cannot be reaped."""
+
+    def __init__(self, interval):
+        self.interval = interval
+        self.next_sample = 0
+        self.sample_deadline = 0
+        self.pending = None
+
+    def poll(self, sample, *args):
+        now = time.monotonic()
+        result = None
+        if self.pending is not None:
+            if not self.pending.done():
+                return None
+            finished, value = self.pending.result()
+            if finished <= self.sample_deadline and now <= self.sample_deadline + self.interval:
+                result = value
+            self.pending = None
+        if now >= self.next_sample:
+            self.next_sample = now + self.interval
+            self.sample_deadline = now + PROBE_TIMEOUT
+            pending = Future()
+            self.pending = pending
+
+            def run():
+                try:
+                    value = sample(*args)
+                    pending.set_result((time.monotonic(), value))
+                except Exception as error:
+                    pending.set_exception(error)
+
+            # A driver can block kill/reap as well as the original read. Never join here.
+            Thread(target=run, daemon=True).start()
+        return result
+
+
+def probe_output(command):
+    with suppress(OSError, sp.SubprocessError):
+        return sp.check_output(command, stderr=sp.DEVNULL, timeout=PROBE_TIMEOUT)
+    return None
+
+
+def nvidia_active(uuid):
+    output = probe_output(
+        [
+            "nvidia-smi",
+            "-i",
+            uuid,
+            "--query-gpu=utilization.gpu",
+            "--format=csv,noheader,nounits",
+        ]
+    )
+    if output is not None:
+        with suppress(ValueError):
+            return int(output) > 0
+    return False
+
+
+def amd_active(pcis):
+    output = probe_output(["rocm-smi", "--showbus", "--showuse", "--json"])
+    if output is not None:
+        with suppress(ValueError):
+            cards = json.loads(output)
+            if not isinstance(cards, dict):
+                return False
+            for row in cards.values():
+                if isinstance(row, dict) and str(row.get("PCI Bus")).lower() in pcis:
+                    with suppress(TypeError, ValueError):
+                        if int(row.get("GPU use (%)")) > 0:
+                            return True
+    return False
 
 
 def processes(session, container_pid):
@@ -58,13 +133,16 @@ def output_sizes(work):
 
 
 class Progress:
-    def __init__(self, work, heartbeat, container_id, gpu_uuid):
+    def __init__(self, work, heartbeat, container_id, gpu_uuid, helper_pcis):
         self.work = work
         self.heartbeat = heartbeat
         self.container_id = container_id
         self.gpu_uuid = gpu_uuid
+        self.helper_pcis = helper_pcis
         self.pid = None
-        self.next_gpu_sample = 0
+        self.docker = Probe(interval=1)
+        self.nvidia = Probe(interval=5)
+        self.amd = Probe(interval=5)
         self.counters = {}
         self.sizes = output_sizes(work)
         self.beat = self.heartbeat_stamp()
@@ -75,48 +153,26 @@ class Progress:
                 return self.heartbeat.stat().st_mtime_ns
         return None
 
-    def container_pid(self):
-        if self.container_id is None or self.pid is not None:
-            return self.pid
-        with suppress(FileNotFoundError, sp.SubprocessError):
+    def inspect_container(self):
+        with suppress(FileNotFoundError, ValueError):
             identifier = self.container_id.read_text().strip()
-            pid = sp.check_output(
-                ["docker", "inspect", "--format", "{{.State.Pid}}", identifier],
-                text=True,
-                stderr=sp.DEVNULL,
-                timeout=2,
-            )
-            self.pid = int(pid) or None
+            output = probe_output(["docker", "inspect", "--format", "{{.State.Pid}}", identifier])
+            if output is not None:
+                return int(output) or None
+        return None
+
+    def container_pid(self):
+        if self.container_id is not None and self.pid is None:
+            self.pid = self.docker.poll(self.inspect_container)
         return self.pid
 
     def gpu_active(self):
-        now = time.monotonic()
-        if self.gpu_uuid is None or now < self.next_gpu_sample:
+        # CPU-only jobs never query devices. Poll both vendors independently of one another.
+        if self.gpu_uuid is None:
             return False
-        self.next_gpu_sample = now + 5
-        # GPU callers hold the exclusive qualification locks; do not query in CPU-only jobs.
-        for path in HELPER_BUSY:
-            with suppress(OSError, ValueError):
-                if int(path.read_text()) > 0:
-                    return True
-        with suppress(OSError, ValueError, sp.SubprocessError):
-            return (
-                int(
-                    sp.check_output(
-                        [
-                            "nvidia-smi",
-                            "-i",
-                            self.gpu_uuid,
-                            "--query-gpu=utilization.gpu",
-                            "--format=csv,noheader,nounits",
-                        ],
-                        stderr=sp.DEVNULL,
-                        timeout=2,
-                    )
-                )
-                > 0
-            )
-        return False
+        nvidia = self.nvidia.poll(nvidia_active, self.gpu_uuid)
+        amd = self.amd.poll(amd_active, self.helper_pcis)
+        return bool(nvidia or amd)
 
     def advanced(self, session):
         counters = dict(processes(session, self.container_pid()))

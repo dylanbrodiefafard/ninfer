@@ -23,7 +23,13 @@ if Path(__file__).parent == Path("/"):
 import max_leak as leak
 import stage1_gpu as gpu
 import stage2_served as served
-from max_inputs import artifact_identity, file_stamp, pack_content, require_artifact
+from max_inputs import (
+    artifact_identity,
+    file_stamp,
+    pack_content,
+    recheck_artifact,
+    require_artifact,
+)
 from stage1_priority import gpu_command, is_gpu_priority
 
 DEFAULT_BUILD = Path("/build/deepseek-1214-maxprofile")
@@ -713,12 +719,9 @@ def server_sha256():
         return hashlib.file_digest(binary, "sha256").hexdigest()
 
 
-def verify_visit_inputs(binding, engram, executable, artifact):
+def verify_visit_environment(binding, engram, executable):
     gpu.need(binding["executable"] == executable, "worker executable environment changed")
-    gpu.need(pack_content(artifact) == pack_content(binding["artifact"]), "wrong pack for visit")
-    verified = require_artifact(Path(gpu.SUPER), artifact)
     gpu.need(file_stamp(Path(engram)) == binding["engram"], "mounted Engram changed")
-    return verified
 
 
 def phase3_diagnostic(error, capture):
@@ -755,12 +758,8 @@ def leak_block(args):
         raw = binding_path.read_bytes()
         gpu.need(hashlib.sha256(raw).hexdigest() == args.binding_sha256, "input binding changed")
         binding = json.loads(raw)
-        artifact = verify_visit_inputs(
-            binding,
-            args.engram,
-            executable,
-            getattr(args, "artifact_identity", None) or binding["artifact"],
-        )
+        verify_visit_environment(binding, args.engram, executable)
+        artifact = require_artifact(Path(gpu.SUPER), binding["artifact"])
         prefix = leak.read_prefix(args.leak_out, args.binding_sha256)
         gpu.need(len(prefix) == index, "unexpected existing block")
         phase = 2
@@ -783,9 +782,10 @@ def leak_block(args):
                 index, gpu.PORT, request, loops, capture, vocabulary, gpu.note, settle_loop
             )
         phase = 6
-        verify_visit_inputs(
-            binding, args.engram, dict(executable, server_sha256=server_sha256()), artifact
+        verify_visit_environment(
+            binding, args.engram, dict(executable, server_sha256=server_sha256())
         )
+        recheck_artifact(Path(gpu.SUPER), artifact)
         gpu.need(binding_path.read_bytes() == raw, "input binding changed during visit")
         leak.write_seal(
             leak.seal_path(args.leak_out, index),
@@ -827,7 +827,7 @@ def qualify_numerics(args, frozen):
     artifact = require_artifact(path, expected) if expected is not None else artifact_identity(path)
     sentinel(args.engram, frozen)
     numeric(args.engram, args.prod_kv, args.cal1_kv, args.source_bf16_embedding)
-    artifact = require_artifact(path, artifact)
+    artifact = recheck_artifact(path, artifact)
     gpu.need(server_sha256() == executable["server_sha256"], "server changed during numerics")
     leak.write_seal(gpu.WORK / "tested-inputs.json", dict(artifact=artifact, executable=executable))
 
@@ -882,7 +882,7 @@ def main():
             serve_arm=partial(speed_server, with_budgets=True),
             placement_matches=leak.placements_match,
         )
-        artifact = require_artifact(path, artifact)
+        artifact = recheck_artifact(path, artifact)
         gpu.need(server_sha256() == executable, "server changed during speed visit")
         leak.write_seal(
             gpu.WORK / "speed-inputs.json",

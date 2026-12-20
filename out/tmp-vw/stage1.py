@@ -452,7 +452,11 @@ class Supervisor:
         elif gpu:
             args = gpu_command(args)
         tracker = Progress(
-            self.work, progress, identity if container else None, UUID if gpu or container else None
+            self.work,
+            progress,
+            identity if container else None,
+            UUID if gpu or container else None,
+            PCIS,
         )
         job = sp.Popen(
             args,
@@ -474,7 +478,12 @@ class Supervisor:
                     last = time.monotonic()
                 require(time.monotonic() - last < self.stall, "workload stalled")
                 check_ram(20 * GIB)
-                time.sleep(self.POLL_SECONDS)
+                next_poll = min(
+                    time.monotonic() + self.POLL_SECONDS, self.deadline, last + self.stall
+                )
+                if deadline is not None:
+                    next_poll = min(next_poll, deadline)
+                time.sleep(max(0, next_poll - time.monotonic()))
         finally:
             if container:
                 # EOF asks the lock-owning keeper to remove the container, not merely its client.
@@ -508,10 +517,28 @@ class Supervisor:
         check_idle(peak + 25 * GIB, peak + GROUP_MARGIN, check=self.check)
         self.check()
 
+        from stage1_priority import gpu_command
+        from stage1_progress import PROBE_TIMEOUT, Probe, Progress
+
         class CalibrationWatchdog(watch.Watchdog):
+            def __init__(self):
+                super().__init__()
+                self.probe = Probe(interval=watch.POLL_SECONDS)
+                self.measurement = watch.Watchdog()
+
+            def read_sample(self, uuid, group, timeout):
+                with suppress(sp.TimeoutExpired):
+                    reason = self.measurement.sample(uuid, group, min(timeout, PROBE_TIMEOUT))
+                    return reason, self.measurement.peaks.copy()
+                return None
+
             def sample(self, uuid, group, timeout):
                 check_ram(20 * GIB)
-                return super().sample(uuid, group, timeout)
+                reading = self.probe.poll(self.read_sample, uuid, group, timeout)
+                if reading is None:
+                    return None
+                reason, self.peaks = reading
+                return reason
 
         gate = CalibrationWatchdog()
         self.measurement = gate
@@ -523,10 +550,7 @@ class Supervisor:
             "TORCHINDUCTOR_COMPILE_THREADS": "1",
             watch.HEARTBEAT_ENV: str(heartbeat),
         }
-        from stage1_priority import gpu_command
-        from stage1_progress import Progress
-
-        tracker = Progress(self.work, heartbeat, None, UUID)
+        tracker = Progress(self.work, heartbeat, None, UUID, PCIS)
         job = sp.Popen(
             gpu_command(worker), env=env, start_new_session=True, pass_fds=fds, stdin=sp.DEVNULL
         )

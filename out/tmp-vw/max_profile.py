@@ -25,6 +25,7 @@ from max_inputs import (
     digest_content,
     file_stamp,
     pack_content,
+    recheck_artifact,
     require_artifact,
     swap_binding,
 )
@@ -828,12 +829,15 @@ def run_numerics(args, work, guard, fds):
     )
     tested = load(work / "tested-inputs.json")
     require(tested["executable"] == executable, "numerics runner executable changed")
-    tested["artifact"] = require_artifact(work.parent / "step2/superset.ninfer", tested["artifact"])
-    if expected is not None:
+    artifact_path = work.parent / "step2/superset.ninfer"
+    if expected is None:
+        tested["artifact"] = require_artifact(artifact_path, tested["artifact"])
+    else:
         require(
             pack_content(tested["artifact"]) == pack_content(expected),
             "numerics did not measure the published pack",
         )
+        tested["artifact"] = recheck_artifact(artifact_path, expected)
     publish_verdict(work, dict(status="PASS", **tested), guard)
     if args.attribute_speed:
         # The keeper still fences probe teardown under the GPU locks, even after PASS is public.
@@ -948,8 +952,6 @@ def leak_campaign(args, work, guard, fds):
                     executable["image_id"],
                     "--binding-sha256",
                     binding_sha256,
-                    "--artifact-identity",
-                    json.dumps(require_artifact(artifact_path, artifact)),
                     "--attempt",
                     str(args.attempt),
                     "--block",
@@ -984,7 +986,7 @@ def leak_campaign(args, work, guard, fds):
             raise AwaitingJudgement("leak gate capture coverage incomplete: block without a seal")
     require(numerics_receipt(work, args)[0] == numerics, "numerics verdict changed")
     require(binding.read_bytes() == raw, "sealed replay input binding changed")
-    artifact = require_artifact(artifact_path, artifact)
+    artifact = recheck_artifact(artifact_path, artifact)
     require(file_stamp(ENGRAM) == config["engram"], "Engram changed")
     try:
         judgement, attestation = leak.read_judgement(root, prefix)
@@ -1075,7 +1077,7 @@ def qualify_quality(args, work, guard, fds, gpu_env):
         require_leak_completion(work, args, numerics) == screened,
         "selected 4b attestation changed during 4a",
     )
-    artifact = require_artifact(artifact_path, artifact)
+    artifact = recheck_artifact(artifact_path, artifact)
     bos = load(work / "bos.json")
     readouts = {
         name: file_sha256(work / name)
@@ -1236,7 +1238,7 @@ def execute(args, work):
             progress=beat,
             container=True,
         )
-        require_artifact(artifact_path, artifact)
+        recheck_artifact(artifact_path, artifact)
         band = "met" if (work / "speed.pass").is_file() else "not met"
         print(f"Diagnostic speed band: {band}; see speed.jsonl", flush=True)
 

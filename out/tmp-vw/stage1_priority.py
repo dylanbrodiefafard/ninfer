@@ -13,8 +13,15 @@ def set_gpu_nice():
     try:
         os.setpriority(os.PRIO_PROCESS, 0, GPU_NICE)
     except PermissionError:
+        try:
+            os.setpriority(os.PRIO_PROCESS, 0, 0)
+        except PermissionError:
+            inherited = os.getpriority(os.PRIO_PROCESS, 0)
+            raise SystemExit(
+                f"Cannot run GPU worker at nice -5 or 0 (inherited nice {inherited}); "
+                "launch at nice 0 without a positive nice wrapper"
+            ) from None
         print("Warning: GPU nice -5 refused; using nice 0", file=sys.stderr, flush=True)
-        os.setpriority(os.PRIO_PROCESS, 0, 0)
 
 
 def gpu_command(command, *, quiet=False):

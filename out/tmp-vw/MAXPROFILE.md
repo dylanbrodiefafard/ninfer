@@ -284,16 +284,21 @@ estimates). The attempt timer starts after launcher preflight and includes queue
 verification. Startup has a separate nominal 10 min health limit and incident SSE a 180 s socket
 idle timeout. The 20 min stall window resets on heartbeat, stage-log or temporary-output growth,
 child-tree CPU time or disk I/O, or GPU activity. Silent Engine startup reads count as progress;
-these signals never extend the visit or attempt deadlines. Gate orchestration uses `SCHED_IDLE`,
-while GPU workers use nice −5 with normal I/O priority and a logged nice-0 fallback.
+these signals never extend the visit or attempt deadlines. NVIDIA and AMD progress probes run
+outside the deadline loop with two-second subprocess timeouts; a missing or timed-out sample is
+not evidence of progress. Gate orchestration uses `SCHED_IDLE`, while GPU workers use nice −5
+with normal I/O priority and a logged nice-0 fallback. Launch at nice 0, without an outer
+positive-nice wrapper: if neither −5 nor 0 is permitted, the worker exits before execution.
 
 The input binding records the selected step 3 receipt's campaign-relative path and SHA-256;
 `--previous-attempt` selects that step 3 attempt. Resuming with a different attempt is not allowed.
 At launch, including a fully sealed resume, 4b verifies the superset and `apps/ninfer-serve`
 against the receipt alongside the immutable Docker image ID. Each visit uses that image and
-rechecks the pack's size and SHA-256 and the server SHA-256 before serving and before sealing.
-The pack stat key only caches a verified digest; relocation with identical bytes does not change
-the evidence. Each block records the SHA-256 of the exact input binding. The completion receipt is
+hashes the pack and server before serving. Before sealing, it hashes the server again and
+rechecks the pack, reusing its digest only if the stat key still matches the hash from this visit.
+Every independent gate check, including deployment, hashes the pack afresh; a receipt's stat
+key is not proof of content. Relocation with identical bytes does not change the evidence.
+Each block records the SHA-256 of the exact input binding. The completion receipt is
 published only after all visits and binds the selected step 3 receipt and the input binding,
 whether the incident gate passes or not. The 4b `inputs.json` binding hashes `max_profile.py`,
 `max_leak.py`, `max_gpu.py`, `max_inputs.py`, `stage1.py`, `stage1_gpu.py`, `stage1_container.py`,
@@ -306,6 +311,10 @@ sidecars. The diagnostic rollout precedes c2 step 3 and does not change the step
 collection bindings. Already published candidate-1 verdicts remain admissible; an in-progress
 4b sealed prefix still requires the exact input binding it started with. The c2 step 1 launcher
 runs `calibrate_1214_max.py`, not the paired-KL worker; the diagnostics attach only in `max_kl.py`.
+
+Merge the gate-tooling fix only after 03u4n's gate chain (step 3 → 4b → 4a) has finished and
+its workloads have torn down. The fix applies from W0 (03n) onward; existing supervised PASS
+receipts do not need rewriting.
 
 After acquiring both GPU locks, the supervisor allows up to 120 seconds to observe five
 uninterrupted seconds of idle telemetry at the existing thresholds. Busy or slow samples restart

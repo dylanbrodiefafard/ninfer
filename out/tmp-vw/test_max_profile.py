@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 
 import max_gpu
+import max_inputs
 import max_kl
 import max_leak
 import max_profile
@@ -1005,6 +1006,36 @@ def test_reference_worker_rejects_a_same_shape_artifact_replacement(tmp_path):
         open_packed_snapshot(path, snapshot),
     ):
         pytest.fail("opened an untested artifact")
+
+
+def test_numerics_worker_rehashes_even_when_receipt_stat_matches(tmp_path, monkeypatch):
+    artifact = tmp_path / "superset.ninfer"
+    artifact.write_bytes(b"candidate")
+    original = artifact.stat()
+    # Model a write through a dirty shared mapping on filesystems that leave ctime unchanged.
+    # Use an aged key so both the old process cache and a legacy cacheable receipt could hit.
+    monkeypatch.setattr(
+        max_inputs,
+        "stamp",
+        lambda info: [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, 0],
+    )
+    expected = dict(max_inputs.artifact_identity(artifact), cacheable=True)
+    artifact.write_bytes(b"different")
+    os.utime(artifact, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert file_stamp(artifact) == expected["snapshot"]
+    monkeypatch.setattr(max_gpu.gpu, "SUPER", str(artifact))
+    monkeypatch.setattr(max_gpu.gpu, "WORK", tmp_path)
+    monkeypatch.setattr(max_gpu, "server_sha256", lambda: "a" * 64)
+    monkeypatch.setattr(max_gpu, "sentinel", lambda *_: pytest.fail("ran on an unverified pack"))
+    args = Namespace(
+        image_id="sha256:" + "b" * 64,
+        expected_server_sha256="a" * 64,
+        artifact_identity=expected,
+        engram="engram",
+    )
+    with pytest.raises(RuntimeError, match="packed artifact content changed"):
+        max_gpu.qualify_numerics(args, {})
+    assert not (tmp_path / "tested-inputs.json").exists()
 
 
 @pytest.mark.parametrize("replace", [False, True])

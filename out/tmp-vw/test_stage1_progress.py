@@ -3,7 +3,9 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from textwrap import dedent
+from threading import Event
 
 import pytest
 import stage1
@@ -72,6 +74,43 @@ def test_progress_cannot_extend_block_deadline(supervisor):
         supervisor.run([sys.executable, "-c", worker], [], cap=0.3)
 
 
+def test_block_deadline_does_not_wait_for_hanging_gpu_probes(supervisor, monkeypatch):
+    release = Event()
+    probes = {name: Event() for name in ("nvidia-smi", "rocm-smi")}
+    timeouts = {}
+
+    def hang(command, *, timeout, **_kwargs):
+        name = command[0]
+        timeouts[name] = timeout
+        probes[name].set()
+        release.wait(3)
+        raise subprocess.TimeoutExpired(command, timeout)
+
+    monkeypatch.setattr(stage1_progress.sp, "check_output", hang)
+    monkeypatch.setattr(stage1_priority, "gpu_command", lambda command: command)
+    monkeypatch.setattr(stage1_progress, "processes", lambda *_: ())
+    started = time.monotonic()
+    try:
+        with pytest.raises(RuntimeError, match="block time cap reached"):
+            supervisor.run(
+                [sys.executable, "-c", "import time; time.sleep(60)"], [], gpu=True, cap=0.3
+            )
+        assert time.monotonic() - started < 2
+        assert all(probe.is_set() for probe in probes.values())
+        assert timeouts == dict.fromkeys(probes, stage1_progress.PROBE_TIMEOUT)
+    finally:
+        release.set()
+
+
+def test_timed_out_gpu_probe_is_not_evidence(monkeypatch):
+    def timed_out(command, *, timeout, **_kwargs):
+        raise subprocess.TimeoutExpired(command, timeout, output=b"100\n")
+
+    monkeypatch.setattr(stage1_progress.sp, "check_output", timed_out)
+    assert not stage1_progress.nvidia_active("test-uuid")
+    assert not stage1_progress.amd_active(stage1.PCIS)
+
+
 def test_nice_minus_five_denied_falls_back_to_zero(monkeypatch, capsys):
     calls = []
 
@@ -104,6 +143,27 @@ def test_no_nice_allowance_still_executes_worker():
     )
     assert result.stdout.strip() == "0"
     assert "using nice 0" in result.stderr
+
+
+def test_positive_inherited_nice_without_allowance_fails_before_exec():
+    result = subprocess.run(
+        [
+            "nice",
+            "-n",
+            "5",
+            "prlimit",
+            "--nice=0:0",
+            *stage1_priority.gpu_command([sys.executable, "-c", "print('ran worker')"]),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1
+    assert not result.stdout
+    assert "inherited nice 5" in result.stderr
+    assert "launch at nice 0" in result.stderr
+    assert "using nice 0" not in result.stderr
 
 
 @pytest.mark.parametrize("job", [["routed", 6], ["engram", 1, 0, 4096]])

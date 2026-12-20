@@ -3,7 +3,6 @@
 import hashlib
 import json
 import os
-import time
 from contextlib import contextmanager
 
 PACK_RESULT = "pack-result.json"
@@ -80,47 +79,37 @@ def digest_content(raw, verdict_raw, sealed):
     return record
 
 
-_verified = {}
-
-
 def _identify(stream, expected):
-    observed_ns = time.time_ns()
     snapshot = stamp(os.fstat(stream.fileno()))
-    key = tuple(snapshot)
-    # Linux filesystems can coalesce multiple writes into the same ctime tick. Only cache
-    # a stat observed after that tick has certainly elapsed; no cache is needed for new files.
-    cacheable = observed_ns - snapshot[4] >= 1_000_000_000
-    sha256 = _verified.get(key) if cacheable else None
-    if sha256 is None:
-        if expected is not None and expected.get("cacheable") and snapshot == expected["snapshot"]:
-            sha256 = expected["sha256"]
-        else:
-            stream.seek(0)
-            sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+    stream.seek(0)
+    sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
     identity = dict(size=snapshot[2], sha256=sha256, snapshot=snapshot)
-    if cacheable:
-        identity["cacheable"] = True
     if expected is not None and pack_content(identity) != pack_content(expected):
         raise RuntimeError("packed artifact content changed")
     if stamp(os.fstat(stream.fileno())) != snapshot:
         raise RuntimeError("packed artifact changed while hashing")
-    if cacheable:
-        _verified[key] = sha256
     return identity
 
 
 def artifact_identity(path):
-    """Hash a stable file, or reuse a hash verified under the same stat cache key."""
+    """Hash a stable file to establish its content identity."""
     return require_artifact(path, None)
 
 
 def require_artifact(path, expected):
-    """Verify the path's content and return its identity with a refreshed cache key."""
+    """Hash the path anew, regardless of the receipt's stat key or earlier checks."""
     with path.open("rb") as stream:
         identity = _identify(stream, expected)
         if file_stamp(path) != identity["snapshot"]:
             raise RuntimeError("packed artifact changed while hashing")
     return identity
+
+
+def recheck_artifact(path, verified):
+    """Repeat a check of the same path within this step, using its locally hashed identity."""
+    if file_stamp(path) == verified["snapshot"]:
+        return verified
+    return require_artifact(path, verified)
 
 
 @contextmanager
@@ -147,9 +136,12 @@ def verified_stream(path, expected):
     """Keep the verified descriptor open across a visit, then revalidate it and the path."""
     with path.open("rb") as stream:
         identity = _identify(stream, expected)
+        if file_stamp(path) != identity["snapshot"]:
+            raise RuntimeError("packed artifact changed while hashing")
         yield stream
-        _identify(stream, identity)
-        require_artifact(path, identity)
+        if stamp(os.fstat(stream.fileno())) != identity["snapshot"]:
+            identity = _identify(stream, identity)
+        recheck_artifact(path, identity)
 
 
 @contextmanager

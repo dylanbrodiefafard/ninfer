@@ -21,13 +21,13 @@ build=/build/deepseek-1214-max-c2
 server=50f515b7624b66af6febc906827fb9f0c7bc7e9801ccd29096261ad7469df097  # 218252666 stop-cause fix, linked 2026-12-19 19:09
 
 # 3: after W0's supervised pack publication.
-CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= nice -n 19 \
+CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= \
   flock /tmp/ninfer-gpu-queue.lock flock --exclusive /ssdpool2nvme/local_llm/.ninfer-coordination/gpu.lock \
   out/tmp-vw/3-max-numerics.sh --execute-reviewed --keep "$keep" --image "$image" \
     --build-dir "$build" --expected-server-sha256 "$server" "$id"
 
 # 4b: after W0 step 3 PASS and landing the rehearsed broken-call reader.
-CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= nice -n 19 \
+CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= \
   flock /tmp/ninfer-gpu-queue.lock flock --exclusive /ssdpool2nvme/local_llm/.ninfer-coordination/gpu.lock \
   out/tmp-vw/4-max-leak.sh --execute-reviewed --keep "$keep" --image "$image" \
     --build-dir "$build" \
@@ -35,7 +35,7 @@ CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= nice -n 19 \
     --loop-panel-sha256 2ac17ea7061675da3fa0ce18ea0b6e66bf9e5503cb9174a9274f8a652e82f36e "$id"
 
 # 4a: after 4b publishes completion against the same step 3 receipt.
-CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= nice -n 19 \
+CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= \
   flock /tmp/ninfer-gpu-queue.lock flock --exclusive /ssdpool2nvme/local_llm/.ninfer-coordination/gpu.lock \
   out/tmp-vw/4-max-qualify.sh --execute-reviewed --keep "$keep" --image "$image" \
     --build-dir "$build" "$id"
