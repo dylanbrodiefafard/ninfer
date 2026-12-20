@@ -354,6 +354,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--prefill-chunk") {
             options.prefill_chunk = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--prefill-chunk"), "prefill-chunk"));
+            options.prefill_chunk_selection = product::StartupSelection::Explicit;
         } else if (arg == "--mixed-forward") {
             options.mixed_forward = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--mixed-forward"), "mixed-forward"));

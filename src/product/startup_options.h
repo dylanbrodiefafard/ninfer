@@ -28,4 +28,11 @@ resolve_speculative_startup(const std::filesystem::path& artifact_path, StartupS
                                                       StartupSelection selection,
                                                       KvCacheStorage requested);
 
+// Resolves the CLI/server --prefill-chunk default from the artifact identity without reading
+// weights: targets::kMistral5NanoPrefillChunk for mistral5-nano, 4096 otherwise. An explicit
+// value passes through unchanged. Reader errors propagate.
+[[nodiscard]] std::uint32_t
+resolve_prefill_chunk_startup(const std::filesystem::path& artifact_path,
+                              StartupSelection selection, std::uint32_t requested);
+
 } // namespace ninfer::product

@@ -292,13 +292,18 @@ int main() {
     failures += check(flash_next.ngram_ram_capacity_bytes == 0 &&
                           resident.ngram_ram_capacity_bytes == (std::uint64_t{32768} << 20U),
                       "--ngram-ram-capacity off|N was not parsed");
-    const ServeOptions nano = parse(
-        {"ninfer-serve", "model.ninfer", "--kv-dtype", "fp8", "--expert-ram-capacity", "8192"});
+    const ServeOptions nano = parse({"ninfer-serve", "model.ninfer", "--kv-dtype", "fp8",
+                                     "--expert-ram-capacity", "8192", "--prefill-chunk", "4096"});
     failures +=
         check(nano.kv_cache == ninfer::KvCacheStorage::Fp8 &&
                   nano.kv_cache_selection == ninfer::product::StartupSelection::Explicit &&
                   resident.kv_cache_selection == ninfer::product::StartupSelection::ArtifactDefault,
               "--kv-dtype fp8 was not parsed as an explicit selection");
+    failures += check(
+        nano.prefill_chunk == 4096 &&
+            nano.prefill_chunk_selection == ninfer::product::StartupSelection::Explicit &&
+            resident.prefill_chunk_selection == ninfer::product::StartupSelection::ArtifactDefault,
+        "--prefill-chunk was not parsed as an explicit selection");
     failures += check(nano.expert_ram_capacity_bytes == (std::uint64_t{8192} << 20U) &&
                           !resident.expert_ram_capacity_bytes,
                       "--expert-ram-capacity N was not parsed");

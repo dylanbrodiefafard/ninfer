@@ -189,15 +189,20 @@ int main() {
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "an invalid --ngram-ram-capacity was accepted");
     }
-    const ninfer::cli::Options nano =
-        parse({"ninfer", "model.ninfer", "--prompt", "hi", "--kv-dtype", "fp8",
-               "--expert-ram-capacity", "10240", "--reasoning-effort", "max"});
+    const ninfer::cli::Options nano = parse(
+        {"ninfer", "model.ninfer", "--prompt", "hi", "--kv-dtype", "fp8", "--expert-ram-capacity",
+         "10240", "--reasoning-effort", "max", "--prefill-chunk", "4096"});
     const ninfer::cli::Options omitted = parse({"ninfer", "model.ninfer", "--prompt", "hi"});
     failures +=
         check(nano.kv_cache == ninfer::KvCacheStorage::Fp8 &&
                   nano.kv_cache_selection == ninfer::product::StartupSelection::Explicit &&
                   omitted.kv_cache_selection == ninfer::product::StartupSelection::ArtifactDefault,
               "--kv-dtype fp8 was not parsed as an explicit selection");
+    failures += check(
+        nano.prefill_chunk == 4096 &&
+            nano.prefill_chunk_selection == ninfer::product::StartupSelection::Explicit &&
+            omitted.prefill_chunk_selection == ninfer::product::StartupSelection::ArtifactDefault,
+        "--prefill-chunk was not parsed as an explicit selection");
     failures += check(
         nano.expert_ram_capacity_bytes == (std::uint64_t{10240} << 20U) &&
             !omitted.expert_ram_capacity_bytes &&

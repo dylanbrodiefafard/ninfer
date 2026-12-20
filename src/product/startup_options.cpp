@@ -60,4 +60,12 @@ KvCacheStorage resolve_kv_cache_startup(const std::filesystem::path& artifact_pa
                                                          : KvCacheStorage::Nvfp4;
 }
 
+std::uint32_t resolve_prefill_chunk_startup(const std::filesystem::path& artifact_path,
+                                            StartupSelection selection, std::uint32_t requested) {
+    if (selection == StartupSelection::Explicit) { return requested; }
+    const artifact::Reader reader(artifact_path);
+    return reader.identity().model_id == "mistral5-nano" ? targets::kMistral5NanoPrefillChunk
+                                                         : std::uint32_t{4096};
+}
+
 } // namespace ninfer::product

@@ -29,15 +29,18 @@ struct ServeOptions {
     std::string api_key;                          // empty => no auth
     std::optional<std::string> model_id_override; // unset => artifact identity.model_id
     std::string request_log_jsonl;                // empty => structured request logging disabled
-    std::uint32_t max_context              = 8192;
-    KvCapacityPolicy kv_capacity           = KvCapacityPolicy::automatic();
-    std::uint32_t max_concurrency          = 1;
-    std::uint32_t max_pending_requests     = 16;
-    std::uint32_t pending_timeout_ms       = 300000;
-    std::uint32_t prefill_chunk            = 4096;
-    std::uint32_t mixed_forward            = 4096;
-    std::uint32_t mixed_forward_rounds     = 12;
-    std::uint32_t mixed_forward_min_tokens = 4096;
+    std::uint32_t max_context          = 8192;
+    KvCapacityPolicy kv_capacity       = KvCapacityPolicy::automatic();
+    std::uint32_t max_concurrency      = 1;
+    std::uint32_t max_pending_requests = 16;
+    std::uint32_t pending_timeout_ms   = 300000;
+    // Resolved from the artifact (product::resolve_prefill_chunk_startup) unless --prefill-chunk
+    // names it.
+    std::uint32_t prefill_chunk                       = 4096;
+    product::StartupSelection prefill_chunk_selection = product::StartupSelection::ArtifactDefault;
+    std::uint32_t mixed_forward                       = 4096;
+    std::uint32_t mixed_forward_rounds                = 12;
+    std::uint32_t mixed_forward_min_tokens            = 4096;
     std::optional<std::uint32_t> kv_idle_timeout;
     std::optional<std::uint32_t> kv_idle_headroom;
     std::size_t kv_ram_capacity_bytes   = 0;

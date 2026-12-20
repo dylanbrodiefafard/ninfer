@@ -20,9 +20,11 @@ namespace ninfer::targets::mistral5_nano {
 namespace {
 
 // The checkpoint's published sampling (README, "Recommended sampling"), and the p-less temperature
-// Qwen3.8-27B measured until the S10 ladder campaign measures Nano's (plans/mistral5-nano.md,
-// Section 9.9). Reasoning cannot be disabled, so the non-thinking preset is the same.
-constexpr SamplingPreset kNanoPreset{.p_less_temperature = 1.5F,
+// of the S10 ladder campaign: every arm from greedy decoding to 2.0 was on the plateau, with
+// accuracy falling as temperature rises, and 1.0 is the warmest arm within one point of the best
+// (plans/mistral5-nano.md, Section 9.9). Reasoning cannot be disabled, so the non-thinking preset
+// is the same.
+constexpr SamplingPreset kNanoPreset{.p_less_temperature = 1.0F,
                                      .temperature        = 1.0F,
                                      .top_k              = 0,
                                      .top_p              = 1.0F,
@@ -33,6 +35,8 @@ constexpr ModelSamplingDefaults kNanoDefaults{.thinking = kNanoPreset, .non_thin
 
 static_assert(kMistral5NanoDraftCeiling == kMaxDrafts,
               "the startup default drafts the MTP head's full depth");
+static_assert(kMistral5NanoPrefillChunk == static_cast<std::uint32_t>(Forward::kMaxChunkTokens),
+              "the startup default prefills the widest chunk");
 
 void reject(bool unsupported, const char* what) {
     if (unsupported) {

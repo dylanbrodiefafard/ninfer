@@ -31,8 +31,11 @@ struct Options {
     std::size_t kv_disk_capacity_bytes  = 0;
     std::filesystem::path kv_disk_location;
     KvDiskCompress kv_disk_compress = KvDiskCompress::Off;
-    std::uint32_t prefill_chunk     = 4096;
     int device                      = 0;
+    // Resolved from the artifact (product::resolve_prefill_chunk_startup) unless --prefill-chunk
+    // names it.
+    std::uint32_t prefill_chunk                       = 4096;
+    product::StartupSelection prefill_chunk_selection = product::StartupSelection::ArtifactDefault;
 
     // Resolved from the artifact (product::resolve_kv_cache_startup) unless --kv-dtype names it.
     KvCacheStorage kv_cache                      = KvCacheStorage::Nvfp4;

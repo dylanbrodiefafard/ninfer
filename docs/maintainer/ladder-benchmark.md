@@ -307,8 +307,9 @@ both wider and model-specific.
 registered identity and prompt mode. Each target package registers it as
 `SamplingPreset::p_less_temperature`, next to the production preset, and `resolve_sampling` uses
 it when a p-less request omits the temperature, so a user of any registered model gets its
-measured temperature without setting anything. Qwen3.8-27B registers its measured 1.5;
-Qwen3.8-Flash-Next and Qwen4-35B-A3B have no sweep of their own and register the same value. It
+measured temperature without setting anything. Qwen3.8-27B registers its measured 1.5 and
+Mistral 5 Nano its measured 1.0; Qwen3.8-Flash-Next and Qwen4-35B-A3B have no sweep of their own
+and register Qwen3.8-27B's value. It
 is the path for every model added later: one sweep, one registered number.
 
 **Stage 2: decide whether a label-free rule exists.** A rule that sets the temperature from the
@@ -756,8 +757,9 @@ What the campaign establishes:
 - The report's rule recommends greedy decoding, the most efficient plateau arm. The reading that
   kept 1.5 for Qwen3.8-27B, the highest temperature not measured below the best arm, gives 2.0
   here: the top of the sweep and of the valid range, where the fitted decline is largest. The
-  two readings disagree, so the measurement does not choose Nano's default by itself; Nano
-  registers 1.5, Qwen3.8-27B's value, and T=1.0 is the warmest arm within one point of the best.
+  two readings disagree, so the measurement does not choose Nano's default by itself. Nano
+  registers T=1.0, the warmest arm within one point of the best: it keeps sampling, which
+  greedy decoding gives up, at the smallest expected loss among the sampling arms.
 
 What it does not establish:
 

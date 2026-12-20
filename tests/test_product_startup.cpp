@@ -148,6 +148,15 @@ int main() {
                                      KvCacheStorage::BFloat16) != KvCacheStorage::BFloat16) {
             throw std::runtime_error("mistral5-nano KV default or explicit override is incorrect");
         }
+        using product::resolve_prefill_chunk_startup;
+        if (resolve_prefill_chunk_startup(nano.path, StartupSelection::ArtifactDefault, 4096) !=
+                16384 ||
+            resolve_prefill_chunk_startup(nano.path, StartupSelection::Explicit, 4096) != 4096 ||
+            resolve_prefill_chunk_startup(flash_next_base.path, StartupSelection::ArtifactDefault,
+                                          4096) != 4096) {
+            throw std::runtime_error(
+                "the --prefill-chunk default or explicit override is incorrect");
+        }
         if (resolve_kv_idle_timeout({}, 1024, "mistral5-nano") != 30) {
             throw std::runtime_error("mistral5-nano did not take the RAM-on idle timeout default");
         }

@@ -28,6 +28,11 @@ inline constexpr std::int32_t kFlashNextHelperDraftCeiling = 7;
 inline constexpr std::int32_t kQwen4DraftCeiling           = 7;
 // Mistral 5 Nano's MTP head drafts at most its depth of three; the picker chooses among K0-K3.
 inline constexpr std::int32_t kMistral5NanoDraftCeiling = 3;
+// Mistral 5 Nano's default prefill step: its widest chunk, run as four 4,096-token sub-chunks that
+// share one expert staging per MoE layer. Against 4,096-token steps it prefills a 32K-token prompt
+// in 3.8 s instead of 4.7 s, while other requests' decode waits about 2.3 s per step instead of
+// 0.6 s (plans/mistral5-nano.md, Section 9.8).
+inline constexpr std::uint32_t kMistral5NanoPrefillChunk = 16384;
 
 // Resolves the KV tokens of lendable extents beyond the expert cache's flex demand below which
 // idle expiry continues (default 200000; 0 evicts only to cover the demand). An explicit value

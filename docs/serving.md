@@ -963,7 +963,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--max-concurrency N` | maximum admitted requests; valid range `1..12` | `1` |
 | `--max-pending-requests N` | additional requests allowed to wait for admission | `16` |
 | `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `300000` |
-| `--prefill-chunk N` | text-prefill chunk | `4096` |
+| `--prefill-chunk N` | text-prefill chunk | `16384` for mistral5-nano; otherwise `4096` |
 | `--mixed-forward N` | prefill step width while other requests decode: the prefilling request advances at most `N` tokens per step and yields `--mixed-forward-rounds` decode rounds between steps; a multiple of `256`, at most `--prefill-chunk` and `4096`; `0` prefills the whole prompt first | `4096` |
 | `--mixed-forward-rounds N` | decode rounds between shared prefill steps | `12` |
 | `--mixed-forward-min-tokens N` | remaining uncached suffix threshold for shared pacing; smaller suffixes finish prefill-first; `0` applies the fixed cadence to every suffix and disables short-prefill interruption | `4096` |
@@ -1198,8 +1198,8 @@ Qwen3.8-27B uses temperature `2.0` and presence penalty `0` in both modes
 `2.0/0.80/20/0/0` in non-thinking mode).
 Frequency penalty is `0` for all registered presets. Process flags override
 registered values, request fields override process flags, and `--greedy` finally forces
-temperature `0`. P-less is enabled by default with the model's registered p-less temperature (`1.5` for every
-registered model; `docs/cli.md`) unless explicitly overridden;
+temperature `0`. P-less is enabled by default with the model's registered p-less temperature (`1.0` for
+mistral5-nano, `1.5` for every other registered model; `docs/cli.md`) unless explicitly overridden;
 it keeps temperature and seed and ignores top-p,
 top-k, min-p, and presence/frequency penalties from both process flags and request bodies. Startup
 logs a one-time warning. Ignored request fields must still satisfy their normal input ranges before

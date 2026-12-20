@@ -186,7 +186,7 @@ The RTX 5090 tree investigation is in
 | `--kv-disk-capacity off\|N` | SSD KV prefix-cache pack-file capacity in MiB; `off` disables the tier | `off` |
 | `--kv-disk-location PATH` | directory for the SSD page store; required iff `--kv-disk-capacity` is enabled | unset |
 | `--kv-disk-compress off\|zstd` | zstd-1 on new GDN/hidden/cyclic writes; KV pages stay uncompressed | `off` |
-| `--prefill-chunk N` | positive text-prefill chunk, in multiples of 128 | `4096` |
+| `--prefill-chunk N` | positive text-prefill chunk, in multiples of 128 | `16384` for mistral5-nano; otherwise `4096` |
 | `--max-new N` | requested output-token limit | `128` |
 | `--device N` | CUDA device index | `0` |
 | `--kv-dtype bf16\|int8\|nvfp4\|fp8` | KV-cache storage; `fp8` is mistral5-nano's attention state, its only format, and other targets reject it | `fp8` for mistral5-nano; otherwise `nvfp4` |
@@ -221,7 +221,7 @@ The RTX 5090 tree investigation is in
 | `--reasoning-effort low\|medium\|high\|xhigh\|max` | select an effort exposed by the loaded chat template | template default |
 | `--greedy` | exact argmax decoding | off |
 | `--no-p-less-sampling` | opt out of p-less and use top-p/top-k/min-p/penalties | p-less on |
-| `--temperature F` | sampling temperature override | the model's registered p-less temperature with p-less (`1.5` for every registered model); otherwise registered model/mode default |
+| `--temperature F` | sampling temperature override | the model's registered p-less temperature with p-less (`1.0` for mistral5-nano, `1.5` for every other registered model); otherwise registered model/mode default |
 | `--top-p F` | nucleus-threshold override | registered model/mode default |
 | `--top-k N` | top-k-threshold override | registered model/mode default |
 | `--min-p F` | min-p-threshold override | registered model/mode default |
@@ -242,8 +242,8 @@ is task-specific and is therefore an explicit override rather than an inferred E
 
 P-less is the default process/request truncation mode, with the model's registered p-less
 temperature unless overridden, chosen by the ladder benchmark
-([`docs/maintainer/ladder-benchmark.md`](maintainer/ladder-benchmark.md)); it is `1.5` for every
-registered model. It keeps
+([`docs/maintainer/ladder-benchmark.md`](maintainer/ladder-benchmark.md)); it is `1.0` for
+mistral5-nano and `1.5` for every other registered model. It keeps
 temperature and seed, ignores top-p, top-k, min-p, and presence/frequency penalties, and writes a
 one-time warning on stderr. Ignored parameters must still satisfy their normal input ranges.
 `--no-p-less-sampling` opts into the registered production sampler. Combined with `--greedy`,
@@ -447,7 +447,7 @@ a free copy slot or replaces the least recently used record of either kind, so a
 read from the artifact. Its KV pool holds the FP8 state of
 its eight sparse-attention blocks (about 5.2 KiB per token, `--kv-dtype fp8`); `--kv-capacity auto`
 reserves `--max-concurrency` × `--max-context` tokens, and an explicit pool must hold at least one
-request's context. A prompt is processed in `--prefill-chunk`-token steps (at most 16,384), the
+request's context. A prompt is processed in `--prefill-chunk`-token steps (at most and by default 16,384), the
 unit between which other requests decode. A step wider than 4,096 tokens runs layer-major over
 4,096-token sub-chunks with one expert staging per MoE layer, so a wider step prefills a long
 prompt faster for about 0.1 GiB more activation memory per 4,096 tokens, and holds other

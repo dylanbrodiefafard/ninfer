@@ -300,7 +300,8 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--kv-disk-compress") {
             options.kv_disk_compress = parse_kv_disk_compress(value(arg));
         } else if (arg == "--prefill-chunk") {
-            options.prefill_chunk = parse_u32(value(arg), "prefill-chunk");
+            options.prefill_chunk           = parse_u32(value(arg), "prefill-chunk");
+            options.prefill_chunk_selection = product::StartupSelection::Explicit;
         } else if (arg == "--device") {
             options.device = parse_device(value(arg));
         } else if (arg == "--kv-dtype") {
