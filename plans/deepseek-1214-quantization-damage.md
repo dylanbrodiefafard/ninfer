@@ -469,6 +469,15 @@ multi-context harness and the attribution tooling.
 - **Next:** the decision-metric add-back compares W0 alone, + SET_B and + SET_A. If SET_A wins,
   candidate 3b = W0 + SET_A (35 new records beyond W0) by record swap, with no full re-pack.
 
+**Gate once (user, 2026-12-19 evening).**
+- W0 is the swap base and is not gated on its own.
+- Every verified find (decision-metric add-back of SET_A or SET_B, corrected-screen
+  nominations, wide weight-scan candidates, attribution) goes into one final swap of W0.
+- That candidate then runs step 3, 4b, 4a and the multi-context screen once, about 4–5 GPU h.
+- The swap requires only W0's sealed step-2 pack, not a W0 step 3.
+- Finds stop on Sunday at about 18:00, which leaves the gates and one repair iteration before
+  the Monday 09:10 cutoff.
+
 **Sunday order:**
 1. W0 step 3 → 4b → 4a, with 4b's tool-call rule re-gated against the hosted full-model rate
    (needs user approval).
