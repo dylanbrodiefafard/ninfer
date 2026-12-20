@@ -503,6 +503,15 @@ multi-context harness and the attribution tooling.
 - **Next:** layer-band arms (kept experts of one band at source precision) in run (a) locate the
   codec damage by depth. Gradient attribution's IQ-restore unit scores rank individual records.
 
+**Record-swap packer qualified (2026-12-19 22:17).**
+- W0 (`max-1214-protected-03`) step 2 PASS at 20:23. Pack digest bd0ddde7….
+- Proof 1: W0 → c2's keep (39 records) reproduces c2's step-3-sealed artifact sha (d3dc3a1a…).
+- Proof 2: a 10-record mixed map covering every route plus a 320→224 bucket crossing is
+  byte-identical to an independent full pack (cb3305af…).
+- Proof 3: subset and singleton encodes equal the full-layer encode for all 8 codec pairs.
+- A swap of about 10 records takes about 20 min (streaming the base), with max RSS 83–87 GB.
+  Start one only with 60 GB or more available.
+
 **Sunday order:**
 1. W0 step 3 → 4b → 4a, with 4b's tool-call rule re-gated against the hosted full-model rate
    (needs user approval).
