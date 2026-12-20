@@ -824,6 +824,11 @@ def execute(args, work):
                     and result["importance"]["kind"] == SEALED_IMPORTANCE,
                     "invalid pack result",
                 )
+                # The packer stamped the instance it verified; publish only that instance.
+                require(
+                    result["artifact"] == file_stamp(work / "superset.ninfer"),
+                    "packed artifact is not the instance the packer verified",
+                )
                 result_path.unlink()
                 publish_verdict(
                     work,

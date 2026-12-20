@@ -12,7 +12,13 @@ from pathlib import Path
 
 import numpy as np
 from max_confirmation import digest
-from max_inputs import PACK_RESULT, SEALED_IMPORTANCE, UNBOUND_PACK_SEAL_CAMPAIGN, file_stamp
+from max_inputs import (
+    PACK_RESULT,
+    SEALED_IMPORTANCE,
+    UNBOUND_PACK_SEAL_CAMPAIGN,
+    file_stamp,
+    open_verified,
+)
 from max_leak import write_seal
 from stage1 import BASE, GIB, MANIFEST, SOURCE, V4, require
 
@@ -241,8 +247,11 @@ def embedding_binding(artifact):
         return dict(format=obj.format, bytes=obj.bytes, sha256=hashlib.sha256(payload).hexdigest())
 
 
-def check_packed_embedding(artifact, path, freeze, verdict, *, source_bf16):
-    """Check the pack seal: sealed importance, this artifact instance and its BF16 embedding."""
+def check_packed_embedding(artifact, identity, freeze, verdict, *, source_bf16):
+    """Check the pack seal: sealed importance, this artifact instance and its BF16 embedding.
+
+    `identity` is the stat identity of the descriptor `artifact` maps (`open_verified`).
+    """
     if source_bf16:
         receipt = json.loads(verdict.read_bytes())
         sealed = dict(
@@ -256,9 +265,7 @@ def check_packed_embedding(artifact, path, freeze, verdict, *, source_bf16):
                 receipt.get("importance", {}).get("kind") == SEALED_IMPORTANCE,
                 "the packed artifact used unsealed experimental importance",
             )
-            require(
-                receipt.get("artifact") == file_stamp(path), "packed artifact is not the sealed one"
-            )
+            require(receipt.get("artifact") == identity, "packed artifact is not the sealed one")
             sealed.update(importance=receipt["importance"], artifact=receipt["artifact"])
         require(receipt == sealed, "packed BF16 embedding differs from the pack seal")
     else:
@@ -334,13 +341,13 @@ def main():
         args.profile, args.source, args.manifest = DECOMP.name, SOURCE, MANIFEST
         if not args.collection_freeze:
             audited_row_count(args, keep, args.collection / IMATRIX, native_path=args.native_keep)
-        with Artifact.open(args.check_packed) as artifact:
+        with open_verified(args.check_packed) as (artifact, identity):
             check_decomp_selection(
                 artifact, keep, read_native_keep(args.native_keep), args.hot_mirror_min_bytes
             )
             check_packed_embedding(
                 artifact,
-                args.check_packed,
+                identity,
                 args.freeze,
                 args.check_packed.with_name("verdict"),
                 source_bf16=args.source_bf16_embedding,
@@ -448,7 +455,7 @@ def main():
         ],
         check=True,
     )
-    with Artifact.open(BASE) as base, Artifact.open(output) as candidate:
+    with Artifact.open(BASE) as base, open_verified(output) as (candidate, verified):
         validate_profile_directory(candidate)
         require(
             len(candidate.objects) == len(base.objects) + 1 + sum(map(len, layers)),
@@ -480,6 +487,7 @@ def main():
     print(f"{inherited} retained payloads exact; {extras} added routed bytes", flush=True)
     if args.source_bf16_embedding:
         require(args.freeze.read_bytes() == freeze_bytes, "collection freeze changed during pack")
+        require(file_stamp(output) == verified, "packed artifact changed after verification")
         if args.weighted_importance:
             weighted = json.loads(
                 (args.weighted_importance / "turn-weighted.receipt.json").read_bytes()
@@ -497,7 +505,7 @@ def main():
                 freeze_sha256=hashlib.sha256(freeze_bytes).hexdigest(),
                 embedding=embedding,
                 importance=importance,
-                artifact=file_stamp(output),
+                artifact=verified,
             ),
         )
 

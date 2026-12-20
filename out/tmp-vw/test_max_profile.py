@@ -152,10 +152,14 @@ def test_c2_pack_seals_only_the_source_bf16_embedding(tmp_path, monkeypatch):
             None,
             [],
         )
-        max_pack.check_packed_embedding(base, base_path, freeze, verdict, source_bf16=False)
+        max_pack.check_packed_embedding(
+            base, file_stamp(base_path), freeze, verdict, source_bf16=False
+        )
         verdict.write_bytes(b"{}")
         with pytest.raises(RuntimeError, match="expected packed source BF16"):
-            max_pack.check_packed_embedding(base, base_path, freeze, verdict, source_bf16=True)
+            max_pack.check_packed_embedding(
+                base, file_stamp(base_path), freeze, verdict, source_bf16=True
+            )
     source_raw = source_words.tobytes()
     max_leak.write_seal(
         verdict,
@@ -179,7 +183,7 @@ def test_c2_pack_seals_only_the_source_bf16_embedding(tmp_path, monkeypatch):
             verdict.write_text(json.dumps(receipt))
             with pytest.raises(RuntimeError, match=message):
                 max_pack.check_packed_embedding(
-                    candidate, output, freeze, verdict, source_bf16=True
+                    candidate, file_stamp(output), freeze, verdict, source_bf16=True
                 )
         verdict.write_text(json.dumps(sealed))
         assert bytes(candidate.payload(name)) == source_raw
@@ -192,20 +196,30 @@ def test_c2_pack_seals_only_the_source_bf16_embedding(tmp_path, monkeypatch):
         np.testing.assert_array_equal(
             actual.numpy().view("<u4"), source_words[ids].astype("<u4") << 16
         )
-        max_pack.check_packed_embedding(candidate, output, freeze, verdict, source_bf16=True)
+        max_pack.check_packed_embedding(
+            candidate, file_stamp(output), freeze, verdict, source_bf16=True
+        )
         with pytest.raises(RuntimeError, match="expected inherited Q5_K"):
-            max_pack.check_packed_embedding(candidate, output, freeze, verdict, source_bf16=False)
+            max_pack.check_packed_embedding(
+                candidate, file_stamp(output), freeze, verdict, source_bf16=False
+            )
         with pytest.raises(RuntimeError, match="differs from the pack seal"):
             altered = tmp_path / "altered"
             write_artifact(altered, identity, [(bf16, source_raw[::-1])])
             with Artifact.open(altered) as tampered:
-                max_pack.check_packed_embedding(tampered, output, freeze, verdict, source_bf16=True)
+                max_pack.check_packed_embedding(
+                    tampered, file_stamp(output), freeze, verdict, source_bf16=True
+                )
         freeze.write_bytes(b"altered collection inputs")
         with pytest.raises(RuntimeError, match="differs from the pack seal"):
-            max_pack.check_packed_embedding(candidate, output, freeze, verdict, source_bf16=True)
+            max_pack.check_packed_embedding(
+                candidate, file_stamp(output), freeze, verdict, source_bf16=True
+            )
 
 
-@pytest.mark.parametrize("failure", [None, "worker", "file-fsync", "directory-fsync", "link"])
+@pytest.mark.parametrize(
+    "failure", [None, "worker", "file-fsync", "directory-fsync", "link", "substitute"]
+)
 def test_c2_step3_requires_launcher_acceptance_of_pack(tmp_path, monkeypatch, request, failure):
     campaign = tmp_path / "runs" / max_profile.C3_CAMPAIGN
     pack, numerics = campaign / "step2", campaign / "step3"
@@ -263,6 +277,10 @@ def test_c2_step3_requires_launcher_acceptance_of_pack(tmp_path, monkeypatch, re
         max_leak.write_seal(result, evidence)
         with pytest.raises(RuntimeError, match="previous max-profile verdict is required"):
             predecessor(numerics, args)
+        if failure == "substitute":
+            # Another file replaces the verified artifact before step 2 publishes its seal.
+            (pack / "superset.ninfer").unlink()
+            (pack / "superset.ninfer").write_bytes(b"packed")
         if failure == "worker":
             raise RuntimeError("cancelled (signal 15)")
         monkeypatch.setattr(max_leak.os, "fsync", during_fsync)
@@ -285,6 +303,9 @@ def test_c2_step3_requires_launcher_acceptance_of_pack(tmp_path, monkeypatch, re
             with pytest.raises(OSError, match="injected directory fsync failure") as error:
                 max_profile.main()
             assert error.value.errno == errno.EIO
+        elif failure == "substitute":
+            with pytest.raises(RuntimeError, match="not the instance the packer verified"):
+                max_profile.main()
         else:
             with pytest.raises(RuntimeError, match=r"cancelled \(signal 15\)"):
                 max_profile.main()
@@ -1060,3 +1081,24 @@ def test_turn_weighting_refuses_symlinks_beneath_private_runs(tmp_path, monkeypa
     (run / "watchdog/watchdog.json").symlink_to(outside)
     with pytest.raises(ValueError, match="may not be symlinks"):
         tw.reweight(donor, run, 289, tmp_path / "w1")
+
+
+def test_open_verified_binds_the_opened_instance(tmp_path):
+    from max_inputs import open_verified
+
+    path = tmp_path / "superset.ninfer"
+    vocab = ResourceSpec("frontend/bpe_vocabulary.json", "raw-bytes-v1", 2)
+    write_artifact(path, ArtifactIdentity("deepseek-v4.1-flash", "gsq-rco-coder"), [(vocab, b"{}")])
+    original = file_stamp(path)
+    with (
+        pytest.raises(RuntimeError, match="changed while it was verified"),
+        open_verified(path) as (artifact, identity),
+    ):
+        assert identity == original
+        # Replacing the pathname leaves the mapped instance readable, but unlinking it
+        # changes its identity, so the verification fails rather than sealing either file.
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(path.read_bytes())
+        replacement.rename(path)
+        assert bytes(artifact.payload(vocab.name)) == b"{}"
+    assert file_stamp(path) != original

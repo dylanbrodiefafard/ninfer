@@ -31,6 +31,25 @@ def artifact_identity(path):
 
 
 @contextmanager
+def open_verified(path):
+    """Yield (artifact, identity) for one opened instance of `path`.
+
+    The artifact maps the opened descriptor, and `identity` is that descriptor's stat identity,
+    so a seal binds the instance that was verified, not a later lookup of the pathname. The
+    identity must be unchanged when the block ends.
+    """
+    from tools.artifact.container import Artifact
+
+    with path.open("rb") as stream:
+        fd = stream.fileno()
+        identity = stamp(os.fstat(fd))
+        with Artifact.open(f"/proc/self/fd/{fd}") as artifact:
+            yield artifact, identity
+        if stamp(os.fstat(fd)) != identity:
+            raise RuntimeError("packed artifact changed while it was verified")
+
+
+@contextmanager
 def open_packed_snapshot(path, snapshot):
     """Open the hashed inode for a reference worker without rehashing its payload."""
     from tools.artifact.container import Artifact

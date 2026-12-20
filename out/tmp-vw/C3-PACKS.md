@@ -58,9 +58,11 @@ the pack is published.
 
 **Importance provenance.** Every source BF16 pack receipt (`pack-result.json`, then the
 published step 2 verdict) records `importance.kind` (`sealed`, or `unsealed-experiment` for
-reweighting or an adoption without a step 1 record) and the packed artifact's stat identity.
-Step 2 publication, `max_pack.py --check-packed` and every later step's predecessor check
-require `sealed` and the same artifact instance. Both packers refuse reweighting with a step 1
+reweighting or an adoption without a step 1 record) and the stat identity of the descriptor
+through which the packer mapped and verified the artifact. Step 2 publication requires `sealed`
+and that `superset.ninfer` is still that instance; `max_pack.py --check-packed` compares the
+receipt with the identity of the descriptor it verifies; every later step's predecessor check
+requires the same instance. Both packers refuse reweighting with a step 1
 adoption record and require `--unsealed-experiment` for any unsealed input. c2's pack seal
 predates these fields and is checked in its original form; c2 is never repacked.
 
