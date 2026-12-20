@@ -131,6 +131,122 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+DERIVE_CORE = [list(range(192)) for _ in range(40)]
+DERIVE_KEEP = [ids if layer != 10 else [*ids, 200] for layer, ids in enumerate(DERIVE_CORE)]
+DERIVE_MAP = {"10:0": "native", "10:200": "dropped"}
+
+
+def stale_base(tmp_path):
+    """Return (freeze bytes, overlay bytes) of a base whose inventory fields are stale."""
+    base = write_step1(tmp_path / "base", DERIVE_KEEP)
+    frozen = json.loads((base / "freeze.json").read_bytes())
+    stale = dict(
+        durable_bytes=1, native_bytes=2, wide_layers=3, native_core=[], protection={"x": 1}
+    )
+    (base / "freeze.json").write_text(json.dumps(frozen | stale, sort_keys=True))
+    return (base / "freeze.json").read_bytes(), (base / "native.json").read_bytes()
+
+
+def test_derived_freeze_recomputes_the_routed_inventory(tmp_path):
+    """A derived freeze charges each record at its new encoding; the base's fields are stale."""
+    from tools.convert.deepseek_v4_1_flash.profiles import freeze_inventory
+    from tools.convert.deepseek_v4_1_flash.swap_1214_delta import derive_freeze
+
+    freeze_raw, native_raw = stale_base(tmp_path)
+    sealed = hashlib.sha256(freeze_raw).hexdigest()
+    files = derive_freeze(freeze_raw, sealed, native_raw, DERIVE_CORE, DERIVE_MAP)
+    derived = json.loads(files["freeze.json"])
+    # Layer 10 stores IQ2_XXS gate/up and down: 9,123,840 B per record; source MXFP4 18,800,640 B.
+    before = freeze_inventory(DERIVE_CORE, DERIVE_KEEP, [[] for _ in range(40)])["durable_bytes"]
+    assert derived["durable_bytes"] == before - 2 * 9_123_840 + 18_800_640
+    assert derived["native_bytes"] == 18_800_640 and derived["wide_layers"] == 0
+    assert derived["native_core"][10] == [0] and derived["ordered_keep"][10] == DERIVE_CORE[10]
+    assert derived["protection"] == {"x": 1}
+    assert derived["target_map"] == DERIVE_MAP
+    assert derived["base_freeze_sha256"] == sealed
+    assert derived["native_sha256"] == hashlib.sha256(files["native.json"]).hexdigest()
+
+
+def test_derivation_refuses_a_base_other_than_the_sealed_one(tmp_path):
+    """A stale overlay, or a freeze other than the sealed one, cannot reach the derivation."""
+    from tools.convert.deepseek_v4_1_flash.swap_1214_delta import derive_freeze
+
+    freeze_raw, native_raw = stale_base(tmp_path)
+    sealed = hashlib.sha256(freeze_raw).hexdigest()
+    # The review's case: an extra native 0:0 in the overlay beside the unchanged sealed freeze.
+    stale = json.loads(native_raw)
+    stale[0] = [0]
+    with pytest.raises(ValueError, match="overlay is not the one its freeze binds"):
+        derive_freeze(freeze_raw, sealed, json.dumps(stale).encode(), DERIVE_CORE, DERIVE_MAP)
+    with pytest.raises(ValueError, match="not the one its pack seal binds"):
+        derive_freeze(freeze_raw, "0" * 64, native_raw, DERIVE_CORE, DERIVE_MAP)
+
+
+def test_a_sealed_swap_replays_a_derived_recipient_against_its_admitted_base(tmp_path):
+    """Only the exact derivation of the admitted base passes; a recipient without a map is a
+    step 1 fit freeze and is not replayed."""
+    from tools.convert.deepseek_v4_1_flash.swap_1214_delta import check_lineage, derive_freeze
+
+    freeze_raw, native_raw = stale_base(tmp_path)
+    sealed = hashlib.sha256(freeze_raw).hexdigest()
+    files = derive_freeze(freeze_raw, sealed, native_raw, DERIVE_CORE, DERIVE_MAP)
+    check_lineage(files, freeze_raw, sealed, native_raw, DERIVE_CORE)
+    fit = {"freeze.json": b'{"ordered_keep": []}', "native.json": b"", "keep.json": b""}
+    check_lineage(fit, freeze_raw, sealed, native_raw, DERIVE_CORE)
+    frozen = json.loads(files["freeze.json"])
+    for changed in (
+        dict(hot_mirror_min_bytes=1),
+        dict(base_freeze_sha256="0" * 64),
+        dict(
+            ordered_keep=[
+                *frozen["ordered_keep"][:10],
+                DERIVE_KEEP[10],
+                *frozen["ordered_keep"][11:],
+            ]
+        ),
+    ):
+        forged = files | {"freeze.json": json.dumps(frozen | changed, sort_keys=True).encode()}
+        with pytest.raises(ValueError, match="not its target map applied to the admitted base"):
+            check_lineage(forged, freeze_raw, sealed, native_raw, DERIVE_CORE)
+    # Part of the lineage cannot switch the replay off, whichever field is removed.
+    for field in ("target_map", "base_freeze_sha256"):
+        partial = {k: v for k, v in frozen.items() if k != field}
+        forged = files | {"freeze.json": json.dumps(partial, sort_keys=True).encode()}
+        with pytest.raises(ValueError, match="partial derive lineage"):
+            check_lineage(forged, freeze_raw, sealed, native_raw, DERIVE_CORE)
+    # The same recipient against another base: the base's own overlay gains 0:0.
+    other = json.loads(native_raw)
+    other[0] = [0]
+    other_raw = json.dumps(other).encode()
+    other_freeze = json.dumps(
+        json.loads(freeze_raw) | {"native_sha256": hashlib.sha256(other_raw).hexdigest()}
+    ).encode()
+    with pytest.raises(ValueError, match="not its target map applied to the admitted base"):
+        check_lineage(
+            files, other_freeze, hashlib.sha256(other_freeze).hexdigest(), other_raw, DERIVE_CORE
+        )
+
+
+def test_derived_freeze_files_appear_together_or_not_at_all(tmp_path):
+    """An existing name refuses the whole set and leaves no file of it behind."""
+    from tools.convert.deepseek_v4_1_flash.swap_1214_delta import derive_freeze, write_freeze
+
+    freeze_raw, native_raw = stale_base(tmp_path)
+    sealed = hashlib.sha256(freeze_raw).hexdigest()
+    files = derive_freeze(freeze_raw, sealed, native_raw, DERIVE_CORE, DERIVE_MAP)
+    taken = tmp_path / "taken"
+    taken.mkdir()
+    (taken / "freeze.json").write_bytes(b"other")
+    with pytest.raises(FileExistsError):
+        write_freeze(files, taken)
+    assert sorted(p.name for p in taken.iterdir()) == ["freeze.json"]
+    assert (taken / "freeze.json").read_bytes() == b"other"
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    write_freeze(files, fresh)
+    assert {p.name: p.read_bytes() for p in fresh.iterdir()} == files
+
+
 @pytest.mark.parametrize("mode", ["target-map", "adoption", "prove-layer"])
 def test_cli_admits_and_selects_inputs_before_reading_importance(tmp_path, monkeypatch, mode):
     """Run the converter's real argument path up to its first heavy read on a tiny fixture."""
@@ -221,8 +337,8 @@ def test_cli_admits_and_selects_inputs_before_reading_importance(tmp_path, monke
     if mode == "target-map":
         assert seen["keep"][0] == [*core[0], 200, 201]
         assert seen["keep"][1] == core[1]
-        derived = json.loads((freeze_dir / "swap-collection.json").read_bytes())
-        assert derived["recipient_freeze_sha256"] == sha(freeze_dir / "freeze.json")
+        # The derived freeze and record stay private until the output is published.
+        assert not freeze_dir.exists()
     else:
         assert seen["keep"][0] == [*core[0], 200, 210]
 
@@ -273,7 +389,11 @@ def test_swap_publishes_a_verified_output_or_nothing(tmp_path, monkeypatch, muta
     from tools.artifact.container import Artifact, ArtifactIdentity, TensorSpec, write_artifact
     from tools.artifact.geometry import encoded_size
     from tools.convert.deepseek_v4_1_flash import swap_1214_delta as swap
-    from tools.convert.deepseek_v4_1_flash.profiles import CONTIGUOUS, DECOMP_MIRROR_FLOOR
+    from tools.convert.deepseek_v4_1_flash.profiles import (
+        CONTIGUOUS,
+        DECOMP_MIRROR_FLOOR,
+        read_native_keep,
+    )
 
     embedding = TensorSpec(swap.EMBEDDING_NAME, (2, 2), "BF16", CONTIGUOUS)
     core = [list(range(192)) for _ in range(40)]
@@ -332,7 +452,7 @@ def test_swap_publishes_a_verified_output_or_nothing(tmp_path, monkeypatch, muta
             # The base changes after admission; the swap must refuse it and publish nothing.
             with base.open("ab") as stream:
                 stream.write(b"\0")
-        return None, keep, None, swap.read_native_keep(args.native_keep)
+        return None, keep, None, read_native_keep(args.native_keep)
 
     def routers(writer, native, base, layer, ids, rows, specs):
         for spec in specs[:3]:
@@ -376,8 +496,15 @@ def test_swap_publishes_a_verified_output_or_nothing(tmp_path, monkeypatch, muta
         with pytest.raises(ValueError, match="not the instance its pack seal binds"):
             swap.main()
         assert sorted(p.name for p in out.iterdir()) == []
+        assert not (tmp_path / "freeze").exists()
         return
     swap.main()
+    assert sorted(p.name for p in (tmp_path / "freeze").iterdir()) == [
+        "freeze.json",
+        "keep.json",
+        "native.json",
+        "swap-collection.json",
+    ]
     receipt = json.loads(receipt_path.read_bytes())
     info = os.stat(published)
     assert receipt["output_identity"] == [

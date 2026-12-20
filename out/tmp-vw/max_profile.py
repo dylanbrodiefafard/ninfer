@@ -452,6 +452,8 @@ def preflight(args, work):
                 options.append("--source-bf16-embedding")
             if args.swap_base:
                 swap_base_options(args)
+            if args.step == 2:
+                require_derived_swap(args, step1)
             if args.payload_source_receipt:
                 options += ["--payload-source-receipt", args.payload_source_receipt]
         sp.run(
@@ -563,6 +565,24 @@ def swap_pack_seal(work, result, freeze_sha256, admitted):
     return sealed
 
 
+def require_derived_swap(args, step1):
+    """Pack a derived step 1 freeze only as a swap from the sealed base it was derived from.
+
+    The swap converter replays the freeze's target map over that admitted base; a full pack
+    would not, so it never packs a derived selection. Call after `swap_base_options`.
+    """
+    frozen = load(step1 / "freeze.json")
+    # `profiles.DERIVED_FIELDS`, which this interpreter cannot import from this checkout.
+    lineage = frozen.keys() & {"target_map", "base_freeze_sha256"}
+    if lineage:
+        require(
+            len(lineage) == 2
+            and args.swap_base is not None
+            and args.swap_admitted["base_freeze_sha256"] == frozen["base_freeze_sha256"],
+            "a derived freeze is packed only by a swap from the base it was derived from",
+        )
+
+
 def swap_base_options(args):
     """Bind a swap pack to a sealed base campaign's published step 2 pack and its digest.
 
@@ -586,6 +606,7 @@ def swap_base_options(args):
     args.swap_admitted = dict(
         base_seal_sha256=hashlib.sha256(raw).hexdigest(),
         base_digest_sha256=hashlib.sha256(digest_raw).hexdigest(),
+        base_freeze_sha256=sealed["freeze_sha256"],
         embedding=sealed["embedding"],
     )
     return [
@@ -623,6 +644,28 @@ def freeze_inputs(args, work, confirmation):
     proposal.write_bytes(args.keep.read_bytes())
     protected = work / "protected.json"
     protected.write_bytes(private_path(args.keep.parent / "PROTECTED.json").read_bytes())
+    if args.derive_from:
+        # Derive only from a pack seal bound to its instance, the base a step 2 swap would copy;
+        # the packer applies the map only to the freeze bytes that seal binds.
+        base = HERE / "runs" / f"max-{args.derive_from}"
+        require(base.name != UNBOUND_PACK_SEAL_CAMPAIGN, "a derived freeze needs a bound seal")
+        _, sealed = require_published_pack(base / "step2/verdict")
+        sp.run(
+            [
+                *pack_options(work, proposal, protected),
+                "--confirmation",
+                confirmation,
+                "--derive-from",
+                base / "step1",
+                "--derive-freeze-sha256",
+                sealed["freeze_sha256"],
+                "--target-map",
+                args.target_map,
+            ],
+            env=env(PACK_ENV),
+            check=True,
+        )
+        return
     sp.run(
         [
             *pack_options(work, proposal, protected),
@@ -977,6 +1020,7 @@ def execute(args, work):
                 else []
             )
             base = swap_base_options(args) if args.swap_base else []
+            require_derived_swap(args, step1)
             # No GPU devices or locks during quantization.
             guard.run(
                 ["ionice", "-c3", *supplied, *copy, *base], [], progress=beat, env=env(PACK_ENV)
@@ -1091,6 +1135,12 @@ def main():
         help="step 1: adopt this campaign's sealed collection instead of collecting on the GPU",
     )
     parser.add_argument(
+        "--derive-from",
+        metavar="ID",
+        help="step 1: freeze --target-map over this sealed campaign's freeze instead of fitting",
+    )
+    parser.add_argument("--target-map", type=Path, help="step 1: exact record states to derive")
+    parser.add_argument(
         "--payload-source-receipt",
         type=Path,
         help="step 2: read checkpoint payloads from the copy this source_copy.py receipt proves",
@@ -1176,6 +1226,20 @@ def main():
         or args.reuse_collection == args.id
     ):
         parser.error("only a step 1 collection may adopt another valid campaign's collection")
+    if (args.derive_from is None) != (args.target_map is None) or (
+        args.derive_from is not None
+        and (
+            args.step != 1
+            or args.native_keep
+            or args.hot_mirror_min_bytes
+            or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,47}", args.derive_from)
+            or args.derive_from == args.id
+        )
+    ):
+        parser.error(
+            "only step 1 derives a freeze, from another valid campaign with a target map; "
+            "the map and the base set the overlay and Hot floor"
+        )
     if args.payload_source_receipt is not None and args.step != 2:
         parser.error("only step 2 reads checkpoint payloads from a verified copy")
     if args.execute_reviewed or args.freeze_only:
@@ -1214,6 +1278,8 @@ def main():
         parser.error("only step 1 freezes the Hot mirror floor; it must be nonnegative")
     if args.native_keep:
         args.native_keep = private_path(args.native_keep)
+    if args.target_map:
+        args.target_map = private_path(args.target_map)
     if args.execute_reviewed and args.step == 5:
         args.request = private_path(args.request)
         args.loop_panel = private_path(args.loop_panel)

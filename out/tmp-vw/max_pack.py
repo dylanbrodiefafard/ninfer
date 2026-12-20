@@ -42,26 +42,24 @@ from tools.convert.deepseek_v4_1_flash.pack_1214_delta import (
 from tools.convert.deepseek_v4_1_flash.profiles import (
     DECOMP,
     core_keep,
+    freeze_inventory,
     object_spec,
     profile_specs,
     read_keep,
     read_native_keep,
+    record_bytes,
     router_stride,
     validate_profile_directory,
 )
 from tools.convert.deepseek_v4_1_flash.source_copy import VerifiedSource
+from tools.convert.deepseek_v4_1_flash.swap_1214_delta import derive_freeze, write_freeze
 
 EXTRA_CAP = 16_352_501_760
-NATIVE_BYTES = 3 * 5120 * 2304 * 17 // 32
 Q5K_EMBEDDING = TensorSpec(EMBEDDING_NAME, BF16_EMBEDDING.shape, "GGML_Q5_K", "ggml-block-rows-v1")
 
 
 def size(spec):
     return encoded_size(spec.layout, spec.format, spec.shape)
-
-
-def layer_cost(layer):
-    return sum(map(size, profile_specs(layer, DECOMP, 193)[-2:]))
 
 
 def fit_keep(args):
@@ -101,7 +99,9 @@ def fit_keep(args):
         require(len(minimum) <= 320, f"layer {layer}: protected set overflows the 320-row bucket")
         required.append(minimum)
         native.append(sorted(overlay))
-        reserve += len(overlay) * NATIVE_BYTES - len(overlay & set(baseline)) * layer_cost(layer)
+        reserve += len(overlay) * record_bytes(layer, native=True) - len(
+            overlay & set(baseline)
+        ) * record_bytes(layer)
     require(
         reserve <= EXTRA_CAP, "native protected inventory alone exceeds the routed byte envelope"
     )
@@ -123,7 +123,7 @@ def fit_keep(args):
         value += share * score / score.sum(axis=1, keepdims=True)
     # The supplied keep defines the candidate pool. If an addition displaces usage records,
     # retain the most valuable affordable proposal records and skip oversized records.
-    costs = [layer_cost(i) for i in range(40)]
+    costs = [record_bytes(i) for i in range(40)]
     candidates = sorted(
         (-value[layer, expert] / costs[layer], layer, expert)
         for layer, ids in enumerate(kept)
@@ -138,26 +138,76 @@ def fit_keep(args):
         payload = {"kept_experts": dict(enumerate(table))} if name == "keep.json" else table
         with (args.work / name).open("x") as stream:
             json.dump(payload, stream)
+    ordered = [sorted(ids) for ids in required]
+    fields = freeze_inventory(core, ordered, native)
+    require(
+        fields["durable_bytes"]
+        == reserve + sum(len(c) * cost for c, cost in zip(core, costs, strict=True)),
+        "fit reserve differs from the frozen routed inventory",
+    )
     with (args.work / "freeze.json").open("x") as stream:
         json.dump(
             {
-                "ordered_keep": [sorted(ids) for ids in required],
+                "ordered_keep": ordered,
                 "native_sha256": digest(args.work / "native.json"),
                 "screen_sha256": digest(args.confirmation),
                 "protection": sources,
-                "native_core": [
-                    sorted(set(row) & set(c)) for row, c in zip(native, core, strict=True)
-                ],
-                "native_bytes": sum(map(len, native)) * NATIVE_BYTES,
-                "durable_bytes": reserve
-                + sum(len(c) * cost for c, cost in zip(core, costs, strict=True)),
-                "wide_layers": sum(router_stride(len(r)) == 320 for r in required),
+                **fields,
                 "hot_mirror_min_bytes": args.hot_mirror_min_bytes,
             },
             stream,
         )
     print(
         f"frozen routed bytes over cal1: {reserve}; source-precision records: {sum(map(len, native))}"
+    )
+
+
+def derive_keep(args):
+    """Freeze an exact target map of a sealed campaign's freeze, with no fit.
+
+    The fit can only choose among the screened proposal's records, so it cannot express a
+    chosen set of drops, nor drops without refilling the freed bytes. The derived campaign keeps
+    the base's proposal, protection, screen and Hot mirror floor, and records the map and the
+    base freeze it applies to; its routed bytes stay within the fit's envelope.
+
+    `--derive-freeze-sha256` is the freeze SHA-256 of the base's admitted, instance-bound pack
+    seal. Each input is read once: the base freeze buffer must have that digest and serves both
+    the screen check and the derivation, and the overlay buffer must be the one it binds. The
+    proposal and protection must be the step 0 screen's inputs. Files are written only after
+    every check, including the envelope, has passed.
+    """
+    base = args.derive_from
+    freeze_raw = (base / "freeze.json").read_bytes()
+    native_raw = (base / "native.json").read_bytes()
+    proposal, protected = args.keep.read_bytes(), args.protected.read_bytes()
+    screen_raw = args.confirmation.read_bytes()
+    with Artifact.open(BASE) as cal1:
+        core = core_keep(cal1)
+    files = derive_freeze(
+        freeze_raw,
+        args.derive_freeze_sha256,
+        native_raw,
+        core,
+        json.loads(args.target_map.read_bytes()),
+    )
+    frozen = json.loads(freeze_raw)
+    screened = json.loads(screen_raw)["ablation"]["inputs"]
+    require(
+        hashlib.sha256(screen_raw).hexdigest() == frozen["screen_sha256"]
+        and hashlib.sha256(proposal).hexdigest() == screened["s-fill-protected.json"]
+        and hashlib.sha256(protected).hexdigest() == screened["PROTECTED.json"]
+        and proposal == (base / "proposal.json").read_bytes()
+        and protected == (base / "protected.json").read_bytes(),
+        "derived freeze inputs differ from the base campaign's screened inputs",
+    )
+    derived = json.loads(files["freeze.json"])
+    extras = derived["durable_bytes"] - sum(len(c) * record_bytes(i) for i, c in enumerate(core))
+    require(0 < extras <= EXTRA_CAP, f"derived routed bytes over cal1 {extras} exceed the envelope")
+    write_freeze(files, args.work)
+    print(
+        f"frozen routed bytes over cal1: {extras}; source-precision records: "
+        f"{sum(map(len, json.loads(files['native.json'])))}; "
+        f"target map: {len(derived['target_map'])} records"
     )
 
 
@@ -182,7 +232,7 @@ def inventory(rows, protected, work, *, fitting=False, native_keep=None, source_
     for i, (baseline, ids, overlay) in enumerate(zip(core, rows, native, strict=True)):
         require(set(overlay) <= set(ids), f"layer {i}: unselected native IDs")
         from_core = len(set(overlay) & set(baseline))
-        replaced_core += from_core * layer_cost(i)
+        replaced_core += from_core * record_bytes(i)
         layers.append(profile_specs(i, DECOMP, len(ids), len(overlay), len(overlay) - from_core))
     added = sum(
         size(s)
@@ -308,6 +358,11 @@ def main():
     parser.add_argument("--weighted-importance", type=Path, help="unsealed W1 experiment")
     parser.add_argument("--unsealed-experiment", action="store_true")
     parser.add_argument("--hot-mirror-min-bytes", type=int, default=0)
+    parser.add_argument("--derive-from", type=Path, help="sealed base campaign's step 1")
+    parser.add_argument("--target-map", type=Path, help="exact record states over that freeze")
+    parser.add_argument(
+        "--derive-freeze-sha256", help="freeze SHA-256 its admitted pack seal binds"
+    )
     parser.add_argument("--swap-base", type=Path, help="sealed base campaign's superset")
     parser.add_argument("--swap-base-step1", type=Path)
     parser.add_argument("--swap-base-seal", type=Path, help="its published step 2 verdict")
@@ -364,6 +419,26 @@ def main():
         )
     if args.swap_base and args.unsealed_experiment:
         parser.error("a swap pack is sealed; target-map swaps run swap_1214_delta directly")
+    if len(
+        {args.derive_from is None, args.target_map is None, args.derive_freeze_sha256 is None}
+    ) != 1 or (
+        args.derive_from
+        and (
+            args.selector_report
+            or args.native_keep
+            or args.freeze
+            or args.hot_mirror_min_bytes
+            or not (args.protected and args.confirmation)
+        )
+    ):
+        parser.error(
+            "a derived freeze needs the base step 1, its sealed freeze SHA-256, a target map, "
+            "the base's proposal, protection and screen, and takes its overlay and Hot floor "
+            "from the map and base"
+        )
+    if args.derive_from:
+        derive_keep(args)
+        return
     if args.selector_report:
         fit_keep(args)
         return

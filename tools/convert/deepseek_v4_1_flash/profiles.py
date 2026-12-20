@@ -10,6 +10,7 @@ from typing import NamedTuple
 import numpy as np
 
 from tools.artifact.container import Artifact, ResourceObject, ResourceSpec, TensorSpec
+from tools.artifact.geometry import encoded_size
 
 from .checkpoint import artifact_checkpoint
 from .inventory import EXPERTS, HIDDEN, INTERMEDIATE, LAYERS, build_plan, down_codec, gate_up_codec
@@ -159,6 +160,50 @@ def profile_specs(layer, profile, width, native_count=0, native_extras=0):
     return specs
 
 
+def record_bytes(layer, *, native=False):
+    """Encoded payload bytes of one decomp routed record: the layer's IQ pair or source MXFP4.
+
+    These are the residency bytes a record charges against the routed ceiling; directories,
+    routers and artifact padding are separate.
+    """
+    count = int(native)
+    planes = profile_specs(layer, DECOMP, EXPERTS + 1, count, count)[-2:]
+    return sum(encoded_size(s.layout, s.format, s.shape) for s in planes)
+
+
+# The lineage a derived max-profile step 1 freeze records; a fit freeze records neither field.
+DERIVED_FIELDS = frozenset({"target_map", "base_freeze_sha256"})
+
+
+def is_derived(frozen):
+    """Return whether a parsed freeze records derive lineage; refuse a partial lineage."""
+    present = DERIVED_FIELDS & frozen.keys()
+    if present and present != DERIVED_FIELDS:
+        raise ValueError("freeze records a partial derive lineage")
+    return bool(present)
+
+
+def freeze_inventory(core, keep, native):
+    """Return the routed-inventory fields of a max-profile freeze for this keep and overlay.
+
+    A native record holds source MXFP4 on the primary in place of its IQ slice, so every kept
+    record charges exactly one of the two encodings. A promoted cal1 core slice stays in the
+    file for the cal1 profile but is not resident in decomp.
+    """
+    durable = 0
+    for layer, (ids, overlay) in enumerate(zip(keep, native, strict=True)):
+        if not set(overlay) <= set(ids):
+            raise ValueError(f"layer {layer}: native records must be kept")
+        durable += (len(ids) - len(overlay)) * record_bytes(layer)
+        durable += len(overlay) * record_bytes(layer, native=True)
+    return dict(
+        native_core=[sorted(set(row) & set(c)) for row, c in zip(native, core, strict=True)],
+        native_bytes=sum(map(len, native)) * record_bytes(0, native=True),
+        durable_bytes=durable,
+        wide_layers=sum(router_stride(len(ids)) == DECOMP.max_width for ids in keep),
+    )
+
+
 def object_spec(obj):
     if isinstance(obj, ResourceObject):
         return ResourceSpec(obj.name, obj.encoding, obj.bytes)
@@ -217,7 +262,12 @@ def validate_profile_directory(artifact: Artifact) -> set[TensorSpec]:
 
 def read_native_keep(path):
     """Optional source-precision IDs, not an expanded router keep and not a cal1 directory."""
-    table = json.loads(path.read_text()) if path else [[] for _ in range(LAYERS)]
+    return parse_native_keep(path.read_bytes()) if path else [[] for _ in range(LAYERS)]
+
+
+def parse_native_keep(raw):
+    """Validate the bytes of a native keep: 40 rows of sorted unique source IDs."""
+    table = json.loads(raw)
     if not isinstance(table, list) or len(table) != LAYERS:
         raise ValueError("native keep must be a 40-row numeric table")
     for row in table:

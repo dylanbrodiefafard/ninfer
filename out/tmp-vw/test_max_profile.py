@@ -232,6 +232,7 @@ def test_c2_step3_requires_launcher_acceptance_of_pack(tmp_path, monkeypatch, re
     monkeypatch.setattr(max_profile, "HERE", tmp_path)
     monkeypatch.setattr(max_profile, "preflight", lambda *_: None)
     monkeypatch.setattr(max_profile, "require_proposal", lambda *_: None)
+    monkeypatch.setattr(max_profile, "require_derived_swap", lambda *_: None)
     fsync, link = os.fsync, os.link
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         handler = signal.getsignal(sig)
@@ -1332,3 +1333,29 @@ def test_audit_digest_and_bindings_come_from_one_read(tmp_path, monkeypatch):
     assert len(opened) == 1
     assert receipt["bindings"]["manifest"] in ("a" * 64, "b" * 64)
     assert sha256 == hashlib.sha256(json.dumps(receipt).encode()).hexdigest()
+
+
+@pytest.mark.parametrize(
+    ("lineage", "swap_freeze", "allowed"),
+    [
+        ({}, None, True),
+        ({"target_map": {}, "base_freeze_sha256": "a" * 64}, "a" * 64, True),
+        ({"target_map": {}, "base_freeze_sha256": "a" * 64}, None, False),
+        ({"target_map": {}, "base_freeze_sha256": "a" * 64}, "b" * 64, False),
+        ({"base_freeze_sha256": "a" * 64}, "a" * 64, False),
+        ({"target_map": {}}, "a" * 64, False),
+    ],
+)
+def test_a_derived_freeze_packs_only_as_a_swap_from_its_base(
+    tmp_path, lineage, swap_freeze, allowed
+):
+    """Step 2 packs a derived step 1 freeze only through a swap from the base it names."""
+    (tmp_path / "freeze.json").write_text(json.dumps({"ordered_keep": []} | lineage))
+    args = Namespace(swap_base=None if swap_freeze is None else "base")
+    if swap_freeze is not None:
+        args.swap_admitted = dict(base_freeze_sha256=swap_freeze)
+    if allowed:
+        max_profile.require_derived_swap(args, tmp_path)
+    else:
+        with pytest.raises(RuntimeError, match="packed only by a swap from the base"):
+            max_profile.require_derived_swap(args, tmp_path)

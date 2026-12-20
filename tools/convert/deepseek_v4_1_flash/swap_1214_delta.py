@@ -40,7 +40,9 @@ If verification or the receipt fails, `--out` is removed only while it still nam
 Importance comes from the collection that the base campaign packed with: its own, or the one
 its step 1 `collection.json` adopted. The new freeze is a step 1 freeze (`--freeze-dir`), or a
 target map (`--target-map`, {"layer:expert": state}) applied to the base freeze, which writes the
-derived freeze to `--freeze-dir` and is an unsealed experiment. Record states per layer:
+derived freeze to `--freeze-dir` and is an unsealed experiment. A step 1 freeze that records a
+`target_map` (a supervised derived campaign) must be exactly that map's derivation of this
+swap's admitted base freeze and overlay. Record states per layer:
 `native` (source MXFP4 overlay), `iq` (the layer codec: a cal1 core record or an extra) and
 `dropped` (pruned). Core cal1 records cannot be dropped, and no record can take another IQ
 codec, because the decomp format stores one IQ codec per layer. Every new IQ record must be an
@@ -93,11 +95,13 @@ from .profiles import (
     core_keep,
     directory_rows,
     down_codec,
+    freeze_inventory,
     gate_up_codec,
+    is_derived,
     object_spec,
+    parse_native_keep,
     profile_specs,
     read_keep,
-    read_native_keep,
     validate_profile_directory,
 )
 from .source_copy import VerifiedSource, identity
@@ -255,25 +259,77 @@ def apply_target_map(core, keep, native, targets):
     return [sorted(ids) for ids in layers], [sorted(ids) for ids in overlay]
 
 
-def derive_freeze(base_step1, core, targets, directory):
-    """Write the freeze, overlay and keep that `targets` make of the base campaign's freeze."""
-    frozen = json.loads((base_step1 / FREEZE).read_bytes())
+def derive_freeze(freeze_raw, freeze_sha256, native_raw, core, targets):
+    """Return {name: bytes} of the freeze, overlay and keep that `targets` make of a base freeze.
+
+    `freeze_raw` must be the base freeze its pack seal binds (`freeze_sha256`) and `native_raw`
+    the overlay that freeze binds; the map is applied to exactly these buffers. The routed
+    inventory fields are recomputed for the new keep and overlay, so a live startup readback can
+    be checked against them; the base's fit provenance (`protection`, screen and Hot mirror
+    floor) is kept, and `target_map` with `base_freeze_sha256` records the derivation. The bytes
+    depend only on the inputs, so a sealed consumer can replay the derivation and compare.
+    """
+    if sha256(freeze_raw) != freeze_sha256:
+        raise ValueError("base freeze is not the one its pack seal binds")
+    frozen = json.loads(freeze_raw)
+    if sha256(native_raw) != frozen["native_sha256"]:
+        raise ValueError("base overlay is not the one its freeze binds")
     keep, native = apply_target_map(
-        core, frozen["ordered_keep"], read_native_keep(base_step1 / NATIVE), targets
+        core, frozen["ordered_keep"], parse_native_keep(native_raw), targets
     )
-    directory.mkdir(mode=0o700)
-    (directory / NATIVE).write_text(json.dumps(native) + "\n")
-    (directory / KEEP).write_text(
+    native_bytes = (json.dumps(native) + "\n").encode()
+    keep_bytes = (
         json.dumps({"kept_experts": {str(i): ids for i, ids in enumerate(keep)}}) + "\n"
-    )
+    ).encode()
     derived = dict(
         frozen,
+        **freeze_inventory(core, keep, native),
         ordered_keep=keep,
-        native_sha256=file_sha256(directory / NATIVE),
+        native_sha256=sha256(native_bytes),
         target_map=dict(sorted(targets.items())),
-        base_freeze_sha256=file_sha256(base_step1 / FREEZE),
+        base_freeze_sha256=freeze_sha256,
     )
-    (directory / FREEZE).write_text(json.dumps(derived, sort_keys=True) + "\n")
+    freeze_bytes = (json.dumps(derived, sort_keys=True) + "\n").encode()
+    return {NATIVE: native_bytes, KEEP: keep_bytes, FREEZE: freeze_bytes}
+
+
+def write_freeze(files, directory):
+    """Create all files of `derive_freeze` in `directory`, or none of them.
+
+    Every file is written in a private directory on the same filesystem first, then hard-linked
+    create-only into place; if any name already exists, the names already linked are removed.
+    """
+    with tempfile.TemporaryDirectory(prefix=".freeze-", dir=directory) as staging:
+        for name, data in files.items():
+            with (Path(staging) / name).open("xb") as stream:
+                stream.write(data)
+        linked = []
+        try:
+            for name in files:
+                os.link(Path(staging) / name, directory / name)
+                linked.append(directory / name)
+        except BaseException:
+            for path in linked:
+                path.unlink()
+            raise
+
+
+def check_lineage(recipient, base_freeze_raw, freeze_sha256, base_native_raw, core):
+    """Require a derived recipient freeze to be its map's derivation of the admitted base.
+
+    A recipient that records derive lineage is accepted only if replaying its `target_map` over
+    the base freeze and overlay this swap admitted yields the recipient's exact freeze, overlay
+    and keep bytes, which also pins its base digest, Hot mirror floor and inventory fields. A
+    recipient with only part of that lineage is refused; one with none is a step 1 fit freeze.
+    """
+    frozen = json.loads(recipient[FREEZE])
+    if not is_derived(frozen):
+        return
+    expected = derive_freeze(
+        base_freeze_raw, freeze_sha256, base_native_raw, core, frozen["target_map"]
+    )
+    if expected != recipient:
+        raise ValueError("derived freeze is not its target map applied to the admitted base")
 
 
 def adoption_record(args, directory, importance):
@@ -508,24 +564,45 @@ def swap(args):
     ):
         work = Path(tmp)
         snapshot, seal, base_digest = admit_inputs(args, work)
-        base_frozen = json.loads((args.base_step1 / FREEZE).read_bytes())
+        # One buffer of each private copy serves the checks, the swap and any derivation.
+        base_freeze_raw = (args.base_step1 / FREEZE).read_bytes()
+        base_native_raw = (args.base_step1 / NATIVE).read_bytes()
+        base_frozen = json.loads(base_freeze_raw)
         base_keep = base_frozen["ordered_keep"]
-        base_native = read_native_keep(args.base_step1 / NATIVE)
-        if snapshot.digests["base-step1/" + NATIVE] != base_frozen["native_sha256"]:
+        base_native = parse_native_keep(base_native_raw)
+        if sha256(base_freeze_raw) != seal["freeze_sha256"]:
+            raise ValueError("base step 1 freeze is not the one its pack sealed")
+        if sha256(base_native_raw) != base_frozen["native_sha256"]:
             raise ValueError("base overlay differs from the base freeze")
         with Artifact.open(args.cal1_base) as cal1:
             core = core_keep(cal1)
             # The base pack sealed the source BF16 embedding; the swap copies it.
             existing = [BF16_EMBEDDING if s.name == EMBEDDING_NAME else s for s in base_specs(cal1)]
         kind = "unsealed-target-map" if args.target_map else "sealed-adoption"
-        if args.target_map:
-            targets = json.loads(args.target_map.read_bytes())
-            derive_freeze(args.base_step1, core, targets, args.freeze_dir)
-        # A target map's derived record is written beside its visible derived freeze.
+        # A target map's freeze and derived adoption record are built privately; they appear
+        # at `--freeze-dir` only once the output and its receipt are published.
         visible = args.freeze_dir
-        args.freeze_dir = snapshot.tree("freeze", visible, (FREEZE, NATIVE, KEEP))
+        if args.target_map:
+            if os.path.lexists(visible):
+                raise ValueError("--freeze-dir of a target map must not exist")
+            targets = json.loads(args.target_map.read_bytes())
+            files = derive_freeze(
+                base_freeze_raw, seal["freeze_sha256"], base_native_raw, core, targets
+            )
+            derived = work / "derived-freeze"
+            derived.mkdir(mode=0o700)
+            write_freeze(files, derived)
+        frozen_dir = derived if args.target_map else visible
+        args.freeze_dir = snapshot.tree("freeze", frozen_dir, (FREEZE, NATIVE, KEEP))
         keep, frozen = select_freeze(args)
-        record = adoption_record(args, visible, seal["importance"])
+        check_lineage(
+            {name: (args.freeze_dir / name).read_bytes() for name in (NATIVE, KEEP, FREEZE)},
+            base_freeze_raw,
+            seal["freeze_sha256"],
+            base_native_raw,
+            core,
+        )
+        record = adoption_record(args, frozen_dir, seal["importance"])
         if record != args.adopted_collection:
             args.adopted_collection = snapshot.take("adopted-collection.json", record)
         reader, collected, recipe, overlay = sealed_importance(args, keep, DECOMP, work)
@@ -623,12 +700,18 @@ def swap(args):
             staged = work / "swap-receipt.json"
             with staged.open("x") as receipt_stream:
                 json.dump(receipt, receipt_stream, indent=1, sort_keys=True)
+            if args.target_map:
+                # `rename` refuses a non-empty existing directory and another filesystem.
+                derived.rename(visible)
             os.link(staged, args.receipt)
         except BaseException:
             # Remove the published name only while it is still this output's; never another
-            # file that took the name.
+            # file that took the name. A published derived freeze returns to the private work
+            # directory.
             if owned(args.out, output_fd):
                 args.out.unlink()
+            if args.target_map and not derived.exists():
+                visible.rename(derived)
             raise
     print(
         json.dumps(dict(changed=len(receipt["changed_records"]), seconds=receipt["seconds"])),
