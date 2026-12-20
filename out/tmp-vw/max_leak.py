@@ -4,6 +4,7 @@ import hashlib
 import http.client
 import itertools
 import json
+import math
 import os
 import re
 import signal
@@ -17,6 +18,40 @@ from math import comb
 from pathlib import Path
 
 FIRST_SEED = 875 << 24
+FINISH_LENGTH, FINISH_TOOL_CALLS = 1, 2  # leak_gate_1214.FINISH codes
+DSML_ID = 128825
+# Broken tool calls in the hosted full model's 4b capture (HOSTED-4B: 0 of 100).
+BROKEN_REFERENCE = 0
+THINK_CLOSE_ID = 128822
+SPIKE = 0.10  # DIAG-C2-LEAKS: content P(think-close) above 0.10 separated outcomes perfectly.
+# Judged completeness: a private Claude judgement of every row on the work list, in the
+# vocabulary of the EOT A/B judgement (eot-ab-20261219-1632/completeness.json).
+JUDGE_CODES = frozenset(
+    (
+        "COMPLETE",
+        "COMPLETE_CLOSER_TRIMMED",
+        "LEAK_DELIBERATION",
+        "OK_TOOL_CALL",
+        "OK_SHORT",
+        "CUT_MID_SENTENCE",
+        "CUT_MISSING_SECTION",
+        "CUT_CODE_UNFINISHED",
+    )
+)
+EOS_SAMPLE = 20  # Per arm: the first EOS-stopped rows in seed order (seeds carry no ordering).
+# Self-addressed planning in a user-facing reply: third-person references to the user, plans to
+# present, revise, offer or ask, and terse self-review notes, outside fenced code. Derived from the
+# EOT A/B judge's post-answer scan, which found the cal1 leak outside the EOS sample. A hit selects
+# an EOS-stopped row for the private judgement; it is never a leak by itself.
+DELIBERATION_MARKERS = re.compile(
+    r"\b[Tt]he user'?s?\b|Keep (?:it )?concise|Good catch|\bHmm\b|(?:^|\n)\s*Wait\b"
+    r"|Let me (?:present|refine|finalize|fix|re-?check|double-check|reconsider|verify)"
+    r"|I'll (?:just )?(?:present|ask|offer|finalize|provide)|Should I (?:ask|offer|mention)"
+    r"|Provide (?:a )?(?:polished|concise|final)|\b(?:Offer|Avoid|Keep|Good|Fine)\.(?=\s|$)"
+    r"|Also note:|Actually,? (?:I|let|we|the)\b"
+)
+FENCED_CODE = re.compile(r"```.*?(?:```|$)", re.DOTALL)
+JUDGED_LIMIT = 1  # Decomp may have at most one judged failure, as the automated rule allowed.
 LEAK_CAP = 6144
 LOOP_CAP = 65536
 MAX_CONTEXT = 262144
@@ -155,6 +190,45 @@ class CompletionIds:
         self.ids = []
         self.spans = []
         self.read_error = False
+        self.tool_calls_wellformed = None
+        self.response_id = None
+
+    def tap(self, lines):
+        """Pass SSE lines through unchanged, checking each published tool-call batch.
+
+        Only a chunk whose delta carries `tool_calls` is a batch; the final chunk naming the
+        `tool_calls` finish reason has an empty delta and is not checked. Well formed means every
+        call has a name and arguments that parse as a strict JSON object (no NaN or Infinity,
+        as the warmup reader requires). The strict reader still
+        validates the event sequence and the batch framing.
+        """
+        for line in lines:
+            if self.response_id is None and line.startswith(b"data:"):
+                # The response ID keys the server's request_done stop cause; one per stream.
+                with suppress(ValueError, AttributeError):
+                    self.response_id = json.loads(line[5:]).get("id")
+            if b"tool_calls" in line and line.startswith(b"data:"):
+                try:
+                    choices = json.loads(line[5:]).get("choices") or ()
+                    batches = [
+                        ch["delta"]["tool_calls"]
+                        for ch in choices
+                        if "tool_calls" in (ch.get("delta") or {})
+                    ]
+                    ok = all(
+                        call["function"]["name"]
+                        and isinstance(
+                            json.loads(call["function"]["arguments"], parse_constant=_no_constant),
+                            dict,
+                        )
+                        for batch in batches
+                        for call in batch
+                    )
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    batches, ok = [None], False
+                if batches:
+                    self.tool_calls_wellformed = ok and self.tool_calls_wellformed is not False
+            yield line
 
     def observe(self, choice):
         if self.read_error:
@@ -188,6 +262,219 @@ class CompletionIds:
                 complete and not self.read_error and known == len(self.ids) == completion_tokens
             ),
         )
+
+
+def _no_constant(name):
+    raise ValueError(f"non-finite JSON constant {name}")
+
+
+def deliberation_markers(content):
+    """The number of distinct deliberation markers in visible content outside fenced code."""
+    prose = FENCED_CODE.sub("", content)
+    return len({match.group(0).strip() for match in DELIBERATION_MARKERS.finditer(prose)})
+
+
+def broken_call(content_ids, finish, tool_calls_wellformed):
+    """Classify a broken tool call from the reader's visible content IDs, or return None.
+
+    The reader drops the held DSML opener of a tool_calls finish byte for byte, and rejects any
+    other unexplained content bytes (a held opener at a stop or length finish fails the capture,
+    which fails the block closed), so a DSML marker among the visible IDs is a leaked opener.
+    - malformed_call: a tool_calls finish without a well-formed batch;
+    - dsml_in_content: the DSML marker in visible content;
+    - cut_mid_call: the same at a length finish.
+    """
+    if finish == FINISH_TOOL_CALLS and not tool_calls_wellformed:
+        return "malformed_call"
+    if DSML_ID in content_ids:
+        return "cut_mid_call" if finish == FINISH_LENGTH else "dsml_in_content"
+    return None
+
+
+def precursor(row):
+    """Maximum content P(think-close) over the sealed boundary alternatives of one leak row."""
+    return max(
+        (
+            math.exp(value)
+            for _, alternatives in row["content_logprobs"]
+            for aid, value in alternatives
+            if aid == THINK_CLOSE_ID
+        ),
+        default=0.0,
+    )
+
+
+def request_log_path(root, index):
+    """The leak server's request_done log for one block (ninfer-serve --request-log-jsonl)."""
+    return root / f"requests-block-{index + 1:02d}.jsonl"
+
+
+# request_done finish reason -> the stop causes it admits (log schema 25, as stop_causes.py).
+FINISH_CAUSES = {
+    "stop_token": ("eos", "content_close", "other"),
+    "stop_string": ("stop_string",),
+    "output_limit": ("length",),
+    "context_capacity": ("length",),
+    "cancelled": ("cancelled",),
+    "none": ("other",),
+}
+
+
+def request_records(root, index):
+    """One block's request_done results by OpenAI response ID; a malformed, unsupported or
+    duplicate record raises."""
+    records = {}
+    with request_log_path(root, index).open(encoding="utf-8") as log:
+        for line in log:
+            event = json.loads(line)
+            if (
+                event.get("artifact_type") != "ninfer_serve_request_log"
+                or event.get("event") != "request_done"
+            ):
+                continue
+            # Schema 25 (ca0ed8c4d) is the first request_done record with a stop cause.
+            require(event.get("schema_version") == 25, "unsupported request log schema")
+            request, result = event["request"], event["result"]
+            require(request.get("protocol") == "openai_chat_completions", "unexpected protocol")
+            response_id = request.get("response_id")
+            require(isinstance(response_id, str) and response_id, "request_done without an ID")
+            require(response_id not in records, "duplicate response ID in a request log")
+            require(
+                result.get("stop_cause") in FINISH_CAUSES.get(result.get("finish_reason"), ())
+                and type(result.get("tool_call_count")) is int
+                and result["tool_call_count"] >= 0,
+                "invalid request_done result",
+            )
+            records[response_id] = result
+    return records
+
+
+def stop_causes(root, blocks):
+    """Server stop cause by (arm, seed), joined one to one: every sealed leak row names a unique
+    response ID with exactly one record in its own block's log, and the record's finish agrees
+    with the row's wire finish. Anything else raises, so no judgement or verdict is published."""
+    causes, seen = {}, set()
+    for block in blocks:
+        records = request_records(root, block["block"])
+        for row in block["leak"]:
+            response_id = row.get("response_id")
+            require(response_id not in seen, "duplicate sealed response ID")
+            seen.add(response_id)
+            result = records.get(response_id)
+            require(result is not None, "leak row without a server stop cause")
+            wire = (
+                FINISH_TOOL_CALLS
+                if result["tool_call_count"]
+                else FINISH_LENGTH
+                if result["stop_cause"] == "length"
+                else 0
+            )
+            require(row["finish"] == wire, "wire finish disagrees with the request log")
+            causes[block["arm"], row["seed"]] = result["stop_cause"]
+    return causes
+
+
+def judged_replies(root, block):
+    """Digest of each leak row's reply record (token IDs and channel spans) in the block's
+    completion-ids sidecar, which the judge decodes and reads. The sidecar must exist and belong
+    to this sealed block; the file is read once and the digests come from that buffer."""
+    path = completion_ids_path(root, block["block"])
+    require(path.is_file(), "judged reply sidecar missing")
+    sidecar = json.loads(path.read_bytes())
+    require(
+        (sidecar.get("block"), sidecar.get("arm"), sidecar.get("binding_sha256"))
+        == (block["block"], block["arm"], block["binding_sha256"]),
+        "judged reply sidecar is for another block",
+    )
+    replies = {
+        record["seed"]: hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+        for record in sidecar["leak"]
+    }
+    require(
+        len(replies) == len(sidecar["leak"]) == len(block["leak"])
+        and replies.keys() == {row["seed"] for row in block["leak"]},
+        "judged reply sidecar does not cover the block",
+    )
+    return replies
+
+
+def judge_worklist(root, blocks):
+    """Rows a private judge must read, per arm in seed order:
+    - every terminator (content-close) stop, every precursor spike and every length finish;
+    - every remaining EOS stop with a deliberation marker;
+    - the first EOS_SAMPLE EOS stops in seed order among those not selected by the first rule
+      (spiked and terminator rows are excluded, marked rows are not).
+    Each item carries the digest of the reply the judge reads (the row's record in the block's
+    completion-ids sidecar), so a missing, swapped or replaced reply invalidates its code. Every
+    leak row must join its server stop cause one to one and carry its marker count."""
+    causes = stop_causes(root, blocks)
+    items, eos = {}, {"decomp": [], "cal1": []}
+    captures = {}
+    for block in blocks:
+        replies = judged_replies(root, block)
+        for row in block["leak"]:
+            cause = causes[block["arm"], row["seed"]]
+            sets = (
+                ["terminator"] * (cause == "content_close")
+                + ["precursor"] * (precursor(row) > SPIKE)
+                + ["length"] * (row["finish"] == FINISH_LENGTH)
+            )
+            require(type(row.get("markers")) is int, "leak row without a marker count")
+            if not sets and cause == "eos" and row["finish"] == 0:  # Tool batches end on EOS.
+                eos[block["arm"]].append(row["seed"])
+                sets = ["marker"] * (row["markers"] > 0)
+            if sets:
+                items[block["arm"], row["seed"]] = sets
+            captures[block["arm"], row["seed"]] = replies[row["seed"]]
+    for arm, seeds in eos.items():
+        for seed in sorted(seeds)[:EOS_SAMPLE]:
+            items[arm, seed] = [*items.get((arm, seed), ()), "eos_sample"]
+    return [
+        dict(arm=arm, seed=seed, sets=sets, capture_sha256=captures[arm, seed])
+        for (arm, seed), sets in sorted(items.items())
+    ]
+
+
+class IncompleteJudgement(RuntimeError):
+    """The judgement, its replies or its stop causes do not cover the current work list."""
+
+
+def read_judgement(root, blocks):
+    """(codes by (arm, seed), attestation), or (None, None) while root/judged.json is absent.
+
+    The file must hold the work list's sha256 and exactly one known code for each work-list row,
+    each naming the capture_sha256 of the reply it judged; the replies are re-hashed and the stop
+    causes re-joined here, at verdict time. The attestation names the work list's and the judged
+    file's sha256, both from the buffers validated here. Any coverage failure (a missing sidecar
+    or stop cause, a partial, stale or unbound judgement) raises IncompleteJudgement."""
+    path = root / "judged.json"
+    if not path.exists():
+        return None, None
+    try:
+        worklist = judge_worklist(root, blocks)
+        digest = hashlib.sha256(json.dumps(worklist, sort_keys=True).encode()).hexdigest()
+        raw = path.read_bytes()
+        judged = json.loads(raw)
+        require(judged.get("worklist_sha256") == digest, "judgement is for another work list")
+        codes = {(row["arm"], row["seed"]): row["code"] for row in judged["rows"]}
+        require(len(codes) == len(judged["rows"]), "duplicate judged rows")
+        require(codes.keys() == {(i["arm"], i["seed"]) for i in worklist}, "judgement coverage")
+        replies = {(i["arm"], i["seed"]): i["capture_sha256"] for i in worklist}
+        require(
+            all(
+                row.get("capture_sha256") == replies[row["arm"], row["seed"]]
+                for row in judged["rows"]
+            ),
+            "judged code for another reply",
+        )
+        require(set(codes.values()) <= JUDGE_CODES, "unknown judged code")
+    except (RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise IncompleteJudgement(f"{type(error).__name__}: {error}") from error
+    return codes, dict(worklist_sha256=digest, judged_sha256=hashlib.sha256(raw).hexdigest())
+
+
+def judged_failure(code):
+    return code == "LEAK_DELIBERATION" or code.startswith("CUT_")
 
 
 def loop_sample(port, request, prompt_tokens, seconds, *, ids=None):
@@ -259,6 +546,7 @@ def loop_sample(port, request, prompt_tokens, seconds, *, ids=None):
 
 def collect(index, port, request, loops, capture, vocabulary, progress, settle):
     _, group = BLOCKS[index]
+    token_bytes = {token: raw for raw, token in vocabulary.items()}
 
     def incident(seed, *, warmup=False):
         ids = CompletionIds(vocabulary)
@@ -274,7 +562,7 @@ def collect(index, port, request, loops, capture, vocabulary, progress, settle):
             with connection.getresponse() as response:
                 require_replay(response.status == 200, Phase3Failure.HTTP_STATUS)
                 row = capture.receive_sse(
-                    response,
+                    ids.tap(response),
                     vocabulary,
                     prompt_tokens=capture.PROMPT_TOKENS,
                     deadline=deadline,
@@ -283,7 +571,13 @@ def collect(index, port, request, loops, capture, vocabulary, progress, settle):
                 )
         finally:
             connection.close()
-        return dict(row, seed=seed), dict(
+        broken = broken_call(row["content_ids"], row["finish"], ids.tool_calls_wellformed)
+        content = b"".join(token_bytes[token] for token in row["content_ids"])
+        markers = deliberation_markers(content.decode("utf-8", "replace"))
+        sealed = dict(
+            row, seed=seed, broken_call=broken, response_id=ids.response_id, markers=markers
+        )
+        return sealed, dict(
             ids.record(row["completion_tokens"], finish=row["finish"], complete=True), seed=seed
         )
 
@@ -445,7 +739,10 @@ def paired(candidate, control):
     )
 
 
-def report(blocks):
+def report(blocks, judgement=None):
+    """The 4b decision. `judgement` is read_judgement's result, which exists only with complete
+    stop-cause and judgement coverage. Without it the status is `awaiting_judgement`, never a
+    terminal `pass`, `fail` or `inconclusive`."""
     require(len(blocks) == len(BLOCKS), "incomplete ABBA comparison")
 
     def outcomes(arm, panel, key, score):
@@ -460,11 +757,49 @@ def report(blocks):
         sum(outcomes(arm, "leak", "seed", lambda r: r["finish"] == 2).values())
         for arm in ("decomp", "cal1")
     ]
-    status = (
-        "inconclusive"
-        if sum(cal1.values()) < 3
-        else ("pass" if sum(candidate.values()) <= 1 and tools[0] >= tools[1] - 5 else "fail")
-    )
+    # Tool-call counts are reported, not gated: the gate is broken calls against the hosted
+    # full model's rate. A sealed row without the field predates the gate and raises.
+    broken = [
+        Counter(
+            row["broken_call"]
+            for block in blocks
+            if block["arm"] == arm
+            for row in block["leak"]
+            if row["broken_call"] is not None
+        )
+        for arm in ("decomp", "cal1")
+    ]
+    spikes = [
+        sum(
+            precursor(row) > SPIKE
+            for block in blocks
+            if block["arm"] == arm
+            for row in block["leak"]
+        )
+        for arm in ("decomp", "cal1")
+    ]
+    # Judged failures: a length finish, or a judged deliberation leak or premature cut. The
+    # automated `failure` flag misses most terminator-hidden leaks, so it is reported only.
+    judged = None
+    if judgement is not None:
+        judged = [
+            sum(
+                row["finish"] == FINISH_LENGTH
+                or judged_failure(judgement.get((arm, row["seed"]), ""))
+                for block in blocks
+                if block["arm"] == arm
+                for row in block["leak"]
+            )
+            for arm in ("decomp", "cal1")
+        ]
+    if judged is None:
+        status = "awaiting_judgement"
+    elif spikes[0] > 1 or sum(broken[0].values()) > BROKEN_REFERENCE:
+        status = "fail"
+    elif judged[1] < 3:
+        status = "inconclusive"
+    else:
+        status = "pass" if judged[0] <= JUDGED_LIMIT else "fail"
     loop_a, loop_b = (
         outcomes(arm, "loop", "trial", lambda r: r["outcome"]) for arm in ("decomp", "cal1")
     )
@@ -492,8 +827,16 @@ def report(blocks):
             pairs=len(candidate),
             decomp_failed=sum(candidate.values()),
             cal1_failed=sum(cal1.values()),
+            decomp_spikes=spikes[0],
+            cal1_spikes=spikes[1],
+            decomp_judged_failures=None if judged is None else judged[0],
+            cal1_judged_failures=None if judged is None else judged[1],
+            judged_codes=None if judgement is None else dict(Counter(judgement.values())),
             decomp_tools=tools[0],
             cal1_tools=tools[1],
+            decomp_broken_calls=dict(broken[0]),
+            cal1_broken_calls=dict(broken[1]),
+            broken_reference=BROKEN_REFERENCE,
             **paired(candidate, cal1),
             by_group=[
                 dict(

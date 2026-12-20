@@ -235,21 +235,37 @@ def numerics_receipt(work, args):
     ), receipt
 
 
+class AwaitingJudgement(RuntimeError):
+    """4b stopped before any verdict: its captures or its private judgement do not yet cover
+    the work list. The stage writes no verdict file; the cause stays in the stage log and, for
+    a failed visit, in that block's failure diagnostic."""
+
+
 def require_leak_completion(work, args, numerics=None):
-    if args.allow_before_leak:
+    if args.allow_before_leak:  # Dry runs only (main refuses it otherwise).
         return
     verdict = work.parent / step_name(5, args.leak_attempt) / "verdict"
     require(verdict.is_file(), f"required 4a needs completed {verdict.parent.name} first")
     completion = json.loads(read_published_verdict(verdict))
     incident = completion["incident_status"]
+    # 4a needs a 4b PASS: a FAIL, an inconclusive screen or a missing verdict never admits it.
     require(
-        incident in ("pass", "fail", "inconclusive")
-        and completion["status"] == ("PASS" if incident == "pass" else "FAIL"),
-        "invalid 4b completion status",
+        incident == "pass" and completion["status"] == "PASS",
+        f"4b did not pass ({incident}, {completion['status']})",
     )
     if numerics is None:
         numerics, _ = numerics_receipt(work, args)
     require(completion["numerics"] == numerics, "selected 4b screened a different step 3 receipt")
+    # Only the judged gate attests its coverage; a publication without it never admits 4a.
+    attestation = completion.get("judgement")
+    require(
+        isinstance(attestation, dict)
+        and attestation.keys() == {"worklist_sha256", "judged_sha256"}
+        and all(
+            isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v) for v in attestation.values()
+        ),
+        "4b verdict carries no judgement attestation",
+    )
     binding_sha256 = completion["binding_sha256"]
     require(re.fullmatch(r"[0-9a-f]{64}", binding_sha256), "invalid 4b binding digest")
     return binding_sha256
@@ -805,45 +821,66 @@ def leak_campaign(args, work, guard, fds):
             f"Running ABBA block {index + 1}/{len(leak.BLOCKS)} ({leak.BLOCKS[index][0]})",
             flush=True,
         )
-        guard.run(
-            [
-                *container(args, work, True, image_id=executable["image_id"]),
-                "--image-id",
-                executable["image_id"],
-                "--binding-sha256",
-                binding_sha256,
-                "--attempt",
-                str(args.attempt),
-                "--block",
-                str(index),
-                "--port",
-                str(args.port),
-                "--request",
-                str(args.request),
-                "--request-sha256",
-                args.request_sha256,
-                "--loop-panel",
-                str(args.loop_panel),
-                "--loop-panel-sha256",
-                args.loop_panel_sha256,
-                "--leak-out",
-                str(root),
-            ],
-            fds,
-            progress=work / "heartbeat",
-            container=True,
-            cap=3 * leak.BLOCK_ESTIMATES[index],
-        )
+        try:
+            guard.run(
+                [
+                    *container(args, work, True, image_id=executable["image_id"]),
+                    "--image-id",
+                    executable["image_id"],
+                    "--binding-sha256",
+                    binding_sha256,
+                    "--attempt",
+                    str(args.attempt),
+                    "--block",
+                    str(index),
+                    "--port",
+                    str(args.port),
+                    "--request",
+                    str(args.request),
+                    "--request-sha256",
+                    args.request_sha256,
+                    "--loop-panel",
+                    str(args.loop_panel),
+                    "--loop-panel-sha256",
+                    args.loop_panel_sha256,
+                    "--leak-out",
+                    str(root),
+                ],
+                fds,
+                progress=work / "heartbeat",
+                container=True,
+                cap=3 * leak.BLOCK_ESTIMATES[index],
+            )
+        except Exception as error:
+            # A truncated, unparsable or otherwise failed capture seals no block, so capture
+            # coverage is incomplete: no verdict, as for an incomplete judgement. The visit's
+            # failure diagnostic and this log keep the cause; a later attempt reruns the block.
+            raise AwaitingJudgement(
+                f"leak gate capture coverage incomplete: block {index + 1} visit failed: {error}"
+            ) from error
         prefix = leak.read_prefix(root, binding_sha256)
-        require(len(prefix) == index + 1, "block exited without a seal")
+        if len(prefix) != index + 1:
+            raise AwaitingJudgement("leak gate capture coverage incomplete: block without a seal")
     require(numerics_receipt(work, args)[0] == numerics, "numerics verdict changed")
     require(binding.read_bytes() == raw, "sealed replay input binding changed")
     require(file_stamp(artifact_path) == artifact["snapshot"], "packed artifact changed")
     require(file_stamp(ENGRAM) == config["engram"], "Engram changed")
-    result = leak.report(prefix)
+    try:
+        judgement, attestation = leak.read_judgement(root, prefix)
+    except leak.IncompleteJudgement as error:
+        # Invalid or partial coverage is not a screen result: publish nothing, as when unjudged.
+        raise AwaitingJudgement(
+            f"leak gate judgement does not cover the work list: {error}"
+        ) from error
+    result = leak.report(prefix, judgement)
     leak.write_seal(root / "summary.json", result)
     print(json.dumps(result, sort_keys=True), flush=True)
     incident = result["status"]
+    # The judged leak count needs a private judgement of the work list (leak.judge_worklist)
+    # in root/judged.json. Until it exists no verdict is published; rerunning this step after
+    # judging visits no block and only scores the sealed blocks.
+    if incident == "awaiting_judgement":
+        raise AwaitingJudgement("leak gate awaiting_judgement")
     publish_verdict(
         work,
         dict(
@@ -851,6 +888,7 @@ def leak_campaign(args, work, guard, fds):
             incident_status=incident,
             numerics=numerics,
             binding_sha256=binding_sha256,
+            judgement=attestation,
             completion_ids_sha256=[leak.completion_ids_digest(root, i) for i in range(len(prefix))],
         ),
         guard,
@@ -1076,7 +1114,9 @@ def main():
         help="select the completed 4b attempt for required 4a (default: 1)",
     )
     parser.add_argument(
-        "--allow-before-leak", action="store_true", help="override 4b-before-required-4a order"
+        "--allow-before-leak",
+        action="store_true",
+        help="dry run only: run required 4a without a judged 4b PASS",
     )
     parser.add_argument(
         "--attribute-speed", action="store_true", help="add two short step-3 timing probes"
@@ -1112,6 +1152,9 @@ def main():
             parser.error("only required 4a selects or overrides the 4b completion")
         if args.leak_attempt is not None and (args.leak_attempt < 1 or args.allow_before_leak):
             parser.error("select a positive --leak-attempt or use --allow-before-leak, not both")
+        if args.allow_before_leak and not args.dry_run:
+            # A live required 4a always needs the judged 4b PASS (candidate 3 onward).
+            parser.error("--allow-before-leak is for required 4a dry runs only")
     if args.leak_attempt is None:
         args.leak_attempt = 1
     if args.attribute_speed and args.step != 3:
@@ -1241,10 +1284,15 @@ def main():
                 directory = work / key.lower()
                 directory.mkdir()
                 os.environ[key] = str(directory)
-            execute(args, work)
+            try:
+                execute(args, work)
+            except AwaitingJudgement:
+                status = None  # No verdict of any kind until the judgement covers the work list.
+                raise
             status = "PASS"
         finally:
-            if (args.step == 2 and status == "FAIL") or not verdict.exists():
+            failed_pack = args.step == 2 and status == "FAIL"
+            if status is not None and (failed_pack or not verdict.exists()):
                 staged = work / "verdict.tmp"
                 staged.write_text(status + "\n")
                 staged.rename(verdict)

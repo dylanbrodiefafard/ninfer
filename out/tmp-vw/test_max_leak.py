@@ -2,10 +2,12 @@ import errno
 import hashlib
 import io
 import json
+import math
 import os
 import stat
 import threading
 import time
+from collections import Counter
 from contextlib import contextmanager
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -45,7 +47,15 @@ def block(index, *, attempt=1, binding_sha256=None):
         started_unix_ns=index * 10,
         ended_unix_ns=index * 10 + 9,
         leak=[
-            dict(seed=seed, failure=int(arm == "cal1" and seed <= leak.FIRST_SEED + 6), finish=0)
+            dict(
+                seed=seed,
+                failure=int(arm == "cal1" and seed <= leak.FIRST_SEED + 6),
+                finish=0,
+                broken_call=None,
+                content_logprobs=[[-0.1, [[16, -3.0]]]],
+                response_id=f"chatcmpl-{arm}-{seed}",
+                markers=0,
+            )
             for seed in leak.schedule(group)
         ],
         loop=[
@@ -61,10 +71,24 @@ def block(index, *, attempt=1, binding_sha256=None):
     )
 
 
+def judgement(blocks):
+    """Judged codes: the six cal1 automated failures are deliberation leaks, the rest complete."""
+    return {
+        (b["arm"], row["seed"]): "LEAK_DELIBERATION" if row["failure"] else "COMPLETE"
+        for b in blocks
+        for row in b["leak"]
+    }
+
+
 def test_paired_scores_and_censored_loop_trials():
     blocks = [block(index) for index in range(4)]
-    result = leak.report(blocks)
+    assert leak.report(blocks)["status"] == "awaiting_judgement"
+    result = leak.report(blocks, judgement(blocks))
     assert result["status"] == "pass"
+    assert (result["leak"]["decomp_judged_failures"], result["leak"]["cal1_judged_failures"]) == (
+        0,
+        6,
+    )
     assert result["leak"]["pairs"] == 100
     assert result["leak"]["cal1_only"] == 6
     assert result["leak"]["mcnemar_exact_p"] == 0.03125
@@ -77,9 +101,252 @@ def test_paired_scores_and_censored_loop_trials():
     assert result["loop"]["scheduled_risk_difference_bounds"] == pytest.approx([-1 / 9, 2 / 9])
     assert result["loop"]["candidate_only"] == 1
     assert result["loop"]["mcnemar_exact_p"] == 1.0
+    blocks[0]["leak"][0]["broken_call"] = "cut_mid_call"
+    result = leak.report(blocks, judgement(blocks))
+    assert result["status"] == "fail"
+    assert result["leak"]["decomp_broken_calls"] == {"cut_mid_call": 1}
+    blocks[0]["leak"][0]["broken_call"] = None
+    del blocks[0]["leak"][1]["broken_call"]
+    with pytest.raises(KeyError):
+        leak.report(blocks)
+    blocks[0]["leak"][1]["broken_call"] = None
+    codes = judgement(blocks)
+    codes["decomp", blocks[0]["leak"][2]["seed"]] = "LEAK_DELIBERATION"
+    codes["decomp", blocks[0]["leak"][3]["seed"]] = "CUT_MID_SENTENCE"
+    assert leak.report(blocks, codes)["leak"]["decomp_judged_failures"] == 2
+    assert leak.report(blocks, codes)["status"] == "fail"
+    for row in blocks[0]["leak"][:2]:
+        row["content_logprobs"] = [[-0.1, [[leak.THINK_CLOSE_ID, math.log(0.5)]]]]
+    # Two decomp spikes still need complete judgement coverage before a terminal verdict.
+    assert leak.report(blocks)["status"] == "awaiting_judgement"
+    assert leak.report(blocks, judgement(blocks))["status"] == "fail"
+    for row in blocks[0]["leak"][:2]:
+        row["content_logprobs"] = []
     for row in blocks[1]["leak"]:
         row["failure"] = 0
-    assert leak.report(blocks)["status"] == "inconclusive"
+    assert leak.report(blocks, judgement(blocks))["status"] == "inconclusive"
+
+
+def json_sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def record(finish, cause):
+    """The request_done result the server logs for a row with this wire finish."""
+    if finish == leak.FINISH_LENGTH:
+        return dict(finish_reason="output_limit", stop_cause="length", tool_call_count=0)
+    calls = int(finish == leak.FINISH_TOOL_CALLS)
+    return dict(finish_reason="stop_token", stop_cause=cause, tool_call_count=calls)
+
+
+def write_replies(root, blocks):
+    """The completion-ids sidecars the judge reads: one reply record per leak row."""
+    for b in blocks:
+        leak.save_completion_ids(
+            root,
+            b["block"],
+            b["binding_sha256"],
+            dict(
+                warmup=None,
+                leak=[dict(seed=row["seed"], token_ids=[5, row["seed"] % 7]) for row in b["leak"]],
+                loop=[],
+            ),
+        )
+
+
+def judged_rows(work, codes):
+    return [
+        dict(
+            arm=i["arm"],
+            seed=i["seed"],
+            code=codes[i["arm"], i["seed"]],
+            capture_sha256=i["capture_sha256"],
+        )
+        for i in work
+    ]
+
+
+def write_logs(root, blocks, *, cause=lambda _seed: "eos", skip=()):
+    for b in blocks:
+        lines = [
+            json.dumps(
+                dict(
+                    artifact_type="ninfer_serve_request_log",
+                    schema_version=25,
+                    event="request_done",
+                    request=dict(
+                        protocol="openai_chat_completions", response_id=row["response_id"]
+                    ),
+                    result=record(row["finish"], cause(row["seed"])),
+                )
+            )
+            for row in b["leak"]
+            if row["seed"] not in skip
+        ]
+        leak.request_log_path(root, b["block"]).write_text("\n".join(lines) + "\n")
+
+
+def test_judge_worklist_and_coverage(tmp_path):
+    blocks = [block(index) for index in range(4)]
+    terminators = {leak.FIRST_SEED + 3, leak.FIRST_SEED + 60}
+    write_logs(
+        tmp_path,
+        blocks,
+        cause=lambda seed: "content_close" if seed in terminators else "eos",
+    )
+    with pytest.raises(RuntimeError, match="sidecar missing"):
+        leak.judge_worklist(tmp_path, blocks)
+    write_replies(tmp_path, blocks)
+    blocks[1]["leak"][0]["content_logprobs"] = [[-0.1, [[leak.THINK_CLOSE_ID, math.log(0.4)]]]]
+    late = max(row["seed"] for row in blocks[0]["leak"])
+    for row in blocks[0]["leak"]:
+        row["markers"] = int(row["seed"] in (leak.FIRST_SEED + 1, late))
+    work = leak.judge_worklist(tmp_path, blocks)
+    sets = Counter(tuple(item["sets"]) for item in work)
+    assert sets == {
+        ("terminator",): 4,
+        ("precursor",): 1,
+        ("eos_sample",): 39,
+        ("marker", "eos_sample"): 1,
+        ("marker",): 1,
+    }
+    eos = sorted(i["seed"] for i in work if i["arm"] == "decomp" and "eos_sample" in i["sets"])
+    assert eos[0] == leak.FIRST_SEED + 1 and len(eos) == leak.EOS_SAMPLE
+    assert leak.read_judgement(tmp_path, blocks) == (None, None)
+    digest = hashlib.sha256(json.dumps(work, sort_keys=True).encode()).hexdigest()
+    rows = judged_rows(work, {(i["arm"], i["seed"]): "COMPLETE" for i in work})
+    (tmp_path / "judged.json").write_text(json.dumps(dict(worklist_sha256=digest, rows=rows)))
+    codes, attestation = leak.read_judgement(tmp_path, blocks)
+    assert len(codes) == len(work)
+    judged_sha256 = json_sha(tmp_path / "judged.json")
+    assert attestation == dict(worklist_sha256=digest, judged_sha256=judged_sha256)
+    # A code must name the digest of the reply it judged.
+    unbound = [dict(rows[0], capture_sha256="0" * 64), *rows[1:]]
+    (tmp_path / "judged.json").write_text(json.dumps(dict(worklist_sha256=digest, rows=unbound)))
+    with pytest.raises(RuntimeError, match="another reply"):
+        leak.read_judgement(tmp_path, blocks)
+    # A replaced reply changes its digest, so the earlier judgement no longer applies.
+    (tmp_path / "judged.json").write_text(json.dumps(dict(worklist_sha256=digest, rows=rows)))
+    blocks[0]["leak"][0]["seed"], seed = -1, blocks[0]["leak"][0]["seed"]
+    write_replies(tmp_path, blocks[:1])
+    blocks[0]["leak"][0]["seed"] = seed
+    with pytest.raises(RuntimeError, match="does not cover the block"):
+        leak.read_judgement(tmp_path, blocks)
+    sidecar = json.loads(leak.completion_ids_path(tmp_path, 0).read_bytes())
+    sidecar["leak"][0]["seed"] = seed
+    sidecar["leak"][0]["token_ids"] = [9, 9]
+    leak.completion_ids_path(tmp_path, 0).write_text(json.dumps(sidecar))
+    with pytest.raises(RuntimeError):
+        leak.read_judgement(tmp_path, blocks)
+    write_replies(tmp_path, blocks[:1])
+    for broken in (rows[1:], [*rows[:-1], dict(rows[-1], code="MAYBE")]):
+        (tmp_path / "judged.json").write_text(json.dumps(dict(worklist_sha256=digest, rows=broken)))
+        with pytest.raises(leak.IncompleteJudgement):
+            leak.read_judgement(tmp_path, blocks)
+    (tmp_path / "judged.json").write_text(json.dumps(dict(worklist_sha256="0" * 64, rows=rows)))
+    with pytest.raises(RuntimeError):
+        leak.read_judgement(tmp_path, blocks)
+    write_logs(tmp_path, blocks, skip={leak.FIRST_SEED + 5})
+    with pytest.raises(RuntimeError):
+        leak.judge_worklist(tmp_path, blocks)
+    write_logs(tmp_path, blocks)
+    del blocks[2]["leak"][0]["markers"]
+    with pytest.raises(RuntimeError):
+        leak.judge_worklist(tmp_path, blocks)
+
+
+def test_join_is_one_to_one_and_lists_length_finishes(tmp_path):
+    blocks = [block(index) for index in range(4)]
+    blocks[3]["leak"][2]["finish"] = leak.FINISH_LENGTH
+    write_logs(tmp_path, blocks)
+    write_replies(tmp_path, blocks)
+    work = {(i["arm"], i["seed"]): i for i in leak.judge_worklist(tmp_path, blocks)}
+    assert work["decomp", blocks[3]["leak"][2]["seed"]]["sets"] == ["length"]
+    # A length record behind a stop row fails closed.
+    blocks[3]["leak"][2]["finish"] = 0
+    with pytest.raises(RuntimeError, match="wire finish"):
+        leak.judge_worklist(tmp_path, blocks)
+    # One record cannot back two sealed rows.
+    blocks = [block(index) for index in range(4)]
+    write_logs(tmp_path, blocks)
+    blocks[1]["leak"][0]["response_id"] = blocks[1]["leak"][1]["response_id"]
+    with pytest.raises(RuntimeError, match="duplicate sealed"):
+        leak.judge_worklist(tmp_path, blocks)
+    # A row joins only its own block's log.
+    blocks = [block(index) for index in range(4)]
+    blocks[1]["leak"][0]["response_id"] = "chatcmpl-elsewhere"
+    write_logs(tmp_path, blocks)
+    blocks[0]["leak"][0]["response_id"] = "chatcmpl-elsewhere"
+    blocks[1]["leak"][0]["response_id"] = "chatcmpl-decomp-moved"
+    with pytest.raises(RuntimeError, match="without a server stop cause"):
+        leak.judge_worklist(tmp_path, blocks)
+
+
+@pytest.mark.parametrize(
+    "content,count",
+    [
+        ("The commit count is 3.", 0),
+        ("Done.\n\nThe user wants a shorter draft. Let me refine it. Keep concise.", 3),
+        ("```\nthe user = load()\n```\nHere it is.", 0),
+        ("```\nunterminated the user", 0),
+        ("Wait\nActually, I think so. Good catch.", 3),
+    ],
+)
+def test_deliberation_markers(content, count):
+    assert leak.deliberation_markers(content) == count
+
+
+@pytest.mark.parametrize(
+    "content,finish,wellformed,reason",
+    [
+        ([5, 6], 0, None, None),
+        ([5, leak.DSML_ID, 6], 0, None, "dsml_in_content"),
+        ([5, leak.DSML_ID], 1, None, "cut_mid_call"),
+        ([5, 6], 1, None, None),
+        ([5, 6], 2, True, None),
+        ([5, 6], 2, False, "malformed_call"),
+        ([5, 6], 2, None, "malformed_call"),
+    ],
+)
+def test_broken_call(content, finish, wellformed, reason):
+    assert leak.broken_call(content, finish, wellformed) == reason
+
+
+def _chunk(delta, finish=None):
+    choice = {"index": 0, "delta": delta, "finish_reason": finish}
+    return b"data: " + json.dumps({"choices": [choice]}).encode()
+
+
+@pytest.mark.parametrize(
+    "arguments,expected",
+    [
+        ("{}", True),
+        ('{"a": 1}', True),
+        ("{", False),
+        ("[]", False),
+        ('{"n": NaN}', False),
+        ('{"n": Infinity}', False),
+        ('{"n": -Infinity}', False),
+    ],
+)
+def test_tap_checks_batches_and_ignores_the_finish_chunk(arguments, expected):
+    ids = leak.CompletionIds({})
+    call = {
+        "index": 0,
+        "id": "c",
+        "type": "function",
+        "function": {"name": "a", "arguments": arguments},
+    }
+    # The server's real sequence: the batch chunk, then the finish chunk with an empty delta.
+    lines = [_chunk({"tool_calls": [call]}), _chunk({}, "tool_calls"), b"data: [DONE]"]
+    assert list(ids.tap(lines)) == lines
+    assert ids.tool_calls_wellformed is expected
+
+
+def test_tap_without_tools_stays_unset():
+    ids = leak.CompletionIds({})
+    list(ids.tap([_chunk({"content": "x"}), _chunk({}, "stop")]))
+    assert ids.tool_calls_wellformed is None
 
 
 def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
@@ -142,10 +409,8 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
         if index == 2:
             inputs["settings"] = dict(placement="drifted", usable_bytes=[3, 5, 6])
         leak.write_seal(leak.seal_path(root, index), inputs)
-        if index != 2:  # An unavailable diagnostic does not affect completion or the gate.
-            leak.save_completion_ids(
-                root, index, binding_sha256, dict(leak=[], loop=[], warmup=None)
-            )
+        write_logs(root, [inputs])
+        write_replies(root, [inputs])  # The judged replies; without them no verdict is published.
 
     guard = SimpleNamespace(run=run, check=lambda: None)
     artifact.write_bytes(b"wrong pack!")
@@ -153,7 +418,9 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
         profile.leak_campaign(args, campaign / "attempt-1", guard, [4, 5])
     assert not visits and not root.exists()
     artifact.write_bytes(b"passed pack")
-    with pytest.raises(RuntimeError, match="interrupted"):
+    # A failed visit (here interrupted; equally a truncated capture) seals no block: capture
+    # coverage is incomplete, so the stage publishes no verdict.
+    with pytest.raises(profile.AwaitingJudgement, match="block 2 visit failed: interrupted"):
         profile.leak_campaign(args, campaign / "attempt-1", guard, [4, 5])
     assert not (root / "summary.json").exists()
     args.attempt = 2
@@ -172,17 +439,23 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="invalid sealed ABBA block"):
         profile.leak_campaign(args, campaign / "attempt-2", guard, [4, 5])
     first.write_bytes(original)
+    with pytest.raises(RuntimeError, match="awaiting_judgement"):
+        profile.leak_campaign(args, campaign / "attempt-2", guard, [4, 5])
+    assert not (campaign / "attempt-2/verdict").exists()
+    prefix = leak.read_prefix(root, json_sha(root / "inputs.json"))
+    work = leak.judge_worklist(root, prefix)
+    codes = judgement(prefix)
+    digest = hashlib.sha256(json.dumps(work, sort_keys=True).encode()).hexdigest()
+    rows = judged_rows(work, codes)
+    (root / "judged.json").write_text(json.dumps(dict(worklist_sha256=digest, rows=rows)))
     profile.leak_campaign(args, campaign / "attempt-2", guard, [4, 5])
     completion = json.loads((campaign / "attempt-2/verdict").read_bytes())
     assert completion["status"] == "PASS" and completion["incident_status"] == "pass"
     assert completion["numerics"]["path"] == "step3/verdict"
     for index, digest in enumerate(completion["completion_ids_sha256"]):
-        if index == 2:
-            assert digest is None
-        else:
-            path = root / f"block-{index + 1:02d}-completion-ids.json"
-            assert digest == hashlib.sha256(path.read_bytes()).hexdigest()
-            assert path.stat().st_mode & 0o777 == 0o600
+        path = root / f"block-{index + 1:02d}-completion-ids.json"
+        assert digest == hashlib.sha256(path.read_bytes()).hexdigest()
+        assert path.stat().st_mode & 0o777 == 0o600
     assert visits == [0, 1, 1, 2, 3]
     result = json.loads((root / "summary.json").read_bytes())
     assert result["status"] == "pass"

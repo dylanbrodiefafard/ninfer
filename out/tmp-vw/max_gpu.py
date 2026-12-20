@@ -652,9 +652,12 @@ def startup_output(stream, startup):
 
 
 @contextmanager
-def leak_server(profile, engram, tag):
+def leak_server(profile, engram, tag, request_log):
+    # The request_done log carries each response's stop cause (eos, content_close, ...), which
+    # selects the terminator-stopped rows for the private completeness judgement.
+    command = [*speed_command(profile, engram), "--request-log-jsonl", str(request_log)]
     with (
-        sp.Popen(speed_command(profile, engram), stdout=sp.PIPE, stderr=sp.STDOUT) as job,
+        sp.Popen(command, stdout=sp.PIPE, stderr=sp.STDOUT) as job,
         ThreadPoolExecutor(max_workers=1) as pool,
     ):
         startup = Future()
@@ -769,7 +772,11 @@ def leak_block(args):
         phase = 2
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", gpu.PORT))
-        with leak_server(arm, args.engram, f"leak-{index}") as log:
+        request_log = leak.request_log_path(args.leak_out, index)
+        if request_log.exists():
+            # A failed visit of this unsealed block left its log; none of its rows were sealed.
+            request_log.rename(request_log.with_name(f"{request_log.stem}.failed-{time.time_ns()}"))
+        with leak_server(arm, args.engram, f"leak-{index}", request_log) as log:
             settings = leak_settings(arm, log)
             leak.write_seal(receipt.with_suffix(".settings.json"), settings)
             previous = [row["settings"] for row in prefix if row["arm"] == arm]

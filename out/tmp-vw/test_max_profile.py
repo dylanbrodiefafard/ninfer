@@ -497,7 +497,17 @@ def seal_numerics(verdict):
 
 @pytest.mark.parametrize("step", [3, 5])
 @pytest.mark.parametrize(
-    "fault", [None, "file-fsync", "directory-fsync", "rename-eio", "rename-signal", "link"]
+    "fault",
+    [
+        None,
+        "file-fsync",
+        "directory-fsync",
+        "rename-eio",
+        "rename-signal",
+        "link",
+        "coverage",
+        "capture",
+    ],
 )
 def test_admission_requires_completed_verdict_publication(
     tmp_path, monkeypatch, request, step, fault
@@ -559,7 +569,21 @@ def test_admission_requires_completed_verdict_publication(
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()
         monkeypatch.setattr(max_leak, "read_prefix", lambda *_: [{} for _ in max_leak.BLOCKS])
-        monkeypatch.setattr(max_leak, "report", lambda _: {"status": "pass"})
+        monkeypatch.setattr(max_leak, "report", lambda *_: {"status": "pass"})
+        attestation = dict(worklist_sha256="e" * 64, judged_sha256="f" * 64)
+        monkeypatch.setattr(max_leak, "read_judgement", lambda *_: ({}, attestation))
+    if fault in ("coverage", "capture") and step != 5:
+        pytest.skip("capture and judgement coverage are 4b conditions")
+    if fault == "capture":
+        # A truncated capture fails its visit before the block is sealed.
+        monkeypatch.setattr(max_leak, "read_prefix", lambda *_: [])
+    if fault == "coverage":
+
+        def partial(*_):
+            raise max_leak.IncompleteJudgement("judgement coverage")
+
+        # A partial, stale or unbound judgement publishes nothing, as when no judgement exists.
+        monkeypatch.setattr(max_leak, "read_judgement", partial)
     cli.append(max_profile.C2_CAMPAIGN.removeprefix("max-"))
     monkeypatch.setattr(sys, "argv", cli)
     for key, value in dict(
@@ -574,6 +598,8 @@ def test_admission_requires_completed_verdict_publication(
     monkeypatch.setattr(max_profile.Supervisor, "locks", lambda *_: [])
 
     def run(_guard, command, *_args, **_kwargs):
+        if fault == "capture" and "--block" in command:
+            raise RuntimeError("private leak/loop block failed (phase=3, truncated_stream)")
         if command[0] == "numerics":
             max_leak.write_seal(work / "tested-inputs.json", tested)
 
@@ -648,6 +674,14 @@ def test_admission_requires_completed_verdict_publication(
             )
         ),
     )
+    if fault in ("coverage", "capture"):
+        reason = "does not cover the work list" if fault == "coverage" else "capture coverage"
+        with pytest.raises(max_profile.AwaitingJudgement, match=reason):
+            max_profile.main()
+        assert not verdict.exists() and not record.exists()
+        with pytest.raises(RuntimeError, match="needs completed step4-leak first"):
+            admit()
+        return
     if fault is None:
         assert max_profile.main() == 0
         assert verdict.samefile(record)
@@ -669,6 +703,26 @@ def test_admission_requires_completed_verdict_publication(
         admit()
 
 
+def test_live_required_quality_refuses_order_override(tmp_path, monkeypatch):
+    keep = tmp_path / "keep.json"
+    keep.touch()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "max_profile.py",
+            "4",
+            "--execute-reviewed",
+            "--keep",
+            str(keep),
+            "--allow-before-leak",
+            max_profile.C2_CAMPAIGN.removeprefix("max-"),
+        ],
+    )
+    with pytest.raises(SystemExit):
+        max_profile.main()
+
+
 def test_required_quality_needs_selected_completed_leak_attempt(tmp_path):
     args = Namespace(
         step=4,
@@ -685,7 +739,11 @@ def test_required_quality_needs_selected_completed_leak_attempt(tmp_path):
     first = tmp_path / "step4-leak/verdict"
     first.parent.mkdir()
     complete = dict(
-        status="PASS", incident_status="pass", numerics=reference, binding_sha256="d" * 64
+        status="PASS",
+        incident_status="pass",
+        numerics=reference,
+        binding_sha256="d" * 64,
+        judgement=dict(worklist_sha256="e" * 64, judged_sha256="f" * 64),
     )
     publish(first, complete)
     with pytest.raises(RuntimeError, match="completed step4-leak-attempt-2 first"):
@@ -702,10 +760,24 @@ def test_required_quality_needs_selected_completed_leak_attempt(tmp_path):
     publish(selected, dict(complete, numerics=dict(reference, sha256="old")))
     with pytest.raises(RuntimeError, match="different step 3 receipt"):
         max_profile.require_leak_completion(work, args)
-    for receipt in (complete, dict(complete, status="FAIL", incident_status="inconclusive")):
+    selected.unlink()
+    publish(selected, complete)
+    assert max_profile.require_leak_completion(work, args) == complete["binding_sha256"]
+    # A PASS without the judged gate's attestation (the unjudged launcher's shape) never admits.
+    legacy = {k: v for k, v in complete.items() if k != "judgement"}
+    for receipt in (legacy, dict(complete, judgement=dict(worklist_sha256="e" * 64))):
         selected.unlink()
         publish(selected, receipt)
-        assert max_profile.require_leak_completion(work, args) == complete["binding_sha256"]
+        with pytest.raises(RuntimeError, match="no judgement attestation"):
+            max_profile.require_leak_completion(work, args)
+    for receipt in (
+        dict(complete, status="FAIL", incident_status="inconclusive"),
+        dict(complete, status="FAIL", incident_status="fail"),
+    ):
+        selected.unlink()
+        publish(selected, receipt)
+        with pytest.raises(RuntimeError, match="4b did not pass"):
+            max_profile.require_leak_completion(work, args)
 
 
 @pytest.mark.parametrize(
@@ -749,7 +821,11 @@ def test_required_quality_seals_only_the_tested_inputs(tmp_path, monkeypatch, ch
     publish(
         step4b,
         dict(
-            status="PASS", incident_status="pass", numerics=numerics, binding_sha256=binding_sha256
+            status="PASS",
+            incident_status="pass",
+            numerics=numerics,
+            binding_sha256=binding_sha256,
+            judgement=dict(worklist_sha256="e" * 64, judged_sha256="f" * 64),
         ),
     )
     hashes, workers = [], []

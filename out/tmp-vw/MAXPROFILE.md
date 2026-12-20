@@ -67,12 +67,14 @@ Run serially and check the required verdicts. Both 4b and 4a require the publish
 selected step 3 receipt. The launchers flush `verdict.record` and its directory entry before
 linking it to `verdict`. Admission requires both names to identify the same file and refuses
 while publication is in progress. An interrupted or failed publication cannot authorize the
-next stage; a fully published 4b incident FAIL still completes the screen but blocks release.
-Use `--leak-attempt N` to select a later 4b attempt (default 1) or
-`--allow-before-leak` to explicitly override order. Even with that override, 4a verifies the
-step 3 superset SHA-256, server SHA-256 and image ID. It hashes the superset once, checks the
-snapshot in both reference workers, and seals PASS against the step 3 receipt and, unless order
-was overridden, the selected 4b binding. Release requires both 4a and 4b to pass against the same
+next stage. 4b publishes a verdict only once its private judgement covers the current work list
+(no, partial, stale or unbound judgement leaves no verdict file), and required 4a admits only a
+4b PASS whose verdict attests that judgement (work-list and judged-file SHA-256); a 4b FAIL
+blocks 4a and release. Use `--leak-attempt N` to select a later 4b attempt (default 1). A live
+required 4a cannot override this order; `--allow-before-leak` is accepted only with `--dry-run`.
+4a verifies the step 3 superset SHA-256, server SHA-256 and image ID. It hashes the superset
+once, checks the snapshot in both reference workers, and seals PASS against the step 3 receipt
+and the selected 4b binding. Release requires both 4a and 4b to pass against the same
 step 3 receipt. Book the local
 5090/Hot/Cold set exclusively for GPU stages;
 GPU workers acquire `/tmp/ninfer-gpu-queue.lock` first, then
