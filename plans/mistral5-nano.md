@@ -1180,3 +1180,34 @@ plateau with the same instrument and records the result where the other models' 
   quality to decide whether the selected subset recovers a material gain. Measure the added
   artifact bytes, pinned RAM, VRAM, prefill latency and decode throughput on the RTX 5090
   before adopting a mixed-precision bank.
+
+### 11.1 Precision audit (2026-12-20)
+
+`tools/reference/mistral5_nano/expert_audit.py` audits every stored routed-expert matrix (28 x
+512 records plus the MTP layer's 512, up `w1` and down `w2`) from its MXFP4 codes on the CPU in
+2.5 minutes, and ranks the results against the routing counts of the S2 panels (4.44M lookups
+over four panels). Its statistics equal the exact `decode_mxfp4` values field for field on a
+sampled expert. Output: `/srv/bulk/ai-models/mistral5/s11/expert-audit.json`.
+
+- **No source to recover precision from.** The checkpoint ships the routed experts in MXFP4
+  only, and the model card describes an MXFP4 release of a model trained at MXFP8. Widening the
+  stored values preserves them exactly, so the "test the smallest useful subset" step has no
+  genuine higher-precision weights until Mistral publishes them. This is the S11 limit, and the
+  decision whether to pursue S11 without them is the user's.
+- **The stored format is uniform across experts.** Every block uses at least code magnitude 4
+  (no block uses half the range or less), consistent with OCP floor scaling. 56% (`w1`) and 59%
+  (`w2`) of blocks reach code 6, the only blocks that could have clipped, within 36-63% for every
+  matrix. Zero codes are 9-10% of `w1` everywhere; `w2` is 10% in most experts, up to 81% in a
+  few early-layer experts (ordinals 0-1) whose norms are ordinary, which concentrates their down
+  projection on few intermediate units. 6,690 records have at least one all-zero `w1` block
+  (32 input channels of a row, exponent about -60).
+- **Precision statistics do not track routing.** Per-layer Spearman correlation between routing
+  frequency and each statistic averages between -0.15 (Frobenius norm) and +0.13; no layer
+  exceeds |0.62|. Frobenius outliers (|z| > 4 within a layer, 140 matrices) are rarely or never
+  routed: the low ones are experts the panels never route (486 of 14,336 records), the high ones
+  have under 0.06% of their layer's lookups. The hottest experts take up to 30x the uniform share
+  (ordinal 25 expert 189, ordinal 21 expert 118) with ordinary statistics.
+
+So the format offers no static signature of a super expert. Candidates must come from the
+quality-sensitivity ablation of the first step (teacher-forced, GPU), and acting on them needs
+higher-precision weights that do not exist yet.

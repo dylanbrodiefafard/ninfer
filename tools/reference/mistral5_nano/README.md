@@ -99,3 +99,13 @@ python3.11 -m tools.reference.mistral5_nano.format_study --checkpoint $MODEL \
 ```
 
 The S2 results are recorded in the plan's Section 9.2.
+
+Precision audit of the routed experts for S11 (plan Section 11): block exponent range, saturated
+and narrow block shares, zero codes, largest magnitude and Frobenius norm of every expert matrix,
+ranked against the S2 panels' routing frequency. It reads the stored MXFP4 codes on the CPU
+(about half an hour) and needs no GPU:
+
+```bash
+python3.11 -m tools.reference.mistral5_nano.expert_audit --checkpoint $MODEL \
+  --routes $S2/oracle-a-routes.pt --out $S11/expert-audit.json
+```
