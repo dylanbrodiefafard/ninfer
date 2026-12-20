@@ -448,6 +448,27 @@ multi-context harness and the attribution tooling.
   performance choice, not a fix.
 - Not run under the forced plan: B = 8, B = 12 and verify rollback (attributed, not proven).
 
+**All-layer massive-activation screen (`DIAG-C3-MASSIVE.md`, 2026-12-19 evening).**
+- **Secondary sinks:** massive activations are not only at BOS. In thinking-mode prompts the
+  reasoning-effort prefix carries two of them: the first comma (350–560× the layer median) and
+  " Eff" (140–720×). The first " a" of the user turn and a DSML marker reach 300–3,200× from
+  L21.
+- **c2 loses all four** from L21–27 onward (error 0.98–1.00).
+- **Mechanism:** each sink builds up in steps on channel 2455. First come precursor experts that
+  c2 lacks or holds only at IQ (16:3, 18:147, 19:130/370, 26:305/27:305); then the native super
+  experts fire.
+- **Fix:** SET_A, 38 native records, about 602 MB net (25 pruned in c2, 13 IQ promotions).
+  - BOS: 0.209 → 0.045, gate passes.
+  - First comma: restored to 243–395× (full 346–558×).
+  - " Eff": partially restored, 36–152×.
+  - SET_B, 15 records and about 254 MB, fixes BOS but little else.
+- **Not fixable by protection:** the " a" and DSML sinks are lost through routing drift (close
+  routing decisions tip), not through a missing expert.
+- Non-routed components are not a source. cal1 lacks all 25 pruned additions plus 21:320.
+- Hypothesis status: synthetic positions only, and the link to the leak is unproven.
+- **Next:** the decision-metric add-back compares W0 alone, + SET_B and + SET_A. If SET_A wins,
+  candidate 3b = W0 + SET_A (35 new records beyond W0) by record swap, with no full re-pack.
+
 **Sunday order:**
 1. W0 step 3 → 4b → 4a, with 4b's tool-call rule re-gated against the hosted full-model rate
    (needs user approval).
