@@ -50,7 +50,9 @@ using gated_delta_net::store_qk_lane;
 static_assert(gated_delta_net::kStateDim == kGdpKeyDim);
 static_assert(kGdpValueDim % kBlockDv == 0);
 
-constexpr std::int32_t kPrefillMinTokens  = 16;
+constexpr std::int32_t kPrefillMinTokens = 16;
+// Tokens of operand loads the prefill schedule keeps in flight (see its kernel).
+constexpr int kPrefillLookahead           = 4;
 constexpr int kStateTiles                 = kGdpValueDim / kBlockDv;
 constexpr std::int64_t kHeadStateElements = std::int64_t{kGdpKeyDim} * kGdpValueDim;
 
@@ -240,6 +242,42 @@ __global__ void gated_delta_product_convolution_fold_kernel(ConvolutionFold fold
     window[2 * C + channel] = s2;
 }
 
+// The prefill schedule's per-token operands as one lane loads them: its key vectors of each
+// update and its query vectors (raw BF16), its value element of each update (lanes past the
+// group's rows hold 0), the update strengths and the log-decay.
+template <int kVectors>
+struct PrefillLoads {
+    Bf16x4Pack key[kGdpUpdates][kVectors];
+    Bf16x4Pack query[kVectors];
+    __nv_bfloat16 value[kGdpUpdates];
+    float beta[kGdpUpdates];
+    float log_decay;
+};
+
+// The same operands ready for the recurrence: normalized key and query vectors, the value
+// elements, the update strengths and the decay exp(g).
+template <int kVectors>
+struct PrefillOperands {
+    float key[kGdpUpdates][kVectors][kQkPerLane];
+    float query[kVectors][kQkPerLane];
+    float value[kGdpUpdates];
+    float beta[kGdpUpdates];
+    float alpha;
+};
+
+// Grid (H, 1, 64 / kDvPerWarp), one warp per CTA: CTA (h, z) owns value rows [4z, 4z + 4) of
+// head h. Each half warp (group) owns two of those rows; within a group, lane l holds key columns
+// [4l, 4l + 4) and [64 + 4l, 64 + 4l + 4) of both rows in registers, so every dot product is
+// eight FP32 FMAs and a 16-lane butterfly. No shared memory and no CTA barrier.
+//
+// The recurrence is latency bound: one token's three updates and readout form a dependent chain
+// of reductions, shorter than a global load's latency. A register ring of kPrefillLookahead
+// tokens' loads keeps token t + kPrefillLookahead's loads in flight while token t runs, and token
+// t + 1's operands are normalized right after token t's readout, so neither the loads nor the
+// normalization sit on the chain. The ring is indexed by token modulo the lookahead inside a
+// fully unrolled loop, so every slot is a register. Every value is computed by the same
+// expressions in the same order whatever the pipelining, so outputs and states are bit-identical
+// to an unpipelined evaluation.
 __global__ void __launch_bounds__(kWarpSize, 2)
     gated_delta_product_prefill_kernel(Operands op, SingleState access) {
     constexpr int kGroup    = kWarpSize / 2;
@@ -265,15 +303,39 @@ __global__ void __launch_bounds__(kWarpSize, 2)
                          key_offset(vec));
         }
     }
-    const auto normalize = [&](const __nv_bfloat16* source, Vector& normalized) {
+    const auto load = [&](std::int32_t token) {
+        const std::int64_t head_row = static_cast<std::int64_t>(token) * op.heads + head;
+        PrefillLoads<kVectors> loads;
+#pragma unroll
+        for (int step = 0; step < kGdpUpdates; ++step) {
+            const auto update = head_row * kGdpUpdates + step;
+#pragma unroll
+            for (int vec = 0; vec < kVectors; ++vec) {
+                loads.key[step][vec] =
+                    load_vec<Bf16x4Pack>(op.k + update * kGdpKeyDim + key_offset(vec));
+            }
+            loads.value[step] = lane < kRows ? op.v[update * kGdpValueDim + first_value + lane]
+                                             : __float2bfloat16(0.0f);
+            loads.beta[step]  = op.beta[update];
+        }
+#pragma unroll
+        for (int vec = 0; vec < kVectors; ++vec) {
+            loads.query[vec] = load_vec<Bf16x4Pack>(op.q + head_row * kGdpKeyDim + key_offset(vec));
+        }
+        loads.log_decay = op.g[head_row];
+        return loads;
+    };
+    const auto normalize = [](const Bf16x4Pack(&source)[kVectors], Vector& normalized) {
         float norm = 0.0f;
 #pragma unroll
         for (int vec = 0; vec < kVectors; ++vec) {
-            const auto raw = load_raw_qk_lane(source, key_offset(vec));
+            const float2 lo             = bf16x2_to_float2(source[vec].pair[0]);
+            const float2 hi             = bf16x2_to_float2(source[vec].pair[1]);
+            const float raw[kQkPerLane] = {lo.x, lo.y, hi.x, hi.y};
 #pragma unroll
             for (int c = 0; c < kQkPerLane; ++c) {
-                normalized[vec][c] = raw.value[c];
-                norm += raw.value[c] * raw.value[c];
+                normalized[vec][c] = raw[c];
+                norm += raw[c] * raw[c];
             }
         }
         const float inv_norm = rsqrtf(warp_sum<kGroup>(norm) + gated_delta_net::kQkL2NormEps);
@@ -282,6 +344,18 @@ __global__ void __launch_bounds__(kWarpSize, 2)
 #pragma unroll
             for (int c = 0; c < kQkPerLane; ++c) { normalized[vec][c] *= inv_norm; }
         }
+    };
+    const auto prepare = [&](const PrefillLoads<kVectors>& loads) {
+        PrefillOperands<kVectors> operands;
+#pragma unroll
+        for (int step = 0; step < kGdpUpdates; ++step) {
+            normalize(loads.key[step], operands.key[step]);
+            operands.value[step] = __bfloat162float(loads.value[step]);
+            operands.beta[step]  = loads.beta[step];
+        }
+        normalize(loads.query, operands.query);
+        operands.alpha = expf(loads.log_decay);
+        return operands;
     };
     const auto dot = [](const Vector& left, const Vector& right) {
         float partial = 0.0f;
@@ -292,41 +366,62 @@ __global__ void __launch_bounds__(kWarpSize, 2)
         }
         return warp_sum<kGroup>(partial);
     };
-    for (std::int32_t token = 0; token < op.width; ++token) {
+    // Slot j holds the loads of the next token congruent to j modulo the lookahead. Loads past the
+    // last token reread it rather than branching; they go unused.
+    const std::int32_t last_token = op.width - 1;
+    const auto clamped            = [last_token](std::int32_t token) {
+        return token < last_token ? token : last_token;
+    };
+    PrefillLoads<kVectors> ring[kPrefillLookahead];
+#pragma unroll
+    for (int slot = 0; slot < kPrefillLookahead; ++slot) { ring[slot] = load(clamped(slot)); }
+    PrefillOperands<kVectors> current = prepare(ring[0]);
+    ring[0]                           = load(clamped(kPrefillLookahead));
+    // Token `token` (congruent to `slot` modulo the lookahead): its updates and readout, then
+    // token + 1's operands from the ring and token + 1 + lookahead's loads into the freed slot.
+    const auto advance = [&](std::int32_t token, int slot) {
         const std::int64_t head_row = static_cast<std::int64_t>(token) * op.heads + head;
 #pragma unroll
         for (int step = 0; step < kGdpUpdates; ++step) {
-            const auto update = head_row * kGdpUpdates + step;
-            const float alpha = step == 0 ? expf(op.g[head_row]) : 1.0f;
-            const float beta  = op.beta[update];
-            const float v_local =
-                lane < kRows ? __bfloat162float(op.v[update * kGdpValueDim + first_value + lane])
-                             : 0.0f;
-            Vector key;
-            normalize(op.k + update * kGdpKeyDim, key);
+            const float alpha = step == 0 ? current.alpha : 1.0f;
+            const float beta  = current.beta[step];
 #pragma unroll
             for (int row = 0; row < kRows; ++row) {
-                const float v     = __shfl_sync(kFullWarpMask, v_local, row, kGroup);
-                const float delta = beta * (v - alpha * dot(state[row], key));
+                const float v     = __shfl_sync(kFullWarpMask, current.value[step], row, kGroup);
+                const float delta = beta * (v - alpha * dot(state[row], current.key[step]));
 #pragma unroll
                 for (int vec = 0; vec < kVectors; ++vec) {
 #pragma unroll
                     for (int c = 0; c < kQkPerLane; ++c) {
-                        state[row][vec][c] = alpha * state[row][vec][c] + delta * key[vec][c];
+                        state[row][vec][c] =
+                            alpha * state[row][vec][c] + delta * current.key[step][vec][c];
                     }
                 }
             }
         }
-        Vector query;
-        normalize(op.q + head_row * kGdpKeyDim, query);
 #pragma unroll
         for (int row = 0; row < kRows; ++row) {
-            const float value = dot(state[row], query);
+            const float value = dot(state[row], current.query);
             if (lane == row) {
                 op.out[head_row * kGdpValueDim + first_value + row] =
                     __float2bfloat16(value * op.scale);
             }
         }
+        const int next = (slot + 1) % kPrefillLookahead; // a constant once unrolled
+        current        = prepare(ring[next]);
+        ring[next]     = load(clamped(token + 1 + kPrefillLookahead));
+    };
+    // Whole groups of lookahead tokens run as one branch-free body, so the scheduler can overlap
+    // a token's normalization and readout with its neighbours' chains; the remainder follows.
+    std::int32_t base = 0;
+    for (; base + kPrefillLookahead <= op.width; base += kPrefillLookahead) {
+#pragma unroll
+        for (int slot = 0; slot < kPrefillLookahead; ++slot) { advance(base + slot, slot); }
+    }
+#pragma unroll
+    for (int slot = 0; slot < kPrefillLookahead; ++slot) {
+        if (base + slot >= op.width) { break; } // uniform across the warp
+        advance(base + slot, slot);
     }
 #pragma unroll
     for (int row = 0; row < kRows; ++row) {

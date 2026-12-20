@@ -443,8 +443,8 @@ Graphs are not supported. First greedy output matches llama.cpp token for token.
 On an RTX 5090 with every routed expert held in VRAM or pinned host memory (2026-12-20, p-less
 sampling, 4,096 generated tokens at 16K context), one request decodes at about 160 tokens per
 second without drafting and 228 with adaptive MTP; four reach about 480 and 580 in total, and
-twelve about 970 and 760. A 32K-token prompt prefills in about 3.8 s (4.7 s at
-`--prefill-chunk 4096`), and a 128K-token prompt in 17.5 s.
+twelve about 970 and 760. A 32K-token prompt prefills in about 3.2 s, and a 128K-token
+prompt in 15.5 s.
 
 ## Qwen3.8-Flash-Next
 

@@ -25,7 +25,7 @@ tiers and live suspension. S7 (2026-12-19): the MTP drafter runs through the Eng
 adaptive K0-3, and drafts what the harness drafts (Section 9.7). S8 (in progress): C1 greedy decode
 211 tok/s with adaptive MTP and the NVFP4 draft head, 151 without drafting; long prefill with 128
 staging spares, a compiled placement prior, sub-chunked 16,384-token chunks and the MXFP8 A8
-projection route takes 32K tokens in 3.8 s and 128K in 17.5 s (Section 9.8, 2026-12-20); MTP verification replays its GDP records at settlement instead of writing state snapshots (Section 9.7). S9: native
+projection route and a pipelined GDP prefill schedule take 32K tokens in 3.2 s and 128K in 15.5 s (Section 9.8, 2026-12-20); MTP verification replays its GDP records at settlement instead of writing state snapshots (Section 9.7). S9: native
 prompt rendering, JSON responses and tool calls are done (Section 7). KV-extent lending is done
 (Section 6.2, 2026-12-19): idle KV pages hold expert copies, so a 1M-token pool no longer slows
 C1 decode. S12 (2026-12-19): forced tool choice for every target and single-call requests
@@ -817,7 +817,7 @@ formats every linear needs, then the expert, routing and residual Ops, then spar
 |---|---|
 | `gated_delta_product` (in-place, distinct-state) and `gated_delta_product_snapshot` (B <= 12, W <= 16) | done: sequential route, sharing GDN's register-tile transition; FP64 oracle at H 24, T 1 to 300, partitions, B 1 to 12 snapshots and own-slot writes; worst output 75% and state 8% of their criteria; sanitizers clean |
 | `gated_delta_product_batch`, `gated_delta_product_fold` and `causal_conv1d_silu_batch_split` (verification by replay records) | done (2026-12-20): the batch forms are the snapshot forms without publication; the fold replays each row's accepted columns of the recorded keys, values, decays and betas through the same transition code and appends the recorded convolution inputs to the window, for every GDP layer in one launch. FP64 oracle for outputs and folded states, bit equality with the snapshot forms' outputs and with their state after the same column, exact windows, rows accepting 0 to W columns at B 1 to 12 and W 1 to 16; two fold mutations each caught; memcheck, racecheck and synccheck clean |
-| GDP chunked prefill route | open: the FP32 sequential prefill schedule now uses 16-lane reductions at T ≥ 16 (Section 9.8). A chunked route over the interleaved 3T sequence with dv 64 stripes still needs to meet the state criterion |
+| GDP chunked prefill route | open: the FP32 sequential prefill schedule uses 16-lane reductions at T ≥ 16 and a four-token load ring (Section 9.8). A chunked route over the interleaved 3T sequence with dv 64 stripes still needs to meet the state criterion |
 | `FP8_E4M3FN_G32_UE8M0` format and its A16 Linear routes | done: the eight plain projections at every T (small-T MMA through T 96, A16 GEMM beyond), the FP8 small-T and GEMM kernels taking a row or group scale policy; FP64 oracle over the exact decode at every tile tier and GEMM boundary, a fixture whose scales differ per row and group (three scale-misapplication mutations each caught); FP8 row-scaled tests unchanged; sanitizers clean |
 | MXFP8 A8 prefill route | done (2026-12-20): `LinearPolicy::AllowA8` takes A8 from T=192 on every problem but the 1632-row GDP z\|a\|b: a per-32 MXFP8 activation quantizer (the DSA codec's exponent rule, now shared in `ops/common/ue8m0.cuh`) and a GEMM on `kind::mxf8f6f4.block_scale.scale_vec::1X` (`mxfp8_a8_mma.cuh`, the FP8 A8 kernel's 128x128x128 cp.async tiling with each row's four scale bytes per K tile staged as one word, no epilogue rescale). Canonical FP64 oracle with the repository's A8 criterion and exact-codec attribution with the A16 criterion at T 192 to 4096 on all ten A8 problems, over activations whose 32-column groups carry unrelated power-of-two magnitudes; a wrong scale row and a wrong scale byte are each caught; memcheck, racecheck, synccheck and initcheck clean. T 4096, cold L2, quantization included: GDP q\|k\|v 2.50 -> 0.84 ms (509 TFLOP/s), dense up 1.83 -> 0.64 ms, dense down 1.91 -> 0.87 ms, shared up 0.64 -> 0.25 ms, the 768-, 1536- and 512-row problems 2.0-2.5x |
 | MXFP4 expert codec, non-GLU clamped-ReLU² profile, Nano MoE geometry | done in `moe_experts` (A16 and A8, deferral, graphs): record codec `Mxfp4G32`, activation `ClampedRelu2`, no shared expert, registered as `kNanoMoe`; FP64 oracle at T 1 to 16384 over three UE8M0 scale ranges and pre-activations reaching the tanh clamp, worst A16 0.64 and A8 0.44 of their criteria; three codec/activation mutations each caught; sanitizers clean. The expert-cache Ops stay Flash-Next/Qwen4 until S4 |
@@ -1259,6 +1259,23 @@ profile is slower again (4.82 s at 4,096-token chunks, 3.82 s at 16,384) for 0.1
 workspace, so prefill keeps the A16 expert route; the expert time is host reads, not MMA rate.
 Doubling the staging spares to 256 changes nothing at 16,384-token chunks (32K 3.79 s, 128K
 17.53 s), so 128 spares stay.
+
+**Pipelined GDP prefill (2026-12-20).** Nsight Compute put 41% of the sequential prefill
+schedule's warp cycles on long-scoreboard stalls: each token's chain of reductions waited for its
+own operand loads, and its key normalizations sat on the chain. The schedule now keeps four tokens'
+loads in flight in a register ring and normalizes token t + 1's keys and query right after token
+t's readout, with whole groups of four tokens as one branch-free body (187 registers, no local
+memory; six tokens gained nothing at 252 registers). Every value comes from the same expressions in
+the same order, so the result is bit-identical: the teacher-forced hidden states over the
+32,379-token prompt at 16,384- and 4,093-token chunks equal the previous build's byte for byte,
+and the 128K needle's greedy continuation is unchanged. The GDP kernel fell from 1,051 to 499 ms of
+the 32K prefill, the prompt from 3.76 to 3.21 s, and the 128K prompt from 17.61 to 15.46 s
+(`$M/s8/nsys/prefill32k-gdp4.nsys-rep`). What remains in the kernel is the dependent FMA and
+shuffle chain, whose order the bit-identical criterion fixes. The routed experts are now half of
+the prefill (1.60 s, unchanged): with 10 routes per token a chunk gives each expert about 80 routes
+per 4,096-token sub-chunk, so a record left in host memory is read in each sub-chunk call, and
+reading it once per chunk would need either sub-chunk-wide expert workspace (about 1 GiB more at
+16,384 tokens) or a fused expert MLP that keeps its intermediate on chip.
 The next prefill levers are a chunked GDP route with an FP32-exact state update (Section 9.3) and
 fewer host-record reads per prefill step.
 
