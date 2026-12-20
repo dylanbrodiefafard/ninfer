@@ -770,6 +770,19 @@ void check_device(const DeviceContext& device, const Input& in,
     }
 }
 
+void check_mixed(const DeviceContext& device) {
+    Input narrow(ops::kIqPairRouteMaxTokens, Routes::Both, Copy::ToPrimary);
+    const auto router = rank_fixture(narrow, 320);
+    const std::array ranked{expected_packet(narrow, 0), expected_packet(narrow, 1)};
+    check_device(device, narrow, ranked, Publish::RankedPair, Fault::None, &router,
+                 Pricing::Record);
+    Input wide(49, Routes::Mixed, Copy::ToPrimary);
+    const std::array packets{expected_packet(wide, 0), expected_packet(wide, 1)};
+    for (const auto path : {Publish::Pair, Publish::Separate}) {
+        check_device(device, wide, packets, path, Fault::None, nullptr, Pricing::Record);
+    }
+}
+
 void run(bool cpu) {
     struct Case {
         int tokens;
@@ -844,33 +857,29 @@ void run(bool cpu) {
                 }
             }
         }
-        if (device != nullptr) {
-            Input narrow(ops::kIqPairRouteMaxTokens, Routes::Both, Copy::ToPrimary);
-            const auto router = rank_fixture(narrow, 320);
-            const std::array ranked{expected_packet(narrow, 0), expected_packet(narrow, 1)};
-            check_device(*device, narrow, ranked, Publish::RankedPair, Fault::None, &router,
-                         Pricing::Record);
-            Input wide(49, Routes::Mixed, Copy::ToPrimary);
-            const std::array packets{expected_packet(wide, 0), expected_packet(wide, 1)};
-            for (const auto path : {Publish::Pair, Publish::Separate}) {
-                check_device(*device, wide, packets, path, Fault::None, nullptr, Pricing::Record);
-            }
-        }
     };
     if (cpu) {
         check(nullptr);
     } else {
         const DeviceContext device;
         check(&device);
+        check_mixed(device);
     }
 }
 } // namespace
 
 int main(int argc, char** argv) {
     try {
-        const bool cpu = argc == 2 && std::string_view(argv[1]) == "--cpu";
-        require(cpu || argc == 1, "usage: ninfer_iq_pair_mailbox_test [--cpu]");
-        run(cpu);
+        const bool cpu       = argc == 2 && std::string_view(argv[1]) == "--cpu";
+        const bool sanitizer = argc == 2 && std::string_view(argv[1]) == "--sanitizer";
+        require(argc == 1 || cpu || sanitizer,
+                "usage: ninfer_iq_pair_mailbox_test [--cpu | --sanitizer]");
+        if (sanitizer) {
+            const DeviceContext device;
+            check_mixed(device);
+        } else {
+            run(cpu);
+        }
         std::printf("OK iq_pair_mailbox (%s)\n", cpu ? "CPU" : "CUDA");
         return 0;
     } catch (const std::exception& error) {

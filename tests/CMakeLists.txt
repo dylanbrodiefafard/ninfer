@@ -786,6 +786,7 @@ ninfer_add_op_test(ninfer_iq_pair_round_partition_test
 add_test(NAME ninfer_iq_pair_round_partition_cpu_test
   COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_iq_pair_round_partition_test> --cpu)
 set_tests_properties(ninfer_iq_pair_round_partition_cpu_test PROPERTIES LABELS cpu)
+ninfer_add_sanitizer_cases(ninfer_iq_pair_round_partition_test)
 # About sixty small launches of every partition, prefill-route and route-count kernel: the sweep
 # joins the sanitizer and racecheck sets unchanged. The lane decode test's kernel is a test harness
 # around device functions that iq_clamped_experts' sanitizer cases run in production kernels.
@@ -1013,6 +1014,7 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   add_test(NAME ninfer_iq_pair_mailbox_cpu_test
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_iq_pair_mailbox_test> --cpu)
   set_tests_properties(ninfer_iq_pair_mailbox_cpu_test PROPERTIES LABELS cpu)
+  ninfer_add_sanitizer_cases(ninfer_iq_pair_mailbox_test)
 
   ninfer_add_test(ninfer_expert_helper_custom_banks_test
     SOURCES test_expert_helper_custom_banks.cpp

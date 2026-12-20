@@ -273,7 +273,42 @@ Partition run_device(std::span<const Column> routes, const Eligibility& eligibil
     return result;
 }
 
-void check(bool cpu) {
+template <class Run>
+void check_mixed(const Run& run) {
+    // These two same-column mirrors share their wire rank. Moving both removes Cold's
+    // last packet. Increasing one distinct read at Hot makes the shorter prefix win.
+    std::array<std::uint32_t, 3 * kExperts> reads{};
+    reads[3 * 1 + 1] = 2'000'000'000U;
+    reads[3 * 2 + 1] = 1;
+    reads[3 * 1 + 2] = 3'000'000'000U;
+    reads[3 * 2 + 2] = 2'000'000'000U;
+    const ops::IqPairRoundCost mixed{
+        .primary         = {0, 1, 0},
+        .hot             = {0, 1, 0},
+        .cold            = {0, 1, 1'000'000},
+        .mixed_record_ns = reads.data(),
+        .launch_ns       = {0, 2000, 3000},
+    };
+    Copies copies{};
+    copies.peer[1] = copies.peer[2] = true;
+    const std::array<Column, 1> mixed_column{{{2, 1, 1, 2, 0, 0}}};
+    const Owners cold_only{0, 2, 2};
+    auto wanted = cold_only;
+    wanted[1] = wanted[2] = 1;
+    require(run(mixed_column, cold_only, copies, mixed) == wanted,
+            "mixed prefix must remove the last occupied column when both records pay");
+    reads[3 * 2 + 1] = 3'000'000'000U;
+    wanted[2]        = 2;
+    require(run(mixed_column, cold_only, copies, mixed) == wanted,
+            "distinct record sizes must change the winner without overflowing U32");
+
+    std::array<Column, ops::kIqPartitionMaxTokens> wide{};
+    wide.fill(mixed_column.front());
+    require(run(wide, cold_only, copies, mixed) == wanted,
+            "mixed wide prefix must preserve the winner across duplicate columns");
+}
+
+void check(bool cpu, bool sanitizer) {
     std::mt19937 rng(412);
     std::array<std::array<bool, 3>, 3> coverage{};
     bool kept_durable = false;
@@ -296,6 +331,8 @@ void check(bool cpu) {
         kept_durable |= !moved;
         return expected;
     };
+    check_mixed(run);
+    if (sanitizer) { return; }
     // Identical helper costs: either direction can remove one packet column. A second
     // H1->H2 move leaves the same score, so the one-record H1->H2 prefix must win.
     constexpr ops::IqPairRoundCost::Side equal_helper{1000, 600, 200};
@@ -383,32 +420,6 @@ void check(bool cpu) {
     require(run(wide, Owners{}, copies, tie_cost) == wanted,
             "equal wire deltas must prefer 255 over 319 without truncating either ID");
 
-    // These two same-column mirrors share their wire rank. Moving both removes Cold's
-    // last packet. Increasing one distinct read at Hot makes the shorter prefix win.
-    std::array<std::uint32_t, 3 * kExperts> reads{};
-    reads[3 * 1 + 1] = 2'000'000'000U;
-    reads[3 * 2 + 1] = 1;
-    reads[3 * 1 + 2] = 3'000'000'000U;
-    reads[3 * 2 + 2] = 2'000'000'000U;
-    const ops::IqPairRoundCost mixed{
-        .primary         = {0, 1, 0},
-        .hot             = {0, 1, 0},
-        .cold            = {0, 1, 1'000'000},
-        .mixed_record_ns = reads.data(),
-        .launch_ns       = {0, 2000, 3000},
-    };
-    copies         = {};
-    copies.peer[1] = copies.peer[2] = true;
-    const std::array<Column, 1> mixed_column{{{2, 1, 1, 2, 0, 0}}};
-    wanted    = cold_only;
-    wanted[1] = wanted[2] = 1;
-    require(run(mixed_column, cold_only, copies, mixed) == wanted,
-            "mixed prefix must remove the last occupied column when both records pay");
-    reads[3 * 2 + 1] = 3'000'000'000U;
-    wanted[2]        = 2;
-    require(run(mixed_column, cold_only, copies, mixed) == wanted,
-            "distinct record sizes must change the winner without overflowing U32");
-
     for (const int width : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 47, 48, 96, 128}) {
         std::vector<Column> routes(static_cast<std::size_t>(width));
         for (int trial = 0; trial < 16; ++trial) {
@@ -449,9 +460,11 @@ void check(bool cpu) {
 
 int main(int argc, char** argv) {
     try {
-        const bool cpu = argc == 2 && std::string_view(argv[1]) == "--cpu";
-        require(argc == 1 || cpu, "usage: ninfer_iq_pair_round_partition_test [--cpu]");
-        check(cpu);
+        const bool cpu       = argc == 2 && std::string_view(argv[1]) == "--cpu";
+        const bool sanitizer = argc == 2 && std::string_view(argv[1]) == "--sanitizer";
+        require(argc == 1 || cpu || sanitizer,
+                "usage: ninfer_iq_pair_round_partition_test [--cpu | --sanitizer]");
+        check(cpu, sanitizer);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "IQ pair round partition: %s\n", error.what());
         return 1;
