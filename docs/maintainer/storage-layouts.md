@@ -449,9 +449,12 @@ The DeepSeek-V4.1-Flash target stores a layer's routed experts as two `iq-lane-t
 the layer's codec for that matrix (`deepseek-v4.1-flash-artifact.md`): E = 192 in an IQ codec
 for a target layer, E = 64 in `MXFP4_E2M1` for a DSpark drafter stage. Row `16 m + rho` of the
 gate|up matrix is gate row `8 m + rho` for `rho < 8` and up row `8 m + rho - 8` otherwise, so tile
-`m` yields eight complete intermediate rows.
+`m` yields eight complete intermediate rows. Marked decomp also uses pairs of these same typed
+plane tensors, each homogeneous within a codec pair. Its logical router row selects an inherited
+plane slot or a bucket plane slot as specified in the DeepSeek artifact reference; it is not
+itself a physical slot in either tensor.
 
-The device record of expert `e` is plane `e` of `gate_up` followed by plane `e` of `down`: a byte
+The device record is the selected `gate_up` plane followed by its `down` plane: a byte
 copy of two payload spans, `gate_up_plane_bytes + down_plane_bytes` long (7,741,440 to 10,229,760
 bytes, the expert's GGUF byte count; 18,800,640 bytes for an MXFP4 drafter expert). It is one
 contract for the sm_120a and gfx1201 expert

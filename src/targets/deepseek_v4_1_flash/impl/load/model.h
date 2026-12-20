@@ -24,6 +24,13 @@
 
 namespace ninfer::targets::deepseek_v4_1_flash {
 
+// The exact two disjoint file ranges and codecs of one selected router row.
+struct ExpertRecordFile {
+    artifact::FileRange gate_up;
+    artifact::FileRange down;
+    ops::IqExpertCodecPair codecs;
+};
+
 // Where layer L's routed-expert records lie in the artifact: the gate|up and down tensors
 // (`routed_experts/gate_up` [192, 4608, 5120] and `routed_experts/down` [192, 5120, 2304]), each
 // 192 planes of its codec in expert order. Expert e's record is plane e of gate_up followed by
@@ -32,6 +39,9 @@ struct ExpertLayerFiles {
     artifact::FileRange gate_up;
     artifact::FileRange down;
     ops::IqExpertCodecPair codecs;
+
+    // Return the exact two slices for a physical tensor slot, or throw on an invalid slot.
+    [[nodiscard]] ExpertRecordFile record(std::size_t slot) const;
 };
 
 struct ExpertRecordFiles {
@@ -40,6 +50,11 @@ struct ExpertRecordFiles {
     std::array<ExpertLayerFiles, kLayers> extra_layers;
     std::array<ExpertLayerFiles, kLayers> native_layers;
     std::array<LayerExperts, kLayers> active;
+    // Marked decomp binds each router row directly to its selected pair and file ranges.
+    std::optional<std::array<std::vector<ExpertRecordFile>, kLayers>> mixed_layers;
+
+    // Resolve a layer in compact router order. Legacy extra planes omit native overlays.
+    [[nodiscard]] std::vector<ExpertRecordFile> layer_records(std::size_t layer) const;
     std::string_view profile           = "native";
     std::uint64_t hot_mirror_min_bytes = 0;
 

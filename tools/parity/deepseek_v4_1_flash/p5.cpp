@@ -479,15 +479,8 @@ int check_stocked_copies(ds::Program& program, const Options& o, const std::vect
     using Replay = ninfer::parity::StockedCopyReplay;
     std::array<std::vector<Replay::RecordOffsets>, ds::kLayers> file_offsets;
     for (std::size_t layer = 0; layer < file_offsets.size(); ++layer) {
-        const auto codecs = files.layers[layer].codecs;
-        for (const auto& ref : files.active[layer].records) {
-            const bool extra   = ref.physical_slot >= ds::kExperts;
-            const auto slot    = static_cast<std::uint64_t>(extra ? ref.physical_slot - ds::kExperts
-                                                                  : ref.physical_slot);
-            const auto& planes = extra ? files.extra_layers[layer] : files.layers[layer];
-            file_offsets[layer].push_back(
-                {planes.gate_up.offset + slot * ops::iq_gate_up_plane_bytes(codecs.gate_up),
-                 planes.down.offset + slot * ops::iq_down_plane_bytes(codecs.down)});
+        for (const auto& record : files.layer_records(layer)) {
+            file_offsets[layer].push_back({record.gate_up.offset, record.down.offset});
         }
     }
     std::array<std::unique_ptr<Replay>, banks.size()> replay;

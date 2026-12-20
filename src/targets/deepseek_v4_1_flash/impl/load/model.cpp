@@ -185,6 +185,55 @@ ExpertLayerFiles bind_expert_planes(artifact::Binder& binder, const std::string&
         codecs};
 }
 
+std::vector<ExpertRecordFile> bind_codec_buckets(artifact::Binder& binder,
+                                                 const std::string& extra_prefix,
+                                                 const LayerExperts& active,
+                                                 const ExpertLayerFiles& core) {
+    std::vector<ExpertRecordFile> selected(active.records.size());
+    std::array<bool, kCheckpointExperts> covered{};
+    for (const auto& bucket : kDecompCodecBuckets) {
+        const auto prefix = extra_prefix + "codec/" + std::string(bucket.path) + "/";
+        const auto name   = prefix + "source_ids";
+        if (!binder.contains(name)) { continue; }
+        const auto* tensor = std::get_if<artifact::TensorDescriptor>(binder.find(name));
+        if (tensor == nullptr || tensor->shape.size() != 1 || tensor->shape.front() == 0 ||
+            tensor->shape.front() > active.records.size()) {
+            throw artifact::ArtifactError(name + ": invalid codec bucket extent");
+        }
+        const auto count  = tensor->shape.front();
+        const auto handle = artifact::bind_tensor(binder, name, NumericFormat::I32, {count},
+                                                  artifact::TensorPlacement::ValidateOnly);
+        const auto ids    = binder.payload(handle).data;
+        const auto planes =
+            bind_expert_planes(binder, prefix, bucket.codecs, static_cast<std::int32_t>(count));
+        auto next = active.records.begin();
+        for (std::size_t j = 0; j < count; ++j) {
+            const auto id = read_u32_le(ids, sizeof(std::int32_t) * j);
+            if (id >= covered.size() || covered.at(id)) {
+                throw artifact::ArtifactError(name + ": invalid or duplicate codec bucket ID");
+            }
+            next = std::ranges::find(std::ranges::subrange(next, active.records.end()),
+                                     static_cast<std::int32_t>(id), &ExpertReference::source_id);
+            if (next == active.records.end() ||
+                (next->physical_slot < kExperts && core.codecs.gate_up == bucket.codecs.gate_up &&
+                 core.codecs.down == bucket.codecs.down)) {
+                throw artifact::ArtifactError(name + ": inactive, unordered or inherited ID");
+            }
+            covered.at(id)                = true;
+            selected.at(next->router_row) = planes.record(j);
+            ++next;
+        }
+    }
+    for (const auto& ref : active.records) {
+        if (covered.at(ref.source_id)) { continue; }
+        if (ref.physical_slot >= kExperts) {
+            throw artifact::ArtifactError(extra_prefix + ": extra has no codec bucket");
+        }
+        selected.at(ref.router_row) = core.record(ref.physical_slot);
+    }
+    return selected;
+}
+
 TensorPlan bind_router_tensor(artifact::Binder& binder, const std::string& name, NumericFormat fmt,
                               std::int32_t width, std::int32_t columns, bool selected) {
     const auto layout = artifact::StorageLayout::ContiguousLeV1;
@@ -486,13 +535,20 @@ BoundModel bind_model(const artifact::Reader& reader, std::string_view expert_pr
         throw artifact::ArtifactError(
             "DeepSeek expert profiles require 1214 with canonical cal1 core IDs");
     }
-    if (binder.contains("text/layers/0/router/decomp/rows")) {
+    const bool decomp_present = binder.contains("text/layers/0/router/decomp/rows");
+    const bool marked_decomp  = binder.contains(kDecompCodecInventoryVersion);
+    if (marked_decomp &&
+        (!decomp_present || read_u32_le(host_tensor(kDecompCodecInventoryVersion, {1}), 0) != 1)) {
+        throw artifact::ArtifactError("Invalid DeepSeek decomp codec inventory marker");
+    }
+    if (decomp_present) {
         const auto minimum = read_i64_pairs(host_tensor(kDecompMirrorFloor, {2})).front();
         if (minimum < 0) { throw artifact::ArtifactError("Negative decomp Hot mirror floor"); }
         if (experts.profile == "decomp") {
             experts.hot_mirror_min_bytes = static_cast<std::uint64_t>(minimum);
         }
     }
+    if (marked_decomp && experts.profile == "decomp") { experts.mixed_layers.emplace(); }
     std::int32_t offset           = 0;
     std::size_t code_extra_offset = 0;
     for (std::int32_t layer = 0; layer < kLayers; ++layer) {
@@ -502,6 +558,7 @@ BoundModel bind_model(const artifact::Reader& reader, std::string_view expert_pr
         auto& active = experts.active[index];
         std::array<std::optional<LayerExperts>, kExpandedExpertProfiles.size()> profiles;
         std::optional<std::size_t> selected;
+        std::optional<std::size_t> pending_mixed;
         const auto prefix = "text/layers/" + std::to_string(layer) + "/";
         for (std::size_t i = 0; i < profiles.size(); ++i) {
             if (!present[i]) { continue; }
@@ -534,7 +591,13 @@ BoundModel bind_model(const artifact::Reader& reader, std::string_view expert_pr
                 }
                 code_extra_offset += static_cast<std::size_t>(count);
             }
-            auto bound_profile       = bind_profile_layer(core, extra, refs, width, offset);
+            auto bound_profile = bind_profile_layer(core, extra, refs, width, offset);
+            if (marked_decomp && profile.name == "decomp") {
+                pending_mixed = i;
+                profiles[i]   = std::move(bound_profile);
+                if (experts.profile == profile.name) { selected = i; }
+                continue;
+            }
             auto iq_extras           = count;
             const auto native_prefix = extra_prefix + "native/";
             if (profile.name == "decomp" && binder.contains(native_prefix + "source_ids")) {
@@ -575,6 +638,12 @@ BoundModel bind_model(const artifact::Reader& reader, std::string_view expert_pr
         }
         bound.layers[index] =
             bind_layer(binder, layer, experts.layers[index], profiles, experts.profile);
+        if (pending_mixed) {
+            auto records = bind_codec_buckets(
+                binder, prefix + std::string(kExpandedExpertProfiles[*pending_mixed].extra_path),
+                profiles[*pending_mixed].value(), experts.layers[index]);
+            if (experts.mixed_layers) { experts.mixed_layers->at(index) = std::move(records); }
+        }
         if (selected) {
             active = std::move(profiles[*selected]).value();
         } else {
@@ -591,10 +660,43 @@ BoundModel bind_model(const artifact::Reader& reader, std::string_view expert_pr
         bound.dspark = bind_dspark(binder, *bound.experts.dspark);
     }
     bound.plan = binder.finish();
+    if (marked_decomp && experts.profile == "decomp") {
+        throw artifact::ArtifactError("Mixed decomp execution is not supported by this build");
+    }
     return bound;
 }
 
 } // namespace
+
+ExpertRecordFile ExpertLayerFiles::record(std::size_t slot) const {
+    const auto range = [slot](artifact::FileRange planes, std::int64_t plane_bytes) {
+        const auto bytes = static_cast<std::uint64_t>(plane_bytes);
+        if (bytes == 0 || slot >= planes.bytes / bytes) {
+            throw std::out_of_range("DeepSeek expert tensor slot exceeds bound plane count");
+        }
+        return artifact::FileRange{planes.offset + slot * bytes, bytes};
+    };
+    return {range(gate_up, ops::iq_gate_up_plane_bytes(codecs.gate_up)),
+            range(down, ops::iq_down_plane_bytes(codecs.down)), codecs};
+}
+
+std::vector<ExpertRecordFile> ExpertRecordFiles::layer_records(std::size_t layer) const {
+    if (mixed_layers) { return mixed_layers->at(layer); }
+    const auto& refs = active.at(layer).records;
+    std::vector<ExpertRecordFile> records;
+    records.reserve(refs.size());
+    std::size_t iq_extra = 0;
+    for (const auto& ref : refs) {
+        if (ref.native_slot >= 0) {
+            records.push_back(native_layers.at(layer).record(ref.native_slot));
+        } else if (ref.physical_slot < kExperts) {
+            records.push_back(layers.at(layer).record(ref.physical_slot));
+        } else {
+            records.push_back(extra_layers.at(layer).record(iq_extra++));
+        }
+    }
+    return records;
+}
 
 LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
                          artifact::LoadProgress* progress, std::string_view expert_profile)
@@ -615,8 +717,8 @@ std::string LoadedModel::continuation_content_identity(const artifact::Reader& r
         const std::string_view name = tensor->name;
         const bool core_router = name.starts_with("text/layers/") &&
                                  (name.ends_with("/router/gate") || name.ends_with("/router/bias"));
-        if (name == kDecompMirrorFloor || (core_router && experts_.expanded()) ||
-            (!dspark && name.starts_with("dspark/"))) {
+        if (name == kDecompMirrorFloor || name == kDecompCodecInventoryVersion ||
+            (core_router && experts_.expanded()) || (!dspark && name.starts_with("dspark/"))) {
             continue;
         }
         bool active = true;

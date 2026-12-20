@@ -663,6 +663,45 @@ void check_profile_directory(bool wide) {
     }
 }
 
+void check_legacy_replay_file_ranges() {
+    using ninfer::ops::IqExpertCodec;
+    constexpr std::uint64_t gate_bytes  = 5'160'960;
+    constexpr std::uint64_t down_bytes  = 3'409'920;
+    constexpr std::uint64_t native_gate = 12'533'760;
+    constexpr std::uint64_t native_down = 6'266'880;
+    constexpr std::uint64_t core_gate   = 1UL << 30U;
+    constexpr std::uint64_t core_down   = 2UL << 30U;
+    constexpr std::uint64_t extra_gate  = 3UL << 30U;
+    constexpr std::uint64_t extra_down  = 4UL << 30U;
+    constexpr std::uint64_t mxfp4_gate  = 5UL << 30U;
+    constexpr std::uint64_t mxfp4_down  = 6UL << 30U;
+    constexpr ninfer::ops::IqExpertCodecPair iq{IqExpertCodec::Iq1M, IqExpertCodec::Iq2Xs};
+    constexpr ninfer::ops::IqExpertCodecPair mx{IqExpertCodec::Mxfp4, IqExpertCodec::Mxfp4};
+    ds::ExpertRecordFiles files;
+    files.layers.front() = {
+        {core_gate, gate_bytes * ds::kExperts}, {core_down, down_bytes * ds::kExperts}, iq};
+    files.extra_layers.front()   = {{extra_gate, 2 * gate_bytes}, {extra_down, 2 * down_bytes}, iq};
+    files.native_layers.front()  = {{mxfp4_gate, native_gate}, {mxfp4_down, native_down}, mx};
+    files.active.front().records = {
+        {12, ds::kExperts, 0},
+        {13, ds::kExperts + 1, 1, 0},
+        {14, 66, 2},
+        {15, ds::kExperts + 2, 3},
+    };
+    const auto slices = files.layer_records(0);
+    require(slices.at(0).gate_up.offset == extra_gate && slices.at(0).down.offset == extra_down,
+            "legacy replay must address the first IQ extra");
+    require(slices.at(1).gate_up.offset == mxfp4_gate && slices.at(1).down.offset == mxfp4_down &&
+                slices.at(1).gate_up.bytes == native_gate && slices.at(1).down.bytes == native_down,
+            "legacy replay must select exact native bytes");
+    require(slices.at(2).gate_up.offset == core_gate + 66 * gate_bytes &&
+                slices.at(2).down.offset == core_down + 66 * down_bytes,
+            "legacy replay must follow the original core slot");
+    require(slices.at(3).gate_up.offset == extra_gate + gate_bytes &&
+                slices.at(3).down.offset == extra_down + down_bytes,
+            "legacy IQ extra offsets must skip native overrides");
+}
+
 } // namespace
 
 int main() {
@@ -674,6 +713,7 @@ int main() {
                 "cal1 and its native incumbent use the assistant-generated prior");
         check_profile_directory(false);
         check_profile_directory(true);
+        check_legacy_replay_file_ranges();
         // The bring-up plan: no helper records.
         const ds::ExpertPlacementPlan bringup =
             ds::plan_expert_placement(ds::kExpertRouteCounts, 10'000'000'000ULL);
