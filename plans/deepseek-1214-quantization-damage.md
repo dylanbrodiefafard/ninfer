@@ -391,6 +391,21 @@ multi-context harness and the attribution tooling.
   plans/deepseek-1214-mixcodec.md) are implemented now, with no GPU time, and qualify later
   in the week for candidate 4 or later.
 
+**Multi-context screen: hosted full-model reference (2026-12-19 evening, `MULTICTX.md`).**
+- 300 valid rows, 0 precursor spikes (95% upper bound 0.99%), 0 broken calls, 210 tool rows,
+  all well formed.
+- The full model itself loops on 18 of 300 rows and runs into the 12,288-token client cap while
+  still reasoning on 15, clustered on contexts 6–8 and 10. Loop and cap rates are therefore
+  judged relative to this reference, not against zero.
+- The hosted model's 7 tool calls in the 4b context: 0 needed, 4 confirmations after a complete
+  answer, 2 ask-user instead of an answer, 1 read-only lookup.
+- Gate margins: needed calls ≥ hosted − 0.10 (lower 95% bound); unneeded calls ≤ hosted upper
+  bound + 0.05; precursor ≤ hosted bound + 0.01 (at most 1 event in 300).
+- Limitation: on the wire, the local build cannot tell a content think-close stop from EOS.
+  Per-request stop-cause logging is being added server-side, with no protocol change; the
+  tool-need labels are judged privately in place.
+- The broken-call 4b diff (`multictx/max_leak-broken-call.diff`) is in re-review.
+
 **Sunday order:**
 1. W0 step 3 → 4b → 4a, with 4b's tool-call rule re-gated against the hosted full-model rate
    (needs user approval).
