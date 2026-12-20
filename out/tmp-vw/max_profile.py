@@ -43,12 +43,13 @@ from stage1 import (
 )
 
 BUILD = "/build/deepseek-1214-maxprofile"
+# The separate multi-context adapter still imports this archived runner configuration.
 C2_BUILD = "/build/deepseek-1214-max-c2"
+C2_IMAGE = "local/ninfer-maxprofile-c2:gdb"
 C2_CAMPAIGN = "max-max-1214-protected-02"
 C3_CAMPAIGN = "max-max-1214-protected-03"
-# Campaigns that pack the source BF16 token embedding and run on the c2 build.
+# Step 2 storage choices. Qualification derives this choice from the published pack.
 BF16_CAMPAIGNS = (C2_CAMPAIGN, C3_CAMPAIGN)
-C2_IMAGE = "local/ninfer-maxprofile-c2:gdb"
 TURNCTL = WT.with_name("deepseek-1214-turnctl")
 PROD = ROOT / "models/deepseek-v4.1-flash-1214-cal1/deepseek-v4.1-flash-1214-cal1-dspark.ninfer"
 ESTIMATES = (1800, 10_800, 21_600, 10_800, 21_600, leak.CAMPAIGN_ESTIMATE)
@@ -170,8 +171,12 @@ def adopt_collection(args, work, guard):
     require(adopted_collection(work) is not None, "adopted collection changed during step 1")
 
 
-def build_dir(work):
-    return C2_BUILD if source_bf16_embedding(work) else BUILD
+def qualification_bf16(work):
+    verdict = work.parent / "step2/verdict"
+    if not verdict.is_file() or verdict.read_bytes() == b"PASS\n":
+        return False
+    require_published_pack(verdict)
+    return True
 
 
 def step_name(step, attempt, *, speed_only=False):
@@ -201,7 +206,7 @@ def numerics_receipt(work, args):
         re.fullmatch(r"[0-9a-f]{64}", artifact["sha256"])
         and re.fullmatch(r"[0-9a-f]{64}", executable["server_sha256"])
         and re.fullmatch(r"sha256:[0-9a-f]{64}", executable["image_id"])
-        and executable["build_dir"] == build_dir(work),
+        and executable["build_dir"] == args.build_dir,
         "invalid step 3 input identity",
     )
     return dict(
@@ -285,8 +290,9 @@ def predecessor(work, args):
     if previous.is_file():
         if args.step >= 4:
             numerics_receipt(work, args)
-        elif args.step == 3 and source_bf16_embedding(work):
-            require_published_pack(previous)
+        elif args.step == 3:
+            if not qualification_bf16(work):
+                require(previous.read_bytes() == b"PASS\n", "predecessor did not PASS")
         else:
             require(previous.read_bytes() == b"PASS\n", "predecessor did not PASS")
         print(f"Predecessor PASS: {previous.parent.name}")
@@ -329,7 +335,7 @@ def container(args, work, live, *, image_id=None, timing=False):
                 "-v",
                 f"{args.leak_out}:{args.leak_out}:rw",
             ]
-    build = build_dir(work)
+    build = getattr(args, "build_dir", C2_BUILD)
     command = docker_command(
         work,
         args.step,
@@ -346,7 +352,7 @@ def container(args, work, live, *, image_id=None, timing=False):
         str(args.step),
         "--build-dir",
         build,
-        *(["--source-bf16-embedding"] if source_bf16_embedding(work) else []),
+        *(["--source-bf16-embedding"] if qualification_bf16(work) else []),
         "--engram",
         str(ENGRAM),
         "--repeats",
@@ -372,7 +378,8 @@ def preflight(args, work):
         if args.step >= 2 and (step1 / "freeze.json").is_file():
             require_proposal(args, step1)
             options = frozen_pack_options(work, step1)
-            if source_bf16_embedding(work):
+            bf16 = source_bf16_embedding(work) if args.step == 2 else qualification_bf16(work)
+            if bf16:
                 options.append("--source-bf16-embedding")
             if args.payload_source_receipt:
                 options += ["--payload-source-receipt", args.payload_source_receipt]
@@ -545,20 +552,31 @@ def runner_executable(args, work):
         .rpartition("\n")[2]
     )  # The image entrypoint may print a startup banner.
     require(re.fullmatch(r"[0-9a-f]{64}", server_sha), "invalid server binary SHA-256")
-    return dict(image_id=image_id, build_dir=build_dir(work), server_sha256=server_sha)
+    return dict(image_id=image_id, build_dir=args.build_dir, server_sha256=server_sha)
 
 
 def run_numerics(args, work, guard, fds):
-    image_id = runner_image(args)
+    executable = runner_executable(args, work)
+    image_id = executable["image_id"]
+    require(
+        args.expected_server_sha256 in (None, executable["server_sha256"]),
+        "step 3 server SHA-256 differs from the reviewed build",
+    )
     beat = work / "heartbeat"
     guard.run(
-        [*container(args, work, True, image_id=image_id), "--image-id", image_id],
+        [
+            *container(args, work, True, image_id=image_id),
+            "--image-id",
+            image_id,
+            "--expected-server-sha256",
+            executable["server_sha256"],
+        ],
         fds,
         progress=beat,
         container=True,
     )
     tested = load(work / "tested-inputs.json")
-    require(tested["executable"]["image_id"] == image_id, "numerics runner image changed")
+    require(tested["executable"] == executable, "numerics runner executable changed")
     require(
         file_stamp(work.parent / "step2/superset.ninfer") == tested["artifact"]["snapshot"],
         "packed artifact changed after numerics",
@@ -753,9 +771,10 @@ def execute(args, work):
     keep = step1 / "keep.json"
     if args.step >= 2:
         require_proposal(args, step1)
+        bf16 = source_bf16_embedding(work) if args.step == 2 else qualification_bf16(work)
         supplied = (
             *frozen_pack_options(work, step1),
-            *(["--source-bf16-embedding"] if source_bf16_embedding(work) else []),
+            *(["--source-bf16-embedding"] if bf16 else []),
             "--audit-receipt",
             args.audit,
             "--collection",
@@ -863,7 +882,9 @@ def main():
         type=Path,
         help="step 2: read checkpoint payloads from the copy this source_copy.py receipt proves",
     )
-    parser.add_argument("--image")
+    parser.add_argument("--image", default=IMAGE)
+    parser.add_argument("--build-dir", default=BUILD)
+    parser.add_argument("--expected-server-sha256", help="step 3: pin the reviewed server ELF")
     parser.add_argument("--hot-mirror-min-bytes", type=int, default=0)
     parser.add_argument("--prod-kv", type=int, default=2_970_000)
     parser.add_argument("--cal1-kv", type=int, default=2_970_000)
@@ -911,6 +932,12 @@ def main():
         args.leak_attempt = 1
     if args.attribute_speed and args.step != 3:
         parser.error("only step 3 supports --attribute-speed")
+    if not re.fullmatch(r"/build/[a-zA-Z0-9][a-zA-Z0-9_-]*", args.build_dir):
+        parser.error("--build-dir must select a named subdirectory of /build")
+    if args.expected_server_sha256 is not None and (
+        args.step != 3 or not re.fullmatch(r"[0-9a-f]{64}", args.expected_server_sha256)
+    ):
+        parser.error("--expected-server-sha256 requires step 3 and a lowercase SHA-256")
     if args.repeats < 4 or args.repeats % 2:
         parser.error("need an even number of matched wave pairs, at least four")
     if args.freeze_only and args.step != 1:
@@ -967,8 +994,6 @@ def main():
     args.collection = PRIVATE / f"max-profile-{adopted or args.id}"
     args.leak_out = PRIVATE / f"max-leak-{args.id}-abba"
     work = campaign / step_name(args.step, args.attempt, speed_only=args.speed_only)
-    if args.image is None:
-        args.image = C2_IMAGE if source_bf16_embedding(work) else IMAGE
     if args.attempt != 1:
         prior = campaign / step_name(args.step, args.attempt - 1, speed_only=args.speed_only)
         earlier = prior / "verdict"

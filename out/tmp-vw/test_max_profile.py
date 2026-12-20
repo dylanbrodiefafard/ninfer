@@ -365,7 +365,7 @@ def test_sentinel_rejects_only_repeated_gross_throughput_misses(decode, completi
 
 
 def test_leak_requires_selected_numerics_attempt_independent_of_quality(tmp_path):
-    args = Namespace(step=5, previous_attempt=2, dry_run=False)
+    args = Namespace(step=5, previous_attempt=2, dry_run=False, build_dir=max_profile.BUILD)
     work = tmp_path / "step4-leak"
     quality = tmp_path / "step4"
     quality.mkdir()
@@ -461,7 +461,7 @@ def test_admission_requires_completed_verdict_publication(
     work = campaign / max_profile.MODE[step]
     verdict = work / "verdict"
     record = work / max_profile.VERDICT_RECORD
-    args = Namespace(step=5, previous_attempt=1, dry_run=False)
+    args = Namespace(step=5, previous_attempt=1, dry_run=False, build_dir=max_profile.C2_BUILD)
     artifact = campaign / "step2/superset.ninfer"
     artifact.parent.mkdir(parents=True)
     artifact.write_bytes(b"candidate")
@@ -473,7 +473,15 @@ def test_admission_requires_completed_verdict_publication(
     tested = dict(executable=executable, artifact=max_profile.artifact_identity(artifact))
     keep = tmp_path / "keep.json"
     keep.touch()
-    cli = ["max_profile.py", str(step), "--execute-reviewed", "--keep", str(keep)]
+    cli = [
+        "max_profile.py",
+        str(step),
+        "--execute-reviewed",
+        "--keep",
+        str(keep),
+        "--build-dir",
+        executable["build_dir"],
+    ]
     if step == 5:
         args.step, args.allow_before_leak, args.leak_attempt = 4, False, 1
         numerics = campaign / "step3/verdict"
@@ -505,7 +513,6 @@ def test_admission_requires_completed_verdict_publication(
             path = tmp_path / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()
-        monkeypatch.setattr(max_profile, "runner_executable", lambda *_: executable)
         monkeypatch.setattr(max_leak, "read_prefix", lambda *_: [{} for _ in max_leak.BLOCKS])
         monkeypatch.setattr(max_leak, "report", lambda _: {"status": "pass"})
     cli.append(max_profile.C2_CAMPAIGN.removeprefix("max-"))
@@ -517,7 +524,7 @@ def test_admission_requires_completed_verdict_publication(
     monkeypatch.setattr(max_profile, "preflight", lambda *_: None)
     monkeypatch.setattr(max_profile, "require_proposal", lambda *_: None)
     monkeypatch.setattr(max_profile, "check_idle", lambda *_, **__: None)
-    monkeypatch.setattr(max_profile, "runner_image", lambda *_: executable["image_id"])
+    monkeypatch.setattr(max_profile, "runner_executable", lambda *_: executable)
     monkeypatch.setattr(max_profile, "container", lambda *_args, **_kwargs: ["numerics"])
     monkeypatch.setattr(max_profile.Supervisor, "locks", lambda *_: [])
 
@@ -618,7 +625,13 @@ def test_admission_requires_completed_verdict_publication(
 
 
 def test_required_quality_needs_selected_completed_leak_attempt(tmp_path):
-    args = Namespace(step=4, previous_attempt=1, leak_attempt=2, allow_before_leak=False)
+    args = Namespace(
+        step=4,
+        previous_attempt=1,
+        leak_attempt=2,
+        allow_before_leak=False,
+        build_dir=max_profile.BUILD,
+    )
     work = tmp_path / "step4"
     numerics = tmp_path / "step3/verdict"
     numerics.parent.mkdir()
@@ -664,7 +677,13 @@ def test_required_quality_needs_selected_completed_leak_attempt(tmp_path):
     ],
 )
 def test_required_quality_seals_only_the_tested_inputs(tmp_path, monkeypatch, change, error):
-    args = Namespace(step=4, previous_attempt=1, leak_attempt=1, allow_before_leak=False)
+    args = Namespace(
+        step=4,
+        previous_attempt=1,
+        leak_attempt=1,
+        allow_before_leak=False,
+        build_dir=max_profile.BUILD,
+    )
     work = tmp_path / "step4"
     work.mkdir()
     path = tmp_path / "step2/superset.ninfer"
@@ -777,6 +796,7 @@ def test_numerics_worker_seals_only_the_tested_artifact(tmp_path, monkeypatch, r
     monkeypatch.setattr(max_gpu, "numeric", numeric)
     args = Namespace(
         image_id="sha256:" + "b" * 64,
+        expected_server_sha256="a" * 64,
         engram="engram",
         prod_kv=1,
         cal1_kv=1,
@@ -797,7 +817,8 @@ def test_numerics_worker_seals_only_the_tested_artifact(tmp_path, monkeypatch, r
 
 def test_attribution_failure_does_not_revoke_numerics_pass(tmp_path, monkeypatch, capsys):
     image_id = "sha256:" + "a" * 64
-    monkeypatch.setattr(max_profile, "runner_image", lambda _: image_id)
+    executable = dict(image_id=image_id, build_dir=max_profile.BUILD, server_sha256="b" * 64)
+    monkeypatch.setattr(max_profile, "runner_executable", lambda *_: executable)
     monkeypatch.setattr(
         max_profile, "container", lambda *_, timing=False, **__: ["probe" if timing else "test"]
     )
@@ -807,10 +828,10 @@ def test_attribution_failure_does_not_revoke_numerics_pass(tmp_path, monkeypatch
     artifact.parent.mkdir()
     artifact.write_bytes(b"candidate")
     identity = max_profile.artifact_identity(artifact)
-    tested = dict(artifact=identity, executable=dict(image_id=image_id))
+    tested = dict(artifact=identity, executable=executable)
 
     def run(command, *_args, **_kwargs):
-        if command == ["test", "--image-id", image_id]:
+        if command == ["test", "--image-id", image_id, "--expected-server-sha256", "b" * 64]:
             assert not (work / "verdict").exists()
             max_leak.write_seal(work / "tested-inputs.json", tested)
         else:
@@ -819,7 +840,12 @@ def test_attribution_failure_does_not_revoke_numerics_pass(tmp_path, monkeypatch
             raise OSError("diagnostic write error")
 
     guard = SimpleNamespace(run=run, check=lambda: None)
-    max_profile.run_numerics(Namespace(attribute_speed=True), work, guard, [])
+    args = Namespace(attribute_speed=True, expected_server_sha256="c" * 64)
+    with pytest.raises(RuntimeError, match="differs from the reviewed build"):
+        max_profile.run_numerics(args, work, guard, [])
+    assert not (work / "verdict").exists()
+    args.expected_server_sha256 = executable["server_sha256"]
+    max_profile.run_numerics(args, work, guard, [])
     assert json.loads((work / "verdict").read_bytes()) == dict(status="PASS", **tested)
     assert "Diagnostic speed attribution failed: diagnostic write error" in capsys.readouterr().out
 

@@ -168,13 +168,15 @@ table in the c2 superset.
 ```bash
 nice -n 19 out/tmp-vw/1-max-collect.sh --execute-reviewed --keep "$keep" --native-keep "$native" "$id"
 nice -n 19 out/tmp-vw/2-max-pack.sh --execute-reviewed --keep "$keep" "$id"
-nice -n 19 out/tmp-vw/3-max-numerics.sh --execute-reviewed --keep "$keep" --image "$image" "$id"
+build=/build/deepseek-1214-max-c2
+nice -n 19 out/tmp-vw/3-max-numerics.sh --execute-reviewed --keep "$keep" --image "$image" \
+  --build-dir "$build" "$id"
 nice -n 19 out/tmp-vw/4-max-leak.sh --execute-reviewed --keep "$keep" --image "$image" \
-  --previous-attempt 7 \
+  --build-dir "$build" --previous-attempt 7 \
   --request-sha256 ce87807980afc8549f042b3cc5790947b345bf916549b1664852e9712515c093 \
   --loop-panel-sha256 2ac17ea7061675da3fa0ce18ea0b6e66bf9e5503cb9174a9274f8a652e82f36e "$id"
 nice -n 19 out/tmp-vw/4-max-qualify.sh --execute-reviewed --keep "$keep" --image "$image" \
-  --previous-attempt 7 "$id"
+  --build-dir "$build" --previous-attempt 7 "$id"
 ```
 
 If 4b completes on attempt N rather than its first attempt, add `--leak-attempt N` to 4a.

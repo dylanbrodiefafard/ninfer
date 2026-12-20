@@ -123,6 +123,7 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
         step=5,
         attempt=1,
         previous_attempt=1,
+        build_dir=EXECUTABLE["build_dir"],
     )
     visits = []
 

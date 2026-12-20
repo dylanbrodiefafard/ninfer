@@ -18,7 +18,8 @@ from contextlib import ExitStack, contextmanager
 from functools import partial
 from pathlib import Path
 
-sys.path.insert(0, "/repo/out/tmp-vw")
+if Path(__file__).parent == Path("/"):
+    sys.path.insert(0, "/repo/out/tmp-vw")
 import max_leak as leak
 import stage1_gpu as gpu
 import stage2_served as served
@@ -477,19 +478,23 @@ def numeric(engram, prod_kv, cal1_kv, source_bf16):
         print("Running", " ".join(map(str, argv[:3])), flush=True)
         status = sp.run(argv, check=False, stdin=sp.DEVNULL).returncode
         gpu.note()
-        gpu.need(status in (0, 1) and report.is_file(), f"stocked-copy audit failed: exit {status}")
-        audit = json.loads(report.read_text())
-        gpu.need(
-            audit["expert_profile"] == "cal1" and sum(audit["exact_copy_columns"]) > 0,
-            "stocked-copy audit replayed no copy-bearing column",
-        )
-        print(
-            "stocked-copy audit: exact copy columns",
-            audit["exact_copy_columns"],
-            "Primary-owned copy routes",
-            audit["primary_copy_routes"],
-            flush=True,
-        )
+        check_stocked_copy_report(status, report)
+
+
+def check_stocked_copy_report(status, report):
+    gpu.need(status in (0, 1) and report.is_file(), f"stocked-copy audit failed: exit {status}")
+    audit = json.loads(report.read_text())
+    gpu.need(
+        audit["expert_profile"] == "cal1" and sum(audit["exact_copy_columns"]) > 0,
+        "stocked-copy audit replayed no copy-bearing column",
+    )
+    print(
+        "stocked-copy audit: exact copy columns",
+        audit["exact_copy_columns"],
+        "Primary-owned copy routes",
+        audit["primary_copy_routes"],
+        flush=True,
+    )
 
 
 def decomp_numerics(argv, report):
@@ -505,6 +510,10 @@ def decomp_numerics(argv, report):
     print("Running", " ".join(map(str, argv[:3])), flush=True)
     status = sp.run(argv, check=False, stdin=sp.DEVNULL).returncode
     gpu.note()
+    check_decomp_report(status, report)
+
+
+def check_decomp_report(status, report):
     gpu.need(status in (0, 2) and report.is_file(), f"decomp P5 failed: exit {status}")
     result = json.loads(report.read_text())
     exact = {
@@ -804,10 +813,14 @@ def leak_block(args):
 def qualify_numerics(args, frozen):
     gpu.note()
     path = Path(gpu.SUPER)
-    artifact = artifact_identity(path)
     executable = dict(
         image_id=args.image_id, build_dir=str(gpu.BUILD), server_sha256=server_sha256()
     )
+    gpu.need(
+        executable["server_sha256"] == args.expected_server_sha256,
+        "mounted step 3 server does not match the launch SHA-256",
+    )
+    artifact = artifact_identity(path)
     sentinel(args.engram, frozen)
     numeric(args.engram, args.prod_kv, args.cal1_kv, args.source_bf16_embedding)
     gpu.need(file_stamp(path) == artifact["snapshot"], "artifact changed during numerics")
@@ -834,6 +847,7 @@ def main():
     parser.add_argument("--image-id")
     parser.add_argument("--attempt", type=int)
     parser.add_argument("--server-sha256", action="store_true")
+    parser.add_argument("--expected-server-sha256")
     parser.add_argument("--request", type=Path)
     parser.add_argument("--request-sha256")
     parser.add_argument("--loop-panel", type=Path)

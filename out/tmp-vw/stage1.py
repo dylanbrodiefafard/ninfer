@@ -1,6 +1,7 @@
 """Off-hours supervisor. Dry runs never acquire a lock or sample a GPU."""
 
 import argparse
+import errno
 import fcntl
 import json
 import os
@@ -354,6 +355,36 @@ def docker_command(
     return [*cmd, str(python), f"/{worker}"]
 
 
+def inherited_gpu_locks():
+    # `flock LOCK COMMAND` leaves the locked file description open in COMMAND. Pass both
+    # descriptions to the container keeper so it still fences teardown if the launcher dies.
+    identities = {}
+    for path in LOCKS:
+        with suppress(FileNotFoundError):
+            info = path.stat()
+            identities[info.st_dev, info.st_ino] = path
+    inherited = {}
+    for entry in Path("/proc/self/fdinfo").iterdir():
+        fd = int(entry.name)
+        try:
+            info = os.fstat(fd)
+            path = identities.get((info.st_dev, info.st_ino))
+            if path is not None and re.search(
+                r"^lock:\s+\d+: FLOCK +ADVISORY +WRITE ", entry.read_text(), re.MULTILINE
+            ):
+                inherited[path] = fd
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            # Procfs can list the enumeration's own, already closed descriptor.
+            if error.errno != errno.EBADF:
+                raise
+    if not inherited:
+        return []
+    require(inherited.keys() == set(LOCKS), "inherit both GPU locks or neither")
+    return [inherited[path] for path in LOCKS]
+
+
 class Supervisor:
     def __init__(self, work, step, *, estimate=None, stall=None):
         self.work, self.step = work, step
@@ -374,6 +405,9 @@ class Supervisor:
         require(time.monotonic() < self.deadline, "3x estimate cap reached")
 
     def locks(self, stack):
+        if self.step >= 3 and (inherited := inherited_gpu_locks()):
+            self.check()
+            return inherited
         fds = []
         for path in LOCKS:
             fd = stack.enter_context(path.open("a")).fileno()
