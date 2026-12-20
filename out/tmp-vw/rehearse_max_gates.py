@@ -100,7 +100,7 @@ def hosted_rows(root, tools):
     return totals
 
 
-def archived_broken_call_report(prefix, root, *, wellformed):
+def archived_broken_call_reports(prefix, root, *, wellformed):
     # Archived sidecars have the sampled IDs, but not the scored tool arguments. Evaluate
     # both bounds on that missing input rather than silently assuming every call was valid.
     for i, block in enumerate(prefix):
@@ -134,7 +134,26 @@ def archived_broken_call_report(prefix, root, *, wellformed):
         for block in prefix
         for row in block["leak"]
     }
-    return max_leak.report(prefix, codes)
+    return {
+        rule: max_leak.report(prefix, codes, release_rule=rule) for rule in max_leak.RELEASE_RULES
+    }
+
+
+def archive_leak_rules(root):
+    sha = hashlib.sha256((root / "inputs.json").read_bytes()).hexdigest()
+    prefix = max_leak.read_prefix(root, sha)
+    for wellformed in (True, False):
+        reports = archived_broken_call_reports(prefix, root, wellformed=wellformed)
+        strict, relative = reports["strict"], reports["beat-cal1"]
+        for report in reports.values():
+            assert report["status"] == "fail"
+            leak = report["leak"]
+            assert (leak["decomp_judged_failures"], leak["cal1_judged_failures"]) == (3, 14)
+            assert (leak["decomp_tools"], leak["cal1_tools"]) == (1, 9)
+        assert relative["checks"]["judged_leaks"] and relative["checks"]["loops"]
+        assert not relative["checks"]["tool_calls"]
+        assert not strict["checks"]["judged_leaks"] and "tool_calls" not in strict["checks"]
+    print("4b c2: strict FAIL; beat-cal1 FAIL (tools 1/9; leaks 3/14, loops 0/0)", flush=True)
 
 
 def judged_fixture(root, eot, vocabulary):
@@ -252,7 +271,12 @@ def leak_admission(run, out, eot, vocabulary, numerics_ref, build):
     """Required 4a admission under the judged gate, both ways: an attested 4b PASS admits; the
     same PASS without its attestation, and c2's archived unattested FAIL, are refused."""
     args = SimpleNamespace(
-        step=4, previous_attempt=9, leak_attempt=2, allow_before_leak=False, build_dir=build
+        step=4,
+        previous_attempt=9,
+        leak_attempt=2,
+        allow_before_leak=False,
+        build_dir=build,
+        release_rule="strict",
     )
     root = out / "fixture-leak"
     root.mkdir(mode=0o700)
@@ -264,7 +288,9 @@ def leak_admission(run, out, eot, vocabulary, numerics_ref, build):
         incident_status="pass",
         numerics=numerics_ref,
         binding_sha256=hashlib.sha256(b"fixture").hexdigest(),
-        judgement=attestation,
+        release_rule="strict",
+        improved_over_cal1=report["improved_over_cal1"],
+        judgement=dict(attestation, release_rule="strict"),
     )
     for name, published in (
         ("attested", receipt),
@@ -274,7 +300,8 @@ def leak_admission(run, out, eot, vocabulary, numerics_ref, build):
         leak.mkdir(mode=0o700, parents=True)
         launch.publish_verdict(leak, published, guard)
     work = out / "attested" / "step4"
-    assert launch.require_leak_completion(work, args, numerics_ref) == receipt["binding_sha256"]
+    admitted = launch.require_leak_completion(work, args, numerics_ref)
+    assert admitted["binding_sha256"] == receipt["binding_sha256"]
     refusals = []
     for work, reason in (
         (out / "unattested" / "step4", "no judgement attestation"),
@@ -309,7 +336,7 @@ def incident(run, root, hosted, numerics_ref):
     assert counts == dict(rows=100, leaks=0, tool_finishes=7, broken_calls=0)
     prefix = max_leak.read_prefix(root, sha)
     report, worst = (
-        archived_broken_call_report(prefix, root, wellformed=wellformed)
+        archived_broken_call_reports(prefix, root, wellformed=wellformed)["strict"]
         for wellformed in (True, False)
     )
     assert report["status"] == worst["status"] == "fail"
@@ -346,7 +373,6 @@ def incident(run, root, hosted, numerics_ref):
 
 
 def quality(run, artifact, out, build):
-    import max_screen
     import numpy as np
     import torch
     from iq_bank_decode import decode_bank
@@ -394,6 +420,16 @@ def quality(run, artifact, out, build):
                         covered.add(obj.format)
     assert set(counts) == {"GGML_IQ1_M", "GGML_IQ2_XXS", "GGML_IQ2_XS"}
     print("4a real IQ bank planes:", dict(counts), flush=True)
+    archive_bos_rules(run, out, keep)
+    from max_kl import opus_exclusions
+
+    opus_exclusions()
+
+
+def archive_bos_rules(run, out, keep=None):
+    import max_screen
+    import numpy as np
+
     archived = launch.load(run / "step4-attempt-2/bos.json")
     ablation = launch.load(run / "step0/screen.json")["ablation"]
     shape = (
@@ -407,18 +443,20 @@ def quality(run, artifact, out, build):
     with patch.object(
         max_screen, "forward", return_value=(None, None, None, {"promoted": peaks}, None)
     ):
-        try:
-            max_screen.bos_gate(
-                SimpleNamespace(out=out / "precision.json"), None, None, keep, None, ablation
-            )
-        except RuntimeError as error:
-            if "outside 10%" not in str(error):
-                raise
-    assert launch.load(out / "bos.json") == archived and not archived["passed"]
-    print("4a BOS archived: 14 inputs, 40 layers, FAIL", archived["failed_layers"], flush=True)
-    from max_kl import opus_exclusions
-
-    opus_exclusions()
+        for rule in max_leak.RELEASE_RULES:
+            directory = out / rule
+            directory.mkdir()
+            relative = rule == "beat-cal1"
+            args = SimpleNamespace(out=directory / "precision.json", bos_report_only=relative)
+            try:
+                max_screen.bos_gate(args, None, None, keep, None, ablation)
+            except RuntimeError as error:
+                assert not relative and "outside 10%" in str(error)
+            else:
+                assert relative
+            assert launch.load(directory / "bos.json") == dict(archived, report_only=relative)
+    assert not archived["passed"]
+    print("4a c2 BOS: strict FAIL; beat-cal1 report-only", archived["failed_layers"], flush=True)
 
 
 def main():
@@ -427,7 +465,7 @@ def main():
         assert os.getenv(key, "") in ("", "void")
     assert not any(Path(dev).exists() for dev in ("/dev/nvidiactl", "/dev/kfd", "/dev/dri"))
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("stage", choices=("3", "4b", "4a"))
+    p.add_argument("stage", choices=("3", "4b", "4a", "release-rules"))
     p.add_argument("run", type=Path)
     p.add_argument("artifact", type=Path)
     p.add_argument("leak", type=Path)
@@ -449,9 +487,13 @@ def main():
         vocabulary = incident(a.run, a.leak, a.hosted, ref)
         a.out.mkdir(mode=0o700)
         leak_admission(a.run, a.out, a.eot, vocabulary, ref, a.build)
-    else:
+    elif a.stage == "4a":
         a.out.mkdir(mode=0o700)
         quality(a.run, a.artifact, a.out, a.build)
+    else:
+        a.out.mkdir(mode=0o700)
+        archive_leak_rules(a.leak)
+        archive_bos_rules(a.run, a.out)
 
 
 if __name__ == "__main__":

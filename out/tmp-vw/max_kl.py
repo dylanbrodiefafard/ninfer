@@ -1,8 +1,8 @@
 """Run paired KL on held-out families and score only non-Opus targets."""
 
+import argparse
 import hashlib
 import json
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -54,15 +54,22 @@ def opus_exclusions():
 if __name__ == "__main__":
     from max_quality_readouts import observe
 
-    work, keep, confirmation = map(Path, sys.argv[1:4])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("work", type=Path)
+    parser.add_argument("keep", type=Path)
+    parser.add_argument("confirmation", type=Path)
+    parser.add_argument("snapshot", type=json.loads)
+    parser.add_argument("--allow-tie", action="store_true")
+    args = parser.parse_args()
     replay(
-        work,
-        keep,
+        args.work,
+        args.keep,
         candidate="decomp",
-        exclude=load(confirmation)["reserved_families"],
+        exclude=load(args.confirmation)["reserved_families"],
         exclude_rows=opus_exclusions(),
         diagnostics=observe,
         packed_artifact=open_packed_snapshot(
-            work.parent / "step2/superset.ninfer", json.loads(sys.argv[4])
+            args.work.parent / "step2/superset.ninfer", args.snapshot
         ),
+        allow_tie=args.allow_tie,
     )

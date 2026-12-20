@@ -433,6 +433,8 @@ def diverse_scan(args, source, constants, sessions, reserved, strata):
 
 
 def bos_gate(args, source, constants, keep, quant, ablation):
+    from max_leak import write_seal
+
     # Each row is position zero of an independent causal sequence. Later tokens in the
     # confirmation entries cannot change these residuals, so replay just their BOS inputs.
     sessions, _, _ = load_panel("work")
@@ -451,9 +453,12 @@ def bos_gate(args, source, constants, keep, quant, ablation):
     reference = np.asarray(ablation["bos_peaks_by_arm"], dtype=np.float64)[:, 0]
     receipt = check_bos(reference, np.abs(first).max(axis=(1, 2)))
     receipt["residual_rows_sha256"] = ablation["residual_rows_sha256"]
-    with args.out.with_name("bos.json").open("x") as stream:
-        json.dump(receipt, stream, allow_nan=False)
-    require(receipt["passed"], "packed BOS residual peak is outside 10% of full; see bos.json")
+    receipt["report_only"] = args.bos_report_only
+    write_seal(args.out.with_name("bos.json"), receipt)
+    require(
+        receipt["passed"] or receipt["report_only"],
+        "packed BOS residual peak is outside 10% of full; see bos.json",
+    )
 
 
 def damage_gate(args, source, constants):
@@ -559,6 +564,7 @@ def main():
     for name in ("keep", "native-keep", "artifact", "confirmation"):
         parser.add_argument("--" + name, type=Path)
     parser.add_argument("--artifact-snapshot", type=json.loads)
+    parser.add_argument("--bos-report-only", action="store_true")
     args = parser.parse_args()
     if (args.artifact is None) != (args.artifact_snapshot is None):
         parser.error("--artifact and --artifact-snapshot must be supplied together")

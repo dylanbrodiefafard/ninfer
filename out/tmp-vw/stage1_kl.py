@@ -88,6 +88,10 @@ def load_panel(view):
     return sessions, indices, groups[indices]
 
 
+def kl_passes(lower_gain, *, allow_tie):
+    return lower_gain > 0 or (allow_tie and lower_gain == 0)
+
+
 def replay(
     work,
     keep_path=None,
@@ -97,6 +101,7 @@ def replay(
     exclude_rows=None,
     packed_artifact=None,
     diagnostics=None,
+    allow_tie=False,
 ):
     import numpy as np
     import torch
@@ -238,7 +243,7 @@ def replay(
                 "families": len(means),
                 "gain_nats": mean,
                 "paired_family_ci95_nats": ci.tolist(),
-                "passed": bool(ci[0] > 0),
+                "passed": bool(kl_passes(ci[0], allow_tie=allow_tie)),
             }
             if exclude_rows is not None:
                 reports[view]["targets_excluded"] = len(exclude_rows[view])
@@ -246,7 +251,7 @@ def replay(
             ref.write_json(work / f"kl-{view}.json", reports[view])
     require(
         all(r["passed"] for r in reports.values()),
-        "quantized KL gain is not positive with paired CI on both views",
+        "quantized KL gain misses the paired CI threshold on at least one view",
     )
 
 

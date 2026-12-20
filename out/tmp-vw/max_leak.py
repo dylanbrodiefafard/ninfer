@@ -51,7 +51,8 @@ DELIBERATION_MARKERS = re.compile(
     r"|Also note:|Actually,? (?:I|let|we|the)\b"
 )
 FENCED_CODE = re.compile(r"```.*?(?:```|$)", re.DOTALL)
-JUDGED_LIMIT = 1  # Decomp may have at most one judged failure, as the automated rule allowed.
+RELEASE_RULES = ("strict", "beat-cal1")
+JUDGED_LIMIT = 1  # The strict rule allows at most one judged failure.
 LEAK_CAP = 6144
 LOOP_CAP = 65536
 MAX_CONTEXT = 262144
@@ -739,11 +740,12 @@ def paired(candidate, control):
     )
 
 
-def report(blocks, judgement=None):
+def report(blocks, judgement=None, *, release_rule="strict"):
     """The 4b decision. `judgement` is read_judgement's result, which exists only with complete
     stop-cause and judgement coverage. Without it the status is `awaiting_judgement`, never a
     terminal `pass`, `fail` or `inconclusive`."""
     require(len(blocks) == len(BLOCKS), "incomplete ABBA comparison")
+    require(release_rule in RELEASE_RULES, "unknown release rule")
 
     def outcomes(arm, panel, key, score):
         return {
@@ -757,8 +759,8 @@ def report(blocks, judgement=None):
         sum(outcomes(arm, "leak", "seed", lambda r: r["finish"] == 2).values())
         for arm in ("decomp", "cal1")
     ]
-    # Tool-call counts are reported, not gated: the gate is broken calls against the hosted
-    # full model's rate. A sealed row without the field predates the gate and raises.
+    # Both rules check broken calls against the hosted full model's rate. Only beat-cal1
+    # also compares the tool-call rate to cal1 on the 100 paired seeds.
     broken = [
         Counter(
             row["broken_call"]
@@ -792,14 +794,6 @@ def report(blocks, judgement=None):
             )
             for arm in ("decomp", "cal1")
         ]
-    if judged is None:
-        status = "awaiting_judgement"
-    elif spikes[0] > 1 or sum(broken[0].values()) > BROKEN_REFERENCE:
-        status = "fail"
-    elif judged[1] < 3:
-        status = "inconclusive"
-    else:
-        status = "pass" if judged[0] <= JUDGED_LIMIT else "fail"
     loop_a, loop_b = (
         outcomes(arm, "loop", "trial", lambda r: r["outcome"]) for arm in ("decomp", "cal1")
     )
@@ -811,8 +805,33 @@ def report(blocks, judgement=None):
         / len(loop_a)
         for fill in (0, 1)
     ]
+    checks = dict(spikes=spikes[0] <= 1, broken_calls=sum(broken[0].values()) <= BROKEN_REFERENCE)
+    improved = False
+    if judged is None:
+        status = "awaiting_judgement"
+    elif release_rule == "beat-cal1":
+        # Use the upper bound so a censored trial cannot establish non-regression by itself.
+        checks.update(
+            judged_leaks=judged[0] <= judged[1],
+            tool_calls=tools[0] >= tools[1] - 5,
+            loops=bounds[1] <= 0,
+        )
+        status = "pass" if all(checks.values()) else "fail"
+        improved = judged[0] < judged[1] or tools[0] > tools[1] or bounds[1] < 0
+    else:
+        checks["judged_leaks"] = judged[0] <= JUDGED_LIMIT
+        if not checks["spikes"] or not checks["broken_calls"]:
+            status = "fail"
+        elif judged[1] < 3:
+            status = "inconclusive"
+        else:
+            status = "pass" if checks["judged_leaks"] else "fail"
+            improved = status == "pass"  # At most one failure vs at least three in cal1.
     return dict(
         status=status,
+        release_rule=release_rule,
+        checks=checks,
+        improved_over_cal1=improved,
         interpretation="single-host incident screen; not an inferential release claim",
         mcnemar_assumption="conditional on independent exchangeable discordance signs",
         visits=[

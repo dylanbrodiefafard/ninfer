@@ -56,7 +56,51 @@ Use the launcher minima for go/no-go. Both locks also fence the helper-off refer
 resolves through the campaign symlink to
 `/mnt/mediapool/jared_things/local_llm/deepseek-1214-packs/max-1214-protected-03u4/step2/superset.ninfer`.
 All three launchers accepted the campaign ID. The same handoff applies with its own ID and fresh
-attempts for 03ab, whose W0 swap seal also verified. 03u4m still has no published pack verdict.
+attempts for 03ab, whose W0 swap seal also verified.
+
+## 03u4m Monday release gates
+
+Wait for 03u4m step 3 attempt 3 to publish PASS. Use its image and build, and keep
+`--release-rule beat-cal1` on every 4b invocation, including the post-judgement retry.
+
+```bash
+umask 077
+id=max-1214-protected-03u4m
+keep=$HOME/ai/deepseek-1214-calib/private/turnctl-keeps/s-fill-protected.json
+receipt=out/tmp-vw/runs/max-$id/step3-attempt-3/verdict
+# Run only after this command succeeds (published step 3 PASS).
+inputs=$(python3.11 - "$receipt" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+receipt = json.loads(path.read_bytes())
+if not path.samefile(path.with_name("verdict.record")) or receipt["status"] != "PASS":
+    raise SystemExit("step 3 attempt 3 has not published PASS")
+print(receipt["executable"]["image_id"], receipt["executable"]["build_dir"])
+PY
+) && read -r image build <<< "$inputs"
+
+# First launch: omit --attempt. After judging, rerun with --attempt 2 if the first
+# launch completed the captures without publishing a verdict.
+CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= nice -n 19 \
+  flock /tmp/ninfer-gpu-queue.lock flock --exclusive /ssdpool2nvme/local_llm/.ninfer-coordination/gpu.lock \
+  out/tmp-vw/4-max-leak.sh --execute-reviewed --release-rule beat-cal1 --previous-attempt 3 \
+    --keep "$keep" --image "$image" --build-dir "$build" \
+    --request-sha256 ce87807980afc8549f042b3cc5790947b345bf916549b1664852e9712515c093 \
+    --loop-panel-sha256 2ac17ea7061675da3fa0ce18ea0b6e66bf9e5503cb9174a9274f8a652e82f36e "$id"
+
+# Use the attempt that published the judged 4b PASS (2 in this example).
+M=2
+CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= nice -n 19 \
+  flock /tmp/ninfer-gpu-queue.lock flock --exclusive /ssdpool2nvme/local_llm/.ninfer-coordination/gpu.lock \
+  out/tmp-vw/4-max-qualify.sh --execute-reviewed --release-rule beat-cal1 --previous-attempt 3 \
+    --leak-attempt "$M" --keep "$keep" --image "$image" --build-dir "$build" "$id"
+```
+
+Judge captures in `$HOME/ai/deepseek-1214-calib/private/max-leak-max-1214-protected-03u4m-abba`.
+A 4b FAIL, missing attestation, or different step 3 receipt does not admit 4a.
 
 **Multi-context screen:** separate from steps 3/4b/4a; launcher and judging instructions are in
 [`MULTICTX.md`](MULTICTX.md). The 03u4 no-device check passed the server pin, artifact and Engram
@@ -89,9 +133,10 @@ CPU launchers inherited `SCHED_IDLE` and empty CUDA/HIP/ROCR visibility. Docker 
   (1,469 work targets and zero decomp targets excluded). The override is dry-run only; live
   predecessor checks were not exercised.
 
-## Launcher changes
+## Release rule
 
-None needed. The owner's corrected broken-call path is in `max_leak.py` at `04a49940e`: it
-validates actual `delta.tool_calls` argument objects, not the terminal `finish_reason` chunk.
-A synthetic batch/finish probe accepted valid arguments and rejected malformed, non-object,
-and non-finite arguments. That commit also makes 4b's judged PASS mandatory for live 4a.
+`strict` remains the launcher default. The verdicts attest the rule used; a strict 4b PASS
+can admit beat-cal1 4a, but a beat-cal1 4b PASS cannot admit strict 4a. The corrected broken-call
+reader and mandatory judged 4b PASS still apply. Candidate 2's numeric archive still fails
+4b under both rules (including tool calls 1 vs 9 under beat-cal1); its six failing first-token
+layers are report-only under beat-cal1.

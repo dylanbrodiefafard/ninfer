@@ -517,7 +517,13 @@ def test_admission_requires_completed_verdict_publication(
     work = campaign / max_profile.MODE[step]
     verdict = work / "verdict"
     record = work / max_profile.VERDICT_RECORD
-    args = Namespace(step=5, previous_attempt=1, dry_run=False, build_dir=max_profile.C2_BUILD)
+    args = Namespace(
+        step=5,
+        previous_attempt=1,
+        dry_run=False,
+        build_dir=max_profile.C2_BUILD,
+        release_rule="strict",
+    )
     artifact = campaign / "step2/superset.ninfer"
     artifact.parent.mkdir(parents=True)
     artifact.write_bytes(b"candidate")
@@ -570,7 +576,11 @@ def test_admission_requires_completed_verdict_publication(
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()
         monkeypatch.setattr(max_leak, "read_prefix", lambda *_: [{} for _ in max_leak.BLOCKS])
-        monkeypatch.setattr(max_leak, "report", lambda *_: {"status": "pass"})
+        monkeypatch.setattr(
+            max_leak,
+            "report",
+            lambda *_, **__: dict(status="pass", checks={}, improved_over_cal1=True),
+        )
         attestation = dict(worklist_sha256="e" * 64, judged_sha256="f" * 64)
         monkeypatch.setattr(max_leak, "read_judgement", lambda *_: ({}, attestation))
     if fault in ("coverage", "capture") and step != 5:
@@ -698,7 +708,10 @@ def test_admission_requires_completed_verdict_publication(
             with pytest.raises(RuntimeError, match=r"cancelled \(signal 15\)"):
                 max_profile.main()
         assert injected
-        assert verdict.read_bytes() == b"FAIL\n"
+        if step == 5:
+            assert json.loads(verdict.read_bytes()) == dict(status="FAIL", release_rule="strict")
+        else:
+            assert verdict.read_bytes() == b"FAIL\n"
         assert not record.exists()
     with pytest.raises(RuntimeError, match="no complete launcher publication record"):
         admit()
@@ -731,6 +744,7 @@ def test_required_quality_needs_selected_completed_leak_attempt(tmp_path):
         leak_attempt=2,
         allow_before_leak=False,
         build_dir=max_profile.BUILD,
+        release_rule="strict",
     )
     work = tmp_path / "step4"
     numerics = tmp_path / "step3/verdict"
@@ -744,7 +758,9 @@ def test_required_quality_needs_selected_completed_leak_attempt(tmp_path):
         incident_status="pass",
         numerics=reference,
         binding_sha256="d" * 64,
-        judgement=dict(worklist_sha256="e" * 64, judged_sha256="f" * 64),
+        release_rule="strict",
+        improved_over_cal1=True,
+        judgement=dict(worklist_sha256="e" * 64, judged_sha256="f" * 64, release_rule="strict"),
     )
     publish(first, complete)
     with pytest.raises(RuntimeError, match="completed step4-leak-attempt-2 first"):
@@ -763,10 +779,31 @@ def test_required_quality_needs_selected_completed_leak_attempt(tmp_path):
         max_profile.require_leak_completion(work, args)
     selected.unlink()
     publish(selected, complete)
-    assert max_profile.require_leak_completion(work, args) == complete["binding_sha256"]
-    # A PASS without the judged gate's attestation (the unjudged launcher's shape) never admits.
+    strict = max_profile.require_leak_completion(work, args)
+    assert strict["binding_sha256"] == complete["binding_sha256"]
+    args.release_rule = "beat-cal1"
+    assert max_profile.require_leak_completion(work, args) == strict
+    relative = dict(
+        complete,
+        release_rule="beat-cal1",
+        judgement=dict(complete["judgement"], release_rule="beat-cal1"),
+    )
+    selected.unlink()
+    publish(selected, relative)
+    admitted = max_profile.require_leak_completion(work, args)
+    assert admitted["release_rule"] == "beat-cal1" and admitted["sha256"] != strict["sha256"]
+    args.release_rule = "strict"
+    with pytest.raises(
+        RuntimeError, match="4b release rule beat-cal1 does not satisfy requested strict"
+    ):
+        max_profile.require_leak_completion(work, args)
+    # A PASS without a complete attestation for the recorded rule never admits.
     legacy = {k: v for k, v in complete.items() if k != "judgement"}
-    for receipt in (legacy, dict(complete, judgement=dict(worklist_sha256="e" * 64))):
+    for receipt in (
+        legacy,
+        dict(complete, judgement=dict(worklist_sha256="e" * 64)),
+        dict(relative, judgement=complete["judgement"]),
+    ):
         selected.unlink()
         publish(selected, receipt)
         with pytest.raises(RuntimeError, match="no judgement attestation"):
@@ -794,13 +831,17 @@ def test_required_quality_needs_selected_completed_leak_attempt(tmp_path):
         ("receipt_after", "numerics verdict changed during 4a"),
     ],
 )
-def test_required_quality_seals_only_the_tested_inputs(tmp_path, monkeypatch, change, error):
+@pytest.mark.parametrize("release_rule", ["strict", "beat-cal1"])
+def test_required_quality_seals_only_the_tested_inputs(
+    tmp_path, monkeypatch, change, error, release_rule
+):
     args = Namespace(
         step=4,
         previous_attempt=1,
         leak_attempt=1,
         allow_before_leak=False,
         build_dir=max_profile.BUILD,
+        release_rule=release_rule,
     )
     work = tmp_path / "step4"
     work.mkdir()
@@ -826,7 +867,11 @@ def test_required_quality_seals_only_the_tested_inputs(tmp_path, monkeypatch, ch
             incident_status="pass",
             numerics=numerics,
             binding_sha256=binding_sha256,
-            judgement=dict(worklist_sha256="e" * 64, judged_sha256="f" * 64),
+            release_rule=release_rule,
+            improved_over_cal1=True,
+            judgement=dict(
+                worklist_sha256="e" * 64, judged_sha256="f" * 64, release_rule=release_rule
+            ),
         ),
     )
     hashes, workers = [], []
@@ -843,13 +888,22 @@ def test_required_quality_seals_only_the_tested_inputs(tmp_path, monkeypatch, ch
             return dict(executable, image_id="sha256:" + "d" * 64)
         return executable
 
+    relative = release_rule == "beat-cal1"
+    bos = dict(passed=not relative, report_only=relative)
+
     def run(command, *_args, **_kwargs):
         workers.append(command[1].name)
         if workers[-1] == "max_screen.py":
             assert command[command.index("--artifact") + 1] == path
+            assert ("--bos-report-only" in command) == relative
             snapshot = command[command.index("--artifact-snapshot") + 1]
+            max_leak.write_seal(work / "bos.json", bos)
+            max_leak.write_seal(work / "precision.json", dict(passed=True))
         else:
+            assert ("--allow-tie" in command) == relative
             snapshot = command[-1]
+            for view in ("work", "decomp"):
+                max_leak.write_seal(work / f"kl-{view}.json", dict(paired_family_ci95_nats=[0, 1]))
             if change == "artifact_after":
                 path.write_bytes(b"different")
             if change == "receipt_after":
@@ -872,15 +926,41 @@ def test_required_quality_seals_only_the_tested_inputs(tmp_path, monkeypatch, ch
         max_profile.qualify_quality(args, work, guard, [], {})
         assert json.loads(verdict.read_bytes()) == dict(
             status="PASS",
+            release_rule=release_rule,
             numerics=numerics,
             executable=executable,
             artifact=artifact,
-            binding_sha256=binding_sha256,
+            leak=max_profile.require_leak_completion(work, args),
+            bos=bos,
+            readouts={
+                name: max_profile.file_sha256(work / name)
+                for name in ("bos.json", "precision.json", "kl-work.json", "kl-decomp.json")
+            },
         )
     assert workers == (
         [] if change and change.endswith("_before") else ["max_screen.py", "max_kl.py"]
     )
     assert hashes == ([] if change in ("server_before", "image_before") else [path])
+    if error is None and relative:
+        # With the same sealed PASS but no improvement in 4b, two KL ties do not release.
+        verdict.unlink()
+        step4b.unlink()
+        updated = max_profile.load(step4b.with_name(max_profile.VERDICT_RECORD))
+        publish(step4b, dict(updated, improved_over_cal1=False))
+        with pytest.raises(RuntimeError, match="needs an improvement in 4b or paired KL"):
+            max_profile.qualify_quality(args, work, guard, [], {})
+        assert not verdict.exists()
+
+
+@pytest.mark.parametrize(
+    ("lower_gain", "strict", "relative"),
+    [(-1e-12, False, False), (0, False, True), (1e-12, True, True)],
+)
+def test_kl_uses_the_same_lower_bound_and_zero_threshold(lower_gain, strict, relative):
+    from stage1_kl import kl_passes
+
+    assert kl_passes(lower_gain, allow_tie=False) == strict
+    assert kl_passes(lower_gain, allow_tie=True) == relative
 
 
 def test_reference_worker_rejects_a_same_shape_artifact_replacement(tmp_path):

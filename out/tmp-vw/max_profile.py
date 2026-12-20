@@ -246,8 +246,9 @@ def require_leak_completion(work, args, numerics=None):
         return
     verdict = work.parent / step_name(5, args.leak_attempt) / "verdict"
     require(verdict.is_file(), f"required 4a needs completed {verdict.parent.name} first")
-    completion = json.loads(read_published_verdict(verdict))
-    incident = completion["incident_status"]
+    raw = read_published_verdict(verdict)
+    completion = json.loads(raw)
+    incident = completion.get("incident_status")
     # 4a needs a 4b PASS: a FAIL, an inconclusive screen or a missing verdict never admits it.
     require(
         incident == "pass" and completion["status"] == "PASS",
@@ -258,17 +259,31 @@ def require_leak_completion(work, args, numerics=None):
     require(completion["numerics"] == numerics, "selected 4b screened a different step 3 receipt")
     # Only the judged gate attests its coverage; a publication without it never admits 4a.
     attestation = completion.get("judgement")
+    rule = completion.get("release_rule")
     require(
         isinstance(attestation, dict)
-        and attestation.keys() == {"worklist_sha256", "judged_sha256"}
+        and rule in leak.RELEASE_RULES
+        and attestation.get("release_rule") == rule
         and all(
-            isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v) for v in attestation.values()
+            isinstance(attestation.get(key), str)
+            and re.fullmatch(r"[0-9a-f]{64}", attestation[key])
+            for key in ("worklist_sha256", "judged_sha256")
         ),
-        "4b verdict carries no judgement attestation",
+        "4b verdict carries no judgement attestation for its release rule",
+    )
+    require(
+        rule == args.release_rule or (rule == "strict" and args.release_rule == "beat-cal1"),
+        f"4b release rule {rule} does not satisfy requested {args.release_rule}",
     )
     binding_sha256 = completion["binding_sha256"]
     require(re.fullmatch(r"[0-9a-f]{64}", binding_sha256), "invalid 4b binding digest")
-    return binding_sha256
+    return dict(
+        path=str(verdict.relative_to(work.parent)),
+        sha256=hashlib.sha256(raw).hexdigest(),
+        binding_sha256=binding_sha256,
+        release_rule=rule,
+        improved_over_cal1=completion["improved_over_cal1"],
+    )
 
 
 @contextmanager
@@ -825,6 +840,7 @@ def leak_campaign(args, work, guard, fds):
     private_path(root)
     config = dict(
         numerics=numerics,
+        release_rule=args.release_rule,
         request_sha256=args.request_sha256,
         loop_panel_sha256=args.loop_panel_sha256,
         port=args.port,
@@ -915,7 +931,7 @@ def leak_campaign(args, work, guard, fds):
         raise AwaitingJudgement(
             f"leak gate judgement does not cover the work list: {error}"
         ) from error
-    result = leak.report(prefix, judgement)
+    result = leak.report(prefix, judgement, release_rule=args.release_rule)
     leak.write_seal(root / "summary.json", result)
     print(json.dumps(result, sort_keys=True), flush=True)
     incident = result["status"]
@@ -929,9 +945,12 @@ def leak_campaign(args, work, guard, fds):
         dict(
             status="PASS" if incident == "pass" else "FAIL",
             incident_status=incident,
+            release_rule=args.release_rule,
+            checks=result["checks"],
+            improved_over_cal1=result["improved_over_cal1"],
             numerics=numerics,
             binding_sha256=binding_sha256,
-            judgement=attestation,
+            judgement=dict(attestation, release_rule=args.release_rule),
             completion_ids_sha256=[leak.completion_ids_digest(root, i) for i in range(len(prefix))],
         ),
         guard,
@@ -941,7 +960,8 @@ def leak_campaign(args, work, guard, fds):
 
 def qualify_quality(args, work, guard, fds, gpu_env):
     numerics, tested = numerics_receipt(work, args)
-    binding_sha256 = require_leak_completion(work, args, numerics)
+    screened = require_leak_completion(work, args, numerics)
+    relative = args.release_rule == "beat-cal1"
     artifact_path = work.parent / "step2/superset.ninfer"
     executable, artifact = tested_runner_inputs(args, work, tested, artifact_path)
     snapshot = json.dumps(artifact["snapshot"])
@@ -964,13 +984,22 @@ def qualify_quality(args, work, guard, fds, gpu_env):
             confirmation,
             "--out",
             work / "precision.json",
+            *(["--bos-report-only"] if relative else []),
         ],
         fds,
         progress=work / "heartbeat",
         env=worker_env,
     )
     guard.run(
-        [MPY, HERE / "max_kl.py", work, keep, confirmation, snapshot],
+        [
+            MPY,
+            HERE / "max_kl.py",
+            *(["--allow-tie"] if relative else []),
+            work,
+            keep,
+            confirmation,
+            snapshot,
+        ],
         fds,
         progress=work / "heartbeat",
         env=worker_env,
@@ -978,20 +1007,37 @@ def qualify_quality(args, work, guard, fds, gpu_env):
     require(runner_executable(args, work) == executable, "executable environment changed during 4a")
     require(numerics_receipt(work, args)[0] == numerics, "numerics verdict changed during 4a")
     require(
-        require_leak_completion(work, args, numerics) == binding_sha256,
-        "selected 4b binding changed during 4a",
+        require_leak_completion(work, args, numerics) == screened,
+        "selected 4b attestation changed during 4a",
     )
     require(file_stamp(artifact_path) == artifact["snapshot"], "packed artifact changed during 4a")
-    guard.check()
-    leak.write_seal(
-        work / "verdict",
+    bos = load(work / "bos.json")
+    readouts = {
+        name: file_sha256(work / name)
+        for name in ("bos.json", "precision.json", "kl-work.json", "kl-decomp.json")
+    }
+    require(
+        not relative
+        or screened["improved_over_cal1"]
+        or any(
+            load(work / f"kl-{view}.json")["paired_family_ci95_nats"][0] > 0
+            for view in ("work", "decomp")
+        ),
+        "beat-cal1 needs an improvement in 4b or paired KL",
+    )
+    publish_verdict(
+        work,
         dict(
             status="PASS",
+            release_rule=args.release_rule,
             numerics=numerics,
-            binding_sha256=binding_sha256,
+            leak=screened,
+            bos=bos,
+            readouts=readouts,
             executable=executable,
             artifact=artifact,
         ),
+        guard,
     )
 
 
@@ -1159,6 +1205,11 @@ def main():
     parser.add_argument("--repeats", type=int, default=4)
     parser.add_argument("--speed-only", action="store_true", help="run optional 4a speed bands")
     parser.add_argument(
+        "--release-rule",
+        choices=leak.RELEASE_RULES,
+        help="required 4a and 4b rule (default: strict)",
+    )
+    parser.add_argument(
         "--leak-attempt",
         type=int,
         help="select the completed 4b attempt for required 4a (default: 1)",
@@ -1197,6 +1248,10 @@ def main():
         parser.error("only numerics, qualification and leak allow immutable retries")
     if args.speed_only and args.step != 4:
         parser.error("only step 4a supports --speed-only")
+    gate = args.step in (4, 5) and not args.speed_only
+    if args.release_rule is not None and not gate:
+        parser.error("only required 4a and 4b support --release-rule")
+    args.release_rule = args.release_rule or "strict"
     if args.leak_attempt is not None or args.allow_before_leak:
         if args.step != 4 or args.speed_only:
             parser.error("only required 4a selects or overrides the 4b completion")
@@ -1297,7 +1352,7 @@ def main():
         if earlier.is_file():
             raw = earlier.read_bytes()
             retry = raw == b"FAIL\n" or (
-                args.step == 5 and raw != b"PASS\n" and json.loads(raw)["status"] == "FAIL"
+                gate and raw != b"PASS\n" and json.loads(raw)["status"] == "FAIL"
             )
         else:
             retry = args.step == 5 and prior.is_dir()
@@ -1360,7 +1415,14 @@ def main():
             failed_pack = args.step == 2 and status == "FAIL"
             if status is not None and (failed_pack or not verdict.exists()):
                 staged = work / "verdict.tmp"
-                staged.write_text(status + "\n")
+                if gate:
+                    receipt = dict(status=status, release_rule=args.release_rule)
+                    bos = work / "bos.json"
+                    if args.step == 4 and bos.is_file():
+                        receipt["bos"] = load(bos)
+                    staged.write_text(json.dumps(receipt, allow_nan=False) + "\n")
+                else:
+                    staged.write_text(status + "\n")
                 staged.rename(verdict)
             if args.step == 2 and status == "FAIL":
                 with suppress(FileNotFoundError):

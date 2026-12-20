@@ -168,6 +168,17 @@ The null arm is running (2026-12-19).
 **Order** (user, 2026-12-19 00:43): step 3 correctness, then the 4b incident screen, then 4a
 quality. Speed reports, and blocks only below 0.5×.
 
+**Monday release rule** (user, 2026-12-20 ~10:00): a 1214 candidate must beat cal1: no
+regression on the applicable relative checks and at least one improvement across 4b and 4a.
+Use `--release-rule beat-cal1` on both gates. In 4b, judged leaks cannot exceed cal1 on the
+100 paired seeds, tool calls can be at most five percentage points lower, and the nine loop
+trials must be no worse even at the upper bound for censored trials. The other incident checks
+still apply. In 4a, the per-layer first-token peak becomes report-only, the protected damage
+screen still gates, and both views must have a nonnegative lower bound on the existing paired
+KL gain interval. A strict 4b PASS also admits beat-cal1 4a, not the reverse. Step 3 and the
+multi-context screen are unchanged. Use the default `strict` absolute rules for this week's
+iterations.
+
 | Gate | Content | Status (candidate 2) |
 |---|---|---|
 | Step 3 | admission, speed sentinel, numerics, served smoke; seals artifact, server and image | PASS, attempt 9 (2026-12-19 14:51) |

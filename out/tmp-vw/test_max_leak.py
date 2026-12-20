@@ -127,6 +127,32 @@ def test_paired_scores_and_censored_loop_trials():
     assert leak.report(blocks, judgement(blocks))["status"] == "inconclusive"
 
 
+@pytest.mark.parametrize(
+    ("cal1_tool_calls", "candidate_loop", "expected"),
+    [(5, 0, "pass"), (6, 0, "fail"), (5, 1, "fail"), (5, None, "fail")],
+)
+def test_beat_cal1_checks_tool_margin_and_scheduled_loops(
+    cal1_tool_calls, candidate_loop, expected
+):
+    blocks = [block(index) for index in range(4)]
+    remaining = cal1_tool_calls
+    for visit in blocks:
+        for row in visit["leak"]:
+            row["failure"] = 0  # An equal, clean control is admissible under beat-cal1.
+            if visit["arm"] == "cal1" and remaining:
+                row["finish"] = leak.FINISH_TOOL_CALLS
+                remaining -= 1
+        for row in visit["loop"]:
+            row["outcome"] = candidate_loop if visit["arm"] == "decomp" and row["trial"] == 0 else 0
+    codes = judgement(blocks)
+    assert leak.report(blocks, codes)["status"] == "inconclusive"
+    relative = leak.report(blocks, codes, release_rule="beat-cal1")
+    assert relative["status"] == expected
+    assert relative["checks"]["tool_calls"] == (cal1_tool_calls == 5)
+    assert relative["checks"]["loops"] == (candidate_loop == 0)
+    assert not relative["improved_over_cal1"]
+
+
 def json_sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -391,6 +417,7 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
         attempt=1,
         previous_attempt=1,
         build_dir=EXECUTABLE["build_dir"],
+        release_rule="strict",
     )
     visits = []
 
@@ -451,6 +478,8 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
     profile.leak_campaign(args, campaign / "attempt-2", guard, [4, 5])
     completion = json.loads((campaign / "attempt-2/verdict").read_bytes())
     assert completion["status"] == "PASS" and completion["incident_status"] == "pass"
+    assert json.loads((root / "inputs.json").read_bytes())["release_rule"] == "strict"
+    assert completion["release_rule"] == completion["judgement"]["release_rule"] == "strict"
     assert completion["numerics"]["path"] == "step3/verdict"
     for index, digest in enumerate(completion["completion_ids_sha256"]):
         path = root / f"block-{index + 1:02d}-completion-ids.json"
@@ -475,6 +504,10 @@ def test_interrupted_visit_restarts_only_unsealed_block(tmp_path, monkeypatch):
         with pytest.raises(RuntimeError, match="environment changed"):
             profile.leak_campaign(args, campaign / "attempt-3", guard, [4, 5])
         environment.update(EXECUTABLE)
+    args.release_rule = "beat-cal1"
+    with pytest.raises(RuntimeError, match="inputs or executable environment changed"):
+        profile.leak_campaign(args, campaign / "attempt-3", guard, [4, 5])
+    args.release_rule = "strict"
     args.loop_panel_sha256 = "changed"
     with pytest.raises(RuntimeError, match="inputs or executable environment changed"):
         profile.leak_campaign(args, campaign / "attempt-3", guard, [4, 5])
