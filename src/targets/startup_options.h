@@ -1,5 +1,7 @@
 #pragma once
 
+#include <ninfer/types.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -57,4 +59,13 @@ void validate_expert_helper_option(const std::optional<std::string>& pci,
 // std::invalid_argument.
 void validate_expert_ram_capacity_option(const std::optional<std::uint64_t>& bytes,
                                          std::string_view model_id);
+
+// Host-only registry admission of the Engine options that belong to particular identities, for
+// the artifact identity `model_id`: --expert-helper-pci and --expert-residency
+// (qwen3.8-flash-next), --expert-ram-capacity (mistral5-nano), the Qwen4-family options
+// (--ngram-table, --ngram-ram-capacity, --qsa-select-budget, --expert-prefill-activation,
+// --expert-route-profile, --speculation-log) and the paged-Program idle retention options
+// (resolve_kv_idle_timeout, resolve_kv_idle_headroom). Each identity's own limits stay with its
+// package. Throws std::invalid_argument naming the option; does no device work.
+void validate_identity_options(const EngineOptions& options, std::string_view model_id);
 } // namespace ninfer::targets

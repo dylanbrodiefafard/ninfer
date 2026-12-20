@@ -41,6 +41,27 @@ int main() {
         } catch (const std::invalid_argument&) { wrong_identity = true; }
         if (!wrong_identity) { throw std::runtime_error("27B accepted RAM-on idle timeout"); }
 
+        // Each identity-owned option is admitted for its owners and rejected, by name, elsewhere.
+        const auto admits = [](const EngineOptions& options, const char* model) {
+            try {
+                targets::validate_identity_options(options, model);
+                return true;
+            } catch (const std::invalid_argument&) { return false; }
+        };
+        EngineOptions ngram;
+        ngram.ngram_table_path = "table.ngram";
+        EngineOptions expert_ram;
+        expert_ram.expert_ram_capacity_bytes = 1024;
+        EngineOptions residency;
+        residency.expert_residency.mode = ExpertResidency::Adaptive;
+        if (!admits(ngram, "qwen3.8-flash-next") || !admits(ngram, "qwen4-35b-a3b") ||
+            admits(ngram, "mistral5-nano") || admits(ngram, "qwen3.8-27b") ||
+            !admits(expert_ram, "mistral5-nano") || admits(expert_ram, "qwen4-35b-a3b") ||
+            !admits(residency, "qwen3.8-flash-next") || admits(residency, "qwen4-35b-a3b") ||
+            !admits(EngineOptions{}, "qwen3.8-27b")) {
+            throw std::runtime_error("identity-owned options reached the wrong identities");
+        }
+
         using targets::resolve_kv_idle_headroom;
         if (resolve_kv_idle_headroom({}, {}, 1024, "qwen3.8-flash-next") != 200000 ||
             resolve_kv_idle_headroom({}, {}, 0, "qwen3.8-27b") != 200000 ||

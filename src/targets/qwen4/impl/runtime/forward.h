@@ -6,7 +6,7 @@
 // See docs/maintainer/qwen3.8-flash-next-plan.md, "Execution design".
 
 #include "targets/qwen4/impl/model_view.h"
-#include "targets/qwen4/impl/runtime/cuda_event.h"
+#include "core/cuda_handles.h"
 #include "targets/qwen4/impl/runtime/expert_residency.h"
 #include "targets/qwen4/impl/runtime/ple_feeder.h"
 #ifdef NINFER_QWEN4_RESIDENT_EXPERTS

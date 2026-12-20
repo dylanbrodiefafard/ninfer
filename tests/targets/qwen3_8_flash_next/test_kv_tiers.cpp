@@ -2,7 +2,7 @@
 // including continuations too large for the RAM tier, which the disk tier persists directly.
 #include "targets/qwen4/impl/runtime/state.h"
 #include "targets/qwen4/impl/runtime/kv_extents.h"
-#include "targets/qwen4/impl/runtime/cuda_event.h"
+#include "core/cuda_handles.h"
 #include "cuda_stream_gate.h"
 #include "core/device.h"
 #include "targets/qwen3_6/impl/runtime/kv_disk_cache.h"
@@ -587,7 +587,7 @@ void return_extent_during_other_restore(ninfer::DeviceContext& device) {
                                              device.stream);
     CUDA_CHECK(cudaStreamSynchronize(device.stream));
     tier::KVRamCache ram(std::size_t{2048} << 20);
-    fn::CudaEvent closing_done(cudaEventDisableTiming), restore_done(cudaEventDisableTiming),
+    ninfer::CudaEvent closing_done(cudaEventDisableTiming), restore_done(cudaEventDisableTiming),
         returned(cudaEventDisableTiming);
     TierCopyGates gates;
     const auto capture = [&](std::int32_t lane, std::uint32_t frontier,
@@ -655,7 +655,7 @@ void return_extent_during_other_restore(ninfer::DeviceContext& device) {
                     host.ladder_images.front().flash_next_state.size() == restored_rollback.size(),
                 "detached rollback fixture geometry");
         std::memset(restored_rollback.data(), 203, restored_rollback.size());
-        const fn::CudaEvent detached_done(cudaEventDisableTiming);
+        const ninfer::CudaEvent detached_done(cudaEventDisableTiming);
         ninfer::test::StreamCopyGate detached;
         detached.launch(device.stream);
         CUDA_CHECK(cudaEventRecord(detached_done.get(), device.stream));

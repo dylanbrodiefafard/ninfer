@@ -4,7 +4,7 @@
 
 #include "targets/qwen4/impl/config.h"
 #include "targets/qwen4/impl/ngram_table.h"
-#include "targets/qwen4/impl/runtime/cuda_event.h"
+#include "core/cuda_handles.h"
 
 #include "core/arena.h"
 #include "core/tensor.h"

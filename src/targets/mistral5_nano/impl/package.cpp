@@ -54,21 +54,6 @@ ModelSamplingDefaults Package::sampling_defaults(std::string_view model) {
 }
 
 void Package::validate_options(const EngineOptions& options) {
-    validate_expert_helper_option(options.expert_helper_pci, model_id);
-    validate_expert_ram_capacity_option(options.expert_ram_capacity_bytes, model_id);
-    (void)resolve_kv_idle_timeout(options.kv_idle_timeout, options.kv_ram_capacity_bytes, model_id);
-    (void)resolve_kv_idle_headroom(options.kv_idle_headroom, options.kv_idle_timeout,
-                                   options.kv_ram_capacity_bytes, model_id);
-    if (options.kv_ram_system_prompts != 0 && options.kv_ram_capacity_bytes == 0) {
-        throw std::invalid_argument("--kv-ram-system-prompts requires --kv-ram-capacity");
-    }
-    if (options.kv_disk_capacity_bytes != 0 &&
-        (options.kv_ram_capacity_bytes == 0 || options.kv_disk_location.empty())) {
-        throw std::invalid_argument("the disk KV tier requires RAM capacity and a disk location");
-    }
-    if (options.kv_disk_capacity_bytes == 0 && !options.kv_disk_location.empty()) {
-        throw std::invalid_argument("a disk KV location requires disk capacity");
-    }
     // The MTP head is the only drafter: --spec mtp with at most kMaxDrafts drafts (0 selects
     // kMaxDrafts), fixed or adaptive.
     const SpeculativeOptions& speculative = options.speculative;
@@ -91,15 +76,6 @@ void Package::validate_options(const EngineOptions& options) {
            "--kv-dtype other than fp8: its DSA attention state is FP8");
     reject(options.sage_attn || options.keep_frac < 1.0F || options.xattn_tau < 1.0F,
            "sparse or Sage attention (--sage, --keep-frac, --xattn-tau)");
-    reject(!options.ngram_table_path.empty() || options.ngram_ram_capacity_bytes != 0,
-           "an n-gram table (--ngram-table, --ngram-ram-capacity)");
-    reject(options.qsa_select_budget.has_value(), "--qsa-select-budget");
-    reject(options.expert_prefill_activation.has_value(), "--expert-prefill-activation");
-    reject(!options.expert_route_profile_path.empty(), "--expert-route-profile");
-    reject(!options.speculation_log_path.empty(), "--speculation-log");
-    reject(options.expert_residency.mode != ninfer::ExpertResidency::Static ||
-               options.expert_residency.tuned(),
-           "--expert-residency");
     // One prefill step is one Forward call.
     constexpr auto kMaxChunk = static_cast<std::uint32_t>(Forward::kMaxChunkTokens);
     if (options.prefill_chunk == 0 || options.prefill_chunk > kMaxChunk) {

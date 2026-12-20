@@ -4,7 +4,7 @@
 
 #include "targets/qwen4/impl/model_view.h"
 #include "targets/qwen4/impl/runtime/state.h"
-#include "targets/qwen4/impl/runtime/cuda_event.h"
+#include "core/cuda_handles.h"
 
 #include "core/arena.h"
 #include "ninfer/ops/sampling.h"

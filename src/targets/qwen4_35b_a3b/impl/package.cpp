@@ -5,7 +5,6 @@
 #include "targets/qwen4/impl/runtime/forward.h"
 #include "targets/qwen4/impl/runtime/program.h"
 #include "targets/qwen4_35b_a3b/impl/load/binder.h"
-#include "targets/startup_options.h"
 
 #include "artifact/materializer.h"
 #include "artifact/reader.h"
@@ -61,23 +60,7 @@ ModelSamplingDefaults Package::sampling_defaults(std::string_view model) {
 }
 
 void Package::validate_options(const EngineOptions& options) {
-    // Every routed record lives in a fixed VRAM slot; there is no gfx1201 helper placement.
-    validate_expert_helper_option(options.expert_helper_pci, model_id);
-    validate_expert_ram_capacity_option(options.expert_ram_capacity_bytes, model_id);
     validate_speculative_options(options.speculative);
-    (void)resolve_kv_idle_timeout(options.kv_idle_timeout, options.kv_ram_capacity_bytes, model_id);
-    (void)resolve_kv_idle_headroom(options.kv_idle_headroom, options.kv_idle_timeout,
-                                   options.kv_ram_capacity_bytes, model_id);
-    if (options.kv_ram_system_prompts != 0 && options.kv_ram_capacity_bytes == 0) {
-        throw std::invalid_argument("--kv-ram-system-prompts requires --kv-ram-capacity");
-    }
-    if (options.kv_disk_capacity_bytes != 0 &&
-        (options.kv_ram_capacity_bytes == 0 || options.kv_disk_location.empty())) {
-        throw std::invalid_argument("the disk KV tier requires RAM capacity and a disk location");
-    }
-    if (options.kv_disk_capacity_bytes == 0 && !options.kv_disk_location.empty()) {
-        throw std::invalid_argument("a disk KV location requires disk capacity");
-    }
     reject(!options.context_checkpoint_marks.empty(),
            "context checkpoints (--context-checkpoints)");
     reject(options.enable_vision, "Vision (--vision)");

@@ -24,7 +24,7 @@
 
 #include "targets/mistral5/impl/config.h"
 #include "targets/mistral5/impl/model_view.h"
-#include "targets/mistral5/impl/runtime/cuda_event.h"
+#include "core/cuda_handles.h"
 
 #include "artifact/reader.h"
 #include "core/arena.h"

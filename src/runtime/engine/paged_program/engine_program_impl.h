@@ -12,8 +12,7 @@
 //
 //   types       Package (model_id), LoadedModel (materialization_stats), Program, State (with
 //               State::HazardEvidence), Lane, ProgramOptions (kv_capacity_tokens,
-//               kv_capacity_headroom_bytes), ProgramMemory, CudaEvent (RAII constructed from
-//               cudaEventCreateWithFlags flags), and the contract vocabulary of
+//               kv_capacity_headroom_bytes), ProgramMemory, and the contract vocabulary of
 //               program_types.h (LaneSampling, PrefillStep, PrefillTail, RestorePhase,
 //               RoundLogprobs, kTopLogprobs);
 //   constants   kMaxLanes (equal to kMaximumConcurrency), kVocabRows, kTokenDomain,
@@ -49,6 +48,7 @@
 #include "runtime/engine/idle_lane_policy.h"
 #include "targets/startup_options.h"
 
+#include "core/cuda_handles.h"
 #include "core/device.h"
 #include "core/host_memory.h"
 #include "core/startup_phase.h"

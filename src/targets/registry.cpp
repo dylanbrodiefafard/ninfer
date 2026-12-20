@@ -95,45 +95,11 @@ decltype(auto) with_automatic_headroom_hint(const KvCapacityPolicy& policy, Fn&&
     }
 }
 
-// Engine options only the Qwen4-family identities (qwen3.8-flash-next, qwen4-35b-a3b) implement;
-// the expert helper and its residency are Flash-Next's alone.
-void reject_qwen4_family_options(const EngineOptions& options, std::string_view target_key) {
-    validate_expert_helper_option(options.expert_helper_pci, target_key);
-    validate_expert_ram_capacity_option(options.expert_ram_capacity_bytes, target_key);
-    (void)resolve_kv_idle_timeout(options.kv_idle_timeout, options.kv_ram_capacity_bytes,
-                                  target_key);
-    (void)resolve_kv_idle_headroom(options.kv_idle_headroom, options.kv_idle_timeout,
-                                   options.kv_ram_capacity_bytes, target_key);
-    if (!options.expert_route_profile_path.empty()) {
-        throw std::invalid_argument("--expert-route-profile applies only to the Qwen4-family "
-                                    "identities, not to target '" +
-                                    std::string(target_key) + "'");
-    }
-    if (!options.speculation_log_path.empty()) {
-        throw std::invalid_argument("--speculation-log applies only to Qwen4-family DFlash2, "
-                                    "not to target '" +
-                                    std::string(target_key) + "'");
-    }
-    if (options.expert_residency.mode != ExpertResidency::Static ||
-        options.expert_residency.tuned()) {
-        throw std::invalid_argument("--expert-residency applies only to qwen3.8-flash-next, not "
-                                    "to target '" +
-                                    std::string(target_key) + "'");
-    }
-    if (!options.ngram_table_path.empty() || options.ngram_ram_capacity_bytes != 0 ||
-        options.qsa_select_budget.has_value() || options.expert_prefill_activation.has_value()) {
-        throw std::invalid_argument("--ngram-table, --ngram-ram-capacity, --qsa-select-budget and "
-                                    "--expert-prefill-activation apply only to the "
-                                    "Qwen4-family identities, not to target '" +
-                                    std::string(target_key) + "'");
-    }
-}
-
 template <class Target, class Loaded, class Instance>
 ConstructedTarget construct_registered(const EngineOptions& options, DeviceContext& device,
                                        artifact::Reader& reader, Clock::time_point load_start,
                                        std::string_view target_key) {
-    reject_qwen4_family_options(options, target_key);
+    validate_identity_options(options, Target::model_id);
     const auto& identity = reader.identity();
     artifact::Binder binder(reader);
     const auto weights_profile                    = Target::resolve_weights(identity, binder);

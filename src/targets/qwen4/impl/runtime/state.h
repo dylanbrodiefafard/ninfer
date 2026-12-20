@@ -8,7 +8,7 @@
 // them.
 
 #include "targets/qwen4/impl/config.h"
-#include "targets/qwen4/impl/runtime/cuda_event.h"
+#include "core/cuda_handles.h"
 
 #include "core/arena.h"
 #include "runtime/engine/paged_program/program_types.h"

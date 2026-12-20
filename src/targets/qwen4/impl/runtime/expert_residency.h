@@ -11,7 +11,7 @@
 // read. Replacement runs on the device inside those Ops; this file owns the storage, its sizing
 // and the initial state.
 
-#include "targets/qwen4/impl/runtime/cuda_event.h"
+#include "core/cuda_handles.h"
 #include "targets/qwen4/impl/runtime/expert_directory.h"
 
 #include "core/arena.h"

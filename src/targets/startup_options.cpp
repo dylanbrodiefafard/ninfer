@@ -15,6 +15,11 @@ bool paged_program(std::string_view model_id) {
            model_id == "mistral5-nano";
 }
 
+// The identities that instantiate the Qwen4-family runtime.
+bool qwen4_family(std::string_view model_id) {
+    return model_id == "qwen3.8-flash-next" || model_id == "qwen4-35b-a3b";
+}
+
 } // namespace
 
 std::uint32_t resolve_kv_idle_timeout(std::optional<std::uint32_t> requested, std::size_t ram_bytes,
@@ -76,5 +81,34 @@ void validate_expert_ram_capacity_option(const std::optional<std::uint64_t>& byt
         throw std::invalid_argument("--expert-ram-capacity applies only to mistral5-nano, not '" +
                                     std::string(model_id) + "'");
     }
+}
+
+void validate_identity_options(const EngineOptions& options, std::string_view model_id) {
+    validate_expert_helper_option(options.expert_helper_pci, model_id);
+    validate_expert_ram_capacity_option(options.expert_ram_capacity_bytes, model_id);
+    if ((options.expert_residency.mode != ExpertResidency::Static ||
+         options.expert_residency.tuned()) &&
+        model_id != "qwen3.8-flash-next") {
+        throw std::invalid_argument("--expert-residency applies only to qwen3.8-flash-next, not '" +
+                                    std::string(model_id) + "'");
+    }
+    if (!qwen4_family(model_id)) {
+        const auto reject = [&](bool present, const char* option) {
+            if (present) {
+                throw std::invalid_argument(std::string(option) +
+                                            " applies only to qwen3.8-flash-next and "
+                                            "qwen4-35b-a3b, not '" +
+                                            std::string(model_id) + "'");
+            }
+        };
+        reject(!options.ngram_table_path.empty(), "--ngram-table");
+        reject(options.ngram_ram_capacity_bytes != 0, "--ngram-ram-capacity");
+        reject(options.qsa_select_budget.has_value(), "--qsa-select-budget");
+        reject(options.expert_prefill_activation.has_value(), "--expert-prefill-activation");
+        reject(!options.expert_route_profile_path.empty(), "--expert-route-profile");
+        reject(!options.speculation_log_path.empty(), "--speculation-log");
+    }
+    (void)resolve_kv_idle_headroom(options.kv_idle_headroom, options.kv_idle_timeout,
+                                   options.kv_ram_capacity_bytes, model_id);
 }
 } // namespace ninfer::targets

@@ -8,6 +8,7 @@
 
 #include "targets/registry.h"
 #include "targets/registry_support.h"
+#include "targets/startup_options.h"
 
 #include "artifact/materializer.h"
 #include "artifact/reader.h"
@@ -69,6 +70,7 @@ ConstructedTarget construct_paged_program_target(const EngineOptions& options,
                                                  std::chrono::steady_clock::time_point load_start,
                                                  const char* program_phase) {
     using Clock = std::chrono::steady_clock;
+    validate_identity_options(options, Package::model_id);
     Package::validate_options(options);
     const auto& identity = reader.identity();
     if (identity.weights_id != Package::weights_id) {

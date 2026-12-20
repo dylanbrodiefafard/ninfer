@@ -8,7 +8,7 @@
 
 #include "targets/qwen4/impl/config.h"
 
-#include "targets/qwen4/impl/runtime/cuda_event.h"
+#include "core/cuda_handles.h"
 #include "targets/qwen4/impl/runtime/expert_helper.h"
 #include "targets/qwen4/impl/runtime/expert_movement.h"
 

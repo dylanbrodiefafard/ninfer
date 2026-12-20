@@ -48,10 +48,10 @@ struct Package {
     [[nodiscard]] static ModelSamplingDefaults sampling_defaults(std::string_view model);
     // Rejects speculation other than the MTP drafter (DFlash and its options, more than kMaxDrafts
     // drafts, draft options without --spec mtp), context checkpoints, Vision, INT8 or BF16 KV (the
-    // DSA state is the model's FP8), sparse or Sage attention, the Qwen4-family options (expert
-    // helper and residency, n-gram table, QSA select budget, expert prefill activation, route
-    // profile, speculation log), a prefill chunk outside the Forward's bound and a context beyond
-    // the DSA capacity; std::invalid_argument names the option.
+    // DSA state is the model's FP8), sparse or Sage attention, a prefill chunk outside the
+    // Forward's bound and a context beyond the DSA capacity; std::invalid_argument names the
+    // option. The identity-owned options (validate_identity_options, startup_options.h), which
+    // reject the Qwen4-family and expert-helper options, are admitted before this runs.
     static void validate_options(const EngineOptions& options);
     // Reads the frontend resource and every dense tensor; the routed-expert records stay in the
     // artifact until the Program places them. The Reader and device must outlive the LoadedModel.

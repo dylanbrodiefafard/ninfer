@@ -1,6 +1,6 @@
 #pragma once
 
-#include "targets/qwen4/impl/leaf_namespace.h"
+// Owning handles for the CUDA events and streams a runtime orders its work with.
 
 #include "core/device.h"
 
@@ -8,7 +8,7 @@
 
 #include <cstdint>
 
-namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {
+namespace ninfer {
 
 // Owns one CUDA event created with `flags`; creation failures throw through CUDA_CHECK.
 class CudaEvent {
@@ -64,4 +64,4 @@ private:
     cudaStream_t stream_ = nullptr;
 };
 
-} // namespace ninfer::targets::NINFER_QWEN4_LEAF_NS
+} // namespace ninfer
