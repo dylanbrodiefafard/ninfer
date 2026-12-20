@@ -508,6 +508,10 @@ def test_admission_requires_completed_verdict_publication(
         monkeypatch.setattr(max_profile, "runner_executable", lambda *_: executable)
         monkeypatch.setattr(max_leak, "read_prefix", lambda *_: [{} for _ in max_leak.BLOCKS])
         monkeypatch.setattr(max_leak, "report", lambda _: {"status": "pass"})
+    else:
+        cal1 = tmp_path / "cal1.ninfer"
+        cal1.write_bytes(b"profiled Q5_K control")
+        cli += ["--cal1-identity-weights", str(cal1)]
     cli.append(max_profile.C2_CAMPAIGN.removeprefix("max-"))
     monkeypatch.setattr(sys, "argv", cli)
     for key, value in dict(
@@ -780,6 +784,7 @@ def test_numerics_worker_seals_only_the_tested_artifact(tmp_path, monkeypatch, r
         engram="engram",
         prod_kv=1,
         cal1_kv=1,
+        cal1_identity_weights=None,
         source_bf16_embedding=False,
     )
     receipt = tmp_path / "tested-inputs.json"

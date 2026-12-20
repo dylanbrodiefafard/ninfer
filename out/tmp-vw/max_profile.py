@@ -307,6 +307,8 @@ def container(args, work, live, *, image_id=None, timing=False):
             "-v",
             f"{work.parent / 'step1/freeze.json'}:/input/freeze.json:ro",
         ]
+        if args.cal1_identity_weights is not None:
+            mounts += ["-v", f"{args.cal1_identity_weights}:/input/cal1-identity.ninfer:ro"]
     if args.step == 5:
         packages = MPY.parents[1] / "lib/python3.11/site-packages"
         mounts += [
@@ -355,6 +357,11 @@ def container(args, work, live, *, image_id=None, timing=False):
         str(args.prod_kv),
         "--cal1-kv",
         str(args.cal1_kv),
+        *(
+            ["--cal1-identity-weights", "/input/cal1-identity.ninfer"]
+            if args.step == 3 and live and not timing and args.cal1_identity_weights is not None
+            else []
+        ),
         *(["--timing-probe"] if timing else []),
     ]
 
@@ -867,6 +874,9 @@ def main():
     parser.add_argument("--hot-mirror-min-bytes", type=int, default=0)
     parser.add_argument("--prod-kv", type=int, default=2_970_000)
     parser.add_argument("--cal1-kv", type=int, default=2_970_000)
+    parser.add_argument(
+        "--cal1-identity-weights", type=Path, help="step 3: preflight-proven Q5_K cal1 superset"
+    )
     parser.add_argument("--repeats", type=int, default=4)
     parser.add_argument("--speed-only", action="store_true", help="run optional 4a speed bands")
     parser.add_argument(
@@ -967,6 +977,18 @@ def main():
     args.collection = PRIVATE / f"max-profile-{adopted or args.id}"
     args.leak_out = PRIVATE / f"max-leak-{args.id}-abba"
     work = campaign / step_name(args.step, args.attempt, speed_only=args.speed_only)
+    if args.cal1_identity_weights is not None:
+        if args.step != 3:
+            parser.error("only step 3 selects --cal1-identity-weights")
+        args.cal1_identity_weights = args.cal1_identity_weights.resolve(strict=True)
+        read_file(args.cal1_identity_weights)
+    if (
+        args.step == 3
+        and args.execute_reviewed
+        and args.cal1_identity_weights is None
+        and source_bf16_embedding(work)
+    ):
+        parser.error("source BF16 requires --cal1-identity-weights")
     if args.image is None:
         args.image = C2_IMAGE if source_bf16_embedding(work) else IMAGE
     if args.attempt != 1:

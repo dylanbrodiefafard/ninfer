@@ -160,15 +160,16 @@ present but defer unavailable predecessor evidence. For an offline 4a dry run on
 Run the following in order when the corresponding slot is approved. Start pack only after
 candidate 2's own step 1 PASS; do not rerun a completed collection for this storage choice.
 The c2 GDB image uses `Dockerfile.maxprofile` and mounts the c2 binaries from
-`ninfer-dylan-varwidth-build` at `/build/deepseek-1214-max-c2`. Step 3 compares the two binaries
-on the same production Q5_K artifact for bit identity, and tests the BF16 gather separately.
-The other packed-artifact checks, including both live expert-profile arms, use the shared BF16
-table in the c2 superset.
+`ninfer-dylan-varwidth-build` at `/build/deepseek-1214-max-c2`. Step 3 compares native production
+against explicit cal1 on the reviewed build using a Q5_K superset whose selected content is
+proven identical offline. The BF16 gather is tested separately. The other packed-artifact
+checks, including both live expert-profile arms, use the shared BF16 table in the c2 superset.
 
 ```bash
 nice -n 19 out/tmp-vw/1-max-collect.sh --execute-reviewed --keep "$keep" --native-keep "$native" "$id"
 nice -n 19 out/tmp-vw/2-max-pack.sh --execute-reviewed --keep "$keep" "$id"
-nice -n 19 out/tmp-vw/3-max-numerics.sh --execute-reviewed --keep "$keep" --image "$image" "$id"
+nice -n 19 out/tmp-vw/3-max-numerics.sh --execute-reviewed --keep "$keep" --image "$image" \
+  --cal1-identity-weights "${CAL1_IDENTITY_WEIGHTS:?set the preflight-proven Q5_K superset}" "$id"
 nice -n 19 out/tmp-vw/4-max-leak.sh --execute-reviewed --keep "$keep" --image "$image" \
   --previous-attempt 7 \
   --request-sha256 ce87807980afc8549f042b3cc5790947b345bf916549b1664852e9712515c093 \
@@ -244,8 +245,10 @@ reused. Independent sessions with no release score are skipped, but scored sessi
 whole causal prefixes.
 
 **Production identity scope:** Compare incumbent `2502f9a8b` plus cal1 DSpark against this build
-in full and replay, greedy fixed K4. For the Q5_K superset, explicitly select cal1. For c2,
-use the unprofiled production Q5_K artifact on both binaries to hold the embedding fixed.
+in full and replay, greedy fixed K4. Always explicitly select cal1 on the reviewed build. For
+c2, `--cal1-identity-weights` supplies the independently verified Q5_K superset so the embedding
+and all other selected content, including DSpark, match unprofiled production. Keep the
+per-arm artifact, resolved executable, explicit profile, mode, KV and live-verify receipt.
 Capture the exact live 7,680-byte
 owner map and both 960-byte mirror maps; require both stocked placement and live DSpark verify
 rounds on both requests, and byte-identical published IDs and serialized log probabilities. This
