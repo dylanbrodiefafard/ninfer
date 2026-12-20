@@ -43,6 +43,42 @@ SATURATION_SEEDS = (
     1618033988749894848,
 )
 CORPUS_ORDER_SEED = 20260811
+
+
+@dataclasses.dataclass(frozen=True)
+class TargetProfile:
+    """What the bench may run on one registered target."""
+
+    model_id: str
+    # The speculative backend its non-ordinary modes use.
+    speculative_backend: str
+    default_modes: tuple[str, ...]
+    # KV storage values ninfer-serve accepts for it; the first is its default.
+    kv_dtypes: tuple[str, ...]
+
+
+TARGETS = {
+    "qwen3_8_27b": TargetProfile(
+        model_id=corpus.TARGET_MODEL_IDS["qwen3_8_27b"],
+        speculative_backend="dflash",
+        default_modes=corpus.DEFAULT_MODES,
+        kv_dtypes=("nvfp4", "int8", "bf16"),
+    ),
+    "mistral5_nano": TargetProfile(
+        model_id="mistral5-nano",
+        speculative_backend="mtp",
+        default_modes=("ordinary", "mtp3"),
+        kv_dtypes=("fp8",),
+    ),
+}
+SPECULATIVE_MODES = {
+    **corpus.SPECULATIVE_MODES,
+    "mtp1": ("mtp", 1, 0),
+    "mtp2": ("mtp", 2, 0),
+    "mtp3": ("mtp", 3, 0),
+}
+KV_DTYPES = (*corpus.KV_DTYPES, "fp8")
+KV_CACHE_LOG_NAMES = {**corpus.KV_CACHE_LOG_NAMES, "fp8": "fp8"}
 POINT_ARTIFACT_TYPE = "ninfer_serve_concurrency_bench_point"
 SUMMARY_ARTIFACT_TYPE = "ninfer_serve_concurrency_bench_summary"
 SCHEMA_VERSION = 3
@@ -59,6 +95,7 @@ class Point:
     sampling_mode: str
     suite: str
     concurrency: int
+    kv_dtype: str
     streaming: bool = False
     adaptive_draft: bool = False
 
@@ -120,8 +157,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--mode",
         action="append",
-        choices=tuple(corpus.SPECULATIVE_MODES),
-        help="speculative mode; repeat to select multiple (default: ordinary and dflash7)",
+        choices=tuple(SPECULATIVE_MODES),
+        help="speculative mode; repeat to select multiple (default: ordinary and the target's "
+        "deepest fixed draft, dflash7 or mtp3); dflash modes need qwen3_8_27b, mtp modes "
+        "mistral5_nano",
     )
     parser.add_argument(
         "--sampling",
@@ -213,14 +252,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--kv-dtype",
-        choices=corpus.KV_DTYPES,
-        default="nvfp4",
-        help="KV storage for the server process (default: nvfp4)",
+        choices=KV_DTYPES,
+        help="KV storage for the server process (default: the target's, nvfp4 or fp8)",
     )
     parser.add_argument(
         "--adaptive-draft",
         action="store_true",
-        help="pass --adaptive-draft (live K); requires a DFlash --mode",
+        help="pass --adaptive-draft (live K); requires a speculative --mode",
     )
     parser.add_argument("--output", type=Path, required=True, help="benchmark output directory")
     parser.add_argument("--port", type=int, default=8080, help="loopback serving port")
@@ -264,21 +302,57 @@ def validate_args(args: argparse.Namespace) -> None:
         raise corpus.CampaignError("duplicate --suite value")
 
 
+def parse_artifacts(values: Sequence[str]) -> list[tuple[str, Path]]:
+    parsed: dict[str, Path] = {}
+    for value in values:
+        target, separator, raw_path = value.partition("=")
+        if not separator or not target or not raw_path:
+            raise corpus.CampaignError(f"invalid --artifact value {value!r}; expected TARGET=PATH")
+        if target not in TARGETS:
+            expected = ", ".join(TARGETS)
+            raise corpus.CampaignError(
+                f"unsupported artifact target {target!r}; expected {expected}"
+            )
+        if target in parsed:
+            raise corpus.CampaignError(f"duplicate artifact target: {target}")
+        path = Path(raw_path).expanduser().resolve()
+        if not path.is_file():
+            raise corpus.CampaignError(f"artifact not found: {path}")
+        parsed[target] = path
+    return [(target, parsed[target]) for target in TARGETS if target in parsed]
+
+
 def build_points(artifacts: Sequence[tuple[str, Path]], args: argparse.Namespace) -> list[Point]:
-    mode_names = args.mode or list(corpus.DEFAULT_MODES)
-    if len(mode_names) != len(set(mode_names)):
+    if args.mode is not None and len(args.mode) != len(set(args.mode)):
         raise corpus.CampaignError("duplicate --mode value")
 
     points: list[Point] = []
     for target, artifact in artifacts:
+        profile = TARGETS[target]
+        kv_dtype = args.kv_dtype or profile.kv_dtypes[0]
+        if kv_dtype not in profile.kv_dtypes:
+            raise corpus.CampaignError(
+                f"--kv-dtype {kv_dtype} is not supported by {target}; expected "
+                + ", ".join(profile.kv_dtypes)
+            )
+        mode_names = args.mode or list(profile.default_modes)
+        if getattr(args, "adaptive_draft", False) and all(
+            SPECULATIVE_MODES[name][0] == "none" for name in mode_names
+        ):
+            raise corpus.CampaignError("--adaptive-draft requires a speculative --mode")
         for mode_name in mode_names:
-            backend, draft_tokens, _verify_width = corpus.SPECULATIVE_MODES[mode_name]
+            backend, draft_tokens, _verify_width = SPECULATIVE_MODES[mode_name]
+            if backend not in ("none", profile.speculative_backend):
+                raise corpus.CampaignError(f"--mode {mode_name} does not apply to {target}")
+            # The fixed corpus is defined per 27B mode (run_serve_corpus.block_fixture_names).
+            if "corpus-makespan" in args.suite and backend not in ("none", "dflash"):
+                raise corpus.CampaignError(f"corpus-makespan has no corpus for --mode {mode_name}")
             for suite in args.suite:
                 for concurrency in args.concurrency:
                     points.append(
                         Point(
                             target=target,
-                            model_id=corpus.TARGET_MODEL_IDS[target],
+                            model_id=profile.model_id,
                             artifact=artifact,
                             speculative_mode=mode_name,
                             speculative_backend=backend,
@@ -286,6 +360,7 @@ def build_points(artifacts: Sequence[tuple[str, Path]], args: argparse.Namespace
                             sampling_mode=args.sampling,
                             suite=suite,
                             concurrency=concurrency,
+                            kv_dtype=kv_dtype,
                             streaming=bool(args.stream),
                             adaptive_draft=bool(getattr(args, "adaptive_draft", False)),
                         )
@@ -441,7 +516,7 @@ def server_command(
         "--request-log-jsonl",
         str(server_log),
         "--kv-dtype",
-        args.kv_dtype,
+        point.kv_dtype,
         "--no-prefix-reuse",
     ]
     if point.speculative_backend != "none":
@@ -453,7 +528,10 @@ def server_command(
                 str(point.draft_tokens),
             ]
         )
-        if getattr(args, "proposal_head", "optimized") == "optimized":
+        if (
+            point.speculative_backend == "dflash"
+            and getattr(args, "proposal_head", "optimized") == "optimized"
+        ):
             command.append("--lm-head-draft")
         if getattr(args, "adaptive_draft", False):
             command.append("--adaptive-draft")
@@ -499,13 +577,13 @@ def validate_server_start(
         "pending_timeout_ms": PENDING_TIMEOUT_MS,
         "prefill_chunk": args.prefill_chunk,
         "log_stats_interval_ms": getattr(args, "log_stats_interval_ms", DEFAULT_STATS_INTERVAL_MS),
-        "kv_cache": corpus.KV_CACHE_LOG_NAMES[args.kv_dtype],
+        "kv_cache": KV_CACHE_LOG_NAMES[point.kv_dtype],
         "cuda_graph": True,
         "prefix_reuse": False,
         "speculative_backend": point.speculative_backend,
         "speculative_draft_window": point.draft_tokens,
         "proposal_head": getattr(args, "proposal_head", "optimized")
-        if point.draft_tokens
+        if point.speculative_backend == "dflash"
         else "full",
     }
     actual = {name: engine.get(name) for name in expected}
@@ -1066,6 +1144,7 @@ def analyze_point(
         "speculative_backend": point.speculative_backend,
         "draft_tokens": point.draft_tokens,
         "adaptive_draft": point.adaptive_draft,
+        "kv_dtype": point.kv_dtype,
         "sampling_mode": point.sampling_mode,
         "suite": point.suite,
         "streaming": point.streaming,
@@ -1361,7 +1440,7 @@ def write_summaries(reports: Sequence[dict[str, Any]], output_dir: Path) -> None
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     validate_args(args)
-    artifacts = corpus.parse_artifacts(args.artifact)
+    artifacts = parse_artifacts(args.artifact)
     fixtures = corpus.load_fixtures()
     points = build_points(artifacts, args)
     output_dir = args.output.expanduser().resolve()

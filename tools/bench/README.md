@@ -236,6 +236,20 @@ python3 tools/bench/run_serve_concurrency.py \
   --output profiles/bench/concurrent-corpus
 ```
 
+Targets `qwen3_8_27b` and `mistral5_nano` are supported. Each target's modes are its own:
+`dflash*` on the 27B, `mtp1` to `mtp3` on Nano, `ordinary` on both. The default modes are
+`ordinary` plus the target's deepest fixed draft (`dflash7`, `mtp3`), and the default KV storage
+is the target's (`nvfp4` on the 27B, `fp8`, its only one, on Nano). `corpus-makespan` has corpora
+for `ordinary` and the DFlash modes only, so it rejects `mtp*`.
+
+```bash
+python3 tools/bench/run_serve_concurrency.py \
+  --artifact mistral5_nano=/models/mistral5-nano-mxfp4-mxfp8.ninfer \
+  --sampling p-less --suite decode-saturation --adaptive-draft \
+  --concurrency 1 --concurrency 2 --concurrency 4 \
+  --output profiles/bench/nano-decode
+```
+
 Use `--kv-capacity auto` when the fixed corpus needs more shared KV than the default 262,144-token
 pool. A point is intentionally not resumable: combining fragments from separate server processes
 would not preserve either a steady interval or one continuous makespan.

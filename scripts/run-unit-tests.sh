@@ -493,6 +493,7 @@ run_python_suite() {
     tests/targets/qwen4_35b_a3b \
     tests/targets/mistral5_nano \
     tests/test_bench_matrix.py \
+    tests/test_serve_concurrency.py \
     tests/test_serve_corpus.py)
 }
 
