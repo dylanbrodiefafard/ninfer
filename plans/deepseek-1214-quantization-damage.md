@@ -610,11 +610,7 @@ swap.
 
 ## Monday candidate gates and loop recovery (2026-12-20)
 
-**Candidates on NVMe.** Packs live under `models/deepseek-1214-packs/`; production mounts them read-only at `/models/deepseek-1214-packs/`.
-
-- 03u4n is B-with-margin, byte-identical to 03u4m (sha `9ed34711…`).
-- 03n is W0 (sha `bd0ddde7…`).
-- Every Engine open runs a 94 GB fingerprint scan. On HDD packs that made the expert-profile stage of step 3 exceed the stall window, so candidates are gated on NVMe.
+Candidates were gated from NVMe copies: 03u4n (byte-identical to 03u4m, sha `9ed34711…`) and 03n (W0, sha `bd0ddde7…`). The storage decision is in the decision log.
 
 **Gate results.** Both 03u4n and 03n passed step 3 on NVMe (attempt 1).
 
@@ -666,16 +662,7 @@ swap.
 
 Neither target may regress paired KL (4a), tool-call accuracy or answer completeness.
 
-**Incident capture.** From Monday the production launcher writes private request logs by default (bf1dadf6d; `out/tmp-vw/INCIDENT-REPLAY.md`). They feed real loop and leak cases into this week's panels. Exact token capture for internal retries and withheld reasoning needs a server change, planned for the next re-qualified server build (`out/tmp-vw/INCIDENT-CAPTURE.md`).
-
-**Gate tooling.** Branch `deepseek-1214-gate-tooling` (41e2b9a62) passed four reviews. It merges after 03u4n's chain.
-
-- Pack identity is content-addressed: size plus sha256, rehashed on every step.
-- The watchdog is progress-based, with bounded probes, and fails closed on missing safety samples.
-- GPU children run at nice −5, with a fallback.
-- Duplicate scan job lines are deduplicated.
-
-The multi-context `inner.sh` teardown loop kept holding the GPU locks after its container was gone; it was killed by PID. Fixing it is an open item.
+**Process defect found.** The multi-context `inner.sh` teardown loop kept holding the GPU locks after its container was gone; it was killed by PID. The fix is an open item. Incident capture and the gate-tooling changes are recorded in the decision log (2026-12-20).
 
 ## Open items
 
