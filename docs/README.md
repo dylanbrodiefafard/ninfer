@@ -78,15 +78,9 @@ Pending plans:
   designs adaptive expert placement across the RTX 5090, the R9700 helper, host RAM and the
   artifact, in four phases with their gates.
 
-- [Qwen4-35B-A3B target](../plans/qwen4-35b-a3b.md) records the Qwen4-35B-A3B identity: the
-  shared Qwen4-family runtime, Op geometry, numeric formats, the VRAM budget for 600K shared KV
-  at C1–C8, expert and n-gram residency, and the stages with their gates.
-
-- [Mistral 5 Nano target](../plans/mistral5-nano.md) plans the Mistral 5 Nano identity: native
-  MXFP4 experts with single-copy VRAM/host residency, the Op and format decisions, the VRAM
-  budget, the MTP drafter, and the stages with their gates; its
-  [reference specification](../plans/mistral5-nano/reference-spec.md) defines the model's
-  mathematics.
+- [Mistral 5 Nano model](maintainer/mistral5-nano-model.md) is the reference specification of
+  the Mistral 5 Nano text forward pass: the model's mathematics, tokenizer and template
+  semantics, and the oracle the reference harness implements.
 
 - [DFlash A8 verification follow-ups](maintainer/dflash-a8-followups.md) lists measured
   attribution and candidate speedups after the A8/A8 default, with per-candidate outcomes.

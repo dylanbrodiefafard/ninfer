@@ -147,7 +147,7 @@ Compiled routing counts are placement policy, not artifact metadata or continuat
 set the initial placement and the adaptive policy's prior.
 Helper-enabled inference/performance qualification remains pending; default execution is unchanged.
 The third is `qwen4-35b-a3b/nvfp4-fp8` (Qwen/Qwen4-35B-A3B), qualified on its portable
-calibration-free conversion (`plans/qwen4-35b-a3b.md`, Section 9.16). It is text only and runs on
+calibration-free conversion (`docs/maintainer/qwen4-35b-a3b-artifact.md`). It is text only and runs on
 the RTX 5090 alone, with no expert helper. Every routed expert is an NVFP4 record in a fixed
 VRAM slot, placed once at startup; a host expert tail of the coldest records by a compiled
 routing prior exists only when the measured post-capture memory budget cannot hold every record.
@@ -160,10 +160,11 @@ whole pages that fit beside every routed record and at least one lane's context)
 twelve concurrent requests with the Flash-Next scheduling, retention and RAM/SSD continuation
 contract, except that its prefill interrupts at `--prefill-chunk` boundaries.
 MTP execution stays disabled; its optional causal DFlash2 companion is the only drafter, chain-only
-K0–7 with the shared online picker, and MTP enters the product only if the plan's DFlash2/MTP A/B
+K0–7 with the shared online picker, and MTP enters the product only if a DFlash2/MTP A/B
 shows that it wins.
 The fourth is `mistral5-nano/mxfp4-mxfp8` (mistralai/NemoChonk-Nano-95B-A7B-Preview), text only
-and in bring-up (`plans/mistral5-nano.md`, artifact in `docs/maintainer/mistral5-nano-artifact.md`);
+(artifact in `docs/maintainer/mistral5-nano-artifact.md`, model in
+`docs/maintainer/mistral5-nano-model.md`);
 it runs on the RTX 5090 alone. Each routed expert stays one native MXFP4 record held once: VRAM
 slots taking the device memory left after the weights, KV pool, activations, workspace and a 1 GiB
 reserve form a recency cache over a pinned host pool (`--expert-ram-capacity`, default every record
@@ -236,12 +237,10 @@ routing map, not a mandatory reading list:
   Flash-Next artifact, model facts, Program design, measurements, and Engine integration;
 - `docs/maintainer/qwen4-35b-a3b-artifact.md`: the Qwen4-35B-A3B artifact and external n-gram
   table: inventory, formats, conversion, validation and binding;
-- `plans/qwen4-35b-a3b.md`: the Qwen4-35B-A3B identity's model facts, shared
-  Qwen4-family runtime design, formats, memory budget, residency, and stage gates, until its
-  artifact contract replaces it;
-- `docs/maintainer/mistral5-nano-artifact.md` and `plans/mistral5-nano.md` (with its reference
-  specification): the Mistral 5 Nano artifact, model facts, formats, residency, Engine
-  registration, and stage gates;
+- `docs/maintainer/mistral5-nano-artifact.md`: the Mistral 5 Nano artifact: identity, formats,
+  inventory, conversion and binding;
+- `docs/maintainer/mistral5-nano-model.md`: the Mistral 5 Nano reference specification: model
+  mathematics, tokenizer and template semantics, and the oracle the reference harness implements;
 - `docs/maintainer/op-development.md`: Op admission, contracts, ownership, qualification, and
   performance-evidence rules;
 - `docs/maintainer/kernel-iteration.md`: Layer 0-3 CUDA speed procedure (`tools.kdev`
@@ -275,7 +274,7 @@ them, updating the corresponding authorities and implementation together.
 | `src/targets/<package>` | registered checkpoint identities, storage profiles, binder, `LoadedModel`, configuration, populated family model-view values and private leaf payloads, diagnostics, graph frontier values, and exactly three execution-leaf families (attention projection, GDN projection/control, post-mixer); aliases and instantiates the family runtime types | a copied Program, Text/Vision/speculative schedule, workspace composition, state transaction, or graph-capture algorithm; leaf Ops remain in `src/ops` |
 | `src/targets/qwen4` | the Qwen4-family runtime: Program (Forward, State, expert residency: the slot cache, or the resident placement behind the leaf's resident-experts trait, optional gfx1201 helper placement/round scheduling behind the leaf's helper trait, the n-gram row codec, hash and resident-tier policy over the core row store, and the PLE row feeder), the model view, and its side of the shared paged-Program `EngineProgram` (`impl/engine/program_adapter.h`: option mapping, startup, disk-identity and memory hooks); compiled once per leaf into the leaf's namespace at the leaf's compile-time geometry (`impl/leaf.h`); the Qwen3.6 family runtime does not apply to its hyper-connected MoE layers, and it reuses the shared Qwen3.6 frontend | target identity, registry entry, artifact binder, `LoadedModel`, geometry values; Ops remain in `src/ops` |
 | `src/targets/qwen3_8_flash_next` | the Flash-Next identity, binder and `LoadedModel`, its geometry with the expert-helper trait, the package, and its instantiation of the Qwen4-family runtime | a copied Program or any family runtime code, the Engine scheduler; Ops remain in `src/ops` |
-| `src/targets/qwen4_35b_a3b` | the Qwen4-35B-A3B identity, binder and `LoadedModel` (`docs/maintainer/qwen4-35b-a3b-artifact.md`), its geometry (resident experts, no helper) and compiled expert placement prior, the package and its registry entry, and its instantiation of the Qwen4-family runtime (`plans/qwen4-35b-a3b.md`) | a copied Program or any family runtime code; Ops remain in `src/ops` |
+| `src/targets/qwen4_35b_a3b` | the Qwen4-35B-A3B identity, binder and `LoadedModel` (`docs/maintainer/qwen4-35b-a3b-artifact.md`), its geometry (resident experts, no helper) and compiled expert placement prior, the package and its registry entry, and its instantiation of the Qwen4-family runtime | a copied Program or any family runtime code; Ops remain in `src/ops` |
 | `src/targets/mistral5` | the Mistral 5 family runtime: Program, State (GDP slots, the shared paged DSA pool, continuation images), Forward, the two-tier expert residency (VRAM recency cache over a pinned host victim pool, extended by copy slots in lent KV extents), and its side of the shared paged-Program `EngineProgram` (`impl/engine/program_adapter.h`); compiled once per leaf into the leaf's namespace at the leaf's compile-time geometry (`impl/leaf.h`); it reuses the shared Qwen3.6 frontend in its Mistral v15 dialect | target identity, registry entry, artifact binder, `LoadedModel`, geometry values; Ops remain in `src/ops` |
 | `src/targets/mistral5_nano` | the mistral5-nano identity, binder and `LoadedModel`, its geometry and compiled expert placement prior, the package and its registry entry, and its instantiation of the Mistral 5 family runtime | a copied Program or any family runtime code; Ops remain in `src/ops` |
 | `src/runtime` | common contracts, generated-token transaction/publication policy, public Engine PIMPL, and the paged-Program `EngineProgram` (`runtime/engine/paged_program/`): the adapter that maps the ConcurrentExecutor's Program surface onto a family Program whose state is a shared paged KV pool plus per-lane continuation images (request bookkeeping, admission, retention, RAM/SSD tiers, windows, suspension), compiled once per leaf against the Program contract its impl header documents | model mathematics or target state |

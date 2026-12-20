@@ -1,7 +1,7 @@
 #!/bin/bash
 # Replay data for plans/qwen4-per-request-draft-width.md: fixed DFlash2 arms K1..K7 at C4 and C8,
 # p-less sampling, 4,096-token prompts and 768 outputs, with per-row speculation logs, over a prose
-# and a code token stream (plans/qwen4-35b-a3b.md §1.4 builds both). Runs in the ninfer-builder
+# and a code token stream (plans/qwen4-35b-a3b.md@7093d671d §1.4 builds both). Runs in the ninfer-builder
 # container. Usage: collect.sh OUT_DIR PROSE_TOKENS CODE_TOKENS; then replay.py OUT_DIR.
 set -euo pipefail
 out=$1

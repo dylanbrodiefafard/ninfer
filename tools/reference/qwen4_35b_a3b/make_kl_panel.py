@@ -1,4 +1,4 @@
-"""Builds the deterministic KL panel of plans/qwen4-35b-a3b.md Section 1.4 (a).
+"""Builds the deterministic KL panel of the Qwen4-35B-A3B conversion qualification.
 
 Sixteen 2048-token rows from in-repo text at the checked-out commit: rows 0-7 are prose (the
 documentation and README), rows 8-15 code (C++ and CUDA sources). Each source concatenates its

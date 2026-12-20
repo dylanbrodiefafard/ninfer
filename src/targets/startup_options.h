@@ -23,7 +23,7 @@ inline constexpr std::int64_t kDefaultKvIdleHeadroomTokens = 200000;
 // measurements qualified, K3 on the primary alone and K5 with the expert helper; a primary-only
 // arm above three needs the qualification listed in docs/maintainer/qwen3.8-flash-next-plan.md
 // ("Defaults for K4..K7"). Qwen4-35B-A3B's causal drafter gains with depth on its own
-// distribution, so every arm up to K7 is a candidate (plans/qwen4-35b-a3b.md, Section 9.7d).
+// distribution, so every arm up to K7 is a candidate.
 inline constexpr std::int32_t kFlashNextPrimaryDraftCeiling = 3;
 // Capture through K7; the Flash-Next leaf admits K6/K7 only at compact C1/C2 by default.
 inline constexpr std::int32_t kFlashNextHelperDraftCeiling = 7;
@@ -33,7 +33,7 @@ inline constexpr std::int32_t kMistral5NanoDraftCeiling = 3;
 // Mistral 5 Nano's default prefill step: its widest chunk, run as four 4,096-token sub-chunks that
 // share one expert staging per MoE layer. Against 4,096-token steps it prefills a 32K-token prompt
 // in 3.8 s instead of 4.7 s, while other requests' decode waits about 2.3 s per step instead of
-// 0.6 s (plans/mistral5-nano.md, Section 9.8).
+// 0.6 s.
 inline constexpr std::uint32_t kMistral5NanoPrefillChunk = 16384;
 
 // Resolves the KV tokens of lendable extents beyond the expert cache's flex demand below which

@@ -139,8 +139,7 @@ proposal under every sampler. `--draft-tokens N` sets K in `0..3` (0 selects 3);
 Program-wide hop hazards, each request's evidence and measured round times, with one probe
 round in 32. `--lm-head-draft` and the `--dflash-*` options are rejected. On the measured C1 prompt
 a K3 round costs about 2.5 plain decode steps, because its four verified tokens route to about
-four times the distinct experts and half of them sit in host memory, so the picker settles at K0
-(see the [plan](../plans/mistral5-nano.md#97-s7-mtp-drafter-2026-12-19)).
+four times the distinct experts and half of them sit in host memory, so the picker settles at K0.
 The companion is text-only internally, but a `--vision` Engine supplies it target hidden
 features after Vision embedding composition and uses target MRoPE positions for verification.
 `--lm-head-draft` selects the optimized proposal head and requires `--spec dflash`.

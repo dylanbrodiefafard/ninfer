@@ -6,8 +6,8 @@
 // prompts with thinking on, greedy, fixed K7, at most 1,024 outputs each, model stops included.
 // On RTX 5090 with the RTN companion the pooled acceptance length 1 + accepted / rounds was 6.44
 // with the layer-(L + 1) mixer read and 4.72 with the stream mean after layer L
-// (plans/qwen4-35b-a3b.md, Section 9.7d); 5.5 separates them with margin on both sides. The
-// threshold is this drafter's: Flash-Next does not register the mode.
+// (docs/maintainer/qwen4-35b-a3b-artifact.md, Section 11); 5.5 separates them with margin on both
+// sides. The threshold is this drafter's: Flash-Next does not register the mode.
 void dflash_acceptance_cases(const Inputs& inputs) {
     constexpr std::array<std::string_view, 3> kPrompts{
         "Natalia sold clips to 48 of her friends in April, and then she sold half as many clips "

@@ -26,7 +26,7 @@ Tested Git revisions:
 
 One RTX 5090 (driver 595.99.02, 575 W limit), CUDA 13.1, Release build at `3a7b2f19e`, artifact
 `qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer` (the calibration-free conversion with its DFlash2
-companion; `plans/qwen4-35b-a3b.md` Section 9.16) and its n-gram table. Every routed expert is
+companion) and its n-gram table. Every routed expert is
 resident in VRAM. The Qwen4 parity driver's `lanes-bench` mode drives the Engine program: per
 concurrency C it builds a fresh Program with a 600,000-token shared NVFP4 KV pool, prefills C
 requests of 4,096 tokens (rows `i` of `prompts.i32`, documentation prose, or `prompts_code.i32`,
@@ -78,18 +78,16 @@ Total decode tokens per second; the best fixed arm in each row is bold:
   and 2,248 at C7-C9), so the true gap is smaller, but its consistent sign is a real cost of the
   online picker: its first timing round of each arm at each batch size, exploration of expensive
   arms, and estimation error. Twelve paired seeds put the real cost at 1-2% (timing rounds and a
-  K0 lock); the round-time model and hazard-unit fix removes most of it
-  ([plan §9.17](../plans/qwen4-35b-a3b.md#917-adaptive-picker-round-time-model-and-hazard-units-2026-12-06)).
+  K0 lock); the round-time model and hazard-unit fix removes most of it.
 - C1 compares different texts: seeded p-less output differs between arms, and one prompt's fixed
   K4 ranged from 329 to 617 tokens per second across five seeds, so C1 gaps are not resolved by one
   run.
-- Against the earlier S8 sweep (512 outputs, before the verification-band route fixes of plan
-  Section 9.14), plain decode is unchanged, while wide arms at high C are faster: prose K7 at C8
+- Against the earlier sweep (512 outputs, before the verification-band route fixes), plain
+  decode is unchanged, while wide arms at high C are faster: prose K7 at C8
   838 to 1,077 tokens per second (+29%) and K4 at C12 1,203 to 1,429 (+19%).
 
 Raw results are local under `out/qwen4/speed/allc_{prose,code}_<arm>/`; the commands are in
-`out/qwen4/speed/sweep_all_c.sh`. Comparison with other engines' published numbers, and the
-server-level measurements behind it, is in `plans/qwen4-35b-a3b.md` Section 9.12.
+`out/qwen4/speed/sweep_all_c.sh`. Comparison with other engines' published numbers is in the README's Qwen4-35B-A3B section.
 
 ## Checkpoint restore uploads on the copy stream rejected (2026-11-09)
 

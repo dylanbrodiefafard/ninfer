@@ -520,14 +520,14 @@ int exercise_catch_up(const char* artifact, ninfer::SpeculativeBackend spec) {
         rc != 0) {
         return rc;
     }
+    // The rollback is a partial reuse in place that does not extend the lane, so admission saved
+    // the lane's original continuation to RAM before the lane dropped its heads past e1. The
+    // later ladder head is then reachable only from that RAM image, never from the lane.
     const ninfer::GenerationResult dropped_ladder =
         engine.generate(engine.prepare_tokens(diverge), greedy(4, true));
-    if (dropped_ladder.prefix_reuse_path == ninfer::PrefixReusePath::RestoreContextCheckpoint &&
-        dropped_ladder.reused_prompt_tokens == kCatchFreezeF) {
-        return fail("catch-up rollback left the later ladder head hittable");
-    }
-    if (const int rc = expect_rollback(dropped_ladder, ninfer::PrefixReuseSource::VramResident, e1,
-                                       "catch-up long prefix after rollback uses E not 28480");
+    if (const int rc =
+            expect_restore(dropped_ladder, ninfer::PrefixReuseSource::HostRam, kCatchFreezeF,
+                           "catch-up later ladder head after rollback comes from RAM");
         rc != 0) {
         return rc;
     }
@@ -841,7 +841,12 @@ int exercise_vision(const char* artifact) {
     if (vision_evict.generated_token_ids.size() != 1) {
         return fail("vision RAM eviction did not complete");
     }
-    ninfer::PromptInput complete_ram_probe = vision_user({}, true, image_bytes, capture_text);
+    // RAM holds both the original capture (saved when the first probe reused its lane in place)
+    // and the first probe's continuation. A probe that diverges from both after the freeze can
+    // only take the ladder head; the original prompt would take the capture's turn checkpoint.
+    std::string ram_probe_text             = capture_text;
+    ram_probe_text.back()                  = 'y';
+    ninfer::PromptInput complete_ram_probe = vision_user({}, true, image_bytes, ram_probe_text);
     const ninfer::GenerationResult complete_ram =
         engine.generate(engine.prepare(std::move(complete_ram_probe)), greedy(4, true));
     if (const int rc = expect_restore(complete_ram, ninfer::PrefixReuseSource::HostRam, complete_f,
@@ -1240,7 +1245,12 @@ int exercise_c3_cancel_during_decode(const char* artifact, ninfer::SpeculativeBa
 }
 
 int exercise_two_marks(const char* artifact, ninfer::SpeculativeBackend spec) {
-    ninfer::Engine engine(engine_options(artifact, 1, 40960, false, 40960, spec));
+    // The RAM tier is off: restoring the first head reuses the lane in place, and with RAM on,
+    // admission would save the lane's continuation there first, so the dropped last head would
+    // stay reachable from RAM and the lane's own drop and recapture would not be observable.
+    ninfer::EngineOptions options = engine_options(artifact, 1, 40960, false, 40960, spec);
+    options.kv_ram_capacity_bytes = 0;
+    ninfer::Engine engine(options);
     if (const int rc = verify_loaded(engine); rc != 0) { return rc; }
     const auto prompt = padded(kPadTwoMark, kSecondMark);
     const ninfer::GenerationResult capture =
@@ -1335,7 +1345,11 @@ int exercise_rewrite_same_f(const char* artifact, ninfer::SpeculativeBackend spe
 }
 
 int exercise_c2_drop_during_decode(const char* artifact, ninfer::SpeculativeBackend spec) {
-    ninfer::Engine engine(engine_options(artifact, 2, 81920, false, 40960, spec));
+    // The RAM tier is off for the reason exercise_two_marks gives: with it, the in-place restore
+    // of A's first head would save A's continuation to RAM, keeping the dropped head reachable.
+    ninfer::EngineOptions options = engine_options(artifact, 2, 81920, false, 40960, spec);
+    options.kv_ram_capacity_bytes = 0;
+    ninfer::Engine engine(options);
     if (const int rc = verify_loaded(engine); rc != 0) { return rc; }
     const auto prompt_a = padded(kPadDropA, kSecondMark);
     const auto prompt_b = padded(kPadDropB, kMark);

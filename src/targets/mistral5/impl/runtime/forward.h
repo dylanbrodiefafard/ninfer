@@ -1,6 +1,6 @@
 #pragma once
 
-// The forward pass of the Mistral 5 family (plans/mistral5-nano.md, Sections 9.4 and 7.1): eager
+// The forward pass of the Mistral 5 family (docs/maintainer/mistral5-nano-model.md): eager
 // execution over the wide residual, GDP and DSA sparse-attention mixers, dense and MoE FFNs, on the
 // lanes of a State. A prefill appends one lane's chunk; a decode round appends one token to each of
 // B lanes as B columns of one pass, whose GDP and convolution Ops read and rewrite each lane's slot
@@ -9,12 +9,13 @@
 // Geometry::index_topk positions of every query's causal prefix over the lane's paged FP8 state.
 //
 // With the MTP drafter (State::mtp()), every forward also writes the MTP head's history rows
-// (plans/mistral5-nano.md, Section 8): the row at position s is M(h[s], embed(token[s + 1])), whose
-// key, value and indexer key depend only on the head's input x0, so a history row runs the stem and
-// those projections alone. A forward over tokens at positions [p, p + T) writes the rows at
-// p - 1 .. p + T - 2 from the lane's pending hidden column and its own final normed hidden states,
-// and leaves h[p + T - 1] pending. A speculative round drafts from the pending row, verifies the
-// anchor and its drafts in one pass, and defers its commit to settle_round.
+// (docs/maintainer/mistral5-nano-model.md, Section 6): the row at position s is
+// M(h[s], embed(token[s + 1])), whose key, value and indexer key depend only on the head's input
+// x0, so a history row runs the stem and those projections alone. A forward over tokens at
+// positions [p, p + T) writes the rows at p - 1 .. p + T - 2 from the lane's pending hidden column
+// and its own final normed hidden states, and leaves h[p + T - 1] pending. A speculative round
+// drafts from the pending row, verifies the anchor and its drafts in one pass, and defers its
+// commit to settle_round.
 
 #include "targets/mistral5/impl/config.h"
 #include "targets/mistral5/impl/model_view.h"

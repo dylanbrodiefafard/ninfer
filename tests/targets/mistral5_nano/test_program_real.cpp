@@ -1,4 +1,4 @@
-// Mistral 5 Nano Program on the real artifact (plans/mistral5-nano.md, Section 7.1): the lane
+// Mistral 5 Nano Program on the real artifact: the lane
 // lifecycle the Engine adapter drives, checked through the lanes' retained tail logits.
 //
 //   batched   A lane decoding teacher-forced among other lanes (one round of B = 3 columns, the

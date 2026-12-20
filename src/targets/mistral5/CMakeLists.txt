@@ -1,4 +1,4 @@
-# Mistral 5 family runtime (impl/leaf.h, plans/mistral5-nano.md Sections 3 and 7.1): the Program,
+# Mistral 5 family runtime (impl/leaf.h): the Program,
 # its lane state, forward pass and routed-expert residency, compiled once per leaf target into that
 # leaf's namespace. A leaf lives in
 # src/targets/<leaf> with impl/geometry.h and impl/load/binder.h.

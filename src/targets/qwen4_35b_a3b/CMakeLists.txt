@@ -1,4 +1,4 @@
-# Qwen4-35B-A3B target (plans/qwen4-35b-a3b.md, docs/maintainer/qwen4-35b-a3b-artifact.md): a leaf
+# Qwen4-35B-A3B target (docs/maintainer/qwen4-35b-a3b-artifact.md): a leaf
 # of the Qwen4 family runtime (src/targets/qwen4) with resident experts and without the expert
 # helper. The runtime library holds the leaf's instantiation of the family Program and its binder
 # and is linked by ninfer_engine; the package and its instantiation of the family EngineProgram

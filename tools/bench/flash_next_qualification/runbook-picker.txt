@@ -90,7 +90,7 @@ wave counts and half-length outputs, with startup/drain margin. Caps 27/19 min.
 (e) Qwen4-35B control. Compare branch adaptive vs fixed K7 at C1/C4, 600K pool;
 confirm resident experts in startup logs. Eight prompts per genre/cell/arm,
 320 outputs, four starts and 20,480 tokens max. Compare with the scope of
-§9.7e/§9.17; FX1 lacks the model, so this is not a historical A/B. Budget 4–7
+plans/qwen4-35b-a3b.md@7093d671d §9.7e/§9.17; FX1 lacks the model, so this is not a historical A/B. Budget 4–7
 min allowing for artifact loading; cap 9 min.
 "$GPU" timed-cuda 540 "$PICKER/picker-fixed.sh" qwen4 "$R/qwen4" "$PY" "$BRANCH" "$Q4" "$Q4_NGRAM"
 

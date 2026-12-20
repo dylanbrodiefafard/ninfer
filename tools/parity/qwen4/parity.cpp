@@ -1,5 +1,5 @@
 // Qwen4-family teacher-forced parity driver (Flash-Next milestone M1 of
-// docs/maintainer/qwen3.8-flash-next-plan.md; Qwen4-35B-A3B stage S6 of plans/qwen4-35b-a3b.md),
+// docs/maintainer/qwen3.8-flash-next-plan.md; and the Qwen4-35B-A3B text path),
 // compiled once per leaf (targets/qwen4/impl/leaf.h). It runs the leaf's Forward on token
 // sequences and
 // writes raw dumps for comparison against the study harness (fnstudy/forward.py, Runner with

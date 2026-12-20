@@ -1,4 +1,6 @@
-"""Checked access to the Qwen4 S2 quantization study's payloads (target plan, Section 9.2).
+"""Checked access to the Qwen4 S2 quantization study's payloads.
+
+The payload layout is docs/maintainer/qwen4-35b-a3b-artifact.md, Section 3.4.
 
 Used only by `--quant gptq`. The study root, produced by the private S2 calibration study whose
 code is not in this repository (`scripts/q4_calibrate.py`), holds:

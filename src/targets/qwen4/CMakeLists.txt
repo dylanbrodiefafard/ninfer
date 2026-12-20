@@ -1,4 +1,4 @@
-# Qwen4-family runtime (impl/leaf.h, plans/qwen4-35b-a3b.md section 4): the Program, Forward, State,
+# Qwen4-family runtime (impl/leaf.h): the Program, Forward, State,
 # expert residency, DFlash2 drafter, n-gram reader and the EngineProgram adapter, compiled once per
 # leaf target into that leaf's namespace (impl/leaf.h). A leaf lives in src/targets/<leaf> with
 # impl/geometry.h and, when it has a binder, impl/load/binder.h and

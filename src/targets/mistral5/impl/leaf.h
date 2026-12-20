@@ -1,9 +1,9 @@
 #pragma once
 
-// Leaf selection of the Mistral 5 family runtime (src/targets/mistral5, plans/mistral5-nano.md
-// Section 3). As with the Qwen4 family, the family source is compiled once per leaf target: every
-// translation unit that includes a family header is compiled for exactly one leaf, whose build
-// defines (ninfer_mistral5_leaf in src/targets/mistral5/CMakeLists.txt)
+// Leaf selection of the Mistral 5 family runtime (src/targets/mistral5). As with the Qwen4 family,
+// the family source is compiled once per leaf target: every translation unit that includes a family
+// header is compiled for exactly one leaf, whose build defines (ninfer_mistral5_leaf in
+// src/targets/mistral5/CMakeLists.txt)
 //
 //   NINFER_MISTRAL5_LEAF_NS        the leaf's namespace under ninfer::targets, which holds that
 //                                  leaf's instantiation of every family type;

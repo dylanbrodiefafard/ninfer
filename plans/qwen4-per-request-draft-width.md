@@ -3,7 +3,7 @@
 **Status: deferred (2026-12-06), to be implemented later.** On the faster verification baseline
 the offline replay gains +4.8% to +6.6% on mixed batches and +0.8% to +3.9% on uniform content,
 below this design's own +6% bar at C8 before the packed route's cost (Section 7), so the
-batch-wide picker stays until then. The regenerated numbers are in `plans/qwen4-35b-a3b.md` §9.13
+batch-wide picker stays until then. The regenerated numbers are in `plans/qwen4-35b-a3b.md@7093d671d` §9.13
 and §9.14. Before implementing, rerun the replay on the then-current build and on serving logs
 (`qwen4-per-request-draft-width/collect.sh`, then `replay.py`, the `headroom.py` this design
 refers to): faster verification rounds and batches whose rows differ more than half prose, half

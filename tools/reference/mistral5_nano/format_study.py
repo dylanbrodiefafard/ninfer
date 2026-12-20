@@ -1,6 +1,6 @@
-"""S2 format study: candidate storage formats against the served function (oracle A).
+"""Format study: candidate storage formats against the served function (oracle A).
 
-Each variant of plans/mistral5-nano.md Section 4 runs teacher-forced over the same panels as
+Each candidate format variant runs teacher-forced over the same panels as
 oracle A, and is scored per position by KL(oracle A || variant), top-1 agreement and the change in
 next-token NLL. Oracle B is scored the same way, as the scale of the served function's own
 quantization. The baseline's routed-expert counts feed `--prior` style hit-rate estimates: a

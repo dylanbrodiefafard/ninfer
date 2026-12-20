@@ -11,7 +11,7 @@
 // the wrong way: at Qwen4 eight-token calls it measured a candidate stream route 13% faster than
 // the queued route, while Engine rounds (round time with and without the Op, divided by the 40
 // layers) gave the queued route 60.0 against 63.6 us per layer at C8 decode and 51.9 against 52.8
-// us at one lane verifying seven drafts (plans/qwen4-35b-a3b.md, section 9.10b). Decide between
+// us at one lane verifying seven drafts. Decide between
 // routes on Engine round time.
 //
 // Two suites:

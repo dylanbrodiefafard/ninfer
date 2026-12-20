@@ -397,28 +397,25 @@ Every concurrency from 1 to 12, all fixed widths and the method are in
 The adaptive column predates the picker's round-time model and hazard-unit fix. Over 12 paired
 seeds that fix gains 1.4-1.5% at prose C8 and C12 and ends the K0 lock; on whole runs adaptive
 then spends about 2.5% more device time than the paired best fixed width at prose C4-C12, of
-which about 1 point at C12 is the end of the run, when finished requests leave smaller batches
-([plan §9.17](plans/qwen4-35b-a3b.md#917-adaptive-picker-round-time-model-and-hazard-units-2026-12-06)).
+which about 1 point at C12 is the end of the run, when finished requests leave smaller batches.
 Single runs at C1 compare different sampled texts and vary by up to ±30% across seeds.
 
 Through `ninfer-serve` with one user and thinking off, decode reaches a median of 848 tokens per
 second on short chat prompts and 447, 423 and 421 at 32K, 128K and 240K prompts, with prefill of
 15,000-18,000 tokens per second at those lengths. The highest published RTX 5090 numbers for this
 model, which use other prompts and settings, are 445 on short prompts (Basalt with MTP; SGLang's
-512 launch figure used simulated acceptance) and 348-388 at 30K-240K (Basalt)
-([comparison](plans/qwen4-35b-a3b.md#912-published-numbers-from-other-engines-collected-2026-12-06)).
+512 launch figure used simulated acceptance) and 348-388 at 30K-240K (Basalt).
 
 Quality of the calibration-free conversion: mean KL against the BF16 model 0.047 with 90% top-1
 agreement on documentation and source text; the needle is retrieved at every position at 32K, 128K
 and 262K with NVFP4 and BF16 KV; structured long-context suites match Qwen3.8-27B and
-Flash-Next ([details](plans/qwen4-35b-a3b.md#916-portable-conversion-qualification-2026-12-06)).
+Flash-Next.
 
 ## Mistral 5 Nano
 
 NInfer also serves **Mistral 5 Nano** (`mistral5-nano/mxfp4-mxfp8`,
 [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)),
-a text-only mixture-of-experts model with 6.7B active parameters and a 1M-token context, while its
-bring-up continues ([plan](plans/mistral5-nano.md)). Its 14,848 routed experts (its MTP head's
+a text-only mixture-of-experts model with 6.7B active parameters and a 1M-token context. Its 14,848 routed experts (its MTP head's
 included) keep their native MXFP4 records (46.2 GiB): the VRAM left after the weights and KV pool
 (about 23 GiB), plus the KV pages no request is using, caches the
 recently used ones, the rest stay in pinned host memory (`--expert-ram-capacity`, all of them by

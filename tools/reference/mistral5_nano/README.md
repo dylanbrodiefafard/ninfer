@@ -1,9 +1,8 @@
 # Mistral 5 Nano reference tools
 
-Target-private correctness tools for the Mistral 5 Nano identity in development
-([plan](../../../plans/mistral5-nano.md), stage S1). The model has no Hugging Face Transformers
+Target-private correctness tools for the Mistral 5 Nano identity. The model has no Hugging Face Transformers
 implementation, so `model.py` is the reference: a layer-streamed PyTorch forward of the text trunk
-written from [the reference specification](../../../plans/mistral5-nano/reference-spec.md), and
+written from [the reference specification](../../../docs/maintainer/mistral5-nano-model.md), and
 `parity.py` checks it against llama.cpp, an independent implementation.
 
 Requirements: the Mistral-format checkpoint `mistralai/NemoChonk-Nano-95B-A7B-Preview` (revision
@@ -31,7 +30,7 @@ Requirements: the Mistral-format checkpoint `mistralai/NemoChonk-Nano-95B-A7B-Pr
 - `acceptance.py`: on prompt and greedy-continuation pairs, the reference's greedy agreement with
   the continuation and the MTP drafter's teacher-forced acceptance, for both MTP shortcut inputs
   (`x0`, the spec; `r1`, the fork's possible aliasing).
-- `format_study.py`: the S2 format study. Every candidate format of the plan's Section 4 runs
+- `format_study.py`: the format study. Every candidate storage format runs
   teacher-forced against oracle A, scored by KL(oracle A || variant), top-1 agreement and NLL
   change, with oracle B as the scale of the served quantization; oracle A's routed-expert counts
   give static-placement hit rates at chosen VRAM slot counts.
@@ -80,8 +79,6 @@ python3.11 -m tools.reference.mistral5_nano.acceptance --checkpoint $MODEL --pro
   --pair $S1/prompt-code.i32 $S1/gen-code.i32 --out $S1/acceptance-oracle-a.json
 ```
 
-The S1 results are recorded in the plan's Section 9.1.
-
 Format study on held-out panels (`S2` an output directory; the `S1` files give the chat panels
 and the placement prior):
 
@@ -90,19 +87,20 @@ E="python3.11 -m tools.reference.mistral5_nano.encode_prompt --checkpoint $MODEL
 $E --out $S2/text-opdev.i32 --document docs/maintainer/op-development.md
 $E --out $S2/text-kiter.i32 --document docs/maintainer/kernel-iteration.md
 $E --out $S2/text-code.i32 --document src/ops/launcher/gqa_attention_decode.cu --max-tokens 2048
-$E --out $S2/long-qwen4plan.i32 --document plans/qwen4-35b-a3b.md --max-tokens 6144
+$E --out $S2/long-kvdoc.i32 --document docs/maintainer/paged-kv-cache.md --max-tokens 6144
 python3.11 -m tools.reference.mistral5_nano.format_study --checkpoint $MODEL \
-  --text $S2/text-opdev.i32 $S2/text-kiter.i32 $S2/text-code.i32 --long $S2/long-qwen4plan.i32 \
+  --text $S2/text-opdev.i32 $S2/text-kiter.i32 $S2/text-code.i32 --long $S2/long-kvdoc.i32 \
   --chat $S1/prompt-code.i32 $S1/gen-code.i32 --chat $S1/prompt-prose.i32 $S1/gen-prose.i32 \
   --prior $S1/parity-1k/oracle-a.pt $S1/parity-4k/oracle-a.pt \
   --slots 4000 5000 6058 6668 6813 8000 10000 --out $S2
 ```
 
-The S2 results are recorded in the plan's Section 9.2.
+The format assignment it informed is in the artifact contract
+([`mistral5-nano-artifact.md`](../../../docs/maintainer/mistral5-nano-artifact.md), Section 3).
 
-Precision audit of the routed experts for S11 (plan Section 11): block exponent range, saturated
+Precision audit of the routed experts: block exponent range, saturated
 and narrow block shares, zero codes, largest magnitude and Frobenius norm of every expert matrix,
-ranked against the S2 panels' routing frequency. It reads the stored MXFP4 codes on the CPU
+ranked against the format-study panels' routing frequency. It reads the stored MXFP4 codes on the CPU
 (about half an hour) and needs no GPU:
 
 ```bash

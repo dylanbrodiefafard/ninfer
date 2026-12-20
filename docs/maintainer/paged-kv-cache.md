@@ -558,8 +558,7 @@ withheld. The borrower therefore restores enough runs before any materialization
 expert cache, which lends whole extents of unreserved QSA pages to its F3 slot pool
 (`KvExpertExtents`, [Flash-Next plan](qwen3.8-flash-next-plan.md#kv-pages-as-expert-cache-slots-2026-11-15)),
 and the Mistral 5 Nano expert residency, which lends whole 408-page extents of unreserved DSA pages
-as copy slots holding copies of host-pool records (`KvExtents`,
-[Nano plan](../../plans/mistral5-nano.md#62-kv-extents-as-copy-slots-2026-12-19)). Nano's taking an
+as copy slots holding copies of host-pool records (`KvExtents`). Nano's taking an
 extent back drops its copies and makes the compute stream wait for the promotion stream's latest
 copy; a returned slot is written only by a later decode call's promotion, which follows the host's
 wait on that call's routed ids and therefore every earlier compute-stream use of the pages. The

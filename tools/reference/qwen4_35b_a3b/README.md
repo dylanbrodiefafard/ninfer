@@ -1,7 +1,6 @@
 # Qwen4-35B-A3B reference tools
 
-Target-private correctness tools for the `qwen4-35b-a3b` identity in development
-([plan](../../../plans/qwen4-35b-a3b.md), stage S1). They need the BF16 checkpoint
+Target-private correctness tools for the `qwen4-35b-a3b` identity. They need the BF16 checkpoint
 (`Qwen/Qwen4-35B-A3B`) and run on the CPU with Python 3.11, `torch`, `numpy`, `safetensors` and
 `transformers>=5.26` (the first release with `qwen4_moe`).
 
@@ -17,7 +16,7 @@ Target-private correctness tools for the `qwen4-35b-a3b` identity in development
 
 The teacher logits, residual dumps and calibration route counts come from the layer-streamed study
 harness `fnstudy` of the original S1/S2 study, which is not in this repository and is not needed
-to convert or qualify the model (plan Section 1.4 uses `hf_forward.py` directly). It serves both Qwen4-family checkpoints;
+to convert or qualify the model (the conversion qualification uses `hf_forward.py` directly). It serves both Qwen4-family checkpoints;
 `FN_TARGET=qwen4-35b-a3b` selects this geometry. The harness stays outside the repository because
 it is the quantization-study workspace that S2 extends: it owns the EVAL/CALIB/HOLDOUT panels,
 the variant, GPTQ and calibration machinery, the GGUF and DFlash study code and the Flash-Next

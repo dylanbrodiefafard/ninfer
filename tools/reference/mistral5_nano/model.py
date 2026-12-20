@@ -1,6 +1,6 @@
 """Layer-streamed reference forward of the Mistral 5 Nano text trunk.
 
-Implements plans/mistral5-nano/reference-spec.md Sections 1-5 (section numbers below refer to
+Implements docs/maintainer/mistral5-nano-model.md Sections 1-5 (section numbers below refer to
 it) for a batch of independent sequences that each start at position 0. Blocks run one at a time
 over the whole batch, so a block's weights are loaded once per panel and the 28 routed-expert
 banks (48 GB) are never resident together.
@@ -13,8 +13,8 @@ only the casts a profile selects. The two profiles of spec Section 5.4 are:
   oracle A  `Profile.served()`: the reference's served function: MXFP8 W8A8 for the linears that
             carry a `qscale_weight`, FP8 KV and FP8 indexer rows.
 
-The remaining fields describe the product formats the S2 format study weighs against oracle A
-(plan Section 4): MXFP8 for linears the reference serves in BF16, NVFP4 KV, and BF16 activations
+The remaining fields describe the product formats the format study weighs against oracle A:
+MXFP8 for linears the reference serves in BF16, NVFP4 KV, and BF16 activations
 for the MXFP8 linears.
 
 Routed-expert activations stay exact in both (the reference's SM90 W4A16 route); the residual
@@ -59,7 +59,7 @@ class KvFormat(enum.Enum):
 
 class Mxfp8Class(enum.Enum):
     """Linears the reference serves in BF16 that a profile may store as MXFP8, with power-of-two
-    scales computed by the served linears' own rule (plan Section 4)."""
+    scales computed by the served linears' own rule."""
 
     GDP = "gdp"  # wq, wk, wv, wo_gate, w_decay, w_beta and wo of the 32 GDP mixers
     LATENT = "latent"  # routed_expert_down_proj and routed_expert_up_proj of every MoE

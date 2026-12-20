@@ -1,6 +1,6 @@
 #pragma once
 
-// The Mistral 5 family Program of 1..12 concurrent lanes (plans/mistral5-nano.md, Section 7.1):
+// The Mistral 5 family Program of 1..12 concurrent lanes:
 // the lane State over one shared paged DSA pool, the routed-expert residency and the Forward over
 // the leaf's LoadedModel (NINFER_MISTRAL5_LEAF_MODEL), sized from the device at construction. It
 // is the family side of the shared paged-Program EngineProgram

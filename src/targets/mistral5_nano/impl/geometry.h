@@ -3,7 +3,7 @@
 // Mistral 5 Nano geometry: the compile-time values with which this leaf instantiates the Mistral 5
 // family runtime (src/targets/mistral5/impl/leaf.h). The Op headers own the shapes their contracts
 // register; this header selects the Nano values and states the model-level ones from the
-// checkpoint's params.json (plans/mistral5-nano.md, Section 1; artifact doc, Section 2).
+// checkpoint's params.json (docs/maintainer/mistral5-nano-artifact.md, Section 2).
 
 #include "targets/mistral5_nano/impl/expert_placement_prior.h"
 

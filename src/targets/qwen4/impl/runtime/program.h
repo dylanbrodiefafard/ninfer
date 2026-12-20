@@ -512,7 +512,7 @@ private:
     // The picker's switch margin is zero: every arm has its own captured graphs, so changing arms
     // costs only the new arm's own round time. A fixed margin is a large share of this family's
     // short rounds; on Qwen4-35B-A3B at C1, the Qwen3.6 family's 1 ms (about 15% of a round) held
-    // an incumbent K7 against a 13% faster K4 (plans/qwen4-35b-a3b.md, Section 9.7e).
+    // an incumbent K7 against a 13% faster K4.
     static constexpr float kAdaptiveSwitchSeconds = 0.0F;
     runtime::AdaptiveHopRates adaptive_hops_{};
     static_assert(static_cast<std::uint32_t>(kMaxLanes) <= kMaximumConcurrency,

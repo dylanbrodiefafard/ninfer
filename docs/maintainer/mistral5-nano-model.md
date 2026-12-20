@@ -509,7 +509,7 @@ draft logits = output.weight · out
   ROCm PR (#13) treats this as a bug and reads `x0`; llama.cpp (`src/models/nemochonk.cpp`) reads
   `x0`. This spec takes `x0`, the intent the trunk's shortcut also follows. Which value CUDA
   serving computes is unverified; teacher-forced acceptance favours `x0` (2.69 tokens per
-  round against 2.55 for `r1`, plan Section 9.1).
+  round against 2.55 for `r1`, measured with the reference harness).
 * Weights are `mtp_layers.0.*`, `mtp_linear`, `mtp_norm{,_e,_h}`. The MTP MoE has its own 512
   MXFP4 experts (1.7 GB).
 * The forward ignores positions (`del positions`, `mtp.py:280`): the MTP attention is NoPE, so a

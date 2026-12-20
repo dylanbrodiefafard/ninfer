@@ -3,7 +3,7 @@
 // Qwen4-35B-A3B geometry: the compile-time values with which this leaf instantiates the Qwen4
 // family runtime (src/targets/qwen4/impl/leaf.h). The Op headers own the geometry their contracts
 // register; this header selects the Qwen4 values and states the model-level ones from the
-// checkpoint's config.json (plans/qwen4-35b-a3b.md, Section 2).
+// checkpoint's config.json (docs/maintainer/qwen4-35b-a3b-artifact.md, Section 2).
 
 #include "targets/qwen4/impl/dflash_feature_tap.h"
 #include "targets/qwen4_35b_a3b/impl/expert_placement_prior.h"
@@ -20,7 +20,7 @@
 #include <span>
 
 // The leaf's expert traits. The 10,240 NVFP4 records (16.88 GiB) fit beside the 600K-token NVFP4
-// KV pool at C1-C8 (plans/qwen4-35b-a3b.md, Section 6), so they are resident in fixed VRAM slots,
+// KV pool at C1-C8, so they are resident in fixed VRAM slots,
 // with the coldest remainder by Geometry::expert_placement_prior read from host memory only when
 // the measured budget cannot hold them all; there is no gfx1201 helper, mirror, F3 flex refill or
 // residency exchange.

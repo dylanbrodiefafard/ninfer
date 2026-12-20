@@ -1,10 +1,9 @@
 #pragma once
 
-// The shared DSA pool's idle pages as routed-expert copy slots (plans/mistral5-nano.md, Section
-// 6.2): whole extents of consecutive pages that hold no KV are withheld from the pool and lent to
-// the ExpertResidency, whose copy slots hold copies of host-pool records, and the pool takes them
-// back before it maps their pages. A copied record keeps its durable host copy, so taking an
-// extent back only drops copies.
+// The shared DSA pool's idle pages as routed-expert copy slots: whole extents of consecutive pages
+// that hold no KV are withheld from the pool and lent to the ExpertResidency, whose copy slots hold
+// copies of host-pool records, and the pool takes them back before it maps their pages. A copied
+// record keeps its durable host copy, so taking an extent back only drops copies.
 
 #include "targets/mistral5/impl/config.h"
 #include "targets/mistral5/impl/runtime/expert_residency.h"

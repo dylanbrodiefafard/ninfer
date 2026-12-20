@@ -1,7 +1,7 @@
 schema_version: 1
 
 # Ladder campaign for mistral5-nano/mxfp4-mxfp8 with its adaptive MTP drafter
-# (plans/mistral5-nano.md, Section 9.9): a p-less temperature sweep, then the model card's
+# (docs/maintainer/ladder-benchmark.md, "Mistral 5 Nano"): a p-less temperature sweep, then the model card's
 # sampler on the same items. `eval/run_ladder_campaign.sh` runs the two suites against their own
 # server processes (`preset` needs --no-p-less-sampling) and joins them in one report.
 #

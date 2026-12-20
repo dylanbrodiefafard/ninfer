@@ -57,8 +57,8 @@ struct MtpLaneState {
  *   tail_logits  BF16 [kVocabRows,lanes]: column l is the head's output for lane l's last
  *                committed token, the distribution its next token is sampled from.
  *
- * With MtpExecution::Enabled the State also holds the MTP drafter's state (plans/mistral5-nano.md,
- * Section 8):
+ * With MtpExecution::Enabled the State also holds the MTP drafter's state
+ * (docs/maintainer/mistral5-nano-model.md, Section 6):
  *
  *   records      ops::GdpFoldRecords of every GDP block for one verification round of up to
  *                `lanes` rows of kVerifyWidth columns (column capacity kVerifyWidth x lanes): the

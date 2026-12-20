@@ -6,8 +6,7 @@ transforms, the routed-expert records, the two quantization modes, conversion, v
 binding.
 Common framing is defined in [`artifact-container.md`](artifact-container.md), numeric semantics
 in [`tensor-formats.md`](tensor-formats.md), and byte layouts in
-[`storage-layouts.md`](storage-layouts.md). The target's design, stages and qualification status
-are in the [target plan](../../plans/qwen4-35b-a3b.md).
+[`storage-layouts.md`](storage-layouts.md).
 
 ## 1. Identity
 
@@ -444,7 +443,7 @@ is the output of layer L + 1's mixer hyper-connection read (the normalized, gate
 layer's mixer consumes), the five concatenated in that order. The checkpoint names only the
 layers; no public source states the stream reduction, so it is established by measurement: on
 chat prompts this tap gives greedy K7 acceptance length 4.39 against 3.36 for the four-stream
-mean after layer L, consistent with the drafter card (`plans/qwen4-35b-a3b.md`, Section 9.7d).
+mean after layer L, consistent with the drafter card.
 The `--dflash-acceptance` real-artifact test guards it. The target embedding
 and output head are shared. The converter checks these facts, and the selector, convolution and
 output-scaling fields of `dflash_config`, against the checkpoint config.

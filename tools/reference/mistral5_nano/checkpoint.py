@@ -1,6 +1,7 @@
 """Checkpoint access and storage codecs for the Mistral 5 Nano reference forward.
 
-The model mathematics is plans/mistral5-nano/reference-spec.md; section numbers below refer to it.
+The model mathematics is docs/maintainer/mistral5-nano-model.md; section numbers below refer to
+it.
 The checkpoint is the Mistral-format `NemoChonk-Nano-95B-A7B-Preview` directory: `params.json` and
 the `consolidated-*.safetensors` shards named by `consolidated.safetensors.index.json`.
 """

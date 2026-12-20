@@ -13,7 +13,7 @@ sentences listed in Section 2.9.
 ## 1. Problem and payoff
 
 From eight lanes on, Nano's online picker drafts in 16-25% of rounds when it should almost never
-draft (`plans/mistral5-nano.md`, Section 9.8):
+draft (`plans/mistral5-nano.md@7093d671d`, Section 9.8):
 
 - C12 adaptive measured 695-828 tok/s over five runs, and 724-777 with adjacent timing probes.
 - The S10 ladder's four-hour twelve-lane stage ran at 590-640 tok/s.
@@ -388,7 +388,7 @@ three runs per point at C8 and C12 because run-to-run variance there was 695-828
 | Qwen4-35B-A3B | C1, C4, C12 | at least 0.99 x the old picker | below 0.98 |
 | Flash-Next with helper | C1, C4 smoke (if the R9700 is fitted) | runs; throughput informational (helper qualification is pending under the contract) | crash or poison |
 
-After the GDP replay-record change (`plans/mistral5-nano.md`, Section 9.8) lands, rerun the Nano
+After the GDP replay-record change (`plans/mistral5-nano.md@7093d671d`, Section 9.8) lands, rerun the Nano
 row. The target becomes adaptive at least 0.97 x `--spec none` at
 C12, which is what makes MTP-on "always right".
 

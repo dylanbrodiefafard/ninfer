@@ -1,4 +1,4 @@
-# Mistral 5 Nano target (plans/mistral5-nano.md, docs/maintainer/mistral5-nano-artifact.md): a leaf
+# Mistral 5 Nano target (docs/maintainer/mistral5-nano-artifact.md): a leaf
 # of the Mistral 5 family runtime (src/targets/mistral5). The runtime library holds the leaf's
 # instantiation of the family Program and its binder and is linked by ninfer_engine; the package
 # and its instantiation of the shared paged-Program EngineProgram compile into ninfer_engine like

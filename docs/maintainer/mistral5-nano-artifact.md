@@ -2,9 +2,7 @@
 
 The `mistral5-nano/mxfp4-mxfp8` `.ninfer` artifact: identity, formats, object inventory, conversion
 and binding. Model mathematics and the reference behaviour are in
-[`plans/mistral5-nano/reference-spec.md`](../../plans/mistral5-nano/reference-spec.md) (cited as
-"spec"); the stages and format decisions are in [`plans/mistral5-nano.md`](../../plans/mistral5-nano.md)
-(Sections 4 and 9.2). The generic container, layout and format contracts are
+[`mistral5-nano-model.md`](mistral5-nano-model.md) (cited as "spec"). The generic container, layout and format contracts are
 [`artifact-container.md`](artifact-container.md), [`storage-layouts.md`](storage-layouts.md) and
 [`tensor-formats.md`](tensor-formats.md).
 

@@ -9,7 +9,7 @@ recorded.
 
 - Branch `qwen4-35b-a3b` on `fork`; base `7f1cb81c0` (`fork/experimental`).
 - Contract: AGENTS.md (the Flash-Next paragraphs are unchanged in intent);
-  `plans/qwen4-35b-a3b.md` §9.4 (extraction), §9.7d–§9.7e (tap and picker), §9.10–§9.15.
+  `plans/qwen4-35b-a3b.md@7093d671d` §9.4 (extraction), §9.7d–§9.7e (tap and picker), §9.10–§9.15.
 
 ## What changed that Flash-Next runs
 
@@ -25,7 +25,7 @@ recorded.
    expert-tail misses. Live resume preserves all evidence. A helper request gets
    one quarter of the preceding turn's hazard evidence only when it appends at the committed
    frontier in VRAM/RAM/SSD with the same sampling law; draft temperature resets on every turn. The round-time model and
-   absolute hazard units (`plans/qwen4-35b-a3b.md` §9.17) apply to Flash-Next too. Observations
+   absolute hazard units (`plans/qwen4-35b-a3b.md@7093d671d` §9.17) apply to Flash-Next too. Observations
    submitted during KV copies are excluded from the time model, including direct SSD spills and
    cancelled or failed copy holds whose fences have not settled. Clean K0 replays are eligible. DFlash images and SSD fingerprints carry a schema tag; move
    older DFlash SSD caches aside before starting this build. Never measured on Flash-Next.
@@ -49,7 +49,7 @@ recorded.
 Verified here: the fast unit suite (including every `ninfer_flash_next_*` unit test), clang-tidy
 on the non-HIP configuration, and the full suite with the Qwen4-35B-A3B and Qwen3.8-27B
 real artifacts: 234 tests, every one passed except the 16 that need the Flash-Next artifact
-(`plans/qwen4-35b-a3b.md`, Section 9.16).
+(`plans/qwen4-35b-a3b.md@7093d671d`, Section 9.16).
 
 ## Checks, in order
 

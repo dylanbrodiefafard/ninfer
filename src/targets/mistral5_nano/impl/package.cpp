@@ -20,10 +20,10 @@ namespace ninfer::targets::mistral5_nano {
 namespace {
 
 // The checkpoint's published sampling (README, "Recommended sampling"), and the p-less temperature
-// of the S10 ladder campaign: every arm from greedy decoding to 2.0 was on the plateau, with
-// accuracy falling as temperature rises, and 1.0 is the warmest arm within one point of the best
-// (plans/mistral5-nano.md, Section 9.9). Reasoning cannot be disabled, so the non-thinking preset
-// is the same.
+// of the ladder campaign (docs/maintainer/ladder-benchmark.md, "Mistral 5 Nano"): every arm from
+// greedy decoding to 2.0 was on the plateau, with accuracy falling as temperature rises, and 1.0 is
+// the warmest arm within one point of the best. Reasoning cannot be disabled, so the non-thinking
+// preset is the same.
 constexpr SamplingPreset kNanoPreset{.p_less_temperature = 1.0F,
                                      .temperature        = 1.0F,
                                      .top_k              = 0,

@@ -1,4 +1,4 @@
-"""Precision audit of Mistral 5 Nano's routed experts (plans/mistral5-nano.md, Section 11).
+"""Precision audit of Mistral 5 Nano's routed experts.
 
 The checkpoint stores every routed expert in MXFP4 (E2M1 codes, one UE8M0 exponent per 32
 values) and ships no higher-precision copy, so this audit describes what the stored format

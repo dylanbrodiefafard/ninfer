@@ -1,6 +1,6 @@
 #pragma once
 
-// The routed-expert residency of the Mistral 5 family (plans/mistral5-nano.md, Section 6): every
+// The routed-expert residency of the Mistral 5 family: every
 // record has exactly one durable in-memory copy, in a VRAM slot or in a slot of one pinned,
 // device-mapped host pool, and the artifact file is the home of every record. VRAM is a recency
 // cache over the bank: a routed record that lives in the host pool is read by moe_experts through
@@ -93,7 +93,7 @@ public:
     // wide prefill call, which copies its host records with the most routes into them so that
     // their later 64-route expert jobs read VRAM instead of mapped host memory. On Nano, 128
     // spares take 32,379 prompt tokens in 4,096-token chunks in 6.17 s against 8.08 s at 20 (200
-    // measure 6.13 s), for 2.2% of C12 decode throughput (plans/mistral5-nano.md, Section 9.8).
+    // measure 6.13 s), for 2.2% of C12 decode throughput.
     static constexpr std::int32_t kSpareSlots = 128;
     static_assert(kDecodePromotions <= kSpareSlots);
 
