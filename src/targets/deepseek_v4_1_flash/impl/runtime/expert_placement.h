@@ -189,6 +189,9 @@ struct PairExpertPlacementModel {
     Helper cold{0.45e12, 6.5e9, 30e-6};             // chipset Gen4 x4
     std::array<HelperPlacementModel::Round, 4> rounds = HelperPlacementModel{}.rounds;
     double prefill_columns_per_decode_round           = 2.0; // upper bound before decode cap
+    // Provisional incremental costs per device launch, pending fixed-route graph replay.
+    std::array<double, 3> mixed_projection_launch_seconds{1e-6, 1e-6, 1e-6};
+    std::array<double, 2> mixed_helper_epilogue_seconds{2e-6, 2e-6};
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     // Use the independently resolved, qualified PCIe paths, with provisional effective payload

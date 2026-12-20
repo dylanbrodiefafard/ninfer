@@ -717,7 +717,8 @@ std::string LoadedModel::continuation_content_identity(const artifact::Reader& r
         const std::string_view name = tensor->name;
         const bool core_router = name.starts_with("text/layers/") &&
                                  (name.ends_with("/router/gate") || name.ends_with("/router/bias"));
-        if (name == kDecompMirrorFloor || name == kDecompCodecInventoryVersion ||
+        if (name == kDecompMirrorFloor ||
+            (name == kDecompCodecInventoryVersion && !experts_.mixed_layers) ||
             (core_router && experts_.expanded()) || (!dspark && name.starts_with("dspark/"))) {
             continue;
         }

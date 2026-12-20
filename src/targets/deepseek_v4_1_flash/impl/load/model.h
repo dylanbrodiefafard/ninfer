@@ -55,6 +55,13 @@ struct ExpertRecordFiles {
 
     // Resolve a layer in compact router order. Legacy extra planes omit native overlays.
     [[nodiscard]] std::vector<ExpertRecordFile> layer_records(std::size_t layer) const;
+
+    [[nodiscard]] bool native_record(std::size_t layer, std::size_t row) const {
+        return mixed_layers
+                   ? mixed_layers->at(layer).at(row).codecs.gate_up == ops::IqExpertCodec::Mxfp4
+                   : active.at(layer).records.at(row).native_slot >= 0;
+    }
+
     std::string_view profile           = "native";
     std::uint64_t hot_mirror_min_bytes = 0;
 

@@ -315,6 +315,10 @@ void validate_pair_model(const PairExpertPlacementModel& model) {
             throw std::invalid_argument("expert pair placement: invalid helper model");
         }
     }
+    if (!std::ranges::all_of(model.mixed_projection_launch_seconds, nonnegative) ||
+        !std::ranges::all_of(model.mixed_helper_epilogue_seconds, nonnegative)) {
+        throw std::invalid_argument("expert pair placement: invalid mixed launch cost");
+    }
     for (const auto& round : model.rounds) {
         if (round.columns <= 0 || !positive(round.weight)) {
             throw std::invalid_argument("expert pair placement: invalid round model");
@@ -322,25 +326,94 @@ void validate_pair_model(const PairExpertPlacementModel& model) {
     }
 }
 
-// A layer-local prefix in global rank order. Certain hits are separate so a range's log
-// probability never subtracts infinities. Every byte count within one layer has the same stride.
+using CodecCounts = std::array<std::int32_t, 4>;
+
+struct ProjectionCounts {
+    CodecCounts gate_up{}, down{};
+
+    void add(ops::IqExpertCodecPair pair, std::int32_t delta) {
+        gate_up.at(static_cast<std::size_t>(pair.gate_up)) += delta;
+        down.at(static_cast<std::size_t>(pair.down)) += delta;
+    }
+};
+
+double mixed_launch_seconds(const PairExpertPlacementModel& model, std::size_t side,
+                            const ProjectionCounts& codecs) {
+    // The incumbent already launches the native overlay separately. Only additional IQ
+    // projection classes and the helper's split reduction/publication are incremental.
+    constexpr auto iq = static_cast<std::size_t>(ops::IqExpertCodec::Mxfp4);
+    const auto open   = [](std::span<const std::int32_t> counts) {
+        return std::ranges::count_if(counts, [](auto n) { return n > 0; });
+    };
+    const auto gates = open(std::span{codecs.gate_up}.first<iq>());
+    const auto downs = open(std::span{codecs.down}.first<iq>());
+    if (gates <= 1 && downs <= 1) { return 0.0; }
+    return static_cast<double>(gates + downs - 2) * model.mixed_projection_launch_seconds[side] +
+           (side == 0 ? 0.0 : model.mixed_helper_epilogue_seconds[side - 1]);
+}
+
+// Layer-local totals, also used as prefixes in global rank order. Certain hits are
+// separate so a range's log probability never subtracts infinities.
 struct BankPrefix {
     std::array<double, kRounds> reads{};
     double log_miss      = 0.0;
     std::int32_t certain = 0;
 };
 
+struct MixedService {
+    std::array<double, kRounds> reads_bytes{};
+    BankPrefix coverage;
+    std::int64_t bytes = 0;
+    ProjectionCounts codecs;
+
+    void add(const MixedService& other, std::int32_t sign) {
+        bytes += sign * other.bytes;
+        coverage.log_miss += sign * other.coverage.log_miss;
+        coverage.certain += sign * other.coverage.certain;
+        for (std::size_t r = 0; r < kRounds; ++r) { reads_bytes[r] += sign * other.reads_bytes[r]; }
+        for (std::size_t c = 0; c < codecs.gate_up.size(); ++c) {
+            codecs.gate_up[c] += sign * other.codecs.gate_up[c];
+            codecs.down[c] += sign * other.codecs.down[c];
+        }
+    }
+};
+
+MixedService mixed_service(const ExpertRecordFile& file, const HitModel& hits, std::size_t row) {
+    MixedService service;
+    const auto bytes = file.gate_up.bytes + file.down.bytes;
+    service.bytes    = static_cast<std::int64_t>(bytes);
+    service.codecs.add(file.codecs, 1);
+    const auto q = hits.column_probability[row];
+    if (q >= 1.0) {
+        service.coverage.certain = 1;
+    } else {
+        service.coverage.log_miss = std::log1p(-q);
+    }
+    for (std::size_t r = 0; r < kRounds; ++r) {
+        service.reads_bytes[r] = static_cast<double>(bytes) * hits.hits[row][r];
+    }
+    return service;
+}
+
 struct RankedLayer {
     std::uint64_t record_bytes = 0;
     std::vector<BankPrefix> prefixes;
+    std::vector<MixedService> mixed_prefixes;
+    MixedService primary_pinned;
+
+    [[nodiscard]] std::uint64_t bytes_between(std::int32_t a, std::int32_t b) const {
+        if (mixed_prefixes.empty()) { return record_bytes * static_cast<std::uint64_t>(b - a); }
+        return static_cast<std::uint64_t>(mixed_prefixes[b].bytes - mixed_prefixes[a].bytes);
+    }
 };
 
 using LayerCuts = std::array<std::int32_t, kLayers>;
 
 struct RankedExperts {
-    RankedExperts(const HitModel& hits, const LayerWidths& widths)
+    RankedExperts(const HitModel& hits, const LayerWidths& widths,
+                  std::span<const MixedService> rows, std::span<const MixedService> pinned)
         : order(hits.weighted.size()), bytes(order.size() + 1), before(order.size() + 1),
-          layers(kLayers), layer_of(order.size()) {
+          layers(kLayers), layer_of(order.size()), mixed(rows) {
         std::iota(order.begin(), order.end(), std::size_t{0});
         std::ranges::stable_sort(order, [&](std::size_t a, std::size_t b) {
             return hits.weighted[a] > hits.weighted[b];
@@ -349,6 +422,10 @@ struct RankedExperts {
         for (std::size_t i = 0; i < layers.size(); ++i) {
             layers[i].record_bytes = record_bytes(static_cast<std::int32_t>(i));
             layers[i].prefixes.resize(widths[i] + 1);
+            if (!mixed.empty()) {
+                layers[i].mixed_prefixes.resize(widths[i] + 1);
+                layers[i].primary_pinned = pinned[i];
+            }
             std::ranges::fill(std::span{layer_of}.subspan(first, widths[i]), i);
             first += widths[i];
         }
@@ -358,8 +435,13 @@ struct RankedExperts {
             before[i + 1]            = before[i];
             const auto previous      = static_cast<std::size_t>(before[i + 1][layer]++);
             const auto& model        = layers[layer];
-            bytes[i + 1]             = bytes[i] + model.record_bytes;
-            BankPrefix next          = model.prefixes[previous];
+            bytes[i + 1]             = bytes[i] + bytes_of(record);
+            if (!mixed.empty()) {
+                auto prefix = model.mixed_prefixes[previous];
+                prefix.add(mixed[record], 1);
+                layers[layer].mixed_prefixes[previous + 1] = prefix;
+            }
+            BankPrefix next = model.prefixes[previous];
             for (std::size_t r = 0; r < kRounds; ++r) { next.reads[r] += hits.hits[record][r]; }
             const double q = hits.column_probability[record];
             if (q >= 1.0) {
@@ -376,6 +458,12 @@ struct RankedExperts {
     std::vector<LayerCuts> before;
     std::vector<RankedLayer> layers;
     std::vector<std::size_t> layer_of;
+    std::span<const MixedService> mixed;
+
+    [[nodiscard]] std::uint64_t bytes_of(std::size_t record) const {
+        return mixed.empty() ? layers[layer_of[record]].record_bytes
+                             : static_cast<std::uint64_t>(mixed[record].bytes);
+    }
 };
 
 struct BankCoverage {
@@ -422,7 +510,8 @@ PairTime sum_layer_costs(std::span<const PairTime> layers) {
 class PairCost {
 public:
     explicit PairCost(const PairExpertPlacementModel& model)
-        : rounds_(model.rounds), shared_seconds_(model.shared_expert_seconds / kLayers),
+        : model_(model), rounds_(model.rounds),
+          shared_seconds_(model.shared_expert_seconds / kLayers),
           read_seconds_per_byte_{1.0 / model.primary_read_bytes_per_second,
                                  1.0 / model.hot.read_bytes_per_second,
                                  1.0 / model.cold.read_bytes_per_second},
@@ -433,6 +522,19 @@ public:
 
     [[nodiscard]] PairTime layer_seconds(const RankedLayer& layer, std::int32_t first_remote,
                                          std::int32_t first_cold, std::int32_t end_remote) const {
+        if (!layer.mixed_prefixes.empty()) {
+            const auto& prefix = layer.mixed_prefixes;
+            const auto& a      = prefix[first_remote];
+            const auto& b      = prefix[first_cold];
+            const auto& c      = prefix[end_remote];
+            std::array banks{prefix.back(), b, c};
+            banks[0].add(a, 1);
+            banks[0].add(c, -1);
+            banks[0].add(layer.primary_pinned, 1);
+            banks[1].add(a, -1);
+            banks[2].add(b, -1);
+            return mixed_layer_seconds(banks);
+        }
         const auto& a      = layer.prefixes[static_cast<std::size_t>(first_remote)];
         const auto& b      = layer.prefixes[static_cast<std::size_t>(first_cold)];
         const auto& c      = layer.prefixes[static_cast<std::size_t>(end_remote)];
@@ -463,6 +565,43 @@ public:
         return time;
     }
 
+    [[nodiscard]] PairTime mixed_layer_seconds(const std::array<MixedService, 3>& banks) const {
+        const BankPrefix empty;
+        const BankCoverage hot(empty, banks[1].coverage), cold(empty, banks[2].coverage);
+        const auto hot_per_column  = hot.reaches(1.0);
+        const auto cold_per_column = cold.reaches(1.0);
+        std::array<double, 3> fixed{}, prefill{};
+        const std::array present{false, banks[1].bytes > 0, banks[2].bytes > 0};
+        for (std::size_t side = 0; side < banks.size(); ++side) {
+            fixed[side]   = mixed_launch_seconds(model_, side, banks[side].codecs);
+            prefill[side] = (static_cast<double>(banks[side].bytes) * read_seconds_per_byte_[side] +
+                             fixed[side]) /
+                            kMaxForwardTokens;
+        }
+        prefill[0] += (static_cast<int>(present[1]) + static_cast<int>(present[2])) *
+                      wire_seconds_per_column_[0];
+        for (std::size_t side = 1; side < banks.size(); ++side) {
+            if (present[side]) { prefill[side] += wire_seconds_per_column_[side]; }
+        }
+        PairTime time{.prefill = std::ranges::max(prefill)};
+        for (std::size_t r = 0; r < kRounds; ++r) {
+            const double columns = rounds_[r].columns;
+            const double primary =
+                shared_seconds_ + fixed[0] + banks[0].reads_bytes[r] * read_seconds_per_byte_[0] +
+                columns * (hot_per_column + cold_per_column) * wire_seconds_per_column_[0];
+            const double hot_seconds  = fixed[1] +
+                                        banks[1].reads_bytes[r] * read_seconds_per_byte_[1] +
+                                        hot.reaches(columns) * exchange_seconds_[0] +
+                                        columns * hot_per_column * wire_seconds_per_column_[1];
+            const double cold_seconds = fixed[2] +
+                                        banks[2].reads_bytes[r] * read_seconds_per_byte_[2] +
+                                        cold.reaches(columns) * exchange_seconds_[1] +
+                                        columns * cold_per_column * wire_seconds_per_column_[2];
+            time.decode += rounds_[r].weight * std::max({primary, hot_seconds, cold_seconds});
+        }
+        return time;
+    }
+
 private:
     [[nodiscard]] double prefill_seconds(double bytes, std::int32_t width, std::int32_t hot,
                                          std::int32_t cold) const {
@@ -479,6 +618,7 @@ private:
                              (cold != 0 ? wire_seconds_per_column_[2] : 0.0)});
     }
 
+    const PairExpertPlacementModel& model_;
     std::array<HelperPlacementModel::Round, kRounds> rounds_;
     double shared_seconds_;
     std::array<double, 3> read_seconds_per_byte_;
@@ -581,11 +721,11 @@ LayerCuts greedy_cold_pair(const RankedExperts& inventory, const PairCost& cost,
         std::optional<Step> best;
         for (std::size_t layer = 0; layer < seconds.size(); ++layer) {
             const auto current = cold_counts[layer];
-            const auto stride  = inventory.layers[layer].record_bytes;
             const double baseline =
                 seconds[layer][static_cast<std::size_t>(current)].score(prefill_weight);
             for (auto n = current + 1; n <= c[layer] - a[layer]; ++n) {
-                const auto bytes = stride * static_cast<std::uint64_t>(n - current);
+                const auto bytes =
+                    inventory.layers[layer].bytes_between(c[layer] - n, c[layer] - current);
                 if (bytes > remaining) { break; }
                 const double slope =
                     (seconds[layer][static_cast<std::size_t>(n)].score(prefill_weight) - baseline) /
@@ -624,18 +764,169 @@ LayerCuts greedy_cold_pair(const RankedExperts& inventory, const PairCost& cost,
 
 namespace {
 
+// Improve the ranked seed with the best byte-feasible move or exchange within each layer.
+// Cross-layer exchanges do not share a launch schedule and are not part of this local pass.
+void refine_mixed_owners(PairExpertPlacement& plan, const RankedExperts& inventory,
+                         const LayerWidths& widths, const std::array<std::uint64_t, 3>& budgets,
+                         const PairCost& cost, double prefill_weight) {
+    std::size_t first = 0;
+    for (std::size_t layer = 0; layer < widths.size(); ++layer) {
+        const auto end = first + widths[layer];
+        std::array<MixedService, 3> banks{inventory.layers[layer].primary_pinned, {}, {}};
+        const auto side_of = [&](std::size_t row) {
+            return static_cast<std::size_t>(plan.tiers[row]);
+        };
+        for (auto row = first; row < end; ++row) {
+            banks[side_of(row)].add(inventory.mixed[row], 1);
+        }
+        double best_cost = cost.mixed_layer_seconds(banks).score(prefill_weight);
+
+        struct Edit {
+            std::size_t row, destination;
+            std::optional<std::size_t> exchange;
+        };
+
+        std::optional<Edit> best;
+        for (auto row = first; row < end; ++row) {
+            const auto source   = side_of(row);
+            const auto bytes    = inventory.bytes_of(row);
+            const auto consider = [&](std::size_t destination,
+                                      std::optional<std::size_t> exchange) {
+                const auto back_bytes = exchange ? inventory.bytes_of(*exchange) : 0;
+                if (bytes > budgets[destination] - plan.bytes[destination] + back_bytes ||
+                    back_bytes > budgets[source] - plan.bytes[source] + bytes ||
+                    (source != 0 && plan.bytes[source] == bytes && !exchange)) {
+                    return;
+                }
+                auto candidate = banks;
+                candidate[source].add(inventory.mixed[row], -1);
+                candidate[destination].add(inventory.mixed[row], 1);
+                if (exchange) {
+                    candidate[source].add(inventory.mixed[*exchange], 1);
+                    candidate[destination].add(inventory.mixed[*exchange], -1);
+                }
+                const auto score = cost.mixed_layer_seconds(candidate).score(prefill_weight);
+                if (score + 1e-13 < best_cost) {
+                    best_cost = score;
+                    best      = Edit{row, destination, exchange};
+                }
+            };
+            for (std::size_t destination = 0; destination < banks.size(); ++destination) {
+                if (source != destination) { consider(destination, std::nullopt); }
+            }
+            for (auto other = row + 1; other < end; ++other) {
+                const auto destination = side_of(other);
+                if (source != destination) { consider(destination, other); }
+            }
+        }
+        if (best) {
+            const auto [row, destination, exchange] = *best;
+            const auto source                       = side_of(row);
+            const auto bytes                        = inventory.bytes_of(row);
+            const auto back_bytes                   = exchange ? inventory.bytes_of(*exchange) : 0;
+            plan.bytes[source]                      = plan.bytes[source] - bytes + back_bytes;
+            plan.bytes[destination]                 = plan.bytes[destination] - back_bytes + bytes;
+            plan.tiers[row]                         = static_cast<PairExpertTier>(destination);
+            if (exchange) { plan.tiers[*exchange] = static_cast<PairExpertTier>(source); }
+        }
+        first = end;
+    }
+}
+
+void stock_mixed_mirrors(PairExpertPlacement& plan, const RankedExperts& inventory,
+                         const HitModel& hits, const std::array<std::uint64_t, 3>& budgets,
+                         const PairExpertPlacementModel& model, bool peer_only) {
+    const std::array read_rates{model.primary_read_bytes_per_second,
+                                model.hot.read_bytes_per_second, model.cold.read_bytes_per_second};
+    const std::array wire_seconds{0.0, kColumnLinkBytes / model.hot.link_bytes_per_second,
+                                  kColumnLinkBytes / model.cold.link_bytes_per_second};
+    const double round_weight =
+        std::accumulate(model.rounds.begin(), model.rounds.end(), 0.0,
+                        [](double sum, const auto& round) { return sum + round.weight; });
+    std::array<std::vector<std::size_t>, kLayers> layer_rows;
+    std::vector<double> relief(plan.tiers.size());
+    for (std::size_t row = 0; row < plan.tiers.size(); ++row) {
+        const auto owner = static_cast<std::size_t>(plan.tiers[row]);
+        layer_rows[inventory.layer_of[row]].push_back(row);
+        relief[row] =
+            hits.weighted[row] * (static_cast<double>(inventory.bytes_of(row)) / read_rates[owner] +
+                                  wire_seconds[owner]);
+    }
+    for (std::size_t dst = 0; dst < kMaxExpertHelpers; ++dst) {
+        const auto side  = dst + 1;
+        const auto local = static_cast<PairExpertTier>(side);
+        const auto slack = budgets[side] - plan.bytes[side];
+        auto& mirror     = plan.mirrors[dst];
+        mirror.resize(plan.tiers.size());
+        std::array<MixedService, kLayers> eligible{};
+        for (std::size_t row = 0; row < plan.tiers.size(); ++row) {
+            if (plan.tiers[row] == local) {
+                eligible[inventory.layer_of[row]].add(inventory.mixed[row], 1);
+            }
+        }
+
+        struct Choice {
+            std::size_t row;
+            double density;
+        };
+
+        std::array<std::optional<Choice>, kLayers> choices;
+        const auto choose = [&](std::size_t layer) {
+            auto& choice = choices[layer];
+            choice.reset();
+            const auto base = mixed_launch_seconds(model, side, eligible[layer].codecs);
+            for (const auto row : layer_rows[layer]) {
+                if (mirror[row] || plan.tiers[row] == local ||
+                    (peer_only && plan.tiers[row] == PairExpertTier::Primary)) {
+                    continue;
+                }
+                const auto bytes = inventory.bytes_of(row);
+                if (bytes > slack - plan.mirror_bytes[dst]) { continue; }
+                auto opened = eligible[layer];
+                opened.add(inventory.mixed[row], 1);
+                const auto delta = mixed_launch_seconds(model, side, opened.codecs) - base;
+                const auto density =
+                    (relief[row] - round_weight * delta) / static_cast<double>(bytes);
+                if (density > 0 && (!choice || density > choice->density)) {
+                    choice = Choice{row, density};
+                }
+            }
+        };
+        for (std::size_t layer = 0; layer < choices.size(); ++layer) { choose(layer); }
+        for (;;) {
+            std::optional<Choice> best;
+            for (std::size_t layer = 0; layer < choices.size(); ++layer) {
+                const auto& choice = choices[layer];
+                if (choice && inventory.bytes_of(choice->row) > slack - plan.mirror_bytes[dst]) {
+                    choose(layer);
+                }
+                if (choice && (!best || choice->density > best->density)) { best = choice; }
+            }
+            if (!best) { break; }
+            const auto row   = best->row;
+            const auto layer = inventory.layer_of[row];
+            mirror[row]      = true;
+            plan.mirror_bytes[dst] += inventory.bytes_of(row);
+            eligible[layer].add(inventory.mixed[row], 1);
+            choose(layer);
+        }
+    }
+}
+
 PairExpertPlacement plan_ranked_pair(const HitModel& hits, const LayerWidths& widths,
                                      const std::array<std::uint64_t, 3>& budgets,
                                      const PairExpertPlacementModel& model,
                                      ExpertPairPlacementMode mode,
-                                     std::uint64_t hot_mirror_min_bytes = 0) {
+                                     std::uint64_t hot_mirror_min_bytes   = 0,
+                                     std::span<const MixedService> mixed  = {},
+                                     std::span<const MixedService> pinned = {}) {
     validate_pair_model(model);
     auto durable_budgets = budgets;
     if (hot_mirror_min_bytes > budgets[1]) {
         throw std::invalid_argument("expert pair placement: unfunded Hot mirror floor");
     }
     durable_budgets[1] -= hot_mirror_min_bytes;
-    const RankedExperts inventory(hits, widths);
+    const RankedExperts inventory(hits, widths, mixed, pinned);
     const PairCost cost(model);
     const auto fastest = best_ranked_pair(inventory, cost, durable_budgets, 0.0);
     // Relative to the fastest decode band, even zero prefill time must not buy more
@@ -656,13 +947,14 @@ PairExpertPlacement plan_ranked_pair(const HitModel& hits, const LayerWidths& wi
     for (std::size_t i = 0; i < inventory.order.size(); ++i) {
         const std::size_t record = inventory.order[i];
         const auto layer         = inventory.layer_of[record];
-        const auto bytes         = inventory.layers[layer].record_bytes;
+        const auto bytes         = inventory.bytes_of(record);
         auto tier                = PairExpertTier::Primary;
         if (i >= band.first_remote && i < band.end_remote) {
             if (interleave) {
-                std::size_t bank = plan.bytes[1] <= plan.bytes[2] ? 1 : 2;
-                if (bytes > budgets[bank] - plan.bytes[bank]) { bank = 3 - bank; }
-                if (bytes > budgets[bank] - plan.bytes[bank]) {
+                std::size_t bank     = plan.bytes[1] <= plan.bytes[2] ? 1 : 2;
+                const auto& capacity = mixed.empty() ? budgets : durable_budgets;
+                if (bytes > capacity[bank] - plan.bytes[bank]) { bank = 3 - bank; }
+                if (bytes > capacity[bank] - plan.bytes[bank]) {
                     throw std::invalid_argument(
                         "expert pair placement: interleaved banks do not fit");
                 }
@@ -677,6 +969,15 @@ PairExpertPlacement plan_ranked_pair(const HitModel& hits, const LayerWidths& wi
     }
     if (plan.bytes[1] == 0 || plan.bytes[2] == 0) {
         throw std::invalid_argument("expert pair placement: both banks require durable records");
+    }
+    if (!mixed.empty()) {
+        refine_mixed_owners(plan, inventory, widths, durable_budgets, cost, prefill_weight);
+        if (mode == ExpertPairPlacementMode::SymmetricMirrors ||
+            mode == ExpertPairPlacementMode::RankedMirrors) {
+            stock_mixed_mirrors(plan, inventory, hits, budgets, model,
+                                mode == ExpertPairPlacementMode::SymmetricMirrors);
+        }
+        return plan;
     }
     if (mode == ExpertPairPlacementMode::SymmetricMirrors ||
         mode == ExpertPairPlacementMode::RankedMirrors) {
@@ -792,25 +1093,39 @@ ExpertPlacementPlan plan_decomp_placement(const ExpertRecordFiles& files,
     // Native rows consume some of the six routes even though they cannot enter an IQ band.
     const auto full = hit_model(counts, model.rounds, widths);
     HitModel iq;
-    std::size_t row = 0;
+    std::vector<MixedService> mixed;
+    std::array<MixedService, kLayers> pinned{};
+    std::uint64_t native_bytes = 0;
+    std::size_t row            = 0;
     for (std::size_t layer = 0; layer < widths.size(); ++layer) {
-        for (const auto& record : files.active[layer].records) {
-            if (record.native_slot < 0) {
+        for (std::size_t expert = 0; expert < widths[layer]; ++expert) {
+            if (!files.native_record(layer, expert)) {
+                if (files.mixed_layers) {
+                    mixed.push_back(
+                        mixed_service(files.mixed_layers->at(layer).at(expert), full, row));
+                }
                 iq.hits.push_back(full.hits[row]);
                 iq.weighted.push_back(full.weighted[row]);
                 iq.column_probability.push_back(full.column_probability[row]);
                 ++iq_widths[layer];
+            } else if (files.mixed_layers) {
+                const auto service =
+                    mixed_service(files.mixed_layers->at(layer).at(expert), full, row);
+                pinned[layer].add(service, 1);
+                native_bytes += static_cast<std::uint64_t>(service.bytes);
+            } else {
+                native_bytes += kNativeRecordBytes;
             }
             ++row;
         }
     }
-    const auto native_bytes = (row - iq.hits.size()) * kNativeRecordBytes;
     if (native_bytes > budgets[0] || iq.hits.size() < 2) {
         throw std::invalid_argument("expert placement: primary cannot fund source MXFP4 overlay");
     }
     auto remaining = budgets;
     remaining[0] -= native_bytes;
-    auto pair = plan_ranked_pair(iq, iq_widths, remaining, model, mode, files.hot_mirror_min_bytes);
+    auto pair = plan_ranked_pair(iq, iq_widths, remaining, model, mode, files.hot_mirror_min_bytes,
+                                 mixed, pinned);
     // Source records are primary-only. Reinsert them in compact router order before mapping.
     PairExpertPlacement active{
         .tiers = {}, .bytes = pair.bytes, .mirrors = {}, .mirror_bytes = pair.mirror_bytes};
@@ -818,8 +1133,8 @@ ExpertPlacementPlan plan_decomp_placement(const ExpertRecordFiles& files,
     active.bytes[0] += native_bytes;
     std::size_t slot = 0;
     for (std::size_t layer = 0; layer < widths.size(); ++layer) {
-        for (const auto& record : files.active[layer].records) {
-            const bool native = record.native_slot >= 0;
+        for (std::size_t expert = 0; expert < widths[layer]; ++expert) {
+            const bool native = files.native_record(layer, expert);
             active.tiers.push_back(native ? PairExpertTier::Primary : pair.tiers[slot]);
             for (std::size_t bank = 0; bank < active.mirrors.size(); ++bank) {
                 if (!pair.mirrors[bank].empty()) {
@@ -885,10 +1200,14 @@ ExpertOwnership expert_ownership(const ExpertPlacementPlan& plan, std::size_t he
         const auto expert     = record - first;
         const auto word       = layer * kMaskStrideWords + expert / 32;
         const auto bit        = std::uint32_t{1} << (expert % 32);
-        const bool native =
-            files != nullptr && files->active[layer].records[expert].native_slot >= 0;
-        const auto bytes =
-            native ? kNativeRecordBytes : record_bytes(static_cast<std::int32_t>(layer));
+        const bool native     = files != nullptr && files->native_record(layer, expert);
+        const auto bytes      = [&] {
+            if (files != nullptr && files->mixed_layers) {
+                const auto& file = files->mixed_layers->at(layer).at(expert);
+                return file.gate_up.bytes + file.down.bytes;
+            }
+            return native ? kNativeRecordBytes : record_bytes(static_cast<std::int32_t>(layer));
+        }();
         if (native && (tier != ExpertTier::Device ||
                        std::ranges::any_of(plan.mirrors, [record](const auto& mask) {
                            return !mask.empty() && mask[record];
