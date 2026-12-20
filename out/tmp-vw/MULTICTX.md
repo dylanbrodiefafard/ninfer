@@ -72,9 +72,10 @@ parses; the SSE file is written last and is the commit point.
   and reasoning with their logprobs), exactly 20 finite alternatives per entry, every token in
   the vocabulary, usage ≥ published tokens, reasoning telemetry present. A finish with
   `recovery.outcome == "retried"` allows one standalone reasoning `\n\n` delta with no logprob:
-  it is server framing, not a token. The parser removes it before comparing bytes. Zero
-  separators is also valid on a retry; two separators or one without a retry are invalid.
-  A valid in-stream retry is sealed on that draw, not redrawn by the worker.
+  it is server framing, not a token. It must follow a nonempty logged reasoning prefix and
+  precede any content; the replacement may go directly to the answer. The parser excludes it
+  from byte comparison. Zero or one unlogged separator is valid on a retry; two, or one without
+  a retry, are invalid. A logged separator remains a token.
 - Hosted: JSON events with `:` heartbeat lines skipped; any error event, event after `[DONE]`,
   missing terminator, second choice or second finish rejects the row. The route omits
   `reasoning_tokens` when the model did not reason, so that field is optional there.
@@ -94,11 +95,17 @@ parses; the SSE file is written last and is the commit point.
   `cut_mid_call`, and the opener's entries never reach the precursor either way. Hosted rows
   publish about 2 opener bytes before tool calls; the same trim applies.
 - `leak`: `finish == length` or `post_answer_deliberation.flagged(content)`, as in 4b.
-- `loop`: one event per row if the server retried (`recovery_retried=1`), the S37 repetition
-  rule fires on either channel, or uniq8 < 0.5 over the last 2,000 content tokens when there
-  are at least 200 content tokens. A retry counts even if the final text does not repeat.
-  The arm summary counts retry rows and sums `discarded_reasoning_tokens` from the usage
-  recovery records. Hosted rows have no such records.
+- Visible `loop` (`loops` in summaries): one event per row if the S37 repetition rule fires
+  on either channel, or uniq8 < 0.5 over the last 2,000 content tokens when there are at least
+  200 content tokens. This uses the same rule across local and hosted arms and excludes server
+  recovery telemetry.
+- Loop recovery: compare the local candidate with local cal1 using `repeated_reasoning_retries`.
+  Each selected row with final `outcome: retried` and `cause: repeated_reasoning` counts once,
+  even if the published text does not repeat. The final usage record is not a per-attempt
+  ledger. `other_recovery_retries` counts retry rows by other reported causes (unrecognized or
+  missing causes are `unknown`); these are not loop recoveries. `discarded_reasoning_tokens` is
+  reported separately. The hosted arm exposes no recovery telemetry and is excluded from this
+  comparison. Neither loop measure is part of the verdict.
 - Finish mechanism: `stop`, `tool_calls`, `length_content`, `length_reasoning`, hosted
   `client_cap`, or `stream_error`.
 - Tool calls: count and validity (name declared; arguments a JSON object with every required key
@@ -121,13 +128,14 @@ is linked at 218252666: ninfer-serve sha256
 constant `common.SERVER_SHA256` (the worker refuses any other binary; step 0 prints
 `server_sha256` and `pinned`). After a rebuild, copy step 0's `server_sha256` into that constant;
 the arm config binds it, so a new binary starts a new arm. The join stays strict: one request_done
-per sealed row, one row per response ID, and any unsealed or unattributed row leaves the verdict
+per selected draw, one row per response ID, and any missing or unattributed row leaves the verdict
 incomplete.
 - `worker.py` passes `ARM/server-requests-<start>.jsonl` to the patched `max_gpu.leak_server`,
   which adds `--request-log-jsonl` (one file per server start; resumes keep the earlier files).
-  Every run, a no-op resume included, then joins every sealed row through `stop_causes.py` and
-  exits non-zero if any row has no record. A resume re-fetches a row whose sidecar does not name
-  its context and seed.
+  Every run, a no-op resume included, then joins every selected draw through `stop_causes.py` and
+  exits non-zero if any selected draw fails the join. A resume can re-fetch an invalid seal
+  without a valid recovery archive; if a valid archive exists but the seal's metadata leaves
+  their order uncertain, it fails closed.
 - A server stream error goes through the same join and is never attributable (its stream is not
   a complete Chat stream), so the row is invalid and the verdict incomplete. It is still put on
   the work list (`stream_error`): a worker resume refetches it (`hosted.py` likewise refetches
@@ -151,14 +159,14 @@ incomplete.
   judging work list (terminator stop). On the EOT A/B (ctxa) there were 3/100 (decomp) and
   23/100 (cal1) such stops.
 
-**Reclassifying finished local arms (CPU only).** Run the normal `analyze.py ROOT --arms ARM`
-command after the arm finishes. It re-parses each archived failed capture for each measured seed.
-If a strictly valid recovery draw precedes the sealed draw, the earliest such draw (numeric failure
-timestamp, then filename) replaces the redraw in analysis. It also fills a missing seal if the
-archived draw is valid. The selected capture must still join its own stop-cause record; a failed
-join is not a reason to prefer the redraw. The rows and judging work list identify the selected
-file and digest, and the summary reports `reclassified` separately from the historical failed
-attempts. Neither the archived capture nor the redraw is changed.
+**Recovery draws on resume and in finished-arm analysis.** Both the worker and
+`analyze.py ROOT --arms ARM` use the same per-seed selection. The earliest strictly valid archived
+retry (numeric failure timestamp, then filename) takes precedence if it completed by the start
+millisecond of the sealed draw, or if no seal exists. Resume skips that seed even without a seal.
+The selected capture must join its own stop-cause record; a failed join leaves the row incomplete
+rather than choosing or fetching another draw. The rows and judging work list identify the selected
+file and digest, and the summary reports `reclassified` separately from historical failed attempts.
+Neither the archive nor the seal is changed. Run analysis only after the arm finishes.
 
 **Judging stage (after each arm, before the verdict).** The terminator hides the close token but
 not the leak: in the EOT A/B, 12 of the 26 terminator stops end a visible post-answer
@@ -517,8 +525,8 @@ nice -n 19 python3 -c "import json,subprocess,sys; sys.exit(subprocess.call(json
 # 1. Candidate 2 (decomp), GPU, ~1 h; resumable: rerun the same command after a stop.
 bash $M/run_arm.sh $R c2-decomp decomp
 
-# 1b. Optional control: cal1 on the same contexts and seeds
-bash $M/run_arm.sh $R c2-cal1 cal1
+# 1b. Local loop-recovery control: start cal1 under a fresh arm name with the same frozen labels
+bash $M/run_arm.sh $R c2-cal1-recovery cal1
 
 # 1c. Another artifact from the same image (for example candidate 3)
 bash $M/run_arm.sh $R c3-decomp decomp --superset /path/to/candidate3/superset.ninfer
@@ -526,9 +534,9 @@ bash $M/run_arm.sh $R c3-decomp decomp --superset /path/to/candidate3/superset.n
 # 2. Hosted full arm (CPU; already complete, a rerun requests nothing)
 CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= nice -n 19 python3.11 $M/hosted.py $R
 
-# 3. Score and write the work lists (CPU); the verdict is incomplete until step 4
+# 3. Score finished arms (CPU). Include finished cal1 for the local recovery comparison.
 CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= nice -n 19 \
-  python3.11 $M/analyze.py $R --arms c2-decomp,hosted --candidate c2-decomp --full hosted
+  python3.11 $M/analyze.py $R --arms c2-decomp,c2-cal1-recovery,hosted --candidate c2-decomp --full hosted
 
 # 4. Judging (a Claude subagent, never pi; codes only): for the candidate arm A = c2-decomp
 #    (hosted is already judged: 21/21 COMPLETE; status must still print "complete"),

@@ -1,8 +1,7 @@
 """Shared constants, private paths, SSE readers and the verdict rule for the multi-context screen.
 
-Nothing here prints or returns request or reply text: rows hold counts, flags, token-level
-probabilities and structural booleans only. Every error raised to callers carries a fixed reason
-code, never payload text.
+Scored rows contain only metadata: counts, flags, token-level probabilities and structural
+booleans. Parsing errors carry fixed reason codes, never payload text.
 """
 
 import fcntl
@@ -13,6 +12,7 @@ import re
 from contextlib import contextmanager
 from math import comb, exp, isfinite
 from pathlib import Path
+from typing import NamedTuple
 
 PRIVATE = Path("/home/battlefront/ai/deepseek-1214-calib/private")
 WT = Path("/ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees")
@@ -57,6 +57,19 @@ DSML_BLOCK_OPENER = b"\n\n<\xef\xbd\x9cDSML\xef\xbd\x9c calls"
 HOSTED_CLOSE = {"</think>", "<｜end▁of▁thinking｜>"}
 HOSTED_EOS = {"<｜end▁of▁sentence｜>", "<｜｜end▁of▁sentence｜｜>"}
 FINISHES = ("stop", "length", "tool_calls")
+RECOVERY_CAUSES = frozenset(
+    (
+        "repeated_reasoning",
+        "reasoning_limit",
+        "reasoning_cycle",
+        "reasoning_replay",
+        "repeated_content",
+        "duplicate_tool_call",
+        "tool_loop_nudge",
+        "tool_loop_escalation",
+        "tool_schema_invalid",
+    )
+)
 
 # Verdict rule (declared before any multi-context run).
 SPIKE = 0.10  # DIAG-C2-LEAKS: P(think-close) > 0.10 in content separated outcomes perfectly.
@@ -571,8 +584,6 @@ def _score(
     *,
     broken,
     censored,
-    recovery_retried=False,
-    discarded_reasoning_tokens=0,
 ):
     """Common statistics over validated, opener-trimmed entries."""
     import max_leak
@@ -628,9 +639,7 @@ def _score(
         leak=int(finish == "length" or deliberation),
         deliberation=deliberation,
         markers=markers,
-        loop=int(recovery_retried or repeated or (len(keys) >= 200 and u8 < 0.5)),
-        recovery_retried=int(recovery_retried),
-        discarded_reasoning_tokens=discarded_reasoning_tokens,
+        loop=int(repeated or (len(keys) >= 200 and u8 < 0.5)),
         s37_repetition=repeated,
         uniq8=round(u8, 3),
         tool_calls=len(calls),
@@ -684,11 +693,11 @@ def parse_local(lines, tools, vocab):
 
     - Every published token needs a finite log probability and exactly 20 alternatives, so a
       zero precursor means zero probability above the top-20 floor, not absent telemetry.
-    - Visible text must equal the logprob bytes, excluding one unlogged reasoning separator on
-      a server retry. The logprob bytes may include a held DSML opener tail (reserved framing
-      labelled as content before parsing). Opener-only entries are
-      dropped as in 4b; a token straddling answer bytes and the opener stays. A held opener is
-      a normal tool_calls finish, a cut-off call at length, and a discarded call at stop.
+    - Visible text must equal the logprob bytes. A server retry may insert one unlogged reasoning
+      separator after a logged reasoning prefix and before content. The logprob bytes may include
+      a held DSML opener tail (reserved framing labelled as content before parsing). Opener-only
+      entries are dropped as in 4b; a token straddling answer bytes and the opener stays. A held
+      opener is a normal tool_calls finish, a cut-off call at length, and a discarded call at stop.
     - A server stream error is a scored row with broken_call `stream_error` (framing failures
       are reported this way), counted as an event; any other contract breach raises RowError.
     """
@@ -697,13 +706,23 @@ def parse_local(lines, tools, vocab):
     stream = capture.ChatStream()
     entries = {"reasoning_content": [], "content": []}
     text = {"reasoning_content": [], "content": []}
-    separators = []
+    separator = None
+    content_started = False
     try:
         for choice in stream.read(lines):
             delta = choice["delta"]
             logprobs = choice.get("logprobs") or {}
+            content_started |= bool(delta.get("content") or logprobs.get("content"))
             if delta.get("reasoning_content") == "\n\n" and not any(logprobs.values()):
-                separators.append(len(text["reasoning_content"]))
+                prefix = "".join(text["reasoning_content"]).encode()
+                if (
+                    separator is not None
+                    or content_started
+                    or not prefix
+                    or prefix != b"".join(e[0] for e in entries["reasoning_content"])
+                ):
+                    raise RowError("reasoning_byte_mismatch")
+                separator = len(text["reasoning_content"])
             for channel in text:
                 if isinstance(delta.get(channel), str):
                     text[channel].append(delta[channel])
@@ -721,6 +740,8 @@ def parse_local(lines, tools, vocab):
                     entries[channel].append(entry)
     except capture.CaptureError as error:
         if error.kind == capture.CaptureFailure.STREAM_ERROR:
+            if separator is not None:
+                raise RowError("reasoning_byte_mismatch") from None
             row = dict(
                 usable=1,
                 censored=0,
@@ -732,6 +753,7 @@ def parse_local(lines, tools, vocab):
                 leak=0,
                 loop=0,
                 recovery_retried=0,
+                recovery_cause=None,
                 discarded_reasoning_tokens=0,
                 tool_calls=0,
                 tool_calls_valid=0,
@@ -757,11 +779,14 @@ def parse_local(lines, tools, vocab):
     discarded = recovery.get("discarded_reasoning_tokens", 0)
     if type(discarded) is not int or discarded < 0:
         raise RowError("malformed_event")
-    if separators:
-        if not retried or len(separators) != 1:
+    if separator is not None:
+        if not retried:
             raise RowError("reasoning_byte_mismatch")
         # Retry start publishes a framing delta, not a sampled token.
-        del text["reasoning_content"][separators[0]]
+        del text["reasoning_content"][separator]
+    cause = recovery.get("cause")
+    if not isinstance(cause, str) or cause not in RECOVERY_CAUSES:
+        cause = "unknown"
     content, reasoning = "".join(text["content"]), "".join(text["reasoning_content"])
     raw = b"".join(e[0] for e in entries["reasoning_content"])
     if not capture._text_matches_bytes(reasoning, raw, finish):
@@ -785,7 +810,7 @@ def parse_local(lines, tools, vocab):
         raise RowError("reasoning_telemetry_missing")
     if not published and not calls:
         raise RowError("no_telemetry")
-    return _score(
+    row = _score(
         content_entries,
         entries["reasoning_content"],
         content,
@@ -796,9 +821,72 @@ def parse_local(lines, tools, vocab):
         usage,
         broken=broken,
         censored=False,
-        recovery_retried=retried,
+    )
+    row.update(
+        recovery_retried=int(retried),
+        recovery_cause=cause if retried else None,
         discarded_reasoning_tokens=discarded,
     )
+    return row
+
+
+class LocalDraw(NamedTuple):
+    filename: str
+    raw: bytes
+    row: dict
+    archived: bool
+
+
+def select_local(directory, key, seed, tools, vocab):
+    """Pick one draw from a checked private context directory before stop-cause attribution.
+
+    The caller may use the raw bytes for attribution or hashing, never for reporting. A failed
+    join cannot change the pick. Return None if neither a seal nor an eligible archive exists.
+    """
+    name = f"seed-{seed}"
+    filename, meta_name = f"{name}.sse", f"{name}.json"
+    if not directory.exists():
+        return None
+    sealed = all(private_file(directory, n).exists() for n in (filename, meta_name))
+    attempts = []
+    for path in directory.glob(f"{name}.failed-*.json"):
+        stamp = path.stem.removeprefix(f"{name}.failed-")
+        if stamp.isascii() and stamp.isdecimal():
+            attempts.append((int(stamp), f"{path.stem}.sse"))
+    archived = None
+    for stamp, archived_name in sorted(attempts):
+        if not private_file(directory, archived_name).exists():
+            continue  # Transport failures have sidecars but no stream.
+        raw = read_private(directory, archived_name)
+        try:
+            row = parse_local(raw.splitlines(keepends=True), tools, vocab)
+        except RowError:
+            continue
+        if row["recovery_retried"]:
+            archived = stamp, LocalDraw(archived_name, raw, row, True)
+            break
+    if not sealed:
+        return archived[1] if archived is not None else None
+    try:
+        meta = json.loads(read_private(directory, meta_name))
+        if (meta.get("context"), meta.get("seed"), meta.get("warmup")) != (key, seed, False):
+            raise ValueError
+        if archived is not None:
+            # Failure names record completion in Unix ms; the seal records its start in
+            # Unix seconds. Both draws can share a millisecond.
+            started = meta.get("t_send")
+            if type(started) not in (int, float):
+                raise ValueError
+            archived_ms, draw = archived
+            if archived_ms <= int(started * 1000):
+                return draw
+    except (AttributeError, OverflowError, ValueError):
+        # With a valid archive, uncertainty about the seal must not authorize a redraw.
+        raise RowError(
+            "archive_seal_identity" if archived is not None else "row_identity"
+        ) from None
+    raw = read_private(directory, filename)
+    return LocalDraw(filename, raw, parse_local(raw.splitlines(keepends=True), tools, vocab), False)
 
 
 def hosted_cap_count(event, *, tool_deltas=False):
@@ -977,7 +1065,7 @@ def hosted_response_id(lines, seen_ids):
 
 
 def stop_cause(lines, completions, seen_ids):
-    """The server's stop cause for one sealed row (stop_causes.join_row: one response ID, a
+    """The server's stop cause for one selected draw (stop_causes.join_row: one response ID, a
     complete Chat stream, a unique request_done record whose finish agrees with the wire). Every
     row goes through the join; a stream-error row has no complete stream, so it is unattributed
     and the verdict incomplete until the fault is understood."""

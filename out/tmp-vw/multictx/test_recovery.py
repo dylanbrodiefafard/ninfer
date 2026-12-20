@@ -1,23 +1,35 @@
-"""CPU-only tests using synthetic Chat completion streams."""
+"""CPU-only tests using synthetic Chat completion streams and stop logs."""
 
 import hashlib
+import http.client
+import io
 import json
+import runpy
+import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
 import analyze
 import common as c
 
-VOCAB = {b"Reason": 1, b"More": 2, b"Answer.": 3, b"\n\n": 4}
+REASON = ("reasoning_content", "Reason", True)
+MORE = ("reasoning_content", "More", True)
+ORPHAN = ("reasoning_content", "\n\n", False)
+ANSWER = ("content", "Answer.", True)
+REPEAT = ("reasoning_content", "Again.\n", True)
+VOCAB = {s.encode(): i for i, (_, s, _) in enumerate((REASON, MORE, ORPHAN, ANSWER, REPEAT))}
 
 
-def stream(*, discarded=None, orphans=0, response_id="test", logged_separator=False):
-    def event(delta, *, finish=None, usage=None, channel=None):
+def stream(
+    segments=(REASON, MORE, ANSWER), *, cause=None, discarded=0, response_id="test", hosted=False
+):
+    def event(delta, *, finish=None, usage=None, channel=None, token=None):
         choice = dict(index=0, delta=delta, finish_reason=finish)
         if channel is not None:
-            entry = dict(bytes=list(delta[channel].encode()), logprob=-1.0)
+            entry = dict(bytes=list(token or delta[channel].encode()), logprob=-1.0)
             choice["logprobs"] = {channel: [dict(entry, top_logprobs=[entry] * c.ALTERNATIVES)]}
         return chunk([choice], usage)
 
@@ -26,120 +38,274 @@ def stream(*, discarded=None, orphans=0, response_id="test", logged_separator=Fa
 
     usage = dict(
         prompt_tokens=100,
-        completion_tokens=4 + (discarded or 0),
-        completion_tokens_details=dict(reasoning_tokens=2 + (discarded or 0)),
+        completion_tokens=sum(bool(token) for _, _, token in segments) + discarded,
+        completion_tokens_details=dict(
+            reasoning_tokens=sum(ch == "reasoning_content" and bool(t) for ch, _, t in segments)
+            + discarded
+        ),
     )
-    if discarded is not None:
+    if cause is not None:
         usage["prompt_tokens_details"] = dict(
             ninfer=dict(
                 recovery=dict(
-                    outcome="retried",
-                    cause="repeated_reasoning",
-                    attempts=1,
-                    discarded_reasoning_tokens=discarded,
+                    outcome="retried", cause=cause, attempts=1, discarded_reasoning_tokens=discarded
                 )
             )
         )
     events = [
         event(dict(role="assistant", content="")),
-        event(dict(reasoning_content="Reason"), channel="reasoning_content"),
-        *[event(dict(reasoning_content="\n\n")) for _ in range(orphans)],
-    ]
-    if logged_separator:
-        events.append(event(dict(reasoning_content="\n\n"), channel="reasoning_content"))
-    events += [
-        event(dict(reasoning_content="More"), channel="reasoning_content"),
-        event(dict(content="Answer."), channel="content"),
+        *(
+            event(
+                {ch: text},
+                channel=ch if token else None,
+                token=token if token is not True else None,
+            )
+            for ch, text, token in segments
+        ),
         event({}, finish="stop", usage=usage),
-        chunk([], usage),
     ]
+    if not hosted:
+        events.append(chunk([], usage))
     return (
         b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events) + b"data: [DONE]\n\n"
     )
 
 
 class RecoveryTest(unittest.TestCase):
-    def test_retry_allows_one_orphan_but_keeps_logged_separator(self):
-        raw = stream(discarded=25, orphans=1, logged_separator=True)
-        row = c.parse_local(raw.splitlines(), [], VOCAB)
-        self.assertEqual(row["reasoning_published"], 3)
-        self.assertEqual(row["recovery_retried"], 1)
-        self.assertEqual(row["discarded_reasoning_tokens"], 25)
-        self.assertEqual(row["s37_repetition"], 0)
-        self.assertEqual(row["loop"], 1)
-
-    def test_orphan_without_retry_fails(self):
-        with self.assertRaisesRegex(c.RowError, "^reasoning_byte_mismatch$"):
-            c.parse_local(stream(orphans=1).splitlines(), [], VOCAB)
-
-    def test_two_orphans_fail_even_with_retry(self):
-        with self.assertRaisesRegex(c.RowError, "^reasoning_byte_mismatch$"):
-            c.parse_local(stream(discarded=25, orphans=2).splitlines(), [], VOCAB)
-
-    def test_analysis_scores_first_draw_and_binds_judge_to_it(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(c, "PRIVATE", Path(tmp)):
-            root = Path(tmp)
-            arm = root / "arms/decomp"
-            directory = arm / "ctx"
-            directory.mkdir(parents=True)
-            (root / "contexts").mkdir()
-            context = b'{"tools": []}'
-            (root / "contexts/ctx.json").write_bytes(context)
-            manifest = dict(
-                contexts=[
-                    dict(
-                        key="ctx",
-                        index=0,
-                        seeds=[7],
-                        expected_prompt_tokens=100,
-                        sha256=hashlib.sha256(context).hexdigest(),
-                    )
-                ]
-            )
-            (arm / "config.json").write_text(
-                json.dumps(dict(manifest_sha256="test", stop_cause="log"))
-            )
-            (directory / "seed-7.json").write_text(
-                json.dumps(dict(context="ctx", seed=7, warmup=False, t_send=0.020))
-            )
-            clean = stream(response_id="clean")
-            (directory / "seed-7.sse").write_bytes(clean)
-            for stamp in (10, 9):
-                (directory / f"seed-7.failed-{stamp}.json").write_text(
-                    '{"reason": "reasoning_byte_mismatch"}'
+    def test_orphan_at_retry_boundary_and_logged_separator(self):
+        logged_separator = (*ORPHAN[:2], True)
+        for segments, published in (
+            ((REASON, ORPHAN, ANSWER), 1),
+            ((REASON, ORPHAN, logged_separator, MORE, ANSWER), 3),
+            ((REASON, logged_separator, ANSWER), 2),
+        ):
+            with self.subTest(published=published):
+                row = c.parse_local(
+                    stream(segments, cause="repeated_reasoning", discarded=25).splitlines(),
+                    [],
+                    VOCAB,
                 )
-                (directory / f"seed-7.failed-{stamp}.sse").write_bytes(
-                    stream(discarded=stamp, orphans=1, response_id=f"retry-{stamp}")
-                )
-            records = [
+                self.assertEqual(row["reasoning_published"], published)
+                self.assertEqual(row["discarded_reasoning_tokens"], 25)
+                self.assertEqual(row["loop"], 0)
+        logged = c.parse_local(stream((REASON, logged_separator, ANSWER)).splitlines(), [], VOCAB)
+        self.assertEqual(logged["reasoning_published"], 2)
+
+    def test_invalid_orphans_fail_even_if_final_text_would_match(self):
+        for segments in (
+            (ORPHAN, REASON, ANSWER),
+            (REASON, ANSWER, ORPHAN),
+            (REASON, ORPHAN, ORPHAN, ANSWER),
+            # Prior text is not evidence of a prior token: its logprob arrives too late.
+            ((*REASON[:2], False), ORPHAN, ("reasoning_content", "", b"Reason"), ANSWER),
+        ):
+            with (
+                self.subTest(segments=segments),
+                self.assertRaisesRegex(c.RowError, "^reasoning_byte_mismatch$"),
+            ):
+                c.parse_local(stream(segments, cause="repeated_reasoning").splitlines(), [], VOCAB)
+        with self.assertRaisesRegex(c.RowError, "^reasoning_byte_mismatch$"):
+            c.parse_local(stream((REASON, ORPHAN, ANSWER)).splitlines(), [], VOCAB)
+
+    def test_visible_loops_and_local_recovery_are_independent(self):
+        segments = (REPEAT,) * 20 + (ANSWER,)
+        visible = stream(segments)
+        local_rows = [
+            c.parse_local(raw.splitlines(), [], VOCAB)
+            for raw in (
+                visible,
+                stream(segments, cause="repeated_reasoning"),
+                stream(cause="repeated_reasoning"),
+                stream(cause="tool_schema_invalid"),
+                stream(cause="not_a_wire_cause"),
+            )
+        ]
+        hosted = c.parse_hosted(
+            stream(segments, hosted=True).splitlines(), [], dict(client_tokens=21, client_cap=False)
+        )
+        self.assertEqual([r["loop"] for r in local_rows], [1, 1, 0, 0, 0])
+
+        def summarize(rows, *, hosted):
+            for row in rows:
+                row.update(key="ctx", judged=None, reclassified=0)
+            return analyze.summarize(
+                dict(enumerate(rows)),
                 dict(
-                    artifact_type="ninfer_serve_request_log",
-                    schema_version=25,
-                    event="request_done",
-                    request=dict(protocol="openai_chat_completions", response_id=response_id),
-                    result=dict(finish_reason="stop_token", stop_cause=cause, tool_call_count=0),
+                    hosted=hosted,
+                    missing=0,
+                    invalid={},
+                    failed_attempts={},
+                    stop_cause=None if hosted else "log",
+                    worklist_rows=0,
+                    judged=False,
+                ),
+                dict(contexts=[dict(key="ctx", index=0, expected_prompt_tokens=100)]),
+                {},
+            )
+
+        local = summarize(local_rows, hosted=False)
+        self.assertEqual(local["loops"], 2)
+        self.assertEqual(local["repeated_reasoning_retries"], 2)
+        self.assertEqual(local["other_recovery_retries"], {"tool_schema_invalid": 1, "unknown": 1})
+        reference = summarize([hosted], hosted=True)
+        self.assertEqual(reference["loops"], 1)
+        self.assertNotIn("repeated_reasoning_retries", reference)
+        self.assertNotIn("other_recovery_retries", reference)
+
+
+class DrawSelectionTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(c, "PRIVATE", self.root))
+        self.arm = self.root / "arms/cal1"
+        self.directory = self.arm / "ctx"
+        self.directory.mkdir(parents=True)
+        (self.root / "contexts").mkdir()
+        context = b'{"tools": []}'
+        (self.root / "contexts/ctx.json").write_bytes(context)
+        manifest = dict(
+            contexts=[
+                dict(
+                    key="ctx",
+                    index=0,
+                    seeds=[7],
+                    expected_prompt_tokens=100,
+                    sha256=hashlib.sha256(context).hexdigest(),
                 )
-                for response_id, cause in (("retry-9", "content_close"), ("clean", "eos"))
             ]
-            (arm / "server-requests-test.jsonl").write_text("\n".join(map(json.dumps, records)))
-            rows, info = analyze.score_arm(root, "decomp", manifest, "test", VOCAB)
-            row = rows["ctx", 0]
-            self.assertEqual(row["discarded_reasoning_tokens"], 9)
-            self.assertEqual(row["stop_cause"], "content_close")
-            self.assertEqual(row["capture_file"], "ctx/seed-7.failed-9.sse")
-            self.assertEqual((directory / "seed-7.sse").read_bytes(), clean)
-            out = c.private_dir(root / "analysis", create=True)
-            analyze.judge(out, "decomp", rows, info)
-            summary = analyze.summarize(rows, info, manifest, {})
-            self.assertEqual(
-                (summary["loops"], summary["recovery_retried"], summary["reclassified"]), (1, 1, 1)
+        )
+        (self.root / "manifest.json").write_text(json.dumps(manifest))
+        self.manifest, self.manifest_sha = c.load_manifest(self.root)
+        c.bind_config(
+            self.arm,
+            dict(
+                arm="cal1",
+                profile="cal1",
+                manifest_sha256=self.manifest_sha,
+                cap=c.CAP,
+                width=c.WIDTH,
+                alternatives=c.ALTERNATIVES,
+                first_seed=c.FIRST_SEED,
+                stop_cause="log",
+                labels_sha256=None,
+                server_sha256="fake",
+            ),
+        )
+
+    def archive(self, stamp):
+        (self.directory / f"seed-7.failed-{stamp}.json").write_text(
+            '{"reason": "reasoning_byte_mismatch"}'
+        )
+        (self.directory / f"seed-7.failed-{stamp}.sse").write_bytes(
+            stream(
+                (REASON, ORPHAN, ANSWER),
+                cause="repeated_reasoning",
+                discarded=stamp,
+                response_id=f"retry-{stamp}",
             )
-            [item] = json.loads((out / "decomp-worklist.json").read_bytes())["rows"]
-            self.assertEqual(item["file"], row["capture_file"])
-            self.assertEqual(
-                item["capture_sha256"],
-                hashlib.sha256((arm / item["file"]).read_bytes()).hexdigest(),
+        )
+
+    def seal(self, t_send):
+        (self.directory / "seed-7.json").write_text(
+            json.dumps(dict(context="ctx", seed=7, warmup=False, t_send=t_send))
+        )
+        (self.directory / "seed-7.sse").write_bytes(stream(response_id="clean"))
+
+    def log(self, *stops):
+        records = [
+            dict(
+                artifact_type="ninfer_serve_request_log",
+                schema_version=25,
+                event="request_done",
+                request=dict(protocol="openai_chat_completions", response_id=response_id),
+                result=dict(finish_reason="stop_token", stop_cause=cause, tool_call_count=0),
             )
+            for response_id, cause in stops
+        ]
+        (self.arm / "server-requests-test.jsonl").write_text("\n".join(map(json.dumps, records)))
+
+    def resume(self):
+        worker = Path(__file__).with_name("worker.py")
+        argv = [str(worker), str(self.root), "cal1", "cal1", "unused", "unused", "--fake-port", "1"]
+        with (
+            patch.object(sys, "argv", argv),
+            patch.object(sys, "path", sys.path.copy()),
+            patch.object(c.os, "umask"),
+            patch.object(analyze.capture, "token_ids", return_value=VOCAB),
+            patch.object(
+                http.client, "HTTPConnection", side_effect=AssertionError("unexpected fetch")
+            ),
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            runpy.run_path(str(worker), run_name="__main__")
+        return output.getvalue()
+
+    def score(self):
+        return analyze.score_arm(self.root, "cal1", self.manifest, self.manifest_sha, VOCAB)
+
+    def test_archive_only_resume_does_not_fetch_and_joins_archive(self):
+        self.archive(9)
+        self.log(("retry-9", "eos"))
+        self.assertIn('stop causes {"eos": 1}', self.resume())
+        self.assertFalse((self.directory / "seed-7.sse").exists())
+        rows, _ = self.score()
+        self.assertEqual(rows["ctx", 0]["capture_file"], "ctx/seed-7.failed-9.sse")
+        self.assertEqual(rows["ctx", 0]["stop_cause"], "eos")
+
+    def test_earliest_prior_archive_is_deterministic_and_binds_judging(self):
+        self.seal(0.020)
+        self.archive(10)
+        self.archive(9)
+        self.log(("retry-9", "content_close"), ("clean", "eos"))
+        self.assertIn('stop causes {"content_close": 1}', self.resume())
+        rows, info = self.score()
+        self.assertEqual((rows, info), self.score())
+        row = rows["ctx", 0]
+        self.assertEqual(row["discarded_reasoning_tokens"], 9)
+        self.assertEqual(row["stop_cause"], "content_close")
+        self.assertEqual(row["capture_file"], "ctx/seed-7.failed-9.sse")
+        self.assertEqual((self.directory / "seed-7.sse").read_bytes(), stream(response_id="clean"))
+        out = c.private_dir(self.root / "analysis", create=True)
+        analyze.judge(out, "cal1", rows, info)
+        summary = analyze.summarize(rows, info, self.manifest, {})
+        self.assertEqual(
+            (summary["loops"], summary["repeated_reasoning_retries"], summary["reclassified"]),
+            (0, 1, 1),
+        )
+        [item] = json.loads((out / "cal1-worklist.json").read_bytes())["rows"]
+        self.assertEqual(item["file"], row["capture_file"])
+        self.assertEqual(
+            item["capture_sha256"],
+            hashlib.sha256((self.arm / item["file"]).read_bytes()).hexdigest(),
+        )
+
+    def test_archive_after_sealed_start_does_not_replace_seal(self):
+        self.seal(0.008)
+        self.archive(9)
+        self.log(("clean", "eos"))
+        self.assertIn('stop causes {"eos": 1}', self.resume())
+        rows, _ = self.score()
+        self.assertEqual(rows["ctx", 0]["capture_file"], "ctx/seed-7.sse")
+
+    def test_invalid_seal_time_does_not_authorize_redraw_over_archive(self):
+        self.seal(None)
+        self.archive(9)
+        with self.assertRaisesRegex(SystemExit, "^refused: archive_seal_identity$"):
+            self.resume()
+        rows, info = self.score()
+        self.assertEqual(rows, {})
+        self.assertEqual(info["invalid"], {"archive_seal_identity": 1})
+
+    def test_failed_archive_join_never_falls_back_to_redraw(self):
+        self.seal(0.020)
+        self.archive(9)
+        self.archive(10)
+        self.log(("clean", "eos"), ("retry-10", "eos"))
+        with self.assertRaisesRegex(SystemExit, "^stop-cause join failed$"):
+            self.resume()
+        rows, info = self.score()
+        self.assertEqual(rows, {})
+        self.assertEqual(info["invalid"], {"stop_cause_unattributed": 1})
 
 
 if __name__ == "__main__":

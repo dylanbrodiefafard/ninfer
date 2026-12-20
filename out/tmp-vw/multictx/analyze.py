@@ -28,7 +28,6 @@ import os
 import statistics
 import sys
 from collections import Counter
-from math import isfinite
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -40,26 +39,6 @@ sys.path += [str(c.TURNCTL), str(c.TMPVW), str(c.CLIENT_PACKAGES)]
 from tools.reference.deepseek_v4_1_flash import leak_gate_1214 as capture  # noqa: E402
 
 LABELS = ("tool", "answer", "either")
-
-
-def first_recovery(directory, attempts, sealed_start_ms, tools, vocab):
-    """Return the earliest scorable archived retry preceding the seal, without rewriting it."""
-    first = None
-    for stamp, name in sorted(attempts):
-        if not c.private_file(directory, name).exists():
-            continue  # Transport failures have sidecars but no stream.
-        raw = c.read_private(directory, name)
-        try:
-            row = c.parse_local(raw.splitlines(keepends=True), tools, vocab)
-        except c.RowError:
-            continue  # Still not a scorable response under the strict parser.
-        if (
-            row["recovery_retried"]
-            and first is None
-            and (sealed_start_ms is None or stamp <= sealed_start_ms)
-        ):
-            first = name, raw, row
-    return first
 
 
 def score_arm(root, arm, manifest, manifest_sha, vocab):
@@ -88,53 +67,35 @@ def score_arm(root, arm, manifest, manifest_sha, vocab):
     for item in manifest["contexts"]:
         tools = c.load_context(root, item)["tools"]
         directory = arm_dir / item["key"]
-        attempts = {}
         if directory.exists():
             directory = c.private_dir(directory)
             for path in sorted(directory.glob("*.failed-*.json")):
                 record = json.loads(c.read_private(directory, path.name))
                 failed_attempts[c.reason_code(record.get("reason"))] += 1
-                name, stamp = path.stem.rsplit(".failed-", 1)
-                if not hosted and stamp.isascii() and stamp.isdecimal():
-                    attempts.setdefault(name, []).append((int(stamp), f"{path.stem}.sse"))
         names = (
             [f"sample-{k:03d}" for k in range(c.SEEDS_PER_CONTEXT)]
             if hosted
             else [f"seed-{s}" for s in item["seeds"]]
         )
         for k, name in enumerate(names):
-            meta_name = f"{name}.meta.json" if hosted else f"{name}.json"
-            filename = f"{name}.sse"
-            sealed = directory.exists() and all(
-                c.private_file(directory, n).exists() for n in (filename, meta_name)
-            )
             parsed = None
+            reclassified = False
             try:
-                meta = json.loads(c.read_private(directory, meta_name)) if sealed else {}
-                archived = attempts.get(name, ())
-                sealed_start_ms = None
-                if sealed and not hosted:
-                    if (meta.get("context"), meta.get("seed"), meta.get("warmup")) != (
-                        item["key"],
-                        item["seeds"][k],
-                        False,
+                if hosted:
+                    filename, meta_name = f"{name}.sse", f"{name}.meta.json"
+                    if not directory.exists() or not all(
+                        c.private_file(directory, n).exists() for n in (filename, meta_name)
                     ):
-                        raise c.RowError("row_identity")
-                    if archived:
-                        # The failure name records completion in Unix ms; the sidecar records
-                        # the sealed draw's start in Unix seconds. They can share a millisecond.
-                        started = meta.get("t_send")
-                        if type(started) not in (int, float) or not isfinite(started):
-                            raise c.RowError("row_identity")
-                        sealed_start_ms = int(started * 1000)
-                recovery = first_recovery(directory, archived, sealed_start_ms, tools, vocab)
-                if recovery is not None:
-                    filename, raw, parsed = recovery
-                elif sealed:
+                        missing += 1
+                        continue
                     raw = c.read_private(directory, filename)
+                    meta = json.loads(c.read_private(directory, meta_name))
                 else:
-                    missing += 1
-                    continue
+                    draw = c.select_local(directory, item["key"], item["seeds"][k], tools, vocab)
+                    if draw is None:
+                        missing += 1
+                        continue
+                    filename, raw, parsed, reclassified = draw
                 # Hash exactly the bytes scored, including when the first draw was archived.
                 capture_sha256 = hashlib.sha256(raw).hexdigest()
                 capture_file = f"{item['key']}/{filename}"
@@ -143,8 +104,7 @@ def score_arm(root, arm, manifest, manifest_sha, vocab):
                     row = c.parse_hosted(lines, tools, meta, cap=config.get("cap", c.CAP))
                     c.hosted_response_id(lines, seen_ids)
                 else:
-                    row = parsed if parsed is not None else c.parse_local(lines, tools, vocab)
-                    parsed = row
+                    row = parsed
                     row["stop_cause"] = (
                         c.stop_cause(lines, completions, seen_ids) if mode == "log" else None
                     )
@@ -176,7 +136,7 @@ def score_arm(root, arm, manifest, manifest_sha, vocab):
                 sample=k,
                 capture_sha256=capture_sha256,
                 capture_file=capture_file,
-                reclassified=int(recovery is not None),
+                reclassified=int(reclassified),
             )
             rows[(item["key"], k)] = row
     return rows, dict(
@@ -269,6 +229,15 @@ def summarize(rows, info, manifest, labels):
     pre = [r["precursor"] for r in scored]
     q = statistics.quantiles(pre, n=100) if len(pre) > 1 else [0.0] * 99
     lab = [(r, labels.get(r["key"])) for r in usable]
+    recovery = {}
+    if not info["hosted"]:
+        causes = Counter(r["recovery_cause"] for r in usable if r["recovery_retried"])
+        recovery = dict(
+            repeated_reasoning_retries=causes.pop("repeated_reasoning", 0),
+            other_recovery_retries=dict(sorted(causes.items())),
+            discarded_reasoning_tokens=sum(r["discarded_reasoning_tokens"] for r in usable),
+            reclassified=sum(r["reclassified"] for r in usable),
+        )
     return dict(
         rows=len(usable),
         missing_rows=info["missing"],
@@ -296,9 +265,7 @@ def summarize(rows, info, manifest, labels):
         leaks=sum(r["leak"] for r in usable),
         gate_leaks=sum(r["leak"] for r in gate),
         loops=sum(r["loop"] for r in usable),
-        recovery_retried=sum(r.get("recovery_retried", 0) for r in usable),
-        discarded_reasoning_tokens=sum(r.get("discarded_reasoning_tokens", 0) for r in usable),
-        reclassified=sum(r.get("reclassified", 0) for r in usable),
+        **recovery,
         precursor_p50_p90_p99_max=[
             round(q[49], 4),
             round(q[89], 4),

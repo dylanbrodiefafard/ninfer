@@ -9,14 +9,15 @@ rolling pool of 8 concurrent requests.
 Stop cause: the server also gets `--request-log-jsonl ARM/server-requests-<start>.jsonl` (one
 file per server start, so a resume keeps every earlier record); each request_done record carries
 the response ID and stop cause (eos, content_close, stop_string, length, tool_calls, other).
-After the server exits, every row sealed so far must join its record, or the worker exits
-non-zero; the analyzer repeats the join and counts content closes as events. The server binary
-must be common.SERVER_SHA256 (the build with that log).
+After the server exits, every selected draw must join its own record, or the worker exits
+non-zero; the analyzer repeats the selection and join and counts content closes as events. The
+server binary must be common.SERVER_SHA256 (the build with that log).
 
 Sealing: a row is validated with common.parse_local before it is sealed. Its metadata JSON is
-written first and its SSE file last; the SSE rename is the commit point. A resume skips a row
-only when both files exist and the SSE still parses. A row failing the contract is kept privately as `.failed-<time>` with a
-fixed reason code and is retried once in the same run and again on resume. The arm directory has
+written first and its SSE file last; the SSE rename is the commit point. A resume skips a valid
+seal or an earlier valid archived retry, which can also fill a missing seal. A draw failing the
+contract is kept privately as `.failed-<time>` with a fixed reason code and is retried once in
+the same run and again on resume if no valid draw is selected. The arm directory has
 one writer at a time, and `config.json` binds the arm to its profile, server binary, artifact,
 Engram, manifest, schedule, stop-cause mode and the sha256 of ROOT/labels.json (the label
 freeze); a resume under another configuration is refused.
@@ -187,9 +188,14 @@ def main():
             if chosen is not None and item["key"] not in chosen:
                 continue
             directory = c.private_dir(out / c.safe_key(item["key"]), create=True)
-            todo = [s for s in item["seeds"][: ARGS.seeds] if not sealed(directory, s, item, vocab)]
+            request = c.load_context(root, item)
+            todo = [
+                s
+                for s in item["seeds"][: ARGS.seeds]
+                if needs_draw(directory, item["key"], s, request["tools"], vocab)
+            ]
             if todo:
-                plan.append((item, directory, c.load_context(root, item), todo))
+                plan.append((item, directory, request, todo))
         print("contexts", len(plan), "rows", sum(len(t) for *_, t in plan), flush=True)
         if plan and max_gpu is None:
             run(plan, vocab)  # The replay server writes its own request log.
@@ -197,8 +203,8 @@ def main():
             serve(
                 out, plan, vocab, c.private_file(out, f"server-requests-{int(time.time())}.jsonl")
             )
-        # Every run, a no-op resume included, joins every sealed row to the server's records.
-        joined = join_check(out, manifest)
+        # Even a no-op resume verifies attribution for the selected draw of each captured seed.
+        joined = join_check(root, out, manifest, vocab)
         print("stop causes", json.dumps(joined), flush=True)
         if joined.get("unattributed") or joined.get("log_invalid"):
             raise SystemExit("stop-cause join failed")
@@ -217,35 +223,20 @@ def serve(out, plan, vocab, request_log):
         run(plan, vocab)
 
 
-def sealed(directory, s, item, vocab):
-    """A row is done only when both files exist, its sidecar names this context and seed, and its
-    SSE still meets the contract. The stop-cause join runs over all sealed rows afterwards."""
-    names = (f"seed-{s}.json", f"seed-{s}.sse")
-    if not all(c.private_file(directory, n).exists() for n in names):
-        return False
+def needs_draw(directory, key, seed, tools, vocab):
+    """A valid selected draw is never replaced because attribution is missing."""
     try:
-        meta = json.loads(c.read_private(directory, names[0]))
-        if (meta.get("context"), meta.get("seed"), meta.get("warmup")) != (item["key"], s, False):
-            return False
-        row = c.parse_local(
-            c.read_private(directory, names[1]).splitlines(keepends=True),
-            json.loads(
-                c.read_private(c.private_dir(ARGS.root / "contexts"), f"{item['key']}.json")
-            )["tools"],
-            vocab,
-        )
-        if row["finish_mechanism"] == "stream_error":
-            return False  # A server stream error is refetched; the new capture replaces it.
-    except (c.RowError, ValueError, AttributeError):
-        return False
-    return True
+        draw = c.select_local(directory, key, seed, tools, vocab)
+    except c.RowError as error:
+        if error.reason == "archive_seal_identity":
+            raise  # A valid archive exists, but its order against the seal is unknown.
+        return True
+    return draw is None or draw.row["finish_mechanism"] == "stream_error"
 
 
-def join_check(out, manifest):
-    """Counts of sealed rows joined to the server's stop-cause records (no text)."""
+def join_check(root, out, manifest, vocab):
+    """Counts of selected draws joined to the server's stop-cause records (no text)."""
     from collections import Counter
-
-    import stop_causes
 
     try:
         completions, _ = c.load_stop_causes(out)
@@ -255,14 +246,17 @@ def join_check(out, manifest):
     seen_ids = set()
     for item in manifest["contexts"]:
         directory = out / item["key"]
+        if not directory.exists():
+            continue
+        directory = c.private_dir(directory)
+        tools = c.load_context(root, item)["tools"]
         for s in item["seeds"]:
-            if not c.private_file(directory, f"seed-{s}.sse").exists():
-                continue
-            lines = c.read_private(directory, f"seed-{s}.sse").splitlines(keepends=True)
             try:
-                joined = stop_causes.join_row(lines, completions, seen_ids=seen_ids)
-                counts[joined["stop_cause"]] += 1
-            except (KeyError, TypeError, ValueError):
+                draw = c.select_local(directory, item["key"], s, tools, vocab)
+                if draw is not None:
+                    cause = c.stop_cause(draw.raw.splitlines(keepends=True), completions, seen_ids)
+                    counts[cause] += 1
+            except c.RowError:
                 counts["unattributed"] += 1
     return dict(counts)
 
