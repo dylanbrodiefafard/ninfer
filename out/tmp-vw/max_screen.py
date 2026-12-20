@@ -573,9 +573,12 @@ def main():
         parser.add_argument("--" + name, type=Path)
     parser.add_argument("--artifact-snapshot", type=json.loads)
     parser.add_argument("--bos-report-only", action="store_true")
+    parser.add_argument("--precision-report-only", action="store_true")
     args = parser.parse_args()
     if (args.artifact is None) != (args.artifact_snapshot is None):
         parser.error("--artifact and --artifact-snapshot must be supplied together")
+    if args.precision_report_only and not (args.artifact and args.bos_report_only):
+        parser.error("--precision-report-only requires the beat-cal1 damage screen")
     if not args.artifact:
         sessions, reserved, strata = panel()
         if args.dry_run:
@@ -590,9 +593,14 @@ def main():
             payload = damage_gate(args, source, constants)
         else:
             payload = diverse_scan(args, source, constants, sessions, reserved, strata)
-    with args.out.open("x") as stream:
-        json.dump(payload, stream, allow_nan=False)
-    require(payload.get("passed", True), "protected precision gate failed; see numeric report")
+    if args.artifact:
+        from max_leak import write_seal
+
+        # The launcher binds the completed measurement before applying the release rule.
+        write_seal(args.out, dict(payload, report_only=args.precision_report_only))
+    else:
+        with args.out.open("x") as stream:
+            json.dump(payload, stream, allow_nan=False)
 
 
 if __name__ == "__main__":

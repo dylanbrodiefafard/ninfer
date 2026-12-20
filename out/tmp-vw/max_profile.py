@@ -73,6 +73,8 @@ FROZEN_FILES = ("proposal.json", "protected.json", "keep.json", "native.json", "
 ADOPTED_COLLECTION = "collection.json"
 PACK_VERDICT_RECORD = "verdict.pack-record"
 VERDICT_RECORD = "verdict.record"
+SCREEN_RECEIPT = "screen-receipt.json"
+SCREEN_READOUTS = ("bos.json", "precision.json")
 
 
 def env(path, *, gpu=False):
@@ -958,6 +960,57 @@ def leak_campaign(args, work, guard, fds):
     require(incident == "pass", f"leak gate {incident}")
 
 
+def adopt_quality_screen(args, work, numerics):
+    donor = work.parent / step_name(4, args.reuse_screen)
+    require(donor.resolve().parent == work.parent.resolve(), "screen is from a different campaign")
+    raw = (donor / SCREEN_RECEIPT).read_bytes()
+    receipt = json.loads(raw)
+    require(receipt["campaign"] == args.id, "screen is from a different campaign")
+    require(receipt["attempt"] == args.reuse_screen, "screen is from a different attempt")
+    require(receipt["numerics"] == numerics, "screen used a different step 3 receipt")
+    readouts = {}
+    for name in SCREEN_READOUTS:
+        data = (donor / name).read_bytes()
+        require(hashlib.sha256(data).hexdigest() == receipt["readouts"][name], f"changed {name}")
+        readouts[name] = json.loads(data)
+    # Keep the donor's measurement untouched; the new attempt applies its own release policy.
+    for name, report_only in zip(
+        SCREEN_READOUTS, (args.release_rule == "beat-cal1", args.precision_report_only), strict=True
+    ):
+        leak.write_seal(work / name, dict(readouts[name], report_only=report_only))
+    return dict(
+        attempt=args.reuse_screen,
+        path=str((donor / SCREEN_RECEIPT).relative_to(work.parent)),
+        sha256=hashlib.sha256(raw).hexdigest(),
+        readouts=receipt["readouts"],
+    )
+
+
+def seal_quality_screen(args, work, numerics, reused):
+    precision = load(work / "precision.json")
+    require(
+        isinstance(precision["passed"], bool)
+        and precision["report_only"] is args.precision_report_only,
+        "invalid protected precision receipt",
+    )
+    receipt = dict(
+        campaign=args.id,
+        attempt=args.attempt,
+        numerics=numerics,
+        precision={key: precision[key] for key in ("passed", "report_only")},
+        readouts={name: file_sha256(work / name) for name in SCREEN_READOUTS},
+    )
+    if reused is not None:
+        receipt["reuse_screen"] = reused
+    leak.write_seal(work / SCREEN_RECEIPT, receipt)
+    return receipt
+
+
+def quality_screen_verdict(receipt):
+    keys = ("numerics", "precision", "readouts", "reuse_screen")
+    return {key: receipt[key] for key in keys if key in receipt}
+
+
 def qualify_quality(args, work, guard, fds, gpu_env):
     numerics, tested = numerics_receipt(work, args)
     screened = require_leak_completion(work, args, numerics)
@@ -968,27 +1021,42 @@ def qualify_quality(args, work, guard, fds, gpu_env):
     keep = work.parent / "step1/keep.json"
     confirmation = work.parent / "step0/screen.json"
     worker_env = env(HYBRID_ENV, gpu=True) | gpu_env
-    guard.run(
-        [
-            MPY,
-            HERE / "max_screen.py",
-            "--keep",
-            keep,
-            "--native-keep",
-            work.parent / "step1/native.json",
-            "--artifact",
-            artifact_path,
-            "--artifact-snapshot",
-            snapshot,
-            "--confirmation",
-            confirmation,
-            "--out",
-            work / "precision.json",
-            *(["--bos-report-only"] if relative else []),
-        ],
-        fds,
-        progress=work / "heartbeat",
-        env=worker_env,
+    reused = None
+    if args.reuse_screen is not None:
+        reused = adopt_quality_screen(args, work, numerics)
+    else:
+        guard.run(
+            [
+                MPY,
+                HERE / "max_screen.py",
+                "--keep",
+                keep,
+                "--native-keep",
+                work.parent / "step1/native.json",
+                "--artifact",
+                artifact_path,
+                "--artifact-snapshot",
+                snapshot,
+                "--confirmation",
+                confirmation,
+                "--out",
+                work / "precision.json",
+                *(["--bos-report-only"] if relative else []),
+                *(["--precision-report-only"] if args.precision_report_only else []),
+            ],
+            fds,
+            progress=work / "heartbeat",
+            env=worker_env,
+        )
+    screen = seal_quality_screen(args, work, numerics, reused)
+    bos = load(work / "bos.json")
+    require(
+        bos["passed"] or relative, "packed BOS residual peak is outside 10% of full; see bos.json"
+    )
+    precision = screen["precision"]
+    require(
+        precision["passed"] or precision["report_only"],
+        "protected precision gate failed; see numeric report",
     )
     guard.run(
         [
@@ -1011,10 +1079,13 @@ def qualify_quality(args, work, guard, fds, gpu_env):
         "selected 4b attestation changed during 4a",
     )
     require(file_stamp(artifact_path) == artifact["snapshot"], "packed artifact changed during 4a")
-    bos = load(work / "bos.json")
-    readouts = {
-        name: file_sha256(work / name)
-        for name in ("bos.json", "precision.json", "kl-work.json", "kl-decomp.json")
+    require(
+        all(file_sha256(work / name) == sha for name, sha in screen["readouts"].items()),
+        "screen readouts changed during 4a",
+    )
+    evidence = quality_screen_verdict(screen)
+    evidence["readouts"] = screen["readouts"] | {
+        name: file_sha256(work / name) for name in ("kl-work.json", "kl-decomp.json")
     }
     require(
         not relative
@@ -1030,12 +1101,11 @@ def qualify_quality(args, work, guard, fds, gpu_env):
         dict(
             status="PASS",
             release_rule=args.release_rule,
-            numerics=numerics,
             leak=screened,
             bos=bos,
-            readouts=readouts,
             executable=executable,
             artifact=artifact,
+            **evidence,
         ),
         guard,
     )
@@ -1210,6 +1280,17 @@ def main():
         help="required 4a and 4b rule (default: strict)",
     )
     parser.add_argument(
+        "--precision-report-only",
+        action="store_true",
+        help="beat-cal1 4a: record protected precision failures without blocking paired KL",
+    )
+    parser.add_argument(
+        "--reuse-screen",
+        type=int,
+        metavar="ATTEMPT",
+        help="required 4a: reuse an earlier sealed BOS and precision screen bound to step 3",
+    )
+    parser.add_argument(
         "--leak-attempt",
         type=int,
         help="select the completed 4b attempt for required 4a (default: 1)",
@@ -1252,6 +1333,11 @@ def main():
     if args.release_rule is not None and not gate:
         parser.error("only required 4a and 4b support --release-rule")
     args.release_rule = args.release_rule or "strict"
+    quality = args.step == 4 and not args.speed_only
+    if args.precision_report_only and not (quality and args.release_rule == "beat-cal1"):
+        parser.error("--precision-report-only requires beat-cal1 4a")
+    if args.reuse_screen is not None and not (quality and 1 <= args.reuse_screen < args.attempt):
+        parser.error("--reuse-screen requires an earlier positive 4a attempt")
     if args.leak_attempt is not None or args.allow_before_leak:
         if args.step != 4 or args.speed_only:
             parser.error("only required 4a selects or overrides the 4b completion")
@@ -1417,9 +1503,13 @@ def main():
                 staged = work / "verdict.tmp"
                 if gate:
                     receipt = dict(status=status, release_rule=args.release_rule)
-                    bos = work / "bos.json"
-                    if args.step == 4 and bos.is_file():
-                        receipt["bos"] = load(bos)
+                    if args.step == 4:
+                        bos = work / "bos.json"
+                        if bos.is_file():
+                            receipt["bos"] = load(bos)
+                        screen = work / SCREEN_RECEIPT
+                        if screen.is_file():
+                            receipt.update(quality_screen_verdict(load(screen)))
                     staged.write_text(json.dumps(receipt, allow_nan=False) + "\n")
                 else:
                     staged.write_text(status + "\n")

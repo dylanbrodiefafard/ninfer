@@ -830,21 +830,33 @@ def test_required_quality_needs_selected_completed_leak_attempt(tmp_path):
         ("server_after", "executable environment changed during 4a"),
         ("image_after", "executable environment changed during 4a"),
         ("receipt_after", "numerics verdict changed during 4a"),
+        ("precision_failed", None),
+        ("reuse", None),
+        ("reuse_wrong_campaign", "screen is from a different campaign"),
+        ("reuse_wrong_receipt", "screen used a different step 3 receipt"),
+        ("reuse_changed_readout", "changed precision.json"),
     ],
 )
 @pytest.mark.parametrize("release_rule", ["strict", "beat-cal1"])
 def test_required_quality_seals_only_the_tested_inputs(
     tmp_path, monkeypatch, change, error, release_rule
 ):
+    reuse = change is not None and change.startswith("reuse")
+    relative = release_rule == "beat-cal1"
+    precision_failed = reuse or change == "precision_failed"
     args = Namespace(
         step=4,
+        id="test-campaign",
+        attempt=3 if reuse else 1,
         previous_attempt=1,
         leak_attempt=1,
         allow_before_leak=False,
         build_dir=max_profile.BUILD,
         release_rule=release_rule,
+        precision_report_only=precision_failed and relative,
+        reuse_screen=2 if reuse else None,
     )
-    work = tmp_path / "step4"
+    work = tmp_path / max_profile.step_name(4, args.attempt)
     work.mkdir()
     path = tmp_path / "step2/superset.ninfer"
     path.parent.mkdir()
@@ -889,8 +901,35 @@ def test_required_quality_seals_only_the_tested_inputs(
             return dict(executable, image_id="sha256:" + "d" * 64)
         return executable
 
-    relative = release_rule == "beat-cal1"
     bos = dict(passed=not relative, report_only=relative)
+    precision = dict(passed=not precision_failed, report_only=args.precision_report_only)
+    reuse_screen = {}
+    if reuse:
+        donor = tmp_path / "step4-attempt-2"
+        donor.mkdir()
+        max_leak.write_seal(donor / "bos.json", bos)
+        max_leak.write_seal(donor / "precision.json", dict(passed=False, report_only=False))
+        receipt = max_profile.seal_quality_screen(
+            Namespace(id=args.id, attempt=2, precision_report_only=False), donor, numerics, None
+        )
+        seal = donor / max_profile.SCREEN_RECEIPT
+        if change == "reuse_wrong_campaign":
+            max_leak.write_seal(seal, dict(receipt, campaign="different-campaign"))
+        elif change == "reuse_wrong_receipt":
+            max_leak.write_seal(seal, dict(receipt, numerics=dict(numerics, sha256="9" * 64)))
+        elif change == "reuse_changed_readout":
+            max_leak.write_seal(donor / "precision.json", dict(passed=True, report_only=False))
+        reuse_screen = dict(
+            reuse_screen=dict(
+                attempt=2,
+                path=str(seal.relative_to(tmp_path)),
+                sha256=max_profile.file_sha256(seal),
+                readouts=receipt["readouts"],
+            )
+        )
+    precision_blocked = precision_failed and not args.precision_report_only and error is None
+    if precision_blocked:
+        error = "protected precision gate failed"
     gain_intervals = dict.fromkeys(("work", "decomp"), [-1, 1] if relative else [1, 2])
 
     def run(command, *_args, **_kwargs):
@@ -899,8 +938,9 @@ def test_required_quality_seals_only_the_tested_inputs(
             assert command[command.index("--artifact") + 1] == path
             assert ("--bos-report-only" in command) == relative
             snapshot = command[command.index("--artifact-snapshot") + 1]
+            assert ("--precision-report-only" in command) == args.precision_report_only
             max_leak.write_seal(work / "bos.json", bos)
-            max_leak.write_seal(work / "precision.json", dict(passed=True))
+            max_leak.write_seal(work / "precision.json", precision)
         else:
             non_inferior = "--non-inferior" in command
             assert non_inferior == relative
@@ -939,16 +979,26 @@ def test_required_quality_seals_only_the_tested_inputs(
             artifact=artifact,
             leak=max_profile.require_leak_completion(work, args),
             bos=bos,
+            precision=precision,
             readouts={
                 name: max_profile.file_sha256(work / name)
                 for name in ("bos.json", "precision.json", "kl-work.json", "kl-decomp.json")
             },
+            **reuse_screen,
         )
-    assert workers == (
-        [] if change and change.endswith("_before") else ["max_screen.py", "max_kl.py"]
-    )
+    if reuse:
+        assert workers == ([] if error else ["max_kl.py"])
+    elif change and change.endswith("_before"):
+        assert not workers
+    else:
+        assert workers == (
+            ["max_screen.py"] if precision_blocked else ["max_screen.py", "max_kl.py"]
+        )
+    if precision_blocked or error is None:
+        assert max_profile.load(work / "precision.json") == precision
+        assert max_profile.load(work / max_profile.SCREEN_RECEIPT)["precision"] == precision
     assert hashes == ([] if change in ("server_before", "image_before") else [path])
-    if error is None and relative:
+    if change is None and relative:
         # Two non-inferior views are not enough without an improvement in 4b or KL.
         verdict.unlink()
         step4b.unlink()

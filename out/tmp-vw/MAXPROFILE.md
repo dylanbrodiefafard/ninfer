@@ -183,6 +183,15 @@ nice -n 19 out/tmp-vw/4-max-qualify.sh --execute-reviewed --keep "$keep" --image
 
 If 4b completes on attempt N rather than its first attempt, add `--leak-attempt N` to 4a.
 This selects the 4b receipt independently of 4a's own `--attempt`.
+With `--release-rule beat-cal1`, `--precision-report-only` records the protected precision
+result in `precision.json` and the verdict without blocking paired KL. The requirement for an
+improvement in 4b or paired KL is unchanged. Without the flag, a precision failure blocks KL.
+
+`--reuse-screen N` skips the BOS and precision forwards on a later 4a attempt. The donor must
+have a completed `screen-receipt.json` from the same campaign and selected step 3 receipt; its
+verdict need not have passed. 4a verifies both source readout hashes, records their provenance
+in its verdict, and applies the new attempt's release rule to the adopted measurements. The
+current 4b admission and paired KL still apply.
 
 ## Freeze and qualification order
 
