@@ -234,7 +234,12 @@ std::string sampler_str(const ninfer::ResolvedSamplingParameters& sampling) {
     }
     out << "temp=" << sampling.temperature << " top_p=" << sampling.top_p
         << " top_k=" << sampling.top_k;
-    if (sampling.min_p > 0.0f) { out << " min_p=" << sampling.min_p; }
+    // min_p is a probability ratio often below 0.01 (Nano registers 0.005), which two fixed
+    // decimals would print as 0.00; six significant digits show the configured value.
+    if (sampling.min_p > 0.0f) {
+        out << " min_p=" << std::defaultfloat << std::setprecision(6) << sampling.min_p
+            << std::fixed << std::setprecision(2);
+    }
     if (sampling.presence_penalty != 0.0f) { out << " pres=" << sampling.presence_penalty; }
     if (sampling.frequency_penalty != 0.0f) { out << " freq=" << sampling.frequency_penalty; }
     out << " seed=" << sampling.seed;

@@ -281,6 +281,13 @@ int main() {
         check(started.at("timings_seconds").at("synchronous_prepare") == 13.25 &&
                   format_request_start(context).find("prepare_sync=13250ms") != std::string::npos,
               "submitted request omits completed preparation duration");
+    PreparedRequest small_min_p;
+    small_min_p.sampling       = prepared.sampling;
+    small_min_p.sampling.min_p = 0.005F;
+    failures += check(format_request_start(make_request_log_context(8, "openai_chat_completions",
+                                                                    request, small_min_p, 0.0))
+                              .find("top_k=20 min_p=0.005 pres=1.00 seed=") != std::string::npos,
+                      "human request log rounded a small min_p away");
     failures += check(started.at("request").at("cache_write") == false,
                       "disposable write policy missing from request log");
     failures +=
