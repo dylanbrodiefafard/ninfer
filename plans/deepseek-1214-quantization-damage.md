@@ -153,10 +153,10 @@ Arms, all paired against full 1214 with the null arm as the noise floor, scored 
 separately on turn-control rows:
 
 - null;
-- A-shared: shared experts at Q8_0, +0.53 GB;
-- B-head: output head at Q8_0, +0.25 GB;
-- B-special: special-token rows only;
-- then the routed-matrix promotion arms.
+- routed-matrix promotion arms first;
+- A-shared (shared experts at Q8_0, +0.53 GB), B-head (output head at Q8_0, +0.25 GB) and
+  B-special (special-token rows only) last: the gap split shows dense parts and head near zero
+  (user, 2026-12-19 21:45).
 
 The null arm is running (2026-12-19).
 
