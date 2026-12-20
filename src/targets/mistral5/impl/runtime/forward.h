@@ -93,14 +93,23 @@ struct SampledRows {
  * final hidden states span the chunk; every other activation and the workspace are sized for one
  * sub-chunk.
  *
+ * A block's work that does not depend on its main-stream work runs concurrently on a side stream:
+ * the routing (the shortcut read, the router, the routed ids and the latent input) beside the
+ * mixer, the GDP z|a|b projection and gating beside the q|k|v projection, the attention and
+ * indexer queries beside the key/value append, and the shared expert beside the routed experts.
+ * The side work runs the same Ops on the same inputs, so the result does not depend on the
+ * overlap. The main stream waits for every side segment before the block ends and before any
+ * main-stream write to what the segment reads, so completing the main stream completes all work.
+ *
  * The model and the state must outlive the object, which owns the chunk-wide activations of calls
  * of up to max(max_chunk_tokens, state.lanes() * kVerifyWidth) columns, the other activations for
  * max(min(max_chunk_tokens, kSubChunkTokens), state.lanes() * kVerifyWidth) columns, the head's
  * logits for max(kScoreColumns, lanes) columns, the routed-expert, attention and sampling
- * workspace, and the pinned staging of each call's inputs and results. Calls come from one thread;
- * each returns with its device work enqueued, and the sampling calls and score() return with it
- * complete. Argument errors throw std::invalid_argument before any work is enqueued; a CUDA failure
- * throws and leaves the involved lanes' state unspecified (they must be closed).
+ * workspace, the side stream's projection workspace, and the pinned staging of each call's inputs
+ * and results. Calls come from one thread; each returns with its device work enqueued, and the
+ * sampling calls and score() return with it complete. Argument errors throw std::invalid_argument
+ * before any work is enqueued; a CUDA failure throws and leaves the involved lanes' state
+ * unspecified (they must be closed).
  */
 class Forward {
 public:
@@ -197,9 +206,13 @@ public:
 
     [[nodiscard]] std::size_t activation_bytes() const noexcept { return activation_bytes_; }
 
-    [[nodiscard]] std::size_t workspace_bytes() const noexcept { return workspace_.capacity(); }
+    [[nodiscard]] std::size_t workspace_bytes() const noexcept {
+        return workspace_.capacity() + (side_workspace_ ? side_workspace_->capacity() : 0);
+    }
 
 private:
+    // The stream a piece of a block's work is enqueued on (see the class comment).
+    enum class Queue : std::uint8_t { Main, Side };
     // Whether a forward over a lane's tokens writes the MTP head's history rows.
     enum class MtpRows : std::uint8_t { Write, Skip };
 
@@ -346,19 +359,35 @@ private:
     // its columns) and runs the block sequence and the final read over them, block by block,
     // leaving the final normed hidden states in their chunk-wide `hidden` columns.
     void run_blocks(std::span<SubChunk> subs, ExpertResidency& experts);
-    // An MXFP8 projection out = w x under LinearPolicy::AllowA8: Linear takes the block-scaled A8
-    // route (the served MXFP8 activation function) at prefill widths and keeps A16 at decode,
-    // verification and draft widths, below its A8 threshold. Its activation codes take workspace_,
-    // so no caller holds a workspace allocation across the call.
-    void project(const Tensor& x, const Weight& w, Tensor& out);
+    // An MXFP8 projection out = w x under LinearPolicy::AllowA8 on `queue`: Linear takes the
+    // block-scaled A8 route (the served MXFP8 activation function) at prefill widths and keeps A16
+    // at decode, verification and draft widths, below its A8 threshold. Its activation codes take
+    // the queue's workspace (workspace_, or side_workspace_ when present), so no caller holds an
+    // allocation of it across the call.
+    void project(const Tensor& x, const Weight& w, Tensor& out, Queue queue);
+
+    [[nodiscard]] cudaStream_t stream(Queue queue) const noexcept {
+        return queue == Queue::Main ? stream_ : side_stream_.get();
+    }
+
+    // Orders the side stream after every piece of work enqueued on the main stream so far.
+    void fork_side();
+    // Records `done` on the side stream after the work enqueued on it so far.
+    void record_side(const CudaEvent& done);
+    // Orders the main stream after the side work that `done` was last recorded after.
+    void wait_side(const CudaEvent& done);
     void gdp_mixer(const GdpWeights& w, std::int32_t gdp_index, const Pass& pass, Activations& a);
-    // A sparse-MQA mixer over `state` reading a.x_mix: attention_append writes the pass's key,
-    // value and indexer-key rows at its slots; attention_read selects and attends, leaving the
-    // output projection in a.mixer_update.
+    // A sparse-MQA mixer over `state` reading a.x_mix: attention_query forks the queries onto the
+    // side stream, attention_append writes the pass's key, value and indexer-key rows at its
+    // slots, and attention_read waits for the queries, selects and attends, leaving the output
+    // projection in a.mixer_update.
     void attention_append(const AttentionWeights& w, ops::DsaPagedState& state, const Pass& pass,
                           Activations& a);
     void attention_read(const AttentionWeights& w, const ops::DsaPagedState& state,
                         const Pass& pass, Activations& a);
+    // The query projection of a.x_mix, and the indexer query when selection reads it, on the side
+    // stream; queried_ completes after them.
+    void attention_query(const AttentionWeights& w, const Pass& pass, Activations& a);
     // The MTP head's stem for the pass's columns, hidden BF16 [H,T] and token ids I32 [T]:
     // x0 = projection([norm_e(embed(token)); norm_h(hidden)]) into the first [H,T] of a.streams'
     // storage, a.x_mix = attention_norm(x0), and the history rows appended at the pass's slots.
@@ -368,9 +397,12 @@ private:
     // One draft step after mtp_stem: attention, MoE and the output norm, writing the normed output
     // BF16 [H,B] to `out` (which may be the stem's hidden input).
     void mtp_finish(const Pass& pass, Activations& a, ExpertResidency& experts, Tensor& out);
-    void relu_ffn(const ReluFfnWeights& w, const Tensor& x, Tensor& hidden, Tensor& update);
-    // Routes a sub-chunk from its shortcut read, computes its latent input, and writes its ids to
-    // the pinned host buffer at its first column; ids_ready_ is recorded after them.
+    void relu_ffn(const ReluFfnWeights& w, const Tensor& x, Tensor& hidden, Tensor& update,
+                  Queue queue);
+    // On the side stream: routes a sub-chunk from its shortcut read, computes its latent input,
+    // and writes its ids to the pinned host buffer at its first column; ids_ready_ is recorded
+    // after them. The caller forks the side stream after the shortcut's producer and waits for the
+    // segment before the latent's consumer.
     void route(const MoeWeights& w, Activations& a, std::int32_t first);
     // Waits for the routed ids of the pass's first `columns` columns (ids_ready_) and prepares the
     // residency's table for routed layer `layer` over all of them.
@@ -421,6 +453,10 @@ private:
     std::array<std::int32_t, kMaxLanes> round_lanes_{};
     std::int32_t round_rows_ = 0;
     WorkspaceArena workspace_;
+    // The side stream and its projection workspace (see the class comment), absent when no side
+    // projection takes the A8 route at any supported width.
+    CudaStream side_stream_;
+    std::optional<WorkspaceArena> side_workspace_;
     PinnedHostBuffer ingress_;
     PinnedHostBuffer egress_;
     PinnedHostBuffer tokens_;          // I32 [max_columns]: the uploaded token ids
@@ -428,6 +464,13 @@ private:
     // Completes when the latest route's ids are in host_expert_ids_.
     CudaEvent ids_ready_{cudaEventDisableTiming};
     CudaEvent uploaded_{cudaEventDisableTiming};
+    // fork_side's record on the main stream, and the side segments' completions: the routing, the
+    // GDP gating, the attention queries and the shared expert.
+    CudaEvent forked_{cudaEventDisableTiming};
+    CudaEvent routed_{cudaEventDisableTiming};
+    CudaEvent gated_{cudaEventDisableTiming};
+    CudaEvent queried_{cudaEventDisableTiming};
+    CudaEvent shared_done_{cudaEventDisableTiming};
 };
 
 } // namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS

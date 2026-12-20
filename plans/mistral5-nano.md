@@ -1279,6 +1279,21 @@ reading it once per chunk would need either sub-chunk-wide expert workspace (abo
 The next prefill levers are a chunked GDP route with an FP32-exact state update (Section 9.3) and
 fewer host-record reads per prefill step.
 
+**Side-stream block work (2026-12-20).** An nsys trace of greedy C1 decode (6.3 ms and about 890
+kernels a token, the GPU busy 94%) put 2.7 ms in some 240 MXFP8 A16 projections whose small ones
+read their weights at only 57–70% of the memory bandwidth, beside 0.95 ms of output head and 0.85 ms
+of routed experts. Each block's independent work runs on a side stream: the routing (shortcut
+read, router, routed ids, latent input) beside the mixer, the GDP z|a|b projection and gating
+beside the q|k|v projection, the attention and indexer queries beside the key/value append, and
+the shared expert beside the routed experts. The side work runs the same Ops on the same inputs,
+so the result is bit-identical: the 32K teacher-forced hidden states equal the previous build's
+byte for byte, greedy outputs at 1 and 12 lanes are unchanged, and the Program test's MTP
+acceptance counts are unchanged. Greedy decode in the parity driver rose from 159 to 166 tok/s at
+one lane (+4.5%), from 611 to 640 at four (+4.7%) and from 1,737 to 1,843 at twelve (+6.1%); the
+32K prefill went from 3.21 to 3.16 s. About 1 ms a token now overlaps, but concurrent kernels share
+the memory bandwidth, so the kernel time grows by 0.5 ms and the token shortens by 0.3 ms. The side
+workspace, sized for the shared expert's A8 down projection at 4,096 columns, costs about 17 MiB.
+
 **Drafting by batch size (2026-12-20).** `run_serve_concurrency` decode-saturation on the
 RTX 5090: p-less at the registered temperature, one wave of `long_decode_aime26_15` with 4,096
 output tokens per request, 16,384-token lanes, automatic KV, a fresh server per point. Decode

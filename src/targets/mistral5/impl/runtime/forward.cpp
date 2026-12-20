@@ -95,6 +95,14 @@ Forward::Forward(const ModelView& model, State& state, std::int32_t max_chunk_to
       tokens_(sizeof(std::int32_t) * static_cast<std::size_t>(max_columns_)),
       host_expert_ids_(sizeof(std::int32_t) * static_cast<std::size_t>(kMoe.top_k) *
                        static_cast<std::size_t>(max_columns_)) {
+    // The widest-K side projection, the shared expert's down, bounds the side stream's A8
+    // activation codes and scales; below the A8 threshold no side projection takes any.
+    if (const std::size_t side_bytes = ops::linear_workspace_capacity_bytes(
+            QType::FP8_E4M3FN_G32_UE8M0, kH, Geometry::shared_intermediate,
+            ops::LinearPolicy::AllowA8, 1, max_sub_columns_);
+        side_bytes > 0) {
+        side_workspace_.emplace(side_bytes);
+    }
     // Chunk-wide activations take t columns, the sub-chunk scratch u.
     const std::int32_t t  = max_columns_;
     const std::int32_t u  = max_sub_columns_;
@@ -242,8 +250,25 @@ void Forward::check_tokens(std::span<const std::int32_t> tokens) {
     }
 }
 
-void Forward::project(const Tensor& x, const Weight& w, Tensor& out) {
-    ops::linear(x, w, out, ops::LinearPolicy::AllowA8, workspace_, stream_);
+void Forward::project(const Tensor& x, const Weight& w, Tensor& out, Queue queue) {
+    // Without a side workspace no side projection takes transient storage, so Linear allocates
+    // nothing from the main workspace it is handed.
+    WorkspaceArena& workspace =
+        queue == Queue::Side && side_workspace_ ? *side_workspace_ : workspace_;
+    ops::linear(x, w, out, ops::LinearPolicy::AllowA8, workspace, stream(queue));
+}
+
+void Forward::fork_side() {
+    CUDA_CHECK(cudaEventRecord(forked_.get(), stream_));
+    CUDA_CHECK(cudaStreamWaitEvent(side_stream_.get(), forked_.get(), 0));
+}
+
+void Forward::record_side(const CudaEvent& done) {
+    CUDA_CHECK(cudaEventRecord(done.get(), side_stream_.get()));
+}
+
+void Forward::wait_side(const CudaEvent& done) {
+    CUDA_CHECK(cudaStreamWaitEvent(stream_, done.get(), 0));
 }
 
 void Forward::gdp_mixer(const GdpWeights& w, std::int32_t gdp_index, const Pass& pass,
@@ -261,9 +286,13 @@ void Forward::gdp_mixer(const GdpWeights& w, std::int32_t gdp_index, const Pass&
     Tensor beta  = records ? records->beta.view({kGdpUpdates, kGdpHeads, columns}) : a.gdp_beta;
     const Tensor key_rows   = records ? records->key : a.gdp_key;
     const Tensor value_rows = records ? records->value : a.gdp_value;
-    project(a.x_mix, w.query_key_value, qkv);
-    project(a.x_mix, w.gate_decay_beta, a.gdp_projection);
-    ops::gdp_gating(a.gdp_projection, w.a_log, w.dt_bias, decay, beta, stream_);
+    // The z|a|b projection and gating run beside the q|k|v projection, which takes far longer.
+    fork_side();
+    project(a.x_mix, w.gate_decay_beta, a.gdp_projection, Queue::Side);
+    ops::gdp_gating(a.gdp_projection, w.a_log, w.dt_bias, decay, beta, side_stream_.get());
+    record_side(gated_);
+    project(a.x_mix, w.query_key_value, qkv, Queue::Main);
+    wait_side(gated_);
     if (pass.lane >= 0) {
         // One lane advances its slots in place.
         Tensor conv = state_.gdp_convolution(gdp_index, pass.lane);
@@ -310,13 +339,13 @@ void Forward::gdp_mixer(const GdpWeights& w, std::int32_t gdp_index, const Pass&
         }
     }
     ops::gdp_gated_norm(a.gdp_out, a.gdp_projection, w.output_norm, a.gdp_normed, stream_);
-    project(a.gdp_normed, w.output, a.mixer_update);
+    project(a.gdp_normed, w.output, a.mixer_update, Queue::Main);
 }
 
 void Forward::attention_append(const AttentionWeights& w, ops::DsaPagedState& state,
                                const Pass& pass, Activations& a) {
     const IndexerWeights& indexer = w.indexer;
-    project(a.x_mix, w.key_value, a.attention_kv);
+    project(a.x_mix, w.key_value, a.attention_kv, Queue::Main);
     // key_weights holds the indexer key rows, then the head-weight rows dsa_index_select applies.
     const Tensor key_rows(indexer.key_weights.data, DType::BF16, {kH, Geometry::indexer_key_dim});
     ops::bf16_projection(a.x_mix, key_rows, a.index_key, stream_);
@@ -329,24 +358,31 @@ void Forward::attention_append(const AttentionWeights& w, ops::DsaPagedState& st
         indexer.key_norm, indexer.key_norm_bias, pass.slots, pass.lanes, state, stream_);
 }
 
-void Forward::attention_read(const AttentionWeights& w, const ops::DsaPagedState& state,
-                             const Pass& pass, Activations& a) {
+void Forward::attention_query(const AttentionWeights& w, const Pass& pass, Activations& a) {
     const IndexerWeights& indexer = w.indexer;
     const std::int32_t t          = pass.columns();
-    const std::int32_t width      = pass.width;
-    const std::int32_t rows       = pass.rows;
+    fork_side();
     Tensor query(a.attention_query.data, DType::BF16, {Geometry::attention_query_rows, t});
-    project(a.x_mix, w.query, query);
-    const Tensor head_rows(static_cast<std::uint16_t*>(indexer.key_weights.data) +
-                               static_cast<std::size_t>(Geometry::indexer_key_dim) * kH,
-                           DType::BF16, {kH, ops::kDsaIndexHeads});
+    project(a.x_mix, w.query, query, Queue::Side);
     // Selection reads the indexer query only once some prefix exceeds the top-k.
     if (pass.max_visible > Geometry::index_topk) {
         ops::layer_norm(a.x_mix, indexer.query_norm, indexer.query_norm_bias, kIndexNormEps,
-                        a.index_normed, stream_);
+                        a.index_normed, side_stream_.get());
         Tensor index_query(a.index_query.data, DType::BF16, {Geometry::indexer_query_rows, t});
-        project(a.index_normed, indexer.query, index_query);
+        project(a.index_normed, indexer.query, index_query, Queue::Side);
     }
+    record_side(queried_);
+}
+
+void Forward::attention_read(const AttentionWeights& w, const ops::DsaPagedState& state,
+                             const Pass& pass, Activations& a) {
+    const IndexerWeights& indexer = w.indexer;
+    const std::int32_t width      = pass.width;
+    const std::int32_t rows       = pass.rows;
+    const Tensor head_rows(static_cast<std::uint16_t*>(indexer.key_weights.data) +
+                               static_cast<std::size_t>(Geometry::indexer_key_dim) * kH,
+                           DType::BF16, {kH, ops::kDsaIndexHeads});
+    wait_side(queried_);
     Tensor selected_ids(a.selected_ids.data, DType::I32, {Geometry::index_topk, width, rows});
     Tensor selected_count(a.selected_count.data, DType::I32, {width, rows});
     {
@@ -366,22 +402,24 @@ void Forward::attention_read(const AttentionWeights& w, const ops::DsaPagedState
                                     selected_ids, selected_count, pass.lanes, state, heads,
                                     workspace_, stream_);
     }
-    project(a.attention_out, w.output, a.mixer_update);
+    project(a.attention_out, w.output, a.mixer_update, Queue::Main);
 }
 
-void Forward::relu_ffn(const ReluFfnWeights& w, const Tensor& x, Tensor& hidden, Tensor& update) {
+void Forward::relu_ffn(const ReluFfnWeights& w, const Tensor& x, Tensor& hidden, Tensor& update,
+                       Queue queue) {
     Tensor h(hidden.data, DType::BF16, {w.up.n, x.ne[1]});
-    project(x, w.up, h);
-    ops::clamped_relu2(h, stream_);
-    project(h, w.down, update);
+    project(x, w.up, h, queue);
+    ops::clamped_relu2(h, stream(queue));
+    project(h, w.down, update, queue);
 }
 
 void Forward::route(const MoeWeights& w, Activations& a, std::int32_t first) {
     const std::int32_t t = a.x_shortcut.ne[1];
-    ops::bf16_projection(a.x_shortcut, w.router, a.router_logits, stream_);
+    cudaStream_t side    = side_stream_.get();
+    ops::bf16_projection(a.x_shortcut, w.router, a.router_logits, side);
     Tensor no_shared_scale;
     ops::moe_route(a.router_logits, w.router_bias, a.expert_ids, a.route_weights, no_shared_scale,
-                   Tensor(), 1, stream_);
+                   Tensor(), 1, side);
     const std::size_t id_bytes =
         sizeof(std::int32_t) * static_cast<std::size_t>(kMoe.top_k) * static_cast<std::size_t>(t);
     // A kernel writes the ids into the mapped host buffer: a device-to-host DMA would queue behind
@@ -389,9 +427,9 @@ void Forward::route(const MoeWeights& w, Activations& a, std::int32_t first) {
     copy_device_rows_async(static_cast<std::int32_t*>(host_expert_ids_.data()) +
                                static_cast<std::size_t>(kMoe.top_k) *
                                    static_cast<std::size_t>(first),
-                           id_bytes, a.expert_ids.data, id_bytes, id_bytes, 1, stream_);
-    CUDA_CHECK(cudaEventRecord(ids_ready_.get(), stream_));
-    project(a.x_shortcut, w.latent_down, a.latent);
+                           id_bytes, a.expert_ids.data, id_bytes, id_bytes, 1, side);
+    CUDA_CHECK(cudaEventRecord(ids_ready_.get(), side));
+    project(a.x_shortcut, w.latent_down, a.latent, Queue::Side);
 }
 
 PreparedExperts Forward::prepare_routed(std::int32_t layer, std::int32_t columns,
@@ -422,7 +460,7 @@ void Forward::routed_update(const MoeWeights& w, const PreparedExperts& prepared
     }
     ops::rmsnorm(a.latent_mixed, w.latent_norm, Geometry::norm_eps, false, a.latent_normed,
                  stream_);
-    project(a.latent_normed, w.latent_up, a.routed);
+    project(a.latent_normed, w.latent_up, a.routed, Queue::Main);
 }
 
 void Forward::mtp_stem(const Tensor& hidden, const Tensor& token_ids, const Pass& pass,
@@ -444,7 +482,7 @@ void Forward::mtp_stem(const Tensor& hidden, const Tensor& token_ids, const Pass
                                  static_cast<std::size_t>(t), cudaMemcpyDeviceToDevice, stream_));
     // x0 lives in the stream buffer, unused outside the trunk's blocks.
     Tensor x0(a.streams.data, DType::BF16, {kH, t});
-    project(joined, w.projection, x0);
+    project(joined, w.projection, x0, Queue::Main);
     ops::rmsnorm(x0, w.attention_norm, Geometry::norm_eps, false, a.x_mix, stream_);
     attention_append(w.attention, state_.mtp_dsa(), pass, a);
 }
@@ -454,20 +492,28 @@ void Forward::mtp_finish(const Pass& pass, Activations& a, ExpertResidency& expe
     const std::int32_t t = pass.columns();
     const Tensor x0(a.streams.data, DType::BF16, {kH, t});
     // The routed experts read the pre-attention residual x0 (the shortcut, spec Section 6), so
-    // routing runs first and the routed ids' transfer overlaps the attention.
-    ops::rmsnorm(x0, w.shortcut_norm, Geometry::norm_eps, false, a.x_shortcut, stream_);
+    // the routing runs on the side stream beside the attention. Nothing writes x0 before the
+    // routed update waits for it.
+    fork_side();
+    ops::rmsnorm(x0, w.shortcut_norm, Geometry::norm_eps, false, a.x_shortcut, side_stream_.get());
     route(w.moe, a, 0);
+    record_side(routed_);
+    attention_query(w.attention, pass, a);
     attention_read(w.attention, state_.mtp_dsa(), pass, a);
     Tensor r1(static_cast<std::uint16_t*>(a.streams.data) + static_cast<std::size_t>(kH) * t,
               DType::BF16, {kH, t});
     CUDA_CHECK(cudaMemcpyAsync(r1.data, x0.data, x0.bytes(), cudaMemcpyDeviceToDevice, stream_));
     ops::residual_add(a.mixer_update, r1, stream_);
     ops::rmsnorm(r1, w.ffn_norm, Geometry::norm_eps, false, a.x_ffn, stream_);
-    relu_ffn(w.moe.shared, a.x_ffn, a.dense_hidden, a.ffn_update);
+    fork_side();
+    relu_ffn(w.moe.shared, a.x_ffn, a.dense_hidden, a.ffn_update, Queue::Side);
+    record_side(shared_done_);
     const PreparedExperts prepared =
         prepare_routed(Geometry::mtp_routed_layer, t, ExpertTraffic::Decode, experts);
+    wait_side(routed_);
     routed_update(w.moe, prepared, a);
     ops::residual_add(a.routed, r1, stream_);
+    wait_side(shared_done_);
     ops::residual_add(a.ffn_update, r1, stream_);
     ops::rmsnorm(r1, w.output_norm, Geometry::norm_eps, false, out, stream_);
 }
@@ -486,14 +532,20 @@ void Forward::run_blocks(std::span<SubChunk> subs, ExpertResidency& experts) {
     for (std::int32_t block = 0; block < Geometry::blocks; ++block) {
         const BlockWeights& w = model_.blocks.at(static_cast<std::size_t>(block));
         const FfnKind ffn     = Geometry::ffn(block);
-        // The router reads the block-start streams (the shortcut), so every sub-chunk's routed
-        // set is known before any mixer runs, and the host prepares the residency while they run.
-        if (ffn == FfnKind::Moe) {
+        // The router reads the block-start streams (the shortcut), so every sub-chunk's routing
+        // runs on the side stream beside the mixers, and the host prepares the residency while
+        // they run. The mixers' first stream write waits for it, since the shortcut reads read
+        // the streams the write updates in place.
+        bool routing = ffn == FfnKind::Moe;
+        if (routing) {
+            fork_side();
             for (SubChunk& sub : subs) {
                 ops::wide_residual_read(sub.a.streams, w.moe.shortcut_read.logits,
-                                        w.moe.shortcut_read.norm, sub.a.x_shortcut, stream_);
+                                        w.moe.shortcut_read.norm, sub.a.x_shortcut,
+                                        side_stream_.get());
                 route(w.moe, sub.a, sub.first);
             }
+            record_side(routed_);
         }
         // A sub-chunk's mixer reads the state its predecessors appended in this block.
         const bool attention          = Geometry::is_attention(block);
@@ -503,10 +555,15 @@ void Forward::run_blocks(std::span<SubChunk> subs, ExpertResidency& experts) {
             ops::wide_residual_read(sub.a.streams, w.mixer_read.logits, w.mixer_read.norm,
                                     sub.a.x_mix, stream_);
             if (attention) {
+                attention_query(w.attention, sub.pass, sub.a);
                 attention_append(w.attention, *dsa, sub.pass, sub.a);
                 attention_read(w.attention, *dsa, sub.pass, sub.a);
             } else {
                 gdp_mixer(w.gdp, gdp, sub.pass, sub.a);
+            }
+            if (routing) {
+                wait_side(routed_);
+                routing = false;
             }
             ops::wide_residual_write(sub.a.streams, sub.a.mixer_update, Tensor(),
                                      w.mixer_write.write_logits, w.mixer_write.retention_logits,
@@ -518,17 +575,21 @@ void Forward::run_blocks(std::span<SubChunk> subs, ExpertResidency& experts) {
             ops::wide_residual_read(sub.a.streams, w.ffn_read.logits, w.ffn_read.norm, sub.a.x_ffn,
                                     stream_);
             if (ffn == FfnKind::Dense) {
-                relu_ffn(w.dense, sub.a.x_ffn, sub.a.dense_hidden, sub.a.ffn_update);
+                relu_ffn(w.dense, sub.a.x_ffn, sub.a.dense_hidden, sub.a.ffn_update, Queue::Main);
                 ops::wide_residual_write(sub.a.streams, sub.a.ffn_update, Tensor(),
                                          w.ffn_write.write_logits, w.ffn_write.retention_logits,
                                          sub.a.streams, stream_);
                 continue;
             }
-            relu_ffn(w.moe.shared, sub.a.x_ffn, sub.a.dense_hidden, sub.a.ffn_update);
+            // The shared expert runs on the side stream beside the routed experts.
+            fork_side();
+            relu_ffn(w.moe.shared, sub.a.x_ffn, sub.a.dense_hidden, sub.a.ffn_update, Queue::Side);
+            record_side(shared_done_);
             // One table over the whole pass's routes, prepared once the first shared expert is
             // enqueued, serves every sub-chunk.
             if (!prepared) { prepared = prepare_routed(moe_index++, columns, traffic, experts); }
             routed_update(w.moe, *prepared, sub.a);
+            wait_side(shared_done_);
             ops::wide_residual_write(sub.a.streams, sub.a.routed, sub.a.ffn_update,
                                      w.ffn_write.write_logits, w.ffn_write.retention_logits,
                                      sub.a.streams, stream_);
