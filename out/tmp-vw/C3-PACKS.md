@@ -159,3 +159,106 @@ nice -n 19 env PYTHONPATH=tools/reference/deepseek_v4_1_flash:../deepseek-1214-m
 - Fix commits 6960cd209 (W0) and ffd64e022 (W1); re-reviews NO-GO (descriptor-bound reads,
   receipt-carried unsealed state, private-tree symlinks, runbook).
 - 18:38 copy side hashed (85 files).
+
+## c3b: W0 + SET_A as native (`max-1214-protected-03b`)
+
+SET_A is from `DIAG-C3-MASSIVE.md` section 1 and has 38 records. 3 of them (14:199, 16:3,
+18:350) are already W0 natives, so 35 are added to W0's 16 native precursors:
+`$p/max-profile-inputs-max-1214-protected-03b/native-precursors.json`. The campaign directory
+links to the media pool, and step 0 is a copy of c3's. The step 1 `--freeze-only` (CPU) uses
+the same proposal keep and the audited fit rule.
+
+- Natives: 258 (W0 223 + 35). Native bytes rise from 4,192,542,720 to 4,850,565,120
+  (+658,022,400 = 35 × 18,800,640). There are 1,641 extras and 23 wide layers.
+- Durable routed bytes are 82,386,616,320, which is 1,474,560 above W0 and 2,580,480 under the
+  82,389,196,800 ceiling. The Hot mirror floor is 0.
+- Changes against W0: 22 pruned → native (c2 never routed them, so no IQ codec applies),
+  13 iq → native, and 64 iq → dropped. No core, protected or census tier-1 record is dropped.
+- Dropped extras: 0:190, 0:312, 1:171, 1:238, 1:285, 2:39, 2:215, 2:250, 3:101, 3:341, 4:87,
+  4:255, 4:356, 5:309, 6:13, 6:62, 7:272, 8:191, 9:305, 10:105, 11:123, 12:132, 12:195, 13:31,
+  13:323, 14:123, 14:356, 15:17, 15:265, 16:294, 16:307, 16:313, 17:10, 17:152, 17:198, 18:135,
+  18:168, 18:213, 21:38, 21:330, 21:347, 22:297, 23:23, 24:281, 24:289, 24:302, 24:343, 25:355,
+  27:66, 27:228, 28:68, 29:17, 29:165, 30:0, 31:3, 31:300, 31:327, 33:288, 38:9, 38:28, 38:110,
+  39:172, 39:197, 39:252.
+- Step 1 `--reuse-collection max-1214-protected-02` adoption record: PASS. c3b stays a staged
+  freeze. It is not published until the add-back verdict (w0 vs w0b vs w0a) favours SET_A.
+
+## Record swaps from W0
+
+A swap base needs only its published step 2 pack seal (supervised PASS, sealed importance, and
+the artifact instance by stat identity), not step 3. It also needs a recorded SHA-256 of that
+sealed instance, taken once on the CPU through a descriptor that has the seal's identity:
+
+```sh
+nice -n 19 ionice -c3 python3 out/tmp-vw/max_profile.py 2 --seal-pack-digest max-1214-protected-03
+```
+
+The swap converter checks all of the following before it uses the base:
+
+- the seal and digest record bind each other;
+- the base step 1 freeze is the sealed one;
+- the collection imatrix is the sealed `importance.imatrix_sha256`;
+- the streamed base SHA-256 equals the digest;
+- the copied embedding is the sealed BF16 embedding.
+
+It hashes every object it writes, router objects included. It publishes the output, rereads it
+through one descriptor, and records that instance's identity as `output_identity` in
+`swap-receipt.json`. `max_pack.py` seals only that instance, and only a `sealed-adoption` receipt.
+
+A supervised swap (for example c3b, once it is approved) uses the campaign's own step 1 record:
+
+```sh
+max_profile.py 2 --execute-reviewed --keep <proposal> --swap-base max-1214-protected-03 \
+  --payload-source-receipt <source-copy-v2.json> max-1214-protected-03b
+```
+
+The final candidate's target map is W0 plus every verified find. It is gated once, on its
+single final swap.
+
+### Byte-exactness proofs (CPU, before the first sealed swap)
+
+1. **W0 → c2 freeze.** Use a target map: 12 native → dropped and 27 dropped → iq. Compare the
+   whole output byte for byte with c2's sealed superset, after first checking that superset
+   against its own authority. Both freezes have a Hot floor of 0, sorted keeps and a BF16
+   embedding. This proof covers relocation, inherited bytes, fresh IQ, routers and framing.
+2. **Mixed target map.** `out/tmp-vw/swap_proof2_map.py` (`--cal1-base`, `--base-step1` W0,
+   `--donor-step1` c2, `--out`) writes the map and refuses one that misses any route. The
+   required routes are:
+   - core iq → native;
+   - extra iq → native;
+   - dropped → native;
+   - dropped → iq;
+   - extra iq → dropped;
+   - a 224 ↔ 320 router bucket crossing;
+   - in every extra IQ or native plane that a changed record leaves or enters, copied records of
+     that plane on both sides of it.
+
+   The map from W0 has 10 records, including 0:2 core → native, 1:96 extra → native, 2:133
+   pruned → native, 3:13 and 3:307 → iq, and 4:32 dropped. It also drops 6:266, 6:279, 6:293
+   and 6:334, which takes layer 6 from 320 to 224 rows. Run the swap with
+   `--target-map --unsealed-experiment`. The oracle is an independent full `pack_1214_delta` run:
+   - `--profile decomp`, `--source-bf16-embedding`;
+   - `--source /ssdpool2nvme/local_llm/models/deepseek_v4.1_flash_1214`, the canonical checkpoint
+     that the audit binds, with the media-pool copy only through `--payload-source-receipt`;
+   - `--collection $p/max-profile-max-1214-protected-02`, c2's sealed collection (the swap uses
+     the same one);
+   - `--collection-freeze` and `--collection-native-keep` set to c2's step 1 `freeze.json` and
+     `native.json`;
+   - `--freeze`, `--keep` and `--native-keep` set to the derived `freeze.json`, `keep.json` and
+     `native.json`, and `--hot-mirror-min-bytes` set to its floor (0);
+   - `--adopted-collection` set to the derived `swap-collection.json` (no
+     `--unsealed-experiment`, because the record pins the adoption);
+   - `--base` set to the cal1 base with DSpark, plus the canonical manifest and audit receipt.
+
+   `cmp` the two files and time the swap. Refusals run as separate negative checks:
+   - native → iq for a W0-only native;
+   - a core drop;
+   - a foreign codec;
+   - seal or digest bytes that are not the admitted ones.
+
+   W0 native → iq is a refusal with this donor. These proofs do not qualify that transition for
+   other bases.
+3. **`--prove-layer`.** Run it on a wide layer whose extra IQ records give a proper strided
+   subset, with one layer per distinct gate_up/down codec pair. The layer must be 0–39 and the
+   stride at least 2. Each run compares the
+   full-layer encode with a strided subset and with a one-record encode.
