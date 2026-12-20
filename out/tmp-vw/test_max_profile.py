@@ -934,3 +934,101 @@ def test_sealed_gates_refuse_an_unsealed_pack(tmp_path):
     (campaign / "step2" / max_profile.UNSEALED_MARKER).write_text("weighted\n")
     with pytest.raises(RuntimeError, match="unsealed experimental importance"):
         predecessor(campaign / "step3", Namespace(step=3, previous_attempt=None))
+
+
+def _turn_weight_case(tmp_path, monkeypatch):
+    """A sealed donor collection and its sealed partition run, with one routed tensor."""
+    pytest.importorskip("gguf")
+    import turn_weighted_imatrix_1214 as tw
+    from tools.reference.deepseek_v4_1_flash.measure_stats import write_imatrix
+
+    monkeypatch.setattr(tw, "PRIVATE_ROOT", tmp_path)
+    monkeypatch.setattr(tw, "verify_collection", lambda *_, **__: None)
+    donor, run = tmp_path / "donor", tmp_path / "partitions"
+    (donor / "worker").mkdir(parents=True)
+    (run / "worker").mkdir(parents=True)
+    (run / "watchdog").mkdir()
+    sums = np.array([[[1.0, 2.0], [3.0, 4.0]], [[0.5, 0.25], [0.0, 1.0]]])
+    counts = np.array([[3, 5], [1, 0]], dtype=np.int64)
+    sealed_rows = 100 + 3 * tw.TURN_ROWS
+    write_imatrix(
+        donor / tw.IMATRIX,
+        {
+            "blk.0.ffn_down_exps.weight": (
+                (sums[0] + tw.TURN_WEIGHT * sums[1]).astype(np.float32),
+                (counts[0] + tw.TURN_WEIGHT * counts[1]).astype(np.float32),
+            )
+        },
+        sealed_rows,
+        dataset=tw.MAX_RECIPE,
+    )
+    inputs = dict(counted_rows=100 + tw.TURN_ROWS, imatrix_rows=sealed_rows, recipe="max")
+    donor_receipt = dict(inputs, imatrix_sha256=tw.digest(donor / tw.IMATRIX))
+    (donor / tw.WORKER_RECEIPT).write_text(json.dumps(donor_receipt))
+
+    def seal(parts=sums, extra=None):
+        archive = run / "worker/partitions.npz"
+        with archive.open("wb") as stream:
+            np.savez(
+                stream,
+                **{"blk.0.ffn_down_exps.weight.sums": parts},
+                **{"blk.0.ffn_down_exps.weight.counts": counts},
+            )
+        receipt = dict(
+            inputs,
+            donor_run=str(donor),
+            donor_receipt_sha256=tw.digest(donor / tw.WORKER_RECEIPT),
+            donor_imatrix_sha256=donor_receipt["imatrix_sha256"],
+            partitions_sha256=tw.digest(archive),
+            **(extra or {}),
+        )
+        (run / "worker/partitions.receipt.json").write_text(json.dumps(receipt))
+        (run / "watchdog/watchdog.json").write_text(json.dumps(dict(exit_status=0)))
+        (run / "partitions.seal.json").unlink(missing_ok=True)
+        (run / "partitions.seal.json").write_text(
+            json.dumps(
+                dict(
+                    watchdog_sha256=tw.digest(run / "watchdog/watchdog.json"),
+                    receipt_sha256=tw.digest(run / "worker/partitions.receipt.json"),
+                    partitions_sha256=receipt["partitions_sha256"],
+                )
+            )
+        )
+
+    return tw, donor, run, seal, sums
+
+
+def test_turn_weighting_reproduces_the_sealed_split_and_reweights(tmp_path, monkeypatch):
+    tw, donor, run, seal, _ = _turn_weight_case(tmp_path, monkeypatch)
+    seal()
+    tw.reweight(donor, run, 289, tmp_path / "w1")
+    result = json.loads((tmp_path / "w1" / tw.RECEIPT).read_text())
+    assert result["imatrix_rows"] == 100 + 289 * tw.TURN_ROWS
+    with pytest.raises(ValueError, match="must stay private"):
+        tw.reweight(donor, run, 289, tmp_path.parent / "outside")
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf"])
+def test_turn_weighting_rejects_non_finite_partitions(tmp_path, monkeypatch, bad):
+    tw, donor, run, seal, sums = _turn_weight_case(tmp_path, monkeypatch)
+    parts = sums.copy()
+    parts[1, 0, 1] = float(bad)
+    parts[0, 1, 0] += 1.0  # An otherwise out-of-tolerance finite entry.
+    seal(parts)
+    with pytest.raises(FloatingPointError, match="non-finite"):
+        tw.reweight(donor, run, 289, tmp_path / "w1")
+
+
+def test_turn_weighting_requires_the_sealed_run_and_donor_inputs(tmp_path, monkeypatch):
+    tw, donor, run, seal, _ = _turn_weight_case(tmp_path, monkeypatch)
+    seal(extra=dict(recipe="other"))
+    with pytest.raises(ValueError, match="sealed donor's inputs"):
+        tw.reweight(donor, run, 289, tmp_path / "w1")
+    seal()
+    (run / "watchdog/watchdog.json").write_text(json.dumps(dict(exit_status=1)))
+    with pytest.raises(ValueError, match="watchdog seal"):
+        tw.reweight(donor, run, 289, tmp_path / "w1")
+    seal()
+    (run / "worker/partitions.receipt.json").write_text("{}")
+    with pytest.raises(ValueError, match="watchdog seal"):
+        tw.reweight(donor, run, 289, tmp_path / "w1")

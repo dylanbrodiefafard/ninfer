@@ -6,9 +6,16 @@ frozen keep and overlay with the same sweep code, and writes the unweighted FP64
 different turn-control weight can be applied on the CPU. `turn_weighted_imatrix_1214.py`
 validates the partitions by reproducing the sealed combined imatrix before it reweights.
 
+`--donor` names the sealed collection run being repeated. Before any GPU work, and again before
+publication, its watchdog seal and worker receipt must verify and its bound inputs must equal
+this replay's: same audited fit, source, manifest, ordered keep, freeze, overlay, collector,
+turn mask and measurement revision. Each partition's routed counts must also equal the donor's
+separately recorded ordinary and turn-control route counts (`support.json`).
+
 Outputs in `--out`: `partitions.npz` (per routed tensor `<name>.sums`, FP64 `[2, slots, columns]`,
 and `<name>.counts`, int64 `[2, slots]`; partition 0 is ordinary rows, 1 is owned anchors, each
-anchor counted once), `partitions.receipt.json` (the bound inputs and the archive SHA-256), and
+anchor counted once), `partitions.receipt.json` (the bound inputs, the donor receipt and imatrix SHA-256 values and
+the archive SHA-256), and
 after the watchdog passes, `partitions.seal.json`.
 """
 
@@ -23,8 +30,8 @@ import numpy as np
 import torch
 from calibrate_1214_code import collect_sweep
 from calibrate_1214_max import population
-from extras_audit_1214 import PRIVATE_ROOT
-from max_audit_1214 import TURN_ROWS, max_inputs
+from extras_audit_1214 import IMATRIX, PRIVATE_ROOT, WORKER_RECEIPT, verify_collection
+from max_audit_1214 import CONSUMER, TURN_ROWS, max_inputs
 from tools.reference.deepseek_v4_1_flash.measure_forward import EXPERTS
 from tools.reference.deepseek_v4_1_flash.measure_io import PageReads, Timing
 from tools.reference.deepseek_v4_1_flash.measure_math import ExpertDecode
@@ -52,7 +59,39 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def publish(out, stats, keep, membership, inputs):
+def donor_binding(root, args, keep, inputs):
+    """Verify the donor's seal and that it collected exactly this replay's bound inputs."""
+    from tools.reference.deepseek_v4_1_flash import manifest_audit_1214 as gate
+
+    donor = gate.private_path(root, args.donor).resolve(strict=True)
+    verify_collection(
+        root,
+        args.audit_receipt,
+        args.source,
+        args.manifest,
+        keep,
+        donor,
+        donor / IMATRIX,
+        inputs_for=lambda *call: max_inputs(
+            *call, freeze=args.freeze, native_keep=args.native_keep
+        ),
+        consumer=CONSUMER,
+    )
+    receipt = json.loads((donor / WORKER_RECEIPT).read_bytes())
+    if {k: v for k, v in receipt.items() if k != "imatrix_sha256"} != inputs:
+        raise ValueError("replay inputs differ from the donor's sealed collection receipt")
+    routes = json.loads((donor / "worker/support.json").read_bytes())["ordinary_and_turn_routes"]
+    return (
+        dict(
+            donor_run=str(donor),
+            donor_receipt_sha256=digest(donor / WORKER_RECEIPT),
+            donor_imatrix_sha256=receipt["imatrix_sha256"],
+        ),
+        routes,
+    )
+
+
+def publish(out, stats, keep, membership, inputs, routes):
     """Check six-route support per partition and write the unweighted partitions."""
     rows = int(np.count_nonzero(membership >= 0))
     expected = np.array([rows - TURN_ROWS, TURN_ROWS]) * base.ref.TOP_K
@@ -66,6 +105,8 @@ def publish(out, stats, keep, membership, inputs):
             or not np.array_equal(counts.sum(axis=1), expected)
         ):
             raise ValueError(f"layer {layer}: incorrect six-route fit/turn-control support")
+        if counts.tolist() != routes[layer]:
+            raise ValueError(f"layer {layer}: partition routes differ from the donor's routes")
         # Gate and up read the same routed input, exactly as the sealed collector records them.
         stats[up] = stats[gate]
     for name, (sums, counts) in stats.items():
@@ -104,7 +145,16 @@ def seal(run):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for opt in ("source", "keep", "manifest", "audit-receipt", "out", "freeze", "native-keep"):
+    for opt in (
+        "source",
+        "keep",
+        "manifest",
+        "audit-receipt",
+        "out",
+        "freeze",
+        "native-keep",
+        "donor",
+    ):
         parser.add_argument("--" + opt, type=Path)
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--print-peak-ram-bytes", action="store_true")
@@ -113,12 +163,22 @@ def main():
     args = parser.parse_args()
     root = PRIVATE_ROOT.resolve(strict=True)
     if args.seal_only:
+        from tools.reference.deepseek_v4_1_flash import manifest_audit_1214 as gate
+
         # The launcher passes the run directory; the worker wrote into its `worker` child.
-        seal(args.out)
+        seal(gate.private_path(root, args.out).resolve(strict=True))
         return
-    if (
-        not all((args.source, args.keep, args.manifest, args.audit_receipt, args.out, args.freeze))
-        or not args.native_keep
+    if not all(
+        (
+            args.source,
+            args.keep,
+            args.manifest,
+            args.audit_receipt,
+            args.out,
+            args.freeze,
+            args.native_keep,
+            args.donor,
+        )
     ):
         parser.error("partition collection requires every frozen collection input")
     if not (args.dry_run or args.print_peak_ram_bytes or os.environ.get(HEARTBEAT_ENV)):
@@ -137,6 +197,7 @@ def main():
         )
 
     inputs = bound_inputs()
+    donor, routes = donor_binding(root, args, keep, inputs)
     calibration = calibration_input(args.manifest)
     plan = list(base.sweeps(calibration.sessions, 1, RAM, TILE))
     if any(sweep.disk for sweep in plan):
@@ -154,6 +215,7 @@ def main():
                         "fit_rows": inputs["counted_rows"],
                         "turn_rows": TURN_ROWS,
                         "anchor_rows": anchor_support,
+                        "donor_receipt_sha256": donor["donor_receipt_sha256"],
                         "ram_sweeps": [s.tokens for s in plan],
                     }
                 )
@@ -161,7 +223,9 @@ def main():
             return
         base.check_source(source, range(base.ref.N_LAYERS))
         device = base.gated_device()
-        args.out.mkdir(mode=0o700)
+        from tools.reference.deepseek_v4_1_flash import manifest_audit_1214 as gate
+
+        gate.private_path(root, args.out).mkdir(mode=0o700)
         token_map, _ = build_compressed_token_map(args.source / "tokenizer.json")
         constants = derive_constants(np.asarray(token_map, dtype=np.int64))
         stats = {}
@@ -173,9 +237,9 @@ def main():
                 collect_sweep(
                     source, sweep, membership, keep, constants, timing, pages, decode, stats
                 )
-        if bound_inputs() != inputs:
+        if bound_inputs() != inputs or donor_binding(root, args, keep, inputs)[0] != donor:
             raise ValueError("audited collection inputs changed during the sweep")
-        publish(args.out, stats, keep, membership, inputs)
+        publish(args.out, stats, keep, membership, {**inputs, **donor}, routes)
 
 
 if __name__ == "__main__":
