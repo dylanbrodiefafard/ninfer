@@ -435,12 +435,16 @@ build/apps/ninfer-serve models/mistral5-nano-mxfp4-mxfp8.ninfer \
 One to twelve requests share the KV pool with the same retention, RAM/SSD tiers and suspension as
 the other models; prompts are processed in `--prefill-chunk` steps. Reasoning effort is `low`,
 `high` (the default) or `max`, and reasoning cannot be disabled. Its MTP head drafts up to three
-tokens per round (`--spec mtp`, on by default with an adaptive draft count); on the measured C1
-prose and code prompt it does not yet beat plain decoding, so the picker settles at no drafts
-there. Tools, output constraints, Vision and CUDA Graphs are not supported yet.
-First greedy output matches llama.cpp token for token; with a 10 GiB host pool, one short-prompt
-request decodes at about 70–125 tokens per second and four at about 290 in total (2026-12-19,
-not yet tuned).
+tokens per round (`--spec mtp`, on by default with an adaptive draft count). Tool calls, forced
+tool choice and JSON responses follow mistral-common's grammar; EBNF grammars, Vision and CUDA
+Graphs are not supported. First greedy output matches llama.cpp token for token.
+
+On an RTX 5090 with every routed expert held in VRAM or pinned host memory (2026-12-20, p-less
+sampling, 4,096 generated tokens at 16K context), one request decodes at about 160 tokens per
+second without drafting and 228 with adaptive MTP; four reach about 480 and 580 in total, and
+twelve about 970 and 760. A 32K-token prompt prefills in about 4.7 s at the default
+`--prefill-chunk 4096` and 3.8 s at `--prefill-chunk 16384`; a 128K-token prompt takes 17.5 s at
+16384.
 
 ## Qwen3.8-Flash-Next
 
