@@ -364,6 +364,16 @@ multi-context harness and the attribution tooling.
   - the rate of unneeded calls must be within the hosted upper bound plus a margin.
 - That screen is therefore a candidate 3 gate.
 
+**Monday target (user, 2026-12-19 evening).**
+- Ship the most up-to-date candidate, with as many verified restored experts as we find (c3
+  and later swaps), not a cal1-plus-EOT fallback.
+- Correctness gates (step 3) still bind each shipped artifact.
+- Fast iteration: a record-swap pack mode builds each later candidate from sealed W0 by copying
+  every unchanged record's encoded bytes and encoding only the changed records. This is exact
+  because a record's encoding depends only on its own weights and imatrix rows. The packs agent
+  proves it with a byte comparison against a full pack.
+- Target: under 30 min per swap, then step 3 → 4b → 4a.
+
 **Sunday order:**
 1. W0 step 3 → 4b → 4a, with 4b's tool-call rule re-gated against the hosted full-model rate
    (needs user approval).
