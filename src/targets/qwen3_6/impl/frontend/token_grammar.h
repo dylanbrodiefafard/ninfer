@@ -27,7 +27,13 @@ struct TokenGrammarData {
     std::vector<Definition> definitions;
     xgrammar::CompiledGrammar compiled;
     bool starts_in_reasoning = false;
+    // A Qwen call: the complete `<tool_call>…</tool_call>` envelope text.
     [[nodiscard]] std::optional<ToolCall> decode_call(std::string_view text) const;
+    // An ID-framed (Mistral v15) call: the bytes between `[TOOL_CALLS]` and `[ARGS]`, and those
+    // after `[ARGS]` up to the next call or EOS. Returns nothing unless the name is declared and
+    // the arguments are one JSON object, free of duplicate keys, that its validator accepts.
+    [[nodiscard]] std::optional<ToolCall> decode_id_call(std::string_view name,
+                                                         std::string_view arguments) const;
 };
 
 namespace frontend_internal {
@@ -77,11 +83,13 @@ private:
     std::optional<Preview> preview_;
 };
 
-// The special tokens that open and close reasoning in a format that frames it by token ID
-// (Mistral v15 `[THINK]` and `[/THINK]`).
-struct ReasoningTokens {
-    TokenId open;
-    TokenId close;
+// The special tokens of a format that frames reasoning and tool calls by token ID (Mistral v15
+// `[THINK]`, `[/THINK]`, `[TOOL_CALLS]` and `[ARGS]`).
+struct IdFraming {
+    TokenId reasoning_open;
+    TokenId reasoning_close;
+    TokenId tool_calls;
+    TokenId arguments;
 };
 
 // One compiler per resident frontend/tokenizer. Request grammars are immutable;
@@ -91,12 +99,14 @@ public:
     // A Qwen format: every token, special or not, is matched by its text over the registered
     // 248,077-token domain, and constrained content follows a textual reasoning close.
     explicit TokenGrammarCompiler(std::shared_ptr<const Tokenizer> tokenizer);
-    // A format that frames reasoning by special-token ID (Mistral v15), over the tokenizer's
-    // whole domain. Special tokens are reachable only through explicit token transitions, never
-    // through text. A response constraint admits one optional `open content close` block, then
-    // up to eight whitespace characters, then the JSON value, as mistral-common's
-    // `think_grammar` does. It takes no tools and no EBNF grammar.
-    TokenGrammarCompiler(std::shared_ptr<const Tokenizer> tokenizer, ReasoningTokens reasoning);
+    // A format that frames reasoning and calls by special-token ID (Mistral v15), over the
+    // tokenizer's whole domain. Special tokens are reachable only through explicit token
+    // transitions, never through text. Grammars follow mistral-common's `think_grammar`: one
+    // optional `[THINK]` block of at least one text token, then either a JSON response after up
+    // to eight whitespace characters, or, with tools, text, or optional text followed by one or
+    // more `[TOOL_CALLS]name[ARGS]{arguments}` calls. A strict tool's arguments follow its
+    // schema; another tool's are any JSON object. It takes no EBNF grammar.
+    TokenGrammarCompiler(std::shared_ptr<const Tokenizer> tokenizer, IdFraming framing);
 
     [[nodiscard]] std::shared_ptr<const TokenGrammarData>
     compile(std::span<const std::string> tools, bool starts_in_reasoning,
@@ -104,9 +114,17 @@ public:
 
 private:
     std::shared_ptr<const Tokenizer> tokenizer_;
-    // Set for an ID-framed format: the request-independent `think? SAFE_WS?` prefix of every
-    // JSON response grammar.
-    std::optional<xgrammar::Grammar> reasoning_prefix_;
+
+    // An ID-framed format's tokens, the structural-tag formats every grammar of it shares
+    // (`think?` and the text body), and the compiled `think? SAFE_WS?` prefix of a JSON response.
+    struct IdGrammar {
+        IdFraming framing;
+        nlohmann::ordered_json thinking;
+        nlohmann::ordered_json text;
+        xgrammar::Grammar response_prefix;
+    };
+
+    std::optional<IdGrammar> id_grammar_;
     std::mutex mutex_;
     std::optional<xgrammar::GrammarCompiler> compiler_;
     // Completed-call validation consumes UTF-8 bytes and needs no vocabulary token masks.

@@ -211,6 +211,11 @@ add_test(NAME ninfer_mistral5_nano_masked_mtp_real_test
     $<TARGET_FILE:ninfer_mistral5_nano_engine_real_test> --masked-mtp)
 set_tests_properties(ninfer_mistral5_nano_masked_mtp_real_test PROPERTIES
   SKIP_RETURN_CODE 77 TIMEOUT 180)
+add_test(NAME ninfer_mistral5_nano_tool_calls_real_test
+  COMMAND ${NINFER_TEST_LAUNCHER}
+    $<TARGET_FILE:ninfer_mistral5_nano_engine_real_test> --tool-calls)
+set_tests_properties(ninfer_mistral5_nano_tool_calls_real_test PROPERTIES
+  SKIP_RETURN_CODE 77 TIMEOUT 300)
 # The real-artifact Engine and Program suite again as the Qwen4-35B-A3B leaf (its helper, mirror
 # and F3 modes compile only for Flash-Next, its resident-tail and automatic-pool modes only for
 # this leaf). Only the

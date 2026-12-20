@@ -246,10 +246,10 @@ but no registered template exposes it.
 `enable_thinking` controls the same new-turn thinking switch; a contradictory combination with
 `reasoning_effort` returns `conflicting_template_option`.
 
-The Mistral v15 format (mistral5-nano) declares no tools: a request with tools returns HTTP 400
-`invalid_tool_schema` (param `tools`). It accepts the JSON `response_format` modes (see
-constrained output above); a `structured_outputs` grammar returns `invalid_output_constraint`.
-Clean retries (generation recovery) are off for it.
+The Mistral v15 format (mistral5-nano) accepts function tools (see the Mistral notes under
+function tools below) and the JSON `response_format` modes (see constrained output above); a
+`structured_outputs` grammar returns `invalid_output_constraint`. Clean retries (generation
+recovery) are off for it.
 
 `preserve_thinking` controls whether reasoning from closed assistant turns remains in later
 prompts. It defaults to the server setting, which is off unless `--preserve-thinking` is used. If
@@ -554,6 +554,18 @@ references use the same classification and retain the compiler diagnostic.
 This is not full JSON Schema or OpenAI strict-tool parity:
 `strict:true`, `tool_choice:required`, named tool choice,
 hosted tools, MCP tools, and custom free-form tools are rejected.
+
+The Mistral v15 format (mistral5-nano) renders the tools in its `[AVAILABLE_TOOLS]` block and
+follows mistral-common's grammar: after an optional `[THINK]` block, the answer is text, or
+optional text followed by one or more `[TOOL_CALLS]name[ARGS]{arguments}` calls, framed by
+those special-token IDs, with up to eight whitespace characters around the name and arguments.
+Only a Chat Completions tool declared `strict: true` has its arguments constrained by its schema
+(with the relaxations above); every other tool, including all Anthropic and Responses tools,
+accepts any JSON object. A call ends at the next call or at EOS, so the last call is published
+only when the turn ends with EOS; an output limit, cancellation or caller stop inside a call
+publishes no partial call. Arguments are published as generated (after validation, including
+duplicate-key rejection), without the Qwen raw-string conversion. Tool results are reordered to
+the order of the calls they answer, as mistral-common does.
 
 Schema assertion numbers whose decimal source value changes during JSON parsing are rejected
 with HTTP 400 before schema serialization. For example, `9007199254740993.0` cannot become

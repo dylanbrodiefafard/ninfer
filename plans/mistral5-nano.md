@@ -23,9 +23,8 @@ pass on the eager forward (Section 9.6). Engine registration (Section 7.1, 2026-
 identity is registered and served through the CLI and server with 1-12 lanes, retention, RAM/SSD
 tiers and live suspension. S7 (2026-12-19): the MTP drafter runs through the Engine, fixed or
 adaptive K0-3, and drafts what the harness drafts (Section 9.7). S8 (in progress): C1 greedy decode
-211 tok/s with adaptive MTP and the NVFP4 draft head, 151 without drafting (Section 9.8). S9 (in
-progress): native prompt rendering and JSON responses are done (Section 7); tool output and
-KV-extent lending remain.
+211 tok/s with adaptive MTP and the NVFP4 draft head, 151 without drafting (Section 9.8). S9: native prompt rendering, JSON responses and tool calls are done (Section 7); KV-extent
+lending remains.
 Settled so far:
 
 - MTP execution is supported for this identity (user decision, 2026-12-18; Section 8).
@@ -328,8 +327,28 @@ Two reference behaviours matter for the Engine:
   and a committed `[THINK]…[/THINK] {json}</s>` publication; real CLI runs (adaptive MTP) gave
   `{"value":56}` after natural thinking, `{"value":2}` after an 8-token cap forced `[/THINK]`,
   and `{"primes":[2,3,5]}` for `--json-object`.
-- Native tool output parsing, tool policy and per-call argument grammars, and end-to-end OpenAI
-  and Anthropic tool tests remain open. The prompt goldens cover rendering only.
+- Tool calls are done. The Tekken compiler also takes the `[TOOL_CALLS]`/`[ARGS]` IDs; a tool
+  grammar is mistral-common's `think? (content | content? fcall+)` with
+  `fcall = [TOOL_CALLS] SAFE_WS? name [ARGS] SAFE_WS? %json SAFE_WS?` as one structural tag
+  (`or`/`plus` over token, const-string and JSON-schema elements). Policy follows the reference:
+  only a `strict` tool's schema is enforced (relaxed as for Qwen, properties in any order);
+  others take any JSON object. Parallel calls are always allowed (NInfer rejects
+  `parallel_tool_calls: false`); `tool_choice` keeps the shared serving behavior (`none` drops
+  the tools, a named choice keeps only that tool), so the reference's `required` grammar is not
+  used. The output session frames calls by ID: `[TOOL_CALLS]` ends reasoning or text and opens a
+  call whose bytes are never published; `ToolPublication` decodes each call from the round's
+  tokens and completes the last one only at EOS. Without declared tools the two tokens are
+  ordinary specials. Evidence: frontend regression (parallel calls with reasoning and text, an
+  interrupted call, masks for call names, strict and non-strict arguments);
+  `ninfer_mistral5_nano_tool_calls_real_test` (greedy `get_weather{"city": "Paris"}` identical
+  with K0 and fixed K3, 63 drafted / 31 accepted, and the follow-up turn answers from the
+  result); a live server returned parallel calls on Chat (plain and streamed), a `tool_use`
+  block on Anthropic Messages and a `function_call` item on Responses, and answered a streamed
+  follow-up with reordered results.
+- Open: the reference's `tool_choice: required` and named-tool grammars (`think? fcalls`) would
+  need a typed tool choice in `PromptOptions` for every target. The shared serving layer passes
+  none to the Engine today: Chat Completions narrows the tools for a named choice and does not
+  enforce `required`, and Responses rejects both.
 
 ### 7.1 Engine registration (design, 2026-12-19)
 
@@ -386,9 +405,8 @@ A third family would copy the adapter, and a second frontend would have to fork 
      `Max` efforts these names need.)
    - History always carries its reasoning (the reference normalizer never strips it), so the
      replay checkpoint is the prompt frontier and `preserve_thinking` has no effect.
-   - Tools stay rejected until S9's tool work; JSON response constraints are accepted (Section 7);
-     generation recovery (clean retries) is off, since the format has no assistant prologue to
-     splice feedback after.
+   - Tools and JSON response constraints are accepted since S9 (Section 7); generation recovery
+     (clean retries) is off, since the format has no assistant prologue to splice feedback after.
    - The shared frontend stays in `targets/qwen3_6`; moving it to a neutral module is a pure
      rename, left to step 5's ownership update.
 

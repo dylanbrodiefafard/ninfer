@@ -20,6 +20,39 @@ namespace ninfer::targets::qwen3_6::frontend_internal {
 namespace {
 using Json = nlohmann::ordered_json;
 
+Json token_format(TokenId id) { return Json{{"type", "token"}, {"token", id}}; }
+
+// Up to eight whitespace characters: mistral-common's optional SAFE_WS.
+Json safe_whitespace_format() { return Json{{"type", "regex"}, {"pattern", "[ \\t\\r\\n]{0,8}"}}; }
+
+// Converts a structural-tag format this compiler builds itself; a conversion error is a defect.
+xgrammar::Grammar structural_grammar(const Json& format) {
+    auto grammar = xgrammar::Grammar::FromStructuralTag(
+        Json{{"type", "structural_tag"}, {"format", format}}.dump());
+    if (const auto* error = std::get_if<xgrammar::StructuralTagError>(&grammar)) {
+        throw std::logic_error(
+            std::string("invalid structural tag: ") +
+            std::visit([](const auto& e) { return std::string(e.what()); }, *error));
+    }
+    return std::get<xgrammar::Grammar>(std::move(grammar));
+}
+
+// mistral-common's `fcall` for one tool:
+// `[TOOL_CALLS] SAFE_WS? name [ARGS] SAFE_WS? %json{schema} SAFE_WS?`. Declared properties may
+// appear in any order, as for Qwen calls.
+Json id_call_format(const IdFraming& framing, const std::string& name, const Json& schema) {
+    return Json{
+        {"type", "sequence"},
+        {"elements", Json::array({token_format(framing.tool_calls), safe_whitespace_format(),
+                                  Json{{"type", "const_string"}, {"value", name}},
+                                  token_format(framing.arguments), safe_whitespace_format(),
+                                  Json{{"type", "json_schema"},
+                                       {"json_schema", schema},
+                                       {"style", "json"},
+                                       {"any_order", true}},
+                                  safe_whitespace_format()})}};
+}
+
 bool annotation(std::string_view key) {
     return key == "$schema" || key == "$id" || key == "title" || key == "description" ||
            key == "default" || key == "examples" || key == "deprecated" || key == "readOnly" ||
@@ -479,7 +512,7 @@ TokenGrammarCompiler::TokenGrammarCompiler(std::shared_ptr<const Tokenizer> toke
     : tokenizer_(std::move(tokenizer)) {}
 
 TokenGrammarCompiler::TokenGrammarCompiler(std::shared_ptr<const Tokenizer> tokenizer,
-                                           ReasoningTokens reasoning)
+                                           IdFraming framing)
     : tokenizer_(std::move(tokenizer)) {
     auto specials = Json::array();
     for (std::size_t id = 0; id < tokenizer_->token_domain_size(); ++id) {
@@ -488,48 +521,45 @@ TokenGrammarCompiler::TokenGrammarCompiler(std::shared_ptr<const Tokenizer> toke
             specials.push_back(token);
         }
     }
-    for (const auto token : {reasoning.open, reasoning.close}) {
+    for (const auto token :
+         {framing.reasoning_open, framing.reasoning_close, framing.tool_calls, framing.arguments}) {
         if (!tokenizer_->is_valid_token(token) || !tokenizer_->is_special_token(token)) {
-            throw std::invalid_argument("reasoning framing tokens must be special tokens");
+            throw std::invalid_argument("ID framing tokens must be special tokens");
         }
     }
-    // mistral-common's `think? SAFE_WS?`: `think` is `[THINK] content [/THINK]`, whose content
-    // is one or more tokens of text (no special token), and SAFE_WS is `[ \t\r\n]{1,8}`.
-    const auto token = [](TokenId id) { return Json{{"type", "token"}, {"token", id}}; };
-    const Json text{
+    // mistral-common's `content` is one or more tokens of text (no special token), `think` is
+    // `[THINK] content [/THINK]`, and SAFE_WS is `[ \t\r\n]{1,8}`.
+    Json text{
         {"type", "sequence"},
         {"elements", Json::array({Json{{"type", "exclude_token"}, {"exclude_tokens", specials}},
                                   Json{{"type", "any_tokens"}, {"exclude_tokens", specials}}})}};
-    const Json block{{"type", "optional"},
-                     {"content", Json{{"type", "tag"},
-                                      {"begin", token(reasoning.open)},
-                                      {"content", text},
-                                      {"end", token(reasoning.close)}}}};
-    auto thinking = xgrammar::Grammar::FromStructuralTag(
-        Json{{"type", "structural_tag"}, {"format", block}}.dump());
-    if (const auto* error = std::get_if<xgrammar::StructuralTagError>(&thinking)) {
-        throw std::logic_error(
-            std::string("invalid reasoning structural tag: ") +
-            std::visit([](const auto& e) { return std::string(e.what()); }, *error));
-    }
-    reasoning_prefix_.emplace(
-        xgrammar::Grammar::Concat({std::get<xgrammar::Grammar>(thinking),
-                                   xgrammar::Grammar::FromEBNF(R"(root ::= [ \t\r\n]{0,8})")}));
+    Json thinking{{"type", "optional"},
+                  {"content", Json{{"type", "tag"},
+                                   {"begin", token_format(framing.reasoning_open)},
+                                   {"content", text},
+                                   {"end", token_format(framing.reasoning_close)}}}};
+    auto response_prefix = xgrammar::Grammar::Concat(
+        {structural_grammar(thinking), xgrammar::Grammar::FromEBNF(R"(root ::= [ \t\r\n]{0,8})")});
+    id_grammar_.emplace(IdGrammar{.framing         = framing,
+                                  .thinking        = std::move(thinking),
+                                  .text            = std::move(text),
+                                  .response_prefix = std::move(response_prefix)});
 }
 
 std::shared_ptr<const TokenGrammarData>
 TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in_reasoning,
                               const std::optional<OutputConstraint>& constraint) {
     if (tools.empty() && !constraint) { return {}; }
-    if (reasoning_prefix_ && (!tools.empty() || starts_in_reasoning ||
-                              constraint->kind == OutputConstraintKind::Grammar)) {
-        throw std::logic_error("an ID-framed token grammar takes only a JSON response constraint");
+    if (id_grammar_ && (starts_in_reasoning ||
+                        (constraint && constraint->kind == OutputConstraintKind::Grammar))) {
+        throw std::logic_error("an ID-framed token grammar takes tools or a JSON response");
     }
     if (!tools.empty() && constraint) {
         throw RequestError(RequestErrorKind::InvalidOutputConstraint,
                            "output constraints cannot be combined with tools");
     }
     std::vector<TokenGrammarData::Definition> definitions;
+    // Qwen call tags, or the alternatives of one ID-framed call.
     auto tags = Json::array();
     std::set<std::string> names;
     for (const auto& text : tools) {
@@ -542,15 +572,30 @@ TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in
             const auto& tool     = parsed.value;
             const auto& function = tool.at("function");
             const auto name      = function.at("name").get<std::string>();
-            if (name.empty() || name.find_first_of("<>\r\n") != std::string::npos ||
+            // An ID-framed name ends at the `[ARGS]` token, so only Qwen reserves markup bytes.
+            if (name.empty() ||
+                (!id_grammar_ && name.find_first_of("<>\r\n") != std::string::npos) ||
                 !names.insert(name).second) {
                 throw std::invalid_argument("invalid or duplicate tool name: " + name);
+            }
+            // mistral-common enforces only a strict tool's schema; others take any JSON object.
+            const auto strict = function.find("strict");
+            if (id_grammar_ &&
+                (strict == function.end() || !strict->is_boolean() || !strict->get<bool>())) {
+                const Json schema{{"type", "object"}};
+                definitions.push_back({name, schema, std::nullopt});
+                tags.push_back(id_call_format(id_grammar_->framing, name, schema));
+                continue;
             }
             Json schema = function.value("parameters", Json{{"type", "object"}});
             relax_schema(schema);
             check_schema(schema);
             name_required_properties(schema);
             definitions.push_back({name, schema, std::nullopt});
+            if (id_grammar_) {
+                tags.push_back(id_call_format(id_grammar_->framing, name, schema));
+                continue;
+            }
             tags.push_back(Json{{"type", "tag"},
                                 {"begin", "<tool_call>\n<function=" + name + ">\n"},
                                 {"content", Json{{"type", "json_schema"},
@@ -577,6 +622,20 @@ TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in
                 {"excludes",
                  {"</invoke", "</parameter", "</function", "</tool_call", "<invoke", "<parameter",
                   "<function", "</think>"}}};
+    if (id_grammar_ && !tags.empty()) {
+        // mistral-common's `think? (content | fcalls)` with `fcalls: content? fcall+`.
+        const Json calls{{"type", "plus"}, {"content", Json{{"type", "or"}, {"elements", tags}}}};
+        const Json body{
+            {"type", "or"},
+            {"elements",
+             Json::array({id_grammar_->text,
+                          Json{{"type", "sequence"},
+                               {"elements", Json::array({Json{{"type", "optional"},
+                                                              {"content", id_grammar_->text}},
+                                                         calls})}}})}};
+        format =
+            Json{{"type", "sequence"}, {"elements", Json::array({id_grammar_->thinking, body})}};
+    }
     if (constraint) {
         try {
             if (constraint->kind == OutputConstraintKind::Grammar) {
@@ -588,8 +647,8 @@ TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in
                 // mistral-common enforces a JSON object or array for `json_object` and for a
                 // non-strict schema, which reaches the model only through its settings.
                 Json schema =
-                    reasoning_prefix_ && (constraint->kind == OutputConstraintKind::JsonObject ||
-                                          !constraint->strict)
+                    id_grammar_ && (constraint->kind == OutputConstraintKind::JsonObject ||
+                                    !constraint->strict)
                         ? Json{{"anyOf", {{{"type", "object"}}, {{"type", "array"}}}}}
                     : constraint->kind == OutputConstraintKind::JsonObject
                         ? Json{{"type", "object"}, {"additionalProperties", true}}
@@ -663,14 +722,13 @@ TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in
     }
 
     if (!compiler_) {
-        const std::size_t domain =
-            reasoning_prefix_ ? tokenizer_->token_domain_size() : kTokenDomain;
+        const std::size_t domain = id_grammar_ ? tokenizer_->token_domain_size() : kTokenDomain;
         std::vector<std::string> vocab(domain);
         for (std::size_t id = 0; id < domain; ++id) {
             const auto token = static_cast<TokenId>(id);
             if (!tokenizer_->is_valid_token(token)) { continue; }
             vocab[id] = tokenizer_->decode_token_bytes(token);
-            if (reasoning_prefix_ && tokenizer_->is_special_token(token)) {
+            if (id_grammar_ && tokenizer_->is_special_token(token)) {
                 // XGrammar rejects an empty entry outright, even on a token transition, so an
                 // ID-framed special token keeps a unique entry. The 0xFF lead byte occurs in no
                 // UTF-8 text, so no byte-level rule (JSON strings included) can match it; only
@@ -696,9 +754,9 @@ TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in
                 const auto json             = xgrammar::Grammar::FromJSONSchema(
                     content.at("json_schema").dump(), true, std::nullopt, std::nullopt, false,
                     max_gap_chars);
-                if (reasoning_prefix_) {
+                if (id_grammar_) {
                     return compiler_->CompileGrammar(
-                        xgrammar::Grammar::Concat({*reasoning_prefix_, json}));
+                        xgrammar::Grammar::Concat({id_grammar_->response_prefix, json}));
                 }
                 // Allow tokens that fuse the document close with a short whitespace suffix.
                 const auto tail = xgrammar::Grammar::FromEBNF(R"(root ::= [ \t\r\n]{0,4})");
@@ -777,6 +835,23 @@ Json parse_parameter_json(std::string_view text) {
 }
 
 } // namespace
+
+std::optional<ToolCall> TokenGrammarData::decode_id_call(std::string_view name,
+                                                         std::string_view arguments) const {
+    name            = trim_parameter(name);
+    arguments       = trim_parameter(arguments);
+    auto definition = std::find_if(definitions.begin(), definitions.end(),
+                                   [&](const Definition& item) { return item.name == name; });
+    if (definition == definitions.end() || !arguments.starts_with('{') ||
+        parse_parameter_json(arguments).is_discarded()) {
+        return std::nullopt;
+    }
+    xgrammar::GrammarMatcher validator(*definition->arguments_validator, std::nullopt, true);
+    if (!validator.AcceptString(std::string(arguments)) || !validator.IsCompleted()) {
+        return std::nullopt;
+    }
+    return ToolCall{.id = {}, .name = definition->name, .arguments_json = std::string(arguments)};
+}
 
 std::optional<ToolCall> TokenGrammarData::decode_call(std::string_view text) const {
     auto consume = [&](std::string_view literal) {

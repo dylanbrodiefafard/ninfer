@@ -184,7 +184,9 @@ keeps the BF16 head. Session-backed eligibility is evaluated for each target pre
 the reasoning cap. A verification round is deferred: its lanes advance only when publication
 resolves it, and a discarded round leaves them unchanged. Retained, RAM and SSD continuations
 include the pending MTP hidden state and the request's drafting evidence. Reasoning effort is
-low, high (its default) or max and cannot be disabled; tools, output constraints and Vision are
+low, high (its default) or max and cannot be disabled. Tool calls and JSON responses follow
+mistral-common's grammar after an optional `[THINK]` block (a tool's argument schema is enforced
+only when it is strict, a response schema only when strict); EBNF grammars and Vision are
 rejected.
 The workload is one NVIDIA primary, at most that one startup-selected helper, one resident model
 instance, and a startup-fixed one to twelve active

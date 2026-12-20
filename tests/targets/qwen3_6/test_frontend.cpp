@@ -1580,6 +1580,145 @@ int test_mistral5_frontend_goldens() {
     return failures;
 }
 
+// Mistral calls are framed by `[TOOL_CALLS]` (9) and `[ARGS]` (32) IDs. The grammar admits text,
+// or optional text followed by calls; a strict tool's arguments follow its schema, another tool's
+// are any JSON object. The output session publishes the text and decodes each call from its
+// tokens, completing the last one only at EOS.
+int test_mistral5_tool_output() {
+    const char* dir = std::getenv("NINFER_MISTRAL5_FRONTEND_DIR");
+    if (dir == nullptr || dir[0] == '\0') {
+        std::cout << "SKIP test_mistral5_tool_output: NINFER_MISTRAL5_FRONTEND_DIR is unset\n";
+        return 0;
+    }
+    const std::string tekken = read_file((std::string(dir) + "/tekken.json").c_str());
+    const fi::Tokenizer tokenizer(fi::TekkenResources{.tekken_json = tekken});
+    const Frontend frontend = ninfer::targets::qwen3_6::make_frontend(
+        ninfer::targets::qwen3_6::MistralFrontendResources{.tekken_json = tekken});
+    constexpr ninfer::TokenId think_open  = 34;
+    constexpr ninfer::TokenId think_close = 35;
+    constexpr ninfer::TokenId eos         = 2;
+    const auto special                    = [&](std::string_view text) {
+        const auto ids = tokenizer.encode(text);
+        return ids.size() == 1 && tokenizer.is_special_token(ids.front()) ? ids.front() : -1;
+    };
+    const ninfer::TokenId tool_calls = special("[TOOL_CALLS]");
+    const ninfer::TokenId arguments  = special("[ARGS]");
+    int failures = check(tool_calls >= 0 && arguments >= 0,
+                         "tekken.json must define [TOOL_CALLS] and [ARGS] as special tokens");
+    if (failures != 0) { return failures; }
+
+    ninfer::PromptInput input;
+    input.messages.push_back(
+        {.role = ninfer::ChatRole::User, .parts = {{.text = "Weather in Paris and the time?"}}});
+    input.options.tool_jsons = {
+        R"({"type":"function","function":{"name":"get_weather","strict":true,"parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}}})",
+        R"({"type":"function","function":{"name":"get_time","strict":false,"parameters":{"type":"object","properties":{"zone":{"type":"string"}}}}})",
+    };
+    const auto prompt = frontend.prepare(input);
+
+    const auto append = [&](std::vector<ninfer::TokenId>& tokens, std::string_view text) {
+        for (const int id : tokenizer.encode(text)) { tokens.push_back(id); }
+    };
+
+    // Publishes `tokens` round by round with an output budget of `budget` tokens.
+    struct Published {
+        std::string reasoning;
+        std::string content;
+        std::vector<ninfer::ToolCall> calls;
+        ninfer::FinishReason finish = ninfer::FinishReason::None;
+        std::size_t accepted        = 0;
+    };
+
+    const auto publish = [&](std::span<const ninfer::TokenId> tokens, std::uint32_t budget) {
+        auto session = frontend.make_output_session(prompt, {}, {});
+        Published result;
+        while (result.finish == ninfer::FinishReason::None && result.accepted < tokens.size()) {
+            const auto decision =
+                session.preview(tokens.subspan(result.accepted),
+                                budget - static_cast<std::uint32_t>(result.accepted),
+                                ninfer::FinishReason::OutputLimit);
+            const auto output = session.commit_preview();
+            result.reasoning += channel_text(output, ninfer::OutputChannel::Reasoning);
+            result.content += channel_text(output, ninfer::OutputChannel::Content);
+            result.accepted += decision.accepted_tokens;
+            result.finish = decision.finish_reason;
+        }
+        const auto calls = session.tool_calls();
+        result.calls.assign(calls.begin(), calls.end());
+        return result;
+    };
+
+    std::vector<ninfer::TokenId> answer{think_open};
+    append(answer, "Two lookups.");
+    answer.push_back(think_close);
+    append(answer, "Checking.");
+    answer.push_back(tool_calls);
+    append(answer, "get_weather");
+    answer.push_back(arguments);
+    append(answer, R"({"city": "Paris"})");
+    answer.push_back(tool_calls);
+    append(answer, "get_time");
+    answer.push_back(arguments);
+    append(answer, R"({"zone": "CET", "extra": [1, 2]})");
+    answer.push_back(eos);
+    const auto parallel = publish(answer, 1000);
+    failures += check(parallel.finish == ninfer::FinishReason::StopToken &&
+                          parallel.accepted == answer.size() &&
+                          parallel.reasoning == "Two lookups." && parallel.content == "Checking." &&
+                          parallel.calls.size() == 2 && parallel.calls[0].name == "get_weather" &&
+                          parallel.calls[0].arguments_json == R"({"city": "Paris"})" &&
+                          parallel.calls[1].name == "get_time" &&
+                          parallel.calls[1].arguments_json == R"({"zone": "CET", "extra": [1, 2]})",
+                      "Mistral parallel calls must publish text, reasoning and both decoded calls");
+
+    // An output limit inside the last call's arguments publishes no partial call.
+    const std::vector<ninfer::TokenId> cut(answer.begin(), answer.end() - 3);
+    const auto interrupted = publish(cut, static_cast<std::uint32_t>(cut.size()));
+    failures += check(interrupted.finish == ninfer::FinishReason::OutputLimit &&
+                          interrupted.calls.size() == 1 && interrupted.content == "Checking.",
+                      "an interrupted Mistral call must not be published");
+
+    // Masks: node 1 is [TOOL_CALLS]; two branches from it spell `get_weather[ARGS]{"` and
+    // `get_time[ARGS]{"`.
+    constexpr std::size_t words = 262144 / 32;
+    std::vector<ninfer::TokenId> nodes{0, tool_calls};
+    std::vector<std::int32_t> parents{-1, 0};
+    const auto add_path = [&](std::size_t parent, std::string_view name) {
+        std::vector<ninfer::TokenId> path;
+        append(path, name);
+        path.push_back(arguments);
+        append(path, "{\"");
+        for (const auto token : path) {
+            parents.push_back(static_cast<std::int32_t>(parent));
+            nodes.push_back(token);
+            parent = nodes.size() - 1;
+        }
+        return parent;
+    };
+    const auto weather_key = add_path(1, "get_weather");
+    const auto time_key    = add_path(1, "get_time");
+    std::vector<std::uint32_t> masks(nodes.size() * words);
+    auto masked = frontend.make_output_session(prompt, {}, {});
+    masked.fill_token_masks(nodes, parents, masks);
+    const auto allowed = [&](std::size_t row, ninfer::TokenId id) {
+        return (masks[row * words + id / 32] & (std::uint32_t{1} << (id % 32))) != 0;
+    };
+    const auto text_token = tokenizer.encode("Checking").front();
+    const auto city       = tokenizer.encode("city").front();
+    const auto other_key  = tokenizer.encode("x").front();
+    failures += check(allowed(0, tool_calls) && allowed(0, think_open) && allowed(0, text_token) &&
+                          !allowed(0, arguments) && !allowed(0, eos),
+                      "a Mistral tool answer must open with text, thinking or a call");
+    failures += check(allowed(1, tokenizer.encode("get").front()) && !allowed(1, text_token) &&
+                          !allowed(1, tool_calls) && !allowed(1, eos),
+                      "a Mistral call must name a declared tool");
+    failures += check(allowed(weather_key, city) && !allowed(weather_key, other_key),
+                      "a strict Mistral tool's arguments must follow its schema");
+    failures += check(allowed(time_key, other_key) && !allowed(time_key, tool_calls),
+                      "a non-strict Mistral tool's arguments must accept any object key");
+    return failures;
+}
+
 ninfer::PromptInput qwen4_golden_input(const nlohmann::ordered_json& golden) {
     ninfer::PromptInput input;
     const nlohmann::ordered_json& effort = golden.at("effort");
@@ -4427,6 +4566,7 @@ int main() {
     failures += test_qwen4_chat_template();
     failures += test_qwen4_frontend_goldens();
     failures += test_mistral5_frontend_goldens();
+    failures += test_mistral5_tool_output();
     failures += test_recovery_fragment(thinking_toggle_template(), false);
     failures += test_recovery_fragment(reasoning_effort_template(), true);
     failures += test_recovery_prompt_splice(frontend);

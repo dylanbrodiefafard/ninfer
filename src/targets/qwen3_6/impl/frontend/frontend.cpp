@@ -39,9 +39,11 @@ using Clock  = std::chrono::steady_clock;
 namespace fi = frontend_internal;
 
 constexpr std::string_view kThinkClose = "</think>";
-// The Mistral v15 reasoning framing: special tokens that frame reasoning by their IDs alone.
+// The Mistral v15 reasoning and tool-call framing: special tokens that act by their IDs alone.
 constexpr std::string_view kMistralThinkOpen  = "[THINK]";
 constexpr std::string_view kMistralThinkClose = "[/THINK]";
+constexpr std::string_view kMistralToolCalls  = "[TOOL_CALLS]";
+constexpr std::string_view kMistralArguments  = "[ARGS]";
 // Reasoning and tool framing that Qwen output sessions parse from decoded text. Qwen4's tokenizer
 // marks these added tokens special, so they decode as text regardless of that flag.
 constexpr std::array<std::string_view, 4> kVisibleFramingTokens = {"<think>", "</think>",
@@ -532,6 +534,10 @@ struct DecoderState {
     // byte-level tokens spell it. Mistral: only the dedicated `[/THINK]` token does, so reasoning
     // text is never held as a possible marker prefix.
     bool textual_reasoning_close = true;
+    // Qwen: decoded `<tool_call>`/`</tool_call>` text frames a call. Mistral: `[TOOL_CALLS]`
+    // opens a call by ID and the call lasts to the end of the turn (a following call or EOS);
+    // its bytes are never published as content, and they do not hold back EOS.
+    bool textual_tool_frames = true;
     std::array<std::string, 2> stop_pending;
     bool in_reasoning               = false;
     bool constrained_content        = false;
@@ -606,7 +612,7 @@ void track_structured_content(DecoderState& state, std::string_view text,
         state.has_non_whitespace_content = std::any_of(
             text.begin(), text.end(), [](unsigned char byte) { return std::isspace(byte) == 0; });
     }
-    if (!tool_output_enabled) { return; }
+    if (!tool_output_enabled || !state.textual_tool_frames) { return; }
 
     state.tool_marker_pending.append(text);
     for (;;) {
@@ -653,7 +659,8 @@ std::optional<OutputChannel> attributed_channel(bool was_reasoning, bool was_too
     }
     // Raw publication does not interpret tool envelopes.
     if (raw || (!was_tool && !in_tool_region(after, tool_output_enabled) &&
-                !(tool_output_enabled && bytes.find(kToolOpen) != std::string_view::npos) &&
+                !(tool_output_enabled && after.textual_tool_frames &&
+                  bytes.find(kToolOpen) != std::string_view::npos) &&
                 !(was_stripping && after.strip_content_leading))) {
         return OutputChannel::Content;
     }
@@ -664,7 +671,8 @@ bool model_stop_allowed(const DecoderState& state, bool raw, bool tool_output_en
     if (raw) { return true; }
     if (state.in_reasoning) { return false; }
     if (state.require_initial_content && !state.has_non_whitespace_content) { return false; }
-    return !in_tool_region(state, tool_output_enabled);
+    // A Mistral call's arguments end at EOS; its grammar decides when EOS is eligible.
+    return !in_tool_region(state, tool_output_enabled) || !state.textual_tool_frames;
 }
 
 struct StopMatch {
@@ -808,6 +816,8 @@ void feed_decoded_text(DecoderState& state, std::string_view text, const StopPol
 void feed_token_bytes(DecoderState& state, std::string_view bytes, const StopPolicy& policy,
                       PublishedOutput& emitted, std::uint32_t committed_tokens,
                       StopMatch* best_match, bool tool_output_enabled) {
+    // ToolPublication decodes a Mistral call from its tokens.
+    if (state.in_tool_call && !state.textual_tool_frames) { return; }
     state.utf8_pending.append(bytes);
     const std::string text = consume_generated_utf8(state.utf8_pending);
     if (text.empty()) { return; }
@@ -854,6 +864,22 @@ void feed_reasoning_frame(DecoderState& state, bool opening, const StopPolicy& p
         flush_reasoning_fragments(state, policy, output, count, match, tool_output_enabled);
         leave_reasoning(state, output);
     }
+}
+
+// A Mistral `[TOOL_CALLS]` ends reasoning or content, as the reference parser's state machine
+// does, and opens a call that lasts to the end of the turn. A call is an answer, so EOS may
+// follow it.
+void feed_call_frame(DecoderState& state, const StopPolicy& policy, PublishedOutput& output,
+                     std::uint32_t count, StopMatch* match, bool tool_output_enabled) {
+    if (state.in_reasoning) {
+        flush_reasoning_fragments(state, policy, output, count, match, tool_output_enabled);
+        leave_reasoning(state, output);
+    } else {
+        flush_content_fragment(state, policy, output, count, match, tool_output_enabled);
+        close_channel(state, OutputChannel::Content, output);
+    }
+    state.in_tool_call               = true;
+    state.has_non_whitespace_content = true;
 }
 
 void charge_reasoning_token(DecoderState& state, std::string_view bytes, bool canonical_close,
@@ -943,9 +969,11 @@ public:
               fi::TokenizerOptions{.literal_spans = chat_template.literal_span_tokenization()})),
           reasoning_end_token(special_token(*tokenizer, kMistralThinkClose)),
           reasoning_open_token(special_token(*tokenizer, kMistralThinkOpen)),
-          token_grammar(tokenizer, fi::ReasoningTokens{.open  = reasoning_open_token,
-                                                       .close = reasoning_end_token}),
-          vision_enabled(false) {
+          id_framing(fi::IdFraming{.reasoning_open  = reasoning_open_token,
+                                   .reasoning_close = reasoning_end_token,
+                                   .tool_calls      = special_token(*tokenizer, kMistralToolCalls),
+                                   .arguments = special_token(*tokenizer, kMistralArguments)}),
+          token_grammar(tokenizer, *id_framing), vision_enabled(false) {
         record_default_stops();
     }
 
@@ -965,15 +993,11 @@ public:
         return reasoning_open_token < 0 && options.add_generation_prompt && options.enable_thinking;
     }
 
-    // The prepared prompt's token grammar. The Mistral format declares no tools, and its output
-    // constraint is a JSON response after an optional reasoning block.
+    // The prepared prompt's token grammar. The Mistral format's output constraint is a JSON
+    // response, and both it and tool calls follow an optional reasoning block.
     [[nodiscard]] std::shared_ptr<const TokenGrammarData>
     compile_grammar(const PromptOptions& options) const {
-        if (reasoning_open_token >= 0) {
-            if (!options.tool_jsons.empty()) {
-                throw RequestError(RequestErrorKind::InvalidToolSchema,
-                                   "the Mistral v15 prompt format does not support tools");
-            }
+        if (id_framing) {
             if (options.output_constraint &&
                 (!options.add_generation_prompt ||
                  options.output_constraint->kind == OutputConstraintKind::Grammar)) {
@@ -981,7 +1005,9 @@ public:
                                    "the Mistral v15 output constraint requires a JSON format "
                                    "and a generation prompt");
             }
-            return token_grammar.compile({}, false, options.output_constraint);
+            return options.add_generation_prompt
+                       ? token_grammar.compile(options.tool_jsons, false, options.output_constraint)
+                       : nullptr;
         }
         if (options.output_constraint && !options.add_generation_prompt) {
             throw RequestError(RequestErrorKind::InvalidOutputConstraint,
@@ -1017,7 +1043,9 @@ public:
     // The Mistral `[THINK]` token that opens reasoning from content; -1 for Qwen, whose prompt
     // opens reasoning.
     TokenId reasoning_open_token = -1;
-    // Declared after the reasoning tokens, which the Mistral grammar compiler is built from.
+    // Mistral's framing tokens; Qwen frames reasoning and calls by text.
+    std::optional<fi::IdFraming> id_framing;
+    // Declared after the framing tokens, which the Mistral grammar compiler is built from.
     mutable fi::TokenGrammarCompiler token_grammar;
     fi::ProcessorOptions processor;
     StopPolicy defaults;
@@ -1026,10 +1054,21 @@ public:
 
 class OutputSession::Impl {
 public:
+    // How an ID-framed round ends the call in progress: it continues into the next round, EOS
+    // completes it, or any other terminal reason interrupts it, and an interrupted call is never
+    // published.
+    enum class IdCallEnd : std::uint8_t { Continue, ModelStop, Interrupted };
+
     struct ToolPublication {
+        enum class IdCallPart : std::uint8_t { None, Name, Arguments };
+
         std::string pending;
         std::vector<ToolCall> calls;
         bool selected_tool = false;
+        // The Mistral call in progress: its name bytes, then its argument bytes.
+        IdCallPart id_part = IdCallPart::None;
+        std::string id_name;
+        std::string id_arguments;
         // Every `</tool_call>` that ends before this offset of the pending call was rejected by
         // decode_call. Its result depends only on the call text up to that close, which is final,
         // so each candidate close is decoded once rather than again on every publication.
@@ -1108,11 +1147,49 @@ public:
             }
             output = std::move(visible);
         }
+
+        // Mistral calls, from the round's tokens (a stop token excluded): `[TOOL_CALLS]` opens
+        // a call, `[ARGS]` ends its name, and the next `[TOOL_CALLS]` or EOS ends its arguments.
+        // The decoder publishes content around them; call bytes never reach it.
+        void feed_id_frames(std::span<const TokenId> tokens, const fi::IdFraming& framing,
+                            const fi::Tokenizer& tokenizer, const TokenGrammarData& grammar,
+                            IdCallEnd end) {
+            for (const TokenId token : tokens) {
+                if (token == framing.tool_calls) {
+                    finish_id_call(grammar);
+                    id_part       = IdCallPart::Name;
+                    selected_tool = true;
+                } else if (token == framing.arguments && id_part == IdCallPart::Name) {
+                    id_part = IdCallPart::Arguments;
+                } else if (id_part == IdCallPart::Name) {
+                    id_name += tokenizer.decode_token_bytes(token);
+                } else if (id_part == IdCallPart::Arguments) {
+                    id_arguments += tokenizer.decode_token_bytes(token);
+                }
+            }
+            if (end == IdCallEnd::ModelStop) { finish_id_call(grammar); }
+            if (end == IdCallEnd::Interrupted) { reset_id_call(); }
+        }
+
+        void finish_id_call(const TokenGrammarData& grammar) {
+            if (id_part == IdCallPart::Arguments) {
+                if (auto call = grammar.decode_id_call(id_name, id_arguments)) {
+                    calls.push_back(std::move(*call));
+                }
+            }
+            reset_id_call();
+        }
+
+        void reset_id_call() noexcept {
+            id_part = IdCallPart::None;
+            id_name.clear();
+            id_arguments.clear();
+        }
     };
 
     Impl(std::shared_ptr<const fi::Tokenizer> tokenizer_, StopPolicy policy_, OutputOptions output,
          bool starts_in_reasoning, bool tool_output_enabled_, TokenId reasoning_end_token_,
-         TokenId reasoning_open_token_, std::span<const TokenId> model_stop_tokens_,
+         std::optional<fi::IdFraming> id_framing_, std::span<const TokenId> model_stop_tokens_,
          std::shared_ptr<const TokenGrammarData> grammar,
          std::shared_ptr<const GenerationRecoveryContext> recovery, bool generation_recovery)
         : tokenizer(std::move(tokenizer_)), policy(std::move(policy_)),
@@ -1120,8 +1197,10 @@ public:
           preserve_special(output.raw || output.preserve_special_tokens),
           preserve_model_stops(output.raw || output.preserve_special_tokens), raw(output.raw),
           tool_output_enabled(tool_output_enabled_), reasoning_end_token(reasoning_end_token_),
-          reasoning_open_token(reasoning_open_token_) {
-        state.textual_reasoning_close       = reasoning_open_token < 0;
+          reasoning_open_token(id_framing_ ? id_framing_->reasoning_open : -1),
+          id_framing(id_framing_) {
+        state.textual_reasoning_close       = !id_framing;
+        state.textual_tool_frames           = !id_framing;
         state.reasoning_limit.budget_tokens = output.thinking_token_budget.value_or(0);
         state.in_reasoning                  = starts_in_reasoning && !output.raw;
         state.require_initial_content = !output.raw && (state.in_reasoning || tool_output_enabled);
@@ -1130,6 +1209,8 @@ public:
         replay.enabled = generation_recovery && state.in_reasoning && !state.constrained_content;
         if (state.constrained_content) { state.require_initial_content = false; }
         preserve_special = preserve_special || state.constrained_content;
+        id_tool_calls =
+            id_framing && grammar_data && !grammar_data->definitions.empty() && !output.raw;
         recovery_context = std::move(recovery);
         if (grammar_data) {
             std::vector<TokenId> ignored;
@@ -1154,7 +1235,18 @@ public:
     TokenId reasoning_end_token = -1;
     // See Frontend::Impl::reasoning_open_token. With it, both reasoning framing tokens act by ID
     // and publish no text.
-    TokenId reasoning_open_token               = -1;
+    TokenId reasoning_open_token = -1;
+    // See Frontend::Impl::id_framing.
+    std::optional<fi::IdFraming> id_framing;
+    // Mistral `[TOOL_CALLS]`/`[ARGS]` frame calls only for declared tools; otherwise they are
+    // ordinary special tokens and no output becomes a call.
+    bool id_tool_calls = false;
+
+    [[nodiscard]] bool is_call_frame(TokenId token) const noexcept {
+        return id_tool_calls && id_framing &&
+               (token == id_framing->tool_calls || token == id_framing->arguments);
+    }
+
     runtime::ReasoningLimitAction limit_action = runtime::ReasoningLimitAction::Close;
     DecoderState state;
     DecoderState preview_state;
@@ -1295,7 +1387,22 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
                     ? std::span<const std::uint8_t>(impl_->preview_reasoning_closes)
                     : std::span<const std::uint8_t>{});
         }
-        if (impl_->grammar_data && !impl_->grammar_data->definitions.empty() && !impl_->raw) {
+        if (impl_->id_tool_calls) {
+            // A stop token's bytes belong to no call; only EOS completes the call in progress.
+            const auto accepted = tokens.first(count);
+            const bool stopped  = reason == FinishReason::StopToken && !accepted.empty();
+            const bool eos =
+                stopped && std::ranges::find(impl_->model_stop_tokens, accepted.back()) !=
+                               impl_->model_stop_tokens.end();
+            impl_->preview_tools = impl_->tools;
+            impl_->preview_tools.feed_id_frames(
+                stopped ? accepted.first(count - 1) : accepted, *impl_->id_framing,
+                *impl_->tokenizer, *impl_->grammar_data,
+                eos                            ? Impl::IdCallEnd::ModelStop
+                : reason == FinishReason::None ? Impl::IdCallEnd::Continue
+                                               : Impl::IdCallEnd::Interrupted);
+        } else if (impl_->grammar_data && !impl_->grammar_data->definitions.empty() &&
+                   !impl_->raw) {
             impl_->preview_tools = impl_->tools;
             impl_->preview_tools.filter(impl_->preview_output, *impl_->grammar_data,
                                         reason != FinishReason::None);
@@ -1377,11 +1484,13 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
         const bool id_framing =
             impl_->reasoning_open_token >= 0 && !impl_->raw &&
             (token == impl_->reasoning_open_token || token == impl_->reasoning_end_token);
+        const bool call_framing = impl_->is_call_frame(token);
         const std::string_view bytes =
-            id_framing ? std::string_view{}
-                       : impl_->tokenizer->decode_token_bytes(
-                             token, !impl_->preserve_special ||
-                                        (model_stop && !impl_->preserve_model_stops));
+            id_framing || call_framing
+                ? std::string_view{}
+                : impl_->tokenizer->decode_token_bytes(
+                      token,
+                      !impl_->preserve_special || (model_stop && !impl_->preserve_model_stops));
         const bool was_reasoning      = impl_->preview_state.in_reasoning;
         const bool was_end_suppressed = suppress_reasoning_end(impl_->preview_state, impl_->raw,
                                                                impl_->grammar_data != nullptr);
@@ -1406,6 +1515,11 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
             feed_reasoning_frame(impl_->preview_state, token == impl_->reasoning_open_token,
                                  impl_->policy, impl_->preview_output, count, &match,
                                  impl_->tool_output_enabled);
+        } else if (call_framing) {
+            if (token == impl_->id_framing->tool_calls) {
+                feed_call_frame(impl_->preview_state, impl_->policy, impl_->preview_output, count,
+                                &match, impl_->tool_output_enabled);
+            }
         } else {
             feed_token_bytes(impl_->preview_state, bytes, impl_->policy, impl_->preview_output,
                              count, &match, impl_->tool_output_enabled);
@@ -1531,7 +1645,11 @@ runtime::OutputDecision OutputSession::preview_terminal(FinishReason reason) {
     terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, 0,
                 impl_->tool_output_enabled);
     if (impl_->token_grammar) { impl_->token_grammar->preview({}); }
-    if (impl_->grammar_data && !impl_->grammar_data->definitions.empty() && !impl_->raw) {
+    if (impl_->id_tool_calls) {
+        impl_->preview_tools = impl_->tools;
+        impl_->preview_tools.feed_id_frames({}, *impl_->id_framing, *impl_->tokenizer,
+                                            *impl_->grammar_data, Impl::IdCallEnd::Interrupted);
+    } else if (impl_->grammar_data && !impl_->grammar_data->definitions.empty() && !impl_->raw) {
         impl_->preview_tools = impl_->tools;
         impl_->preview_tools.filter(impl_->preview_output, *impl_->grammar_data, true);
     }
@@ -1810,11 +1928,13 @@ void OutputSession::fill_token_masks(std::span<const TokenId> tokens,
                 const bool id_framing =
                     impl_->reasoning_open_token >= 0 && !impl_->raw &&
                     (token == impl_->reasoning_open_token || token == impl_->reasoning_end_token);
+                const bool call_framing = impl_->is_call_frame(token);
                 const std::string_view bytes =
-                    id_framing ? std::string_view{}
-                               : impl_->tokenizer->decode_token_bytes(
-                                     token, !impl_->preserve_special ||
-                                                (model_stop && !impl_->preserve_model_stops));
+                    id_framing || call_framing
+                        ? std::string_view{}
+                        : impl_->tokenizer->decode_token_bytes(
+                              token, !impl_->preserve_special ||
+                                         (model_stop && !impl_->preserve_model_stops));
                 const bool was_reasoning = decoder.in_reasoning;
                 const bool was_tool      = in_tool_region(decoder, impl_->tool_output_enabled);
                 const bool was_stripping = decoder.strip_content_leading;
@@ -1829,6 +1949,11 @@ void OutputSession::fill_token_masks(std::span<const TokenId> tokens,
                 if (id_framing) {
                     feed_reasoning_frame(decoder, token == impl_->reasoning_open_token, no_stops,
                                          ignored, 1, nullptr, impl_->tool_output_enabled);
+                } else if (call_framing) {
+                    if (token == impl_->id_framing->tool_calls) {
+                        feed_call_frame(decoder, no_stops, ignored, 1, nullptr,
+                                        impl_->tool_output_enabled);
+                    }
                 } else {
                     feed_token_bytes(decoder, bytes, no_stops, ignored, 1, nullptr,
                                      impl_->tool_output_enabled);
@@ -2228,7 +2353,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
     if (output.raw) { policy.publish_stop_token = true; }
     auto session                = OutputSession(std::make_unique<OutputSession::Impl>(
         impl_->tokenizer, std::move(policy), output, prompt.data_->starts_in_reasoning,
-        prompt.data_->tool_output_enabled, impl_->reasoning_end_token, impl_->reasoning_open_token,
+        prompt.data_->tool_output_enabled, impl_->reasoning_end_token, impl_->id_framing,
         impl_->defaults.token_ids, prompt.data_->token_grammar, prompt.data_->generation_recovery,
         generation_recovery));
     session.impl_->limit_action = action;

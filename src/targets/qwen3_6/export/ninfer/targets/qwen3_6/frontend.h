@@ -206,8 +206,9 @@ private:
 };
 
 [[nodiscard]] Frontend make_frontend(const FrontendResources& resources, bool vision_enabled);
-// The Mistral v15 dialect: Tekken tokenizer, v15 instruct format and `[THINK]` reasoning framing.
-// Text only; it declares no tools, takes no output constraint and has no generation recovery.
+// The Mistral v15 dialect: Tekken tokenizer, v15 instruct format, and `[THINK]` reasoning and
+// `[TOOL_CALLS]`/`[ARGS]` call framing by token ID. Text only; its output constraints are JSON
+// responses, and it has no generation recovery.
 [[nodiscard]] Frontend make_frontend(const MistralFrontendResources& resources);
 
 // Diagnostic only for requests without declared tools. Recognizes complete

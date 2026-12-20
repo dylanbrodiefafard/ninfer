@@ -7,7 +7,8 @@
 //                 anchors restored from the RAM tier;
 //   --disk-tiers  the same restored from the SSD tier;
 //   --live-tiers  live RAM suspension of a sampled request resumed on another lane;
-//   --masked-mtp  capped greedy generation with K0, fixed K1 and fixed K3.
+//   --masked-mtp  capped greedy generation with K0, fixed K1 and fixed K3;
+//   --tool-calls  a greedy tool call with K0 and fixed K3, then the answer to its result.
 // A second argument, --mtp, runs the mode with the MTP drafter (adaptive K0-3, the CLI default;
 // the engine and live-tier modes draft a fixed K3, since they compare seeded sampled runs).
 // Each Engine places about 23 GiB of routed experts in VRAM and pins kExpertRamBytes of host
@@ -21,6 +22,7 @@
 #include "targets/startup_options.h"
 #include <ninfer/targets/mistral5_nano/package.h>
 #include <ninfer/targets/qwen3_6/prepared_prompt.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
@@ -569,6 +571,67 @@ void masked_mtp_suite(const std::filesystem::path& artifact) {
     }
 }
 
+void tool_call_suite(const std::filesystem::path& artifact) {
+    ninfer::PromptInput prompt;
+    prompt.messages.push_back({
+        .role  = ninfer::ChatRole::User,
+        .parts = {{.text = "What is the weather in Paris right now? Use the weather tool."}},
+    });
+    prompt.options.reasoning_effort = ninfer::ReasoningEffort::Low;
+    prompt.options.tool_jsons       = {
+        R"({"type":"function","function":{"name":"get_weather","description":"Current weather for a city","strict":true,"parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}}})",
+        R"({"type":"function","function":{"name":"get_time","description":"Current time in a time zone","parameters":{"type":"object","properties":{"zone":{"type":"string"}}}}})",
+    };
+    auto request                        = greedy(512);
+    request.stop.include_model_defaults = true;
+
+    Tokens baseline;
+    ninfer::ToolCall call;
+    for (const std::uint32_t k : {0U, 3U}) {
+        auto options = engine_options(artifact, 1, 4096, 4096);
+        options.expert_ram_capacity_bytes.reset();
+        if (k != 0) {
+            options.speculative.backend        = ninfer::SpeculativeBackend::Mtp;
+            options.speculative.draft_tokens   = k;
+            options.speculative.adaptive_draft = false;
+        }
+        ninfer::Engine engine(options);
+        const auto result = engine.generate(engine.prepare(prompt), request);
+        require(
+            result.finish_reason == ninfer::FinishReason::StopToken &&
+                result.tool_calls.size() == 1 && result.tool_calls[0].name == "get_weather" &&
+                nlohmann::json::parse(result.tool_calls[0].arguments_json).at("city").is_string(),
+            "the model must call get_weather with a city and stop");
+        if (k == 0) {
+            baseline = result.generated_token_ids;
+            call     = result.tool_calls[0];
+
+            // The call and its result in history: the next turn answers in text.
+            ninfer::PromptInput follow_up = prompt;
+            call.id                       = "call0";
+            follow_up.messages.push_back({.role              = ninfer::ChatRole::Assistant,
+                                          .reasoning_content = result.reasoning,
+                                          .tool_calls        = {call}});
+            follow_up.messages.push_back({.role         = ninfer::ChatRole::Tool,
+                                          .parts        = {{.text = R"({"celsius": 18})"}},
+                                          .tool_call_id = "call0"});
+            const auto answer = engine.generate(engine.prepare(follow_up), request);
+            require(answer.finish_reason == ninfer::FinishReason::StopToken &&
+                        answer.tool_calls.empty() && answer.content.find("18") != std::string::npos,
+                    "the answer to a tool result must use it in text");
+            std::cout << "call " << call.name << call.arguments_json
+                      << "; answer: " << answer.content << '\n';
+        } else {
+            require_equal(result.generated_token_ids, baseline, "greedy tool call with MTP");
+            require(result.speculative.drafted_tokens > 0 && result.speculative.accepted_tokens > 0,
+                    "a greedy tool call with MTP must draft and accept tokens");
+        }
+        std::cout << "K" << k << ": " << result.generated_token_ids.size() << " generated, "
+                  << result.speculative.drafted_tokens << " drafted, "
+                  << result.speculative.accepted_tokens << " accepted\n";
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -578,9 +641,9 @@ int main(int argc, char** argv) {
         return 77;
     }
     if (argc < 2 || argc > 3 || (argc == 3 && std::string_view(argv[2]) != "--mtp")) {
-        std::cerr
-            << "usage: " << argv[0]
-            << " --engine|--retained|--ram-tiers|--disk-tiers|--live-tiers|--masked-mtp [--mtp]\n";
+        std::cerr << "usage: " << argv[0]
+                  << " --engine|--retained|--ram-tiers|--disk-tiers|--live-tiers|--masked-mtp|"
+                     "--tool-calls [--mtp]\n";
         return 2;
     }
     g_mtp = argc == 3;
@@ -597,6 +660,8 @@ int main(int argc, char** argv) {
             live_tier_suite(artifact);
         } else if (mode == "--masked-mtp" && !g_mtp) {
             masked_mtp_suite(artifact);
+        } else if (mode == "--tool-calls" && !g_mtp) {
+            tool_call_suite(artifact);
         } else {
             std::cerr << "unknown mode " << mode << '\n';
             return 2;
