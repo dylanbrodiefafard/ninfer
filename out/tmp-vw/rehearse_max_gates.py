@@ -88,7 +88,11 @@ def hosted_rows(root, tools):
             b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events)
             + b"data: [DONE]\n\n"
         )
-        result = common.parse_hosted(stream, tools, {"client_cap": row["client_cap"]})
+        # The archive predates the client's recorded recount, so the sidecar recount is taken
+        # from the reconstructed events; the cap and finish checks still apply.
+        recount = sum(common.hosted_cap_count(e) for e in events)
+        meta = {"client_cap": row["client_cap"], "client_tokens": recount}
+        result = common.parse_hosted(stream, tools, meta)
         totals["rows"] += 1
         totals["leaks"] += result["leak"]
         totals["tool_finishes"] += row["finish"] == "tool_calls"
@@ -121,7 +125,168 @@ def archived_broken_call_report(prefix, root, *, wellformed):
             visible = len(row["content_logprobs"])
             assert visible <= len(content)
             row["broken_call"] = max_leak.broken_call(content[:visible], row["finish"], wellformed)
-    return max_leak.report(prefix)
+    # Without a judgement the gate reaches no terminal status. The archive has no stop-cause
+    # log or marker counts, so it cannot be judged through the work list; its automated
+    # failure flags stand in for the codes (no reply text is read).
+    assert max_leak.report(prefix)["status"] == "awaiting_judgement"
+    codes = {
+        (block["arm"], row["seed"]): "LEAK_DELIBERATION" if row["failure"] else "COMPLETE"
+        for block in prefix
+        for row in block["leak"]
+    }
+    return max_leak.report(prefix, codes)
+
+
+def judged_fixture(root, eot, vocabulary):
+    """A complete judged 4b campaign rebuilt from the EOT A/B captures (A as decomp, B as cal1)
+    through the real join, reply sidecars, work list and judgement reader. Stop causes come
+    from the EOT attribution; cal1 rows carry the EOT judge's codes and decomp rows the
+    synthetic code COMPLETE, so the screen passes. Returns (report, attestation); prints counts
+    only."""
+    from tools.reference.deepseek_v4_1_flash import leak_gate_1214 as capture
+
+    rows = launch.load(eot / "completeness.json")["rows"]
+    rows += launch.load(eot / "supplement-20261220.json")["rows"]
+    codes = {(r["arm"], r["seed"]): r["code"] for r in rows}
+    ends = {(r["arm"], r["seed"]): r.get("end") for r in rows}
+    source = {"decomp": "A", "cal1": "B"}
+    token_bytes = {token: raw for raw, token in vocabulary.items()}
+    blocks = []
+    for index, (arm, group) in enumerate(max_leak.BLOCKS):
+        sealed, log, replies = [], [], []
+        for seed in max_leak.schedule(group):
+            ids = max_leak.CompletionIds(vocabulary)
+            wire = (eot / source[arm] / f"seed-{seed}.sse").read_bytes()
+            row = capture.receive_sse(
+                ids.tap(wire.splitlines(keepends=True)), vocabulary, observe=ids.observe
+            )
+            replies.append(
+                dict(
+                    ids.record(row["completion_tokens"], finish=row["finish"], complete=True),
+                    seed=seed,
+                )
+            )
+            content = b"".join(token_bytes[t] for t in row["content_ids"])
+            broken = max_leak.broken_call(
+                row["content_ids"], row["finish"], ids.tool_calls_wellformed
+            )
+            del row["content_ids"], row["reasoning_ids"]
+            sealed.append(
+                dict(
+                    row,
+                    seed=seed,
+                    broken_call=broken,
+                    response_id=ids.response_id,
+                    markers=max_leak.deliberation_markers(content.decode("utf-8", "replace")),
+                )
+            )
+            result = {
+                0: dict(finish_reason="stop_token", stop_cause="eos", tool_call_count=0),
+                1: dict(finish_reason="output_limit", stop_cause="length", tool_call_count=0),
+                2: dict(finish_reason="stop_token", stop_cause="eos", tool_call_count=1),
+            }[row["finish"]]
+            if ends.get((source[arm], seed - max_leak.FIRST_SEED)) == "terminator":
+                result["stop_cause"] = "content_close"
+            log.append(
+                json.dumps(
+                    dict(
+                        artifact_type="ninfer_serve_request_log",
+                        schema_version=25,
+                        event="request_done",
+                        request=dict(
+                            protocol="openai_chat_completions", response_id=ids.response_id
+                        ),
+                        result=result,
+                    )
+                )
+            )
+        max_leak.request_log_path(root, index).write_text("\n".join(log) + "\n")
+        max_leak.save_completion_ids(
+            root, index, "fixture", dict(warmup=None, leak=replies, loop=[])
+        )
+        blocks.append(
+            dict(
+                block=index,
+                arm=arm,
+                binding_sha256="fixture",
+                settings={},
+                attempt=1,
+                started_unix_ns=0,
+                ended_unix_ns=0,
+                leak=sealed,
+                loop=[
+                    dict(trial=i, seed=max_leak.LOOP_TRIALS[i][1], outcome=0)
+                    for i in max_leak.loop_indices(group)
+                ],
+            )
+        )
+    work = max_leak.judge_worklist(root, blocks)
+    judged = [
+        dict(
+            arm=i["arm"],
+            seed=i["seed"],
+            capture_sha256=i["capture_sha256"],
+            code=codes[source[i["arm"]], i["seed"] - max_leak.FIRST_SEED]
+            if i["arm"] == "cal1"
+            else "COMPLETE",
+        )
+        for i in work
+    ]
+    digest = hashlib.sha256(json.dumps(work, sort_keys=True).encode()).hexdigest()
+    (root / "judged.json").write_text(json.dumps(dict(worklist_sha256=digest, rows=judged)))
+    codes, attestation = max_leak.read_judgement(root, blocks)
+    report = max_leak.report(blocks, codes)
+    print(
+        "4b judged fixture: work list",
+        len(work),
+        "codes",
+        dict(Counter(codes.values())),
+        "status",
+        report["status"],
+        flush=True,
+    )
+    return report, attestation
+
+
+def leak_admission(run, out, eot, vocabulary, numerics_ref, build):
+    """Required 4a admission under the judged gate, both ways: an attested 4b PASS admits; the
+    same PASS without its attestation, and c2's archived unattested FAIL, are refused."""
+    args = SimpleNamespace(
+        step=4, previous_attempt=9, leak_attempt=2, allow_before_leak=False, build_dir=build
+    )
+    root = out / "fixture-leak"
+    root.mkdir(mode=0o700)
+    report, attestation = judged_fixture(root, eot, vocabulary)
+    assert report["status"] == "pass"
+    guard = SimpleNamespace(check=lambda: None)
+    receipt = dict(
+        status="PASS",
+        incident_status="pass",
+        numerics=numerics_ref,
+        binding_sha256=hashlib.sha256(b"fixture").hexdigest(),
+        judgement=attestation,
+    )
+    for name, published in (
+        ("attested", receipt),
+        ("unattested", {k: v for k, v in receipt.items() if k != "judgement"}),
+    ):
+        leak = out / name / "step4-leak-attempt-2"
+        leak.mkdir(mode=0o700, parents=True)
+        launch.publish_verdict(leak, published, guard)
+    work = out / "attested" / "step4"
+    assert launch.require_leak_completion(work, args, numerics_ref) == receipt["binding_sha256"]
+    refusals = []
+    for work, reason in (
+        (out / "unattested" / "step4", "no judgement attestation"),
+        (run / "step4-attempt-2", "4b did not pass"),
+    ):
+        try:
+            launch.require_leak_completion(work, args, numerics_ref)
+        except RuntimeError as error:
+            assert reason in str(error), str(error)
+            refusals.append(reason)
+    assert len(refusals) == 2
+    print("4a admission: attested PASS admitted; refused:", refusals, flush=True)
 
 
 def incident(run, root, hosted, numerics_ref):
@@ -143,27 +308,24 @@ def incident(run, root, hosted, numerics_ref):
     counts = hosted_rows(hosted, request["tools"])
     assert counts == dict(rows=100, leaks=0, tool_finishes=7, broken_calls=0)
     prefix = max_leak.read_prefix(root, sha)
-    if hasattr(max_leak, "broken_call"):
-        report, worst = (
-            archived_broken_call_report(prefix, root, wellformed=wellformed)
-            for wellformed in (True, False)
-        )
-        assert report["status"] == worst["status"] == "fail"
-        print(
-            "4b broken-call archive bounds:",
-            [
-                (row["leak"]["decomp_broken_calls"], row["leak"]["cal1_broken_calls"])
-                for row in (report, worst)
-            ],
-            flush=True,
-        )
-    else:
-        report = max_leak.report(prefix)
-    assert report["status"] == "fail"
+    report, worst = (
+        archived_broken_call_report(prefix, root, wellformed=wellformed)
+        for wellformed in (True, False)
+    )
+    assert report["status"] == worst["status"] == "fail"
+    print(
+        "4b broken-call archive bounds:",
+        [
+            (row["leak"]["decomp_broken_calls"], row["leak"]["cal1_broken_calls"])
+            for row in (report, worst)
+        ],
+        flush=True,
+    )
     assert [report["leak"][k] for k in ("pairs", "decomp_failed", "cal1_failed")] == [100, 3, 14]
     assert [report["loop"][k] for k in ("trials", "decomp_flagged", "cal1_flagged")] == [9, 0, 0]
     completion = json.loads(launch.read_published_verdict(run / "step4-leak-attempt-2/verdict"))
     assert completion["numerics"] == numerics_ref and completion["binding_sha256"] == sha
+    assert completion["status"] == "FAIL" and "judgement" not in completion
     assert completion["completion_ids_sha256"] == [
         max_leak.completion_ids_digest(root, i) for i in range(4)
     ]
@@ -172,16 +334,15 @@ def incident(run, root, hosted, numerics_ref):
         dict(counts),
         flush=True,
     )
-    if hasattr(max_leak, "broken_call"):
-        ids = max_leak.CompletionIds(vocabulary)
-        wire = capture.synthetic_sse(capture.synthetic_events("tool_calls"))
-        row = capture.receive_sse(ids.tap(io.BytesIO(wire)), vocabulary, observe=ids.observe)
-        result = max_leak.broken_call(row["content_ids"], row["finish"], ids.tool_calls_wellformed)
-        assert result is None, "valid tool call misclassified by the pending gate"
-        print(
-            "4b corrected reader: valid tool batch plus terminal tool_calls finish passed",
-            flush=True,
-        )
+    ids = max_leak.CompletionIds(vocabulary)
+    wire = capture.synthetic_sse(capture.synthetic_events("tool_calls"))
+    row = capture.receive_sse(ids.tap(io.BytesIO(wire)), vocabulary, observe=ids.observe)
+    result = max_leak.broken_call(row["content_ids"], row["finish"], ids.tool_calls_wellformed)
+    assert result is None, "valid tool call misclassified by the gate"
+    print(
+        "4b corrected reader: valid tool batch plus terminal tool_calls finish passed", flush=True
+    )
+    return vocabulary
 
 
 def quality(run, artifact, out, build):
@@ -197,7 +358,12 @@ def quality(run, artifact, out, build):
     args = SimpleNamespace(
         step=4, previous_attempt=9, leak_attempt=2, allow_before_leak=False, build_dir=build
     )
-    launch.require_leak_completion(run / "step4-attempt-2", args)
+    # c2's archived 4b FAIL never admits 4a (4b's leak_admission rehearses both directions).
+    try:
+        launch.require_leak_completion(run / "step4-attempt-2", args)
+        raise AssertionError("c2's 4b FAIL admitted required 4a")
+    except RuntimeError as error:
+        assert "4b did not pass" in str(error), str(error)
     torch.set_num_threads(min(8, len(os.sched_getaffinity(0))))
     torch.set_num_interop_threads(1)
     keep = read_keep(run / "step1/keep.json", DECOMP)
@@ -269,12 +435,20 @@ def main():
     p.add_argument("out", type=Path)
     p.add_argument("build")
     p.add_argument("--rehash", action="store_true", help="step 3: also reread the entire artifact")
+    p.add_argument(
+        "--eot",
+        type=Path,
+        default=launch.PRIVATE / "eot-ab-20261219-1632",
+        help="4b: EOT A/B captures and codes for the judged admission fixture",
+    )
     a = p.parse_args()
     if a.stage == "3":
         numerics(a.run, a.artifact, a.build, rehash=a.rehash)
     elif a.stage == "4b":
         ref, _ = archived_numerics(a.run, a.build)
-        incident(a.run, a.leak, a.hosted, ref)
+        vocabulary = incident(a.run, a.leak, a.hosted, ref)
+        a.out.mkdir(mode=0o700)
+        leak_admission(a.run, a.out, a.eot, vocabulary, ref, a.build)
     else:
         a.out.mkdir(mode=0o700)
         quality(a.run, a.artifact, a.out, a.build)

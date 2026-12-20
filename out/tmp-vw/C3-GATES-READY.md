@@ -93,6 +93,32 @@ paths explicitly; run its 4b subcommand with the turn-control reference ahead of
   six failing layers (**14, 16, 17, 18, 19, 23**) from saved peaks; this did not rerun the model
   forward. The Work/Decomp KL input audit reproduced **1,469/0** excluded Opus targets.
 
+### Judged 4b gate (rehearsal against the judged-leak launcher)
+
+The judged gate publishes a 4b verdict only with complete capture and judgement coverage, and
+required 4a admits only a 4b PASS that attests its judgement (work-list and judged-file
+SHA-256). `rehearse_max_gates.py` rehearses that contract.
+
+- **4b (done, 2026-12-20):** Ran in the same c2 image, with no network or devices, eight CPUs and
+  `nice -n 19`. The unjudged archive report is `awaiting_judgement`. With the archive's
+  automated flags as codes, both broken-call bounds still give **FAIL**
+  (`{}`/`{}` and `malformed_call` **1**/**9**). The run reproduced **3/14** failures, the hosted
+  100/0/7/0 counts and the corrected-reader probe. A judged fixture rebuilt from the EOT A/B
+  captures used cal1 EOT codes and synthetic decomp `COMPLETE` codes, going through the real
+  join, reply sidecars and judgement reader. It covered **83** work-list rows with status
+  **pass**. Its attested PASS admitted 4a; the same PASS without the attestation and c2's
+  archived FAIL were both refused.
+  - Docker does not see the nested ZFS datasets through a `/ssdpool2nvme/local_llm` bind or the
+    private directory at its own path. Mount `ninfer-dylan`, `ninfer-sandbox`, `models` and
+    `~/.local` read-only at their own paths. Mount the calibration directory at
+    `/h/ai/deepseek-1214-calib` with `HOME=/h`, plus a writable output directory, and pass
+    `--eot` if the EOT captures move.
+- **4a (pending):** Not rerun under the judged gate. It changed only in asserting that c2's 4b
+  FAIL is refused, which the 4b fixture also checks; the IQ decode, BOS and KL steps are
+  unchanged. Run it when the GPU is idle between metric runs, or before candidate 3's step 3.
+  The measurement and attribution runs are queued until about 04:00. No disk-heavy CPU work
+  runs beside a weight-streaming GPU run.
+
 ## Launcher changes
 
 Committed as `6288c202c` on `deepseek-1214-max-c2`:
