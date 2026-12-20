@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -33,14 +34,36 @@ def require_code_keep(keep):
         raise ValueError("expected the measured v4 +1.5 GB code keep")
 
 
+def read_audit(root, path):
+    """Read a passing gate receipt once; return the SHA-256 of those bytes and their parse.
+
+    The digest that the sealed collection binds and the bindings validated here (including
+    the manifest's) therefore describe the same receipt bytes. The checks are the gate's
+    `read_receipt` checks, applied to that one buffer.
+    """
+    from tools.reference.deepseek_v4_1_flash import manifest_audit_1214 as gate
+
+    path = gate.private_path(root, path)
+    with path.open("rb") as stream:
+        if os.fstat(stream.fileno()).st_mode & 0o077:
+            raise ValueError("receipt is not private")
+        raw = stream.read()
+    receipt = json.loads(raw)
+    if (
+        receipt["version"] != gate.VERSION
+        or receipt["summary"]["passed"] != 1
+        or receipt["bindings"].get(str(Path(gate.__file__).resolve())) != gate.digest(gate.__file__)
+    ):
+        raise ValueError("not a passing receipt for this gate")
+    return hashlib.sha256(raw).hexdigest(), receipt
+
+
 def validated_inputs(root, audit_path, source, manifest, keep):
     from tools.reference.deepseek_v4_1_flash import manifest_audit_1214 as gate
 
     source = source.resolve(strict=True)
     manifest = gate.private_path(root, manifest)
-    audit_path = gate.private_path(root, audit_path)
-    audit_digest = gate.digest(audit_path)
-    audit = gate.read_receipt(root, audit_path)
+    audit_digest, audit = read_audit(root, audit_path)
     call = audit["invocation"]
     allocator = str(Path(gate.__file__).resolve().with_name("corpus_v4_1214.py"))
     if (
@@ -65,8 +88,6 @@ def validated_inputs(root, audit_path, source, manifest, keep):
     ):
         raise ValueError("stale or incomplete audit checkpoint bindings")
     gate.check_bound(audit["bindings"])
-    if gate.digest(audit_path) != audit_digest:
-        raise ValueError("calibration audit changed during validation")
     return {
         "recipe": RECIPE,
         "checkpoint": "1214",
