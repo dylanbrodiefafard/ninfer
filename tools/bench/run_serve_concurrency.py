@@ -41,6 +41,10 @@ SATURATION_SEEDS = (
     3141592653589793238,
     2718281828459045235,
     1618033988749894848,
+    1414213562373095048,
+    1732050807568877293,
+    2236067977499789696,
+    5772156649015328606,
 )
 CORPUS_ORDER_SEED = 20260811
 
@@ -535,6 +539,9 @@ def server_command(
             command.append("--lm-head-draft")
         if getattr(args, "adaptive_draft", False):
             command.append("--adaptive-draft")
+    else:
+        # An omitted --spec selects the artifact's default drafter, so ordinary decoding says so.
+        command.extend(["--spec", "none"])
     if point.sampling_mode == "p-less" and getattr(args, "p_less_temperature", None) is not None:
         command.extend(["--temperature", str(args.p_less_temperature)])
     if getattr(args, "p_less_draft_temperature", None) is not None:

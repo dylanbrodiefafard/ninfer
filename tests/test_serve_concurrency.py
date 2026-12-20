@@ -39,6 +39,10 @@ def test_nano_runs_mtp_with_fp8_kv_and_its_own_draft_head(tmp_path: Path) -> Non
     assert command[command.index("--draft-tokens") + 1] == "3"
     assert "--adaptive-draft" in command
     assert "--lm-head-draft" not in command
+    # The server's default drafter is MTP, so ordinary decoding disables it explicitly.
+    ordinary = bench.server_command(Path("ninfer-serve"), points[0], tmp_path / "log.jsonl", args)
+    assert ordinary[ordinary.index("--spec") + 1] == "none"
+    assert "--draft-tokens" not in ordinary and "--adaptive-draft" not in ordinary
 
 
 def test_modes_and_kv_storage_follow_the_target(tmp_path: Path) -> None:
