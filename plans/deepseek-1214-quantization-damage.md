@@ -481,6 +481,28 @@ multi-context harness and the attribution tooling.
   would otherwise idle, gate that batch early. Later finds become the next batch, gated again.
   Each batch is a swap of W0.
 
+**Decision-metric gap split (run b, 20 calibration contexts, held-out half, 2026-12-19 21:22).**
+- Metric: mean |log P(decision) − full|, by decision class. Net share = (|packed| − |arm|) /
+  (|packed| − |null|), with 90% bootstrap intervals over contexts.
+- **Codec error on kept experts carries about 87% of the gap; pruning carries about 13%.**
+  - DSML (n 522): prsrc (pruned, source precision) recovers 0.87 [0.74, 0.97] net. priq (c2's IQ
+    experts with source dense tensors) recovers −0.01.
+  - Think-close (n 42): prsrc recovers 0.89 [0.63, 1.19]. The null floor is 34% of packed, so this
+    decision is very perturbation-sensitive.
+  - EOS (n 22): uninformative; every forced end-of-turn has log P = 0 in every arm.
+- **Dense tensors and head are harmless.** The same-input shared expert error is 0.05. Head and
+  norm on full's hidden state: KL 0.0002, against 0.167 for the packed model. The same-input
+  routed error with IQ experts is 0.49–0.53 in every layer band.
+- Index top-k agreement falls to 0.83–0.86 in deep layers (null 0.89–0.92).
+- add3 (BOS super experts) recovers nothing measurable.
+- **Implications:**
+  - Adding pruned records can recover at most the pruning share.
+  - Precision of kept experts is the main lever: native promotions, per-layer codec raises
+    (expressible in the current format), and candidate 4's mixed per-record codecs.
+  - The B-head and B-special byte-trade arms are deprioritized; the head contributes about 0.
+- **Next:** layer-band arms (kept experts of one band at source precision) in run (a) locate the
+  codec damage by depth. Gradient attribution's IQ-restore unit scores rank individual records.
+
 **Sunday order:**
 1. W0 step 3 → 4b → 4a, with 4b's tool-call rule re-gated against the hosted full-model rate
    (needs user approval).
