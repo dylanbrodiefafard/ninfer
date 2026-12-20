@@ -34,6 +34,7 @@ public:
     // The split ring's views exist only with a split ring (std::logic_error otherwise).
     [[nodiscard]] ExpertMailboxView cuda_view(ExpertDecodeRing ring) const;
     [[nodiscard]] ExpertMailboxView hip_view(ExpertDecodeRing ring) const;
+    [[nodiscard]] ExpertPrefillView host_prefill_view() const noexcept;
     [[nodiscard]] ExpertPrefillView cuda_prefill_view() const noexcept;
     [[nodiscard]] ExpertPrefillView hip_prefill_view() const noexcept;
     [[nodiscard]] std::size_t bytes() const noexcept;

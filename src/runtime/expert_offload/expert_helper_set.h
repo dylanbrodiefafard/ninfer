@@ -248,8 +248,10 @@ public:
     // leaves the streams joined, so teardown need not retain the helper.
     enum class RoundFault : std::uint8_t { Start, Launch, Join, PrefillSubmit };
     void inject_round_fault(ExpertHelperRole role, RoundFault fault);
-    // Qualification only: fails before publishing a request for this role.
-    void check_prefill_submit_fault(ExpertHelperRole role);
+    // Qualification only. Install at an idle boundary, before the worker starts. The probe
+    // runs before publication, and may arm the existing one-shot submit fault on that worker.
+    void set_prefill_submit_probe(std::function<void(ExpertHelperRole, std::uint32_t)> probe);
+    void check_prefill_submit_fault(ExpertHelperRole role, std::uint32_t layer);
 
 private:
     struct Plan {
@@ -306,6 +308,7 @@ private:
     bool retain_ = false;
     // Pending qualification faults by role index (inject_round_fault).
     std::array<std::optional<RoundFault>, kMaxExpertHelpers> faults_{};
+    std::function<void(ExpertHelperRole, std::uint32_t)> prefill_submit_probe_;
     [[nodiscard]] bool join_checked(std::size_t role) noexcept;
 
     std::array<std::unique_ptr<ExpertHelper>, kMaxExpertHelpers> helpers_;

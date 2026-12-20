@@ -16,6 +16,7 @@
 #include <vector>
 
 namespace ninfer::runtime::expert_offload {
+struct PrefillDmaTrace;
 [[nodiscard]] std::string_view expert_helper_toolchain() noexcept;
 
 // One MoE layer's bank as ops::moe_helper_experts reads it: the layer's 512 table entries
@@ -90,7 +91,9 @@ public:
     // Imports and computes on the fixed stream; the response stream exports the BF16 return
     // and publishes its ticket after compute. Requests are launched in publication order, each
     // after its CUDA publication was enqueued; seal_prefill_round records response completion.
-    void launch_prefill(const ExpertPrefillShape& shape);
+    void launch_prefill(const ExpertPrefillShape& shape, std::uint64_t round = 0,
+                        std::vector<PrefillDmaTrace>* trace = nullptr);
+    [[nodiscard]] bool mixed_prefill(std::uint32_t layer) const;
     void seal_prefill_round();
     // Requested bytes of every device buffer and workspace this object allocated, prefill
     // included; runtime-internal allocations (graphs, queues, scratch, code objects) excluded.

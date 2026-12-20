@@ -498,7 +498,13 @@ void ExpertHelperSet::check_start_fault(std::size_t index) {
     if (take_fault(index, RoundFault::Start)) { throw injected_failure(index, RoundFault::Start); }
 }
 
-void ExpertHelperSet::check_prefill_submit_fault(ExpertHelperRole role) {
+void ExpertHelperSet::set_prefill_submit_probe(
+    std::function<void(ExpertHelperRole, std::uint32_t)> probe) {
+    prefill_submit_probe_ = std::move(probe);
+}
+
+void ExpertHelperSet::check_prefill_submit_fault(ExpertHelperRole role, std::uint32_t layer) {
+    if (prefill_submit_probe_) { prefill_submit_probe_(role, layer); }
     const auto index = static_cast<std::size_t>(role);
     if (take_fault(index, RoundFault::PrefillSubmit)) {
         throw injected_failure(index, RoundFault::PrefillSubmit);

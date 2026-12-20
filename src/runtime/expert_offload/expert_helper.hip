@@ -3,6 +3,7 @@
 #include "ninfer/ops/iq_clamped_experts_helper.h"
 #include "ninfer/ops/moe_helper_experts.h"
 #include "ops/r9700/iq_clamped_experts_mailbox.h"
+#include "runtime/expert_offload/expert_helper.h"
 #include "runtime/expert_offload/round_geometry.h"
 
 #include <hip/hip_runtime.h>
@@ -143,6 +144,8 @@ struct ExpertHelperExecution::Impl {
     HipBuffer prefill_x, prefill_scales, prefill_ids, prefill_weights;
     HipBuffer prefill_y, prefill_counts;
     std::array<HipEvent, kExpertPrefillRing> computed, exported;
+    // Qualification only: the wire ticket associated with each recorded export event.
+    std::array<std::optional<std::uint64_t>, kExpertPrefillRing> traced_export{};
     HipEvent completion;
     bool pending = false;
     // Keyed by (T, F): the round's columns and its first half's (0: unsplit).
@@ -587,7 +590,13 @@ void ExpertHelperExecution::launch(std::uint32_t tokens, std::uint32_t first_tok
     impl_->pending = true;
 }
 
-void ExpertHelperExecution::launch_prefill(const ExpertPrefillShape& shape) {
+bool ExpertHelperExecution::mixed_prefill(std::uint32_t layer) const {
+    const auto* banks = std::get_if<std::vector<IqHelperBank>>(&impl_->banks);
+    return banks != nullptr && banks->at(layer).prefill.row_codecs != nullptr;
+}
+
+void ExpertHelperExecution::launch_prefill(const ExpertPrefillShape& shape, std::uint64_t round,
+                                           std::vector<PrefillDmaTrace>* trace) {
     if (shape.layer >= impl_->geometry.layers) {
         throw std::invalid_argument("expert helper prefill layer");
     }
@@ -597,16 +606,32 @@ void ExpertHelperExecution::launch_prefill(const ExpertPrefillShape& shape) {
                          slot * std::size_t{impl_->prefill_capacity} * impl_->geometry.result_bytes;
     // Reuse only after the previous export finished reading this slot, including on cancel.
     // The first lap needs no wait: the preceding round already drained both streams.
-    if (shape.request >= kExpertPrefillRing) { impl_->exported[slot].wait(impl_->stream); }
+    const bool reuse = shape.request >= kExpertPrefillRing;
+    auto& exported   = impl_->exported[slot];
+    auto& computed   = impl_->computed[slot];
+    if (reuse) { exported.wait(impl_->stream); }
     expert_mailbox_hip_prefill_import(impl_->prefill, shape, impl_->prefill_x.data(),
                                       impl_->prefill_scales.data(), impl_->prefill_ids.data(),
                                       impl_->prefill_weights.data(), count, impl_->stream);
     impl_->enqueue_prefill_experts(shape.layer, shape.tokens, shape.form.scale_bytes != 0, count,
                                    result);
-    impl_->computed[slot].record(impl_->stream);
-    impl_->computed[slot].wait(impl_->response_stream);
+    computed.record(impl_->stream);
+    computed.wait(impl_->response_stream);
     expert_mailbox_hip_prefill_export(impl_->prefill, shape, result, count, impl_->response_stream);
-    impl_->exported[slot].record(impl_->response_stream);
+    exported.record(impl_->response_stream);
+    if (trace != nullptr) {
+        auto& exported_ticket = impl_->traced_export[slot];
+        trace->push_back({.round            = round,
+                          .shape            = shape,
+                          .slot             = slot,
+                          .waits_for_export = reuse ? exported_ticket : std::nullopt,
+                          .compute_stream   = impl_->stream.get(),
+                          .response_stream  = impl_->response_stream.get(),
+                          .computed_event   = &computed,
+                          .exported_event   = &exported,
+                          .mixed            = mixed_prefill(shape.layer)});
+        exported_ticket = expert_prefill_ticket(round, shape.request);
+    }
 }
 
 void ExpertHelperExecution::seal_prefill_round() {

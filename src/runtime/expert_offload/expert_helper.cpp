@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -270,7 +271,8 @@ struct ExpertHelper::Impl {
     double wall_clock_ticks_per_us = 0.0;
     std::unique_ptr<ExpertHelperExecution> execution;
     // Requests the active prefill round declared; its watchdog completes on the last of them.
-    std::uint32_t prefill_requests = 0;
+    std::uint32_t prefill_requests              = 0;
+    std::vector<PrefillDmaTrace>* prefill_trace = nullptr;
 
     // Position of each helper-owned record in the bank: its ordinal in layer-major order, its
     // byte offset and its upload parts; ordinal -1 for every record the helper does not own.
@@ -1525,7 +1527,41 @@ void ExpertHelper::submit_prefill(const ExpertPrefillShape& shape, const void* a
                                         scales, ids, weights, impl_->cuda_queue);
     // The helper's kernels may start waiting only for work already enqueued ahead of them on the
     // CUDA stream, so the round can never wait on a publication the host has yet to enqueue.
-    impl_->execution->launch_prefill(shape);
+    auto* const trace = impl_->prefill_trace;
+    const auto round  = trace == nullptr ? 0 : impl_->mailbox.host_prefill_view().control->sequence;
+    impl_->execution->launch_prefill(shape, round, trace);
+}
+
+void ExpertHelper::trace_prefill(std::vector<PrefillDmaTrace>& sink) noexcept {
+    impl_->prefill_trace = &sink;
+}
+
+bool ExpertHelper::mixed_prefill(std::uint32_t layer) const {
+    return impl_->execution->mixed_prefill(layer);
+}
+
+std::span<const std::int32_t> ExpertHelper::witness_prefill_work(const PrefillDmaTrace& packet) {
+    const auto view = impl_->mailbox.host_prefill_view();
+    if (packet.round != view.control->sequence || packet.shape.request >= impl_->prefill_requests ||
+        packet.slot != packet.shape.request % kExpertPrefillRing) {
+        throw std::logic_error("expert prefill witness is not in the active round");
+    }
+    impl_->device.bind();
+    impl_->prefill_response_stream.synchronize();
+    check_failure();
+    const auto& slot  = view.slots[packet.slot];
+    const auto ticket = expert_prefill_ticket(packet.round, packet.shape.request);
+    const auto work   = [&](ExpertWireHeader& header) {
+        return std::atomic_ref(header.sequence).load(std::memory_order_acquire) == ticket &&
+               header.status == ExpertWireStatus::Work && header.version == kExpertWireVersion &&
+               header.layer == packet.shape.layer && header.tokens == packet.shape.tokens &&
+               header.compact_tokens == packet.shape.tokens;
+    };
+    if (!work(*slot.request) || !work(*slot.response)) {
+        throw HipError("expert prefill witness did not publish the expected Work ticket");
+    }
+    return {static_cast<const std::int32_t*>(slot.ids),
+            std::size_t{packet.shape.tokens} * view.geometry.routes};
 }
 
 void ExpertHelper::collect_prefill(const ExpertPrefillShape& shape, void* result,

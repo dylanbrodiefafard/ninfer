@@ -1583,6 +1583,8 @@ void expert_profile_tiers(const char* artifact, const char* engram, ninfer::Pref
                     const auto cold = run(engine, *input, fork, "cross-profile SSD rejection");
                     require(cold.reused_prompt_tokens == 0, "cross-profile SSD state was reused");
                 }
+                std::cout << "SSD namespace rejection: active=" << profile
+                          << " foreign=" << previous << " frontier=pass checkpoint=pass\n";
             }
             (void)run(engine, prompts.head, greedy(1), "SSD frontier seed");
             expected[0] = run(engine, *inputs[0], fork, "resident frontier reference");

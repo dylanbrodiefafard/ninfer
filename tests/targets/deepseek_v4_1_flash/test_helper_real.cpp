@@ -9,7 +9,9 @@
 //                         (the server's /health answers 503 from that), a later submit is
 //                         rejected as Unavailable, and teardown completes.
 //   --pair-replay-fault   A partial prefill submit poisons both helpers and drains before deadline.
-//                         Add the profile argument `decomp` to require a marked mixed inventory.
+//                         With `decomp`, trace settled encoder/tail DMA and require mixed Hot
+//                         Work publication at the fault layer before failing Cold submission.
+//   --marked-prefill-trace  Trace a settled marked decomp full-prefill DMA round on both roles.
 //   --program-fault       Program level, static residency: after a good decode round, a runtime
 //                         join fault in the next one throws HipError and commits nothing; the
 //                         poisoned helper then refuses the next decode round and a prefill on
@@ -151,10 +153,82 @@ Executor::Submission submit(Executor& executor, const Instance& instance, std::u
 // The registered instance and executor the Engine builds, so the fault can be armed on the
 // Program before the executor's worker runs its first round; a fault armed from this thread
 // while the worker runs would race the helper set's round calls.
-enum class EngineFault { Join, PairReplaySubmit, MixedPairReplaySubmit };
+enum class EngineFault { Join, PairReplaySubmit, MixedPairReplaySubmit, None };
+
+using DmaTrace                                = std::array<std::vector<eo::PrefillDmaTrace>, 2>;
+constexpr std::uint32_t kReplayTailFirstLayer = 20;
+
+void print_dma_packet(const eo::PrefillDmaTrace& packet, std::string_view span,
+                      std::string_view role, std::string_view pci, std::string_view outcome) {
+    const auto& shape = packet.shape;
+    std::cout << "dma profile=decomp span=" << span << " role=" << role << " pci=" << pci
+              << " round=" << packet.round << " layer=" << shape.layer
+              << " request=" << shape.request
+              << " ticket=" << ninfer::expert_prefill_ticket(packet.round, shape.request)
+              << " slot=" << packet.slot << " wait_export=" << packet.waits_for_export.value_or(0)
+              << " compute_stream=" << packet.compute_stream
+              << " response_stream=" << packet.response_stream
+              << " computed_event=" << packet.computed_event
+              << " exported_event=" << packet.exported_event << " mixed=" << packet.mixed << ' '
+              << outcome << '\n';
+}
+
+void require_dma_trace(const DmaTrace& trace, const Inputs& inputs, bool replay) {
+    for (std::size_t role = 0; role < trace.size(); ++role) {
+        const auto& packets    = trace[role];
+        std::size_t offset     = 0;
+        const auto check_round = [&](std::string_view span, std::uint32_t first,
+                                     std::uint32_t end) {
+            require(offset < packets.size(), "missing DMA round: " + std::string(span));
+            const auto start = offset;
+            const auto round = packets[start].round;
+            bool mixed       = false;
+            for (; offset < packets.size() && packets[offset].round == round; ++offset) {
+                const auto& packet = packets[offset];
+                const auto& shape  = packet.shape;
+                require(shape.layer >= first && shape.layer < end &&
+                            shape.request == offset - start &&
+                            packet.slot == shape.request % ninfer::kExpertPrefillRing &&
+                            packet.compute_stream != packet.response_stream,
+                        "DMA packet has the wrong round, ticket index, slot or stream");
+                if (shape.request >= ninfer::kExpertPrefillRing) {
+                    const auto& predecessor = packets[offset - ninfer::kExpertPrefillRing];
+                    require(packet.slot == predecessor.slot &&
+                                packet.computed_event == predecessor.computed_event &&
+                                packet.exported_event == predecessor.exported_event &&
+                                packet.waits_for_export ==
+                                    ninfer::expert_prefill_ticket(round, predecessor.shape.request),
+                            "DMA slot reuse did not wait for the previous export");
+                } else {
+                    require(!packet.waits_for_export, "first ring lap waited on a stale ticket");
+                    for (std::size_t i = start; i < offset; ++i) {
+                        require(packet.computed_event != packets[i].computed_event &&
+                                    packet.exported_event != packets[i].exported_event,
+                                "the first ring lap shared events across slots");
+                    }
+                }
+                mixed |= packet.mixed;
+                print_dma_packet(packet, span, role == 0 ? "hot" : "cold",
+                                 role == 0 ? inputs.pci : inputs.cold_pci, "joined=1");
+            }
+            require(offset - start > ninfer::kExpertPrefillRing && mixed,
+                    "DMA round did not wrap the ring and execute a mixed packet");
+        };
+        if (replay) {
+            check_round("encoder", 0, kReplayTailFirstLayer);
+            check_round("tail", kReplayTailFirstLayer, ds::kLayers);
+        } else {
+            check_round("full", 0, ds::kLayers);
+        }
+        require(offset == packets.size(), "unexpected prefill round in the tagged trace");
+    }
+}
 
 void engine_fault(const Inputs& inputs, EngineFault fault) {
-    const bool pair_replay = fault != EngineFault::Join;
+    const bool pair   = fault != EngineFault::Join;
+    const bool replay = pair && fault != EngineFault::None;
+    const bool marked = fault == EngineFault::MixedPairReplaySubmit || fault == EngineFault::None;
+    DmaTrace dma;
     ninfer::EngineOptions options;
     options.artifact_path      = inputs.artifact;
     options.ngram_table_path   = inputs.engram;
@@ -163,26 +237,72 @@ void engine_fault(const Inputs& inputs, EngineFault fault) {
     options.kv_capacity        = ninfer::KvCapacityPolicy::explicit_capacity(2 * 4096);
     options.mixed_forward      = 0;
     options.expert_helper_pcis = {inputs.pci};
-    if (pair_replay) {
-        options.prefill_mode = ninfer::PrefillMode::DecoderReplay;
+    if (replay) { options.prefill_mode = ninfer::PrefillMode::DecoderReplay; }
+    if (pair) {
         options.expert_helper_pcis.push_back(inputs.cold_pci);
         options.expert_helper_roles = ninfer::ExpertHelperRoles::Ordered;
     }
-    if (fault == EngineFault::MixedPairReplaySubmit) { options.expert_profile = "decomp"; }
+    if (marked) { options.expert_profile = "decomp"; }
     ninfer::DeviceContext device(options.device);
     ninfer::targets::ConstructedTarget constructed =
         ninfer::targets::construct_target(options, device);
     auto* const owned = std::get_if<std::unique_ptr<Instance>>(&constructed.active);
     require(owned != nullptr && *owned != nullptr, "the artifact did not construct DeepSeek");
-    Instance& instance = **owned;
-    if (fault == EngineFault::MixedPairReplaySubmit) {
-        require(instance.loaded->model->expert_records().mixed_layers.has_value(),
-                "the marked decomp fault requires a mixed artifact");
-    }
+    Instance& instance           = **owned;
+    const auto& mixed_layers     = instance.loaded->model->expert_records().mixed_layers;
     eo::ExpertHelperSet* helpers = instance.program->program().expert_helpers();
-    require(helpers != nullptr && helpers->size() == (pair_replay ? 2U : 1U),
+    require(helpers != nullptr && helpers->size() == (pair ? 2U : 1U),
             "the Engine started without the requested helpers");
-    if (pair_replay) {
+    if (marked) {
+        require(mixed_layers.has_value(), "the decomp trace requires a marked mixed artifact");
+        auto& hot = helpers->hot();
+        hot.trace_prefill(dma[0]);
+        helpers->helper(eo::ExpertHelperRole::Cold).trace_prefill(dma[1]);
+        if (replay) {
+            const auto& placement = instance.program->program().experts();
+            std::optional<std::uint32_t> fault_layer;
+            for (std::int32_t layer = 0; layer < static_cast<std::int32_t>(kReplayTailFirstLayer);
+                 ++layer) {
+                const auto h = placement.prefill_ticket(ds::LayerSpan::Encoder,
+                                                        eo::ExpertHelperRole::Hot, layer);
+                const auto c = placement.prefill_ticket(ds::LayerSpan::Encoder,
+                                                        eo::ExpertHelperRole::Cold, layer);
+                if (h && c && h->request >= ninfer::kExpertPrefillRing &&
+                    c->request >= ninfer::kExpertPrefillRing && hot.mixed_prefill(h->layer)) {
+                    fault_layer = h->layer;
+                    break;
+                }
+            }
+            require(fault_layer.has_value(), "no jointly owned mixed Hot layer after ring wrap");
+            helpers->set_prefill_submit_probe([&, layer = fault_layer.value(),
+                                               first_visit = true](eo::ExpertHelperRole role,
+                                                                   std::uint32_t current) mutable {
+                if (role != eo::ExpertHelperRole::Cold || current != layer ||
+                    std::exchange(first_visit, false)) {
+                    return;
+                }
+                const auto& hot_packet = dma[0].back();
+                require(hot_packet.shape.layer == layer && hot_packet.mixed &&
+                            hot_packet.waits_for_export.has_value(),
+                        "Hot did not reach the selected mixed Work layer");
+                const auto ids   = helpers->hot().witness_prefill_work(hot_packet);
+                const auto& rows = mixed_layers->at(layer);
+                std::optional<ninfer::ops::IqExpertCodecPair> first;
+                bool heterogeneous = false;
+                for (const auto id : ids) {
+                    if (id < 0) { continue; }
+                    const auto codecs = rows.at(static_cast<std::size_t>(id)).codecs;
+                    if (!first) { first = codecs; }
+                    heterogeneous |= first->gate_up != codecs.gate_up || first->down != codecs.down;
+                }
+                require(heterogeneous, "Hot Work did not route to multiple codec pairs");
+                print_dma_packet(hot_packet, "encoder", "hot", inputs.pci,
+                                 "mixed_work_published=1 before=cold-submit-fault");
+                std::cout.flush();
+                helpers->inject_round_fault(role, eo::ExpertHelperSet::RoundFault::PrefillSubmit);
+            });
+        }
+    } else if (replay) {
         const auto& placement = instance.program->program().experts();
         const auto hot =
             placement.prefill_ticket(ds::LayerSpan::Encoder, eo::ExpertHelperRole::Hot, 0);
@@ -195,40 +315,48 @@ void engine_fault(const Inputs& inputs, EngineFault fault) {
         helpers->inject_round_fault(eo::ExpertHelperRole::Hot,
                                     eo::ExpertHelperSet::RoundFault::Join);
     }
-    const auto started = std::chrono::steady_clock::now();
     {
         Executor executor(instance, options);
         require(executor.available(), "a fresh Engine reports itself unavailable");
-        std::vector<Executor::Submission> submissions;
-        submissions.push_back(submit(executor, instance, 600, 31));
-        if (!pair_replay) { submissions.push_back(submit(executor, instance, 700, 32)); }
-        for (std::size_t i = 0; i < submissions.size(); ++i) {
-            const std::string label = "request " + std::to_string(i);
-            bool causal             = false;
-            try {
-                static_cast<void>(submissions[i].wait(nullptr, ninfer::CancellationView{}));
-            } catch (const ninfer::HipError& error) {
-                causal = !pair_replay ||
-                         std::string_view(error.what())
-                                 .find("injected prefill submit failure of the cold helper") !=
-                             std::string_view::npos;
+        if (marked) {
+            static_cast<void>(
+                submit(executor, instance, 600, 31).wait(nullptr, ninfer::CancellationView{}));
+            require_dma_trace(dma, inputs, replay);
+            std::cout << "marked prefill: both role rings drained\n";
+        }
+        if (fault != EngineFault::None) {
+            const auto started = std::chrono::steady_clock::now();
+            std::vector<Executor::Submission> submissions;
+            submissions.push_back(submit(executor, instance, 600, 31));
+            if (!pair) { submissions.push_back(submit(executor, instance, 700, 32)); }
+            for (std::size_t i = 0; i < submissions.size(); ++i) {
+                const std::string label = "request " + std::to_string(i);
+                bool causal             = false;
+                try {
+                    static_cast<void>(submissions[i].wait(nullptr, ninfer::CancellationView{}));
+                } catch (const ninfer::HipError& error) {
+                    causal = !replay ||
+                             std::string_view(error.what())
+                                     .find("injected prefill submit failure of the cold helper") !=
+                                 std::string_view::npos;
+                }
+                require(causal, label + " did not fail with the causal helper fault");
             }
-            require(causal, label + " did not fail with the causal helper fault");
+            if (replay) {
+                require(std::chrono::steady_clock::now() - started < std::chrono::seconds(15),
+                        "partial enqueue drained by deadline rather than aborting at submission");
+            }
+            require(!executor.available(), "the Engine stayed available after a helper fault");
+            bool rejected = false;
+            try {
+                static_cast<void>(submit(executor, instance, 600, 33));
+            } catch (const ninfer::RequestError& error) {
+                rejected = error.kind() == ninfer::RequestErrorKind::Unavailable;
+            }
+            require(rejected, "a poisoned Engine accepted a request");
         }
-        if (pair_replay) {
-            require(std::chrono::steady_clock::now() - started < std::chrono::seconds(15),
-                    "partial enqueue drained by deadline rather than aborting at submission");
-        }
-        require(!executor.available(), "the Engine stayed available after a helper fault");
-        bool rejected = false;
-        try {
-            static_cast<void>(submit(executor, instance, 600, 33));
-        } catch (const ninfer::RequestError& error) {
-            rejected = error.kind() == ninfer::RequestErrorKind::Unavailable;
-        }
-        require(rejected, "a poisoned Engine accepted a request");
     }
-    if (pair_replay) {
+    if (replay) {
         require(helpers->hot().round_poisoned() &&
                     helpers->helper(eo::ExpertHelperRole::Cold).round_poisoned(),
                 "partial enqueue did not poison both started mailboxes");
@@ -236,9 +364,13 @@ void engine_fault(const Inputs& inputs, EngineFault fault) {
     // As Engine teardown: the executor first, then a drain, then the instance.
     device.synchronize_all();
     owned->reset();
-    std::cout
-        << "engine fault: in-flight requests failed with HipError, the Engine is unavailable, "
-           "a later submit was rejected, teardown completed\n";
+    if (fault == EngineFault::None) {
+        std::cout << "marked full prefill: teardown completed\n";
+    } else {
+        std::cout
+            << "engine fault: in-flight requests failed with HipError, the Engine is unavailable, "
+               "a later submit was rejected, teardown completed\n";
+    }
 }
 
 // ---- --program-fault
@@ -478,12 +610,13 @@ int main(int argc, char** argv) {
     const std::string_view mode = argc >= 2 ? std::string_view(argv[1]) : std::string_view{};
     const bool marked =
         argc == 3 && mode == "--pair-replay-fault" && std::string_view(argv[2]) == "decomp";
-    if (!marked && (argc != 2 || (mode != "--pair-replay-fault" && mode != "--engine-fault" &&
-                                  mode != "--program-fault" && mode != "--residency-fault" &&
-                                  mode != "--residency-schedule"))) {
+    if (!marked &&
+        (argc != 2 || (mode != "--pair-replay-fault" && mode != "--engine-fault" &&
+                       mode != "--program-fault" && mode != "--residency-fault" &&
+                       mode != "--residency-schedule" && mode != "--marked-prefill-trace"))) {
         std::cerr << "usage: " << argv[0]
                   << " --engine-fault | --pair-replay-fault [decomp] | --program-fault |"
-                     " --residency-fault | --residency-schedule\n";
+                     " --residency-fault | --residency-schedule | --marked-prefill-trace\n";
         return 2;
     }
     const char* artifact = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS");
@@ -497,9 +630,9 @@ int main(int argc, char** argv) {
     }
     try {
         const char* cold = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI");
-        if (mode == "--pair-replay-fault" && (cold == nullptr || *cold == '\0')) {
-            std::cout
-                << "skip: the replay fault needs NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI\n";
+        if ((mode == "--pair-replay-fault" || mode == "--marked-prefill-trace") &&
+            (cold == nullptr || *cold == '\0')) {
+            std::cout << "skip: the pair needs NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI\n";
             return 77;
         }
         const Inputs inputs{.artifact = artifact,
@@ -511,6 +644,8 @@ int main(int argc, char** argv) {
         } else if (mode == "--pair-replay-fault") {
             engine_fault(inputs, marked ? EngineFault::MixedPairReplaySubmit
                                         : EngineFault::PairReplaySubmit);
+        } else if (mode == "--marked-prefill-trace") {
+            engine_fault(inputs, EngineFault::None);
         } else if (mode == "--program-fault") {
             program_fault(inputs);
         } else if (mode == "--residency-fault") {

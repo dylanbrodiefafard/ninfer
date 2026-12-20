@@ -888,7 +888,7 @@ void Forward::helper_send(std::size_t bank, std::int32_t layer, std::int32_t t, 
     const auto role   = static_cast<runtime::expert_offload::ExpertHelperRole>(bank);
     const auto ticket = experts_.prefill_ticket(span, role, layer);
     if (!ticket) { return; }
-    helper_set_->check_prefill_submit_fault(role);
+    helper_set_->check_prefill_submit_fault(role, ticket->layer);
     if (static_cast<std::uint32_t>(t) > v.prefill_tokens) {
         throw std::invalid_argument("DeepSeek forward: the sub-chunk exceeds the helper's prefill");
     }

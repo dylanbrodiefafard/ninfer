@@ -22,6 +22,19 @@ struct ExpertOffloadModel;
 struct ExpertSlotPlan;
 struct IqHelperBank;
 
+// Qualification receipt for the enqueued HIP stream edges of one live DMA packet.
+struct PrefillDmaTrace {
+    std::uint64_t round;
+    ExpertPrefillShape shape;
+    std::uint32_t slot;
+    std::optional<std::uint64_t> waits_for_export;
+    const void* compute_stream;
+    const void* response_stream;
+    const HipEvent* computed_event;
+    const HipEvent* exported_event;
+    bool mixed;
+};
+
 // Borrowed operands and BF16 result of a settled A8 mailbox packet, in compact-column order.
 struct JoinedA8Packet {
     std::uint32_t extent = 0; // Uncompacted round width selecting the helper item profile.
@@ -396,6 +409,14 @@ public:
     void collect_prefill(const ExpertPrefillShape& shape, void* result,
                          std::uint64_t* wait_ns = nullptr);
     void seal_prefill_round();
+
+    // Qualification only. Install before starting the worker; the sink must outlive its rounds.
+    void trace_prefill(std::vector<PrefillDmaTrace>& sink) noexcept;
+    [[nodiscard]] bool mixed_prefill(std::uint32_t layer) const;
+    // At the partial-submit seam, wait for the last enqueued export and validate its Work ticket.
+    // The returned IDs borrow the request slot until more work is enqueued; the caller must
+    // guarantee that no subsequent publication can have reused the slot.
+    [[nodiscard]] std::span<const std::int32_t> witness_prefill_work(const PrefillDmaTrace& packet);
     // Idle-boundary check used by every Forward entry point; poisoned state cannot be reused.
     void check_failure() const;
     // The mailbox's latched failure record (ExpertMailbox::failure): code None when clean. Only at
