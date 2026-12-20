@@ -788,9 +788,9 @@ struct ExpertHelper::Impl {
         HipBuffer& bank               = records.value();
         const HipBuffer& table_buffer = table.value();
 
-        // The record table: MoE entries carry the record's codec in the low bits of its 256-byte
-        // aligned address (address | codec), IQ entries the address alone (the layer's codec pair
-        // is the Op's argument).
+        // MoE encodes the codec in the low bits of each 256-byte aligned address. IQ entries
+        // contain only addresses: the phase's Op schedule supplies a homogeneous codec pair or
+        // a separate per-row codec table.
         std::vector<std::uint64_t> addresses(record_count, 0);
         bank_slots.resize(addresses.size());
         entry_tags.assign(addresses.size(), 0);

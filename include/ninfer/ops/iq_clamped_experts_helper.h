@@ -111,14 +111,12 @@ struct IqClampedExpertsHelperArgs {
 /**
  * Device workspace of iq_clamped_experts_helper for every call with max_tokens <= this
  * max_tokens: the route grouping, the A8 down-projection input and the FP32 per-route
- * contributions; device_bytes(max_tokens) bytes, about 136 KiB per token (542 MiB at 4096; the
- * contributions are 120 KiB per token of it). The workspace must not overlap any call operand
- * (unchecked). Allocated on the device current at construction, with its counters zeroed; every
- * completed call leaves them zero again. Calls sharing a workspace must be ordered (one stream, or
- * explicit dependencies): it serves one call at a time. A call that does not complete (an aborted
- * launch or graph, a device fault) may leave the counters in an arbitrary state, and a later call
- * would then merge or signal wrongly: after any failed round, the owner calls reset() before the
- * next call.
+ * contributions. Storage is device_bytes(max_tokens, schedule) bytes, of which 120 KiB per token
+ * holds contributions. It is allocated on the device current at construction and must not overlap
+ * any call operand (unchecked). A completed homogeneous call leaves its counters zero. Mixed
+ * grouping overwrites the counts and bases for each Work packet; mapped Skip clears them. Calls
+ * sharing a workspace must be ordered on one stream or by explicit dependencies. After an
+ * incomplete call, the owner must reset() before reuse because the counters may be inconsistent.
  */
 class IqClampedExpertsHelperWorkspace {
 public:

@@ -46,8 +46,8 @@ __global__ void bank_record_checksum(const std::uint64_t* table, std::int32_t co
                                      std::uint64_t words, std::uint64_t* out) {
     __shared__ std::uint64_t partial[kChecksumThreads];
     const std::uint64_t entry = table[code];
-    const auto* record = reinterpret_cast<const std::uint64_t*>(entry & ~std::uint64_t{255});
-    std::uint64_t sum  = 0;
+    const auto* record        = reinterpret_cast<const std::uint64_t*>(entry & ~std::uint64_t{255});
+    std::uint64_t sum         = 0;
     if (entry != 0) {
         for (std::uint64_t i = threadIdx.x; i < words; i += kChecksumThreads) {
             std::uint64_t value = __builtin_nontemporal_load(record + i) ^ i;
@@ -59,7 +59,9 @@ __global__ void bank_record_checksum(const std::uint64_t* table, std::int32_t co
     partial[threadIdx.x] = sum;
     __syncthreads();
     for (int half = kChecksumThreads / 2; half > 0; half /= 2) {
-        if (static_cast<int>(threadIdx.x) < half) { partial[threadIdx.x] += partial[threadIdx.x + half]; }
+        if (static_cast<int>(threadIdx.x) < half) {
+            partial[threadIdx.x] += partial[threadIdx.x + half];
+        }
         __syncthreads();
     }
     if (threadIdx.x == 0) { *out = partial[0]; }
@@ -77,11 +79,10 @@ void hold_stream(const HipStream& stream, std::uint64_t ticks) {
     }
 }
 
-void launch_bank_record_checksum(const std::uint64_t* table, std::size_t entries,
-                                 std::int32_t code, std::size_t bytes, std::uint64_t* out,
-                                 const HipStream& stream) {
-    if (table == nullptr || out == nullptr || code < 0 || static_cast<std::size_t>(code) >= entries ||
-        bytes == 0 || bytes % 8 != 0) {
+void launch_bank_record_checksum(const std::uint64_t* table, std::size_t entries, std::int32_t code,
+                                 std::size_t bytes, std::uint64_t* out, const HipStream& stream) {
+    if (table == nullptr || out == nullptr || code < 0 ||
+        static_cast<std::size_t>(code) >= entries || bytes == 0 || bytes % 8 != 0) {
         throw std::invalid_argument("bank record checksum needs the table, a code and U64 bytes");
     }
     stream.bind();
@@ -103,7 +104,8 @@ void write_expert_bank_entry(std::uint64_t* table, std::size_t entries, std::int
     write_bank_entry<<<1, 1, 0, static_cast<hipStream_t>(stream.get())>>>(table, code, entry);
     const hipError_t status = hipGetLastError();
     if (status != hipSuccess) {
-        throw HipError(std::string("expert helper bank entry launch: ") + hipGetErrorString(status));
+        throw HipError(std::string("expert helper bank entry launch: ") +
+                       hipGetErrorString(status));
     }
 }
 
@@ -229,23 +231,24 @@ struct ExpertHelperExecution::Impl {
         const auto& bank = std::get<std::vector<ExpertHelperBank>>(banks)[layer];
         ops::moe_helper_experts(
             ops::MoeHelperExpertsArgs{
-                .tokens     = reinterpret_cast<const std::int32_t*>(compact_tokens),
+                .tokens = reinterpret_cast<const std::int32_t*>(compact_tokens),
                 // The grouped route serves max_tokens above 48; a shorter request still fits it.
                 .max_tokens = static_cast<std::int32_t>(
                     std::max<std::uint32_t>(max_tokens, ops::kMoeHelperPersistentMaxTokens + 1)),
-                .activation = a8 ? ops::MoeHelperActivationProfile::A8
-                                 : ops::MoeHelperActivationProfile::A16,
-                .x          = a8 ? nullptr : static_cast<const std::uint16_t*>(prefill_x.data()),
-                .x_e4m3     = a8 ? ops::MoeHelperE4m3Rows{
-                                       .codes  = static_cast<const std::uint8_t*>(prefill_x.data()),
-                                       .scales = static_cast<const float*>(prefill_scales.data())}
-                                 : ops::MoeHelperE4m3Rows{},
-                .routes     = {.experts = static_cast<const std::int32_t*>(prefill_ids.data()),
-                               .weights = static_cast<const float*>(prefill_weights.data())},
-                .bank       = {.expert_table  = bank.records,
-                               .matrix_scales = bank.matrix_scales,
-                               .f3_books      = bank.f3_books},
-                .y          = result,
+                .activation =
+                    a8 ? ops::MoeHelperActivationProfile::A8 : ops::MoeHelperActivationProfile::A16,
+                .x      = a8 ? nullptr : static_cast<const std::uint16_t*>(prefill_x.data()),
+                .x_e4m3 = a8 ? ops::MoeHelperE4m3Rows{.codes = static_cast<const std::uint8_t*>(
+                                                          prefill_x.data()),
+                                                      .scales = static_cast<const float*>(
+                                                          prefill_scales.data())}
+                             : ops::MoeHelperE4m3Rows{},
+                .routes = {.experts = static_cast<const std::int32_t*>(prefill_ids.data()),
+                           .weights = static_cast<const float*>(prefill_weights.data())},
+                .bank   = {.expert_table  = bank.records,
+                           .matrix_scales = bank.matrix_scales,
+                           .f3_books      = bank.f3_books},
+                .y      = result,
                 .output_dtype = ops::MoeHelperOutputDtype::Bf16},
             *moe_prefill_workspace, queue);
     }
@@ -547,16 +550,15 @@ ExpertHelperExecution::ExpertHelperExecution(
         mailbox.capacity > kExpertMailboxMaxTokens) {
         throw std::invalid_argument("expert helper graph capacity/lanes/round width");
     }
-    const std::size_t layers =
-        moe ? std::get<std::vector<ExpertHelperBank>>(banks).size()
-            : std::get<std::vector<IqHelperBank>>(banks).size();
+    const std::size_t layers = moe ? std::get<std::vector<ExpertHelperBank>>(banks).size()
+                                   : std::get<std::vector<IqHelperBank>>(banks).size();
     if (layers != mailbox.geometry.layers) {
         throw std::invalid_argument("expert helper banks must cover every geometry layer");
     }
     const std::uint32_t min_prefill =
         moe ? static_cast<std::uint32_t>(ops::kMoeHelperPersistentMaxTokens) + 1 : 1;
-    const std::uint32_t max_prefill = static_cast<std::uint32_t>(
-        moe ? ops::kMoeHelperExpertsMaxTokens : ops::kIqHelperMaxTokens);
+    const std::uint32_t max_prefill =
+        static_cast<std::uint32_t>(moe ? ops::kMoeHelperExpertsMaxTokens : ops::kIqHelperMaxTokens);
     if (prefill.capacity < min_prefill || prefill.capacity > max_prefill) {
         throw std::invalid_argument("expert helper prefill capacity outside the helper Op's range");
     }
@@ -614,16 +616,17 @@ void ExpertHelperExecution::seal_prefill_round() {
 }
 
 namespace {
-// Device bytes of the family's helper Op workspace for calls of up to `tokens` columns.
-std::size_t helper_workspace_bytes(bool moe, std::uint32_t tokens) {
-    const auto columns = static_cast<std::int32_t>(tokens);
-    return moe ? ops::MoeHelperExpertsWorkspace::device_bytes(columns)
-               : ops::IqClampedExpertsHelperWorkspace::device_bytes(columns);
+std::size_t helper_workspace_bytes(const ops::MoeHelperExpertsWorkspace* moe,
+                                   const ops::IqClampedExpertsHelperWorkspace* iq) {
+    return moe ? ops::MoeHelperExpertsWorkspace::device_bytes(moe->max_tokens())
+               : ops::IqClampedExpertsHelperWorkspace::device_bytes(iq->max_tokens(),
+                                                                    iq->schedule());
 }
 } // namespace
 
 std::size_t ExpertHelperExecution::device_bytes() const noexcept {
-    std::size_t bytes = helper_workspace_bytes(impl_->moe(), impl_->capacity);
+    std::size_t bytes =
+        helper_workspace_bytes(impl_->moe_workspace.get(), impl_->iq_workspace.get());
     for (const HipBuffer* buffer : {&impl_->x, &impl_->scales, &impl_->ids, &impl_->weights,
                                     &impl_->count, &impl_->publication}) {
         bytes += buffer->size();
@@ -634,7 +637,8 @@ std::size_t ExpertHelperExecution::device_bytes() const noexcept {
 std::size_t ExpertHelperExecution::prefill_device_bytes() const noexcept {
     return impl_->prefill_x.size() + impl_->prefill_scales.size() + impl_->prefill_ids.size() +
            impl_->prefill_weights.size() + impl_->prefill_y.size() + impl_->prefill_counts.size() +
-           helper_workspace_bytes(impl_->moe(), impl_->prefill_capacity);
+           helper_workspace_bytes(impl_->moe_prefill_workspace.get(),
+                                  impl_->iq_prefill_workspace.get());
 }
 
 void ExpertHelperExecution::retire_joined_round() noexcept { impl_->pending = false; }

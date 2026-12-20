@@ -316,7 +316,7 @@ void validate_pair_model(const PairExpertPlacementModel& model) {
         }
     }
     if (!std::ranges::all_of(model.mixed_projection_launch_seconds, nonnegative) ||
-        !std::ranges::all_of(model.mixed_helper_epilogue_seconds, nonnegative)) {
+        !std::ranges::all_of(model.mixed_helper_epilogue_launch_seconds, nonnegative)) {
         throw std::invalid_argument("expert pair placement: invalid mixed launch cost");
     }
     for (const auto& round : model.rounds) {
@@ -337,8 +337,11 @@ struct ProjectionCounts {
     }
 };
 
+enum class LaunchPhase { DecodeVerify, Prefill };
+
 double mixed_launch_seconds(const PairExpertPlacementModel& model, std::size_t side,
-                            const ProjectionCounts& codecs) {
+                            const ProjectionCounts& codecs,
+                            LaunchPhase phase = LaunchPhase::DecodeVerify) {
     // Decode and verify run fixed projection grids even on Skip. The homogeneous schedule
     // launches two IQ projections, plus two separate native projections when it has an overlay.
     constexpr auto iq = static_cast<std::size_t>(ops::IqExpertCodec::Mxfp4);
@@ -350,8 +353,12 @@ double mixed_launch_seconds(const PairExpertPlacementModel& model, std::size_t s
     const bool heterogeneous = gates > 1 || downs > 1;
     const auto native        = codecs.gate_up[iq] > 0 ? 2 : 0;
     const auto projections   = (heterogeneous ? gates + downs : 2) + native;
-    return static_cast<double>(projections) * model.mixed_projection_launch_seconds[side] +
-           (heterogeneous && side != 0 ? model.mixed_helper_epilogue_seconds[side - 1] : 0.0);
+    double seconds = static_cast<double>(projections) * model.mixed_projection_launch_seconds[side];
+    if (heterogeneous && side != 0) {
+        const int epilogue_launches = phase == LaunchPhase::Prefill ? 1 : 2;
+        seconds += epilogue_launches * model.mixed_helper_epilogue_launch_seconds[side - 1];
+    }
+    return seconds;
 }
 
 // Layer-local totals, also used as prefixes in global rank order. Certain hits are
@@ -575,8 +582,11 @@ public:
         std::array<double, 3> fixed{}, prefill{};
         const std::array present{false, banks[1].bytes > 0, banks[2].bytes > 0};
         for (std::size_t side = 0; side < banks.size(); ++side) {
-            fixed[side]               = mixed_launch_seconds(model_, side, banks[side].codecs);
-            const auto prefill_launch = side == 0 || present[side] ? fixed[side] : 0.0;
+            fixed[side] = mixed_launch_seconds(model_, side, banks[side].codecs);
+            const auto prefill_launch =
+                side == 0 || present[side]
+                    ? mixed_launch_seconds(model_, side, banks[side].codecs, LaunchPhase::Prefill)
+                    : 0.0;
             prefill[side] = (static_cast<double>(banks[side].bytes) * read_seconds_per_byte_[side] +
                              prefill_launch) /
                             kMaxForwardTokens;

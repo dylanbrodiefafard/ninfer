@@ -703,11 +703,11 @@ void check_mixed_placement() {
     const std::array budgets{native_bytes, bank + files.hot_mirror_min_bytes, bank};
     ds::PairExpertPlacementModel model;
     model.mixed_projection_launch_seconds.fill(0);
-    model.mixed_helper_epilogue_seconds.fill(0);
+    model.mixed_helper_epilogue_launch_seconds.fill(0);
     const auto uncharged = ds::plan_decomp_placement(files, counts, budgets, model);
     require(uncharged.mirrors[0][alternate] || uncharged.mirrors[1][alternate],
             "a hot mixed record should be eligible when the destination's new class is free");
-    model.mixed_helper_epilogue_seconds.fill(1e-3);
+    model.mixed_helper_epilogue_launch_seconds.fill(0.5e-3);
     const auto plan = ds::plan_decomp_placement(files, counts, budgets, model);
     require(!plan.mirrors[0][alternate] && !plan.mirrors[1][alternate],
             "a mirror cannot open a class whose fixed cost exceeds its expected relief");

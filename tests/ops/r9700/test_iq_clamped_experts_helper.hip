@@ -73,8 +73,8 @@ constexpr int kExperts  = ops::kIqExpertsPerLayer;
 constexpr int kRoutes   = ops::kIqExpertRoutesPerToken;
 constexpr int kGroups   = ops::kIqActivationGroups;
 constexpr int kSkip     = 77;
-constexpr int kDistinct = 8;  // distinct records per bank, spread over the 192 expert ids
-constexpr int kThreads  = 8;  // oracle threads
+constexpr int kDistinct = 8; // distinct records per bank, spread over the 192 expert ids
+constexpr int kThreads  = 8; // oracle threads
 
 constexpr double kUnitRoundoff = 0x1p-8; // BF16 round to nearest even, relative
 constexpr double kDelta        = 2.0e-3;
@@ -94,7 +94,9 @@ public:
     explicit DeviceBuffer(std::size_t bytes) {
         hip_check(hipMalloc(&data_, std::max<std::size_t>(bytes, 1)), "hipMalloc");
     }
+
     ~DeviceBuffer() { static_cast<void>(hipFree(data_)); }
+
     DeviceBuffer(const DeviceBuffer&)            = delete;
     DeviceBuffer& operator=(const DeviceBuffer&) = delete;
 
@@ -126,15 +128,20 @@ double bf16_value(std::uint16_t bits) {
 
 const char* codec_name(IqExpertCodec codec) {
     switch (codec) {
-    case IqExpertCodec::Iq1M: return "IQ1_M";
-    case IqExpertCodec::Iq2Xxs: return "IQ2_XXS";
-    case IqExpertCodec::Iq2Xs: return "IQ2_XS";
-    case IqExpertCodec::Mxfp4: return "MXFP4";
+    case IqExpertCodec::Iq1M:
+        return "IQ1_M";
+    case IqExpertCodec::Iq2Xxs:
+        return "IQ2_XXS";
+    case IqExpertCodec::Iq2Xs:
+        return "IQ2_XS";
+    case IqExpertCodec::Mxfp4:
+        return "MXFP4";
     }
     return "?";
 }
 
-// --- Bank -----------------------------------------------------------------------------------------
+// --- Bank
+// -----------------------------------------------------------------------------------------
 
 // kDistinct experts of one codec pair, their decoded weights, and the device records; expert id e
 // maps to distinct record map[e] (a random assignment, so neighbouring ids differ).
@@ -148,7 +155,8 @@ struct Bank {
 };
 
 // Distinct expert d of a bank: its GGUF matrices and record bytes. Called concurrently.
-using ExpertSource = std::function<void(int d, test::iq_record::Expert& expert, std::vector<std::uint8_t>& record)>;
+using ExpertSource =
+    std::function<void(int d, test::iq_record::Expert& expert, std::vector<std::uint8_t>& record)>;
 
 ExpertSource random_experts(IqExpertCodecPair pair, std::uint64_t seed) {
     return [pair, seed](int d, test::iq_record::Expert& expert, std::vector<std::uint8_t>& record) {
@@ -187,8 +195,8 @@ Bank make_bank(IqExpertCodecPair pair, std::uint64_t seed, const ExpertSource& s
                     throw std::runtime_error("expert record size");
                 }
                 bank.gate[d] = test::iq_record::dequantize(expert.gate);
-                bank.up[d]                           = test::iq_record::dequantize(expert.up);
-                bank.down[d]                         = test::iq_record::dequantize(expert.down);
+                bank.up[d]   = test::iq_record::dequantize(expert.up);
+                bank.down[d] = test::iq_record::dequantize(expert.down);
             } catch (...) { errors[d] = std::current_exception(); }
         });
     }
@@ -214,7 +222,7 @@ Bank make_bank(IqExpertCodecPair pair, std::uint64_t seed, const ExpertSource& s
             reinterpret_cast<std::uint64_t>(bank.records->as<std::uint8_t>()) + offsets[ids[e]];
     }
     const auto table_bytes = table.size() * sizeof(std::uint64_t);
-    bank.table = std::make_unique<DeviceBuffer>(table_bytes);
+    bank.table             = std::make_unique<DeviceBuffer>(table_bytes);
     bank.table->upload(table.data(), table_bytes);
     bank.metadata = {.records = bank.table->as<std::uint64_t>(), .codecs = pair, .width = width};
     if (!mixed.empty()) {
@@ -234,15 +242,16 @@ Bank make_bank(IqExpertCodecPair pair, std::uint64_t seed, const ExpertSource& s
     return bank;
 }
 
-// --- Calls ----------------------------------------------------------------------------------------
+// --- Calls
+// ----------------------------------------------------------------------------------------
 
 // One call's host operands: N tokens of A8 activations and route entries.
 struct Call {
     int tokens = 0;
-    std::vector<std::int8_t> codes;   // [N][5120]
-    std::vector<float> scales;        // [N][160]
+    std::vector<std::int8_t> codes;    // [N][5120]
+    std::vector<float> scales;         // [N][160]
     std::vector<std::int32_t> experts; // [N][6]
-    std::vector<float> weights;       // [N][6]
+    std::vector<float> weights;        // [N][6]
 };
 
 // Unit-normal activations with rare twelve-fold outliers, quantized to int8 per 32 with scale
@@ -261,11 +270,12 @@ void fill_activations(Call& call, std::mt19937_64& rng) {
                 value = normal(rng) * (outlier(rng) == 0 ? 12.0F : 1.0F);
                 amax  = std::max(amax, std::fabs(value));
             }
-            const float scale              = amax / 127.0F;
-            call.scales[t * kGroups + g]   = scale;
+            const float scale            = amax / 127.0F;
+            call.scales[t * kGroups + g] = scale;
             for (int i = 0; i < 32; ++i) {
                 const float q = scale == 0.0F ? 0.0F : std::nearbyint(v[i] / scale);
-                call.codes[t * kHidden + 32 * g + i] = static_cast<std::int8_t>(std::clamp(q, -127.0F, 127.0F));
+                call.codes[t * kHidden + 32 * g + i] =
+                    static_cast<std::int8_t>(std::clamp(q, -127.0F, 127.0F));
             }
         }
     }
@@ -281,14 +291,15 @@ void fill_random_routes(Call& call, std::mt19937_64& rng, const std::array<bool,
     std::shuffle(rank.begin(), rank.end(), rng);
     for (int e = 0; e < kExperts; ++e) { popularity[e] = 1.0 / (rank[e] + 4.0); }
     std::uniform_real_distribution<float> weight(0.05F, 0.5F);
-    call.experts.assign(static_cast<std::size_t>(call.tokens) * kRoutes, ops::kIqHelperInactiveExpert);
+    call.experts.assign(static_cast<std::size_t>(call.tokens) * kRoutes,
+                        ops::kIqHelperInactiveExpert);
     call.weights.assign(static_cast<std::size_t>(call.tokens) * kRoutes, 0.0F);
     for (int t = 0; t < call.tokens; ++t) {
         std::vector<double> p = popularity;
         for (int j = 0; j < kRoutes; ++j) {
             std::discrete_distribution<int> pick(p.begin(), p.end());
-            const int e = pick(rng);
-            p[e]        = 0.0;
+            const int e         = pick(rng);
+            p[e]                = 0.0;
             const std::size_t i = static_cast<std::size_t>(t) * kRoutes + j;
             call.experts[i]     = owned[e] ? e : ops::kIqHelperInactiveExpert;
             call.weights[i]     = weight(rng);
@@ -378,7 +389,8 @@ std::vector<std::uint16_t> run(const Bank& bank, DeviceCall& dev, const Call& ca
     return y;
 }
 
-// --- Oracle ---------------------------------------------------------------------------------------
+// --- Oracle
+// ---------------------------------------------------------------------------------------
 
 // r and r_q of the checked tokens, [checked][5120].
 struct Reference {
@@ -403,7 +415,9 @@ void quantize_a8(const std::vector<double>& h, std::vector<double>& hq) {
         for (int i = 0; i < 32; ++i) { amax = std::max(amax, std::fabs(h[g + i])); }
         const double scale = amax / 127.0;
         for (int i = 0; i < 32; ++i) {
-            hq[g + i] = scale == 0.0 ? 0.0 : std::clamp(std::nearbyint(h[g + i] / scale), -127.0, 127.0) * scale;
+            hq[g + i] = scale == 0.0
+                            ? 0.0
+                            : std::clamp(std::nearbyint(h[g + i] / scale), -127.0, 127.0) * scale;
         }
     }
 }
@@ -415,7 +429,9 @@ Reference oracle(const Bank& bank, const Call& call, const std::vector<int>& che
     for (std::size_t i = 0; i < c; ++i) {
         for (int j = 0; j < kRoutes; ++j) {
             const std::int32_t e = call.experts[static_cast<std::size_t>(checked[i]) * kRoutes + j];
-            if (e >= 0 && e < kExperts) { by_record[bank.map[e]].push_back({static_cast<int>(i), j}); }
+            if (e >= 0 && e < kExperts) {
+                by_record[bank.map[e]].push_back({static_cast<int>(i), j});
+            }
         }
     }
     std::vector<Reference> partial(kThreads, Reference{std::vector<double>(c * kHidden, 0.0),
@@ -435,8 +451,12 @@ Reference oracle(const Bank& bank, const Call& call, const std::vector<int>& che
                                static_cast<double>(call.scales[t * kGroups + k / 32]);
                     }
                     for (int row = 0; row < kInter; ++row) {
-                        const double g = dot(bank.gate[d].data() + static_cast<std::size_t>(row) * kHidden, x.data(), kHidden);
-                        const double v = dot(bank.up[d].data() + static_cast<std::size_t>(row) * kHidden, x.data(), kHidden);
+                        const double g =
+                            dot(bank.gate[d].data() + static_cast<std::size_t>(row) * kHidden,
+                                x.data(), kHidden);
+                        const double v =
+                            dot(bank.up[d].data() + static_cast<std::size_t>(row) * kHidden,
+                                x.data(), kHidden);
                         const double gc = std::min(g, 10.0);
                         h[row]          = gc / (1.0 + std::exp(-gc)) * std::clamp(v, -10.0, 10.0);
                     }
@@ -468,10 +488,11 @@ Reference oracle(const Bank& bank, const Call& call, const std::vector<int>& che
     return ref;
 }
 
-// --- Checks ---------------------------------------------------------------------------------------
+// --- Checks
+// ---------------------------------------------------------------------------------------
 
 struct Verdict {
-    bool ok              = true;
+    bool ok               = true;
     double worst_semantic = 0.0; // largest ||y - r|| / (2e-2 ||r||) over checked tokens
     double worst_conform  = 0.0; // the same for the conformance norm and elements
     double worst_e_q      = 0.0; // largest e_q / ||r|| (the A8 profile's own error)
@@ -522,7 +543,8 @@ void check_numeric(const Bank& bank, const Call& call, const std::vector<std::ui
             v.worst_conform      = std::max(v.worst_conform, ratio);
             if (!(ratio <= 1.0)) {
                 fail(v, "element " + std::to_string(k) + " of token " + std::to_string(t) +
-                            ": got " + std::to_string(got) + ", A8-profile oracle " + std::to_string(rq));
+                            ": got " + std::to_string(got) + ", A8-profile oracle " +
+                            std::to_string(rq));
             }
         }
         const double semantic_allowed = kSemantic * std::sqrt(r2);
@@ -534,9 +556,10 @@ void check_numeric(const Bank& bank, const Call& call, const std::vector<std::ui
         v.worst_e_q                   = std::max(v.worst_e_q, std::sqrt(eq2 / r2));
         v.worst_rel                   = std::max(v.worst_rel, std::sqrt(err2 / r2));
         if (!(semantic <= 1.0) || !(conform <= 1.0)) {
-            fail(v, "token " + std::to_string(t) + ": relative L2 " + std::to_string(std::sqrt(err2 / r2)) +
-                        " (semantic " + std::to_string(semantic) + ", conformance " +
-                        std::to_string(conform) + " of allowed)");
+            fail(v, "token " + std::to_string(t) + ": relative L2 " +
+                        std::to_string(std::sqrt(err2 / r2)) + " (semantic " +
+                        std::to_string(semantic) + ", conformance " + std::to_string(conform) +
+                        " of allowed)");
         }
     }
 }
@@ -563,10 +586,14 @@ Call subset(const Call& call, const std::vector<int>& tokens) {
     s.tokens = static_cast<int>(tokens.size());
     for (const int t : tokens) {
         const auto tt = static_cast<std::size_t>(t);
-        s.codes.insert(s.codes.end(), call.codes.begin() + tt * kHidden, call.codes.begin() + (tt + 1) * kHidden);
-        s.scales.insert(s.scales.end(), call.scales.begin() + tt * kGroups, call.scales.begin() + (tt + 1) * kGroups);
-        s.experts.insert(s.experts.end(), call.experts.begin() + tt * kRoutes, call.experts.begin() + (tt + 1) * kRoutes);
-        s.weights.insert(s.weights.end(), call.weights.begin() + tt * kRoutes, call.weights.begin() + (tt + 1) * kRoutes);
+        s.codes.insert(s.codes.end(), call.codes.begin() + tt * kHidden,
+                       call.codes.begin() + (tt + 1) * kHidden);
+        s.scales.insert(s.scales.end(), call.scales.begin() + tt * kGroups,
+                        call.scales.begin() + (tt + 1) * kGroups);
+        s.experts.insert(s.experts.end(), call.experts.begin() + tt * kRoutes,
+                         call.experts.begin() + (tt + 1) * kRoutes);
+        s.weights.insert(s.weights.end(), call.weights.begin() + tt * kRoutes,
+                         call.weights.begin() + (tt + 1) * kRoutes);
     }
     return s;
 }
@@ -584,7 +611,8 @@ std::vector<int> sample_tokens(int n, int count) {
     return tokens;
 }
 
-// --- Driver ---------------------------------------------------------------------------------------
+// --- Driver
+// ---------------------------------------------------------------------------------------
 
 struct Totals {
     int cases    = 0;
@@ -594,13 +622,15 @@ struct Totals {
 void report(Totals& totals, const std::string& name, const Verdict& v) {
     ++totals.cases;
     if (!v.ok) { ++totals.failures; }
-    std::printf("  %-4s %-44s rel L2 <= %.2e (A8 profile %.2e)  semantic %.3f  conformance %.3f%s%s\n",
-                v.ok ? "PASS" : "FAIL", name.c_str(), v.worst_rel, v.worst_e_q, v.worst_semantic,
-                v.worst_conform, v.ok ? "" : "  ", v.failure.c_str());
+    std::printf(
+        "  %-4s %-44s rel L2 <= %.2e (A8 profile %.2e)  semantic %.3f  conformance %.3f%s%s\n",
+        v.ok ? "PASS" : "FAIL", name.c_str(), v.worst_rel, v.worst_e_q, v.worst_semantic,
+        v.worst_conform, v.ok ? "" : "  ", v.failure.c_str());
 }
 
 void run_pair(IqExpertCodecPair pair, std::uint64_t seed, Totals& totals, const MappedFlag* flag) {
-    const std::string pair_name = std::string(codec_name(pair.gate_up)) + "/" + codec_name(pair.down);
+    const std::string pair_name =
+        std::string(codec_name(pair.gate_up)) + "/" + codec_name(pair.down);
     std::printf("%s (record %lld bytes)\n", pair_name.c_str(),
                 static_cast<long long>(ops::iq_expert_record_bytes(pair)));
     const Bank bank = make_bank(pair, seed, random_experts(pair, seed));
@@ -654,7 +684,8 @@ void run_pair(IqExpertCodecPair pair, std::uint64_t seed, Totals& totals, const 
             Verdict vw;
             check_rows(call, yw, kWideTokens, vw);
             check_numeric(bank, call, yw, sample_tokens(t, 12), vw);
-            report(totals, "per-expert T=" + std::to_string(t) + " of " + std::to_string(kWideTokens), vw);
+            report(totals,
+                   "per-expert T=" + std::to_string(t) + " of " + std::to_string(kWideTokens), vw);
         }
     }
 
@@ -679,7 +710,8 @@ void run_pair(IqExpertCodecPair pair, std::uint64_t seed, Totals& totals, const 
 
     // Repeated experts in a token: slots 0 and 1 name the same expert (2 T entries for it), in W8
     // items (T = 5: cap 5, two items of 5; T = 20: cap 8, five items of 8) and, at the wide extent,
-    // in Wb items in which a token can fill two columns (T = 20: one item of 40; T = 40: two of 40).
+    // in Wb items in which a token can fill two columns (T = 20: one item of 40; T = 40: two of
+    // 40).
     for (const int t : {5, 20, 40}) {
         Call call;
         call.tokens = t;
@@ -700,7 +732,9 @@ void run_pair(IqExpertCodecPair pair, std::uint64_t seed, Totals& totals, const 
             Verdict v;
             check_rows(call, y, kWideTokens, v);
             check_numeric(bank, call, y, sample_tokens(t, 8), v);
-            report(totals, "repeated expert T=" + std::to_string(t) + " of " + std::to_string(kWideTokens), v);
+            report(totals,
+                   "repeated expert T=" + std::to_string(t) + " of " + std::to_string(kWideTokens),
+                   v);
         }
     }
 
@@ -724,9 +758,10 @@ void run_pair(IqExpertCodecPair pair, std::uint64_t seed, Totals& totals, const 
         // *tokens = 13 > max_tokens = 8 is N = 8: the same output.
         if (run(bank, dev, call, 8, flag, 13) != y) { fail(v, "token count above max_tokens"); }
         // *tokens = -3 is N = 0: nothing written, the signal still arrives.
-        Call none = call;
+        Call none   = call;
         none.tokens = 0;
-        if (run(bank, dev, none, 8, flag, -3) != std::vector<std::uint16_t>(8 * kHidden, kSentinel)) {
+        if (run(bank, dev, none, 8, flag, -3) !=
+            std::vector<std::uint16_t>(8 * kHidden, kSentinel)) {
             fail(v, "a call of N = 0 wrote output");
         }
         // Every entry inactive: zero rows, no items, the signal arrives.
@@ -777,7 +812,8 @@ void run_pair(IqExpertCodecPair pair, std::uint64_t seed, Totals& totals, const 
         call.tokens = 1000;
         fill_activations(call, rng);
         fill_random_routes(call, rng, owned);
-        const std::vector<std::uint16_t> y = run(bank, prefill, call, ops::kIqHelperMaxTokens, nullptr);
+        const std::vector<std::uint16_t> y =
+            run(bank, prefill, call, ops::kIqHelperMaxTokens, nullptr);
         Verdict v;
         check_rows(call, y, ops::kIqHelperMaxTokens, v);
         check_numeric(bank, call, y, sample_tokens(call.tokens, 16), v);
@@ -785,14 +821,19 @@ void run_pair(IqExpertCodecPair pair, std::uint64_t seed, Totals& totals, const 
     }
 }
 
-// --- Real artifact --------------------------------------------------------------------------------
+// --- Real artifact
+// --------------------------------------------------------------------------------
 
 IqExpertCodec artifact_codec(artifact::NumericFormat format) {
     switch (format) {
-    case artifact::NumericFormat::GGML_IQ1_M: return IqExpertCodec::Iq1M;
-    case artifact::NumericFormat::GGML_IQ2_XXS: return IqExpertCodec::Iq2Xxs;
-    case artifact::NumericFormat::GGML_IQ2_XS: return IqExpertCodec::Iq2Xs;
-    default: throw std::runtime_error("routed expert tensor: not an IQ format");
+    case artifact::NumericFormat::GGML_IQ1_M:
+        return IqExpertCodec::Iq1M;
+    case artifact::NumericFormat::GGML_IQ2_XXS:
+        return IqExpertCodec::Iq2Xxs;
+    case artifact::NumericFormat::GGML_IQ2_XS:
+        return IqExpertCodec::Iq2Xs;
+    default:
+        throw std::runtime_error("routed expert tensor: not an IQ format");
     }
 }
 
@@ -806,7 +847,8 @@ struct LayerPlanes {
 LayerPlanes layer_planes(const artifact::Reader& reader, int layer) {
     const auto tensor = [&](const std::string& name) -> const artifact::TensorDescriptor& {
         const artifact::ObjectDescriptor* object = reader.find(name);
-        const auto* t = object != nullptr ? std::get_if<artifact::TensorDescriptor>(object) : nullptr;
+        const auto* t =
+            object != nullptr ? std::get_if<artifact::TensorDescriptor>(object) : nullptr;
         if (t == nullptr || t->layout != artifact::StorageLayout::IqLaneTilesV1) {
             throw std::runtime_error(name + ": missing or not iq-lane-tiles-v1");
         }
@@ -816,8 +858,10 @@ LayerPlanes layer_planes(const artifact::Reader& reader, int layer) {
     const artifact::TensorDescriptor& gate_up = tensor(prefix + "gate_up");
     const artifact::TensorDescriptor& down    = tensor(prefix + "down");
     const IqExpertCodecPair pair{artifact_codec(gate_up.format), artifact_codec(down.format)};
-    if (gate_up.bytes != static_cast<std::uint64_t>(ops::kIqCoreExpertsPerLayer) * ops::iq_gate_up_plane_bytes(pair.gate_up) ||
-        down.bytes != static_cast<std::uint64_t>(ops::kIqCoreExpertsPerLayer) * ops::iq_down_plane_bytes(pair.down)) {
+    if (gate_up.bytes != static_cast<std::uint64_t>(ops::kIqCoreExpertsPerLayer) *
+                             ops::iq_gate_up_plane_bytes(pair.gate_up) ||
+        down.bytes != static_cast<std::uint64_t>(ops::kIqCoreExpertsPerLayer) *
+                          ops::iq_down_plane_bytes(pair.down)) {
         throw std::runtime_error(prefix + ": plane bytes differ from the record contract");
     }
     return {pair, reader.payload(gate_up), reader.payload(down)};
@@ -826,24 +870,29 @@ LayerPlanes layer_planes(const artifact::Reader& reader, int layer) {
 // Expert d of the bank is artifact expert 24 d + 7 (spread over the 192).
 ExpertSource artifact_experts(const LayerPlanes& planes) {
     return [&planes](int d, test::iq_record::Expert& expert, std::vector<std::uint8_t>& record) {
-        const std::size_t e        = static_cast<std::size_t>(24 * d + 7);
-        const auto gate_up_bytes   = static_cast<std::size_t>(ops::iq_gate_up_plane_bytes(planes.pair.gate_up));
-        const auto down_bytes      = static_cast<std::size_t>(ops::iq_down_plane_bytes(planes.pair.down));
+        const std::size_t e = static_cast<std::size_t>(24 * d + 7);
+        const auto gate_up_bytes =
+            static_cast<std::size_t>(ops::iq_gate_up_plane_bytes(planes.pair.gate_up));
+        const auto down_bytes =
+            static_cast<std::size_t>(ops::iq_down_plane_bytes(planes.pair.down));
         record.resize(gate_up_bytes + down_bytes);
         std::memcpy(record.data(), planes.gate_up.data.data() + e * gate_up_bytes, gate_up_bytes);
-        std::memcpy(record.data() + gate_up_bytes, planes.down.data.data() + e * down_bytes, down_bytes);
+        std::memcpy(record.data() + gate_up_bytes, planes.down.data.data() + e * down_bytes,
+                    down_bytes);
         expert = test::iq_record::unpack_record(planes.pair, record.data());
         if (test::iq_record::pack_record(expert) != record) {
-            throw std::runtime_error("artifact expert " + std::to_string(e) + ": record does not repack exactly");
+            throw std::runtime_error("artifact expert " + std::to_string(e) +
+                                     ": record does not repack exactly");
         }
     };
 }
 
 // Decode, verification and prefill extents over one real layer.
-void run_artifact_layer(const artifact::Reader& reader, int layer, Totals& totals, const MappedFlag* flag) {
+void run_artifact_layer(const artifact::Reader& reader, int layer, Totals& totals,
+                        const MappedFlag* flag) {
     const LayerPlanes planes = layer_planes(reader, layer);
-    const std::string name   = "layer " + std::to_string(layer) + " " + codec_name(planes.pair.gate_up) + "/" +
-                             codec_name(planes.pair.down);
+    const std::string name   = "layer " + std::to_string(layer) + " " +
+                               codec_name(planes.pair.gate_up) + "/" + codec_name(planes.pair.down);
     std::printf("%s\n", name.c_str());
     const auto seed = static_cast<std::uint64_t>(layer) + 1;
     const Bank bank = make_bank(planes.pair, seed, artifact_experts(planes));
@@ -1001,10 +1050,10 @@ void check_compact_mailbox(Totals& totals,
     DeviceCall dev(kCapacity, schedule);
     const HipStream stream;
     std::uint64_t next_sequence = 1;
-    const bool mixed  = schedule == ops::IqExpertSchedule::Mixed;
+    const bool mixed            = schedule == ops::IqExpertSchedule::Mixed;
     const auto widths = mixed ? std::vector{224, 320} : std::vector{193, 201, 257, 309, 320};
     for (const int width : widths) {
-        const auto seed = static_cast<std::uint64_t>(width);
+        const auto seed     = static_cast<std::uint64_t>(width);
         const Bank bank     = make_bank(kPair, seed, random_experts(kPair, seed), width,
                                         mixed ? std::span<const IqExpertCodecPair>{kMixedPairs}
                                               : std::span<const IqExpertCodecPair>{});
@@ -1046,11 +1095,11 @@ void check_compact_mailbox(Totals& totals,
             } else {
                 fill_uniform_routes(call, rng, {width - 1, 0, 7, 31, 129, 190});
             }
-            const auto n        = static_cast<std::uint32_t>(call.tokens);
-            const auto t        = static_cast<std::uint32_t>(extent);
+            const auto n             = static_cast<std::uint32_t>(call.tokens);
+            const auto t             = static_cast<std::uint32_t>(extent);
             const auto skip_sequence = next_sequence++;
-            const auto sequence = next_sequence++;
-            host->control = {.sequence = sequence, .tokens = t, .first_tokens = 0};
+            const auto sequence      = next_sequence++;
+            host->control            = {.sequence = sequence, .tokens = t, .first_tokens = 0};
             std::ranges::copy(call.codes, host->codes.begin());
             std::ranges::copy(call.scales, host->scales.begin());
             std::ranges::copy(call.experts, host->ids.begin());
@@ -1130,7 +1179,7 @@ void check_compact_mailbox(Totals& totals,
 
 int main(int argc, char** argv) {
     try {
-        const bool real = argc > 1 && std::string(argv[1]) == "--real";
+        const bool real     = argc > 1 && std::string(argv[1]) == "--real";
         const char* weights = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS");
         if (real && (weights == nullptr || *weights == '\0')) {
             std::printf("SKIP: NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS is not set\n");
@@ -1158,10 +1207,14 @@ int main(int argc, char** argv) {
 
         // The GGUF's eight layer codec pairs.
         const IqExpertCodecPair pairs[] = {
-            {IqExpertCodec::Iq1M, IqExpertCodec::Iq1M},     {IqExpertCodec::Iq1M, IqExpertCodec::Iq2Xxs},
-            {IqExpertCodec::Iq2Xxs, IqExpertCodec::Iq1M},   {IqExpertCodec::Iq2Xxs, IqExpertCodec::Iq2Xxs},
-            {IqExpertCodec::Iq2Xs, IqExpertCodec::Iq1M},    {IqExpertCodec::Iq2Xxs, IqExpertCodec::Iq2Xs},
-            {IqExpertCodec::Iq2Xs, IqExpertCodec::Iq2Xxs},  {IqExpertCodec::Iq2Xs, IqExpertCodec::Iq2Xs},
+            {IqExpertCodec::Iq1M, IqExpertCodec::Iq1M},
+            {IqExpertCodec::Iq1M, IqExpertCodec::Iq2Xxs},
+            {IqExpertCodec::Iq2Xxs, IqExpertCodec::Iq1M},
+            {IqExpertCodec::Iq2Xxs, IqExpertCodec::Iq2Xxs},
+            {IqExpertCodec::Iq2Xs, IqExpertCodec::Iq1M},
+            {IqExpertCodec::Iq2Xxs, IqExpertCodec::Iq2Xs},
+            {IqExpertCodec::Iq2Xs, IqExpertCodec::Iq2Xxs},
+            {IqExpertCodec::Iq2Xs, IqExpertCodec::Iq2Xs},
         };
         Totals totals;
         if (argc > 1 && std::string_view(argv[1]) == "--mixed") {
