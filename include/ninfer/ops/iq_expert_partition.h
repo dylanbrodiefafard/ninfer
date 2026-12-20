@@ -54,6 +54,12 @@ struct IqPairRoundCost {
 
     Side primary, hot, cold;
     std::uint32_t host_extra_record_ns = 0;
+
+    // Mixed decomp only: immutable device U32 [320][3] of distinct-record read costs
+    // (Primary, Hot, Cold). Mixed uses the same wire/first-packet terms but charges
+    // launch_ns on every side even when its compact packet is empty. No mapped host tail.
+    const std::uint32_t* mixed_record_ns = nullptr;
+    std::uint32_t launch_ns[3]{};
 };
 
 /**
