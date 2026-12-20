@@ -147,12 +147,14 @@ public:
      * kMaxDrafts] the MTP head first drafts k tokens per row greedily from the row's pending hidden
      * column and anchor (positions n_i - 1 .. n_i + k - 2); row i verifies the anchor and its first
      * extents[i] drafts (extents[i] in [0,k], and n_i + extents[i] < its reservation) as columns of
-     * one pass of width k + 1, whose GDP states go to the row's snapshot slots. Acceptance
+     * one pass of width k + 1, which reads the rows' GDP lane slots and records its GDP inputs
+     * (State::round_records) without publishing state. Acceptance
      * (ops::speculative_accept_greedy_drafts, one-hot drafts) or, with k = 0, sampling uses
      * configs[i] (device count and eligibility pointers, the mask applying to the first column
      * only), the RNG keyed by n_i. The MTP history rows of the verified columns follow. Requires
      * the drafter. Synchronizes the stream and returns the packet; the lanes do not advance until
-     * settle_round, and no other forward call may run before it.
+     * settle_round folds each row's accepted columns into its lane slots, and no other forward
+     * call may run before it.
      */
     [[nodiscard]] SpeculativeRows
     speculate(std::span<const std::int32_t> lanes, std::span<const std::int32_t> anchors,
@@ -245,6 +247,12 @@ private:
         Tensor latent_normed; // BF16 [moe.hidden,T]
     };
 
+    // Where a pass's GDP state goes. InPlace advances the lane slots (a prefill chunk or a decode
+    // round). Recorded, for a speculative round (lane == -1), reads the lane slots, leaves its
+    // projection, gating and convolution key/value outputs in State::round_records and publishes
+    // nothing until settle_round folds the accepted columns.
+    enum class GdpRound : std::uint8_t { InPlace, Recorded };
+
     // The columns of one pass: W columns for each of B lanes, packed column-major by lane (column
     // j of row b is packed index b * W + j). A prefill chunk is W = T, B = 1; a decode round is
     // W = 1, B rows.
@@ -262,10 +270,7 @@ private:
         Tensor slots;
         // A host bound on every column's visible prefix (its position + 1).
         std::int32_t max_visible = 0;
-        // Device I32 [B]: each row's first GDP snapshot slot, where the state after column w goes
-        // to slot + w; null keeps the state in the lane slots (a one-row pass in place, or a
-        // width-1 round whose initial and snapshot slot is the lane's).
-        Tensor snapshot_bases;
+        GdpRound gdp             = GdpRound::InPlace;
         // Device I32 [B]: each row's valid columns in [1,W]; null when all W are valid. Invalid
         // columns leave the convolution windows unchanged.
         Tensor valid_columns;
@@ -284,7 +289,7 @@ private:
     // Pinned host image of a call's uploaded inputs, each field 16-byte aligned as the Ops'
     // selector operands require: a decode round's row lanes and DSA slots, the sampling rows' RNG
     // positions, report flags and configurations, and a speculative round's anchors, draft
-    // extents, valid columns, snapshot bases and the DSA slots of its verification columns
+    // extents, valid columns and the DSA slots of its verification columns
     // ([W,B]), its MTP history rows ([W,B]) and its draft steps (step i's B rows at
     // kMaxLanes * i).
     struct Ingress {
@@ -296,7 +301,6 @@ private:
         alignas(16) std::array<std::int32_t, kMaxLanes> anchors;
         alignas(16) std::array<std::int32_t, kMaxLanes> extents;
         alignas(16) std::array<std::int32_t, kMaxLanes> valid_columns;
-        alignas(16) std::array<std::int32_t, kMaxLanes> snapshot_bases;
         alignas(16) std::array<std::int32_t, kVerifyWidth * kMaxLanes> verify_slots;
         alignas(16) std::array<std::int32_t, kVerifyWidth * kMaxLanes> history_slots;
         alignas(16) std::array<std::int32_t, kMaxDrafts * kMaxLanes> draft_slots;

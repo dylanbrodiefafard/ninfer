@@ -1,10 +1,12 @@
 #pragma once
 
+#include "core/linear_attention_state.h"
 #include "core/tensor.h"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <span>
 
 namespace ninfer::ops {
 
@@ -79,5 +81,78 @@ void gated_delta_product_snapshot(const Tensor& q, const Tensor& k, const Tensor
                                   const Tensor& initial_state_slots,
                                   const Tensor& snapshot_base_slots, Tensor& out,
                                   cudaStream_t stream);
+
+/**
+ * Op: gated_delta_product_batch
+ *
+ * gated_delta_product_snapshot's outputs without publishing any state: q, k, v, g, beta, out and
+ * initial_state_slots as there (B in [1, kGdpSnapshotMaxBatch], W in [1, kGdpSnapshotMaxWidth]),
+ * with `states` FP32 [128,64,H,Slots] read only. Lane b's W columns run the recurrence from slot
+ * initial_state_slots[b] by the numeric profile of gated_delta_product, so out equals the snapshot
+ * form's bit for bit. Slots may repeat across lanes; nothing aliases out. A caller that keeps
+ * k, v, g and beta can publish the state after any column prefix later with
+ * gated_delta_product_fold. No workspace; asynchronous on `stream`; invalid operands throw
+ * std::invalid_argument before any work is queued.
+ */
+void gated_delta_product_batch(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
+                               const Tensor& beta, const Tensor& states,
+                               const Tensor& initial_state_slots, Tensor& out, cudaStream_t stream);
+
+// Widest row set of one gated_delta_product_fold call.
+inline constexpr std::int32_t kGdpFoldMaxRows = kGdpSnapshotMaxBatch;
+
+/**
+ * The GDP inputs of one batched round of B rows of W columns, kept for every layer of a GDP
+ * state pool: per layer, the convolution input x, the recurrence's raw keys and values, and its
+ * log-decays and betas, exactly as causal_conv1d_silu_batch_split and gated_delta_product_batch
+ * consumed them. Each plane is contiguous with the layer outermost, its column capacity N at least
+ * W B, and a round's column w of row b at column w + W b of each layer:
+ *
+ *   input  BF16 [C,N,L]     (C = the pool's convolution channels)
+ *   key    BF16 [384H,N,L]  (gated_delta_product's k column, [128,3,H])
+ *   value  BF16 [192H,N,L]  ([64,3,H])
+ *   decay  FP32 [H,N,L]
+ *   beta   FP32 [3H,N,L]
+ */
+struct GdpFoldRecords {
+    Tensor input;
+    Tensor key;
+    Tensor value;
+    Tensor decay;
+    Tensor beta;
+};
+
+// One row of gated_delta_product_fold: the state slot to advance, the round row whose records
+// advance it, and how many of its leading columns to apply.
+struct GdpFoldRow {
+    std::int32_t state_slot = 0;
+    std::int32_t record_row = 0;
+    std::int32_t columns    = 0;
+};
+
+/**
+ * Op: gated_delta_product_fold
+ *
+ * Applies, for every layer of `states` and every row, the first `columns` columns of the row's
+ * records (round width `width`) to its state slot in place:
+ *
+ *   convolution  window <- the last conv_width entries of (window || input[:, 0..columns))
+ *   recurrence   S_h    <- gated_delta_product's per-token update over key, value, decay and beta
+ *                          of columns 0..columns-1, in column order (no read-out)
+ *
+ * The recurrence uses gated_delta_product_batch's transition code and thread mapping, so the
+ * folded state equals, bit for bit, the state gated_delta_product_snapshot publishes after column
+ * `columns` - 1 of the same row; the window is copied exactly.
+ *
+ * `states` is a Mistral 5 Nano GDP pool view (H value heads of 64 x 128, conv_width 3, BF16
+ * windows) whose planes do not overlap the records. rows.size() is in [1, kGdpFoldMaxRows];
+ * state slots are distinct and in [0, Slots); record rows are in [0, N / width); columns is in
+ * [0, width], zero making the row a strict no-op; width is in [1, kGdpSnapshotMaxWidth]. Reads
+ * only the records; no workspace; asynchronous on `stream`. Invalid operands throw
+ * std::invalid_argument before any work is queued.
+ */
+void gated_delta_product_fold(const GdpFoldRecords& records, std::int32_t width,
+                              const LinearAttentionStateAllLayersView& states,
+                              std::span<const GdpFoldRow> rows, cudaStream_t stream);
 
 } // namespace ninfer::ops

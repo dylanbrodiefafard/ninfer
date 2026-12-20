@@ -29,20 +29,30 @@ static_assert(std::is_trivially_copyable_v<MtpLaneState>,
     return mtp == MtpExecution::Enabled;
 }
 
-// The lane slots, then kVerifyWidth snapshot slots per lane with the drafter.
-constexpr LinearAttentionStatePoolSpec gdp_spec(std::int32_t lanes, MtpExecution mtp) {
+// One slot per lane: a verification round publishes no GDP state until it is folded.
+constexpr LinearAttentionStatePoolSpec gdp_spec(std::int32_t lanes) {
     return LinearAttentionStatePoolSpec{.layers         = Geometry::gdp_blocks,
                                         .conv_channels  = Geometry::gdp_conv_channels,
                                         .conv_width     = kConvHistory,
                                         .value_heads    = ops::kGdpControlHeads,
                                         .value_head_dim = ops::kGdpValueDim,
                                         .key_head_dim   = ops::kGdpKeyDim,
-                                        .slot_count = lanes * (enabled(mtp) ? 1 + kVerifyWidth : 1),
-                                        .conv_dtype = DType::BF16};
+                                        .slot_count     = lanes,
+                                        .conv_dtype     = DType::BF16};
 }
+
+// The verification round records: GdpFoldRecords planes over every GDP block.
+struct RecordsLayout {
+    TensorRegion input;
+    TensorRegion key;
+    TensorRegion value;
+    TensorRegion decay;
+    TensorRegion beta;
+};
 
 struct StateLayout {
     LinearAttentionStatePoolLayout gdp;
+    std::optional<RecordsLayout> records;
     PagedKVPoolLayout dsa;
     TensorRegion lane_ids;
     TensorRegion token_counts;
@@ -59,7 +69,25 @@ StateLayout plan_state(std::int32_t lanes, std::int32_t lane_capacity, std::int6
                        MtpExecution mtp) {
     LayoutBuilder builder;
     StateLayout layout;
-    layout.gdp = plan_linear_attention_state_pool(builder, gdp_spec(lanes, mtp));
+    layout.gdp = plan_linear_attention_state_pool(builder, gdp_spec(lanes));
+    if (enabled(mtp)) {
+        // kVerifyWidth x 12 x 32 fits comfortably in I32 shape entries.
+        const std::int32_t columns = kVerifyWidth * lanes;
+        const std::int32_t blocks  = Geometry::gdp_blocks;
+        layout.records             = RecordsLayout{
+            .input = builder.add_tensor(DType::BF16, {Geometry::gdp_conv_channels, columns, blocks},
+                                        kAlignment, "GDP round inputs"),
+            .key   = builder.add_tensor(DType::BF16, {Geometry::gdp_key_rows, columns, blocks},
+                                        kAlignment, "GDP round keys"),
+            .value = builder.add_tensor(DType::BF16, {Geometry::gdp_value_rows, columns, blocks},
+                                        kAlignment, "GDP round values"),
+            .decay = builder.add_tensor(DType::FP32, {ops::kGdpControlHeads, columns, blocks},
+                                        kAlignment, "GDP round decays"),
+            .beta  = builder.add_tensor(DType::FP32,
+                                        {ops::kGdpUpdates * ops::kGdpControlHeads, columns, blocks},
+                                        kAlignment, "GDP round betas"),
+        };
+    }
     const std::vector<PagedKVPlaneSpec> block_planes = ops::dsa_paged_plane_specs();
     PagedKVPoolSpec spec{
         .page_group_count      = static_cast<std::uint32_t>(pool_pages),
@@ -144,7 +172,14 @@ State::State(std::int32_t lanes, std::int32_t context_tokens, std::int64_t pool_
     const StateLayout layout = plan_state(lanes, lane_capacity_, pages_of(pool_tokens), mtp);
     backing_                 = DeviceBuffer(layout.bytes);
     const DeviceSpan span{backing_.p, backing_.bytes};
-    gdp_                          = LinearAttentionStatePool(span, layout.gdp);
+    gdp_ = LinearAttentionStatePool(span, layout.gdp);
+    if (layout.records) {
+        records_ = ops::GdpFoldRecords{.input = layout.records->input.bind(span),
+                                       .key   = layout.records->key.bind(span),
+                                       .value = layout.records->value.bind(span),
+                                       .decay = layout.records->decay.bind(span),
+                                       .beta  = layout.records->beta.bind(span)};
+    }
     pool_                         = std::make_unique<PagedKVPool>(span, layout.dsa);
     const std::int32_t dsa_layers = kAttentionBlocks + (enabled(mtp) ? 1 : 0);
     for (std::int32_t block = 0; block < dsa_layers; ++block) {
@@ -379,18 +414,32 @@ void State::require_mtp() const {
     if (!enabled(mtp_)) { throw std::logic_error("mistral5 State: the MTP drafter is disabled"); }
 }
 
-std::int32_t State::snapshot_slot(std::int32_t lane, std::int32_t column) const {
+State::RoundRecords State::round_records(std::int32_t gdp_block, std::int32_t columns) const {
     require_mtp();
-    static_cast<void>(open_lane(lane));
-    if (column < 0 || column >= kVerifyWidth) {
-        throw std::out_of_range("mistral5 State: snapshot column " + std::to_string(column) +
-                                " outside the verification width");
+    if (gdp_block < 0 || gdp_block >= Geometry::gdp_blocks) {
+        throw std::out_of_range("mistral5 State: GDP block " + std::to_string(gdp_block) +
+                                " out of range");
     }
-    return lanes_ + lane * kVerifyWidth + column;
+    if (columns < 1 || columns > kVerifyWidth * lanes_) {
+        throw std::out_of_range("mistral5 State: " + std::to_string(columns) +
+                                " round columns outside the record capacity");
+    }
+    // Block g's plane [rows, capacity] at [:, :columns]: the leading columns of one layer.
+    const auto plane = [&](const Tensor& records) {
+        return records.slice(2, gdp_block, 1).slice(1, 0, columns).view({records.ne[0], columns});
+    };
+    return RoundRecords{.input = plane(records_.input),
+                        .key   = plane(records_.key),
+                        .value = plane(records_.value),
+                        .decay = plane(records_.decay),
+                        .beta  = plane(records_.beta)};
 }
 
-void State::settle_snapshot(std::int32_t lane, std::int32_t column, cudaStream_t stream) {
-    gdp_.copy_slot_2d(snapshot_slot(lane, column), lane, stream);
+void State::fold_round(std::int32_t width, std::span<const ops::GdpFoldRow> rows,
+                       cudaStream_t stream) {
+    require_mtp();
+    for (const ops::GdpFoldRow& row : rows) { static_cast<void>(open_lane(row.state_slot)); }
+    ops::gated_delta_product_fold(records_, width, gdp_.all_layers_view(), rows, stream);
 }
 
 Tensor State::gdp_convolution_pool(std::int32_t gdp_block) const {

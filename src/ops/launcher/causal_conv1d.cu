@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <type_traits>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -305,16 +306,19 @@ void causal_conv1d_snapshot_launch(const Tensor& x, const Tensor& weight, Tensor
     CUDA_CHECK(cudaGetLastError());
 }
 
-void causal_conv1d_snapshot_split_launch(const Tensor& x, const Tensor& weight, Tensor& conv_states,
-                                         const Tensor& valid_columns,
-                                         const Tensor& initial_state_slots,
-                                         const Tensor& snapshot_base_slots, Tensor& query,
-                                         Tensor& key, Tensor& value, cudaStream_t stream) {
+namespace {
+
+// The split-output serial-column kernel for both publishing modes. `bases` is null without
+// Publish.
+template <bool Publish>
+void launch_split_columns(const Tensor& x, const Tensor& weight,
+                          std::conditional_t<Publish, __nv_bfloat16*, const __nv_bfloat16*> states,
+                          std::int64_t slot_stride, const Tensor& valid_columns,
+                          const Tensor& initial_state_slots, const std::int32_t* bases,
+                          Tensor& query, Tensor& key, Tensor& value, cudaStream_t stream) {
     const std::int32_t C     = x.ne[0];
     const std::int32_t width = x.ne[1];
     const std::int32_t batch = x.ne[2];
-    const std::int64_t slot_stride =
-        static_cast<std::int64_t>(conv_states.ne[0]) * static_cast<std::int64_t>(conv_states.ne[1]);
     const ConvSplitOutput out{static_cast<__nv_bfloat16*>(query.data),
                               static_cast<__nv_bfloat16*>(key.data),
                               static_cast<__nv_bfloat16*>(value.data),
@@ -328,19 +332,44 @@ void causal_conv1d_snapshot_split_launch(const Tensor& x, const Tensor& weight, 
     const auto* valid   = static_cast<const std::int32_t*>(valid_columns.data);
     const auto* x_in    = static_cast<const __nv_bfloat16*>(x.data);
     const auto* w_in    = static_cast<const __nv_bfloat16*>(weight.data);
-    auto* states        = static_cast<__nv_bfloat16*>(conv_states.data);
     const auto* initial = static_cast<const std::int32_t*>(initial_state_slots.data);
-    const auto* bases   = static_cast<const std::int32_t*>(snapshot_base_slots.data);
     if (valid == nullptr) {
-        causal_conv1d_batched_sequence_snapshot_kernel<false, ConvSplitOutput>
+        causal_conv1d_batched_sequence_snapshot_kernel<false, ConvSplitOutput, Publish>
             <<<grid, block, 0, stream>>>(x_in, w_in, states, nullptr, initial, bases, out, C, width,
                                          slot_stride);
     } else {
-        causal_conv1d_batched_sequence_snapshot_kernel<true, ConvSplitOutput>
+        causal_conv1d_batched_sequence_snapshot_kernel<true, ConvSplitOutput, Publish>
             <<<grid, block, 0, stream>>>(x_in, w_in, states, valid, initial, bases, out, C, width,
                                          slot_stride);
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+std::int64_t window_slot_stride(const Tensor& conv_states) {
+    return static_cast<std::int64_t>(conv_states.ne[0]) *
+           static_cast<std::int64_t>(conv_states.ne[1]);
+}
+
+} // namespace
+
+void causal_conv1d_snapshot_split_launch(const Tensor& x, const Tensor& weight, Tensor& conv_states,
+                                         const Tensor& valid_columns,
+                                         const Tensor& initial_state_slots,
+                                         const Tensor& snapshot_base_slots, Tensor& query,
+                                         Tensor& key, Tensor& value, cudaStream_t stream) {
+    launch_split_columns<true>(x, weight, static_cast<__nv_bfloat16*>(conv_states.data),
+                               window_slot_stride(conv_states), valid_columns, initial_state_slots,
+                               static_cast<const std::int32_t*>(snapshot_base_slots.data), query,
+                               key, value, stream);
+}
+
+void causal_conv1d_batch_split_launch(const Tensor& x, const Tensor& weight,
+                                      const Tensor& conv_states, const Tensor& valid_columns,
+                                      const Tensor& initial_state_slots, Tensor& query, Tensor& key,
+                                      Tensor& value, cudaStream_t stream) {
+    launch_split_columns<false>(x, weight, static_cast<const __nv_bfloat16*>(conv_states.data),
+                                window_slot_stride(conv_states), valid_columns, initial_state_slots,
+                                nullptr, query, key, value, stream);
 }
 
 } // namespace ninfer::ops::detail

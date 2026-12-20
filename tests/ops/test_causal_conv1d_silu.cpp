@@ -532,12 +532,16 @@ int batched_snapshot_case(std::int32_t C, std::int32_t width,
     return failures;
 }
 
-// The split-output snapshot form against the same oracle: the dense expectation of every packed
-// column, cut at the query/key boundaries of the Mistral 5 Nano GDP partition.
+// Whether a split case publishes windows (the snapshot form) or only reads them (the batch form).
+enum class SplitCall : std::uint8_t { Snapshot, Batch };
+
+// The split-output snapshot and batch forms against the same oracle: the dense expectation of
+// every packed column, cut at the query/key boundaries of the Mistral 5 Nano GDP partition. The
+// batch form must leave every window unchanged.
 int batched_split_snapshot_case(std::int32_t width, const std::vector<std::int32_t>& initial_slots,
                                 const std::vector<std::int32_t>& snapshot_bases,
                                 const std::vector<std::int32_t>& valid_columns, std::int32_t slots,
-                                std::uint32_t seed) {
+                                std::uint32_t seed, SplitCall call = SplitCall::Snapshot) {
     constexpr std::int32_t Cq       = 3072;
     constexpr std::int32_t Ck       = 9216;
     constexpr std::int32_t Cv       = 4608;
@@ -570,10 +574,12 @@ int batched_split_snapshot_case(std::int32_t width, const std::vector<std::int32
         const OracleResult oracle =
             causal_conv_oracle(row_input, input.weight, initial_state, C, valid, true);
         std::copy(oracle.output.begin(), oracle.output.end(), dense.begin() + input_begin);
-        std::copy(oracle.snapshots.begin(), oracle.snapshots.end(),
-                  expected_states.begin() +
-                      static_cast<std::size_t>(snapshot_bases[static_cast<std::size_t>(row)]) *
-                          slot_elements);
+        if (call == SplitCall::Snapshot) {
+            std::copy(oracle.snapshots.begin(), oracle.snapshots.end(),
+                      expected_states.begin() +
+                          static_cast<std::size_t>(snapshot_bases[static_cast<std::size_t>(row)]) *
+                              slot_elements);
+        }
     }
     std::vector<double> expected_q(static_cast<std::size_t>(Cq) * columns);
     std::vector<double> expected_k(static_cast<std::size_t>(Ck) * columns);
@@ -586,10 +592,11 @@ int batched_split_snapshot_case(std::int32_t width, const std::vector<std::int32
                     expected_v.data() + static_cast<std::size_t>(column) * Cv);
     }
 
-    const std::vector<std::uint16_t> x_bits        = bf16_bits(input.x);
-    const std::vector<std::uint16_t> weight_bits   = bf16_bits(input.weight);
-    const std::vector<std::uint16_t> state_bits    = bf16_bits(states);
-    const std::vector<std::uint16_t> expected_bits = bf16_bits(expected_states);
+    const std::vector<std::uint16_t> x_bits      = bf16_bits(input.x);
+    const std::vector<std::uint16_t> weight_bits = bf16_bits(input.weight);
+    const std::vector<std::uint16_t> state_bits  = bf16_bits(states);
+    const std::vector<std::uint16_t> expected_bits =
+        bf16_bits(call == SplitCall::Snapshot ? expected_states : states);
     GuardedDeviceBuffer x(x_bits.size() * sizeof(std::uint16_t));
     GuardedDeviceBuffer weight(weight_bits.size() * sizeof(std::uint16_t));
     GuardedDeviceBuffer state(state_bits.size() * sizeof(std::uint16_t));
@@ -622,12 +629,18 @@ int batched_split_snapshot_case(std::int32_t width, const std::vector<std::int32
     Tensor tq(query.data(), DType::BF16, {Cq, width, batch});
     Tensor tk(key.data(), DType::BF16, {Ck, width, batch});
     Tensor tv(value.data(), DType::BF16, {Cv, width, batch});
-    ops::causal_conv1d_silu_snapshot_split(tx, tw, tstate, tvalid, tinitial, tbases, tq, tk, tv,
-                                           nullptr);
+    if (call == SplitCall::Snapshot) {
+        ops::causal_conv1d_silu_snapshot_split(tx, tw, tstate, tvalid, tinitial, tbases, tq, tk, tv,
+                                               nullptr);
+    } else {
+        ops::causal_conv1d_silu_batch_split(tx, tw, tstate, tvalid, tinitial, tq, tk, tv, nullptr);
+    }
     cuda_synchronize();
 
-    const std::string tag = "causal_conv1d_silu split snapshot W=" + std::to_string(width) +
-                            " B=" + std::to_string(batch) + (masked ? " masked" : " dense");
+    const std::string tag = std::string("causal_conv1d_silu split ") +
+                            (call == SplitCall::Snapshot ? "snapshot" : "batch") +
+                            " W=" + std::to_string(width) + " B=" + std::to_string(batch) +
+                            (masked ? " masked" : " dense");
     int failures          = 0;
     failures += verify_output(tag + " query", from_device_bf16(query.data(), expected_q.size()),
                               expected_q);
@@ -707,6 +720,12 @@ int main() {
     failures += batched_split_snapshot_case(1, {5, 2}, {5, 2}, {}, 8, 6002U);
     failures += batched_split_snapshot_case(4, {12, 13, 14}, {0, 4, 8}, {4, 2, 1}, 15, 6004U);
     failures += batched_split_snapshot_case(16, {16}, {0}, {}, 17, 6016U);
+    // The batch form of a Nano verification round: rows read their lane windows, two rows share a
+    // slot, and nothing is published.
+    failures += batched_split_snapshot_case(4, {3, 0, 3, 5}, {0, 4, 8, 12}, {4, 1, 2, 3}, 6, 6104U,
+                                            SplitCall::Batch);
+    failures +=
+        batched_split_snapshot_case(1, {2, 0, 1}, {0, 1, 2}, {}, 3, 6101U, SplitCall::Batch);
 
     std::cout << (failures == 0 ? "OK" : "FAIL") << " causal_conv1d_silu\n";
     return failures == 0 ? 0 : 1;

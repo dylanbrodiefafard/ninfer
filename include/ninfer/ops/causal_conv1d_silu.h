@@ -74,4 +74,17 @@ void causal_conv1d_silu_snapshot_split(const Tensor& x, const Tensor& weight, Te
                                        const Tensor& snapshot_base_slots, Tensor& query,
                                        Tensor& key, Tensor& value, cudaStream_t stream);
 
+/**
+ * Batch split form: the split snapshot form's outputs without publishing any window. Row b
+ * starts from the window of slot initial_state_slots[b] of `conv_states` (BF16 [C,3,S], read
+ * only; slots may repeat across rows) and its columns produce `query`, `key` and `value` exactly
+ * as the split snapshot form does, invalid-tail columns included. A caller that keeps x can
+ * publish the window after any valid column prefix later (gated_delta_product_fold appends the
+ * prefix's x columns). Shapes, domain and disjointness as in the split snapshot form.
+ */
+void causal_conv1d_silu_batch_split(const Tensor& x, const Tensor& weight,
+                                    const Tensor& conv_states, const Tensor& valid_columns,
+                                    const Tensor& initial_state_slots, Tensor& query, Tensor& key,
+                                    Tensor& value, cudaStream_t stream);
+
 } // namespace ninfer::ops

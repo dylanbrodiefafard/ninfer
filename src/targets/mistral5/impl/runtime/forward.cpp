@@ -45,7 +45,8 @@ static_assert(Geometry::gdp_query_rows == kGdpKeyDim * kGdpHeads &&
 static_assert(kGdpUpdates == ops::kGdpUpdates && kGdpValueDim == ops::kGdpValueDim);
 static_assert(Geometry::dense_intermediate >= Geometry::shared_intermediate);
 static_assert(kH == ops::kDsaIndexInputDim);
-static_assert(kMaxLanes <= ops::kGdpSnapshotMaxBatch && kVerifyWidth <= ops::kGdpSnapshotMaxWidth);
+static_assert(kMaxLanes <= ops::kGdpSnapshotMaxBatch && kMaxLanes <= ops::kGdpFoldMaxRows &&
+              kVerifyWidth <= ops::kGdpSnapshotMaxWidth);
 static_assert(Geometry::dense_intermediate >= 2 * kH,
               "the MTP stem stages its joined input in the dense FFN's hidden buffer");
 
@@ -247,11 +248,22 @@ void Forward::project(const Tensor& x, const Weight& w, Tensor& out) {
 
 void Forward::gdp_mixer(const GdpWeights& w, std::int32_t gdp_index, const Pass& pass,
                         Activations& a) {
-    project(a.x_mix, w.query_key_value, a.gdp_qkv);
+    const std::int32_t width   = pass.width;
+    const std::int32_t rows    = pass.rows;
+    const std::int32_t columns = pass.columns();
+    // A recorded round's convolution input, decays, betas, keys and values land in the round
+    // records, where settle_round's fold reads its accepted columns; the query and the output stay
+    // in the activations.
+    std::optional<State::RoundRecords> records;
+    if (pass.gdp == GdpRound::Recorded) { records = state_.round_records(gdp_index, columns); }
+    Tensor qkv   = records ? records->input : a.gdp_qkv;
+    Tensor decay = records ? records->decay : a.gdp_decay;
+    Tensor beta  = records ? records->beta.view({kGdpUpdates, kGdpHeads, columns}) : a.gdp_beta;
+    const Tensor key_rows   = records ? records->key : a.gdp_key;
+    const Tensor value_rows = records ? records->value : a.gdp_value;
+    project(a.x_mix, w.query_key_value, qkv);
     project(a.x_mix, w.gate_decay_beta, a.gdp_projection);
-    ops::gdp_gating(a.gdp_projection, w.a_log, w.dt_bias, a.gdp_decay, a.gdp_beta, stream_);
-    const std::int32_t width = pass.width;
-    const std::int32_t rows  = pass.rows;
+    ops::gdp_gating(a.gdp_projection, w.a_log, w.dt_bias, decay, beta, stream_);
     if (pass.lane >= 0) {
         // One lane advances its slots in place.
         Tensor conv = state_.gdp_convolution(gdp_index, pass.lane);
@@ -265,27 +277,37 @@ void Forward::gdp_mixer(const GdpWeights& w, std::int32_t gdp_index, const Pass&
         ops::gated_delta_product(query, key, value, a.gdp_decay, a.gdp_beta, recurrent, a.gdp_out,
                                  stream_);
     } else {
-        // A round: every row starts from its lane's slot and writes the state after column w to
-        // its snapshot base + w (the lane's slot itself in a width-1 round without snapshots).
-        const Tensor& bases =
-            pass.snapshot_bases.data != nullptr ? pass.snapshot_bases : pass.lanes;
-        Tensor conv_pool = state_.gdp_convolution_pool(gdp_index);
-        const Tensor x(a.gdp_qkv.data, DType::BF16, {Geometry::gdp_conv_channels, width, rows});
+        // A round: every row starts from its lane's slot.
+        const Tensor x(qkv.data, DType::BF16, {Geometry::gdp_conv_channels, width, rows});
         Tensor query(a.gdp_query.data, DType::BF16, {Geometry::gdp_query_rows, width, rows});
-        Tensor key(a.gdp_key.data, DType::BF16, {Geometry::gdp_key_rows, width, rows});
-        Tensor value(a.gdp_value.data, DType::BF16, {Geometry::gdp_value_rows, width, rows});
-        ops::causal_conv1d_silu_snapshot_split(x, w.convolution, conv_pool, pass.valid_columns,
-                                               pass.lanes, bases, query, key, value, stream_);
-        const std::int32_t columns = pass.columns();
-        Tensor recurrent_pool      = state_.gdp_recurrent_pool(gdp_index);
+        Tensor key(key_rows.data, DType::BF16, {Geometry::gdp_key_rows, width, rows});
+        Tensor value(value_rows.data, DType::BF16, {Geometry::gdp_value_rows, width, rows});
+        const Tensor query_heads(a.gdp_query.data, DType::BF16,
+                                 {kGdpKeyDim, kGdpHeads, width, rows});
+        const Tensor key_heads(key_rows.data, DType::BF16,
+                               {kGdpKeyDim, kGdpUpdates, kGdpHeads, columns});
+        const Tensor value_heads(value_rows.data, DType::BF16,
+                                 {kGdpValueDim, kGdpUpdates, kGdpHeads, columns});
+        const Tensor decay_heads(decay.data, DType::FP32, {kGdpHeads, width, rows});
+        const Tensor beta_heads(beta.data, DType::FP32, {kGdpUpdates, kGdpHeads, columns});
         Tensor out(a.gdp_out.data, DType::BF16, {kGdpValueDim, kGdpHeads, width, rows});
-        ops::gated_delta_product_snapshot(
-            Tensor(a.gdp_query.data, DType::BF16, {kGdpKeyDim, kGdpHeads, width, rows}),
-            Tensor(a.gdp_key.data, DType::BF16, {kGdpKeyDim, kGdpUpdates, kGdpHeads, columns}),
-            Tensor(a.gdp_value.data, DType::BF16, {kGdpValueDim, kGdpUpdates, kGdpHeads, columns}),
-            Tensor(a.gdp_decay.data, DType::FP32, {kGdpHeads, width, rows}),
-            Tensor(a.gdp_beta.data, DType::FP32, {kGdpUpdates, kGdpHeads, columns}), recurrent_pool,
-            pass.lanes, bases, out, stream_);
+        Tensor conv_pool      = state_.gdp_convolution_pool(gdp_index);
+        Tensor recurrent_pool = state_.gdp_recurrent_pool(gdp_index);
+        if (records) {
+            // Verification publishes nothing: settle_round folds the accepted columns.
+            ops::causal_conv1d_silu_batch_split(x, w.convolution, conv_pool, pass.valid_columns,
+                                                pass.lanes, query, key, value, stream_);
+            ops::gated_delta_product_batch(query_heads, key_heads, value_heads, decay_heads,
+                                           beta_heads, recurrent_pool, pass.lanes, out, stream_);
+        } else {
+            // A decode round: every row advances its lane's slot in place.
+            ops::causal_conv1d_silu_snapshot_split(x, w.convolution, conv_pool, pass.valid_columns,
+                                                   pass.lanes, pass.lanes, query, key, value,
+                                                   stream_);
+            ops::gated_delta_product_snapshot(query_heads, key_heads, value_heads, decay_heads,
+                                              beta_heads, recurrent_pool, pass.lanes, pass.lanes,
+                                              out, stream_);
+        }
     }
     ops::gdp_gated_norm(a.gdp_out, a.gdp_projection, w.output_norm, a.gdp_normed, stream_);
     project(a.gdp_normed, w.output, a.mixer_update);
@@ -556,15 +578,15 @@ Tensor Forward::prefill_chunk(std::int32_t lane, std::span<const std::int32_t> t
         SubChunk& sub            = storage.at(count++);
         sub.first                = begin;
         sub.a                    = columns(begin, width);
-        sub.pass                 = Pass{.width          = width,
-                                        .rows           = 1,
-                                        .lane           = lane,
-                                        .lanes          = state_.lane_id(lane),
-                                        .slots          = sub.a.slots,
-                                        .max_visible    = first + begin + width,
-                                        .snapshot_bases = {},
-                                        .valid_columns  = {},
-                                        .traffic        = ExpertTraffic::Prefill};
+        sub.pass                 = Pass{.width         = width,
+                                        .rows          = 1,
+                                        .lane          = lane,
+                                        .lanes         = state_.lane_id(lane),
+                                        .slots         = sub.a.slots,
+                                        .max_visible   = first + begin + width,
+                                        .gdp           = GdpRound::InPlace,
+                                        .valid_columns = {},
+                                        .traffic       = ExpertTraffic::Prefill};
     }
     const std::span<SubChunk> subs(storage.data(), count);
     run_blocks(subs, experts);
@@ -655,9 +677,9 @@ void Forward::decode(std::span<const std::int32_t> lanes, std::span<const std::i
                       .lanes       = ingress_field(offsetof(Ingress, lanes), DType::I32, {rows}),
                       .slots       = ingress_field(offsetof(Ingress, slots), DType::I32, {1, rows}),
                       .max_visible = max_visible,
-                      .snapshot_bases = {},
-                      .valid_columns  = {},
-                      .traffic        = ExpertTraffic::Decode},
+                      .gdp         = GdpRound::InPlace,
+                      .valid_columns = {},
+                      .traffic       = ExpertTraffic::Decode},
         .a     = columns(0, rows),
         .first = 0,
     };
@@ -710,14 +732,13 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
             throw std::invalid_argument("mistral5 forward: a speculative row has no pending MTP "
                                         "row or exceeds its reservation");
         }
-        in.lanes.at(r)          = lane;
-        in.anchors.at(r)        = anchors[r];
-        in.extents.at(r)        = extent;
-        in.valid_columns.at(r)  = extent + 1;
-        in.snapshot_bases.at(r) = state_.snapshot_slot(lane, 0);
-        in.positions.at(r)      = position;
-        in.report.at(r)         = report[r];
-        in.sampling.at(r)       = configs[r];
+        in.lanes.at(r)         = lane;
+        in.anchors.at(r)       = anchors[r];
+        in.extents.at(r)       = extent;
+        in.valid_columns.at(r) = extent + 1;
+        in.positions.at(r)     = position;
+        in.report.at(r)        = report[r];
+        in.sampling.at(r)      = configs[r];
         for (std::int32_t column = 0; column < width; ++column) {
             const std::size_t c =
                 r * static_cast<std::size_t>(width) + static_cast<std::size_t>(column);
@@ -762,18 +783,18 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
         }
         for (std::int32_t step = 0; step < k; ++step) {
             const Pass pass{
-                .width          = 1,
-                .rows           = rows,
-                .lane           = -1,
-                .lanes          = row_lanes,
-                .slots          = ingress_field(offsetof(Ingress, draft_slots) +
-                                                    sizeof(std::int32_t) *
-                                                        static_cast<std::size_t>(step * kMaxLanes),
-                                                DType::I32, {1, rows}),
-                .max_visible    = draft_visible,
-                .snapshot_bases = {},
-                .valid_columns  = {},
-                .traffic        = ExpertTraffic::Decode,
+                .width         = 1,
+                .rows          = rows,
+                .lane          = -1,
+                .lanes         = row_lanes,
+                .slots         = ingress_field(offsetof(Ingress, draft_slots) +
+                                                   sizeof(std::int32_t) *
+                                                       static_cast<std::size_t>(step * kMaxLanes),
+                                               DType::I32, {1, rows}),
+                .max_visible   = draft_visible,
+                .gdp           = GdpRound::InPlace,
+                .valid_columns = {},
+                .traffic       = ExpertTraffic::Decode,
             };
             const Tensor tokens = step == 0
                                       ? row_anchors
@@ -803,15 +824,15 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
                                    cudaMemcpyDeviceToDevice, stream_));
     }
     round.pass = Pass{
-        .width          = width,
-        .rows           = rows,
-        .lane           = -1,
-        .lanes          = row_lanes,
-        .slots          = ingress_field(offsetof(Ingress, verify_slots), DType::I32, {width, rows}),
-        .max_visible    = verify_visible,
-        .snapshot_bases = ingress_field(offsetof(Ingress, snapshot_bases), DType::I32, {rows}),
-        .valid_columns  = ingress_field(offsetof(Ingress, valid_columns), DType::I32, {rows}),
-        .traffic        = ExpertTraffic::Decode,
+        .width         = width,
+        .rows          = rows,
+        .lane          = -1,
+        .lanes         = row_lanes,
+        .slots         = ingress_field(offsetof(Ingress, verify_slots), DType::I32, {width, rows}),
+        .max_visible   = verify_visible,
+        .gdp           = GdpRound::Recorded,
+        .valid_columns = ingress_field(offsetof(Ingress, valid_columns), DType::I32, {rows}),
+        .traffic       = ExpertTraffic::Decode,
     };
     // The matcher builds each target column's eligibility from its draft prefix while the
     // trunk runs. The drafter itself keeps the unmasked greedy proposal.
@@ -891,15 +912,15 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
         }
     }
     const Pass history{
-        .width       = width,
-        .rows        = rows,
-        .lane        = -1,
-        .lanes       = row_lanes,
-        .slots       = ingress_field(offsetof(Ingress, history_slots), DType::I32, {width, rows}),
-        .max_visible = verify_visible,
-        .snapshot_bases = {},
-        .valid_columns  = {},
-        .traffic        = ExpertTraffic::Decode,
+        .width         = width,
+        .rows          = rows,
+        .lane          = -1,
+        .lanes         = row_lanes,
+        .slots         = ingress_field(offsetof(Ingress, history_slots), DType::I32, {width, rows}),
+        .max_visible   = verify_visible,
+        .gdp           = GdpRound::InPlace,
+        .valid_columns = {},
+        .traffic       = ExpertTraffic::Decode,
     };
     mtp_stem(a.x_ffn, a.token_ids, history, a);
 
@@ -954,14 +975,29 @@ void Forward::settle_round(std::span<const std::int32_t> counts) {
             throw std::invalid_argument("mistral5 forward: a settlement exceeds its packet");
         }
     }
+    // Every row with accepted columns folds them into its lane's GDP slots in one call; a row
+    // that accepts nothing keeps its slots.
+    std::array<ops::GdpFoldRow, kMaxLanes> folds{};
+    std::size_t fold_count = 0;
+    for (std::int32_t row = 0; row < round_rows_; ++row) {
+        const std::int32_t count = counts[static_cast<std::size_t>(row)];
+        if (count == 0) { continue; }
+        folds.at(fold_count++) = ops::GdpFoldRow{
+            .state_slot = round_lanes_.at(static_cast<std::size_t>(row)),
+            .record_row = row,
+            .columns    = count,
+        };
+    }
+    if (fold_count > 0) {
+        state_.fold_round(round_width_, std::span(folds).first(fold_count), stream_);
+    }
     const std::size_t column_bytes = static_cast<std::size_t>(kH) * sizeof(std::uint16_t);
     for (std::int32_t row = 0; row < round_rows_; ++row) {
         const std::int32_t count = counts[static_cast<std::size_t>(row)];
         if (count == 0) { continue; }
         const std::int32_t lane   = round_lanes_.at(static_cast<std::size_t>(row));
         const std::int32_t column = row * round_width_ + count - 1;
-        state_.settle_snapshot(lane, count - 1, stream_);
-        const Tensor tail = state_.tail_logits(lane);
+        const Tensor tail         = state_.tail_logits(lane);
         CUDA_CHECK(cudaMemcpyAsync(tail.data, logits_.slice(1, column, 1).data, tail.bytes(),
                                    cudaMemcpyDeviceToDevice, stream_));
         CUDA_CHECK(cudaMemcpyAsync(state_.mtp_hidden(lane).data,

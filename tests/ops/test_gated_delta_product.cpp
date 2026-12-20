@@ -1,7 +1,14 @@
-// Qualification of gated_delta_product and gated_delta_product_snapshot against one independent
-// FP64 evaluation of the complete recurrence (ninfer/ops/gated_delta_product.h).
+// Qualification of gated_delta_product, gated_delta_product_snapshot, gated_delta_product_batch
+// and gated_delta_product_fold against one independent FP64 evaluation of the complete recurrence
+// (ninfer/ops/gated_delta_product.h). The fold is also compared bit for bit with the snapshot
+// form's state after the same column, the exactness speculative verification relies on.
 
 #include "ninfer/ops/gated_delta_product.h"
+
+#include "core/arena.h"
+#include "core/device.h"
+#include "core/layout.h"
+#include "core/linear_attention_state.h"
 #include "ops/op_tester.h"
 #include "ops/sanitizer_scope.h"
 
@@ -11,7 +18,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <array>
 #include <iostream>
+#include <span>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -309,6 +318,264 @@ int snapshot_case(const std::string& name, int heads, int width, const std::vect
     return failures;
 }
 
+// One row of a batch/fold case: the state slot it starts from and folds into, and the leading
+// columns the fold applies.
+struct FoldCaseRow {
+    int slot    = 0;
+    int columns = 0;
+};
+
+// A verification round over `layers` GDP layers of an all-layer pool of `slots` slots: every layer
+// runs gated_delta_product_batch over its records (each row of `width` columns from its slot),
+// then one gated_delta_product_fold applies each row's leading columns. The batch outputs must
+// equal the snapshot form's bit for bit and meet the oracle criterion; each folded slot must equal
+// the snapshot form's state after column columns - 1 bit for bit and meet the oracle state
+// criterion, and its window must hold the exact last three inputs; every other slot is untouched.
+int batch_fold_case(const std::string& name, int layers, int width,
+                    const std::vector<FoldCaseRow>& rows, int slots, std::uint32_t seed) {
+    constexpr int kHeads    = kNanoHeads;
+    constexpr int kChannels = 16896; // Nano's q|k|v convolution channels
+    const int batch         = static_cast<int>(rows.size());
+    const int columns       = width * batch;
+    // One spare record row: a round packs its columns at the start of each layer.
+    const int capacity = columns + width;
+
+    LayoutBuilder builder;
+    const LinearAttentionStatePoolSpec spec{.layers         = static_cast<std::uint32_t>(layers),
+                                            .conv_channels  = kChannels,
+                                            .conv_width     = 3,
+                                            .value_heads    = kHeads,
+                                            .value_head_dim = kValue,
+                                            .key_head_dim   = kKey,
+                                            .slot_count     = slots,
+                                            .conv_dtype     = DType::BF16};
+    const LinearAttentionStatePoolLayout layout = plan_linear_attention_state_pool(builder, spec);
+    GuardedDeviceBuffer pool_memory(builder.finish(256));
+    LinearAttentionStatePool pool(DeviceSpan{pool_memory.data(), pool_memory.bytes()}, layout);
+
+    const std::size_t slot_elements   = static_cast<std::size_t>(kKey) * kValue * kHeads;
+    const std::size_t window_elements = static_cast<std::size_t>(kChannels) * 3;
+    std::vector<Sequence> sequences;
+    std::vector<std::vector<float>> recurrent_start;
+    std::vector<std::vector<float>> window_start;
+    std::vector<std::vector<float>> inputs;
+    for (int layer = 0; layer < layers; ++layer) {
+        const auto layer_seed = seed + 97u * static_cast<std::uint32_t>(layer);
+        sequences.push_back(make_sequence(kHeads, columns, layer_seed));
+        recurrent_start.push_back(make_states(kHeads, slots, layer_seed + 11));
+        std::vector<float> window(window_elements * slots);
+        fill_uniform(window, layer_seed + 12, -1.0f, 1.0f);
+        round_to_bf16(window);
+        window_start.push_back(window);
+        std::vector<float> x(static_cast<std::size_t>(kChannels) * columns);
+        fill_uniform(x, layer_seed + 13, -1.0f, 1.0f);
+        round_to_bf16(x);
+        inputs.push_back(x);
+        CUDA_CHECK(cudaMemcpy(pool.recurrent[layer].data, recurrent_start.back().data(),
+                              recurrent_start.back().size() * sizeof(float),
+                              cudaMemcpyHostToDevice));
+        std::vector<std::uint16_t> window_bits(window.size());
+        for (std::size_t i = 0; i < window.size(); ++i) { window_bits[i] = f32_to_bf16(window[i]); }
+        CUDA_CHECK(cudaMemcpy(pool.conv[layer].data, window_bits.data(),
+                              window_bits.size() * sizeof(std::uint16_t), cudaMemcpyHostToDevice));
+    }
+
+    // The record planes, layer outermost, each layer's round at its first `columns` columns.
+    const auto plane = [&](int rows_per_column, DType dtype) {
+        return GuardedDeviceBuffer(static_cast<std::size_t>(rows_per_column) * capacity * layers *
+                                   dtype_size(dtype));
+    };
+    GuardedDeviceBuffer input_plane = plane(kChannels, DType::BF16);
+    GuardedDeviceBuffer key_plane   = plane(kKey * kUpdates * kHeads, DType::BF16);
+    GuardedDeviceBuffer value_plane = plane(kValue * kUpdates * kHeads, DType::BF16);
+    GuardedDeviceBuffer decay_plane = plane(kHeads, DType::FP32);
+    GuardedDeviceBuffer beta_plane  = plane(kUpdates * kHeads, DType::FP32);
+    const auto at = [&](GuardedDeviceBuffer& buffer, int rows_per_column, DType dtype, int layer) {
+        return static_cast<std::byte*>(buffer.data()) +
+               static_cast<std::size_t>(layer) * rows_per_column * capacity * dtype_size(dtype);
+    };
+    const auto upload_bf16 = [](void* destination, const std::vector<float>& values) {
+        std::vector<std::uint16_t> bits(values.size());
+        for (std::size_t i = 0; i < values.size(); ++i) { bits[i] = f32_to_bf16(values[i]); }
+        CUDA_CHECK(cudaMemcpy(destination, bits.data(), bits.size() * sizeof(std::uint16_t),
+                              cudaMemcpyHostToDevice));
+    };
+    const auto upload_f32 = [](void* destination, const std::vector<float>& values) {
+        CUDA_CHECK(cudaMemcpy(destination, values.data(), values.size() * sizeof(float),
+                              cudaMemcpyHostToDevice));
+    };
+    for (int layer = 0; layer < layers; ++layer) {
+        const Sequence& s = sequences[static_cast<std::size_t>(layer)];
+        upload_bf16(at(input_plane, kChannels, DType::BF16, layer),
+                    inputs[static_cast<std::size_t>(layer)]);
+        upload_bf16(at(key_plane, kKey * kUpdates * kHeads, DType::BF16, layer), s.k);
+        upload_bf16(at(value_plane, kValue * kUpdates * kHeads, DType::BF16, layer), s.v);
+        upload_f32(at(decay_plane, kHeads, DType::FP32, layer), s.g);
+        upload_f32(at(beta_plane, kUpdates * kHeads, DType::FP32, layer), s.beta);
+    }
+
+    std::vector<int> initial;
+    std::vector<int> bases;
+    for (int b = 0; b < batch; ++b) {
+        initial.push_back(rows[static_cast<std::size_t>(b)].slot);
+        bases.push_back(slots + width * b); // the snapshot reference's scratch slots
+    }
+    const DeviceBuffer initial_device = to_device_i32(initial);
+    const DeviceBuffer base_device    = to_device_i32(bases);
+    const Tensor initial_tensor(initial_device.p, DType::I32, {batch});
+    const Tensor base_tensor(base_device.p, DType::I32, {batch});
+
+    int failures = 0;
+    std::vector<std::vector<float>> snapshot_states;
+    for (int layer = 0; layer < layers; ++layer) {
+        const Sequence& s       = sequences[static_cast<std::size_t>(layer)];
+        const std::string label = name + " layer " + std::to_string(layer);
+        const DeviceSequence d(s);
+        const Views x = views(d, s, 0, columns);
+        const Tensor q(x.q.data, DType::BF16, {kKey, kHeads, width, batch});
+        const Tensor k(at(key_plane, kKey * kUpdates * kHeads, DType::BF16, layer), DType::BF16,
+                       {kKey, kUpdates, kHeads, columns});
+        const Tensor v(at(value_plane, kValue * kUpdates * kHeads, DType::BF16, layer), DType::BF16,
+                       {kValue, kUpdates, kHeads, columns});
+        const Tensor g(at(decay_plane, kHeads, DType::FP32, layer), DType::FP32,
+                       {kHeads, width, batch});
+        const Tensor beta(at(beta_plane, kUpdates * kHeads, DType::FP32, layer), DType::FP32,
+                          {kUpdates, kHeads, columns});
+        GuardedDeviceBuffer out(static_cast<std::size_t>(kValue) * kHeads * columns * 2);
+        out.fill(0xff);
+        Tensor out_tensor(out.data(), DType::BF16, {kValue, kHeads, width, batch});
+        ops::gated_delta_product_batch(q, k, v, g, beta, pool.recurrent[layer], initial_tensor,
+                                       out_tensor, nullptr);
+
+        // The snapshot reference over a copy of the layer's slots plus W B scratch slots.
+        std::vector<float> reference_start(recurrent_start[static_cast<std::size_t>(layer)]);
+        reference_start.resize(slot_elements * (slots + columns), 0.0f);
+        GuardedDeviceBuffer reference_states(reference_start.size() * sizeof(float));
+        reference_states.copy_from_host(reference_start.data(), reference_states.bytes());
+        GuardedDeviceBuffer reference_out(out.bytes());
+        Tensor reference_states_tensor(reference_states.data(), DType::FP32,
+                                       {kKey, kValue, kHeads, slots + columns});
+        Tensor reference_out_tensor(reference_out.data(), DType::BF16,
+                                    {kValue, kHeads, width, batch});
+        ops::gated_delta_product_snapshot(x.q.view({kKey, kHeads, width, batch}), x.k, x.v,
+                                          x.g.view({kHeads, width, batch}), x.beta,
+                                          reference_states_tensor, initial_tensor, base_tensor,
+                                          reference_out_tensor, nullptr);
+        cuda_synchronize();
+        snapshot_states.push_back(
+            from_device<float>(reference_states.data(), reference_start.size()));
+
+        std::vector<double> oracle_out(static_cast<std::size_t>(kValue) * kHeads * columns);
+        for (int b = 0; b < batch; ++b) {
+            const auto first = recurrent_start[static_cast<std::size_t>(layer)].begin() +
+                               static_cast<std::ptrdiff_t>(initial[b] * slot_elements);
+            std::vector<double> state(first, first + static_cast<std::ptrdiff_t>(slot_elements));
+            reference(s, b * width, width, state, oracle_out, [](int) {});
+        }
+        const std::vector<double> got = from_device_bf16(out.data(), oracle_out.size());
+        failures +=
+            verify_reduction(label + " batch out", got, oracle_out, output_bf16_criterion());
+        failures += verify_exact((label + " batch out equals snapshot").c_str(), got,
+                                 from_device_bf16(reference_out.data(), oracle_out.size()));
+        failures += out.verify_guards(label + " batch out");
+    }
+    // The batch Op publishes nothing.
+    for (int layer = 0; layer < layers; ++layer) {
+        failures +=
+            verify_exact((name + " layer " + std::to_string(layer) + " batch keeps state").c_str(),
+                         from_device<float>(pool.recurrent[layer].data, slot_elements * slots),
+                         recurrent_start[static_cast<std::size_t>(layer)]);
+    }
+
+    std::vector<ops::GdpFoldRow> fold_rows;
+    fold_rows.reserve(rows.size());
+    for (int b = 0; b < batch; ++b) {
+        fold_rows.push_back({.state_slot = rows[static_cast<std::size_t>(b)].slot,
+                             .record_row = b,
+                             .columns    = rows[static_cast<std::size_t>(b)].columns});
+    }
+    const ops::GdpFoldRecords records{
+        .input = Tensor(input_plane.data(), DType::BF16, {kChannels, capacity, layers}),
+        .key = Tensor(key_plane.data(), DType::BF16, {kKey * kUpdates * kHeads, capacity, layers}),
+        .value =
+            Tensor(value_plane.data(), DType::BF16, {kValue * kUpdates * kHeads, capacity, layers}),
+        .decay = Tensor(decay_plane.data(), DType::FP32, {kHeads, capacity, layers}),
+        .beta  = Tensor(beta_plane.data(), DType::FP32, {kUpdates * kHeads, capacity, layers}),
+    };
+    ops::gated_delta_product_fold(records, width, pool.all_layers_view(), fold_rows, nullptr);
+    cuda_synchronize();
+
+    for (int layer = 0; layer < layers; ++layer) {
+        const auto l            = static_cast<std::size_t>(layer);
+        const std::string label = name + " layer " + std::to_string(layer);
+        const std::vector<float> got_states =
+            from_device<float>(pool.recurrent[layer].data, slot_elements * slots);
+        std::vector<std::uint16_t> window_bits(window_elements * slots);
+        CUDA_CHECK(cudaMemcpy(window_bits.data(), pool.conv[layer].data,
+                              window_bits.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost));
+        for (int slot = 0; slot < slots; ++slot) {
+            const auto slot_begin = static_cast<std::ptrdiff_t>(slot * slot_elements);
+            const std::vector<float> got(got_states.begin() + slot_begin,
+                                         got_states.begin() + slot_begin +
+                                             static_cast<std::ptrdiff_t>(slot_elements));
+            const auto row = std::find_if(rows.begin(), rows.end(), [slot](const FoldCaseRow& r) {
+                return r.slot == slot && r.columns > 0;
+            });
+            const std::string slot_label = label + " slot " + std::to_string(slot);
+            std::vector<float> expected_window(
+                window_start[l].begin() + static_cast<std::ptrdiff_t>(slot * window_elements),
+                window_start[l].begin() +
+                    static_cast<std::ptrdiff_t>((slot + 1) * window_elements));
+            if (row == rows.end()) {
+                const std::vector<float> start(recurrent_start[l].begin() + slot_begin,
+                                               recurrent_start[l].begin() + slot_begin +
+                                                   static_cast<std::ptrdiff_t>(slot_elements));
+                failures += verify_exact((slot_label + " untouched").c_str(), got, start);
+            } else {
+                const int b = static_cast<int>(row - rows.begin());
+                // The snapshot form's state after column columns - 1 of row b.
+                const auto snapshot_begin = static_cast<std::ptrdiff_t>(
+                    (slots + width * b + row->columns - 1) * slot_elements);
+                const std::vector<float> snapshot(snapshot_states[l].begin() + snapshot_begin,
+                                                  snapshot_states[l].begin() + snapshot_begin +
+                                                      static_cast<std::ptrdiff_t>(slot_elements));
+                failures +=
+                    verify_exact((slot_label + " fold equals snapshot").c_str(), got, snapshot);
+                std::vector<double> state(recurrent_start[l].begin() + slot_begin,
+                                          recurrent_start[l].begin() + slot_begin +
+                                              static_cast<std::ptrdiff_t>(slot_elements));
+                std::vector<double> unused(static_cast<std::size_t>(kValue) * kHeads * columns);
+                reference(sequences[l], b * width, row->columns, state, unused, [](int) {});
+                failures += verify_reduction(slot_label + " fold state",
+                                             std::vector<double>(got.begin(), got.end()), state,
+                                             state_fp32_criterion());
+                // The window after the prefix: the last three of (window || x[0..columns)).
+                for (int column = 0; column < row->columns; ++column) {
+                    expected_window.erase(expected_window.begin(),
+                                          expected_window.begin() + kChannels);
+                    const auto x_begin =
+                        inputs[l].begin() +
+                        static_cast<std::ptrdiff_t>((static_cast<std::size_t>(b) * width + column) *
+                                                    kChannels);
+                    expected_window.insert(expected_window.end(), x_begin, x_begin + kChannels);
+                }
+            }
+            std::vector<float> got_window(window_elements);
+            for (std::size_t i = 0; i < window_elements; ++i) {
+                got_window[i] =
+                    bf16_to_f32(window_bits[static_cast<std::size_t>(slot) * window_elements + i]);
+            }
+            failures += verify_exact((slot_label + " window").c_str(), got_window, expected_window);
+        }
+    }
+    failures += pool_memory.verify_guards(name + " pool");
+    for (GuardedDeviceBuffer* plane_buffer :
+         {&input_plane, &key_plane, &value_plane, &decay_plane, &beta_plane}) {
+        failures += plane_buffer->verify_guards(name + " records");
+    }
+    return failures;
+}
+
 int rejection_cases() {
     const Sequence s = make_sequence(2, 4, 77u);
     const DeviceSequence d(s);
@@ -377,6 +644,8 @@ int main(int argc, char** argv) {
             snapshot_case("sanitizer nano own slot", kNanoHeads, 4, {0, 4}, {0, 4}, 8, 103u);
         failures += snapshot_case("sanitizer nano decode in place", kNanoHeads, 1, {5, 2, 7, 0},
                                   {5, 2, 7, 0}, 8, 104u, Selectors::Shared);
+        failures +=
+            batch_fold_case("sanitizer nano round", 2, 4, {{3, 4}, {0, 1}, {5, 0}}, 6, 105u);
     } else {
         failures += rejection_cases();
         failures += sequence_case("nano T=1", kNanoHeads, {1}, false, 1u);
@@ -402,6 +671,15 @@ int main(int argc, char** argv) {
         const std::vector<int> lanes{11, 3, 0, 7, 9, 1, 4, 10, 2, 8, 6, 5};
         failures += snapshot_case("nano decode in place B=12", kNanoHeads, 1, lanes, lanes, 12, 13u,
                                   Selectors::Shared);
+        // Nano verification rounds: every accepted length, rejected rows and a lane's own slot.
+        failures +=
+            batch_fold_case("nano round B=4 W=4", 3, 4, {{2, 4}, {0, 1}, {7, 3}, {5, 0}}, 8, 14u);
+        failures += batch_fold_case("nano round B=1 W=1", 2, 1, {{1, 1}}, 2, 15u);
+        std::vector<FoldCaseRow> wide;
+        wide.reserve(12);
+        for (int lane = 0; lane < 12; ++lane) { wide.push_back({lane, 1 + lane % 4}); }
+        failures += batch_fold_case("nano round B=12 W=4", 2, 4, wide, 12, 16u);
+        failures += batch_fold_case("nano round B=2 W=16", 2, 16, {{0, 16}, {1, 9}}, 2, 17u);
     }
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gated_delta_product\n";
     return failures == 0 ? 0 : 1;

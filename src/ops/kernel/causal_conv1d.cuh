@@ -9,6 +9,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 
 namespace ninfer::ops {
 
@@ -531,10 +532,12 @@ struct ConvSplitOutput {
 
 // Batched serial-column form. One block row owns one request and one thread owns a channel, so
 // request-local state is loaded before that row publishes any snapshot. It is used for W=1, for
-// masked B=1 widths outside the parallel small-W domain, and for every split-output call.
-template <bool Masked, class Output>
+// masked B=1 widths outside the parallel small-W domain, and for every split-output call. Without
+// Publish it writes no window (snapshot_base_slots is unused) and only produces the outputs.
+template <bool Masked, class Output, bool Publish = true>
 __global__ void causal_conv1d_batched_sequence_snapshot_kernel(
-    const __nv_bfloat16* x, const __nv_bfloat16* weight, __nv_bfloat16* conv_states,
+    const __nv_bfloat16* x, const __nv_bfloat16* weight,
+    std::conditional_t<Publish, __nv_bfloat16*, const __nv_bfloat16*> conv_states,
     const std::int32_t* valid_columns, const std::int32_t* initial_state_slots,
     const std::int32_t* snapshot_base_slots, Output out, std::int32_t C, std::int32_t width,
     std::int64_t slot_stride) {
@@ -574,12 +577,14 @@ __global__ void causal_conv1d_batched_sequence_snapshot_kernel(
         s1 = s2;
         s2 = x0;
 
-        __nv_bfloat16* snapshot =
-            conv_states +
-            static_cast<std::int64_t>(snapshot_base_slots[batch] + column) * slot_stride;
-        snapshot[c64]           = s0;
-        snapshot[C64 + c64]     = s1;
-        snapshot[2 * C64 + c64] = s2;
+        if constexpr (Publish) {
+            __nv_bfloat16* snapshot =
+                conv_states +
+                static_cast<std::int64_t>(snapshot_base_slots[batch] + column) * slot_stride;
+            snapshot[c64]           = s0;
+            snapshot[C64 + c64]     = s1;
+            snapshot[2 * C64 + c64] = s2;
+        }
     }
 }
 

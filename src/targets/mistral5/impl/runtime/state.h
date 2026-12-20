@@ -60,10 +60,11 @@ struct MtpLaneState {
  * With MtpExecution::Enabled the State also holds the MTP drafter's state (plans/mistral5-nano.md,
  * Section 8):
  *
- *   gdp          kVerifyWidth more slots per lane after the `lanes` lane slots: slot
- *                lanes + kVerifyWidth l + w receives lane l's state after column w of a
- *                verification round (gated_delta_product_snapshot), which settle_snapshot copies
- *                into the lane's slot once the round's accepted length is known.
+ *   records      ops::GdpFoldRecords of every GDP block for one verification round of up to
+ *                `lanes` rows of kVerifyWidth columns (column capacity kVerifyWidth x lanes): the
+ *                round reads the lane slots without publishing and leaves its GDP inputs here,
+ *                and fold_round applies each row's accepted columns to its lane slot once the
+ *                round's accepted lengths are known.
  *   dsa          one more set of DSA planes, after the attention blocks': the MTP head's own
  *                attention and indexer rows (mtp_dsa). Row s of lane l holds
  *                M(h[s], embed(token[s + 1])) for every committed s but the last.
@@ -83,9 +84,9 @@ struct MtpLaneState {
  * (every block's convolution image, then every block's recurrent image) followed by its tail
  * logits and, with the drafter, its pending MTP hidden column and its MtpLaneState: with its DSA
  * pages and committed tokens, the complete state of its token history. A verification round's
- * snapshots are settled into the lane slot when the round resolves, so settle_recurrent has
- * nothing to fold. HazardEvidence::Checkpoint writes the MtpLaneState without its request's
- * acceptance evidence.
+ * records are folded into the lane slots when the round resolves, before any capture, so
+ * settle_recurrent has nothing to fold. HazardEvidence::Checkpoint writes the MtpLaneState without
+ * its request's acceptance evidence.
  *
  * All device work is enqueued on the caller's stream in call order; host bookkeeping is immediate
  * and safe because every later use of a returned page is enqueued after its release on the same
@@ -171,11 +172,22 @@ public:
     // A no-op that validates its lanes: GDP state is settled in the lane slots at every boundary.
     void settle_recurrent(std::span<const std::int32_t> lanes, cudaStream_t stream) const;
 
-    // The GDP pool slot that receives an open lane's state after verification column `column`, in
-    // [0, kVerifyWidth). Requires the drafter; throws std::logic_error without it.
-    [[nodiscard]] std::int32_t snapshot_slot(std::int32_t lane, std::int32_t column) const;
-    // Copies that snapshot of every GDP block into the lane's slot.
-    void settle_snapshot(std::int32_t lane, std::int32_t column, cudaStream_t stream);
+    // GDP block g's record planes for a verification round of `columns` packed columns (at most
+    // kVerifyWidth x lanes): where the round's convolution input, keys, values, decays and betas
+    // go. Requires the drafter; throws std::logic_error without it.
+    struct RoundRecords {
+        Tensor input; // BF16 [gdp_conv_channels, columns]
+        Tensor key;   // BF16 [gdp_key_rows, columns]
+        Tensor value; // BF16 [gdp_value_rows, columns]
+        Tensor decay; // FP32 [24, columns]
+        Tensor beta;  // FP32 [72, columns]
+    };
+
+    [[nodiscard]] RoundRecords round_records(std::int32_t gdp_block, std::int32_t columns) const;
+    // Applies each row's leading columns of the round of width `width` recorded by round_records
+    // to its open lane's GDP slot (ops::gated_delta_product_fold; state_slot is the lane). Requires
+    // the drafter; throws std::logic_error without it.
+    void fold_round(std::int32_t width, std::span<const ops::GdpFoldRow> rows, cudaStream_t stream);
 
     [[nodiscard]] Tensor tail_logits(std::int32_t lane) const;
     // Raw transfer access for the shared host tiers; the allocation remains lane-owned.
@@ -224,6 +236,7 @@ private:
     MtpExecution mtp_           = MtpExecution::Disabled;
     DeviceBuffer backing_;
     LinearAttentionStatePool gdp_;
+    ops::GdpFoldRecords records_; // null planes without the drafter
     std::unique_ptr<PagedKVPool> pool_;
     // The attention blocks' DSA planes, then the MTP head's when the drafter is enabled.
     std::array<ops::DsaPagedState, Geometry::attention_blocks.size() + 1> dsa_{};

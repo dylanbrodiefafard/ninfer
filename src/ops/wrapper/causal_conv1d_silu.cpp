@@ -308,18 +308,23 @@ void causal_conv1d_silu_snapshot(const Tensor& x, const Tensor& weight, Tensor& 
                                           initial_state_slots, snapshot_base_slots, out, stream);
 }
 
-void causal_conv1d_silu_snapshot_split(const Tensor& x, const Tensor& weight, Tensor& conv_states,
-                                       const Tensor& valid_columns,
-                                       const Tensor& initial_state_slots,
-                                       const Tensor& snapshot_base_slots, Tensor& query,
-                                       Tensor& key, Tensor& value, cudaStream_t stream) {
+namespace {
+
+// The split-output serial-column forms' operands: x BF16 [C,W,B] with W in [1,16], query/key/value
+// BF16 [Cq|Ck|Cv,W,B] summing to C, conv_states BF16 [C,3,S] with S >= minimum_slots, I32 [B]
+// selectors (and optional I32 [B] valid columns), all contiguous, non-null and disjoint.
+void require_split_columns(const Tensor& x, const Tensor& weight, const Tensor& conv_states,
+                           const Tensor& valid_columns, const Tensor& initial_state_slots,
+                           const Tensor* snapshot_base_slots, const Tensor& query,
+                           const Tensor& key, const Tensor& value) {
     constexpr std::int32_t kMaximumWidth = 16;
     const bool masked                    = valid_columns.data != nullptr;
     if (x.dtype != DType::BF16 || weight.dtype != DType::BF16 || conv_states.dtype != DType::BF16 ||
         query.dtype != DType::BF16 || key.dtype != DType::BF16 || value.dtype != DType::BF16) {
         throw std::invalid_argument("causal_conv1d: split snapshot tensors must be BF16");
     }
-    if (initial_state_slots.dtype != DType::I32 || snapshot_base_slots.dtype != DType::I32 ||
+    if (initial_state_slots.dtype != DType::I32 ||
+        (snapshot_base_slots != nullptr && snapshot_base_slots->dtype != DType::I32) ||
         (masked && valid_columns.dtype != DType::I32)) {
         throw std::invalid_argument("causal_conv1d: snapshot selectors must be I32");
     }
@@ -330,10 +335,17 @@ void causal_conv1d_silu_snapshot_split(const Tensor& x, const Tensor& weight, Te
         throw std::invalid_argument("causal_conv1d: split snapshot W must be in [1,16]");
     }
     require_weight_shape(weight, x.ne[0]);
-    require_snapshot_state_shape(conv_states, x.ne[0], width, batch);
+    // A publishing call writes W B windows; a batch call only reads its rows' initial windows.
+    if (snapshot_base_slots != nullptr) {
+        require_snapshot_state_shape(conv_states, x.ne[0], width, batch);
+    } else {
+        require_snapshot_state_shape(conv_states, x.ne[0], 1, 1);
+    }
     if (masked) { require_selector_shape(valid_columns, batch, "valid_columns"); }
     require_selector_shape(initial_state_slots, batch, "initial_state_slots");
-    require_selector_shape(snapshot_base_slots, batch, "snapshot_base_slots");
+    if (snapshot_base_slots != nullptr) {
+        require_selector_shape(*snapshot_base_slots, batch, "snapshot_base_slots");
+    }
     require_snapshot_split_output_shape(query, width, batch, "query");
     require_snapshot_split_output_shape(key, width, batch, "key");
     require_snapshot_split_output_shape(value, width, batch, "value");
@@ -349,11 +361,34 @@ void causal_conv1d_silu_snapshot_split(const Tensor& x, const Tensor& weight, Te
     }
     if (masked) { require_metadata_accessible(valid_columns, "valid_columns"); }
     require_metadata_accessible(initial_state_slots, "initial_state_slots");
-    require_metadata_accessible(snapshot_base_slots, "snapshot_base_slots");
+    if (snapshot_base_slots != nullptr) {
+        require_metadata_accessible(*snapshot_base_slots, "snapshot_base_slots");
+    }
     require_split_nonoverlap(x, weight, conv_states, query, key, value);
+}
+
+} // namespace
+
+void causal_conv1d_silu_snapshot_split(const Tensor& x, const Tensor& weight, Tensor& conv_states,
+                                       const Tensor& valid_columns,
+                                       const Tensor& initial_state_slots,
+                                       const Tensor& snapshot_base_slots, Tensor& query,
+                                       Tensor& key, Tensor& value, cudaStream_t stream) {
+    require_split_columns(x, weight, conv_states, valid_columns, initial_state_slots,
+                          &snapshot_base_slots, query, key, value);
     detail::causal_conv1d_snapshot_split_launch(x, weight, conv_states, valid_columns,
                                                 initial_state_slots, snapshot_base_slots, query,
                                                 key, value, stream);
+}
+
+void causal_conv1d_silu_batch_split(const Tensor& x, const Tensor& weight,
+                                    const Tensor& conv_states, const Tensor& valid_columns,
+                                    const Tensor& initial_state_slots, Tensor& query, Tensor& key,
+                                    Tensor& value, cudaStream_t stream) {
+    require_split_columns(x, weight, conv_states, valid_columns, initial_state_slots, nullptr,
+                          query, key, value);
+    detail::causal_conv1d_batch_split_launch(x, weight, conv_states, valid_columns,
+                                             initial_state_slots, query, key, value, stream);
 }
 
 } // namespace ninfer::ops
