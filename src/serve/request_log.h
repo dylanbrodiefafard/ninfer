@@ -8,13 +8,17 @@
 #include "serve/request.h"
 #include "serve/serve_options.h"
 
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
+#include <deque>
 #include <cstdint>
 #include <fstream>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace httplib {
 struct Request;
@@ -98,7 +102,7 @@ inline constexpr const char* kRequestLogArtifactType = "ninfer_serve_request_log
 // Emitted after parsing and before synchronous request preparation. Sampling is unresolved.
 struct RequestPreparationLogContext {
     std::uint64_t id = 0;
-    std::string protocol;
+    std::string_view protocol;
     std::size_t body_bytes    = 0;
     std::size_t message_count = 0;
     std::size_t tool_count    = 0;
@@ -207,7 +211,7 @@ std::string format_request_rejected(const RequestRejectionLogContext& context);
 std::string format_request_done(const RequestLogContext& context, const GenerationOutcome& outcome);
 std::string format_ignored_qwen_tool_call_markup(const RequestLogContext& context,
                                                  const GenerationOutcome& outcome);
-std::string format_request_error(const RequestLogContext& context, const std::string& message);
+std::string format_request_error(const RequestLogContext& context, std::string_view message);
 std::string format_throughput(const ThroughputReport& report);
 
 // Human RAM occupancy is MiB by default. Exact bytes stay on JSONL and the Engine API; pass
@@ -240,9 +244,12 @@ std::string format_request_done_json(const std::string& server_instance_id,
                                      std::uint64_t timestamp_unix_ms,
                                      const RequestLogContext& context,
                                      const GenerationOutcome& outcome);
+enum class RequestFailure { Error, ClientDisconnect };
+
 std::string format_request_error_json(const std::string& server_instance_id,
                                       std::uint64_t timestamp, const RequestLogContext& context,
-                                      const std::string& message,
+                                      std::string_view message, RequestFailure failure,
+                                      std::string_view published_response_id,
                                       const ninfer::ReasoningLimitStats* reasoning_limit = nullptr);
 std::string format_recovery_event_json(const std::string& server_instance_id,
                                        std::uint64_t timestamp_unix_ms, std::uint64_t request_id,
@@ -259,10 +266,12 @@ public:
     explicit JsonlRequestLog(const std::string& path,
                              const std::string& protected_artifact_path = {});
 
+    ~JsonlRequestLog();
+
     JsonlRequestLog(const JsonlRequestLog&)            = delete;
     JsonlRequestLog& operator=(const JsonlRequestLog&) = delete;
 
-    [[nodiscard]] bool enabled() const noexcept { return output_.is_open(); }
+    [[nodiscard]] bool enabled() const noexcept { return !path_.empty(); }
 
     [[nodiscard]] const std::string& server_instance_id() const noexcept {
         return server_instance_id_;
@@ -272,29 +281,40 @@ public:
                             const ninfer::ModelSamplingDefaults& sampling_defaults,
                             const std::string& public_model_id, const ninfer::LoadSummary& load,
                             const ninfer::MemorySummary& memory);
-    void write_request_prepare(const RequestPreparationLogContext& context);
-    void write_request_start(const RequestLogContext& context, const RequestClientLog& client);
-    void write_request_rejected(const RequestRejectionLogContext& context);
-    void write_request_done(const RequestLogContext& context, const GenerationOutcome& outcome);
-    void write_request_error(const RequestLogContext& context, const std::string& message,
-                             const ninfer::ReasoningLimitStats* reasoning_limit = nullptr);
-    void write_recovery(std::uint64_t request_id, const ninfer::RecoveryEvent& event);
-    void write_throughput(const ThroughputReport& report);
+    // Request threads format and enqueue diagnostics without waiting for either sink.
+    // An overloaded queue or a formatting failure drops diagnostics, never the response.
+    void write_request_prepare(const RequestPreparationLogContext& context) noexcept;
+    void write_request_start(const RequestLogContext& context, const httplib::Request& http,
+                             const GenerationRequest& request) noexcept;
+    void write_request_rejected(const RequestRejectionLogContext& context) noexcept;
+    void write_request_done(const RequestLogContext& context,
+                            const GenerationOutcome& outcome) noexcept;
+    void write_request_error(const RequestLogContext& context, std::string_view message,
+                             RequestFailure failure, std::string_view published_response_id,
+                             const ninfer::ReasoningLimitStats* reasoning_limit = nullptr) noexcept;
+    void write_recovery(std::uint64_t request_id, const ninfer::RecoveryEvent& event) noexcept;
+    void write_throughput(const ThroughputReport& report) noexcept;
 
 private:
-    void append(const std::string& record);
+    struct Record {
+        std::string json;
+        std::string info;
+        std::string warning;
+    };
+
+    template <typename Format>
+    void emit(Format format) noexcept;
+    void drain() noexcept;
 
     std::string path_;
     std::string server_instance_id_;
     std::ofstream output_;
     std::mutex mutex_;
-    bool failed_ = false;
+    std::condition_variable ready_;
+    std::deque<Record> pending_;
+    std::atomic<std::size_t> dropped_{0};
+    bool closing_ = false;
+    std::jthread writer_;
 };
-
-// Emits the complete successful-request diagnostic: the human done line, the
-// tools-off Qwen warning when applicable, and the structured request_done event.
-// Kept here so every HTTP protocol uses one observable logging path.
-void write_request_done_logs(JsonlRequestLog& jsonl, const RequestLogContext& context,
-                             const GenerationOutcome& outcome);
 
 } // namespace ninfer::serve

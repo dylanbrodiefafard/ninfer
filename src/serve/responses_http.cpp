@@ -248,16 +248,16 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
     const bool generation_capture = request.generation.capture_context_checkpoint;
     const bool generation_media   = request.generation.media_item_count() != 0;
 
-    const std::string id                = new_response_id();
-    const std::int64_t created          = unix_time_now();
-    const RequestLogContext log_context = make_request_log_context(
+    const std::string id          = new_response_id();
+    const std::int64_t created    = unix_time_now();
+    RequestLogContext log_context = make_request_log_context(
         req_id, id, "openai_responses", request.generation, prepared, synchronous_prepare_seconds);
-    log_request_start(log_context, req, request.generation);
+    request_jsonl_.write_request_start(log_context, req, request.generation);
 
     if (!request.stream) {
         try {
             GenerationOutcome outcome = service_->run(
-                prepared, log_context.id, nullptr, [&req] { return disconnected(req); },
+                prepared, nullptr, [&req] { return disconnected(req); },
                 recovery_callback(log_context.id));
             const ResponsesRuntimeValues runtime = runtime_values(prepared, &outcome);
             BuiltResponse response = make_response_object(id, created, request, runtime, outcome);
@@ -291,7 +291,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
     stream->prepared         = std::move(prepared);
     stream->request          = std::move(request);
     stream->previous_context = std::move(previous_context);
-    stream->log_context      = log_context;
+    stream->log_context      = std::move(log_context);
     stream->encoder = std::make_unique<ResponsesEventStream>(id, created, stream->request,
                                                              runtime_values(stream->prepared));
 
@@ -306,8 +306,12 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                 return true;
             }
             stream->started = true;
+            std::string_view published_id;
             try {
-                write_stream_items(sink, *stream, stream->encoder->start());
+                for (const auto& item : stream->encoder->start()) {
+                    write_stream_item(sink, *stream, item);
+                    published_id = stream->log_context.response_id;
+                }
                 StreamSink output;
                 output.on_reasoning = [&](const std::string& text,
                                           std::span<const TokenLogprobEntry>) {
@@ -323,9 +327,8 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                            (sink.is_writable && !sink.is_writable());
                 };
 
-                GenerationOutcome outcome =
-                    service_->run(stream->prepared, stream->log_context.id, &output, {},
-                                  recovery_callback(stream->log_context.id));
+                GenerationOutcome outcome = service_->run(
+                    stream->prepared, &output, {}, recovery_callback(stream->log_context.id));
                 ResponsesStreamFinish finished = stream->encoder->finish(outcome);
                 if (stream->request.store) {
                     StoredResponse stored;
@@ -348,12 +351,12 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                 error.code    = "client_disconnected";
                 error.message = exception.what();
                 record_failure(stream->log_context, generation_tools, generation_capture,
-                               generation_media, exception.what(), &error);
+                               generation_media, exception.what(), &error, true, published_id);
                 return false;
             } catch (const ApiException& exception) {
                 const ApiError error = responses_error(exception.error());
                 record_failure(stream->log_context, generation_tools, generation_capture,
-                               generation_media, error.message, &error);
+                               generation_media, error.message, &error, true, published_id);
                 try {
                     write_stream_item(sink, *stream, stream->encoder->failed(error));
                     sink.done();
@@ -362,7 +365,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
             } catch (const std::exception& exception) {
                 const ApiError error = internal_error(exception);
                 record_failure(stream->log_context, generation_tools, generation_capture,
-                               generation_media, error.message, &error);
+                               generation_media, error.message, &error, true, published_id);
                 try {
                     write_stream_item(sink, *stream, stream->encoder->failed(error));
                     sink.done();
@@ -370,7 +373,13 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                 } catch (const ClientDisconnected&) { return false; }
             }
         },
-        [stream](bool) { stream->cancelled.store(true, std::memory_order_release); });
+        [this, stream](bool sent) {
+            stream->cancelled.store(true, std::memory_order_release);
+            if (!sent && !stream->started) {
+                request_jsonl_.write_request_error(stream->log_context, "stream was not started",
+                                                   RequestFailure::ClientDisconnect, {});
+            }
+        });
 }
 
 void HttpServer::handle_response_input_tokens(const httplib::Request& req, httplib::Response& res) {

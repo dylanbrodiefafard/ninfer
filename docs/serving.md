@@ -1508,17 +1508,19 @@ that server instance.
 | `request_done` | finish reason, prompt/completion/cache/computed-prefill tokens, prefix reuse path, `reuse_source` (`none` / `vram_resident` / `host_ram` / `host_disk`), `context_checkpoint` (`restored_tokens` / `captured_tokens`), this request's phase clocks, `recovery` (including `cycle_exclusions`), complete speculative-decoding counters, `tool_call_count`, and `ignored_qwen_tool_call_names` (empty unless a tools-off completion contained parseable Qwen `<tool_call>` markup). Process KV occupancy and lifetime counters are not on this event |
 | `recovery` | one line per published engine recovery event: `request.id`, `kind`, raw `cause` (including exhausted detail), attempts, cycle exclusions, discarded tool calls and reasoning tokens, generated tokens, remaining tokens |
 | `tool_grammar` | one line per rejected or truncated DeepSeek tool block: `request.id`, failure cause, tool and parameter, error, byte and excerpt offsets, bounded block excerpt and token window, mask verdict, token source, attempt, outcome and retry disposition |
-| `request_error` | the resolved request configuration and generation error message |
+| `request_error` | the resolved request configuration, error message, and `error.stop_cause` (`error` or `client_disconnect`) |
 | `throughput` | interval token deltas and rates, scheduler occupancy including GPU KV pages and absolute `kv_cache_fallbacks`, interval `timings_seconds` for RAM/disk copy and disk `kv_disk_h2d`, and decode-round batch statistics |
 
 Join `request_done.request.response_id` to the top-level OpenAI Chat Completions `id`, the
 OpenAI Responses object `id`, or the Anthropic message `id`. This is separate from the server's
 numeric `request.request_id`. `request_done.result.finish_reason` retains the Engine finish reason;
-`result.stop_cause` is `tool_calls` when the result contains tool calls, `eos` for a model EOS stop,
-`content_close` for a sampled DeepSeek answer-phase think-close stop, `stop_string` for a matched
-stop string, `length` for an output or context limit, or `other` (for example, cancellation or a
-caller-selected non-EOS stop token). These fields are local telemetry, not additions to either
-HTTP API.
+`result.stop_cause` is `eos` for a model EOS stop, `content_close` for a sampled DeepSeek
+answer-phase think-close stop, `stop_string` for a matched stop string, `length` for an output or
+context limit, `cancelled` for an Engine cancellation, or `other` (for example, a caller-selected
+non-EOS stop token). `result.tool_call_count` describes the output independently of what stopped
+generation. HTTP finish and stop-reason mappings are unchanged, including their tool-call overrides.
+A `request_error` includes the response ID only if an ID-bearing stream event was written. These
+fields are local telemetry, not additions to either HTTP API.
 
 `request_done.timings_seconds` contains `prepare`, `prepare_cpu`, `media_wait`, `media_fetch`,
 `queued`, `copy_hold`, `ttft`, `vision`, `prefill`, `decode`, `total`, `recovery_prepare`,
@@ -1548,7 +1550,9 @@ to them.
 The JSONL file contains no generated response text. The server API key in `argv` is replaced
 with `<redacted>`. Client metadata uses the exact HTTP header allowlist below, not authorization,
 cookie, or API-key header fields.
-The existing stderr summaries remain available for operators
+Request diagnostics are queued for a background writer; a stalled sink does not delay HTTP
+workers. Shutdown drains the queue. A full queue or a logging failure can drop diagnostics, so
+measurement readers must reject missing joins. The stderr summaries remain available for operators
 but are rounded and are not the aggregation source. Console lines use local
 `[YYYY-MM-DD HH:MM:SS.mmm] [level]` timestamps. A tools-off completion whose answer contains
 parseable Qwen `<tool_call>` markup also writes a `warning` line naming the ignored functions and

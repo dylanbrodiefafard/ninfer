@@ -8,15 +8,20 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <fstream>
 #include <iostream>
 #include <memory>
+#include <semaphore>
 #include <sstream>
 #include <stdexcept>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
+
+#include <unistd.h>
 
 namespace {
 
@@ -27,6 +32,7 @@ constexpr char kPollReasoning[]  = "Check whether the result changed.";
 constexpr char kPollProse[]      = "I'll check again. ";
 constexpr char kToolFreeAnswer[] = "The result is still pending.";
 std::atomic<int> held_byte_resolutions{0};
+std::binary_semaphore client_closed{0};
 
 } // namespace
 
@@ -38,6 +44,7 @@ class PreparedPrompt::Impl {
 public:
     PromptSummary summary{.prompt_tokens = 1};
     bool tool_capable = false;
+    std::string stop_script;
 };
 
 PreparedPrompt::~PreparedPrompt()                         = default;
@@ -52,6 +59,7 @@ public:
     OutputDelivery delivery;
     bool scored;
     bool tool_capable;
+    std::string stop_script;
     ResolvedSamplingParameters sampling;
 };
 
@@ -72,6 +80,30 @@ GenerationResult GenerationHandle::wait(OutputSink* sink, const CancellationView
     GenerationResult result;
     result.prompt.prompt_tokens = 1;
     result.finish_reason        = FinishReason::StopToken;
+    result.stop_token_kind      = StopTokenKind::Eos;
+    if (!script->stop_script.empty()) {
+        const std::string& stop = script->stop_script;
+        if (stop == "error") { throw std::runtime_error("scripted generation error"); }
+        if (stop == "disconnect") {
+            if (!client_closed.try_acquire_for(std::chrono::seconds(5))) {
+                throw std::runtime_error("disconnect test did not close its stream");
+            }
+            // Leave more data than the socket can buffer, so terminal delivery notices the close.
+            result.content = std::string(4 * 1024 * 1024, 'x');
+        } else {
+            result.content = "scripted answer";
+        }
+        if (stop == "content_close") { result.stop_token_kind = StopTokenKind::ContentClose; }
+        if (stop == "other") { result.stop_token_kind = StopTokenKind::Other; }
+        if (stop == "stop_string") { result.finish_reason = FinishReason::StopString; }
+        if (stop == "output_limit") { result.finish_reason = FinishReason::OutputLimit; }
+        if (stop == "context_capacity") { result.finish_reason = FinishReason::ContextCapacity; }
+        if (stop == "cancelled") { result.finish_reason = FinishReason::Cancelled; }
+        if (stop == "tools_then_eos") {
+            result.tool_calls.push_back({"call-1", "read_file", "{}"});
+        }
+        return result;
+    }
     if (script->tool_capable) {
         // The executor tests exercise the rejected call itself. Replay its public output here
         // through the real HTTP handlers: reasoning, prose before the call, and the text answer.
@@ -139,6 +171,10 @@ bool Engine::context_checkpoint_capture_available(bool) const { return false; }
 PreparedPrompt Engine::prepare(PromptInput input) const {
     auto prompt          = std::make_unique<PreparedPrompt::Impl>();
     prompt->tool_capable = !input.options.tool_jsons.empty();
+    if (!input.messages.empty() && !input.messages.back().parts.empty()) {
+        const auto& text = input.messages.back().parts.front().text;
+        if (text.starts_with("log:")) { prompt->stop_script = text.substr(4); }
+    }
     return PreparedPrompt(std::move(prompt));
 }
 
@@ -152,7 +188,7 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
                                 HostInputLease) {
     return GenerationHandle(std::make_unique<GenerationHandle::Impl>(
         delivery, options.output.top_logprobs.has_value(), prompt.impl_->tool_capable,
-        ResolvedSamplingParameters{}));
+        std::move(prompt.impl_->stop_script), ResolvedSamplingParameters{}));
 }
 
 std::string Engine::token_bytes(TokenId token) const {
@@ -263,7 +299,7 @@ std::vector<Json> post_stream(int port, const char* path, const Json& body) {
     return payloads;
 }
 
-void check_responses_tool_free_stream(int port) {
+std::string check_responses_tool_free_stream(int port) {
     const auto events = post_stream(
         port, "/v1/responses",
         {{"model", "scripted"},
@@ -308,9 +344,10 @@ void check_responses_tool_free_stream(int port) {
                 response.at("usage").at("ninfer").at("recovery").at("outcome") ==
                     "tool_free_answer",
             "Responses terminal output disagrees with the streamed tool-free answer");
+    return response.at("id").get<std::string>();
 }
 
-void check_anthropic_tool_free_stream(int port) {
+std::string check_anthropic_tool_free_stream(int port) {
     const auto events =
         post_stream(port, "/v1/messages",
                     {{"model", "scripted"},
@@ -348,14 +385,142 @@ void check_anthropic_tool_free_stream(int port) {
                 text == std::string(kPollProse) + kToolFreeAnswer &&
                 events.back().at("type") == "message_stop",
             "Anthropic must stream only one thinking block followed by the tool-free text");
+    return events.front().at("message").at("id").get<std::string>();
 }
 
-} // namespace
+Json chat_body(std::string_view stop, bool stream) {
+    Json body = {
+        {"model", "scripted"},
+        {"messages", {{{"role", "user"}, {"content", std::string("log:") + std::string(stop)}}}},
+        {"stream", stream}};
+    if (stop == "tools_then_eos" || stop == "disconnect") {
+        body["tools"] = {
+            {{"type", "function"},
+             {"function", {{"name", "read_file"}, {"parameters", {{"type", "object"}}}}}}};
+    }
+    return body;
+}
 
-int main() try {
+struct ExpectedStop {
+    std::string id;
+    std::string_view protocol;
+    std::string_view engine_finish;
+    std::string_view cause;
+};
+
+std::string check_chat_stop(int port, std::string_view stop, bool stream, std::string_view finish) {
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(std::chrono::seconds(5));
+    const auto response =
+        client.Post("/v1/chat/completions", chat_body(stop, stream).dump(), "application/json");
+    require(static_cast<bool>(response), "scripted Chat stop request did not return");
+    if (!stream) {
+        const auto body = Json::parse(response->body);
+        if (stop == "error") {
+            require(response->status == 500 && body.contains("error") && !body.contains("id"),
+                    "Chat failure unexpectedly published a response ID");
+            return {};
+        }
+        require(response->status == 200 && body.at("choices").at(0).at("finish_reason") == finish,
+                "non-streamed Chat finish changed");
+        return body.at("id").get<std::string>();
+    }
+    require(response->status == 200, "scripted Chat SSE request failed");
+    std::string id;
+    Json terminal_finish;
+    bool done  = false;
+    bool error = false;
+    std::istringstream events(response->body);
+    for (std::string line; std::getline(events, line);) {
+        if (!line.starts_with("data: ")) { continue; }
+        require(!done, "Chat wrote data after [DONE]");
+        if (line == "data: [DONE]") {
+            done = true;
+            continue;
+        }
+        const auto event = Json::parse(line.substr(6));
+        if (event.contains("error")) {
+            error = true;
+            continue;
+        }
+        if (id.empty()) { id = event.at("id").get<std::string>(); }
+        require(event.at("id") == id, "Chat stream changed response ID");
+        for (const auto& choice : event.at("choices")) {
+            if (!choice.at("finish_reason").is_null()) {
+                terminal_finish = choice.at("finish_reason");
+            }
+        }
+    }
+    require(!id.empty(), "Chat stream omitted its response ID");
+    if (stop == "error") {
+        require(error && !done && terminal_finish.is_null(), "Chat stream error framing changed");
+    } else {
+        require(!error && done && terminal_finish == finish, "Chat SSE finish changed");
+    }
+    return id;
+}
+
+std::string disconnect_chat(int port) {
+    httplib::Request request;
+    request.method = "POST";
+    request.path   = "/v1/chat/completions";
+    request.set_header("Content-Type", "application/json");
+    request.body = chat_body("disconnect", true).dump();
+    std::string wire;
+    request.content_receiver = [&](const char* bytes, std::size_t size, std::uint64_t,
+                                   std::uint64_t) {
+        wire.append(bytes, size);
+        return wire.find("\n\n") == std::string::npos;
+    };
+    {
+        httplib::Client client("127.0.0.1", port);
+        client.set_read_timeout(std::chrono::seconds(5));
+        const auto response = client.send(request);
+        require(!response && response.error() == httplib::Error::Canceled,
+                "disconnect test did not close the HTTP response");
+    }
+    client_closed.release();
+    require(wire.starts_with("data: "), "disconnect occurred before the response ID");
+    return Json::parse(wire.substr(6, wire.find('\n') - 6)).at("id").get<std::string>();
+}
+
+void check_log(const char* path, const std::vector<ExpectedStop>& expected) {
+    std::ifstream input(path);
+    require(input.is_open(), "HTTP fixture could not open request log");
+    std::vector<bool> found(expected.size());
+    for (std::string line; std::getline(input, line);) {
+        const auto row    = Json::parse(line);
+        const bool failed = row.at("event") == "request_error";
+        if (!failed && row.at("event") != "request_done") { continue; }
+        const auto& request  = row.at("request");
+        const std::string id = request.value("response_id", std::string{});
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            const auto& stop = expected[i];
+            if (stop.id != id) { continue; }
+            require(!found[i] && request.at("protocol") == stop.protocol,
+                    "wrong or duplicate HTTP terminal log record");
+            require(failed == stop.engine_finish.empty(), "wrong HTTP terminal log event");
+            if (failed) {
+                require(row.at("error").at("stop_cause") == stop.cause &&
+                            (!id.empty() || !request.contains("response_id")),
+                        "failure log attributed the wrong cause or unpublished ID");
+            } else {
+                require(row.at("result").at("finish_reason") == stop.engine_finish &&
+                            row.at("result").at("stop_cause") == stop.cause,
+                        "completion log did not preserve the Engine stop decision");
+            }
+            found[i] = true;
+        }
+    }
+    for (bool logged : found) { require(logged, "wire response has no matching terminal log"); }
+}
+
+template <typename Run>
+void with_http_server(const char* log_path, Run run) {
     ninfer::serve::ServeOptions options;
     options.port                  = 0;
     options.log_stats_interval_ms = 0;
+    options.request_log_jsonl     = log_path;
     ninfer::serve::GenerationService service(options);
     ninfer::serve::HttpServer server(options);
     const int port = server.bind();
@@ -366,9 +531,55 @@ int main() try {
         if (!server.listen()) { std::cerr << "scripted HTTP listener failed\n"; }
     });
     server.wait_until_ready();
-    check_chat_logprobs(port);
-    check_responses_tool_free_stream(port);
-    check_anthropic_tool_free_stream(port);
+    run(port);
+}
+
+} // namespace
+
+int main() try {
+    char path[]  = "/tmp/ninfer-stop-log-XXXXXX";
+    const int fd = mkstemp(path);
+    require(fd >= 0 && close(fd) == 0, "could not create temporary request log");
+    const auto remove_file = [](const char* file) { return unlink(file); };
+    const std::unique_ptr<const char, decltype(remove_file)> remove_log(path, remove_file);
+    constexpr std::string_view kChat = "openai_chat_completions";
+    std::vector<ExpectedStop> expected;
+    with_http_server(path, [&](int port) {
+        check_chat_logprobs(port);
+        expected.push_back(
+            {check_responses_tool_free_stream(port), "openai_responses", "stop_token", "eos"});
+        expected.push_back(
+            {check_anthropic_tool_free_stream(port), "anthropic_messages", "stop_token", "eos"});
+        struct StopCase {
+            std::string_view script;
+            std::string_view wire_finish;
+            std::string_view engine_finish;
+            std::string_view cause;
+        };
+        for (const auto& test :
+             {StopCase{"eos", "stop", "stop_token", "eos"},
+              StopCase{"content_close", "stop", "stop_token", "content_close"},
+              StopCase{"other", "stop", "stop_token", "other"},
+              StopCase{"stop_string", "stop", "stop_string", "stop_string"},
+              StopCase{"output_limit", "length", "output_limit", "length"},
+              StopCase{"context_capacity", "length", "context_capacity", "length"},
+              StopCase{"tools_then_eos", "tool_calls", "stop_token", "eos"},
+              StopCase{"cancelled", "stop", "cancelled", "cancelled"},
+              StopCase{"error", {}, {}, "error"}}) {
+            for (bool stream : {false, true}) {
+                expected.push_back({check_chat_stop(port, test.script, stream, test.wire_finish),
+                                    kChat, test.engine_finish, test.cause});
+            }
+        }
+        expected.push_back({disconnect_chat(port), kChat, {}, "client_disconnect"});
+    });
+    check_log(path, expected);
+    with_http_server("/dev/full", [](int port) {
+        for (bool stream : {false, true}) {
+            require(!check_chat_stop(port, "eos", stream, "stop").empty(),
+                    "a failed log sink poisoned an HTTP success");
+        }
+    });
     return 0;
 } catch (const std::exception& error) {
 

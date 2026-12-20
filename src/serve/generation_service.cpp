@@ -2,7 +2,6 @@
 
 #include "product/media_acquire/acquire.h"
 #include "serve/console_log.h"
-#include "serve/request_log.h"
 #include "serve/translate.h"
 
 #include <algorithm>
@@ -276,11 +275,10 @@ std::vector<TokenLogprobEntry> to_logprob_entries(const ninfer::Engine& engine,
 class GenerationOutputHandoff final : public ninfer::OutputSink {
 public:
     GenerationOutputHandoff(const ninfer::Engine& engine, const StreamSink* sink,
-                            std::uint64_t request_id,
                             std::function<void(const ninfer::RecoveryEvent&)> on_recovery,
                             ReasoningLogprobs reasoning_logprobs)
-        : engine_(engine), sink_(sink), request_id_(request_id),
-          on_recovery_(std::move(on_recovery)), reasoning_logprobs_(reasoning_logprobs) {}
+        : engine_(engine), sink_(sink), on_recovery_(std::move(on_recovery)),
+          reasoning_logprobs_(reasoning_logprobs) {}
 
     void recovery_event(const ninfer::RecoveryEvent& event) override;
     void publish(ninfer::OutputDelta delta) override;
@@ -291,18 +289,12 @@ public:
 private:
     const ninfer::Engine& engine_;
     const StreamSink* sink_;
-    std::uint64_t request_id_;
     std::size_t content_bytes_ = 0;
     std::function<void(const ninfer::RecoveryEvent&)> on_recovery_;
     ReasoningLogprobs reasoning_logprobs_;
 };
 
 void GenerationOutputHandoff::recovery_event(const ninfer::RecoveryEvent& event) {
-    write_console_log(event.kind == ninfer::RecoveryEventKind::Exhausted ||
-                              event.kind == ninfer::RecoveryEventKind::ToolGrammar
-                          ? ConsoleLogLevel::Warning
-                          : ConsoleLogLevel::Info,
-                      format_recovery_event(request_id_, event));
     if (on_recovery_) { on_recovery_(event); }
 }
 
@@ -559,12 +551,11 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
 }
 
 GenerationOutcome
-GenerationService::run(PreparedRequest& prepared, std::uint64_t request_id, const StreamSink* sink,
+GenerationService::run(PreparedRequest& prepared, const StreamSink* sink,
                        std::function<bool()> is_cancelled,
                        std::function<void(const ninfer::RecoveryEvent&)> on_recovery,
                        ReasoningLogprobs reasoning_logprobs) {
-    GenerationOutputHandoff output_sink(*engine_, sink, request_id, std::move(on_recovery),
-                                        reasoning_logprobs);
+    GenerationOutputHandoff output_sink(*engine_, sink, std::move(on_recovery), reasoning_logprobs);
     ninfer::CancellationView cancellation;
     if (is_cancelled || (sink != nullptr && sink->is_cancelled)) {
         cancellation = ninfer::CancellationView([external = std::move(is_cancelled), sink]() {
@@ -661,7 +652,7 @@ void GenerationService::warmup() {
         request.max_tokens       = 4;
         request.max_tokens_set   = true;
         PreparedRequest prepared = prepare(request);
-        run(prepared, 0, nullptr);
+        run(prepared, nullptr);
     } catch (const std::exception& exception) {
         write_console_log(ConsoleLogLevel::Warning,
                           std::string("warmup failed (continuing): ") + exception.what());

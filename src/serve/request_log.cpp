@@ -257,7 +257,6 @@ Json overrides_json(const ninfer::SamplingOverrides& overrides) {
 }
 
 const char* stop_cause_name(const GenerationOutcome& outcome) {
-    if (!outcome.tool_calls.empty()) { return "tool_calls"; }
     switch (outcome.finish_reason) {
     case FinishReason::StopToken:
         if (outcome.stop_token_kind == StopTokenKind::Eos) { return "eos"; }
@@ -268,8 +267,9 @@ const char* stop_cause_name(const GenerationOutcome& outcome) {
     case FinishReason::OutputLimit:
     case FinishReason::ContextCapacity:
         return "length";
-    case FinishReason::None:
     case FinishReason::Cancelled:
+        return "cancelled";
+    case FinishReason::None:
         return "other";
     }
     return "other";
@@ -774,8 +774,8 @@ std::string format_request_done(const RequestLogContext& context,
         outcome.prompt_tokens, static_cast<int>(metrics.prefix_cache_hit_tokens)));
 
     std::ostringstream out;
-    out << "[req " << context.id << "] done finish="
-        << (outcome.tool_calls.empty() ? finish_reason_name(outcome.finish_reason) : "tool_calls");
+    out << "[req " << context.id << "] done finish=" << finish_reason_name(outcome.finish_reason)
+        << " stop_cause=" << stop_cause_name(outcome);
     if (!outcome.tool_calls.empty()) { out << " tool_calls=" << outcome.tool_calls.size(); }
     out << " prompt=" << outcome.prompt_tokens << " gen=" << outcome.completion_tokens
         << " cache=" << metrics.prefix_cache_hit_tokens
@@ -825,7 +825,7 @@ std::string format_ignored_qwen_tool_call_markup(const RequestLogContext& contex
     return out.str();
 }
 
-std::string format_request_error(const RequestLogContext& context, const std::string& message) {
+std::string format_request_error(const RequestLogContext& context, std::string_view message) {
     std::ostringstream out;
     out << "[req " << context.id << "] error " << message;
     return out.str();
@@ -1187,11 +1187,21 @@ std::string format_recovery_event_json(const std::string& server_instance_id,
 
 std::string format_request_error_json(const std::string& server_instance_id,
                                       std::uint64_t timestamp, const RequestLogContext& context,
-                                      const std::string& message,
+                                      std::string_view message, RequestFailure failure,
+                                      std::string_view published_response_id,
                                       const ninfer::ReasoningLimitStats* reasoning_limit) {
-    Json record       = event_base(server_instance_id, timestamp, "request_error");
-    record["request"] = request_json(context);
-    record["error"]   = Json{{"message", message}};
+    Json record  = event_base(server_instance_id, timestamp, "request_error");
+    auto request = request_json(context);
+    if (published_response_id.empty()) {
+        request.erase("response_id");
+    } else {
+        request["response_id"] = published_response_id;
+    }
+    record["request"] = std::move(request);
+    record["error"] =
+        Json{{"message", message},
+             {"stop_cause",
+              failure == RequestFailure::ClientDisconnect ? "client_disconnect" : "error"}};
     if (reasoning_limit && reasoning_limit->budget_tokens != 0) {
         record["reasoning_limit"] = reasoning_limit_json(*reasoning_limit);
     }
@@ -1302,16 +1312,45 @@ ServerLogEnvironment query_server_log_environment(int device) {
 JsonlRequestLog::JsonlRequestLog(const std::string& path,
                                  const std::string& protected_artifact_path)
     : path_(path) {
-    if (path_.empty()) { return; }
-    if (!protected_artifact_path.empty() &&
-        normalized_absolute_path(path_) == normalized_absolute_path(protected_artifact_path)) {
-        throw std::invalid_argument("request JSONL log must not overwrite the model artifact");
+    if (enabled()) {
+        if (!protected_artifact_path.empty() &&
+            normalized_absolute_path(path_) == normalized_absolute_path(protected_artifact_path)) {
+            throw std::invalid_argument("request JSONL log must not overwrite the model artifact");
+        }
+        server_instance_id_ = new_server_instance_id();
+        output_.open(path_, std::ios::out | std::ios::app);
+        if (!output_) {
+            throw std::runtime_error("failed to open request JSONL log for append: " + path_);
+        }
     }
-    server_instance_id_ = new_server_instance_id();
-    output_.open(path_, std::ios::out | std::ios::app);
-    if (!output_) {
-        throw std::runtime_error("failed to open request JSONL log for append: " + path_);
+    writer_ = std::jthread([this] { drain(); });
+}
+
+JsonlRequestLog::~JsonlRequestLog() {
+    {
+        std::lock_guard lock(mutex_);
+        closing_ = true;
     }
+    ready_.notify_one();
+    // The writer joins before the queue and sinks are destroyed.
+}
+
+template <typename Format>
+void JsonlRequestLog::emit(Format format) noexcept {
+    constexpr std::size_t kMaxPendingRecords = 4096;
+    try {
+        Record record;
+        format(record);
+        {
+            std::lock_guard lock(mutex_);
+            if (pending_.size() >= kMaxPendingRecords) {
+                dropped_.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            pending_.push_back(std::move(record));
+        }
+        ready_.notify_one();
+    } catch (...) { dropped_.fetch_add(1, std::memory_order_relaxed); }
 }
 
 void JsonlRequestLog::write_server_start(const ServeOptions& options,
@@ -1324,69 +1363,133 @@ void JsonlRequestLog::write_server_start(const ServeOptions& options,
     const std::uintmax_t size = std::filesystem::file_size(options.artifact_path, error);
     const std::optional<std::uint64_t> artifact_size =
         error ? std::nullopt : std::optional<std::uint64_t>(size);
-    append(format_server_start_json(server_instance_id_, unix_time_ms(), options, sampling_defaults,
-                                    public_model_id, load, memory,
-                                    query_server_log_environment(options.device), artifact_size));
+    emit([&](Record& record) {
+        record.json = format_server_start_json(
+            server_instance_id_, unix_time_ms(), options, sampling_defaults, public_model_id, load,
+            memory, query_server_log_environment(options.device), artifact_size);
+    });
 }
 
-void JsonlRequestLog::write_request_prepare(const RequestPreparationLogContext& context) {
-    if (!enabled()) { return; }
-    append(format_request_prepare_json(server_instance_id_, unix_time_ms(), context));
+void JsonlRequestLog::write_request_prepare(const RequestPreparationLogContext& context) noexcept {
+    emit([&](Record& record) {
+        record.info = format_request_prepare(context);
+        if (enabled()) {
+            record.json = format_request_prepare_json(server_instance_id_, unix_time_ms(), context);
+        }
+    });
 }
 
 void JsonlRequestLog::write_request_start(const RequestLogContext& context,
-                                          const RequestClientLog& client) {
-    if (!enabled()) { return; }
-    append(format_request_start_json(server_instance_id_, unix_time_ms(), context, client));
+                                          const httplib::Request& http,
+                                          const GenerationRequest& request) noexcept {
+    emit([&](Record& record) {
+        const auto client = RequestClientLog::build(http, request);
+        record.info       = format_request_start(context, client);
+        if (enabled()) {
+            record.json =
+                format_request_start_json(server_instance_id_, unix_time_ms(), context, client);
+        }
+    });
 }
 
-void JsonlRequestLog::write_request_rejected(const RequestRejectionLogContext& context) {
-    if (!enabled()) { return; }
-    append(format_request_rejected_json(server_instance_id_, unix_time_ms(), context));
+void JsonlRequestLog::write_request_rejected(const RequestRejectionLogContext& context) noexcept {
+    emit([&](Record& record) {
+        record.info = format_request_rejected(context);
+        if (enabled()) {
+            record.json =
+                format_request_rejected_json(server_instance_id_, unix_time_ms(), context);
+        }
+    });
 }
 
 void JsonlRequestLog::write_request_done(const RequestLogContext& context,
-                                         const GenerationOutcome& outcome) {
-    if (!enabled()) { return; }
-    append(format_request_done_json(server_instance_id_, unix_time_ms(), context, outcome));
+                                         const GenerationOutcome& outcome) noexcept {
+    emit([&](Record& record) {
+        record.info = format_request_done(context, outcome);
+        if (!outcome.ignored_qwen_tool_call_names.empty()) {
+            record.warning = format_ignored_qwen_tool_call_markup(context, outcome);
+        }
+        if (enabled()) {
+            record.json =
+                format_request_done_json(server_instance_id_, unix_time_ms(), context, outcome);
+        }
+    });
 }
 
-void write_request_done_logs(JsonlRequestLog& jsonl, const RequestLogContext& context,
-                             const GenerationOutcome& outcome) {
-    write_console_log(ConsoleLogLevel::Info, format_request_done(context, outcome));
-    if (!outcome.ignored_qwen_tool_call_names.empty()) {
-        write_console_log(ConsoleLogLevel::Warning,
-                          format_ignored_qwen_tool_call_markup(context, outcome));
+void JsonlRequestLog::write_recovery(std::uint64_t request_id,
+                                     const ninfer::RecoveryEvent& event) noexcept {
+    emit([&](Record& record) {
+        auto& console = event.kind == ninfer::RecoveryEventKind::Exhausted ||
+                                event.kind == ninfer::RecoveryEventKind::ToolGrammar
+                            ? record.warning
+                            : record.info;
+        console       = format_recovery_event(request_id, event);
+        if (enabled()) {
+            record.json =
+                format_recovery_event_json(server_instance_id_, unix_time_ms(), request_id, event);
+        }
+    });
+}
+
+void JsonlRequestLog::write_request_error(
+    const RequestLogContext& context, std::string_view message, RequestFailure failure,
+    std::string_view published_response_id,
+    const ninfer::ReasoningLimitStats* reasoning_limit) noexcept {
+    emit([&](Record& record) {
+        record.info = format_request_error(context, message);
+        if (enabled()) {
+            record.json =
+                format_request_error_json(server_instance_id_, unix_time_ms(), context, message,
+                                          failure, published_response_id, reasoning_limit);
+        }
+    });
+}
+
+void JsonlRequestLog::write_throughput(const ThroughputReport& report) noexcept {
+    emit([&](Record& record) {
+        record.info = format_throughput(report);
+        if (enabled()) {
+            record.json = format_throughput_json(server_instance_id_, unix_time_ms(), report);
+        }
+    });
+}
+
+void JsonlRequestLog::drain() noexcept {
+    for (bool json_failed = false;;) {
+        Record record;
+        {
+            std::unique_lock lock(mutex_);
+            ready_.wait(lock, [this] { return closing_ || !pending_.empty(); });
+            if (pending_.empty()) { break; }
+            record = std::move(pending_.front());
+            pending_.pop_front();
+        }
+        // No producer holds or waits for the sink locks, even if a flush stalls.
+        try {
+            if (!record.json.empty() && !json_failed) {
+                output_ << record.json << '\n';
+                output_.flush();
+                if (!output_) {
+                    json_failed = true;
+                    write_console_log(ConsoleLogLevel::Error,
+                                      "request JSONL logging failed for " + path_);
+                }
+            }
+            if (!record.info.empty()) { write_console_log(ConsoleLogLevel::Info, record.info); }
+            if (!record.warning.empty()) {
+                write_console_log(ConsoleLogLevel::Warning, record.warning);
+            }
+        } catch (...) { dropped_.fetch_add(1, std::memory_order_relaxed); }
     }
-    jsonl.write_request_done(context, outcome);
-}
-
-void JsonlRequestLog::write_recovery(std::uint64_t request_id, const ninfer::RecoveryEvent& event) {
-    if (!enabled()) { return; }
-    append(format_recovery_event_json(server_instance_id_, unix_time_ms(), request_id, event));
-}
-
-void JsonlRequestLog::write_request_error(const RequestLogContext& context,
-                                          const std::string& message,
-                                          const ninfer::ReasoningLimitStats* reasoning_limit) {
-    if (!enabled()) { return; }
-    append(format_request_error_json(server_instance_id_, unix_time_ms(), context, message,
-                                     reasoning_limit));
-}
-
-void JsonlRequestLog::write_throughput(const ThroughputReport& report) {
-    if (!enabled()) { return; }
-    append(format_throughput_json(server_instance_id_, unix_time_ms(), report));
-}
-
-void JsonlRequestLog::append(const std::string& record) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (failed_) { return; }
-    output_ << record << '\n';
-    output_.flush();
-    if (!output_) {
-        failed_ = true;
-        write_console_log(ConsoleLogLevel::Error, "request JSONL logging failed for " + path_);
+    const auto dropped = dropped_.load(std::memory_order_relaxed);
+    if (dropped != 0) {
+        try {
+            write_console_log(ConsoleLogLevel::Error,
+                              "dropped request log records: " + std::to_string(dropped));
+        } catch (...) {
+            // A failed diagnostic sink cannot report its own failure.
+            return;
+        }
     }
 }
 

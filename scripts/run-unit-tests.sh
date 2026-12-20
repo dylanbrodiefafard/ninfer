@@ -482,7 +482,8 @@ run_python_suite() {
     tests/targets/qwen3_8_flash_next \
     tests/targets/deepseek_v4_1_flash \
     tests/test_bench_matrix.py \
-    tests/test_serve_corpus.py)
+    tests/test_serve_corpus.py \
+    tests/test_stop_causes.py)
 }
 
 run_cpp_suite() {

@@ -155,8 +155,8 @@ public:
 
     // Consumes prepared.generation. A PreparedRequest is single-use. Report reasoning logprobs
     // only for protocols that expose them, and only when the Engine provides records.
-    GenerationOutcome run(PreparedRequest& prepared, std::uint64_t request_id,
-                          const StreamSink* sink, std::function<bool()> is_cancelled = {},
+    GenerationOutcome run(PreparedRequest& prepared, const StreamSink* sink,
+                          std::function<bool()> is_cancelled                            = {},
                           std::function<void(const ninfer::RecoveryEvent&)> on_recovery = {},
                           ReasoningLogprobs reasoning_logprobs = ReasoningLogprobs::Omit);
 

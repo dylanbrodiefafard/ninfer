@@ -3,7 +3,6 @@
 #include "serve/metrics.h"
 
 #include "serve/anthropic_schema.h"
-#include "serve/console_log.h"
 #include "serve/openai_schema.h"
 #include "serve/request_log.h"
 #include "serve/translate.h"
@@ -41,9 +40,11 @@ void handle_health(bool available, httplib::Response& response) {
 namespace {
 
 struct StreamingRequest {
-    explicit StreamingRequest(PreparedRequest request) : prepared(std::move(request)) {}
+    StreamingRequest(PreparedRequest request, RequestLogContext context)
+        : prepared(std::move(request)), log_context(std::move(context)) {}
 
     PreparedRequest prepared;
+    RequestLogContext log_context;
     std::atomic<bool> cancelled{false};
     bool started = false;
 };
@@ -202,44 +203,16 @@ HttpServer::HttpServer(ServeOptions options)
     register_routes();
 }
 
-void HttpServer::log_line(const std::string& line) {
-    write_console_log(ConsoleLogLevel::Info, line);
-}
-
-void HttpServer::log_request_prepare(std::uint64_t id, std::string protocol,
+void HttpServer::log_request_prepare(std::uint64_t id, std::string_view protocol,
                                      const GenerationRequest& request, std::size_t body_bytes,
-                                     double parse_seconds) {
+                                     double parse_seconds) noexcept {
     const RequestPreparationLogContext context{.id            = id,
-                                               .protocol      = std::move(protocol),
+                                               .protocol      = protocol,
                                                .body_bytes    = body_bytes,
                                                .message_count = request.messages.size(),
                                                .tool_count    = request.tools.size(),
                                                .parse_seconds = parse_seconds};
-    log_line(format_request_prepare(context));
     request_jsonl_.write_request_prepare(context);
-}
-
-void HttpServer::log_request_start(const RequestLogContext& context, const httplib::Request& http,
-                                   const GenerationRequest& request) {
-    const auto client = RequestClientLog::build(http, request);
-    log_line(format_request_start(context, client));
-    request_jsonl_.write_request_start(context, client);
-}
-
-void HttpServer::log_request_rejected(const RequestRejectionLogContext& context) {
-    log_line(format_request_rejected(context));
-    request_jsonl_.write_request_rejected(context);
-}
-
-void HttpServer::log_request_done(const RequestLogContext& context,
-                                  const GenerationOutcome& outcome) {
-    write_request_done_logs(request_jsonl_, context, outcome);
-}
-
-void HttpServer::log_request_error(const RequestLogContext& context, const std::string& message,
-                                   const ninfer::ReasoningLimitStats* reasoning_limit) {
-    log_line(format_request_error(context, message));
-    request_jsonl_.write_request_error(context, message, reasoning_limit);
 }
 
 void HttpServer::emit_openai_error(httplib::Response& response, const ApiError& error) {
@@ -259,7 +232,7 @@ void HttpServer::record_generation(const RequestLogContext& context, GenerationO
         std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     outcome.metrics.http_tail_seconds =
         std::max(0.0, handler_seconds - outcome.metrics.total_seconds);
-    log_request_done(context, outcome);
+    request_jsonl_.write_request_done(context, outcome);
     GenerationObservation observation;
     observation.protocol          = metrics_protocol(context.protocol);
     observation.stream            = context.stream;
@@ -276,7 +249,7 @@ void HttpServer::record_generation(const RequestLogContext& context, GenerationO
 
 void HttpServer::record_rejection(const RequestRejectionLogContext& context,
                                   const GenerationRequest& request) {
-    log_request_rejected(context);
+    request_jsonl_.write_request_rejected(context);
     GenerationObservation observation;
     observation.protocol          = metrics_protocol(context.protocol);
     observation.stream            = context.stream;
@@ -289,18 +262,19 @@ void HttpServer::record_rejection(const RequestRejectionLogContext& context,
 }
 
 void HttpServer::record_failure(const RequestLogContext& context, bool tools, bool capture,
-                                bool media, const std::string& message, const ApiError* error,
-                                bool count_api_error) {
-    log_request_error(context, message, error ? &error->reasoning_limit : nullptr);
+                                bool media, std::string_view message, const ApiError* error,
+                                bool count_api_error, std::string_view published_response_id) {
+    const bool disconnected = error != nullptr && error->code == "client_disconnected";
+    request_jsonl_.write_request_error(
+        context, message, disconnected ? RequestFailure::ClientDisconnect : RequestFailure::Error,
+        published_response_id, error ? &error->reasoning_limit : nullptr);
     if (count_api_error && error != nullptr) { metrics_.observe_api_error(error->code); }
     GenerationObservation observation;
-    observation.protocol          = metrics_protocol(context.protocol);
-    observation.stream            = context.stream;
-    observation.result            = error != nullptr && error->code == "client_disconnected"
-                                        ? GenerationResult::Cancelled
-                                        : GenerationResult::Error;
-    observation.thinking          = context.enable_thinking;
-    observation.tools             = tools;
+    observation.protocol = metrics_protocol(context.protocol);
+    observation.stream   = context.stream;
+    observation.result   = disconnected ? GenerationResult::Cancelled : GenerationResult::Error;
+    observation.thinking = context.enable_thinking;
+    observation.tools    = tools;
     observation.capture_requested = capture;
     observation.has_media         = media;
     if (error != nullptr) {
@@ -337,11 +311,6 @@ void HttpServer::handle_metrics_scrape(httplib::Response& response, bool json) {
     }
 }
 
-void HttpServer::log_throughput(const ThroughputReport& report) {
-    log_line(format_throughput(report));
-    request_jsonl_.write_throughput(report);
-}
-
 void HttpServer::run_stats_reporter() {
     using Clock                     = std::chrono::steady_clock;
     ninfer::RuntimeStats previous   = service_->runtime_stats();
@@ -364,7 +333,7 @@ void HttpServer::run_stats_reporter() {
         report.kv_disk_capacity_bytes = current.kv_disk_capacity_bytes;
         report.kv_disk_used_bytes     = current.kv_disk_used_bytes;
         report.kv_disk_entry_count    = current.kv_disk_entry_count;
-        if (report_has_activity(report, previous)) { log_throughput(report); }
+        if (report_has_activity(report, previous)) { request_jsonl_.write_throughput(report); }
         previous      = current;
         previous_time = now;
     }
@@ -381,7 +350,7 @@ void HttpServer::run_stats_reporter() {
     tail.kv_disk_entry_count    = current.kv_disk_entry_count;
     if (tail.computed_prefill_tokens != 0 || tail.committed_decode_tokens != 0 ||
         tail.decode_rounds != 0) {
-        log_throughput(tail);
+        request_jsonl_.write_throughput(tail);
     }
 }
 
@@ -607,14 +576,14 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
     const std::int64_t created = unix_time_now();
     const std::string model    = request.model;
 
-    const RequestLogContext log_context = make_request_log_context(
+    RequestLogContext log_context = make_request_log_context(
         req_id, id, "openai_chat_completions", request, prepared, synchronous_prepare_seconds);
-    log_request_start(log_context, req, request);
+    request_jsonl_.write_request_start(log_context, req, request);
 
     if (!request.stream) {
         try {
             GenerationOutcome outcome = service_->run(
-                prepared, log_context.id, nullptr,
+                prepared, nullptr,
                 [&req] { return req.is_connection_alive && !req.is_connection_alive(); },
                 recovery_callback(log_context.id), ReasoningLogprobs::Report);
             const CompletionUsage usage{outcome.prompt_tokens, outcome.completion_tokens,
@@ -649,7 +618,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
         return;
     }
 
-    auto stream              = std::make_shared<StreamingRequest>(std::move(prepared));
+    auto stream = std::make_shared<StreamingRequest>(std::move(prepared), std::move(log_context));
     const bool include_usage = stream->prepared.include_usage;
     const bool tool_capable  = stream->prepared.tool_capable;
     const bool logprobs      = request.top_logprobs.has_value();
@@ -661,17 +630,20 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
 
     res.set_chunked_content_provider(
         "text/event-stream",
-        [this, stream, id, created, model, include_usage, tool_capable, logprobs, log_context,
+        [this, stream, id, created, model, include_usage, tool_capable, logprobs,
          generation_started, generation_tools, generation_capture,
          generation_media](std::size_t, httplib::DataSink& sink) -> bool {
+            const auto& context = stream->log_context;
             if (stream->started) {
                 sink.done();
                 return true;
             }
             stream->started = true;
+            std::string_view published_id;
             try {
                 write_stream_item(sink, *stream,
                                   make_chat_chunk_role(id, model, created, include_usage));
+                published_id = id;
                 // A text delta with no newly committed tokens still carries an empty list when
                 // logprobs are requested.
                 const auto content_chunk = [&](const std::string& text,
@@ -697,8 +669,8 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
                 };
 
                 GenerationOutcome outcome =
-                    service_->run(stream->prepared, log_context.id, &output, {},
-                                  recovery_callback(log_context.id), ReasoningLogprobs::Report);
+                    service_->run(stream->prepared, &output, {}, recovery_callback(context.id),
+                                  ReasoningLogprobs::Report);
                 const CompletionTimings timings  = completion_timings_from_outcome(outcome);
                 const std::string_view remaining = unstreamed_content(outcome);
                 if (!outcome.tool_calls.empty()) {
@@ -734,20 +706,20 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
                                       make_chat_chunk_usage(id, model, created, usage, &timings));
                 }
                 write_stream_item(sink, *stream, sse_done());
-                record_generation(log_context, std::move(outcome), generation_tools,
-                                  generation_capture, generation_media, generation_started);
+                record_generation(context, std::move(outcome), generation_tools, generation_capture,
+                                  generation_media, generation_started);
                 sink.done();
                 return true;
             } catch (const ClientDisconnected& e) {
                 ApiError error;
                 error.code    = "client_disconnected";
                 error.message = e.what();
-                record_failure(log_context, generation_tools, generation_capture, generation_media,
-                               e.what(), &error);
+                record_failure(context, generation_tools, generation_capture, generation_media,
+                               e.what(), &error, true, published_id);
                 return false;
             } catch (const ApiException& e) {
-                record_failure(log_context, generation_tools, generation_capture, generation_media,
-                               e.error().message, &e.error());
+                record_failure(context, generation_tools, generation_capture, generation_media,
+                               e.error().message, &e.error(), true, published_id);
                 try {
                     write_stream_item(sink, *stream, sse_error_event(e.error()));
                     sink.done();
@@ -758,8 +730,8 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
                 error.status  = 500;
                 error.type    = "internal_error";
                 error.message = e.what();
-                record_failure(log_context, generation_tools, generation_capture, generation_media,
-                               e.what(), &error);
+                record_failure(context, generation_tools, generation_capture, generation_media,
+                               e.what(), &error, true, published_id);
                 try {
                     write_stream_item(sink, *stream, sse_error_event(error));
                     sink.done();
@@ -767,7 +739,13 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
                 } catch (const ClientDisconnected&) { return false; }
             }
         },
-        [stream](bool) { stream->cancelled.store(true, std::memory_order_release); });
+        [this, stream](bool sent) {
+            stream->cancelled.store(true, std::memory_order_release);
+            if (!sent && !stream->started) {
+                request_jsonl_.write_request_error(stream->log_context, "stream was not started",
+                                                   RequestFailure::ClientDisconnect, {});
+            }
+        });
 }
 
 void HttpServer::handle_count_tokens(const httplib::Request& req, httplib::Response& res) {
@@ -876,14 +854,14 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
     const std::string model = request.model; // echo the requested model
     const int input_tokens  = prepared.prompt_tokens;
 
-    const RequestLogContext log_context = make_request_log_context(
+    RequestLogContext log_context = make_request_log_context(
         req_id, id, "anthropic_messages", request, prepared, synchronous_prepare_seconds);
-    log_request_start(log_context, req, request);
+    request_jsonl_.write_request_start(log_context, req, request);
 
     if (!request.stream) {
         try {
             GenerationOutcome outcome = service_->run(
-                prepared, log_context.id, nullptr,
+                prepared, nullptr,
                 [&req] { return req.is_connection_alive && !req.is_connection_alive(); },
                 recovery_callback(log_context.id));
             const CompletionUsage usage{outcome.prompt_tokens, outcome.completion_tokens,
@@ -911,7 +889,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
         return;
     }
 
-    auto stream             = std::make_shared<StreamingRequest>(std::move(prepared));
+    auto stream = std::make_shared<StreamingRequest>(std::move(prepared), std::move(log_context));
     const bool tool_capable = stream->prepared.tool_capable;
 
     res.set_header("Cache-Control", "no-cache");
@@ -919,9 +897,9 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
 
     res.set_chunked_content_provider(
         "text/event-stream",
-        [this, stream, id, model, input_tokens, tool_capable, log_context, generation_started,
-         generation_tools, generation_capture,
-         generation_media](std::size_t, httplib::DataSink& sink) -> bool {
+        [this, stream, id, model, input_tokens, tool_capable, generation_started, generation_tools,
+         generation_capture, generation_media](std::size_t, httplib::DataSink& sink) -> bool {
+            const auto& context = stream->log_context;
             if (stream->started) {
                 sink.done();
                 return true;
@@ -933,8 +911,10 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
             int thinking_index = -1;
             bool text_open     = false;
             int text_index     = -1;
+            std::string_view published_id;
             try {
                 write_stream_item(sink, *stream, make_message_start(id, model, input_tokens));
+                published_id = id;
 
                 StreamSink output;
                 output.on_reasoning = [&](const std::string& text,
@@ -969,8 +949,8 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                            (sink.is_writable && !sink.is_writable());
                 };
 
-                GenerationOutcome outcome = service_->run(stream->prepared, log_context.id, &output,
-                                                          {}, recovery_callback(log_context.id));
+                GenerationOutcome outcome =
+                    service_->run(stream->prepared, &output, {}, recovery_callback(context.id));
                 const std::string_view remaining = unstreamed_content(outcome);
 
                 if (thinking_open) {
@@ -1017,20 +997,20 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                                                      outcome.metrics.reasoning_limit,
                                                      outcome.metrics.recovery));
                 write_stream_item(sink, *stream, make_message_stop());
-                record_generation(log_context, std::move(outcome), generation_tools,
-                                  generation_capture, generation_media, generation_started);
+                record_generation(context, std::move(outcome), generation_tools, generation_capture,
+                                  generation_media, generation_started);
                 sink.done();
                 return true;
             } catch (const ClientDisconnected& e) {
                 ApiError error;
                 error.code    = "client_disconnected";
                 error.message = e.what();
-                record_failure(log_context, generation_tools, generation_capture, generation_media,
-                               e.what(), &error);
+                record_failure(context, generation_tools, generation_capture, generation_media,
+                               e.what(), &error, true, published_id);
                 return false;
             } catch (const ApiException& e) {
-                record_failure(log_context, generation_tools, generation_capture, generation_media,
-                               e.error().message, &e.error());
+                record_failure(context, generation_tools, generation_capture, generation_media,
+                               e.error().message, &e.error(), true, published_id);
                 try {
                     write_stream_item(sink, *stream, messages_sse_error_event(e.error()));
                     sink.done();
@@ -1041,8 +1021,8 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                 error.status  = 500;
                 error.type    = "internal_error";
                 error.message = e.what();
-                record_failure(log_context, generation_tools, generation_capture, generation_media,
-                               e.what(), &error);
+                record_failure(context, generation_tools, generation_capture, generation_media,
+                               e.what(), &error, true, published_id);
                 try {
                     write_stream_item(sink, *stream, messages_sse_error_event(error));
                     sink.done();
@@ -1050,7 +1030,13 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                 } catch (const ClientDisconnected&) { return false; }
             }
         },
-        [stream](bool) { stream->cancelled.store(true, std::memory_order_release); });
+        [this, stream](bool sent) {
+            stream->cancelled.store(true, std::memory_order_release);
+            if (!sent && !stream->started) {
+                request_jsonl_.write_request_error(stream->log_context, "stream was not started",
+                                                   RequestFailure::ClientDisconnect, {});
+            }
+        });
 }
 
 int HttpServer::bind() {

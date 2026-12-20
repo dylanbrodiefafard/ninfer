@@ -434,8 +434,9 @@ int main() {
                       "request output budget missing");
     const ninfer::ReasoningLimitStats failed_cap{
         .budget_tokens = 4096, .used_tokens = 4096, .limit_reached = true};
-    const Json capped_error = Json::parse(
-        format_request_error_json("serve-test", 2000, context, "no replacement room", &failed_cap));
+    const Json capped_error =
+        Json::parse(format_request_error_json("serve-test", 2000, context, "no replacement room",
+                                              RequestFailure::Error, {}, &failed_cap));
     failures += check(capped_error.at("reasoning_limit").at("used_tokens") == 4096,
                       "request error log lost policy accounting");
     failures += check(server.at("server").at("default_thinking_token_budget") == 16384,
@@ -589,7 +590,7 @@ int main() {
         std::streambuf* original_cerr = std::cerr.rdbuf(captured_console.rdbuf());
         {
             JsonlRequestLog live_log(live_log_path);
-            write_request_done_logs(live_log, context, outcome);
+            live_log.write_request_done(context, outcome);
         }
         std::cerr.rdbuf(original_cerr);
 
@@ -812,8 +813,8 @@ int main() {
     failures += check(done.at("speculative").at("rounds_per_draft") == Json::array({0, 0, 0, 300}),
                       "speculative rounds_per_draft missing");
 
-    const Json error =
-        Json::parse(format_request_error_json("serve-test", 4000, context, "generation failed"));
+    const Json error = Json::parse(format_request_error_json(
+        "serve-test", 4000, context, "generation failed", RequestFailure::Error, {}));
     failures += check(error.at("event") == "request_error", "request error event mismatch");
     failures += check(error.at("error").at("message") == "generation failed",
                       "request error message missing");
@@ -1060,12 +1061,13 @@ int main() {
     {
         JsonlRequestLog writer(log_path.string());
         writer.write_request_prepare(preparing);
-        writer.write_request_start(context, no_client);
+        writer.write_request_start(context, httplib::Request{}, request);
     }
     {
         JsonlRequestLog writer(log_path.string());
         writer.write_request_rejected(rejected_context);
-        writer.write_request_error(context, "generation failed");
+        writer.write_request_error(context, "\xff", RequestFailure::Error, {});
+        writer.write_request_error(context, "generation failed", RequestFailure::Error, {});
     }
     std::ifstream input(log_path);
     std::string preparation_line;
@@ -1089,8 +1091,10 @@ int main() {
                           "first appended event mismatch");
         failures += check(Json::parse(second_line).at("event") == "request_rejected",
                           "second appended event mismatch");
-        failures += check(Json::parse(third_line).at("event") == "request_error",
-                          "third appended event mismatch");
+        const Json terminal = Json::parse(third_line);
+        failures += check(terminal.at("event") == "request_error" &&
+                              terminal.at("error").at("message") == "generation failed",
+                          "a serialization failure prevented the next request error log");
     }
     input.close();
     std::filesystem::remove(log_path);

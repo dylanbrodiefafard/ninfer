@@ -68,18 +68,9 @@ private:
     void handle_models(const httplib::Request& req, httplib::Response& res) const;
     void handle_model(const httplib::Request& req, httplib::Response& res) const;
 
-    // The process-wide console logger serializes lines from request and reporter threads.
-    void log_line(const std::string& line);
-    void log_request_prepare(std::uint64_t id, std::string protocol,
+    void log_request_prepare(std::uint64_t id, std::string_view protocol,
                              const GenerationRequest& request, std::size_t body_bytes,
-                             double parse_seconds);
-    void log_request_start(const RequestLogContext& context, const httplib::Request& http,
-                           const GenerationRequest& request);
-    void log_request_rejected(const RequestRejectionLogContext& context);
-    void log_request_done(const RequestLogContext& context, const GenerationOutcome& outcome);
-    void log_request_error(const RequestLogContext& context, const std::string& message,
-                           const ninfer::ReasoningLimitStats* reasoning_limit = nullptr);
-    void log_throughput(const ThroughputReport& report);
+                             double parse_seconds) noexcept;
     void run_stats_reporter();
     void stop_stats_reporter();
     void emit_openai_error(httplib::Response& response, const ApiError& error);
@@ -89,8 +80,8 @@ private:
     void record_rejection(const RequestRejectionLogContext& context,
                           const GenerationRequest& request);
     void record_failure(const RequestLogContext& context, bool tools, bool capture, bool media,
-                        const std::string& message, const ApiError* error,
-                        bool count_api_error = true);
+                        std::string_view message, const ApiError* error,
+                        bool count_api_error = true, std::string_view published_response_id = {});
     [[nodiscard]] std::function<void(const ninfer::RecoveryEvent&)>
     recovery_callback(std::uint64_t request_id);
     void handle_metrics_scrape(httplib::Response& response, bool json);
