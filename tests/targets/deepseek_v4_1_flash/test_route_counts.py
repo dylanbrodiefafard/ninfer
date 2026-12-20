@@ -49,7 +49,7 @@ class RouteCountsTest(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         header = self.output.read_text()
         self.assertNotIn(str(older), header)
-        self.assertIn(f"{latest_of_old}\n//   100 rounds, weight=0.500000", header)
+        self.assertIn(f"{latest_of_old}\n//   100 served rounds, weight=0.500000, SHA256=", header)
         counts = list(map(int, re.findall(r"(\d+)ULL,", header)))
         self.assertEqual(counts, [6, 12] + [0] * (40 * 192 - 3) + [6])
 
