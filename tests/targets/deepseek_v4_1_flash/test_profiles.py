@@ -267,6 +267,7 @@ def test_delta_pack_publishes_only_a_closed_valid_artifact(tmp_path, monkeypatch
         payload_source=None,
         collection=tmp_path / "collection",
         collection_freeze=None,
+        weighted_importance=None,
         threads=1,
         source_bf16_embedding=False,
         keep=tmp_path / "keep",

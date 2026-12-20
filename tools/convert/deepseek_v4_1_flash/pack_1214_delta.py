@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -319,6 +320,10 @@ def pack(args):
                 native_path=collected_native,
                 hot_floor=adopted["hot_mirror_min_bytes"],
             )
+        if args.weighted_importance is not None:
+            imatrix, counted_rows = weighted_importance(
+                args.weighted_importance, imatrix, counted_rows, work
+            )
         reader = gguf.GGUFReader(imatrix)
         if (
             reader.fields["general.architecture"].contents() != "imatrix"
@@ -344,6 +349,34 @@ def pack(args):
             if profile == DECOMP:
                 check_decomp_selection(assembled, keep, overlay, args.hot_mirror_min_bytes)
         os.link(output, args.out)  # Atomic create-only publication, on the same filesystem.
+
+
+def weighted_importance(directory, sealed, sealed_rows, work):
+    """Snapshot a reweighting of the audited sealed imatrix; return it and its row count.
+
+    `turn_weighted_imatrix_1214.py` proved the recollected partitions reproduce `sealed` before
+    writing O + w T. Its receipt must name the snapshot audited here, and its row count must be
+    the audited count with the anchor weight changed from the sealed weight to w.
+    """
+    receipt = json.loads((directory / "turn-weighted.receipt.json").read_bytes())
+    snapshot = work / "weighted-imatrix.gguf"
+    shutil.copyfile(directory / "imatrix-turn-weighted.gguf", snapshot)
+    rows = (
+        sealed_rows
+        + (receipt["turn_weight"] - receipt["sealed_turn_weight"]) * receipt["turn_rows"]
+    )
+    if (
+        receipt["sealed_imatrix_sha256"] != file_sha256(sealed)
+        or receipt["imatrix_sha256"] != file_sha256(snapshot)
+        or receipt["imatrix_rows"] != rows
+    ):
+        raise ValueError("weighted importance does not derive from the audited collection")
+    return snapshot, rows
+
+
+def file_sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def check_decomp_selection(artifact, keep, overlay, hot_floor):
@@ -492,6 +525,11 @@ def main():
         "--collection-native-keep", type=Path, help="that campaign's source MXFP4 overlay"
     )
     parser.add_argument(
+        "--weighted-importance",
+        type=Path,
+        help="unsealed experiment: turn_weighted_imatrix_1214.py output over the collection",
+    )
+    parser.add_argument(
         "--payload-source",
         type=Path,
         help="verified byte-identical copy of --source to read payloads from",
@@ -513,6 +551,7 @@ def main():
             or args.freeze
             or args.source_bf16_embedding
             or args.collection_freeze
+            or args.weighted_importance
         ):
             parser.error("code does not select a Hot mirror floor or source-precision tensors")
     elif (

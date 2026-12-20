@@ -288,6 +288,7 @@ def main():
     parser.add_argument("--collection-native-keep", type=Path)
     parser.add_argument("--check-collection", action="store_true")
     parser.add_argument("--payload-source-receipt", type=Path)
+    parser.add_argument("--weighted-importance", type=Path, help="unsealed W1 experiment")
     parser.add_argument("--hot-mirror-min-bytes", type=int, default=0)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--before-fit", action="store_true")
@@ -390,6 +391,11 @@ def main():
             "--hot-mirror-min-bytes",
             str(args.hot_mirror_min_bytes),
             *(["--payload-source", payload] if payload != SOURCE else []),
+            *(
+                ["--weighted-importance", args.weighted_importance]
+                if args.weighted_importance
+                else []
+            ),
             *(
                 [
                     "--collection-freeze",
