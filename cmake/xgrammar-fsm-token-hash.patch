@@ -1,0 +1,55 @@
+--- a/grammar_functor.cc
++++ b/grammar_functor.cc
+@@ -2050,6 +2050,20 @@
+   }
+ };
+ 
++// A token edge stores an offset into the complete FSM's auxiliary data, which differs between
++// grammars, so the rule-level cache keys the edge's token set itself: equal offsets with different
++// tokens would otherwise share one cached mask.
++static uint64_t HashTokenEdge(const CompactFSM& complete_fsm, const FSMEdge& edge) {
++  const int32_t* data = edge.IsToken()
++                            ? complete_fsm.GetTokenEdgeInfo(edge.GetAuxIndex()).data
++                            : complete_fsm.GetExcludeTokenEdgeInfo(edge.GetAuxIndex()).data;
++  uint64_t token_hash = HashCombine(static_cast<int32_t>(edge.min), data[0]);
++  for (int32_t i = 1; i <= data[0]; ++i) {
++    token_hash = HashCombine(token_hash, data[i]);
++  }
++  return token_hash;
++}
++
+ class GrammarFSMHasherImpl {
+  public:
+   void Apply(Grammar* grammar);
+@@ -2398,6 +2412,15 @@
+       if (edge.IsRuleRef() || edge.IsRepeatRef()) {
+         continue;
+       }
++      if (edge.IsToken() || edge.IsExcludeToken()) {
++        hash_result = HashCombine(
++            hash_result,
++            current_new_state_id,
++            HashTokenEdge(grammar_->ImplPtr()->complete_fsm, edge),
++            target_new_id
++        );
++        continue;
++      }
+       hash_result = HashCombine(
+           hash_result,
+           current_new_state_id,
+@@ -2502,6 +2525,15 @@
+       if (edge.IsRuleRef() || edge.IsRepeatRef()) {
+         continue;
+       }
++      if (edge.IsToken() || edge.IsExcludeToken()) {
++        hash_result = HashCombine(
++            hash_result,
++            current_new_state_id,
++            HashTokenEdge(grammar_->ImplPtr()->complete_fsm, edge),
++            target_new_id
++        );
++        continue;
++      }
+       hash_result = HashCombine(
+           hash_result,
+           current_new_state_id,

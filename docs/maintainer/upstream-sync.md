@@ -125,7 +125,7 @@ below share a shape or Op family with the product; none is ported without native
 | `bc72f853` | Programmatic dependent launch overlapping A4 activation quantization with the NVFP4 GEMM | Not selected. Prefill only, and the fork's NVFP4 routes do not use programmatic launch; try it under `tools.kdev` if 27B prefill work resumes. |
 | `3fb2bd62` | Tile tuning of the n96_k5120 GDN control projection, the 27B gate shape | Not selected. The native `gdn_gating_proj` route is retained; the projection is a small share of a round. |
 | `e4671ba3`, `2d1eba3c`, `8c7f058a`, `65676ce0` | QSA indexer radix top-k, block-union sparse GQA, fused HC combine/norm/mix, register-direct GDN recurrence | Port in S3 for Qwen4. After S3, the same ideas are candidates for Flash-Next's own QSA, HC and GDN Ops, judged with native measurements. |
-| `8e464812` | xgrammar backports of token-boundary handling and LRU value release | Not applicable. The fork's grammars contain no token edges (`any_text` compiles to byte classes), and pinned v0.2.5 stores raw pointers in its LRU list, so eviction already releases the cached value. |
+| `8e464812` | xgrammar backports of token-boundary handling and LRU value release | Not applicable. The token-boundary fix covers a byte literal that ends inside a token before token-level free text; the fork's Qwen grammars have no token edges (`any_text` compiles to byte classes), and its Mistral v15 grammars reach their free text (`ExcludeToken`) only after a special token. Pinned v0.2.5 stores raw pointers in its LRU list, so eviction already releases the cached value. |
 | `22c225b6` | Memset nodes in switchable graph sections trigger Xid 31 | Not applicable. The fork never enables or disables graph nodes. |
 | `40dec5ff` | `cudaStreamGetDevice` on a capturing stream fails on CUDA 13.3 | Not applicable. The fork never queries a capturing stream's device, and its toolchain is CUDA 13.1. |
 | `4461c968` | Malformed tool-call history returns 400 | Existing equivalent. `prompt_input` rejects invalid and non-object arguments as invalid input. |
@@ -161,7 +161,7 @@ below share a shape or Op family with the product; none is ported without native
 | `dc2a56fb` | perf(linear): reduce NVFP4 decode staging overhead | Not selected: vectorized A16 code/scale loads at n5120_k6144 (27B attention output) are a decode idea needing native `tools.kdev` evidence. |
 | `ca2c80da` | perf(linear): specialize Q4 draft head geometry | Not selected: K5120 Q4 draft head; Qwen4 proposal shapes come from `49dab0678`. |
 | `bc72f853` | perf(linear): overlap NVFP4 activation quantization | Not selected: programmatic-launch overlap of A4 activation quantization is a prefill idea needing native evidence. |
-| `8e464812` | fix(grammar): backport cache and token boundary fixes | Not applicable: the fork's grammars have no token edges, and pinned xgrammar v0.2.5 keeps raw pointers in its LRU list. |
+| `8e464812` | fix(grammar): backport cache and token boundary fixes | Not applicable: no fork grammar has a byte literal before token-level free text (the Mistral v15 grammars enter it only after a special token), and pinned xgrammar v0.2.5 keeps raw pointers in its LRU list. |
 | `9dd11157` | feat(linear): extend 34816-row NVFP4 A16 SwiGLU | Not selected: 27B n34816 A16 SwiGLU; retain native routes. |
 | `7b87d895` | feat(linear): extend 28672-row NVFP4 A16 SwiGLU | Not selected: Qwen4 dense n28672 SwiGLU. |
 | `b9907b64` | test(linear): cover NVFP4 A16 prefill contracts | Not applicable: tests for upstream linear kernels. |

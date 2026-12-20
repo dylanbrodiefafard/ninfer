@@ -1819,6 +1819,36 @@ int test_mistral5_forced_tool_choice() {
                           allowed(3, tool_calls) && !allowed(3, eos),
                       "a budget-forced reasoning close must lead into a required call");
 
+    // A complete tool name admits only `[ARGS]`, also in a grammar with one call alternative.
+    // XGrammar's rule-level mask cache outlives each grammar, so this also checks that grammars
+    // compiled after the two-tool ones above do not reuse another grammar's token-edge mask.
+    auto single_tool                    = input;
+    single_tool.options.tool_jsons      = {input.options.tool_jsons[1]};
+    auto single_required                = single_tool;
+    single_required.options.tool_choice = required;
+    std::vector<ninfer::TokenId> call_nodes{0, think_open, text_token, think_close, tool_calls};
+    append(call_nodes, "get_time");
+    std::vector<std::int32_t> call_parents(call_nodes.size());
+    for (std::size_t node = 0; node < call_nodes.size(); ++node) {
+        call_parents[node] = static_cast<std::int32_t>(node) - 1;
+    }
+    std::vector<std::uint32_t> call_masks(call_nodes.size() * words);
+    const auto admits_only_arguments = [&](const ninfer::targets::qwen3_6::PreparedPrompt& prompt) {
+        auto session = frontend.make_output_session(prompt, {}, {});
+        session.fill_token_masks(call_nodes, call_parents, call_masks);
+        const auto named_tool =
+            std::span(call_masks).subspan((call_nodes.size() - 1) * words, words);
+        const std::uint32_t arguments_bit = std::uint32_t{1} << (arguments % 32);
+        return std::ranges::count_if(named_tool, [](std::uint32_t word) { return word != 0; }) ==
+                   1 &&
+               named_tool[static_cast<std::size_t>(arguments) / 32] == arguments_bit;
+    };
+    failures +=
+        check(admits_only_arguments(required_prompt) && admits_only_arguments(named_prompt) &&
+                  admits_only_arguments(frontend.prepare(single_tool)) &&
+                  admits_only_arguments(frontend.prepare(single_required)),
+              "a complete Mistral tool name must admit only [ARGS]");
+
     // Publication: a call completes at EOS; a text-only answer and a call to another tool than
     // the named one are rejected by the grammar, which the sampler's masks enforce.
     const auto call = [&](std::string_view name, std::string_view json) {
