@@ -740,9 +740,8 @@ def parse_local(lines, tools, vocab):
                     entries[channel].append(entry)
     except capture.CaptureError as error:
         if error.kind == capture.CaptureFailure.STREAM_ERROR:
-            if separator is not None:
-                raise RowError("reasoning_byte_mismatch") from None
-            row = dict(
+            # Without a completed finish, a separator cannot establish recovery attribution.
+            return dict(
                 usable=1,
                 censored=0,
                 finish="error",
@@ -763,7 +762,6 @@ def parse_local(lines, tools, vocab):
                 completion_tokens=None,
                 reasoning_tokens=None,
             )
-            return row
         raise RowError(error.kind.value) from None
     except (AttributeError, KeyError, TypeError, ValueError):
         raise RowError("malformed_event") from None

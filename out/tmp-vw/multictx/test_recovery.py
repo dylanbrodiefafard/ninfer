@@ -24,7 +24,13 @@ VOCAB = {s.encode(): i for i, (_, s, _) in enumerate((REASON, MORE, ORPHAN, ANSW
 
 
 def stream(
-    segments=(REASON, MORE, ANSWER), *, cause=None, discarded=0, response_id="test", hosted=False
+    segments=(REASON, MORE, ANSWER),
+    *,
+    cause=None,
+    discarded=0,
+    response_id="test",
+    hosted=False,
+    server_error=False,
 ):
     def event(delta, *, finish=None, usage=None, channel=None, token=None):
         choice = dict(index=0, delta=delta, finish_reason=finish)
@@ -62,8 +68,11 @@ def stream(
             )
             for ch, text, token in segments
         ),
-        event({}, finish="stop", usage=usage),
     ]
+    if server_error:
+        events.append({"error": {"message": "synthetic server error"}})
+        return b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events)
+    events.append(event({}, finish="stop", usage=usage))
     if not hosted:
         events.append(chunk([], usage))
     return (
@@ -278,6 +287,29 @@ class DrawSelectionTest(unittest.TestCase):
             item["capture_sha256"],
             hashlib.sha256((self.arm / item["file"]).read_bytes()).hexdigest(),
         )
+
+    def test_server_error_after_retry_separator_stays_on_worklist(self):
+        self.seal(0.020)
+        self.log(("clean", "eos"))
+        raw = stream((REASON, ORPHAN), response_id="clean", server_error=True)
+        (self.directory / "seed-7.sse").write_bytes(raw)
+        baseline = stream((REASON,), server_error=True)
+        row = c.parse_local(raw.splitlines(), [], VOCAB)
+        self.assertEqual(row, c.parse_local(baseline.splitlines(), [], VOCAB))
+        self.assertEqual(
+            (row["recovery_retried"], row["recovery_cause"], row["discarded_reasoning_tokens"]),
+            (0, None, 0),
+        )
+
+        rows, info = self.score()
+        self.assertEqual(rows, {})
+        self.assertEqual(info["invalid"], {"stop_cause_unattributed": 1})
+        out = c.private_dir(self.root / "analysis", create=True)
+        analyze.judge(out, "cal1", rows, info)
+        [item] = json.loads((out / "cal1-worklist.json").read_bytes())["rows"]
+        self.assertEqual(item["sets"], ["stream_error"])
+        self.assertEqual(item["file"], "ctx/seed-7.sse")
+        self.assertEqual(item["capture_sha256"], hashlib.sha256(raw).hexdigest())
 
     def test_archive_after_sealed_start_does_not_replace_seal(self):
         self.seal(0.008)
