@@ -96,8 +96,12 @@ int main() {
     options.startup_argv = {"ninfer-serve", options.artifact_path, "--api-key", "<redacted>"};
 
     const ninfer::ModelSamplingDefaults sampling_defaults{
-        .thinking     = {.temperature = 1.0F, .top_k = 20, .top_p = 0.95F},
-        .non_thinking = {.temperature = 0.7F, .top_k = 20, .top_p = 0.8F, .presence_penalty = 1.5F},
+        .thinking = {.p_less_temperature = 1.25F, .temperature = 1.0F, .top_k = 20, .top_p = 0.95F},
+        .non_thinking = {.p_less_temperature = 1.25F,
+                         .temperature        = 0.7F,
+                         .top_k              = 20,
+                         .top_p              = 0.8F,
+                         .presence_penalty   = 1.5F},
     };
 
     ninfer::LoadSummary load;
@@ -202,6 +206,7 @@ int main() {
                       "server preserve-thinking default missing");
     failures +=
         check(server.at("sampling_defaults").at("thinking").at("temperature") == 1.0 &&
+                  server.at("sampling_defaults").at("thinking").at("p_less_temperature") == 1.25 &&
                   server.at("sampling_defaults").at("non_thinking").at("presence_penalty") == 1.5,
               "registered mode-specific sampling defaults missing");
     failures += check(

@@ -1198,7 +1198,8 @@ Qwen3.8-27B uses temperature `2.0` and presence penalty `0` in both modes
 `2.0/0.80/20/0/0` in non-thinking mode).
 Frequency penalty is `0` for all registered presets. Process flags override
 registered values, request fields override process flags, and `--greedy` finally forces
-temperature `0`. P-less is enabled by default with temperature `1.5` unless explicitly overridden;
+temperature `0`. P-less is enabled by default with the model's registered p-less temperature (`1.5` for every
+registered model; `docs/cli.md`) unless explicitly overridden;
 it keeps temperature and seed and ignores top-p,
 top-k, min-p, and presence/frequency penalties from both process flags and request bodies. Startup
 logs a one-time warning. Ignored request fields must still satisfy their normal input ranges before

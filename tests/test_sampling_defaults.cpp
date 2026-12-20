@@ -16,7 +16,8 @@ int check(bool condition, const char* message) {
 }
 
 bool same_preset(const ninfer::SamplingPreset& actual, const ninfer::SamplingPreset& expected) {
-    return actual.temperature == expected.temperature && actual.top_k == expected.top_k &&
+    return actual.p_less_temperature == expected.p_less_temperature &&
+           actual.temperature == expected.temperature && actual.top_k == expected.top_k &&
            actual.top_p == expected.top_p && actual.min_p == expected.min_p &&
            actual.presence_penalty == expected.presence_penalty &&
            actual.frequency_penalty == expected.frequency_penalty;
@@ -45,10 +46,13 @@ int main() {
 
     const ninfer::ModelSamplingDefaults qwen3_8 = Dense27::sampling_defaults(Dense27::model_id);
 
-    const ninfer::SamplingPreset qwen3_8_thinking{
-        .temperature = 2.0F, .top_k = 20, .top_p = 0.95F, .min_p = 0.0F};
+    const ninfer::SamplingPreset qwen3_8_thinking{.p_less_temperature = 1.5F,
+                                                  .temperature        = 2.0F,
+                                                  .top_k              = 20,
+                                                  .top_p              = 0.95F,
+                                                  .min_p              = 0.0F};
     const ninfer::SamplingPreset qwen3_8_non_thinking{
-        .temperature = 2.0F, .top_k = 20, .top_p = 0.8F, .min_p = 0.0F};
+        .p_less_temperature = 1.5F, .temperature = 2.0F, .top_k = 20, .top_p = 0.8F, .min_p = 0.0F};
 
     failures += check(same_preset(qwen3_8.thinking, qwen3_8_thinking) &&
                           same_preset(qwen3_8.non_thinking, qwen3_8_non_thinking),
@@ -70,6 +74,19 @@ int main() {
                   non_thinking.top_p == 1.0F && non_thinking.min_p == 0.0F &&
                   non_thinking.presence_penalty == 0.0F && non_thinking.frequency_penalty == 0.0F,
               "omitted overrides did not select default p-less non-thinking");
+
+    // An omitted p-less temperature is the registered one of the request's mode.
+    ninfer::ModelSamplingDefaults measured   = qwen3_8;
+    measured.thinking.p_less_temperature     = 0.75F;
+    measured.non_thinking.p_less_temperature = 1.25F;
+    failures +=
+        check(ninfer::runtime::resolve_sampling(measured, ninfer::SamplingMode::Thinking,
+                                                ninfer::SamplingOverrides{})
+                          .temperature == 0.75F &&
+                  ninfer::runtime::resolve_sampling(measured, ninfer::SamplingMode::NonThinking,
+                                                    ninfer::SamplingOverrides{})
+                          .temperature == 1.25F,
+              "omitted p-less temperature did not use the registered mode value");
 
     ninfer::SamplingOverrides conventional;
     conventional.p_less = false;

@@ -304,11 +304,12 @@ the model is confident, so temperature acts only at genuine choice points and th
 both wider and model-specific.
 
 **Stage 1: a registered default per model.** The sweep above produces one temperature per
-registered identity and prompt mode. `resolve_sampling` currently takes the p-less default from a
-literal `1.5`; the value belongs in the model's registered `SamplingPreset`, next to the
-production preset, so a user of any registered model gets its measured temperature without
-setting anything. This needs the sweep results for Qwen3.8-27B and Qwen3.8-Flash-Next and is the
-recommended path for every model added later: one sweep, one registered number.
+registered identity and prompt mode. Each target package registers it as
+`SamplingPreset::p_less_temperature`, next to the production preset, and `resolve_sampling` uses
+it when a p-less request omits the temperature, so a user of any registered model gets its
+measured temperature without setting anything. Qwen3.8-27B registers its measured 1.5;
+Qwen3.8-Flash-Next and Qwen4-35B-A3B have no sweep of their own and register the same value. It
+is the path for every model added later: one sweep, one registered number.
 
 **Stage 2: decide whether a label-free rule exists.** A rule that sets the temperature from the
 model's own distributions would remove the per-model sweep. Whether one exists is an empirical

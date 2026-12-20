@@ -259,8 +259,9 @@ std::string serve_usage_text(const char* argv0) {
            "       sampler defaults come from the loaded model and resolved thinking mode; "
            "server flags and request fields override individual values.\n"
            "       --greedy forces temperature 0 (exact argmax).\n"
-           "       p-less sampling is enabled by default and uses temperature (default 1.5) and "
-           "seed only; top-p, top-k, min-p, and penalties from flags and requests are ignored.\n"
+           "       p-less sampling is enabled by default and uses temperature (default: the "
+           "model's registered p-less temperature, in the server_start log) and seed only; top-p, "
+           "top-k, min-p, and penalties from flags and requests are ignored.\n"
            "       --no-p-less-sampling opts into the registered production sampler.\n";
 }
 

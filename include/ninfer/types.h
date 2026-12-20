@@ -419,13 +419,17 @@ enum class SamplingMode : std::uint8_t {
 
 // Immutable model-owned values used when a request does not override a sampling field. Seed is
 // deliberately excluded: it is an execution choice rather than a model recommendation.
+// p_less_temperature is the temperature p-less sampling uses when a request omits one, chosen
+// per model by the ladder benchmark (docs/maintainer/ladder-benchmark.md); temperature and the
+// truncation fields form the model's published conventional preset.
 struct SamplingPreset {
-    float temperature       = 0.0F;
-    std::int32_t top_k      = 0;
-    float top_p             = 1.0F;
-    float min_p             = 0.0F;
-    float presence_penalty  = 0.0F;
-    float frequency_penalty = 0.0F;
+    float p_less_temperature = 0.0F;
+    float temperature        = 0.0F;
+    std::int32_t top_k       = 0;
+    float top_p              = 1.0F;
+    float min_p              = 0.0F;
+    float presence_penalty   = 0.0F;
+    float frequency_penalty  = 0.0F;
 };
 
 struct ModelSamplingDefaults {
@@ -437,8 +441,9 @@ struct ModelSamplingDefaults {
     }
 };
 
-// Public request-side overrides. Omitted temperature uses 1.5 with p-less or the registered
-// model/mode preset otherwise. Explicit zero remains an override, including exact argmax.
+// Public request-side overrides. Omitted temperature uses the registered model/mode preset's
+// p_less_temperature with p-less and its temperature otherwise. Explicit zero remains an override,
+// including exact argmax.
 struct SamplingOverrides {
     std::optional<float> temperature;
     std::optional<std::int32_t> top_k;

@@ -19,14 +19,16 @@
 namespace ninfer::targets::mistral5_nano {
 namespace {
 
-// The checkpoint's published sampling (README, "Recommended sampling"). Reasoning cannot be
-// disabled, so the non-thinking preset is the same.
-constexpr SamplingPreset kNanoPreset{.temperature       = 1.0F,
-                                     .top_k             = 0,
-                                     .top_p             = 1.0F,
-                                     .min_p             = 0.005F,
-                                     .presence_penalty  = 0.0F,
-                                     .frequency_penalty = 0.0F};
+// The checkpoint's published sampling (README, "Recommended sampling"), and the p-less temperature
+// Qwen3.8-27B measured until the S10 ladder campaign measures Nano's (plans/mistral5-nano.md,
+// Section 9.9). Reasoning cannot be disabled, so the non-thinking preset is the same.
+constexpr SamplingPreset kNanoPreset{.p_less_temperature = 1.5F,
+                                     .temperature        = 1.0F,
+                                     .top_k              = 0,
+                                     .top_p              = 1.0F,
+                                     .min_p              = 0.005F,
+                                     .presence_penalty   = 0.0F,
+                                     .frequency_penalty  = 0.0F};
 constexpr ModelSamplingDefaults kNanoDefaults{.thinking = kNanoPreset, .non_thinking = kNanoPreset};
 
 static_assert(kMistral5NanoDraftCeiling == kMaxDrafts,

@@ -17,21 +17,27 @@
 namespace ninfer::targets::qwen3_8_flash_next {
 namespace {
 
+// Qwen3.8-27B's measured p-less temperature (docs/maintainer/ladder-benchmark.md); this model
+// has no ladder measurement of its own.
+constexpr float kPLessTemperature = 1.5F;
+
 // The checkpoint's published presets (Thinking: temperature 1.0, top-p 0.95, top-k 20; Instruct:
 // temperature 0.7, top-p 0.80, top-k 20, presence penalty 1.5).
 constexpr ModelSamplingDefaults kFlashNextDefaults{
-    .thinking     = {.temperature       = 1.0F,
-                     .top_k             = 20,
-                     .top_p             = 0.95F,
-                     .min_p             = 0.0F,
-                     .presence_penalty  = 0.0F,
-                     .frequency_penalty = 0.0F},
-    .non_thinking = {.temperature       = 0.7F,
-                     .top_k             = 20,
-                     .top_p             = 0.80F,
-                     .min_p             = 0.0F,
-                     .presence_penalty  = 1.5F,
-                     .frequency_penalty = 0.0F},
+    .thinking     = {.p_less_temperature = kPLessTemperature,
+                     .temperature        = 1.0F,
+                     .top_k              = 20,
+                     .top_p              = 0.95F,
+                     .min_p              = 0.0F,
+                     .presence_penalty   = 0.0F,
+                     .frequency_penalty  = 0.0F},
+    .non_thinking = {.p_less_temperature = kPLessTemperature,
+                     .temperature        = 0.7F,
+                     .top_k              = 20,
+                     .top_p              = 0.80F,
+                     .min_p              = 0.0F,
+                     .presence_penalty   = 1.5F,
+                     .frequency_penalty  = 0.0F},
 };
 
 void reject(bool unsupported, const char* what) {

@@ -221,7 +221,7 @@ The RTX 5090 tree investigation is in
 | `--reasoning-effort low\|medium\|high\|xhigh\|max` | select an effort exposed by the loaded chat template | template default |
 | `--greedy` | exact argmax decoding | off |
 | `--no-p-less-sampling` | opt out of p-less and use top-p/top-k/min-p/penalties | p-less on |
-| `--temperature F` | sampling temperature override | `1.5` with p-less; otherwise registered model/mode default |
+| `--temperature F` | sampling temperature override | the model's registered p-less temperature with p-less (`1.5` for every registered model); otherwise registered model/mode default |
 | `--top-p F` | nucleus-threshold override | registered model/mode default |
 | `--top-k N` | top-k-threshold override | registered model/mode default |
 | `--min-p F` | min-p-threshold override | registered model/mode default |
@@ -240,7 +240,10 @@ the loaded model and rendered prompt mode. The current presets are:
 Frequency penalty is `0` in every registered preset. Qwen's separate precise-coding recommendation
 is task-specific and is therefore an explicit override rather than an inferred Engine default.
 
-P-less is the default process/request truncation mode, with temperature `1.5` unless overridden. It keeps
+P-less is the default process/request truncation mode, with the model's registered p-less
+temperature unless overridden, chosen by the ladder benchmark
+([`docs/maintainer/ladder-benchmark.md`](maintainer/ladder-benchmark.md)); it is `1.5` for every
+registered model. It keeps
 temperature and seed, ignores top-p, top-k, min-p, and presence/frequency penalties, and writes a
 one-time warning on stderr. Ignored parameters must still satisfy their normal input ranges.
 `--no-p-less-sampling` opts into the registered production sampler. Combined with `--greedy`,

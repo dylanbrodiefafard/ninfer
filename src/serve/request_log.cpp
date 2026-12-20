@@ -110,7 +110,8 @@ Json sampler_json(const ninfer::ResolvedSamplingParameters& sampling) {
 }
 
 Json preset_json(const ninfer::SamplingPreset& preset) {
-    return Json{{"temperature", preset.temperature},
+    return Json{{"p_less_temperature", preset.p_less_temperature},
+                {"temperature", preset.temperature},
                 {"top_p", preset.top_p},
                 {"top_k", preset.top_k},
                 {"min_p", preset.min_p},

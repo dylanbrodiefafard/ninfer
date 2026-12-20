@@ -47,20 +47,26 @@ LoadedModel::~LoadedModel() = default;
 namespace ninfer::targets::qwen3_6_27b {
 namespace {
 
+// The p-less temperature the ladder benchmark measured for Qwen3.8-27B: the highest temperature
+// not measured below the best arm (docs/maintainer/ladder-benchmark.md, 2026-11-24).
+constexpr float kPLessTemperature = 1.5F;
+
 // General-task presets published with the exact model.
 constexpr ModelSamplingDefaults kQwen3_8Defaults{
-    .thinking     = {.temperature       = 2.0F,
-                     .top_k             = 20,
-                     .top_p             = 0.95F,
-                     .min_p             = 0.0F,
-                     .presence_penalty  = 0.0F,
-                     .frequency_penalty = 0.0F},
-    .non_thinking = {.temperature       = 2.0F,
-                     .top_k             = 20,
-                     .top_p             = 0.80F,
-                     .min_p             = 0.0F,
-                     .presence_penalty  = 0.0F,
-                     .frequency_penalty = 0.0F},
+    .thinking     = {.p_less_temperature = kPLessTemperature,
+                     .temperature        = 2.0F,
+                     .top_k              = 20,
+                     .top_p              = 0.95F,
+                     .min_p              = 0.0F,
+                     .presence_penalty   = 0.0F,
+                     .frequency_penalty  = 0.0F},
+    .non_thinking = {.p_less_temperature = kPLessTemperature,
+                     .temperature        = 2.0F,
+                     .top_k              = 20,
+                     .top_p              = 0.80F,
+                     .min_p              = 0.0F,
+                     .presence_penalty   = 0.0F,
+                     .frequency_penalty  = 0.0F},
 };
 
 } // namespace
