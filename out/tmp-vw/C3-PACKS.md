@@ -83,6 +83,18 @@ records, which c2 never routed, use the collector's 128-row layer prior alone.
 `/mnt/mediapool/jared_things/local_llm/deepseek-1214-packs/max-1214-protected-03/`, so every
 step writes to the media pool. Step 0 is a copy of c2's (as c2 copied c1's).
 
+New candidate campaigns live on NVMe where production can read them: link `out/tmp-vw/runs/max-<id>`
+to `/ssdpool2nvme/local_llm/ninfer-dylan/models/deepseek-1214-packs/max-<id>/`, which the serving
+container mounts read-only as `/models/deepseek-1214-packs/max-<id>/`. The swap writes, verifies and
+publishes inside the campaign's `step2/`, so its output follows that link. Every Engine open of a
+pack runs a synchronous full-file `O_DIRECT` content fingerprint (about 77 GB for cal1 and 94 GB for
+decomp). On the HDD pool those scans pushed a 03u4m step 3 command past the 20-minute heartbeat
+window (`DIAG-03U4M-STEP3.md`). A pack seal binds the instance by stat identity (device, inode,
+size, mtime, ctime), so a sealed pack cannot be copied, moved to another pool or hard-linked (the
+link changes its ctime) and still pass the gates; build it where it will be gated and served. The
+production launcher verifies no seal. `max-1214-protected-03n` is W0 swapped from its sealed HDD
+instance onto NVMe with no record changes.
+
 **Harness commits.** a29c821f1 (reviewed NO-GO), fixes 6960cd209 and ffd64e022 (NO-GO), and
 the combined fix commit for the final W0+W1 re-review.
 
