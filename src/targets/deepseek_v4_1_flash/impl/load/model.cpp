@@ -660,9 +660,6 @@ BoundModel bind_model(const artifact::Reader& reader, std::string_view expert_pr
         bound.dspark = bind_dspark(binder, *bound.experts.dspark);
     }
     bound.plan = binder.finish();
-    if (marked_decomp && experts.profile == "decomp") {
-        throw artifact::ArtifactError("Mixed decomp execution is not supported by this build");
-    }
     return bound;
 }
 
