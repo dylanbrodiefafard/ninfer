@@ -249,6 +249,12 @@ def compare_head(states, sweep, source, quant, device, turn):
     return result
 
 
+def spooled_bos(state, offsets):
+    """Read session-start rows in sweep order from a settled RAM spool."""
+    residual = state.components["residual"].view(torch.bfloat16)
+    return residual.view(-1, base.ref.HC * base.ref.DIM)[offsets].float().numpy()
+
+
 def forward(
     source,
     sessions,
@@ -280,6 +286,7 @@ def forward(
             ring = base.SpoolRing(stack, device, timing)
             decode = base.ExpertDecode(device)
             states = {v: base.Spool(stack, None, v, ring, sweep.tokens) for v in variants}
+            bos_offsets = [s.offset for s in sweep.sessions] if quant else None
             base.initialize(sweep.sessions, states, source, quant, CHUNK, device, {})
             ring.settle()
             lookahead = stack.enter_context(ThreadPoolExecutor(max_workers=1))
@@ -304,7 +311,6 @@ def forward(
                 }
                 carries = dict.fromkeys(variants)
                 finite = torch.ones((), device=device, dtype=torch.bool)
-                layer_bos = {v: [] for v in variants}
                 batches = (
                     tile for group in sweep.groups for tile in base.tiles(group, CHUNK, capacity)
                 )
@@ -355,27 +361,27 @@ def forward(
                         )
                     base.moe_tile([t.routes for t in tiles.values()])
                     for v, tile in tiles.items():
-                        _, post, mix = tile.control
+                        post, mix = tile.control[1:]
                         residual = base.ref.hc_post(
                             tile.routes.out, tile.residual, post, mix
                         ).bfloat16()
                         for w, lo, hi in zip(windows, tile.cuts[:-1], tile.cuts[1:], strict=True):
-                            if quant and w.lo == 0:
-                                layer_bos[v].append(residual[lo].flatten())
                             finite &= (
                                 residual[lo:hi].isfinite().all()
                                 & tile.control[0][lo:hi].isfinite().all()
                             )
                             states[v].write("residual", w.offset, residual[lo:hi])
                             states[v].write("pre", w.offset, tile.control[0][lo:hi])
-                    del tiles, encoded
+                    # The loop variable also owns a tile and, through its routes, the layer bank.
+                    del tiles, tile, residual, post, mix, encoded
                     windows = following
                 ring.settle()
                 timing.settle()
                 require(finite.item(), "nonfinite screen state")
-                if quant:
+                if bos_offsets is not None:
+                    # BOS views into a device tensor would retain entire tiles until layer end.
                     for v in variants:
-                        bos[v].append(torch.stack(layer_bos[v]).float().cpu().numpy())
+                        bos[v].append(spooled_bos(states[v], bos_offsets))
                 del blocks, bank
                 note_progress()
                 print(f"screen layer {layer:02d}", flush=True)
@@ -496,6 +502,8 @@ def damage_gate(args, source, constants):
         )
         quant = PackedWeights(artifact, source, keep, DECOMP)
         bos_gate(args, source, constants, keep, quant, screen["ablation"])
+        # The BOS pass has settled its transfers and released its layer tensors.
+        torch.cuda.empty_cache()
         _, damage, report, bos, sensitivity = forward(
             source,
             sessions,
