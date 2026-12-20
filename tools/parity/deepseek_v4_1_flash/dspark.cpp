@@ -69,7 +69,7 @@ constexpr std::string_view kUsage =
          [--speed-rounds R] [--draft-temperature T] [--skip-greedy] [--skip-speed]
          [--skip-accept] [--no-dspark] [--padding-probe B [--probe-k K]
          [--probe-cycles N]] [--padding-parity LOGITS.bin] [--expert-helper-pci ADDRESS]
-         [--ranked-mirror-parity LOGITS.bin --expert-profile cal1|code|decomp --kv-capacity TOKENS
+         [--ranked-mirror-parity LOGITS.bin [--expert-profile cal1|code|decomp] --kv-capacity TOKENS
           [--prefill-mode full|replay]] PROMPT.json...)";
 
 constexpr std::int32_t kMaxContext   = 8192;
@@ -176,8 +176,8 @@ Options parse(int argc, char** argv) {
         if (!o.padding_logits.empty() || o.probe_rows != 0 || !o.dspark ||
             o.helper_pcis.size() != 2 || o.prompts.size() > std::size_t{ds::kMaxLanes} ||
             o.ranked_logits == o.out || !o.kv_capacity ||
-            (o.expert_profile != "cal1" && o.expert_profile != "code" &&
-             o.expert_profile != "decomp")) {
+            (!o.expert_profile.empty() && o.expert_profile != "cal1" &&
+             o.expert_profile != "code" && o.expert_profile != "decomp")) {
             throw std::invalid_argument(std::string(kUsage));
         }
         o.greedy = false;

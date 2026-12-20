@@ -8,6 +8,8 @@
 //                         fail with the helper's HipError, the Engine reports itself unavailable
 //                         (the server's /health answers 503 from that), a later submit is
 //                         rejected as Unavailable, and teardown completes.
+//   --pair-replay-fault   A partial prefill submit poisons both helpers and drains before deadline.
+//                         Add the profile argument `decomp` to require a marked mixed inventory.
 //   --program-fault       Program level, static residency: after a good decode round, a runtime
 //                         join fault in the next one throws HipError and commits nothing; the
 //                         poisoned helper then refuses the next decode round and a prefill on
@@ -149,7 +151,10 @@ Executor::Submission submit(Executor& executor, const Instance& instance, std::u
 // The registered instance and executor the Engine builds, so the fault can be armed on the
 // Program before the executor's worker runs its first round; a fault armed from this thread
 // while the worker runs would race the helper set's round calls.
-void engine_fault(const Inputs& inputs, bool pair_replay) {
+enum class EngineFault { Join, PairReplaySubmit, MixedPairReplaySubmit };
+
+void engine_fault(const Inputs& inputs, EngineFault fault) {
+    const bool pair_replay = fault != EngineFault::Join;
     ninfer::EngineOptions options;
     options.artifact_path      = inputs.artifact;
     options.ngram_table_path   = inputs.engram;
@@ -163,12 +168,17 @@ void engine_fault(const Inputs& inputs, bool pair_replay) {
         options.expert_helper_pcis.push_back(inputs.cold_pci);
         options.expert_helper_roles = ninfer::ExpertHelperRoles::Ordered;
     }
+    if (fault == EngineFault::MixedPairReplaySubmit) { options.expert_profile = "decomp"; }
     ninfer::DeviceContext device(options.device);
     ninfer::targets::ConstructedTarget constructed =
         ninfer::targets::construct_target(options, device);
     auto* const owned = std::get_if<std::unique_ptr<Instance>>(&constructed.active);
     require(owned != nullptr && *owned != nullptr, "the artifact did not construct DeepSeek");
-    Instance& instance           = **owned;
+    Instance& instance = **owned;
+    if (fault == EngineFault::MixedPairReplaySubmit) {
+        require(instance.loaded->model->expert_records().mixed_layers.has_value(),
+                "the marked decomp fault requires a mixed artifact");
+    }
     eo::ExpertHelperSet* helpers = instance.program->program().expert_helpers();
     require(helpers != nullptr && helpers->size() == (pair_replay ? 2U : 1U),
             "the Engine started without the requested helpers");
@@ -465,12 +475,15 @@ void residency_schedule(const Inputs& inputs) {
 } // namespace
 
 int main(int argc, char** argv) {
-    const std::string_view mode = argc == 2 ? std::string_view(argv[1]) : std::string_view{};
-    if (mode != "--pair-replay-fault" && mode != "--engine-fault" && mode != "--program-fault" &&
-        mode != "--residency-fault" && mode != "--residency-schedule") {
+    const std::string_view mode = argc >= 2 ? std::string_view(argv[1]) : std::string_view{};
+    const bool marked =
+        argc == 3 && mode == "--pair-replay-fault" && std::string_view(argv[2]) == "decomp";
+    if (!marked && (argc != 2 || (mode != "--pair-replay-fault" && mode != "--engine-fault" &&
+                                  mode != "--program-fault" && mode != "--residency-fault" &&
+                                  mode != "--residency-schedule"))) {
         std::cerr << "usage: " << argv[0]
-                  << " --engine-fault|--pair-replay-fault|--program-fault|--residency-fault|--"
-                     "residency-schedule\n";
+                  << " --engine-fault | --pair-replay-fault [decomp] | --program-fault |"
+                     " --residency-fault | --residency-schedule\n";
         return 2;
     }
     const char* artifact = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS");
@@ -493,8 +506,11 @@ int main(int argc, char** argv) {
                             .engram   = engram,
                             .pci      = ninfer::normalize_helper_pci(pci),
                             .cold_pci = cold != nullptr ? ninfer::normalize_helper_pci(cold) : ""};
-        if (mode == "--engine-fault" || mode == "--pair-replay-fault") {
-            engine_fault(inputs, mode == "--pair-replay-fault");
+        if (mode == "--engine-fault") {
+            engine_fault(inputs, EngineFault::Join);
+        } else if (mode == "--pair-replay-fault") {
+            engine_fault(inputs, marked ? EngineFault::MixedPairReplaySubmit
+                                        : EngineFault::PairReplaySubmit);
         } else if (mode == "--program-fault") {
             program_fault(inputs);
         } else if (mode == "--residency-fault") {

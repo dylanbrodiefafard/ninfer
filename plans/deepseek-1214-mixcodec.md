@@ -310,8 +310,9 @@ The baseline IQ path already launches grouping, two projections and a reduction 
 fuses reduction/completion). This is not literally one extra kernel per record codec: on each
 side of each mixed layer the projection delta is `(distinct gate|up codecs - 1) + (distinct down
 codecs - 1)` against an IQ-only incumbent; subtract its native projection work when present.
-There are also extra HIP merge/publication dispatches and larger grouping work; zero-job grids
-still have scheduling costs. Separate projection buckets cap IQ dispatches at six per side even
+There is also extra HIP grouping work and a separate merge dispatch. Decode and verify also
+launch a completion publisher; prefill exports on the existing response stream instead. Zero-job
+grids still have scheduling costs. Separate projection buckets cap IQ dispatches at six per side even
 if all nine pairs occur, plus up to two primary native dispatches. Latency follows the critical
 side and launch dependencies, not the sum over three cards. IQ byte savings, smaller jobs and
 mirror changes can shift GPU and link waits in either direction.
@@ -371,7 +372,7 @@ whole-layer rewrites and residual sidecars; none presently improves the qualifie
 Do not promise cross-placement bit identity, a globally feasible ranked solver, or a 30-minute
 repack; those are respectively not a semantic requirement, outside the heuristic, and unmeasured.
 
-Budget **85–120 engineering hours**, excluding calibration and quality campaigns. **4–6
-exclusive GPU hours** is a first clean booking, not a total budget: the existing sentinel alone
-is 15–30 minutes and step-3 numerics 1.5–2.5 hours, before both-device mixed oracles, sanitizer,
-matched-placement A/B and any debug iteration on the RTX 5090 and physical Hot/Cold R9700 pair.
+Budget **85–120 engineering hours**, excluding calibration and quality campaigns. The
+[qualification schedule](deepseek-1214-mixcodec-qual.md) splits the GPU evidence into resumable
+sessions of at most two hours on the RTX 5090 and physical Hot/Cold R9700 pair. The schedule
+sets the per-session estimates and correctness gates; build and input preparation run offline.
