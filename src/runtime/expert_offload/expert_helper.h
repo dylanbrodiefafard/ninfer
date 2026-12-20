@@ -33,8 +33,9 @@ struct PrefillDmaTrace {
     const HipEvent* computed_event;
     const HipEvent* exported_event;
     bool mixed;
-    // Collected Work tickets carry sorted, distinct layer-local IDs, possibly empty.
-    std::optional<std::vector<std::int32_t>> executed_records = std::nullopt;
+    bool prior_export_pending;
+    // Settled Work tickets carry sorted, distinct layer-local IDs, possibly empty.
+    std::vector<std::int32_t> executed_records;
 };
 
 // Borrowed operands and BF16 result of a settled A8 mailbox packet, in compact-column order.
@@ -413,9 +414,12 @@ public:
     void seal_prefill_round();
 
     // Qualification only. Install before starting the worker; the sink must outlive its rounds.
-    // Collection waits for each traced export so it can snapshot the Work IDs before slot reuse.
-    void trace_prefill(std::vector<PrefillDmaTrace>& sink) noexcept;
+    // Each round fits one ticket per layer in preallocated capture storage. Receipts are appended
+    // only after the normal round join; read the sink only after the worker settles the request.
+    void trace_prefill(std::vector<PrefillDmaTrace>& sink);
     [[nodiscard]] bool mixed_prefill(std::uint32_t layer) const;
+    // Host submission metadata only, for the partial-submit probe on the worker thread.
+    [[nodiscard]] const PrefillDmaTrace& latest_prefill_submission() const;
     // Wait for the enqueued export and validate its Work ticket, including before collection at
     // the partial-submit seam.
     // The returned IDs borrow the request slot until more work is enqueued; the caller must

@@ -92,7 +92,7 @@ public:
     // and publishes its ticket after compute. Requests are launched in publication order, each
     // after its CUDA publication was enqueued; seal_prefill_round records response completion.
     void launch_prefill(const ExpertPrefillShape& shape, std::uint64_t round = 0,
-                        std::vector<PrefillDmaTrace>* trace = nullptr);
+                        PrefillDmaTrace* trace = nullptr);
     [[nodiscard]] bool mixed_prefill(std::uint32_t layer) const;
     void seal_prefill_round();
     // Requested bytes of every device buffer and workspace this object allocated, prefill

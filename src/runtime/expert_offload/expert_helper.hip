@@ -596,7 +596,7 @@ bool ExpertHelperExecution::mixed_prefill(std::uint32_t layer) const {
 }
 
 void ExpertHelperExecution::launch_prefill(const ExpertPrefillShape& shape, std::uint64_t round,
-                                           std::vector<PrefillDmaTrace>* trace) {
+                                           PrefillDmaTrace* trace) {
     if (shape.layer >= impl_->geometry.layers) {
         throw std::invalid_argument("expert helper prefill layer");
     }
@@ -610,6 +610,9 @@ void ExpertHelperExecution::launch_prefill(const ExpertPrefillShape& shape, std:
     auto& exported   = impl_->exported[slot];
     auto& computed   = impl_->computed[slot];
     if (reuse) { exported.wait(impl_->stream); }
+    // Query after enqueueing the reuse wait and before re-recording the slot event. A pending
+    // event proves the earlier export was still outstanding when the wait was submitted.
+    const bool prior_export_pending = trace != nullptr && reuse && !exported.ready();
     expert_mailbox_hip_prefill_import(impl_->prefill, shape, impl_->prefill_x.data(),
                                       impl_->prefill_scales.data(), impl_->prefill_ids.data(),
                                       impl_->prefill_weights.data(), count, impl_->stream);
@@ -621,16 +624,18 @@ void ExpertHelperExecution::launch_prefill(const ExpertPrefillShape& shape, std:
     exported.record(impl_->response_stream);
     if (trace != nullptr) {
         auto& exported_ticket = impl_->traced_export[slot];
-        trace->push_back({.round            = round,
-                          .shape            = shape,
-                          .slot             = slot,
-                          .waits_for_export = reuse ? exported_ticket : std::nullopt,
-                          .compute_stream   = impl_->stream.get(),
-                          .response_stream  = impl_->response_stream.get(),
-                          .computed_event   = &computed,
-                          .exported_event   = &exported,
-                          .mixed            = mixed_prefill(shape.layer)});
-        exported_ticket = expert_prefill_ticket(round, shape.request);
+        *trace                = {.round                = round,
+                                 .shape                = shape,
+                                 .slot                 = slot,
+                                 .waits_for_export     = reuse ? exported_ticket : std::nullopt,
+                                 .compute_stream       = impl_->stream.get(),
+                                 .response_stream      = impl_->response_stream.get(),
+                                 .computed_event       = &computed,
+                                 .exported_event       = &exported,
+                                 .mixed                = mixed_prefill(shape.layer),
+                                 .prior_export_pending = prior_export_pending,
+                                 .executed_records     = {}};
+        exported_ticket       = expert_prefill_ticket(round, shape.request);
     }
 }
 

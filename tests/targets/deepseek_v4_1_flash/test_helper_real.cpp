@@ -168,6 +168,7 @@ void print_dma_packet(const eo::PrefillDmaTrace& packet, std::string_view span,
               << " request=" << shape.request
               << " ticket=" << ninfer::expert_prefill_ticket(packet.round, shape.request)
               << " slot=" << packet.slot << " wait_export=" << packet.waits_for_export.value_or(0)
+              << " prior_export_pending=" << packet.prior_export_pending
               << " compute_stream=" << packet.compute_stream
               << " response_stream=" << packet.response_stream
               << " computed_event=" << packet.computed_event
@@ -184,9 +185,10 @@ void require_dma_trace(const DmaTrace& trace, const ds::ExpertRecordFiles& recor
         const auto check_round = [&](std::string_view span, std::uint32_t first,
                                      std::uint32_t end) {
             require(offset < packets.size(), "missing DMA round: " + std::string(span));
-            const auto start = offset;
-            const auto round = packets[start].round;
-            bool mixed_work  = false;
+            const auto start     = offset;
+            const auto round     = packets[start].round;
+            bool mixed_work      = false;
+            bool in_flight_reuse = false;
             for (; offset < packets.size() && packets[offset].round == round; ++offset) {
                 const auto& packet = packets[offset];
                 const auto& shape  = packet.shape;
@@ -203,21 +205,22 @@ void require_dma_trace(const DmaTrace& trace, const ds::ExpertRecordFiles& recor
                                 packet.waits_for_export ==
                                     ninfer::expert_prefill_ticket(round, predecessor.shape.request),
                             "DMA slot reuse did not wait for the previous export");
+                    in_flight_reuse |= packet.prior_export_pending;
                 } else {
-                    require(!packet.waits_for_export, "first ring lap waited on a stale ticket");
+                    require(!packet.waits_for_export && !packet.prior_export_pending,
+                            "first ring lap waited on a stale ticket");
                     for (std::size_t i = start; i < offset; ++i) {
                         require(packet.computed_event != packets[i].computed_event &&
                                     packet.exported_event != packets[i].exported_event,
                                 "the first ring lap shared events across slots");
                     }
                 }
-                require(packet.executed_records.has_value(), "DMA packet has no Work witness");
                 const auto& rows = layers.at(shape.layer);
                 std::optional<std::int32_t> first_pair;
                 std::ostringstream receipt;
                 receipt << "joined=1 records=";
                 const char* separator = "";
-                for (const auto id : *packet.executed_records) {
+                for (const auto id : packet.executed_records) {
                     const auto codecs = rows.at(static_cast<std::size_t>(id)).codecs;
                     const auto tag    = ninfer::ops::iq_expert_codec_tag(codecs);
                     if (!first_pair) { first_pair = tag; }
@@ -229,7 +232,9 @@ void require_dma_trace(const DmaTrace& trace, const ds::ExpertRecordFiles& recor
                 print_dma_packet(packet, span, role == 0 ? "hot" : "cold",
                                  role == 0 ? inputs.pci : inputs.cold_pci, receipt.str());
             }
-            require(offset - start > ninfer::kExpertPrefillRing, "DMA round did not wrap the ring");
+            require(in_flight_reuse, std::string(role == 0 ? "Hot" : "Cold") + " " +
+                                         std::string(span) +
+                                         " did not reuse a slot with an outstanding DMA export");
             require(mixed_work, std::string(role == 0 ? "Hot" : "Cold") + " " + std::string(span) +
                                     " did not execute a mixed packet with multiple codec pairs");
         };
@@ -301,7 +306,7 @@ void engine_fault(const Inputs& inputs, EngineFault fault) {
                     std::exchange(first_visit, false)) {
                     return;
                 }
-                const auto& hot_packet = dma[0].back();
+                const auto& hot_packet = helpers->hot().latest_prefill_submission();
                 require(hot_packet.shape.layer == layer && hot_packet.mixed &&
                             hot_packet.waits_for_export.has_value(),
                         "Hot did not reach the selected mixed Work layer");

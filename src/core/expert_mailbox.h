@@ -243,9 +243,22 @@ struct ExpertPrefillShape {
 void expert_mailbox_cuda_prefill_publish(ExpertPrefillView view, const ExpertPrefillShape& shape,
                                          const void* activations, const void* scales,
                                          const void* ids, const void* weights, void* stream);
+
+// Optional device aliases of a preallocated host-visible capture entry. The route plane has
+// room for shape.tokens * view.geometry.routes IDs. Read only after the CUDA stream joins.
+struct ExpertPrefillCapture {
+    struct Headers {
+        ExpertWireHeader request, response;
+    };
+
+    Headers* headers  = nullptr;
+    std::int32_t* ids = nullptr;
+};
+
 void expert_mailbox_cuda_prefill_acquire(ExpertPrefillView view, const ExpertPrefillShape& shape,
                                          void* result, void* stream,
-                                         std::uint64_t* wait_ns = nullptr);
+                                         std::uint64_t* wait_ns       = nullptr,
+                                         ExpertPrefillCapture capture = {});
 
 // HIP end: import waits (bounded) for the request, writes *count = n (0 after a failure), then
 // DMA-copies the payload planes into VRAM; export DMA-copies the BF16 response rows from `result`

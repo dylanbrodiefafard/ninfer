@@ -147,13 +147,15 @@ cell: it first completes the successful encoder/tail trace, then injects the des
 on the same executor. Wrap each process in the booking limit (for example
 `timeout --kill-after=30s 12m` if it fits). Capture both stdout and stderr. The trace records
 profile, PCI role, span, round, real ticket/entry and HIP compute-to-export event and prior export
-wait edges. For each collected Work ticket it records the distinct executed layer-local record IDs
-with their gate/up and down codec IDs. Require successful settlement after at least three ordered
-tickets on each role in each span, with slot reuse waiting for that slot's earlier export. Each role
-in each span must have a mixed-schedule Work packet that actually routed at least two distinct codec
-pairs; the schedule bit or an empty Work packet does not count. This uses the same two sessions, not
-warmup or decode, and the export snapshots are diagnostic only, not timing evidence. Add a short HIP
-kernel/API trace only if physical attribution is unresolved. On the fault arm, the selected layer must reach an acquired Hot Work response
+wait edges. The CUDA acquire snapshots the Work headers and routed IDs into a preallocated ring;
+the normal round join precedes reading it. For each settled Work ticket the trace reports distinct
+layer-local IDs with their gate/up and down codecs. On each role in each span, require a reuse wait
+whose predecessor export event was still pending immediately after the wait was enqueued
+(`prior_export_pending=1`), not just a ring wrap. Each role in each span must also have a
+mixed-schedule Work packet that routed at least two distinct codec pairs; the schedule bit or an
+empty Work packet does not count. This uses the same two sessions, not warmup or decode, and the
+snapshots are diagnostic only, not timing evidence. Add a short HIP kernel/API trace only if
+physical attribution is unresolved. On the fault arm, the selected layer must reach an acquired Hot Work response
 covering multiple routed codec pairs **before** Cold submit fails. Require the causal HipError,
 both mailboxes poisoned, refusal of further work, the internal <15 s delivery check and the
 outer process limit with explicit teardown/PASS. Do not treat fault delivery as teardown.

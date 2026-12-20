@@ -14,11 +14,13 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <initializer_list>
 #include <iterator>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -33,6 +35,72 @@
 namespace ninfer::runtime::expert_offload {
 namespace {
 std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
+
+bool prefill_work_header(const ExpertWireHeader& header, std::uint64_t ticket,
+                         const ExpertPrefillShape& shape) {
+    return header.sequence == ticket && header.status == ExpertWireStatus::Work &&
+           header.version == kExpertWireVersion && header.layer == shape.layer &&
+           header.tokens == shape.tokens && header.compact_tokens == shape.tokens;
+}
+
+// One capture entry per ticket in a span. Keep the snapshot separate from the reusable wire
+// slots; only the CUDA acquire writes it, and the host consumes it after the existing join.
+struct PrefillTraceRing {
+    using Headers = ExpertPrefillCapture::Headers;
+
+    std::vector<PrefillDmaTrace>& sink;
+    std::vector<PrefillDmaTrace> packets;
+    std::size_t ids_per_packet;
+    PinnedHostBuffer storage;
+    std::byte* device_alias = nullptr;
+    std::size_t submitted   = 0;
+
+    PrefillTraceRing(std::vector<PrefillDmaTrace>& output, const ExpertPrefillView& view)
+        : sink(output), packets(view.geometry.layers),
+          ids_per_packet(std::size_t{view.capacity} * view.geometry.routes),
+          storage(packets.size() * (sizeof(Headers) + ids_per_packet * sizeof(std::int32_t)),
+                  alignof(Headers)) {
+        void* alias       = nullptr;
+        const auto status = cudaHostGetDevicePointer(&alias, storage.data(), 0);
+        if (status != cudaSuccess) {
+            throw HipError(std::string("expert prefill trace CUDA alias: ") +
+                           cudaGetErrorString(status));
+        }
+        device_alias    = static_cast<std::byte*>(alias);
+        const auto host = entry(static_cast<std::byte*>(storage.data()), 0);
+        std::uninitialized_value_construct_n(host.headers, packets.size());
+        std::uninitialized_default_construct_n(host.ids, packets.size() * ids_per_packet);
+    }
+
+    [[nodiscard]] ExpertPrefillCapture entry(std::byte* base, std::size_t request) const noexcept {
+        return {.headers = reinterpret_cast<Headers*>(base + request * sizeof(Headers)),
+                .ids     = reinterpret_cast<std::int32_t*>(base + packets.size() * sizeof(Headers) +
+                                                           request * ids_per_packet *
+                                                               sizeof(std::int32_t))};
+    }
+
+    void append_settled(std::uint32_t requests, std::uint32_t routes) {
+        if (submitted != requests) { throw std::logic_error("incomplete expert prefill trace"); }
+        for (std::size_t i = 0; i < submitted; ++i) {
+            auto& packet        = packets[i];
+            const auto snapshot = entry(static_cast<std::byte*>(storage.data()), i);
+            const auto ticket   = expert_prefill_ticket(packet.round, packet.shape.request);
+            if (!prefill_work_header(snapshot.headers->request, ticket, packet.shape) ||
+                !prefill_work_header(snapshot.headers->response, ticket, packet.shape)) {
+                throw HipError("expert prefill trace did not capture the expected Work ticket");
+            }
+            const std::span<const std::int32_t> ids(snapshot.ids,
+                                                    std::size_t{packet.shape.tokens} * routes);
+            auto& records = packet.executed_records;
+            std::ranges::copy_if(ids, std::back_inserter(records),
+                                 [](std::int32_t id) { return id >= 0; });
+            std::ranges::sort(records);
+            const auto duplicates = std::ranges::unique(records);
+            records.erase(duplicates.begin(), duplicates.end());
+            sink.push_back(std::move(packet));
+        }
+    }
+};
 
 // A helper banks records of every layer of its family: the view must describe all of them.
 void check_model(const ExpertOffloadModel& model) {
@@ -272,9 +340,8 @@ struct ExpertHelper::Impl {
     double wall_clock_ticks_per_us = 0.0;
     std::unique_ptr<ExpertHelperExecution> execution;
     // Requests the active prefill round declared; its watchdog completes on the last of them.
-    std::uint32_t prefill_requests              = 0;
-    std::vector<PrefillDmaTrace>* prefill_trace = nullptr;
-    std::size_t prefill_trace_start             = 0;
+    std::uint32_t prefill_requests = 0;
+    std::unique_ptr<PrefillTraceRing> prefill_trace;
 
     // Position of each helper-owned record in the bank: its ordinal in layer-major order, its
     // byte offset and its upload parts; ordinal -1 for every record the helper does not own.
@@ -1395,6 +1462,10 @@ void ExpertHelper::finish_round() {
         impl_->mailbox.finish();
         // The stream is already joined; retire the execution's pending event for the next round.
         impl_->execution->join();
+        if (impl_->prefill_trace && impl_->prefill_requests != 0) {
+            impl_->prefill_trace->append_settled(impl_->prefill_requests,
+                                                 impl_->shape.geometry.routes);
+        }
         impl_->prefill_requests = 0;
         impl_->report_service_memory();
     } catch (...) {
@@ -1511,14 +1582,17 @@ RoundSides ExpertHelper::round_sides(RoundShape shape, const ExpertCudaRoundTime
 
 std::uint64_t ExpertHelper::begin_prefill_round(std::uint32_t requests) {
     impl_->require_records();
+    if (auto* trace = impl_->prefill_trace.get()) {
+        if (requests > trace->packets.size()) {
+            throw std::invalid_argument("expert prefill round exceeds the trace ring");
+        }
+        trace->submitted = 0;
+    }
     impl_->device.bind();
     const auto sequence = impl_->mailbox.begin_prefill(requests, impl_->cuda_queue, impl_->stream,
                                                        impl_->prefill_response_stream);
     impl_->prefill_requests = requests;
     impl_->round_tokens     = 0;
-    if (impl_->prefill_trace != nullptr) {
-        impl_->prefill_trace_start = impl_->prefill_trace->size();
-    }
     return sequence;
 }
 
@@ -1532,13 +1606,29 @@ void ExpertHelper::submit_prefill(const ExpertPrefillShape& shape, const void* a
                                         scales, ids, weights, impl_->cuda_queue);
     // The helper's kernels may start waiting only for work already enqueued ahead of them on the
     // CUDA stream, so the round can never wait on a publication the host has yet to enqueue.
-    auto* const trace = impl_->prefill_trace;
-    const auto round  = trace == nullptr ? 0 : impl_->mailbox.host_prefill_view().control->sequence;
-    impl_->execution->launch_prefill(shape, round, trace);
+    if (auto* trace = impl_->prefill_trace.get()) {
+        if (shape.request != trace->submitted) {
+            throw std::logic_error("expert prefill trace requires ordered submissions");
+        }
+        const auto round = impl_->mailbox.host_prefill_view().control->sequence;
+        impl_->execution->launch_prefill(shape, round, &trace->packets[shape.request]);
+        ++trace->submitted;
+    } else {
+        impl_->execution->launch_prefill(shape);
+    }
 }
 
-void ExpertHelper::trace_prefill(std::vector<PrefillDmaTrace>& sink) noexcept {
-    impl_->prefill_trace = &sink;
+void ExpertHelper::trace_prefill(std::vector<PrefillDmaTrace>& sink) {
+    impl_->prefill_trace =
+        std::make_unique<PrefillTraceRing>(sink, impl_->mailbox.host_prefill_view());
+}
+
+const PrefillDmaTrace& ExpertHelper::latest_prefill_submission() const {
+    const auto* trace = impl_->prefill_trace.get();
+    if (trace == nullptr || trace->submitted == 0 || impl_->prefill_requests == 0) {
+        throw std::logic_error("no traced submission in the active prefill round");
+    }
+    return trace->packets[trace->submitted - 1];
 }
 
 bool ExpertHelper::mixed_prefill(std::uint32_t layer) const {
@@ -1558,9 +1648,7 @@ std::span<const std::int32_t> ExpertHelper::witness_prefill_work(const PrefillDm
     const auto ticket = expert_prefill_ticket(packet.round, packet.shape.request);
     const auto work   = [&](ExpertWireHeader& header) {
         return std::atomic_ref(header.sequence).load(std::memory_order_acquire) == ticket &&
-               header.status == ExpertWireStatus::Work && header.version == kExpertWireVersion &&
-               header.layer == packet.shape.layer && header.tokens == packet.shape.tokens &&
-               header.compact_tokens == packet.shape.tokens;
+               prefill_work_header(header, ticket, packet.shape);
     };
     if (!work(*slot.request) || !work(*slot.response)) {
         throw HipError("expert prefill witness did not publish the expected Work ticket");
@@ -1574,18 +1662,11 @@ void ExpertHelper::collect_prefill(const ExpertPrefillShape& shape, void* result
     if (shape.request >= impl_->prefill_requests) {
         throw std::logic_error("expert helper prefill request exceeds the round's declared count");
     }
-    expert_mailbox_cuda_prefill_acquire(impl_->mailbox.cuda_prefill_view(), shape, result,
-                                        impl_->cuda_queue, wait_ns);
-    if (auto* const trace = impl_->prefill_trace) {
-        auto& packet   = trace->at(impl_->prefill_trace_start + shape.request);
-        const auto ids = witness_prefill_work(packet);
-        auto& records  = packet.executed_records.emplace();
-        std::ranges::copy_if(ids, std::back_inserter(records),
-                             [](std::int32_t id) { return id >= 0; });
-        std::ranges::sort(records);
-        const auto duplicates = std::ranges::unique(records);
-        records.erase(duplicates.begin(), duplicates.end());
-    }
+    const auto* trace = impl_->prefill_trace.get();
+    expert_mailbox_cuda_prefill_acquire(
+        impl_->mailbox.cuda_prefill_view(), shape, result, impl_->cuda_queue, wait_ns,
+        trace == nullptr ? ExpertPrefillCapture{}
+                         : trace->entry(trace->device_alias, shape.request));
 }
 
 void ExpertHelper::seal_prefill_round() {
