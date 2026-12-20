@@ -59,7 +59,11 @@ if __name__ == "__main__":
     parser.add_argument("keep", type=Path)
     parser.add_argument("confirmation", type=Path)
     parser.add_argument("snapshot", type=json.loads)
-    parser.add_argument("--allow-tie", action="store_true")
+    parser.add_argument(
+        "--non-inferior",
+        action="store_true",
+        help="Require each paired 95%% KL gain interval's upper bound to be nonnegative",
+    )
     args = parser.parse_args()
     replay(
         args.work,
@@ -71,5 +75,5 @@ if __name__ == "__main__":
         packed_artifact=open_packed_snapshot(
             args.work.parent / "step2/superset.ninfer", args.snapshot
         ),
-        allow_tie=args.allow_tie,
+        non_inferior=args.non_inferior,
     )

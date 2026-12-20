@@ -459,6 +459,17 @@ def archive_bos_rules(run, out, keep=None):
     print("4a c2 BOS: strict FAIL; beat-cal1 report-only", archived["failed_layers"], flush=True)
 
 
+def synthetic_kl_rules():
+    from stage1_kl import kl_passes
+
+    straddling, worse = (-1, 1), (-2, -1)
+    assert not kl_passes(straddling, non_inferior=False)
+    assert kl_passes(straddling, non_inferior=True)
+    assert not kl_passes(worse, non_inferior=False)
+    assert not kl_passes(worse, non_inferior=True)
+    print("4a paired KL: straddling CI passes only beat-cal1; negative CI fails both", flush=True)
+
+
 def main():
     os.umask(0o077)
     for key in (*launch.GPU_OFF, "NVIDIA_VISIBLE_DEVICES"):
@@ -492,6 +503,7 @@ def main():
         quality(a.run, a.artifact, a.out, a.build)
     else:
         a.out.mkdir(mode=0o700)
+        synthetic_kl_rules()
         archive_leak_rules(a.leak)
         archive_bos_rules(a.run, a.out)
 

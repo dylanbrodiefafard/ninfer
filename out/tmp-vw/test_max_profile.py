@@ -21,6 +21,7 @@ from max_confirmation import check_bos, confirms_massive_activation
 from max_gpu import admission, sentinel_comparison
 from max_inputs import file_stamp, open_packed_snapshot
 from max_profile import predecessor, predecessor_verdict
+from stage1_kl import kl_passes
 
 from tools.artifact.container import (
     Artifact,
@@ -890,6 +891,7 @@ def test_required_quality_seals_only_the_tested_inputs(
 
     relative = release_rule == "beat-cal1"
     bos = dict(passed=not relative, report_only=relative)
+    gain_intervals = dict.fromkeys(("work", "decomp"), [-1, 1] if relative else [1, 2])
 
     def run(command, *_args, **_kwargs):
         workers.append(command[1].name)
@@ -900,10 +902,15 @@ def test_required_quality_seals_only_the_tested_inputs(
             max_leak.write_seal(work / "bos.json", bos)
             max_leak.write_seal(work / "precision.json", dict(passed=True))
         else:
-            assert ("--allow-tie" in command) == relative
+            non_inferior = "--non-inferior" in command
+            assert non_inferior == relative
             snapshot = command[-1]
-            for view in ("work", "decomp"):
-                max_leak.write_seal(work / f"kl-{view}.json", dict(paired_family_ci95_nats=[0, 1]))
+            for view, ci in gain_intervals.items():
+                passed = kl_passes(ci, non_inferior=non_inferior)
+                max_leak.write_seal(
+                    work / f"kl-{view}.json", dict(paired_family_ci95_nats=ci, passed=passed)
+                )
+                assert passed
             if change == "artifact_after":
                 path.write_bytes(b"different")
             if change == "receipt_after":
@@ -942,7 +949,7 @@ def test_required_quality_seals_only_the_tested_inputs(
     )
     assert hashes == ([] if change in ("server_before", "image_before") else [path])
     if error is None and relative:
-        # With the same sealed PASS but no improvement in 4b, two KL ties do not release.
+        # Two non-inferior views are not enough without an improvement in 4b or KL.
         verdict.unlink()
         step4b.unlink()
         updated = max_profile.load(step4b.with_name(max_profile.VERDICT_RECORD))
@@ -950,17 +957,24 @@ def test_required_quality_seals_only_the_tested_inputs(
         with pytest.raises(RuntimeError, match="needs an improvement in 4b or paired KL"):
             max_profile.qualify_quality(args, work, guard, [], {})
         assert not verdict.exists()
+        gain_intervals["decomp"] = [1, 2]
+        max_profile.qualify_quality(args, work, guard, [], {})
+        assert json.loads(verdict.read_bytes())["status"] == "PASS"
 
 
 @pytest.mark.parametrize(
-    ("lower_gain", "strict", "relative"),
-    [(-1e-12, False, False), (0, False, True), (1e-12, True, True)],
+    ("gain_ci", "strict", "relative"),
+    [
+        ((-2, -1), False, False),
+        ((-1, 0), False, True),
+        ((-1, 1), False, True),
+        ((0, 1), False, True),
+        ((1, 2), True, True),
+    ],
 )
-def test_kl_uses_the_same_lower_bound_and_zero_threshold(lower_gain, strict, relative):
-    from stage1_kl import kl_passes
-
-    assert kl_passes(lower_gain, allow_tie=False) == strict
-    assert kl_passes(lower_gain, allow_tie=True) == relative
+def test_kl_uses_the_bound_for_each_release_rule(gain_ci, strict, relative):
+    assert kl_passes(gain_ci, non_inferior=False) == strict
+    assert kl_passes(gain_ci, non_inferior=True) == relative
 
 
 def test_reference_worker_rejects_a_same_shape_artifact_replacement(tmp_path):

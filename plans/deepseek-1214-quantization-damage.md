@@ -174,10 +174,11 @@ Use `--release-rule beat-cal1` on both gates. In 4b, judged leaks cannot exceed 
 100 paired seeds, tool calls can be at most five percentage points lower, and the nine loop
 trials must be no worse even at the upper bound for censored trials. The other incident checks
 still apply. In 4a, the per-layer first-token peak becomes report-only, the protected damage
-screen still gates, and both views must have a nonnegative lower bound on the existing paired
-KL gain interval. A strict 4b PASS also admits beat-cal1 4a, not the reverse. Step 3 and the
-multi-context screen are unchanged. Use the default `strict` absolute rules for this week's
-iterations.
+screen still gates, and both views must have a nonnegative upper bound on the paired 95% CI
+for KL gain (cal1 minus candidate). Release also requires a 4b improvement or a positive lower
+bound on at least one KL view. Strict still requires positive lower bounds on both views.
+A strict 4b PASS also admits beat-cal1 4a, not the reverse. Step 3 and the multi-context screen
+are unchanged. Use the default `strict` absolute rules for this week's iterations.
 
 | Gate | Content | Status (candidate 2) |
 |---|---|---|

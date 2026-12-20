@@ -994,7 +994,7 @@ def qualify_quality(args, work, guard, fds, gpu_env):
         [
             MPY,
             HERE / "max_kl.py",
-            *(["--allow-tie"] if relative else []),
+            *(["--non-inferior"] if relative else []),
             work,
             keep,
             confirmation,

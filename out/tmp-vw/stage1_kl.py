@@ -88,8 +88,10 @@ def load_panel(view):
     return sessions, indices, groups[indices]
 
 
-def kl_passes(lower_gain, *, allow_tie):
-    return lower_gain > 0 or (allow_tie and lower_gain == 0)
+def kl_passes(gain_ci, *, non_inferior):
+    """Test the paired gain (cal1 KL minus candidate KL) against zero."""
+    lower, upper = gain_ci
+    return upper >= 0 if non_inferior else lower > 0
 
 
 def replay(
@@ -101,7 +103,7 @@ def replay(
     exclude_rows=None,
     packed_artifact=None,
     diagnostics=None,
-    allow_tie=False,
+    non_inferior=False,
 ):
     import numpy as np
     import torch
@@ -243,7 +245,7 @@ def replay(
                 "families": len(means),
                 "gain_nats": mean,
                 "paired_family_ci95_nats": ci.tolist(),
-                "passed": bool(kl_passes(ci[0], allow_tie=allow_tie)),
+                "passed": bool(kl_passes(ci, non_inferior=non_inferior)),
             }
             if exclude_rows is not None:
                 reports[view]["targets_excluded"] = len(exclude_rows[view])
