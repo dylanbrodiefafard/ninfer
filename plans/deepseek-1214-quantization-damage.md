@@ -414,7 +414,20 @@ multi-context harness and the attribution tooling.
   terminator stops (17 of them on old-clean seeds), tool calls 9 → 7. One possibly premature
   stop (seed 31: last line not terminal), and 2 rows cut by 6 and 13 tokens.
 - **decomp, thinking disabled, 30 seeds:** 0 failures, 0 terminator stops, no early stops.
-- Conclusion: the mitigation works and stays in every build. cal1 relies on it heavily (23 of
+- **Correction after reading the replies in place (Claude subagent, user-permitted):** the
+  terminator hides the close token but not the leak.
+  - 12 of the 26 terminator stops end a visible post-answer deliberation in content: decomp 3
+    of 3 (seeds 71, 81, 96), cal1 9 of 23. In 6 of them the leaked text says the draft must be
+    revised, and the revision never comes.
+  - One more cal1 leak ends on EOS (seed 84).
+  - Judged leak counts are therefore decomp 3 and cal1 10, not 1 and 0. The automated 4b
+    detector misses leaks that end in a clean stop.
+  - No terminator stop cut an answer short. cal1 seed 31 is complete; seeds 24 and 60 lose
+    only an optional closing offer. Thinking-disabled: 30 of 30 complete.
+- Conclusion: the terminator prevents runaway turns (cal1 length caps 13 → 0) and stays in
+  every build, but it does not remove leaks. Every 4b and multi-context gate run now ends with
+  an in-place Claude judgement of all terminator-stop rows and of every row that raises the
+  precursor; the judged leak count is the gated statistic. cal1 relies on it heavily (23 of
   100 turns end on think-close), which shows its damage is masked, not repaired. Monday still
   targets candidate 3 (user decision).
 - Terminator stops were attributed by gdb timing for this A/B. Per-request stop-cause logging
