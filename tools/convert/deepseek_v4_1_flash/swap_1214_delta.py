@@ -107,6 +107,7 @@ from .profiles import (
 from .source_copy import VerifiedSource, identity
 
 CHUNK_BYTES = 16 << 20
+PROGRESS_BYTES = 8 << 30
 STATES = ("native", "iq", "dropped")
 # Step 1 file names of a max-profile campaign.
 FREEZE, NATIVE, KEEP, ADOPTED = "freeze.json", "native.json", "keep.json", "collection.json"
@@ -641,10 +642,16 @@ def swap(args):
             run = Swap(args, work, base, native, reader, collected, recipe, stream, core)
             with ArtifactWriter(output, base.identity, existing + plan) as artifact_writer:
                 writer = LedgerWriter(artifact_writer)
+                # A supervising launcher treats a silent child as stalled, so report progress
+                # through the copy of inherited objects, each layer and the verification.
+                copied = 0
                 for spec in existing:
                     obj = base.find(spec.name)
                     offset = base.payload_offset + obj.offset
                     writer.write(spec.name, stream.chunks(offset, obj.bytes))
+                    if (copied + obj.bytes) // PROGRESS_BYTES != copied // PROGRESS_BYTES:
+                        print(f"inherited objects: {(copied + obj.bytes) >> 30} GiB", flush=True)
+                    copied += obj.bytes
                 writer.write(DECOMP_MIRROR_FLOOR, args.hot_mirror_min_bytes.to_bytes(8, "little"))
                 for layer, specs in enumerate(layers):
                     run.layer(
@@ -656,6 +663,7 @@ def swap(args):
                         base_keep[layer],
                         base_native[layer],
                     )
+                    print(f"layer {layer}: written", flush=True)
             base_sha256 = stream.finish()
         if identity(os.fstat(base_fd)) != seal["artifact"]:
             raise ValueError("base artifact changed while it was streamed")
@@ -664,6 +672,7 @@ def swap(args):
         if writer.objects[EMBEDDING_NAME] != seal["embedding"]["sha256"]:
             raise ValueError("base embedding differs from the one its pack sealed")
         written = time.monotonic()
+        print("output written; verifying it", flush=True)
         native.close()
         output_fd = os.open(output, os.O_RDONLY | os.O_NOFOLLOW)
         stack.callback(os.close, output_fd)
