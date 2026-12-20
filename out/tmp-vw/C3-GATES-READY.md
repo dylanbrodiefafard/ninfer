@@ -18,7 +18,7 @@ id=max-1214-protected-03
 keep=$HOME/ai/deepseek-1214-calib/private/turnctl-keeps/s-fill-protected.json
 image=sha256:deda9bffb853fab9fb70f3d9d7c2cb2054b1c0b1e81dbfbec43cb315a4ab6b62
 build=/build/deepseek-1214-max-c2
-server=9c5b135ea656de59f85eb28b898ab8739d91b7aad28fc9f6142c8bb038376820
+server=50f515b7624b66af6febc906827fb9f0c7bc7e9801ccd29096261ad7469df097  # 218252666 stop-cause fix, linked 2026-12-19 19:09
 
 # 3: after W0's supervised pack publication.
 CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= nice -n 19 \
