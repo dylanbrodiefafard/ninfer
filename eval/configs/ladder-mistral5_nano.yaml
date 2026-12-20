@@ -1,0 +1,95 @@
+schema_version: 1
+
+# Ladder campaign for mistral5-nano/mxfp4-mxfp8 with its adaptive MTP drafter
+# (plans/mistral5-nano.md, Section 9.9): a p-less temperature sweep, then the model card's
+# sampler on the same items. `eval/run_ladder_campaign.sh` runs the two suites against their own
+# server processes (`preset` needs --no-p-less-sampling) and joins them in one report.
+#
+# Every family is placed by the `pless` suite's reference arm, so a family's level solved half the
+# time is Nano's position on the same ladder as Qwen3.8-27B's; positions are comparable only at a
+# shared reasoning cap, so the cap and output limit equal the 27B configuration's. The suites share
+# the seed, the families, the item count, and the round size, so they issue the same items in the
+# same order; the campaign script pins `preset` to the levels the p-less suite ran.
+
+targets:
+  ninfer:
+    protocol: openai_chat
+    base_url: http://127.0.0.1:18080/v1
+    model: ninfer
+    max_concurrency: 12
+    request:
+      # A trial is at most 5,120 output tokens; a request this slow is a stuck lane.
+      timeout_seconds: 600
+      retries: 2
+      retry_interval_seconds: 10
+
+suites:
+  pless:
+    jobs:
+      - id: pless
+        backend: ladder
+        dataset: core
+        target: ninfer
+        generation: &generation
+          max_tokens: 5120
+          extra_body:
+            thinking_token_budget: 4096
+            # The identity's default effort, stated so that no server default takes part.
+            reasoning_effort: high
+        backend_args:
+          # A seed none of the measured results used (20261123, 20261130 and 20261207 are taken).
+          seed: &seed 20261219
+          families: &families
+            trace: {}
+            mult: {}
+            hampath: {}
+            subset: {}
+            sat: {}
+          items_per_family: &items 120
+          reference_arm: t15
+          # The Qwen3.8-27B grid: a plateau from greedy to 1.5 there, falling at 1.75 and 2.0.
+          arms:
+            - {id: greedy, temperature: 0}
+            - {id: t10, temperature: 1.0}
+            - {id: t15, temperature: 1.5}
+            - {id: t175, temperature: 1.75}
+            - {id: t20, temperature: 2.0}
+          racing: &racing
+            enabled: true
+            round_items: 20
+            drop_probability: 0.005
+            min_rounds: 3
+          performance: &performance
+            concurrency: [1, 2, 4, 8]
+            window_seconds: 90
+            settle_seconds: 20
+
+  # Against a server started with --no-p-less-sampling: the registered preset is the model card's
+  # sampler (temperature 1.0, top-p 1.0, min-p 0.005). Chat Completions carries no min-p, so the
+  # preset supplies it; the arm states the rest.
+  preset:
+    jobs:
+      - id: preset
+        backend: ladder
+        dataset: core
+        target: ninfer
+        generation: *generation
+        backend_args:
+          seed: *seed
+          families: *families
+          items_per_family: *items
+          reference_arm: published
+          arms:
+            - {id: published, temperature: 1.0, top_p: 1.0}
+          racing: *racing
+          performance: *performance
+
+runtime:
+  max_parallel_jobs: 1
+  runs_dir: eval/runs
+  progress:
+    enabled: true
+    refresh_seconds: 1
+    heartbeat_seconds: 60
+  samples:
+    retention: all

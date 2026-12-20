@@ -653,6 +653,121 @@ What it does not establish:
   the campaign put the half-solved level at 12.7.
 - The production sampler below T=0.6 remains unmeasured, as does a second reasoning cap.
 
+### Mistral 5 Nano, placement and p-less temperature (2026-12-20)
+
+Target `mistral5-nano/mxfp4-mxfp8`, artifact `mistral5-nano-mxfp4-mxfp8.ninfer` (recipe `-v3`),
+RTX 5090, branch `mistral5-nano` at `649d34ced`, `ninfer-serve --max-context 16384 --kv-capacity
+auto --max-concurrency 12` with the identity's defaults (FP8 KV, adaptive MTP K0-3, the full
+pinned expert pool), `thinking_token_budget: 4096`, `max_tokens: 5120`, reasoning effort `high`
+in every request. One campaign, `eval/run_ladder_campaign.sh --hours 6.5 --pless-share 0.75`
+with [`eval/configs/ladder-mistral5_nano.yaml`](../../eval/configs/ladder-mistral5_nano.yaml): 600
+items (120 per family, seed 20261219), every family placed by the p-less phase's T=1.5 arm, then:
+
+| Phase | Server | Sampler |
+|---|---|---|
+| `pless` | NInfer as above | p-less at greedy, T = 1.0, 1.5, 1.75, 2.0 |
+| `preset` | the same with `--no-p-less-sampling` | the model card's sampler: T = 1.0, top-p 1.0, min-p 0.005 |
+
+Placement (576 trials, 41 minutes, at the same cap as Qwen3.8-27B's results above):
+
+| Family | Level at 50% | Levels |
+|---|---:|---|
+| `trace` | 31.1 | 24, 28, 32, 36 |
+| `mult` | 24.6 | 21, 23, 26, 28 |
+| `hampath` | 20.6 | 20, 21, 22 |
+| `sat` | 12.5 | 10, 12, 13, 15 |
+| `subset` | 9.4 | 9, 10 |
+
+Every half-solved level lies above Qwen3.8-27B's placement at the same cap (2026-11-22: `trace`
+20.5, `hampath` 16.4, `subset` 7.1, `sat` 5.8; its `mult` had another definition), so on these
+puzzles Nano reasons further within 4,096 tokens.
+
+The p-less phase then ran 2,346 main-stage trials in 4 h 11 min with no failed trial; its time limit
+ended it with 469 or 470 items per arm (racing eliminated no arm), every arm on the same items.
+
+| Arm | Items | Accuracy (95% interval) | `hampath` | `mult` | `sat` | `subset` | `trace` | Output tokens | Reasoning capped | Truncated | Draft acceptance | Solved per hour |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| greedy | 470 | 49.5% [45.0%, 53.9%] | 45.3% | 54.8% | 46.3% | 38.9% | 62.0% | 3,927 | 82.6% | 3.8% | 76.5% | 291 |
+| T=1.0 | 469 | 48.5% [43.9%, 53.1%] | 36.8% | 65.2% | 41.1% | 46.3% | 53.3% | 3,898 | 84.0% | 0.6% | 76.7% | 288 |
+| T=1.5 | 469 | 46.2% [42.0%, 50.6%] | 33.7% | 57.6% | 38.9% | 45.3% | 55.4% | 3,893 | 81.9% | 0.4% | 76.0% | 274 |
+| T=1.75 | 469 | 46.2% [41.7%, 50.7%] | 35.8% | 51.1% | 40.0% | 41.1% | 63.0% | 3,870 | 82.7% | 0.2% | 74.8% | 275 |
+| T=2.0 | 469 | 45.3% [40.5%, 49.6%] | 38.9% | 54.3% | 36.8% | 40.0% | 56.5% | 3,913 | 84.0% | 0.6% | 75.0% | 267 |
+
+No trial ended without an answer. Paired differences to the best arm, greedy decoding, on the
+469 shared items (percentage points, 95% interval): T=1.0 -1.0 [-6.2, +4.4], T=1.5 -3.4
+[-8.3, +1.9], T=1.75 -3.4 [-8.7, +1.9], T=2.0 -4.3 [-9.6, +1.3]. A per-item least-squares slope
+of correctness on temperature over the five arms, averaged per family and over families like the
+accuracy above, is -2.2 points per unit of T [-4.5, +0.15] (P(slope < 0) = 0.97 over 4,000
+item-bootstrap draws); every family but `subset` declines.
+
+Ladder positions (level solved half the time, 95% interval):
+
+| Arm | `hampath` | `mult` | `sat` | `subset` | `trace` |
+|---|---:|---:|---:|---:|---:|
+| greedy | 20.2 [≤20, 21.5] | 25.2 [23.7, 27.3] | 12.1 [10.7, 13.3] | ≤9 [≤9, 9.4] | 32.5 [31.0, 34.7] |
+| T=1.0 | ≤20 [≤20, 20.6] | 26.7 [25.4, ≥28] | 10.7 [≤10, 12.4] | ≤9 [≤9, ≥10] | 30.9 [28.8, 33.6] |
+| T=1.5 | 20.2 [19.5, 20.6] | 25.2 [24.1, 26.3] | 11.8 [11.1, 12.5] | 9.3 [9.0, 9.8] | 31.3 [29.4, 33.8] |
+| T=1.75 | 20.2 [≤20, 20.7] | 24.8 [≤21, ≥28] | 10.8 [≤10, 12.4] | 9.2 [≤9, 9.5] | 33.2 [31.1, ≥36] |
+| T=2.0 | 20.1 [≤20, 20.9] | 25.2 [23.4, 27.9] | 11.1 [≤10, 12.0] | 9.1 [≤9, 9.5] | 31.5 [29.9, 33.4] |
+
+Performance windows of the p-less job (90 s each below twelve lanes; twelve is the main stage):
+
+| Concurrency | Decode tokens/s | Tokens per request-round | Draft acceptance | Request tokens/s p50 | TTFT ms p50 / p90 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 267.5 | 2.53 | 57.0% | 269 | 1 / 63 |
+| 2 | 356.2 | 1.99 | 53.5% | 183 | 73 / 242 |
+| 4 | 513.8 | 1.81 | 66.7% | 129 | 194 / 249 |
+| 8 | 606.0 | 1.09 | 78.7% | 79 | 208 / 463 |
+| 12 | 613.0 | 1.04 | 79.3% | 53 | 228 / 379 |
+
+At twelve lanes that is about 560 trials per hour. From eight lanes on, a request-round commits
+barely more than one token: the adaptive picker drafts little there, so twelve lanes add almost
+nothing to eight.
+
+The `preset` phase ran all 600 items in 1 h 12 min (550 trials at twelve lanes, no failed
+trial) with the model card's sampler:
+
+| Sampler | Items | Accuracy (95% interval) | `hampath` | `mult` | `sat` | `subset` | `trace` | Output tokens | Reasoning capped | Draft acceptance | Request tokens/s | Solved per hour |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| T=1.0, top-p 1.0, min-p 0.005 | 600 | 39.5% [35.8%, 43.3%] | 25.8% | 48.3% | 35.0% | 34.2% | 54.2% | 3,962 | 86.5% | 66.7% | 43.5 | 187 |
+
+Paired on the shared items, it is 9.1 points [4.2, 14.0] below p-less greedy decoding, 8.1
+[2.9, 13.0] below p-less T=1.0 and 5.7 [0.8, 10.8] below p-less T=1.5, with 1.9% more output
+tokens than T=1.5. Its ladder positions are at or below every p-less arm's (`hampath` ≤20, `mult` 24.3,
+`sat` 10.2, `subset` ≤9, `trace` 31.1). Its performance windows: 231.7, 379.2, 450.7, 527.5 and
+501.9 decode tokens/s at one, two, four, eight and twelve requests, with draft acceptance 52.6%
+to 74.5%.
+
+What the campaign establishes:
+
+- On these puzzles Nano solves larger instances than Qwen3.8-27B at the same reasoning cap: every
+  half-solved level is above the 27B's placement.
+- P-less beats the model card's sampler, as it did for Qwen3.8-27B: by 5.7 to 9.1 points
+  depending on the temperature, at the same output-token cost, and it decodes faster (53.5
+  against 43.5 tokens/s per request) because MTP drafts are accepted more often under it (76%
+  against 67%).
+- Trials that end before the cap are solved 99% to 100% of the time by every arm; about four in
+  five reach the cap, and the differences are in the answer after the forced close: greedy
+  decoding solves 39% of its capped trials, T=1.5 34% and the model card's sampler 30%.
+- The p-less temperature has a plateau over the whole sweep: no arm is resolved below the best,
+  greedy decoding. Accuracy nevertheless falls with temperature (-2.2 points per unit of T,
+  95% interval [-4.5, +0.15]), unlike Qwen3.8-27B, whose plateau ran flat from greedy decoding to
+  1.5 and ended between 1.5 and 1.75.
+- The report's rule recommends greedy decoding, the most efficient plateau arm. The reading that
+  kept 1.5 for Qwen3.8-27B, the highest temperature not measured below the best arm, gives 2.0
+  here: the top of the sweep and of the valid range, where the fitted decline is largest. The
+  two readings disagree, so the measurement does not choose Nano's default by itself; Nano
+  registers 1.5, Qwen3.8-27B's value, and T=1.0 is the warmest arm within one point of the best.
+
+What it does not establish:
+
+- The temperatures between greedy decoding and 1.0, and whether the decline is real: the
+  intervals are ±5 points on a paired difference, and the trend's interval reaches zero.
+- Twelve lanes measure decode throughput with almost no drafting (1.04 tokens per request-round
+  from eight lanes on), and the main stage decoded 20% slower than placement at the same
+  concurrency; the cause (the adaptive picker's learned state or the workload) is open.
+- No llama.cpp reference phase ran.
+
 ## Verification
 
 `eval/tests/test_ladder_*.py` cover the graders against independently solved items, the
