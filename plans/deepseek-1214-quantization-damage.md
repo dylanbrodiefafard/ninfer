@@ -372,6 +372,16 @@ multi-context harness and the attribution tooling.
   every unchanged record's encoded bytes and encoding only the changed records. This is exact
   because a record's encoding depends only on its own weights and imatrix rows. The packs agent
   proves it with a byte comparison against a full pack.
+- The swap covers both kinds of change the user asked for: a pruned record becomes kept, and a
+  kept record gets more precision. The input is a per-record codec map over {native MXFP4, the
+  layer's IQ codec, dropped}; the receipt lists each record's old codec, new codec and sha256.
+- "More precision" means native MXFP4, about 18.8 MB per record. The decomp format has one IQ
+  codec pair per layer: core records are the inherited cal1 objects, and the extras share the
+  layer's codec.
+- A second IQ codec inside a layer (for example IQ2_XS records in an IQ1_M layer) is a C++
+  format change, not a pack mode: object set, binder, runtime and helper dispatch, and step 3
+  numerics. It is out of scope before Monday.
+- Core cal1 records can be promoted to native but never dropped.
 - Target: under 30 min per swap, then step 3 → 4b → 4a.
 
 **Sunday order:**
