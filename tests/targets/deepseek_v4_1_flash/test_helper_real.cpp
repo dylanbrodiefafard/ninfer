@@ -11,7 +11,8 @@
 //   --pair-replay-fault   A partial prefill submit poisons both helpers and drains before deadline.
 //                         With `decomp`, trace settled encoder/tail DMA and require mixed Hot
 //                         Work publication at the fault layer before failing Cold submission.
-//   --marked-prefill-trace  Trace a settled marked decomp full-prefill DMA round on both roles.
+//   --marked-prefill-trace  Trace a settled marked decomp full-prefill DMA round on both roles,
+//                          including the codec pairs that actually executed.
 //   --program-fault       Program level, static residency: after a good decode round, a runtime
 //                         join fault in the next one throws HipError and commits nothing; the
 //                         poisoned helper then refuses the next decode round and a prefill on
@@ -60,6 +61,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -173,7 +175,9 @@ void print_dma_packet(const eo::PrefillDmaTrace& packet, std::string_view span,
               << outcome << '\n';
 }
 
-void require_dma_trace(const DmaTrace& trace, const Inputs& inputs, bool replay) {
+void require_dma_trace(const DmaTrace& trace, const ds::ExpertRecordFiles& records,
+                       const Inputs& inputs, bool replay) {
+    const auto& layers = records.mixed_layers.value();
     for (std::size_t role = 0; role < trace.size(); ++role) {
         const auto& packets    = trace[role];
         std::size_t offset     = 0;
@@ -182,7 +186,7 @@ void require_dma_trace(const DmaTrace& trace, const Inputs& inputs, bool replay)
             require(offset < packets.size(), "missing DMA round: " + std::string(span));
             const auto start = offset;
             const auto round = packets[start].round;
-            bool mixed       = false;
+            bool mixed_work  = false;
             for (; offset < packets.size() && packets[offset].round == round; ++offset) {
                 const auto& packet = packets[offset];
                 const auto& shape  = packet.shape;
@@ -207,12 +211,27 @@ void require_dma_trace(const DmaTrace& trace, const Inputs& inputs, bool replay)
                                 "the first ring lap shared events across slots");
                     }
                 }
-                mixed |= packet.mixed;
+                require(packet.executed_records.has_value(), "DMA packet has no Work witness");
+                const auto& rows = layers.at(shape.layer);
+                std::optional<std::int32_t> first_pair;
+                std::ostringstream receipt;
+                receipt << "joined=1 records=";
+                const char* separator = "";
+                for (const auto id : *packet.executed_records) {
+                    const auto codecs = rows.at(static_cast<std::size_t>(id)).codecs;
+                    const auto tag    = ninfer::ops::iq_expert_codec_tag(codecs);
+                    if (!first_pair) { first_pair = tag; }
+                    mixed_work |= packet.mixed && tag != *first_pair;
+                    receipt << separator << id << ':' << static_cast<unsigned>(codecs.gate_up)
+                            << '/' << static_cast<unsigned>(codecs.down);
+                    separator = ",";
+                }
                 print_dma_packet(packet, span, role == 0 ? "hot" : "cold",
-                                 role == 0 ? inputs.pci : inputs.cold_pci, "joined=1");
+                                 role == 0 ? inputs.pci : inputs.cold_pci, receipt.str());
             }
-            require(offset - start > ninfer::kExpertPrefillRing && mixed,
-                    "DMA round did not wrap the ring and execute a mixed packet");
+            require(offset - start > ninfer::kExpertPrefillRing, "DMA round did not wrap the ring");
+            require(mixed_work, std::string(role == 0 ? "Hot" : "Cold") + " " + std::string(span) +
+                                    " did not execute a mixed packet with multiple codec pairs");
         };
         if (replay) {
             check_round("encoder", 0, kReplayTailFirstLayer);
@@ -249,7 +268,8 @@ void engine_fault(const Inputs& inputs, EngineFault fault) {
     auto* const owned = std::get_if<std::unique_ptr<Instance>>(&constructed.active);
     require(owned != nullptr && *owned != nullptr, "the artifact did not construct DeepSeek");
     Instance& instance           = **owned;
-    const auto& mixed_layers     = instance.loaded->model->expert_records().mixed_layers;
+    const auto& records          = instance.loaded->model->expert_records();
+    const auto& mixed_layers     = records.mixed_layers;
     eo::ExpertHelperSet* helpers = instance.program->program().expert_helpers();
     require(helpers != nullptr && helpers->size() == (pair ? 2U : 1U),
             "the Engine started without the requested helpers");
@@ -321,7 +341,7 @@ void engine_fault(const Inputs& inputs, EngineFault fault) {
         if (marked) {
             static_cast<void>(
                 submit(executor, instance, 600, 31).wait(nullptr, ninfer::CancellationView{}));
-            require_dma_trace(dma, inputs, replay);
+            require_dma_trace(dma, records, inputs, replay);
             std::cout << "marked prefill: both role rings drained\n";
         }
         if (fault != EngineFault::None) {

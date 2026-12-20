@@ -22,7 +22,7 @@ struct ExpertOffloadModel;
 struct ExpertSlotPlan;
 struct IqHelperBank;
 
-// Qualification receipt for the enqueued HIP stream edges of one live DMA packet.
+// Qualification receipt for the HIP stream edges and executed records of one live DMA packet.
 struct PrefillDmaTrace {
     std::uint64_t round;
     ExpertPrefillShape shape;
@@ -33,6 +33,8 @@ struct PrefillDmaTrace {
     const HipEvent* computed_event;
     const HipEvent* exported_event;
     bool mixed;
+    // Collected Work tickets carry sorted, distinct layer-local IDs, possibly empty.
+    std::optional<std::vector<std::int32_t>> executed_records = std::nullopt;
 };
 
 // Borrowed operands and BF16 result of a settled A8 mailbox packet, in compact-column order.
@@ -411,9 +413,11 @@ public:
     void seal_prefill_round();
 
     // Qualification only. Install before starting the worker; the sink must outlive its rounds.
+    // Collection waits for each traced export so it can snapshot the Work IDs before slot reuse.
     void trace_prefill(std::vector<PrefillDmaTrace>& sink) noexcept;
     [[nodiscard]] bool mixed_prefill(std::uint32_t layer) const;
-    // At the partial-submit seam, wait for the last enqueued export and validate its Work ticket.
+    // Wait for the enqueued export and validate its Work ticket, including before collection at
+    // the partial-submit seam.
     // The returned IDs borrow the request slot until more work is enqueued; the caller must
     // guarantee that no subsequent publication can have reused the slot.
     [[nodiscard]] std::span<const std::int32_t> witness_prefill_work(const PrefillDmaTrace& packet);

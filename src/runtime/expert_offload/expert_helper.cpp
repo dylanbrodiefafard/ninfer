@@ -18,6 +18,7 @@
 #include <cstring>
 #include <deque>
 #include <initializer_list>
+#include <iterator>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -273,6 +274,7 @@ struct ExpertHelper::Impl {
     // Requests the active prefill round declared; its watchdog completes on the last of them.
     std::uint32_t prefill_requests              = 0;
     std::vector<PrefillDmaTrace>* prefill_trace = nullptr;
+    std::size_t prefill_trace_start             = 0;
 
     // Position of each helper-owned record in the bank: its ordinal in layer-major order, its
     // byte offset and its upload parts; ordinal -1 for every record the helper does not own.
@@ -1514,6 +1516,9 @@ std::uint64_t ExpertHelper::begin_prefill_round(std::uint32_t requests) {
                                                        impl_->prefill_response_stream);
     impl_->prefill_requests = requests;
     impl_->round_tokens     = 0;
+    if (impl_->prefill_trace != nullptr) {
+        impl_->prefill_trace_start = impl_->prefill_trace->size();
+    }
     return sequence;
 }
 
@@ -1571,6 +1576,16 @@ void ExpertHelper::collect_prefill(const ExpertPrefillShape& shape, void* result
     }
     expert_mailbox_cuda_prefill_acquire(impl_->mailbox.cuda_prefill_view(), shape, result,
                                         impl_->cuda_queue, wait_ns);
+    if (auto* const trace = impl_->prefill_trace) {
+        auto& packet   = trace->at(impl_->prefill_trace_start + shape.request);
+        const auto ids = witness_prefill_work(packet);
+        auto& records  = packet.executed_records.emplace();
+        std::ranges::copy_if(ids, std::back_inserter(records),
+                             [](std::int32_t id) { return id >= 0; });
+        std::ranges::sort(records);
+        const auto duplicates = std::ranges::unique(records);
+        records.erase(duplicates.begin(), duplicates.end());
+    }
 }
 
 void ExpertHelper::seal_prefill_round() {
