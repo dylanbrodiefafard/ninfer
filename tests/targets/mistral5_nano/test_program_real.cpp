@@ -31,6 +31,14 @@
 //   discard   A speculative round resolved with count 0 leaves the lane's continuation image
 //             byte-identical, and the lane then continues the solo continuation.
 //
+// Then, on a Program with the drafter whose prefill chunk spans two forward sub-chunks:
+//
+//   subchunk  A prompt of kSubChunkTokens + 300 tokens appended in one chunk (run block by block
+//             over two sub-chunks with one expert table per MoE block) leaves the continuation
+//             image and the whole KV pages (every attention block's rows and the MTP history
+//             rows) of the same prompt appended in two steps byte for byte, and both lanes then
+//             decode the same speculative rounds.
+//
 // Exit 77 when NINFER_MISTRAL5_NANO_WEIGHTS is unset.
 
 #include "targets/mistral5/impl/runtime/program.h"
@@ -40,6 +48,8 @@
 #include "artifact/reader.h"
 #include "core/arena.h"
 #include "core/device.h"
+#include "core/paged_kv_cache.h"
+#include "ninfer/ops/dsa.h"
 
 #include <cuda_runtime.h>
 
@@ -449,6 +459,84 @@ int discard_case(nano::Program& program, const Trace& solo, cudaStream_t stream)
     return failures;
 }
 
+// The subchunk case's prompt: two forward sub-chunks, the second partial.
+constexpr std::int32_t kLongPrompt  = nano::Forward::kSubChunkTokens + 300;
+constexpr std::int64_t kLongReserve = std::int64_t{kLongPrompt} + kSteps + 1;
+
+int subchunk_case(nano::Program& program, cudaStream_t stream) {
+    std::vector<std::int32_t> prompt(static_cast<std::size_t>(kLongPrompt));
+    for (std::size_t i = 0; i < prompt.size(); ++i) { prompt[i] = kProse[i % kProse.size()]; }
+    const std::optional<nano::Lane> whole = program.open_lane(kLongReserve, nano::LaneSampling{});
+    const std::optional<nano::Lane> split = program.open_lane(kLongReserve, nano::LaneSampling{});
+    if (!whole.has_value() || !split.has_value()) {
+        throw std::runtime_error("no lanes for the subchunk case");
+    }
+    Trace one;
+    Trace two;
+    const nano::PrefillStep chunk = program.prefill_step(*whole, prompt);
+    const nano::PrefillStep head =
+        program.prefill_step(*split, prompt, nano::Forward::kSubChunkTokens);
+    const nano::PrefillStep rest =
+        program.prefill_step(*split, std::span(prompt).subspan(nano::Forward::kSubChunkTokens));
+    if (!chunk.complete || head.complete || !rest.complete) {
+        throw std::runtime_error("the subchunk case's prefill steps did not split as planned");
+    }
+    one.tokens.push_back(chunk.next_token);
+    two.tokens.push_back(rest.next_token);
+    const std::size_t bytes = program.state().continuation_bytes();
+    ninfer::PinnedHostBuffer whole_image(bytes);
+    ninfer::PinnedHostBuffer split_image(bytes);
+    program.state().pack_continuation(*whole, whole_image.data(), stream,
+                                      nano::HazardEvidence::Checkpoint);
+    program.state().pack_continuation(*split, split_image.data(), stream,
+                                      nano::HazardEvidence::Checkpoint);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    // The pages the prompt fills; the last one is partial, and its unwritten slots are unspecified.
+    const auto full_pages = static_cast<std::uint32_t>(kLongPrompt / ninfer::ops::kDsaPageTokens);
+    const std::size_t page_bytes =
+        ninfer::paged_kv_host_image_bytes(program.state().pool(), full_pages);
+    ninfer::PinnedHostBuffer whole_pages(page_bytes);
+    ninfer::PinnedHostBuffer split_pages(page_bytes);
+    ninfer::pack_paged_kv_allocation_to_host(program.state().pages(*whole), program.state().pool(),
+                                             whole_pages.data(), full_pages, stream);
+    ninfer::pack_paged_kv_allocation_to_host(program.state().pages(*split), program.state().pool(),
+                                             split_pages.data(), full_pages, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    int failures = 0;
+    if (std::memcmp(whole_image.data(), split_image.data(), bytes) != 0) {
+        std::cerr << "FAIL: subchunk: the continuation images differ\n";
+        ++failures;
+    }
+    if (std::memcmp(whole_pages.data(), split_pages.data(), page_bytes) != 0) {
+        std::cerr << "FAIL: subchunk: the KV pages differ\n";
+        ++failures;
+    }
+    const std::array<nano::Lane, 1> whole_lane{*whole};
+    const std::array<nano::Lane, 1> split_lane{*split};
+    const std::array<Trace*, 1> one_trace{&one};
+    const std::array<Trace*, 1> two_trace{&two};
+    const std::int32_t rounds = decode_speculative(program, whole_lane, one_trace);
+    static_cast<void>(decode_speculative(program, split_lane, two_trace));
+    const ninfer::SpeculativeStats one_stats = program.speculative_stats(*whole);
+    const ninfer::SpeculativeStats two_stats = program.speculative_stats(*split);
+    program.close_lane(*whole);
+    program.close_lane(*split);
+    failures += expect_tokens("subchunk", two, one);
+    if (one_stats.drafted_tokens == 0 || one_stats.drafted_tokens != two_stats.drafted_tokens ||
+        one_stats.accepted_tokens != two_stats.accepted_tokens ||
+        one_stats.rounds_per_draft != two_stats.rounds_per_draft) {
+        std::cerr << "FAIL: subchunk: the speculative rounds differ (" << one_stats.accepted_tokens
+                  << " of " << one_stats.drafted_tokens << " drafts against "
+                  << two_stats.accepted_tokens << " of " << two_stats.drafted_tokens << ")\n";
+        ++failures;
+    }
+    std::cout << (failures == 0 ? "ok" : "FAIL") << " subchunk: " << kLongPrompt
+              << "-token prompt in one chunk and in two steps, " << rounds << " rounds, "
+              << one_stats.accepted_tokens << " of " << one_stats.drafted_tokens
+              << " drafts accepted\n";
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -491,6 +579,14 @@ int main() {
             nano::Program program(model, options, device);
             failures += mtp_case(program, solo, device.stream);
             failures += discard_case(program, solo, device.stream);
+        }
+        {
+            nano::ProgramOptions wide = options;
+            wide.lanes                = 2;
+            wide.context_tokens       = static_cast<std::int32_t>(kLongReserve);
+            wide.prefill_chunk_tokens = kLongPrompt;
+            nano::Program program(model, wide, device);
+            failures += subchunk_case(program, device.stream);
         }
         std::cout << (failures == 0 ? "OK" : "FAIL") << " mistral5_nano program\n";
         return failures == 0 ? 0 : 1;

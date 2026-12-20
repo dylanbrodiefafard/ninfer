@@ -5,6 +5,8 @@
 // register; this header selects the Nano values and states the model-level ones from the
 // checkpoint's params.json (plans/mistral5-nano.md, Section 1; artifact doc, Section 2).
 
+#include "targets/mistral5_nano/impl/expert_placement_prior.h"
+
 #include "ninfer/ops/gdp_control.h"
 #include "ninfer/ops/moe_expert_record.h"
 #include "ninfer/ops/dsa.h"
@@ -12,6 +14,7 @@
 
 #include <array>
 #include <cstdint>
+#include <span>
 
 namespace ninfer::targets::mistral5_nano {
 
@@ -93,10 +96,16 @@ struct Geometry {
     // Draft tokens the MTP head proposes per round at most: its trained depth (params.json
     // mtp.depth), applied as one shared layer step after step.
     static constexpr std::int32_t mtp_depth = 3;
+
+    // Decode lookup counts per trunk record, layer-major [moe_blocks, experts]: the ranking of the
+    // routed-expert residency's startup placement, hottest first.
+    static constexpr std::span<const std::uint32_t> expert_placement_prior{kExpertRouteCounts};
 };
 
 static_assert(Geometry::moe_blocks == 28 && Geometry::gdp_blocks == 32);
 static_assert(Geometry::gdp_output_rows == ops::kGdpControlGateRows);
 static_assert(Geometry::moe.experts == 512 && Geometry::moe.top_k == 10);
+static_assert(Geometry::expert_placement_prior.size() ==
+              std::size_t{Geometry::moe_blocks} * Geometry::moe.experts);
 
 } // namespace ninfer::targets::mistral5_nano

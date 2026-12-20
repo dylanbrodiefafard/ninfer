@@ -93,8 +93,8 @@ std::int32_t ExpertResidency::SlotOrder::oldest(Skip&& skip) const {
 // --- ExpertResidency ----------------------------------------------------------------------------
 
 ExpertResidency::ExpertResidency(const ExpertRecordFile& file, std::int32_t vram_slots,
-                                 std::int32_t host_slots, std::span<const std::uint32_t> prior,
-                                 MtpExecution mtp, std::span<std::byte* const> copy_slots)
+                                 std::int32_t host_slots, MtpExecution mtp,
+                                 std::span<std::byte* const> copy_slots)
     : reader_(file.path), records_(file.range), vram_slots_(vram_slots), host_slots_(host_slots),
       host_records_(host_pool_bytes(vram_slots, host_slots), artifact::Reader::direct_io_alignment),
       location_(static_cast<std::size_t>(kRecords)),
@@ -109,11 +109,6 @@ ExpertResidency::ExpertResidency(const ExpertRecordFile& file, std::int32_t vram
       staging_(2 * sizeof(std::int64_t) * kExperts),
       eviction_events_(make_events(std::make_index_sequence<kEvictionEvents>{})),
       lookup_counts_(static_cast<std::size_t>(kRecords), 0) {
-    if (!prior.empty() && static_cast<std::int64_t>(prior.size()) != kRecords) {
-        throw std::invalid_argument("expert residency: the prior holds " +
-                                    std::to_string(prior.size()) + " counts, not " +
-                                    std::to_string(kRecords));
-    }
     if (records_.bytes != static_cast<std::uint64_t>(kRecords) * kRecordBytes) {
         throw std::invalid_argument("expert residency: the record range holds " +
                                     std::to_string(records_.bytes) + " bytes, not " +
@@ -121,8 +116,8 @@ ExpertResidency::ExpertResidency(const ExpertRecordFile& file, std::int32_t vram
     }
     vram_records_ = DeviceBuffer(static_cast<std::size_t>(vram_slots) * kRecordBytes);
 
-    // Records by class (the MTP layer first or last), then by descending prior count, ties (and
-    // no prior) in record order.
+    // Records by class (the MTP layer first or last), then trunk records by descending
+    // Geometry::expert_placement_prior count, ties in record order.
     const auto record_class = [mtp](std::int64_t record) {
         if (record / kExperts != Geometry::mtp_routed_layer) { return 1; }
         return mtp == MtpExecution::Enabled ? 0 : 2;
@@ -131,8 +126,9 @@ ExpertResidency::ExpertResidency(const ExpertRecordFile& file, std::int32_t vram
     std::iota(rank.begin(), rank.end(), std::int64_t{0});
     std::stable_sort(rank.begin(), rank.end(), [&](std::int64_t a, std::int64_t b) {
         if (record_class(a) != record_class(b)) { return record_class(a) < record_class(b); }
-        return !prior.empty() &&
-               prior[static_cast<std::size_t>(a)] > prior[static_cast<std::size_t>(b)];
+        if (record_class(a) != 1) { return false; }
+        return Geometry::expert_placement_prior[static_cast<std::size_t>(a)] >
+               Geometry::expert_placement_prior[static_cast<std::size_t>(b)];
     });
     const std::int32_t placed_vram = vram_slots - kSpareSlots;
     const auto placed_host =
@@ -477,11 +473,11 @@ PreparedExperts ExpertResidency::prepare(std::int32_t layer,
         const std::uint64_t writer = host_written_by_[static_cast<std::size_t>(where.slot)];
         Destination destination;
         if (decode_width) {
-            if (promoted < kSpareSlots) { destination = take_destination(routed_record); }
+            if (promoted < kDecodePromotions) { destination = take_destination(routed_record); }
         } else if (stage_prefill && route_counts[e] > kExpertRoutesPerJob &&
                    static_cast<std::size_t>(promoted) < spare_slots_.size()) {
-            // Prefill borrows a spare only for this call. The next prepare follows completion of
-            // moe_experts, so the slot is free again and the host record remains its durable copy.
+            // Prefill borrows a spare only for this pass's calls. The next prepare follows their
+            // completion, so the slot is free again and the host record remains its durable copy.
             destination.entry = spare_slots_[static_cast<std::size_t>(promoted)];
         }
         if (destination.entry < 0) {

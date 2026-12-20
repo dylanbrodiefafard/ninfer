@@ -40,6 +40,16 @@ $RUN $BIN --artifact $ART --tokens $M/s6/needle-128k.i32 --generate 200 --chunk 
   > $M/s6/needle-128k.log
 python -m tools.parity.mistral5_nano.needle check --checkpoint $CK --prompt $M/s6/needle-128k \
   --log $M/s6/needle-128k.log
+
+# The compiled placement prior (src/targets/mistral5_nano/impl/expert_placement_prior.h): decode
+# lookups of the six chat and agent prompts, summed.
+python -m tools.parity.mistral5_nano.route_prompts --checkpoint $CK --out $M/s8/prior
+for name in code explain reasoning json summary agent; do
+  $RUN $BIN --artifact $ART --tokens $M/s8/prior/$name.i32 --generate 2048 \
+    --route-counts $M/s8/prior/$name.u64
+done
+python3 -I tools/convert/mistral5_nano/generate_expert_placement_prior.py $M/s8/prior/*.u64 \
+  --workload "..." --output src/targets/mistral5_nano/impl/expert_placement_prior.h
 ```
 
 The Program sizes its lane state (about 5.2 KB of DSA state per token) and activations from the

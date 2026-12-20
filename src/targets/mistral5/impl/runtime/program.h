@@ -79,10 +79,6 @@ struct ProgramOptions {
     // the VRAM slots do not hold; fewer leave the remainder to be read from the artifact file on
     // demand. Must hold at least one MoE block's experts.
     std::optional<std::size_t> expert_host_bytes;
-    // Decode lookup counts per record, layer-major [routed_layers, experts], placing the most
-    // frequent records in VRAM and the next in host memory (ExpertResidency); empty places them in
-    // ascending record order.
-    std::span<const std::uint32_t> expert_prior;
     // Draft tokens per round at most with the MTP drafter, in [0, kMaxDrafts]; 0 runs without it.
     std::int32_t draft_tokens      = 0;
     DraftSelection draft_selection = DraftSelection::Fixed;

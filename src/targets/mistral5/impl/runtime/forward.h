@@ -84,13 +84,23 @@ struct SampledRows {
  * waits for them and the ExpertResidency prepares the block's table (and, in a decode-width call,
  * its promotions) before the routed experts are enqueued.
  *
- * The model and the state must outlive the object, which owns the activations of calls of up to
- * max(max_chunk_tokens, state.lanes()) columns, the head's logits for max(kScoreColumns, lanes)
- * columns, the routed-expert, attention and sampling workspace, and the pinned staging of each
- * call's inputs and results. Calls come from one thread; each returns with its device work
- * enqueued, and the sampling calls and score() return with it complete. Argument errors throw
- * std::invalid_argument before any work is enqueued; a CUDA failure throws and leaves the involved
- * lanes' state unspecified (they must be closed).
+ * A prefill chunk wider than kSubChunkTokens runs block by block over sub-chunks of at most that
+ * width: at each MoE block every sub-chunk is routed first, the mixers then run sub-chunk after
+ * sub-chunk, and one ExpertResidency::prepare over the whole chunk's routes serves every
+ * sub-chunk's routed experts, so a host record staged for the chunk crosses PCIe once for all of
+ * them. Every Op is causal and column-independent, so the result equals sub-chunk-sized chunks run
+ * one after another, bit for bit. Only the residual streams, the routes, the latent inputs and the
+ * final hidden states span the chunk; every other activation and the workspace are sized for one
+ * sub-chunk.
+ *
+ * The model and the state must outlive the object, which owns the chunk-wide activations of calls
+ * of up to max(max_chunk_tokens, state.lanes() * kVerifyWidth) columns, the other activations for
+ * max(min(max_chunk_tokens, kSubChunkTokens), state.lanes() * kVerifyWidth) columns, the head's
+ * logits for max(kScoreColumns, lanes) columns, the routed-expert, attention and sampling
+ * workspace, and the pinned staging of each call's inputs and results. Calls come from one thread;
+ * each returns with its device work enqueued, and the sampling calls and score() return with it
+ * complete. Argument errors throw std::invalid_argument before any work is enqueued; a CUDA failure
+ * throws and leaves the involved lanes' state unspecified (they must be closed).
  */
 class Forward {
 public:
@@ -98,6 +108,11 @@ public:
     static constexpr std::int32_t kScoreColumns = 64;
     // The widest prefill chunk.
     static constexpr std::int32_t kMaxChunkTokens = 16384;
+    // The widest sub-chunk a pass's mixers and FFNs run at once.
+    static constexpr std::int32_t kSubChunkTokens = 4096;
+    static_assert(
+        kMaxChunkTokens % kSubChunkTokens == 0,
+        "a prefill chunk splits into at most kMaxChunkTokens / kSubChunkTokens sub-chunks");
 
     // max_chunk_tokens in [1, kMaxChunkTokens]; throws std::invalid_argument otherwise. `stream`
     // is the compute stream every call enqueues on.
@@ -186,6 +201,9 @@ private:
     // Whether a forward over a lane's tokens writes the MTP head's history rows.
     enum class MtpRows : std::uint8_t { Write, Skip };
 
+    // One sub-chunk's activations. The chunk-wide ones (token_ids, slots, streams, expert_ids,
+    // route_weights, latent and hidden) view the sub-chunk's columns of the chunk; every other one
+    // is sub-chunk scratch that starts at column 0.
     struct Activations {
         Tensor token_ids;    // I32 [T]
         Tensor slots;        // I32 [T]: the tokens' positions, their DSA state slots
@@ -256,6 +274,13 @@ private:
         [[nodiscard]] std::int32_t columns() const noexcept { return width * rows; }
     };
 
+    // One sub-chunk of a pass: its own Pass, its activations, and its first column in the chunk.
+    struct SubChunk {
+        Pass pass;
+        Activations a;
+        std::int32_t first = 0;
+    };
+
     // Pinned host image of a call's uploaded inputs, each field 16-byte aligned as the Ops'
     // selector operands require: a decode round's row lanes and DSA slots, the sampling rows' RNG
     // positions, report flags and configurations, and a speculative round's anchors, draft
@@ -289,8 +314,10 @@ private:
         alignas(16) std::array<std::int32_t, kMaxLanes> accepted;
     };
 
-    // The first `count` columns of every activation.
-    [[nodiscard]] Activations columns(std::int32_t count) const;
+    // The activations of the pass columns [first, first + count): the chunk-wide activations'
+    // columns there, and the first `count` columns of every other one. Requires count <=
+    // max_sub_columns_ and first + count <= max_columns_.
+    [[nodiscard]] Activations columns(std::int32_t first, std::int32_t count) const;
     [[nodiscard]] Tensor allocate(DType dtype, std::initializer_list<std::int32_t> shape);
     // Device views of an Ingress or Egress field.
     [[nodiscard]] Tensor ingress_field(std::size_t offset, DType dtype,
@@ -311,9 +338,15 @@ private:
     Tensor prefill_chunk(std::int32_t lane, std::span<const std::int32_t> tokens,
                          ExpertResidency& experts, ChunkTail tail, MtpRows mtp_rows);
 
-    // Embeds the pass's uploaded token ids and runs the block sequence and the final read, leaving
-    // the final normed hidden states in a.hidden.
-    void run_blocks(const Pass& pass, Activations& a, ExpertResidency& experts);
+    // Embeds the uploaded token ids of a pass's sub-chunks (in column order, together covering
+    // its columns) and runs the block sequence and the final read over them, block by block,
+    // leaving the final normed hidden states in their chunk-wide `hidden` columns.
+    void run_blocks(std::span<SubChunk> subs, ExpertResidency& experts);
+    // An MXFP8 projection out = w x under LinearPolicy::AllowA8: Linear takes the block-scaled A8
+    // route (the served MXFP8 activation function) at prefill widths and keeps A16 at decode,
+    // verification and draft widths, below its A8 threshold. Its activation codes take workspace_,
+    // so no caller holds a workspace allocation across the call.
+    void project(const Tensor& x, const Weight& w, Tensor& out);
     void gdp_mixer(const GdpWeights& w, std::int32_t gdp_index, const Pass& pass, Activations& a);
     // A sparse-MQA mixer over `state` reading a.x_mix: attention_append writes the pass's key,
     // value and indexer-key rows at its slots; attention_read selects and attends, leaving the
@@ -332,13 +365,15 @@ private:
     // BF16 [H,B] to `out` (which may be the stem's hidden input).
     void mtp_finish(const Pass& pass, Activations& a, ExpertResidency& experts, Tensor& out);
     void relu_ffn(const ReluFfnWeights& w, const Tensor& x, Tensor& hidden, Tensor& update);
-    // Routes the block from the shortcut read and writes the ids to the pinned host buffer
-    // (ids_ready_).
-    void route(const MoeWeights& w, Activations& a);
-    // Waits for the routed ids, prepares the residency for routed layer `layer` and computes the
-    // routed update.
-    void routed_experts(const MoeWeights& w, std::int32_t layer, ExpertTraffic traffic,
-                        Activations& a, ExpertResidency& experts);
+    // Routes a sub-chunk from its shortcut read, computes its latent input, and writes its ids to
+    // the pinned host buffer at its first column; ids_ready_ is recorded after them.
+    void route(const MoeWeights& w, Activations& a, std::int32_t first);
+    // Waits for the routed ids of the pass's first `columns` columns (ids_ready_) and prepares the
+    // residency's table for routed layer `layer` over all of them.
+    [[nodiscard]] PreparedExperts prepare_routed(std::int32_t layer, std::int32_t columns,
+                                                 ExpertTraffic traffic, ExpertResidency& experts);
+    // A sub-chunk's routed update into a.routed through the prepared table.
+    void routed_update(const MoeWeights& w, const PreparedExperts& prepared, Activations& a);
     // Samples the logits buffer's first `rows` columns with the configurations, positions and
     // report flags of the uploaded Ingress, copies the results to the Egress and synchronizes.
     [[nodiscard]] SampledRows sample_uploaded(std::int32_t rows, std::int32_t purpose);
@@ -347,7 +382,9 @@ private:
     State& state_;
     cudaStream_t stream_           = nullptr;
     std::int32_t max_chunk_tokens_ = 0;
-    std::int32_t max_columns_      = 0;
+    // Columns of the chunk-wide activations, and of the sub-chunk activations and workspace.
+    std::int32_t max_columns_     = 0;
+    std::int32_t max_sub_columns_ = 0;
     std::vector<DeviceBuffer> buffers_;
     std::size_t activation_bytes_ = 0;
     Activations full_{};
@@ -384,7 +421,7 @@ private:
     PinnedHostBuffer egress_;
     PinnedHostBuffer tokens_;          // I32 [max_columns]: the uploaded token ids
     PinnedHostBuffer host_expert_ids_; // I32 [k,max_columns]
-    // Completes when a route's ids are in host_expert_ids_.
+    // Completes when the latest route's ids are in host_expert_ids_.
     CudaEvent ids_ready_{cudaEventDisableTiming};
     CudaEvent uploaded_{cudaEventDisableTiming};
 };

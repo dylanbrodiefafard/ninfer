@@ -68,8 +68,7 @@ struct PreparedExperts {
 // kMaxLanes * kVerifyWidth tokens), whose routed host records are promoted into spare VRAM slots
 // and whose lookups update recency and the lookup counts; or prefill traffic (prompt chunks and
 // scoring), which reads host records (or their copies) in place or stages them temporarily in
-// spare slots. Prefill
-// leaves the decode recency and lookup counts untouched.
+// spare slots. Prefill leaves the decode recency and lookup counts untouched.
 enum class ExpertTraffic : std::uint8_t { Decode, Prefill };
 
 class ExpertResidency {
@@ -78,19 +77,25 @@ public:
     static constexpr std::int64_t kRecords = std::int64_t{Geometry::routed_layers} * kExperts;
     static constexpr std::size_t kRecordBytes =
         Geometry::moe.record_bytes(Geometry::moe.base_codec());
-    // VRAM slots kept free as promotion destinations: one decode call promotes at most this many,
-    // and reads any further routed host records through their mapped addresses.
-    static constexpr std::int32_t kSpareSlots = 2 * Geometry::moe.top_k;
+    // The most routed host records one decode call promotes; it reads any further ones through
+    // their mapped addresses.
+    static constexpr std::int32_t kDecodePromotions = 2 * Geometry::moe.top_k;
+    // VRAM slots kept free: decode promotion destinations, and the temporary staging slots of a
+    // wide prefill call, which copies its host records with the most routes into them so that
+    // their later 64-route expert jobs read VRAM instead of mapped host memory. On Nano, 128
+    // spares take 32,379 prompt tokens in 4,096-token chunks in 6.17 s against 8.08 s at 20 (200
+    // measure 6.13 s), for 2.2% of C12 decode throughput (plans/mistral5-nano.md, Section 9.8).
+    static constexpr std::int32_t kSpareSlots = 128;
+    static_assert(kDecodePromotions <= kSpareSlots);
 
     /**
      * Places the records in rank order: the vram_slots - kSpareSlots first in VRAM slots, the
      * next host_slots in the host pool, the rest in the file only. With `mtp` enabled the MTP
      * head's routed layer ranks first, since every draft step routes through it; disabled, it
-     * ranks last, since nothing routes through it. The other records rank by `prior` (decode
-     * lookup counts per record, layer-major; empty means ascending record order). Requires
-     * kSpareSlots < vram_slots, kExperts <= host_slots (so a call's routed records outside VRAM
-     * fit the pool at once), and prior of size 0 or kRecords; throws
-     * std::invalid_argument otherwise.
+     * ranks last, since nothing routes through it. The trunk records rank by
+     * Geometry::expert_placement_prior, the compiled decode lookup counts. Requires
+     * kSpareSlots < vram_slots and kExperts <= host_slots (so a call's routed records outside
+     * VRAM fit the pool at once); throws std::invalid_argument otherwise.
      *
      * `copy_slots` are device addresses of kRecordBytes each (KvExtents::slot_addresses), all
      * held by the residency at construction; they must stay valid for its lifetime. Their memory
@@ -101,16 +106,15 @@ public:
      * CUDA failures. Returns after every placed record and copy is in place.
      */
     ExpertResidency(const ExpertRecordFile& file, std::int32_t vram_slots, std::int32_t host_slots,
-                    std::span<const std::uint32_t> prior, MtpExecution mtp,
-                    std::span<std::byte* const> copy_slots);
+                    MtpExecution mtp, std::span<std::byte* const> copy_slots);
     ~ExpertResidency();
 
     ExpertResidency(const ExpertResidency&)            = delete;
     ExpertResidency& operator=(const ExpertResidency&) = delete;
 
     /**
-     * Makes every expert in `expert_ids` (the routed ids of one MoE call, k per column, in [0,E),
-     * any order) readable for routed layer `layer` (a trunk MoE block, or
+     * Makes every expert in `expert_ids` (the routed ids of one MoE layer's pass, k per column, in
+     * [0,E), any order) readable for routed layer `layer` (a trunk MoE block, or
      * Geometry::mtp_routed_layer for the MTP head) and returns its moe_experts operands; `traffic`
      * selects durable promotions or temporary staging as described by ExpertTraffic.
      * Records read from the file land in the host pool before this returns; promotions and the
@@ -122,9 +126,10 @@ public:
      * Preconditions: every earlier reader of the bank, the operands and their staging on `stream`
      * has completed. The forward pass guarantees it by calling this after synchronizing on the
      * call's routed ids, which `stream` writes after routing the call, which follows every
-     * earlier moe_experts. The returned operands are passed to the one moe_experts call enqueued
-     * on `stream` before the next prepare. Throws std::invalid_argument for an id or layer out of
-     * range and propagates read and CUDA failures.
+     * earlier moe_experts. The returned operands are passed to the moe_experts calls enqueued on
+     * `stream` before the next prepare, which together read the routes of `expert_ids` (the
+     * sub-chunks of a prefill chunk, or a decode-width call's single call). Throws
+     * std::invalid_argument for an id or layer out of range and propagates read and CUDA failures.
      */
     [[nodiscard]] PreparedExperts prepare(std::int32_t layer,
                                           std::span<const std::int32_t> expert_ids,

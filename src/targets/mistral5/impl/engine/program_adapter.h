@@ -73,7 +73,7 @@ inline void log_program_startup(const Program& program, const ProgramOptions& op
                                 std::int64_t headroom_extents) {
     const ExpertResidency& experts = program.experts();
     std::clog << "mistral5 routed experts: " << experts.vram_slots() << " VRAM slots ("
-              << ExpertResidency::kSpareSlots << " promotion spares), " << experts.host_slots()
+              << ExpertResidency::kSpareSlots << " spares), " << experts.host_slots()
               << " pinned host slots of " << ExpertResidency::kRecords << " records, "
               << experts.copy_slots() << " copy slots in " << program.extents().extents()
               << " KV extents of " << program.extents().extent_pages() * kPageTokens << " tokens\n";

@@ -448,7 +448,10 @@ read from the artifact. Its KV pool holds the FP8 state of
 its eight sparse-attention blocks (about 5.2 KiB per token, `--kv-dtype fp8`); `--kv-capacity auto`
 reserves `--max-concurrency` × `--max-context` tokens, and an explicit pool must hold at least one
 request's context. A prompt is processed in `--prefill-chunk`-token steps (at most 16,384), the
-unit between which other requests decode. It serves one to twelve requests with the retention,
+unit between which other requests decode. A step wider than 4,096 tokens runs layer-major over
+4,096-token sub-chunks with one expert staging per MoE layer, so a wider step prefills a long
+prompt faster for about 0.1 GiB more activation memory per 4,096 tokens, and holds other
+requests' decode longer. It serves one to twelve requests with the retention,
 RAM/SSD tier, window and suspension behavior described here, without CUDA Graphs
 (`--no-cuda-graph` changes nothing); its MTP head is its only drafter (see speculative decoding
 above). It rejects `--spec dflash`, `--lm-head-draft`, `--dflash-*`, `--context-checkpoints`,

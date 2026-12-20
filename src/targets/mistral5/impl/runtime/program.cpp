@@ -54,11 +54,6 @@ std::int64_t pool_tokens(const ProgramOptions& options) {
         throw std::invalid_argument("mistral5 Program: the prefill chunk must be in [1, " +
                                     std::to_string(Forward::kMaxChunkTokens) + "]");
     }
-    if (!options.expert_prior.empty() &&
-        options.expert_prior.size() != static_cast<std::size_t>(ExpertResidency::kRecords)) {
-        throw std::invalid_argument("mistral5 Program: the expert prior needs one count per "
-                                    "routed record");
-    }
     const std::int64_t lane_tokens =
         (options.context_tokens + kPageTokens - 1) / kPageTokens * kPageTokens;
     if (!options.kv_capacity_tokens.has_value()) { return lane_tokens * options.lanes; }
@@ -142,8 +137,8 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
       forward_(model.view(), state_, options.prefill_chunk_tokens, device.stream),
       extents_(state_.pool(), device.stream, device.copy_stream),
       vram_slots_(measured_vram_slots(options.kv_capacity_headroom_bytes)),
-      experts_(model.expert_records(), vram_slots_, host_slots(options, vram_slots_),
-               options.expert_prior, state_.mtp(), extents_.slot_addresses()),
+      experts_(model.expert_records(), vram_slots_, host_slots(options, vram_slots_), state_.mtp(),
+               extents_.slot_addresses()),
       controls_(static_cast<std::size_t>(options.lanes)),
       mask_staging_(sizeof(std::uint32_t) *
                     static_cast<std::size_t>(State::kAllowedTokenWordStride) *

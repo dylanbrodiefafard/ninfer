@@ -173,7 +173,8 @@ holding copies of host records, which the pool drops when it takes an extent bac
 slots share one recency order. A decode, verification or draft call promotes a routed host record
 into a free copy slot or in place of the least recently used record: its copy slot, or a spare
 VRAM slot, the evicted record moving into the vacated host slot. Prefill reads host records (or
-their copies) in place or stages the most-used records in the spare slots for one MoE call. Its GDP and
+their copies) in place or stages the most-used records in the spare slots for one MoE layer of a
+prefill step, whose sub-chunks of at most 4,096 tokens it serves alike. Its GDP and
 latent projections are MXFP8. Its sparse-attention (DSA) KV is FP8 only (`--kv-dtype fp8`, the
 CLI/server default for this identity) in a shared paged pool (automatic: every lane's context)
 serving one to twelve requests with the Flash-Next scheduling, retention and RAM/SSD continuation
@@ -276,7 +277,7 @@ them, updating the corresponding authorities and implementation together.
 | `src/targets/qwen3_8_flash_next` | the Flash-Next identity, binder and `LoadedModel`, its geometry with the expert-helper trait, the package, and its instantiation of the Qwen4-family runtime | a copied Program or any family runtime code, the Engine scheduler; Ops remain in `src/ops` |
 | `src/targets/qwen4_35b_a3b` | the Qwen4-35B-A3B identity, binder and `LoadedModel` (`docs/maintainer/qwen4-35b-a3b-artifact.md`), its geometry (resident experts, no helper) and compiled expert placement prior, the package and its registry entry, and its instantiation of the Qwen4-family runtime (`plans/qwen4-35b-a3b.md`) | a copied Program or any family runtime code; Ops remain in `src/ops` |
 | `src/targets/mistral5` | the Mistral 5 family runtime: Program, State (GDP slots, the shared paged DSA pool, continuation images), Forward, the two-tier expert residency (VRAM recency cache over a pinned host victim pool, extended by copy slots in lent KV extents), and its side of the shared paged-Program `EngineProgram` (`impl/engine/program_adapter.h`); compiled once per leaf into the leaf's namespace at the leaf's compile-time geometry (`impl/leaf.h`); it reuses the shared Qwen3.6 frontend in its Mistral v15 dialect | target identity, registry entry, artifact binder, `LoadedModel`, geometry values; Ops remain in `src/ops` |
-| `src/targets/mistral5_nano` | the mistral5-nano identity, binder and `LoadedModel`, its geometry, the package and its registry entry, and its instantiation of the Mistral 5 family runtime | a copied Program or any family runtime code; Ops remain in `src/ops` |
+| `src/targets/mistral5_nano` | the mistral5-nano identity, binder and `LoadedModel`, its geometry and compiled expert placement prior, the package and its registry entry, and its instantiation of the Mistral 5 family runtime | a copied Program or any family runtime code; Ops remain in `src/ops` |
 | `src/runtime` | common contracts, generated-token transaction/publication policy, public Engine PIMPL, and the paged-Program `EngineProgram` (`runtime/engine/paged_program/`): the adapter that maps the ConcurrentExecutor's Program surface onto a family Program whose state is a shared paged KV pool plus per-lane continuation images (request bookkeeping, admission, retention, RAM/SSD tiers, windows, suspension), compiled once per leaf against the Program contract its impl header documents | model mathematics or target state |
 | `src/media/decode` | consuming already-owned bytes | URL/path/data acquisition, which belongs to `src/product/media_acquire`, CLI, or serving and is not linked into a target |
 | `src/product/prompt_input` | the shared product-side JSON/message-to-owning-input adapter | |

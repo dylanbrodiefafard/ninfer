@@ -45,7 +45,9 @@ constexpr std::string_view kUsage =
     "  --lanes N            generation: run the prompt on N lanes in shared decode rounds\n"
     "  --headroom-gib G     device memory left free beside the VRAM expert slots (default 0)\n"
     "  --host-gib G         pinned host expert pool (default: every record not in VRAM)\n"
-    "  --route-counts FILE  write the decode lookups per record, U64 [28,512], at exit\n";
+    "  --route-counts FILE  write the decode lookups per record, U64 [29,512] (the trunk, then "
+    "the\n"
+    "                       MTP head), at exit\n";
 
 constexpr std::int32_t kEos = 2; // tekken </s>
 
