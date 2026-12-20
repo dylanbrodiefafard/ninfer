@@ -433,6 +433,21 @@ multi-context harness and the attribution tooling.
 - Terminator stops were attributed by gdb timing for this A/B. Per-request stop-cause logging
   replaces that for the later gates.
 
+**Batched B ≥ 4 drift resolved (`DIAG-C2-P5OP.md`, 2026-12-19 evening, P1-4).**
+- The drift is legitimate FP32 reassociation in `sparse_mqa_attention`, not a bug.
+  `attention_plan` uses 10 key splits at T ≤ 2 and 8 at T = 3–4, so the softmax merge adds
+  the same terms in a different order.
+- The first differing tap is the attention I8G32 output at layer 2, at ulp level. Every
+  upstream tap is bit-identical.
+- Forcing B = 4 onto the T ≤ 2 plan makes it 32/32 bit-identical to B = 1, with KL 0. The
+  operator passes its FP64 oracle at T = 1 and T = 4.
+- The low-bit model amplifies this noise into the end logits (B4 top-1 0.875–0.906). The P5
+  floor misses are therefore not a defect; qualifying decomp needs margin-aware statistics or a
+  decomp reference, not a lowered cutoff.
+- Making the split plan independent of T for bitwise batch invariance is a design and
+  performance choice, not a fix.
+- Not run under the forced plan: B = 8, B = 12 and verify rollback (attributed, not proven).
+
 **Sunday order:**
 1. W0 step 3 → 4b → 4a, with 4b's tool-call rule re-gated against the hosted full-model rate
    (needs user approval).
