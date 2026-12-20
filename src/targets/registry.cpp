@@ -165,7 +165,7 @@ ConstructedTarget construct_registered(const EngineOptions& options, DeviceConte
     summary.model_id             = identity.model_id;
     summary.weights_id           = identity.weights_id;
     summary.cuda_graphs          = options.use_cuda_graph;
-    summary.sparse_attention     = true;
+    summary.sparse_attention     = options.kv_cache == KvCacheStorage::Nvfp4 && !options.sage_attn;
     summary.load_seconds         = std::chrono::duration<double>(Clock::now() - load_start).count();
     summary.upload_seconds       = stats.upload_seconds;
     summary.artifact_bytes_read  = stats.file_bytes;

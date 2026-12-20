@@ -85,10 +85,11 @@ int main() {
     options.prefill_chunk                  = 1024;
     options.log_stats_interval_ms          = 2500;
     options.kv_cache                       = ninfer::KvCacheStorage::Int8Group64;
-    options.speculative.backend            = ninfer::SpeculativeBackend::Mtp;
+    options.speculative.backend            = ninfer::SpeculativeBackend::DFlash;
     options.speculative.draft_tokens       = 3;
     options.speculative.proposal_head      = ninfer::ProposalHead::Optimized;
     options.enable_vision                  = false;
+    options.use_cuda_graph                 = false;
     options.allow_prefix_reuse             = false;
     options.preserve_thinking              = true;
     options.default_thinking_token_budget  = 16384;
@@ -108,6 +109,7 @@ int main() {
     load.target               = "qwen3_8_27b";
     load.model_id             = "qwen3.8-27b";
     load.weights_id           = "nvfp4";
+    load.cuda_graphs          = true;
     load.load_seconds         = 1.234567890123;
     load.upload_seconds       = 0.345678901234;
     load.artifact_bytes_read  = 1000;
@@ -175,8 +177,11 @@ int main() {
                       "request log path missing");
     failures += check(server.at("engine").at("kv_cache") == "int8-group64", "KV type missing");
     failures += check(server.at("engine").at("vision") == false, "Vision state missing");
-    failures += check(server.at("engine").at("speculative_backend") == "mtp",
+    failures += check(server.at("engine").at("speculative_backend") == "dflash",
                       "speculative backend missing");
+    // The record reports what the loaded target does, not the option it was given.
+    failures += check(server.at("engine").at("cuda_graph") == true,
+                      "CUDA Graph state does not come from the load summary");
     failures +=
         check(server.at("engine").at("proposal_head") == "optimized", "proposal head missing");
     failures +=

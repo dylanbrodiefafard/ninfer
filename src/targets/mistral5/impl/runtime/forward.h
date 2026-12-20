@@ -129,8 +129,16 @@ public:
     Forward(const ModelView& model, State& state, std::int32_t max_chunk_tokens,
             cudaStream_t stream);
 
+    ~Forward() { drain(); }
+
     Forward(const Forward&)            = delete;
     Forward& operator=(const Forward&) = delete;
+
+    // Waits for every stream this Forward enqueues on: the compute, side and mask streams. A call
+    // that threw can leave work queued there that reads this Forward's buffers and pinned staging,
+    // and the compute stream's MoE work reads the ExpertResidency's records. Errors are ignored:
+    // it runs on teardown and on a failure path that is already propagating an exception.
+    void drain() noexcept;
 
     /**
      * Appends `tokens` (ids in [0, kVocabRows), 1 <= T <= max_chunk_tokens) to open `lane` at

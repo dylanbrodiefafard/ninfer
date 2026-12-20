@@ -993,9 +993,9 @@ curl http://127.0.0.1:8080/v1/models \
 | `--expert-ram-capacity all\|N` | mistral5-nano only: N MiB of pinned host RAM for the routed-expert records its VRAM slots do not hold, read through mapped memory; the rest are read from the artifact on demand ([CLI](cli.md#context-and-memory)). Other targets reject it | `all` |
 | `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON` | unset |
 | `--expert-route-profile PATH` | Qwen4 family only: keep a history of cumulative decode/verify routed-set snapshots in a per-start directory beside `PATH`; Qwen4-35B-A3B records them only while this is set, with one extra launch per layer per round | unset |
-| `--speculation-log PATH` | Flash-Next DFlash2 only: append numeric lane-round, batch-timing and request statistics as JSONL | unset |
-| `--qsa-select-budget 512\|1024\|2048` | qwen3.8-flash-next only: complete four-token QSA blocks each query attends to beyond its tail | `512` |
-| `--expert-prefill-activation a8\|a16` | qwen3.8-flash-next only: activations of the routed experts in prefill. `a8` quantizes each expert input row to E4M3 with an FP32 row scale on both cards (and sends the helper half the activation bytes); `a16` keeps BF16. A8 is faster with higher measured mean KL (see the Flash-Next plan). Dense prefill, decode, and verification stay A16. There is no per-request field. Other targets reject it | `a8` |
+| `--speculation-log PATH` | Qwen4-family identities with DFlash2 only: append numeric lane-round, batch-timing and request statistics as JSONL | unset |
+| `--qsa-select-budget 512\|1024\|2048` | Qwen4-family identities only: complete four-token QSA blocks each query attends to beyond its tail | `512` |
+| `--expert-prefill-activation a8\|a16` | Qwen4-family identities only: activations of the routed experts in prefill. `a8` quantizes each expert input row to E4M3 with an FP32 row scale (with the Flash-Next helper, on both cards, sending the helper half the activation bytes); `a16` keeps BF16. A8 is faster with higher measured mean KL (see the Flash-Next plan). Dense prefill, decode, and verification stay A16. There is no per-request field. Other targets reject it | `a8` |
 | `--no-thinking` | disable thinking by default | thinking on |
 | `--default-thinking-token-budget N\|off` | cap inherited by thinking requests that omit their reasoning budget | `off` |
 | `--preserve-thinking` | preserve closed-turn assistant reasoning by default | off |
@@ -1268,8 +1268,8 @@ DFlash; elsewhere the family renders without a sample and `/metrics.json` report
 A target whose routed experts live in a VRAM record cache over pinned host memory (mistral5-nano)
 exposes its residency; for every other target these families render without samples and
 `/metrics.json` `routed_experts` is `null`. `ninfer_routed_expert_lookups_total{traffic,outcome}`
-counts routed records per MoE call (one per record, however many of the call's tokens route to
-it), by `traffic` (`decode`: decode, verification and draft calls; `prefill`: prompt chunks and
+counts routed records resolved per MoE layer of a forward call (one per record, however many of
+the call's tokens route to it; a prefill step's sub-chunks share its resolution), by `traffic` (`decode`: decode, verification and draft calls; `prefill`: prompt chunks and
 scoring) and by where the call read the record: `vram` (its own VRAM slot), `copy_slot` (a copy in a
 lent KV extent), `promoted` (copied from the host pool into a VRAM or copy slot for the call) or
 `mapped` (read from pinned host memory in place). `ninfer_routed_expert_decode_evictions_total`

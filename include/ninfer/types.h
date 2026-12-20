@@ -289,13 +289,15 @@ struct EngineOptions {
     std::uint32_t mixed_forward            = 4096;
     std::uint32_t mixed_forward_rounds     = 12;
     std::uint32_t mixed_forward_min_tokens = 4096;
-    // Flash-Next retained-idle eviction to RAM, in seconds. Unset selects 30 with RAM enabled,
-    // otherwise 0. Explicit nonzero values require Flash-Next and the RAM tier; 0 disables it.
+    // Retained-idle eviction to RAM, in seconds, for the paged-Program identities
+    // (qwen3.8-flash-next, qwen4-35b-a3b and mistral5-nano). Unset selects 30 for them with RAM
+    // enabled, otherwise 0. Explicit nonzero values require such an identity and the RAM tier; 0
+    // disables it.
     std::optional<std::uint32_t> kv_idle_timeout;
-    // Flash-Next idle expiry stops once the KV extents the expert cache can hold cover its flex
-    // demand plus this headroom in tokens, rounded up to whole extents. Unset selects 200000; 0
-    // evicts only to cover the demand.
-    // An explicit value requires Flash-Next and an enabled idle timeout.
+    // Paged-Program idle expiry stops once the KV extents the expert cache can hold cover its flex
+    // demand (zero on qwen4-35b-a3b) plus this headroom in tokens, rounded up to whole extents.
+    // Unset selects 200000; 0 evicts only to cover the demand. An explicit value requires a
+    // paged-Program identity and an enabled idle timeout.
     std::optional<std::uint32_t> kv_idle_headroom;
     std::size_t kv_ram_capacity_bytes = 0;
     // Retained system prefixes share the RAM budget; zero disables capture.
@@ -324,31 +326,32 @@ struct EngineOptions {
     SpeculativeOptions speculative;
     bool enable_vision  = false;
     bool use_cuda_graph = true;
-    // qwen3.8-flash-next only, and required by it: the 8-bit n-gram (PLE) table file. Other
-    // targets reject a non-empty path.
+    // Qwen4-family identities (qwen3.8-flash-next and qwen4-35b-a3b) only, and required by them:
+    // the target's 8-bit n-gram (PLE) table file. Other targets reject a non-empty path.
     std::filesystem::path ngram_table_path;
-    // qwen3.8-flash-next only: bytes of host RAM (records plus index) for a scale-ranked subset of
-    // the n-gram table's rows, loaded at startup; 0 keeps every row on the SSD. Other targets
-    // reject a nonzero value.
+    // Qwen4-family identities only: bytes of host RAM (records plus index) for a scale-ranked
+    // subset of the n-gram table's rows, loaded at startup; 0 keeps every row on the SSD. Other
+    // targets reject a nonzero value.
     std::uint64_t ngram_ram_capacity_bytes = 0;
     // mistral5-nano only: pinned host RAM for the routed-expert records its VRAM slots do not hold;
     // nullopt pins every one of them, a smaller pool leaves the rest to be read from the artifact
     // on demand. Other targets reject a value.
     std::optional<std::uint64_t> expert_ram_capacity_bytes;
-    // Flash-Next only: stem for a private timestamped per-start directory of cumulative
-    // routes-<sequence>-<unix seconds>.json snapshots. The stem itself is untouched. A snapshot
-    // is added at startup, at settled five-minute boundaries and at clean shutdown.
+    // Qwen4-family identities only: stem for a private timestamped per-start directory of
+    // cumulative routes-<sequence>-<unix seconds>.json snapshots. The stem itself is untouched. A
+    // snapshot is added at startup, at settled five-minute boundaries and at clean shutdown.
     std::filesystem::path expert_route_profile_path;
-    // Flash-Next DFlash2 only. Numeric lane-round and request statistics, appended as JSONL.
+    // Qwen4-family identities with DFlash2 only: numeric lane-round and request statistics,
+    // appended as JSONL.
     std::filesystem::path speculation_log_path;
     // Flash-Next only: optional startup-selected gfx1201 expert-compute helper. A full PCI
     // domain:bus:device.function; unset leaves ordinary CUDA-only execution unchanged.
     std::optional<std::string> expert_helper_pci;
     // Flash-Next with expert_helper_pci only: static or adaptive expert residency.
     ExpertResidencyOptions expert_residency;
-    // qwen3.8-flash-next only; unset selects 512 blocks. Other targets reject a value.
+    // Qwen4-family identities only; unset selects 512 blocks. Other targets reject a value.
     std::optional<QsaSelectBudget> qsa_select_budget;
-    // qwen3.8-flash-next only; unset uses the Program default. Other targets reject a value.
+    // Qwen4-family identities only; unset uses the Program default. Other targets reject a value.
     std::optional<ExpertPrefillActivation> expert_prefill_activation;
     // Diagnostic baseline: disable repetition exclusions and internal regeneration,
     // without disabling tool grammar or changing the requested sampling law.
@@ -1085,7 +1088,9 @@ kv_disk_drop_reason_name(KvDiskDropReason reason) noexcept {
 }
 
 // Routed-expert record lookups of one traffic class since startup, by where each record was read.
-// A lookup is one routed record in one MoE call, however many of the call's tokens route to it.
+// A lookup is one routed record resolved for one MoE layer of a forward call, however many of its
+// tokens route to it: a decode, verification or draft call resolves each layer once, and so does a
+// prefill step, whose sub-chunks all read the records it resolved.
 struct RoutedExpertLookups {
     std::uint64_t vram_hits    = 0; // the record's own VRAM slot
     std::uint64_t copy_hits    = 0; // a copy of a host record in a slot of a lent KV extent
@@ -1101,7 +1106,8 @@ struct RoutedExpertStats {
     RoutedExpertLookups prefill; // prompt chunks and scoring
     // Decode promotions that moved a VRAM slot's record back to the host pool.
     std::uint64_t decode_evictions = 0;
-    // Records read from the artifact into the host pool, and the wall time of those reads.
+    // Records read from the artifact into the host pool on demand, because neither tier held them,
+    // and the wall time of those reads; the startup placement's reads are not counted.
     std::uint64_t file_reads   = 0;
     double file_read_seconds   = 0;
     std::uint64_t record_bytes = 0;
@@ -1237,8 +1243,8 @@ struct LoadSummary {
     std::string weights_id;
     // Whether the loaded target captures CUDA Graphs (qwen3.8-27b follows
     // EngineOptions::use_cuda_graph, the Qwen4-family targets always do and mistral5-nano never
-    // does), and whether EngineOptions::keep_frac and xattn_tau apply to it (qwen3.8-27b only;
-    // every other target rejects them).
+    // does), and whether EngineOptions::keep_frac and xattn_tau apply to it (qwen3.8-27b with
+    // NVFP4 KV and without Sage attention; every other target rejects them).
     bool cuda_graphs                   = false;
     bool sparse_attention              = false;
     double load_seconds                = 0.0;

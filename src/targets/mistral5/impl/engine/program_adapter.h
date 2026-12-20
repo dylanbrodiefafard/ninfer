@@ -107,7 +107,8 @@ inline void log_program_request(Program& /*program*/, std::uint64_t /*request*/,
                                 std::optional<FinishReason> /*reason*/) noexcept {}
 
 // The residency's lookups by traffic class, its file reads and its current slots.
-[[nodiscard]] inline std::optional<RoutedExpertStats> routed_expert_stats(const Program& program) {
+[[nodiscard]] inline std::optional<RoutedExpertStats>
+routed_expert_stats(const Program& program) noexcept {
     const ExpertResidency& experts    = program.experts();
     const ExpertResidencyStats& stats = experts.stats();
     const auto lookups                = [](const ExpertLookupStats& in) {

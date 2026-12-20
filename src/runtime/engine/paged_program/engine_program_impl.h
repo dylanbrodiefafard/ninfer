@@ -1820,7 +1820,7 @@ std::optional<std::uint32_t> EngineProgram::expire_idle_lane() {
 
 #include "runtime/engine/paged_program/kv_tiers_impl.h"
 
-std::optional<RoutedExpertStats> EngineProgram::routed_expert_snapshot() const {
+std::optional<RoutedExpertStats> EngineProgram::routed_expert_snapshot() const noexcept {
     return routed_expert_stats(impl_->program);
 }
 

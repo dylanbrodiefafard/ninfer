@@ -248,7 +248,7 @@ inline void log_program_request(Program& program, std::uint64_t request,
 
 // The Qwen4-family expert cache reports no per-lookup statistics.
 [[nodiscard]] inline std::optional<RoutedExpertStats>
-routed_expert_stats(const Program& /*program*/) {
+routed_expert_stats(const Program& /*program*/) noexcept {
     return std::nullopt;
 }
 

@@ -148,6 +148,10 @@ public:
 
     Program(const LoadedModel& model, const ProgramOptions& options, DeviceContext& device);
 
+    // experts_ is destroyed before forward_, so the Forward's queued work, which reads the
+    // residency's records, is drained before any member is.
+    ~Program() { forward_.drain(); }
+
     Program(const Program&)            = delete;
     Program& operator=(const Program&) = delete;
 

@@ -321,9 +321,12 @@ public:
             ScoreResult result = instance_.program->score(
                 std::move(prompt), std::move(plan), instance_.request_memory.region(), options);
             instance_.request_memory.deactivate();
+            // Scoring runs prefill chunks, which advance the routed-expert residency's counters.
+            publish_runtime_stats();
             return result;
         } catch (...) {
             instance_.request_memory.deactivate();
+            publish_runtime_stats();
             throw;
         }
     }
@@ -382,6 +385,15 @@ private:
                                              std::memory_order_relaxed);
         published_widest_decode_round_tokens_.store(cumulative_stats_.widest_decode_round_tokens,
                                                     std::memory_order_relaxed);
+        // The routed-expert counters advance with every round, like the token counters above, so
+        // they are republished here too; an observer holding stats_mutex_ defers them one round
+        // rather than blocking the worker.
+        if constexpr (requires { instance_.program->routed_expert_snapshot(); }) {
+            const std::unique_lock lock(stats_mutex_, std::try_to_lock);
+            if (lock.owns_lock()) {
+                published_stats_.routed_experts = instance_.program->routed_expert_snapshot();
+            }
+        }
     }
 
     static void assign_kv_ram_stats(RuntimeStats& out, const auto& ram) noexcept {

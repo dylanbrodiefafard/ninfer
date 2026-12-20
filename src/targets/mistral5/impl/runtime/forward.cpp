@@ -171,6 +171,12 @@ Forward::Forward(const ModelView& model, State& state, std::int32_t max_chunk_to
     CUDA_CHECK(cudaEventRecord(uploaded_.get(), stream_));
 }
 
+void Forward::drain() noexcept {
+    static_cast<void>(cudaStreamSynchronize(stream_));
+    static_cast<void>(cudaStreamSynchronize(side_stream_.get()));
+    if (mask_stream_) { static_cast<void>(cudaStreamSynchronize(mask_stream_->get())); }
+}
+
 Forward::Activations Forward::columns(std::int32_t first, std::int32_t count) const {
     Activations a;
     // Each activation's token column is its last dimension.

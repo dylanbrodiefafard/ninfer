@@ -335,7 +335,7 @@ public:
 
     [[nodiscard]] qwen3_6::detail::KvGpuSnapshot kv_gpu_snapshot() const noexcept;
     // The routed-expert residency's statistics; empty for a target without a record residency.
-    [[nodiscard]] std::optional<RoutedExpertStats> routed_expert_snapshot() const;
+    [[nodiscard]] std::optional<RoutedExpertStats> routed_expert_snapshot() const noexcept;
 
     [[nodiscard]] bool kv_ram_copies_ready() const;
     [[nodiscard]] bool kv_disk_copies_ready() const;

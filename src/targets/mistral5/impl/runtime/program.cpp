@@ -639,6 +639,9 @@ std::vector<float> Program::score(std::span<const std::int32_t> tokens) {
         close_lane(*lane);
         return scores;
     } catch (...) {
+        // A failed score leaves the Engine usable, so the call's queued work, which reads the
+        // lane's pages and the Forward's buffers, finishes before the lane's pages are released.
+        forward_.drain();
         close_lane(*lane);
         throw;
     }

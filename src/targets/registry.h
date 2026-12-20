@@ -123,6 +123,9 @@ struct ConstructedTarget {
     ModelSamplingDefaults sampling_defaults;
 };
 
+// The construct_<identity> entry points below are called only by construct_target, after it has
+// matched the identity's model_id and validated the options every target shares.
+//
 // Builds qwen3.8-flash-next from its opened artifact (the identity's model_id already matched).
 // Defined with that leaf (qwen3_8_flash_next/impl/registry_entry.cpp), the only translation unit
 // that compiles its LoadedModel.

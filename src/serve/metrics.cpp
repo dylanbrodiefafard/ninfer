@@ -717,10 +717,10 @@ void write_routed_experts(TextWriter& w, const std::optional<ninfer::RoutedExper
              "Decode promotions that moved a VRAM record to the host pool.", "counter");
     if (experts) { w.sample("", experts->decode_evictions); }
     w.family("ninfer_routed_expert_file_reads_total",
-             "Routed-expert records read from the artifact.", "counter");
+             "Routed-expert records read from the artifact on demand.", "counter");
     if (experts) { w.sample("", experts->file_reads); }
     w.family("ninfer_routed_expert_file_read_seconds_total",
-             "Wall seconds reading routed-expert records from the artifact.", "counter");
+             "Wall seconds reading routed-expert records from the artifact on demand.", "counter");
     if (experts) { w.sample("", experts->file_read_seconds); }
     w.family("ninfer_routed_expert_record_bytes", "Bytes of one routed-expert record.", "gauge");
     if (experts) { w.sample("", experts->record_bytes); }
