@@ -486,7 +486,9 @@ def main():
         if not args.payload_source_receipt:
             yield Source(SOURCE)
             return
-        with tempfile.TemporaryDirectory(dir=args.work) as snapshot:
+        # A step 2 dry run checks the copy before its step directory exists.
+        parent = args.work if args.work.is_dir() else args.work.parent
+        with tempfile.TemporaryDirectory(dir=parent) as snapshot:
             reader = VerifiedSource(args.payload_source_receipt, SOURCE, Path(snapshot) / "source")
             yield reader
             reader.close()
