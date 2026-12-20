@@ -610,8 +610,8 @@ void ExpertHelperExecution::launch_prefill(const ExpertPrefillShape& shape, std:
     auto& exported   = impl_->exported[slot];
     auto& computed   = impl_->computed[slot];
     if (reuse) { exported.wait(impl_->stream); }
-    // Query after enqueueing the reuse wait and before re-recording the slot event. A pending
-    // event proves the earlier export was still outstanding when the wait was submitted.
+    // Sample the predecessor's trailing event before re-recording it. This does not distinguish
+    // the payload DMA from the subsequent header publication and event marker.
     const bool prior_export_pending = trace != nullptr && reuse && !exported.ready();
     expert_mailbox_hip_prefill_import(impl_->prefill, shape, impl_->prefill_x.data(),
                                       impl_->prefill_scales.data(), impl_->prefill_ids.data(),

@@ -165,7 +165,7 @@ void print_dma_packet(const eo::PrefillDmaTrace& packet, std::string_view span,
     const auto& shape = packet.shape;
     std::cout << "dma profile=decomp span=" << span << " role=" << role << " pci=" << pci
               << " round=" << packet.round << " layer=" << shape.layer
-              << " request=" << shape.request
+              << " request=" << shape.request << " columns=" << shape.tokens
               << " ticket=" << ninfer::expert_prefill_ticket(packet.round, shape.request)
               << " slot=" << packet.slot << " wait_export=" << packet.waits_for_export.value_or(0)
               << " prior_export_pending=" << packet.prior_export_pending
@@ -185,10 +185,10 @@ void require_dma_trace(const DmaTrace& trace, const ds::ExpertRecordFiles& recor
         const auto check_round = [&](std::string_view span, std::uint32_t first,
                                      std::uint32_t end) {
             require(offset < packets.size(), "missing DMA round: " + std::string(span));
-            const auto start     = offset;
-            const auto round     = packets[start].round;
-            bool mixed_work      = false;
-            bool in_flight_reuse = false;
+            const auto start    = offset;
+            const auto round    = packets[start].round;
+            bool mixed_work     = false;
+            bool saw_reuse_wait = false;
             for (; offset < packets.size() && packets[offset].round == round; ++offset) {
                 const auto& packet = packets[offset];
                 const auto& shape  = packet.shape;
@@ -205,7 +205,7 @@ void require_dma_trace(const DmaTrace& trace, const ds::ExpertRecordFiles& recor
                                 packet.waits_for_export ==
                                     ninfer::expert_prefill_ticket(round, predecessor.shape.request),
                             "DMA slot reuse did not wait for the previous export");
-                    in_flight_reuse |= packet.prior_export_pending;
+                    saw_reuse_wait = true;
                 } else {
                     require(!packet.waits_for_export && !packet.prior_export_pending,
                             "first ring lap waited on a stale ticket");
@@ -232,9 +232,8 @@ void require_dma_trace(const DmaTrace& trace, const ds::ExpertRecordFiles& recor
                 print_dma_packet(packet, span, role == 0 ? "hot" : "cold",
                                  role == 0 ? inputs.pci : inputs.cold_pci, receipt.str());
             }
-            require(in_flight_reuse, std::string(role == 0 ? "Hot" : "Cold") + " " +
-                                         std::string(span) +
-                                         " did not reuse a slot with an outstanding DMA export");
+            require(saw_reuse_wait, std::string(role == 0 ? "Hot" : "Cold") + " " +
+                                        std::string(span) + " did not exercise a slot reuse wait");
             require(mixed_work, std::string(role == 0 ? "Hot" : "Cold") + " " + std::string(span) +
                                     " did not execute a mixed packet with multiple codec pairs");
         };
@@ -347,7 +346,8 @@ void engine_fault(const Inputs& inputs, EngineFault fault) {
             static_cast<void>(
                 submit(executor, instance, 600, 31).wait(nullptr, ninfer::CancellationView{}));
             require_dma_trace(dma, records, inputs, replay);
-            std::cout << "marked prefill: both role rings drained\n";
+            std::cout << "marked prefill: both role rings drained; DMA overlap requires "
+                         "correlated copy timestamps\n";
         }
         if (fault != EngineFault::None) {
             const auto started = std::chrono::steady_clock::now();

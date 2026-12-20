@@ -64,7 +64,8 @@ relax thresholds. Do not declare GO until all required cells pass.
   `--logit-output` dumps **decode/verify only**, not prefill, and repeating its default numerical
   sweep per timing visit does not realize this budget. Verify the served GDB planner ABI and
   symbol on both ELFs, pre-stage the served panels, and seal paths, selected bytes and executable
-  identities offline. Missing fixture/plumbing is pending, not permission to omit its observation.
+  identities offline. Prepare the ROCprofiler-SDK timeline capture and ticket correlation for D
+  before booking. Missing fixture/plumbing is pending, not permission to omit its observation.
 
 ## A. Backend correctness
 
@@ -149,14 +150,29 @@ on the same executor. Wrap each process in the booking limit (for example
 profile, PCI role, span, round, real ticket/entry and HIP compute-to-export event and prior export
 wait edges. The CUDA acquire snapshots the Work headers and routed IDs into a preallocated ring;
 the normal round join precedes reading it. For each settled Work ticket the trace reports distinct
-layer-local IDs with their gate/up and down codecs. On each role in each span, require a reuse wait
-whose predecessor export event was still pending immediately after the wait was enqueued
-(`prior_export_pending=1`), not just a ring wrap. Each role in each span must also have a
-mixed-schedule Work packet that routed at least two distinct codec pairs; the schedule bit or an
-empty Work packet does not count. This uses the same two sessions, not warmup or decode, and the
-snapshots are diagnostic only, not timing evidence. Add a short HIP kernel/API trace only if
-physical attribution is unresolved. On the fault arm, the selected layer must reach an acquired Hot Work response
-covering multiple routed codec pairs **before** Cold submit fails. Require the causal HipError,
+layer-local IDs with their gate/up and down codecs. Each role in each span must have a reuse wait
+on its predecessor ticket and a mixed-schedule Work packet that routed at least two distinct
+codec pairs; the schedule bit or an empty Work packet does not count. The fixture's PASS checks
+these dependencies and the Work packets, not physical DMA overlap.
+
+HIP's trailing export event covers the response DMA, header publication and event marker.
+Neither its pending bit nor a stream marker provides the copy engine's start and completion
+cheaply in the fixture. Require a ROCprofiler-SDK timeline (HIP API, memory-copy activity and
+kernel dispatch) for the tagged successful spans of these same runs. For each physical role
+and span, correlate a predecessor ticket's response-stream device-to-host payload copy with
+its actual copy activity record by API correlation ID. Bind the activity and the next wait and
+writer to the logged PCI role, round, ticket, ring entry and stream order; cross-check copy
+bytes against the ticket's column count and result geometry. Use a common profiler timebase
+for the copy, the compute-stream reuse `hipStreamWaitEvent` call and the first result-slot
+writer of the reusing ticket. Retain the IDs and raw timestamps. Require at least one pair per
+role and span for which `copy_start < reuse_wait_return < copy_end <= writer_start`. This proves
+that reuse was submitted during the copy and that the first write starts only after the copy:
+starting the write before completion would race the DMA reader on the same slot. A publication
+kernel, pending event, ambiguous match, or missing copy timestamp cannot pass this gate. If the
+profiler cannot establish the ordering, leave D unqualified.
+
+On the fault arm, the selected layer must reach an acquired Hot Work response covering multiple
+routed codec pairs **before** Cold submit fails. Require the causal HipError,
 both mailboxes poisoned, refusal of further work, the internal <15 s delivery check and the
 outer process limit with explicit teardown/PASS. Do not treat fault delivery as teardown.
 
