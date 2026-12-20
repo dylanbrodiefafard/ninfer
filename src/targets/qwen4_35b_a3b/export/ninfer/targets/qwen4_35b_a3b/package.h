@@ -29,9 +29,11 @@ namespace targets::qwen4_35b_a3b {
 
 struct Package {
     static constexpr bool supports_context_checkpoints = false;
-    static constexpr std::string_view model_id         = "qwen4-35b-a3b";
-    static constexpr std::string_view weights_id       = "nvfp4-fp8";
-    static constexpr std::string_view target_key       = "qwen4_35b_a3b";
+    // Decode runs through CUDA Graphs; validate_options rejects eager decode.
+    static constexpr bool captures_cuda_graphs   = true;
+    static constexpr std::string_view model_id   = "qwen4-35b-a3b";
+    static constexpr std::string_view weights_id = "nvfp4-fp8";
+    static constexpr std::string_view target_key = "qwen4_35b_a3b";
 
     using LoadedModel     = qwen4_35b_a3b::LoadedModel;
     using Frontend        = qwen3_6::Frontend;

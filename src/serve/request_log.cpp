@@ -609,6 +609,22 @@ std::string format_throughput(const ThroughputReport& report) {
                 << report.scheduler.kv_disk_spill_elapsed_seconds << 's';
         }
     }
+    if (report.routed_experts) {
+        const ninfer::RoutedExpertLookups& decode = report.routed_experts->decode;
+        const std::uint64_t lookups =
+            decode.vram_hits + decode.copy_hits + decode.promotions + decode.mapped_reads;
+        out << " experts decode_hit=";
+        if (lookups == 0) {
+            out << "n/a";
+        } else {
+            out << std::fixed << std::setprecision(1)
+                << 100.0 * static_cast<double>(decode.vram_hits + decode.copy_hits) /
+                       static_cast<double>(lookups)
+                << '%';
+        }
+        out << " promoted=" << decode.promotions << " mapped=" << decode.mapped_reads
+            << " file_reads=" << report.routed_experts->file_reads;
+    }
     if (report.scheduler.gpu_kv_main_capacity_pages != 0 ||
         report.scheduler.gpu_kv_spec_capacity_pages != 0) {
         out << " gpu-kv=" << report.scheduler.gpu_kv_main_entitled_pages << "/"
@@ -946,9 +962,24 @@ std::string format_throughput_json(const std::string& server_instance_id,
                                      {"kv_disk_save", report.kv_disk_save_seconds},
                                      {"kv_disk_load", report.kv_disk_load_seconds},
                                      {"kv_disk_h2d", report.kv_disk_h2d_seconds}};
-    record["decode_batch"]    = Json{{"rounds", report.decode_rounds},
-                                     {"row_rounds", report.decode_row_rounds},
-                                     {"average_size", std::move(average_batch)}};
+    if (report.routed_experts) {
+        const ninfer::RoutedExpertStats& experts = *report.routed_experts;
+        const auto lookups                       = [](const ninfer::RoutedExpertLookups& in) {
+            return Json{{"vram", in.vram_hits},
+                        {"copy_slot", in.copy_hits},
+                        {"promoted", in.promotions},
+                        {"mapped", in.mapped_reads}};
+        };
+        record["routed_experts"] = Json{{"decode_lookups", lookups(experts.decode)},
+                                        {"prefill_lookups", lookups(experts.prefill)},
+                                        {"decode_evictions", experts.decode_evictions},
+                                        {"file_reads", experts.file_reads},
+                                        {"file_read_seconds", experts.file_read_seconds},
+                                        {"copy_slots", experts.copy_slots}};
+    }
+    record["decode_batch"] = Json{{"rounds", report.decode_rounds},
+                                  {"row_rounds", report.decode_row_rounds},
+                                  {"average_size", std::move(average_batch)}};
     return record.dump();
 }
 

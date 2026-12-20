@@ -16,6 +16,7 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -105,6 +106,28 @@ std::string sse_error_event(const ApiError& error) {
     return "data: " + make_error_body(error) + "\n\n";
 }
 
+// The interval's counter deltas with the current slot counts.
+std::optional<ninfer::RoutedExpertStats>
+routed_expert_interval(const std::optional<ninfer::RoutedExpertStats>& previous,
+                       const std::optional<ninfer::RoutedExpertStats>& current) {
+    if (!current) { return std::nullopt; }
+    ninfer::RoutedExpertStats interval = *current;
+    if (!previous) { return interval; }
+    const auto subtract = [](ninfer::RoutedExpertLookups& out,
+                             const ninfer::RoutedExpertLookups& before) {
+        out.vram_hits -= before.vram_hits;
+        out.copy_hits -= before.copy_hits;
+        out.promotions -= before.promotions;
+        out.mapped_reads -= before.mapped_reads;
+    };
+    subtract(interval.decode, previous->decode);
+    subtract(interval.prefill, previous->prefill);
+    interval.decode_evictions -= previous->decode_evictions;
+    interval.file_reads -= previous->file_reads;
+    interval.file_read_seconds -= previous->file_read_seconds;
+    return interval;
+}
+
 ThroughputReport make_throughput_report(const ninfer::RuntimeStats& previous,
                                         const ninfer::RuntimeStats& current,
                                         double interval_seconds) {
@@ -122,6 +145,7 @@ ThroughputReport make_throughput_report(const ninfer::RuntimeStats& previous,
         .kv_disk_save_seconds = current.kv_disk_save_seconds - previous.kv_disk_save_seconds,
         .kv_disk_load_seconds = current.kv_disk_load_seconds - previous.kv_disk_load_seconds,
         .kv_disk_h2d_seconds  = current.kv_disk_h2d_seconds - previous.kv_disk_h2d_seconds,
+        .routed_experts = routed_expert_interval(previous.routed_experts, current.routed_experts),
     };
 }
 

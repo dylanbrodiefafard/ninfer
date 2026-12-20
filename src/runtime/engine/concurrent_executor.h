@@ -479,6 +479,10 @@ private:
         snapshot.gpu_kv_spec_entitled_pages = gpu.spec.entitled_pages;
         snapshot.gpu_kv_spec_mapped_pages   = gpu.spec.mapped_pages;
         snapshot.gpu_kv_spec_free_pages     = gpu.spec.free_pages;
+        // Only a paged-Program target has a routed-expert residency to report.
+        if constexpr (requires { instance_.program->routed_expert_snapshot(); }) {
+            snapshot.routed_experts = instance_.program->routed_expert_snapshot();
+        }
         std::lock_guard lock(stats_mutex_);
         if (disk) { note_kv_disk_snapshot_locked(*disk); }
         copy_kv_disk_stats(snapshot, latest_disk_stats_);

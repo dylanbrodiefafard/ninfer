@@ -247,7 +247,7 @@ std::string usage_text(const char* argv0) {
            "artifact). Reasoning effort is low, high (default) or max and cannot be disabled.\n"
            "It drafts with --spec mtp --draft-tokens K (K in 0..3, 0 selects 3), fixed or with\n"
            "--adaptive-draft, and rejects DFlash, context checkpoints, --vision, --sage,\n"
-           "--keep-frac and --xattn-tau, tools and output constraints.\n";
+           "--keep-frac, --xattn-tau and --grammar.\n";
 }
 
 Options parse_options(int argc, char** argv) {

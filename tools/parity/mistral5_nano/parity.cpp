@@ -140,14 +140,20 @@ double seconds_since(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now() - start).count();
 }
 
+void report_lookups(const char* traffic, const nano::ExpertLookupStats& lookups) {
+    std::printf("experts %s: %llu VRAM hits, %llu copy-slot hits, %llu promoted, %llu mapped\n",
+                traffic, static_cast<unsigned long long>(lookups.vram_hits),
+                static_cast<unsigned long long>(lookups.copy_hits),
+                static_cast<unsigned long long>(lookups.promotions),
+                static_cast<unsigned long long>(lookups.mapped_reads));
+}
+
 void report_reads(const nano::ExpertResidency& experts) {
     const nano::ExpertResidencyStats& s = experts.stats();
-    std::printf("experts: %llu VRAM hits (%llu from copy slots), %llu promoted, %llu mapped, "
-                "%llu file reads (%.2f s)\n",
-                static_cast<unsigned long long>(s.vram_hits),
-                static_cast<unsigned long long>(s.copy_hits),
-                static_cast<unsigned long long>(s.promotions),
-                static_cast<unsigned long long>(s.mapped_reads),
+    report_lookups("prefill", s.prefill);
+    report_lookups("decode", s.decode);
+    std::printf("experts: %llu decode evictions, %llu file reads (%.2f s)\n",
+                static_cast<unsigned long long>(s.decode_evictions),
                 static_cast<unsigned long long>(s.file_reads), s.file_seconds);
 }
 

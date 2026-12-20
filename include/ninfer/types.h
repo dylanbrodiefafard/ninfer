@@ -1084,6 +1084,36 @@ kv_disk_drop_reason_name(KvDiskDropReason reason) noexcept {
     return "unknown";
 }
 
+// Routed-expert record lookups of one traffic class since startup, by where each record was read.
+// A lookup is one routed record in one MoE call, however many of the call's tokens route to it.
+struct RoutedExpertLookups {
+    std::uint64_t vram_hits    = 0; // the record's own VRAM slot
+    std::uint64_t copy_hits    = 0; // a copy of a host record in a slot of a lent KV extent
+    std::uint64_t promotions   = 0; // a host record copied into a VRAM or copy slot for the call
+    std::uint64_t mapped_reads = 0; // a host record read in place through its mapped address
+};
+
+// The routed-expert residency of a target whose expert records live in a VRAM cache over pinned
+// host memory and the artifact (mistral5-nano). Counters are cumulative since startup; slot counts
+// are current.
+struct RoutedExpertStats {
+    RoutedExpertLookups decode;  // decode, verification and draft calls
+    RoutedExpertLookups prefill; // prompt chunks and scoring
+    // Decode promotions that moved a VRAM slot's record back to the host pool.
+    std::uint64_t decode_evictions = 0;
+    // Records read from the artifact into the host pool, and the wall time of those reads.
+    std::uint64_t file_reads   = 0;
+    double file_read_seconds   = 0;
+    std::uint64_t record_bytes = 0;
+    std::uint32_t records      = 0;
+    // VRAM slots including the spare slots promotions and prefill staging write, the pinned host
+    // slots, and the copy slots of KV extents the pool currently lends.
+    std::uint32_t vram_slots  = 0;
+    std::uint32_t spare_slots = 0;
+    std::uint32_t host_slots  = 0;
+    std::uint32_t copy_slots  = 0;
+};
+
 struct RuntimeStats {
     // Actual prompt tokens evaluated by prefill; resident prefix hits are excluded.
     std::uint64_t computed_prefill_tokens = 0;
@@ -1157,6 +1187,8 @@ struct RuntimeStats {
     double kv_disk_h2d_seconds = 0;
     // RAM or disk restore failed and the request was requeued for cold prefill.
     std::uint64_t kv_cache_fallbacks = 0;
+    // Present only for a target with a routed-expert record residency (RoutedExpertStats).
+    std::optional<RoutedExpertStats> routed_experts;
 };
 
 enum class ScoreSchedule : std::uint8_t {
@@ -1203,6 +1235,12 @@ struct LoadSummary {
     std::string target;
     std::string model_id;
     std::string weights_id;
+    // Whether the loaded target captures CUDA Graphs (qwen3.8-27b follows
+    // EngineOptions::use_cuda_graph, the Qwen4-family targets always do and mistral5-nano never
+    // does), and whether EngineOptions::keep_frac and xattn_tau apply to it (qwen3.8-27b only;
+    // every other target rejects them).
+    bool cuda_graphs                   = false;
+    bool sparse_attention              = false;
     double load_seconds                = 0.0;
     double upload_seconds              = 0.0;
     std::uint64_t artifact_bytes_read  = 0;

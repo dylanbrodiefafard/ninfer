@@ -105,9 +105,12 @@ ConstructedTarget construct_paged_program_target(const EngineOptions& options,
     resolved.available_after_startup_bytes     = current_free_device_bytes();
 
     LoadSummary summary;
-    summary.target               = std::string(Package::target_key);
-    summary.model_id             = identity.model_id;
-    summary.weights_id           = identity.weights_id;
+    summary.target      = std::string(Package::target_key);
+    summary.model_id    = identity.model_id;
+    summary.weights_id  = identity.weights_id;
+    summary.cuda_graphs = Package::captures_cuda_graphs;
+    // Every paged-Program target rejects sparse and Sage attention.
+    summary.sparse_attention     = false;
     summary.load_seconds         = std::chrono::duration<double>(Clock::now() - load_start).count();
     summary.upload_seconds       = stats.upload_seconds;
     summary.artifact_bytes_read  = stats.file_bytes;

@@ -17,7 +17,7 @@
 
 namespace ninfer::serve {
 
-inline constexpr int kRequestLogSchemaVersion        = 23;
+inline constexpr int kRequestLogSchemaVersion        = 24;
 inline constexpr const char* kRequestLogArtifactType = "ninfer_serve_request_log";
 
 [[nodiscard]] inline const char* finish_reason_name(ninfer::FinishReason reason) {
@@ -172,6 +172,9 @@ struct ThroughputReport {
     double kv_disk_save_seconds        = 0;
     double kv_disk_load_seconds        = 0;
     double kv_disk_h2d_seconds         = 0;
+    // The routed-expert residency's interval counter deltas and its slots at the interval's end;
+    // empty for a target without a residency.
+    std::optional<ninfer::RoutedExpertStats> routed_experts;
 };
 
 RequestLogContext make_request_log_context(std::uint64_t id, std::string protocol,

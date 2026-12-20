@@ -123,8 +123,8 @@ private:
  * owns the target Program and the per-lane request bookkeeping the Program does not hold: the
  * unappended prompt, the sampled-but-unresolved token, the output-session binding that supplies
  * token masks and cycle-exclusion policy, and per-request timings. Calls come from the executor's
- * worker thread, except memory_summary, kv_gpu_snapshot and the snapshot queries, which take no
- * lane state; the executor serializes them with execution.
+ * worker thread, except memory_summary, kv_gpu_snapshot, routed_expert_snapshot and the snapshot
+ * queries, which take no lane state; the executor serializes them with execution.
  */
 class EngineProgram {
 public:
@@ -334,6 +334,8 @@ public:
     [[nodiscard]] qwen3_6::detail::KvDiskCopySeconds harvest_kv_disk_copy_seconds();
 
     [[nodiscard]] qwen3_6::detail::KvGpuSnapshot kv_gpu_snapshot() const noexcept;
+    // The routed-expert residency's statistics; empty for a target without a record residency.
+    [[nodiscard]] std::optional<RoutedExpertStats> routed_expert_snapshot() const;
 
     [[nodiscard]] bool kv_ram_copies_ready() const;
     [[nodiscard]] bool kv_disk_copies_ready() const;

@@ -24,7 +24,9 @@
 //               continuation_bytes(EngineOptions) (the continuation image size before the State
 //               exists), log_program_startup,
 //               complete_disk_fingerprint (target-owned disk-tier identity),
-//               complete_memory_summary (target-owned memory report fields), and
+//               complete_memory_summary (target-owned memory report fields),
+//               routed_expert_stats(Program) (the routed-expert residency's statistics, or none
+//               for a target without one), and
 //               program_speculation_logging(Program) and log_program_request (whether the Program
 //               writes a speculation log, and the request-completion record it writes there).
 //
@@ -1817,6 +1819,10 @@ std::optional<std::uint32_t> EngineProgram::expire_idle_lane() {
 }
 
 #include "runtime/engine/paged_program/kv_tiers_impl.h"
+
+std::optional<RoutedExpertStats> EngineProgram::routed_expert_snapshot() const {
+    return routed_expert_stats(impl_->program);
+}
 
 qwen3_6::detail::KvGpuSnapshot EngineProgram::kv_gpu_snapshot() const noexcept {
     const std::int64_t capacity = impl_->program.kv_capacity_tokens();

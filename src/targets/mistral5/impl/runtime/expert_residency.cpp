@@ -104,6 +104,7 @@ ExpertResidency::ExpertResidency(const ExpertRecordFile& file, std::int32_t vram
       vram_freed_by_(static_cast<std::size_t>(vram_slots), 0),
       copy_address_(copy_slots.begin(), copy_slots.end()), copy_owner_(copy_slots.size(), -1),
       copy_held_(copy_slots.size(), true),
+      held_copy_slots_(static_cast<std::int32_t>(copy_slots.size())),
       vram_order_(vram_slots + static_cast<std::int32_t>(copy_slots.size())),
       host_order_(host_slots), operands_(2 * sizeof(std::int64_t) * kExperts),
       staging_(2 * sizeof(std::int64_t) * kExperts),
@@ -272,6 +273,7 @@ void ExpertResidency::borrow_copy_slots(std::int32_t first, std::int32_t count,
         drop_copy(copy);
         copy_held_[static_cast<std::size_t>(copy)] = false;
     }
+    held_copy_slots_ -= count;
     std::erase_if(free_copy_slots_,
                   [&](std::int32_t copy) { return copy >= first && copy < first + count; });
     // promoted_ marks the latest promotion batch, and the promotion stream runs in order.
@@ -290,6 +292,7 @@ void ExpertResidency::return_copy_slots(std::int32_t first, std::int32_t count) 
         copy_held_[static_cast<std::size_t>(copy)] = true;
         free_copy_slot(copy);
     }
+    held_copy_slots_ += count;
 }
 
 template <class Routed>
@@ -415,8 +418,9 @@ PreparedExperts ExpertResidency::prepare(std::int32_t layer,
         routed[expert]    = true;
         if (stage_prefill) { ++route_counts[expert]; }
     }
-    auto* const table = static_cast<std::int64_t*>(staging_.data());
-    auto* const slots = table + kExperts;
+    auto* const table          = static_cast<std::int64_t*>(staging_.data());
+    auto* const slots          = table + kExperts;
+    ExpertLookupStats& lookups = decode_width ? stats_.decode : stats_.prefill;
 
     // A promotion copies host slot host_slot into recency-order entry `entry`; for a decode
     // promotion into a spare VRAM slot, `victim` names the VRAM slot whose record then moves into
@@ -463,8 +467,7 @@ PreparedExperts ExpertResidency::prepare(std::int32_t layer,
             table[e] =
                 static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(entry_address(entry)));
             if (decode_width) { vram_order_.touch(entry); }
-            ++stats_.vram_hits;
-            if (where.tier == Tier::Host) { ++stats_.copy_hits; }
+            ++(where.tier == Tier::Host ? lookups.copy_hits : lookups.vram_hits);
             continue;
         }
         table[e] =
@@ -482,7 +485,7 @@ PreparedExperts ExpertResidency::prepare(std::int32_t layer,
         }
         if (destination.entry < 0) {
             mapped_after = std::max(mapped_after, writer);
-            ++stats_.mapped_reads;
+            ++lookups.mapped_reads;
             continue;
         }
         const std::uint64_t freed =
@@ -496,7 +499,10 @@ PreparedExperts ExpertResidency::prepare(std::int32_t layer,
                                                                      .host_slot = where.slot,
                                                                      .entry     = destination.entry,
                                                                      .victim = destination.victim};
-        if (destination.victim >= 0) { ++evicting; }
+        if (destination.victim >= 0) {
+            ++evicting;
+            ++stats_.decode_evictions;
+        }
         if (decode_width && destination.entry >= vram_slots_) {
             // A copy: the host record stays its durable copy.
             const std::int32_t copy                     = destination.entry - vram_slots_;
@@ -504,7 +510,7 @@ PreparedExperts ExpertResidency::prepare(std::int32_t layer,
             where.copy                                  = copy;
             vram_order_.push_newest(destination.entry);
         }
-        ++stats_.promotions;
+        ++lookups.promotions;
     }
 
     PreparedExperts prepared;

@@ -29,9 +29,11 @@ namespace targets::qwen3_8_flash_next {
 
 struct Package {
     static constexpr bool supports_context_checkpoints = false;
-    static constexpr std::string_view model_id         = "qwen3.8-flash-next";
-    static constexpr std::string_view weights_id       = "f3-fp8-nvfp4";
-    static constexpr std::string_view target_key       = "qwen3_8_flash_next";
+    // Decode runs through CUDA Graphs; validate_options rejects eager decode.
+    static constexpr bool captures_cuda_graphs   = true;
+    static constexpr std::string_view model_id   = "qwen3.8-flash-next";
+    static constexpr std::string_view weights_id = "f3-fp8-nvfp4";
+    static constexpr std::string_view target_key = "qwen3_8_flash_next";
 
     using LoadedModel     = qwen3_8_flash_next::LoadedModel;
     using Frontend        = qwen3_6::Frontend;

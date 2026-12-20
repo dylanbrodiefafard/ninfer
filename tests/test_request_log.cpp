@@ -155,7 +155,7 @@ int main() {
                       "server record artifact type mismatch");
     failures += check(server.at("schema_version") == kRequestLogSchemaVersion,
                       "server record schema mismatch");
-    failures += check(kRequestLogSchemaVersion == 23, "request-log schema is not version 23");
+    failures += check(kRequestLogSchemaVersion == 24, "request-log schema is not version 24");
     failures += check(server.at("event") == "server_start", "server event mismatch");
     failures += check(server.at("server").at("public_model_id") == "deployment-alias",
                       "resolved public model id missing");
@@ -827,6 +827,26 @@ int main() {
                           throughput_json.at("scheduler").at("kv_ram_used_bytes") == 0 &&
                           throughput_json.at("scheduler").at("kv_ram_entry_count") == 0,
                       "throughput scheduler RAM counters missing");
+    failures += check(!throughput_json.contains("routed_experts") &&
+                          human_throughput.find(" experts ") == std::string::npos,
+                      "a target without a residency reported routed experts");
+    ThroughputReport expert_throughput = throughput;
+    expert_throughput.routed_experts   = ninfer::RoutedExpertStats{
+        .decode     = {.vram_hits = 900, .copy_hits = 70, .promotions = 20, .mapped_reads = 10},
+        .prefill    = {.vram_hits = 50, .copy_hits = 0, .promotions = 4, .mapped_reads = 6},
+        .file_reads = 3,
+        .copy_slots = 816,
+    };
+    const Json expert_json =
+        Json::parse(format_throughput_json("serve-test", 5003, expert_throughput));
+    failures +=
+        check(format_throughput(expert_throughput)
+                          .find(" experts decode_hit=97.0% promoted=20 mapped=10 file_reads=3") !=
+                      std::string::npos &&
+                  expert_json.at("routed_experts").at("decode_lookups").at("copy_slot") == 70 &&
+                  expert_json.at("routed_experts").at("prefill_lookups").at("mapped") == 6 &&
+                  expert_json.at("routed_experts").at("copy_slots") == 816,
+              "throughput lost the interval routed-expert lookups");
 
     const std::string console_prefix =
         format_console_log_prefix(std::chrono::system_clock::time_point{}, ConsoleLogLevel::Info);

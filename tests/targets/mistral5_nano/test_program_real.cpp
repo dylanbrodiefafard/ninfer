@@ -278,16 +278,23 @@ int lend_case(nano::Program& program, const Trace& solo, cudaStream_t stream) {
         failures += ok ? 0 : 1;
     };
     expect(extents.extents() == kLendExtents && extents.lendable_extents() == kLendExtents &&
-               program.experts().copy_slots() == kLendExtents * extents.slots_per_extent(),
+               program.experts().copy_slots() == kLendExtents * extents.slots_per_extent() &&
+               program.experts().held_copy_slots() == program.experts().copy_slots(),
            "every extent starts with the residency");
-    const std::uint64_t copy_hits = program.experts().stats().copy_hits;
-    nano::Lane short_lane         = -1;
+    const auto copy_hits = [&program] {
+        const nano::ExpertResidencyStats& stats = program.experts().stats();
+        return stats.decode.copy_hits + stats.prefill.copy_hits;
+    };
+    const std::uint64_t initial_copy_hits = copy_hits();
+    nano::Lane short_lane                 = -1;
     failures += expect_bitwise("lend: short lane",
                                decode_prose(program, kReserve, short_lane, stream), solo);
     nano::Lane wide_lane = -1;
     failures += expect_bitwise(
         "lend: lane over taken-back copy slots",
         decode_prose(program, program.state().lane_capacity(), wide_lane, stream), solo);
+    expect(program.experts().held_copy_slots() < program.experts().copy_slots(),
+           "a full-context lane takes copy slots back");
     program.close_lane(wide_lane);
     program.close_lane(short_lane);
     expect(extents.lendable_extents() == kLendExtents, "closed lanes leave every extent lendable");
@@ -295,7 +302,7 @@ int lend_case(nano::Program& program, const Trace& solo, cudaStream_t stream) {
     failures += expect_bitwise("lend: lane after give_back",
                                decode_prose(program, kReserve, third_lane, stream), solo);
     program.close_lane(third_lane);
-    expect(program.experts().stats().copy_hits > copy_hits, "copy slots served routed records");
+    expect(copy_hits() > initial_copy_hits, "copy slots served routed records");
     return failures;
 }
 

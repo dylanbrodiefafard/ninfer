@@ -29,9 +29,11 @@ namespace targets::mistral5_nano {
 
 struct Package {
     static constexpr bool supports_context_checkpoints = false;
-    static constexpr std::string_view model_id         = "mistral5-nano";
-    static constexpr std::string_view weights_id       = "mxfp4-mxfp8";
-    static constexpr std::string_view target_key       = "mistral5_nano";
+    // The Program runs eagerly; it captures no CUDA Graphs whatever EngineOptions::use_cuda_graph.
+    static constexpr bool captures_cuda_graphs   = false;
+    static constexpr std::string_view model_id   = "mistral5-nano";
+    static constexpr std::string_view weights_id = "mxfp4-mxfp8";
+    static constexpr std::string_view target_key = "mistral5_nano";
 
     using LoadedModel     = mistral5_nano::LoadedModel;
     using Frontend        = qwen3_6::Frontend;

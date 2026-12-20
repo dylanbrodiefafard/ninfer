@@ -246,6 +246,12 @@ inline void log_program_request(Program& program, std::uint64_t request,
     }
 }
 
+// The Qwen4-family expert cache reports no per-lookup statistics.
+[[nodiscard]] inline std::optional<RoutedExpertStats>
+routed_expert_stats(const Program& /*program*/) {
+    return std::nullopt;
+}
+
 // The expert helper's memory report, when the leaf compiles the helper and one is attached.
 inline void complete_memory_summary([[maybe_unused]] const ProgramMemory& memory,
                                     [[maybe_unused]] MemorySummary& out) {

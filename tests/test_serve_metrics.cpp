@@ -36,6 +36,10 @@ bool contains(const std::string& text, const std::string& needle) {
     return text.find(needle) != std::string::npos;
 }
 
+bool json_routed_null(const std::string& json) {
+    return nlohmann::json::parse(json).at("routed_experts").is_null();
+}
+
 std::string between(const std::string& text, const std::string& start, const std::string& end) {
     const auto at = text.find(start);
     if (at == std::string::npos) { return {}; }
@@ -92,6 +96,9 @@ int main() {
     load.target     = "qwen3.8-27b";
     load.model_id   = "id \"quoted\"\nline";
     load.weights_id = "weights";
+    // A sparse-attention target running eagerly.
+    load.cuda_graphs      = false;
+    load.sparse_attention = true;
     ninfer::serve::ServeOptions options;
     options.speculative.backend = ninfer::SpeculativeBackend::Mtp;
     metrics.attach(options, load, {}, "id \"quoted\"\nline", "13.1", "13.1");
@@ -179,6 +186,68 @@ int main() {
     for (std::size_t i = 0; i < kMetricFamilyCount; ++i) { catalog.emplace(kMetricFamilies[i]); }
     failures += check(rendered == catalog, "rendered families do not match kMetricFamilies");
 
+    // Engine facts follow the loaded target and backend, not the options it ignores.
+    failures +=
+        check(contains(text, "cuda_graph=\"false\"") && contains(text, "proposal_head=\"none\"") &&
+                  contains(text, "ninfer_keep_frac 1\n") &&
+                  contains(text, "# TYPE ninfer_dflash_verify_width gauge\n#"),
+              "engine info or option gauges ignore the target and backend");
+    ServeMetrics dense_metrics;
+    ninfer::LoadSummary dense_load = load;
+    dense_load.sparse_attention    = false;
+    dense_metrics.attach(options, dense_load, {}, "dense", "13.1", "13.1");
+    const auto dense_snapshot = dense_metrics.snapshot({});
+    const auto dense_json     = nlohmann::json::parse(dense_snapshot.json());
+    failures += check(contains(dense_snapshot.prometheus_text(),
+                               "# TYPE ninfer_keep_frac gauge\n# HELP ninfer_xattn_tau ") &&
+                          dense_json.at("engine").at("keep_frac").is_null() &&
+                          dense_json.at("engine").at("dflash_verify_width").is_null(),
+                      "a dense target published sparse-attention or DFlash options");
+
+    // Routed-expert families carry samples only for a target with a record residency.
+    failures += check(!contains(text, "ninfer_routed_expert_lookups_total{") &&
+                          json_routed_null(metrics.snapshot(inputs).json()),
+                      "a target without a residency published routed-expert samples");
+    ScrapeInputs residency         = inputs;
+    residency.stats.routed_experts = ninfer::RoutedExpertStats{
+        .decode  = {.vram_hits = 900, .copy_hits = 40, .promotions = 50, .mapped_reads = 10},
+        .prefill = {.vram_hits = 70, .copy_hits = 0, .promotions = 20, .mapped_reads = 9},
+        .decode_evictions  = 30,
+        .file_reads        = 5,
+        .file_read_seconds = 0.25,
+        .record_bytes      = 5767168,
+        .records           = 14848,
+        .vram_slots        = 4000,
+        .spare_slots       = 128,
+        .host_slots        = 10848,
+        .copy_slots        = 816,
+    };
+    const auto residency_snapshot = metrics.snapshot(residency);
+    const std::string experts     = residency_snapshot.prometheus_text();
+    failures += check(
+        contains(experts,
+                 "ninfer_routed_expert_lookups_total{outcome=\"vram\",traffic=\"decode\"} 900\n") &&
+            contains(experts, "ninfer_routed_expert_lookups_total{outcome=\"copy_slot\",traffic="
+                              "\"decode\"} 40\n") &&
+            contains(experts, "ninfer_routed_expert_lookups_total{outcome=\"promoted\",traffic="
+                              "\"prefill\"} 20\n") &&
+            contains(experts, "ninfer_routed_expert_lookups_total{outcome=\"mapped\",traffic="
+                              "\"prefill\"} 9\n") &&
+            contains(experts, "ninfer_routed_expert_decode_evictions_total 30\n") &&
+            contains(experts, "ninfer_routed_expert_file_reads_total 5\n") &&
+            contains(experts, "ninfer_routed_expert_file_read_seconds_total 0.25\n") &&
+            contains(experts, "ninfer_routed_expert_record_bytes 5767168\n") &&
+            contains(experts, "ninfer_routed_expert_records 14848\n") &&
+            contains(experts, "ninfer_routed_expert_slots{tier=\"vram_spare\"} 128\n") &&
+            contains(experts, "ninfer_routed_expert_slots{tier=\"copy\"} 816\n"),
+        "Prometheus lost routed-expert residency counters or slots");
+    const auto experts_json = nlohmann::json::parse(residency_snapshot.json()).at("routed_experts");
+    failures += check(experts_json.at("decode_lookups").at("promoted") == 50 &&
+                          experts_json.at("prefill_lookups").at("vram") == 70 &&
+                          experts_json.at("slots").at("host") == 10848 &&
+                          experts_json.at("file_read_seconds") == 0.25,
+                      "JSON lost routed-expert residency counters or slots");
+
     ServeMetrics fresh_metrics;
     const std::string fresh = fresh_metrics.snapshot({}).prometheus_text();
     for (const char* phase : {"prepare_cpu", "media_wait", "media_fetch", "queue", "copy_hold",
@@ -217,6 +286,20 @@ int main() {
                       "failed request lost reasoning cap accounting");
     failures += check(contains(observed, "ninfer_speculative_accepted_tokens_total 6\n"),
                       "accepted tokens were not recorded");
+
+    // A speculative request that ends at K0 still counts in the live-width distribution.
+    ServeMetrics width_metrics;
+    GenerationOutcome settled_k0 = success_outcome();
+    GenerationObservation width_observation;
+    width_observation.result  = GenerationResult::Success;
+    width_observation.outcome = &settled_k0;
+    width_metrics.observe_generation(width_observation);
+    width_metrics.observe_generation(observation);
+    const std::string widths = width_metrics.snapshot({}).prometheus_text();
+    failures += check(contains(widths, "ninfer_speculative_live_k_bucket{le=\"0\"} 1\n") &&
+                          contains(widths, "ninfer_speculative_live_k_bucket{le=\"4\"} 2\n") &&
+                          contains(widths, "ninfer_speculative_live_k_count 2\n"),
+                      "live draft width dropped a K0 request");
     failures +=
         check(contains(observed, "ninfer_prefix_cache_hit_tokens_total{source=\"host_ram\"} 40\n"),
               "prefix hit tokens were not recorded");

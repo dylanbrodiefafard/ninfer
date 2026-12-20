@@ -1258,6 +1258,29 @@ Prometheus uses `ninfer_kv_execution_window_tokens`, `ninfer_kv_growth_blocked_r
 `ninfer_kv_suspended_requests`, `ninfer_kv_window_extensions_total`,
 `ninfer_kv_live_suspensions_total`, and `ninfer_kv_live_resumes_total`. RAM-off values are zero.
 
+Engine identity and configuration describe what the loaded target does. `ninfer_engine_info`'s
+`cuda_graph` label is whether the target captures CUDA Graphs (always `false` for mistral5-nano,
+always `true` for the Qwen4-family targets), and `proposal_head` is `none` unless `spec="dflash"`.
+`ninfer_keep_frac`, `ninfer_xattn_tau` and `ninfer_xattn_min_len` carry a sample only for
+qwen3.8-27b, the one target with sparse attention, and `ninfer_dflash_verify_width` only with
+DFlash; elsewhere the family renders without a sample and `/metrics.json` reports `null`.
+
+A target whose routed experts live in a VRAM record cache over pinned host memory (mistral5-nano)
+exposes its residency; for every other target these families render without samples and
+`/metrics.json` `routed_experts` is `null`. `ninfer_routed_expert_lookups_total{traffic,outcome}`
+counts routed records per MoE call (one per record, however many of the call's tokens route to
+it), by `traffic` (`decode`: decode, verification and draft calls; `prefill`: prompt chunks and
+scoring) and by where the call read the record: `vram` (its own VRAM slot), `copy_slot` (a copy in a
+lent KV extent), `promoted` (copied from the host pool into a VRAM or copy slot for the call) or
+`mapped` (read from pinned host memory in place). `ninfer_routed_expert_decode_evictions_total`
+counts decode promotions that moved a VRAM record back to the host pool;
+`ninfer_routed_expert_file_reads_total` and `ninfer_routed_expert_file_read_seconds_total` count
+records read from the artifact because neither tier held them. `ninfer_routed_expert_slots{tier}`
+reports `vram` (including the `vram_spare` slots that promotions and prefill staging write),
+`host`, and `copy` (slots in KV extents the pool currently lends, which fall as requests take
+extents back); `ninfer_routed_expert_records` and `ninfer_routed_expert_record_bytes` size the
+model's records.
+
 ```bash
 curl -s http://127.0.0.1:8080/metrics | head
 curl -s http://127.0.0.1:8080/metrics.json | jq .scheduler,.gpu_kv,.kv_ram,.speculative,.recovery,.phases
@@ -1279,6 +1302,7 @@ scrape_configs:
 | Disk cache working? | `ninfer_kv_disk_*` and `source="host_disk"`; `ninfer_kv_cache_fallbacks_total` staying flat |
 | Prefix hit rate | `rate(ninfer_prefix_cache_hit_tokens_total)/rate(ninfer_prefix_cache_query_tokens_total)` |
 | DFlash healthy? | `rate(ninfer_speculative_accepted_tokens_total)/rate(ninfer_speculative_draft_tokens_total)` |
+| Experts served from VRAM? | `sum(rate(ninfer_routed_expert_lookups_total{traffic="decode",outcome=~"vram\|copy_slot"}))/sum(rate(ninfer_routed_expert_lookups_total{traffic="decode"}))` |
 | Why is TTFT high? | phase p95 of `queue`, `copy_hold`, `prefill`, `media_fetch`; one JSONL `request_done` for the joint |
 | Disk restore on the critical path? | `copy_hold` p95 and `ninfer_generation_kv_copy_seconds{tier="disk",op="h2d"}` |
 | Recovery burning time? | `ninfer_generation_phase_seconds{phase="recovery"}` vs `{phase="decode"}` |
@@ -1298,6 +1322,8 @@ rate(ninfer_speculative_accepted_tokens_total[5m])
   / rate(ninfer_speculative_draft_tokens_total[5m])
 ```
 
+`ninfer_speculative_live_k` observes every successful speculative request's last live draft width,
+including `0` when the adaptive picker ended the request without drafting.
 `ninfer_generation_inter_token_latency_seconds` is decode seconds per output token (TPOT).
 `ninfer_generation_output_tokens_per_second` is the inverse and matches NInfer's tok/s reports.
 `ninfer_recovery_events_total{kind="cycle_exclusion"}` counts published events. The true exclusion
@@ -1311,7 +1337,8 @@ Every label value is from a closed set, so series are bounded: unknown API error
 `code="other"`, unnamed ones to `code="unnamed"`, and unknown routes, methods, or statuses to
 `"other"`. HTTP series appear once their route has served a request. Histogram buckets are sized
 for this workload: wall clocks span 1 ms to 20 minutes, inter-token latency 2 ms to 250 ms, token
-counts 32 to 262144, decode rate 5 to 1000 tok/s, and prefill rate 250 to 30000 tok/s.
+counts 32 to 262144, decode rate 5 to 1000 tok/s, prefill rate 250 to 30000 tok/s, and draft width
+0 to 15.
 
 ## Structured request log
 
@@ -1325,7 +1352,7 @@ is also rejected if it resolves to the model artifact.
   --request-log-jsonl profiles/bench/run/server.requests.jsonl
 ```
 
-Every line is one `ninfer_serve_request_log` schema-v23 JSON object. All events carry
+Every line is one `ninfer_serve_request_log` schema-v24 JSON object. All events carry
 `timestamp_unix_ms` and a process-unique `server_instance_id`; request IDs are monotonic only within
 that server instance.
 
@@ -1338,7 +1365,7 @@ that server instance.
 | `request_done` | finish reason, prompt/completion/cache/computed-prefill tokens, prefix reuse path, `reuse_source` (`none` / `vram_resident` / `host_ram` / `host_disk`), `context_checkpoint` (`restored_tokens` / `captured_tokens`), this request's phase clocks, `recovery` (including `cycle_exclusions`), complete speculative-decoding counters, `tool_call_count`, and `ignored_qwen_tool_call_names` (empty unless a tools-off completion contained parseable Qwen `<tool_call>` markup). Process KV occupancy and lifetime counters are not on this event |
 | `recovery` | one line per published engine recovery event: `request.id`, `kind`, raw `cause` (including exhausted detail), attempts, cycle exclusions, discarded tool calls and reasoning tokens, generated tokens, remaining tokens |
 | `request_error` | the resolved request configuration and generation error message |
-| `throughput` | interval token deltas and rates, scheduler occupancy including GPU KV pages and absolute `kv_cache_fallbacks`, interval `timings_seconds` for RAM/disk copy and disk `kv_disk_h2d`, and decode-round batch statistics |
+| `throughput` | interval token deltas and rates, scheduler occupancy including GPU KV pages and absolute `kv_cache_fallbacks`, interval `timings_seconds` for RAM/disk copy and disk `kv_disk_h2d`, decode-round batch statistics, and for a target with a routed-expert residency `routed_experts`: the interval's decode and prefill lookups by outcome, decode evictions and artifact reads, with the current copy slots |
 
 `request_done.timings_seconds` contains `prepare`, `prepare_cpu`, `media_wait`, `media_fetch`,
 `queued`, `copy_hold`, `ttft`, `vision`, `prefill`, `decode`, `total`, `recovery_prepare`,
@@ -1375,7 +1402,11 @@ and do not receive request IDs.
 By default the server also reports aggregate activity every five seconds. `prefill` counts prompt
 suffix tokens actually computed during the interval, excluding prefix-cache hits; `decode` counts
 tokens finally committed by decode rounds, excluding the first token produced by prefill. For DFlash this is the accepted committed output, not draft or rejected tokens.
-`avg_decode_batch` is decode row-rounds divided by decode rounds during the same interval. The
+`avg_decode_batch` is decode row-rounds divided by decode rounds during the same interval. A target
+with a routed-expert residency adds `experts decode_hit=` (the interval's decode lookups served
+from VRAM or copy slots), `promoted=` and `mapped=` (its decode lookups copied in or read from host
+memory) and `file_reads=`; experts are shared by every request in a batch, so these are process
+interval values, not attributed to requests. The
 `running`, `prefilling`, `decode_ready`, and `waiting` fields are the Engine scheduler snapshot at
 the end of the interval. Fully idle zero intervals are omitted. The JSONL `throughput` event keeps
 the raw token and round deltas as well as derived rates; downstream measurement should prefer those

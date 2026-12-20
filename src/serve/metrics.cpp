@@ -15,6 +15,7 @@
 #include <iterator>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -76,6 +77,12 @@ constexpr Bound kCountBounds[] = {
     {6, "6"}, {8, "8"}, {10, "10"}, {12, "12"}, {15, "15"},
 };
 
+// Draft tokens per round, from K0 (no drafting) to the widest configurable chain.
+constexpr Bound kDraftWidthBounds[] = {
+    {0, "0"}, {1, "1"}, {2, "2"}, {3, "3"},   {4, "4"},   {5, "5"},
+    {6, "6"}, {7, "7"}, {8, "8"}, {10, "10"}, {12, "12"}, {15, "15"},
+};
+
 template <const auto& Bounds>
 constexpr bool strictly_increasing() {
     for (std::size_t i = 1; i < std::size(Bounds); ++i) {
@@ -111,6 +118,7 @@ using TokenHistogram       = Histogram<kTokenBounds>;
 using DecodeRateHistogram  = Histogram<kDecodeRateBounds>;
 using PrefillRateHistogram = Histogram<kPrefillRateBounds>;
 using CountHistogram       = Histogram<kCountBounds>;
+using DraftWidthHistogram  = Histogram<kDraftWidthBounds>;
 
 // ---------------------------------------------------------------------------
 // Closed label vocabularies. Array order is the storage index.
@@ -340,14 +348,15 @@ template <std::size_t N>
 // Stored state.
 
 struct Startup {
-    double max_context                = 0;
-    double prefill_chunk              = 0;
-    double pending_timeout_seconds    = 0;
-    double default_max_tokens         = 0;
-    double keep_frac                  = 1;
-    double xattn_tau                  = 1;
-    double xattn_min_len              = static_cast<double>(kDefaultXattnMinLen);
-    double dflash_verify_width        = 0;
+    double max_context             = 0;
+    double prefill_chunk           = 0;
+    double pending_timeout_seconds = 0;
+    double default_max_tokens      = 0;
+    // Empty where the loaded target or speculation backend does not use the option.
+    std::optional<double> keep_frac;
+    std::optional<double> xattn_tau;
+    std::optional<double> xattn_min_len;
+    std::optional<double> dflash_verify_width;
     double configured_draft_tokens    = 0;
     double load_seconds               = 0;
     double cuda_graph_allowance_bytes = 0;
@@ -411,7 +420,7 @@ struct Series {
     std::array<std::uint64_t, kMaxDraftTokens> speculative_accepted_by_position{};
     // Index = k - 1.
     std::array<std::uint64_t, kMaxDraftTokens> speculative_rounds_by_k{};
-    CountHistogram speculative_live_k;
+    DraftWidthHistogram speculative_live_k;
 
     std::uint64_t recovery_events[kKindCount][kCauseCount]{};
     std::uint64_t recovery_cycle_exclusions           = 0;
@@ -530,10 +539,9 @@ void observe_success(Series& series, std::size_t protocol, const GenerationOutco
     for (std::size_t k = 1; k < widths; ++k) {
         series.speculative_rounds_by_k[k - 1] += metrics.speculative_rounds_per_draft[k];
     }
-    if (metrics.speculative_live_draft_tokens > 0) {
-        series.speculative_live_k.observe(
-            static_cast<double>(metrics.speculative_live_draft_tokens));
-    }
+    // Every speculative request reports its last live width, K0 included: a request whose
+    // adaptive picker settled on no drafting is part of the distribution.
+    series.speculative_live_k.observe(static_cast<double>(metrics.speculative_live_draft_tokens));
 }
 
 // ---------------------------------------------------------------------------
@@ -604,6 +612,13 @@ public:
     void gauge(std::string_view name, std::string_view help, Value value) {
         family(name, help, "gauge");
         sample("", value);
+    }
+
+    // The family renders without a sample when the value does not apply.
+    void optional_gauge(std::string_view name, std::string_view help,
+                        const std::optional<double>& value) {
+        family(name, help, "gauge");
+        if (value) { sample("", *value); }
     }
 
     template <typename Value>
@@ -680,6 +695,49 @@ struct ServeMetricsState {
 
 namespace {
 
+// Routed-expert residency families render without samples for a target that has no residency.
+void write_routed_experts(TextWriter& w, const std::optional<ninfer::RoutedExpertStats>& experts) {
+    w.family("ninfer_routed_expert_lookups_total",
+             "Routed-expert record lookups by traffic and where the record was read.", "counter");
+    if (experts) {
+        const std::pair<const char*, const ninfer::RoutedExpertLookups&> traffic[] = {
+            {"decode", experts->decode}, {"prefill", experts->prefill}};
+        for (const auto& [name, lookups] : traffic) {
+            const std::pair<const char*, std::uint64_t> outcomes[] = {
+                {"vram", lookups.vram_hits},
+                {"copy_slot", lookups.copy_hits},
+                {"promoted", lookups.promotions},
+                {"mapped", lookups.mapped_reads}};
+            for (const auto& [outcome, count] : outcomes) {
+                w.sample(label_text({{"outcome", outcome}, {"traffic", name}}), count);
+            }
+        }
+    }
+    w.family("ninfer_routed_expert_decode_evictions_total",
+             "Decode promotions that moved a VRAM record to the host pool.", "counter");
+    if (experts) { w.sample("", experts->decode_evictions); }
+    w.family("ninfer_routed_expert_file_reads_total",
+             "Routed-expert records read from the artifact.", "counter");
+    if (experts) { w.sample("", experts->file_reads); }
+    w.family("ninfer_routed_expert_file_read_seconds_total",
+             "Wall seconds reading routed-expert records from the artifact.", "counter");
+    if (experts) { w.sample("", experts->file_read_seconds); }
+    w.family("ninfer_routed_expert_record_bytes", "Bytes of one routed-expert record.", "gauge");
+    if (experts) { w.sample("", experts->record_bytes); }
+    w.family("ninfer_routed_expert_records", "Routed-expert records of the model.", "gauge");
+    if (experts) { w.sample("", std::uint64_t{experts->records}); }
+    w.family("ninfer_routed_expert_slots", "Routed-expert record slots by tier.", "gauge");
+    if (experts) {
+        const std::pair<const char*, std::uint32_t> tiers[] = {{"vram", experts->vram_slots},
+                                                               {"vram_spare", experts->spare_slots},
+                                                               {"host", experts->host_slots},
+                                                               {"copy", experts->copy_slots}};
+        for (const auto& [tier, slots] : tiers) {
+            w.sample(label_text({{"tier", tier}}), std::uint64_t{slots});
+        }
+    }
+}
+
 std::string render_text(const MetricsSnapshotData& data) {
     const Startup& startup            = *data.startup;
     const Series& series              = data.series;
@@ -696,12 +754,13 @@ std::string render_text(const MetricsSnapshotData& data) {
     w.gauge("ninfer_pending_timeout_seconds", "Pending FIFO timeout.",
             startup.pending_timeout_seconds);
     w.gauge("ninfer_default_max_tokens", "Default max output tokens.", startup.default_max_tokens);
-    w.gauge("ninfer_keep_frac", "Sparse attention keep fraction.", startup.keep_frac);
-    w.gauge("ninfer_xattn_tau", "XAttention mass threshold.", startup.xattn_tau);
-    w.gauge("ninfer_xattn_min_len", "Cached length at or below which XAttention stays dense.",
-            startup.xattn_min_len);
-    w.gauge("ninfer_dflash_verify_width", "DFlash verify width. 0 is automatic.",
-            startup.dflash_verify_width);
+    w.optional_gauge("ninfer_keep_frac", "Sparse attention keep fraction.", startup.keep_frac);
+    w.optional_gauge("ninfer_xattn_tau", "XAttention mass threshold.", startup.xattn_tau);
+    w.optional_gauge("ninfer_xattn_min_len",
+                     "Cached length at or below which XAttention stays dense.",
+                     startup.xattn_min_len);
+    w.optional_gauge("ninfer_dflash_verify_width", "DFlash verify width. 0 is automatic.",
+                     startup.dflash_verify_width);
     w.gauge("ninfer_speculative_configured_draft_tokens", "Configured draft tokens.",
             startup.configured_draft_tokens);
     w.gauge("ninfer_engine_load_seconds", "Artifact load seconds.", startup.load_seconds);
@@ -866,6 +925,7 @@ std::string render_text(const MetricsSnapshotData& data) {
         w.sample(label_text({{"pool", kPools[pool]}}),
                  std::uint64_t{pages[pool][0]} * kKvPageTokens);
     }
+    write_routed_experts(w, stats.routed_experts);
     w.gauge("ninfer_kv_ram_capacity_bytes", "Host RAM prefix cache capacity.",
             std::uint64_t{stats.kv_ram_capacity_bytes});
     w.gauge("ninfer_kv_ram_used_bytes", "Host RAM prefix cache occupancy.",
@@ -1000,6 +1060,32 @@ std::string render_text(const MetricsSnapshotData& data) {
 // ---------------------------------------------------------------------------
 // JSON.
 
+[[nodiscard]] Json optional_json(const std::optional<double>& value) {
+    return value ? Json(*value) : Json(nullptr);
+}
+
+[[nodiscard]] Json routed_experts_json(const std::optional<ninfer::RoutedExpertStats>& experts) {
+    if (!experts) { return nullptr; }
+    const auto lookups = [](const ninfer::RoutedExpertLookups& in) {
+        return Json{{"vram", in.vram_hits},
+                    {"copy_slot", in.copy_hits},
+                    {"promoted", in.promotions},
+                    {"mapped", in.mapped_reads}};
+    };
+    return Json{{"decode_lookups", lookups(experts->decode)},
+                {"prefill_lookups", lookups(experts->prefill)},
+                {"decode_evictions", experts->decode_evictions},
+                {"file_reads", experts->file_reads},
+                {"file_read_seconds", experts->file_read_seconds},
+                {"record_bytes", experts->record_bytes},
+                {"records", experts->records},
+                {"slots",
+                 {{"vram", experts->vram_slots},
+                  {"vram_spare", experts->spare_slots},
+                  {"host", experts->host_slots},
+                  {"copy", experts->copy_slots}}}};
+}
+
 template <const auto& Bounds>
 [[nodiscard]] Json summary(const Histogram<Bounds>& histogram) {
     return Json{{"count", histogram.count}, {"sum", histogram.sum}};
@@ -1027,10 +1113,10 @@ Json render_json(const MetricsSnapshotData& data) {
     engine["prefill_chunk_tokens"]                = startup.prefill_chunk;
     engine["pending_timeout_seconds"]             = startup.pending_timeout_seconds;
     engine["default_max_tokens"]                  = startup.default_max_tokens;
-    engine["keep_frac"]                           = startup.keep_frac;
-    engine["xattn_tau"]                           = startup.xattn_tau;
-    engine["xattn_min_len"]                       = startup.xattn_min_len;
-    engine["dflash_verify_width"]                 = startup.dflash_verify_width;
+    engine["keep_frac"]                           = optional_json(startup.keep_frac);
+    engine["xattn_tau"]                           = optional_json(startup.xattn_tau);
+    engine["xattn_min_len"]                       = optional_json(startup.xattn_min_len);
+    engine["dflash_verify_width"]                 = optional_json(startup.dflash_verify_width);
     engine["speculative_configured_draft_tokens"] = startup.configured_draft_tokens;
     engine["load_seconds"]                        = startup.load_seconds;
 
@@ -1112,6 +1198,7 @@ Json render_json(const MetricsSnapshotData& data) {
           {"decode_row_rounds", stats.decode_row_rounds}}},
         {"http", {{"in_flight", data.inputs.http_in_flight}}},
         {"gpu_kv", std::move(gpu_kv)},
+        {"routed_experts", routed_experts_json(stats.routed_experts)},
         {"kv_execution",
          {{"window_tokens", stats.kv_execution_window_tokens},
           {"growth_blocked_requests", stats.kv_growth_blocked_requests},
@@ -1227,14 +1314,18 @@ void ServeMetrics::attach(const ServeOptions& options, const ninfer::LoadSummary
                           const ninfer::MemorySummary& memory, std::string_view model_id,
                           std::string_view cuda_compile_version,
                           std::string_view cuda_runtime_version) {
-    auto startup                        = std::make_shared<Startup>();
-    startup->max_context                = options.max_context;
-    startup->prefill_chunk              = options.prefill_chunk;
-    startup->pending_timeout_seconds    = static_cast<double>(options.pending_timeout_ms) / 1000.0;
-    startup->default_max_tokens         = options.default_max_tokens;
-    startup->keep_frac                  = options.keep_frac;
-    startup->xattn_tau                  = options.xattn_tau;
-    startup->dflash_verify_width        = options.speculative.dflash_verify_width;
+    auto startup                     = std::make_shared<Startup>();
+    startup->max_context             = options.max_context;
+    startup->prefill_chunk           = options.prefill_chunk;
+    startup->pending_timeout_seconds = static_cast<double>(options.pending_timeout_ms) / 1000.0;
+    startup->default_max_tokens      = options.default_max_tokens;
+    if (load.sparse_attention) {
+        startup->keep_frac     = options.keep_frac;
+        startup->xattn_tau     = options.xattn_tau;
+        startup->xattn_min_len = static_cast<double>(kDefaultXattnMinLen);
+    }
+    const bool dflash = options.speculative.backend == ninfer::SpeculativeBackend::DFlash;
+    if (dflash) { startup->dflash_verify_width = options.speculative.dflash_verify_width; }
     startup->configured_draft_tokens    = options.speculative.draft_tokens;
     startup->load_seconds               = load.load_seconds;
     startup->cuda_graph_allowance_bytes = static_cast<double>(memory.cuda_graph_allowance_bytes);
@@ -1261,7 +1352,7 @@ void ServeMetrics::attach(const ServeOptions& options, const ninfer::LoadSummary
         {"auth", yn(!options.api_key.empty())},
         {"context_checkpoints", checkpoints},
         {"cors", yn(options.enable_cors)},
-        {"cuda_graph", yn(options.use_cuda_graph)},
+        {"cuda_graph", yn(load.cuda_graphs)},
         {"device", std::to_string(options.device)},
         {"generation_recovery", yn(options.generation_recovery)},
         {"greedy", yn(options.greedy)},
@@ -1272,7 +1363,7 @@ void ServeMetrics::attach(const ServeOptions& options, const ninfer::LoadSummary
         {"model_id", std::string(model_id)},
         {"p_less", yn(options.sampling_overrides.p_less)},
         {"prefix_reuse", yn(options.allow_prefix_reuse)},
-        {"proposal_head", proposal_head_name(options.speculative.proposal_head)},
+        {"proposal_head", dflash ? proposal_head_name(options.speculative.proposal_head) : "none"},
         {"sage_attn", yn(options.sage_attn)},
         {"spec", product::speculative_backend_name(options.speculative.backend)},
         {"system_prepend", yn(!options.system_prepend.empty())},

@@ -249,7 +249,7 @@ std::string serve_usage_text(const char* argv0) {
            "artifact). Reasoning effort is low, high (default) or max and cannot be disabled. It "
            "drafts with --spec mtp --draft-tokens K (K in 0..3, 0 selects 3), fixed or with "
            "--adaptive-draft, and rejects DFlash, context checkpoints, --vision, --sage, "
-           "--keep-frac, --xattn-tau, tools and output constraints.\n"
+           "--keep-frac, --xattn-tau and EBNF grammars.\n"
            "       --default-thinking-token-budget defaults omitted request caps to N (default "
            "off); "
            "explicit null remains unlimited\n"

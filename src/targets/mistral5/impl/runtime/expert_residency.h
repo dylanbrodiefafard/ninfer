@@ -43,13 +43,22 @@
 namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS {
 
 // Cumulative routed-record lookups by where each was served from.
+// Where one traffic class's routed records were read, one count per routed record per prepare:
+// the record's VRAM slot, a copy slot, a VRAM or copy slot the call copied it into, or its host
+// slot through the mapped address.
+struct ExpertLookupStats {
+    std::uint64_t vram_hits    = 0;
+    std::uint64_t copy_hits    = 0;
+    std::uint64_t promotions   = 0;
+    std::uint64_t mapped_reads = 0;
+};
+
 struct ExpertResidencyStats {
-    std::uint64_t vram_hits    = 0; // VRAM and copy slots
-    std::uint64_t copy_hits    = 0; // of vram_hits, copy slots
-    std::uint64_t promotions   = 0; // host records copied into VRAM or copy slots and read there
-    std::uint64_t mapped_reads = 0; // host records read through their mapped address
-    std::uint64_t file_reads   = 0; // records read from the artifact into the host pool
-    double file_seconds        = 0.0;
+    ExpertLookupStats decode;
+    ExpertLookupStats prefill;
+    std::uint64_t decode_evictions = 0; // decode promotions that moved a VRAM record to host
+    std::uint64_t file_reads       = 0; // records read from the artifact into the host pool
+    double file_seconds            = 0.0;
 };
 
 // One MoE call's operands for moe_experts: the expert table and, when the call promotes records,
@@ -142,6 +151,9 @@ public:
     [[nodiscard]] std::int32_t copy_slots() const noexcept {
         return static_cast<std::int32_t>(copy_address_.size());
     }
+
+    // Copy slots the cache holds: those not borrowed back by the KV pool.
+    [[nodiscard]] std::int32_t held_copy_slots() const noexcept { return held_copy_slots_; }
 
     // Records outside the VRAM placement that a routed layer can use (the MTP layer only with
     // the drafter): the most that copy slots can hold usefully.
@@ -273,6 +285,7 @@ private:
     std::vector<std::byte*> copy_address_;
     std::vector<std::int64_t> copy_owner_;
     std::vector<bool> copy_held_;
+    std::int32_t held_copy_slots_ = 0;
     std::vector<std::int32_t> free_copy_slots_;
     std::int64_t copyable_records_ = 0;
     // One recency order over VRAM and copy slots (Destination::entry).

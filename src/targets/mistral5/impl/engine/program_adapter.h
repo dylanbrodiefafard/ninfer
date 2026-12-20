@@ -106,6 +106,31 @@ inline void log_program_request(Program& /*program*/, std::uint64_t /*request*/,
                                 const ResolvedSamplingParameters& /*sampling*/,
                                 std::optional<FinishReason> /*reason*/) noexcept {}
 
+// The residency's lookups by traffic class, its file reads and its current slots.
+[[nodiscard]] inline std::optional<RoutedExpertStats> routed_expert_stats(const Program& program) {
+    const ExpertResidency& experts    = program.experts();
+    const ExpertResidencyStats& stats = experts.stats();
+    const auto lookups                = [](const ExpertLookupStats& in) {
+        return RoutedExpertLookups{.vram_hits    = in.vram_hits,
+                                   .copy_hits    = in.copy_hits,
+                                   .promotions   = in.promotions,
+                                   .mapped_reads = in.mapped_reads};
+    };
+    return RoutedExpertStats{
+        .decode            = lookups(stats.decode),
+        .prefill           = lookups(stats.prefill),
+        .decode_evictions  = stats.decode_evictions,
+        .file_reads        = stats.file_reads,
+        .file_read_seconds = stats.file_seconds,
+        .record_bytes      = ExpertResidency::kRecordBytes,
+        .records           = static_cast<std::uint32_t>(ExpertResidency::kRecords),
+        .vram_slots        = static_cast<std::uint32_t>(experts.vram_slots()),
+        .spare_slots       = static_cast<std::uint32_t>(ExpertResidency::kSpareSlots),
+        .host_slots        = static_cast<std::uint32_t>(experts.host_slots()),
+        .copy_slots        = static_cast<std::uint32_t>(experts.held_copy_slots()),
+    };
+}
+
 // The routed-expert records read from the artifact on demand.
 inline void complete_memory_summary(const ProgramMemory& memory, MemorySummary& out) {
     out.expert_file_bytes = memory.file_expert_bytes;
