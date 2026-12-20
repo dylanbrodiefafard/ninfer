@@ -380,20 +380,23 @@ void TokenGrammarState::fill_masks(std::span<const TokenId> tokens,
                                    std::span<std::uint32_t> words, TokenId replay_close,
                                    std::span<const std::uint8_t> replay_close_allowed,
                                    std::span<const std::uint8_t> reasoning_close_allowed) {
+    const auto vocab_size =
+        static_cast<std::size_t>(grammar_->compiled.GetTokenizerInfo().GetVocabSize());
+    const std::size_t words_per_node = (vocab_size + 31) / 32;
     // A pending preview has advanced committed_ past the committed publication.
     if (preview_) { throw std::logic_error("token grammar masks requested during a preview"); }
     if (tokens.empty() || tokens.size() != parents.size() ||
-        words.size() != tokens.size() * mask_words) {
+        words.size() != tokens.size() * words_per_node) {
         throw std::invalid_argument("invalid token grammar verification mask shape");
     }
     if (!replay_close_allowed.empty() &&
         (replay_close_allowed.size() != tokens.size() || replay_close < 0 ||
-         static_cast<std::size_t>(replay_close) >= mask_words * 32)) {
+         static_cast<std::size_t>(replay_close) >= words_per_node * 32)) {
         throw std::invalid_argument("invalid replay framing mask shape");
     }
     if (!reasoning_close_allowed.empty() &&
         (reasoning_close_allowed.size() != tokens.size() || replay_close < 0 ||
-         static_cast<std::size_t>(replay_close) >= mask_words * 32 ||
+         static_cast<std::size_t>(replay_close) >= words_per_node * 32 ||
          !grammar_->starts_in_reasoning)) {
         throw std::invalid_argument("invalid semantic reasoning-close mask shape");
     }
@@ -412,8 +415,8 @@ void TokenGrammarState::fill_masks(std::span<const TokenId> tokens,
             std::uint32_t{1} << (static_cast<unsigned>(replay_close) % 32);
     };
     const auto fill = [&](std::size_t node, xgrammar::GrammarMatcher& matcher) {
-        auto output        = words.subspan(node * mask_words, mask_words);
-        std::int64_t shape = mask_words;
+        auto output        = words.subspan(node * words_per_node, words_per_node);
+        std::int64_t shape = words_per_node;
         DLTensor mask{.data        = output.data(),
                       .device      = {kDLCPU, 0},
                       .ndim        = 1,
@@ -466,8 +469,8 @@ void TokenGrammarState::fill_masks(std::span<const TokenId> tokens,
     visit(visit, 0, committed_);
     for (std::size_t node = 0; node < tokens.size(); ++node) {
         if (!reached[node]) {
-            std::fill_n(words.begin() + static_cast<std::ptrdiff_t>(node * mask_words), mask_words,
-                        ~std::uint32_t{0});
+            std::fill_n(words.begin() + static_cast<std::ptrdiff_t>(node * words_per_node),
+                        words_per_node, ~std::uint32_t{0});
         }
     }
 }
@@ -475,10 +478,53 @@ void TokenGrammarState::fill_masks(std::span<const TokenId> tokens,
 TokenGrammarCompiler::TokenGrammarCompiler(std::shared_ptr<const Tokenizer> tokenizer)
     : tokenizer_(std::move(tokenizer)) {}
 
+TokenGrammarCompiler::TokenGrammarCompiler(std::shared_ptr<const Tokenizer> tokenizer,
+                                           ReasoningTokens reasoning)
+    : tokenizer_(std::move(tokenizer)) {
+    auto specials = Json::array();
+    for (std::size_t id = 0; id < tokenizer_->token_domain_size(); ++id) {
+        const auto token = static_cast<TokenId>(id);
+        if (tokenizer_->is_valid_token(token) && tokenizer_->is_special_token(token)) {
+            specials.push_back(token);
+        }
+    }
+    for (const auto token : {reasoning.open, reasoning.close}) {
+        if (!tokenizer_->is_valid_token(token) || !tokenizer_->is_special_token(token)) {
+            throw std::invalid_argument("reasoning framing tokens must be special tokens");
+        }
+    }
+    // mistral-common's `think? SAFE_WS?`: `think` is `[THINK] content [/THINK]`, whose content
+    // is one or more tokens of text (no special token), and SAFE_WS is `[ \t\r\n]{1,8}`.
+    const auto token = [](TokenId id) { return Json{{"type", "token"}, {"token", id}}; };
+    const Json text{
+        {"type", "sequence"},
+        {"elements", Json::array({Json{{"type", "exclude_token"}, {"exclude_tokens", specials}},
+                                  Json{{"type", "any_tokens"}, {"exclude_tokens", specials}}})}};
+    const Json block{{"type", "optional"},
+                     {"content", Json{{"type", "tag"},
+                                      {"begin", token(reasoning.open)},
+                                      {"content", text},
+                                      {"end", token(reasoning.close)}}}};
+    auto thinking = xgrammar::Grammar::FromStructuralTag(
+        Json{{"type", "structural_tag"}, {"format", block}}.dump());
+    if (const auto* error = std::get_if<xgrammar::StructuralTagError>(&thinking)) {
+        throw std::logic_error(
+            std::string("invalid reasoning structural tag: ") +
+            std::visit([](const auto& e) { return std::string(e.what()); }, *error));
+    }
+    reasoning_prefix_.emplace(
+        xgrammar::Grammar::Concat({std::get<xgrammar::Grammar>(thinking),
+                                   xgrammar::Grammar::FromEBNF(R"(root ::= [ \t\r\n]{0,8})")}));
+}
+
 std::shared_ptr<const TokenGrammarData>
 TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in_reasoning,
                               const std::optional<OutputConstraint>& constraint) {
     if (tools.empty() && !constraint) { return {}; }
+    if (reasoning_prefix_ && (!tools.empty() || starts_in_reasoning ||
+                              constraint->kind == OutputConstraintKind::Grammar)) {
+        throw std::logic_error("an ID-framed token grammar takes only a JSON response constraint");
+    }
     if (!tools.empty() && constraint) {
         throw RequestError(RequestErrorKind::InvalidOutputConstraint,
                            "output constraints cannot be combined with tools");
@@ -539,8 +585,13 @@ TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in
                 }
                 format = Json{{"type", "grammar"}, {"grammar", constraint->source}};
             } else {
+                // mistral-common enforces a JSON object or array for `json_object` and for a
+                // non-strict schema, which reaches the model only through its settings.
                 Json schema =
-                    constraint->kind == OutputConstraintKind::JsonObject
+                    reasoning_prefix_ && (constraint->kind == OutputConstraintKind::JsonObject ||
+                                          !constraint->strict)
+                        ? Json{{"anyOf", {{{"type", "object"}}, {{"type", "array"}}}}}
+                    : constraint->kind == OutputConstraintKind::JsonObject
                         ? Json{{"type", "object"}, {"additionalProperties", true}}
                         : [&] {
                               const auto parsed = text::parse_json_numbers(constraint->source);
@@ -612,13 +663,22 @@ TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in
     }
 
     if (!compiler_) {
-        std::vector<std::string> vocab(kTokenDomain);
-        for (std::size_t id = 0; id < kTokenDomain; ++id) {
-            if (tokenizer_->is_valid_token(static_cast<int>(id))) {
-                vocab[id] = tokenizer_->decode_token_bytes(static_cast<int>(id));
+        const std::size_t domain =
+            reasoning_prefix_ ? tokenizer_->token_domain_size() : kTokenDomain;
+        std::vector<std::string> vocab(domain);
+        for (std::size_t id = 0; id < domain; ++id) {
+            const auto token = static_cast<TokenId>(id);
+            if (!tokenizer_->is_valid_token(token)) { continue; }
+            vocab[id] = tokenizer_->decode_token_bytes(token);
+            if (reasoning_prefix_ && tokenizer_->is_special_token(token)) {
+                // XGrammar rejects an empty entry outright, even on a token transition, so an
+                // ID-framed special token keeps a unique entry. The 0xFF lead byte occurs in no
+                // UTF-8 text, so no byte-level rule (JSON strings included) can match it; only
+                // a token transition reaches the token.
+                vocab[id].insert(vocab[id].begin(), '\xFF');
             }
         }
-        xgrammar::TokenizerInfo info(vocab, xgrammar::VocabType::RAW, kTokenDomain,
+        xgrammar::TokenizerInfo info(vocab, xgrammar::VocabType::RAW, static_cast<int>(domain),
                                      tokenizer_->default_stop_token_ids());
         // Cold vocabulary preprocessing uses the target host's sixteen physical cores.
         compiler_.emplace(info, 16, true, 128 * 1024 * 1024);
@@ -636,6 +696,10 @@ TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in
                 const auto json             = xgrammar::Grammar::FromJSONSchema(
                     content.at("json_schema").dump(), true, std::nullopt, std::nullopt, false,
                     max_gap_chars);
+                if (reasoning_prefix_) {
+                    return compiler_->CompileGrammar(
+                        xgrammar::Grammar::Concat({*reasoning_prefix_, json}));
+                }
                 // Allow tokens that fuse the document close with a short whitespace suffix.
                 const auto tail = xgrammar::Grammar::FromEBNF(R"(root ::= [ \t\r\n]{0,4})");
                 if (starts_in_reasoning) {

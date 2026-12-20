@@ -77,17 +77,36 @@ private:
     std::optional<Preview> preview_;
 };
 
+// The special tokens that open and close reasoning in a format that frames it by token ID
+// (Mistral v15 `[THINK]` and `[/THINK]`).
+struct ReasoningTokens {
+    TokenId open;
+    TokenId close;
+};
+
 // One compiler per resident frontend/tokenizer. Request grammars are immutable;
 // mutable matching/publication state belongs to the request's OutputSession.
 class TokenGrammarCompiler {
 public:
+    // A Qwen format: every token, special or not, is matched by its text over the registered
+    // 248,077-token domain, and constrained content follows a textual reasoning close.
     explicit TokenGrammarCompiler(std::shared_ptr<const Tokenizer> tokenizer);
+    // A format that frames reasoning by special-token ID (Mistral v15), over the tokenizer's
+    // whole domain. Special tokens are reachable only through explicit token transitions, never
+    // through text. A response constraint admits one optional `open content close` block, then
+    // up to eight whitespace characters, then the JSON value, as mistral-common's
+    // `think_grammar` does. It takes no tools and no EBNF grammar.
+    TokenGrammarCompiler(std::shared_ptr<const Tokenizer> tokenizer, ReasoningTokens reasoning);
+
     [[nodiscard]] std::shared_ptr<const TokenGrammarData>
     compile(std::span<const std::string> tools, bool starts_in_reasoning,
             const std::optional<OutputConstraint>& constraint = std::nullopt);
 
 private:
     std::shared_ptr<const Tokenizer> tokenizer_;
+    // Set for an ID-framed format: the request-independent `think? SAFE_WS?` prefix of every
+    // JSON response grammar.
+    std::optional<xgrammar::Grammar> reasoning_prefix_;
     std::mutex mutex_;
     std::optional<xgrammar::GrammarCompiler> compiler_;
     // Completed-call validation consumes UTF-8 bytes and needs no vocabulary token masks.

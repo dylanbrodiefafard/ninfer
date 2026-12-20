@@ -23,8 +23,9 @@ pass on the eager forward (Section 9.6). Engine registration (Section 7.1, 2026-
 identity is registered and served through the CLI and server with 1-12 lanes, retention, RAM/SSD
 tiers and live suspension. S7 (2026-12-19): the MTP drafter runs through the Engine, fixed or
 adaptive K0-3, and drafts what the harness drafts (Section 9.7). S8 (in progress): C1 greedy decode
-211 tok/s with adaptive MTP and the NVFP4 draft head, 151 without drafting (Section 9.8); tools and
-constraints (S9) and KV-extent lending remain.
+211 tok/s with adaptive MTP and the NVFP4 draft head, 151 without drafting (Section 9.8). S9 (in
+progress): native prompt rendering and JSON responses are done (Section 7); tool output and
+KV-extent lending remain.
 Settled so far:
 
 - MTP execution is supported for this identity (user decision, 2026-12-18; Section 8).
@@ -314,13 +315,19 @@ Two reference behaviours matter for the Engine:
 - The native prompt renderer and four reference goldens are on the branch in `f945cd066`.
   They cover tool declarations, reordered parallel results, JSON object settings and JSON schema
   settings. The real Tekken frontend fixture passed.
-- A JSON grammar prototype is in the local NInfer checkout as uncommitted changes. It built and
-  returned `{"value": 56}` on a real strict-schema request with fixed K3, with five accepted
-  drafts. That request went straight to JSON. The new frontend regression for the optional
-  thinking path fails: the prototype put empty entries for Tekken special IDs in XGrammar's
-  vocabulary, so its matcher rejects token 34 even with an explicit token transition. Qualify
-  [THINK] and [/THINK] transitions and ensure those IDs are excluded from JSON strings, then
-  rerun the strict and non-strict tests and a real capped JSON request with thinking.
+- JSON responses are done. The Tekken grammar compiler is built with the `[THINK]`/`[/THINK]`
+  IDs: every special token gets a vocabulary entry led by byte 0xFF, which no UTF-8 rule can
+  match, so specials are reachable only through token transitions (XGrammar rejects empty entries
+  even on a token transition). A response grammar is mistral-common's
+  `think? SAFE_WS? %json{schema}`: an optional `[THINK]` block of at least one non-special token,
+  up to eight whitespace characters, then the value. `json_object` and a non-strict schema
+  (OpenAI's default) enforce a JSON object or array; the schema is always in `[MODEL_SETTINGS]`.
+  EBNF grammars are rejected. Constrained content is published byte-exact, so the whitespace gap
+  stays in the content, as Qwen's framing newlines do. Evidence: the frontend regression covers
+  masks for optional thinking, the forced close, specials inside JSON strings, non-strict arrays
+  and a committed `[THINK]…[/THINK] {json}</s>` publication; real CLI runs (adaptive MTP) gave
+  `{"value":56}` after natural thinking, `{"value":2}` after an 8-token cap forced `[/THINK]`,
+  and `{"primes":[2,3,5]}` for `--json-object`.
 - Native tool output parsing, tool policy and per-call argument grammars, and end-to-end OpenAI
   and Anthropic tool tests remain open. The prompt goldens cover rendering only.
 
@@ -379,8 +386,9 @@ A third family would copy the adapter, and a second frontend would have to fork 
      `Max` efforts these names need.)
    - History always carries its reasoning (the reference normalizer never strips it), so the
      replay checkpoint is the prompt frontier and `preserve_thinking` has no effect.
-   - Tools and output constraints are rejected until S9; generation recovery (clean retries) is
-     off, since the format has no assistant prologue to splice feedback after.
+   - Tools stay rejected until S9's tool work; JSON response constraints are accepted (Section 7);
+     generation recovery (clean retries) is off, since the format has no assistant prologue to
+     splice feedback after.
    - The shared frontend stays in `targets/qwen3_6`; moving it to a neutral module is a pure
      rename, left to step 5's ownership update.
 

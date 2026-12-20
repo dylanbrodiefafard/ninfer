@@ -762,8 +762,11 @@ std::optional<ninfer::OutputConstraint> parse_output_format(const Json& format, 
         (!schema.at("schema").is_object() && !schema.at("schema").is_boolean())) {
         invalid("json_schema requires an object or boolean schema");
     }
-    return ninfer::OutputConstraint{ninfer::OutputConstraintKind::JsonSchema,
-                                    schema.at("schema").dump()};
+    const auto strict = schema.find("strict");
+    return ninfer::OutputConstraint{.kind   = ninfer::OutputConstraintKind::JsonSchema,
+                                    .source = schema.at("schema").dump(),
+                                    .strict = strict != schema.end() && strict->is_boolean() &&
+                                              strict->get<bool>()};
 }
 
 CompletionTimings make_completion_timings(int prompt_tokens, int completion_tokens,

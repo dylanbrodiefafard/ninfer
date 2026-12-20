@@ -663,6 +663,10 @@ cannot be combined. Stops, cancellation, or output/context limits may truncate a
 complete JSON validity requires finishing the grammar. See the constrained-output contract in
 `docs/serving.md` for the supported schema subset and HTTP triggers.
 
+mistral5-nano follows mistral-common instead: `--json-object` enforces a JSON object or array,
+`--json-schema` enforces the schema and also carries it in the prompt's `[MODEL_SETTINGS]` block,
+either answer may follow one optional `[THINK]` block, and `--grammar` is rejected.
+
 Schema assertion numbers must preserve their decimal source value when parsed. The CLI rejects
 inexact values in a messages file's tool schemas and in `--json-schema` input, reporting the
 schema location; exact integer literals are retained.

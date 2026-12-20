@@ -941,18 +941,22 @@ public:
           tokenizer(std::make_shared<const fi::Tokenizer>(
               fi::TekkenResources{.tekken_json = resources.tekken_json},
               fi::TokenizerOptions{.literal_spans = chat_template.literal_span_tokenization()})),
-          token_grammar(tokenizer), vision_enabled(false) {
-        const auto special = [&](std::string_view text) {
-            const std::vector<int> ids = tokenizer->encode(text);
-            if (ids.size() != 1 || !tokenizer->is_special_token(ids.front())) {
-                throw std::invalid_argument("tekken.json does not define " + std::string(text) +
-                                            " as a special token");
-            }
-            return static_cast<TokenId>(ids.front());
-        };
-        reasoning_open_token = special(kMistralThinkOpen);
-        reasoning_end_token  = special(kMistralThinkClose);
+          reasoning_end_token(special_token(*tokenizer, kMistralThinkClose)),
+          reasoning_open_token(special_token(*tokenizer, kMistralThinkOpen)),
+          token_grammar(tokenizer, fi::ReasoningTokens{.open  = reasoning_open_token,
+                                                       .close = reasoning_end_token}),
+          vision_enabled(false) {
         record_default_stops();
+    }
+
+    [[nodiscard]] static TokenId special_token(const fi::Tokenizer& tokenizer,
+                                               std::string_view text) {
+        const std::vector<int> ids = tokenizer.encode(text);
+        if (ids.size() != 1 || !tokenizer.is_special_token(ids.front())) {
+            throw std::invalid_argument("tekken.json does not define " + std::string(text) +
+                                        " as a special token");
+        }
+        return static_cast<TokenId>(ids.front());
     }
 
     // Whether a text prompt's generation starts inside reasoning: a Qwen thinking generation
@@ -961,8 +965,8 @@ public:
         return reasoning_open_token < 0 && options.add_generation_prompt && options.enable_thinking;
     }
 
-    // The prepared prompt's token grammar. The Mistral format declares no tools and takes no
-    // output constraint.
+    // The prepared prompt's token grammar. The Mistral format declares no tools, and its output
+    // constraint is a JSON response after an optional reasoning block.
     [[nodiscard]] std::shared_ptr<const TokenGrammarData>
     compile_grammar(const PromptOptions& options) const {
         if (reasoning_open_token >= 0) {
@@ -970,11 +974,14 @@ public:
                 throw RequestError(RequestErrorKind::InvalidToolSchema,
                                    "the Mistral v15 prompt format does not support tools");
             }
-            if (options.output_constraint) {
+            if (options.output_constraint &&
+                (!options.add_generation_prompt ||
+                 options.output_constraint->kind == OutputConstraintKind::Grammar)) {
                 throw RequestError(RequestErrorKind::InvalidOutputConstraint,
-                                   "the Mistral v15 prompt format takes no output constraint");
+                                   "the Mistral v15 output constraint requires a JSON format "
+                                   "and a generation prompt");
             }
-            return nullptr;
+            return token_grammar.compile({}, false, options.output_constraint);
         }
         if (options.output_constraint && !options.add_generation_prompt) {
             throw RequestError(RequestErrorKind::InvalidOutputConstraint,
@@ -1006,14 +1013,15 @@ public:
 
     fi::CompiledChatTemplate chat_template;
     std::shared_ptr<const fi::Tokenizer> tokenizer;
-    mutable fi::TokenGrammarCompiler token_grammar;
-    fi::ProcessorOptions processor;
-    StopPolicy defaults;
     TokenId reasoning_end_token = -1;
     // The Mistral `[THINK]` token that opens reasoning from content; -1 for Qwen, whose prompt
     // opens reasoning.
     TokenId reasoning_open_token = -1;
-    bool vision_enabled          = true;
+    // Declared after the reasoning tokens, which the Mistral grammar compiler is built from.
+    mutable fi::TokenGrammarCompiler token_grammar;
+    fi::ProcessorOptions processor;
+    StopPolicy defaults;
+    bool vision_enabled = true;
 };
 
 class OutputSession::Impl {
@@ -1279,8 +1287,13 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
         impl_->preview_ignored_framing.resize(count);
         impl_->preview_reasoning_closes.resize(count);
         if (impl_->token_grammar) {
-            impl_->token_grammar->preview(tokens.first(count), impl_->preview_ignored_framing,
-                                          impl_->preview_reasoning_closes);
+            // Only a reasoning-initial grammar restarts at a semantic close; an ID-framed
+            // grammar matches the close token itself.
+            impl_->token_grammar->preview(
+                tokens.first(count), impl_->preview_ignored_framing,
+                impl_->grammar_data->starts_in_reasoning
+                    ? std::span<const std::uint8_t>(impl_->preview_reasoning_closes)
+                    : std::span<const std::uint8_t>{});
         }
         if (impl_->grammar_data && !impl_->grammar_data->definitions.empty() && !impl_->raw) {
             impl_->preview_tools = impl_->tools;

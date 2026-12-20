@@ -127,8 +127,11 @@ Use `{"type":"json_object"}` for arbitrary JSON objects, or `{"type":"text"}` fo
 unconstrained content. Responses accepts the same modes through `text.format`; its schema
 format is flattened: `{"type":"json_schema","name":"result","strict":true,"schema":{...}}`.
 The terminal Response echoes this format. Schema names contain 1–64 letters, digits,
-underscores, or hyphens. `strict` accepts boolean or null; every admitted schema assertion is
-enforced regardless of this flag.
+underscores, or hyphens. `strict` accepts boolean or null (absent and null mean false). Qwen
+formats enforce every admitted schema assertion regardless of this flag. The Mistral v15 format
+(mistral5-nano) follows mistral-common: it always carries the schema in its `[MODEL_SETTINGS]`
+block, enforces it only with `strict: true`, and otherwise, as for `json_object`, enforces a JSON
+object or array.
 
 The shared JSON triggers match the official
 [llama.cpp grammar guide](https://github.com/ggml-org/llama.cpp/blob/master/grammars/README.md),
@@ -142,8 +145,12 @@ For an explicit EBNF grammar, Chat Completions accepts the vLLM-style extension
 syntax follows XGrammar EBNF. This extension cannot be combined with a constrained
 `response_format`. llama.cpp GBNF and SGLang's `ebnf` request field are separate interfaces.
 
-Constraints apply to content after the reasoning close; thinking remains free text. Include
-instructions for the desired response in the prompt: the schema is not injected into messages.
+Constraints apply to content after the reasoning close; thinking remains free text. With the
+Mistral v15 format, thinking is optional under a constraint: the answer may open with one
+`[THINK]…[/THINK]` block holding at least one text token, then up to eight whitespace characters
+before the JSON value; the published content keeps that whitespace. Include
+instructions for the desired response in the prompt: the schema is not injected into messages
+(the Mistral v15 settings block aside).
 Streaming uses the usual content deltas. Caller stop strings/tokens, cancellation, and token or
 context limits can leave incomplete constrained output; inspect the finish reason and validate
 truncated output before consuming it. Tool declarations and output constraints cannot be combined.
@@ -239,9 +246,10 @@ but no registered template exposes it.
 `enable_thinking` controls the same new-turn thinking switch; a contradictory combination with
 `reasoning_effort` returns `conflicting_template_option`.
 
-The Mistral v15 format (mistral5-nano) declares no tools and takes no output constraint: a request
-with tools returns HTTP 400 `invalid_tool_schema` (param `tools`), one with `response_format` or
-another constraint `invalid_output_constraint`. Clean retries (generation recovery) are off for it.
+The Mistral v15 format (mistral5-nano) declares no tools: a request with tools returns HTTP 400
+`invalid_tool_schema` (param `tools`). It accepts the JSON `response_format` modes (see
+constrained output above); a `structured_outputs` grammar returns `invalid_output_constraint`.
+Clean retries (generation recovery) are off for it.
 
 `preserve_thinking` controls whether reasoning from closed assistant turns remains in later
 prompts. It defaults to the server setting, which is off unless `--preserve-thinking` is used. If

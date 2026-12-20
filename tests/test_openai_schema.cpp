@@ -648,11 +648,25 @@ int test_reject_unsupported() {
         {"type", "json_schema"},
         {"json_schema", {{"name", "result"}, {"schema", {{"type", "object"}}}, {"strict", true}}}};
     const auto schema_request = parse_chat_completion_request(schema_format, default_limits());
-    failures += check(schema_request.output_constraint &&
-                          schema_request.output_constraint->kind ==
-                              ninfer::OutputConstraintKind::JsonSchema &&
-                          Json::parse(schema_request.output_constraint->source)["type"] == "object",
-                      "JSON schema format was not translated");
+    failures += check(
+        schema_request.output_constraint &&
+            schema_request.output_constraint->kind == ninfer::OutputConstraintKind::JsonSchema &&
+            Json::parse(schema_request.output_constraint->source)["type"] == "object" &&
+            schema_request.output_constraint->strict,
+        "JSON schema format was not translated");
+    // OpenAI's `strict` defaults to false; only the Mistral v15 format acts on it.
+    const auto parsed_strict = [&]() -> std::optional<bool> {
+        const auto constraint =
+            parse_chat_completion_request(schema_format, default_limits()).output_constraint;
+        return constraint ? std::optional<bool>(constraint->strict) : std::nullopt;
+    };
+    for (const Json& strict : {Json(false), Json(nullptr)}) {
+        schema_format["response_format"]["json_schema"]["strict"] = strict;
+        failures += check(parsed_strict() == false,
+                          "a false or null strict flag must reach the output constraint");
+    }
+    schema_format["response_format"]["json_schema"].erase("strict");
+    failures += check(parsed_strict() == false, "an absent strict flag must default to false");
     schema_format["response_format"]["json_schema"]["strict"] = "true";
     failures += check(
         throws_api([&] { (void)parse_chat_completion_request(schema_format, default_limits()); }),

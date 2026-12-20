@@ -1513,6 +1513,70 @@ int test_mistral5_frontend_goldens() {
         "Mistral 5 must force only [/THINK] after its reasoning budget fills");
     failures += check(masks[3 * words + 1] == ~(std::uint32_t{1} << (35 - 32)),
                       "Mistral 5 must allow answer tokens after the forced close");
+
+    input.options.output_constraint = ninfer::OutputConstraint{
+        .kind = ninfer::OutputConstraintKind::JsonSchema,
+        .source =
+            R"({"type":"object","properties":{"value":{"type":"integer"}},"required":["value"],"additionalProperties":false})",
+    };
+    const auto json_prompt = frontend.prepare(input);
+    auto json_session      = frontend.make_output_session(
+        json_prompt, {}, ninfer::OutputOptions{.thinking_token_budget = 1});
+    json_session.fill_token_masks(nodes, parents, masks);
+    const auto allowed = [&](std::size_t row, ninfer::TokenId id) {
+        return (masks[row * words + id / 32] & (std::uint32_t{1} << (id % 32))) != 0;
+    };
+    const auto object_open = tokenizer.encode("{").front();
+    const auto array_open  = tokenizer.encode("[").front();
+    failures += check(allowed(0, 34) && allowed(0, object_open) && !allowed(0, array_open) &&
+                          !allowed(0, 35) && !allowed(0, 2) && allowed(2, 35) &&
+                          !allowed(2, object_open) && allowed(3, object_open) &&
+                          !allowed(3, array_open) && !allowed(3, 34) && !allowed(3, 35),
+                      "strict Tekken JSON must allow optional thinking and constrain the answer");
+    failures += check(!allowed(1, 34) && !allowed(1, 35) && !allowed(1, 2) &&
+                          allowed(1, nodes[2]) && allowed(1, object_open),
+                      "Tekken JSON thinking must hold at least one text token and no special");
+
+    // The grammar matches the framing tokens themselves: a committed thinking block, then the
+    // constrained answer and EOS. Constrained content is published byte-exact, so the gap before
+    // the JSON value stays.
+    auto framed = frontend.make_output_session(json_prompt, {}, {});
+    std::vector<ninfer::TokenId> answer{34};
+    for (const int id : tokenizer.encode("Count.")) { answer.push_back(id); }
+    answer.push_back(35);
+    for (const int id : tokenizer.encode(R"( {"value": 56})")) { answer.push_back(id); }
+    answer.push_back(2);
+    std::string framed_reasoning;
+    std::string framed_content;
+    std::size_t framed_at = 0;
+    auto framed_finish    = ninfer::FinishReason::None;
+    while (framed_finish == ninfer::FinishReason::None && framed_at < answer.size()) {
+        const auto decision =
+            framed.preview(std::span<const ninfer::TokenId>(answer).subspan(framed_at), 100,
+                           ninfer::FinishReason::OutputLimit);
+        const auto output = framed.commit_preview();
+        framed_reasoning += channel_text(output, ninfer::OutputChannel::Reasoning);
+        framed_content += channel_text(output, ninfer::OutputChannel::Content);
+        framed_at += decision.accepted_tokens;
+        framed_finish = decision.finish_reason;
+    }
+    failures +=
+        check(framed_at == answer.size() && framed_finish == ninfer::FinishReason::StopToken &&
+                  framed_reasoning == "Count." && framed_content == R"( {"value": 56})",
+              "Tekken JSON must accept a thinking block before the constrained answer");
+
+    input.options.output_constraint->strict = false;
+    auto loose = frontend.make_output_session(frontend.prepare(input), {}, {});
+    // Inside the key string opened by `{` and `"`, text continues but no special token does.
+    const auto quote  = tokenizer.encode("\"").front();
+    const auto letter = tokenizer.encode("a").front();
+    const std::array<ninfer::TokenId, 3> string_nodes{0, object_open, quote};
+    const std::array<std::int32_t, 3> string_parents{-1, 0, 1};
+    loose.fill_token_masks(string_nodes, string_parents, std::span(masks).first(3 * words));
+    failures += check(allowed(0, array_open),
+                      "non-strict Tekken JSON must allow an array with an object settings schema");
+    failures += check(allowed(2, letter) && !allowed(2, 34) && !allowed(2, 35) && !allowed(2, 2),
+                      "a Tekken JSON string must exclude special tokens");
     return failures;
 }
 

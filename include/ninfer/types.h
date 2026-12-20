@@ -630,12 +630,18 @@ enum class OutputConstraintKind : std::uint8_t {
 };
 
 // Owns the schema JSON or XGrammar EBNF source (root rule: root). Constraints apply to answer
-// content after reasoning. A generation prompt is required, and tool declarations are forbidden.
+// content after reasoning; the Mistral v15 format admits one optional reasoning block before a
+// JSON answer and takes no EBNF grammar. A generation prompt is required, and tool declarations
+// are forbidden.
 // Unsupported schemas/grammars fail preparation with InvalidOutputConstraint. Caller stops and
 // output/context limits can truncate a valid prefix before the grammar completes.
 struct OutputConstraint {
     OutputConstraintKind kind = OutputConstraintKind::JsonObject;
     std::string source;
+    // For JsonSchema: whether decoding enforces the schema. Qwen formats always enforce it. The
+    // Mistral v15 format follows mistral-common: a non-strict schema reaches the model only
+    // through its settings, and decoding enforces a JSON object or array.
+    bool strict = true;
 };
 
 struct PromptOptions {
