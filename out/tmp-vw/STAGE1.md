@@ -50,7 +50,7 @@ mkdir -p "$WORK"
 
 ### 1. Candidate-native extras importance (1.5–2.2 GPU hours)
 
-The worker uses only the audited v4 calibration split under the code router; replay-only prefixes advance state but do not contribute statistics. It emits aggregate collector sums/counts and a source-ID-bound receipt, using unweighted down input as in cal1. The launcher seals the completed run only after watchdog success. Keep work/decomp evaluation manifests out of calibration. With a matching sealed run, skip collection and set `CAL` to that run.
+The worker uses only the audited v4 calibration split under the code router; replay-only prefixes advance state but do not contribute statistics. It emits aggregate collector sums/counts and a source-ID-bound receipt, using unweighted down input as in cal1. The launcher seals the completed run only after watchdog success. Progress telemetry is advisory; the runtime workload RSS and foreign RTX 5090 process checks require a valid sample within twice the probe timeout plus twice the polling interval. A successful worker exit still cannot seal without a valid sample or after a timeout that no later valid sample cleared. Keep work/decomp evaluation manifests out of calibration. With a matching sealed run, skip collection and set `CAL` to that run.
 
 ```bash
 cd "$MEASURE"

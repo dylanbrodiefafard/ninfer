@@ -152,8 +152,32 @@ def test_inherited_nice_19_without_allowance_still_executes_worker():
     assert "Warning: GPU nice -5 refused; using inherited nice 19" in result.stderr
 
 
-@pytest.mark.parametrize("completes", [True, False])
-def test_calibration_four_safety_timeouts(supervisor, tmp_path, monkeypatch, completes):
+@pytest.mark.parametrize(
+    ("samples", "completes", "status", "reason", "timeouts"),
+    [
+        pytest.param(
+            ("timeout",) * 4, True, 1, "no valid calibration safety sample", 4, id="no-sample"
+        ),
+        pytest.param(
+            ("timeout",) * 4, False, 124, "workload stalled: no progress for 1s", 4, id="stall"
+        ),
+        pytest.param(("valid", "timeout", "valid"), True, 0, "workload exited", 1, id="recovered"),
+        pytest.param(
+            ("valid", "timeout"),
+            True,
+            1,
+            "calibration safety sample timed out without recovery",
+            1,
+            id="unrecovered-at-exit",
+        ),
+        pytest.param(
+            ("valid",), False, 1, "calibration safety sampling deadline exceeded", 1, id="hung"
+        ),
+    ],
+)
+def test_calibration_requires_safety_samples(
+    supervisor, tmp_path, monkeypatch, samples, completes, status, reason, timeouts
+):
     from tools.reference.deepseek_v4_1_flash import measure_watchdog as watch
 
     sampled = tmp_path / "sampled"
@@ -184,20 +208,23 @@ def test_calibration_four_safety_timeouts(supervisor, tmp_path, monkeypatch, com
     monkeypatch.setattr(stage1_progress.Progress, "gpu_active", lambda _: False)
     monkeypatch.setattr(watch, "POLL_SECONDS", 0.05)
     supervisor.stall = 1
-    attempts = 0
+    if samples == ("valid",):
+        monkeypatch.setattr(stage1_progress, "PROBE_TIMEOUT", 0.2)
+    attempts = iter(samples)
     release = Event()
 
-    def timed_out(_uuid, timeout):
-        nonlocal attempts
-        attempts += 1
-        if attempts == 4:
+    def gpu_sample(_uuid, timeout):
+        attempt = next(attempts, None)
+        if attempt == "valid":
+            return 42, 100, set()
+        if attempt is None:
+            # The monitor has consumed the scripted samples before starting this probe.
             sampled.touch()
-        elif attempts > 4:
-            # Keep any follow-up probe pending while the watchdog checks exit or stall.
             release.wait(3)
         raise subprocess.TimeoutExpired("nvidia-smi", timeout)
 
-    monkeypatch.setattr(watch, "gpu_sample", timed_out)
+    monkeypatch.setattr(watch, "gpu_sample", gpu_sample)
+    monkeypatch.setattr(watch, "available_kib", lambda: 64 * watch.GIB_KIB)
     receipt = tmp_path / "watchdog.json"
     run = supervisor.run
     seals = []
@@ -210,19 +237,22 @@ def test_calibration_four_safety_timeouts(supervisor, tmp_path, monkeypatch, com
 
     monkeypatch.setattr(supervisor, "run", run_or_seal)
     try:
-        if completes:
+        if status == 0:
             supervisor.calibration(args, [])
-            assert seals == [dict(exit_status=0, reason="workload exited", probe_timeouts=4)]
         else:
-            with pytest.raises(RuntimeError, match="workload stalled: no progress"):
+            with pytest.raises(RuntimeError, match=reason):
                 supervisor.calibration(args, [])
-            assert not seals
-            report = json.loads(receipt.read_text())
-            assert report == dict(
-                exit_status=124, reason="workload stalled: no progress for 1s", probe_timeouts=4
-            )
-            with pytest.raises(ProcessLookupError):
-                os.kill(int(pid.read_text()), 0)
+        report = json.loads(receipt.read_text())
+        expected = dict(exit_status=status, reason=reason, probe_timeouts=timeouts)
+        if "valid" in samples:
+            assert expected.items() <= report.items()
+            assert report["peak_gpu_used_mib"] == 42
+        else:
+            assert report == expected
+        assert seals == ([report] if status == 0 else [])
+        assert output.exists() == completes
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pid.read_text()), 0)
     finally:
         release.set()
 

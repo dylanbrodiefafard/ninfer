@@ -16,8 +16,9 @@ PROBE_TIMEOUT = 2
 class Probe:
     """Poll one in-flight sample without waiting, even if the subprocess cannot be reaped."""
 
-    def __init__(self, interval):
+    def __init__(self, interval, *, advisory=True):
         self.interval = interval
+        self.advisory = advisory
         self.next_sample = 0
         self.sample_deadline = 0
         self.pending = None
@@ -46,7 +47,9 @@ class Probe:
             return None
         if finished > self.sample_deadline:
             self.expire()
-        if not self.expired and now <= self.sample_deadline + self.interval:
+        # Advisory progress goes stale, but a timely safety result must be delivered
+        # even if the consumer polled late: it may report a violation.
+        if not self.expired and (not self.advisory or now <= self.sample_deadline + self.interval):
             return value
         return None
 

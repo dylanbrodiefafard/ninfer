@@ -521,29 +521,46 @@ class Supervisor:
         from stage1_progress import PROBE_TIMEOUT, Probe, Progress
 
         class CalibrationWatchdog(watch.Watchdog):
-            def __init__(self):
+            def __init__(self, started):
                 super().__init__()
-                self.probe = Probe(interval=watch.POLL_SECONDS)
+                self.safety_probe = Probe(interval=watch.POLL_SECONDS, advisory=False)
                 self.measurement = watch.Watchdog()
+                # Allow one probe to time out and a replacement to complete, including
+                # one monitor poll per attempt. A blocked probe cannot extend this budget.
+                self.safety_gap = 2 * (PROBE_TIMEOUT + watch.POLL_SECONDS)
+                self.safety_deadline = started + self.safety_gap
+                self.timeouts_at_valid_sample = None
 
-            def read_sample(self, uuid, group, timeout):
+            def read_safety_sample(self, uuid, group, timeout):
                 reason = self.measurement.sample(uuid, group, min(timeout, PROBE_TIMEOUT))
-                return reason, self.measurement.peaks.copy()
+                return time.monotonic(), reason, self.measurement.peaks.copy()
 
-            def consume(self, reading):
-                if reading is None:
-                    return None
-                reason, self.peaks = reading
-                return reason
+            def check_safety(self, reading, *, exiting=False):
+                if reading is not None:
+                    finished, reason, self.peaks = reading
+                    if reason:
+                        return reason
+                    if finished < self.safety_deadline:
+                        self.safety_deadline = finished + self.safety_gap
+                        self.timeouts_at_valid_sample = self.safety_probe.timeouts
+                if time.monotonic() >= self.safety_deadline:
+                    return "calibration safety sampling deadline exceeded"
+                if exiting:
+                    if self.timeouts_at_valid_sample is None:
+                        return "no valid calibration safety sample"
+                    if self.safety_probe.timeouts != self.timeouts_at_valid_sample:
+                        return "calibration safety sample timed out without recovery"
+                return None
 
             def sample(self, uuid, group, timeout):
                 check_ram(20 * GIB)
-                return self.consume(self.probe.poll(self.read_sample, uuid, group, timeout))
+                reading = self.safety_probe.poll(self.read_safety_sample, uuid, group, timeout)
+                return self.check_safety(reading)
 
-        gate = CalibrationWatchdog()
+        started = time.monotonic()
+        gate = CalibrationWatchdog(started)
         self.measurement = gate
         self.check()
-        started = time.monotonic()
         heartbeat = directory / "heartbeat"
         env = os.environ | {
             "CUDA_VISIBLE_DEVICES": UUID,
@@ -570,7 +587,7 @@ class Supervisor:
             result = gate.monitor(job, UUID, self.deadline, ProgressClock(), self.stall, started)
             # The monitor checks exit and stall before sampling. Collect already available
             # safety evidence for the receipt without waiting or starting another probe.
-            safety_failure = gate.consume(gate.probe.take())
+            safety_failure = gate.check_safety(gate.safety_probe.take(), exiting=True)
             status, reason = (1, safety_failure) if result[0] == 0 and safety_failure else result
         finally:
             try:
@@ -583,7 +600,7 @@ class Supervisor:
                         dict(
                             exit_status=status,
                             reason=reason,
-                            probe_timeouts=gate.probe.timeouts,
+                            probe_timeouts=gate.safety_probe.timeouts,
                             **gate.peaks,
                         ),
                         report,
