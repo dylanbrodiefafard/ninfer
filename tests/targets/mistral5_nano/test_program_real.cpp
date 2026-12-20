@@ -11,6 +11,15 @@
 //   reuse     A lane rewound to its prompt frontier from a packed continuation image (reuse_lane
 //             after decoding past it) repeats its first continuation bitwise.
 //
+// Then, on a pool of six whole KV extents, all lent to the expert residency as copy slots at
+// startup:
+//
+//   lend      A short lane takes back the lowest extent, a second lane over a whole lane's
+//             capacity maps pages that held expert copies (DSA reads no slot before writing it),
+//             and closing both lends the extents back, after which a third lane decodes. Each
+//             continuation is the solo one bitwise, since expert placement changes no output bit,
+//             and copy slots serve routed records.
+//
 // Then, on a Program with the MTP drafter at a fixed three drafts per round:
 //
 //   mtp       Greedy speculative decoding, alone and among other lanes, publishes the solo
@@ -71,6 +80,8 @@ constexpr std::int64_t kReserve = static_cast<std::int64_t>(kProse.size()) + kSt
 // The pinned host expert pool: correctness does not depend on how many records it holds (the
 // rest are read from the artifact), and a fixed pool keeps the test's host footprint bounded.
 constexpr std::size_t kExpertHostBytes = std::size_t{8} << 30;
+// The lend case's pool: two lanes of three extents each.
+constexpr std::int32_t kLendExtents = 6;
 // Batched-against-solo bound on a step's largest logit difference, in units of the solo step's
 // largest logit magnitude: about five BF16 steps at that magnitude (the routes measure 0.0075).
 constexpr double kBatchedRelativeBound = 0.02;
@@ -232,6 +243,50 @@ int fork_case(nano::Program& program, const Trace& solo, cudaStream_t stream) {
     program.close_lane(from);
     program.close_lane(*to);
     return expect_bitwise("solo repeat", source, solo) + expect_bitwise("fork", forked, solo);
+}
+
+// Opens a greedy lane reserving `reserve` tokens, appends the prose prompt and decodes it alone.
+Trace decode_prose(nano::Program& program, std::int64_t reserve, nano::Lane& lane,
+                   cudaStream_t stream) {
+    const std::optional<nano::Lane> opened = program.open_lane(reserve, nano::LaneSampling{});
+    if (!opened.has_value()) { throw std::runtime_error("no lane for a prompt"); }
+    lane                         = *opened;
+    const nano::PrefillStep step = program.prefill_step(lane, kProse);
+    if (!step.complete) { throw std::runtime_error("the prompt took more than one step"); }
+    Trace trace;
+    trace.tokens.push_back(step.next_token);
+    trace.logits.push_back(tail_logits(program, lane, stream));
+    decode_solo(program, lane, trace, stream);
+    return trace;
+}
+
+int lend_case(nano::Program& program, const Trace& solo, cudaStream_t stream) {
+    const nano::KvExtents& extents = program.extents();
+    int failures                   = 0;
+    const auto expect              = [&](bool ok, const std::string& what) {
+        std::cout << (ok ? "ok" : "FAIL") << " lend: " << what << '\n';
+        failures += ok ? 0 : 1;
+    };
+    expect(extents.extents() == kLendExtents && extents.lendable_extents() == kLendExtents &&
+               program.experts().copy_slots() == kLendExtents * extents.slots_per_extent(),
+           "every extent starts with the residency");
+    const std::uint64_t copy_hits = program.experts().stats().copy_hits;
+    nano::Lane short_lane         = -1;
+    failures += expect_bitwise("lend: short lane",
+                               decode_prose(program, kReserve, short_lane, stream), solo);
+    nano::Lane wide_lane = -1;
+    failures += expect_bitwise(
+        "lend: lane over taken-back copy slots",
+        decode_prose(program, program.state().lane_capacity(), wide_lane, stream), solo);
+    program.close_lane(wide_lane);
+    program.close_lane(short_lane);
+    expect(extents.lendable_extents() == kLendExtents, "closed lanes leave every extent lendable");
+    nano::Lane third_lane = -1;
+    failures += expect_bitwise("lend: lane after give_back",
+                               decode_prose(program, kReserve, third_lane, stream), solo);
+    program.close_lane(third_lane);
+    expect(program.experts().stats().copy_hits > copy_hits, "copy slots served routed records");
+    return failures;
 }
 
 int reuse_case(nano::Program& program, const Trace& solo, cudaStream_t stream) {
@@ -419,6 +474,14 @@ int main() {
             failures += batched_case(program, solo, device.stream);
             failures += fork_case(program, solo, device.stream);
             failures += reuse_case(program, solo, device.stream);
+        }
+        {
+            nano::ProgramOptions lend = options;
+            lend.lanes                = 2;
+            lend.context_tokens       = static_cast<std::int32_t>(
+                kLendExtents / 2 * nano::KvExtents::kExtentPages * ninfer::ops::kDsaPageTokens);
+            nano::Program program(model, lend, device);
+            failures += lend_case(program, solo, device.stream);
         }
         // Fixed K3 verifies drafts in every round that has room; the adaptive picker, whose choice
         // depends on measured round times, runs in the Engine suites.

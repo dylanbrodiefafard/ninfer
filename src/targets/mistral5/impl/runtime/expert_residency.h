@@ -15,6 +15,12 @@
 // holds the whole remainder of the bank (vram + host slots >= records), the file is read only at
 // startup; a smaller pool drops its least recently used record to make room for a record read
 // from the file.
+//
+// Copy slots extend the VRAM cache into idle KV pages (kv_extents.h): a copy slot holds a copy of
+// a host-pool record, which keeps its host slot, so dropping a copy needs no transfer. VRAM and
+// copy slots share one recency order. A decode promotion fills a free copy slot when one exists;
+// otherwise it replaces the least recently used record the call does not route, overwriting its
+// copy slot directly or, for a VRAM slot, taking a spare and evicting that record to the host.
 
 #include "targets/mistral5/impl/config.h"
 #include "targets/mistral5/impl/model_view.h"
@@ -38,8 +44,9 @@ namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS {
 
 // Cumulative routed-record lookups by where each was served from.
 struct ExpertResidencyStats {
-    std::uint64_t vram_hits    = 0;
-    std::uint64_t promotions   = 0; // host records copied into VRAM and read there
+    std::uint64_t vram_hits    = 0; // VRAM and copy slots
+    std::uint64_t copy_hits    = 0; // of vram_hits, copy slots
+    std::uint64_t promotions   = 0; // host records copied into VRAM or copy slots and read there
     std::uint64_t mapped_reads = 0; // host records read through their mapped address
     std::uint64_t file_reads   = 0; // records read from the artifact into the host pool
     double file_seconds        = 0.0;
@@ -60,7 +67,8 @@ struct PreparedExperts {
 // What an MoE call is: decode traffic (decode, verification and draft rounds, at most
 // kMaxLanes * kVerifyWidth tokens), whose routed host records are promoted into spare VRAM slots
 // and whose lookups update recency and the lookup counts; or prefill traffic (prompt chunks and
-// scoring), which reads host records in place or stages them temporarily in spare slots. Prefill
+// scoring), which reads host records (or their copies) in place or stages them temporarily in
+// spare slots. Prefill
 // leaves the decode recency and lookup counts untouched.
 enum class ExpertTraffic : std::uint8_t { Decode, Prefill };
 
@@ -82,12 +90,19 @@ public:
      * lookup counts per record, layer-major; empty means ascending record order). Requires
      * kSpareSlots < vram_slots, kExperts <= host_slots (so a call's routed records outside VRAM
      * fit the pool at once), and prior of size 0 or kRecords; throws
-     * std::invalid_argument otherwise. Opens its own Reader on file.path. Throws
-     * artifact::ArtifactError on a short or failed read and propagates allocation and CUDA
-     * failures. Returns after every placed record is in place.
+     * std::invalid_argument otherwise.
+     *
+     * `copy_slots` are device addresses of kRecordBytes each (KvExtents::slot_addresses), all
+     * held by the residency at construction; they must stay valid for its lifetime. Their memory
+     * may have pending writes on any stream, which construction joins with a device
+     * synchronization before warming them with copies of the highest-ranked host records that a
+     * routed layer can use, the hottest in the highest slots. Opens its own Reader on file.path.
+     * Throws artifact::ArtifactError on a short or failed read and propagates allocation and
+     * CUDA failures. Returns after every placed record and copy is in place.
      */
     ExpertResidency(const ExpertRecordFile& file, std::int32_t vram_slots, std::int32_t host_slots,
-                    std::span<const std::uint32_t> prior, MtpExecution mtp);
+                    std::span<const std::uint32_t> prior, MtpExecution mtp,
+                    std::span<std::byte* const> copy_slots);
     ~ExpertResidency();
 
     ExpertResidency(const ExpertResidency&)            = delete;
@@ -119,6 +134,32 @@ public:
 
     [[nodiscard]] std::int32_t host_slots() const noexcept { return host_slots_; }
 
+    [[nodiscard]] std::int32_t copy_slots() const noexcept {
+        return static_cast<std::int32_t>(copy_address_.size());
+    }
+
+    // Records outside the VRAM placement that a routed layer can use (the MTP layer only with
+    // the drafter): the most that copy slots can hold usefully.
+    [[nodiscard]] std::int64_t copyable_records() const noexcept { return copyable_records_; }
+
+    /**
+     * Takes copy slots [first, first + count), all held, out of the cache: drops their copies
+     * and makes `stream` wait for every promotion enqueued so far, so writes that follow on
+     * `stream` come after any copy into those slots, including one no MoE call consumed. Every
+     * reader of a dropped copy precedes them on `stream`: copies are read only by moe_experts
+     * on the stream given to prepare, which must be `stream`. Throws std::invalid_argument for a
+     * range outside the slots or a slot already out of the cache; propagates CUDA failures.
+     */
+    void borrow_copy_slots(std::int32_t first, std::int32_t count, cudaStream_t stream);
+
+    /**
+     * Returns copy slots [first, first + count), all borrowed, to the cache, empty. The next
+     * prepare may write them on the promotion stream, so every earlier use of their memory must
+     * precede the routed ids that prepare's caller waits on (prepare's precondition). Throws
+     * std::invalid_argument for a range outside the slots or a slot already held.
+     */
+    void return_copy_slots(std::int32_t first, std::int32_t count);
+
     [[nodiscard]] const ExpertResidencyStats& stats() const noexcept { return stats_; }
 
     // Decode-width lookups per record since construction, layer-major [routed_layers, E]: the
@@ -147,12 +188,21 @@ private:
         std::int32_t newest_ = -1;
     };
 
-    // Where a record lives: kind and slot index.
+    // Where a record lives: kind and slot index, and for a host record the copy slot that holds
+    // its copy, or -1.
     enum class Tier : std::uint8_t { File, Vram, Host };
 
     struct Location {
         Tier tier         = Tier::File;
         std::int32_t slot = -1;
+        std::int32_t copy = -1;
+    };
+
+    // Where a decode promotion writes: an entry of the recency order (VRAM slot v is entry v,
+    // copy slot c entry vram_slots + c), and the VRAM slot whose record it evicts, or -1.
+    struct Destination {
+        std::int32_t entry  = -1;
+        std::int32_t victim = -1;
     };
 
     // Evictions are numbered in batches, one per call that evicts, from 1; batch b's completion is
@@ -168,6 +218,23 @@ private:
 
     [[nodiscard]] std::byte* vram_address(std::int32_t slot) const;
     [[nodiscard]] std::byte* host_address(std::int32_t slot) const;
+    // The device address of a recency-order entry: a VRAM slot or a copy slot.
+    [[nodiscard]] std::byte* entry_address(std::int32_t entry) const;
+    // The record a recency-order entry holds, or -1.
+    [[nodiscard]] std::int64_t entry_owner(std::int32_t entry) const;
+    // Clears copy slot `copy`'s copy and unlinks it from the recency order; the caller then
+    // reuses, frees or borrows the slot.
+    void drop_copy(std::int32_t copy);
+    // Adds copy slot `copy` to the free slots, which stay sorted so the highest is taken first.
+    void free_copy_slot(std::int32_t copy);
+    // Validates that [first, first + count) lies inside the copy slots.
+    void check_copy_range(std::int32_t first, std::int32_t count) const;
+    // The destination of a decode promotion: a free copy slot, else the least recently used entry
+    // whose record `routed` does not exclude: a copy slot is overwritten in place, and a VRAM
+    // victim yields a spare slot. None (entry -1) when that victim is a VRAM record but no spare
+    // remains. Throws std::logic_error when `routed` excludes every entry.
+    template <class Routed>
+    [[nodiscard]] Destination take_destination(Routed&& routed);
     // Reads `records` (global indices) from the file into the matching `destinations`, each a
     // device or pinned host address of kRecordBytes; returns after every copy has completed.
     void read_records(std::span<const std::int64_t> records,
@@ -196,6 +263,14 @@ private:
     // most likely to have completed.
     std::deque<std::int32_t> spare_slots_;
     std::vector<std::int32_t> free_host_slots_;
+    // Copy slots: device address, record or -1, and whether the cache holds it (not borrowed as
+    // KV pages); the free held slots in ascending order.
+    std::vector<std::byte*> copy_address_;
+    std::vector<std::int64_t> copy_owner_;
+    std::vector<bool> copy_held_;
+    std::vector<std::int32_t> free_copy_slots_;
+    std::int64_t copyable_records_ = 0;
+    // One recency order over VRAM and copy slots (Destination::entry).
     SlotOrder vram_order_;
     SlotOrder host_order_;
     // The moe_experts operands, I64 [2,E]: the expert table, then the deferral slots.

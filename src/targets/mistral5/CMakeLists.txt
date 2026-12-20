@@ -6,6 +6,7 @@
 set(NINFER_MISTRAL5_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/expert_residency.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/forward.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/kv_extents.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/program.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/state.cpp
   CACHE INTERNAL "")

@@ -74,7 +74,9 @@ inline void log_program_startup(const Program& program, const ProgramOptions& op
     const ExpertResidency& experts = program.experts();
     std::clog << "mistral5 routed experts: " << experts.vram_slots() << " VRAM slots ("
               << ExpertResidency::kSpareSlots << " promotion spares), " << experts.host_slots()
-              << " pinned host slots of " << ExpertResidency::kRecords << " records\n";
+              << " pinned host slots of " << ExpertResidency::kRecords << " records, "
+              << experts.copy_slots() << " copy slots in " << program.extents().extents()
+              << " KV extents of " << program.extents().extent_pages() * kPageTokens << " tokens\n";
     if (options.draft_tokens > 0) {
         std::clog << "mistral5 MTP drafter: "
                   << (options.draft_selection == DraftSelection::Adaptive ? "adaptive K0-"
@@ -82,10 +84,10 @@ inline void log_program_startup(const Program& program, const ProgramOptions& op
                   << options.draft_tokens << '\n';
     }
     if (!idle_eviction) { return; }
-    const std::int64_t extent_tokens = std::int64_t{program.extents().extent_pages()} * kPageTokens;
     std::clog << "idle KV eviction: headroom " << headroom_tokens
-              << " tokens = " << headroom_extents << " extents of " << extent_tokens
-              << " tokens, pool " << program.extents().extents() << " extents\n";
+              << " tokens = " << headroom_extents << " extents, expert demand "
+              << program.flex_demand().extents << " of " << program.extents().extents()
+              << " extents\n";
 }
 
 // The continuation depends only on the artifact, the DSA pool layout and the image size, which the

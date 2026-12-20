@@ -420,7 +420,7 @@ NInfer also serves **Mistral 5 Nano** (`mistral5-nano/mxfp4-mxfp8`,
 a text-only mixture-of-experts model with 6.7B active parameters and a 1M-token context, while its
 bring-up continues ([plan](plans/mistral5-nano.md)). Its 14,848 routed experts (its MTP head's
 included) keep their native MXFP4 records (46.2 GiB): the VRAM left after the weights and KV pool
-(about 23 GiB) caches the
+(about 23 GiB), plus the KV pages no request is using, caches the
 recently used ones, the rest stay in pinned host memory (`--expert-ram-capacity`, all of them by
 default), and any the host pool cannot hold are read from the artifact. The
 KV pool holds the FP8 state of its sparse-attention blocks (`--kv-dtype fp8`, its only format

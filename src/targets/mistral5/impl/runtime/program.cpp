@@ -21,6 +21,11 @@ constexpr std::array<std::uint32_t, kMaxDrafts + 1> kAdaptiveArms = [] {
     return arms;
 }();
 
+// Pages that hold `tokens` tokens; the caller bounds tokens by one lane's capacity.
+std::uint32_t pages_for_tokens(std::int64_t tokens) {
+    return static_cast<std::uint32_t>((tokens + kPageTokens - 1) / kPageTokens);
+}
+
 // The validated draft count; throws std::invalid_argument outside [0, kMaxDrafts] or for an
 // adaptive selection without drafts.
 std::int32_t draft_tokens(const ProgramOptions& options) {
@@ -129,33 +134,6 @@ std::int32_t host_slots(const ProgramOptions& options, std::int32_t vram_slots) 
 
 } // namespace
 
-KvExtents::KvExtents(const PagedKVPool& pool, cudaStream_t stream, cudaStream_t copy_stream)
-    : pool_(pool), stream_(stream), copy_stream_(copy_stream) {
-    const std::uint32_t pages = pool.page_group_count();
-    extents_                  = static_cast<std::int32_t>(pages / kExtentPages);
-    first_page_               = pages - static_cast<std::uint32_t>(extents_) * kExtentPages;
-}
-
-std::int32_t KvExtents::lendable_extents() const noexcept {
-    std::int32_t count = 0;
-    for (std::int32_t x = 0; x < extents_; ++x) {
-        if (pool_.pages_free(first_page_ + static_cast<std::uint32_t>(x) * kExtentPages,
-                             kExtentPages)) {
-            ++count;
-        }
-    }
-    return count;
-}
-
-void KvExtents::record_tier_copy(cudaEvent_t done) const {
-    CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, done, 0));
-    CUDA_CHECK(cudaEventRecord(done, copy_stream_));
-}
-
-void KvExtents::wait_tier_copy(cudaEvent_t done) const {
-    CUDA_CHECK(cudaStreamWaitEvent(stream_, done, 0));
-}
-
 Program::Program(const LoadedModel& model, const ProgramOptions& options, DeviceContext& device)
     : stream_(device.stream), draft_tokens_(draft_tokens(options)),
       draft_selection_(options.draft_selection),
@@ -165,11 +143,13 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
       extents_(state_.pool(), device.stream, device.copy_stream),
       vram_slots_(measured_vram_slots(options.kv_capacity_headroom_bytes)),
       experts_(model.expert_records(), vram_slots_, host_slots(options, vram_slots_),
-               options.expert_prior, state_.mtp()),
+               options.expert_prior, state_.mtp(), extents_.slot_addresses()),
       controls_(static_cast<std::size_t>(options.lanes)),
       mask_staging_(sizeof(std::uint32_t) *
                     static_cast<std::size_t>(State::kAllowedTokenWordStride) *
-                    static_cast<std::size_t>(options.lanes)) {}
+                    static_cast<std::size_t>(options.lanes)) {
+    flex_demand_ = plan_flex_demand(experts_, extents_);
+}
 
 Program::LaneControl& Program::open_control(Lane lane) {
     if (!state_.is_open(lane)) {
@@ -181,6 +161,8 @@ Program::LaneControl& Program::open_control(Lane lane) {
 std::optional<Lane> Program::open_lane(std::int64_t reserve_tokens, const LaneSampling& sampling) {
     validate_sampling(sampling);
     if (!state_.can_open(reserve_tokens)) { return std::nullopt; }
+    // can_open bounds reserve_tokens by the lane capacity, which fits a page count.
+    extents_.make_room(pages_for_tokens(reserve_tokens), experts_);
     const std::optional<Lane> lane = state_.open(reserve_tokens, stream_);
     if (!lane.has_value()) { return std::nullopt; }
     controls_.at(static_cast<std::size_t>(*lane)) = LaneControl{
@@ -223,11 +205,21 @@ void Program::close_lane(Lane lane) {
     LaneControl& control = open_control(lane);
     state_.close(lane, stream_);
     control = LaneControl{};
+    extents_.give_back(experts_);
 }
 
 void Program::resize_lane(Lane lane, std::int32_t frontier, std::int64_t reserve_tokens) {
     static_cast<void>(open_control(lane));
+    // State::resize keeps at most the pages of the new reservation and maps up to it. Extents are
+    // taken back only for a resize it accepts; it throws for the others before any page moves.
+    if (reserve_tokens >= 1 && reserve_tokens <= state_.lane_capacity() && frontier >= 0 &&
+        frontier <= reserve_tokens && frontier <= state_.committed(lane)) {
+        const std::uint32_t pages  = pages_for_tokens(reserve_tokens);
+        const std::uint32_t mapped = state_.pages(lane).mapped_page_count();
+        if (pages > mapped) { extents_.make_room(pages - mapped, experts_); }
+    }
     state_.resize(lane, frontier, reserve_tokens, stream_);
+    extents_.give_back(experts_);
 }
 
 void Program::reuse_lane(Lane lane, std::int64_t reserve_tokens,
@@ -239,7 +231,7 @@ void Program::reuse_lane(Lane lane, std::int64_t reserve_tokens,
         (image == nullptr && prefix.size() != static_cast<std::size_t>(state_.committed(lane)))) {
         throw std::logic_error("mistral5 reuse requires an exact continuation image");
     }
-    state_.resize(lane, static_cast<std::int32_t>(prefix.size()), reserve_tokens, stream_);
+    resize_lane(lane, static_cast<std::int32_t>(prefix.size()), reserve_tokens);
     if (image != nullptr) { state_.unpack_continuation(lane, image, stream_); }
     state_.reset_sampling(lane, stream_);
     control = LaneControl{
@@ -671,6 +663,8 @@ ProgramMemory Program::memory() const noexcept {
                                      (experts_.vram_slots() - ExpertResidency::kSpareSlots) -
                                      experts_.host_slots()) *
             ExpertResidency::kRecordBytes,
+        .flex_cache_bytes =
+            static_cast<std::size_t>(experts_.copy_slots()) * ExpertResidency::kRecordBytes,
     };
 }
 

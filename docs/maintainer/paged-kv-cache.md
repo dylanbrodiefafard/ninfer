@@ -554,10 +554,16 @@ Withholding changes neither entitlement nor admission. `can_reserve` and
 `can_replace_entitlement` still count withheld pages as pool capacity, and `free_pages()` counts only
 the free set, so a materialization the entitlement admits can find too few free pages while runs are
 withheld. The borrower therefore restores enough runs before any materialization of the pool;
-`take_pages` throws `std::logic_error` otherwise. The only borrower is the Qwen3.8-Flash-Next expert
-cache, which lends whole extents of unreserved QSA pages to its F3 slot pool
-(`KvExpertExtents`, [Flash-Next plan](qwen3.8-flash-next-plan.md#kv-pages-as-expert-cache-slots-2026-11-15)).
-Its ordering contract: a run is restored, and the cache's slots over it borrowed, on the compute stream
+`take_pages` throws `std::logic_error` otherwise. There are two borrowers: the Qwen3.8-Flash-Next
+expert cache, which lends whole extents of unreserved QSA pages to its F3 slot pool
+(`KvExpertExtents`, [Flash-Next plan](qwen3.8-flash-next-plan.md#kv-pages-as-expert-cache-slots-2026-11-15)),
+and the Mistral 5 Nano expert residency, which lends whole 408-page extents of unreserved DSA pages
+as copy slots holding copies of host-pool records (`KvExtents`,
+[Nano plan](../../plans/mistral5-nano.md#62-kv-extents-as-copy-slots-2026-12-19)). Nano's taking an
+extent back drops its copies and makes the compute stream wait for the promotion stream's latest
+copy; a returned slot is written only by a later decode call's promotion, which follows the host's
+wait on that call's routed ids and therefore every earlier compute-stream use of the pages. The
+Flash-Next ordering contract: a run is restored, and the cache's slots over it borrowed, on the compute stream
 before any lane maps its pages; a run is withheld only when every page is free, after the compute
 stream has waited for the transfer fence of each lane that last owned those pages and after the
 block-table unmap of its last owner. A lane's fence covers every host-tier transfer submitted for it

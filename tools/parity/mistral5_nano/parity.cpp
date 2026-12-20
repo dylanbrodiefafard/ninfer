@@ -140,8 +140,10 @@ double seconds_since(Clock::time_point start) {
 
 void report_reads(const nano::ExpertResidency& experts) {
     const nano::ExpertResidencyStats& s = experts.stats();
-    std::printf("experts: %llu VRAM hits, %llu promoted, %llu mapped, %llu file reads (%.2f s)\n",
+    std::printf("experts: %llu VRAM hits (%llu from copy slots), %llu promoted, %llu mapped, "
+                "%llu file reads (%.2f s)\n",
                 static_cast<unsigned long long>(s.vram_hits),
+                static_cast<unsigned long long>(s.copy_hits),
                 static_cast<unsigned long long>(s.promotions),
                 static_cast<unsigned long long>(s.mapped_reads),
                 static_cast<unsigned long long>(s.file_reads), s.file_seconds);

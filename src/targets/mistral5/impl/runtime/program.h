@@ -9,6 +9,7 @@
 #include "targets/mistral5/impl/config.h"
 #include "targets/mistral5/impl/runtime/expert_residency.h"
 #include "targets/mistral5/impl/runtime/forward.h"
+#include "targets/mistral5/impl/runtime/kv_extents.h"
 #include "targets/mistral5/impl/runtime/state.h"
 
 #include "core/device.h"
@@ -98,52 +99,13 @@ struct ProgramMemory {
     std::size_t resident_expert_bytes = 0;
     std::size_t tail_expert_bytes     = 0;
     std::size_t file_expert_bytes     = 0;
+    // The copy slots over lent KV extents: pool memory, counted in state_bytes as well.
+    std::size_t flex_cache_bytes = 0;
     // The paged-Program contract's slot-cache and CUDA Graph fields, which this family does not
     // have: always zero.
     std::size_t expert_cache_bytes    = 0;
-    std::size_t flex_cache_bytes      = 0;
     std::size_t graph_bytes           = 0;
     std::size_t graph_allowance_bytes = 0;
-};
-
-/**
- * The DSA pool's whole extents for the Engine's idle-KV eviction measure. No expert cache borrows
- * KV pages, so every extent stays with the pool and lendable_extents() counts the whole extents
- * whose pages are all free; flex_demand() is zero, so idle retention is evicted only below the
- * configured headroom. The region is the top floor(P / kExtentPages) extents of the pool's P
- * pages. The tier-copy fences order a lane's host-image copies before compute that unmaps or
- * rewrites its pages. Not thread-safe; the pool must outlive this object.
- */
-class KvExtents {
-public:
-    // Pages of one extent: 16,384 tokens, the eviction headroom's rounding unit.
-    static constexpr std::uint32_t kExtentPages = 256;
-
-    KvExtents(const PagedKVPool& pool, cudaStream_t stream, cudaStream_t copy_stream);
-
-    [[nodiscard]] std::uint32_t extent_pages() const noexcept { return kExtentPages; }
-
-    [[nodiscard]] std::int32_t extents() const noexcept { return extents_; }
-
-    [[nodiscard]] std::int32_t lendable_extents() const noexcept;
-
-    // Joins the event's previous record into the copy stream, then records the copy stream's
-    // current work on it: the final use of a lane's pages and images by its tier copies.
-    void record_tier_copy(cudaEvent_t done) const;
-    // Enqueues the recorded use before subsequent compute, including unmapping.
-    void wait_tier_copy(cudaEvent_t done) const;
-
-private:
-    const PagedKVPool& pool_;
-    cudaStream_t stream_;
-    cudaStream_t copy_stream_;
-    std::int32_t extents_     = 0;
-    std::uint32_t first_page_ = 0;
-};
-
-// The expert tier's demand for KV extents: none, since no slot cache borrows pool pages.
-struct FlexDemand {
-    std::int32_t extents = 0;
 };
 
 /**
@@ -164,9 +126,13 @@ struct RoundRows {
 
 /**
  * Owns the parts of the Program and wires them in dependency order: the State of every lane, the
- * Forward, then the ExpertResidency, whose VRAM slots take the device memory the first two leave
- * beyond kDeviceReserveBytes and the configured headroom, and whose host pool is pinned after
- * them. The model must outlive the Program. Invalid options throw std::invalid_argument; device
+ * Forward, the KvExtents over the State's DSA pool, then the ExpertResidency, whose VRAM slots
+ * take the device memory the first two leave beyond kDeviceReserveBytes and the configured
+ * headroom, whose host pool is pinned after them, and whose copy slots are the extents' slots.
+ * Every lane operation that maps DSA pages first takes back the extents it needs
+ * (KvExtents::make_room), and every one that releases pages lends fully free extents back
+ * (give_back), so only pages no lane reserves hold expert copies. The model must outlive the
+ * Program. Invalid options throw std::invalid_argument; device
  * memory too small for the expert slots throws std::runtime_error.
  *
  * Lanes follow the request lifecycle the Engine adapter drives. Calls come from one thread. A

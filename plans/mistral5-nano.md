@@ -23,8 +23,10 @@ pass on the eager forward (Section 9.6). Engine registration (Section 7.1, 2026-
 identity is registered and served through the CLI and server with 1-12 lanes, retention, RAM/SSD
 tiers and live suspension. S7 (2026-12-19): the MTP drafter runs through the Engine, fixed or
 adaptive K0-3, and drafts what the harness drafts (Section 9.7). S8 (in progress): C1 greedy decode
-211 tok/s with adaptive MTP and the NVFP4 draft head, 151 without drafting (Section 9.8). S9: native prompt rendering, JSON responses and tool calls are done (Section 7); KV-extent
-lending remains.
+211 tok/s with adaptive MTP and the NVFP4 draft head, 151 without drafting (Section 9.8). S9: native
+prompt rendering, JSON responses and tool calls are done (Section 7). KV-extent lending is done
+(Section 6.2, 2026-12-19): idle KV pages hold expert copies, so a 1M-token pool no longer slows
+C1 decode.
 Settled so far:
 
 - MTP execution is supported for this identity (user decision, 2026-12-18; Section 8).
@@ -283,6 +285,64 @@ the compute stream busy 6.0 ms of a 9.9 ms token: 3.2 ms of the gaps are host st
 capped pool's synchronous file reads (about five per token), 0.25 ms waits for the table upload
 and 0.2 ms is the driver's logits read-back. The full pinned tail removes the file reads.
 
+### 6.2 KV extents as copy slots (2026-12-19)
+
+The automatic pool reserves every lane's whole context (a C4 server at 256K holds 6.2 GiB of DSA
+pages), and the VRAM slots take only what the pool leaves, so a large configured context slowed
+decode even while requests used a few thousand tokens of it. `impl/runtime/kv_extents.h` lends the
+idle pages to the residency, as Flash-Next lends its QSA pages:
+
+- **Extents of 408 pages (26,112 tokens).** A record (3,342,336 B) is exactly 204 pages of a DSA
+  code plane (16,384 B per page) and 408 of the index-code plane (8,192 B), so an extent holds two
+  records in each code plane and one in the index-code plane: five per DSA layer, 98.2% of the
+  layer's bytes, 40 per extent without the MTP head's planes and 45 with them. Flash-Next's
+  256-page extent would hold one per code plane and waste 20%.
+- **Copies, not durable homes.** A copy slot holds a copy of a host-pool record, which keeps its
+  host slot. Taking an extent back therefore only drops copies: no device-to-host transfer, so a
+  lane that takes back 16 extents does not first evict 2.4 GB to the host. With the full pinned
+  tail every record outside VRAM has a host slot anyway; with a capped pool, a host record dropped
+  for a file read takes its copy with it.
+- **One recency order.** VRAM and copy slots form one LRU. A decode-width promotion fills a free
+  copy slot (highest first, since the pool takes the lowest extents back first); otherwise it
+  replaces the least recently used record the call does not route, overwriting its copy slot in
+  place or, for a VRAM record, taking a spare and evicting that record to the host as before.
+  Prefill reads copies where they exist and stages only in the spare VRAM slots. Startup warms the
+  copy slots with the next-ranked host records, the hottest in the highest extent.
+- **Ordering.** Lane operations take extents back (lowest first, until the pool has the pages the
+  lane maps) before State::open or a growing resize, and lend fully free extents back (highest
+  first, keeping one spare extent of free pages) after close or a shrinking resize. Taking an
+  extent back makes the compute stream wait for the latest promotion, so no copy into the extent
+  lands after its KV writes; readers of a dropped copy precede them on the compute stream. A
+  returned slot is written only by a later promotion, after the host's wait on that call's routed
+  ids, which follows the tier-copy fences and unmap on the compute stream. The DSA Ops read no slot
+  before writing it (the indexer scores only each query's appended prefix and attention reads only
+  selected slots), so pages taken back need no zeroing.
+- **Idle eviction.** The flex demand is the routable records outside the VRAM placement in whole
+  extents, capped at the region; it exceeds any pool that fits, so with a RAM tier the Engine
+  expires idle retention (except the most recent lane) after `--kv-idle-timeout`, as on
+  Flash-Next.
+
+Checks: `ninfer_mistral5_nano_program_real_test` gains `lend` on a six-extent pool: a short lane
+takes back extent 0, a lane over a whole lane's capacity maps pages that held copies, both close
+and the extents return, then a third lane decodes; each continuation equals the solo reference
+bitwise, and copy slots serve routed records. With the borrow's copy drop removed, three of its
+checks fail. The 13 Nano Engine tests (retention, RAM, SSD and live tiers, MTP, tools) pass.
+
+C1 greedy decode, 512 tokens of a code-and-prose answer at reasoning effort low, full pinned tail,
+RTX 5090 (one run each):
+
+| configuration | before | after |
+|---|---:|---:|
+| `--max-context 4096`, `--spec none` | 150.9 | 151.2 |
+| `--max-context 262144 --kv-capacity 1048576`, `--spec none` | 137.0 | 153.3 |
+| `--max-context 4096`, adaptive MTP | 209.7 | 209.3 |
+| `--max-context 262144 --kv-capacity 1048576`, adaptive MTP | 161.4 | 218.6 |
+
+The 1M-token pool (40 extents, 1,600 or 1,800 copy slots) cost 9% of decode speed without drafting
+and 23% with it, because verification rounds route more records outside VRAM; lending recovers
+all of it, and with the request holding one extent the copies give slightly more cache than the
+4,096-token configuration's VRAM slots alone.
+
 ## 7. Frontend and serving
 
 The Qwen3.6 frontend does not apply. Nano needs its own, specified in spec Section 9 from
@@ -443,10 +503,7 @@ A third family would copy the adapter, and a second frontend would have to fork 
    - The contract's vocabulary types moved to `runtime/engine/paged_program/program_types.h`, and
      the speculation-log and per-request log lines became hooks
      (`program_speculation_logging`, `log_program_request`).
-   - **4b, deferred: KV-extent lending.** `KvExtents` keeps every whole 256-page extent with the
-     pool (Qwen4-resident style: idle-eviction measure and tier-copy fences only) and
-     `flex_demand()` is zero. Lending idle extents to the expert tier needs the residency to
-     accept slots that come and go; it follows registration.
+   - **4b: KV-extent lending**, done after registration (Section 6.2).
 
    Checks (RTX 5090, `--host-gib 10`): greedy generation through `prefill_step`/`decode_round`
    reproduces llama.cpp's 48 prose tokens exactly (66 tok/s; 4 lanes in shared rounds give the

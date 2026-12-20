@@ -181,7 +181,7 @@ The RTX 5090 tree investigation is in
 | `--kv-capacity-headroom MiB` | device memory `--kv-capacity auto` leaves free; requires `auto` | `32` |
 | `--kv-ram-capacity off\|N` | pinned host capacity in MiB for prefixes and live suspension; enables output windows up to 8192 tokens | `off` |
 | `--kv-idle-timeout SECONDS` | paged-Program identities (Flash-Next, Qwen4-35B-A3B, mistral5-nano) with a RAM tier: evict retained idle lanes after this many seconds, except the most recently idle lane; `0` disables | `30` with such an identity's RAM tier enabled; otherwise `0` |
-| `--kv-idle-headroom TOKENS` | paged-Program idle expiry stops once the expert cache can hold its flex demand (zero except on Flash-Next) plus this many tokens of KV extents (rounded up to whole extents); `0` evicts only to cover the demand; requires an enabled idle timeout | `200000` |
+| `--kv-idle-headroom TOKENS` | paged-Program idle expiry stops once the expert cache can hold its flex demand (zero on Qwen4-35B-A3B) plus this many tokens of KV extents (rounded up to whole extents); `0` evicts only to cover the demand; requires an enabled idle timeout | `200000` |
 | `--kv-ram-system-prompts N` | Retain up to N rendered system prefixes inside the RAM budget; nonzero requires RAM capacity | `0` |
 | `--kv-disk-capacity off\|N` | SSD KV prefix-cache pack-file capacity in MiB; `off` disables the tier | `off` |
 | `--kv-disk-location PATH` | directory for the SSD page store; required iff `--kv-disk-capacity` is enabled | unset |
@@ -434,18 +434,22 @@ Startup places its MTP head's records in VRAM first when it drafts (every draft 
 through them) and last when it does not. VRAM is a recency cache: a decode, verification or draft
 call copies a routed host record into one of 20 spare VRAM slots
 while the block's mixer runs and moves the least recently used VRAM record into the vacated host
-slot; prefill reads host records in place. Serve reports the startup split as
+slot; prefill reads host records in place. KV pages that no request reserves extend that cache:
+the pool lends whole extents of them (26,112 tokens; five records per sparse-attention layer, 40
+or, with the MTP head, 45 per extent) as copy slots that hold copies of host records, and takes an
+extent back, dropping its copies, before a request maps its pages. A routed host record then fills
+a free copy slot or replaces the least recently used record of either kind, so a large
+`--kv-capacity` costs decode speed only while requests occupy it. Serve reports the startup split as
 `experts-resident=<bytes>+host-tail=<bytes>`, the CLI as `gpu routed experts`, including the bytes
 read from the artifact. Its KV pool holds the FP8 state of
 its eight sparse-attention blocks (about 5.2 KiB per token, `--kv-dtype fp8`); `--kv-capacity auto`
 reserves `--max-concurrency` × `--max-context` tokens, and an explicit pool must hold at least one
 request's context. A prompt is processed in `--prefill-chunk`-token steps (at most 16,384), the
 unit between which other requests decode. It serves one to twelve requests with the retention,
-RAM/SSD tier, window and suspension behavior described here, without CUDA Graphs or speculative
-decoding (`--no-cuda-graph` changes nothing). It rejects `--spec`, `--draft-tokens`,
-`--adaptive-draft`, `--lm-head-draft`, `--dflash-*`, `--context-checkpoints`, `--vision`, `--sage`,
-`--keep-frac`, `--xattn-tau`, the n-gram and Flash-Next expert options, tools and output
-constraints.
+RAM/SSD tier, window and suspension behavior described here, without CUDA Graphs
+(`--no-cuda-graph` changes nothing); its MTP head is its only drafter (see speculative decoding
+above). It rejects `--spec dflash`, `--lm-head-draft`, `--dflash-*`, `--context-checkpoints`,
+`--vision`, `--sage`, `--keep-frac`, `--xattn-tau`, and the n-gram and Flash-Next expert options.
 Flash-Next processes a prompt in 16,384-token super-chunks of `--prefill-chunk`-token sub-chunks,
 layer-major so that a layer's streamed expert records serve every sub-chunk; Qwen4-35B-A3B, which
 streams no records, prefills one `--prefill-chunk` sub-chunk per super-chunk. The super-chunk is
@@ -499,7 +503,9 @@ eviction. Explicit nonzero values require a paged-Program identity (Flash-Next, 
 mistral5-nano) and `--kv-ram-capacity`.
 Expiry is demand-based and counted in whole KV extents. The flex demand is the number of
 admittable F3 expert records beyond the fixed F3 slots, rounded up to extents (NVFP4: 84 records
-per 15,616-token extent) and bounded by the flex region. An expired lane is captured only while
+per 15,616-token extent) and bounded by the flex region; on mistral5-nano it is the routable
+records outside its VRAM slots, more than any pool that fits beside its weights holds, so it is
+the whole region. An expired lane is captured only while
 the lendable extents (those the expert cache holds, or whose pages are all free) are fewer than
 the demand plus `--kv-idle-headroom TOKENS` rounded up to extents (default 200000; `0` stops as
 soon as the demand is covered). Free pages below the region or inside partly mapped extents do
