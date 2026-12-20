@@ -51,9 +51,12 @@
 #include <functional>
 #include <memory>
 #include <numeric>
+#include <optional>
+#include <span>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <variant>
 #include <vector>
@@ -140,7 +143,8 @@ struct Bank {
     std::array<int, kExperts> map{};
     std::vector<std::vector<float>> gate, up, down; // [kDistinct] row-major decoded matrices
     std::unique_ptr<DeviceBuffer> records;
-    std::unique_ptr<DeviceBuffer> table;
+    std::unique_ptr<DeviceBuffer> table, row_codecs;
+    ops::IqHelperExpertBank metadata;
 };
 
 // Distinct expert d of a bank: its GGUF matrices and record bytes. Called concurrently.
@@ -155,16 +159,18 @@ ExpertSource random_experts(IqExpertCodecPair pair, std::uint64_t seed) {
 }
 
 Bank make_bank(IqExpertCodecPair pair, std::uint64_t seed, const ExpertSource& source,
-               int width = kExperts) {
+               int width = kExperts, std::span<const IqExpertCodecPair> mixed = {}) {
     Bank bank;
     bank.pair = pair;
     bank.gate.resize(kDistinct);
     bank.up.resize(kDistinct);
     bank.down.resize(kDistinct);
-    const auto record_bytes = static_cast<std::size_t>(ops::iq_expert_record_bytes(pair));
-    const std::size_t stride =
-        (record_bytes + ops::kIqRecordAlignment - 1) / ops::kIqRecordAlignment * ops::kIqRecordAlignment;
-    bank.records = std::make_unique<DeviceBuffer>(stride * kDistinct);
+    std::array<std::size_t, kDistinct + 1> offsets{};
+    for (int d = 0; d < kDistinct; ++d) {
+        const auto codecs = mixed.empty() ? pair : mixed[d];
+        offsets[d + 1] = offsets[d] + static_cast<std::size_t>(ops::iq_expert_record_bytes(codecs));
+    }
+    bank.records = std::make_unique<DeviceBuffer>(offsets.back());
     std::vector<std::vector<std::uint8_t>> packed(kDistinct);
     std::vector<std::thread> workers;
     std::vector<std::exception_ptr> errors(kDistinct);
@@ -172,8 +178,14 @@ Bank make_bank(IqExpertCodecPair pair, std::uint64_t seed, const ExpertSource& s
         workers.emplace_back([&, d] {
             try {
                 test::iq_record::Expert expert;
-                source(d, expert, packed[d]);
-                if (packed[d].size() != record_bytes) { throw std::runtime_error("expert record size"); }
+                if (mixed.empty()) {
+                    source(d, expert, packed[d]);
+                } else {
+                    random_experts(mixed[d], seed)(d, expert, packed[d]);
+                }
+                if (packed[d].size() != offsets[d + 1] - offsets[d]) {
+                    throw std::runtime_error("expert record size");
+                }
                 bank.gate[d] = test::iq_record::dequantize(expert.gate);
                 bank.up[d]                           = test::iq_record::dequantize(expert.up);
                 bank.down[d]                         = test::iq_record::dequantize(expert.down);
@@ -184,7 +196,9 @@ Bank make_bank(IqExpertCodecPair pair, std::uint64_t seed, const ExpertSource& s
     for (const auto& e : errors) {
         if (e) { std::rethrow_exception(e); }
     }
-    for (int d = 0; d < kDistinct; ++d) { bank.records->upload(packed[d].data(), record_bytes, stride * d); }
+    for (int d = 0; d < kDistinct; ++d) {
+        bank.records->upload(packed[d].data(), packed[d].size(), offsets[d]);
+    }
     std::mt19937_64 rng(seed);
     std::vector<int> ids(width);
     for (int e = 0; e < width; ++e) { ids[e] = e % kDistinct; }
@@ -192,15 +206,31 @@ Bank make_bank(IqExpertCodecPair pair, std::uint64_t seed, const ExpertSource& s
     for (int e = 256; e < width; ++e) {
         if (ids[e] == ids[e - 256]) { ids[e] = (ids[e] + 1) % kDistinct; }
     }
+    if (!mixed.empty()) { std::iota(ids.end() - kDistinct, ids.end(), 0); }
     std::vector<std::uint64_t> table(width);
     for (int e = 0; e < width; ++e) {
         bank.map[e] = ids[e];
-        table[e]    = reinterpret_cast<std::uint64_t>(bank.records->as<std::uint8_t>()) +
-                   stride * static_cast<std::size_t>(ids[e]);
+        table[e] =
+            reinterpret_cast<std::uint64_t>(bank.records->as<std::uint8_t>()) + offsets[ids[e]];
     }
     const auto table_bytes = table.size() * sizeof(std::uint64_t);
     bank.table = std::make_unique<DeviceBuffer>(table_bytes);
     bank.table->upload(table.data(), table_bytes);
+    bank.metadata = {.records = bank.table->as<std::uint64_t>(), .codecs = pair, .width = width};
+    if (!mixed.empty()) {
+        std::vector<std::int32_t> tags;
+        tags.reserve(ids.size());
+        for (const auto id : ids) {
+            const auto codecs = mixed[id];
+            tags.push_back(ops::iq_expert_codec_tag(codecs));
+            ++bank.metadata.gate_up_eligible.at(static_cast<std::size_t>(codecs.gate_up));
+            ++bank.metadata.down_eligible.at(static_cast<std::size_t>(codecs.down));
+        }
+        const auto bytes = tags.size() * sizeof(tags[0]);
+        bank.row_codecs  = std::make_unique<DeviceBuffer>(bytes);
+        bank.row_codecs->upload(tags.data(), bytes);
+        bank.metadata.row_codecs = bank.row_codecs->as<std::int32_t>();
+    }
     return bank;
 }
 
@@ -291,12 +321,13 @@ struct DeviceCall {
     DeviceBuffer signal_value{sizeof(std::uint64_t)};
     ops::IqClampedExpertsHelperWorkspace workspace;
 
-    explicit DeviceCall(int cap)
+    explicit DeviceCall(int cap,
+                        ops::IqExpertSchedule schedule = ops::IqExpertSchedule::Homogeneous)
         : capacity(cap), codes(static_cast<std::size_t>(cap) * kHidden),
           scales(static_cast<std::size_t>(cap) * kGroups * 4),
           experts(static_cast<std::size_t>(cap) * kRoutes * 4),
           weights(static_cast<std::size_t>(cap) * kRoutes * 4),
-          y(static_cast<std::size_t>(cap) * kHidden * 2), workspace(cap) {}
+          y(static_cast<std::size_t>(cap) * kHidden * 2), workspace(cap, schedule) {}
 };
 
 constexpr std::uint16_t kSentinel = 0x7FC1; // a BF16 NaN the Op never writes
@@ -312,7 +343,8 @@ struct MappedFlag {
 // `count` is the device token count (default N; values outside [0, max_tokens] are clamped by
 // the Op to the call's N).
 std::vector<std::uint16_t> run(const Bank& bank, DeviceCall& dev, const Call& call, int max_tokens,
-                               const MappedFlag* flag, std::int32_t count = -1) {
+                               const MappedFlag* flag, std::int32_t count = -1,
+                               const ops::IqHelperExpertBank* override_bank = nullptr) {
     const auto n = static_cast<std::size_t>(call.tokens);
     if (count == -1) { count = call.tokens; }
     dev.tokens.upload(&count, sizeof(count));
@@ -330,11 +362,13 @@ std::vector<std::uint16_t> run(const Bank& bank, DeviceCall& dev, const Call& ca
             .tokens     = dev.tokens.as<std::int32_t>(),
             .max_tokens = max_tokens,
             .x          = {.codes = dev.codes.as<std::int8_t>(), .scales = dev.scales.as<float>()},
-            .routes     = {.experts = dev.experts.as<std::int32_t>(), .weights = dev.weights.as<float>()},
-            .bank       = {.records = bank.table->as<std::uint64_t>(), .codecs = bank.pair},
+            .routes     = {.experts = dev.experts.as<std::int32_t>(),
+                           .weights = dev.weights.as<float>()},
+            .bank       = override_bank != nullptr ? *override_bank : bank.metadata,
             .y          = dev.y.as<std::uint16_t>(),
-            .completion = {.flag  = flag != nullptr ? flag->device : nullptr,
-                           .value = flag != nullptr ? dev.signal_value.as<std::uint64_t>() : nullptr}},
+            .completion = {.flag = flag != nullptr ? flag->device : nullptr,
+                           .value =
+                               flag != nullptr ? dev.signal_value.as<std::uint64_t>() : nullptr}},
         dev.workspace, nullptr);
     hip_check(hipDeviceSynchronize(), "call");
     if (flag != nullptr && __atomic_load_n(flag->host, __ATOMIC_ACQUIRE) != value) {
@@ -852,9 +886,73 @@ void run_artifact_layer(const artifact::Reader& reader, int layer, Totals& total
     }
 }
 
+constexpr auto i1 = IqExpertCodec::Iq1M;
+constexpr auto i2 = IqExpertCodec::Iq2Xxs;
+constexpr auto i3 = IqExpertCodec::Iq2Xs;
+constexpr std::array<IqExpertCodecPair, kDistinct> kMixedPairs{{
+    {i1, i2},
+    {i2, i2},
+    {i1, i3},
+    {i2, i1},
+    {i3, i1},
+    {i3, i2},
+    {i1, i1},
+    {i3, i3},
+}};
+
+void check_mixed_staged(Totals& totals, const MappedFlag& flag) {
+    constexpr auto cap = ops::kIqHelperMaxTokens;
+    DeviceCall dev(cap, ops::IqExpertSchedule::Mixed);
+    for (const int width : {224, 320}) {
+        const auto seed = static_cast<std::uint64_t>(width);
+        auto bank       = make_bank(kMixedPairs.front(), seed, {}, width, kMixedPairs);
+        std::mt19937_64 rng(seed);
+        for (const int extent : {1, 4, 5, 8, 9, 16, 47, 48, 49, 96, 97, 4096}) {
+            Call call;
+            call.tokens = extent;
+            fill_activations(call, rng);
+            const int e = width - kDistinct;
+            fill_uniform_routes(call, rng, {e, e + 4, e + 2, e + 5, e + 1, e + 3});
+            for (int t = 1; t < extent; ++t) {
+                if (extent == cap && t != extent - 1) {
+                    std::fill_n(call.experts.begin() + t * kRoutes + 1, kRoutes - 1,
+                                ops::kIqHelperInactiveExpert);
+                } else if (t % 4 == 1) {
+                    std::fill_n(call.experts.begin() + t * kRoutes, kRoutes,
+                                ops::kIqHelperInactiveExpert);
+                }
+            }
+            Verdict v;
+            const auto empty = run(bank, dev, call, extent, &flag, 0);
+            if (!std::ranges::all_of(empty, [](auto bits) { return bits == kSentinel; })) {
+                fail(v, "zero-count call altered payload rows");
+            }
+            const auto y = run(bank, dev, call, extent, &flag);
+            check_rows(call, y, extent, v);
+            check_numeric(bank, call, y, sample_tokens(extent, 5), v);
+            report(totals,
+                   "mixed staged E=" + std::to_string(width) + " T=" + std::to_string(extent), v);
+            if (extent == 9) {
+                // Service can switch to a homogeneous layer immediately after a mixed one.
+                // Its completion counter must not inherit a gate or down bucket's item count.
+                std::fill(call.experts.begin(), call.experts.end(), ops::kIqHelperInactiveExpert);
+                for (int t = 0; t < extent; ++t) { call.experts[t * kRoutes] = e; }
+                const ops::IqHelperExpertBank homogeneous{bank.metadata.records,
+                                                          kMixedPairs.front(), width};
+                const auto control = run(bank, dev, call, extent, &flag, -1, &homogeneous);
+                Verdict switched;
+                check_rows(call, control, extent, switched);
+                check_numeric(bank, call, control, sample_tokens(extent, 3), switched);
+                report(totals, "homogeneous after mixed E=" + std::to_string(width), switched);
+            }
+        }
+    }
+}
+
 // Publish a settled request from the host, then exercise the actual HIP import and compute
 // paths on either side of the Split48 DMA boundary. No padded record pointers are allocated.
-void check_compact_mailbox(Totals& totals) {
+void check_compact_mailbox(Totals& totals,
+                           ops::IqExpertSchedule schedule = ops::IqExpertSchedule::Homogeneous) {
     constexpr int kCapacity = static_cast<int>(kExpertMailboxDmaTokens);
 
     struct Packet {
@@ -900,12 +998,16 @@ void check_compact_mailbox(Totals& totals) {
     view.ring                  = ExpertDecodeRing::Primary;
     constexpr IqExpertCodecPair kPair{IqExpertCodec::Iq2Xxs, IqExpertCodec::Iq1M};
     std::mt19937_64 rng(1214);
-    DeviceCall dev(kCapacity);
+    DeviceCall dev(kCapacity, schedule);
     const HipStream stream;
-    for (const int width : {193, 201, 257, 309, 320}) {
+    const bool mixed  = schedule == ops::IqExpertSchedule::Mixed;
+    const auto widths = mixed ? std::vector{224, 320} : std::vector{193, 201, 257, 309, 320};
+    for (const int width : widths) {
         const auto seed = static_cast<std::uint64_t>(width);
-        const Bank bank = make_bank(kPair, seed, random_experts(kPair, seed), width);
-        const ops::IqHelperExpertBank records{bank.table->as<std::uint64_t>(), bank.pair, width};
+        const Bank bank     = make_bank(kPair, seed, random_experts(kPair, seed), width,
+                                        mixed ? std::span<const IqExpertCodecPair>{kMixedPairs}
+                                              : std::span<const IqExpertCodecPair>{});
+        const auto& records = bank.metadata;
 
         struct Cell {
             ExpertImportRoute route;
@@ -932,7 +1034,10 @@ void check_compact_mailbox(Totals& totals) {
             Call call;
             call.tokens = tokens;
             fill_activations(call, rng);
-            if (tokens == extent) {
+            if (mixed) {
+                const int e = width - kDistinct;
+                fill_uniform_routes(call, rng, {e, e + 4, e + 2, e + 5, e + 1, e + 3});
+            } else if (tokens == extent) {
                 // Exercise the multi-batch scale copy and ensure the final live row reaches
                 // the highest slot rather than passing on data from the small prefix.
                 fill_uniform_routes(call, rng, {191, 0, 7, 31, 129, 190});
@@ -958,7 +1063,7 @@ void check_compact_mailbox(Totals& totals) {
                 dev.codes.as<std::int8_t>(), dev.experts.as<std::int32_t>(),
                 dev.weights.as<float>(), dev.tokens.as<std::uint32_t>(),
                 dev.signal_value.as<std::uint64_t>()};
-            try {
+            const auto enqueue = [&] {
                 if (extent < kCapacity) {
                     ops::iq_clamped_experts_mailbox(view, 0, t, staging, records, dev.workspace,
                                                     stream);
@@ -975,6 +1080,31 @@ void check_compact_mailbox(Totals& totals) {
                          .y          = alias->partial.data(),
                          .completion = {&alias->response.word, staging.publication}},
                         dev.workspace, static_cast<hipStream_t>(stream.get()));
+                }
+            };
+            std::optional<HipGraph> graph;
+            try {
+                if (mixed) {
+                    graph.emplace(stream);
+                    enqueue();
+                    graph->instantiate();
+                    const auto skip_sequence = sequence - 1;
+                    host->control.sequence   = skip_sequence;
+                    const auto skip =
+                        expert_decode_word(skip_sequence, 0, ExpertDecodeStatus::Skip, t, 0);
+                    __atomic_store_n(&host->request.word, skip, __ATOMIC_RELEASE);
+                    graph->launch(stream);
+                    stream.synchronize();
+                    if (__atomic_load_n(&host->response.word, __ATOMIC_ACQUIRE) != skip ||
+                        !std::ranges::all_of(host->partial,
+                                             [](auto bits) { return bits == kSentinel; })) {
+                        throw std::runtime_error("mixed Skip altered payload or response status");
+                    }
+                    host->control.sequence = sequence;
+                    __atomic_store_n(&host->request.word, word, __ATOMIC_RELEASE);
+                    graph->launch(stream);
+                } else {
+                    enqueue();
                 }
             } catch (...) {
                 stream.synchronize();
@@ -1036,7 +1166,10 @@ int main(int argc, char** argv) {
             {IqExpertCodec::Iq2Xs, IqExpertCodec::Iq2Xxs},  {IqExpertCodec::Iq2Xs, IqExpertCodec::Iq2Xs},
         };
         Totals totals;
-        if (real) {
+        if (argc > 1 && std::string_view(argv[1]) == "--mixed") {
+            check_mixed_staged(totals, flag);
+            check_compact_mailbox(totals, ops::IqExpertSchedule::Mixed);
+        } else if (real) {
             const artifact::Reader reader{std::filesystem::path(weights)};
             // One layer of each codec pair, in the order of pairs[].
             for (const int layer : {0, 7, 11, 10, 17, 23, 38, 39}) {

@@ -192,9 +192,9 @@ static_assert(GateUpShape::kTiles % 4 == 0); // whole A8 groups of 32 intermedia
 // sum_e ceil(c_e / k) is at most the 6 M entries and at most floor(6 M / k) + (experts with an
 // entry). It sizes a call's launch; it is not monotone in M (the cap grows with M), so the
 // workspace, which serves every call up to its own max_tokens, sizes items by the 6 M entries.
-constexpr int max_items(int max_tokens) {
+constexpr int max_items(int max_tokens, int eligible = kExperts) {
     const int entries = kRoutes * max_tokens;
-    return std::min(entries, entries / item_cap(max_tokens) + std::min(kExperts, entries));
+    return std::min(entries, entries / item_cap(max_tokens) + std::min(eligible, entries));
 }
 
 // --- Device types ---------------------------------------------------------------------------------
@@ -1079,19 +1079,28 @@ __device__ __forceinline__ Item load_item(Constant<Item> item) {
 //                  calls of item cap <= 8
 //   contributions  FP32 [6 M][5120]: route contributions by entry index
 struct WorkspaceLayout {
-    std::size_t active, merge, items, order, gated, gated_scales, x_gathered, contributions, bytes;
+    std::size_t active, merge, items, down_items, order, gated, gated_scales, x_gathered,
+        contributions, bytes;
 };
 
 constexpr std::size_t align256(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
-constexpr WorkspaceLayout workspace_layout(std::int32_t max_tokens) {
+constexpr WorkspaceLayout workspace_layout(std::int32_t max_tokens, IqExpertSchedule schedule) {
     const auto m       = static_cast<std::size_t>(max_tokens);
     const auto entries = m * kRoutes;
     WorkspaceLayout l{};
     l.active        = 256;
     l.merge         = l.active + align256(m * 4);
     l.items         = l.merge + align256(m * kDownRowBlocks * 4);
-    l.order         = l.items + align256(entries * sizeof(Item));
+    if (schedule == IqExpertSchedule::Mixed) {
+        const auto item_bound = static_cast<std::size_t>(
+            std::max(max_items(max_tokens), max_items(std::min(max_tokens, kW8CallTokens))));
+        const auto item_bytes = align256(item_bound * sizeof(Item));
+        l.down_items          = l.items + item_bytes;
+        l.order               = l.down_items + item_bytes;
+    } else {
+        l.order = l.items + align256(entries * sizeof(Item));
+    }
     l.gated         = l.order + align256(entries * 4);
     l.gated_scales  = l.gated + align256(entries * kInter);
     l.x_gathered    = l.gated_scales + align256((entries + kW8MaxTokens) * kInterGroups * 4);
@@ -1125,7 +1134,20 @@ struct Params {
     float* gated_scales;
     float* x_gathered;
     float* contributions;
+    const std::int32_t* row_codecs;
+    Item* down_items;
+    std::int32_t bucket;
 };
+
+// Two lists of three IQ buckets. A mixed call uses stream-ordered projection and merge,
+// so these controls do not need the legacy completion counter.
+constexpr int kIqBuckets    = 3;
+constexpr int kMixedCounts  = 2 * kIqBuckets;
+constexpr int kMixedControl = 2 * kMixedCounts;
+// A mixed-capable workspace can alternate schedules. Preserve the legacy completion counter
+// at control[1] when writing mixed counts or clearing them on a skipped packet.
+constexpr int kMixedOffset = 4;
+static_assert((kMixedOffset + kMixedControl) * sizeof(std::uint32_t) <= 256);
 
 __device__ __forceinline__ int call_tokens(const Params& p) {
     return min(max(*constant(p.tokens), 0), p.max_tokens);
@@ -1145,12 +1167,13 @@ constexpr int kGroupThreads = 1024;
 // and compact Mapped calls use the same grouping without narrowing the I32 wire IDs.
 // Threads write item descriptors in a workgroup-strided loop over the experts. Each active entry takes a position within its
 // expert's range from an LDS cursor, so the order within an expert is arbitrary (see "Paths").
-template <int Threads>
+template <int Threads, bool Mixed>
 __device__ __forceinline__ void group_items(const Params& p, int n, const float* scales,
                                             bool gather) {
     __shared__ int s_count[kExperts];
     __shared__ int s_base[kExperts];
     __shared__ int s_item_base[kExperts];
+    __shared__ int s_down_base[Mixed ? kExperts : 1];
     __shared__ int s_cursor[kExperts];
     __shared__ int s_order[kRoutes * kW8CallTokens]; // order, for the gather of item cap <= 8
 
@@ -1165,60 +1188,131 @@ __device__ __forceinline__ void group_items(const Params& p, int n, const float*
         const std::int32_t expert = p.experts[e];
         if (entry_active(expert, p.width)) { atomicAdd(&s_count[expert], 1); }
     }
-    for (int t = tid; t < n; t += Threads) {
-        std::uint32_t active = 0;
+    if constexpr (!Mixed) {
+        for (int t = tid; t < n; t += Threads) {
+            std::uint32_t active = 0;
 #pragma unroll
-        for (int j = 0; j < kRoutes; ++j) {
-            active += entry_active(p.experts[kRoutes * t + j], p.width) ? 1U : 0U;
+            for (int j = 0; j < kRoutes; ++j) {
+                active += entry_active(p.experts[kRoutes * t + j], p.width) ? 1U : 0U;
+            }
+            p.active[t] = active;
         }
-        p.active[t] = active;
     }
     __syncthreads();
     if (tid < kWave) {
         constexpr int kPerLane = kExperts / kWave;
         static_assert(kExperts % kWave == 0);
+        // Three independent 16-bit job totals fit one wave scan per projection, because
+        // even all assignments in one codec fit below 2^16.
+        using Packed = unsigned long long;
+        static_assert(kIqHelperMaxTokens * kRoutes < (1 << 16));
         int entries_sum = 0;
         int items_sum   = 0;
+        Packed gate_sum = 0, down_sum = 0;
 #pragma unroll
         for (int i = 0; i < kPerLane; ++i) {
-            const int count = s_count[kPerLane * tid + i];
+            const int expert = kPerLane * tid + i;
+            const int count  = s_count[expert];
+            const int items  = (count + p.item_tokens - 1) / p.item_tokens;
             entries_sum += count;
-            items_sum += (count + p.item_tokens - 1) / p.item_tokens;
+            if constexpr (Mixed) {
+                const int pair = expert < p.width ? p.row_codecs[expert] : 0;
+                gate_sum += static_cast<Packed>(items) << (16 * (pair & 3));
+                down_sum += static_cast<Packed>(items) << (16 * ((pair >> 8) & 3));
+            } else {
+                items_sum += items;
+            }
         }
         // Inclusive wave scans of both sums, then the lane's exclusive bases.
         int entries_scan = entries_sum;
         int items_scan   = items_sum;
+        Packed gate_scan = gate_sum, down_scan = down_sum;
 #pragma unroll
         for (int offset = 1; offset < kWave; offset *= 2) {
             const int e_up = __shfl_up(entries_scan, offset, kWave);
-            const int i_up = __shfl_up(items_scan, offset, kWave);
-            if (tid >= offset) {
-                entries_scan += e_up;
-                items_scan += i_up;
+            if constexpr (Mixed) {
+                const auto gate_up = __shfl_up(gate_scan, offset, kWave);
+                const auto down_up = __shfl_up(down_scan, offset, kWave);
+                if (tid >= offset) {
+                    gate_scan += gate_up;
+                    down_scan += down_up;
+                }
+            } else {
+                const int i_up = __shfl_up(items_scan, offset, kWave);
+                if (tid >= offset) { items_scan += i_up; }
             }
+            if (tid >= offset) { entries_scan += e_up; }
         }
         int entry_base = entries_scan - entries_sum;
         int item_base  = items_scan - items_sum;
+        Packed gate_prefix = gate_scan - gate_sum, down_prefix = down_scan - down_sum;
+        Packed gate_total = 0, down_total = 0;
+        const auto count_at = [](Packed packed, int bucket) {
+            return static_cast<int>((packed >> (16 * bucket)) & 0xffff);
+        };
+        const auto base_at = [&](Packed total, int bucket) {
+            int base = 0;
+            for (int c = 0; c < bucket; ++c) { base += count_at(total, c); }
+            return base;
+        };
+        if constexpr (Mixed) {
+            gate_total = __shfl(gate_scan, kWave - 1, kWave);
+            down_total = __shfl(down_scan, kWave - 1, kWave);
+        }
 #pragma unroll
         for (int i = 0; i < kPerLane; ++i) {
             const int expert     = kPerLane * tid + i;
             const int count      = s_count[expert];
             s_base[expert]       = entry_base;
-            s_item_base[expert]  = item_base;
+            const int items      = (count + p.item_tokens - 1) / p.item_tokens;
             entry_base += count;
-            item_base += (count + p.item_tokens - 1) / p.item_tokens;
+            if constexpr (Mixed) {
+                const int pair = expert < p.width ? p.row_codecs[expert] : 0;
+                const int gate = pair & 3, down = (pair >> 8) & 3;
+                s_item_base[expert] = base_at(gate_total, gate) + count_at(gate_prefix, gate);
+                s_down_base[expert] = base_at(down_total, down) + count_at(down_prefix, down);
+                gate_prefix += static_cast<Packed>(items) << (16 * gate);
+                down_prefix += static_cast<Packed>(items) << (16 * down);
+            } else {
+                s_item_base[expert] = item_base;
+                item_base += items;
+            }
         }
-        if (tid == kWave - 1) { p.control[0] = static_cast<std::uint32_t>(items_scan); }
+        if constexpr (Mixed) {
+            if (tid < kIqBuckets) {
+                p.control[tid]              = static_cast<std::uint32_t>(count_at(gate_total, tid));
+                p.control[tid + kIqBuckets] = static_cast<std::uint32_t>(count_at(down_total, tid));
+                p.control[tid + kMixedCounts] =
+                    static_cast<std::uint32_t>(base_at(gate_total, tid));
+                p.control[tid + kMixedCounts + kIqBuckets] =
+                    static_cast<std::uint32_t>(base_at(down_total, tid));
+            }
+        } else if (tid == kWave - 1) {
+            p.control[0] = static_cast<std::uint32_t>(items_scan);
+        }
     }
     __syncthreads();
     for (int expert = tid; expert < kExperts; expert += Threads) {
         // ceil(c / cap) items of floor or ceil(c / items) columns, the larger ones first.
         const int count = s_count[expert];
         const int items = (count + p.item_tokens - 1) / p.item_tokens;
-        int first       = s_base[expert];
+        if (items == 0) { continue; }
+        int first         = s_base[expert];
+        const auto record = p.records[expert];
+        auto down_plane   = record;
+        if constexpr (Mixed) {
+            constexpr int chunks[]{Codec<IqExpertCodec::Iq1M>::kBytes,
+                                   Codec<IqExpertCodec::Iq2Xxs>::kBytes,
+                                   Codec<IqExpertCodec::Iq2Xs>::kBytes};
+            down_plane +=
+                std::uint64_t{kIqGateUpTiles} * kIqGateUpKb * chunks[p.row_codecs[expert] & 3];
+        }
         for (int k = 0; k < items; ++k) {
             const int size = count / items + (k < count % items ? 1 : 0);
-            p.items[s_item_base[expert] + k] = Item{p.records[expert], first, size};
+            p.items[s_item_base[expert] + k] = Item{record, first, size};
+            if constexpr (Mixed) {
+                p.down_items[s_down_base[expert] + k] = Item{down_plane, first, size};
+            }
             first += size;
         }
     }
@@ -1245,16 +1339,18 @@ __device__ __forceinline__ void group_items(const Params& p, int n, const float*
     }
 }
 
+template <bool Mixed>
 __global__ void __launch_bounds__(kGroupThreads) group_kernel(const Params p) {
-    group_items<kGroupThreads>(p, call_tokens(p), p.x_scales, p.item_tokens <= kW8MaxTokens);
+    group_items<kGroupThreads, Mixed>(p, call_tokens(p), p.x_scales, p.item_tokens <= kW8MaxTokens);
 }
 
 constexpr auto kIqScaleBytes = kHiddenGroups * sizeof(float);
 static_assert(kExpertActivationBytes == kHidden && kExpertMailboxDmaTokens - 1 <= kW8CallTokens);
-// Four group arrays, the gather order, and the packed scale rows in dynamic LDS must
+// Five mixed group arrays, the gather order, and the packed scale rows in dynamic LDS must
 // fit one gfx1201 workgroup, including in the fused compact import at 320 experts.
-static_assert(sizeof(int) * (4 * kExperts + kRoutes * kW8CallTokens) +
-                  (kExpertMailboxDmaTokens - 1) * kIqScaleBytes <= 64 * 1024);
+static_assert(sizeof(int) * (5 * kExperts + kRoutes * kW8CallTokens) +
+                  (kExpertMailboxDmaTokens - 1) * kIqScaleBytes <=
+              64 * 1024);
 
 // Below the request-DMA threshold, CTA 0 imports the route planes and stages the compact scale
 // rows in aligned dynamic LDS. Its workgroup barrier orders the route and scale writes before
@@ -1262,7 +1358,7 @@ static_assert(sizeof(int) * (4 * kExperts + kRoutes * kW8CallTokens) +
 // leaders acquire the request independently; in Mapped they acquire CTA 0's tagged VRAM handoff.
 // Grouping does not depend on their copies. Stream order joins the grid before gate/up. Skip and
 // failure reset the item count without reading any mapped payload.
-template <ExpertImportRoute Route>
+template <ExpertImportRoute Route, bool Mixed>
 __global__ void __launch_bounds__(mailbox_hip::kImportThreads)
     import_group_kernel(ExpertMailboxView view, std::uint32_t layer, IqHelperDecodeStaging staging,
                         std::uint64_t deadline_ticks, const Params p) {
@@ -1282,7 +1378,7 @@ __global__ void __launch_bounds__(mailbox_hip::kImportThreads)
         return;
     }
     if (n == 0) {
-        if (threadIdx.x == 0) { p.control[0] = 0; }
+        if (threadIdx.x < (Mixed ? kMixedControl : 1)) { p.control[threadIdx.x] = 0; }
         return;
     }
     const auto& slot = view.slots[layer];
@@ -1304,7 +1400,8 @@ __global__ void __launch_bounds__(mailbox_hip::kImportThreads)
         mailbox_hip::copy_rows<kThreads, 8>(scale_rows, source, scale_bytes);
     }
     __syncthreads();
-    group_items<kThreads>(p, static_cast<int>(n), reinterpret_cast<const float*>(scale_rows), true);
+    group_items<kThreads, Mixed>(p, static_cast<int>(n), reinterpret_cast<const float*>(scale_rows),
+                                 true);
 }
 
 // --- gate|up --------------------------------------------------------------------------------------
@@ -1521,24 +1618,37 @@ template <IqExpertCodec CodecId, int Cap>
 inline constexpr int kGateUpWaves =
     std::min(gate_up_waves(CodecId, Cap), lds_waves(sizeof(GateUpLds<Codec<CodecId>, Cap>), GateUpShape::kWaves));
 
-template <IqExpertCodec CodecId, int Cap>
+template <IqExpertCodec CodecId, int Cap, bool Mixed>
 __global__ void __launch_bounds__(GateUpShape::kThreads)
-    __attribute__((amdgpu_waves_per_eu(kGateUpWaves<CodecId, Cap>, kGateUpWaves<CodecId, Cap>))) gate_up_kernel(const Params p) {
+    __attribute__((amdgpu_waves_per_eu(kGateUpWaves<CodecId, Cap>, kGateUpWaves<CodecId, Cap>)))
+    gate_up_kernel(const Params p) {
     using C = Codec<CodecId>;
     __shared__ GateUpLds<C, Cap> lds;
 
     const int row_block = static_cast<int>(blockIdx.x);
-    // The tables, the item count and the slot's first item are loaded at once (none depends on
-    // another; slot s < S <= max_items is in bounds, read whether or not it holds an item); the
-    // tables are stored by the first item after its first record loads.
+    const auto* list    = constant(p.items);
+    // Legacy issues independent table and item loads together. Mixed rejects the empty
+    // tail before loading either, and uses only its part of the compact projection list.
     TableStage<C, GateUpShape::kThreads, (Cap > 1)> tables;
-    tables.load();
-    Item next       = load_item(constant(p.items) + blockIdx.y);
-    const int items = static_cast<int>(*constant(p.control));
+    int items;
+    Item next;
+    if constexpr (Mixed) {
+        items = static_cast<int>(*constant(p.control + p.bucket));
+        if (blockIdx.y >= static_cast<unsigned>(items)) { return; }
+        list += *constant(p.control + kMixedCounts + p.bucket);
+        next = load_item(list + blockIdx.y);
+        tables.load();
+    } else {
+        tables.load();
+        next  = load_item(list + blockIdx.y);
+        items = static_cast<int>(*constant(p.control));
+    }
     bool pending    = true;
     for (int i = static_cast<int>(blockIdx.y); i < items; i += static_cast<int>(gridDim.y)) {
         const Item item = next;
-        if (i + static_cast<int>(gridDim.y) < items) { next = load_item(constant(p.items) + i + static_cast<int>(gridDim.y)); }
+        if (i + static_cast<int>(gridDim.y) < items) {
+            next = load_item(list + i + static_cast<int>(gridDim.y));
+        }
         const int first         = item.first;
         const int tokens        = item.tokens;
         const GlobalBytes plane = global_bytes(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(item.record)));
@@ -1601,6 +1711,28 @@ __device__ __forceinline__ void down_store(const DownLds<C, Cap>& lds, const Par
     }
 }
 
+// One thread sums four consecutive rows of a compact token in original route slot order.
+__device__ __forceinline__ void merge_rows(const Params& p, int token, int row) {
+    float4 sum = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+#pragma unroll
+    for (int j = 0; j < kRoutes; ++j) {
+        const std::size_t e = static_cast<std::size_t>(kRoutes) * token + j;
+        if (entry_active(p.experts[e], p.width)) {
+            const float4 v = *reinterpret_cast<const float4*>(p.contributions + e * kHidden + row);
+            sum.x += v.x;
+            sum.y += v.y;
+            sum.z += v.z;
+            sum.w += v.w;
+        }
+    }
+    const std::uint32_t lo =
+        bf16_round(sum.x) | (static_cast<std::uint32_t>(bf16_round(sum.y)) << 16);
+    const std::uint32_t hi =
+        bf16_round(sum.z) | (static_cast<std::uint32_t>(bf16_round(sum.w)) << 16);
+    *reinterpret_cast<uint2*>(p.y + static_cast<std::size_t>(token) * kHidden + row) =
+        make_uint2(lo, hi);
+}
+
 // Merge of the item's columns for this row block (64 output rows): every thread fences its
 // contribution stores (release, agent scope), the workgroup synchronizes, and thread n counts
 // column n on its token's merge counter (acq_rel). The arrival that completes the token's active
@@ -1638,22 +1770,7 @@ __device__ __forceinline__ void down_merge(DownLds<C, Cap>& lds, const Params& p
         if (lds.merge[col] == 0) { continue; }
         const int token = lds.entry[col] / kRoutes;
         const int row   = kRows * row_block + 4 * (i % kQuads);
-        float4 sum      = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
-#pragma unroll
-        for (int j = 0; j < kRoutes; ++j) {
-            const std::size_t e = static_cast<std::size_t>(kRoutes) * token + j;
-            if (entry_active(p.experts[e], p.width)) {
-                const float4 v = *reinterpret_cast<const float4*>(p.contributions + e * kHidden + row);
-                sum.x += v.x;
-                sum.y += v.y;
-                sum.z += v.z;
-                sum.w += v.w;
-            }
-        }
-        const std::uint32_t lo = bf16_round(sum.x) | (static_cast<std::uint32_t>(bf16_round(sum.y)) << 16);
-        const std::uint32_t hi = bf16_round(sum.z) | (static_cast<std::uint32_t>(bf16_round(sum.w)) << 16);
-        *reinterpret_cast<uint2*>(p.y + static_cast<std::size_t>(token) * kHidden + row) =
-            make_uint2(lo, hi);
+        merge_rows(p, token, row);
     }
 }
 
@@ -1765,28 +1882,42 @@ template <IqExpertCodec CodecId, int Cap>
 inline constexpr int kDownWaves =
     std::min(down_waves(CodecId, Cap), lds_waves(sizeof(DownLds<Codec<CodecId>, Cap>), DownShape::kWaves));
 
-template <IqExpertCodec CodecId, int Cap>
+template <IqExpertCodec CodecId, int Cap, bool Mixed>
 __global__ void __launch_bounds__(DownShape::kThreads)
-    __attribute__((amdgpu_waves_per_eu(kDownWaves<CodecId, Cap>, kDownWaves<CodecId, Cap>))) down_kernel(const Params p) {
+    __attribute__((amdgpu_waves_per_eu(kDownWaves<CodecId, Cap>, kDownWaves<CodecId, Cap>)))
+    down_kernel(const Params p) {
     using C = Codec<CodecId>;
     __shared__ DownLds<C, Cap> lds;
 
     const int tid       = static_cast<int>(threadIdx.x);
     const int row_block = static_cast<int>(blockIdx.x);
-    // As in gate_up_kernel: tables, count and first item at once; the tables' stores follow the
-    // first item's record loads.
+    auto* list          = constant(Mixed ? p.down_items : p.items);
     TableStage<C, DownShape::kThreads, (Cap > 1)> tables;
-    tables.load();
-    Item next       = load_item(constant(p.items) + blockIdx.y);
-    const int items = static_cast<int>(*constant(p.control));
+    int items;
+    Item next;
+    if constexpr (Mixed) {
+        items = static_cast<int>(*constant(p.control + p.bucket));
+        if (blockIdx.y >= static_cast<unsigned>(items)) { return; }
+        list += *constant(p.control + kMixedCounts + p.bucket);
+        next = load_item(list + blockIdx.y);
+        tables.load();
+    } else {
+        tables.load();
+        next  = load_item(list + blockIdx.y);
+        items = static_cast<int>(*constant(p.control));
+    }
     bool pending    = true;
     for (int i = static_cast<int>(blockIdx.y); i < items; i += static_cast<int>(gridDim.y)) {
         const Item item = next;
-        if (i + static_cast<int>(gridDim.y) < items) { next = load_item(constant(p.items) + i + static_cast<int>(gridDim.y)); }
+        if (i + static_cast<int>(gridDim.y) < items) {
+            next = load_item(list + i + static_cast<int>(gridDim.y));
+        }
         const int first         = item.first;
         const int tokens        = item.tokens;
-        const GlobalBytes plane = global_bytes(reinterpret_cast<const void*>(
-            static_cast<std::uintptr_t>(item.record + static_cast<std::uint64_t>(p.down_offset))));
+        const auto address =
+            Mixed ? item.record : item.record + static_cast<std::uint64_t>(p.down_offset);
+        const GlobalBytes plane =
+            global_bytes(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)));
         // Grouping caps item sizes at Cap, which bounds the compiled projection paths.
         if (tokens == 1) {
             down_item_ksplit<CodecId, Cap, 1, Path::Simt>(lds, p, row_block, first, 1, plane, tables,
@@ -1799,40 +1930,63 @@ __global__ void __launch_bounds__(DownShape::kThreads)
             }
         }
         pending = false;
-        down_merge(lds, p, tokens, row_block);
+        if constexpr (!Mixed) { down_merge(lds, p, tokens, row_block); }
         lds_barrier(); // the item's LDS reads precede the next item's writes
     }
 
-    // Zero rows of tokens without an active entry: token t by slot t mod S.
-    constexpr int kRows = DownShape::kTiles * kTileRows;
-    const int n         = call_tokens(p);
-    for (int t = static_cast<int>(blockIdx.y); t < n; t += static_cast<int>(gridDim.y)) {
-        if (p.active[t] == 0 && tid < kRows / 4) {
-            *reinterpret_cast<uint2*>(p.y + static_cast<std::size_t>(t) * kHidden +
-                                      kRows * row_block + 4 * tid) = make_uint2(0U, 0U);
+    if constexpr (!Mixed) {
+        // Zero rows of tokens without an active entry: token t by slot t mod S.
+        constexpr int kRows = DownShape::kTiles * kTileRows;
+        const int n         = call_tokens(p);
+        for (int t = static_cast<int>(blockIdx.y); t < n; t += static_cast<int>(gridDim.y)) {
+            if (p.active[t] == 0 && tid < kRows / 4) {
+                *reinterpret_cast<uint2*>(p.y + static_cast<std::size_t>(t) * kHidden +
+                                          kRows * row_block + 4 * tid) = make_uint2(0U, 0U);
+            }
         }
-    }
 
-    // Exit: the last workgroup to count itself publishes the completion signal and resets the
-    // count. The barrier orders every thread's stores of this workgroup, y included, before thread
-    // 0's agent-scope acq_rel count; the counter's release sequence carries every workgroup's
-    // stores to the last one, whose system-scope release store of the signal then follows all of
-    // them and every store that preceded the call in stream order. In the gfx1201 lowering the
-    // release store is global_wb scope:SCOPE_SYS, s_wait_storecnt 0, then the store, so the
-    // writeback of the device L2 that mapped y stores may occupy precedes the flag.
-    __syncthreads();
-    if (tid == 0) {
-        const std::uint32_t done = atomic_add_agent(p.control + 1, __ATOMIC_ACQ_REL) + 1U;
-        lds.last                 = done == gridDim.x * gridDim.y ? 1 : 0;
-    }
-    __syncthreads();
-    if (lds.last != 0 && tid == 0) {
-        __hip_atomic_store(p.control + 1, 0U, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        if (p.signal_flag != nullptr) {
-            __hip_atomic_store(p.signal_flag, *p.signal_value, __ATOMIC_RELEASE,
-                               __HIP_MEMORY_SCOPE_SYSTEM);
+        // Exit: the last workgroup to count itself publishes the completion signal and resets the
+        // count. The barrier orders every thread's stores of this workgroup, y included, before
+        // thread 0's agent-scope acq_rel count; the counter's release sequence carries every
+        // workgroup's stores to the last one, whose system-scope release store of the signal then
+        // follows all of them and every store that preceded the call in stream order. In the
+        // gfx1201 lowering the release store is global_wb scope:SCOPE_SYS, s_wait_storecnt 0, then
+        // the store, so the writeback of the device L2 that mapped y stores may occupy precedes the
+        // flag.
+        __syncthreads();
+        if (tid == 0) {
+            const std::uint32_t done = atomic_add_agent(p.control + 1, __ATOMIC_ACQ_REL) + 1U;
+            lds.last                 = done == gridDim.x * gridDim.y ? 1 : 0;
+        }
+        __syncthreads();
+        if (lds.last != 0 && tid == 0) {
+            __hip_atomic_store(p.control + 1, 0U, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            if (p.signal_flag != nullptr) {
+                __hip_atomic_store(p.signal_flag, *p.signal_value, __ATOMIC_RELEASE,
+                                   __HIP_MEMORY_SCOPE_SYSTEM);
+            }
         }
     }
+}
+
+// Grid (H / 512, max_tokens), 128 threads. Each thread merges four rows in one compact
+// token. No LDS or atomics: the stream completes all projection grids before this grid.
+constexpr int kMixedMergeThreads = 128;
+constexpr int kMixedMergeRows    = 4 * kMixedMergeThreads;
+static_assert(kHidden % kMixedMergeRows == 0);
+
+__global__ void __launch_bounds__(kMixedMergeThreads) mixed_merge_kernel(const Params p) {
+    const int token = static_cast<int>(blockIdx.y);
+    if (token >= call_tokens(p)) { return; }
+    const int row =
+        kMixedMergeRows * static_cast<int>(blockIdx.x) + 4 * static_cast<int>(threadIdx.x);
+    merge_rows(p, token, row);
+}
+
+// One thread signals after the whole reduction is complete in stream order, including the
+// mapped payload's system-scope visibility. Skip/failure has no result rows to publish.
+__global__ void mixed_publish_kernel(const Params p) {
+    __hip_atomic_store(p.signal_flag, *p.signal_value, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
 // --- Host -----------------------------------------------------------------------------------------
@@ -1875,52 +2029,49 @@ bool valid_codec(IqExpertCodec codec) {
            codec == IqExpertCodec::Iq2Xs;
 }
 
-template <IqExpertCodec CodecId>
-const void* gate_up_entry(int cap) {
+template <IqExpertCodec CodecId, int Cap, bool Down, bool Mixed>
+const void* projection_entry() {
+    if constexpr (Down) {
+        return reinterpret_cast<const void*>(&down_kernel<CodecId, Cap, Mixed>);
+    } else {
+        return reinterpret_cast<const void*>(&gate_up_kernel<CodecId, Cap, Mixed>);
+    }
+}
+
+template <IqExpertCodec CodecId, bool Down, bool Mixed>
+const void* projection_for_cap(int cap) {
     switch (cap) {
-    case 1: return reinterpret_cast<const void*>(&gate_up_kernel<CodecId, 1>);
-    case 2: return reinterpret_cast<const void*>(&gate_up_kernel<CodecId, 2>);
-    case 3: return reinterpret_cast<const void*>(&gate_up_kernel<CodecId, 3>);
-    case 4: return reinterpret_cast<const void*>(&gate_up_kernel<CodecId, 4>);
-    case 5: return reinterpret_cast<const void*>(&gate_up_kernel<CodecId, 5>);
-    case 6: return reinterpret_cast<const void*>(&gate_up_kernel<CodecId, 6>);
-    case 7: return reinterpret_cast<const void*>(&gate_up_kernel<CodecId, 7>);
-    case 8: return reinterpret_cast<const void*>(&gate_up_kernel<CodecId, 8>);
-    default: return reinterpret_cast<const void*>(&gate_up_kernel<CodecId, kItemMaxTokens>);
+    case 1:
+        return projection_entry<CodecId, 1, Down, Mixed>();
+    case 2:
+        return projection_entry<CodecId, 2, Down, Mixed>();
+    case 3:
+        return projection_entry<CodecId, 3, Down, Mixed>();
+    case 4:
+        return projection_entry<CodecId, 4, Down, Mixed>();
+    case 5:
+        return projection_entry<CodecId, 5, Down, Mixed>();
+    case 6:
+        return projection_entry<CodecId, 6, Down, Mixed>();
+    case 7:
+        return projection_entry<CodecId, 7, Down, Mixed>();
+    case 8:
+        return projection_entry<CodecId, 8, Down, Mixed>();
+    default:
+        return projection_entry<CodecId, kItemMaxTokens, Down, Mixed>();
     }
 }
 
-template <IqExpertCodec CodecId>
-const void* down_entry(int cap) {
-    switch (cap) {
-    case 1: return reinterpret_cast<const void*>(&down_kernel<CodecId, 1>);
-    case 2: return reinterpret_cast<const void*>(&down_kernel<CodecId, 2>);
-    case 3: return reinterpret_cast<const void*>(&down_kernel<CodecId, 3>);
-    case 4: return reinterpret_cast<const void*>(&down_kernel<CodecId, 4>);
-    case 5: return reinterpret_cast<const void*>(&down_kernel<CodecId, 5>);
-    case 6: return reinterpret_cast<const void*>(&down_kernel<CodecId, 6>);
-    case 7: return reinterpret_cast<const void*>(&down_kernel<CodecId, 7>);
-    case 8: return reinterpret_cast<const void*>(&down_kernel<CodecId, 8>);
-    default: return reinterpret_cast<const void*>(&down_kernel<CodecId, kItemMaxTokens>);
-    }
-}
-
-// valid_codec() admits the IQ codecs only: MXFP4 records (the DSpark drafter) stay on the 5090.
-const void* gate_up_kernel_for(IqExpertCodec codec, int cap) {
+// valid_codec() admits the IQ codecs only: MXFP4 records stay on the 5090.
+template <bool Down, bool Mixed>
+const void* projection_kernel_for(IqExpertCodec codec, int cap) {
     switch (codec) {
-    case IqExpertCodec::Iq1M: return gate_up_entry<IqExpertCodec::Iq1M>(cap);
-    case IqExpertCodec::Iq2Xxs: return gate_up_entry<IqExpertCodec::Iq2Xxs>(cap);
-    case IqExpertCodec::Iq2Xs: return gate_up_entry<IqExpertCodec::Iq2Xs>(cap);
-    case IqExpertCodec::Mxfp4: break;
-    }
-    return nullptr;
-}
-
-const void* down_kernel_for(IqExpertCodec codec, int cap) {
-    switch (codec) {
-    case IqExpertCodec::Iq1M: return down_entry<IqExpertCodec::Iq1M>(cap);
-    case IqExpertCodec::Iq2Xxs: return down_entry<IqExpertCodec::Iq2Xxs>(cap);
-    case IqExpertCodec::Iq2Xs: return down_entry<IqExpertCodec::Iq2Xs>(cap);
+    case IqExpertCodec::Iq1M:
+        return projection_for_cap<IqExpertCodec::Iq1M, Down, Mixed>(cap);
+    case IqExpertCodec::Iq2Xxs:
+        return projection_for_cap<IqExpertCodec::Iq2Xxs, Down, Mixed>(cap);
+    case IqExpertCodec::Iq2Xs:
+        return projection_for_cap<IqExpertCodec::Iq2Xs, Down, Mixed>(cap);
     case IqExpertCodec::Mxfp4: break;
     }
     return nullptr;
@@ -1928,12 +2079,13 @@ const void* down_kernel_for(IqExpertCodec codec, int cap) {
 
 } // namespace
 
-IqClampedExpertsHelperWorkspace::IqClampedExpertsHelperWorkspace(std::int32_t max_tokens)
-    : max_tokens_(max_tokens) {
+IqClampedExpertsHelperWorkspace::IqClampedExpertsHelperWorkspace(std::int32_t max_tokens,
+                                                                 IqExpertSchedule schedule)
+    : max_tokens_(max_tokens), schedule_(schedule) {
     check_extent(max_tokens, "workspace max_tokens");
     check(hipGetDevice(&device_), "hipGetDevice");
     void* base = nullptr;
-    check(hipMalloc(&base, workspace_layout(max_tokens).bytes), "workspace allocation");
+    check(hipMalloc(&base, workspace_layout(max_tokens, schedule).bytes), "workspace allocation");
     base_ = static_cast<std::byte*>(base);
     try {
         reset(nullptr);
@@ -1949,14 +2101,15 @@ IqClampedExpertsHelperWorkspace::~IqClampedExpertsHelperWorkspace() {
     static_cast<void>(hipFree(base_));
 }
 
-std::size_t IqClampedExpertsHelperWorkspace::device_bytes(std::int32_t max_tokens) {
+std::size_t IqClampedExpertsHelperWorkspace::device_bytes(std::int32_t max_tokens,
+                                                          IqExpertSchedule schedule) {
     check_extent(max_tokens, "workspace max_tokens");
-    return workspace_layout(max_tokens).bytes;
+    return workspace_layout(max_tokens, schedule).bytes;
 }
 
 void IqClampedExpertsHelperWorkspace::reset(hipStream_t stream) {
     // control, active and merge are contiguous from the base, ending where the items start.
-    check(hipMemsetAsync(base_, 0, workspace_layout(max_tokens_).items, stream),
+    check(hipMemsetAsync(base_, 0, workspace_layout(max_tokens_, schedule_).items, stream),
           "workspace counter reset");
 }
 
@@ -1978,7 +2131,22 @@ enum class InputStorage { Staged, Mapped };
         args.bank.width > kExperts || args.y == nullptr) {
         reject("null operand");
     }
-    if (!valid_codec(args.bank.codecs.gate_up) || !valid_codec(args.bank.codecs.down)) {
+    if (args.bank.row_codecs != nullptr) {
+        if (workspace.schedule() != IqExpertSchedule::Mixed || !aligned(args.bank.row_codecs, 4)) {
+            reject("mixed dispatch requires typed row tags and mixed workspace");
+        }
+        const auto count = [&](const auto& buckets) {
+            int total = 0;
+            for (const auto n : buckets) {
+                if (n < 0 || n > args.bank.width - total) { reject("invalid mixed bucket bound"); }
+                total += n;
+            }
+            return total;
+        };
+        if (count(args.bank.gate_up_eligible) != count(args.bank.down_eligible)) {
+            reject("mixed projections must cover the same eligible rows");
+        }
+    } else if (!valid_codec(args.bank.codecs.gate_up) || !valid_codec(args.bank.codecs.down)) {
         reject("invalid codec");
     }
     if (!aligned(args.tokens, 4) || !aligned(args.x.codes, 16) || !aligned(args.x.scales, 16) ||
@@ -2000,6 +2168,7 @@ enum class InputStorage { Staged, Mapped };
         {args.routes.experts, rows * kRoutes * sizeof(std::int32_t)},
         {args.routes.weights, rows * kRoutes * sizeof(float)},
         {args.bank.records, static_cast<std::size_t>(args.bank.width) * sizeof(std::uint64_t)},
+        {args.bank.row_codecs, static_cast<std::size_t>(args.bank.width) * sizeof(std::int32_t)},
     };
     for (const Span& input : inputs) {
         if (overlaps(y, input)) { reject("y overlaps an input"); }
@@ -2019,7 +2188,7 @@ enum class InputStorage { Staged, Mapped };
     check(hipGetDevice(&device), "hipGetDevice");
     if (device != workspace.device()) { reject("workspace belongs to another device"); }
 
-    const WorkspaceLayout layout = workspace_layout(workspace.max_tokens());
+    const WorkspaceLayout layout = workspace_layout(workspace.max_tokens(), workspace.schedule());
     std::byte* base              = workspace.base();
     Params params{};
     params.tokens        = args.tokens;
@@ -2044,20 +2213,51 @@ enum class InputStorage { Staged, Mapped };
     params.gated_scales  = reinterpret_cast<float*>(base + layout.gated_scales);
     params.x_gathered    = reinterpret_cast<float*>(base + layout.x_gathered);
     params.contributions = reinterpret_cast<float*>(base + layout.contributions);
-
+    params.row_codecs    = args.bank.row_codecs;
+    if (params.row_codecs != nullptr) {
+        params.control += kMixedOffset;
+        params.down_items = reinterpret_cast<Item*>(base + layout.down_items);
+    }
     return params;
 }
 
-void launch_projections(Params params, IqExpertCodecPair codecs, hipStream_t stream) {
-    const auto slots = static_cast<unsigned>(std::min(kItemSlots, max_items(params.max_tokens)));
+void launch_projections(Params params, const IqHelperExpertBank& bank, hipStream_t stream) {
     // hipLaunchKernel returns this launch's status, not an earlier error still latched in the
     // runtime's last-error state.
     void* kernel_args[] = {&params};
-    check(hipLaunchKernel(gate_up_kernel_for(codecs.gate_up, params.item_tokens),
-                          dim3(kGateUpRowBlocks, slots), dim3(GateUpShape::kThreads), kernel_args,
-                          0, stream),
+    if (bank.row_codecs != nullptr) {
+        const auto project = [&](const auto& eligible, int projection, auto kernel, int rows,
+                                 int threads) {
+            for (int c = 0; c < kIqBuckets; ++c) {
+                if (eligible[c] == 0) { continue; }
+                const auto slots = std::min(kItemSlots, max_items(params.max_tokens, eligible[c]));
+                params.bucket    = c + projection * kIqBuckets;
+                check(hipLaunchKernel(kernel(static_cast<IqExpertCodec>(c), params.item_tokens),
+                                      dim3(rows, slots), dim3(threads), kernel_args, 0, stream),
+                      "mixed projection launch");
+            }
+        };
+        project(bank.gate_up_eligible, 0, projection_kernel_for<false, true>, kGateUpRowBlocks,
+                GateUpShape::kThreads);
+        project(bank.down_eligible, 1, projection_kernel_for<true, true>, kDownRowBlocks,
+                DownShape::kThreads);
+        check(hipLaunchKernel(reinterpret_cast<const void*>(&mixed_merge_kernel),
+                              dim3(kHidden / kMixedMergeRows, params.max_tokens),
+                              dim3(kMixedMergeThreads), kernel_args, 0, stream),
+              "mixed merge launch");
+        if (params.signal_flag != nullptr) {
+            check(hipLaunchKernel(reinterpret_cast<const void*>(&mixed_publish_kernel), dim3(1),
+                                  dim3(1), kernel_args, 0, stream),
+                  "mixed completion launch");
+        }
+        return;
+    }
+    const auto slots = static_cast<unsigned>(std::min(kItemSlots, max_items(params.max_tokens)));
+    check(hipLaunchKernel(
+              projection_kernel_for<false, false>(bank.codecs.gate_up, params.item_tokens),
+              dim3(kGateUpRowBlocks, slots), dim3(GateUpShape::kThreads), kernel_args, 0, stream),
           "gate|up launch");
-    check(hipLaunchKernel(down_kernel_for(codecs.down, params.item_tokens),
+    check(hipLaunchKernel(projection_kernel_for<true, false>(bank.codecs.down, params.item_tokens),
                           dim3(kDownRowBlocks, slots), dim3(DownShape::kThreads), kernel_args, 0,
                           stream),
           "down launch");
@@ -2068,10 +2268,29 @@ void iq_clamped_experts_helper(const IqClampedExpertsHelperArgs& args,
                                IqClampedExpertsHelperWorkspace& workspace, hipStream_t stream) {
     auto params         = prepare(args, workspace, InputStorage::Staged);
     void* kernel_args[] = {&params};
-    check(hipLaunchKernel(reinterpret_cast<const void*>(&group_kernel), dim3(1),
-                          dim3(kGroupThreads), kernel_args, 0, stream),
+    check(hipLaunchKernel(params.row_codecs == nullptr
+                              ? reinterpret_cast<const void*>(&group_kernel<false>)
+                              : reinterpret_cast<const void*>(&group_kernel<true>),
+                          dim3(1), dim3(kGroupThreads), kernel_args, 0, stream),
           "group launch");
-    launch_projections(params, args.bank.codecs, stream);
+    launch_projections(params, args.bank, stream);
+}
+
+void validate_iq_mixed_import(ExpertImportRoute route, std::uint32_t max_tokens) {
+    int device = 0, max_lds = 0;
+    check(hipGetDevice(&device), "mixed importer device");
+    check(hipDeviceGetAttribute(&max_lds, hipDeviceAttributeMaxSharedMemoryPerBlock, device),
+          "mixed importer LDS limit");
+    hipFuncAttributes attributes{};
+    const auto* kernel =
+        route == ExpertImportRoute::Mapped
+            ? reinterpret_cast<const void*>(&import_group_kernel<ExpertImportRoute::Mapped, true>)
+            : reinterpret_cast<const void*>(&import_group_kernel<ExpertImportRoute::Split48, true>);
+    check(hipFuncGetAttributes(&attributes, kernel), "mixed importer static LDS");
+    const auto dynamic = std::min(max_tokens, kExpertMailboxDmaTokens - 1) * kIqScaleBytes;
+    if (max_lds <= 0 || attributes.sharedSizeBytes + dynamic > static_cast<std::size_t>(max_lds)) {
+        reject("mixed importer static and dynamic LDS exceed the device limit");
+    }
 }
 
 void iq_clamped_experts_mailbox(const ExpertMailboxView& view, std::uint32_t layer,
@@ -2098,14 +2317,20 @@ void iq_clamped_experts_mailbox(const ExpertMailboxView& view, std::uint32_t lay
     auto buffers        = staging;
     auto deadline_ticks = ticks;
     void* kernel_args[] = {&packet, &layer, &buffers, &deadline_ticks, &params};
-    check(hipLaunchKernel(view.import_route == ExpertImportRoute::Mapped
-                              ? reinterpret_cast<const void*>(&import_group_kernel<ExpertImportRoute::Mapped>)
-                              : reinterpret_cast<const void*>(&import_group_kernel<ExpertImportRoute::Split48>),
-                          dim3(mailbox_hip::import_blocks(view.import_route, tokens)),
+    const auto importer = [&]<bool Mixed>() {
+        return view.import_route == ExpertImportRoute::Mapped
+                   ? reinterpret_cast<const void*>(
+                         &import_group_kernel<ExpertImportRoute::Mapped, Mixed>)
+                   : reinterpret_cast<const void*>(
+                         &import_group_kernel<ExpertImportRoute::Split48, Mixed>);
+    };
+    const auto* kernel =
+        params.row_codecs == nullptr ? importer.operator()<false>() : importer.operator()<true>();
+    check(hipLaunchKernel(kernel, dim3(mailbox_hip::import_blocks(view.import_route, tokens)),
                           dim3(mailbox_hip::kImportThreads), kernel_args, tokens * kIqScaleBytes,
                           queue),
           "mapped import and group launch");
-    launch_projections(params, bank.codecs, queue);
+    launch_projections(params, bank, queue);
 }
 
 } // namespace ninfer::ops
