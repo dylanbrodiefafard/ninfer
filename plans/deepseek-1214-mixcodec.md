@@ -1,7 +1,9 @@
 # DeepSeek 1214 decomp: per-record IQ codecs
 
-**Phase 1 design for candidate 4 and later.** Not for Monday production. Implement only after
-read-only correctness and alternatives reviews. This plan does not choose which experts to
+**Phase 1 design for candidate 4 and later.** Candidate 3 keeps native MXFP4 upgrades only.
+Mixed-codec GPU qualification is scheduled later in the week, not Sunday. The
+[correctness](REVIEW-mixcodec-correctness.md) and [alternatives](REVIEW-mixcodec-alternatives.md)
+reviews govern the implementation through the dispositions below. This plan does not choose which experts to
 promote, demote or restore, or claim a task-quality improvement.
 
 ## Decision and constraints
@@ -30,7 +32,8 @@ what fits. Native MXFP4 remains primary-only and unmirrored. IQ records can go o
 Use `text/routed_experts/decomp_codec_inventory_version`, a `[1]` contiguous-le I32 tensor with
 value 1. Its presence selects the new decomp schema across all 40 layers. Keep the existing
 `router/decomp/{rows,gate,bias}`, `decomp_extra/source_ids` (all logical extras if nonempty), and
-Hot mirror floor. They retain their descriptors and meaning. `rows` remains sorted by source ID
+Hot mirror floor (contiguous-le I32 `[2]`). They retain their descriptors and meaning. The
+marker alone discriminates the schema, independently of profile selection. `rows` remains sorted by source ID
 and identifies `(source_id, logical physical_slot, router_row)` as today: core slots first, then
 extras, independent of the physical plane that holds the selected bytes. True width is 192–320;
 router stride remains 224 or 320. Do not introduce per-codec routers or renormalize top six
@@ -78,8 +81,27 @@ read-byte prefixes; preserve the full distribution when filtering out primary-pi
 records, include their reads in primary service and debit their bytes before IQ packing.
 Stock peer mirrors by service relieved per actual encoded byte and charge exact bytes against
 the destination. Check budgets and Hot mirror floor at real KV capacity, with no automatic KV
-shrink, padding all slots to the largest size, or silent expert drop. Count the mixed tables,
-job metadata and helper warm-up/graph reserve in Program admission before committing bank sizes.
+shrink, padding all slots to the largest size, or silent expert drop. Use exact-byte deltas for rank bands, Cold suffix capacity and slope, and the final emitted
+layout. Prefill service uses all durable bytes amortized over a sub-chunk, not prior-weighted
+bytes. The Hot floor reserves capacity; it is not a target for stocked bytes. A ranked-search
+failure is a policy rejection, not proof no feasible assignment exists.
+
+Fund primary workspace before `Forward` allocates it. On each physical helper, establish a
+reserve envelope with the maximum mixed schedules and scratch for every served geometry,
+including fused import and completion. Measure peak with all resident geometry graphs and
+warm-up resources; destroy provisional graphs before exact capture. Solve with the measured
+reserve, including immutable device tables. Capture and warm the exact final side/layer/phase
+schedules with empty banks, then re-sample bank capacity before allocating/uploading banks.
+Reject cleanly if the final peak exceeds the funded envelope or the exact ledger no longer
+fits. Do not recapture a larger graph after allocating banks or charge legacy profiles for
+mixed resources.
+
+Charge each newly open projection class and the helper epilogue transition in both the owner
+and mirror-placement objectives. Compare the exact-byte ranked plan against a codec-local
+move/exchange pass using the per-layer maximum busy time, exact fit and fixed-launch deltas.
+For mirrors, prefer already-open classes when their net benefit wins; a new class must pay
+for itself in expected relief. Launch cost is separate from read service and wire/queue cost;
+never force homogeneous placement or discard durable records to avoid opening a class.
 
 Keep two upload parts (`gate|up` at zero, `down` after that record's gate|up plane); every base
 stays 256-byte aligned. Extend the existing plane-run streamer: build a slot-to-active-index map
@@ -95,8 +117,13 @@ For decode/verify mirror selection, keep one durable assignment and the directed
 search in `iq_pair_round_partition.h`. The marked route must sum service for *distinct active
 records*, using the per-record read cost on source and destination; moving one adjusts both
 sums. Keep compact-column union/degree accounting and first-packet service. Price the actual
-startup-fixed launches as side/layer overhead (a helper executes its captured schedule even on
-Skip); changing the assignment changes job work but not that launch list. Keep the existing
+startup-fixed launches as unconditional side/layer overhead (even on Skip), separate from the
+first-packet cost, which vanishes at zero reach. Use nonnegative integer nanoseconds, round
+fixed costs to nearest ns, ceil byte/column service, and use 64-bit sums/products for mixed
+scores rather than the incumbent 32-bit bound. Bound each host-supplied fixed term and each
+per-record/per-column rounded service term by UINT32_MAX; at most 320 distinct records and
+4,096 columns per side bounds the sum well below UINT64_MAX. Changing the assignment changes
+job work but not the launch list. Keep the existing
 wire-delta candidate ordering for the first implementation, and compare the predicted winner
 with a CPU oracle for the same prefix search. Preserve tie order and exact one-side coverage.
 Do not approximate mixed weights with the layer-default codec in the fused narrow router or
@@ -113,14 +140,20 @@ cost path.
 | gfx1201 prefill (full and replay) | The DMA ring calls the same staged helper Op, up to 4,096 columns. | Use the same mixed staged grouping and one final BF16 result, then retain the existing compute-event/export ordering. No new prefill windows or mirrors. |
 
 **Grouping plan.** Count/scatter the accepted routes once, preserving the CUDA job tile and
-HIP item-cap policies. Store the sorted activation positions once, per expert. Build two compact
+HIP item-cap policies. At routed extent T, top-k K, eligible record count E, and job/item cap C,
+each list needs at most `min(T*K, floor(T*K/C) + E)` entries. Compute checked prefix sums within
+that bound; both lists together need twice that metadata, not one full allocation per codec.
+Each fixed bucket grid uses its own eligible E bound and exits before loading any item or
+staging codec tables if outside the actual device count. At the mapped-width limit, validate
+fused importer static plus dynamic LDS against the device and account for the exact grouping
+scratch before bank admission. Store the sorted activation positions once, per expert. Build two compact
 job lists from the same per-expert counts: one bucketed by gate|up codec, one by down codec.
 The lists reference the same job/item range in sorted positions, so `h` produced by gate|up is
 read at the same positions by down regardless of job order. Keep `h` and contribution storage
 single-copy, and bounded metadata proportional to the existing job bound, not `codecs × T × H`.
 Use the expert's row tag or a down-plane base in each down item: for a single down codec, gate|up
 byte sizes can still differ. Gates precede downs and all downs precede the final merge, with
-stream/graph edges (and correct CUDA PDL dependency waits if used); do not race scratch reuse or
+stream/graph edges (no PDL for the mixed fan-in); do not race scratch reuse or
 mapped response writes. Instantiate the mixed scheduling/epilogue separately from legacy
 kernel paths, reusing the codec-specific projection bodies. Preserve existing CUDA FP32 narrow
 and BF16 wide contribution profiles and helper FP32 contributions. Keep native as another
@@ -138,7 +171,11 @@ sequence/status once, after the merged payload is globally visible (initially us
 stream-ordered mailbox publish). Reset every bucket count on Skip/failure; acknowledge the
 original status without reading stale payload or leaking an earlier packet. Update warm-up to cover the actual mixed launches and all served
 shape classes, including the fused import and completion; do not prime just a representative
-layer pair. Keep packet IDs, masks, geometry, DMA threshold, compact column maps, timeouts and
+layer pair. Choose per side, layer and phase at startup: one pair with a common down offset uses the
+incumbent schedule and epilogue even in a marked artifact. The homogeneous/native primary
+schedule is also eligible if the eligible IQ portion uses one pair and the native overlay
+matches its requirements. Warm and reserve only the schedules actually installed after the
+envelope check. Keep packet IDs, masks, geometry, DMA threshold, compact column maps, timeouts and
 poison/drain contract unchanged. Do not compute separate BF16 helper answers and add them.
 
 Keep the primary router-slot merge and existing cross-device rounding/addition boundaries:
@@ -148,16 +185,21 @@ replay-tail DMA round. No scheduler, Layer/Program recurrence or DSpark logic ch
 
 ## Record-swap pack handoff
 
-`out/tmp-vw/C3-PACKS.md` was not present in this worktree during design. The checked-in
-[quantization-damage plan](deepseek-1214-quantization-damage.md) specifies sealed W0 plus a map
-of layer-default IQ/native/dropped and a byte-comparison against a full pack; `out/tmp-vw/max_pack.py`
-uses the incumbent profile specs. Reconcile the following interface with the pack owner before
-implementation. No private calibration inputs are required for this review.
+The max-c2 worktree's `out/tmp-vw/C3-PACKS.md` specifies the W0 seal, not a swap CLI or an
+existing pair-map schema. The contract below extends the checked-in
+[quantization-damage plan](deepseek-1214-quantization-damage.md); the max-c2 pack owner owns
+CLI orchestration. No private calibration inputs are required to implement the interface.
 
-* Extend the map keyed by `(layer, source_id)` to `dropped`, `native`, or a concrete IQ pair;
-  resolve inherited/default references before diffing. A format-only W0 conversion copies all
-  active plane bytes into the marked object set; dormant core and dense/DSpark/code objects
-  remain byte-identical. It is a same-content control, not a quantization run.
+* Use a sparse JSON object keyed by canonical decimal `layer:source_id` (no leading zeros).
+  Omitted keys retain sealed W0 selections. Values are `inherited` (core only, frozen cal1
+  bytes), `dropped` (extras only), `native` (both source MXFP4 planes), or exactly
+  `{"gate_up":"<iq slug>","down":"<iq slug>"}`. An explicit inherited pair for a core resolves
+  to `inherited`; it is not a same-codec refit. Reject duplicates, out-of-range IDs, inactive
+  drops, protected drops and any request violating the sealed fit policy or router width.
+  Resolve against W0 before diffing and share resolution and canonical object order across both
+  pack modes. A format-only W0 conversion copies only active extras and core replacements
+  into buckets, with inherited rows referencing existing core planes; dense/DSpark/core/code
+  objects remain byte-identical. This is a same-content control, not a quantization run.
 * Diff by source ID and resolved pair, not packed index or bucket offset. Copy both encoded
   slices for unchanged records, even when neighboring records move buckets. A changed pair
   uses bytes from a provenance-matched donor or deterministically encodes only changed planes
@@ -166,19 +208,29 @@ implementation. No private calibration inputs are required for this review.
   input and encoding recipe; core fallback always means the original cal1 bytes. A restore
   supplies both planes; dropping an extra removes its rows and payload. Regenerate logical rows,
   router gather/padding, bucket IDs and manifests as required by the new selection.
-* Bind reuse to checkpoint, quantizer/layout and calibration recipe (including the rows or
-  their identity). A new keep may change calibration; default swap experiments intentionally
+* Re-audit c2's sealed collection against its own freeze/keep/overlay and the canonical
+  checkpoint. Verify and rebind any HDD payload-copy receipt before reading source bytes.
+  Resolve frozen imatrix rows by source ID in the c2 order. An IQ request without sufficient
+  rows needs a provenance-matched donor or explicitly approved calibration; otherwise reject
+  (an independently requested native restore may use source native). The layer-prior-only
+  IQ2_XS diagnostic is not production calibration. Bind reuse and all intermediate cache keys
+  to checkpoint/source, projection/source ID, codec/layout, encoder version/options and
+  calibration recipe including the rows or their identity, not just directory/layer/shape.
+  The receipt binds sealed W0, donor seal(s), freeze, overlay and imatrix digests, and any
+  canonical-source/copy receipt. The campaign ceiling is distinct from three-card admission. A new keep may change calibration; default swap experiments intentionally
   freeze those inputs. Do not claim byte identity to a fresh re-calibration. If inputs change,
   explicitly invalidate every affected reused plane, or refuse the swap. Receipt: old/new pair
   or dropped, both encoded-plane digests, source/donor or encoder provenance, payload byte deltas
   and budget admission. Only selected payloads belong in the product artifact.
 * For one representative candidate containing a core promotion and demotion, an extra restore
   and drop, an IQ pair with one changed plane and a native replacement, verify against a clean
-  pack with the same inputs and canonical object order. Compare exact object descriptors and
+  pack that independently encodes from the same frozen inputs in canonical object order, with
+  no shared splice slices or intermediate cache except inherited cal1 bytes. Compare exact object descriptors and
   payload bytes (full files too when canonical framing/provenance is the same). Verify unchanged
   records and companion/profile objects against W0 and test reverting a swap. Time repack I/O
   and encoding separately; retain the pack campaign's under-30-minute iteration target as a
-  measurement, not a guarantee.
+  measurement, not a guarantee. An approximately 85 GB base is still read twice and the artifact written to
+  the media pool; changed-plane-only encoding does not make total I/O delta-sized.
 
 ## Qualification sequence
 
@@ -187,7 +239,12 @@ implementation. No private calibration inputs are required for this review.
    ID, orphan object, out-of-width route directory, unknown marker). Validate DSpark append and
    cache identity isolation. Check exact per-plane/record sizes, mirror bytes and no-tail budget
    fences against an independent ledger; a CPU oracle covers distinct-record mirror pricing,
-   compact columns, ties and one-side coverage. Prove swap/full-pack equivalence above before
+   compact columns, ties and one-side coverage. Compare exact masks for both the fused publisher
+   and standalone partition, including loss of the last compact column and a larger record
+   changing the best prefix. Exercise unequal Cold suffix sizes, native-only Primary service,
+   near-budget mirrors and Hot reserved headroom. Cross-check Python/C++ closed inventories
+   under all profile selections, including equality of selected identities and selected bytes
+   for cal1/code between the legacy superset and its marked rewrite. Prove swap/full-pack equivalence above before
    running candidate model numerics.
 2. **P2 mixed Op oracles.** Extend `tests/ops/test_iq_clamped_experts.cpp`,
    `tests/ops/r9700/test_iq_clamped_experts_helper.hip` and the independent
@@ -201,10 +258,11 @@ implementation. No private calibration inputs are required for this review.
    or helper export rounding term). Compare each backend directly, not only CUDA vs HIP.
    Include interleaved rank slots, a same-down/different-gate|up case (and the converse), three IQ
    codecs, local MXFP4, subsets per side, high rows in 224/320 buckets, empty buckets, padded
-   or zero-count packets, and a populated call after Skip. Use decode T=1/4/16, verify T=47/48/49
-   and a real wider geometry (e.g. 96), and a 4,096-token sub-chunk with a hot expert spanning
+   or zero-count packets, and a populated call after Skip. Use decode T=1/4/16, verify T=47/48/49,
+   the 4/5 and 8/9 edges, 96 and 97 (synthetic Op/transport cases where not live widths), and a 4,096-token sub-chunk with a hot expert spanning
    items. Check mapped and Split48 below/at the threshold, sparse/full compaction and DMA prefill
-   on both R9700s, including completion, ring reuse and failure/drain. Run CUDA memcheck/racecheck
+   on both R9700s, including completion flags, payload sentinels, original-slot coverage, ring reuse and
+   failure/drain. Check maximum skew, empty groups and Skip followed by populated replay. Run CUDA memcheck/racecheck
    and initcheck on representative mixed cases and existing legacy controls; exercise graph
    replay with changing codec occupancy to expose stale slots.
 3. **P5 and step 3.** Test the format-only W0 control first, then the actual candidate. Require
@@ -213,13 +271,21 @@ implementation. No private calibration inputs are required for this review.
    route envelopes, rather than bit identity across different placements. Match durable/mirror
    maps for cross-build numerical controls; record real copy use, test mirror-disabled as an
    attribution control and run P5 stocked-copy readback/replay against the exact selected bytes
-   and BF16 helper results. Use the same P5 dump layout on both sides. Candidate-vs-W0 quality
+   and BF16 helper results. Read back actual resident bytes on both banks (including legacy
+   extras after native omission); do not infer file offsets from the logical index. Replay the
+   full packet geometry and item profile with its actual mask and original slot order, not a
+   single-row SIMT proxy. Require a winning mixed copy on each helper in both decode and verify;
+   use a separately funded diagnostic placement if production has insufficient mirror slack.
+   Assert matched owner/copy maps or pin and verify actual assignments for the W0 parity arms,
+   including verify and full/replay prefill. Use the same P5 dump layout on both sides. Candidate-vs-W0 quality
    with different weights is not an implementation oracle. C2 already recorded decomp batched
-   top-1 misses: report against the existing floors, use the same-content control and first
+   top-1 misses: report mean KL ≤ 0.025 and top-1 ≥ 0.95 as different-route envelopes, use the same-content control and first
    diverging layer/route to separate baseline drift from a mixed-dispatch error, and do not
    waive an unexplained mixed-induced regression. Run the step-3 gates in
    `out/tmp-vw/MAXPROFILE.md`: production-capacity admission and sentinel, full/replay retention
-   and cross-profile SSD isolation/restore, DSpark verify/logprob checks, and served smoke.
+   and cross-profile SSD isolation/restore, DSpark verify/logprob checks (explicitly select marked decomp and assert observed mixed
+   dispatch), and served smoke. Bind mixed P5 and logprob evidence into the step-3 receipt;
+   the cal1 GDB identity gate remains a cal1 control, not decomp placement evidence.
    On the unmodified incumbent artifacts (including legacy decomp, code, cal1 with DSpark and
    an unprofiled control), compare placement/reserves and relevant P5 eager/graph logits, plus
    the served cal1 identity gate (matched stocked maps, exact IDs/logprobs). Bind step-3 evidence
@@ -250,7 +316,8 @@ alongside timings so a change in codec payload is not misattributed to launch ov
 compare W0 and the real candidate at identical deployed KV, 5090/Hot/Cold roles and DSpark policy
 using timed P5 rounds and the paired served C1 short/C8 long sentinel; report ms/round, tokens/s,
 verify cost, prefill/TTFT and p95 SSE gaps. Record per-side planned/active codec groups, owner
-and mirror map, actual bytes read and compact packet widths. Use separate timing-enabled runs
+and mirror map, estimated distinct-record bytes, job/read demand or measured traffic (label them separately),
+   and compact packet widths without changing the shared route-profile contract. Use separate timing-enabled runs
 or a short timeline only if attribution is unresolved, to distinguish host enqueue, empty-grid
 cost, projection service and helper waits. Apply the existing step-3 sentinel; report any
 measured speed loss even when it clears that coarse guard. Do not tune from a placement that
@@ -278,13 +345,20 @@ fails the capacity gate or from a comparison with mismatched weights presented a
    hardware evidence. Repacking everything to a common runtime format instead would spend the
    byte savings this feature is for and violate the no-repack contract.
 
-## Estimate and review gates
+## Review dispositions and estimate
 
-Estimate **55–75 engineering hours** (schema/packer 12–16, placement and upload 11–15,
-CUDA/HIP dispatch and mailbox 22–30, integration and verification tooling 10–14), plus an
-estimated **4–6 exclusive GPU hours** for focused qualification on an RTX 5090 (`sm_120a`,
-CUDA 13.1) and the physical Hot/Cold gfx1201 R9700 pair with qualified links. This excludes
-artifact calibration and candidate quality campaigns. Ask correctness review to challenge
-byte accounting, graph lifetimes and the single-rounding/publication boundary; ask alternatives
-review to challenge projection buckets versus a typed-pair or per-workgroup dispatch. Do not
-begin implementation before those two reviews.
+The correctness P1 and P2 findings and the alternatives verdict are accepted with the changes
+above. Keep the swap experiment causal: test gate-only, down-only and both on the same flagged
+records before changing router membership; screen any funding downgrades independently.
+Prior frequency prices service, not quality. Same-codec refits are offline controls, not core
+overrides. Reject a mandatory single-down fused HIP specialization in phase 1: a new mixed
+counter/publication path is not justified without evidence that gate-only layers and the cost
+of separate completion materially affect deployment. Likewise defer tagged workgroups,
+whole-layer rewrites and residual sidecars; none presently improves the qualified contract.
+Do not promise cross-placement bit identity, a globally feasible ranked solver, or a 30-minute
+repack; those are respectively not a semantic requirement, outside the heuristic, and unmeasured.
+
+Budget **85–120 engineering hours**, excluding calibration and quality campaigns. **4–6
+exclusive GPU hours** is a first clean booking, not a total budget: the existing sentinel alone
+is 15–30 minutes and step-3 numerics 1.5–2.5 hours, before both-device mixed oracles, sanitizer,
+matched-placement A/B and any debug iteration on the RTX 5090 and physical Hot/Cold R9700 pair.
