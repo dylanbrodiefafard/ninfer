@@ -146,6 +146,7 @@ def test_c2_pack_seals_only_the_source_bf16_embedding(tmp_path, monkeypatch):
             source,
             None,
             [],
+            [],
             output,
             delta.DECOMP,
             None,
@@ -899,3 +900,37 @@ def test_opus_exclusion_uses_bound_next_token_tags_and_flat_offsets(tmp_path, mo
     sidecars[1].write_bytes(bytes([0, 2, 0, 0]))
     with pytest.raises(RuntimeError, match="stale Opus exclusion input"):
         max_kl.opus_exclusions()
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        [],
+        ["--unsealed-experiment", "--check-packed", "packed.ninfer"],
+        [
+            "--unsealed-experiment",
+            "--adopted-collection",
+            "collection.json",
+            "--collection-freeze",
+            "freeze.json",
+            "--collection-native-keep",
+            "native.json",
+        ],
+    ],
+)
+def test_sealed_packs_refuse_reweighted_importance(tmp_path, monkeypatch, extra):
+    pytest.importorskip("conversion")
+    import max_pack
+
+    argv = ["max_pack", "--keep", "k", "--work", str(tmp_path), "--weighted-importance", "w"]
+    monkeypatch.setattr(sys, "argv", [*argv, *extra])
+    with pytest.raises(SystemExit):
+        max_pack.main()
+
+
+def test_sealed_gates_refuse_an_unsealed_pack(tmp_path):
+    campaign = tmp_path / "max-c"
+    (campaign / "step2").mkdir(parents=True)
+    (campaign / "step2" / max_profile.UNSEALED_MARKER).write_text("weighted\n")
+    with pytest.raises(RuntimeError, match="unsealed experimental importance"):
+        predecessor(campaign / "step3", Namespace(step=3, previous_attempt=None))

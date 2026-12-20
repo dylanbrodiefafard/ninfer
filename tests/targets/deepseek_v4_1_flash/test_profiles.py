@@ -264,9 +264,9 @@ def test_delta_pack_publishes_only_a_closed_valid_artifact(tmp_path, monkeypatch
         base=tmp_path / "base",
         out=tmp_path / "published",
         source=tmp_path,
-        payload_source=None,
+        payload_source_receipt=None,
         collection=tmp_path / "collection",
-        collection_freeze=None,
+        adopted_collection=None,
         weighted_importance=None,
         threads=1,
         source_bf16_embedding=False,
@@ -494,3 +494,121 @@ def test_adopted_importance_reads_collected_order_and_priors_only_unobserved_con
     np.testing.assert_array_equal(count, [228, 128])
     np.testing.assert_allclose(shrunk[0], sq[2] + 128 * pooled, rtol=1e-6)
     np.testing.assert_allclose(shrunk[1], 128 * pooled, rtol=1e-6)
+
+
+REST = [[] for _ in range(39)]
+
+
+def _adoption_case(tmp_path):
+    import hashlib
+    import json
+
+    def write(name, value):
+        path = tmp_path / name
+        path.write_text(json.dumps(value))
+        return path
+
+    rest = [[] for _ in range(39)]
+    donor_freeze = write("donor-freeze.json", {"ordered_keep": [[1, 2, 3, 4], *rest]})
+    donor_native = write("donor-native.json", [[4], *rest])
+    imatrix = tmp_path / "imatrix.gguf"
+    imatrix.write_bytes(b"sealed importance")
+    native = write("native.json", [[5], *rest])
+    digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()  # noqa: E731
+    recipient = write(
+        "freeze.json",
+        {
+            "ordered_keep": [[1, 2, 5], *rest],
+            "native_sha256": digest(native),
+            "hot_mirror_min_bytes": 0,
+        },
+    )
+    record = dict(
+        freeze_sha256=digest(donor_freeze),
+        native_sha256=digest(donor_native),
+        imatrix_sha256=digest(imatrix),
+        recipient_freeze_sha256=digest(recipient),
+    )
+    return record, donor_freeze, donor_native, imatrix, recipient, native
+
+
+def test_adoption_pins_snapshots_and_requires_donor_iq_records(tmp_path):
+    pytest.importorskip("conversion")
+    from tools.convert.deepseek_v4_1_flash.pack_1214_delta import check_adoption
+
+    record, donor_freeze, donor_native, imatrix, recipient, native = _adoption_case(tmp_path)
+    check_adoption(
+        record, donor_freeze, donor_native, imatrix, recipient, [[1, 2, 5], *REST], native, 0
+    )
+    with pytest.raises(ValueError, match="differs from the adopted recipient freeze"):
+        check_adoption(
+            record, donor_freeze, donor_native, imatrix, recipient, [[1, 5], *REST], native, 0
+        )
+    for key in record:
+        with pytest.raises(ValueError, match="differ from the step 1 record"):
+            check_adoption(
+                record | {key: "0" * 64},
+                donor_freeze,
+                donor_native,
+                imatrix,
+                recipient,
+                [[1, 2, 5], *REST],
+                native,
+                0,
+            )
+    # Donor-native 4 demoted to IQ has no donor IQ importance row.
+    import hashlib
+    import json
+
+    native.write_text(json.dumps([[], *REST]))
+    recipient.write_text(
+        json.dumps(
+            {
+                "ordered_keep": [[1, 4], *REST],
+                "native_sha256": hashlib.sha256(native.read_bytes()).hexdigest(),
+                "hot_mirror_min_bytes": 0,
+            }
+        )
+    )
+    record["recipient_freeze_sha256"] = hashlib.sha256(recipient.read_bytes()).hexdigest()
+    with pytest.raises(ValueError, match="not a donor IQ record"):
+        check_adoption(
+            record, donor_freeze, donor_native, imatrix, recipient, [[1, 4], *REST], native, 0
+        )
+
+
+def test_verified_source_rejects_unproven_or_changed_copies(tmp_path):
+    pytest.importorskip("conversion")
+    import json
+    import struct
+
+    from tools.convert.deepseek_v4_1_flash import source_copy
+
+    canonical, copy = tmp_path / "canonical", tmp_path / "copy"
+    for root in (canonical, copy):
+        root.mkdir()
+        meta = json.dumps({"weight_map": {"t": "model-1.safetensors"}}).encode()
+        (root / source_copy.INDEX).write_bytes(meta)
+        head = json.dumps({"t": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]}}).encode()
+        (root / "model-1.safetensors").write_bytes(struct.pack("<Q", len(head)) + head + b"abcd")
+    receipt = source_copy.build_receipt(
+        source_copy.hash_side(canonical, 1), source_copy.hash_side(copy, 1)
+    )
+    # Without download etags the shard is unproven against upstream.
+    assert receipt["identical"] is False
+    path = tmp_path / "receipt.json"
+    path.write_text(json.dumps(receipt))
+    with pytest.raises(ValueError, match="does not prove identity"):
+        source_copy.VerifiedSource(path, canonical)
+    for entry in receipt["files"].values():
+        entry["etag_match"] = True
+    receipt["identical"] = True
+    path.write_text(json.dumps(receipt))
+    source = source_copy.VerifiedSource(path, canonical)
+    assert source.descriptor("t").shape == [4] or tuple(source.descriptor("t").shape) == (4,)
+    source.close()
+    with pytest.raises(ValueError, match="does not prove identity"):
+        source_copy.VerifiedSource(path, copy)
+    (copy / "model-1.safetensors").write_bytes((copy / "model-1.safetensors").read_bytes())
+    with pytest.raises(ValueError, match="differs from the hashed instance"):
+        source_copy.VerifiedSource(path, canonical)

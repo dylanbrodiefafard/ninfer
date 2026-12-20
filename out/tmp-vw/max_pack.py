@@ -12,7 +12,6 @@ import numpy as np
 from max_confirmation import digest
 from max_inputs import PACK_RESULT
 from max_leak import write_seal
-from source_copy import IGNORED, header
 from stage1 import BASE, GIB, MANIFEST, SOURCE, V4, require
 
 from tools.artifact.container import Artifact, TensorSpec
@@ -23,9 +22,11 @@ from tools.convert.deepseek_v4_1_flash.pack_1214_delta import (
     IMATRIX,
     LLAMA,
     PIN,
+    UNSEALED_MARKER,
     Source,
     audited_row_count,
     base_specs,
+    check_adoption,
     check_decomp_selection,
     source_embedding_descriptor,
 )
@@ -39,6 +40,7 @@ from tools.convert.deepseek_v4_1_flash.profiles import (
     router_stride,
     validate_profile_directory,
 )
+from tools.convert.deepseek_v4_1_flash.source_copy import VerifiedSource
 
 EXTRA_CAP = 16_352_501_760
 NATIVE_BYTES = 3 * 5120 * 2304 * 17 // 32
@@ -190,47 +192,33 @@ def inventory(rows, protected, work, *, fitting=False, native_keep=None, source_
     return rows, extras, layers
 
 
-def verified_copy(receipt_path):
-    """Return the checkpoint copy that `source_copy.py` proved byte-identical to SOURCE.
-
-    The receipt hashed every copy file in full. Rebinding each file's size, mtime and inode to
-    that receipt shows the copy has not been rewritten since; the canonical shards keep their own
-    audited stat binding and are compared here only by name, size and safetensors header.
-    """
-    receipt = json.loads(receipt_path.read_bytes())
-    copy = Path(receipt["copy"])
-    require(
-        receipt["identical"] is True and receipt["canonical"] == str(SOURCE),
-        "source copy receipt does not prove identity with the canonical checkpoint",
-    )
-    names = {
-        str(path.relative_to(copy))
-        for path in copy.rglob("*")
-        if path.is_file() and not IGNORED.intersection(path.relative_to(copy).parts)
-    }
-    require(names == set(receipt["files"]), "source copy file set changed after hashing")
-    for name, entry in receipt["files"].items():
-        stat = (copy / name).stat()
-        require(
-            (stat.st_size, stat.st_mtime_ns, stat.st_ino)
-            == (entry["size"], entry["mtime_ns"], entry["inode"])
-            and (SOURCE / name).stat().st_size == entry["size"],
-            f"source copy differs from its identity receipt: {name}",
-        )
-        if name.endswith(".safetensors"):
-            require(header(SOURCE / name) == header(copy / name), f"{name}: header differs")
-    return copy
-
-
 def adopted_collection(args, keep, native):
-    """Verify another campaign's sealed collection, which must observe every IQ record here."""
+    """Verify another campaign's sealed collection; every IQ record here must be a donor IQ one.
+
+    With the step 1 record (`--adopted-collection`), also pin the donor files and this freeze to
+    the digests that step 1 sealed, as the packer does on its private snapshots.
+    """
     raw = args.collection_freeze.read_bytes()
     frozen = json.loads(raw)
     collected = frozen["ordered_keep"]
-    for layer, (ids, overlay, observed) in enumerate(zip(keep, native, collected, strict=True)):
+    donor_native = read_native_keep(args.collection_native_keep)
+    for layer, (ids, overlay, observed, donor) in enumerate(
+        zip(keep, native, collected, donor_native, strict=True)
+    ):
         require(
-            set(ids) - set(overlay) <= set(observed),
-            f"layer {layer}: the adopted collection did not observe every IQ record",
+            set(ids) - set(overlay) <= set(observed) - set(donor),
+            f"layer {layer}: a recipient IQ record is not an IQ record of the adopted collection",
+        )
+    if args.adopted_collection:
+        check_adoption(
+            json.loads(args.adopted_collection.read_bytes()),
+            args.collection_freeze,
+            args.collection_native_keep,
+            args.collection / IMATRIX,
+            args.freeze,
+            keep,
+            args.native_keep,
+            args.hot_mirror_min_bytes,
         )
     args.profile, args.source, args.manifest = DECOMP.name, SOURCE, MANIFEST
     rows = audited_row_count(
@@ -286,9 +274,11 @@ def main():
     parser.add_argument("--collection", type=Path)
     parser.add_argument("--collection-freeze", type=Path, help="adopted collection's freeze")
     parser.add_argument("--collection-native-keep", type=Path)
+    parser.add_argument("--adopted-collection", type=Path, help="step 1 adoption record")
     parser.add_argument("--check-collection", action="store_true")
     parser.add_argument("--payload-source-receipt", type=Path)
     parser.add_argument("--weighted-importance", type=Path, help="unsealed W1 experiment")
+    parser.add_argument("--unsealed-experiment", action="store_true")
     parser.add_argument("--hot-mirror-min-bytes", type=int, default=0)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--before-fit", action="store_true")
@@ -296,10 +286,17 @@ def main():
     args = parser.parse_args()
     if args.source_bf16_embedding and (args.selector_report or not args.freeze):
         parser.error("--source-bf16-embedding selects storage after step 1 is frozen")
-    if (args.collection_freeze is None) != (args.collection_native_keep is None) or (
-        args.check_collection and not (args.collection_freeze and args.freeze)
+    if (
+        (args.collection_freeze is None) != (args.collection_native_keep is None)
+        or (args.check_collection and not (args.collection_freeze and args.freeze))
+        or (args.adopted_collection and not args.collection_freeze)
+        or (args.collection_freeze and not (args.check_collection or args.adopted_collection))
     ):
         parser.error("an adopted collection needs its freeze, its overlay and this freeze")
+    if (args.weighted_importance is None) != (not args.unsealed_experiment) or (
+        args.weighted_importance and (args.adopted_collection or args.check_packed)
+    ):
+        parser.error("reweighted importance is an unsealed experiment, never a sealed campaign")
     if args.selector_report:
         fit_keep(args)
         return
@@ -317,6 +314,10 @@ def main():
         if args.check_collection:
             return
     if args.check_packed:
+        require(
+            not args.check_packed.with_name(UNSEALED_MARKER).exists(),
+            "the packed artifact used unsealed experimental importance",
+        )
         args.profile, args.source, args.manifest = DECOMP.name, SOURCE, MANIFEST
         if not args.collection_freeze:
             audited_row_count(args, keep, args.collection / IMATRIX, native_path=args.native_keep)
@@ -339,9 +340,14 @@ def main():
         native_keep=args.native_keep,
         source_bf16=args.source_bf16_embedding,
     )
-    payload = verified_copy(args.payload_source_receipt) if args.payload_source_receipt else SOURCE
+
+    def payload_source():
+        if args.payload_source_receipt:
+            return VerifiedSource(args.payload_source_receipt, SOURCE)
+        return Source(SOURCE)
+
     if args.source_bf16_embedding:
-        source_embedding_descriptor(Source(payload))
+        source_embedding_descriptor(payload_source())
     print(
         json.dumps(
             {
@@ -390,20 +396,26 @@ def main():
             "4",
             "--hot-mirror-min-bytes",
             str(args.hot_mirror_min_bytes),
-            *(["--payload-source", payload] if payload != SOURCE else []),
             *(
-                ["--weighted-importance", args.weighted_importance]
+                ["--payload-source-receipt", args.payload_source_receipt]
+                if args.payload_source_receipt
+                else []
+            ),
+            *(
+                ["--weighted-importance", args.weighted_importance, "--unsealed-experiment"]
                 if args.weighted_importance
                 else []
             ),
             *(
                 [
+                    "--adopted-collection",
+                    args.adopted_collection,
                     "--collection-freeze",
                     args.collection_freeze,
                     "--collection-native-keep",
                     args.collection_native_keep,
                 ]
-                if args.collection_freeze
+                if args.adopted_collection
                 else []
             ),
             *(
@@ -438,11 +450,14 @@ def main():
                     (args.work / "heartbeat").touch()
         if args.source_bf16_embedding:
             embedding = embedding_binding(candidate)
-            desc = source_embedding_descriptor(Source(payload))
+            reader = payload_source()
+            desc = source_embedding_descriptor(reader)
             require(
                 embedding["sha256"] == hashlib.sha256(desc.mmap_bytes()).hexdigest(),
                 "packed embedding differs from source BF16 bytes",
             )
+            if args.payload_source_receipt:
+                reader.close()
     print(f"{inherited} retained payloads exact; {extras} added routed bytes", flush=True)
     if args.source_bf16_embedding:
         require(args.freeze.read_bytes() == freeze_bytes, "collection freeze changed during pack")

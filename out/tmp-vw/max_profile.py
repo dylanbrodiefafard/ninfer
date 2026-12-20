@@ -61,6 +61,8 @@ COLLECTOR = "calibrate_1214_max.py"
 FROZEN_FILES = ("proposal.json", "protected.json", "keep.json", "native.json", "freeze.json")
 # Step 1 record of a campaign that adopts another campaign's sealed collection.
 ADOPTED_COLLECTION = "collection.json"
+# pack_1214_delta.UNSEALED_MARKER; this launcher runs where that module does not import.
+UNSEALED_MARKER = "UNSEALED-EXPERIMENT"
 PACK_VERDICT_RECORD = "verdict.pack-record"
 VERDICT_RECORD = "verdict.record"
 
@@ -129,10 +131,18 @@ def adopted_collection(step1):
             freeze_sha256=file_sha256(freeze),
             native_sha256=file_sha256(native),
             imatrix_sha256=file_sha256(imatrix),
+            recipient_freeze_sha256=file_sha256(step1 / "freeze.json"),
         ),
-        "adopted collection changed after step 1",
+        "adopted collection or this freeze changed after step 1",
     )
-    return record["campaign"], ["--collection-freeze", freeze, "--collection-native-keep", native]
+    return record["campaign"], [
+        "--adopted-collection",
+        path,
+        "--collection-freeze",
+        freeze,
+        "--collection-native-keep",
+        native,
+    ]
 
 
 def adopt_collection(args, work, guard):
@@ -150,6 +160,7 @@ def adopt_collection(args, work, guard):
         freeze_sha256=file_sha256(freeze),
         native_sha256=file_sha256(native),
         imatrix_sha256=file_sha256(args.collection / "worker/imatrix-llama-collector.gguf"),
+        recipient_freeze_sha256=file_sha256(work / "freeze.json"),
     )
     guard.run(
         [
@@ -286,6 +297,11 @@ def require_published_pack(verdict):
 def predecessor(work, args):
     if args.step == 0:
         return False
+    # Reweighted importance is an unsealed experiment; no sealed gate may admit its pack.
+    require(
+        not (work.parent / "step2" / UNSEALED_MARKER).exists(),
+        "the packed artifact used unsealed experimental importance",
+    )
     previous = predecessor_verdict(work, args)
     if previous.is_file():
         if args.step >= 4:

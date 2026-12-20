@@ -47,8 +47,11 @@ from .profiles import (
 from .profiles import (
     native_ids as packed_native_ids,
 )
+from .source_copy import VerifiedSource
 
 EMBEDDING_NAME = "text/token_embedding"
+# Written beside an artifact packed with unsealed importance; sealed launchers refuse it.
+UNSEALED_MARKER = "UNSEALED-EXPERIMENT"
 SOURCE_EMBEDDING = "embed.weight"
 BF16_EMBEDDING = TensorSpec(EMBEDDING_NAME, (VOCAB, HIDDEN), "BF16", CONTIGUOUS)
 
@@ -301,7 +304,7 @@ def pack(args):
             native_path.write_bytes(args.native_keep.read_bytes())
         overlay = read_native_keep(native_path)
         collected = keep
-        if args.collection_freeze is None:
+        if args.adopted_collection is None:
             counted_rows = audited_row_count(args, keep, imatrix, native_path=native_path)
         else:
             # The sealed collection belongs to another frozen campaign. Verify it against that
@@ -310,8 +313,20 @@ def pack(args):
             frozen.write_bytes(args.collection_freeze.read_bytes())
             collected_native = work / "collection-native.json"
             collected_native.write_bytes(args.collection_native_keep.read_bytes())
+            recipient = work / "recipient-freeze.json"
+            recipient.write_bytes(args.freeze.read_bytes())
             adopted = json.loads(frozen.read_bytes())
             collected = adopted["ordered_keep"]
+            check_adoption(
+                json.loads(args.adopted_collection.read_bytes()),
+                frozen,
+                collected_native,
+                imatrix,
+                recipient,
+                keep,
+                native_path,
+                args.hot_mirror_min_bytes,
+            )
             counted_rows = audited_row_count(
                 args,
                 collected,
@@ -340,7 +355,11 @@ def pack(args):
             raise ValueError(f"profile extras require the cal1 CPU quantizer at {PIN}")
         torch.set_num_threads(args.threads)
         # The audit binds the canonical checkpoint; payload bytes may come from a verified copy.
-        native = Source(args.payload_source or args.source)
+        native = (
+            VerifiedSource(args.payload_source_receipt, args.source)
+            if args.payload_source_receipt
+            else Source(args.source)
+        )
         output = work / "assembled.ninfer"
         with Artifact.open(args.base) as base:
             assemble(args, base, native, reader, keep, collected, output, profile, recipe, overlay)
@@ -348,6 +367,12 @@ def pack(args):
             validate_profile_directory(assembled)
             if profile == DECOMP:
                 check_decomp_selection(assembled, keep, overlay, args.hot_mirror_min_bytes)
+        if args.payload_source_receipt:
+            native.close()  # Every copy file must still be the hashed instance.
+        if args.weighted_importance is not None:
+            args.out.with_name(UNSEALED_MARKER).write_text(
+                f"weighted importance: {args.weighted_importance}\n"
+            )
         os.link(output, args.out)  # Atomic create-only publication, on the same filesystem.
 
 
@@ -377,6 +402,38 @@ def weighted_importance(directory, sealed, sealed_rows, work):
 def file_sha256(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def check_adoption(record, donor_freeze, donor_native, imatrix, recipient, keep, native, floor):
+    """Pin the adopted donor snapshots and the recipient selection to the step 1 record.
+
+    Step 1 sealed the donor's freeze, overlay and imatrix digests together with the recipient
+    freeze. The private snapshots audited and packed here must carry exactly those bytes, the
+    packed keep, overlay and Hot floor must be the recipient freeze's, and every recipient IQ
+    record must be an IQ record of the donor, so each has its own collected importance row.
+    """
+    frozen = json.loads(recipient.read_bytes())
+    donor = json.loads(donor_freeze.read_bytes())
+    donor_overlay = read_native_keep(donor_native)
+    if (
+        file_sha256(donor_freeze) != record["freeze_sha256"]
+        or file_sha256(donor_native) != record["native_sha256"]
+        or file_sha256(imatrix) != record["imatrix_sha256"]
+        or file_sha256(recipient) != record["recipient_freeze_sha256"]
+    ):
+        raise ValueError("adopted collection snapshots differ from the step 1 record")
+    overlay = read_native_keep(native)
+    if (
+        keep != frozen["ordered_keep"]
+        or file_sha256(native) != frozen["native_sha256"]
+        or floor != frozen["hot_mirror_min_bytes"]
+    ):
+        raise ValueError("packed selection differs from the adopted recipient freeze")
+    for layer, (ids, natives, observed, donor_natives) in enumerate(
+        zip(keep, overlay, donor["ordered_keep"], donor_overlay, strict=True)
+    ):
+        if not set(ids) - set(natives) <= set(observed) - set(donor_natives):
+            raise ValueError(f"layer {layer}: a recipient IQ record is not a donor IQ record")
 
 
 def check_decomp_selection(artifact, keep, overlay, hot_floor):
@@ -530,9 +587,19 @@ def main():
         help="unsealed experiment: turn_weighted_imatrix_1214.py output over the collection",
     )
     parser.add_argument(
-        "--payload-source",
+        "--unsealed-experiment",
+        action="store_true",
+        help=f"required with --weighted-importance; marks the output with {UNSEALED_MARKER}",
+    )
+    parser.add_argument(
+        "--adopted-collection",
         type=Path,
-        help="verified byte-identical copy of --source to read payloads from",
+        help="step 1 record that pins the adopted donor snapshots and this freeze",
+    )
+    parser.add_argument(
+        "--payload-source-receipt",
+        type=Path,
+        help="source_copy.py receipt; payloads are read from its proven copy of --source",
     )
     parser.add_argument(
         "--source-bf16-embedding", action="store_true", help="replace the shared token embedding"
@@ -562,8 +629,11 @@ def main():
         parser.error(
             "decomp requires --freeze, --native-keep and a nonnegative --hot-mirror-min-bytes"
         )
-    if (args.collection_freeze is None) != (args.collection_native_keep is None):
-        parser.error("an adopted collection needs both its freeze and its native overlay")
+    adoption = (args.adopted_collection, args.collection_freeze, args.collection_native_keep)
+    if any(v is None for v in adoption) and any(v is not None for v in adoption):
+        parser.error("an adopted collection needs its record, freeze and native overlay")
+    if (args.weighted_importance is None) != (not args.unsealed_experiment):
+        parser.error("reweighted importance is an unsealed experiment and requires its flag")
     pack(args)
 
 
