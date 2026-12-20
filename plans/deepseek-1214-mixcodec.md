@@ -190,6 +190,19 @@ existing pair-map schema. The contract below extends the checked-in
 [quantization-damage plan](deepseek-1214-quantization-damage.md); the max-c2 pack owner owns
 CLI orchestration. No private calibration inputs are required to implement the interface.
 
+The pack-owner entry points are `read_pair_map(path)` and `assemble_mixed_decomp` in
+`tools.convert.deepseek_v4_1_flash.mixed_decomp`. Pass the opened, audited legacy W0 artifact,
+parsed sparse map, protected IDs, frozen durable-byte ceiling and source/calibration/encoder
+identities. Provide `restore_router(layer, source, part)` for the exact canonical BF16 gate or
+FP32 bias row when a source was absent from W0. Provide
+`supply_plane(layer, source, part, codec)` returning one encoded lane-tile plane and its
+provenance (including donor/recipe identity); `part` is `gate_up` or `down`. The packer copies
+same-codec W0 planes itself under frozen inputs and does not call the supplier for them.
+The CLI must reject an input audit or provenance mismatch before exposing a supplier and must
+not use this splice interface when changing the recipe of a reused plane. Assembly validates
+before publishing a new path and returns the selected plane digests and campaign byte ledger.
+It does not perform the canonical-source audit or certify GPU admission.
+
 * Use a sparse JSON object keyed by canonical decimal `layer:source_id` (no leading zeros).
   Omitted keys retain sealed W0 selections. Values are `inherited` (core only, frozen cal1
   bytes), `dropped` (extras only), `native` (both source MXFP4 planes), or exactly

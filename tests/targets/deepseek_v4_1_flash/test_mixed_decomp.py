@@ -59,9 +59,21 @@ def _write_w0(path, core, orphan=False):
             TensorSpec(prefix + "router/bias", (192,), "FP32", p.CONTIGUOUS),
         )
         tensors.extend(zip(core_router, _routers(layer, core), strict=True))
-        native = [192] if layer == 0 else []
+        codecs = p.default_pair(layer)
+        for part, spec, codec in zip(
+            ("gate_up", "down"),
+            p.expert_plane_specs(
+                prefix + "routed_experts/", len(core), *(p.PLANE_FORMAT[c] for c in codecs)
+            ),
+            codecs,
+            strict=True,
+        ):
+            tensors.append((spec, b"".join(_payload(layer, s, part, codec) for s in core)))
+        native = [7, 192] if layer == 0 else []
         ids = core + extras
-        specs = p.profile_specs(layer, p.DECOMP, len(ids), len(native), len(native))
+        specs = p.profile_specs(
+            layer, p.DECOMP, len(ids), len(native), len(set(native) & set(extras))
+        )
         _, rows = p.directory_rows(core, ids)
         tensors.extend(
             zip(specs[:2], (np.asarray(extras, dtype="<i4").tobytes(), rows.tobytes()), strict=True)
@@ -77,7 +89,7 @@ def _write_w0(path, core, orphan=False):
         if native:
             tensors.append((specs[6], np.asarray(native, dtype="<i4").tobytes()))
             for part, spec in zip(("gate_up", "down"), specs[7:], strict=True):
-                tensors.append((spec, _payload(layer, native[0], part, "mxfp4")))
+                tensors.append((spec, b"".join(_payload(layer, s, part, "mxfp4") for s in native)))
     opaque = TensorSpec("dspark/test", (1,), "I32", p.CONTIGUOUS)
     tensors.append((opaque, b"test"))
     if orphan:
@@ -125,8 +137,21 @@ def test_mixed_pack_projects_independently_and_preserves_compacted_source_bytes(
     new_gate = next(codec for codec in p.IQ_SLUGS if codec != gate)
     new_down = next(codec for codec in reversed(p.IQ_SLUGS) if codec != down)
     receipt = pack(
-        w0, mixed, {(0, 193): (gate, new_down), (0, 194): (new_gate, down), (1, 192): "dropped"}
+        w0,
+        mixed,
+        {
+            (0, 7): "inherited",
+            (0, 193): (gate, new_down),
+            (0, 194): (new_gate, down),
+            (1, 192): "dropped",
+        },
     )
+    core_revert = receipt["layers"][0]["records"]["7"]
+    assert (
+        core_revert["previous_planes"]["down"]["sha256"]
+        == hashlib.sha256(_payload(0, 7, "down", "mxfp4")).hexdigest()
+    )
+    assert core_revert["down"]["sha256"] == hashlib.sha256(_payload(0, 7, "down", down)).hexdigest()
     assert sorted(calls) == sorted(
         [
             (0, 193, "down", new_down),

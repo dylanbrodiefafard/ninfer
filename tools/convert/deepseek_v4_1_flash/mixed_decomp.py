@@ -235,6 +235,20 @@ def assemble_mixed_decomp(
                         _assemble_router(w0, layer, spec, part, active, ordered, restore_router),
                     )
                 record_receipts = receipt["layers"][layer]["records"]
+                core_slots = {source: slot for slot, source in enumerate(core[layer])}
+                for source_id, record_receipt in record_receipts.items():
+                    source = int(source_id)
+                    if record_receipt["old"] == record_receipt["new"]:
+                        continue
+                    if source in old:
+                        record_receipt["previous_planes"] = _plane_digests(w0, old[source])
+                    if source in core_slots and record_receipt["new"] == p.default_pair(layer):
+                        inherited = FileRecord(
+                            p.default_pair(layer),
+                            p.layer_prefix(layer) + "routed_experts/",
+                            core_slots[source],
+                        )
+                        record_receipt.update(_plane_digests(w0, inherited))
                 for pair, ids, (id_spec, gate_spec, down_spec) in groups:
                     writer.write(id_spec.name, np.asarray(ids, dtype="<i4").tobytes())
                     for j, (part, spec) in enumerate((("gate_up", gate_spec), ("down", down_spec))):
@@ -250,17 +264,30 @@ def assemble_mixed_decomp(
     return receipt
 
 
+def _read_plane(artifact, record, part, size):
+    name = record.prefix + part
+    offset = record.slot * size
+    with artifact.payload(name) as raw:
+        data = bytes(raw[offset : offset + size])
+    if len(data) != size:
+        raise ValueError(f"{name}: missing encoded plane at slot {record.slot}")
+    return data, {"w0_tensor": name, "w0_slot": record.slot}
+
+
+def _plane_digests(artifact, record):
+    result = {}
+    for part, codec in zip(("gate_up", "down"), record.pair, strict=True):
+        data, provenance = _read_plane(artifact, record, part, plane_bytes(codec, part))
+        result[part] = {"sha256": hashlib.sha256(data).hexdigest(), "provenance": provenance}
+    return result
+
+
 def _planes(w0, layer, old, ids, codec, part, projection, supply_plane, receipt):
     size = plane_bytes(codec, part)
     for source in ids:
         record = old.get(source)
         if record is not None and record.pair[projection] == codec:
-            name = record.prefix + part
-            offset = record.slot * size
-            with w0.payload(name) as raw:
-                # Copy a single plane so the sliced view cannot outlive the mapped payload.
-                data = bytes(raw[offset : offset + size])
-            provenance = {"w0_tensor": name, "w0_slot": record.slot}
+            data, provenance = _read_plane(w0, record, part, size)
         else:
             data, provenance = supply_plane(layer, source, part, codec)
         if len(data) != size or not provenance:
