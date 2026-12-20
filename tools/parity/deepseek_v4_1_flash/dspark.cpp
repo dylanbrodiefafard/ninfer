@@ -69,7 +69,7 @@ constexpr std::string_view kUsage =
          [--speed-rounds R] [--draft-temperature T] [--skip-greedy] [--skip-speed]
          [--skip-accept] [--no-dspark] [--padding-probe B [--probe-k K]
          [--probe-cycles N]] [--padding-parity LOGITS.bin] [--expert-helper-pci ADDRESS]
-         [--ranked-mirror-parity LOGITS.bin --expert-profile cal1|code --kv-capacity TOKENS
+         [--ranked-mirror-parity LOGITS.bin --expert-profile cal1|code|decomp --kv-capacity TOKENS
           [--prefill-mode full|replay]] PROMPT.json...)";
 
 constexpr std::int32_t kMaxContext   = 8192;
@@ -176,7 +176,8 @@ Options parse(int argc, char** argv) {
         if (!o.padding_logits.empty() || o.probe_rows != 0 || !o.dspark ||
             o.helper_pcis.size() != 2 || o.prompts.size() > std::size_t{ds::kMaxLanes} ||
             o.ranked_logits == o.out || !o.kv_capacity ||
-            (o.expert_profile != "cal1" && o.expert_profile != "code")) {
+            (o.expert_profile != "cal1" && o.expert_profile != "code" &&
+             o.expert_profile != "decomp")) {
             throw std::invalid_argument(std::string(kUsage));
         }
         o.greedy = false;
@@ -628,11 +629,13 @@ namespace eo = ninfer::runtime::expert_offload;
 nlohmann::json ranked_packets(const eo::ExpertHelper& bank, ds::ExpertTier owner,
                               const ds::ExpertPlacementPlan& plan,
                               const ds::ExpertRecordFiles& files, std::size_t mirror_bank,
-                              std::size_t& copy_routes) {
+                              std::size_t& copy_routes, std::size_t& mixed_packets) {
     nlohmann::json layers = nlohmann::json::array();
     for (std::uint32_t layer = 0; layer < ds::kLayers; ++layer) {
         const auto& active = files.active[layer];
         const auto ids     = bank.joined_a8_packet(layer).ids;
+        std::optional<std::int32_t> first_tag;
+        bool heterogeneous = false;
         for (const auto id : ids) {
             if (id == -1) { continue; }
             if (id < 0 || static_cast<std::size_t>(id) >= active.records.size()) {
@@ -640,12 +643,22 @@ nlohmann::json ranked_packets(const eo::ExpertHelper& bank, ds::ExpertTier owner
             }
             const auto record =
                 static_cast<std::size_t>(active.active_offset) + static_cast<std::size_t>(id);
+            if (files.mixed_layers) {
+                const auto tag =
+                    ninfer::ops::iq_expert_codec_tag(files.mixed_layers->at(layer).at(id).codecs);
+                if (first_tag) {
+                    heterogeneous |= *first_tag != tag;
+                } else {
+                    first_tag = tag;
+                }
+            }
             if (plan.tiers.at(record) == owner) { continue; }
             if (!plan.mirrors.at(mirror_bank).at(record)) {
                 throw std::runtime_error("ranked-mirror packet used an unstocked record");
             }
             ++copy_routes;
         }
+        mixed_packets += static_cast<std::size_t>(heterogeneous);
         layers.push_back(ids);
     }
     return layers;
@@ -656,7 +669,9 @@ nlohmann::json ranked_mirror_parity(ds::Program& program, const ds::ExpertRecord
                                     const fs::path& path) {
     constexpr std::int32_t kWidth = kRankedDrafts + 1;
     const auto batch              = static_cast<std::int32_t>(prompts.size());
-    Rows rows           = open_rows(program, prompts, batch, kWidth + 1, ds::LaneSampling{});
+    const bool mixed              = files.mixed_layers.has_value();
+    Rows rows =
+        open_rows(program, prompts, batch, kWidth + 1, ds::LaneSampling{.top_logprobs = mixed});
     const auto& plan    = program.experts().plan();
     const auto& helpers = *program.expert_helpers();
     const auto& hot     = helpers.hot();
@@ -674,11 +689,16 @@ nlohmann::json ranked_mirror_parity(ds::Program& program, const ds::ExpertRecord
     };
     const auto packets = [&] {
         std::size_t copies = 0;
-        auto hot_ids       = ranked_packets(hot, ds::ExpertTier::Helper, plan, files, 0, copies);
-        auto cold_ids = ranked_packets(cold, ds::ExpertTier::ColdHelper, plan, files, 1, copies);
-        return nlohmann::json{{"hot_ids", std::move(hot_ids)},
+        std::array<std::size_t, 2> mixed_packets{};
+        auto hot_ids =
+            ranked_packets(hot, ds::ExpertTier::Helper, plan, files, 0, copies, mixed_packets[0]);
+        auto cold_ids = ranked_packets(cold, ds::ExpertTier::ColdHelper, plan, files, 1, copies,
+                                       mixed_packets[1]);
+        nlohmann::json report{{"hot_ids", std::move(hot_ids)},
                               {"cold_ids", std::move(cold_ids)},
                               {"copy_routes", copies}};
+        if (mixed) { report["mixed_packets_by_bank"] = mixed_packets; }
+        return report;
     };
 
     std::vector<ds::SampledToken> next(prompts.size());
@@ -716,6 +736,41 @@ nlohmann::json ranked_mirror_parity(ds::Program& program, const ds::ExpertRecord
             round.tokens.subspan(row * kWidth, static_cast<std::size_t>(published[row])));
     }
     write_logits(batch * kWidth);
+    if (mixed) {
+        if (round.logprobs.size() != static_cast<std::size_t>(batch) * kWidth) {
+            throw std::runtime_error(
+                "mixed DSpark verify did not return its live log probabilities");
+        }
+        std::size_t checked = 0;
+        double max_error    = 0.0;
+        for (std::size_t row = 0; row < published.size(); ++row) {
+            for (std::size_t col = 0; col < static_cast<std::size_t>(published[row]); ++col) {
+                const auto index       = row * kWidth + col;
+                const auto values      = std::span(logits).subspan(index * ds::kVocab, ds::kVocab);
+                const double max_logit = std::ranges::max(values);
+                double sum             = 0.0;
+                for (const double value : values) { sum += std::exp(value - max_logit); }
+                const auto token = round.tokens[index];
+                if (token < 0 || token >= ds::kVocab) {
+                    throw std::runtime_error("invalid mixed DSpark token");
+                }
+                const double expected = values[token] - max_logit - std::log(sum);
+                const auto error      = std::abs(round.logprobs[index] - expected);
+                if (!std::isfinite(error) || error > 1e-4) {
+                    throw std::runtime_error(
+                        "mixed DSpark log probability differs from its live verify column");
+                }
+                ++checked;
+                max_error = std::max(max_error, error);
+            }
+        }
+        const auto counts = verify.at("mixed_packets_by_bank").get<std::array<std::size_t, 2>>();
+        if (counts[0] + counts[1] == 0 || checked == 0) {
+            throw std::runtime_error("DSpark verification did not exercise mixed helper dispatch");
+        }
+        verify["checked_logprobs"]      = checked;
+        verify["logprob_max_abs_error"] = max_error;
+    }
     program.resolve_speculation(published);
     close_rows(program, rows);
     file.close();

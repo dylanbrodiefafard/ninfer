@@ -1000,6 +1000,7 @@ void check_compact_mailbox(Totals& totals,
     std::mt19937_64 rng(1214);
     DeviceCall dev(kCapacity, schedule);
     const HipStream stream;
+    std::uint64_t next_sequence = 1;
     const bool mixed  = schedule == ops::IqExpertSchedule::Mixed;
     const auto widths = mixed ? std::vector{224, 320} : std::vector{193, 201, 257, 309, 320};
     for (const int width : widths) {
@@ -1047,10 +1048,8 @@ void check_compact_mailbox(Totals& totals,
             }
             const auto n        = static_cast<std::uint32_t>(call.tokens);
             const auto t        = static_cast<std::uint32_t>(extent);
-            const auto sequence = static_cast<std::uint64_t>(
-                8 * width + 4 * static_cast<int>(tokens == extent) +
-                2 * static_cast<int>(route == ExpertImportRoute::Mapped) + extent -
-                (kCapacity - 1));
+            const auto skip_sequence = next_sequence++;
+            const auto sequence = next_sequence++;
             host->control = {.sequence = sequence, .tokens = t, .first_tokens = 0};
             std::ranges::copy(call.codes, host->codes.begin());
             std::ranges::copy(call.scales, host->scales.begin());
@@ -1088,8 +1087,7 @@ void check_compact_mailbox(Totals& totals,
                     graph.emplace(stream);
                     enqueue();
                     graph->instantiate();
-                    const auto skip_sequence = sequence - 1;
-                    host->control.sequence   = skip_sequence;
+                    host->control.sequence = skip_sequence;
                     const auto skip =
                         expert_decode_word(skip_sequence, 0, ExpertDecodeStatus::Skip, t, 0);
                     __atomic_store_n(&host->request.word, skip, __ATOMIC_RELEASE);

@@ -48,6 +48,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -102,7 +103,10 @@ constexpr std::string_view kUsage =
   --expert-residency adaptive  move records while serving (default static)
   --half-life LOOKUPS, --hysteresis RATIO  the adaptive policy's (default the identity's)
   --exchange-test  scripted exchanges and their byte and logit checks only (adaptive)
-  --check-stocked-copies  audit joined decode packets of a static ranked-mirror pair.
+  --check-stocked-copies  audit full decode and verify packets of a static ranked-mirror pair.
+  --expert-map-in PATH    pin a decomp diagnostic run to this exact served row assignment.
+  --expert-map-out PATH   write the exact startup owner and stock map for matching a control.
+  --content-identity      include the selected continuation content identity in the report.
                        Replay every column that used a copy from fresh artifact records and
                        require identical BF16 partials and at least one Primary-to-helper route.
                        Requires --speed-rounds 0.
@@ -124,6 +128,8 @@ struct Options {
     fs::path tier;
     fs::path out;
     fs::path logit_output;
+    fs::path map_in, map_out;
+    bool content_identity = false;
     std::string expert_profile;
     bool check_stocked_copies        = false;
     std::int32_t lanes               = kBaselineLanes;
@@ -167,6 +173,12 @@ Options parse(int argc, char** argv) {
             if (o.logit_output.empty()) {
                 throw std::invalid_argument("--logit-output needs a nonempty path");
             }
+        } else if (a == "--expert-map-in") {
+            o.map_in = take();
+        } else if (a == "--expert-map-out") {
+            o.map_out = take();
+        } else if (a == "--content-identity") {
+            o.content_identity = true;
         } else if (a == "--check-stocked-copies") {
             o.check_stocked_copies = true;
         } else if (a == "--lanes") {
@@ -256,6 +268,12 @@ Options parse(int argc, char** argv) {
     if (o.mirror_dispatch != ds::MirrorDispatch::UseCopies &&
         ((!startup_mirrors && !o.flex_mirrors) || o.adaptive || o.live_flex_speed)) {
         throw std::invalid_argument("the P5 mirror dispatch controls need held, static copies");
+    }
+    if ((!o.map_in.empty() || !o.map_out.empty()) &&
+        (!use_pair || o.adaptive || o.flex_mirrors || o.expert_profile != "decomp" ||
+         (!o.map_out.empty() && (o.map_out == o.out || o.map_out == o.logit_output)))) {
+        throw std::invalid_argument("P5 expert maps require explicit decomp with static helpers "
+                                    "and a separate output file");
     }
     if (o.check_stocked_copies &&
         (o.pair_placement != ds::ExpertPairPlacementMode::RankedMirrors || o.adaptive ||
@@ -460,37 +478,29 @@ namespace ops = ninfer::ops;
 int check_stocked_copies(ds::Program& program, const Options& o, const std::vector<Stream>& streams,
                          const ninfer::artifact::Reader& reader, const ds::ExpertRecordFiles& files,
                          nlohmann::json& summary) {
-    std::vector<ds::Lane> lanes;
-    lanes.reserve(streams.size());
-    for (const auto& stream : streams) { lanes.push_back(open_and_prefill(program, stream, 0)); }
-    std::vector<std::int32_t> tokens(lanes.size());
-    std::vector<ds::SampledToken> next(lanes.size());
-    const auto layer_stride = lanes.size() * ds::kRoutes;
-    std::vector<std::int32_t> ids(layer_stride * ds::kLayers);
-    const auto& plan    = program.experts().plan();
-    const auto& helpers = *program.expert_helpers();
+    constexpr std::int32_t kVerifyWidth = 4;
+    const auto& plan                    = program.experts().plan();
+    const auto& helpers                 = *program.expert_helpers();
     const std::array banks{&helpers.hot(), &helpers.helper(eo::ExpertHelperRole::Cold)};
     constexpr std::array kBankOwners{ds::ExpertTier::Helper, ds::ExpertTier::ColdHelper};
-    const auto largest = std::ranges::max(files.layers, {}, [](const ds::ExpertLayerFiles& layer) {
-        return ops::iq_expert_record_bytes(layer.codecs);
-    });
-    const auto scratch_bytes =
-        static_cast<std::size_t>(ops::iq_expert_record_bytes(largest.codecs));
-    using Replay = ninfer::parity::StockedCopyReplay;
-    std::array<std::vector<Replay::RecordOffsets>, ds::kLayers> file_offsets;
-    for (std::size_t layer = 0; layer < file_offsets.size(); ++layer) {
-        for (const auto& record : files.layer_records(layer)) {
-            file_offsets[layer].push_back({record.gate_up.offset, record.down.offset});
-        }
+    const bool mixed = files.mixed_layers.has_value();
+    using Replay     = ninfer::parity::StockedCopyReplay;
+    std::array<std::vector<ds::ExpertRecordFile>, ds::kLayers> file_records;
+    for (std::size_t layer = 0; layer < file_records.size(); ++layer) {
+        file_records[layer] = files.layer_records(layer);
     }
     std::array<std::unique_ptr<Replay>, banks.size()> replay;
-    std::array<std::size_t, banks.size()> primary_routes{}, audited_columns{};
-    for (std::int32_t step = 0; step < o.steps; ++step) {
-        for (std::size_t i = 0; i < lanes.size(); ++i) {
-            tokens[i] = streams[i].inputs[static_cast<std::size_t>(step)];
-        }
-        program.decode(lanes, tokens, next);
-        program.copy_route_ids(o.lanes, ids);
+
+    struct Evidence {
+        std::array<std::size_t, ninfer::kMaxExpertHelpers> packets{}, mixed_packets{},
+            copy_routes{};
+        std::array<std::uint64_t, 3> read_bytes_by_side{};
+    };
+
+    const auto audit = [&](std::int32_t columns, Evidence& evidence) {
+        const auto layer_stride = static_cast<std::size_t>(columns) * ds::kRoutes;
+        std::vector<std::int32_t> ids(layer_stride * ds::kLayers);
+        program.copy_route_ids(columns, ids);
         for (std::uint32_t layer = 0; layer < ds::kLayers; ++layer) {
             const auto& layer_view = files.active[layer];
             const auto first       = static_cast<std::size_t>(layer_view.active_offset);
@@ -514,20 +524,37 @@ int check_stocked_copies(ds::Program& program, const Options& o, const std::vect
                     selected[expert] = kBankOwners[bank];
                 }
             }
+            // Charge distinct encoded reads, not job counts or one layer-default stride.
+            std::bitset<ops::kIqExpertsPerLayer> read;
+            for (const auto id : std::span(ids).subspan(layer * layer_stride, layer_stride)) {
+                if (id == ops::kInactiveExpertRoute) { continue; }
+                if (id < 0 || id >= width) {
+                    throw std::runtime_error("invalid router ID in audit");
+                }
+                const auto row = static_cast<std::size_t>(id);
+                if (read.test(row)) { continue; }
+                read.set(row);
+                const auto side = selected[row] == kBankOwners[0]   ? 1U
+                                  : selected[row] == kBankOwners[1] ? 2U
+                                                                    : 0U;
+                evidence.read_bytes_by_side[side] +=
+                    file_records[layer][row].gate_up.bytes + file_records[layer][row].down.bytes;
+            }
             // Reconstruct each compact ID plane from the full router output and the witnessed
             // assignment. The scan also rejects an expert present in both banks' packets.
             for (std::size_t bank = 0; bank < banks.size(); ++bank) {
                 const auto& packet  = packets[bank];
                 std::size_t compact = 0;
-                for (std::size_t col = 0; col < lanes.size(); ++col) {
+                bool copied         = false;
+                for (std::size_t col = 0; col < static_cast<std::size_t>(columns); ++col) {
                     const auto router = std::span(ids).subspan(
                         layer * layer_stride + col * ds::kRoutes, ds::kRoutes);
                     std::array<std::int32_t, ds::kRoutes> want;
                     want.fill(-1);
                     bool active = false;
-                    bool copied = false;
                     for (std::size_t route = 0; route < router.size(); ++route) {
                         const auto id = router[route];
+                        if (id == ops::kInactiveExpertRoute) { continue; }
                         if (id < 0 || id >= width) {
                             throw std::runtime_error("invalid expert ID in router output");
                         }
@@ -536,7 +563,8 @@ int check_stocked_copies(ds::Program& program, const Options& o, const std::vect
                         want[route] = id;
                         active      = true;
                         copied |= selected[expert] != durable[expert];
-                        primary_routes[bank] += durable[expert] == ds::ExpertTier::Device;
+                        evidence.copy_routes[bank] +=
+                            static_cast<std::size_t>(selected[expert] != durable[expert]);
                     }
                     if (!active) { continue; }
                     const auto offset = compact * ds::kRoutes;
@@ -544,33 +572,71 @@ int check_stocked_copies(ds::Program& program, const Options& o, const std::vect
                         !std::ranges::equal(want, packet.ids.subspan(offset, ds::kRoutes))) {
                         throw std::runtime_error("stocked-copy packet differs from router columns");
                     }
-                    if (copied) {
-                        if (!replay[bank]) {
-                            replay[bank] =
-                                std::make_unique<Replay>(banks[bank]->pci(), scratch_bytes);
-                        }
-                        if (!replay[bank]->matches(reader, files.layers[layer].codecs,
-                                                   file_offsets[layer], packet, compact)) {
-                            throw std::runtime_error(
-                                "stocked-copy BF16 partial mismatch: step " + std::to_string(step) +
-                                ", bank " + std::to_string(bank) + ", layer " +
-                                std::to_string(layer) + ", column " + std::to_string(col));
-                        }
-                        ++audited_columns[bank];
-                    }
                     ++compact;
                 }
-                if (compact * ds::kRoutes != packet.ids.size()) {
-                    throw std::runtime_error("stocked-copy packet has extra compact columns");
+                if (compact * ds::kRoutes != packet.ids.size() ||
+                    packet.extent != static_cast<std::uint32_t>(columns)) {
+                    throw std::runtime_error("stocked-copy packet geometry differs from the round");
+                }
+                if (copied) {
+                    if (!replay[bank]) {
+                        replay[bank] = std::make_unique<Replay>(
+                            *banks[bank], o.lanes * kVerifyWidth, plan.tiers.size(),
+                            mixed ? ops::IqExpertSchedule::Mixed
+                                  : ops::IqExpertSchedule::Homogeneous);
+                    }
+                    ++evidence.packets[bank];
+                    evidence.mixed_packets[bank] += static_cast<std::size_t>(
+                        replay[bank]->audit(reader, layer, first, file_records[layer], packet));
                 }
             }
         }
-    }
-    for (const auto lane : lanes) { program.close_lane(lane); }
-    const bool ok                  = primary_routes[0] + primary_routes[1] != 0;
-    summary["primary_copy_routes"] = primary_routes;
-    summary["exact_copy_columns"]  = audited_columns;
-    summary["ok"]                  = ok;
+    };
+    const auto run = [&](std::int32_t width) {
+        Evidence evidence;
+        std::vector<ds::Lane> lanes;
+        lanes.reserve(streams.size());
+        for (const auto& stream : streams) {
+            lanes.push_back(open_and_prefill(program, stream, 0));
+        }
+        std::vector<std::int32_t> tokens(lanes.size() * static_cast<std::size_t>(width));
+        std::vector<ds::SampledToken> next(lanes.size());
+        const std::vector<std::int32_t> accepted(lanes.size(), width);
+        for (std::int32_t step = 0; step + width <= o.steps; step += width) {
+            for (std::size_t lane = 0; lane < lanes.size(); ++lane) {
+                for (std::int32_t col = 0; col < width; ++col) {
+                    tokens[lane * width + col] =
+                        streams[lane]
+                            .inputs[static_cast<std::size_t>(step) + static_cast<std::size_t>(col)];
+                }
+            }
+            if (width == 1) {
+                program.decode(lanes, tokens, next);
+            } else {
+                program.verify(lanes, tokens, width);
+                program.commit_verify(accepted);
+            }
+            audit(o.lanes * width, evidence);
+        }
+        for (const auto lane : lanes) { program.close_lane(lane); }
+        return evidence;
+    };
+    const auto decode  = run(1);
+    const auto verify  = run(kVerifyWidth);
+    const auto qualify = [&](const char* phase, const Evidence& evidence) {
+        summary[phase] = {{"copy_routes_by_bank", evidence.copy_routes},
+                          {"exact_packets_by_bank", evidence.packets},
+                          {"mixed_copy_packets_by_bank", evidence.mixed_packets},
+                          {"distinct_read_bytes_by_side", evidence.read_bytes_by_side}};
+        if (mixed) {
+            return std::ranges::all_of(evidence.mixed_packets, [](auto n) { return n != 0; });
+        }
+        return std::ranges::any_of(evidence.packets, [](auto n) { return n != 0; });
+    };
+    const bool decode_ok = qualify("copy_decode", decode);
+    const bool verify_ok = qualify("copy_verify", verify);
+    const bool ok        = decode_ok && verify_ok;
+    summary["ok"]        = ok;
     std::ofstream file;
     file.exceptions(std::ios::badbit | std::ios::failbit);
     file.open(o.out);
@@ -914,6 +980,14 @@ void check_weight_prologue_edges(const ds::Program& program, std::int32_t column
               << " dense programmatic edges verified\n";
 }
 
+std::vector<std::int32_t> source_ids(const ds::ExpertRecordFiles& files) {
+    std::vector<std::int32_t> ids;
+    for (const auto& layer : files.active) {
+        for (const auto& record : layer.records) { ids.push_back(record.source_id); }
+    }
+    return ids;
+}
+
 int run(const Options& o) {
 #ifndef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (o.adaptive || o.check_stocked_copies) {
@@ -958,9 +1032,50 @@ int run(const Options& o) {
             options.expert_movement.epoch_exchanges = 0;
         }
     }
+    if (!o.map_in.empty()) {
+        std::ifstream input(o.map_in);
+        const auto map = nlohmann::json::parse(input);
+        if (map.at("source_ids").get<std::vector<std::int32_t>>() !=
+            source_ids(model.expert_records())) {
+            throw std::invalid_argument("P5 pinned map names another selected inventory");
+        }
+        auto& assignment = options.qualification_assignment.emplace();
+        for (const auto owner : map.at("owners").get<std::vector<int>>()) {
+            if (owner < 0 || owner > 2) {
+                throw std::invalid_argument("invalid P5 pinned expert side");
+            }
+            assignment.owners.push_back(static_cast<ds::PairExpertTier>(owner));
+        }
+        assignment.mirrors = map.at("mirrors").get<decltype(assignment.mirrors)>();
+    }
     ds::Program program(model, options, device);
+    if (!o.map_out.empty()) {
+        const auto& plan = program.experts().plan();
+        std::vector<int> owners;
+        owners.reserve(plan.tiers.size());
+        for (const auto tier : plan.tiers) {
+            if (tier == ds::ExpertTier::Host) {
+                throw std::logic_error("P5 decomp cannot have a host owner");
+            }
+            owners.push_back(tier == ds::ExpertTier::Device   ? 0
+                             : tier == ds::ExpertTier::Helper ? 1
+                                                              : 2);
+        }
+        const nlohmann::json map{{"source_ids", source_ids(model.expert_records())},
+                                 {"owners", owners},
+                                 {"mirrors", plan.mirrors}};
+        std::ofstream output;
+        output.exceptions(std::ios::badbit | std::ios::failbit);
+        output.open(o.map_out);
+        output << map.dump() << '\n';
+        output.close();
+    }
     nlohmann::json summary;
-    summary["expert_profile"]        = model.expert_records().profile;
+    summary["expert_profile"]  = model.expert_records().profile;
+    summary["mixed_inventory"] = model.expert_records().mixed_layers.has_value();
+    if (o.content_identity) {
+        summary["content_identity"] = model.continuation_content_identity(reader, options.dspark);
+    }
     const ds::Program::Memory memory = program.memory();
     summary["experts"]               = {{"device_bytes", memory.expert_device_bytes},
                                         {"helper_bytes", memory.expert_helper_bytes},
