@@ -126,7 +126,7 @@ flock /tmp/ninfer-gpu-queue.lock flock --exclusive /ssdpool2nvme/local_llm/.ninf
 nice -n 19 env PYTHONPATH=$PWD:$L:$L/gguf-py $P -m tools.convert.deepseek_v4_1_flash.source_copy \
   merge $D/source-side-canonical.json $D/source-side-copy.json "$copy"
 # After review GO:
-nice -n 19 out/tmp-vw/1-max-collect.sh --execute-reviewed --keep "$keep" --native-keep "$native" \
+out/tmp-vw/1-max-collect.sh --execute-reviewed --keep "$keep" --native-keep "$native" \
   --reuse-collection max-1214-protected-02 "$id"
 nice -n 19 out/tmp-vw/2-max-pack.sh --execute-reviewed --keep "$keep" \
   --payload-source-receipt "$copy" "$id"

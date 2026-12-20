@@ -527,18 +527,18 @@ class Supervisor:
                 self.measurement = watch.Watchdog()
 
             def read_sample(self, uuid, group, timeout):
-                with suppress(sp.TimeoutExpired):
-                    reason = self.measurement.sample(uuid, group, min(timeout, PROBE_TIMEOUT))
-                    return reason, self.measurement.peaks.copy()
-                return None
+                reason = self.measurement.sample(uuid, group, min(timeout, PROBE_TIMEOUT))
+                return reason, self.measurement.peaks.copy()
 
-            def sample(self, uuid, group, timeout):
-                check_ram(20 * GIB)
-                reading = self.probe.poll(self.read_sample, uuid, group, timeout)
+            def consume(self, reading):
                 if reading is None:
                     return None
                 reason, self.peaks = reading
                 return reason
+
+            def sample(self, uuid, group, timeout):
+                check_ram(20 * GIB)
+                return self.consume(self.probe.poll(self.read_sample, uuid, group, timeout))
 
         gate = CalibrationWatchdog()
         self.measurement = gate
@@ -567,9 +567,11 @@ class Supervisor:
 
         status, reason = 1, "watchdog failed"
         try:
-            status, reason = gate.monitor(
-                job, UUID, self.deadline, ProgressClock(), self.stall, started
-            )
+            result = gate.monitor(job, UUID, self.deadline, ProgressClock(), self.stall, started)
+            # The monitor checks exit and stall before sampling. Collect already available
+            # safety evidence for the receipt without waiting or starting another probe.
+            safety_failure = gate.consume(gate.probe.take())
+            status, reason = (1, safety_failure) if result[0] == 0 and safety_failure else result
         finally:
             try:
                 if job.poll() is None or watch.group_rss(job.pid):
@@ -577,7 +579,15 @@ class Supervisor:
             finally:
                 self.measurement = None
                 with (directory / "watchdog.json").open("x") as report:
-                    json.dump(dict(exit_status=status, reason=reason, **gate.peaks), report)
+                    json.dump(
+                        dict(
+                            exit_status=status,
+                            reason=reason,
+                            probe_timeouts=gate.probe.timeouts,
+                            **gate.peaks,
+                        ),
+                        report,
+                    )
         require(status == 0, f"measurement watchdog: {reason}")
         sealer = "collect_1214_code.py" if worker_name == "calibrate_1214_code.py" else worker_name
         self.run([MPY, REFERENCE / sealer, "--seal-only", "--out", args.out], fds)

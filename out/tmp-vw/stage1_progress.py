@@ -21,20 +21,42 @@ class Probe:
         self.next_sample = 0
         self.sample_deadline = 0
         self.pending = None
+        self.expired = False
+        self.timeouts = 0
+
+    def expire(self):
+        if not self.expired:
+            self.expired = True
+            self.timeouts += 1
+
+    def take(self):
+        """Consume a finished reading or account for an expired one without starting a probe."""
+        if self.pending is None:
+            return None
+        now = time.monotonic()
+        if not self.pending.done():
+            if now >= self.sample_deadline:
+                self.expire()
+            return None
+        pending, self.pending = self.pending, None
+        try:
+            finished, value = pending.result()
+        except sp.TimeoutExpired:
+            self.expire()
+            return None
+        if finished > self.sample_deadline:
+            self.expire()
+        if not self.expired and now <= self.sample_deadline + self.interval:
+            return value
+        return None
 
     def poll(self, sample, *args):
+        result = self.take()
         now = time.monotonic()
-        result = None
-        if self.pending is not None:
-            if not self.pending.done():
-                return None
-            finished, value = self.pending.result()
-            if finished <= self.sample_deadline and now <= self.sample_deadline + self.interval:
-                result = value
-            self.pending = None
-        if now >= self.next_sample:
+        if self.pending is None and now >= self.next_sample:
             self.next_sample = now + self.interval
             self.sample_deadline = now + PROBE_TIMEOUT
+            self.expired = False
             pending = Future()
             self.pending = pending
 

@@ -30,7 +30,7 @@ from max_inputs import (
     recheck_artifact,
     require_artifact,
 )
-from stage1_priority import gpu_command, is_gpu_priority
+from stage1_priority import gpu_command
 
 DEFAULT_BUILD = Path("/build/deepseek-1214-maxprofile")
 PROD = "/input/prod.ninfer"
@@ -69,7 +69,6 @@ def serve(command, tag, *, debugger_pid=None, env=None):
         try:
             ready(job, tag)
             gpu.verify_helper_roles(path)
-            gpu.need(is_gpu_priority(job.pid), "live server has the wrong scheduler priority")
             yield path
             gpu.need(job.poll() is None, f"server exited during {tag}: {job.returncode}")
         finally:
@@ -667,7 +666,6 @@ def leak_server(profile, engram, tag, request_log):
             ready(job, tag)
             log = startup.result(timeout=5)
             gpu.verify_helper_startup(log.splitlines())
-            gpu.need(is_gpu_priority(job.pid), "server has the wrong scheduler priority")
             gpu.note()
             yield log
         finally:

@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from itertools import pairwise
 from pathlib import Path
 
-from stage1_priority import GPU_PRIORITIES, gpu_command, is_gpu_priority
+from stage1_priority import gpu_command
 
 BUILD = Path("/build/deepseek-1214-varwidth")
 INCUMBENT = Path("/build/deepseek-1214-prod")
@@ -132,8 +132,7 @@ def dry_run(step):
             need(all(flag in help_text for flag in flags), f"unexpected help from {path}")
         sp.run(["compute-sanitizer", "--version"], check=True, timeout=10)
     else:
-        priority = sp.check_output(gpu_command(["nice"]), text=True, timeout=10)
-        need(int(priority) in GPU_PRIORITIES, "cannot set GPU worker priority")
+        sp.run(gpu_command(["nice"]), check=True, timeout=10)
         command = server_command("code", "/input/engram")
         help_text = sp.check_output([command[0], "--help"], text=True, timeout=10)
         flags = set(re.findall(r"--[\w-]+", help_text))
@@ -330,10 +329,6 @@ def serve(profile, engram, tag):
                 except (OSError, http.client.HTTPException):
                     pass
                 time.sleep(1)
-            need(
-                is_gpu_priority(server.pid),
-                "server has the wrong scheduler priority",
-            )
             verify_helper_roles(log_path)
             with log_path.open() as startup:
                 digests = [

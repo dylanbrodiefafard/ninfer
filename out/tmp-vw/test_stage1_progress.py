@@ -6,6 +6,7 @@ import sys
 import time
 from textwrap import dedent
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 import stage1
@@ -111,26 +112,32 @@ def test_timed_out_gpu_probe_is_not_evidence(monkeypatch):
     assert not stage1_progress.amd_active(stage1.PCIS)
 
 
-def test_nice_minus_five_denied_falls_back_to_zero(monkeypatch, capsys):
+@pytest.mark.parametrize(("allowed", "attempts"), [(-2, [-5, -2]), (-1, [-5, -2, -1])])
+def test_nice_falls_back_from_soft_rlimit(monkeypatch, capsys, allowed, attempts):
     calls = []
 
     def set_priority(which, who, value):
         calls.append((which, who, value))
-        if value == -5:
+        if value < allowed:
             raise PermissionError
 
     monkeypatch.setattr(os, "setpriority", set_priority)
+    monkeypatch.setattr(os, "getpriority", lambda *_: 19)
+    monkeypatch.setattr(stage1_priority.resource, "getrlimit", lambda _: (22, 25))
     stage1_priority.set_gpu_nice()
-    assert calls == [(os.PRIO_PROCESS, 0, -5), (os.PRIO_PROCESS, 0, 0)]
-    assert "using nice 0" in capsys.readouterr().err
+    assert calls == [(os.PRIO_PROCESS, 0, value) for value in attempts]
+    assert f"using nice {allowed}" in capsys.readouterr().err
 
 
-def test_no_nice_allowance_still_executes_worker():
+def test_inherited_nice_19_without_allowance_still_executes_worker():
     result = subprocess.run(
         [
             "chrt",
             "--idle",
             "0",
+            "nice",
+            "-n",
+            "19",
             "prlimit",
             "--nice=0:0",
             *stage1_priority.gpu_command(
@@ -141,29 +148,83 @@ def test_no_nice_allowance_still_executes_worker():
         capture_output=True,
         text=True,
     )
-    assert result.stdout.strip() == "0"
-    assert "using nice 0" in result.stderr
+    assert result.stdout.strip() == "19"
+    assert "Warning: GPU nice -5 refused; using inherited nice 19" in result.stderr
 
 
-def test_positive_inherited_nice_without_allowance_fails_before_exec():
-    result = subprocess.run(
-        [
-            "nice",
-            "-n",
-            "5",
-            "prlimit",
-            "--nice=0:0",
-            *stage1_priority.gpu_command([sys.executable, "-c", "print('ran worker')"]),
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
+@pytest.mark.parametrize("completes", [True, False])
+def test_calibration_four_safety_timeouts(supervisor, tmp_path, monkeypatch, completes):
+    from tools.reference.deepseek_v4_1_flash import measure_watchdog as watch
+
+    sampled = tmp_path / "sampled"
+    pid = tmp_path / "pid"
+    output = tmp_path / "worker-output"
+    worker = dedent("""\
+        import os, sys, time
+        from pathlib import Path
+        if '--print-peak-ram-bytes' in sys.argv:
+            print(0)
+            sys.exit(0)
+        sampled, pid, output = map(Path, sys.argv[1:4])
+        pid.write_text(str(os.getpid()))
+        while not sampled.exists() or sys.argv[4] == 'stall':
+            time.sleep(0.01)
+        output.write_text('complete')
+        """)
+    args = SimpleNamespace(out=tmp_path)
+    command = [sys.executable, "-c", worker, sampled, pid, output, "exit" if completes else "stall"]
+    monkeypatch.setitem(
+        sys.modules,
+        "collect_1214_code",
+        SimpleNamespace(prepare=lambda *_a, **_kw: (tmp_path, command)),
     )
-    assert result.returncode == 1
-    assert not result.stdout
-    assert "inherited nice 5" in result.stderr
-    assert "launch at nice 0" in result.stderr
-    assert "using nice 0" not in result.stderr
+    monkeypatch.setattr(stage1_priority, "gpu_command", lambda command: command)
+    monkeypatch.setattr(stage1, "check_idle", lambda *_a, **_kw: None)
+    monkeypatch.setattr(stage1_progress, "processes", lambda *_: ())
+    monkeypatch.setattr(stage1_progress.Progress, "gpu_active", lambda _: False)
+    monkeypatch.setattr(watch, "POLL_SECONDS", 0.05)
+    supervisor.stall = 1
+    attempts = 0
+    release = Event()
+
+    def timed_out(_uuid, timeout):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 4:
+            sampled.touch()
+        elif attempts > 4:
+            # Keep any follow-up probe pending while the watchdog checks exit or stall.
+            release.wait(3)
+        raise subprocess.TimeoutExpired("nvidia-smi", timeout)
+
+    monkeypatch.setattr(watch, "gpu_sample", timed_out)
+    receipt = tmp_path / "watchdog.json"
+    run = supervisor.run
+    seals = []
+
+    def run_or_seal(command, fds, **kwargs):
+        if "--seal-only" not in command:
+            return run(command, fds, **kwargs)
+        assert output.read_text() == "complete"
+        seals.append(json.loads(receipt.read_text()))
+
+    monkeypatch.setattr(supervisor, "run", run_or_seal)
+    try:
+        if completes:
+            supervisor.calibration(args, [])
+            assert seals == [dict(exit_status=0, reason="workload exited", probe_timeouts=4)]
+        else:
+            with pytest.raises(RuntimeError, match="workload stalled: no progress"):
+                supervisor.calibration(args, [])
+            assert not seals
+            report = json.loads(receipt.read_text())
+            assert report == dict(
+                exit_status=124, reason="workload stalled: no progress for 1s", probe_timeouts=4
+            )
+            with pytest.raises(ProcessLookupError):
+                os.kill(int(pid.read_text()), 0)
+    finally:
+        release.set()
 
 
 @pytest.mark.parametrize("job", [["routed", 6], ["engram", 1, 0, 4096]])

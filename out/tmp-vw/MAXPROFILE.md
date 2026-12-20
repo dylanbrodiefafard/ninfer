@@ -194,7 +194,7 @@ This selects the 4b receipt independently of 4a's own `--attempt`.
 | 3. Production admission and speed sentinel, then numerics | Start **decomp first** at 16 lanes, max context 262,144, 2,970,000 requested KV tokens (46,407 pages), 6 GiB KV RAM with 16 system prompts, 4 GiB Engram RAM, replay, adaptive DSpark, and both static helpers. Require Engine health, resolved roles, actual per-card usable/native/IQ/mirror/spare bytes and 224/320 buckets, with no tail or KV shrink. Run paired C1 short/C8 long waves in decomp/cal1/cal1/decomp order with warmups. `sentinel.jsonl` reports decomp/cal1 decode-window and whole-request throughput and p95 SSE gap. Reject a crash, failed admission or invalid comparison; the only speed threshold is both pairs below 0.5× on the same throughput metric in either cell. The emission-window rate is a streaming estimate, not GPU kernel timing. Both profiles must pass sampled code, tool schema/framing and repeated-result polling smoke outside the timed waves. CUDA oracles/sanitizers, both HIP dense/sparse 47/48 mailbox checks, profile retention and DSpark logprobs, cal1 production identity, and separate P5 stocked-copy/graph checks are blocking. The PASS receipt seals the tested superset SHA-256, server ELF SHA-256 and Docker image ID. | 15–30 min sentinel plus 1.5–2.5 h numerics. |
 | 4b. Single-host incident screen | Four fresh visits in decomp/cal1/cal1/decomp order; 100 paired incident seeds and nine paired S37 loop trials. Require decomp ≤1 incident failure, cal1 ≥3, and decomp tool finishes no more than 5 percentage points lower. S37 is diagnostic and not part of the automated verdict. Neither panel supports an inferential release claim. | About 26–33 min for each of the first two visits and 21–28 min for each of the last two; allow extra time for tails. |
 | 4a. Reference quality | Require the packed BOS gate below, the protected same-input damage screen and paired Work/Decomp KL with lower family CI95 bounds beating cal1. | Book separately from the optional served comparison. |
-| 4a. Optional served speed (`--speed-only`) | Report per-visit placements and budgets and whether **every pair** meets ≥0.97 throughput and ≤1.03 p95 SSE gap for C1/8/12/16 short and C8 long. The speed band is not release-blocking. Run GPU workers at nice −5 with normal I/O priority (warn and use nice 0 if refused). | Defer until after 4b; do not delay the incident screen to reach the speed band. |
+| 4a. Optional served speed (`--speed-only`) | Report per-visit placements and budgets and whether **every pair** meets ≥0.97 throughput and ≤1.03 p95 SSE gap for C1/8/12/16 short and C8 long. The speed band is not release-blocking. Use the GPU worker's best-effort CPU and I/O priority. | Defer until after 4b; do not delay the incident screen to reach the speed band. |
 
 Use the step 3 `--attribute-speed` flag only when a quick attribution is worth two additional
 server starts. After sealing step 3 PASS, it runs one separate C1 short wave per arm with the
@@ -286,9 +286,11 @@ idle timeout. The 20 min stall window resets on heartbeat, stage-log or temporar
 child-tree CPU time or disk I/O, or GPU activity. Silent Engine startup reads count as progress;
 these signals never extend the visit or attempt deadlines. NVIDIA and AMD progress probes run
 outside the deadline loop with two-second subprocess timeouts; a missing or timed-out sample is
-not evidence of progress. Gate orchestration uses `SCHED_IDLE`, while GPU workers use nice −5
-with normal I/O priority and a logged nice-0 fallback. Launch at nice 0, without an outer
-positive-nice wrapper: if neither −5 nor 0 is permitted, the worker exits before execution.
+not evidence of progress. Gate orchestration uses `SCHED_IDLE`. GPU workers attempt nice −5,
+`SCHED_OTHER`, and normal I/O priority. If nice −5 is denied, the wrapper tries the best nice
+allowed by the soft `RLIMIT_NICE` and falls back toward the inherited value. Priority refusals
+are logged, not fatal. Calibration reports timed-out safety probes in `watchdog.json`; they do
+not extend the stall window or substitute for a successful worker exit and output validation.
 
 The input binding records the selected step 3 receipt's campaign-relative path and SHA-256;
 `--previous-attempt` selects that step 3 attempt. Resuming with a different attempt is not allowed.
