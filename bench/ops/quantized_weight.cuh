@@ -285,4 +285,69 @@ inline PackedQuantizedWeight make_fp8_weight(std::int32_t n, std::int32_t k) {
     return result;
 }
 
+// Group-scaled FP8_E4M3FN_G32_UE8M0 (MXFP8): one E4M3FN code byte per element (0x38 = 1.0) and one
+// UE8M0 byte per row and 32 columns (0x77 = 2^-8) in a 256-byte-aligned plane after the codes.
+inline PackedQuantizedWeight make_mxfp8_weight(std::int32_t n, std::int32_t k) {
+    if (n <= 0 || k <= 0 || (k % 32) != 0) {
+        throw std::invalid_argument("invalid benchmark MXFP8 weight shape");
+    }
+    const std::uint64_t code_bytes =
+        detail::checked_mul(static_cast<std::uint64_t>(n), static_cast<std::uint64_t>(k),
+                            "benchmark MXFP8 code plane overflow");
+    const std::uint64_t scale_offset = detail::align_up(code_bytes, 256);
+    const std::uint64_t scale_bytes  = code_bytes / 32;
+    const std::uint64_t payload_bytes =
+        detail::checked_add(scale_offset, scale_bytes, "benchmark MXFP8 payload size overflow");
+    if (payload_bytes > std::numeric_limits<std::size_t>::max()) {
+        throw std::overflow_error("benchmark MXFP8 payload does not fit size_t");
+    }
+
+    PackedQuantizedWeight result{
+        DeviceBuffer(static_cast<std::size_t>(payload_bytes)),
+        {},
+        code_bytes,
+        0,
+        0,
+        scale_offset,
+        scale_bytes,
+    };
+    CUDA_CHECK(cudaMemset(result.storage.p, 0, result.storage.bytes));
+    CUDA_CHECK(cudaMemset(result.storage.p, 0x38, code_bytes));
+    CUDA_CHECK(
+        cudaMemset(static_cast<std::uint8_t*>(result.storage.p) + scale_offset, 0x77, scale_bytes));
+
+    const auto groups      = static_cast<std::int64_t>(k / 32);
+    Weight& weight         = result.weight;
+    weight.payload         = result.storage.p;
+    weight.payload_bytes   = payload_bytes;
+    weight.qtype           = QType::FP8_E4M3FN_G32_UE8M0;
+    weight.layout          = QuantLayout::RowGroupScale;
+    weight.scale_dtype     = DType::U8;
+    weight.group_size      = 32;
+    weight.group           = 32;
+    weight.ndim            = 2;
+    weight.qdata           = result.storage.p;
+    weight.qhigh           = nullptr;
+    weight.scales          = static_cast<std::uint8_t*>(result.storage.p) + scale_offset;
+    weight.n               = n;
+    weight.k               = k;
+    weight.shape[0]        = n;
+    weight.shape[1]        = k;
+    weight.padded_shape[0] = n;
+    weight.padded_shape[1] = k;
+    for (int dimension = 2; dimension < 4; ++dimension) {
+        weight.shape[dimension]        = 1;
+        weight.padded_shape[dimension] = 1;
+    }
+    weight.scale_ne[0] = k / 32;
+    weight.scale_ne[1] = n;
+    weight.scale_ne[2] = 1;
+    weight.scale_ne[3] = 1;
+    weight.scale_nb[0] = 1;
+    weight.scale_nb[1] = groups;
+    weight.scale_nb[2] = static_cast<std::int64_t>(scale_bytes);
+    weight.scale_nb[3] = static_cast<std::int64_t>(scale_bytes);
+    return result;
+}
+
 } // namespace ninfer::bench

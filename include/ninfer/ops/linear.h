@@ -66,9 +66,9 @@ enum class LinearPolicy : std::uint8_t {
  * The MXFP8 (FP8_E4M3FN_G32_UE8M0) problems are the Mistral 5 Nano projections [768,3072],
  * [3072,768], [4096,3072], [3072,4096], [12288,3072], [3072,12288], [3072,1536], [3072,6144],
  * [16896,3072], [1632,3072] and [512,3072],
- * each at every positive T under every policy, all with BF16 activation compute. Their represented
- * values are signed E4M3FN codes times 2^(b-127) for the UE8M0 byte b of the code's row and
- * 32-column group, which the stored weight keeps in [10,246].
+ * each at every positive T under every policy. Their represented values are signed E4M3FN codes
+ * times 2^(b-127) for the UE8M0 byte b of the code's row and 32-column group, which the stored
+ * weight keeps in [10,246].
  * Each format owns a finite registry of exact physical weight problems and selects its kernel
  * internally; a valid encoding and alignment do not imply arbitrary N/K support. The NVFP4
  * problems serve the 27B and Flash-Next DFlash2 drafters, MTP, and the Qwen3.8-Flash-Next
@@ -119,12 +119,14 @@ enum class LinearPolicy : std::uint8_t {
  * per16 E4M3 scales remain unchanged: exact code expansion and separately scaled K16 partials
  * introduce no additional weight quantization. The canonical oracle retains original BF16 inputs;
  * independent codec attribution supplements its check. Every FP8 problem accepts every policy and
- * always uses A16. FP8 packed sequences retain independent per-sequence routes, except the
- * Flash-Next and Qwen4 proposal heads `[248320,2560]` and `[248320,2048]` (see
- * `linear_packed_sequences`).
- * Callers that pack B independent sequences as `T = sequence_width * B` must use
- * `linear_packed_sequences`, which preserves the C=1 route by default and owns explicitly
- * qualified aggregate exceptions.
+ * always uses A16. Every MXFP8 problem accepts every policy; AllowA8 selects A8 from T=192 on every
+ * MXFP8 problem except [1632,3072], quantizing each 32-column group of an activation column to
+ * MXFP8 (scale 2^ceil(log2(amax/448)) as a UE8M0 byte, E4M3 codes rounded to nearest even and
+ * saturated), and A16 otherwise; the weight is used exactly. FP8 packed sequences retain
+ * independent per-sequence routes, except the Flash-Next and Qwen4 proposal heads `[248320,2560]`
+ * and `[248320,2048]` (see `linear_packed_sequences`). Callers that pack B independent sequences as
+ * `T = sequence_width * B` must use `linear_packed_sequences`, which preserves the C=1 route by
+ * default and owns explicitly qualified aggregate exceptions.
  *
  * @par Workspace
  * `workspace` is caller-owned call-scoped transient storage sized by

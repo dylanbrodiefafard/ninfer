@@ -163,7 +163,7 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
         detail::fp8_dispatch(x, w, out, policy, stream);
         return;
     case QType::FP8_E4M3FN_G32_UE8M0:
-        detail::mxfp8_dispatch(x, w, out, policy, stream);
+        detail::mxfp8_dispatch(x, w, out, policy, workspace, stream);
         return;
     case QType::BF16_CTRL:
     case QType::FP32_CTRL:

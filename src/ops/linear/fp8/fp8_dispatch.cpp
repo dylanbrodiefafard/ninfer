@@ -3,6 +3,7 @@
 #include "ops/linear/fp8/fp8_config.h"
 #include "ops/linear/fp8/fp8_format.h"
 #include "ops/linear/fp8/fp8_launch.h"
+#include "ops/linear/fp8/mxfp8_a8_plan.h"
 #include "ops/linear/fp8/mxfp8_config.h"
 
 #include <cstdint>
@@ -57,6 +58,14 @@ void launch_vocabulary(const Tensor& x, const Weight& weight, Tensor& out, cudaS
     // Every width below the GEMM crossover is one SmallT MMA launch.
     static_assert(kFp8VocabularyLastA16SmallTMmaT >= kFp8VocabularyFirstA16GemmT - 1);
     launch_fp8_vocabulary_a16_small_t(x, weight, out, stream);
+}
+
+// AllowA8 takes the A8 route at T >= kMxfp8A8MinTokens on every problem that has one; the other
+// policies and widths keep A16.
+bool mxfp8_takes_a8(std::int32_t output_rows, std::int32_t input_rows, LinearPolicy policy,
+                    std::int32_t tokens) noexcept {
+    return policy == LinearPolicy::AllowA8 && tokens >= kMxfp8A8MinTokens &&
+           mxfp8_a8_problem(output_rows, input_rows);
 }
 
 } // namespace
@@ -114,17 +123,28 @@ std::size_t mxfp8_linear_workspace_capacity_bytes(std::int32_t output_rows, std:
     if (!is_mxfp8_linear_problem(output_rows, input_rows)) {
         throw std::invalid_argument("mxfp8 linear: unsupported shape");
     }
-    return 0;
+    return mxfp8_takes_a8(output_rows, input_rows, policy, max_tokens)
+               ? mxfp8_a8_workspace_capacity_bytes(max_tokens, input_rows)
+               : 0;
 }
 
 void mxfp8_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPolicy policy,
-                    cudaStream_t stream) {
+                    WorkspaceArena* workspace, cudaStream_t stream) {
     validate_mxfp8_weight(weight, "mxfp8 linear");
     validate_fp8_policy(policy);
     if (x.ne[1] <= 0 || !is_mxfp8_linear_problem(weight.n, weight.k)) {
         throw std::invalid_argument("mxfp8 linear: unsupported shape");
     }
-    launch_mxfp8_linear(x, weight, out, stream);
+    if (!mxfp8_takes_a8(weight.n, weight.k, policy, x.ne[1])) {
+        launch_mxfp8_linear(x, weight, out, stream);
+        return;
+    }
+    if (workspace == nullptr) {
+        throw std::invalid_argument("mxfp8 A8 linear requires caller workspace");
+    }
+    const auto scope = workspace->scope();
+    launch_mxfp8_a8_linear(x, weight, out,
+                           allocate_mxfp8_a8_workspace(*workspace, x.ne[1], weight.k), stream);
 }
 
 } // namespace ninfer::ops::detail

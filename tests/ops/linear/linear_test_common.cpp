@@ -3,6 +3,7 @@
 #include "core/arena.h"
 #include "core/decode_graph.h"
 #include "core/device.h"
+#include "ops/moe_a8_activation_reference.h"
 #include "ops/op_tester.h"
 
 #include <cuda_runtime.h>
@@ -33,6 +34,10 @@ constexpr std::size_t kOutputScanWords    = 1U << 20;
 constexpr int kOracleTBlock               = 8;
 constexpr double kBf16UnitRoundoff        = 1.0 / 256.0;
 constexpr double kA4QuantizationAllowance = 0.16;
+// The A8 allowance of the repository's other A8 projection tests (linear_add): relative L2 0.04 and
+// gross 0.06 cover E4M3 activation rounding (three mantissa bits) at these reduction lengths.
+constexpr double kA8QuantizationAllowance = 0.04;
+constexpr double kA8GrossAllowance        = 0.06;
 
 // The criterion belongs to the activation compute path, not to a private kernel, schedule, or
 // launcher selected inside that path. The relative-L2 allowance is one BF16 unit roundoff; the
@@ -40,7 +45,10 @@ constexpr double kA4QuantizationAllowance = 0.16;
 constexpr ReductionCriterion tolerance_for(ActivationCompute activation_compute) {
     switch (activation_compute) {
     case ActivationCompute::A16:
+    case ActivationCompute::Mxfp8A8Codec:
         return {kBf16UnitRoundoff, kBf16UnitRoundoff, 2.0 * kBf16UnitRoundoff};
+    case ActivationCompute::A8:
+        return {kA8QuantizationAllowance, kBf16UnitRoundoff, kA8GrossAllowance};
     case ActivationCompute::A4:
         return {kA4QuantizationAllowance, kBf16UnitRoundoff, kA4QuantizationAllowance};
     }
@@ -121,16 +129,44 @@ std::vector<std::uint16_t> make_activation(std::int32_t k, std::int32_t t, std::
                 coordinate *= 0x846ca68bU;
                 coordinate ^= coordinate >> 16;
             }
-            const int raw     = static_cast<int>(coordinate & 0xffU);
-            const float value = static_cast<float>(raw - 128) * (1.0F / 256.0F);
+            const int raw = static_cast<int>(coordinate & 0xffU);
+            float value   = static_cast<float>(raw - 128) * (1.0F / 256.0F);
+            if (activation_compute == ActivationCompute::A8 ||
+                activation_compute == ActivationCompute::Mxfp8A8Codec) {
+                // An exact power-of-two magnitude 2^-3 .. 2^3 per token and 32-column group.
+                const std::uint32_t group_hash =
+                    (static_cast<std::uint32_t>(token) * 0x9e3779b1U) ^
+                    (static_cast<std::uint32_t>(column / 32) * 0x85ebca77U) ^ (seed * 0xc2b2ae3dU);
+                value = std::ldexp(value, static_cast<int>((group_hash >> 16) % 7U) - 3);
+            }
             result[static_cast<std::size_t>(token) * k + column] = test::f32_to_bf16(value);
         }
     }
     return result;
 }
 
+// The exact MXFP8 activation codec of one 32-value group in place: the scale exponent is the
+// smallest e in [-127, 127] with amax <= 448 * 2^e (0 for an all-zero group), found with exact
+// double comparisons, and each value becomes the E4M3FN value nearest x / 2^e (ties to even,
+// saturating) times 2^e. x / 2^e is exact in FP32 for every BF16 x at these exponents.
+void apply_mxfp8_codec(std::span<float> group) {
+    double amax = 0.0;
+    for (const float value : group) { amax = std::max(amax, std::abs(static_cast<double>(value))); }
+    int exponent = 0;
+    if (amax != 0.0) {
+        exponent = -127;
+        while (amax > std::ldexp(448.0, exponent)) { ++exponent; }
+    }
+    for (float& value : group) {
+        const float scaled = static_cast<float>(std::ldexp(static_cast<double>(value), -exponent));
+        value              = static_cast<float>(
+            std::ldexp(moe_a8::e4m3fn_value(moe_a8::e4m3fn_round(scaled)), exponent));
+    }
+}
+
 std::vector<float> materialize_activation(const std::vector<std::uint16_t>& bits, std::int32_t k,
-                                          std::span<const std::int32_t> columns) {
+                                          std::span<const std::int32_t> columns,
+                                          ActivationCompute activation_compute) {
     std::vector<float> result(
         checked_elements(k, static_cast<std::int32_t>(columns.size()), "oracle activation"));
     for (std::size_t oracle_column = 0; oracle_column < columns.size(); ++oracle_column) {
@@ -139,6 +175,14 @@ std::vector<float> materialize_activation(const std::vector<std::uint16_t>& bits
         float* destination = result.data() + oracle_column * static_cast<std::size_t>(k);
         for (std::int32_t column = 0; column < k; ++column) {
             destination[column] = test::bf16_to_f32(source[column]);
+        }
+        if (activation_compute == ActivationCompute::Mxfp8A8Codec) {
+            if ((k % 32) != 0) {
+                throw std::invalid_argument("linear test: MXFP8 codec needs K % 32 == 0");
+            }
+            for (std::int32_t group = 0; group < k; group += 32) {
+                apply_mxfp8_codec(std::span<float>(destination + group, 32));
+            }
         }
     }
     return result;
@@ -331,7 +375,7 @@ int run_shape(std::string_view label, ActivationCompute activation_compute,
     if (shape.comparison == Comparison::Full) {
         const std::vector<std::int32_t> columns = all_indices(maximum->t);
         const std::vector<float> activation =
-            materialize_activation(activation_bits, shape.k, columns);
+            materialize_activation(activation_bits, shape.k, columns, activation_compute);
         full_reference.resize(checked_elements(shape.n, maximum->t, "full reference"));
         cpu_linear_gemm_fp64(oracle_weight.data(), activation.data(), full_reference.data(),
                              shape.n, shape.k, maximum->t);
@@ -406,8 +450,8 @@ int run_shape(std::string_view label, ActivationCompute activation_compute,
                     failures +=
                         compare_output(case_label, actual.selected, reference, activation_compute);
                 } else {
-                    std::vector<float> activation =
-                        materialize_activation(activation_bits, shape.k, columns);
+                    std::vector<float> activation = materialize_activation(
+                        activation_bits, shape.k, columns, activation_compute);
                     if (replay == 1)
                         for (float& value : activation) value = -value;
                     std::vector<double> reference(checked_elements(

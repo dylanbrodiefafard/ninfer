@@ -10,8 +10,16 @@
 
 namespace ninfer::test::linear {
 
+// The activation-compute path a run checks. A16, A8 and A4 compare against the canonical FP64
+// oracle over the BF16 activation with the path's criterion. Mxfp8A8Codec is supplementary codec
+// attribution for the MXFP8 A8 route: its oracle first applies the exact per-32 MXFP8 activation
+// codec (power-of-two scale 2^ceil(log2(amax / 448)), E4M3 round to nearest even) and the output
+// must then meet the A16 criterion. The A8 paths draw activations whose 32-column groups carry
+// unrelated power-of-two magnitudes, so a scale applied to the wrong group or token is visible.
 enum class ActivationCompute : std::uint8_t {
     A16,
+    A8,
+    Mxfp8A8Codec,
     A4,
 };
 

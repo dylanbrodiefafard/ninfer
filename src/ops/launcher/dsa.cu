@@ -1,6 +1,7 @@
 #include "ops/launcher/dsa.h"
 
 #include "core/device.h"
+#include "ops/common/ue8m0.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/kernel/sparse_selected_attention.cuh"
 #include "ops/kernel/sparse_topk.cuh"
@@ -27,50 +28,19 @@ constexpr int kIndexHeads    = kDsaIndexHeads;
 constexpr int kInputDim      = kDsaIndexInputDim;
 constexpr int kTopK          = kDsaTopK;
 constexpr int kPageTokens    = kDsaPageTokens;
-constexpr float kE4m3Max     = 448.0F;
-constexpr int kUe8m0Bias     = 127;
 constexpr float kNormEpsilon = 1.0e-6F;
 // 1/sqrt(128) * 1/sqrt(4) = 2^-4.5, the indexer's weights_scale, rounded to FP32.
 constexpr float kIndexScale = 0.0441941738241592203F;
 static_assert(kIndexDim == 4 * kWarpSize && kKvGroup == 4 * kWarpSize);
 static_assert(kHeadDim == sparse_attention::kHeadDim);
 
-// --- FP8 rule (ninfer/ops/dsa.h) ----------------------------------------------------------------
-
-// The group's power-of-two exponent: ceil(log2(amax / 448)) from the exact frexp of the FP32
-// quotient, 0 for an all-zero group, clamped below at -127 so 2^e is a UE8M0 scale.
-__device__ __forceinline__ int group_exponent(float amax) {
-    if (amax == 0.0F) { return 0; }
-    int exponent         = 0;
-    const float mantissa = frexpf(amax / kE4m3Max, &exponent); // in [0.5, 1)
-    if (mantissa == 0.5F) { --exponent; }
-    return max(exponent, -kUe8m0Bias);
-}
-
-// Four values' E4M3 codes at exponent e, packed in ascending byte order. ldexpf rounds x / 2^e
-// correctly, as the model's FP32 division does; the quotient is inexact only when it is
-// FP32-subnormal, far below the smallest E4M3 code.
-__device__ __forceinline__ std::uint32_t encode_e4m3x4(const float (&x)[4], int exponent) {
-    std::uint32_t codes = 0;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const __nv_fp8_storage_t code =
-            __nv_cvt_float_to_fp8(ldexpf(x[i], -exponent), __NV_SATFINITE, __NV_E4M3);
-        codes |= static_cast<std::uint32_t>(code) << (8 * i);
-    }
-    return codes;
-}
+// --- FP8 rule (ninfer/ops/dsa.h; the group exponent and encoder are in ops/common/ue8m0.cuh) -----
 
 // The exact value of an E4M3FN code.
 __device__ __forceinline__ float decode_e4m3(std::uint32_t code) {
     const __half_raw raw =
         __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(code & 0xFFU), __NV_E4M3);
     return __half2float(__half(raw));
-}
-
-// 2^(byte - 127), exact (a normal or subnormal FP32 power of two).
-__device__ __forceinline__ float ue8m0_scale(std::uint32_t byte) {
-    return ldexpf(1.0F, static_cast<int>(byte & 0xFFU) - kUe8m0Bias);
 }
 
 __device__ __forceinline__ void unpack_bf16x4(const uint2& packed, float (&x)[4]) {
@@ -144,7 +114,7 @@ __global__ void __launch_bounds__(kAppendWarps* kWarpSize)
             x);
         const float amax =
             warp_max(fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3]))));
-        const int exponent                        = group_exponent(amax);
+        const int exponent                        = ue8m0_group_exponent(amax);
         std::uint8_t* codes                       = value_row ? state.v_codes : state.k_codes;
         std::uint8_t* scales                      = value_row ? state.v_scales : state.k_scales;
         *reinterpret_cast<std::uint32_t*>(codes + static_cast<std::int64_t>(row) * kHeadDim +
@@ -175,7 +145,7 @@ __global__ void __launch_bounds__(kAppendWarps* kWarpSize)
             __float2bfloat16_rn(fmaf((x[i] - mean) * inverse, weight[i], bias[i])));
         amax = fmaxf(amax, fabsf(x[i]));
     }
-    const int exponent = group_exponent(warp_max(amax));
+    const int exponent = ue8m0_group_exponent(warp_max(amax));
     *reinterpret_cast<std::uint32_t*>(state.index_codes +
                                       static_cast<std::int64_t>(row) * kIndexDim + features) =
         encode_e4m3x4(x, exponent);
@@ -222,7 +192,7 @@ __global__ void __launch_bounds__(kQueryThreads)
     float x[4];
     unpack_bf16x4(*reinterpret_cast<const uint2*>(index_query + query_at * kIndexDim + 4 * lane),
                   x);
-    const int exponent = group_exponent(
+    const int exponent = ue8m0_group_exponent(
         warp_max(fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])))));
     const std::uint32_t codes = encode_e4m3x4(x, exponent);
     *output = make_float4(decode_e4m3(codes), decode_e4m3(codes >> 8), decode_e4m3(codes >> 16),

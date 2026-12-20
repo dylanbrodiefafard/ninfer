@@ -65,11 +65,12 @@ constexpr Invocation kInvocations[]{
     Invocation{1000, CallForm::Policy, ops::LinearPolicy::A16Only},
 };
 
+// The A16 routes need no workspace; test_mxfp8_a8.cpp checks the AllowA8 capacities.
 int workspace_cases() {
     int failures = 0;
     for (const Problem& problem : kProblems) {
         for (const ops::LinearPolicy policy :
-             {ops::LinearPolicy::A16Only, ops::LinearPolicy::AllowA8, ops::LinearPolicy::AllowA4}) {
+             {ops::LinearPolicy::A16Only, ops::LinearPolicy::AllowA4}) {
             if (ops::linear_workspace_capacity_bytes(QType::FP8_E4M3FN_G32_UE8M0, problem.n,
                                                      problem.k, policy, 1, 4096) != 0) {
                 std::cerr << "MXFP8 " << problem.name << " reported nonzero workspace\n";
