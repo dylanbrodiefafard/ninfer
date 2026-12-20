@@ -500,8 +500,8 @@ multi-context harness and the attribution tooling.
   - Precision of kept experts is the main lever: native promotions, per-layer codec raises
     (expressible in the current format), and candidate 4's mixed per-record codecs.
   - The B-head and B-special byte-trade arms are deprioritized; the head contributes about 0.
-- **Next:** layer-band arms (kept experts of one band at source precision) in run (a) locate the
-  codec damage by depth. Gradient attribution's IQ-restore unit scores rank individual records.
+- Layer-band arms test where kept-expert codec damage concentrates. Gradient attribution's
+  IQ-restore unit scores rank individual records.
 
 **Record-swap packer qualified (2026-12-19 22:17).**
 - W0 (`max-1214-protected-03`) step 2 PASS at 20:23. Pack digest bd0ddde7….
@@ -538,14 +538,56 @@ If greedy add-back adds records beyond the 12, W0 is re-packed before step 3.
   layers 20–39 never compute position 0, which reaches them only through layer 20's
   compressed row 0. The peak-link test models this.
 
-Ordering constraint: the candidate 3 re-pack is disk-heavy and cannot overlap the reference
-forwards, which stream the 476 GB source from the same pool. It starts once the census and the
-add-back verdict fix the protected list.
+Ordering constraint: a candidate 3 re-pack cannot overlap reference forwards that stream the
+476 GB source from the same disk pool.
 
 Candidate 3 ships, if it does, as a measured improvement, not as a completeness claim.
 
+## Candidate 3 decision-metric results (2026-12-20)
+
+**Add-back verdict (run (c), calibration half).** All comparisons are in-run. Held-out net
+recovery is `(abs(packed) − abs(arm)) / (abs(packed) − abs(null))`, with 90% bootstrap confidence
+intervals over contexts. No arm recovers the gap above noise: every DSML and think-close
+interval spans zero. Baseline gaps are in nats; recovery is a fraction.
+
+| Decision class | Positions (held out) | Packed gap | Null gap | w0 (90% CI) | w0b | w0a | w0ad | w0ads |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| DSML | 522 (228) | 0.074 | 0.030 | −0.42 [−2.87, +0.64] | −0.28 | −0.43 | +0.04 | −0.20 |
+| Think-close | 42 (19) | 1.575 | 0.497 | +0.18 [−0.14, +0.46] | +0.20 | +0.16 | +0.03 | +0.12 |
+
+EOS (22 positions) is uninformative: every gap is zero. The 64 c3b drops (`w0a` → `w0ad`) have
+no measurable cost on this metric.
+
+**5090 run-to-run variation.** Between runs (b) and (c), the full and packed outputs differ on
+the scale of the null floor. The mean absolute changes are 0.053 nats for full and 0.070 for
+packed; the maxima are 1.77 and 4.22, and argmax agreement is 98.0% and 97.4%, respectively.
+Changing the arm set changes `moe_tile`'s four-expert grouping and batch shapes. Only in-run
+comparisons are valid; every run recomputes full and packed.
+
+**R9700 reference forward (`c3fwd`).** The port is accepted for in-run comparisons. On the
+31-probe case034 panel, mean per-probe gap drift between the R9700 and 5090 is 0.075 nats; for
+full, mean drift is 0.109 and median drift is zero. The mean gap drift is below the 5090's own
+run-to-run drift of 0.133–0.182 on the panel. The strict per-probe and indexer-membership gate
+fails across devices; the larger gap drift implies it also fails between 5090 runs. Minimum
+indexer overlap is 0.58; swaps rise from 651 at layer 2 to about 4,600 at
+layers 24–36. This is cascading divergence, not a decode bug. The device dequantized-weight
+oracles pass. The R9700 runs at about 0.6× 5090 speed (case034: 13 min versus 8 min).
+
+**Engine decision scorer.** `ninfer-score-probes` and `out/tmp-vw/engine_score.py` passed review
+round 3 for a fenced calibration: c2 twice, then W0. That calibration has not run.
+
+**Next decision.** The `iqb0`–`iqb3` band arms (run `b2r`, on the R9700 pair) and the `gctxa`
+classes (runs `c-875` and `a`) guide the precision trades. Kept-expert codec error accounts for
+about 87% of the gap, and add-backs do not measurably move the metric. The lever is kept-record
+precision in the bands that matter. W0 is 4 MB below the ceiling, each IQ → MXFP4 upgrade costs
+about 10 MB, and the c3b drops free about 0.5 GB. That funds roughly 50 upgrades for the Monday
+swap.
+
 ## Open items
 
+- Score `iqb0`–`iqb3` in `b2r` on the R9700 pair and the `gctxa` classes in `c-875` and `a`.
+  Use the results to select kept-record promotions within the Monday swap budget.
+- Run the fenced engine decision calibration: c2 twice, then W0.
 - Fantasy Life hosted-1214 holdout coverage check. Intake done: 127 runs, 89 functions, no
   overlap with calibration or evaluation. The full 51 M-token replay would take 7.4 GPU days, so
   it runs as a stratified sample (user, 2026-12-19): all 89 functions and all 60,937

@@ -36,17 +36,24 @@ precautionary budget. Run in this order:
 
 1. Formats and baseline (step 1 below), plus an engine check: the served batched log
    probabilities against single-sequence decoding on identical text.
-2. **Behavioural metric.** For each failure class, define a teacher-forced log-probability gap
-   at labelled decision tokens (for example think-close and end-of-turn at the end of the
-   answer and at the reasoning close), plus a continuous precursor such as the per-row maximum
-   probability of a masked control token in content. Score it on continuations sampled from
-   the **compressed** build, because the full model may never enter the failure state.
-   *Accept:* at least 20 contexts and 200 decision positions, with reasoning-channel log
-   probabilities captured, and a null arm (the full model against itself under the served
-   batching) as the noise floor.
-3. **Gap decomposition.** Arms: full; pruned at source precision; pruned with low-bit experts
-   and source dense tensors; fully packed. *Accept:* the steps sum to the full-to-packed gap
-   within the noise floor. A step below the floor is closed and needs no search.
+2. **Decision-token metric.** Measure teacher-forced log P of each labelled decision token
+   (stop, reasoning close, tool-call open) against the full-precision reference. For each
+   decision class, take the mean absolute log-probability gap for each arm. Include a null arm
+   that applies a one-ulp perturbation to the full reference to measure the chaos floor. Report
+   held-out net recovery as `(|packed| − |arm|) / (|packed| − |null|)`, with a confidence interval
+   from bootstrapping whole contexts. A class with zero gaps in every arm, such as a certain
+   EOS, is uninformative. Do not interpret recovery if the packed gap does not exceed the null
+   floor. Score continuations sampled from the **compressed** build, because the full model may
+   never enter the failure state. Also record a continuous precursor, such as the per-row
+   maximum probability of a masked control token in content. *Accept:* at least 20 contexts
+   and 200 decision positions, with reasoning-channel log probabilities captured.
+3. **Gap decomposition.** Before searching for individual experts, use separate arms to isolate
+   the effect of restoring each component to source precision: dense tensors other than the
+   head, the head itself, pruned experts, and the codecs of kept experts. Compare with the full
+   and packed baselines in the same run. If component effects do not account for the gap within
+   the null floor, report the residual rather than assuming they add independently. A component
+   below the floor needs no further search. Add-backs of pruned records can address only the
+   pruning share; a dominant kept-codec share calls for precision trades instead.
 4. **Dominant-route census** over every recorded routing row, by token class and layer, before
    every freeze. *Accept:* no pruned expert holds more than half of a row's gate mass in any
    class with at least 10 rows; report the 99.9th percentile of displaced gate mass per class,
@@ -54,8 +61,8 @@ precautionary budget. Run in this order:
    and would have caught every missed first-token expert in the DeepSeek record.
 5. **Behaviour-anchored attribution** from the packed state (attribution patching on the
    metric of item 2, then verified add-back) over routed records and every dense tensor class.
-   *Accept:* restoring the verified set recovers at least 90% of the gap on a held-out half of
-   the decision positions; if the linear estimate and the measured add-back correlate below
+   *Accept:* restoring the verified set recovers at least 90% of the gap on the held-out half
+   of the contexts; if the linear estimate and the measured add-back correlate below
    0.8, do not trust the estimate for the remainder.
 6. **Activation screens as hypothesis generators** (steps 2 and 3 below). Use ‖Δ‖ / ‖update‖
    for both removal and quantization, on all positions, flagging above the 99.9th percentile of
@@ -72,8 +79,8 @@ precautionary budget. Run in this order:
    of the importance mass decided by an A/B on the item-2 metric.
 9. Keep and codec map, small tensors and byte trades (steps 5–7 below), scored on the decision
    metric first and mean KL second.
-10. Gates (step 8 below), with the teacher-forced decision-metric gap inside the noise floor
-    added before the sampled incident screen.
+10. Gates (step 8 below), starting with correctness and the teacher-forced decision metric
+    before the sampled incident screen.
 11. **Completeness statement and stopping rule.** After protection, the residual gap of item 3
     is inside the noise floor on held-out contexts. The sampled incident screen covers at least
     10 contexts, with enough rows that the candidate's precursor rate has a 95% upper bound
@@ -198,13 +205,15 @@ codec promotions. Spend remaining bytes where the measured damage per byte is la
 1. **Correctness:** artifact admission, exact source-format records, numerics against the
    reference, a served smoke. Seal the artifact, server binary and image identities; every
    later gate binds to them.
-2. **Incident screen:** paired, one-host ABBA runs of the recorded failure contexts against the
+2. **Decision metric:** the held-out teacher-forced gap is inside the null floor for each
+   informative decision class.
+3. **Incident screen:** paired, one-host ABBA runs of the recorded failure contexts against the
    shipped build, under the production sampler, plus the loop trials. This is the gate that
    decides whether the build fixes what users saw.
-3. **Mechanistic quality:** each layer's first-token peak within 10% of the full model, a
+4. **Mechanistic quality:** each layer's first-token peak within 10% of the full model, a
    protected-expert damage screen, and paired KL against the shipped build by domain and role,
    excluding rows produced by other models.
-4. **Speed:** report; block only on gross regression unless speed is the deliverable.
+5. **Speed:** report; block only on gross regression unless speed is the deliverable.
 
 Gate design lessons:
 
@@ -219,6 +228,14 @@ Gate design lessons:
 
 ## Rules that keep the evidence valid
 
+- Compare arms only within a run. Changing the arm set can change batch shapes and regroup
+  experts in batched MoE kernels, producing run-to-run variation on the scale of the null floor.
+  Recompute both full and packed baselines in every run unless their outputs are verified
+  bitwise equal.
+- For in-run reference comparisons on a second device, require its per-probe gap drift against
+  the primary to be no greater than the primary's own run-to-run drift on the same probes.
+  Exact top-k or indexer-membership agreement is not a validity criterion for chaotic
+  sparse-attention models. Validate dequantized weights on the device against a CPU oracle.
 - Calibrate and score on the target model's own generated positions. Text another model wrote
   is context only; never count it as the target's behavior.
 - Record which model produced each dataset, by date if an alias changed models.
@@ -229,8 +246,17 @@ Gate design lessons:
 - Rehearse every gate stage's checking logic on CPU, inside the run image and against real
   recorded outputs, before the first live run. After a late-stage failure, rerun only that
   stage, unsealed, until it passes, then run one full sealed run.
-- Inputs a sealed gate binds (worktree revisions, harness files, server binary) are frozen for
-  the campaign. Fixes go to other branches until the campaign ends.
 - Harness readers that validate the server's stream must follow the server's documented
   contract exactly. Fix any mismatch at the source, and accept a case in the reader only as a
   narrow, documented exception.
+
+## Scheduling measurement jobs
+
+- Queue GPU jobs from a frozen copy of the code so development can continue without changing
+  what queued jobs execute. Keep sealed gate inputs, including the harness files and server
+  binary, fixed for the campaign.
+- Assign a single owner to each scan or other CPU job running alongside GPU work to avoid
+  duplicate jobs competing for shared resources. In one case, duplicate scans slowed a GPU
+  job by about 40%.
+- Launch a job that needs every GPU only when all GPU queues drain together and the job holds
+  every GPU lock.
