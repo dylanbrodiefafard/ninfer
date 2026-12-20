@@ -573,6 +573,19 @@ indexer overlap is 0.58; swaps rise from 651 at layer 2 to about 4,600 at
 layers 24–36. This is cascading divergence, not a decode bug. The device dequantized-weight
 oracles pass. The R9700 runs at about 0.6× 5090 speed (case034: 13 min versus 8 min).
 
+**Served-replay calibration panel (run `b3r`, R9700 pair).** The panel is the 22 calibration
+turn groups (458 positions) under served replay prefill. Its decisions are saturated: full's mean
+log P is −0.012 on DSML (432 positions) and −0.014 on think-close (4 positions). The DSML packed
+gap is 0.009 nats against a null gap of 0.004. The band and single-layer arms (L10–19) therefore
+rest on a 0.005-nat window and cannot localise damage. Under full prefill, the same calibration
+sessions give a DSML packed gap of 0.101. Served-mode localisation needs either incident-length
+contexts such as `gctxa`, or row-level metrics: the attribution rows/tc and rows/eos.
+
+At `gctxa` (run `a`), codec damage spreads across bands. Held-out net recovery on think-close is
+L10–19 +0.92 and L20–29 +0.72. On the EOS stop it is L20–29 +0.61, and on content token 0 it is
+L10–19 −1.12 and L20–29 +0.53. Patching the first-token peak exactly (`pos0`) recovers at most
+0.1. Details are in `out/tmp-vw/DIAG-C3-PEAKLINK.md` and `DIAG-C3-METRIC.md`.
+
 **Engine decision scorer.** `ninfer-score-probes` and `out/tmp-vw/engine_score.py` passed review
 round 3 for a fenced calibration: c2 twice, then W0. That calibration has not run.
 
