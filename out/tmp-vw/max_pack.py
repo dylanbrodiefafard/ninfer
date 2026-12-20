@@ -15,9 +15,11 @@ from max_confirmation import digest
 from max_inputs import (
     PACK_RESULT,
     SEALED_IMPORTANCE,
+    SWAP_RECEIPT,
     UNBOUND_PACK_SEAL_CAMPAIGN,
     file_stamp,
     open_verified,
+    swap_binding,
 )
 from max_leak import write_seal
 from stage1 import BASE, GIB, MANIFEST, SOURCE, V4, require
@@ -267,6 +269,17 @@ def check_packed_embedding(artifact, identity, freeze, verdict, *, source_bf16):
             )
             require(receipt.get("artifact") == identity, "packed artifact is not the sealed one")
             sealed.update(importance=receipt["importance"], artifact=receipt["artifact"])
+            if "swap" in receipt:
+                raw = verdict.with_name(SWAP_RECEIPT).read_bytes()
+                sealed["swap"], packed = swap_binding(raw, identity)
+                require(
+                    packed
+                    == dict(
+                        freeze_sha256=receipt["freeze_sha256"],
+                        imatrix_sha256=receipt["importance"]["imatrix_sha256"],
+                    ),
+                    "the pack seal names another freeze or imatrix than its swap packed with",
+                )
         require(receipt == sealed, "packed BF16 embedding differs from the pack seal")
     else:
         require(
@@ -295,6 +308,12 @@ def main():
     parser.add_argument("--weighted-importance", type=Path, help="unsealed W1 experiment")
     parser.add_argument("--unsealed-experiment", action="store_true")
     parser.add_argument("--hot-mirror-min-bytes", type=int, default=0)
+    parser.add_argument("--swap-base", type=Path, help="sealed base campaign's superset")
+    parser.add_argument("--swap-base-step1", type=Path)
+    parser.add_argument("--swap-base-seal", type=Path, help="its published step 2 verdict")
+    parser.add_argument("--swap-base-digest", type=Path, help="SHA-256 record of its instance")
+    parser.add_argument("--swap-base-seal-sha256", help="SHA-256 of the admitted seal bytes")
+    parser.add_argument("--swap-base-digest-sha256", help="SHA-256 of the admitted digest bytes")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--before-fit", action="store_true")
     parser.add_argument("--source-bf16-embedding", action="store_true")
@@ -321,6 +340,30 @@ def main():
             "reweighted importance or unrecorded adoption is an unsealed experiment, "
             "never a sealed campaign"
         )
+    swap = (
+        args.swap_base,
+        args.swap_base_step1,
+        args.swap_base_seal,
+        args.swap_base_digest,
+        args.swap_base_seal_sha256,
+        args.swap_base_digest_sha256,
+    )
+    if any(swap) and not (
+        all(swap)
+        and args.adopted_collection
+        and args.native_keep
+        and args.source_bf16_embedding
+        and args.payload_source_receipt
+        and args.freeze is not None
+        and args.freeze.name == "freeze.json"
+    ):
+        parser.error(
+            "a swap pack needs the sealed base, its admitted seal and digest, this campaign's "
+            "record and step 1 freeze.json, the base's source BF16 embedding and a source copy "
+            "receipt"
+        )
+    if args.swap_base and args.unsealed_experiment:
+        parser.error("a swap pack is sealed; target-map swaps run swap_1214_delta directly")
     if args.selector_report:
         fit_keep(args)
         return
@@ -397,33 +440,63 @@ def main():
     if args.dry_run:
         return
     output = args.work / "superset.ninfer"
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
+    swap_receipt = args.work / SWAP_RECEIPT
+    if args.swap_base:
+        # Copy every unchanged record from the sealed base campaign's pack; encode the rest.
+        converter = [
+            "tools.convert.deepseek_v4_1_flash.swap_1214_delta",
+            "--cal1-base",
+            BASE,
+            "--base",
+            args.swap_base,
+            "--base-step1",
+            args.swap_base_step1,
+            "--base-seal",
+            args.swap_base_seal,
+            "--base-digest",
+            args.swap_base_digest,
+            "--base-seal-sha256",
+            args.swap_base_seal_sha256,
+            "--base-digest-sha256",
+            args.swap_base_digest_sha256,
+            "--base-iq2-control",
+            args.swap_base.parent / "iq2-control",
+            "--freeze-dir",
+            args.freeze.parent,
+            "--receipt",
+            swap_receipt,
+        ]
+    else:
+        converter = [
             "tools.convert.deepseek_v4_1_flash.pack_1214_delta",
             "--profile",
             "decomp",
             "--base",
             BASE,
-            "--source",
-            SOURCE,
             "--keep",
             args.keep,
+            "--freeze",
+            args.freeze,
+            "--hot-mirror-min-bytes",
+            str(args.hot_mirror_min_bytes),
+        ]
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            *converter,
+            "--source",
+            SOURCE,
             "--manifest",
             MANIFEST,
             "--audit-receipt",
             args.audit_receipt,
-            "--freeze",
-            args.freeze,
             "--collection",
             args.collection,
             "--out",
             output,
             "--threads",
             "4",
-            "--hot-mirror-min-bytes",
-            str(args.hot_mirror_min_bytes),
             *(
                 ["--payload-source-receipt", args.payload_source_receipt]
                 if args.payload_source_receipt
@@ -447,15 +520,31 @@ def main():
                 else []
             ),
             *(
-                ["--native-keep", args.native_keep, "--iq2-control", args.work / "iq2-control"]
+                ["--iq2-control", args.work / "iq2-control"]
+                if args.swap_base
+                else ["--native-keep", args.native_keep, "--iq2-control", args.work / "iq2-control"]
                 if args.native_keep
                 else []
             ),
-            *(["--source-bf16-embedding"] if args.source_bf16_embedding else []),
+            # A swap copies the base's sealed BF16 embedding; it has no storage choice.
+            *(
+                ["--source-bf16-embedding"]
+                if args.source_bf16_embedding and not args.swap_base
+                else []
+            ),
         ],
         check=True,
     )
     with Artifact.open(BASE) as base, open_verified(output) as (candidate, verified):
+        if args.swap_base:
+            # The swap reread exactly this instance; its receipt is read once and sealed as read.
+            swap_raw = swap_receipt.read_bytes()
+            swap, packed = swap_binding(swap_raw, verified)
+            # The child read `freeze.json` beside `--freeze`; it must be the freeze admitted here.
+            require(
+                packed["freeze_sha256"] == hashlib.sha256(freeze_bytes).hexdigest(),
+                "the swap packed another freeze than the one this pack admitted",
+            )
         validate_profile_directory(candidate)
         require(
             len(candidate.objects) == len(base.objects) + 1 + sum(map(len, layers)),
@@ -488,7 +577,10 @@ def main():
     if args.source_bf16_embedding:
         require(args.freeze.read_bytes() == freeze_bytes, "collection freeze changed during pack")
         require(file_stamp(output) == verified, "packed artifact changed after verification")
-        if args.weighted_importance:
+        if args.swap_base:
+            # The imatrix snapshot the swap audited and packed with, not a later lookup.
+            imatrix_sha256 = packed["imatrix_sha256"]
+        elif args.weighted_importance:
             weighted = json.loads(
                 (args.weighted_importance / "turn-weighted.receipt.json").read_bytes()
             )
@@ -506,6 +598,8 @@ def main():
                 embedding=embedding,
                 importance=importance,
                 artifact=verified,
+                # Only a swap pack records its sealed base and the swap receipt.
+                **(dict(swap=swap) if args.swap_base else {}),
             ),
         )
 

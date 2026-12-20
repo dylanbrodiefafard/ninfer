@@ -1102,3 +1102,157 @@ def test_open_verified_binds_the_opened_instance(tmp_path):
         replacement.rename(path)
         assert bytes(artifact.payload(vocab.name)) == b"{}"
     assert file_stamp(path) != original
+
+
+def test_swap_seal_binds_only_the_instance_its_receipt_verified():
+    from max_inputs import swap_binding
+
+    receipt = dict(
+        kind="sealed-adoption",
+        base_identity=[1, 2, 3, 4, 5],
+        base_sha256="b" * 64,
+        inputs={
+            "base-seal.json": "c" * 64,
+            "base-digest.json": "d" * 64,
+            "freeze/freeze.json": "f" * 64,
+        },
+        imatrix_sha256="e" * 64,
+        output_identity=[6, 7, 8, 9, 10],
+    )
+    raw = json.dumps(receipt).encode()
+    assert swap_binding(raw, [6, 7, 8, 9, 10]) == (
+        dict(
+            base_identity=[1, 2, 3, 4, 5],
+            base_sha256="b" * 64,
+            base_seal_sha256="c" * 64,
+            base_digest_sha256="d" * 64,
+            receipt_sha256=hashlib.sha256(raw).hexdigest(),
+        ),
+        dict(freeze_sha256="f" * 64, imatrix_sha256="e" * 64),
+    )
+    with pytest.raises(RuntimeError, match="another instance"):
+        swap_binding(raw, [6, 7, 8, 9, 11])
+    experiment = json.dumps(receipt | dict(kind="unsealed-target-map")).encode()
+    with pytest.raises(RuntimeError, match="sealed adoption"):
+        swap_binding(experiment, [6, 7, 8, 9, 10])
+
+
+def swap_seal_values():
+    """Return (swap receipt bytes, admitted base, admitted freeze SHA-256, the derived seal)."""
+    embedding = dict(format="BF16", bytes=8, sha256="9" * 64)
+    raw = json.dumps(
+        dict(
+            kind="sealed-adoption",
+            base_identity=[1, 2, 3, 4, 5],
+            base_sha256="b" * 64,
+            inputs={
+                "base-seal.json": "c" * 64,
+                "base-digest.json": "d" * 64,
+                "freeze/freeze.json": "f" * 64,
+            },
+            imatrix_sha256="e" * 64,
+            object_sha256={"text/token_embedding": "9" * 64},
+            output_identity=[6, 7, 8, 9, 10],
+        )
+    ).encode()
+    admitted = dict(base_seal_sha256="c" * 64, base_digest_sha256="d" * 64, embedding=embedding)
+    sealed = dict(
+        freeze_sha256="f" * 64,
+        embedding=embedding,
+        importance=dict(kind="sealed", imatrix_sha256="e" * 64),
+        artifact=[6, 7, 8, 9, 10],
+        swap=dict(
+            base_identity=[1, 2, 3, 4, 5],
+            base_sha256="b" * 64,
+            base_seal_sha256="c" * 64,
+            base_digest_sha256="d" * 64,
+            receipt_sha256=hashlib.sha256(raw).hexdigest(),
+        ),
+    )
+    return raw, admitted, "f" * 64, sealed
+
+
+def changed_results():
+    """Yield (label, pack result) with exactly one field of the derived seal changed or extra."""
+    sealed = swap_seal_values()[3]
+    for key, value in sealed.items():
+        yield f"{key} removed", {k: v for k, v in sealed.items() if k != key}
+        if isinstance(value, dict):
+            for inner in value:
+                yield f"{key}.{inner}", dict(sealed, **{key: dict(value, **{inner: "0" * 64})})
+            yield f"{key} extra", dict(sealed, **{key: dict(value, extra=1)})
+        else:
+            yield key, dict(sealed, **{key: [0, 0, 0, 0, 0]})
+    yield "extra field", dict(sealed, extra=1)
+
+
+def test_launcher_seals_the_swap_result_derived_from_verified_sources(tmp_path):
+    raw, admitted, freeze_sha256, sealed = swap_seal_values()
+    (tmp_path / "swap-receipt.json").write_bytes(raw)
+    assert max_profile.swap_pack_seal(tmp_path, sealed, freeze_sha256, admitted) == sealed
+
+
+@pytest.mark.parametrize(
+    "result", [r for _, r in changed_results()], ids=[label for label, _ in changed_results()]
+)
+def test_launcher_refuses_any_changed_pack_result_field(tmp_path, result):
+    raw, admitted, freeze_sha256, _ = swap_seal_values()
+    (tmp_path / "swap-receipt.json").write_bytes(raw)
+    with pytest.raises(RuntimeError, match="verified sources"):
+        max_profile.swap_pack_seal(tmp_path, result, freeze_sha256, admitted)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(base_seal_sha256="0" * 64),
+        dict(base_digest_sha256="0" * 64),
+        dict(embedding=dict(format="BF16", bytes=8, sha256="0" * 64)),
+        dict(freeze="0" * 64),
+    ],
+)
+def test_launcher_refuses_a_receipt_other_than_the_admitted_inputs(tmp_path, change):
+    raw, admitted, freeze_sha256, sealed = swap_seal_values()
+    (tmp_path / "swap-receipt.json").write_bytes(raw)
+    freeze_sha256 = change.pop("freeze", freeze_sha256)
+    with pytest.raises(RuntimeError, match="admitted base, freeze or embedding"):
+        max_profile.swap_pack_seal(tmp_path, sealed, freeze_sha256, admitted | change)
+
+
+def test_audit_digest_and_bindings_come_from_one_read(tmp_path, monkeypatch):
+    from pathlib import Path as RealPath
+
+    from extras_audit_1214 import read_audit
+
+    from tools.reference.deepseek_v4_1_flash import manifest_audit_1214 as gate
+
+    gate_file = str(RealPath(gate.__file__).resolve())
+    original = dict(
+        version=gate.VERSION,
+        summary=dict(passed=1),
+        bindings={gate_file: gate.digest(gate.__file__), "manifest": "a" * 64},
+    )
+    path = tmp_path / "calibration.receipt.json"
+    raw = json.dumps(original).encode()
+    path.write_bytes(raw)
+    path.chmod(0o600)
+    opened = []
+    real_open = RealPath.open
+
+    def counting_open(self, *args, **kwargs):
+        if self == path:
+            opened.append(self)
+            # A replacement after the first read must not reach the digest or the parse.
+            stream = real_open(self, *args, **kwargs)
+            replaced = dict(original, bindings=dict(original["bindings"], manifest="b" * 64))
+            # Builtin open: Path.open is patched here.
+            with open(path, "wb") as replacement:
+                replacement.write(json.dumps(replaced).encode())
+            return stream
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(RealPath, "open", counting_open)
+    sha256, receipt = read_audit(tmp_path, path)
+    assert len(opened) == 1
+    assert receipt["bindings"]["manifest"] in ("a" * 64, "b" * 64)
+    assert sha256 == hashlib.sha256(json.dumps(receipt).encode()).hexdigest()

@@ -15,11 +15,15 @@ from tempfile import TemporaryDirectory
 import max_leak as leak
 from max_confirmation import selection_verdict
 from max_inputs import (
+    EMBEDDING_NAME,
+    PACK_DIGEST,
     PACK_RESULT,
     SEALED_IMPORTANCE,
+    SWAP_RECEIPT,
     UNBOUND_PACK_SEAL_CAMPAIGN,
     artifact_identity,
     file_stamp,
+    swap_binding,
 )
 from stage1 import (
     ENGRAM,
@@ -102,8 +106,10 @@ def pack_options(work, keep, protected):
     ]
 
 
-def source_bf16_embedding(work):
-    return work.parent.name in BF16_CAMPAIGNS
+def source_bf16_embedding(work, args):
+    """Step 2 storage choice: the listed campaigns, and every swap, which copies its base's
+    sealed source BF16 embedding."""
+    return work.parent.name in BF16_CAMPAIGNS or args.swap_base is not None
 
 
 def file_sha256(path):
@@ -294,11 +300,16 @@ def read_published_verdict(verdict, *, record_name=VERDICT_RECORD):
 
 
 def require_published_pack(verdict):
-    """Admit only a supervised pack of sealed importance, still the instance it sealed."""
-    receipt = pass_receipt(read_published_verdict(verdict, record_name=PACK_VERDICT_RECORD))
+    """Admit only a supervised pack of sealed importance, still the instance it sealed.
+
+    Return the admitted seal bytes, read once, and their parsed receipt. A swap pack's seal must
+    still match the swap receipt beside it, including the imatrix that the swap packed with.
+    """
+    raw = read_published_verdict(verdict, record_name=PACK_VERDICT_RECORD)
+    receipt = pass_receipt(raw)
     require(receipt.get("supervised") is True, "pack PASS was not supervised")
     if verdict.parent.parent.name == UNBOUND_PACK_SEAL_CAMPAIGN:
-        return
+        return raw, receipt
     require(
         receipt.get("importance", {}).get("kind") == SEALED_IMPORTANCE,
         "the packed artifact used unsealed experimental importance",
@@ -307,6 +318,20 @@ def require_published_pack(verdict):
         receipt.get("artifact") == file_stamp(verdict.with_name("superset.ninfer")),
         "packed artifact is not the instance its pack seal binds",
     )
+    if "swap" in receipt:
+        binding, packed = swap_binding(
+            verdict.with_name(SWAP_RECEIPT).read_bytes(), receipt["artifact"]
+        )
+        require(
+            binding == receipt["swap"]
+            and packed
+            == dict(
+                freeze_sha256=receipt["freeze_sha256"],
+                imatrix_sha256=receipt["importance"]["imatrix_sha256"],
+            ),
+            "the swap pack's seal differs from its swap receipt",
+        )
+    return raw, receipt
 
 
 def predecessor(work, args):
@@ -406,9 +431,11 @@ def preflight(args, work):
         if args.step >= 2 and (step1 / "freeze.json").is_file():
             require_proposal(args, step1)
             options = frozen_pack_options(work, step1)
-            bf16 = source_bf16_embedding(work) if args.step == 2 else qualification_bf16(work)
+            bf16 = source_bf16_embedding(work, args) if args.step == 2 else qualification_bf16(work)
             if bf16:
                 options.append("--source-bf16-embedding")
+            if args.swap_base:
+                swap_base_options(args)
             if args.payload_source_receipt:
                 options += ["--payload-source-receipt", args.payload_source_receipt]
         sp.run(
@@ -462,6 +489,103 @@ def require_proposal(args, step1):
         args.keep.read_bytes() == (step1 / "proposal.json").read_bytes(),
         "proposal differs from the campaign's frozen selection",
     )
+
+
+def seal_pack_digest(campaign):
+    """Record the SHA-256 of a published pack's sealed artifact instance.
+
+    The pack seal binds the instance by stat identity. The digest is taken through one
+    descriptor whose identity equals the seal's before and after hashing; since a write would
+    change the instance's ctime, it is the content of the sealed instance. A swap from this
+    base must stream exactly these bytes.
+    """
+    require(campaign.name != UNBOUND_PACK_SEAL_CAMPAIGN, "c2's pack seal is not instance-bound")
+    step2 = campaign / "step2"
+    raw, sealed = require_published_pack(step2 / "verdict")
+    record = step2 / PACK_DIGEST
+    require(not record.exists(), "the pack digest is already recorded")
+    hashed = artifact_identity(step2 / "superset.ninfer")
+    require(hashed["snapshot"] == sealed["artifact"], "packed artifact is not the sealed instance")
+    leak.write_seal(
+        record,
+        dict(
+            verdict_sha256=hashlib.sha256(raw).hexdigest(),
+            artifact=sealed["artifact"],
+            sha256=hashed["sha256"],
+        ),
+    )
+
+
+def swap_pack_seal(work, result, freeze_sha256, admitted):
+    """Return the seal of a swap pack, derived only from verified sources.
+
+    Every field comes from the swap receipt (its verified output instance, packed freeze and
+    imatrix, copied embedding hash and base binding), the admitted base seal and digest
+    (`admitted`: their SHA-256s and the base seal's embedding binding) and the admitted step 1
+    freeze (`freeze_sha256`). The packer's `result` is only a cross-check: it must equal the
+    derived seal exactly, so a changed, missing or extra field refuses.
+    """
+    raw = (work / SWAP_RECEIPT).read_bytes()
+    receipt = json.loads(raw)
+    binding, packed = swap_binding(raw, receipt["output_identity"])
+    embedding = admitted["embedding"]
+    require(
+        binding["base_seal_sha256"] == admitted["base_seal_sha256"]
+        and binding["base_digest_sha256"] == admitted["base_digest_sha256"]
+        and packed["freeze_sha256"] == freeze_sha256
+        and receipt["object_sha256"][EMBEDDING_NAME] == embedding["sha256"],
+        "the swap receipt differs from the admitted base, freeze or embedding",
+    )
+    sealed = dict(
+        freeze_sha256=freeze_sha256,
+        embedding=embedding,
+        importance=dict(kind=SEALED_IMPORTANCE, imatrix_sha256=packed["imatrix_sha256"]),
+        artifact=receipt["output_identity"],
+        swap=binding,
+    )
+    require(result == sealed, "the pack result differs from the swap's verified sources")
+    return sealed
+
+
+def swap_base_options(args):
+    """Bind a swap pack to a sealed base campaign's published step 2 pack and its digest.
+
+    The base's pack seal must be sealed importance on the same artifact instance, and its
+    digest record must bind those seal bytes. The swap converter checks the seal, the digest
+    record and the streamed bytes itself; the base need not have passed step 3, because the
+    swapped candidate runs its own steps 3, 4b and 4a.
+    """
+    base = HERE / "runs" / f"max-{args.swap_base}"
+    require(base.name != UNBOUND_PACK_SEAL_CAMPAIGN, "a swap base needs an instance-bound seal")
+    pack = base / "step2/verdict"
+    raw, sealed = require_published_pack(pack)
+    digest_raw = (base / "step2" / PACK_DIGEST).read_bytes()
+    record = json.loads(digest_raw)
+    require(
+        record["verdict_sha256"] == hashlib.sha256(raw).hexdigest()
+        and record["artifact"] == sealed["artifact"],
+        "the base pack digest does not bind its published seal",
+    )
+    # The converter reads these paths again and refuses any bytes but the admitted ones.
+    args.swap_admitted = dict(
+        base_seal_sha256=hashlib.sha256(raw).hexdigest(),
+        base_digest_sha256=hashlib.sha256(digest_raw).hexdigest(),
+        embedding=sealed["embedding"],
+    )
+    return [
+        "--swap-base",
+        base / "step2/superset.ninfer",
+        "--swap-base-step1",
+        base / "step1",
+        "--swap-base-seal",
+        pack,
+        "--swap-base-digest",
+        base / "step2" / PACK_DIGEST,
+        "--swap-base-seal-sha256",
+        args.swap_admitted["base_seal_sha256"],
+        "--swap-base-digest-sha256",
+        args.swap_admitted["base_digest_sha256"],
+    ]
 
 
 def frozen_pack_options(work, step1):
@@ -799,7 +923,7 @@ def execute(args, work):
     keep = step1 / "keep.json"
     if args.step >= 2:
         require_proposal(args, step1)
-        bf16 = source_bf16_embedding(work) if args.step == 2 else qualification_bf16(work)
+        bf16 = source_bf16_embedding(work, args) if args.step == 2 else qualification_bf16(work)
         supplied = (
             *frozen_pack_options(work, step1),
             *(["--source-bf16-embedding"] if bf16 else []),
@@ -814,13 +938,22 @@ def execute(args, work):
                 if args.payload_source_receipt
                 else []
             )
+            base = swap_base_options(args) if args.swap_base else []
             # No GPU devices or locks during quantization.
-            guard.run(["ionice", "-c3", *supplied, *copy], [], progress=beat, env=env(PACK_ENV))
-            if source_bf16_embedding(work):
+            guard.run(
+                ["ionice", "-c3", *supplied, *copy, *base], [], progress=beat, env=env(PACK_ENV)
+            )
+            if bf16:
                 result_path = work / PACK_RESULT
                 result = load(result_path)
+                if args.swap_base:
+                    result = swap_pack_seal(
+                        work, result, file_sha256(step1 / "freeze.json"), args.swap_admitted
+                    )
                 require(
-                    result.keys() == {"freeze_sha256", "embedding", "importance", "artifact"}
+                    result.keys() - {"swap"}
+                    == {"freeze_sha256", "embedding", "importance", "artifact"}
+                    and ("swap" in result) == bool(args.swap_base)
                     and result["importance"]["kind"] == SEALED_IMPORTANCE,
                     "invalid pack result",
                 )
@@ -904,7 +1037,12 @@ def main():
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--execute-reviewed", action="store_true")
     mode.add_argument("--freeze-only", action="store_true", help="publish step 1 inputs on CPU")
-    parser.add_argument("--keep", type=Path, required=True)
+    mode.add_argument(
+        "--seal-pack-digest",
+        action="store_true",
+        help="step 2: record the SHA-256 of the published pack, which a swap base needs",
+    )
+    parser.add_argument("--keep", type=Path)
     parser.add_argument("--native-keep", type=Path, help="step-1 approved sensitivity upgrades")
     parser.add_argument("--ablation-watchdog", type=Path)
     parser.add_argument("--ablation-output", type=Path, default=PRIVATE / "turnctl-confirmation")
@@ -918,6 +1056,11 @@ def main():
         "--payload-source-receipt",
         type=Path,
         help="step 2: read checkpoint payloads from the copy this source_copy.py receipt proves",
+    )
+    parser.add_argument(
+        "--swap-base",
+        metavar="ID",
+        help="step 2: copy unchanged records from this sealed campaign's published pack",
     )
     parser.add_argument("--image", default=IMAGE)
     parser.add_argument("--build-dir", default=BUILD)
@@ -951,6 +1094,10 @@ def main():
     args = parser.parse_args()
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,47}", args.id):
         parser.error("invalid campaign ID")
+    if (args.keep is None) != args.seal_pack_digest or (args.seal_pack_digest and args.step != 2):
+        parser.error(
+            "every step needs the campaign keep; only step 2's --seal-pack-digest omits it"
+        )
     if (
         args.attempt < 1
         or args.previous_attempt < 1
@@ -1012,6 +1159,9 @@ def main():
         OMP_NUM_THREADS="1",
     )
     os.environ.pop("NINFER_DEEPSEEK_ROUND_TIMING", None)
+    if args.seal_pack_digest:
+        seal_pack_digest(HERE / "runs" / f"max-{args.id}")
+        return 0
     args.keep = args.keep.resolve(strict=True)
     if args.native_keep and args.step != 1:
         parser.error("only step 1 selects additional native records")
@@ -1045,6 +1195,7 @@ def main():
         require(retry, "retry requires a failed or interrupted prior attempt")
     if args.step == 4 and not args.speed_only:
         require_leak_completion(work, args)
+    require(args.swap_base is None or args.step == 2, "--swap-base selects a step 2 pack")
     if args.step == 1:
         require(
             not any((work / name).exists() for name in ("stage.log", "verdict")),

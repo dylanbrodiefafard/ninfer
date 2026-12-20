@@ -1,15 +1,50 @@
 """Content and file identities shared by the max qualification launcher and workers."""
 
 import hashlib
+import json
 import os
 from contextlib import contextmanager
 
 PACK_RESULT = "pack-result.json"
+# Step 2 swap receipt of a swap pack, beside its superset.
+SWAP_RECEIPT = "swap-receipt.json"
+# Object name of the token embedding; a swap receipt's object hashes are keyed by object name.
+EMBEDDING_NAME = "text/token_embedding"
+# Step 2 record of the SHA-256 of a published pack's sealed instance, which a swap base needs.
+PACK_DIGEST = "pack-digest.json"
 # Pack receipt importance kind of a sealed campaign; every other kind is an experiment.
 SEALED_IMPORTANCE = "sealed"
 # The c2 pack seal predates the importance and artifact-instance fields; c2 is never repacked,
 # so its sealed record is checked in its original form.
 UNBOUND_PACK_SEAL_CAMPAIGN = "max-max-1214-protected-02"
+
+
+def swap_binding(raw, identity):
+    """Return the pack seal's swap field and {freeze_sha256, imatrix_sha256} the swap packed.
+
+    The second value names the freeze and imatrix snapshots the swap read; a seal of the swap
+    must name the same ones.
+
+    `raw` is a swap receipt; its verified output must be the instance `identity`. The swap field
+    carries the base and the exact base seal and digest record bytes the swap admitted.
+    """
+    receipt = json.loads(raw)
+    if receipt["kind"] != "sealed-adoption":
+        raise RuntimeError("a sealed pack's swap must be a sealed adoption")
+    if receipt["output_identity"] != identity:
+        raise RuntimeError("swap receipt verified another instance")
+    binding = dict(
+        base_identity=receipt["base_identity"],
+        base_sha256=receipt["base_sha256"],
+        base_seal_sha256=receipt["inputs"]["base-seal.json"],
+        base_digest_sha256=receipt["inputs"]["base-digest.json"],
+        receipt_sha256=hashlib.sha256(raw).hexdigest(),
+    )
+    packed = dict(
+        freeze_sha256=receipt["inputs"]["freeze/freeze.json"],
+        imatrix_sha256=receipt["imatrix_sha256"],
+    )
+    return binding, packed
 
 
 def stamp(info):
