@@ -36,6 +36,11 @@ inline constexpr std::int32_t kIqWideTokenTile        = 64;
                         iq_experts_token_tile(tokens));
 }
 
+struct IqProjectionJobs {
+    std::int32_t base[4];
+    std::int32_t count[4];
+};
+
 // Per-route contributions are FP32 up to this T and BF16 above it.
 inline constexpr std::int32_t kIqFp32ContributionMaxTokens = 48;
 
@@ -58,6 +63,8 @@ struct IqExpertsWorkspace {
     float* h_params                   = nullptr;
     float* contributions              = nullptr;
     std::uint16_t* contributions_bf16 = nullptr;
+    MoeJob* down_jobs                 = nullptr; // mixed only, same bound as jobs
+    IqProjectionJobs* projections     = nullptr; // mixed only, [gate/up, down]
 };
 
 // Raw device operands of one call. The launcher trusts the wrapper's validation: shapes, dtypes,
@@ -77,6 +84,9 @@ struct IqExpertsOperands {
     float* y                           = nullptr;
     std::int32_t tokens                = 0;
     std::int32_t width                 = 0;
+    const std::int32_t* row_codecs     = nullptr;
+    std::array<std::int32_t, 4> gate_up_eligible{};
+    std::array<std::int32_t, 4> down_eligible{};
 };
 
 void iq_clamped_experts_launch(const IqExpertsOperands& operands,

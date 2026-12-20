@@ -44,6 +44,8 @@
 // unavailable, one call on mapped host records and a hot expert split over several wide jobs.
 
 #include "artifact/reader.h"
+#include "core/cuda_event.h"
+#include "core/decode_graph.h"
 #include "ninfer/ops/i8g32_activation.h"
 #include "ninfer/ops/iq_clamped_experts.h"
 #include "ops/iq_expert_record_reference.h"
@@ -68,8 +70,10 @@
 #include <memory>
 #include <numeric>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <variant>
 #include <vector>
@@ -138,6 +142,7 @@ struct Bank {
     int experts             = 0;
     std::vector<int> map;
     std::vector<std::uint32_t> native;
+    std::vector<IqExpertCodecPair> row_pairs;       // mixed only
     std::vector<std::vector<float>> gate, up, down; // [kDistinct] row-major decoded matrices
     std::unique_ptr<DeviceBuffer> records;
     std::unique_ptr<MappedHostBuffer> host_records;
@@ -159,7 +164,8 @@ ExpertSource random_experts(IqExpertCodecPair pair, std::uint64_t seed) {
 }
 
 Bank make_bank(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t seed,
-               const ExpertSource& source, int width = 0, int native_records = 0) {
+               const ExpertSource& source, int width = 0, int native_records = 0,
+               std::span<const IqExpertCodecPair> mixed = {}) {
     Bank bank;
     bank.pair              = pair;
     bank.routing           = routing;
@@ -171,8 +177,11 @@ Bank make_bank(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t se
     bank.down.resize(kDistinct);
     const auto record_bytes = static_cast<std::size_t>(ops::iq_expert_record_bytes(pair));
     const auto native_bytes = static_cast<std::size_t>(ops::iq_expert_record_bytes(kDsparkPair));
-    const auto max_bytes =
-        native_records == 0 ? record_bytes : std::max(record_bytes, native_bytes);
+    auto max_bytes = native_records == 0 ? record_bytes : std::max(record_bytes, native_bytes);
+    for (const auto codecs : mixed) {
+        max_bytes =
+            std::max(max_bytes, static_cast<std::size_t>(ops::iq_expert_record_bytes(codecs)));
+    }
     const std::size_t stride = (max_bytes + ops::kIqRecordAlignment - 1) / ops::kIqRecordAlignment *
                                ops::kIqRecordAlignment;
     bank.records             = std::make_unique<DeviceBuffer>(stride * kDistinct);
@@ -185,12 +194,17 @@ Bank make_bank(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t se
         workers.emplace_back([&, d] {
             try {
                 test::iq_record::Expert expert;
-                if (d < native_records) {
+                auto expected_bytes = d < native_records ? native_bytes : record_bytes;
+                if (!mixed.empty()) {
+                    random_experts(mixed[d], seed)(d, expert, packed[d]);
+                    expected_bytes =
+                        static_cast<std::size_t>(ops::iq_expert_record_bytes(mixed[d]));
+                } else if (d < native_records) {
                     random_experts(kDsparkPair, seed)(d, expert, packed[d]);
                 } else {
                     source(d, expert, packed[d]);
                 }
-                if (packed[d].size() != (d < native_records ? native_bytes : record_bytes)) {
+                if (packed[d].size() != expected_bytes) {
                     throw std::runtime_error("expert record size");
                 }
                 bank.gate[d] = test::iq_record::dequantize(expert.gate);
@@ -215,7 +229,11 @@ Bank make_bank(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t se
     for (int e = 256; e < expert_count; ++e) {
         if (ids[e] == ids[e - 256]) { ids[e] = (ids[e] + 1) % kDistinct; }
     }
-    if (native_records != 0) {
+    if (!mixed.empty()) {
+        std::iota(ids.end() - kDistinct, ids.end(), 0);
+        bank.row_pairs.reserve(ids.size());
+        for (const auto id : ids) { bank.row_pairs.push_back(mixed[id]); }
+    } else if (native_records != 0) {
         ids.back() = 0;
         bank.native.resize(ops::kIqExpertMaskWords);
         for (int e = 0; e < expert_count; ++e) {
@@ -406,13 +424,67 @@ std::vector<float> run(const Bank& bank, const Call& call, const DeviceBuffer* r
                               bank.native.size() * sizeof(std::uint32_t), cudaMemcpyHostToDevice),
                    "source MXFP4 mask");
     }
-    const ops::IqExpertTable table{Tensor(records->p, DType::I64, {expert_count}), bank.pair,
-                                   bank.routing, native};
-    WorkspaceArena workspace(ops::iq_clamped_experts_workspace_capacity_bytes(bank.routing, n));
-    ops::iq_clamped_experts(x, ids, weights, table, call.local.empty() ? nullptr : &local, y,
-                            workspace, nullptr);
+    ops::IqExpertTable table{Tensor(records->p, DType::I64, {expert_count}), bank.pair,
+                             bank.routing, native};
+    const auto schedule =
+        bank.row_pairs.empty() ? ops::IqExpertSchedule::Homogeneous : ops::IqExpertSchedule::Mixed;
+    if (schedule == ops::IqExpertSchedule::Mixed) {
+        std::vector<std::int32_t> tags;
+        tags.reserve(bank.row_pairs.size());
+        for (int row = 0; row < expert_count; ++row) {
+            const auto pair = bank.row_pairs[row];
+            tags.push_back(ops::iq_expert_codec_tag(pair));
+            if (call.computed(row)) {
+                ++table.gate_up_eligible.at(static_cast<std::size_t>(pair.gate_up));
+                ++table.down_eligible.at(static_cast<std::size_t>(pair.down));
+            }
+        }
+        table.row_codecs = operands.alloc(DType::I32, {expert_count});
+        cuda_check(cudaMemcpy(table.row_codecs.data, tags.data(), tags.size() * sizeof(tags[0]),
+                              cudaMemcpyHostToDevice),
+                   "mixed codec tags");
+    }
+    WorkspaceArena workspace(
+        ops::iq_clamped_experts_workspace_capacity_bytes(bank.routing, n, schedule));
+    const auto launch = [&](cudaStream_t stream) {
+        ops::iq_clamped_experts(x, ids, weights, table, call.local.empty() ? nullptr : &local, y,
+                                workspace, stream);
+    };
+    launch(nullptr);
     test::cuda_synchronize();
     cuda_check(cudaMemcpy(out.data(), y.data, out.size() * 4, cudaMemcpyDeviceToHost), "y");
+    if (schedule == ops::IqExpertSchedule::Mixed) {
+        const CudaStream stream;
+        DecodeGraphDefinition graph;
+        graph.capture(stream.get(), [&] { launch(stream.get()); });
+        DecodeGraphExecutable replay;
+        replay.instantiate(graph);
+        std::vector<float> got(out.size());
+        const auto launch_and_read = [&] {
+            replay.launch(stream.get());
+            cuda_check(cudaStreamSynchronize(stream.get()), "mixed graph replay");
+            cuda_check(
+                cudaMemcpy(got.data(), y.data, got.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                "mixed graph result");
+        };
+        std::vector<std::int32_t> empty(call.experts.size(), ops::kInactiveExpertRoute);
+        cuda_check(cudaMemcpy(ids.data, empty.data(), empty.size() * sizeof(empty[0]),
+                              cudaMemcpyHostToDevice),
+                   "empty mixed replay routes");
+        launch_and_read();
+        if (!std::ranges::all_of(
+                got, [](float value) { return std::bit_cast<std::uint32_t>(value) == 0; })) {
+            throw std::runtime_error("empty mixed replay did not return all positive zeros");
+        }
+        cuda_check(cudaMemcpy(ids.data, call.experts.data(), call.experts.size() * sizeof(empty[0]),
+                              cudaMemcpyHostToDevice),
+                   "populated mixed replay routes");
+        launch_and_read();
+        if (std::memcmp(got.data(), out.data(), got.size() * sizeof(float)) != 0) {
+            throw std::runtime_error(
+                "populated mixed replay differs from eager output after empty replay");
+        }
+    }
     return out;
 }
 
@@ -678,7 +750,58 @@ std::vector<int> uniform_experts(std::mt19937_64& rng, int experts, int routes) 
     return pool;
 }
 
-// The full sweep of one codec pair at `routing`. `extents` are the router-like call widths.
+void run_projection_buckets(Totals& totals, bool sanitizer) {
+    constexpr auto i1 = IqExpertCodec::Iq1M;
+    constexpr auto i2 = IqExpertCodec::Iq2Xxs;
+    constexpr auto i3 = IqExpertCodec::Iq2Xs;
+    constexpr std::array<IqExpertCodecPair, kDistinct> pairs{{
+        {i1, i2},
+        {i2, i2},
+        {i1, i3},
+        {i2, i1},
+        {i3, i1},
+        kDsparkPair,
+        {i1, i1},
+        {i3, i3},
+    }};
+    constexpr std::uint64_t seed = 6138;
+    constexpr std::array widths{ops::kIqCodeExpertsPerLayer, ops::kIqExpertsPerLayer};
+    const auto extents =
+        sanitizer ? std::vector{5, 49} : std::vector{1, 4, 5, 8, 9, 16, 47, 48, 49, 96, 97, 4096};
+    for (const auto width : widths) {
+        const auto bank =
+            make_bank(pairs.front(), IqExpertRouting::Target, seed, {}, width, 0, pairs);
+        std::mt19937_64 rng(seed);
+        for (const auto n : extents) {
+            Call call;
+            call.tokens = n;
+            fill_activations(call, rng);
+            const int end = width - kDistinct;
+            const std::vector<int> routed{end + 5, end + 2, end, end + 4, end + 1, end + 3};
+            fill_uniform_routes(call, rng, routed);
+            call.local.assign(ops::kIqExpertMaskWords, ~std::uint32_t{0});
+            // Leave fixed buckets open while tokens alternate missing slots and ownership.
+            if (n != 4096) {
+                call.local[(end + 3) / 32] &= ~(1U << ((end + 3) % 32));
+                for (int t = 1; t < n; t += 2) {
+                    call.experts[t * call.routes + 3] = ops::kInactiveExpertRoute;
+                }
+            } else {
+                // One hot expert spans the entire wide schedule, with mixed slots at both ends.
+                for (int t = 1; t + 1 < n; ++t) {
+                    std::fill_n(call.experts.begin() + std::ptrdiff_t{t} * call.routes + 1,
+                                call.routes - 1, ops::kInactiveExpertRoute);
+                }
+            }
+            const auto y = run(bank, call);
+            Verdict v;
+            check_numeric(bank, call, y, sample_tokens(n, 4), v);
+            report(totals,
+                   "projection buckets E=" + std::to_string(width) + " T=" + std::to_string(n), v);
+        }
+    }
+}
+
 void run_mixed(Totals& totals) {
     constexpr IqExpertCodecPair pair{IqExpertCodec::Iq1M, IqExpertCodec::Iq1M};
     constexpr int width          = ops::kIqExpertsPerLayer;
@@ -976,7 +1099,10 @@ int main(int argc, char** argv) {
     try {
         const bool real = argc > 1 && std::string(argv[1]) == "--real";
         Totals totals;
-        if (real) {
+        const std::string_view mode = argc > 1 ? argv[1] : "";
+        if (mode == "--mixed" || mode == "--mixed-sanitizer") {
+            run_projection_buckets(totals, mode == "--mixed-sanitizer");
+        } else if (real) {
             const char* weights = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS");
             if (weights == nullptr || *weights == '\0') {
                 std::printf("SKIP: NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS is not set\n");

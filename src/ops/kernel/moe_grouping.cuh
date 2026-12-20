@@ -24,6 +24,7 @@
 #include <cuda_bf16.h>
 
 #include <cstdint>
+#include <type_traits>
 
 namespace ninfer::ops::detail {
 
@@ -55,33 +56,33 @@ __device__ __forceinline__ bool moe_expert_is_local(const std::uint32_t* local_e
 
 // Exclusive prefix sum over the Warps * 32 threads of the block; total receives the block sum.
 // Contains three block barriers; every thread must call it.
-template <int Warps>
-__device__ int moe_block_exclusive_sum(int value, int* scratch, int& total) {
+template <int Warps, class T>
+__device__ T moe_block_exclusive_sum(T value, T* scratch, T& total) {
     static_assert(Warps >= 1 && Warps <= kWarpSize);
     const int lane = static_cast<int>(threadIdx.x) % kWarpSize;
     const int warp = static_cast<int>(threadIdx.x) / kWarpSize;
-    int inclusive  = value;
+    T inclusive    = value;
 #pragma unroll
     for (int offset = 1; offset < kWarpSize; offset *= 2) {
-        const int lower = __shfl_up_sync(kFullWarpMask, inclusive, offset);
+        const T lower = __shfl_up_sync(kFullWarpMask, inclusive, offset);
         if (lane >= offset) { inclusive += lower; }
     }
     if (lane == kWarpSize - 1) { scratch[warp] = inclusive; }
     __syncthreads();
     if (warp == 0) {
-        const int warp_total = lane < Warps ? scratch[lane] : 0;
-        int prefix           = warp_total;
+        const T warp_total = lane < Warps ? scratch[lane] : 0;
+        T prefix           = warp_total;
 #pragma unroll
         for (int offset = 1; offset < kWarpSize; offset *= 2) {
-            const int lower = __shfl_up_sync(kFullWarpMask, prefix, offset);
+            const T lower = __shfl_up_sync(kFullWarpMask, prefix, offset);
             if (lane >= offset) { prefix += lower; }
         }
         if (lane < Warps) { scratch[lane] = prefix - warp_total; }
         if (lane == Warps - 1) { scratch[Warps] = prefix; }
     }
     __syncthreads();
-    const int exclusive = scratch[warp] + inclusive - value;
-    total               = scratch[Warps];
+    const T exclusive = scratch[warp] + inclusive - value;
+    total             = scratch[Warps];
     __syncthreads();
     return exclusive;
 }
@@ -101,14 +102,15 @@ __device__ int moe_block_exclusive_sum(int value, int* scratch, int& total) {
 // non-local experts are not scheduled. An optional excluded bitset removes a disjoint codec
 // group from those local routes. Inactive entries, when supported by G, are also omitted.
 // Other IDs outside the active width are clamped to keep violations inside the record table.
-template <class G, bool Exclude = false>
+template <class G, bool Exclude = false, class EmitJobs = std::nullptr_t>
 __global__ void __launch_bounds__(G::kThreads)
     moe_group_kernel(const std::int32_t* __restrict__ expert_ids,
                      const std::uint64_t* __restrict__ deferred,
                      const std::uint32_t* __restrict__ local_experts, int tokens, int token_tile,
                      std::int32_t* __restrict__ sorted, MoeJob* __restrict__ jobs,
                      MoeJobSchedule* __restrict__ schedule, int width = G::kExperts,
-                     const std::uint32_t* __restrict__ excluded = nullptr) {
+                     const std::uint32_t* __restrict__ excluded = nullptr,
+                     EmitJobs emit_jobs                         = nullptr) {
     constexpr int kWarps   = G::kWarps;
     constexpr int kExperts = G::kExperts;
     __shared__ int counts[kWarps][kExperts];
@@ -119,7 +121,7 @@ __global__ void __launch_bounds__(G::kThreads)
     const int warp = tid / kWarpSize;
     // A programmatic dependent launched after this grid waits for its completion before reading
     // the job table, so it may be scheduled at once.
-    pdl::trigger_dependents();
+    if constexpr (std::is_same_v<EmitJobs, std::nullptr_t>) { pdl::trigger_dependents(); }
 #pragma unroll
     for (int w = 0; w < kWarps; ++w) { counts[w][tid] = 0; }
     __syncthreads();
@@ -165,31 +167,38 @@ __global__ void __launch_bounds__(G::kThreads)
     int unused            = 0;
     routed_offset[tid]    = moe_block_exclusive_sum<kWarps>(assignments, scratch, unused);
     const int expert_jobs = (assignments + token_tile - 1) / token_tile;
-    const int shared_jobs = G::kSharedExpert ? (tokens + token_tile - 1) / token_tile : 0;
-    const bool late       = deferred != nullptr && expert_jobs > 0 && deferred[tid] != 0;
-    int resident_jobs     = 0;
-    int late_jobs         = 0;
-    const int resident_offset =
-        moe_block_exclusive_sum<kWarps>(late ? 0 : expert_jobs, scratch, resident_jobs);
-    const int late_offset =
-        moe_block_exclusive_sum<kWarps>(late ? expert_jobs : 0, scratch, late_jobs);
-    const int job_base = shared_jobs + (late ? resident_jobs + late_offset : resident_offset);
-    for (int i = 0; i < expert_jobs; ++i) {
-        jobs[job_base + i] = MoeJob{tid, shared_positions + routed_offset[tid] + i * token_tile,
-                                    min(token_tile, assignments - i * token_tile)};
-    }
-    if constexpr (G::kSharedExpert) {
-        for (int i = tid; i < shared_jobs; i += G::kThreads) {
-            jobs[i] =
-                MoeJob{G::kSharedId, i * token_tile, min(token_tile, tokens - i * token_tile)};
+    if constexpr (!std::is_same_v<EmitJobs, std::nullptr_t>) {
+        static_assert(!G::kSharedExpert && !Exclude);
+        emit_jobs(tid, width, assignments, expert_jobs, routed_offset[tid], token_tile, jobs);
+    } else {
+        const int shared_jobs = G::kSharedExpert ? (tokens + token_tile - 1) / token_tile : 0;
+        const bool late       = deferred != nullptr && expert_jobs > 0 && deferred[tid] != 0;
+        int resident_jobs     = 0;
+        int late_jobs         = 0;
+        const int resident_offset =
+            moe_block_exclusive_sum<kWarps>(late ? 0 : expert_jobs, scratch, resident_jobs);
+        const int late_offset =
+            moe_block_exclusive_sum<kWarps>(late ? expert_jobs : 0, scratch, late_jobs);
+        const int job_base = shared_jobs + (late ? resident_jobs + late_offset : resident_offset);
+        for (int i = 0; i < expert_jobs; ++i) {
+            jobs[job_base + i] = MoeJob{tid, shared_positions + routed_offset[tid] + i * token_tile,
+                                        min(token_tile, assignments - i * token_tile)};
         }
-        for (int t = tid; t < tokens; t += G::kThreads) { sorted[t] = t * G::kSlots + G::kTopK; }
+        if constexpr (G::kSharedExpert) {
+            for (int i = tid; i < shared_jobs; i += G::kThreads) {
+                jobs[i] =
+                    MoeJob{G::kSharedId, i * token_tile, min(token_tile, tokens - i * token_tile)};
+            }
+            for (int t = tid; t < tokens; t += G::kThreads) {
+                sorted[t] = t * G::kSlots + G::kTopK;
+            }
+        }
+        if (tid == 0) {
+            schedule->job_count[0] = shared_jobs + resident_jobs;
+            schedule->job_count[1] = shared_jobs + resident_jobs + late_jobs;
+        }
+        if (tid < kMoeMatmulLaunches) { schedule->next_item[tid] = 0; }
     }
-    if (tid == 0) {
-        schedule->job_count[0] = shared_jobs + resident_jobs;
-        schedule->job_count[1] = shared_jobs + resident_jobs + late_jobs;
-    }
-    if (tid < kMoeMatmulLaunches) { schedule->next_item[tid] = 0; }
     __syncthreads();
     walk(true);
 }

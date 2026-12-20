@@ -8,6 +8,7 @@
 
 #include <cuda_runtime.h> // cudaStream_t
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -47,6 +48,13 @@ struct IqExpertTable {
     IqExpertCodecPair codecs;
     IqExpertRouting routing = IqExpertRouting::Target;
     Tensor native           = {};
+
+    // Mixed Target only. One I32 per row: gate/up codec in bits [0,8), down in [8,16).
+    // The immutable launch bounds count all eligible records, including selectable copies,
+    // independently for the two projections. The local mask may only narrow that set.
+    Tensor row_codecs = {};
+    std::array<std::int32_t, 4> gate_up_eligible{};
+    std::array<std::int32_t, 4> down_eligible{};
 };
 
 /**
@@ -54,8 +62,9 @@ struct IqExpertTable {
  * in [1, kIqExpertsMaxTokens], else std::invalid_argument. For Target routing about 137 KiB per
  * token at T <= 48 and 77 KiB per token above (308 MiB at 4096); Dspark routing needs half.
  */
-[[nodiscard]] std::size_t iq_clamped_experts_workspace_capacity_bytes(IqExpertRouting routing,
-                                                                      std::int32_t max_tokens);
+[[nodiscard]] std::size_t iq_clamped_experts_workspace_capacity_bytes(
+    IqExpertRouting routing, std::int32_t max_tokens,
+    IqExpertSchedule schedule = IqExpertSchedule::Homogeneous);
 
 /**
  * Op: iq_clamped_experts
