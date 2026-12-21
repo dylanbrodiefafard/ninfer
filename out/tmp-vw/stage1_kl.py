@@ -39,7 +39,7 @@ def panel_receipt(view):
     return manifest, receipt
 
 
-def load_panel(view, *, snapshot_tokens=None):
+def load_panel(view, *, snapshot_tokens=None, checkpoint_sha256=None):
     import numpy as np
     from tools.reference.deepseek_v4_1_flash.corrected_labels_1214 import load_labels
     from tools.reference.deepseek_v4_1_flash.measure_roles import role_file
@@ -53,6 +53,8 @@ def load_panel(view, *, snapshot_tokens=None):
     require(split == "evaluation", "expected a holdout")
     checkpoint = audit.Bindings()
     require(checkpoint.checkpoint(SOURCE) == receipt["checkpoint"], "wrong source checkpoint")
+    if checkpoint_sha256 is not None:
+        require(checkpoint_sha256 == receipt["checkpoint"], "opened source differs from audit")
     bindings = receipt["bindings"]
     require(
         all(bindings.get(path) == value for path, value in checkpoint.items()),
@@ -93,11 +95,15 @@ def load_panel(view, *, snapshot_tokens=None):
     return replay_sessions, indices, groups[indices]
 
 
-def replay_panel(view, excluded_families=(), excluded_rows=None, *, snapshot_tokens=None):
+def replay_panel(
+    view, excluded_families=(), excluded_rows=None, *, snapshot_tokens=None, checkpoint_sha256=None
+):
     """Keep only sessions with scores, preserving their whole causal prefixes."""
     import numpy as np
 
-    sessions, indices, groups = load_panel(view, snapshot_tokens=snapshot_tokens)
+    sessions, indices, groups = load_panel(
+        view, snapshot_tokens=snapshot_tokens, checkpoint_sha256=checkpoint_sha256
+    )
     rows_excluded = 0
     if excluded_rows is not None:
         include = ~np.isin(indices, excluded_rows)

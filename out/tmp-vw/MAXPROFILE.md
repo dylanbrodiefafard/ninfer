@@ -264,15 +264,18 @@ Private results are under `~/ai/deepseek-1214-calib/private/max-4a-measure/<id>/
 `kl-absolute-{work,decomp}.json`, with family-weighted forward KL and its bootstrap interval,
 token-weighted forward KL, and token top-1 agreement. Retry reuses completed reports and verified
 FP32 logit cache files only for the same pack seal and SHA-256, source file SHA-256s, replay panel
-and row set, harness revisions and working changes, and dtype. The worker hashes source files on
-first use and reuses those digests only for unchanged file instances. Each pack needs about
-13.5 GB for its two full logit arrays; the measurement mode has not been timed on GPU.
+and row set, harness revisions and working changes, and dtype. The cache key hashes the opened
+checkpoint metadata, including the tokenizer, tokenizer configuration, chat template, and chat
+encoding source. Replay consumes sealed metadata bytes and pinned shard descriptors; shard hashes
+are reused only for unchanged file instances. Each pack needs about 13.5 GB for its two full
+logit arrays; the measurement mode has not been timed on GPU.
 
 Admission requires both GPU locks, 61 GiB host and 40 GiB cgroup RAM headroom, and five continuous
 seconds of observed GPU idle. The lock-owning keeper records the launcher, keeper and worker
 identities before replay starts. Launcher death triggers bounded worker-group teardown; the keeper
 holds custody through teardown, with a hard cleanup cutoff and an error if group exit cannot be
-verified.
+verified. This trusted single-owner setup assumes the keeper is not stopped; if a stalled keeper
+holds the locks, manually send `SIGKILL` to the keeper PID in the `keeper.json` identities file.
 
 **4a diagnostics.** `temperature-grid-{work,decomp}.json` uses the existing paired head's
 full-vocabulary FP32 distributions, with full held at temperature 1. For candidate and cal1

@@ -10,9 +10,10 @@ import subprocess as sp
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
-from max_inputs import PACK_DIGEST, artifact_identity, file_stamp, open_packed_snapshot, stamp
+from max_inputs import PACK_DIGEST, file_stamp, open_packed_snapshot, stamp
 from max_kl import opus_rows
 from max_kl_readout import VIEWS
 from max_leak import sync_directory, write_seal
@@ -40,7 +41,9 @@ PROFILE = "decomp"
 STORE = PRIVATE / "max-4a-measure"
 SPOOL_BYTES = 32 * GIB
 LOGITS_DTYPE = np.dtype("<f4")
-CACHE_FORMAT = 2
+CACHE_FORMAT = 3
+SOURCE_INDEX = "model.safetensors.index.json"
+TOKENIZER = "tokenizer.json"
 # Linux fcntl ABI; the measurement interpreter does not expose the seal constants.
 F_ADD_SEALS = 1033
 F_SEAL_SEAL, F_SEAL_SHRINK, F_SEAL_GROW, F_SEAL_WRITE = 1, 2, 4, 8
@@ -58,6 +61,15 @@ class Panel:
         return None if self.inputs is None else digest_json(self.inputs)
 
 
+def sealed_bytes(stack, label, raw):
+    fd = os.memfd_create(label, os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    stream = stack.enter_context(os.fdopen(fd, "wb"))
+    stream.write(raw)
+    stream.flush()
+    fcntl.fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL)
+    return Path(f"/proc/self/fd/{fd}")
+
+
 class Tokens:
     """Snapshot the exact audited bytes consumed by every embedding and Engram read."""
 
@@ -71,16 +83,7 @@ class Tokens:
             len(raw) >= session.length * 4 and hashlib.sha256(raw).hexdigest() == expected,
             "stale numeric holdout tokens",
         )
-        fd = os.memfd_create("4a-tokens", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
-        stream = self.stack.enter_context(os.fdopen(fd, "wb"))
-        stream.write(memoryview(raw)[: session.length * 4])
-        stream.flush()
-        fcntl.fcntl(
-            fd,
-            F_ADD_SEALS,
-            F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL,
-        )
-        path = Path(f"/proc/self/fd/{fd}")
+        path = sealed_bytes(self.stack, "4a-tokens", memoryview(raw)[: session.length * 4])
         self.digests[path] = expected
         return path
 
@@ -100,39 +103,83 @@ def digest_json(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
-def source_snapshot():
-    index = SOURCE / "model.safetensors.index.json"
-    identity = file_stamp(index)
-    shards = set(load(index)["weight_map"].values())
-    require(shards and all(Path(name).name == name for name in shards), "invalid source index")
-    snapshot = {
-        name: file_stamp(SOURCE / name)
-        for name in sorted(shards | {index.name, "tokenizer.json", "config.json"})
-    }
-    require(snapshot[index.name] == identity, "source index changed during admission")
-    return snapshot
+@dataclass(frozen=True)
+class SourceInputs:
+    metadata: dict[str, bytes]
+    metadata_sha256: dict[str, str]
+    stamps: dict[str, list[int]]
+    fds: dict[str, int]
 
+    @classmethod
+    def open(cls, files):
+        from tools.reference.deepseek_v4_1_flash.manifest_audit_1214 import CHECKPOINT_FILES
 
-def source_digests(snapshot, *, progress=None):
-    """Reuse SHA-256s only for the exact previously hashed source file instances."""
-    from tools.reference.deepseek_v4_1_flash.manifest_audit_1214 import sha256
+        stamps, fds = {}, {}
 
-    record = STORE / "source-digests.json"
-    previous = load(record) if record.is_file() else {}
-    digests = {}
-    for name, identity in snapshot.items():
-        cached = previous.get(name, {})
-        if cached.get("snapshot") != identity or not sha256(cached.get("sha256")):
-            if progress is None:
-                return None
-            cached = artifact_identity(SOURCE / name)
-            require(cached["snapshot"] == identity, "source changed while hashing")
-            progress()
-        digests[name] = cached
-    require(source_snapshot() == snapshot, "source changed during digest verification")
-    if digests != previous:
-        write_seal(record, digests)
-    return {name: entry["sha256"] for name, entry in digests.items()}
+        def pin(name):
+            fd = files.fileno(SOURCE / name)
+            fds[name] = fd
+            info = os.fstat(fd)
+            stamps[name] = stamp(info)
+            return info.st_size
+
+        metadata = {name: files.read(SOURCE / name, 0, pin(name)) for name in CHECKPOINT_FILES}
+        shards = set(json.loads(metadata[SOURCE_INDEX])["weight_map"].values())
+        require(shards and all(Path(name).name == name for name in shards), "invalid source index")
+        for name in sorted(shards):
+            require(name not in fds, "source shard overlaps checkpoint metadata")
+            pin(name)
+        metadata_sha256 = {name: hashlib.sha256(raw).hexdigest() for name, raw in metadata.items()}
+        source = cls(metadata, metadata_sha256, stamps, fds)
+        source.verify()
+        return source
+
+    def verify(self):
+        for name, identity in self.stamps.items():
+            require(
+                stamp(os.fstat(self.fds[name])) == identity == file_stamp(SOURCE / name),
+                f"full reference changed: {name}",
+            )
+
+    def digests(self, *, progress=None):
+        """Hash metadata bytes directly; reuse large shard digests only for pinned instances."""
+        from tools.reference.deepseek_v4_1_flash.manifest_audit_1214 import sha256
+
+        record = STORE / "source-digests.json"
+        previous = load(record) if record.is_file() else {}
+        shards = {}
+        for name, identity in self.stamps.items():
+            if name in self.metadata:
+                continue
+            cached = previous.get(name, {})
+            if cached.get("snapshot") != identity or not sha256(cached.get("sha256")):
+                if progress is None:
+                    return None
+                with os.fdopen(self.fds[name], "rb", closefd=False) as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                require(stamp(os.fstat(self.fds[name])) == identity, f"source changed: {name}")
+                cached = dict(sha256=digest, snapshot=identity)
+                progress()
+            shards[name] = cached
+        self.verify()
+        if progress is not None and shards != previous:
+            write_seal(record, shards)
+        return self.metadata_sha256 | {name: entry["sha256"] for name, entry in shards.items()}
+
+    def replay_directory(self, stack):
+        # The reference takes a directory, including for index/config and tokenizer reads.
+        # Expose only sealed metadata bytes and the already-pinned shard inodes there.
+        directory = Path(stack.enter_context(TemporaryDirectory(prefix="4a-source-")))
+        for name, fd in self.fds.items():
+            path = directory / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            target = (
+                sealed_bytes(stack, "4a-source", self.metadata[name])
+                if name in self.metadata
+                else Path(f"/proc/self/fd/{fd}")
+            )
+            path.symlink_to(target)
+        return directory
 
 
 def harness_identity():
@@ -153,7 +200,7 @@ def harness_identity():
     )
 
 
-def input_panels(campaign, tokens, harness, *, progress=None):
+def input_panels(campaign, files, harness, *, progress=None):
     from max_profile import require_published_pack
     from tools.reference.deepseek_v4_1_flash.manifest_audit_1214 import sha256
 
@@ -184,13 +231,13 @@ def input_panels(campaign, tokens, harness, *, progress=None):
         and sha256(pack_digest["sha256"]),
         "pack SHA-256 is not bound to the admitted instance",
     )
-    snapshot = source_snapshot()
-    source = source_digests(snapshot, progress=progress)
+    source = SourceInputs.open(files)
+    source_sha256 = source.digests(progress=progress)
     require(Path(ref.__file__).is_relative_to(MEASURE), "replay must use the measurement checkout")
     reference = dict(
         **binding,
         pack_sha256=pack_digest["sha256"],
-        source_sha256=source,
+        source_sha256=source_sha256,
         harness=harness,
         torch=ref.torch.__version__,
         cuda=ref.torch.version.cuda,
@@ -199,12 +246,17 @@ def input_panels(campaign, tokens, harness, *, progress=None):
         format=CACHE_FORMAT,
     )
     panels = {}
+    tokens = Tokens(files)
     for view in VIEWS:
         receipt = V4 / f"audit/{view}.receipt.json"
         receipt_stamp = file_stamp(receipt)
         receipt_sha = hashlib.sha256(receipt.read_bytes()).hexdigest()
         sessions, rows, families, _ = replay_panel(
-            view, reserved[view], opus_rows(view), snapshot_tokens=tokens
+            view,
+            reserved[view],
+            opus_rows(view),
+            snapshot_tokens=tokens,
+            checkpoint_sha256=source.metadata_sha256,
         )
         require(file_stamp(receipt) == receipt_stamp, "panel receipt changed during admission")
         args = replay_args(ref)
@@ -219,8 +271,9 @@ def input_panels(campaign, tokens, harness, *, progress=None):
             rows=rows.tolist(),
             families=families.tolist(),
         )
-        panels[view] = Panel(inputs if source is not None else None, plan[0], rows, families)
-    return artifact, seal["artifact"], profile, selected, binding, snapshot, panels
+        panels[view] = Panel(inputs if source_sha256 is not None else None, plan[0], rows, families)
+    source.verify()
+    return artifact, seal["artifact"], profile, selected, binding, source, panels
 
 
 def cache_path(view, key):
@@ -419,8 +472,8 @@ def worker(campaign, expected_harness):
     harness = harness_identity()
     require(digest_json(harness) == expected_harness, "measurement harness changed before replay")
     with ReadFiles() as files:
-        path, packed_stamp, profile, selected, binding, snapshot, panels = input_panels(
-            campaign, Tokens(files), harness, progress=note_progress
+        path, packed_stamp, profile, selected, binding, inputs, panels = input_panels(
+            campaign, files, harness, progress=note_progress
         )
         require(harness_identity() == harness, "measurement harness changed during planning")
         todo = list(pending(campaign, binding, panels))
@@ -428,12 +481,10 @@ def worker(campaign, expected_harness):
             return
         device = ref.gated_device()
         artifact = files.enter_context(open_packed_snapshot(path, packed_stamp))
-        for name, identity in snapshot.items():
-            fd = files.fileno(SOURCE / name)
-            require(stamp(os.fstat(fd)) == identity, "source changed before replay opened it")
-        source, packed_source = Source(SOURCE, files), PackedSource(SOURCE, files)
+        directory = inputs.replay_directory(files)
+        source, packed_source = Source(directory, files), PackedSource(directory, files)
         ref.check_source(source, range(ref.ref.N_LAYERS))
-        token_map, _ = build_compressed_token_map(SOURCE / "tokenizer.json")
+        token_map, _ = build_compressed_token_map(directory / TOKENIZER)
         constants = derive_constants(np.asarray(token_map, dtype=np.int64))
         validate_profile_directory(artifact)
         packed = PackedWeights(artifact, packed_source, selected, profile)
@@ -468,7 +519,7 @@ def worker(campaign, expected_harness):
                     capture=capture,
                 )
                 require(file_stamp(path) == packed_stamp, "packed artifact changed during replay")
-                require(source_snapshot() == snapshot, "full reference changed during replay")
+                inputs.verify()
                 require(harness_identity() == harness, "measurement harness changed during replay")
                 if not capture:
                     require(
@@ -492,14 +543,15 @@ def launch(campaign, *, dry_run):
     """Plan without devices, or supervise the resumable worker under both GPU locks."""
     from max_kl_keeper import run
     from max_profile import HYBRID_ENV, env
+    from tools.reference.deepseek_v4_1_flash.measure_weights import ReadFiles
 
     from tools.reference.deepseek_v4_1_flash import measure_watchdog as watch
 
     harness = harness_identity()
 
     def plan():
-        with ExitStack() as snapshots:
-            *_, binding, _, panels = input_panels(campaign, Tokens(snapshots), harness)
+        with ReadFiles() as files:
+            *_, binding, _, panels = input_panels(campaign, files, harness)
         views = list(pending(campaign, binding, panels))
         for view in views:
             panel = panels[view]

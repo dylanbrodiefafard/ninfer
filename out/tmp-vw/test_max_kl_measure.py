@@ -19,8 +19,22 @@ import max_kl_measure as measure
 import numpy as np
 import torch
 from max_leak import write_seal
+from tokenizers import Tokenizer, models
+from tools.reference.deepseek_v4_1_flash.manifest_audit_1214 import CHECKPOINT_FILES
 from tools.reference.deepseek_v4_1_flash.measure_math import mm
 from tools.reference.deepseek_v4_1_flash.measure_stats import compare, distribution
+from tools.reference.deepseek_v4_1_flash.measure_weights import ReadFiles, Source
+
+from tools.reference.deepseek_v4_1_flash.engram import build_compressed_token_map
+
+
+def source_fixture(directory):
+    for name in CHECKPOINT_FILES:
+        path = directory / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}")
+    (directory / measure.SOURCE_INDEX).write_text('{"weight_map":{"x":"shard"}}')
+    (directory / "shard").write_bytes(b"a")
 
 
 class MeasurementTest(unittest.TestCase):
@@ -163,23 +177,69 @@ class MeasurementTest(unittest.TestCase):
                 )
 
     def test_source_digest_is_not_reused_for_a_changed_shard(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            ReadFiles() as first_files,
+            ReadFiles() as new_files,
+        ):
             root = Path(temp)
-            (root / "model.safetensors.index.json").write_text('{"weight_map":{"x":"shard"}}')
-            (root / "tokenizer.json").write_text("{}")
-            (root / "config.json").write_text("{}")
-            shard = root / "shard"
-            shard.write_bytes(b"a")
+            source_fixture(root)
             with patch.multiple(measure, SOURCE=root, STORE=root):
-                before = measure.source_snapshot()
-                first = measure.source_digests(before, progress=lambda: None)
-                self.assertEqual(measure.source_digests(before), first)
-                shard.write_bytes(b"b")
-                after = measure.source_snapshot()
-                self.assertIsNone(measure.source_digests(after))
-                second = measure.source_digests(after, progress=lambda: None)
+                before = measure.SourceInputs.open(first_files)
+                first = before.digests(progress=lambda: None)
+                self.assertEqual(before.digests(), first)
+                (root / "shard").write_bytes(b"b")
+                after = measure.SourceInputs.open(new_files)
+                self.assertIsNone(after.digests())
+                second = after.digests(progress=lambda: None)
                 self.assertEqual(second["shard"], hashlib.sha256(b"b").hexdigest())
                 self.assertNotEqual(first, second)
+
+    def test_tokenizer_swap_changes_cache_key_but_not_open_replay(self):
+        with tempfile.TemporaryDirectory() as temp, ReadFiles() as files:
+            store = Path(temp)
+            current, replacement, original = (store / n for n in ("current", "replacement", "old"))
+            source_fixture(current)
+            source_fixture(replacement)
+            for directory, text in ((current, "a"), (replacement, "B")):
+                tokenizer = Tokenizer(models.WordLevel({"[UNK]": 0, "A": 1, text: 2}, "[UNK]"))
+                tokenizer.save(str(directory / measure.TOKENIZER))
+            with patch.multiple(measure, SOURCE=current, STORE=store):
+                source = measure.SourceInputs.open(files)
+                first = source.digests(progress=lambda: None)
+                self.assertEqual(
+                    first[measure.TOKENIZER],
+                    hashlib.sha256((current / measure.TOKENIZER).read_bytes()).hexdigest(),
+                )
+                current.rename(original)
+                replacement.rename(current)
+                # The pathname can lead to a different Engram map while the original files
+                # still have the same identities when the directory is put back.
+                self.assertEqual(
+                    build_compressed_token_map(current / measure.TOKENIZER)[0], [0, 1, 2]
+                )
+                with ReadFiles() as new_files:
+                    second = measure.SourceInputs.open(new_files).digests(progress=lambda: None)
+                self.assertEqual(first | {measure.TOKENIZER: second[measure.TOKENIZER]}, second)
+                self.assertNotEqual(first[measure.TOKENIZER], second[measure.TOKENIZER])
+                (current / measure.SOURCE_INDEX).write_text('{"weight_map":{"x":"different"}}')
+                (current / "shard").write_bytes(b"b")
+                replay = source.replay_directory(files)
+                self.assertEqual(
+                    build_compressed_token_map(replay / measure.TOKENIZER)[0], [0, 1, 1]
+                )
+                self.assertEqual(Source(replay, files).index, {"x": "shard"})
+                self.assertEqual(files.read(replay / "shard", 0, 1), b"a")
+                current.rename(replacement)
+                original.rename(current)
+                source.verify()
+
+                def panel(digests):
+                    return measure.Panel(
+                        dict(source_sha256=digests), None, np.array([0]), np.array([0])
+                    )
+
+                self.assertNotEqual(panel(first).key, panel(second).key)
 
     def test_keeper_releases_both_locks_after_launcher_sigkill(self):
         script = """
