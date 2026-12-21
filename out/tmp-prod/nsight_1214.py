@@ -20,10 +20,12 @@ import time
 from contextlib import suppress
 from itertools import pairwise
 from pathlib import Path
+from typing import NamedTuple
 
 from nsight_capture_1214 import (
     CAPTURE_SECONDS,
     CELLS,
+    OVERRIDE_CELLS,
     PORT,
     SESSION,
     START_TRACE_FLAGS,
@@ -176,6 +178,35 @@ LD_LIBRARY_PATH="/src/out/nsyslibs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
 
 class LaunchError(Exception):
     pass
+
+
+class ServerBuild(NamedTuple):
+    """A replacement server from the production build volume."""
+
+    subpath: str
+    revision: str
+    sha256: str
+
+    @property
+    def server(self):
+        return f"/build/{self.subpath}/apps/ninfer-serve"
+
+    def boot_check(self):
+        """Require the build's published revision receipt; BOOT then hashes the server itself."""
+        receipt = shlex.quote(f"/build/{self.subpath}/source-revision")
+        expected = shlex.quote(f"{self.revision} {self.sha256}")
+        return (
+            f'\nif [ "$(cat -- {receipt})" != {expected} ]; then\n'
+            "  echo 'Server build override: source revision mismatch' >&2\n"
+            "  exit 1\n"
+            "fi"
+        )
+
+
+class Campaign(NamedTuple):
+    root: Path
+    cells: dict = CELLS
+    override: ServerBuild | None = None
 
 
 def command(*argv, timeout=15):
@@ -353,7 +384,7 @@ def profile_artifact(manifest_artifact, pack, override):
     return path, pack != manifest_pack
 
 
-def resume_identity(pins, argv):
+def resume_identity(pins, argv, cells, override=None):
     stable_argv = list(argv)
     for flag in TELEMETRY_FLAGS:
         i = stable_argv.index(flag) + 1
@@ -365,8 +396,10 @@ def resume_identity(pins, argv):
         stable_argv,
         LAUNCH_TRACE_FLAGS,
         worker,
-        (PORT, SESSION, CELLS, CAPTURE_SECONDS, START_TRACE_FLAGS),
+        (PORT, SESSION, cells, CAPTURE_SECONDS, START_TRACE_FLAGS),
     ]
+    if override is not None:
+        key.append(override)
     return hashlib.sha256(json.dumps(key).encode()).hexdigest()[:20]
 
 
@@ -374,21 +407,30 @@ def mount(src, dest, *, readonly=True):
     return ["--mount", f"type=bind,src={src},dst={dest}" + (",readonly" if readonly else "")]
 
 
-def pending_cells(root):
-    return [name for name in CELLS if not (root / name).is_dir()]
+def pending_cells(campaign):
+    return {
+        name: cell for name, cell in campaign.cells.items() if not (campaign.root / name).is_dir()
+    }
 
 
 def campaign_estimate(pending):
-    return READY_TIMEOUT + sum(CELLS[name].timeout for name in pending)
+    return READY_TIMEOUT + sum(cell.timeout for cell in pending.values())
 
 
 def campaign_timeout(pending):
     return min(CAMPAIGN_CAP, (3 * campaign_estimate(pending) + 1) // 2)
 
 
-def create_argv(argv, telemetry, artifact_host, pins, attempt, until, pending):
+def create_argv(argv, telemetry, artifact_host, pins, attempt, until, pending, override=None):
     image, server_sha, pack_sha = pins
-    boot = BOOT.replace("@TRACE_FLAGS@", shlex.join(LAUNCH_TRACE_FLAGS))
+    build, subpath = BUILD, BUILD_SUBPATH
+    boot = BOOT
+    if override is not None:
+        subpath = override.subpath
+        build = f"/build/{subpath}"
+        boot = override.boot_check() + boot
+        argv = [override.server, *argv[1:]]
+    boot = boot.replace("@TRACE_FLAGS@", shlex.join(LAUNCH_TRACE_FLAGS))
     return [
         "create",
         "--cidfile",
@@ -431,7 +473,7 @@ def create_argv(argv, telemetry, artifact_host, pins, attempt, until, pending):
         "-e",
         "HIP_VISIBLE_DEVICES=0,1",
         "--mount",
-        f"type=volume,src={BUILD_VOLUME},dst={BUILD},volume-subpath={BUILD_SUBPATH},volume-nocopy,readonly",
+        f"type=volume,src={BUILD_VOLUME},dst={build},volume-subpath={subpath},volume-nocopy,readonly",
         *mount(artifact_host, argv[1]),
         *mount(ENGRAM_HOST, ENGRAM),
         *mount(LOCKS[0], LOCK_MOUNTS[0]),
@@ -462,19 +504,80 @@ def create_argv(argv, telemetry, artifact_host, pins, attempt, until, pending):
     ]
 
 
-def summary(root):
+def draft_length_summary(rows, fields, min_confident_rounds):
+    """Report every cell by draft length, over rounds that replay existing graphs."""
+    times = []
+    shares = []
+    for name, row in rows.items():
+        for group in row["draft_lengths"]:
+            label = f"| {name} | K{group['draft_length']} |"
+            replayed = group["replayed_rounds"]
+            count = f"{replayed} (low-confidence)" if replayed < min_confident_rounds else replayed
+            prefix = f"{label} {count} | {group['graph_build_rounds']} |"
+            if not replayed:
+                times.append(f"{prefix} — | — | — |")
+                continue
+            total = " / ".join(f"{group[key]:.2f}" for key in ("mean_ms", "median_ms", "p95_ms"))
+            times.append(
+                f"{prefix} {total} | {group['median_before_target_ms']:.2f} | "
+                f"{group['median_target_ms']:.2f} |"
+            )
+            values = [group["median_round_share_pct"].get(key) for key in fields]
+            shares.append(
+                f"{label} "
+                + " | ".join("—" if value is None else f"{value:.2f}%" for value in values)
+                + " |"
+            )
+    lines = [
+        "",
+        "## By draft length",
+        "",
+        "K is the number of drafted tokens per lane; K0 is plain decode. Rounds that build a CUDA",
+        "graph (first use, or recapture after an eviction) are counted here but excluded from the",
+        "times and shares below; the pooled tables above include them.",
+        "",
+        "| Cell | Draft | Replayed rounds | Graph-build rounds | Round ms (mean / p50 / p95) | Before target launch ms (p50) | Target launch to settled ms (p50) |",
+        "|---|---|---:|---:|---:|---:|---:|",
+        *times,
+        "",
+        "| Cell | Draft | " + " | ".join(fields.values()) + " |",
+        "|---|---|" + "---:|" * len(fields),
+        *shares,
+    ]
+    for name, row in rows.items():
+        if count := row["ungraphed_forwards"]:
+            lines.extend(
+                ["", f"{name}: {count} forwards ran without a CUDA graph and are not reported."]
+            )
+    return lines
+
+
+def summary(campaign):
+    root, cells, override = campaign
     min_confident_rounds = 30
     lines = [
         "# DeepSeek 1214 production Nsight",
         "",
         "Short and long synthetic SSE workload, 3.5 s CUDA graph-node captures.",
         "Complete full-batch decode rounds only; time is between settled stream sync returns.",
+        *(
+            []
+            if override is None
+            else [
+                "",
+                (
+                    f"**Server build override:** `{override.server}`, source revision "
+                    f"`{override.revision}`, SHA-256 `{override.sha256}`. It replaces the server in "
+                    "the production manifest; every other server argument is from the manifest."
+                ),
+            ]
+        ),
         "",
         "| Cell | Prompt tokens (min-max) | Prefix reuse (cached tokens, total) | Rounds | Round ms (mean / p50 / p95) |",
         "|---|---:|---:|---:|---:|",
     ]
     rows = {}
-    for name in CELLS:
+    for name in cells:
         receipt = root / name / "metrics.json"
         if not receipt.is_file():
             lines.append(f"| {name} | pending | — | — | — |")
@@ -509,12 +612,12 @@ def summary(root):
             "Acquire/join is a primary CUDA kernel, not an AMD execution-time measurement.",
             "Standalone host gather duration and disk-miss rows per round are not exposed by this build.",
             "",
-            "| Phase | " + " | ".join(CELLS) + " |",
-            "|---|" + "---:|" * len(CELLS),
+            "| Phase | " + " | ".join(cells) + " |",
+            "|---|" + "---:|" * len(cells),
         ]
     )
     counts = []
-    for name in CELLS:
+    for name in cells:
         if name not in rows:
             counts.append("—")
             continue
@@ -523,7 +626,7 @@ def summary(root):
     lines.append("| Settled decode rounds | " + " | ".join(counts) + " |")
     for key, label in fields.items():
         values = []
-        for name in CELLS:
+        for name in cells:
             row = rows.get(name)
             value = row["median_round_share_pct"].get(key) if row else None
             text = "—" if value is None else f"{value:.2f}%"
@@ -531,6 +634,7 @@ def summary(root):
                 text += f" ({row['attribution_rounds'][key]}/{row['rounds']})"
             values.append(text)
         lines.append(f"| {label} | " + " | ".join(values) + " |")
+    lines.extend(draft_length_summary(rows, fields, min_confident_rounds))
     text = "\n".join(lines) + "\n"
     tmp = root / "summary.md.tmp"
     tmp.write_text(text)
@@ -538,11 +642,11 @@ def summary(root):
     return text
 
 
-def publish_capture(root, stage, name):
+def publish_capture(campaign, stage, name):
     receipt = stage / "flushed"
     if not receipt.is_file():
         raise LaunchError(f"{name} did not flush a complete report: {stage}")
-    cell = CELLS[name]
+    cell = campaign.cells[name]
     try:
         usages = json.loads(receipt.read_text())
         if (
@@ -556,21 +660,23 @@ def publish_capture(root, stage, name):
         metrics = analyze(stage / "capture.sqlite", cell.concurrency)
         metrics["prompt_tokens"] = [prompt for prompt, _ in usages]
         metrics["cached_tokens"] = sum(cached for _, cached in usages)
+        if campaign.override is not None:
+            metrics["server_build_override"] = campaign.override._asdict()
     except (ValueError, sqlite3.DatabaseError) as exc:
         # Keep the trace for diagnosis without retrying analysis on the next invocation.
         receipt.rename(stage / "rejected")
         raise LaunchError(f"{name} trace rejected: {exc}") from exc
     (stage / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
-    final = root / name
+    final = campaign.root / name
     stage.rename(final)
-    summary(root)
+    summary(campaign)
     print(f"Saved {name}: {final}", flush=True)
 
 
-def resume_captures(root):
-    for name in pending_cells(root):
-        for marker in sorted(root.glob(f"attempt-*/{name}/flushed")):
-            publish_capture(root, marker.parent, name)
+def resume_captures(campaign):
+    for name in pending_cells(campaign):
+        for marker in sorted(campaign.root.glob(f"attempt-*/{name}/flushed")):
+            publish_capture(campaign, marker.parent, name)
             break
 
 
@@ -742,19 +848,23 @@ def refresh_heartbeat(path, guard, stop):
         path.touch()
 
 
-def require_capture_window(until, name, *, reserve=0):
-    if until is not None and until - time.time() <= CELLS[name].timeout + reserve:
+def require_capture_window(until, name, cell, *, reserve=0):
+    if until is not None and until - time.time() <= cell.timeout + reserve:
         raise LaunchError(f"not enough time before --until to finish {name}")
 
 
-def run_attempt(root, argv, telemetry, artifact_host, pins, until, manifest):
-    pending = pending_cells(root)
-    require_capture_window(until, pending[0])
-    attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=root))
+def run_attempt(campaign, argv, telemetry, artifact_host, pins, until, manifest):
+    pending = pending_cells(campaign)
+    require_capture_window(until, *next(iter(pending.items())))
+    attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=campaign.root))
     print(f"Profiling logs: {attempt}", flush=True)
     (attempt / "telemetry").mkdir()
-    create = create_argv(argv, telemetry, artifact_host, pins, attempt, until, pending)
+    create = create_argv(
+        argv, telemetry, artifact_host, pins, attempt, until, pending, campaign.override
+    )
     launch = {"create": create, "production_manifest": str(manifest)}
+    if campaign.override is not None:
+        launch["server_build_override"] = campaign.override._asdict()
     (attempt / "launch.json").write_text(json.dumps(launch, indent=2) + "\n")
     # /tmp may be empty after a reboot. Create missing files without replacing the
     # inodes other launchers bind. Only the container acquires these flocks.
@@ -794,10 +904,10 @@ def run_attempt(root, argv, telemetry, artifact_host, pins, until, manifest):
             raise LaunchError(status["startup_error"])
         cid = status["cid"]
         wait_ready(cid)
-        for name in pending:
+        for name, cell in pending.items():
             if guard.poll() is not None:
                 raise guard_failure(attempt)
-            require_capture_window(until, name)
+            require_capture_window(until, name, cell)
             stage = attempt / name
             stage.mkdir()
             log = stage / "capture.log"
@@ -814,15 +924,16 @@ def run_attempt(root, argv, telemetry, artifact_host, pins, until, manifest):
                         "capture",
                         name,
                         f"/incident/{name}/capture",
+                        *([] if campaign.override is None else ["override"]),
                     ],
                     stdout=output,
                     stderr=subprocess.STDOUT,
-                    timeout=CELLS[name].timeout,
+                    timeout=cell.timeout,
                     check=False,
                 )
             if result.returncode != 0:
                 raise LaunchError(f"{name} capture failed ({result.returncode}); see {log}")
-            publish_capture(root, stage, name)
+            publish_capture(campaign, stage, name)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -863,6 +974,12 @@ def main():
         metavar="PACK",
         help="authorize this replacement artifact only; must equal --pack",
     )
+    parser.add_argument(
+        "--server-build-override",
+        nargs=3,
+        metavar=("BUILD", "REVISION", "SHA256"),
+        help=f"profile /build/BUILD/apps/ninfer-serve from the production build volume instead of the manifest's server, with every other server argument unchanged; also selects the drafting cells ({', '.join(OVERRIDE_CELLS)})",
+    )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument(
         "--dry-run", action="store_true", help="read-only plan; no locks or container changes"
@@ -885,6 +1002,19 @@ def main():
         parser.error("invalid pack ID")
     if options.pack_override is not None and options.pack_override != options.pack:
         parser.error("--pack-override must equal --pack")
+    override = None
+    if options.server_build_override is not None:
+        override = ServerBuild(*options.server_build_override)
+        if (
+            not re.fullmatch(PACK_PATTERN, override.subpath)
+            or override.subpath == BUILD_SUBPATH
+            or not re.fullmatch(r"[0-9a-f]{40}", override.revision)
+            or not re.fullmatch(SHA, override.sha256)
+        ):
+            parser.error(
+                "--server-build-override requires another build's directory name, "
+                "full source revision and server SHA-256"
+            )
     until = None
     if options.until is not None:
         if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", options.until):
@@ -923,11 +1053,19 @@ def main():
         print(f"Pack override: binding {artifact_host} to {argv[1]}; server argv is unchanged")
         _, _, pack_sha = pins_for(options.pack, artifact_host)
         pins = (*pins[:2], pack_sha)
+    if override is not None:
+        pins = (pins[0], override.sha256, pins[2])
+        print(
+            f"Server build override: {override.server} (revision {override.revision}, "
+            f"SHA-256 {override.sha256}) replaces {argv[0]}; other server arguments are unchanged"
+        )
     docker("image", "inspect", "--format", "{{.Id}}", pins[0])
     docker("volume", "inspect", "--format", "{{.Name}}", BUILD_VOLUME)
-    identity = resume_identity(pins, argv)
+    cells = CELLS if override is None else OVERRIDE_CELLS
+    identity = resume_identity(pins, argv, cells, override)
     root = CHECKOUT / f"profiles/nsys/deepseek-1214-prod/{options.pack}/{identity}"
-    pending = pending_cells(root)
+    campaign = Campaign(root, cells, override)
+    pending = pending_cells(campaign)
     print(
         f"Production manifest: {manifest}\nOutput: {root}\nPending: {', '.join(pending) or 'none'}",
         flush=True,
@@ -935,7 +1073,9 @@ def main():
     if options.dry_run:
         if pending:
             require_capture_window(
-                until, pending[0], reserve=DOCKER_STOP_TIMEOUT if production else 0
+                until,
+                *next(iter(pending.items())),
+                reserve=DOCKER_STOP_TIMEOUT if production else 0,
             )
             if production:
                 production_cutover(argv, preview=True)
@@ -958,6 +1098,7 @@ def main():
                         root / "attempt-PLAN",
                         until,
                         pending,
+                        override,
                     ),
                 ]
             ),
@@ -968,13 +1109,13 @@ def main():
     os.umask(0o077)
     root.mkdir(parents=True, exist_ok=True)
     # Serialize resume/summary and authorized cutovers even when a caller is not using the GPUs.
-    with (root / "campaign.lock").open("a") as campaign:
+    with (root / "campaign.lock").open("a") as lock:
         try:
-            fcntl.flock(campaign, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise LaunchError(f"profile already active: {root}") from exc
-        resume_captures(root)
-        if pending := pending_cells(root):
+        resume_captures(campaign)
+        if pending := pending_cells(campaign):
             for probe in ("nvidia-smi", "amd-smi"):
                 if shutil.which(probe) is None:
                     raise LaunchError(f"missing {probe}; cannot verify GPU cleanup")
@@ -984,10 +1125,12 @@ def main():
             if running(PROD):
                 if not production or not options.stop_prod:
                     raise LaunchError(f"{PROD} started during preflight; nothing was stopped")
-                require_capture_window(until, pending[0], reserve=DOCKER_STOP_TIMEOUT)
+                require_capture_window(
+                    until, *next(iter(pending.items())), reserve=DOCKER_STOP_TIMEOUT
+                )
                 production_cutover(argv, preview=False)
-            run_attempt(root, argv, telemetry, artifact_host, pins, until, manifest)
-        print(summary(root), end="")
+            run_attempt(campaign, argv, telemetry, artifact_host, pins, until, manifest)
+        print(summary(campaign), end="")
 
 
 if __name__ == "__main__":

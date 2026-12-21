@@ -82,6 +82,7 @@ PRODUCTION_ARGV = [
 ]
 CID = "c" * 64
 PINS = ("sha256:" + "a" * 64, "b" * 64, "d" * 64)
+OVERRIDE = launch.ServerBuild("deepseek-main", "1" * 40, "f" * 64)
 
 
 def write_manifest(incidents, pack, stamp):
@@ -223,16 +224,17 @@ def ready(_cid):
 launch.wait_ready = ready
 launch.publish_capture = lambda *_: None  # The fake capture command has no report to analyze.
 until = None
+cells = launch.CELLS
 if mode == "deadline":
-    launch.CELLS = {"c1": launch.CELLS["c1"]._replace(timeout=1)}
+    cells = {"c1": launch.CELLS["c1"]._replace(timeout=1)}
     until = time.time() + 2
 elif mode == "too-short":
-    launch.CELLS = {"c6-190k": launch.CELLS["c6-190k"]._replace(timeout=2)}
+    cells = {"c6-190k": launch.CELLS["c6-190k"]._replace(timeout=2)}
     until = time.time() + 3
 if mode in ("bounded", "hard-timeout"):
     launch.CLEANUP_GRACE = 1
 if mode == "hard-timeout":
-    launch.CELLS = {"c1": launch.CELLS["c1"]._replace(timeout=1)}
+    cells = {"c1": launch.CELLS["c1"]._replace(timeout=1)}
     launch.READY_TIMEOUT = 1
 signal.signal(signal.SIGTERM, launch.interrupted)
 signal.signal(signal.SIGALRM, launch.stop_at_deadline)
@@ -243,7 +245,7 @@ manifest.parent.mkdir(parents=True)
 manifest.touch()
 try:
     launch.run_attempt(
-        root, ["/server", "/artifact"], "/telemetry", root / "artifact",
+        launch.Campaign(root, cells), ["/server", "/artifact"], "/telemetry", root / "artifact",
         ("image", "server", "pack"), until, manifest,
     )
 except launch.LaunchError as exc:
@@ -333,7 +335,7 @@ class WorkloadTest(unittest.TestCase):
                 patch.object(worker, "nsys", side_effect=nsys),
                 patch.object(worker, "CAPTURE_SECONDS", 0),
             ):
-                worker.capture(name, stage / "capture")
+                worker.capture(name, stage / "capture", worker.CELLS)
             self.assertEqual(len({body["messages"][1]["content"] for body in streams}), 7)
             self.assertEqual(
                 json.loads((stage / "flushed").read_text()),
@@ -512,6 +514,183 @@ class AttributionTest(unittest.TestCase):
             self.assertAlmostEqual(metrics["median_round_share_pct"]["helper_join"], 10 / 3)
 
 
+class DraftLengthTest(unittest.TestCase):
+    def test_mixed_widths_rebuilds_and_ungraphed_forwards_stay_separate(self):
+        """Replay K3, a K3 recapture, K5, an eager forward, K1, then K0 at C4."""
+        plan = (
+            # (verify width, builds a graph, launches a target graph)
+            (1, False, True),
+            (4, False, True),
+            (4, True, True),
+            (6, False, True),
+            (6, False, False),
+            (2, False, True),
+            (1, False, True),
+            (2, False, True),
+        )
+        kernels = []
+        api = []
+        dtoh = {}
+        for i, (width, builds, graphed) in enumerate(plan):
+            base = 1000 * i
+            corr = 100 * (i + 1)
+            if width > 1:
+                api.append((base + 10, base + 12, corr - 1, "cudaGraphLaunch_v10000", 1))
+                kernels.append((base + 20, base + 30, corr - 1, "dspark_draft_merge_kernel", 1, 1))
+            if builds:
+                api.append((base + 40, base + 60, corr + 9, "cudaGraphInstantiate_v12000", 1))
+            if graphed:
+                api.append((base + 100, base + 104, corr, "cudaGraphLaunch_v10000", 1))
+            for layer in range(40):
+                start = base + 200 + layer * 3
+                # Eager launches have one correlation per kernel.
+                join_corr = corr if graphed else 10_000 + layer
+                if not graphed:
+                    api.append((start - 1, start, join_corr, "cudaLaunchKernel_v7000", 1))
+                kernels.append((start, start + 2, join_corr, worker.JOIN, 4 * width, 1))
+            if width > 1 and graphed:
+                kernels.append((base + 390, base + 395, corr, worker.ACCEPT, 4, width))
+            for j in range(3):
+                start = base + 400 + 4 * j
+                commit = corr if width == 1 else corr + j + 1
+                if width > 1:
+                    api.append((start - 1, start, commit, "cudaLaunchKernel_v7000", 1))
+                kernels.append((start, start + 2, commit, worker.COMMIT, 1, 1))
+            if width == 1:
+                api.append((base + 440, base + 444, corr + 4, "cudaMemcpyAsync_v3020", 1))
+                dtoh[corr + 4] = {16}
+            api.append((base + 450, base + 1000, corr + 5, "cudaStreamSynchronize_v3020", 1))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "capture.sqlite"
+            strings = {}
+
+            def text(value):
+                return strings.setdefault(value, len(strings) + 1)
+
+            with contextlib.closing(sqlite3.connect(path)) as db, db:
+                db.executescript("""
+                    CREATE TABLE StringIds(id, value);
+                    CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL(
+                        start,end,correlationId,shortName,gridX,gridY,demangledName);
+                    CREATE TABLE CUPTI_ACTIVITY_KIND_RUNTIME(start,end,correlationId,nameId,globalTid);
+                    CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY(start,end,correlationId,copyKind,bytes,streamId);
+                """)
+                db.executemany(
+                    "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?,?,?,?,?,?,?)",
+                    [(s, e, c, text(n), x, y, text(n)) for s, e, c, n, x, y in kernels],
+                )
+                db.executemany(
+                    "INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (?,?,?,?,?)",
+                    [(s, e, c, text(n), thread) for s, e, c, n, thread in api],
+                )
+                db.executemany(
+                    "INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES (1,2,?,2,?,1)",
+                    [(c, size) for c, sizes in dtoh.items() for size in sizes],
+                )
+                db.executemany(
+                    "INSERT INTO StringIds VALUES (?,?)", [(i, v) for v, i in strings.items()]
+                )
+            metrics = worker.analyze(path, 4)
+        # The first interval has no start, and the one spanning the eager forward has no round.
+        self.assertEqual([r["verify_width"] for r in metrics["decode_rounds"]], [4, 4, 6, 1, 2])
+        self.assertEqual(metrics["ungraphed_forwards"], 1)
+        self.assertEqual(
+            [
+                (g["draft_length"], g["rounds"], g["graph_build_rounds"], g["replayed_rounds"])
+                for g in metrics["draft_lengths"]
+            ],
+            [(0, 1, 0, 1), (1, 1, 0, 1), (3, 2, 1, 1), (5, 1, 0, 1)],
+        )
+        k3 = metrics["draft_lengths"][2]
+        self.assertAlmostEqual(k3["median_before_target_ms"], 1e-4)
+        self.assertAlmostEqual(k3["median_target_ms"], 9e-4)
+        self.assertAlmostEqual(k3["median_round_share_pct"]["sampling_dspark"], 1.5)
+        metrics.update(prompt_tokens=[88] * 4, cached_tokens=0)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "c4").mkdir()
+            (root / "c4/metrics.json").write_text(json.dumps(metrics))
+            summary = launch.summary(launch.Campaign(root, worker.OVERRIDE_CELLS, OVERRIDE))
+        self.assertIn("| c4 | K3 | 1 (low-confidence) | 1 | 0.00 / 0.00 / 0.00 |", summary)
+        self.assertIn("c4: 1 forwards ran without a CUDA graph", summary)
+        self.assertIn(f"revision `{OVERRIDE.revision}`, SHA-256 `{OVERRIDE.sha256}`", summary)
+
+
+class ServerBuildOverrideTest(unittest.TestCase):
+    def test_override_changes_only_the_server_build(self):
+        with tempfile.TemporaryDirectory() as directory:
+            attempt = Path(directory)
+            plans = [
+                launch.create_argv(
+                    PRODUCTION_ARGV, TELEMETRY, "/pack", pins, attempt, None, cells, override
+                )
+                for pins, cells, override in (
+                    (PINS, worker.CELLS, None),
+                    ((PINS[0], OVERRIDE.sha256, PINS[2]), worker.OVERRIDE_CELLS, OVERRIDE),
+                )
+            ]
+        changes = {a: b for a, b in zip(*plans, strict=True) if a != b}
+        boot = next(arg for arg in plans[0] if arg.startswith("\npack_sha="))
+        volume = next(arg for arg in plans[0] if arg.startswith("type=volume,"))
+        self.assertEqual(
+            changes,
+            {
+                volume: volume.replace(launch.BUILD_SUBPATH, OVERRIDE.subpath),
+                boot: OVERRIDE.boot_check() + boot,
+                PINS[1]: OVERRIDE.sha256,
+                launch.SERVER: "/build/deepseek-main/apps/ninfer-serve",
+            },
+        )
+
+    def test_boot_check_requires_the_published_revision(self):
+        with tempfile.TemporaryDirectory() as directory:
+            receipt = Path(directory) / "source-revision"
+            check = OVERRIDE.boot_check().replace(
+                "/build/deepseek-main/source-revision", str(receipt)
+            )
+            for text, code in (
+                (f"{OVERRIDE.revision} {OVERRIDE.sha256}\n", 0),
+                (f"{'0' * 40} {OVERRIDE.sha256}\n", 1),
+            ):
+                receipt.write_text(text)
+                result = subprocess.run(["/bin/sh", "-ec", check], capture_output=True, check=False)
+                self.assertEqual(result.returncode, code, result.stderr)
+
+    def test_override_plan_identity_and_receipt(self):
+        cells = worker.OVERRIDE_CELLS
+        self.assertEqual(launch.campaign_estimate(cells), 3600)
+        self.assertEqual(launch.campaign_timeout(cells), 5400)
+        self.assertEqual((cells["c4"].concurrency, cells["c4"].context), (4, 0))
+        self.assertEqual(
+            len(
+                {
+                    launch.resume_identity(PINS, PRODUCTION_ARGV, cells, build)
+                    for build in (None, OVERRIDE, OVERRIDE._replace(revision="0" * 40))
+                }
+            ),
+            3,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            campaign = launch.Campaign(Path(directory), cells, OVERRIDE)
+            stage = campaign.root / "attempt-test/c4"
+            stage.mkdir(parents=True)
+            (stage / "flushed").write_text(json.dumps([[88, 0]] * 4))
+            metrics = dict(
+                draft_lengths=[],
+                ungraphed_forwards=0,
+                rounds=42,
+                mean_ms=12,
+                median_ms=11,
+                p95_ms=15,
+                median_round_share_pct={},
+                attribution_rounds={},
+            )
+            with patch.object(launch, "analyze", return_value=metrics):
+                launch.resume_captures(campaign)
+            saved = json.loads((campaign.root / "c4/metrics.json").read_text())
+        self.assertEqual(saved["server_build_override"], OVERRIDE._asdict())
+
+
 class LauncherTest(unittest.TestCase):
     def test_dry_run_refuses_production_or_prints_read_only_plan(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -603,7 +782,18 @@ class LauncherTest(unittest.TestCase):
                 launch.main()
                 cli.extend(["--until", "23:59"])
                 launch.main()
-            plan = output.getvalue()
+                default_plan = output.getvalue()
+                cli.extend(["--server-build-override", *OVERRIDE])
+                launch.main()
+            override_plan = output.getvalue().removeprefix(default_plan)
+            # The live server is still checked against, and restarted from, the manifest.
+            self.assertIn(f"Would stop: docker stop --time 60 {CID}", override_plan)
+            self.assertIn("Pending: c4, c1, c8, c12, c6-100k, c6-190k\n", override_plan)
+            self.assertIn(shlex.join([OVERRIDE.server, *PRODUCTION_ARGV[1:]]), override_plan)
+            self.assertNotIn(shlex.join(PRODUCTION_ARGV), override_plan)
+            plan = default_plan
+            self.assertNotIn("Server build override", plan)
+            self.assertIn("Pending: c1, c8, c12, c16, c6-100k, c6-190k\n", plan)
             self.assertIn(f"Would stop: docker stop --time 60 {CID}", plan)
             self.assertIn("--pack active-pack --execute", plan)
             self.assertIn("--network none", plan)
@@ -842,15 +1032,15 @@ class LauncherTest(unittest.TestCase):
             self.assertIn("Container deadline reached", (root / "console.log").read_text())
 
     def test_capture_admission_with_and_without_cutoff(self):
-        self.assertEqual(launch.campaign_timeout(["c1"]), 1485)
-        self.assertEqual(launch.campaign_timeout(["c6-190k"]), 2700)
+        self.assertEqual(launch.campaign_timeout({"c1": worker.CELLS["c1"]}), 1485)
+        self.assertEqual(launch.campaign_timeout({"c6-190k": worker.CELLS["c6-190k"]}), 2700)
         self.assertEqual(launch.campaign_timeout(worker.CELLS), 5400)
         with patch.object(launch.time, "time", return_value=0):
-            launch.require_capture_window(721, "c6-100k")
+            launch.require_capture_window(721, "c6-100k", worker.CELLS["c6-100k"])
             with self.assertRaisesRegex(launch.LaunchError, "c6-190k"):
-                launch.require_capture_window(1079, "c6-190k")
+                launch.require_capture_window(1079, "c6-190k", worker.CELLS["c6-190k"])
             with self.assertRaisesRegex(launch.LaunchError, "c6-100k"):
-                launch.require_capture_window(750, "c6-100k", reserve=65)
+                launch.require_capture_window(750, "c6-100k", worker.CELLS["c6-100k"], reserve=65)
         for mode in ("complete", "too-short"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -877,7 +1067,7 @@ class LauncherTest(unittest.TestCase):
                     self.assertFalse(captured)
 
     def test_resume_identity_uses_inputs_not_production_instance(self):
-        identity = launch.resume_identity(PINS, PRODUCTION_ARGV)
+        identity = launch.resume_identity(PINS, PRODUCTION_ARGV, worker.CELLS)
         with tempfile.TemporaryDirectory() as directory:
             incidents = Path(directory)
             write_manifest(incidents, "active-pack", Path(TELEMETRY).name)
@@ -887,7 +1077,7 @@ class LauncherTest(unittest.TestCase):
             self.assertEqual(launch.latest_manifest(incidents), newer)
             argv, telemetry, pins = launch.production_invocation(newer)
             self.assertNotEqual(argv, PRODUCTION_ARGV)
-            self.assertEqual(launch.resume_identity(pins, argv), identity)
+            self.assertEqual(launch.resume_identity(pins, argv, worker.CELLS), identity)
             # Resume under the same key without substituting old paths at launch.
             self.assertEqual(
                 launch.create_argv(argv, telemetry, newer, pins, incidents, None, worker.CELLS)[
@@ -898,25 +1088,31 @@ class LauncherTest(unittest.TestCase):
             changed_worker = incidents / "changed_worker.py"
             changed_worker.write_bytes(launch.WORKER.read_bytes() + b"\n# Changed worker\n")
             with patch.object(launch, "WORKER", changed_worker):
-                self.assertNotEqual(launch.resume_identity(PINS, argv), identity)
+                self.assertNotEqual(launch.resume_identity(PINS, argv, worker.CELLS), identity)
         image, server, pack = PINS
         self.assertNotEqual(
-            launch.resume_identity(("sha256:" + "e" * 64, server, pack), argv), identity
+            launch.resume_identity(("sha256:" + "e" * 64, server, pack), argv, worker.CELLS),
+            identity,
         )
-        self.assertNotEqual(launch.resume_identity((image, "e" * 64, pack), argv), identity)
-        self.assertNotEqual(launch.resume_identity((image, server, "e" * 64), argv), identity)
+        self.assertNotEqual(
+            launch.resume_identity((image, "e" * 64, pack), argv, worker.CELLS), identity
+        )
+        self.assertNotEqual(
+            launch.resume_identity((image, server, "e" * 64), argv, worker.CELLS), identity
+        )
         argv[argv.index("--kv-capacity") + 1] = "2970064"
-        self.assertNotEqual(launch.resume_identity(PINS, argv), identity)
+        self.assertNotEqual(launch.resume_identity(PINS, argv, worker.CELLS), identity)
         for key, value in (
             ("ENGRAM_SHA", "e" * 64),
-            ("CELLS", {"c1": worker.CELLS["c1"]}),
             ("SESSION", "other-session"),
             ("CAPTURE_SECONDS", 2 * worker.CAPTURE_SECONDS),
             ("LAUNCH_TRACE_FLAGS", ("--trace=cuda", "--cuda-graph-trace=node")),
             ("START_TRACE_FLAGS", ("--sample=none", "--cpuctxsw=process-tree", "--export=sqlite")),
         ):
             with self.subTest(key=key), patch.object(launch, key, value):
-                self.assertNotEqual(launch.resume_identity(PINS, PRODUCTION_ARGV), identity)
+                self.assertNotEqual(
+                    launch.resume_identity(PINS, PRODUCTION_ARGV, worker.CELLS), identity
+                )
 
     def test_resume_promotes_a_flushed_capture_but_ignores_partial_output(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -927,6 +1123,8 @@ class LauncherTest(unittest.TestCase):
                 (stage / "capture.nsys-rep").write_bytes(b"trace")
             (root / "attempt-test/c1/flushed").write_text("[[88, 0]]\n")
             metrics = dict(
+                draft_lengths=[],
+                ungraphed_forwards=0,
                 rounds=42,
                 mean_ms=12,
                 median_ms=11,
@@ -935,8 +1133,8 @@ class LauncherTest(unittest.TestCase):
                 attribution_rounds={"helper_join": 42},
             )
             with patch.object(launch, "analyze", return_value=metrics) as analyze:
-                launch.resume_captures(root)
-                launch.resume_captures(root)
+                launch.resume_captures(launch.Campaign(root))
+                launch.resume_captures(launch.Campaign(root))
             analyze.assert_called_once_with(root / "attempt-test/c1/capture.sqlite", 1)
             self.assertTrue((root / "c1/capture.nsys-rep").is_file())
             self.assertFalse((root / "c8").exists())
@@ -954,6 +1152,8 @@ class LauncherTest(unittest.TestCase):
                 (root / cell / "metrics.json").write_text(
                     json.dumps(
                         dict(
+                            draft_lengths=[],
+                            ungraphed_forwards=0,
                             rounds=rounds,
                             prompt_tokens=[launch.CELLS[cell].context],
                             cached_tokens=0,
@@ -965,7 +1165,7 @@ class LauncherTest(unittest.TestCase):
                         )
                     )
                 )
-            summary = launch.summary(root)
+            summary = launch.summary(launch.Campaign(root))
             self.assertIn(
                 "| Settled decode rounds | — | — | — | — | 29 (low-confidence) | 30 |", summary
             )
@@ -983,7 +1183,7 @@ class LauncherTest(unittest.TestCase):
                 with self.subTest(receipt=receipt):
                     (stage / "flushed").write_text(receipt)
                     with self.assertRaisesRegex(launch.LaunchError, error):
-                        launch.resume_captures(root)
+                        launch.resume_captures(launch.Campaign(root))
                     self.assertTrue((stage / "rejected").is_file())
                     self.assertFalse((root / "c1").exists())
 

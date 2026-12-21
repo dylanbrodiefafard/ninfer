@@ -117,12 +117,14 @@ class Trace:
         self.api(1970, 2000, 7, "cudaStreamSynchronize_v3020")
 
 
-def make_capture(path, *, missing_merge=False):
+def make_capture(path, *, missing_merge=False, build=False):
     path.parent.mkdir()
     with closing(sqlite3.connect(path)) as db, db:
         trace = Trace(db)
         trace.k0(1, 20, 1000)
         trace.draft(missing_merge=missing_merge)
+        if build:
+            trace.api(1088, 1095, 9, "cudaGraphInstantiate_v12000")
         trace.verify()
         trace.k0(2100, 30, 3000)
         trace.k0(3100, 40, 4000, complete=False)
@@ -158,6 +160,15 @@ class ExpertAnalysisTest(unittest.TestCase):
         )
         self.assertEqual((k0["start_ns"], k0["end_ns"], k0["verify_width"]), (2000, 3000, 1))
         self.assertEqual(k0["experts"], [])
+        self.assertEqual(
+            [
+                (g["draft_length"], g["replayed_rounds"], g["graph_build_rounds"])
+                for g in cell["draft_lengths"]
+            ],
+            [(0, 1, 0), (5, 1, 0)],
+        )
+        self.assertEqual(cell["draft_lengths"][1]["experts"], verify["experts"])
+        self.assertEqual(cell["draft_lengths"][1]["median_round_ns"], 1000)
         self.assertEqual(verify["helper_join_ns"], 200)
         rows = experts(verify)
         gate = rows["target", "MXFP4", "gate_up", "compact"]
@@ -187,6 +198,17 @@ class ExpertAnalysisTest(unittest.TestCase):
         self.assertEqual(ranked[1]["kernel"], "pair_mailbox_publish")
         self.assertIn(("attention_00", 12), [(r["kernel"], r["sole_cuda_ns"]) for r in ranked])
         self.assertEqual(cell["top_15_critical_path_proxy"][0]["sole_cuda_ns"], 398)
+
+    def test_graph_building_round_is_counted_but_not_measured_per_draft_length(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "c1" / "capture.sqlite"
+            make_capture(path, build=True)
+            report = analyze(path, 1)
+        k5 = report["draft_lengths"][1]
+        self.assertEqual((k5["rounds"], k5["graph_build_rounds"]), (1, 1))
+        self.assertIsNone(k5["median_round_ns"])
+        self.assertEqual(k5["experts"], [])
+        self.assertTrue(report["experts"])
 
     def test_draft_without_complete_merge_geometry_has_no_denominator(self):
         with tempfile.TemporaryDirectory() as tmp:

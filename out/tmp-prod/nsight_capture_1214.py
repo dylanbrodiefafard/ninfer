@@ -28,6 +28,8 @@ class Cell(NamedTuple):
     concurrency: int
     context: int
     timeout: int  # Whole worker: preparation, readiness, capture, export and drain.
+    max_tokens: int = 3072
+    warmup: int = 0  # Seconds of full-batch decode before the trace starts.
 
 
 CELLS = {
@@ -35,8 +37,19 @@ CELLS = {
     "c8": Cell(8, 0, 270),
     "c12": Cell(12, 0, 270),
     "c16": Cell(16, 0, 270),
-    "c6-100k": Cell(6, 100_000, 720),
-    "c6-190k": Cell(6, 190_000, 1080),
+    "c6-100k": Cell(6, 100_000, 720, 768),
+    "c6-190k": Cell(6, 190_000, 1080, 768),
+}
+# A drafting build captures each graph shape on first use and starts its draft-length picker
+# from priors. The warm-up moves most of both out of the trace; the longer outputs cover it at
+# drafting speed.
+OVERRIDE_CELLS = {
+    "c4": Cell(4, 0, 270, warmup=5),
+    "c1": Cell(1, 0, 270, 4096, warmup=5),
+    "c8": Cell(8, 0, 270, warmup=5),
+    "c12": Cell(12, 0, 270, warmup=5),
+    "c6-100k": Cell(6, 100_000, 720, 1536, warmup=5),
+    "c6-190k": Cell(6, 190_000, 1080, 1536, warmup=5),
 }
 CAPTURE_SECONDS = 3.5
 JOIN = "pair_mailbox_acquire_join"
@@ -96,7 +109,7 @@ def request_body(cell, index, prefix=None, *, prime=False):
         messages=messages,
         stream=True,
         stream_options={"include_usage": True},
-        max_tokens=1 if prime else (768 if cell.context else 3072),
+        max_tokens=1 if prime else cell.max_tokens,
         seed=3301 + index,
         ninfer={"cache_write": prime},
     )
@@ -263,8 +276,8 @@ def stream_request(body, gate, ready, stop, *, timeout=40):
                     ready.set()
 
 
-def capture(name, dest):
-    cell = CELLS[name]
+def capture(name, dest, cells):
+    cell = cells[name]
     stop = threading.Event()
     prefix = None
     if cell.context:
@@ -294,6 +307,7 @@ def capture(name, dest):
                             future.result()
                     raise RuntimeError(f"{name} did not get all streams into decode")
                 stop.wait(0.04)
+            time.sleep(cell.warmup)
             nsys(
                 "start",
                 f"--session={SESSION}",
@@ -482,6 +496,64 @@ def round_shares(lo, hi, launch, target_corr, columns, kernels, copies, memsets,
     return {name: (None if ns is None else 100 * ns / (hi - lo)) for name, ns in shares_ns.items()}
 
 
+def graph_builds(api, lo, hi):
+    """Count graph instantiations in a round: first captures, and recaptures after an eviction."""
+    return sum(
+        name.startswith("cudaGraphInstantiate") and lo <= start < hi for start, _, _, name, _ in api
+    )
+
+
+def ungraphed_forwards(kernels, rounds):
+    """Count forwards issued without a target graph, which have no attributable round."""
+    targets = {corr for _, _, _, corr, _ in rounds}
+    return sum(k[3] == JOIN and k[2] not in targets for k in kernels) // 40
+
+
+def distribution(durations):
+    return dict(
+        mean_ms=statistics.mean(durations),
+        median_ms=statistics.median(durations),
+        p95_ms=statistics.quantiles(durations, n=100, method="inclusive")[94]
+        if len(durations) > 1
+        else durations[0],
+    )
+
+
+def median_shares(measurements):
+    medians = {}
+    coverage = {}
+    for name in measurements[0]["share_pct"]:
+        values = [m["share_pct"][name] for m in measurements if m["share_pct"][name] is not None]
+        coverage[name] = len(values)
+        medians[name] = statistics.median(values) if values else None
+    return dict(median_round_share_pct=medians, attribution_rounds=coverage)
+
+
+def by_draft_length(measurements):
+    """Summarize each draft length over its replayed rounds; count graph-building rounds apart."""
+    groups = defaultdict(list)
+    for m in measurements:
+        groups[m["verify_width"] - 1].append(m)
+    rows = []
+    for length, group in sorted(groups.items()):
+        replayed = [m for m in group if not m["graph_builds"]]
+        row = dict(
+            draft_length=length,
+            rounds=len(group),
+            graph_build_rounds=len(group) - len(replayed),
+            replayed_rounds=len(replayed),
+        )
+        if replayed:
+            row.update(
+                distribution([m["duration_ms"] for m in replayed]),
+                median_before_target_ms=statistics.median(m["before_target_ms"] for m in replayed),
+                median_target_ms=statistics.median(m["target_ms"] for m in replayed),
+                **median_shares(replayed),
+            )
+        rows.append(row)
+    return rows
+
+
 def analyze(path, concurrency):
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
@@ -524,7 +596,6 @@ def analyze(path, concurrency):
     starts = [kernel[0] for kernel in kernels]
     graphs = {corr for _, _, corr, name, _ in api if name.startswith("cudaGraphLaunch")}
     drafts = {corr for _, _, corr, name, *_ in kernels if name in DRAFT_MARKERS and corr in graphs}
-    durations = []
     measurements = []
     tally = Counter()
     for (previous, _, _, _, lo), (current, width, launch, corr, hi) in pairwise(rounds):
@@ -543,11 +614,13 @@ def analyze(path, concurrency):
             continue
         if any(end > hi for _, end, *_ in window):
             continue
-        durations.append(hi - lo)
         measurements.append(
             dict(
                 duration_ms=(hi - lo) / 1e6,
+                before_target_ms=(launch - lo) / 1e6,
+                target_ms=(hi - launch) / 1e6,
                 verify_width=width,
+                graph_builds=graph_builds(api, lo, hi),
                 share_pct=round_shares(
                     lo, hi, launch, corr, current * width, window, copies, memsets, masks, drafts
                 ),
@@ -555,25 +628,17 @@ def analyze(path, concurrency):
         )
         for start, end, _, name, *_ in window:
             tally[name] += end - start
-    if not durations:
+    if not measurements:
         raise ValueError(f"{path}: no complete C{concurrency} decode rounds")
-    total = sum(durations)
-    medians = {}
-    coverage = {}
-    for name in measurements[0]["share_pct"]:
-        values = [m["share_pct"][name] for m in measurements if m["share_pct"][name] is not None]
-        coverage[name] = len(values)
-        medians[name] = statistics.median(values) if values else None
+    durations = [m["duration_ms"] for m in measurements]
+    total = 1e6 * sum(durations)
     return dict(
         concurrency=concurrency,
-        rounds=len(durations),
-        mean_ms=statistics.mean(durations) / 1e6,
-        median_ms=statistics.median(durations) / 1e6,
-        p95_ms=statistics.quantiles(durations, n=100, method="inclusive")[94] / 1e6
-        if len(durations) > 1
-        else durations[0] / 1e6,
-        median_round_share_pct=medians,
-        attribution_rounds=coverage,
+        rounds=len(measurements),
+        **distribution(durations),
+        **median_shares(measurements),
+        draft_lengths=by_draft_length(measurements),
+        ungraphed_forwards=ungraphed_forwards(kernels, rounds),
         decode_rounds=measurements,
         engram_disk_rows_per_round=None,
         top_kernels=[(name, 100 * ns / total) for name, ns in tally.most_common(5)],
@@ -589,7 +654,9 @@ if __name__ == "__main__":
         except (URLError, TimeoutError):
             raise SystemExit(1) from None
     if operation == "capture":
-        name, dest = args
-        capture(name, Path(dest))
+        name, dest, *plan = args
+        if plan not in ([], ["override"]):
+            raise SystemExit(f"unknown capture plan: {plan}")
+        capture(name, Path(dest), OVERRIDE_CELLS if plan else CELLS)
     else:
         raise SystemExit(f"unknown internal operation: {operation}")

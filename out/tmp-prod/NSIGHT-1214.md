@@ -28,6 +28,35 @@ The launcher selects the latest incident manifest across all packs in
 `--pack PACK --pack-override PACK`. The replacement is pinned from that pack's published step-3
 receipt and bound at the original artifact path, so even the override leaves server argv unchanged.
 
+### Profiling another server build
+
+The manifest's build does not draft at four or more concurrent requests. To profile the
+`deepseek-main` build, which does, once production is stopped:
+
+```sh
+out/tmp-prod/nsight-1214.sh --pack max-1214-protected-03u4n --execute \
+  --server-build-override deepseek-main ab29c459ce96db57d023988139a885869ef8da40 \
+  7c8af77d9bf5f6756ca6185fb2af3ba3a55453c4762fcc895ac0dc3625e20c9d
+```
+
+`--server-build-override BUILD REVISION SHA256` mounts `/build/BUILD` from the same volume and
+runs its `apps/ninfer-serve`. The image, inputs and every server argument after the executable
+still come from the manifest. Both servers need the same shared libraries, all from the image;
+neither build has libraries of its own. Before startup the container requires
+`/build/BUILD/source-revision` to hold exactly `REVISION SHA256`, and then hashes the server.
+`--stop-prod` still compares the running server with the manifest, not with the override. The
+override is written to `launch.json`, every `metrics.json` and `summary.md`, and has its own
+output directory. The latest manifest must still name `deepseek-1214-max-c2`: after production
+moves to another build, this launcher refuses until its build pin is updated.
+
+The override also selects the drafting cells, in this order: `c4`, `c1`, `c8`, `c12`, `c6-100k`,
+`c6-190k`. `c4` (short prompts) replaces `c16`, so the budget stays at 60 minutes with the
+90-minute cap. Each of these cells decodes at full batch for five seconds before its trace
+starts, because the server captures each graph shape on first use and its draft-length picker
+starts from priors. Their output limits are 3,072 tokens (4,096 for `c1`, 1,536 for the C6
+cells) so that the streams outlast the warm-up and the trace. Without the override, the cells,
+limits and immediate trace start are those described below.
+
 The profiler has its own container and loopback namespace: no published ports, no proxy
 attachment, and no network alias. It passes the selected manifest's server argv verbatim,
 including both telemetry paths. A writable bind overlays that exact directory with the attempt's
@@ -75,6 +104,35 @@ omitted, the Nsight trace flags, and the capture worker's SHA-256, parameters an
 A production restart with the same inputs and settings, a new cutoff, or a new attempt path
 does not invalidate completed captures.
 
+### Rounds by draft length
+
+`summary.md` has a "By draft length" section, and `metrics.json` a `draft_lengths` list, with one
+row per cell and draft length K (K0 is plain decode; a round verifies K + 1 columns per lane):
+the round count, round time, time before the target graph's launch (host work, drafting and its
+readback), time from that launch to settlement, and the share of every phase. A new shape, or
+one recaptured after the server evicted it, builds its graphs inside the round. Such rounds are
+counted in their own column but excluded from the row's times and shares, and included in the
+pooled tables. A lane whose budget is shorter than K still occupies K + 1 columns, so K is the
+width of the batch, not every lane's drafted extent. The server runs a shape without graphs when
+its memory cannot hold them; those forwards have no target graph, so they are only counted.
+
+The picker favors one length per batch size and probes the others about every 32 rounds. Expect
+one or two lengths per cell above the 30-round confidence threshold and single-digit counts for
+the rest. The December 17 traces, which drafted at every width, gave 223 K5 rounds at C1, 83 K4
+at C8, 79 K2 at C12 and 65 K2 at C16, and at most 8 of any other length.
+
+`nsight_experts_1214.py` reports the same split per weight codec, in each cell's
+`draft_lengths`:
+
+```sh
+python3.11 -B out/tmp-prod/nsight_experts_1214.py <output directory>/c4/capture.sqlite
+```
+
+`deepseek-main` and `deepseek-1214-max-c2` register the same CUDA kernels. The differences in
+`src/ops` are inside the `iq_*_decode_kernel` bodies and the R9700 helper, so the phase names
+apply to both. The launch and settlement sequence of a round is also the same; `deepseek-main`
+keeps the draft and target graphs of a shape together and evicts them together.
+
 ### Reading the attribution
 
 The report uses complete, settled decode/verify rounds at the requested concurrency. For
@@ -119,4 +177,5 @@ with ROCprofv3 and per-layer helper timestamps. This launcher uses the same CUDA
 method, not the additional ROCm instrumentation. The dual-GPU image's Nsight importer needs
 `/src/out/nsyslibs` prepended to `LD_LIBRARY_PATH` for `libdw.so.1` and `libelf.so.1`.
 
-CPU checks: `python3.11 -B out/tmp-prod/test_nsight_1214.py`.
+CPU checks: `python3.11 -B out/tmp-prod/test_nsight_1214.py` and
+`python3.11 -B out/tmp-prod/test_nsight_experts_1214.py`.

@@ -12,8 +12,20 @@ from pathlib import Path
 from statistics import median
 from typing import NamedTuple
 
-from nsight_capture_1214 import CELLS, COMMIT, DRAFT_MARKERS, JOIN, settlements, span, union
+from nsight_capture_1214 import (
+    CELLS,
+    COMMIT,
+    DRAFT_MARKERS,
+    JOIN,
+    OVERRIDE_CELLS,
+    graph_builds,
+    settlements,
+    span,
+    ungraphed_forwards,
+    union,
+)
 
+CONCURRENCY = {name: cell.concurrency for name, cell in (CELLS | OVERRIDE_CELLS).items()}
 EXPERT = re.compile(r"iq_(gate_up|down)_(decode|wide)_kernel")
 CODEC = re.compile(r"\b(IqLaneMxfp4|IqLaneIq1M|IqLaneIq2Xxs|IqLaneIq2Xs)\b")
 CODECS = dict(IqLaneMxfp4="MXFP4", IqLaneIq1M="IQ1_M", IqLaneIq2Xxs="IQ2_XXS", IqLaneIq2Xs="IQ2_XS")
@@ -40,6 +52,11 @@ LIMITS = (
         "GPU time sums launch durations (including in-kernel waits); round share uses the union of "
         "each bucket's intervals over settled wall time. Cell shares are wall-time weighted. "
         "Different buckets can overlap."
+    ),
+    (
+        "Draft-length rows exclude rounds that instantiate a CUDA graph (first use or recapture after "
+        "eviction) and count them; cell totals include them. Forwards issued without a graph are "
+        "counted in ungraphed_forwards and have no round."
     ),
 )
 
@@ -241,6 +258,45 @@ def expert_rows(rows, wall_ns):
     ]
 
 
+def add_rows(totals, rows):
+    for key, row in rows.items():
+        if key not in totals:
+            totals[key] = row.copy()
+            continue
+        for name, value in row.items():
+            old = totals[key][name]
+            totals[key][name] = None if old is None or value is None else old + value
+
+
+def by_draft_length(rounds, round_rows):
+    """Total each draft length over its replayed rounds; count graph-building rounds apart."""
+    groups = defaultdict(list)
+    for report, rows in zip(rounds, round_rows, strict=True):
+        groups[report["verify_width"] - 1].append((report, rows))
+    lengths = []
+    for length, group in sorted(groups.items()):
+        replayed = [(report, rows) for report, rows in group if not report["graph_builds"]]
+        totals = {}
+        for _, rows in replayed:
+            add_rows(totals, rows)
+        wall_ns = sum(report["wall_ns"] for report, _ in replayed)
+        lengths.append(
+            dict(
+                draft_length=length,
+                rounds=len(group),
+                graph_build_rounds=len(group) - len(replayed),
+                replayed_rounds=len(replayed),
+                wall_ns=wall_ns,
+                median_round_ns=median(report["wall_ns"] for report, _ in replayed)
+                if replayed
+                else None,
+                helper_join_ns=sum(report["helper_join_ns"] for report, _ in replayed),
+                experts=expert_rows(totals, wall_ns),
+            )
+        )
+    return lengths
+
+
 def analyze(path, concurrency):
     gpu, device, kernels, api, dtoh, transfers = read_trace(path)
     graph_corrs = {corr for _, _, corr, name, _ in api if name.startswith("cudaGraphLaunch")}
@@ -251,6 +307,7 @@ def analyze(path, concurrency):
     transfer_starts = [start for start, _ in transfers]
     transfer_ends = [end for _, end in transfers]
     rounds = []
+    round_rows = []
     totals = {}
     kernel_totals = defaultdict(Counter)
     for (previous, _, _, _, lo), (current, width, launch, corr, hi) in pairwise(bounds):
@@ -281,18 +338,14 @@ def analyze(path, concurrency):
                 end_ns=hi,
                 wall_ns=hi - lo,
                 verify_width=width,
+                graph_builds=graph_builds(api, lo, hi),
                 helper_join_ns=join_ns,
                 experts=expert_rows(rows, hi - lo),
                 top_15_critical_path_proxy=top_kernels(tally),
             )
         )
-        for key, row in rows.items():
-            if key not in totals:
-                totals[key] = row.copy()
-            else:
-                for name, value in row.items():
-                    old = totals[key][name]
-                    totals[key][name] = None if old is None or value is None else old + value
+        round_rows.append(rows)
+        add_rows(totals, rows)
         for key, times in tally.items():
             kernel_totals[key].update(times)
     if not rounds:
@@ -309,6 +362,8 @@ def analyze(path, concurrency):
         helper_join_ns=sum(r["helper_join_ns"] for r in rounds),
         experts=expert_rows(totals, wall_ns),
         top_15_critical_path_proxy=top_kernels(kernel_totals),
+        ungraphed_forwards=ungraphed_forwards(kernels, bounds),
+        draft_lengths=by_draft_length(rounds, round_rows),
         rounds=rounds,
     )
 
@@ -327,9 +382,9 @@ def main():
     cells = []
     for path in args.sqlite:
         cell = path.absolute().parent.name
-        if args.concurrency is None and cell not in CELLS:
+        if args.concurrency is None and cell not in CONCURRENCY:
             parser.error(f"{path}: not in a known cell directory; pass --concurrency")
-        concurrency = CELLS[cell].concurrency if args.concurrency is None else args.concurrency
+        concurrency = CONCURRENCY[cell] if args.concurrency is None else args.concurrency
         try:
             cells.append(dict(cell=cell, **analyze(path, concurrency)))
         except (ValueError, sqlite3.Error) as exc:
