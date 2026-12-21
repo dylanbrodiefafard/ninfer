@@ -19,7 +19,6 @@ from mixcodec_qual import (
     file_identity,
     load,
     require,
-    sha,
     stamp,
     write,
 )
@@ -41,13 +40,26 @@ ROLES = {
 }
 
 
-def describe(path, *, digest=False):
+def describe(path):
     path = path.resolve(strict=True)
-    result = {"path": str(path), "stat": stamp(path)}
-    if digest:
-        result["sha256"] = sha(path)
-        require(result["stat"] == stamp(path), f"file changed during digest: {path}")
-    return result
+    return {"path": str(path), "stat": stamp(path)}
+
+
+def snapshot(path, stream, *, parse_json=False, expected_incarnation=None):
+    """Stamp and hash the open input, parsing JSON from the bytes that were hashed."""
+    before = file_identity(os.fstat(stream.fileno()))
+    if expected_incarnation is not None:
+        require(tuple(before) == expected_incarnation, f"opened input differs from seal: {path}")
+    stream.seek(0)
+    if parse_json:
+        raw = stream.read()
+        digest = hashlib.sha256(raw)
+        data = json.loads(raw)
+    else:
+        digest = hashlib.file_digest(stream, "sha256")
+        data = None
+    require(before == file_identity(os.fstat(stream.fileno())), f"input changed while read: {path}")
+    return {"path": str(path), "stat": before[1:], "sha256": digest.hexdigest()}, data
 
 
 @dataclass(frozen=True)
@@ -177,7 +189,7 @@ def baseline(source, reviewed):
     p5.write_text(before)
 
 
-def check_roster(fixture):
+def check_roster(fixture, read_prompt=lambda _name, path: load(path)):
     require(
         fixture["p5_prompt"] >= 256
         and 8 <= fixture["p5_steps"] <= 64
@@ -198,14 +210,14 @@ def check_roster(fixture):
                 "bad live KV",
             )
     for i, path in enumerate(fixture["panels"]):
-        ids = load(Path(path))
+        ids = read_prompt(f"panel_{i}", Path(path))
         require(
             len(ids) >= fixture["p5_prompt"] + 8 * i + 64
             and all(isinstance(token, int) and 0 <= token < 129280 for token in ids),
             f"bad compact P5 panel: {path}",
         )
-    for path in fixture["dspark_prompts"]:
-        ids = load(Path(path))
+    for i, path in enumerate(fixture["dspark_prompts"]):
+        ids = read_prompt(f"dspark_{i}", Path(path))
         require(
             1 <= len(ids) <= 16_384
             and all(isinstance(token, int) and 0 <= token < 129280 for token in ids),
@@ -217,53 +229,75 @@ def seal(args):
     from mixcodec_pack import code_donor
 
     output = args.output
+    path = output / "seal.json"
+    require(not path.exists(), "preflight already sealed")
     w0, _, _, inputs = binding(args.w0)
-    paths = {
-        "w0": w0.path,
-        "prod": args.prod,
-        "engram": args.engram,
-        "candidate_freeze": output / "candidate.json",
-        "fixture": args.fixture,
+    files = {}
+
+    def capture(name, source, *, parse_json=False):
+        source = source.resolve(strict=True)
+        with source.open("rb") as stream:
+            files[name], data = snapshot(source, stream, parse_json=parse_json)
+        return data
+
+    def read_json(name, source):
+        return capture(name, source, parse_json=True)
+
+    w0_path = w0.path.resolve(strict=True)
+    with w0_path.open("rb") as stream:
+        files["w0"], _ = snapshot(w0_path, stream, expected_incarnation=w0.incarnation)
+        require(files["w0"]["sha256"] == W0_SHA, "W0 SHA-256 differs from the 03n receipt")
+
+    ledgers = {
+        name: read_json(f"{name}_ledger", output / f"{name}.json")
+        for name in ("candidate", "marked_w0", "marked_code", "code")
     }
-    for pack_name in ("candidate", "marked_w0", "marked_code", "code"):
-        paths[pack_name] = output / f"{pack_name}.ninfer"
-        ledger = output / f"{pack_name}.json"
-        require(load(ledger)["artifact"] == describe(paths[pack_name]), f"unsealed {pack_name}")
-        paths[f"{pack_name}_ledger"] = ledger
-    candidate_inputs = load(paths["candidate_freeze"])["inputs"]
+    files["candidate_freeze"] = files["candidate_ledger"]
+    candidate_inputs = ledgers["candidate"]["inputs"]
     require(
         all(candidate_inputs.get(key) == value for key, value in inputs.items())
         and candidate_inputs.get("encoding_audits", {}).get("selection_audit"),
         "candidate pack does not bind the audited W0 selection policy",
     )
-    with code_donor(paths["code"]) as (_, code_sha):
+    code_path = (output / "code.ninfer").resolve(strict=True)
+    with code_donor(code_path) as (code, code_sha):
         require(
             code_sha == candidate_inputs["code_sha256"], "candidate used a different code donor"
         )
-    fixture = load(args.fixture)
-    check_roster(fixture)
-    paths.update({f"panel_{i}": Path(path) for i, path in enumerate(fixture["panels"])})
-    paths.update({f"dspark_{i}": Path(path) for i, path in enumerate(fixture["dspark_prompts"])})
-    paths["fixture_review"] = output / "fixture-review.json"
-    paths["engram_p1"] = Path(str(args.engram) + ".p1.json")
-    paths["engram_conversion"] = Path(str(args.engram) + ".conversion.json")
-    paths["prod_conversion"] = Path(str(args.prod) + ".conversion.json")
-    paths["prod_dspark_p1"] = Path(str(args.prod) + ".dspark.p1.json")
+        # The code-object digest is the pack contract; also seal the complete artifact bytes.
+        with os.fdopen(os.dup(code.fileno()), "rb") as stream:
+            files["code"], _ = snapshot(code_path, stream)
+        files["code"]["code_objects_sha256"] = code_sha
+    for name in ("candidate", "marked_w0", "marked_code"):
+        capture(name, output / f"{name}.ninfer")
+    for name, ledger in ledgers.items():
+        require(
+            ledger["artifact"] == {key: files[name][key] for key in ("path", "stat")},
+            f"unsealed {name}",
+        )
+
+    check_roster(read_json("fixture", args.fixture), read_json)
+    for name, source in {
+        "prod": args.prod,
+        "engram": args.engram,
+        "fixture_review": output / "fixture-review.json",
+        "engram_p1": Path(str(args.engram) + ".p1.json"),
+        "engram_conversion": Path(str(args.engram) + ".conversion.json"),
+        "prod_conversion": Path(str(args.prod) + ".conversion.json"),
+        "prod_dspark_p1": Path(str(args.prod) + ".dspark.p1.json"),
+    }.items():
+        capture(name, source)
+    require(
+        ledgers["code"]["prod"] == {key: files["prod"][key] for key in ("path", "stat")},
+        "code pack used a different production donor",
+    )
     # The ELF build paths are those in the approved runner. Probe there, never on GPUs.
-    builds = load(args.build_receipt)
+    builds = read_json("build_receipt", args.build_receipt)
     require(
         builds["reviewed_source"] == REVIEWED and builds["legacy_source"] == BASE,
         "baseline does not identify the reviewed and last pre-mixed source trees",
     )
-    paths["build_receipt"] = args.build_receipt
-    paths["incumbent_review"] = output / "incumbent-controls.json"
-    path = output / "seal.json"
-    require(not path.exists(), "preflight already sealed")
-    files = {
-        name: describe(item, digest=item.suffix not in (".ninfer", ".bin"))
-        for name, item in paths.items()
-    }
-    controls = load(paths["incumbent_review"])
+    controls = read_json("incumbent_review", output / "incumbent-controls.json")
     require(
         controls["w0_sha256"] == W0_SHA
         and controls["reviewed_source"] == REVIEWED
@@ -272,6 +306,11 @@ def seal(args):
         and controls["build_receipt_sha256"] == files["build_receipt"]["sha256"],
         "incumbent review applies to another node, source or executable",
     )
+    # Booking consumes paths, so reject any pathname that drifted after its input was read.
+    for entry in files.values():
+        require(
+            stamp(Path(entry["path"])) == entry["stat"], f"sealed input changed: {entry['path']}"
+        )
     write(
         path,
         dict(
@@ -304,10 +343,17 @@ def prepare_fixture(args):
         return
     folder = output / "panels"
     folder.mkdir(exist_ok=True)
-    source = [archive / f"lane{i}.json" for i in range(12)]
+    source = []
+    panel_source = {}
+    for i in range(12):
+        path = archive / f"lane{i}.json"
+        with path.open("rb") as stream:
+            entry, data = snapshot(path, stream, parse_json=True)
+        source.append(data)
+        panel_source[str(path)] = entry["sha256"]
     panels = []
     for i in range(16):
-        data = load(source[i % 12])
+        data = source[i % 12]
         start = 0 if i < 12 else 512
         name = folder / f"p5-{i}.json"
         write(name, data[start : start + 512])
@@ -315,7 +361,7 @@ def prepare_fixture(args):
     verification = []
     for i in (0, 4, 8, 11):
         name = folder / f"dspark-{i}.json"
-        write(name, load(source[i])[: 1100 + 8 * i])
+        write(name, source[i][: 1100 + 8 * i])
         verification.append(str(name))
     audit_kv = 2_000_000
     config = dict(
@@ -334,7 +380,7 @@ def prepare_fixture(args):
     write(
         output / "fixture-review.json",
         {
-            "panel_source": {str(path): sha(path) for path in source},
+            "panel_source": panel_source,
             "archived_w0": record,
             "live_witness_status": "pending GPU verification",
             "note": "No archived result is credited to a new mode, artifact or ELF.",
@@ -344,7 +390,8 @@ def prepare_fixture(args):
 
 
 def incumbent_controls(args):
-    build = load(args.build_receipt)
+    with args.build_receipt.open("rb") as stream:
+        entry, build = snapshot(args.build_receipt, stream, parse_json=True)
     w0, _, _, _ = binding(args.w0)
     base = build["base_build"] + "/" + TEST
     cuda = base + "iq_clamped_experts_test"
@@ -363,7 +410,7 @@ def incumbent_controls(args):
             reviewed_source=REVIEWED,
             legacy_source=BASE,
             roles=ROLES,
-            build_receipt_sha256=sha(args.build_receipt),
+            build_receipt_sha256=entry["sha256"],
             reused_gpu_receipts=[],
             missing_commands=[
                 [
@@ -435,10 +482,20 @@ def build_receipt(args):
     for name, paths in programs.items():
         for path in paths:
             binary = Path(bases[name]) / path
-            record = describe(binary, digest=True)
-            record["elf"] = sp.check_output(["readelf", "-n", binary], text=True).strip()
-            if path.endswith("ninfer-serve"):
-                record["planner"] = planner_symbol(binary)
+            binary = binary.resolve(strict=True)
+            with binary.open("rb") as stream:
+                record, _ = snapshot(binary, stream)
+                fd = stream.fileno()
+                opened = f"/proc/self/fd/{fd}"
+                record["elf"] = sp.check_output(
+                    ["readelf", "-n", opened], pass_fds=(fd,), text=True
+                ).strip()
+                if path.endswith("ninfer-serve"):
+                    record["planner"] = planner_symbol(opened, pass_fds=(fd,))
+                require(
+                    file_identity(os.fstat(fd))[1:] == stamp(binary) == record["stat"],
+                    f"ELF changed during inspection: {binary}",
+                )
             binaries[f"{name}:{path}"] = record
     gdb = sp.check_output(
         ["gdb", "--nx", "--batch", "-ex", "python print('PYTHON_GDB_OK')"], text=True

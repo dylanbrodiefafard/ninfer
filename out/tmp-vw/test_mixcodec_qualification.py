@@ -1,18 +1,187 @@
 """Device-free checks for booking, sealed evidence and physical-copy correlation."""
 
 import csv
+import hashlib
 import json
 import subprocess as sp
 import sys
 import time
+from contextlib import contextmanager
 from itertools import chain
 from pathlib import Path
+from types import SimpleNamespace
 from typing import ClassVar
 
+import mixcodec_inputs as intake
+import mixcodec_pack as packs
 import pytest
 from mixcodec_dma import correlate, table, tags
 from mixcodec_inputs import BASE, baseline
-from mixcodec_qual import DEFERRED, Attempt, Cell, Interrupted, campaign, load, run_booking, stamp
+from mixcodec_qual import (
+    DEFERRED,
+    Attempt,
+    Cell,
+    Interrupted,
+    campaign,
+    file_identity,
+    load,
+    run_booking,
+    sha,
+    stamp,
+    write,
+)
+
+from tools.artifact.container import ArtifactIdentity, ArtifactWriter, TensorSpec
+
+
+@pytest.fixture
+def seal_inputs(tmp_path, monkeypatch):
+    output = tmp_path
+    w0 = output / "w0.ninfer"
+    prod = output / "prod.ninfer"
+    engram = output / "engram.bin"
+    for source in (w0, prod, engram):
+        source.write_bytes(source.name.encode())
+    w0_sha = sha(w0)
+    inputs = {"w0_sha256": w0_sha}
+    monkeypatch.setattr(intake, "W0_SHA", w0_sha)
+    monkeypatch.setattr(
+        intake,
+        "binding",
+        lambda _: (intake.SealedW0(w0, tuple(file_identity(w0.stat()))), None, None, inputs),
+    )
+    code = output / "code.ninfer"
+    replacement = output / "replacement.ninfer"
+    plane = TensorSpec("text/layer/0/routed_experts/extra/gate_up", (1,), "I32", "contiguous-le-v1")
+    monkeypatch.setattr(packs.mix, "code_specs", lambda _: [plane])
+    for source, payload in ((code, b"\x00" * 4), (replacement, b"\x01" + b"\x00" * 3)):
+        with ArtifactWriter(source, ArtifactIdentity("model", "variant"), [plane]) as artifact:
+            artifact.write(plane.name, payload)
+    with packs.code_donor(code) as (_, code_sha):
+        pass
+    write(output / "code.json", {"artifact": intake.describe(code), "prod": intake.describe(prod)})
+    for name in ("candidate", "marked_w0", "marked_code"):
+        source = output / f"{name}.ninfer"
+        source.write_bytes(name.encode())
+        write(
+            output / f"{name}.json",
+            {
+                "artifact": intake.describe(source),
+                "inputs": inputs
+                | {"code_sha256": code_sha, "encoding_audits": {"selection_audit": "audit"}},
+            },
+        )
+
+    panels = [output / f"prompt-{i}.json" for i in range(17)]
+    for panel in panels:
+        write(panel, [0] * 512)
+    fixture = output / "fixture.json"
+    write(
+        fixture,
+        {
+            "p5_prompt": 256,
+            "p5_steps": 8,
+            "panels": [str(panel) for panel in panels[:-1]],
+            "dspark_prompts": [str(panels[-1])],
+            "identity_kv": {mode: [1, 1] for mode in ("replay", "full")},
+            "program_kv": dict.fromkeys(("replay", "full"), 1),
+            "live": {profile: {"replay": {}, "full": {}} for profile in intake.PROFILES},
+        },
+    )
+    for source in (
+        output / "fixture-review.json",
+        output / "engram.bin.p1.json",
+        output / "engram.bin.conversion.json",
+        output / "prod.ninfer.conversion.json",
+        output / "prod.ninfer.dspark.p1.json",
+    ):
+        write(source, {})
+    builds = output / "builds.json"
+    write(
+        builds,
+        dict(
+            reviewed_source=intake.REVIEWED,
+            legacy_source=BASE,
+            build="build",
+            base_build="base-build",
+            prod_build="prod-build",
+            rocprof="rocprof",
+        ),
+    )
+    write(
+        output / "incumbent-controls.json",
+        dict(
+            w0_sha256=w0_sha,
+            reviewed_source=intake.REVIEWED,
+            legacy_source=BASE,
+            roles=intake.ROLES,
+            build_receipt_sha256=sha(builds),
+            missing_commands=[],
+            engine_command=[],
+            engine_env={},
+        ),
+    )
+    return (
+        SimpleNamespace(
+            output=output,
+            w0=output,
+            prod=prod,
+            engram=engram,
+            fixture=fixture,
+            build_receipt=builds,
+        ),
+        code,
+        replacement,
+        code_sha,
+    )
+
+
+def test_seal_records_the_exact_bytes_of_all_inputs(seal_inputs):
+    args, _, _, code_sha = seal_inputs
+    intake.seal(args)
+    files = load(args.output / "seal.json")["files"]
+    assert files["candidate_ledger"] == files["candidate_freeze"]
+    assert files["code"]["code_objects_sha256"] == code_sha
+    for record in files.values():
+        path = Path(record["path"])
+        assert record["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+        assert record["stat"] == stamp(path)
+
+
+def test_seal_refuses_code_replaced_after_verification(seal_inputs, monkeypatch):
+    args, code, replacement, expected = seal_inputs
+    donor = packs.code_donor
+    with donor(replacement) as (_, digest):
+        assert digest != expected
+
+    @contextmanager
+    def replace_after_verification(path):
+        with donor(path) as (artifact, code_sha):
+            assert code_sha == expected
+            yield artifact, code_sha
+        replacement.replace(code)
+
+    monkeypatch.setattr(packs, "code_donor", replace_after_verification)
+    with pytest.raises(ValueError, match=r"sealed input changed: .*code\.ninfer"):
+        intake.seal(args)
+    assert not (args.output / "seal.json").exists()
+
+
+def test_seal_refuses_prompt_replaced_after_roster_check(seal_inputs, monkeypatch):
+    args, _, _, _ = seal_inputs
+    panel = args.output / "prompt-0.json"
+    replacement = args.output / "replacement.json"
+    write(replacement, [1] * 512)
+    check_roster = intake.check_roster
+
+    def replace_after_roster_check(*args, **kwargs):
+        check_roster(*args, **kwargs)
+        replacement.replace(panel)
+
+    monkeypatch.setattr(intake, "check_roster", replace_after_roster_check)
+    with pytest.raises(ValueError, match=r"sealed input changed: .*prompt-0\.json"):
+        intake.seal(args)
+    assert not (args.output / "seal.json").exists()
 
 
 @pytest.fixture

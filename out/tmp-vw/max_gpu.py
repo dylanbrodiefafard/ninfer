@@ -244,9 +244,12 @@ def timing_probe(engram):
                 print("No pair timing samples; see the server log.", file=report)
 
 
-def planner_symbol(server):
+def planner_symbol(server, *, pass_fds=()):
     with sp.Popen(
-        ["nm", "--defined-only", "--extern-only", server], stdout=sp.PIPE, text=True
+        ["nm", "--defined-only", "--extern-only", server],
+        stdout=sp.PIPE,
+        text=True,
+        pass_fds=pass_fds,
     ) as symbols:
         matches = [
             name

@@ -80,6 +80,10 @@ cells. Do not convert replay-scoped completion into full qualification.
   symbol on both ELFs, pre-stage the served panels, and seal paths, selected bytes and executable
   identities offline. Prepare the ROCprofiler-SDK timeline capture and ticket correlation for D
   before booking. Missing fixture/plumbing is pending, not permission to omit its observation.
+- Budget a full sequential SHA-256 read of every artifact and the Engram table during CPU
+  sealing. The seal records hashes and stamps from the descriptors read, including the copied
+  code objects' digest from the same descriptor as the full code artifact hash. JSON checks use
+  the hashed bytes. Booking checks the recorded stamps without rehashing the large files.
 
 ### Candidate 4 plane intake
 
