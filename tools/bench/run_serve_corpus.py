@@ -408,7 +408,8 @@ def block_fixture_names(speculative_backend: str) -> tuple[str, ...]:
     scenarios = tuple(name for names in SCENARIO_FIXTURES.values() for name in names)
     if speculative_backend == "none":
         return NIAH_FIXTURES
-    if speculative_backend == "dflash":
+    # The speculative corpus serves every drafting backend (DFlash2 and Mistral 5 Nano MTP).
+    if speculative_backend in ("dflash", "mtp"):
         return (*LONG_DECODE_FIXTURES, *scenarios)
     raise CampaignError(f"unsupported speculative backend: {speculative_backend}")
 

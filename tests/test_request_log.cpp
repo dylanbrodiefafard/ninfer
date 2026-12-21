@@ -74,26 +74,28 @@ int main() {
                       "request log accepted the model artifact as its output path");
 
     ServeOptions options;
-    options.artifact_path                  = "/models/qwen3_8_27b_nvfp4.ninfer";
-    options.host                           = "127.0.0.1";
-    options.port                           = 8123;
-    options.api_key                        = "must-not-appear";
-    options.model_id_override              = "deployment-alias";
-    options.request_log_jsonl              = "requests.jsonl";
-    options.max_context                    = 262144;
-    options.kv_capacity                    = ninfer::KvCapacityPolicy::explicit_capacity(524288);
-    options.prefill_chunk                  = 1024;
-    options.log_stats_interval_ms          = 2500;
-    options.kv_cache                       = ninfer::KvCacheStorage::Int8Group64;
-    options.speculative.backend            = ninfer::SpeculativeBackend::DFlash;
-    options.speculative.draft_tokens       = 3;
-    options.speculative.proposal_head      = ninfer::ProposalHead::Optimized;
-    options.enable_vision                  = false;
-    options.use_cuda_graph                 = false;
-    options.allow_prefix_reuse             = false;
-    options.preserve_thinking              = true;
-    options.default_thinking_token_budget  = 16384;
-    options.sampling_overrides.temperature = 0.6F;
+    options.artifact_path                   = "/models/qwen3_8_27b_nvfp4.ninfer";
+    options.host                            = "127.0.0.1";
+    options.port                            = 8123;
+    options.api_key                         = "must-not-appear";
+    options.model_id_override               = "deployment-alias";
+    options.request_log_jsonl               = "requests.jsonl";
+    options.max_context                     = 262144;
+    options.kv_capacity                     = ninfer::KvCapacityPolicy::explicit_capacity(524288);
+    options.prefill_chunk                   = 1024;
+    options.log_stats_interval_ms           = 2500;
+    options.kv_cache                        = ninfer::KvCacheStorage::Int8Group64;
+    options.speculative.backend             = ninfer::SpeculativeBackend::DFlash;
+    options.speculative.draft_tokens        = 3;
+    options.speculative.proposal_head       = ninfer::ProposalHead::Optimized;
+    options.speculative.adaptive_draft      = true;
+    options.speculative.forced_draft_tokens = 0;
+    options.enable_vision                   = false;
+    options.use_cuda_graph                  = false;
+    options.allow_prefix_reuse              = false;
+    options.preserve_thinking               = true;
+    options.default_thinking_token_budget   = 16384;
+    options.sampling_overrides.temperature  = 0.6F;
     options.startup_argv = {"ninfer-serve", options.artifact_path, "--api-key", "<redacted>"};
 
     const ninfer::ModelSamplingDefaults sampling_defaults{
@@ -179,6 +181,10 @@ int main() {
     failures += check(server.at("engine").at("vision") == false, "Vision state missing");
     failures += check(server.at("engine").at("speculative_backend") == "dflash",
                       "speculative backend missing");
+    // A benchmark tells a qualification control from adaptive and fixed drafting by these.
+    failures += check(server.at("engine").at("speculative_adaptive") == true &&
+                          server.at("engine").at("speculative_forced_draft_tokens") == 0,
+                      "adaptive drafting or its forced width missing");
     // The record reports what the loaded target does, not the option it was given.
     failures += check(server.at("engine").at("cuda_graph") == true,
                       "CUDA Graph state does not come from the load summary");

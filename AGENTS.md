@@ -160,7 +160,7 @@ whole pages that fit beside every routed record and at least one lane's context)
 twelve concurrent requests with the Flash-Next scheduling, retention and RAM/SSD continuation
 contract, except that its prefill interrupts at `--prefill-chunk` boundaries.
 MTP execution stays disabled; its optional causal DFlash2 companion is the only drafter, chain-only
-K0–7 with the shared online picker, and MTP enters the product only if a DFlash2/MTP A/B
+K0–7 with the adaptive chain controller, and MTP enters the product only if a DFlash2/MTP A/B
 shows that it wins.
 The fourth is `mistral5-nano/mxfp4-mxfp8` (mistralai/NemoChonk-Nano-95B-A7B-Preview), text only
 (artifact in `docs/maintainer/mistral5-nano-artifact.md`, model in
@@ -181,8 +181,8 @@ CLI/server default for this identity) in a shared paged pool (automatic: every l
 serving one to twelve requests with the Flash-Next scheduling, retention and RAM/SSD continuation
 contract; prefill interrupts at `--prefill-chunk` boundaries. It runs without CUDA Graphs. Its
 MTP head is its only drafter (`--spec mtp`, the CLI/server default when the artifact holds it):
-chain-only K0–3 greedy drafts verified as one-hot proposals, adaptive by the shared online picker
-(Program-wide hop hazards with probe rounds) or fixed; the head's routed experts are a 29th routed
+chain-only K0–3 greedy drafts verified as one-hot proposals, adaptive by the chain controller or
+fixed; the head's routed experts are a 29th routed
 layer of the same record bank and residency, its attention rows are one more FP8 DSA plane set
 of the shared pool, and its draft steps read an NVFP4 copy of the output head while verification
 keeps the BF16 head. Session-backed eligibility is evaluated for each target prefix, including
@@ -193,6 +193,11 @@ low, high (its default) or max and cannot be disabled. Tool calls and JSON respo
 mistral-common's grammar after an optional `[THINK]` block (a tool's argument schema is enforced
 only when it is strict, a response schema only when strict); EBNF grammars and Vision are
 rejected.
+Qwen4-35B-A3B DFlash2 and Mistral 5 Nano MTP share a host controller for adaptive chain width.
+Each compact batch selects a width from K0 through the applicable ceiling using per-request prefix
+acceptance and measured service times for each shape. The controller occasionally rechecks
+alternatives and requires no warm-up. Timing belongs to the Program. Acceptance evidence follows
+the logical request through live suspension and resets on a new turn.
 The workload is one NVIDIA primary, at most that one startup-selected helper, one resident model
 instance, and a startup-fixed one to twelve active
 requests. The Engine forms one compact decode batch per round boundary with bounded FIFO

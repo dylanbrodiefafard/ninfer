@@ -8,18 +8,27 @@ void Program::initialize_speculative(Lane lane, RestorePhase phase) {
         return;
     }
     if (phase != RestorePhase::Decoding) {
+        // Every new request, an exact-frontier append included, starts its evidence afresh;
+        // pending context features belong to the committed tokens and stay.
         auto& calibration  = state_.dflash_lane(lane);
         const auto pending = calibration.pending;
+        const auto law     = draft_law(open_control(lane).sampling);
+#if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
+        calibration         = {};
+        calibration.pending = pending;
+        runtime::chain_reset(calibration.adaptive, law);
+#else
         runtime::AdaptiveDraftState prior;
-        prior.law = draft_law(open_control(lane).sampling);
-#if NINFER_QWEN4_LEAF_EXPERT_HELPER
+        prior.law = law;
+#    if NINFER_QWEN4_LEAF_EXPERT_HELPER
         if (phase == RestorePhase::AppendTurn && uses_online_draft_picker()) {
             prior = runtime::adaptive_turn_prior(calibration.adaptive, prior.law);
         }
-#endif
+#    endif
         calibration          = {};
         calibration.pending  = pending;
         calibration.adaptive = prior;
+#endif
     }
     stats = {.backend      = SpeculativeBackend::DFlash,
              .enabled      = true,
@@ -59,13 +68,14 @@ void Program::force_adaptive_arm(std::optional<std::int32_t> arm) {
             "qwen4 forced adaptive arm requires adaptive DFlash2 and K in [0, ceiling]");
     }
     forced_adaptive_arm_ = arm;
+    note_lifecycle();
 }
 
 runtime::AdaptiveDraftLaw Program::draft_law(const LaneSampling& sampling) noexcept {
-    if (sampling.temperature <= 0.0F) { return runtime::AdaptiveDraftLaw::Greedy; }
-    return sampling.p_less ? runtime::AdaptiveDraftLaw::PLess : runtime::AdaptiveDraftLaw::Sampled;
+    return runtime::adaptive_draft_law(sampling.temperature, sampling.p_less);
 }
 
+#if !NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
 std::int32_t Program::choose_arm(std::span<const Lane> lanes, std::span<const std::int64_t> room) {
     const auto batch = lanes.size();
     const auto width = static_cast<std::size_t>(
@@ -74,16 +84,16 @@ std::int32_t Program::choose_arm(std::span<const Lane> lanes, std::span<const st
     const auto arms    = std::span<const std::uint32_t>(kAdaptiveArms).first(width);
     std::array<const runtime::AdaptiveDraftState*, kMaxLanes> states{};
     std::array<std::uint32_t, kMaxLanes> caps{};
-#if !NINFER_QWEN4_LEAF_EXPERT_HELPER
+#    if !NINFER_QWEN4_LEAF_EXPERT_HELPER
     std::array<runtime::AdaptiveDraftLaw, kMaxLanes> laws{};
-#endif
+#    endif
     std::uint32_t cap_k = 0;
     for (std::size_t row = 0; row < batch; ++row) {
         const auto& adaptive = state_.dflash_lane(lanes[row]).adaptive;
         states[row]          = &adaptive;
-#if !NINFER_QWEN4_LEAF_EXPERT_HELPER
+#    if !NINFER_QWEN4_LEAF_EXPERT_HELPER
         laws[row] = adaptive.law;
-#endif
+#    endif
         caps[row] = static_cast<std::uint32_t>(
             std::clamp<std::int64_t>(room[row], 0, static_cast<std::int64_t>(ceiling)));
         cap_k = std::max(cap_k, caps[row]);
@@ -95,23 +105,25 @@ std::int32_t Program::choose_arm(std::span<const Lane> lanes, std::span<const st
     const auto incumbent = runtime::adaptive_batch_next(adaptive_batch_[batch - 1], row_states,
                                                         row_caps, arms, &adaptive_time_, length,
                                                         &adaptive_hops_, kAdaptiveSwitchSeconds);
-#if NINFER_QWEN4_LEAF_EXPERT_HELPER
+#    if NINFER_QWEN4_LEAF_EXPERT_HELPER
     const auto probe = runtime::adaptive_probe_chain(adaptive_hops_, arms, cap_k, incumbent);
     const auto arm   = probe ? probe->arm : incumbent;
     if (probe) { pending_role_ = probe->role; }
     pending_incumbent_ = !probe && !adaptive_batch_[batch - 1].measuring;
-#else
+#    else
     const auto explored = runtime::adaptive_explore_k(
         adaptive_hops_, arms, adaptive_time_, cap_k,
         std::span<const runtime::AdaptiveDraftLaw>(laws).first(batch), row_caps, length);
     const auto arm = explored.value_or(incumbent);
     if (explored) { pending_role_ = runtime::AdaptiveRoundRole::PoolProbe; }
-#endif
+#    endif
     pending_time_source_ =
         runtime::adaptive_round_time(adaptive_time_, static_cast<std::uint32_t>(batch), arm, length)
             .source;
     return static_cast<std::int32_t>(arm);
 }
+
+#endif
 
 SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
                                       std::span<const std::int32_t> anchors,
@@ -123,6 +135,15 @@ SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
         output_limits.size() != lanes.size()) {
         throw std::invalid_argument("qwen4 decode round has invalid membership or pending state");
     }
+#if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
+    round_started_ = std::chrono::steady_clock::now();
+    // pending_lanes_ still holds the previous round's compact lanes.
+    if (lanes.size() != previous_rows_ ||
+        !std::equal(lanes.begin(), lanes.end(), pending_lanes_.begin())) {
+        ++membership_;
+    }
+    previous_rows_ = lanes.size();
+#endif
     // Fixed arms draft the startup width and forced arms their qualification width; the adaptive
     // arm is chosen below, once every row's sampling and room are known.
     auto k = dflash_ == nullptr     ? 0
@@ -131,6 +152,9 @@ SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
     const bool online_picker    = uses_online_draft_picker();
     bool any_room               = false;
     std::int32_t pending_length = 0;
+#if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
+    bool exchange_masks = false;
+#endif
     std::array<const qwen3_6::OutputSession*, kMaxLanes> outputs{};
     // Proposal tokens each row may verify within its output limit and funded slots, or 0 when a
     // raw one-shot bitset cannot describe future prefixes (session-backed masks are filled
@@ -157,24 +181,61 @@ SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
                 : std::min(static_cast<std::int64_t>(output_limits[row]) - 1, room - 1);
         any_room            = any_room || draft_room[row] > 0;
         pending_lanes_[row] = lanes[row];
+#if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
+        pending_length = std::max(pending_length, state_.committed(lanes[row]));
+        exchange_masks =
+            exchange_masks || (outputs[row] != nullptr && outputs[row]->has_token_masks());
+#else
         if (online_picker) {
             const auto& evidence = state_.dflash_lane(lanes[row]).adaptive;
             if (speculation_log_) { prior_hazard_exposure_[row] = evidence.hazard_exposure[0]; }
             pending_length = std::max(pending_length, state_.committed(lanes[row]));
         }
+#endif
     }
     pending_timing_sample_ = timing_sample;
-    pending_length_        = pending_length;
-    pending_role_          = runtime::AdaptiveRoundRole::Selected;
-#if NINFER_QWEN4_LEAF_EXPERT_HELPER
+#if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
+    pending_chain_    = online_picker && !forced_adaptive_arm_;
+    pending_frontier_ = pending_length;
+    pending_exchange_ = exchange_masks;
+    if (dflash_) {
+        // Each row may verify the drafts its room allows within the batch's captured ceiling; Z
+        // is the largest of them.
+        const auto ceiling = static_cast<std::int64_t>(
+            forward_.options().verify_width_for(static_cast<std::int32_t>(lanes.size())) - 1);
+        pending_legal_max_ = 0;
+        for (std::size_t row = 0; row < lanes.size(); ++row) {
+            pending_caps_[row] =
+                static_cast<std::uint32_t>(std::clamp<std::int64_t>(draft_room[row], 0, ceiling));
+            pending_legal_max_ = std::max(pending_legal_max_, pending_caps_[row]);
+        }
+    }
+    if (pending_chain_) {
+        std::array<runtime::ChainRow<kDflashMaxK>, kMaxLanes> rows{};
+        for (std::size_t row = 0; row < lanes.size(); ++row) {
+            rows[row] = {.evidence = &state_.dflash_lane(lanes[row]).adaptive,
+                         .cap      = pending_caps_[row]};
+        }
+        k = static_cast<std::int32_t>(
+            chain_
+                .choose(std::span<const runtime::ChainRow<kDflashMaxK>>(rows).first(lanes.size()),
+                        pending_legal_max_, pending_frontier_, pending_exchange_, membership_,
+                        timing_sample)
+                .arm);
+    } else if (!any_room) {
+#else
+    pending_length_ = pending_length;
+    pending_role_   = runtime::AdaptiveRoundRole::Selected;
+#    if NINFER_QWEN4_LEAF_EXPERT_HELPER
     pending_incumbent_ = false;
-#endif
+#    endif
     pending_time_source_ = runtime::AdaptiveTimeSource::Unknown;
     if (online_picker && !forced_adaptive_arm_) {
         // The picker (runtime/generation/adaptive_draft.h) maximizes the batch's expected
         // published tokens per second of estimated round time over arms [0, ceiling].
         k = choose_arm(lanes, std::span<const std::int64_t>(draft_room).first(lanes.size()));
     } else if (!any_room) {
+#endif
         // Table, fixed and forced arms retain their proposal width until every row is root-only;
         // output clipping alone must not change a symmetric proposal's width.
         k = 0;
@@ -190,6 +251,16 @@ SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         pending_extents_[row] =
             static_cast<std::int32_t>(std::min<std::int64_t>(k, draft_room[row]));
+#if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
+        if (speculation_log_ && online_picker) {
+            const auto& evidence = state_.dflash_lane(lanes[row]).adaptive;
+            pending_predicted_[row] =
+                runtime::chain_row_yield(evidence, static_cast<std::uint32_t>(k),
+                                         pending_caps_[row])
+                    .tokens;
+            pending_first_hop_[row] = runtime::chain_first_hop(evidence);
+        }
+#endif
     }
     pending_k_           = k;
     pending_speculative_ = dflash_ != nullptr;
@@ -217,12 +288,32 @@ SpeculativeRows Program::decode_round(std::span<const Lane> lanes,
             .top_logprobs =
                 std::span<const float>(ordinary_top_logprobs_).first(lanes.size() * kTopLogprobs)};
     } else {
-        upload_masks();
-        pending_round_ = forward_.speculate(
-            lanes, anchors,
-            std::span<const ops::SamplingConfig>(round_sampling_).first(lanes.size()), k,
-            std::span<const std::int32_t>(pending_extents_).first(lanes.size()), logprobs,
-            std::span<const qwen3_6::OutputSession* const>(outputs).first(lanes.size()));
+        try {
+            upload_masks();
+            pending_round_ = forward_.speculate(
+                lanes, anchors,
+                std::span<const ops::SamplingConfig>(round_sampling_).first(lanes.size()), k,
+                std::span<const std::int32_t>(pending_extents_).first(lanes.size()), logprobs,
+                std::span<const qwen3_6::OutputSession* const>(outputs).first(lanes.size()));
+        } catch (...) {
+#if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
+            // A failed round charges its work and teaches no acceptance.
+            if (pending_chain_) {
+                std::array<runtime::ChainOutcome<kDflashMaxK>, kMaxLanes> outcomes{};
+                for (std::size_t row = 0; row < lanes.size(); ++row) {
+                    outcomes[row].evidence = &state_.dflash_lane(lanes[row]).adaptive;
+                }
+                chain_.resolve(
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - round_started_)
+                        .count(),
+                    pending_timing_sample_,
+                    std::span<const runtime::ChainOutcome<kDflashMaxK>>(outcomes).first(
+                        lanes.size()));
+                pending_chain_ = false;
+            }
+#endif
+            throw;
+        }
         for (const auto lane : lanes) { clear_allowed_tokens(lane); }
     }
     pending_batch_ = true;
@@ -240,7 +331,9 @@ void Program::resolve_round(std::span<const std::int32_t> counts,
             throw std::invalid_argument("qwen4 resolution exceeds its licensed packet");
         }
     }
+#if !NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
     const bool online_picker = uses_online_draft_picker();
+#endif
     if (pending_speculative_) {
         forward_.resolve_speculative(counts);
         // The round's timing settles with its resolution, after the commit is enqueued.
@@ -248,23 +341,25 @@ void Program::resolve_round(std::span<const std::int32_t> counts,
                        .replay_ms      = forward_.last_replay_ms(),
                        .sides          = forward_.last_round_sides()};
         round_timing_.add(last_round_.sides);
+#if !NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
         if (online_picker) {
             // Device time of the round's graphs, which is within 1% of its wall time at C1.
             const auto rows = static_cast<std::uint32_t>(counts.size());
             const auto arm  = static_cast<std::uint32_t>(pending_k_);
             float seconds   = last_round_.replay_ms / 1000.0F;
-#if NINFER_QWEN4_LEAF_EXPERT_HELPER
+#    if NINFER_QWEN4_LEAF_EXPERT_HELPER
             if (pending_timing_sample_ == runtime::AdaptiveTimingSample::Clean && seconds > 0.0F) {
                 const auto& misses = last_round_.sides.tail.misses;
                 seconds            = adaptive_tail_.at(rows - 1U).normalize(
                     seconds, rows * (arm + 1U), misses[0] + misses[1],
                     picker_prior::kSecondsPerTailMiss, pending_incumbent_);
             }
-#endif
+#    endif
             runtime::adaptive_observe_round_time(adaptive_time_, rows, arm, seconds,
                                                  static_cast<std::uint32_t>(pending_length_),
                                                  pending_timing_sample_);
         }
+#endif
 #ifdef NINFER_QWEN4_EXPERT_HELPER
         if (movement_) { movement_->note_round(last_round_.sides); }
 #endif
@@ -286,6 +381,7 @@ void Program::resolve_round(std::span<const std::int32_t> counts,
                 ++stats.accepted_per_position[static_cast<std::size_t>(hop)];
             }
         }
+#if !NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
         // A row that drafts nothing (K0, or no room) is recorded too: its round ages the content
         // evidence without a trial, so a request held at K0 by a run of rejections relaxes
         // toward the engine-global hazards and the picker retries a drafting arm. Matcher
@@ -299,6 +395,7 @@ void Program::resolve_round(std::span<const std::int32_t> counts,
                 static_cast<std::uint32_t>(accepted), static_cast<std::uint32_t>(extent),
                 static_cast<std::uint32_t>(pending_k_), &adaptive_hops_, pending_role_);
         }
+#endif
         const auto& config = round_sampling_[row];
         if (pending_speculative_ && pending_k_ > 0 && extent > 0 && config.p_less != 0 &&
             config.temperature > 0.0F && config.draft_temperature > 0.0F) {
@@ -337,14 +434,43 @@ void Program::resolve_round(std::span<const std::int32_t> counts,
             }
         }
     }
+#if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
+    // The round's service time ends with its settlement, before any trace formatting.
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - round_started_).count();
+    if (pending_speculative_ && uses_online_draft_picker()) {
+        // A truncated walk only ages the evidence. A forced arm teaches acceptance only.
+        std::array<runtime::ChainOutcome<kDflashMaxK>, kMaxLanes> outcomes{};
+        for (std::size_t row = 0; row < counts.size(); ++row) {
+            outcomes[row] = {.evidence  = &state_.dflash_lane(pending_lanes_[row]).adaptive,
+                             .extent    = static_cast<std::uint32_t>(pending_extents_[row]),
+                             .depth     = static_cast<std::uint32_t>(pending_round_.accepted[row]),
+                             .committed = counts[row] > 0,
+                             .complete  = complete_walk(pending_round_, row, counts[row])};
+        }
+        const auto rows =
+            std::span<const runtime::ChainOutcome<kDflashMaxK>>(outcomes).first(counts.size());
+        if (pending_chain_) {
+            chain_.resolve(seconds, pending_timing_sample_, rows);
+        } else {
+            chain_.learn(static_cast<std::uint32_t>(pending_k_), rows);
+        }
+    }
+    if (speculation_log_ && pending_speculative_ && !request_ids.empty()) {
+        log_chain_round(counts, request_ids, seconds);
+    }
+    pending_chain_ = false;
+#else
     if (speculation_log_ && pending_speculative_ && !request_ids.empty()) {
         log_settled_round(counts, request_ids);
     }
+#endif
     pending_batch_       = false;
     pending_speculative_ = false;
     write_route_profile();
 }
 
+#if !NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
 void Program::log_settled_round(std::span<const std::int32_t> counts,
                                 std::span<const std::uint64_t> request_ids) noexcept {
     // The lane rounds and the batch's timing record, submitted together.
@@ -398,3 +524,69 @@ void Program::log_settled_round(std::span<const std::int32_t> counts,
                           .link_r9700_mb = sides.link_r9700_bytes * 1e-6};
     speculation_log_->submit(std::span(records).first(counts.size() + 1));
 }
+#endif
+
+void Program::note_lifecycle() {
+#if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
+    ++membership_;
+    if (!chain_.pending()) { chain_.interrupt(); }
+#endif
+}
+
+#if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
+
+void Program::log_chain_round(std::span<const std::int32_t> counts,
+                              std::span<const std::uint64_t> request_ids, double seconds) noexcept {
+    std::array<runtime::ChainLogRecord, kMaxLanes + 1> records;
+    const auto batch        = ++logged_batch_;
+    const auto selection    = pending_chain_         ? runtime::ChainLogSelection::Adaptive
+                              : forced_adaptive_arm_ ? runtime::ChainLogSelection::Forced
+                                                     : runtime::ChainLogSelection::Fixed;
+    const RoundSides& sides = last_round_.sides;
+    runtime::ChainLogBatch item{
+        .batch    = batch,
+        .start_us = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(round_started_.time_since_epoch())
+                .count()),
+        .c          = static_cast<std::uint32_t>(counts.size()),
+        .membership = membership_,
+        .frontier   = pending_frontier_,
+        .legal_max  = pending_legal_max_,
+        .arm        = static_cast<std::uint32_t>(pending_k_),
+        .selection  = selection,
+        .timing     = pending_timing_sample_,
+        .exchange   = pending_exchange_,
+        .discarded  = std::ranges::none_of(counts, [](std::int32_t count) { return count > 0; }),
+        .seconds    = seconds,
+        .device_ms  = last_round_.replay_ms,
+        .host_reads = sides.tail.misses[0] + sides.tail.misses[1]};
+    if (pending_chain_) { runtime::chain_log_trace(item, chain_.trace()); }
+    records[0] = item;
+    for (std::size_t row = 0; row < counts.size(); ++row) {
+        const auto& config = round_sampling_[row];
+        const auto raw     = pending_round_.raw_counts[row];
+        const auto depth   = pending_round_.accepted[row];
+        const bool valid   = pending_round_.mask_valid[row] != 0;
+        records[row + 1]   = runtime::ChainLogRow{
+            .batch             = batch,
+            .request           = request_ids[row],
+            .row               = static_cast<std::uint32_t>(row),
+            .law               = state_.dflash_lane(pending_lanes_[row]).adaptive.law,
+            .temperature       = config.temperature,
+            .draft_temperature = config.draft_temperature,
+            .cap               = pending_caps_[row],
+            .extent            = static_cast<std::uint32_t>(pending_extents_[row]),
+            .depth             = static_cast<std::uint32_t>(depth),
+            .raw_count         = static_cast<std::uint32_t>(raw),
+            .licensed          = static_cast<std::uint32_t>(pending_round_.counts[row]),
+            .published         = static_cast<std::uint32_t>(counts[row]),
+            .mask_valid        = valid,
+            .complete          = complete_walk(pending_round_, row, counts[row]),
+            .predicted =
+                selection == runtime::ChainLogSelection::Fixed ? 0.0 : pending_predicted_[row],
+            .first_hop =
+                selection == runtime::ChainLogSelection::Fixed ? 0.0 : pending_first_hop_[row]};
+    }
+    speculation_log_->submit(std::span(records).first(counts.size() + 1));
+}
+#endif

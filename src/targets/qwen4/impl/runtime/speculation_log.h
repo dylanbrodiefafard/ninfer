@@ -1,16 +1,12 @@
 #pragma once
 
 #include "runtime/generation/adaptive_draft.h"
+#include "runtime/generation/record_log.h"
 #include "targets/qwen4/impl/config.h"
 
 #include <array>
-#include <atomic>
 #include <cstdint>
-#include <cstdio>
-#include <filesystem>
-#include <memory>
-#include <span>
-#include <thread>
+#include <string>
 #include <variant>
 
 namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {
@@ -74,49 +70,11 @@ struct LoggedRoundTiming {
 using SpeculationLogRecord =
     std::variant<LoggedSpeculationRound, LoggedSpeculationRequest, LoggedRoundTiming>;
 
-// SPSC ring: the Engine executor is the sole producer; the I/O thread is the sole consumer.
-// An entire batch fits or drops together. Producer never allocates, locks, or waits for I/O.
-class SpeculationLogQueue {
-public:
-    static constexpr std::size_t capacity = 4096;
-    [[nodiscard]] bool try_push(std::span<const SpeculationLogRecord> batch) noexcept;
-    [[nodiscard]] bool try_pop(SpeculationLogRecord& record) noexcept;
+// One JSON line per record, schema version 1 (tools/debug/qwen3_8_flash_next/
+// analyze_speculation_log.py reads it).
+[[nodiscard]] std::string encode_speculation_record(const SpeculationLogRecord& record);
 
-private:
-    std::array<SpeculationLogRecord, capacity> records_{};
-    alignas(64) std::atomic<std::uint64_t> written_{0};
-    alignas(64) std::atomic<std::uint64_t> read_{0};
-};
-
-// Owns one exclusive append session on a regular file. Construction performs I/O; submit is
-// executor-thread-only and never waits for I/O. The owner must stop the producer before
-// destroying the log. Destruction joins the writer after it drains the at most one ringful still
-// queued, appends the final drops record, flushes, and closes; these writes cannot be
-// interrupted, so a stalled filesystem stalls destruction until its writes return.
-class SpeculationLog {
-public:
-    explicit SpeculationLog(const std::filesystem::path& path);
-    ~SpeculationLog();
-    SpeculationLog(const SpeculationLog&)            = delete;
-    SpeculationLog& operator=(const SpeculationLog&) = delete;
-
-    void submit(std::span<const SpeculationLogRecord> batch) noexcept;
-    [[nodiscard]] std::uint64_t dropped() const noexcept;
-
-private:
-    struct CloseFile {
-        void operator()(std::FILE* file) const noexcept;
-    };
-
-    using File = std::unique_ptr<std::FILE, CloseFile>;
-    static File open(const std::filesystem::path& path);
-    void run(const std::stop_token& stop) noexcept;
-
-    File file_;
-    SpeculationLogQueue queue_;
-    std::atomic<std::uint64_t> dropped_{0};
-    std::atomic<bool> failed_{false};
-    std::jthread writer_;
-};
+using SpeculationLogQueue = runtime::RecordQueue<SpeculationLogRecord>;
+using SpeculationLog      = runtime::RecordLog<SpeculationLogRecord, encode_speculation_record, 1>;
 
 } // namespace ninfer::targets::NINFER_QWEN4_LEAF_NS

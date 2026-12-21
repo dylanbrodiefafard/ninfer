@@ -315,6 +315,10 @@ ninfer_add_test(ninfer_admission_policy_test SOURCES test_admission_policy.cpp)
 ninfer_add_test(ninfer_kv_capacity_test SOURCES test_kv_capacity.cpp)
 ninfer_add_test(ninfer_typical_cycle_test SOURCES test_typical_cycle.cpp)
 ninfer_add_test(ninfer_adaptive_draft_test SOURCES test_adaptive_draft.cpp)
+ninfer_add_test(ninfer_adaptive_chain_test SOURCES test_adaptive_chain.cpp)
+set_tests_properties(ninfer_adaptive_chain_test PROPERTIES LABELS cpu)
+ninfer_add_test(ninfer_chain_log_test SOURCES test_chain_log.cpp)
+set_tests_properties(ninfer_chain_log_test PROPERTIES LABELS cpu)
 ninfer_add_test(ninfer_sampling_defaults_test
   SOURCES test_sampling_defaults.cpp
   LIBRARIES ninfer_engine)

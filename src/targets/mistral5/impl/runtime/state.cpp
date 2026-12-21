@@ -358,8 +358,7 @@ void State::pack_continuation(std::int32_t lane, void* destination, cudaStream_t
     // carries the lane's drafting law but none of its request's acceptance evidence.
     MtpLaneState image = lane_states_[static_cast<std::size_t>(lane)].mtp;
     if (hazards == HazardEvidence::Checkpoint) {
-        runtime::seed_adaptive_draft_state(image.adaptive, runtime::kAdaptiveNoArm,
-                                           image.adaptive.law);
+        runtime::chain_reset(image.adaptive, image.adaptive.law);
     }
     std::memcpy(bytes + hidden.bytes(), &image, sizeof(MtpLaneState));
 }
@@ -368,17 +367,31 @@ void State::unpack_continuation(std::int32_t lane, const void* source, cudaStrea
     static_cast<void>(open_lane(lane));
     const auto* bytes      = static_cast<const std::byte*>(source);
     const std::size_t conv = gdp_.conv_host_image_bytes();
+    const Tensor logits    = tail_logits(lane);
+    // The image is complete when it is handed over, so its host evidence is read and validated
+    // before any of it replaces the lane's state.
+    MtpLaneState image;
+    if (enabled(mtp_)) {
+        std::memcpy(&image,
+                    bytes + conv + gdp_.recurrent_host_image_bytes() + logits.bytes() +
+                        mtp_hidden(lane).bytes(),
+                    sizeof(MtpLaneState));
+        std::uint8_t law = 0;
+        std::memcpy(&law, &image.adaptive.law, sizeof(law));
+        if (law >= runtime::kAdaptiveDraftLaws || !runtime::chain_counts_valid(image.adaptive) ||
+            (image.adaptive.last_arm > kMaxDrafts &&
+             image.adaptive.last_arm != runtime::kChainNoArm)) {
+            throw std::invalid_argument("mistral5 continuation has invalid MTP drafting evidence");
+        }
+    }
     gdp_.unpack_slot_from_host(lane, bytes, bytes + conv, stream);
     bytes += conv + gdp_.recurrent_host_image_bytes();
-    const Tensor logits = tail_logits(lane);
     CUDA_CHECK(cudaMemcpyAsync(logits.data, bytes, logits.bytes(), cudaMemcpyHostToDevice, stream));
     if (!enabled(mtp_)) { return; }
     bytes += logits.bytes();
     const Tensor hidden = mtp_hidden(lane);
     CUDA_CHECK(cudaMemcpyAsync(hidden.data, bytes, hidden.bytes(), cudaMemcpyHostToDevice, stream));
-    // The image is complete when it is handed over, so its host bytes are read now.
-    std::memcpy(&lane_states_[static_cast<std::size_t>(lane)].mtp, bytes + hidden.bytes(),
-                sizeof(MtpLaneState));
+    lane_states_[static_cast<std::size_t>(lane)].mtp = image;
 }
 
 void State::copy_prefix(std::int32_t destination, std::int32_t source, std::int32_t frontier,
