@@ -5,6 +5,7 @@ import fcntl
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -77,32 +78,73 @@ PRODUCTION_ARGV = [
     ],
 ]
 CID = "c" * 64
+PINS = ("sha256:" + "a" * 64, "b" * 64, "d" * 64)
+
+
+def write_manifest(incidents, pack, stamp):
+    incident = incidents / pack / stamp
+    incident.mkdir(parents=True)
+    argv = [
+        arg.replace("active-pack", pack).replace(Path(TELEMETRY).name, stamp)
+        for arg in PRODUCTION_ARGV
+    ]
+    manifest = incident / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "pack": pack,
+                "artifact_path": argv[1],
+                "server_argv": argv,
+                "image_id": PINS[0],
+                "server_sha256": PINS[1],
+                "artifact_sha256": PINS[2],
+                "engram_sha256": launch.ENGRAM_SHA,
+                "build_volume": launch.BUILD_VOLUME,
+                "build_subpath": launch.BUILD_SUBPATH,
+            }
+        )
+    )
+    return manifest
+
 
 # Only the command boundary is faked. The client, detached guard, and tests use real flocks.
 FAKE_COMMAND = r"""
 import json
 import os
 import sys
+import time
 from pathlib import Path
 root = Path(os.environ["NSIGHT_TEST_ROOT"])
 args = sys.argv[1:]
 cid = "c" * 64
 match Path(sys.argv[0]).name, args:
+    case "docker", ["ps", "-q", "--filter", _]:
+        pass
     case "docker", ["create", "--cidfile", path, *_]:
         Path(path).write_text(cid)
         (root / "present").touch()
     case "docker", ["start", target] if target == cid:
+        identity, = root.glob("attempt-*/identity.json")
+        record = json.loads(identity.read_text())
+        assert record["container_id"] == target and record["guard_pid"] == os.getppid()
         (root / "started").touch()
+    case "docker", ["exec", target, "python3", "-B", _, "capture", concurrency, _] if target == cid:
+        identity, = root.glob("attempt-*/identity.json")
+        assert json.loads(identity.read_text())["lease_until"] is None
+        (root / f"captured-{concurrency}").touch()
     case "docker", ["rm", "-f", target] if target == cid:
         (root / "removal").touch()
         if (root / "rm-fails").exists():
             print("removal unavailable", file=sys.stderr)
             sys.exit(1)
-        (root / "present").unlink()
-    case "docker", ["container", "ls", "--all", "--quiet", "--no-trunc", "--filter", target] if target == f"id={cid}":
+        (root / "present").unlink(missing_ok=True)
+    case "docker", ["container", "ls", "--all", "--no-trunc", "--filter", target, "--format", "{{.ID}}\t{{.State}}"] if target == f"id={cid}":
         (root / "checked-id").touch()
+        if (root / "query-hangs").exists():
+            time.sleep(5)
         if (root / "present").exists():
-            print(cid)
+            state = "exited" if (root / "stopped").exists() else "running"
+            print(f"{cid}\t{state}")
     case "nvidia-smi", [device, "--query-compute-apps=pid", "--format=csv,noheader,nounits"] if device.startswith("--id=GPU-"):
         (root / "checked-primary").touch()
         if (root / "primary-busy").exists():
@@ -120,28 +162,44 @@ CLIENT = r"""
 import signal
 import sys
 import time
-from contextlib import ExitStack
 from pathlib import Path
 import nsight_1214 as launch
 
 root = Path(sys.argv[1])
 launch.LOCKS = (root / "queue.lock", root / "gpu.lock")
 
-def not_ready(_cid):
-    if sys.argv[2] == "failure":
-        raise launch.LaunchError("startup failed")
-    time.sleep(30)
+mode = sys.argv[2]
 
-launch.wait_ready = not_ready
+def ready(_cid):
+    if mode in ("failure", "stopped"):
+        raise launch.LaunchError("startup failed")
+    if mode == "too-short":
+        time.sleep(1.3)
+    elif mode != "complete":
+        time.sleep(30)
+
+launch.wait_ready = ready
+launch.publish_capture = lambda *_: None  # The fake capture command has no report to analyze.
+until = None
+if mode in ("deadline", "hard"):
+    launch.CAPTURE_TIMEOUT = 1
+    until = time.time() + 2
+elif mode == "too-short":
+    launch.CAPTURE_TIMEOUT = 2
+    until = time.time() + 3
+if mode in ("hard", "hard-ordinary"):
+    launch.CLEANUP_GRACE = 2
 signal.signal(signal.SIGALRM, launch.stop_at_deadline)
-if sys.argv[2] == "deadline":
-    signal.setitimer(signal.ITIMER_REAL, 2)
+if mode == "deadline":
+    signal.setitimer(signal.ITIMER_REAL, until - time.time())
+manifest = root / "incidents/active-pack/2026-12-21T145527.358993574Z-9ed34711781c/manifest.json"
+manifest.parent.mkdir(parents=True)
+manifest.touch()
 try:
-    with ExitStack() as stack:
-        launch.run_attempt(
-            root, ["/server", "/artifact"], "/telemetry", root / "artifact",
-            ("image", "server", "pack"), time.time() + 30, launch.acquire_locks(stack),
-        )
+    launch.run_attempt(
+        root, ["/server", "/artifact"], "/telemetry", root / "artifact",
+        ("image", "server", "pack"), until, manifest,
+    )
 except launch.LaunchError as exc:
     sys.exit(str(exc))
 """
@@ -219,8 +277,13 @@ class LauncherTest(unittest.TestCase):
             (stage / "verdict.record").write_text(json.dumps(record))
             (stage / "verdict").hardlink_to(stage / "verdict.record")
 
-            manifest = root / "manifest.json"
-            manifest.write_text(json.dumps({"server_argv": PRODUCTION_ARGV}))
+            incidents = root / "incidents"
+            manifest = write_manifest(incidents, "active-pack", Path(TELEMETRY).name)
+            older = write_manifest(
+                incidents, "profile-pack", "2026-12-20T145527.000000000Z-9ed34711781c"
+            )
+
+            live_argv = list(PRODUCTION_ARGV)
 
             def read_only(*args):
                 match args[:2]:
@@ -228,7 +291,7 @@ class LauncherTest(unittest.TestCase):
                         return "id" if launch.PROD in args[-1] else ""
                     case ("container", "inspect"):
                         self.assertEqual(args[-1], launch.PROD)
-                        return "\n".join(map(json.dumps, (CID, True, ["-ec", *PRODUCTION_ARGV])))
+                        return "\n".join(map(json.dumps, (CID, True, ["wrapper"] * 9 + live_argv)))
                     case ("volume" | "image", "inspect"):
                         return args[-1]
                     case _:
@@ -239,15 +302,18 @@ class LauncherTest(unittest.TestCase):
                 "--pack",
                 "profile-pack",
                 "--dry-run",
-                "--until",
-                "23:59",
                 "--production-manifest",
                 str(manifest),
             ]
             output = io.StringIO()
             with (
                 patch.multiple(
-                    launch, CHECKOUT=root, ENGRAM_HOST=engram, LIBS=libs, docker=read_only
+                    launch,
+                    CHECKOUT=root,
+                    INCIDENTS=incidents,
+                    ENGRAM_HOST=engram,
+                    LIBS=libs,
+                    docker=read_only,
                 ),
                 patch("sys.argv", cli),
                 patch.object(launch.time, "time", return_value=0),
@@ -256,23 +322,39 @@ class LauncherTest(unittest.TestCase):
                 with self.assertRaisesRegex(launch.LaunchError, "running; refusing"):
                     launch.main()
                 cli.append("--stop-prod")
+                with self.assertRaisesRegex(launch.LaunchError, "--pack must match"):
+                    launch.main()
+                cli[-2] = str(older)
+                with self.assertRaisesRegex(
+                    launch.LaunchError, "not the latest production manifest"
+                ):
+                    launch.main()
+                cli[-2] = str(manifest)
+                cli.extend(["--pack-override", "profile-pack"])
+                live_argv.append("--other")
+                with self.assertRaisesRegex(launch.LaunchError, "argv differs"):
+                    launch.main()
+                live_argv.pop()
+                launch.main()
+                cli.extend(["--until", "23:59"])
                 launch.main()
             plan = output.getvalue()
             self.assertIn(f"Would stop: docker stop --time 60 {CID}", plan)
             self.assertIn("--pack active-pack --execute", plan)
             self.assertIn("--network none", plan)
+            self.assertIn("Capture cutoff: none", plan)
+            self.assertIn("Lock cutoff:", plan)
+            self.assertIn(f"src={artifact},dst={PRODUCTION_ARGV[1]},readonly", plan)
+            self.assertIn(shlex.join(PRODUCTION_ARGV), plan)
             self.assertNotIn("--network-alias", plan)
             self.assertFalse((root / "profiles").exists())
 
     def test_same_pack_reuses_every_production_arg_with_private_telemetry(self):
         with tempfile.TemporaryDirectory() as directory:
             attempt = Path(directory)
-            manifest = attempt / "manifest.json"
-            manifest.write_text(json.dumps({"server_argv": PRODUCTION_ARGV}))
-            argv, telemetry = launch.production_invocation(manifest)
-            command = launch.create_argv(
-                argv, telemetry, attempt / "artifact", ("image", "server", "pack"), attempt, 0
-            )
+            manifest = write_manifest(attempt, "active-pack", Path(TELEMETRY).name)
+            argv, telemetry, pins = launch.production_invocation(manifest)
+            command = launch.create_argv(argv, telemetry, attempt / "artifact", pins, attempt, 0)
             self.assertEqual(command[-len(PRODUCTION_ARGV) :], PRODUCTION_ARGV)
             binds = [value for flag, value in pairwise(command) if flag == "--mount"]
             self.assertEqual(
@@ -302,28 +384,28 @@ class LauncherTest(unittest.TestCase):
                     return False
         return True
 
-    def test_guard_keeps_both_locks_until_container_gone_and_all_gpus_idle(self):
-        for mode in ("deadline", "failure", "sigkill"):
+    def fake_commands(self, root):
+        for name in ("docker", "nvidia-smi", "amd-smi"):
+            script = root / name
+            script.write_text(f"#!{sys.executable}\n{FAKE_COMMAND}")
+            script.chmod(0o700)
+        return dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", NSIGHT_TEST_ROOT=str(root))
+
+    def test_guard_keeps_both_locks_until_container_stopped_or_gone_and_gpus_idle(self):
+        for mode in ("deadline", "failure", "stopped", "sigkill"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                for name in ("docker", "nvidia-smi", "amd-smi"):
-                    script = root / name
-                    script.write_text(f"#!{sys.executable}\n{FAKE_COMMAND}")
-                    script.chmod(0o700)
                 primary, helper, present = (
                     root / name for name in ("primary-busy", "helper-busy", "present")
                 )
                 primary.touch()
                 helper.touch()
-                if mode == "failure":
+                if mode in ("failure", "stopped"):
                     (root / "rm-fails").touch()
-                env = dict(
-                    os.environ, PATH=f"{root}:{os.environ['PATH']}", NSIGHT_TEST_ROOT=str(root)
-                )
                 with subprocess.Popen(
                     [sys.executable, "-B", "-c", CLIENT, str(root), mode],
                     cwd=Path(launch.__file__).parent,
-                    env=env,
+                    env=self.fake_commands(root),
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -335,13 +417,15 @@ class LauncherTest(unittest.TestCase):
                         self.wait_for((root / "checked-id").exists)
                         self.check_locks_held(root)
                         if mode == "failure":
-                            _, stderr = proc.communicate(timeout=5)
-                            self.assertNotEqual(proc.returncode, 0)
-                            self.assertIn(f"Cleanup command: docker rm -f {CID}", stderr)
                             self.assertTrue(present.is_file())
-                            self.check_locks_held(root)
                             self.assertFalse((root / "checked-primary").exists())
-                            present.unlink()  # Simulate the operator executing the printed command.
+                            (
+                                root / "rm-fails"
+                            ).unlink()  # Daemon recovers; guard must retry removal.
+                        if mode == "stopped":
+                            (
+                                root / "stopped"
+                            ).touch()  # The watchdog stops it; removal still fails.
                         self.wait_for((root / "checked-primary").exists)
                         self.check_locks_held(root)
                         self.assertFalse((root / "checked-helpers").exists())
@@ -354,13 +438,147 @@ class LauncherTest(unittest.TestCase):
                         if mode == "deadline":
                             self.assertNotEqual(proc.returncode, 0)
                             self.assertIn("--until reached", stderr)
-                        self.assertFalse(present.exists())
+                        self.assertEqual(present.exists(), mode == "stopped")
                     finally:
                         if proc.poll() is None:
                             proc.kill()
-                        for marker in (present, primary, helper):
+                        for marker in (present, primary, helper, root / "rm-fails"):
                             marker.unlink(missing_ok=True)
                         self.wait_for(partial(self.locks_available, root))
+
+    def test_hard_lease_releases_locks_with_a_hung_probe_in_both_modes(self):
+        self.assertEqual(launch.CLEANUP_GRACE, 240)
+        for mode in ("hard", "hard-ordinary"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "rm-fails").touch()
+                (root / "query-hangs").touch()
+                with subprocess.Popen(
+                    [sys.executable, "-B", "-c", CLIENT, str(root), mode],
+                    cwd=Path(launch.__file__).parent,
+                    env=self.fake_commands(root),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                ) as proc:
+                    try:
+                        self.wait_for((root / "started").exists)
+                        (identity,) = root.glob("attempt-*/identity.json")
+                        initial = json.loads(identity.read_text())
+                        if mode == "hard-ordinary":
+                            self.assertIsNone(initial["lease_until"])
+                            proc.kill()  # Ordinary captures have no timer until cleanup starts.
+                        else:
+                            proc.send_signal(launch.signal.SIGSTOP)
+                        self.wait_for((root / "checked-id").exists)
+                        self.check_locks_held(root)
+                        record = json.loads(identity.read_text())
+                        self.assertEqual(record["container_id"], CID)
+                        self.assertNotEqual(record["guard_pid"], proc.pid)
+                        self.assertEqual(
+                            record["guard_start_ticks"], launch.start_ticks(record["guard_pid"])
+                        )
+                        if mode == "hard":
+                            self.assertEqual(record["lease_until"], initial["lease_until"])
+                        self.wait_for(partial(self.locks_available, root))
+                        self.assertLess(time.time(), record["lease_until"] + 1)
+                        log = identity.with_name("guard.log")
+                        self.wait_for(lambda log=log: "Recovery command:" in log.read_text())
+                        self.assertIn("CRITICAL: Nsight hard lease cutoff", log.read_text())
+                        self.assertIn(f"Cleanup command: docker rm -f {CID}", log.read_text())
+                        self.assertTrue((root / "present").exists())
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+
+    def test_capture_admission_with_and_without_cutoff(self):
+        watchdog = subprocess.run(
+            ["/bin/sh", "-ec", launch.WATCHDOG, "sh", "", "printf ready"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=True,
+        )
+        self.assertEqual(watchdog.stdout, "ready")
+        for mode in ("complete", "too-short"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                result = subprocess.run(
+                    [sys.executable, "-B", "-c", CLIENT, str(root), mode],
+                    cwd=Path(launch.__file__).parent,
+                    env=self.fake_commands(root),
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertTrue((root / "started").exists(), result.stderr)
+                self.assertTrue(self.locks_available(root))
+                captured = {p.name for p in root.glob("captured-*")}
+                if mode == "complete":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(captured, {f"captured-{c}" for c in worker.CONCURRENCIES})
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("not enough time before --until", result.stderr)
+                    self.assertFalse(captured)
+
+    def test_recovery_targets_only_the_recorded_id_and_matching_guard_process(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"]) as proc,
+        ):
+            try:
+                identity = Path(directory) / "identity.json"
+                ticks = launch.start_ticks(proc.pid)
+                record = dict(
+                    guard_pid=proc.pid,
+                    guard_start_ticks=ticks + 1,
+                    boot_id=launch.boot_id(),
+                    container_id=CID,
+                    lease_until=time.time() + 60,
+                )
+                with (
+                    patch.object(launch, "docker") as docker,
+                    patch.object(launch, "verify_cleanup") as verify,
+                ):
+                    identity.write_text(json.dumps(record))
+                    with self.assertRaisesRegex(launch.LaunchError, "only allowed after"):
+                        launch.recover(identity)
+                    docker.assert_not_called()
+                    record.update(lease_until=None, guard_start_ticks=ticks)
+                    identity.write_text(json.dumps(record))
+                    with self.assertRaisesRegex(launch.LaunchError, "no cleanup lease has started"):
+                        launch.recover(identity)
+                    docker.assert_not_called()
+                    record.update(lease_until=time.time() - 1, guard_start_ticks=ticks + 1)
+                    identity.write_text(json.dumps(record))
+                    launch.recover(identity)
+                    docker.assert_called_once_with("rm", "-f", CID)
+                    verify.assert_called_once_with(CID)
+                    self.assertIsNone(proc.poll())
+                    record["guard_start_ticks"] = ticks
+                    identity.write_text(json.dumps(record))
+                    launch.recover(identity)
+                    self.assertEqual(proc.wait(timeout=2), -launch.signal.SIGKILL)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+    def test_resume_identity_changes_with_effective_launcher_trace_flags(self):
+        identity = launch.resume_identity(PINS, PRODUCTION_ARGV)
+        self.assertEqual(launch.resume_identity(PINS, list(PRODUCTION_ARGV)), identity)
+        for old, new in (
+            ("--trace=cuda,nvtx", "--trace=cuda,nvtx,osrt"),
+            ("--cuda-graph-trace=node", "--cuda-graph-trace=graph"),
+            ("--trace=cuda,nvtx", "--trace=cuda,nvtx --sample=none"),
+        ):
+            with (
+                self.subTest(flag=new),
+                patch.object(launch, "BOOT", launch.BOOT.replace(old, new)),
+            ):
+                self.assertNotEqual(launch.resume_identity(PINS, PRODUCTION_ARGV), identity)
+        with patch.object(launch, "SESSION", "other-session"):
+            self.assertNotEqual(launch.resume_identity(PINS, PRODUCTION_ARGV), identity)
 
     def test_resume_promotes_a_flushed_capture_but_ignores_partial_output(self):
         with tempfile.TemporaryDirectory() as directory:
