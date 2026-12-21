@@ -10,7 +10,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 
-TMPVW = Path("/ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-1214-max-c2/out/tmp-vw")
+TMPVW = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TMPVW))
 
 import numpy as np  # noqa: E402
@@ -36,7 +36,7 @@ from tools.reference.deepseek_v4_1_flash.engram import (  # noqa: E402
 )
 
 ref = base.ref
-RUN = TMPVW / "runs/max-max-1214-protected-02"
+RUN = TMPVW.parents[2] / "deepseek-1214-max-c2/out/tmp-vw/runs/max-max-1214-protected-02"
 
 
 class Model(ExitStack):

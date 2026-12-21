@@ -610,6 +610,7 @@ def layer(
     chunk=None,
     fields=None,
     out_device=None,
+    shared_prefix=None,
 ):
     """One layer over rows X [n, HC, DIM] (BF16-valued), pre [n, HC]. Decoder layers under replay
     prefill get X from replay_start on (first_position = replay_start); the decoder's first
@@ -620,14 +621,36 @@ def layer(
     X, pre and engram may live on the host: each chunk is moved to the bank's device as it is
     consumed. out_device (e.g. "cpu") collects every per-row output there, chunk by chunk, in its
     own dtype (default: the bank's device), so whole-sequence outputs never occupy the GPU;
-    state (compressed rows, selections, pool) stays on the bank's device either way."""
+    state (compressed rows, selections, pool) stays on the bank's device either way.
+    `shared_prefix=(end, donor)` may reuse whole phase-2 chunks from a sequence with identical
+    causal inputs and policy before absolute row `end`. The caller owns that invariant; donor
+    fields must match this call. Phase 1 still produces this branch's attention inputs."""
     L, W, ratio, geo, chunk, kv, main_new, st = _prepare(
         bank, policy, X, pre, state, first_position, replay_start, engram, chunk
     )
     main = fl(st.main) if (ratio and st.main is not None) else None
     outs = []
     sels, pools = [], []
-    for a, b in chunks(geo.dec, geo.n, chunk):
+    begin = geo.dec
+    if shared_prefix is not None:
+        end, donor = shared_prefix
+        begin = end - geo.x0
+        rows = begin - geo.dec
+        if not (rows > 0 and begin < geo.n and rows % chunk == 0):
+            raise ValueError("shared prefix must end at a phase-2 chunk boundary before the tail")
+        outs.append(
+            {
+                k: v[:rows] if v is not None else None
+                for k, v in (
+                    (k, getattr(donor, "X_unrounded" if k == "Xu" else k))
+                    for k in ("X", "Xu", "pre", "out", "y", "ids", "weights", "rows")
+                )
+            }
+        )
+        if ratio and L in ref.INDEX_SOURCES:
+            sels.append(donor.state.selected[:rows])
+            pools.append(donor.state.pool[:rows] if donor.state.pool is not None else None)
+    for a, b in chunks(begin, geo.n, chunk):
         r0, r1 = a - geo.dec, b - geo.dec
         pos = torch.arange(geo.x0 + a, geo.x0 + b, device=bank.device)
         sel = None
