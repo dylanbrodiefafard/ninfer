@@ -1000,6 +1000,7 @@ void Program::instantiate_within_reserve(GraphVersion& version, const GraphVersi
                                           !evict_speculative_graph(version, nullptr))) {
                 throw;
             }
+            std::clog << "DeepSeek CUDA graph allocation failed; retrying after eviction\n";
         }
     }
     std::size_t free_bytes  = 0;
