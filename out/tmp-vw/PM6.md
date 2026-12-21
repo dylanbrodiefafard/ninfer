@@ -1,15 +1,34 @@
 # PM6: teacher-forced localization of reasoning loops
 
-**Window:** Monday 2026-12-21, 05:15–09:15 CST. At 09:15 the watchdog sends TERM; at
-09:17 it sends KILL to any remaining worker group. Both locks are released by 09:18, before
-09:20 production. Do not start GPU work before 05:15. The launcher takes
+**Window:** Monday 2026-12-21, 05:15–09:15 CST. At 09:15 the watchdog requests TERM; at
+09:17 it requests KILL for any remaining GPU worker group. A signal request is not proof of
+exit. Do not start before 05:15. A separate systemd user service acquires and owns
 `/tmp/ninfer-gpu-queue.lock` then `/ssdpool2nvme/local_llm/.ninfer-coordination/gpu.lock`.
-Workers are native Python in separately identified systemd user units (cgroup v2), not Docker
-containers. The unit watchdog and driver use absolute wall time, not a timeout calculated
-from process submission; the manager also has a conservative kill fallback. Teardown targets
-only the owned unit IDs and covers detached children. The launcher checks the 5090's compute
-clients before releasing the locks; workers never inherit the lock descriptors. The preflight,
-report and handoff checks are bounded too. This uses the 5090 at nice −5, no R9700 helpers.
+Neither the driver nor its workers inherit the locks. Workers run natively in individually
+identified systemd user units (cgroup v2). The unit watchdog and driver use absolute wall
+clock deadlines; the manager also enforces a runtime limit. PM6 uses the 5090 at nice −5,
+without R9700 helpers.
+
+**Production interlock:** The keeper releases both locks only on a verified handoff: every
+worker, preflight and report has joined (wait on each launcher's PID, with manager job state
+and kernel cgroup emptiness confirming the whole group, including detached descendants);
+Docker finds no container under `io.ninfer.workload=pm6` or any observed full PM6 container
+ID, including stopped containers; and host `nvidia-smi` and the host KFD compute PID
+inventory (also used by ROCm SMI) are clean for five seconds of polling. The checks require
+no compute clients on the 5090 or anywhere in KFD, which includes both R9700s. Errors and
+busy samples restart the idle interval. A native PM6 run creates no containers.
+
+At the 09:16 production check, a busy lock means **do not start**. The live inventory
+`pm6-ACTIVE` in the launcher scratchpad records exact systemd unit names, the worker slice
+for finding their member PIDs, full container IDs, and PID/start-time pairs for the driver,
+keeper and outstanding launcher clients. Target only those owned workload units, live PIDs
+with matching identities, or full owned container IDs. If handoff cannot be proved by
+09:18, the driver exits nonzero and the keeper writes `pm6-HOLDING-LOCKS` alongside the
+live inventory and holds both locks even after the driver exits. Do not kill the keeper to
+make production start. After independently verifying the same teardown and five-second
+GPU checks, an operator can kill the exact keeper PID (verify its recorded start time),
+then acquire both locks in order before clearing the two scratchpad records or starting
+production. Never unlink either lock file.
 
 ## Panel, fit and run order
 

@@ -1,6 +1,5 @@
 """Native PM6 launcher: absolute deadlines and private per-step systemd cgroups."""
 
-import fcntl
 import math
 import os
 import shutil
@@ -9,12 +8,22 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from pm6_handoff import (
+    GPU,
+    Custody,
+    StopRun,
+    containers_absent,
+    kfd_idle,
+    nvidia_idle,
+    own_cgroup,
+    pid_identity,
+    verify_handoff,
+)
 from pm6_plan import (
     BASE,
     GIB,
@@ -30,7 +39,6 @@ from pm6_plan import (
 )
 
 HERE = Path(__file__).resolve().parent
-GPU = "GPU-2c11f547-4542-3c8e-19b2-2ed0ce6fc810"
 LOCKS = (
     Path("/tmp/ninfer-gpu-queue.lock"),
     Path("/ssdpool2nvme/local_llm/.ninfer-coordination/gpu.lock"),
@@ -86,10 +94,6 @@ def choose_span(context, first, total_seconds, now, term):
     return best
 
 
-class StopRun(Exception):
-    pass
-
-
 def mem_available():
     with open("/proc/meminfo") as f:
         for line in f:
@@ -100,24 +104,6 @@ def mem_available():
 
 def admits(now, seconds, term):
     return now < term and now + seconds <= term
-
-
-@contextmanager
-def locks(paths, limit, *, clock=time.time, sleep=time.sleep):
-    # Only the driver owns the lock fds. Python fds are non-inheritable and no child gets pass_fds.
-    with ExitStack() as stack:
-        for path in paths:
-            fd = stack.enter_context(path.open("r+"))
-            deadline = min(limit, clock() + 120)
-            while clock() < deadline:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    sleep(min(0.25, max(0, deadline - clock())))
-            else:
-                raise StopRun(f"timed out acquiring {path.name}")
-        yield
 
 
 def wait_worker(poll, send, term, kill, *, clock=time.time, sleep=time.sleep):
@@ -159,13 +145,6 @@ def unit_signal(unit, sig, deadline, log):
     control(unit, ["kill", "--kill-whom=all", f"--signal={sig}"], deadline, log)
 
 
-def own_cgroup():
-    membership = Path("/proc/self/cgroup").read_text().strip()
-    if not membership.startswith("0::/") or "\n" in membership:
-        raise StopRun("PM6 requires cgroup v2")
-    return Path("/sys/fs/cgroup") / membership[4:]
-
-
 def guard_worker(unit, launch_by, term, kill, args):
     # The whole-unit watchdog lives inside the service, independent of the driver and its
     # locks. TERM reaches every descendant, including detached sessions, without killing
@@ -193,43 +172,93 @@ def guard_worker(unit, launch_by, term, kill, args):
     )
 
 
-def unit_empty(unit, deadline, log):
+def unit_empty(unit, cgroup, deadline, log):
     status = control(
-        unit, ["show", "-p", "ActiveState", "-p", "ControlGroup"], deadline, log, capture=True
+        unit,
+        ["show", "-p", "ActiveState", "-p", "ControlGroup", "-p", "Job"],
+        deadline,
+        log,
+        capture=True,
     )
     if status is None or status.returncode:
         return False
-    properties = dict(line.split("=", 1) for line in status.stdout.splitlines())
-    if properties.get("ActiveState") not in ("inactive", "failed"):
+    properties = dict(line.split("=", 1) for line in status.stdout.splitlines() if "=" in line)
+    if properties.get("ActiveState") not in ("inactive", "failed") or properties.get("Job") != "":
         return False
     group = properties.get("ControlGroup")
-    if group:
-        try:
-            events = (Path("/sys/fs/cgroup") / group.lstrip("/") / "cgroup.events").read_text()
-        except FileNotFoundError:
-            return True
-        return "populated 0" in events.splitlines()
-    return True
+    if group not in ("", f"/{cgroup.relative_to('/sys/fs/cgroup')}"):
+        return False
+    # The manager may have collected the unit and cleared ControlGroup. Check the known
+    # kernel path anyway. The populated bit covers descendant cgroups as well as the leader.
+    try:
+        events = (cgroup / "cgroup.events").read_text()
+    except FileNotFoundError:
+        return True
+    return "populated 0" in events.splitlines()
 
 
-def finish(unit, client, deadline, log):
-    """Verify the owned native unit is empty, even if the systemd-run client failed."""
-    if client.poll() is None:
-        client.kill()
-    if not unit_empty(unit, deadline, log):
+def finish(unit, cgroup, client, deadline, log):
+    """Wait on the launcher PID and confirm the service and all its descendants exited."""
+
+    def request_stop():
         unit_signal(unit, "KILL", deadline, log)
         control(unit, ["stop", "--no-block"], deadline, log)
-        while not unit_empty(unit, deadline, log):
-            if time.time() >= deadline:
-                raise StopRun(f"cannot confirm cleanup of {unit}")
-            time.sleep(min(0.1, max(0, deadline - time.time())))
-    try:
-        client.wait(timeout=max(0, deadline - time.time()))
-    except subprocess.TimeoutExpired as exc:
-        raise StopRun(f"cannot reap launcher for {unit}") from exc
+
+    requested = client is not None and client.poll() is None
+    if requested:
+        request_stop()
+    if client is not None:
+        # Do not kill the submitter and mistake that for completed service activation. Its
+        # --wait transaction must finish, and then the manager and kernel must agree on exit.
+        try:
+            client.wait(timeout=max(0, deadline - time.time()))
+        except subprocess.TimeoutExpired as exc:
+            raise StopRun(f"cannot reap launcher for {unit}") from exc
+    while not unit_empty(unit, cgroup, deadline, log):
+        if time.time() >= deadline:
+            raise StopRun(f"cannot confirm cleanup of {unit}")
+        if not requested:
+            request_stop()
+            requested = True
+        time.sleep(min(0.1, max(0, deadline - time.time())))
 
 
-def step(name, args, log, *, estimate, term, kill, clean_by, cpu_idle=False):
+class ProcessGroups:
+    def __init__(self, custody):
+        self.custody = custody
+        self.worker_slice = Path(custody.inventory["worker_slice"])
+        self.clients = {}
+
+    def register(self, unit):
+        # Persist the exact unit ID before systemd can start anything. It covers descendants
+        # even when they change process group or the systemd-run client has already exited.
+        self.clients[unit] = None
+        self.custody.units[unit] = None
+        self.custody.record()
+
+    def started(self, unit, client):
+        self.clients[unit] = client
+        self.custody.units[unit] = pid_identity(client.pid)
+        self.custody.record()
+
+    def finish(self, unit, deadline, log):
+        finish(unit, self.worker_slice / unit, self.clients[unit], deadline, log)
+        del self.clients[unit], self.custody.units[unit]
+        self.custody.record()
+
+    def settled(self, deadline, log):
+        issue = None
+        for unit in tuple(self.clients):
+            try:
+                self.finish(unit, min(deadline, time.time() + 5), log)
+            except (OSError, StopRun) as exc:
+                issue = exc
+        if issue is not None:
+            raise issue
+        return True
+
+
+def step(groups, name, args, log, *, estimate, term, kill, clean_by, cpu_idle=False):
     """A separately identified cgroup contains the process group and any reparented children."""
     unit = f"ninfer-pm6-{name}-{uuid.uuid4().hex}.service"
     # The child also enforces admission after the manager has actually started it. Reserve at
@@ -248,6 +277,7 @@ def step(name, args, log, *, estimate, term, kill, clean_by, cpu_idle=False):
         "--wait",
         "--pipe",
         "--collect",
+        "--slice=app.slice",
         f"--unit={unit}",
         f"--working-directory={HERE}",
         "--property=Type=exec",
@@ -269,9 +299,10 @@ def step(name, args, log, *, estimate, term, kill, clean_by, cpu_idle=False):
         *args,
     ]
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
-    client = None
     try:
+        groups.register(unit)
         client = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+        groups.started(unit, client)
         signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         return wait_worker(
             client.poll,
@@ -282,8 +313,8 @@ def step(name, args, log, *, estimate, term, kill, clean_by, cpu_idle=False):
     finally:
         signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
         try:
-            if client is not None:
-                finish(unit, client, min(clean_by, time.time() + 8), log)
+            deadline = min(clean_by, time.time() + 8)
+            groups.finish(unit, deadline, log)
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
@@ -292,11 +323,7 @@ def gpu_idle(repeat):
     for i in range(repeat):
         if i:
             time.sleep(1)
-        active = subprocess.check_output(
-            ["nvidia-smi", "--id", GPU, "--query-compute-apps=pid", "--format=csv,noheader"],
-            text=True,
-        )
-        if active.strip():
+        if not nvidia_idle(time.time() + 2):
             raise StopRun("RTX 5090 still has compute clients")
 
 
@@ -305,7 +332,7 @@ def worker(script, *args):
 
 
 def run_step(
-    name, args, path, *, estimate=0, term=TERM, kill=KILL, clean_by=KILL + 8, cpu_idle=False
+    groups, name, args, path, *, estimate=0, term=TERM, kill=KILL, clean_by=KILL + 8, cpu_idle=False
 ):
     with path.open("a") as log:
         log.write(
@@ -313,6 +340,7 @@ def run_step(
         )
         log.flush()
         return step(
+            groups,
             name,
             args,
             log,
@@ -335,7 +363,7 @@ def ram_allows(name, rows):
     return True
 
 
-def run_context(context, budget, directory, rows, binding):
+def run_context(groups, context, budget, directory, rows, binding):
     while ram_allows(directory.name, rows):
         saved = checkpoint_info(directory, binding)
         first = saved["next_layer"] if saved else 0
@@ -354,6 +382,7 @@ def run_context(context, budget, directory, rows, binding):
             flush=True,
         )
         status = run_step(
+            groups,
             "chunk",
             worker("pm6.py", context, "--layers", span.first, span.end),
             directory / "run.log",
@@ -387,9 +416,10 @@ def fit_receipt(path, weights):
     return 0
 
 
-def check_resume_idle():
+def check_resume_idle(groups):
     now = time.time()
     status = run_step(
+        groups,
         "resume-idle",
         worker("pm6_schedule.py", "--check-idle"),
         BASE / "fit.log",
@@ -404,13 +434,13 @@ def check_resume_idle():
 def execute():
     if not START <= time.time() < TERM:
         raise StopRun("outside the Dec 21 05:15-09:15 CST PM6 window")
-    # Last resort: terminate the lock-owning driver without running Python handlers. Each
-    # GPU worker also has its own unit deadline and does not inherit either lock.
+    # A stuck driver exits on time. The independent keeper retains both locks and writes
+    # the failure marker without depending on this process unwinding.
     signal.signal(signal.SIGALRM, signal.SIG_DFL)
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
     signal.setitimer(signal.ITIMER_REAL, max(0.000001, HANDOFF - time.time()))
-    gpu_touched = False
-    with locks(LOCKS, TERM):
+    with Custody(LOCKS, TERM, HANDOFF) as custody:
+        groups = ProcessGroups(custody)
         try:
             weights = weights_binding()
             pending = []
@@ -432,8 +462,8 @@ def execute():
             longest = max((rows for _, _, _, rows, _ in pending), default=0)
             if longest > funded_rows and time.time() < FIT_END - 15:
                 receipt.unlink(missing_ok=True)
-                gpu_touched = True
                 if run_step(
+                    groups,
                     "fit",
                     worker("pm6_schedule.py", "--fit-worker", longest),
                     BASE / "fit.log",
@@ -456,40 +486,35 @@ def execute():
                     print(f"{name} dropped: prior fit did not cover its context length", flush=True)
                 pending = [chunk for chunk in pending if chunk[0] not in uncovered]
                 if pending:
-                    gpu_touched = True
-                    check_resume_idle()
+                    check_resume_idle(groups)
             for chunk in pending:
-                run_context(*chunk)
+                run_context(groups, *chunk)
         finally:
-            # Check GPU clients before releasing either lock, including on fit/worker failure.
-            # Always reconstruct the summary, even on a skip-only rerun or interrupted chunk.
-            cleanup_error = False
             try:
-                if gpu_touched:
-                    cleanup_error = bool(
-                        run_step(
-                            "idle",
-                            worker("pm6_schedule.py", "--check-idle"),
-                            BASE / "handoff.log",
-                            term=min(time.time() + 7, HANDOFF - 30),
-                            kill=min(time.time() + 10, HANDOFF - 25),
-                            clean_by=HANDOFF - 23,
-                        )
-                    )
-            finally:
+                # Rebuild the summary even after a skipped or interrupted run, but leave
+                # time for process reaping and host-side observations after reporting.
                 if run_step(
+                    groups,
                     "report",
                     worker("pm6_report.py"),
                     BASE / "summary.log",
-                    term=min(time.time() + 15, HANDOFF - 9),
-                    kill=min(time.time() + 20, HANDOFF - 5),
-                    clean_by=HANDOFF - 2,
+                    term=min(time.time() + 15, HANDOFF - 14),
+                    kill=min(time.time() + 20, HANDOFF - 10),
+                    clean_by=HANDOFF - 8,
                     cpu_idle=True,
                 ):
-                    print("PM6 could not refresh summary.json; see summary.log", file=sys.stderr)
-                    cleanup_error = True
-            if cleanup_error:
-                raise StopRun("PM6 handoff verification failed; see handoff.log and summary.log")
+                    raise StopRun("PM6 could not refresh summary.json; see summary.log")
+            finally:
+                with (BASE / "handoff.log").open("a") as log:
+                    verify_handoff(
+                        lambda deadline: groups.settled(deadline, log),
+                        lambda deadline: containers_absent(custody, deadline),
+                        nvidia_idle,
+                        kfd_idle,
+                        HANDOFF,
+                        log=log,
+                    )
+                custody.release(HANDOFF)
 
 
 def main():
