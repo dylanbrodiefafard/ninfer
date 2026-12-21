@@ -1,6 +1,10 @@
 # DeepSeek production launcher audit — December 21, 2026 restart
 
-**Original recommendation:** Use one foreground, receipt-gated launcher for the NVMe `max-1214-protected-03u4n` pack, with explicit `--expert-profile decomp` and private request JSONL. Keep the qualified server binary unchanged. For exact pi pairing, send and record a unique ID per HTTP attempt through an already logged header. The pack's release status and the live proxy's header forwarding were not verified in this source-only audit.
+**Monday procedure:** Use the foreground launcher in section 4 for the owner-selected NVMe
+pack, with explicit `--expert-profile decomp`, private request JSONL, and the exact step 3
+binary. Gate verdicts are decision evidence, not an automatic candidate selection. For exact pi
+pairing, send and record a unique ID per HTTP attempt through an already logged header; live
+proxy header forwarding remains unverified.
 
 ## 1. December 18 cal1 launch and comparison
 
@@ -52,7 +56,8 @@ Other 1017 scripts are not interchangeable baselines. The December 15 one-shot e
 
 ## 2. One Monday launcher (original proposal)
 
-The implementation and retirement list in section 4 supersede this proposal's entry-point name.
+This is the historical source-only proposal. Section 4 supersedes its entry point, build path,
+container/image strategy, release admission rule, and retirement timing.
 
 Keep **`out/tmp-prod/start-deepseek-pair-serve.sh` as the sole production entry point** and make it explicitly 1214 NVMe production rather than a generic 1017 launcher. Use the full cal1 argv above with exactly these changes:
 
@@ -89,14 +94,47 @@ Original audit scope: static inspection only; no request/response logs, private 
 
 ## 4. Production entry point and post-Monday retirement
 
-`out/tmp-prod/start-deepseek-1214.sh --pack <campaign-id> (--dry-run|--execute)` is the sole
-1214 launcher. It is self-contained, so it does not need the generic pair launcher. Keep the
-operator schedule external. `--dry-run` prints the proposed command and checks the current
-container without acquiring GPU locks, writing logs, changing networking or starting a server.
-`--execute` requires both locks and all admission checks. A side-effect-free dry run can fail:
-missing release evidence, an unqualified deployment image or binary, or an existing server are
-blockers, not reasons to bypass admission. Fix the deployment out of band and repeat the dry run
-before any approved cutover. Neither mode stops another instance or falls back to another pack.
+`out/tmp-prod/start-deepseek-1214.sh --pack <campaign-id> (--dry-run|--execute) [--accept-gate-status]`
+is the sole 1214 launcher. Keep the schedule external. Run `--dry-run` for the selected pack
+first; it uses neither GPU locks nor devices, writes no incident files, and creates or changes
+no containers. `--execute` takes both existing locks without waiting and runs in the foreground.
+Neither mode stops another instance or falls back to another pack.
+
+- **Gate decision.** The launcher reports every campaign gate verdict (steps 0–3, 4b, 4a, and
+  speed-only attempts if present), including missing or unbound attempts. The latest attempt
+  for each gate supplies its current status. The owner can proceed on non-passing statuses
+  with `--accept-gate-status`; the dry run previews the same `gate_decision` the launch
+  manifest would record, including all attempt statuses and verdict hashes, the non-passing
+  gates, and whether the owner accepted them. The separate multi-context campaign has no
+  campaign-local release receipt consumed by this launcher; consider its readout separately.
+- **Identity is not overridable.** The published step 3 receipt supplies the pack SHA-256
+  and server SHA-256 pins. Reuse the receipt's pack hash only for the unchanged file instance
+  it describes; otherwise rehash the deployed file. At launch, verify the mounted pack
+  instance again and hash the mounted executable before starting it.
+- **Monday launch path.** The old `ninfer-builder-dual-gpu` is on image `sha256:148f8718…`,
+  with `ninfer-dual-gpu-build-cache` at `/build` and the checkout, models and AI data at
+  `/src`, `/models` and `/ai`. It does not have the gated binary. `--execute` starts a
+  separate foreground `ninfer-serve-1214-prod` container from the exact step 3 image
+  (`sha256:deda9bff…` for both candidates), with the `deepseek-1214-max-c2` subpath of
+  `ninfer-dylan-varwidth-build` mounted read-only at `/build/deepseek-1214-max-c2`. It shares
+  only the old container's network namespace, preserving `ninfer` / `172.20.0.19:8002`
+  without moving the proxy attachment. The pack and Engram mounts are read-only, and the
+  per-launch telemetry directory is writable. `--dry-run` hashes the same volume's binary
+  through the existing `ninfer-builder-dylan` build mount; execution checks its own mount
+  and does not depend on that reader. Unlike Monday's path, December 18 cal1 used
+  `docker exec` in the old container with `/build/deepseek-1214-prod/apps/ninfer-serve` from
+  the old build cache (section 1).
+- **Production-only occupancy check.** Inspect the old container's process names, the
+  companion container name, and TCP port 8002 in the production namespace and on the host.
+  The host-wide lookup in the original launcher found the `ninfer-serve` process in
+  `multictx-cal1-u4n`, a gate arm on port 18079 in its own network namespace; it was not
+  production. The launch does not depend on that container or inspect any request bodies.
+
+At the December 20 dry run, both packs passed their pack, executable and deployment
+preflight. `03u4n` had 4b PASS on attempt 2 and 4a FAIL on both attempts; `03n` had no 4a or
+4b verdict. Both exited only for lack of owner acceptance without the flag, and passed
+with the flag, previewing `owner_accepted_gate_status: true` and those non-passing gates.
+The production container and GPU launch path were not exercised.
 
 Delete the following only after Monday, December 21, 2026, once the new entry point is in use
 and no scheduled job still references the old scripts. Remove the deployed and worktree copies
