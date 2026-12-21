@@ -99,13 +99,10 @@ class GateTest(unittest.TestCase):
         fixed = [timing(5)] * 20
         result = graph_witness("k5", [[timing(5, 2), *fixed], fixed, fixed])
         self.assertEqual((result["first_use_captures"], result["recaptures"]), ({5: 2}, {}))
-        # A ramp may evict the arm once; the capture in the warm-up counts as its first use.
-        result = graph_witness("k5", [[timing(5, 2), *fixed], [timing(5, 2), *fixed], fixed])
-        self.assertEqual(result["recaptures"], {5: 1})
+        # Each ramp may evict the arm; the capture in the warm-up counts as its first use.
         again = [timing(5, 2), *fixed]
-        with self.assertRaisesRegex(RuntimeError, "persistently recaptured K5 in wave 2"):
-            graph_witness("k5", [again, again, again])
-        with self.assertRaisesRegex(RuntimeError, "persistently recaptured K5 in wave 1"):
+        self.assertEqual(graph_witness("k5", [again, again, again])["recaptures"], {5: 2})
+        with self.assertRaisesRegex(RuntimeError, "recaptured K5 in wave 1"):
             graph_witness("k5", [again, [*fixed, timing(5, 1)]])
         with self.assertRaisesRegex(RuntimeError, "did not witness"):
             graph_witness("k5", [fixed, fixed])
@@ -115,6 +112,104 @@ class GateTest(unittest.TestCase):
         self.assertEqual(graph_witness("adaptive", [mixed, plain])["first_use_captures"], {2: 2})
         with self.assertRaisesRegex(RuntimeError, "placement differs"):
             require_placement("123", "456", "C16")
+
+    def test_graph_turnover_counts_shape_switches(self):
+        def row(c, k, evictions=0, recaptures=0):
+            return timing(k) | {
+                "c": c,
+                "graph_evictions": evictions,
+                "graph_recaptures": recaptures,
+            }
+
+        rows = [row(1, 5), {"type": "round"}, row(1, 5), row(1, 0), row(1, 5), row(2, 5, 1, 1)]
+        self.assertEqual(
+            gate.graph_turnover(rows), {"evictions": 1, "recaptures": 1, "shape_switches": 2}
+        )
+
+    def test_legacy_server_is_found_in_docker_top_output(self):
+        # Output of `docker top ninfer-builder-dual-gpu -eo pid,comm`, idle and with a server.
+        idle = "PID                 COMMAND\n23288               sleep"
+        self.assertFalse(gate.lists_server(idle))
+        self.assertTrue(gate.lists_server(f"{idle}\n2752111             ninfer-serve"))
+        self.assertFalse(gate.lists_server(f"{idle}\n2752111             ninfer-serve-log"))
+        calls = []
+
+        def docker(*args, **_kwargs):
+            calls.append(args)
+            if args[1] == "top":
+                return idle
+            return "" if gate.PROD in args[-1] else "f1d2d2f924e9"
+
+        with mock.patch.object(gate, "run", docker):
+            gate.check_production()
+        self.assertEqual(calls[-1], ("docker", "top", gate.LEGACY, "-eo", "pid,comm"))
+
+    def test_code_prompts_forbid_tool_calls(self):
+        code = gate.request_body("code", 4, 0, 64, "x")
+        self.assertEqual((code["tool_choice"], len(code["tools"])), ("none", 1))
+        self.assertNotIn("tool_choice", gate.request_body("prose", 4, 0, 64, "x"))
+
+    def test_speed_verdict_uses_full_width_lower_bounds(self):
+        def report(**low):
+            return [
+                {
+                    "c": c,
+                    "full_width_tok_s": {
+                        "delta_pct": 5.0,
+                        "ci95_pct": [low.get(f"c{c}", 1.0), 9.0],
+                    },
+                    "cohort_tok_s": {"delta_pct": -20.0, "ci95_pct": [-30.0, -10.0]},
+                }
+                for c in gate.LOWER_BOUND_PCT
+            ]
+
+        self.assertEqual(gate.speed_verdict(report(c1=-9.9, c16=-9.9))["result"], "pass")
+        for low, unmet in (({"c4": 0.0}, ["C4"]), ({"c6": -1.0, "c12": -10.0}, ["C6", "C12"])):
+            verdict = gate.speed_verdict(report(**low))
+            self.assertEqual((verdict["result"], verdict["unmet"]), ("inconclusive", unmet))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            gate.print_report(
+                report(c4=-1.0),
+                gate.speed_verdict(report(c4=-1.0)) | {"placement_differs": True},
+                {"production": "a", "main": "b"},
+            )
+        self.assertIn(
+            "C4  full width +5.0% [-1.0, +9.0] (needs lower bound > +0%); secondary: cohort -20.0%",
+            out.getvalue(),
+        )
+        self.assertIn("Speed verdict: inconclusive (C4)", out.getvalue())
+        self.assertIn("FLAG", out.getvalue())
+
+    def test_placement_may_differ_between_arms_but_not_within_one(self):
+        def ab(digests):
+            def visited(_root, _output, _config, arm, pair, _deadline, expected):
+                actual = digests(arm, pair)
+                if expected is not None:
+                    require_placement(expected, actual, arm)
+                cells = {
+                    cell.name: dict.fromkeys(
+                        ("cohort_tok_s", "full_width_tok_s", "round_forward_ms"), 100.0
+                    )
+                    for cell in pair_cells(pair)
+                }
+                return {"placement_digest": actual, "cells": cells}
+
+            with (
+                tempfile.TemporaryDirectory() as tmp,
+                mock.patch.object(gate, "visit", visited),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                (Path(tmp) / "ab").mkdir()
+                return gate.ab_gate(Path(tmp), Path(tmp), {}, float("inf"))
+
+        same = ab(lambda _arm, _pair: "d")
+        self.assertFalse(same["verdict"]["placement_differs"])
+        differ = ab(lambda arm, _pair: arm)
+        self.assertTrue(differ["verdict"]["placement_differs"])
+        self.assertEqual(differ["placement_digests"], {arm: arm for arm in gate.ARMS})
+        with self.assertRaisesRegex(RuntimeError, "placement differs"):
+            ab(lambda _arm, pair: str(pair // 3))
 
     def test_pairs_are_balanced_and_the_interval_uses_restart_pairs(self):
         orders = [pair_order(pair) for pair in range(PAIRS)]

@@ -39,7 +39,7 @@ ENGINE_TEST = "tests/ninfer_deepseek_v4_1_flash_engine_real_test"
 # The build publishes only its server hash. Bind the Engine test built beside that exact server;
 # a new build needs a new entry.
 ENGINE_TEST_SHA = {
-    "7e486ebe3f1a6db485774b3a9083a3a64eb8ab703f35b5b5aa0ed7ef716acdab": "debbdc87e0825648a136174687d161abca4bf5c1e837deeef6b5b715490b61d1",
+    "7c8af77d9bf5f6756ca6185fb2af3ba3a55453c4762fcc895ac0dc3625e20c9d": "1ad3cfc5c3e6cb7a8d9dbc4fdb2b7e0de7fca46c6e5d9806bb122cc974cb3278",
 }
 PROD = "ninfer-serve-1214-prod"
 LEGACY = "ninfer-builder-dual-gpu"
@@ -90,6 +90,9 @@ SCREENS = [
     Cell("code", 16, 1, 288, 128),
 ]
 TARGET_PCT = {4: 5, 6: 5, 1: 10, 2: 10, 12: 10, 16: 10}
+# The speed verdict passes if the lower 95% bound of the full-width decode delta exceeds this value
+# at every width, and is otherwise inconclusive.
+LOWER_BOUND_PCT = {4: 0, 6: 0, 1: -10, 2: -10, 12: -10, 16: -10}
 # Every visit is a fresh server start. A pair is two adjacent visits, one per arm.
 PAIRS = 6
 SCREEN_PAIRS = 4
@@ -145,10 +148,14 @@ def running(name):
     return bool(run("docker", "ps", "-q", "--filter", f"name=^/{name}$"))
 
 
+def lists_server(top):
+    """Whether `docker top -eo pid,comm` output has a server; docker requires the PID column."""
+    return any(line.split()[-1:] == ["ninfer-serve"] for line in top.splitlines())
+
+
 def check_production():
     if running(PROD) or (
-        running(LEGACY)
-        and "ninfer-serve" in run("docker", "top", LEGACY, "-eo", "comm").splitlines()
+        running(LEGACY) and lists_server(run("docker", "top", LEGACY, "-eo", "pid,comm"))
     ):
         raise RuntimeError("production is up; stop it manually before starting this gate")
 
@@ -301,13 +308,15 @@ def locks_free():
 
 
 def finish(root, config):
-    """Combine the three parts once all of them exist and used one placement."""
+    """Combine the three parts once all of them exist and main used one placement."""
     parts = {part: root / f"{part}.json" for part in PARTS}
     if not all(path.is_file() for path in parts.values()):
         return
     values = {part: json.loads(path.read_text()) for part, path in parts.items()}
     require_placement(
-        values["c16"]["placement_digest"], values["ab"]["placement_digest"], "C16 against A/B"
+        values["c16"]["placement_digest"],
+        values["ab"]["placement_digests"]["main"],
+        "C16 against A/B",
     )
     atomic_json(root / "complete.json", config | {"status": "complete", **values})
     print(root / "complete.json")
@@ -444,7 +453,8 @@ def request_body(panel, c, row, tokens, tag):
         "ninfer": {"cache_write": False},
     }
     if panel == "code":
-        body["tools"] = [READ_TOOL]
+        # A call would end the turn before the measured window.
+        body |= {"tools": [READ_TOOL], "tool_choice": "none"}
     return body
 
 
@@ -766,8 +776,8 @@ def graph_witness(mode, waves):
 
     The server captures the plain (K0) graph of every width before it is ready, so any later K0
     preparation is a recapture. A drafting arm prepares its graphs in its first full-width round.
-    The ramp between waves may evict an arm once; an eviction while its wave runs at full width,
-    or a second recapture of one arm, is persistent.
+    The ramps between waves use more shapes than the device keeps, so they may evict an arm; a
+    recapture while its wave runs at full width is thrashing.
     """
     seen, captures, recaptures = {0}, Counter(), Counter()
     summaries, total = [], Counter()
@@ -782,8 +792,8 @@ def graph_witness(mode, waves):
                 captures[arm] += prepared
             else:
                 recaptures[arm] += 1
-                if arm == 0 or arm in current or recaptures[arm] > 1:
-                    raise RuntimeError(f"C16 {mode} persistently recaptured K{arm} in wave {index}")
+                if arm == 0 or arm in current:
+                    raise RuntimeError(f"C16 {mode} recaptured K{arm} in wave {index}")
             seen.add(arm)
             current.add(arm)
         hits = replays[5] if mode == "k5" else sum(replays.values())
@@ -809,12 +819,26 @@ def graph_witness(mode, waves):
     }
 
 
+def graph_turnover(rows):
+    """Count evictions and recaptures at every width, ramps included, against shape switches."""
+    counts, previous = Counter(evictions=0, recaptures=0, shape_switches=0), None
+    for row in rows:
+        if row["type"] != "timing":
+            continue
+        counts["evictions"] += row["graph_evictions"]
+        counts["recaptures"] += row["graph_recaptures"]
+        if row["k"]:
+            counts["shape_switches"] += (row["c"], row["k"]) != previous
+            previous = row["c"], row["k"]
+    return dict(counts)
+
+
 def c16_gate(root, output, config, deadline):
     placement = None
     for mode in C16_MODES:
         receipt = root / f"c16-{mode}.json"
         if not receipt.is_file():
-            waves = []
+            waves, logged = [], []
             with panel_server(output / f"c16-{mode}", config, "main", deadline, mode) as (
                 log,
                 ready_offset,
@@ -831,7 +855,9 @@ def c16_gate(root, output, config, deadline):
                     )
                     offset, rows = records(log, offset, 16, wave_deadline)
                     waves.append([row for row, _, _ in full_rounds(rows, results, 16)])
-                value = graph_witness(mode, waves)
+                    logged += rows
+                value = graph_witness(mode, waves) | {"graph_turnover": graph_turnover(logged)}
+                print(f"C16 {mode} graphs: {value['graph_turnover']}", flush=True)
                 if mode == "adaptive":
                     smoke_deadline = min(deadline, time.monotonic() + 30)
                     value["thinking_off"] = wave("smoke", 1, 48, "smoke", smoke_deadline)[0]
@@ -924,7 +950,7 @@ def ab_report(pairs):
             "target_half_width_pct": TARGET_PCT[c],
             "panels": {},
         }
-        for metric in ("cohort_tok_s", "full_width_tok_s"):
+        for metric in ("full_width_tok_s", "cohort_tok_s"):
             ratios = {
                 panel: [
                     math.log(
@@ -958,10 +984,43 @@ def ab_report(pairs):
     return report
 
 
+def speed_verdict(report):
+    unmet = [
+        f"C{entry['c']}"
+        for entry in report
+        if entry["full_width_tok_s"]["ci95_pct"][0] <= LOWER_BOUND_PCT[entry["c"]]
+    ]
+    return {
+        "metric": "full_width_tok_s",
+        "lower_bound_must_exceed_pct": LOWER_BOUND_PCT,
+        "result": "inconclusive" if unmet else "pass",
+        "unmet": unmet,
+    }
+
+
+def print_report(report, verdict, placements):
+    for entry in report:
+        text = []
+        for metric, name in (("full_width_tok_s", "full width"), ("cohort_tok_s", "cohort")):
+            low, high = entry[metric]["ci95_pct"]
+            text.append(f"{name} {entry[metric]['delta_pct']:+.1f}% [{low:+.1f}, {high:+.1f}]")
+        print(
+            f"C{entry['c']:<2} {text[0]} (needs lower bound > {LOWER_BOUND_PCT[entry['c']]:+d}%); "
+            f"secondary: {text[1]}",
+            flush=True,
+        )
+    unmet = f" ({', '.join(verdict['unmet'])})" if verdict["unmet"] else ""
+    print(f"Speed verdict: {verdict['result']}{unmet}", flush=True)
+    if verdict["placement_differs"]:
+        print(f"FLAG: the arms placed experts differently: {placements}", flush=True)
+
+
 def ab_gate(root, output, config, deadline):
-    placement, pairs = None, []
+    # Each arm keeps one placement across restarts. The arms may differ: each build is deployed
+    # with its own placement.
+    placements, pairs = {}, []
     if (root / "c16.json").is_file():
-        placement = json.loads((root / "c16.json").read_text())["placement_digest"]
+        placements["main"] = json.loads((root / "c16.json").read_text())["placement_digest"]
     for pair in range(PAIRS):
         # Adjacent visits are the unit of comparison, so an interrupted pair starts over.
         receipt = root / "ab" / f"pair-{pair}.json"
@@ -971,24 +1030,27 @@ def ab_gate(root, output, config, deadline):
             visits = {}
             for arm in pair_order(pair):
                 directory = output / f"pair-{pair}-{arm}"
-                visits[arm] = visit(root, directory, config, arm, pair, deadline, placement)
-                placement = visits[arm]["placement_digest"]
+                visits[arm] = visit(
+                    root, directory, config, arm, pair, deadline, placements.get(arm)
+                )
+                placements[arm] = visits[arm]["placement_digest"]
             atomic_json(receipt, {"order": pair_order(pair), **visits})
         pairs.append(json.loads(receipt.read_text()))
         for arm in ARMS:
             actual = pairs[-1][arm]["placement_digest"]
-            require_placement(placement or actual, actual, f"pair {pair} {arm}")
-            placement = actual
+            require_placement(placements.setdefault(arm, actual), actual, f"pair {pair} {arm}")
     report = ab_report(pairs)
-    for entry in report:
-        value = entry["cohort_tok_s"]
-        low, high = value["ci95_pct"]
-        print(
-            f"C{entry['c']:<2} {value['delta_pct']:+.1f}% [{low:+.1f}, {high:+.1f}] cohort decode, "
-            f"{entry['full_width_tok_s']['delta_pct']:+.1f}% full width; {entry['purpose']}",
-            flush=True,
-        )
-    return {"status": "measured", "placement_digest": placement, "widths": report, "pairs": pairs}
+    verdict = speed_verdict(report) | {
+        "placement_differs": placements["production"] != placements["main"]
+    }
+    print_report(report, verdict, placements)
+    return {
+        "status": "measured",
+        "verdict": verdict,
+        "placement_digests": placements,
+        "widths": report,
+        "pairs": pairs,
+    }
 
 
 def verify_inputs(config):

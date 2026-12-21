@@ -81,8 +81,9 @@ earlier Engine logs, server starts and decode rates, not from a run of this gate
 after both locks are acquired and include one hash pass of the artifact and n-gram table per
 launch (about 3 minutes). Repeat a command to resume it. Receipts are under
 `out/tmp-prod/deepseek-main-gate/`: `engine.json`, `c16.json` and `ab.json`, then `complete.json`
-once all three exist and used the same expert placement. `complete.json` records completion of the
-campaign, not a performance verdict or deploy approval.
+once all three exist and every main server used the same expert placement. `complete.json` records
+completion of the campaign; it holds the speed verdict below but is not a deploy approval, and the
+launcher accepts it whatever the verdict says.
 
 The gate neither stops nor contacts production. It checks that production and the legacy server
 are down, waits for both GPU locks without a scheduled start time, and re-acquires the same lock
@@ -100,8 +101,12 @@ served receipt is written only after its server passed the closing liveness and 
 fixed K0, fixed K5 and adaptive, each with a warm-up and two measured waves. The server captures
 the plain K0 graph of every width before it is ready, so K0 must replay with no later preparation.
 A drafting arm must be captured at its first full-width use, warm-up included, and then replay.
-One recapture of an arm across the ramp between waves is reported; a recapture while its wave runs
-at full width, or a second one, fails. The adaptive server also runs the `thinking.type=disabled`
+The ramps between waves use more shapes than the device keeps, so an arm may be recaptured at the
+start of a wave; a recapture while its wave runs at full width fails. `graph_turnover` in each
+receipt counts evictions, recaptures and drafting shape switches at every width. The server's
+graph cache replaces its least recently used shape at the free-memory floor, so in the adaptive case
+recaptures should stay well below shape switches; near-equality means that it still thrashes. The
+adaptive server also runs the `thinking.type=disabled`
 smoke. The server logs graph allocation failures even if eviction allows a retry; any fails.
 
 **A/B.** Six pairs of adjacent visits, alternating AB and BA; every visit is a fresh server start
@@ -120,13 +125,22 @@ preparation. Production does not log preparations; it runs only K0 from C4 up, w
 before readiness, so there the check covers full width alone. A wave in which a stream ends before
 the window is replaced whole, at most twice, under the same rule in both arms, and counted.
 
-The primary metric is client wall-clock cohort decode: output ranks 32 to 544 (288 for screens) of
-every lane, from the first lane's first rank to the last lane's last. It includes arrival stagger
-and the wait for the slowest lane, which penalizes drafting because plain lanes advance in
-lockstep. `full_width_tok_s` counts all tokens while every lane is inside the window; read the two
-together. `ab.json` gives the mean main/production ratio per width and panel with a 95% Student t
-interval over restart pairs, every pair's delta, each arm's spread across visits (an upper bound
-on restart noise, since prompts differ between pairs), and whether the half-width met its target.
+The primary metric is `full_width_tok_s`: client wall-clock decode of all tokens while every lane is
+inside the window, output ranks 32 to 544 (288 for screens). `ab.json` gives the mean
+main/production ratio per width and panel with a 95% Student t interval over restart pairs, every
+pair's delta, each arm's spread across visits (an upper bound on restart noise, since prompts
+differ between pairs), and whether the half-width met its target. The speed verdict is `pass` if the
+interval's lower bound is above 0 at C4 and C6 and above -10% at C1, C2, C12 and C16; otherwise it
+is `inconclusive` and names the widths. The cohort rate, from the first lane's first rank to the
+last lane's last, is secondary: it includes the arrival stagger and the wait for the slowest lane,
+which penalizes drafting because plain lanes advance in lockstep, and which a server that refills
+finished lanes does not pay. The code prompts offer a tool but set `tool_choice` to `none`, because
+a call would end the turn early.
+
+Each arm must keep one expert placement across its restarts. If the arms' placements differ, the
+run continues, records both digests and sets `placement_differs` in the verdict: each build would be
+deployed with its own placement.
+
 Lanes and waves are never counted as independent replicates. The per-visit records add p95
 inter-token gap, forward-only round time (max-c2's `replay_ms` is already forward-only; main
 subtracts `settlement_ms`), tokens per round, arm counts, acceptance and graph preparations.
