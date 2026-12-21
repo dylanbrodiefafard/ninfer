@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import heapq
 import json
+import mmap
 import os
 import re
+import resource
+import struct
 from collections import Counter
-from contextlib import closing
+from contextlib import ExitStack, closing
 from datetime import UTC, datetime
 from itertools import islice
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 from tokenizers import Tokenizer
@@ -39,7 +44,10 @@ WEIGHTS = (0, 0.1, 0.25, 0.5)
 DECODE_WEIGHT = 4
 CAPACITIES = (4, 8)
 SCAN_ROWS = 4 << 20
-HASH_TOKENS = 1 << 15
+HASH_TOKENS = 1 << 16
+RUN_ENTRY = struct.Struct("<dI")
+RUN_DTYPE = np.dtype([("score", "<f8"), ("row", "<u4")])
+MAX_ADDRESS_BYTES = 4 << 30
 EVENT_TYPE = re.compile(rb'^\s*\{\s*"type"\s*:\s*"([a-z_]+)"')
 ROLES = {"system", "user", "toolResult", "assistant"}
 WORK_CAL1_FROM = datetime.fromisoformat("2026-12-18T15:30:00+00:00")
@@ -192,11 +200,21 @@ def spans(messages, session_date, cutoff, hosted):
         previous = role
 
 
+def cap_address_space():
+    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    limit = min(n for n in (soft, hard, MAX_ADDRESS_BYTES) if n != resource.RLIM_INFINITY)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+
+
 class RowCounts:
-    def __init__(self, consts, rows=ROWS):
+    def __init__(self, consts, path):
         self.consts = consts
-        self.counts = np.zeros(rows, dtype=np.uint32)
+        self.path = path
         self.positions = 0
+        self.batches = []
+        self.pending = 0
+        with path.open("xb") as stream:
+            stream.truncate(ROWS * 4)
 
     def add(self, ids, history, weight=1):
         self.positions += len(ids) * weight
@@ -204,11 +222,30 @@ class RowCounts:
             raise OverflowError("weighted position count does not fit uint32")
         for start in range(0, len(ids), HASH_TOKENS):
             batch = ids[start : start + HASH_TOKENS]
-            rows = hash_rows(self.consts, batch, history)
-            for module in range(rows.shape[1]):
-                for head in range(rows.shape[2]):
-                    np.add.at(self.counts, rows[:, module, head], weight)
+            self.batches.append((hash_rows(self.consts, batch, history), weight))
+            self.pending += len(batch)
+            if self.pending >= HASH_TOKENS:
+                self.flush()
             history = (history + batch)[1 - MAX_NGRAM :]
+
+    def flush(self):
+        if not self.batches:
+            return
+        weights = np.concatenate(
+            [np.full(rows.shape[0], w, dtype=np.uint32) for rows, w in self.batches]
+        )
+        with self.path.open("r+b", buffering=0) as stream:
+            for (module, head), off in np.ndenumerate(self.consts.offsets):
+                size = int(self.consts.primes[module, head])
+                start = int(off) * 4
+                aligned = start - start % mmap.ALLOCATIONGRANULARITY
+                with mmap.mmap(stream.fileno(), start - aligned + size * 4, offset=aligned) as buf:
+                    counts = np.ndarray(size, dtype="<u4", buffer=buf, offset=start - aligned)
+                    indices = np.concatenate([r[:, module, head] for r, _ in self.batches]) - off
+                    np.add.at(counts, indices, weights)
+                    del counts
+        self.batches.clear()
+        self.pending = 0
 
 
 def traffic(tokenizer, sources, cutoff, aliases, train, evaluate):
@@ -278,50 +315,63 @@ def slot_counts(rows=ROWS, row_bytes=ROW_BYTES):
     return [(gib * 2**30 - index_bytes) // row_bytes for gib in CAPACITIES]
 
 
-def ranked_rows(train, priors, weight, limit):
-    indices, scores = [], []
-    for start in range(0, train.counts.size, SCAN_ROWS):
-        chunk = slice(start, start + SCAN_ROWS)
-        score = train.counts[chunk].astype(np.float64)
-        if weight:
-            for prior in priors:
-                score += prior.counts[chunk] * (weight * train.positions / (2 * prior.positions))
-        nonzero = np.flatnonzero(score)
-        indices.append(nonzero.astype(np.uint32) + start)
-        scores.append(score[nonzero])
-    ids, score = np.concatenate(indices), np.concatenate(scores)
-    del indices, scores
-    if score.size > limit:
-        threshold = np.partition(score, score.size - limit)[score.size - limit]
-        above = np.flatnonzero(score > threshold)
-        ties = np.flatnonzero(score == threshold)[: limit - above.size]
-        chosen = np.concatenate((above, ties))
-        ids, score = ids[chosen], score[chosen]
-    ranked = ids[np.lexsort((ids, -score))]
-    if ranked.size < limit:
-        # Zero-score ties also use row ID; the ranker needs no incumbent/table input.
-        positive = np.zeros(train.counts.size, dtype=bool)
-        positive[ranked] = True
-        tail = []
-        left = limit - ranked.size
-        for start in range(0, positive.size, SCAN_ROWS):
-            zeros = np.flatnonzero(~positive[start : start + SCAN_ROWS])[:left]
-            tail.append(zeros.astype(np.uint32) + start)
-            left -= zeros.size
-            if not left:
-                break
-        ranked = np.concatenate((ranked, *tail))
-    return ranked
+def write_runs(directory, train, priors, weight, limit, rows=ROWS):
+    with ExitStack() as stack:
+        counts = stack.enter_context(train.path.open("rb"))
+        sources = [
+            (stack.enter_context(p.path.open("rb")), weight * train.positions / (2 * p.positions))
+            for p in priors
+            if weight
+        ]
+        for start in range(0, rows, SCAN_ROWS):
+            count = min(rows - start, SCAN_ROWS)
+            score = -np.fromfile(counts, dtype="<u4", count=count).astype(np.float64)
+            for stream, factor in sources:
+                score -= np.fromfile(stream, dtype="<u4", count=count) * factor
+            if score.size != count:
+                raise ValueError("truncated traffic counts")
+            order = np.argsort(score, kind="stable")[:limit]
+            run = np.empty(order.size, dtype=RUN_DTYPE)
+            run["score"], run["row"] = score[order], start + order
+            path = directory / f"{start}.run"
+            run.tofile(path)
+            yield path
 
 
-def hits_for_rows(rows, evaluate, slots):
-    return [int(evaluate[rows[:limit]].sum(dtype=np.uint64)) for limit in slots]
+def run_entries(stream):
+    while block := stream.read(RUN_ENTRY.size * 4096):
+        yield from RUN_ENTRY.iter_unpack(block)
+
+
+def evaluate_runs(runs, heldout, slots, output):
+    # Each run orders by negative score and absolute row; merge in that same total order.
+    with ExitStack() as stack:
+        merged = heapq.merge(*(run_entries(stack.enter_context(r.open("rb"))) for r in runs))
+        with output.open("wb") as stream:
+            cumulative = 0
+            hits = []
+            previous = 0
+            for limit in slots:
+                left = limit - previous
+                while left:
+                    take = min(left, HASH_TOKENS)
+                    ids = np.fromiter((row for _, row in islice(merged, take)), dtype="<u4")
+                    if ids.size != take:
+                        raise ValueError("rank runs contain too few rows")
+                    cumulative += int(heldout[ids].sum(dtype=np.uint64))
+                    ids.tofile(stream)
+                    left -= take
+                hits.append(cumulative)
+                previous = limit
+    return hits
 
 
 def main():
+    cap_address_space()
     os.umask(0o077)
     os.environ.setdefault("RAYON_NUM_THREADS", "2")
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--production-down", action="store_true", required=True)
     for flag in ("tokenizer-json", "private-root", "out-dir"):
         parser.add_argument(f"--{flag}", type=Path, required=True)
     for origin in ("work", "hosted"):
@@ -352,36 +402,42 @@ def main():
         sources.extend((date, path, hosted) for date, path in sessions(private, paths))
     if len(sources) != len({path for _, path, _ in sources}):
         parser.error("work and hosted traffic cannot share files")
-    tokenizer, consts = native_tokenizer(args.tokenizer_json)
-    train, evaluate = RowCounts(consts), RowCounts(consts)
-    stats = traffic(tokenizer, sources, args.holdout_from, aliases, train, evaluate)
-    if not (any(s["decode"] for s in stats["train"].values()) and evaluate.positions):
-        raise ValueError("both time splits must contain matching decode traffic")
-    print("Traffic token counts:", json.dumps(stats), flush=True)
-    priors = []
-    if args.english:
-        for paths in (args.english, args.code):
-            prior = RowCounts(consts)
-            count_corpus(tokenizer, paths, prior)
-            priors.append(prior)
-    slots = slot_counts()
-    denominator = evaluate.positions * 2 * COLUMNS
-    hits, admitted = {}, {}
     args.out_dir.mkdir(mode=0o700)
-    winner, best, ranking = None, (-1, -1), None
-    for w in WEIGHTS:
-        rows = ranked_rows(train, priors, w, max(slots)) if not w or priors else None
-        hits[str(w)] = None if rows is None else hits_for_rows(rows, evaluate.counts, slots)
-        admitted[str(w)] = None if rows is None else [min(n, int(rows.size)) for n in slots]
-        if rows is not None and tuple(hits[str(w)]) > best:
-            winner, best, ranking = w, tuple(hits[str(w)]), rows
-    ranking.astype("<u4", copy=False).tofile(args.out_dir / "ranked-rows.u32")
-    heldout_rows = np.flatnonzero(evaluate.counts)
-    np.savez_compressed(
-        args.out_dir / "heldout-lookups.npz",
-        rows=heldout_rows.astype("<u4"),
-        counts=evaluate.counts[heldout_rows],
-    )
+    slots, hits = slot_counts(), {}
+    tokenizer, consts = native_tokenizer(args.tokenizer_json)
+    with TemporaryDirectory(dir=args.out_dir) as tmp:
+        work = Path(tmp)
+        train = RowCounts(consts, work / "train.u32")
+        evaluate = RowCounts(consts, args.out_dir / "heldout-lookups.u32")
+        stats = traffic(tokenizer, sources, args.holdout_from, aliases, train, evaluate)
+        if not (any(s["decode"] for s in stats["train"].values()) and evaluate.positions):
+            raise ValueError("both time splits must contain matching decode traffic")
+        train.flush()
+        evaluate.flush()
+        print("Traffic token counts:", json.dumps(stats), flush=True)
+        priors = []
+        if args.english:
+            for name, paths in (("english", args.english), ("code", args.code)):
+                prior = RowCounts(consts, work / f"{name}.u32")
+                count_corpus(tokenizer, paths, prior)
+                prior.flush()
+                priors.append(prior)
+        denominator = evaluate.positions * 2 * COLUMNS
+        heldout = np.memmap(evaluate.path, mode="r", dtype="<u4", shape=(ROWS,))
+        winner, best = None, (-1, -1)
+        for w in WEIGHTS:
+            if w and not priors:
+                hits[str(w)] = None
+                continue
+            with TemporaryDirectory(dir=work) as tmp_runs:
+                runs = list(write_runs(Path(tmp_runs), train, priors, w, max(slots)))
+                candidate = work / "candidate.u32"
+                hits[str(w)] = evaluate_runs(runs, heldout, slots, candidate)
+                if tuple(hits[str(w)]) > best:
+                    winner, best = w, tuple(hits[str(w)])
+                    candidate.replace(args.out_dir / "ranked-rows.u32")
+                print(f"w={w} hits: {hits[str(w)]}", flush=True)
+        del heldout
     report = {
         "artifact_binding": ARTIFACT_BINDING,
         "holdout_from_utc": args.holdout_from.isoformat(),
@@ -392,14 +448,14 @@ def main():
         "prior_tokens_english_code": [prior.positions for prior in priors],
         "capacity_gib": CAPACITIES,
         "resident_slots": slots,
-        "admitted_rows": admitted,
+        "admitted_rows": {w: None if result is None else slots for w, result in hits.items()},
         "heldout_decode_lookups": denominator,
         "hits": hits,
         "hit_rates": {
             k: None if v is None else [n / denominator for n in v] for k, v in hits.items()
         },
         "selected_w": winner,
-        "ranked_rows": int(ranking.size),
+        "ranked_rows": max(slots),
     }
     (args.out_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 

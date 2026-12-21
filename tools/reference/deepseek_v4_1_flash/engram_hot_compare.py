@@ -12,7 +12,7 @@ import numpy as np
 from tools.convert.deepseek_v4_1_flash.checkpoint import ENGRAM_SOURCE_SHA256
 from tools.convert.deepseek_v4_1_flash.engram_tier import HOT_PAGE, HOT_PER_PAGE, HOT_ROW_OFFSET
 
-from .engram_hot_rank import ROWS, SCAN_ROWS, slot_counts
+from .engram_hot_rank import ROWS, SCAN_ROWS, cap_address_space, slot_counts
 from .engram_scale_index import (
     CHUNK_PAGES,
     PAGE_BYTES,
@@ -21,6 +21,22 @@ from .engram_scale_index import (
     scan,
     throttle,
 )
+
+
+class ScaleWindows:
+    size = ROWS
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.offset = stream.tell()
+
+    def __getitem__(self, window):
+        start, stop, _ = window.indices(self.size)
+        self.stream.seek(self.offset + start * 2)
+        values = np.fromfile(self.stream, dtype="<u2", count=stop - start)
+        if values.size != stop - start:
+            raise ValueError("truncated scale index")
+        return values
 
 
 def hits_for_scale(scales, evaluate, slots):
@@ -80,6 +96,7 @@ def measure_hot(stream, hot, slots, counts, progress, path, rate):
 
 
 def main():
+    cap_address_space()
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--production-down", action="store_true", required=True)
@@ -91,9 +108,10 @@ def main():
         parser.error("--read-mib-per-second must be positive")
     report_bytes = (args.rank_dir / "report.json").read_bytes()
     report = json.loads(report_bytes)
-    with np.load(args.rank_dir / "heldout-lookups.npz", allow_pickle=False) as heldout:
-        counts = np.zeros(ROWS, dtype=np.uint32)
-        counts[heldout["rows"]] = heldout["counts"]
+    heldout = args.rank_dir / "heldout-lookups.u32"
+    if heldout.stat().st_size != ROWS * 4:
+        raise ValueError("invalid held-out count file size")
+    counts = np.memmap(heldout, mode="r", dtype="<u4", shape=(ROWS,))
     denominator = report["heldout_decode_lookups"]
     if not denominator or int(counts.sum(dtype=np.uint64)) != denominator:
         raise ValueError("held-out counts differ from ranking report")
@@ -129,11 +147,9 @@ def main():
             scan(args.table, args.scale_index, rate)
             with args.scale_index.open("rb") as index:
                 index.readline(4096)
-                offset = index.tell()
-            scales = np.memmap(
-                args.scale_index, dtype="<u2", mode="r", offset=offset, shape=(ROWS,)
-            )
-            progress["hits"]["scale_max_abs"] = hits_for_scale(scales, counts, slots)
+                progress["hits"]["scale_max_abs"] = hits_for_scale(
+                    ScaleWindows(index), counts, slots
+                )
             save(path, progress)
         measure_hot(table, hot, slots, counts, progress, path, rate)
     progress["hit_rates"] = {

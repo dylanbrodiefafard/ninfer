@@ -244,7 +244,10 @@ for every input and generated position.
 ### Evaluating a 1214 ranking refresh
 
 `python3.11 -m tools.reference.deepseek_v4_1_flash.engram_hot_rank --help` describes the offline
-CPU tool. Point its work and hosted inputs at private directories of original pi sessions or
+CPU tool. Run it only while production is down, with `--production-down` and
+`OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1`. It caps Linux process address space at 4 GiB
+(which also bounds RSS), accumulates on-disk counters through per-head windows, and externally
+merges sorted score runs. Point its work and hosted inputs at private directories of original pi sessions or
 final-message events, with exact provider/model aliases. It rejects mixed-model sessions and
 classifies work-alias turns by the serving rollout timestamps. The two serving artifacts have
 identical serialized BPE vocabularies and Engram addressing tensors. The tool checks the native
@@ -274,7 +277,7 @@ Both capacities use IQ4_NL; the results do not model a different row codec.
 
 The private output is `ranked-rows.u32`, a contiguous little-endian array of absolute row IDs, and
 `report.json`, which records its binding, realized coverage and held-out hit rates.
-`heldout-lookups.npz` carries sparse counts to the offline comparison; `baselines.json` is its
+`heldout-lookups.u32` carries the disk-backed counts to the offline comparison; `baselines.json` is its
 resumable report. No server flag
 is needed: the proposed offline packer validates the binding and unique in-range IDs, reads base
 pages in ascending page order, and places exact IQ4_NL row bytes in ranked order into replacement

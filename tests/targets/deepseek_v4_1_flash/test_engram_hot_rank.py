@@ -11,22 +11,36 @@ import numpy as np
 from tools.reference.deepseek_v4_1_flash import engram_scale_index
 from tools.reference.deepseek_v4_1_flash.engram_hot_compare import hits_for_scale
 from tools.reference.deepseek_v4_1_flash.engram_hot_rank import (
+    evaluate_runs,
     load_messages,
-    ranked_rows,
     sessions,
     spans,
     traffic_source,
+    write_runs,
 )
 from tools.reference.deepseek_v4_1_flash.engram_scale_index import PAGE_BYTES, ROW_BYTES, scale_bits
 
 
 class EngramHotRankTest(unittest.TestCase):
     def test_rank_blend_and_fill_without_table(self):
-        traffic = SimpleNamespace(counts=np.array([0, 1, 2, 0, 2]), positions=5)
-        english = SimpleNamespace(counts=np.array([0, 0, 0, 0, 4]), positions=4)
-        code = SimpleNamespace(counts=np.array([0, 0, 0, 1, 0]), positions=1)
-        np.testing.assert_array_equal(ranked_rows(traffic, [], 0, 4), [2, 4, 1, 0])
-        np.testing.assert_array_equal(ranked_rows(traffic, [english, code], 0.5, 3), [4, 2, 3])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sources = []
+            for i, (values, positions) in enumerate(
+                [([0, 1, 2, 0, 2], 5), ([0, 0, 0, 0, 4], 4), ([0, 0, 0, 1, 0], 1)]
+            ):
+                path = root / f"{i}.u32"
+                np.asarray(values, dtype="<u4").tofile(path)
+                sources.append(SimpleNamespace(path=path, positions=positions))
+            target = root / "out.u32"
+            heldout = np.array([1, 2, 3, 4, 5])
+            with patch("tools.reference.deepseek_v4_1_flash.engram_hot_rank.SCAN_ROWS", 2):
+                runs = list(write_runs(root, sources[0], [], 0, 4, rows=5))
+                self.assertEqual(evaluate_runs(runs, heldout, [2, 4], target), [8, 11])
+                np.testing.assert_array_equal(np.fromfile(target, dtype="<u4"), [2, 4, 1, 0])
+                runs = list(write_runs(root, sources[0], sources[1:], 0.5, 3, rows=5))
+                self.assertEqual(evaluate_runs(runs, heldout, [3], target), [12])
+                np.testing.assert_array_equal(np.fromfile(target, dtype="<u4"), [4, 2, 3])
 
     def test_scale_baseline_counts_exact_ties(self):
         pages = bytearray(2 * PAGE_BYTES)
