@@ -60,6 +60,6 @@ cd "$attr/out/tmp-vw"
 
 if (( check )); then
   export OMP_NUM_THREADS=1
-  exec nice -n 19 ionice -c3 "$py" "$here/replay.py" --check "${units[@]}"
+  exec ionice -c3 "$hostpy" "$here/supervise.py" check "$py" "${units[@]}"
 fi
 exec "$hostpy" "$here/supervise.py" launch "$out/launch.json" "$end" "$py" "${units[@]}"

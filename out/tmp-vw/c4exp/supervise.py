@@ -19,6 +19,7 @@ from receipts import publish
 
 HERE = Path(__file__).resolve().parent
 GPU = "GPU-2c11f547-4542-3c8e-19b2-2ed0ce6fc810"
+WORKER_UNIT = re.compile(r"ninfer-c4exp-[0-9a-f]{32}\.service")
 LOCKS = (
     Path("/tmp/ninfer-gpu-queue.lock"),
     Path("/ssdpool2nvme/local_llm/.ninfer-coordination/gpu.lock"),
@@ -66,21 +67,50 @@ def diagnostics(text):
 
 
 @contextmanager
+def open_lock(path, flags):
+    fd = os.open(path, flags | os.O_CLOEXEC)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def take_lock(fd, path, deadline):
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                raise StopRun(f"busy lock: {path.name}") from None
+            time.sleep(min(0.25, remaining))
+
+
+@contextmanager
 def locks(paths, deadline):
     with ExitStack() as stack:
         # Neither filesystem open may delay release of the other lock.
-        files = [stack.enter_context(path.open("r+")) for path in paths]
-        for path, fd in zip(paths, files, strict=True):
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    remaining = deadline - time.time()
-                    if remaining <= 0:
-                        raise StopRun(f"busy lock: {path.name}") from None
-                    time.sleep(min(0.25, remaining))
-        yield files
+        fds = [stack.enter_context(open_lock(path, os.O_RDWR)) for path in paths]
+        for path, fd in zip(paths, fds, strict=True):
+            take_lock(fd, path, deadline)
+        yield fds
+
+
+@contextmanager
+def receive_locks(channel, message):
+    msg, fds, flags, _ = socket.recv_fds(channel, len(message), len(LOCKS))
+    try:
+        if msg != message or flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC):
+            raise StopRun("invalid C4 lock transfer")
+        if len(fds) != len(LOCKS):
+            raise StopRun("incomplete C4 lock transfer")
+        for fd in fds:
+            os.set_inheritable(fd, False)
+        yield tuple(fds)
+    finally:
+        for fd in fds:
+            os.close(fd)
 
 
 def pid_identity(pid):
@@ -123,8 +153,7 @@ def inventory(path):
     record = json.loads(path.read_text())
     if (
         record["boot_id"] != BOOT.read_text().strip()
-        or not re.fullmatch(r"ninfer-c4exp-[0-9a-f]{32}\.service", record["unit"])
-        or type(record["verified"]) is not bool
+        or not WORKER_UNIT.fullmatch(record["unit"])
         or not all(
             record[k] is None
             or all(
@@ -140,26 +169,36 @@ def inventory(path):
     return record
 
 
-def publish_launch(path, record):
-    # Reuse PM6's publication lock before either GPU lock is opened. A new lease cannot
-    # overwrite an unresolved scope, even if the old keeper has reached its hard cutoff.
-    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+@contextmanager
+def publication_lock(path, deadline):
+    # The worker root exists even if C4 setup could not create or write its scratch directory.
+    root = path.parent.parent
+    with open_lock(root, os.O_RDONLY | os.O_DIRECTORY) as fd:
+        take_lock(fd, root, deadline)
+        yield
+
+
+def optional_inventory(path):
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        try:
-            old = inventory(path)
-        except FileNotFoundError:
-            pass
-        else:
-            if not old["verified"] or alive(old["driver"]) or alive(old["keeper"]):
-                raise StopRun("unresolved C4 launch identity; run the production interlock")
+        return inventory(path)
+    except (FileNotFoundError, PermissionError):
+        return None
+
+
+def publish_launch(path, record):
+    # A new lease cannot overwrite an unresolved scope, even after the old keeper exits.
+    with publication_lock(path, time.time()):
+        old = optional_inventory(path)
+        if old and (
+            any(alive(old[key]) for key in ("driver", "keeper", "launcher"))
+            or not unit_empty(old["unit"], time.time() + 2)
+        ):
+            raise StopRun("unresolved C4 launch identity; run the production interlock")
         publish(path, record)
-    finally:
-        os.close(fd)
 
 
 def keep(channel, cutoff, path, unit, driver, *, watchdog, paths=LOCKS, lease=LEASE):
-    """Sole lock owner; a kernel timer remains armed even after control-channel EOF."""
+    """Acquire the locks and share their descriptions; EOF does not end the lease."""
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, signal.SIG_IGN)
     signal.signal(signal.SIGALRM, signal.SIG_DFL)
@@ -184,23 +223,16 @@ def keep(channel, cutoff, path, unit, driver, *, watchdog, paths=LOCKS, lease=LE
         driver=driver,
         keeper=pid_identity(os.getpid()),
         launcher=None,
-        verified=False,
     )
     publish_launch(path, record)
     with ExitStack() as stack:
         driver_fd = stack.enter_context(pid_handle(driver))
-        try:
-            if driver_fd is None or select.select([driver_fd], [], [], 0)[0]:
-                raise StopRun("C4 driver exited before taking custody")
-            stack.enter_context(locks(paths, time.time()))
-        except (OSError, StopRun):
-            # No READY was sent and this identity could not have launched a worker.
-            record["verified"] = True
-            publish(path, record)
-            raise
+        if driver_fd is None or select.select([driver_fd], [], [], 0)[0]:
+            raise StopRun("C4 driver exited before taking custody")
+        fds = stack.enter_context(locks(paths, time.time()))
         channel.setblocking(False)
         with suppress(OSError):
-            channel.sendall(b"READY")
+            socket.send_fds(channel, [b"READY"], fds)
         connected = True
         while (remaining := expires - time.monotonic()) > 0 and (
             not cutoff or time.time() < cutoff
@@ -310,7 +342,15 @@ def notify_watchdog():
         channel.sendto(b"WATCHDOG=1", address)
 
 
-def guard(path, unit, launch_by, end, args):
+def start_worker(channel, launch_by, args):
+    channel.settimeout(max(0.001, launch_by - time.time()))
+    with receive_locks(channel, b"READY") as fds:
+        if time.time() >= launch_by:
+            raise StopRun("C4 worker launch expired")
+        return subprocess.Popen([*args, *map(str, fds)], stdin=subprocess.DEVNULL, pass_fds=fds)
+
+
+def guard(path, unit, launch_by, end, args, channel):
     """Independent service guard; manager watchdog bounds a stuck guard as well."""
     if time.time() >= launch_by or Path("/proc/self/cgroup").read_text().strip() != (
         f"0::/{(SLICE / unit).relative_to('/sys/fs/cgroup')}"
@@ -321,7 +361,7 @@ def guard(path, unit, launch_by, end, args):
         return 125
     signal.signal(signal.SIGTERM, lambda _sig, _frame: None)
     monotonic_end = time.monotonic() + end - time.time() if end else 0
-    child = subprocess.Popen(args, stdin=subprocess.DEVNULL)
+    child = start_worker(channel, launch_by, args)
     while True:
         status = child.poll()
         if status is not None:
@@ -337,7 +377,17 @@ def guard(path, unit, launch_by, end, args):
         time.sleep(0.25)
 
 
-def queue(py, units):
+def replay_command(py, args):
+    # Execute the very bytes given to the bootstrap for its own receipt, too.
+    bootstrap = (
+        "import sys; entry = sys.argv.pop(1); "
+        'source = open(entry, "rb").read(); exec(compile(source, entry, "exec")); '
+        "run(Path(entry), source)"
+    )
+    return [py, "-u", "-c", bootstrap, HERE / "pinned.py", *args]
+
+
+def queue(py, units, fds):
     """Run every probe, input validation, replay, and report in the owned worker scope."""
     work = Path(os.environ["PI_WORKER_ROOT"]) / "c4exp"
     work.joinpath("tmp").mkdir(exist_ok=True)
@@ -364,11 +414,48 @@ def queue(py, units):
             raise StopRun("host or worker memory headroom below 45 GiB")
         with (work / f"{unit}.log").open("ab") as log:
             run = subprocess.run(
-                [py, "-u", HERE / "replay.py", unit], stdout=log, stderr=log, check=False
+                replay_command(py, [unit]), stdout=log, stderr=log, pass_fds=fds, check=False
             )
         if run.returncode:
             raise StopRun(f"{unit} failed; see its private log")
     return 0
+
+
+def worker_command(path, unit, end, py, units):
+    launch_by = min(time.time() + 5, end) if end else time.time() + 5
+    return [
+        "systemd-run",
+        "--user",
+        "--quiet",
+        "--wait",
+        "--pipe",
+        "--collect",
+        "--slice=app.slice",
+        f"--unit={unit}",
+        f"--working-directory={os.getcwd()}",
+        "--property=Type=exec",
+        "--property=KillMode=control-group",
+        "--property=TimeoutStartSec=5s",
+        "--property=TimeoutStopSec=4s",
+        "--property=WatchdogSec=16s",
+        "--property=WatchdogSignal=SIGKILL",
+        "--property=UMask=0077",
+        "--property=StandardOutput=journal",
+        "--property=StandardError=journal",
+        *(f"--setenv={key}={os.environ[key]}" for key in ENV),
+        sys.executable,
+        __file__,
+        "guard",
+        str(path),
+        unit,
+        str(launch_by),
+        str(end),
+        sys.executable,
+        __file__,
+        "queue",
+        py,
+        *units,
+    ]
 
 
 def launch(path, end, py, units):
@@ -405,50 +492,22 @@ def launch(path, end, py, units):
         )
         peer.close()
         channel.settimeout(8)
-        if channel.recv(8) != b"READY":
-            raise StopRun("C4 keeper did not acquire both locks")
-        record = inventory(path)
-        launch_by = min(time.time() + 5, end) if end else time.time() + 5
-        command = [
-            "systemd-run",
-            "--user",
-            "--quiet",
-            "--wait",
-            "--collect",
-            "--slice=app.slice",
-            f"--unit={unit}",
-            f"--working-directory={os.getcwd()}",
-            "--property=Type=exec",
-            "--property=KillMode=control-group",
-            "--property=TimeoutStartSec=5s",
-            "--property=TimeoutStopSec=4s",
-            "--property=WatchdogSec=16s",
-            "--property=WatchdogSignal=SIGKILL",
-            "--property=UMask=0077",
-            "--property=Nice=-5",
-            *(f"--setenv={key}={os.environ[key]}" for key in ENV),
-            sys.executable,
-            __file__,
-            "guard",
-            str(path),
-            unit,
-            str(launch_by),
-            str(end),
-            sys.executable,
-            __file__,
-            "queue",
-            py,
-            *units,
-        ]
+        record = None
         client = None
         try:
-            client = subprocess.Popen(
-                command,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
+            with receive_locks(channel, b"READY") as fds:
+                record = inventory(path)
+                sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                with sender, receiver:
+                    client = subprocess.Popen(
+                        worker_command(path, unit, end, py, units),
+                        stdin=receiver,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    receiver.close()
+                    socket.send_fds(sender, [b"READY"], fds)
             record["launcher"] = pid_identity(client.pid)
             publish(path, record)
             next_probe = time.monotonic() + 6  # Let the manager complete the five-second start.
@@ -468,15 +527,14 @@ def launch(path, end, py, units):
         finally:
             # No renewals during teardown. Both the manager and the kernel must report exit.
             deadline = min(time.time() + 25, cutoff) if cutoff else time.time() + 25
-            finish(unit, deadline)
             if client is not None:
+                finish(unit, deadline)
                 client.wait(timeout=max(0, deadline - time.time()))
-            verify_handoff(lambda when: unit_empty(unit, when), deadline)
-            record["verified"] = True
-            publish(path, record)
-            channel.sendall(b"R")
-            if keeper.wait(timeout=max(0, deadline - time.time())) != 0:
-                raise StopRun("C4 keeper did not acknowledge release")
+                verify_handoff(lambda when: unit_empty(unit, when), deadline)
+            if record is not None:
+                channel.sendall(b"R")
+                if keeper.wait(timeout=max(0, deadline - time.time())) != 0:
+                    raise StopRun("C4 keeper did not acknowledge release")
         if end and time.time() >= end:
             return 0
         if client.returncode:
@@ -484,8 +542,7 @@ def launch(path, end, py, units):
         return 0
 
 
-def clear_for_production(path, channel, deadline):
-    record = inventory(path)
+def stop_recorded_worker(path, record, deadline):
     unit = record["unit"]
     signal_pid(record["driver"], signal.SIGTERM)
     grace = min(deadline, time.time() + 30)
@@ -497,26 +554,52 @@ def clear_for_production(path, channel, deadline):
         if time.time() >= deadline:
             raise StopRun("C4 driver did not exit")
         time.sleep(0.1)
-    record = inventory(path)
-    if record["unit"] != unit:
-        raise StopRun("C4 launch identity changed during production handoff")
+    # The exiting driver may have recorded the submitter since the initial read.
+    updated = optional_inventory(path)
+    if updated is not None:
+        if updated["unit"] != unit:
+            raise StopRun("C4 launch identity changed during production handoff")
+        record = updated
     # Do not reap/kill a systemd submitter as a substitute for stopping the service.
     finish(unit, deadline)
     verify_handoff(lambda when: not alive(record["launcher"]) and unit_empty(unit, when), deadline)
     signal_pid(record["keeper"], signal.SIGKILL)
-    with locks(LOCKS, deadline) as files:
-        verify_handoff(lambda when: unit_empty(unit, when), deadline)
-        # Do not overwrite an independently published identity while contending for locks.
-        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if inventory(path)["unit"] != unit:
-                raise StopRun("another C4 launch published during production handoff")
-            record["verified"] = True
-            publish(path, record)
-            socket.send_fds(channel, [b"R"], [file.fileno() for file in files])
-        finally:
-            os.close(fd)
+
+
+def workers_empty(deadline):
+    # Without a record we may not stop an unidentified service, but must still check
+    # the manager for any C4 worker (including jobs that have not started yet).
+    units = query(
+        [
+            "systemctl",
+            "--user",
+            "list-units",
+            "--all",
+            "--full",
+            "--plain",
+            "--no-legend",
+            "ninfer-c4exp-*.service",
+        ],
+        deadline,
+    )
+    return all(
+        unit_empty(unit, deadline)
+        for line in units.stdout.splitlines()
+        if (words := line.split()) and WORKER_UNIT.fullmatch(unit := words[0])
+    )
+
+
+def clear_for_production(path, channel, deadline):
+    # Exclude prepublication races through clearance and transfer. A launch admitted after
+    # transfer must acquire the same GPU locks before it can submit a worker.
+    with publication_lock(path, deadline):
+        record = optional_inventory(path)
+        if record is not None:
+            stop_recorded_worker(path, record, deadline)
+        with locks(LOCKS, deadline) as fds:
+            verify_handoff(workers_empty, deadline)
+            # Publication records identity, not clearance. Transfer needs no scratchpad write.
+            socket.send_fds(channel, [b"R"], fds)
 
 
 def production(path, command, deadline):
@@ -545,16 +628,10 @@ def production(path, command, deadline):
         if status or time.time() >= deadline:
             raise StopRun("C4 production handoff did not clear within four minutes")
         receiver.setblocking(False)
-        msg, fds, flags, _ = socket.recv_fds(receiver, 1, len(LOCKS))
-        try:
-            if msg != b"R" or flags & socket.MSG_CTRUNC or len(fds) != len(LOCKS):
-                raise StopRun("invalid C4 lock transfer")
+        with receive_locks(receiver, b"R") as fds:
             for fd in fds:
                 os.set_inheritable(fd, True)
             os.execvp(command[0], command)
-        finally:
-            for fd in fds:
-                os.close(fd)
 
 
 def interrupted(_sig, _frame):
@@ -579,9 +656,14 @@ def main(args):
             )
     if mode == "guard":
         path, unit, launch_by, end, *command = args
-        return guard(Path(path), unit, float(launch_by), float(end), command)
+        with socket.socket(fileno=0) as channel:
+            return guard(Path(path), unit, float(launch_by), float(end), command, channel)
     if mode == "queue":
-        return queue(args[0], args[1:])
+        py, *units, queue_fd, gpu_fd = args
+        return queue(py, units, (int(queue_fd), int(gpu_fd)))
+    if mode == "check":
+        py, *units = args
+        os.execv(py, replay_command(py, ["--check", *units]))
     if mode == "clear":
         path, fd, deadline = args
         with socket.socket(fileno=int(fd)) as channel:

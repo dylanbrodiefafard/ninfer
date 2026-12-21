@@ -417,7 +417,7 @@ def summary(doc, column, analyze):
     return entry
 
 
-def main():
+def main(commits, sources):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("units", nargs="+", choices=tuple(UNITS))
@@ -426,13 +426,10 @@ def main():
         parser.error("run one unit at a time through launch.sh")
     work = Path(os.environ["PI_WORKER_ROOT"]) / "c4exp"
     helper = work / "inputs/analyze.py"
-    helper_sha, helper_bytes = R.read(helper, parse=False)
     spec = importlib.util.spec_from_file_location("analyze", helper)
     analyze = importlib.util.module_from_spec(spec)
-    exec(compile(helper_bytes, str(helper), "exec"), analyze.__dict__)
-    impl = R.implementation()
-    impl["files"][str(helper)] = helper_sha
-    impl["runtime"] = dict(
+    exec(compile(sources.read(helper), str(helper), "exec"), analyze.__dict__)
+    runtime = dict(
         python=sys.version,
         torch=torch.__version__,
         numpy=np.__version__,
@@ -454,14 +451,14 @@ def main():
             panel=panel_binding,
             w0=w0,
             source=source,
-            implementation=impl,
             geometry=dict(metrics=["tc", "eos"], layers=B.ref.N_LAYERS, chunk=4096),
         )
         for name in args.units:
             donor, controls, codecs = interventions(stack, UNITS[name], keep, natives, base, w0)
         if args.check:
-            R.verify_implementation(impl)
             return
+        digests = sources.digests()
+        common["implementation"] = dict(commits=commits, files=digests, runtime=runtime)
         edits = UNITS[unit]
         receipt = dict(
             run=common,
@@ -475,7 +472,7 @@ def main():
         if doc is None:
             model = Model(torch.device("cuda"), stack, base, keep, natives, source, index, controls)
             doc = replay(model, reference, seqs, edits, receipt)
-    R.verify_implementation(impl)
+    R.require(sources.digests() == digests, "unbound project import during forward")
     if complete:
         print(f"{unit}: complete, verified skip")
         return
@@ -487,9 +484,6 @@ def main():
         metric: {"attr": summary(doc, i, analyze), "paired_nats_per_row": contrasts(doc, edits, i)}
         for i, metric in enumerate(("rows/tc", "rows/eos"))
     }
+    R.require(sources.digests() == digests, "unbound project import during reporting")
     R.publish(directory / "report.json", dict(receipt=receipt, raw_sha256=raw_sha, metrics=metrics))
     print(f"{unit}: complete")
-
-
-if __name__ == "__main__":
-    main()

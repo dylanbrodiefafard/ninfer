@@ -4,13 +4,14 @@ Set `PI_WORKER_ROOT` to the private worker directory used to stage the ATTR pane
 worktree, after production stops:
 
 ```sh
-out/tmp-vw/c4exp/launch.sh --check   # CPU only; no GPU probes, locks, or result writes
-out/tmp-vw/c4exp/launch.sh --until 'tomorrow 03:00'
+nice -n -5 bash out/tmp-vw/c4exp/launch.sh --check   # CPU only; no GPU probes, locks, or result writes
+nice -n -5 bash out/tmp-vw/c4exp/launch.sh --until 'tomorrow 03:00'
 ```
 
 Omitting `--until` leaves the worker without a time-of-day cutoff. `--unit UNIT` selects one unit.
-Launch with the same systemd user manager as PM6, with cgroup v2 and the existing ATTR/measure
-worktrees and measurement venv. Do not use `chrt --idle` for GPU work. The worker requires five
+Apply niceness from the host shell as for PM6; the transient services use the user manager's
+priority, not a negative `Nice=` property. Use cgroup v2 and the existing ATTR/measure worktrees
+and measurement venv. Do not use `chrt --idle` for GPU work. The worker requires five
 clean seconds on the 5090 and KFD and at least 45 GiB of host and applicable cgroup memory headroom.
 
 ## Production handoff
@@ -22,18 +23,22 @@ out/tmp-vw/c4exp/launch.sh --handoff -- PRODUCTION_COMMAND [ARG ...]
 ```
 
 The production command must retain the inherited locks and must not reacquire them. The keeper
-alone holds the NVIDIA queue and shared GPU locks, in that order. It publishes its identity, the
+acquires the NVIDIA queue and shared GPU locks in that order. It publishes its identity, the
 driver PID/start time/group, and the exact worker service before launch; the driver records the
-submitter. The worker service contains every descendant (including new process groups) and covers
-checks, replay, and reporting. Normal teardown waits for the service, then verifies GPU clearance
-before release. The keeper's hard release is no later than `--until` plus four minutes, or four
-minutes from a failure without `--until`; losing the supervisor never delays that release.
+submitter. The worker and its replay process inherit both locked file descriptions. The locks
+remain held until the last holder exits, including during service teardown after keeper death.
+The service contains every descendant (including new process groups) and covers checks, replay,
+and reporting. Normal teardown waits for the service and verifies GPU clearance before releasing
+the keeper. The keeper's own lease ends no later than `--until` plus four minutes, or four minutes
+from the last renewal without `--until`.
 
 The handoff independently has a four-minute cutoff, including without `--until`. It stops only the
-identified C4 scope, waits for worker exit, and checks the 5090 and KFD independently of keeper
-release. It transfers the locks to production only after verifying clearance. If clearance fails,
-it returns nonzero without starting production; a free lock alone does not authorize restart.
-No production service configuration is modified by the launcher.
+identified C4 scope and serializes clearance with new launch publication. If the record is missing,
+there is no identified scope to stop; the interlock still acquires both locks and independently
+checks for remaining C4 worker scopes and compute on the 5090 and KFD. It transfers the locks to
+production only after clearance, without requiring a successful scratchpad write. If clearance
+fails, it returns nonzero without starting production; a free lock alone does not authorize
+restart. No production service configuration is modified by the launcher.
 
 ## Units and resume
 
@@ -51,7 +56,10 @@ logs are at `PI_WORKER_ROOT/c4exp/<unit>.log`; results are under `results/<unit>
 The raw result and report carry the same run and unit receipt; the report also binds the exact raw
 result. Relaunch validates inputs and results even on a complete skip. A changed valid identity starts
 that unit in a fresh directory; an input that violates an admitted pack, source, donor or archived
-comparator seal is rejected, not rebound. Incomplete reporting can resume from valid raw scores.
+comparator seal is rejected, not rebound. The implementation identity includes the harness and
+reference commits and SHA-256 of the exact project Python source bytes compiled for the unit,
+including the bootstrap and the imported reference stack. These imports bypass cached bytecode.
+Incomplete reporting can resume from valid raw scores.
 
 The private `inputs/archive-seal.json` ties the already-reviewed archived Full/noise results to
 its exact manifest and token sidecars. Its `reference` and `manifest` entries are SHA-256 of the

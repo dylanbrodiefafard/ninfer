@@ -3,16 +3,9 @@
 import hashlib
 import json
 import os
-import subprocess
-import sys
 import tempfile
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-WORKTREES = HERE.parents[3]
-ATTR = WORKTREES / "deepseek-1214-max-c2"
-MEASURE = WORKTREES / "deepseek-1214-measure"
-LLAMA = WORKTREES.parent / "tmp-1214/llama.cpp"
 SOURCE_RECEIPT = Path(
     "/mnt/mediapool/jared_things/local_llm/deepseek-1214-packs/source-copy-v2.json"
 )
@@ -120,31 +113,6 @@ def source_inputs(source, expected):
             f"source instance differs from the hashed receipt: {name}",
         )
     return {"receipt_sha256": digest, "files": selected}, index
-
-
-def implementation():
-    """Bind commits and actual imported sources, including the private analysis helper."""
-    roots = (HERE, ATTR, MEASURE, LLAMA)
-    commits = {
-        str(root): subprocess.check_output(
-            ["git", "-C", root, "rev-parse", "HEAD"], text=True
-        ).strip()
-        for root in roots
-    }
-    # Include the local launch path and every project module used by the forward/report.
-    files = {HERE / name for name in ("launch.sh", "supervise.py", "receipts.py", "replay.py")}
-    for module in tuple(sys.modules.values()):
-        name = getattr(module, "__file__", None)
-        if name and Path(name).is_absolute():
-            path = Path(name).resolve()
-            if path.suffix == ".py" and any(path.is_relative_to(root) for root in roots):
-                files.add(path)
-    return {"commits": commits, "files": {str(p): read(p, parse=False)[0] for p in sorted(files)}}
-
-
-def verify_implementation(binding):
-    for path, digest in binding["files"].items():
-        read(Path(path), digest, parse=False)
 
 
 def publish(path, value):
