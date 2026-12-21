@@ -25,6 +25,11 @@ ARM_SECONDS = 16200
 POLL_SECONDS = 1
 DEVICE_LOCK_SECONDS = 18000  # Longer than a capped arm plus its teardown.
 CID = re.compile(r"[0-9a-f]{64}")
+DOCKER_SOCKET = "/var/run/docker.sock"
+ENGINE_VERSION = "29.1.3"
+API = "/v1.52"
+DOCKER = ("docker", "--host", f"unix://{DOCKER_SOCKET}")
+CLIENT_ERRORS = (OSError, ValueError, sp.TimeoutExpired)
 
 
 class ArmExit(Exception):
@@ -62,55 +67,85 @@ def capture(argv, seconds):
         return rc, output.read().decode()
 
 
-def docker(*args, seconds=5):
-    return capture(["docker", *args], seconds)
+def engine_request(method, path):
+    return [
+        "curl",
+        "--disable",
+        "--unix-socket",
+        DOCKER_SOCKET,
+        "--noproxy",
+        "*",
+        "--silent",
+        "--show-error",
+        "--fail",
+        "--request",
+        method,
+        f"http://localhost{path}",
+    ]
 
 
-def find_container(owner):
-    """Resolve this launch's daemon-side label to one immutable ID and its current name."""
-    rc, found = docker(
-        "ps", "-a", "--no-trunc", "--filter", f"label={owner}", "--format", "{{.ID}} {{.Names}}"
+def check_engine():
+    try:
+        rc, output = capture(engine_request("GET", "/version"), 5)
+        if not rc and json.loads(output)["Version"] == ENGINE_VERSION:
+            return
+    except (*CLIENT_ERRORS, KeyError, TypeError):
+        pass
+    raise ArmExit(5, f"local Docker Engine {ENGINE_VERSION} is required for exact-ID requests")
+
+
+def exact_request(method, cid, suffix=""):
+    # In Moby 29.1.3, GetContainer tries a name before the ID-prefix index. Its
+    # containerByIDIndexer stores ID + NUL, so the terminator makes the prefix exact.
+    # reserveName disallows NUL, so this selector cannot resolve to a recycled name.
+    # The API router URL-decodes the selector; do not substitute a plain ID on error.
+    if not CID.fullmatch(cid):
+        raise ValueError("invalid full container ID")
+    return engine_request(method, f"{API}/containers/{cid}%00{suffix}")
+
+
+def find_containers(owner):
+    rc, found = capture(
+        [*DOCKER, "ps", "-a", "--no-trunc", "--filter", f"label={owner}", "--format", "{{.ID}}"],
+        5,
     )
-    fields = found.split()
-    if not rc and not fields:
-        return None
-    if rc or len(fields) != 2 or not CID.fullmatch(fields[0]):
+    ids = set(found.splitlines())
+    if rc or not all(CID.fullmatch(cid) for cid in ids):
         raise ValueError("container identity not verified")
-    return tuple(fields)
+    return ids
 
 
-def teardown(owner, name, cid, *, require_observation):
-    # The label is installed by the daemon as part of create. Even a client that never
-    # receives a response can discover the owned ID without considering a foreign name.
-    stopped = False
-    observed = None
+def teardown(owner, name, cid, *, may_have_started):
+    # A client exit (including a positive status) need not acknowledge the daemon's
+    # create. A known ID or a label match proves that the one create reached the daemon;
+    # an empty sweep alone cannot rule out one that is still in flight.
+    observed = {cid} if cid is not None else set()
+    stop = cid if may_have_started else None
     for remaining in range(5, -1, -1):
         try:
-            found = find_container(owner)
-            if found is None:
-                if cid is not None or not require_observation:
-                    return
-            else:
-                observed = found
-                found_cid, found_name = found
-                if cid is None:
-                    cid = found_cid
-                if remaining and (cid, name) == (found_cid, found_name):
-                    if not stopped:
-                        stopped = True
-                        docker("stop", "-t", "150", cid, seconds=155)
-                    rc, _ = docker("rm", "-f", cid)
-                    if not rc:
-                        continue  # Confirm absence immediately after a successful remove.
-        except (OSError, ValueError, sp.TimeoutExpired):
-            pass  # Retry the lookup; a failed query cannot prove absence.
+            found = find_containers(owner)
+        except CLIENT_ERRORS:
+            found = None
+        if found is not None:
+            observed.update(found)
+            if not found and observed:
+                return
+            if remaining:
+                for owned in sorted(found):
+                    if owned == stop:
+                        stop = None
+                        with suppress(*CLIENT_ERRORS):
+                            capture(exact_request("POST", owned, "/stop?t=150"), 155)
+                    with suppress(*CLIENT_ERRORS):
+                        # Check the ownership sweep again even if the request fails or times out.
+                        capture(exact_request("DELETE", owned, "?force=1"), 5)
         if remaining:
             time.sleep(POLL_SECONDS)
     identity = f"name={name!r}, label={owner!r}"
-    if cid is not None:
-        identity += f", id={cid}"
-    if observed is not None and observed != (cid, name):
-        identity += f", observed id={observed[0]}, name={observed[1]!r}"
+    if observed:
+        identity += ", " + ", ".join(f"id={owned}" for owned in sorted(observed))
+    else:
+        identity += "; create may still be in flight"
     raise ArmExit(
         9, f"container removal not verified: {identity}; inspect Docker before another arm"
     )
@@ -194,7 +229,7 @@ class Arm:
         while True:
             self.check_signal()
             if (rc := job.poll()) is not None:
-                return rc if rc >= 0 else 128 - rc
+                return rc
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise ArmExit(124, "4.5 h cap; stopping")
@@ -212,28 +247,45 @@ class Arm:
         except (OSError, ValueError, sp.TimeoutExpired):
             raise ArmExit(2, "arm command unavailable") from None
         self.check_signal()
-        # After a timeout or a killed client, an empty lookup can race an in-flight create.
-        require_observation = True
+        check_engine()
+        self.check_signal()
         cid = job = None
+        may_have_started = False
         try:
-            rc, _ = capture(command, 30)
+            rc, output = capture([*DOCKER, *command[1:]], 30)
             if rc:
-                require_observation = rc < 0
                 raise ArmExit(5, "container create failed")
-            found = find_container(owner)
-            if found is None or found[1] != name:
+            if not CID.fullmatch(output.strip()):
+                raise ArmExit(5, "invalid container create acknowledgement")
+            cid = output.strip()
+            if find_containers(owner) != {cid}:
                 raise ArmExit(5, "created container identity not verified")
-            cid = found[0]
             self.check_signal()
-            job = start(["docker", "start", "--attach", cid])
-            return self.monitor(job)
-        except (OSError, ValueError, sp.TimeoutExpired):
+            may_have_started = True
+            rc, _ = capture(exact_request("POST", cid, "/start"), 30)
+            if rc:
+                raise ArmExit(5, "container start failed")
+            print(f"container started: id={cid}, label={owner!r}", flush=True)
+            with TemporaryFile() as output:
+                job = start(exact_request("POST", cid, "/wait"), stdout=output)
+                if self.monitor(job):
+                    raise ArmExit(5, "container wait failed")
+                output.seek(0)
+                result = json.load(output)
+            if (
+                not isinstance(result, dict)
+                or result.get("Error")
+                or type(result.get("StatusCode")) is not int
+            ):
+                raise ArmExit(5, "container exit status unavailable")
+            return result["StatusCode"]
+        except CLIENT_ERRORS:
             raise ArmExit(5, "container launch failed") from None
         finally:
             client_gone = job is None or job.poll() is not None or kill_client(job)
-            teardown(owner, name, cid, require_observation=require_observation)
+            teardown(owner, name, cid, may_have_started=may_have_started)
             if not client_gone:
-                raise ArmExit(8, "attached Docker client survived KILL") from None
+                raise ArmExit(8, "Docker wait client survived KILL") from None
             self.check_signal()
 
     def run(self, argv, *, locks=LOCKS):

@@ -524,16 +524,37 @@ BOS diagnosis result (DIAG-C2-BOS14, 2026-12-19 17:00): the 4a BOS failure comes
 - **Gate seals bind content, not file instance.** Identity is size plus sha256, rehashed every step. The gate tooling is also made progress-watchdog based, with GPU work at nice −5. Branch `deepseek-1214-gate-tooling` merges after 03u4n's gate chain.
 - **Monday production collects incidents.** Private request logging is on by default (bf1dadf6d). Real loop and leak cases from Monday feed this week's panels; exact token capture comes with the next re-qualified server build.
 - **This week:** layer-vs-expert localisation and mixed-codec experiments come first. Then 3-bit, prefill host tail and new quantization formats (queue items PM1–PM5).
-- **Process.** pi workers do all work and reviews by default. Claude subagents are used only where needed: web research, private-text judging, Fable reviews.
+- **One production start script.** `out/tmp-prod/start-deepseek-1214.sh` replaces the dated 1214
+  launchers. The retirement list is in `out/tmp-prod/PROD-SCRIPTS-AUDIT.md`.
+- **1017 storage.** Both the `.ninfer` and source GGUF moved to the media pool; the verified local
+  copies were removed. The production builder does not mount that pool, so 1017 is not a launch
+  fallback.
+- **Private work.** pi may read private text under the same rules as Claude: read only what the
+  task needs, skip tool outputs, and never quote or copy private text out of the private store.
+  pi remains the default worker, including for private judging and diagnosis.
 
-### Monday candidate status (2026-12-20 16:00)
+### Decisions (user, 2026-12-21)
 
-- Release rule for 2026-12-21 is beat-cal1: no worse than cal1 everywhere, better somewhere. Gates are guidance: numbers with intervals, and the owner picks. Step 3 correctness still blocks.
-- **03u4n** (B-with-margin on NVMe, sha `9ed34711…`):
-  - step 3 PASS;
-  - 4b PASS (judged leaks 3 vs cal1 13, spikes 1 vs 13, tool calls 3 vs 5, loops 0/0);
-  - 4a attempt 2 running (BOS within 10%);
-  - multi-context candidate arm done; server loop recovery fired on 11% of draws, mostly in tool contexts 6–8, almost all settling to valid tool calls.
-- **03n** (W0 on NVMe, sha `bd0ddde7…`): step 3 PASS; fallback.
-- Next: cal1 local multi-context arm, the recovery-rate comparison, then the pick.
-- Details: `plans/deepseek-1214-quantization-damage.md` § "Monday candidate gates and loop recovery".
+- **Monday production.** At the owner's request, the agent starts B-with-margin (03u4n) for 09:20 on 2026-12-21 (scheduled 09:08). From
+  the main checkout, run `bash out/tmp-prod/start-deepseek-1214.sh --pack max-1214-protected-03u4n --execute`.
+  Drain GPU jobs before startup. No gate override is needed. Check proxy health and a smoke
+  request; roll back to cal1 if startup or the smoke fails.
+- **Private pi workers.** Set `PI_WORKER_ROOT` under `private/` and use `umask 077` so both worker
+  events and pi session logs stay in the private store.
+- **Candidate 4 uses the real record selection, not a test pair map.** Rank record damage, review
+  and obtain owner approval for the budgeted map, then encode the actual planes. Qualify that
+  pack before running step 3, 4b and 4a against B-with-margin.
+- **Mixed-codec qualification scope.** Run the replay qualification in full and one full-prefill
+  check. Defer fault injection and the second namespace check.
+- **PM11 queued after candidate 4.** Investigate mixing MXFP4 and IQ per projection within a
+  record, if measured damage shows that only one projection needs native precision. Compare bytes
+  per fixed record with whole-record promotion. A gfx1201 MXFP4 kernel is optional follow-up.
+- **Encoder parallelism.** Cap encoding at eight threads.
+
+### Monday candidate status (2026-12-21)
+
+- **03u4n** (B-with-margin on NVMe, sha `9ed34711…`): step 3 PASS, 4b PASS (improved over cal1),
+  and 4a attempt 3 PASS under beat-cal1 with precision report-only. Selected for Monday.
+- **03n** (W0 on NVMe, sha `bd0ddde7…`): step 3 PASS, 4b attempt 2 PASS (improved over cal1),
+  and 4a in progress with precision report-only.
+- Measurements: [Monday candidate gates and loop recovery](deepseek-1214-quantization-damage.md#monday-candidate-gates-and-loop-recovery-2026-12-2021).

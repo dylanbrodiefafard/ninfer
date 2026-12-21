@@ -239,6 +239,8 @@ Gate design lessons:
 - Calibrate and score on the target model's own generated positions. Text another model wrote
   is context only; never count it as the target's behavior.
 - Record which model produced each dataset, by date if an alias changed models.
+- Record absolute metrics for each arm alongside paired differences and confidence intervals.
+  A difference alone cannot recover either arm's distance from the reference.
 - Time caps never cut evidence: use stall detection and generous caps, and make long runs
   resumable. A smaller sample is a decision that needs the owner's approval.
 - Sampled gates run under the production sampler for both arms.
@@ -246,9 +248,9 @@ Gate design lessons:
 - Rehearse every gate stage's checking logic on CPU, inside the run image and against real
   recorded outputs, before the first live run. After a late-stage failure, rerun only that
   stage, unsealed, until it passes, then run one full sealed run.
-- Harness readers that validate the server's stream must follow the server's documented
-  contract exactly. Fix any mismatch at the source, and accept a case in the reader only as a
-  narrow, documented exception.
+- Validate streams against every recovery framing the server can actually emit. Test valid
+  recovery examples for each kind and reject framing the server cannot emit. Otherwise the
+  harness can silently drop the rows that expose the behavior under test.
 - Never redraw a sample because the server intervened, for example a loop-recovery retry. A
   redraw that seals only clean draws filters out exactly the behavior under test, and it
   biases any comparison against a reference without that intervention. Score the
@@ -267,8 +269,11 @@ Gate design lessons:
 ## Scheduling measurement jobs
 
 - Queue GPU jobs from a frozen copy of the code so development can continue without changing
-  what queued jobs execute. Keep sealed gate inputs, including the harness files and server
-  binary, fixed for the campaign.
+  what queued jobs execute. Do not edit the gate tree until all stages that read or import
+  from it have finished; a later stage can import code afresh even after a run has started.
+  Keep sealed gate inputs, including the harness files and server binary, fixed for the campaign.
+- Treat agent session logs and worker event logs as data sinks. Workers reading private data
+  must write their own logs inside the private store, with restricted permissions.
 - Assign a single owner to each scan or other CPU job running alongside GPU work to avoid
   duplicate jobs competing for shared resources. In one case, duplicate scans slowed a GPU
   job by about 40%.
