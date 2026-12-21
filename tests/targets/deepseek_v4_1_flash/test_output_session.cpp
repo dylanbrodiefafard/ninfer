@@ -857,11 +857,13 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
     }
     const std::string read_file =
         R"({"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1}},"required":["path"]}}})";
-    {
-        ninfer::PromptInput input = user_prompt("Read main.cpp.", false);
+    for (const bool thinking : {false, true}) {
+        ninfer::PromptInput input = user_prompt("Read main.cpp.", thinking);
         input.options.tool_jsons  = {read_file};
         auto session = frontend.make_output_session(frontend.prepare(std::move(input)), {}, {});
-        check(session.has_token_grammar(), "declared tools constrain the output");
+        if (thinking) { static_cast<void>(run_masked(session, Tokens{fi::kThinkCloseToken})); }
+        check(session.suppressed_reasoning_end_token().has_value() != thinking,
+              "the sampler suppresses an answer-phase close only in chat mode");
         const std::string call =
             "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read_file\">\n"
             "<｜DSML｜ parameter name=\"limit\" string=\"false\">40</｜DSML｜ parameter>\n"
@@ -870,6 +872,16 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
         const auto opener = root_mask(session);
         check(!admits(opener, fi::kThinkCloseToken) && admits(opener, fi::kEosToken),
               "before answer text, a tool grammar admits EOS but not the content close");
+        const Tokens draft = concat({Tokens{0}, tokenizer.encode_trusted("Reading.")});
+        std::vector<std::int32_t> parents(draft.size());
+        std::iota(parents.begin(), parents.end(), -1);
+        std::vector<std::uint32_t> masks(draft.size() * opener.size());
+        session.fill_token_masks(draft, parents, masks);
+        const auto after_prose = std::span(masks).last(opener.size());
+        check(
+            admits(after_prose, fi::kEosToken) &&
+                admits(after_prose, fi::kThinkCloseToken) == thinking,
+            "verification admits an answer-phase close after visible prose only in thinking mode");
         const Tokens block = tokenizer.encode_trusted("Reading." + call);
         const auto marker  = std::ranges::find(block, fi::kDsmlToken);
         if (marker == block.end()) { throw std::logic_error("test DSML opener lacks its marker"); }
@@ -888,13 +900,20 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
         const std::vector<std::uint32_t> after = root_mask(session);
         int set                                = 0;
         for (const std::uint32_t word : after) { set += std::popcount(word); }
-        check(admits(after, fi::kEosToken) && admits(after, fi::kThinkCloseToken) && set == 2,
-              "only turn terminators follow the block");
-        const Published end = run_masked(session, Tokens{fi::kThinkCloseToken});
-        out.content += end.content;
+        check(admits(after, fi::kEosToken) && admits(after, fi::kThinkCloseToken) == thinking &&
+                  set == (thinking ? 2 : 1),
+              "only eligible turn terminators follow the block");
+        const Tokens end_round{thinking ? fi::kThinkCloseToken : fi::kEosToken, block.front()};
+        const auto decision = session.preview(end_round, 1000, ninfer::FinishReason::OutputLimit);
+        check(decision.accepted_tokens == 1 &&
+                  decision.stop_token_kind ==
+                      (thinking ? ninfer::StopTokenKind::ContentClose : ninfer::StopTokenKind::Eos),
+              "the eligible terminator commits without its speculative suffix");
+        for (const auto& delta : session.commit_preview()) { out.content += delta.text; }
         const auto calls = session.tool_calls();
-        check(out.content == "Reading." && end.finish == ninfer::FinishReason::StopToken &&
-                  calls.size() == 1 && calls[0].name == "read_file" &&
+        check(out.content == "Reading." &&
+                  decision.finish_reason == ninfer::FinishReason::StopToken && calls.size() == 1 &&
+                  calls[0].name == "read_file" &&
                   calls[0].arguments_json == R"({"limit": 40, "path": "src/main.cpp"})",
               "a DSML call decodes against its schema: '" +
                   (calls.empty() ? std::string("none") : calls[0].arguments_json) + "'");
@@ -1431,6 +1450,7 @@ int main() {
     for (const bool thinking : {true, false}) {
         ninfer::StopPolicy stop;
         stop.publish_stop_token = true;
+        if (!thinking) { stop.token_ids = close; }
         stop.strings.push_back(ninfer::StopString{.text = "</think>"});
         stop.strings.push_back(ninfer::StopString{.text = "Hello there"});
         auto session = frontend.make_output_session(
@@ -1444,7 +1464,7 @@ int main() {
         const auto first = root_mask(session);
         check(admits(first, fi::kEosToken) && !admits(first, fi::kThinkCloseToken),
               thinking ? "a second close immediately after reasoning is masked"
-                       : "a thinking-disabled turn masks the close as its first token");
+                       : "an explicit close stop still requires visible content");
         const Published whitespace = run_masked(session, tokenizer->encode_trusted(" \t\n\u3000"));
         check(whitespace.content == " \t\n\u3000" &&
                   !admits(root_mask(session), fi::kThinkCloseToken),
@@ -1472,6 +1492,27 @@ int main() {
         for (const auto& delta : session.commit_preview()) { text += delta.text; }
         check(session.terminal() && text == "Hello world, done.",
               "the content close stops the turn without publishing its spelling");
+    }
+    {
+        auto session = frontend.make_output_session(frontend.prepare_tokens(chat_prompt), {}, {});
+        check(session.suppressed_reasoning_end_token() == fi::kThinkCloseToken &&
+                  !session.has_token_masks(),
+              "unconstrained chat suppresses the close without allocating a grammar mask");
+        const auto answer = run(session, content);
+        check(answer.content == "Hello world, done." &&
+                  session.suppressed_reasoning_end_token() == fi::kThinkCloseToken,
+              "visible text does not enable the implicit close stop in chat mode");
+        bool rejected = false;
+        try {
+            static_cast<void>(
+                session.preview(concat({close, content}), 1000, ninfer::FinishReason::OutputLimit));
+        } catch (const std::logic_error&) { rejected = true; }
+        check(rejected, "a speculative round cannot commit a suppressed close");
+        const auto end = session.preview(eos, 1000, ninfer::FinishReason::OutputLimit);
+        check(end.finish_reason == ninfer::FinishReason::StopToken &&
+                  end.stop_token_kind == ninfer::StopTokenKind::Eos &&
+                  session.commit_preview().empty() && session.terminal(),
+              "native EOS ends chat without publishing a marker");
     }
     {
         ninfer::StopPolicy stop;

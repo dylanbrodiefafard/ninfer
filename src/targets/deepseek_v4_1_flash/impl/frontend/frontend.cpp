@@ -331,7 +331,8 @@ public:
          State initial, std::shared_ptr<const fi::TokenGrammarData> grammar_,
          std::shared_ptr<const runtime::GenerationRecoveryContext> recovery_,
          runtime::ReasoningLimitAction limit_action_)
-        : tokenizer(std::move(tokenizer_)), policy(std::move(policy_)), raw(raw_), state(initial),
+        : tokenizer(std::move(tokenizer_)), policy(std::move(policy_)), raw(raw_),
+          opened_in_reasoning(initial.in_reasoning), state(initial),
           preview_state(std::move(initial)), grammar(std::move(grammar_)),
           recovery(std::move(recovery_)), limit_action(limit_action_) {
         if (grammar) {
@@ -447,7 +448,8 @@ public:
     }
 
     [[nodiscard]] bool content_close_is_stop() const {
-        return policy.include_model_defaults || stop_token(fi::kThinkCloseToken);
+        return (opened_in_reasoning && policy.include_model_defaults) ||
+               stop_token(fi::kThinkCloseToken);
     }
 
     [[nodiscard]] static bool at_limit(const State& s) noexcept {
@@ -458,6 +460,7 @@ public:
     std::shared_ptr<const fi::Tokenizer> tokenizer;
     StopPolicy policy;
     bool raw = false;
+    const bool opened_in_reasoning;
     State state;
     State preview_state;
     runtime::PublishedOutput preview_output;
@@ -855,8 +858,8 @@ void OutputSession::fill_token_masks(std::span<const TokenId> tokens,
         const std::span<std::uint32_t> row = words.subspan(node * kMaskWords, kMaskWords);
         const Node& n                      = nodes[node];
         if (!n.in_reasoning) {
-            // The content close aliases EOS only after visible text. Descendants of either
-            // terminator cannot commit.
+            // The close aliases EOS only when the turn policy enables it and visible text has
+            // begun. Descendants of either terminator cannot commit.
             if (stop_on_close && n.has_content &&
                 (row[eos / 32] & (std::uint32_t{1} << (eos % 32))) != 0) {
                 row[close / 32] |= c;
