@@ -636,3 +636,14 @@ used unless closes are frequent on these prompts; the number of exposures cannot
 
 Verification: source comparison, offline validation, synthetic receipts in a scratch directory,
 and prompt rendering on the CPU. No build, GPU use, launcher run or production request.
+
+### Re-check of the launcher fix: GO
+
+Private `launch.py`, SHA-256 `e92efa72232e…`. Server-declared generation failures and invalid tool
+calls are now finished draws with their own ending and cut, for both arms, and the matched error
+codes and messages are the ones `cc07ff57c` streams; the rerun synthetic looping case kept all 5
+looping exposures among the 12 counted and lost none. Overload, queue-timeout, unavailable and
+dead-server errors are retried as transport failures, and the report lists each such loss with
+the closes it had shown. The safety code is textually identical, the production guard still
+refused, and `validate()` passed offline; the error paths were exercised against a stubbed
+server, not a live one.
