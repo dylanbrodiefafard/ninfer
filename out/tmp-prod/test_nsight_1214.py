@@ -138,8 +138,10 @@ match Path(sys.argv[0]).name, args:
         entry = create[create.index("-ec"):]
         entry[3:6] = [str(launch.parent / "console.log"),
                       *(mounts[f"dst={lock}"].removeprefix("src=") for lock in entry[4:6])]
-        entry[9:] = ['touch "$1/started"; while [ -e "$1/present" ]; do sleep .05; done',
-                     "sh", str(root)]
+        assert entry[9] == "/incident/heartbeat"
+        entry[9] = str(launch.parent / "heartbeat")
+        entry[11:] = ['sleep 300 & echo $! > "$1/worker-pid"; touch "$1/started"; '
+                      'while [ -e "$1/present" ]; do sleep .05; done', "sh", str(root)]
         subprocess.Popen(["/bin/sh", *entry], start_new_session=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL)
@@ -179,6 +181,7 @@ import nsight_1214 as launch
 
 root = Path(sys.argv[1])
 launch.LOCKS = (root / "queue.lock", root / "gpu.lock")
+launch.HEARTBEAT_INTERVAL = 0.05
 
 mode = sys.argv[2]
 
@@ -201,8 +204,11 @@ if mode == "deadline":
 elif mode == "too-short":
     launch.CAPTURE_TIMEOUT = 2
     until = time.time() + 3
-if mode == "bounded":
+if mode in ("bounded", "hard-timeout"):
     launch.CLEANUP_GRACE = 1
+if mode == "hard-timeout":
+    launch.CONCURRENCIES = (1,)
+    launch.CAPTURE_TIMEOUT = launch.READY_TIMEOUT = 1
 signal.signal(signal.SIGTERM, launch.interrupted)
 signal.signal(signal.SIGALRM, launch.stop_at_deadline)
 if mode == "deadline":
@@ -357,7 +363,7 @@ class LauncherTest(unittest.TestCase):
             self.assertIn(f"Would stop: docker stop --time 60 {CID}", plan)
             self.assertIn("--pack active-pack --execute", plan)
             self.assertIn("--network none", plan)
-            self.assertIn("Capture cutoff: none", plan)
+            self.assertIn("Container timeout: 2700 seconds from startup", plan)
             self.assertRegex(plan, r"Capture cutoff: \d{4}-\d{2}-\d{2} 23:59")
             self.assertIn(f"src={artifact},dst={PRODUCTION_ARGV[1]},readonly", plan)
             self.assertIn(shlex.join(PRODUCTION_ARGV), plan)
@@ -369,7 +375,7 @@ class LauncherTest(unittest.TestCase):
             attempt = Path(directory)
             manifest = write_manifest(attempt, "active-pack", Path(TELEMETRY).name)
             argv, telemetry, pins = launch.production_invocation(manifest)
-            command = launch.create_argv(argv, telemetry, attempt / "artifact", pins, attempt, 0)
+            command = launch.create_argv(argv, telemetry, attempt / "artifact", pins, attempt, 0, 4)
             self.assertEqual(command[-len(PRODUCTION_ARGV) :], PRODUCTION_ARGV)
             binds = [value for flag, value in pairwise(command) if flag == "--mount"]
             self.assertIn(f"type=bind,src={launch.LOCKS[0]},dst=/locks/gpu-queue,readonly", binds)
@@ -453,18 +459,54 @@ class LauncherTest(unittest.TestCase):
             finally:
                 os.close(guard)
 
-    def test_guard_kill_does_not_release_either_live_container_lock(self):
+    def test_surviving_client_cleans_up_after_guard_death(self):
         with self.client("hold") as (root, proc):
             self.wait_for((root / "started").exists)
-            guard_pid = int((root / "guard-pid").read_text())
-            os.kill(guard_pid, signal.SIGKILL)
+            self.check_locks_held(root)
+            os.kill(int((root / "guard-pid").read_text()), signal.SIGKILL)
+            proc.terminate()
+            _, stderr = proc.communicate(timeout=5)
+            self.assertIn("cleanup guard exited unexpectedly", stderr)
+            self.assertTrue((root / "removal").exists())
+            self.assertTrue((root / "checked-helpers").exists())
+            self.wait_for(partial(self.locks_available, root))
+
+    def test_watchdog_hard_timeout_without_guard_or_working_docker(self):
+        with self.client("hard-timeout") as (root, proc):
+            (root / "rm-fails").touch()
+            self.wait_for((root / "started").exists)
+            self.check_locks_held(root)
+            os.kill(int((root / "guard-pid").read_text()), signal.SIGKILL)
             proc.terminate()
             _, stderr = proc.communicate(timeout=5)
             self.assertIn("cleanup guard exited unexpectedly", stderr)
             self.assertIn(f"docker rm -f {CID}", stderr)
-            self.assertFalse((root / "removal").exists())
+            self.wait_for(partial(self.locks_available, root))
             self.assertTrue((root / "present").exists())
+            (log,) = root.glob("attempt-*/console.log")
+            self.assertIn("Container deadline reached", log.read_text())
+
+    def test_watchdog_kills_workload_and_releases_locks_on_stale_heartbeat(self):
+        with self.client("hold") as (root, proc):
+            self.wait_for((root / "started").exists)
+            (heartbeat,) = root.glob("attempt-*/heartbeat")
+            initial = heartbeat.stat().st_mtime_ns
+            self.wait_for(lambda: heartbeat.stat().st_mtime_ns > initial)
             self.check_locks_held(root)
+            worker = os.pidfd_open(int((root / "worker-pid").read_text()))
+            try:
+                os.kill(int((root / "guard-pid").read_text()), signal.SIGKILL)
+                proc.kill()
+                proc.wait(timeout=5)
+                stale = time.time() - 61
+                os.utime(heartbeat, (stale, stale))
+                self.wait_for(partial(self.locks_available, root))
+                self.assertEqual(select.select([worker], [], [], 5)[0], [worker])
+            finally:
+                os.close(worker)
+            self.assertFalse((root / "removal").exists())
+            (log,) = root.glob("attempt-*/console.log")
+            self.assertIn("Host heartbeat expired", log.read_text())
 
     def test_cleanup_cutoff_does_not_release_either_live_container_lock(self):
         with self.client("bounded") as (root, proc):
@@ -484,16 +526,32 @@ class LauncherTest(unittest.TestCase):
             self.assertIn("--until reached", stderr)
             self.assertFalse((root / "present").exists())
             self.assertTrue((root / "checked-helpers").exists())
+            self.wait_for(partial(self.locks_available, root))
+            # Exercise the container cutoff separately from the host alarm and guard.
+            (heartbeat,) = root.glob("attempt-*/heartbeat")
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-c",
+                    launch.WATCHDOG,
+                    str(time.time() + 0.3),
+                    "2700",
+                    str(heartbeat),
+                    "60",
+                    "exec sleep 30",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            self.assertIn("Container deadline reached", result.stderr)
 
     def test_capture_admission_with_and_without_cutoff(self):
-        watchdog = subprocess.run(
-            ["/bin/sh", "-ec", launch.WATCHDOG, "sh", "", "printf ready"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=True,
-        )
-        self.assertEqual(watchdog.stdout, "ready")
+        self.assertEqual(launch.campaign_timeout(1), 1485)
+        self.assertEqual(launch.campaign_timeout(4), 2700)
+        self.assertEqual(launch.campaign_timeout(12), 3600)
         for mode in ("complete", "too-short"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -507,7 +565,7 @@ class LauncherTest(unittest.TestCase):
                     check=False,
                 )
                 self.assertTrue((root / "started").exists(), result.stderr)
-                self.assertTrue(self.locks_available(root))
+                self.wait_for(partial(self.locks_available, root))
                 captured = {p.name for p in root.glob("captured-*")}
                 if mode == "complete":
                     self.assertEqual(result.returncode, 0, result.stderr)
@@ -531,11 +589,15 @@ class LauncherTest(unittest.TestCase):
             self.assertEqual(launch.resume_identity(pins, argv), identity)
             # Resume under the same key without substituting old paths at launch.
             self.assertEqual(
-                launch.create_argv(argv, telemetry, newer, pins, incidents, None)[-len(argv) :],
+                launch.create_argv(argv, telemetry, newer, pins, incidents, None, 4)[-len(argv) :],
                 argv,
             )
+            changed_worker = incidents / "changed_worker.py"
+            changed_worker.write_bytes(launch.WORKER.read_bytes() + b"\n# Changed worker\n")
+            with patch.object(launch, "WORKER", changed_worker):
+                self.assertNotEqual(launch.resume_identity(PINS, argv), identity)
         image, server, pack = PINS
-        self.assertEqual(
+        self.assertNotEqual(
             launch.resume_identity(("sha256:" + "e" * 64, server, pack), argv), identity
         )
         self.assertNotEqual(launch.resume_identity((image, "e" * 64, pack), argv), identity)
@@ -544,6 +606,9 @@ class LauncherTest(unittest.TestCase):
         self.assertNotEqual(launch.resume_identity(PINS, argv), identity)
         for key, value in (
             ("ENGRAM_SHA", "e" * 64),
+            ("CONCURRENCIES", (1, 8)),
+            ("SESSION", "other-session"),
+            ("CAPTURE_SECONDS", 2 * worker.CAPTURE_SECONDS),
             ("LAUNCH_TRACE_FLAGS", ("--trace=cuda", "--cuda-graph-trace=node")),
             ("START_TRACE_FLAGS", ("--sample=none", "--cpuctxsw=process-tree", "--export=sqlite")),
         ):

@@ -15,12 +15,20 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import suppress
 from itertools import pairwise
 from pathlib import Path
 
-from nsight_capture_1214 import CONCURRENCIES, PORT, SESSION, START_TRACE_FLAGS, analyze
+from nsight_capture_1214 import (
+    CAPTURE_SECONDS,
+    CONCURRENCIES,
+    PORT,
+    SESSION,
+    START_TRACE_FLAGS,
+    analyze,
+)
 
 CHECKOUT = Path("/ssdpool2nvme/local_llm/ninfer-dylan")
 PROD = "ninfer-serve-1214-prod"
@@ -46,26 +54,67 @@ INCIDENTS = Path("/home/battlefront/ai/deepseek-1214-calib/private/prod-incident
 STAMP = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}\.[0-9]{9}Z-[0-9a-f]{12}"
 CLEANUP_GRACE = 4 * 60
 CAPTURE_TIMEOUT = 270  # Includes startup of the worker, streaming, drain, and export.
+READY_TIMEOUT = 12 * 60
+HEARTBEAT_INTERVAL = 10
+HEARTBEAT_MAX_AGE = 60
 PRODUCTION_STOP_TIMEOUT = 65
 LOCK_MOUNTS = ("/locks/gpu-queue", "/locks/gpu")
 TELEMETRY_FLAGS = ("--expert-route-profile", "--speculation-log")
 LAUNCH_TRACE_FLAGS = ("--trace=cuda,nvtx", "--cuda-graph-trace=node")
 
 # Match production's queue-then-device order on the same bind-mounted inodes.
-# Keep the locks with the boot process independently of the host. The optional
-# watchdog bounds the full workload, including model hashing and startup.
+# The watchdog is PID 1 and inherits both locks, keeping them through teardown.
 ENTRYPOINT = r"""
 exec >>"$1" 2>&1
 queue=$2; gpu=$3; shift 3
-exec flock -n -F --verbose "$queue" flock -n -F --verbose "$gpu" /bin/sh -ec "$@"
+exec flock -n -F --verbose "$queue" flock -n -F --verbose "$gpu" python3 -B -c "$@"
 """
 WATCHDOG = r"""
-end=$1; shift
-[ -n "$end" ] || exec /bin/sh -ec "$@"
-left=$((end - $(date +%s%N)))
-[ "$left" -gt 0 ] || exit 124
-seconds=$(printf '%d.%09d' "$((left / 1000000000))" "$((left % 1000000000))")
-exec timeout --signal=KILL "$seconds" /bin/sh -ec "$@"
+import os
+import signal
+import subprocess
+import sys
+import time
+from contextlib import suppress
+from pathlib import Path
+
+until, budget, heartbeat, max_age, *boot = sys.argv[1:]
+deadline = time.monotonic() + (float(until) - time.time() if until else int(budget))
+heartbeat = Path(heartbeat)
+max_age = int(max_age)
+namespace_init = os.getpid() == 1
+child = None
+try:
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            sys.exit('Container deadline reached')
+        try:
+            freshness = max_age - (time.time() - heartbeat.stat().st_mtime)
+        except FileNotFoundError:
+            freshness = 0
+        if freshness <= 0:
+            sys.exit('Host heartbeat expired')
+        if child is None:
+            child = subprocess.Popen(['/bin/sh', '-ec', *boot], start_new_session=not namespace_init)
+        if (status := child.poll()) is not None:
+            sys.exit(status)
+        time.sleep(min(1, left, freshness))
+finally:
+    if child is not None:
+        if namespace_init:
+            # Nsight can detach descendants. Kill the private namespace's processes
+            # and reap the adopted descendants before releasing either lock.
+            with suppress(ProcessLookupError):
+                os.kill(-1, signal.SIGKILL)
+            with suppress(ChildProcessError):
+                while True:
+                    os.waitpid(-1, 0)
+        else:
+            # The CPU harness runs without a separate PID namespace.
+            with suppress(ProcessLookupError):
+                os.killpg(child.pid, signal.SIGKILL)
+            child.wait()
 """
 
 # Match the production read-only input checks and keep the verified executable open.
@@ -280,12 +329,19 @@ def profile_artifact(manifest_artifact, pack, override):
 
 
 def resume_identity(pins, argv):
-    _, server_sha, pack_sha = pins
     stable_argv = list(argv)
     for flag in TELEMETRY_FLAGS:
         i = stable_argv.index(flag) + 1
         stable_argv[i] = Path(stable_argv[i]).name
-    key = [pack_sha, server_sha, ENGRAM_SHA, stable_argv, LAUNCH_TRACE_FLAGS, START_TRACE_FLAGS]
+    worker = hashlib.sha256(WORKER.read_bytes()).hexdigest()
+    key = [
+        pins,
+        ENGRAM_SHA,
+        stable_argv,
+        LAUNCH_TRACE_FLAGS,
+        worker,
+        (PORT, SESSION, CONCURRENCIES, CAPTURE_SECONDS, START_TRACE_FLAGS),
+    ]
     return hashlib.sha256(json.dumps(key).encode()).hexdigest()[:20]
 
 
@@ -293,14 +349,19 @@ def mount(src, dest, *, readonly=True):
     return ["--mount", f"type=bind,src={src},dst={dest}" + (",readonly" if readonly else "")]
 
 
-def create_argv(argv, telemetry, artifact_host, pins, attempt, until):
+def campaign_timeout(pending):
+    estimate = READY_TIMEOUT + pending * CAPTURE_TIMEOUT
+    return min(60 * 60, (3 * estimate + 1) // 2)
+
+
+def create_argv(argv, telemetry, artifact_host, pins, attempt, until, pending):
     image, server_sha, pack_sha = pins
     boot = BOOT.replace("@TRACE_FLAGS@", shlex.join(LAUNCH_TRACE_FLAGS))
     return [
         "create",
         "--cidfile",
         str(attempt / "container-id"),
-        "--init",
+        "--init=false",
         "--log-driver",
         "none",
         "--pull=never",
@@ -353,8 +414,10 @@ def create_argv(argv, telemetry, artifact_host, pins, attempt, until):
         "/incident/console.log",
         *LOCK_MOUNTS,
         WATCHDOG,
-        "sh",
-        "" if until is None else str(int(until * 1_000_000_000)),
+        "" if until is None else str(until),
+        str(campaign_timeout(pending)),
+        "/incident/heartbeat",
+        str(HEARTBEAT_MAX_AGE),
         boot,
         "sh",
         pack_sha,
@@ -432,7 +495,7 @@ def resume_captures(root):
 
 
 def wait_ready(cid):
-    limit = time.monotonic() + 12 * 60
+    limit = time.monotonic() + READY_TIMEOUT
     while time.monotonic() < limit:
         if docker("container", "inspect", "--format", "{{.State.Running}}", cid) != "true":
             raise LaunchError("profiler exited during startup; see console.log")
@@ -588,10 +651,12 @@ def cleanup_guard(attempt, until, cleanup_grace):
 
 
 def guard_failure(attempt):
-    message = f"cleanup guard exited unexpectedly; see {attempt / 'guard.log'}"
-    if cid := container_id(attempt):
-        message += f"\nCleanup command: {cleanup_command(cid)}"
-    return LaunchError(message)
+    return LaunchError(f"cleanup guard exited unexpectedly; see {attempt / 'guard.log'}")
+
+
+def refresh_heartbeat(path, guard, stop):
+    while not stop.wait(HEARTBEAT_INTERVAL) and guard.poll() is None:
+        path.touch()
 
 
 def require_capture_window(until, *, reserve=0):
@@ -604,7 +669,8 @@ def run_attempt(root, argv, telemetry, artifact_host, pins, until, manifest):
     attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=root))
     print(f"Profiling logs: {attempt}", flush=True)
     (attempt / "telemetry").mkdir()
-    create = create_argv(argv, telemetry, artifact_host, pins, attempt, until)
+    pending = [c for c in CONCURRENCIES if not (root / f"c{c}").is_dir()]
+    create = create_argv(argv, telemetry, artifact_host, pins, attempt, until, len(pending))
     launch = {"create": create, "production_manifest": str(manifest)}
     (attempt / "launch.json").write_text(json.dumps(launch, indent=2) + "\n")
     # /tmp may be empty after a reboot. Create missing files without replacing the
@@ -612,6 +678,8 @@ def run_attempt(root, argv, telemetry, artifact_host, pins, until, manifest):
     for path in LOCKS:
         with path.open("a"):
             pass
+    heartbeat = attempt / "heartbeat"
+    heartbeat.touch()
     with (attempt / "guard.log").open("w") as log:
         guard = subprocess.Popen(
             [
@@ -629,6 +697,11 @@ def run_attempt(root, argv, telemetry, artifact_host, pins, until, manifest):
             text=True,
             start_new_session=True,
         )
+    stop = threading.Event()
+    refresher = threading.Thread(
+        target=refresh_heartbeat, args=(heartbeat, guard, stop), daemon=True
+    )
+    refresher.start()
     try:
         line = guard.stdout.readline()
         if not line:
@@ -638,9 +711,9 @@ def run_attempt(root, argv, telemetry, artifact_host, pins, until, manifest):
             raise LaunchError(status["startup_error"])
         cid = status["cid"]
         wait_ready(cid)
-        for c in CONCURRENCIES:
-            if (root / f"c{c}").is_dir():
-                continue
+        for c in pending:
+            if guard.poll() is not None:
+                raise guard_failure(attempt)
             stage = attempt / f"c{c}"
             stage.mkdir()
             log = stage / "capture.log"
@@ -671,13 +744,21 @@ def run_attempt(root, argv, telemetry, artifact_host, pins, until, manifest):
         signal.setitimer(signal.ITIMER_REAL, 0)
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, signal.SIG_IGN)
+        stop.set()
+        refresher.join()
         guard.stdin.close()
         result = None
         with guard.stdout:
             for line in guard.stdout:
                 result = json.loads(line)
         if guard.wait() != 0 or result is None or "cleanup_error" not in result:
-            raise guard_failure(attempt)
+            failure = guard_failure(attempt)
+            if target := container_id(attempt):
+                try:
+                    remove_and_verify(target, time.monotonic() + CLEANUP_GRACE)
+                except OPERATION_ERRORS as exc:
+                    raise LaunchError(f"{failure}\n{exc}") from exc
+            raise failure
         if result["cleanup_error"] is not None:
             raise LaunchError(result["cleanup_error"])
 
@@ -775,7 +856,7 @@ def main():
             if production:
                 production_cutover(argv, preview=True)
         if until is None:
-            print("Capture cutoff: none")
+            print(f"Container timeout: {campaign_timeout(len(pending))} seconds from startup")
         else:
             print(f"Capture cutoff: {time.strftime('%Y-%m-%d %H:%M %Z', time.localtime(until))}")
         print("Locks (in order):", *LOCKS)
@@ -785,7 +866,13 @@ def main():
                 [
                     "docker",
                     *create_argv(
-                        argv, telemetry, artifact_host, pins, root / "attempt-PLAN", until
+                        argv,
+                        telemetry,
+                        artifact_host,
+                        pins,
+                        root / "attempt-PLAN",
+                        until,
+                        len(pending),
                     ),
                 ]
             ),
