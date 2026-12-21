@@ -22,7 +22,8 @@ ROOT = Path(__file__).resolve().parents[3]
 FIXTURES = ROOT / "tests/fixtures/deepseek_v4_1_flash"
 GGUF_DIR = Path(
     os.environ.get(
-        "NINFER_DS41_GGUF_DIR", "/home/battlefront/ai/deepseek-v4.1-flash-gsq-rco-coder-gguf"
+        "NINFER_DS41_GGUF_DIR",
+        "/mnt/mediapool/jared_things/local_llm/models/deepseek-v4.1-flash-1017-gguf",
     )
 )
 HAVE_GGUF_FILES = (GGUF_DIR / "IQ2_XXS").is_dir()

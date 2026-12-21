@@ -21,7 +21,12 @@ from tools.convert.deepseek_v4_1_flash import (
 from tools.convert.deepseek_v4_1_flash.gguf import GgufModel, coder_shard_paths
 from tools.reference.deepseek_v4_1_flash import codecs, ninfer_decode
 
-GGUF_DIR = Path("/home/battlefront/ai/deepseek-v4.1-flash-gsq-rco-coder-gguf")
+GGUF_DIR = Path(
+    os.environ.get(
+        "NINFER_DS41_GGUF_DIR",
+        "/mnt/mediapool/jared_things/local_llm/models/deepseek-v4.1-flash-1017-gguf",
+    )
+)
 
 
 def _q8_0_blocks(scales, codes) -> np.ndarray:
