@@ -147,10 +147,10 @@ struct SpeculativeOptions {
     ProposalHead proposal_head = ProposalHead::Full;
     // 27B packed/chain verify width; 0 selects the k-dependent default. Flash-Next requires 0.
     std::uint32_t dflash_verify_width = 0;
-    // Startup-only: capture extra K arms and select live K from measured target-specific
-    // throughput.
+    // Enable the target's adaptive width policy at startup. The configured ceiling bounds its
+    // choices. Each row retains its own publication limits.
     bool adaptive_draft = false;
-    // Qualification only (qwen3.8-flash-next, qwen4-35b-a3b, mistral5-nano MTP): with
+    // Qualification only (qwen4-35b-a3b DFlash2, mistral5-nano MTP): with
     // adaptive_draft, every round verifies this width in [0, ceiling] instead of the picker's,
     // still clipped to each row's room, so a benchmark measures each captured width of the
     // adaptive build. Not a serving control.
@@ -348,7 +348,7 @@ struct EngineOptions {
     std::filesystem::path expert_route_profile_path;
     // Qwen4-family identities with DFlash2 and mistral5-nano with MTP only: numeric
     // speculative-round and request statistics, appended as JSONL (Flash-Next writes the online
-    // picker's schema 1, qwen4-35b-a3b and mistral5-nano the chain controller's schema 2).
+    // picker's schema 1, qwen4-35b-a3b and mistral5-nano the chain controller's schema 3).
     std::filesystem::path speculation_log_path;
     // Flash-Next only: optional startup-selected gfx1201 expert-compute helper. A full PCI
     // domain:bus:device.function; unset leaves ordinary CUDA-only execution unchanged.

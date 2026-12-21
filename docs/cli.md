@@ -127,19 +127,22 @@ Qwen3.8-27B NVFP4 DFlash2 supports chain windows from one to seven. Flash-Next s
 including root-only K0 and automatic chain width K+1. On the primary alone, adaptive drafting
 uses the FX1 table: K3 at compact C1–C2, K2 at C3–C5 and K1 at C6–C12. With the expert helper,
 the online picker runs up to K7 at compact C1–C2 and K5 at C3–C12. Flash-Next uses the full
-shared FP8 head; `--lm-head-draft` and `--dflash-verify-width` are rejected. Qwen4-35B-A3B
-uses the online picker with a K7 startup ceiling and the full shared head.
+shared FP8 head; `--lm-head-draft` and `--dflash-verify-width` are rejected. With its companion,
+Qwen4-35B-A3B defaults to adaptive DFlash2 through K7 and uses the full shared proposal head. K0
+verifies only the root. The chain controller learns the cost of each batch shape and the accepted
+prefix of each request.
 MTP execution is disabled for the Qwen targets in the Engine, CLI, and server; their stored MTP
 tensors do not enable execution or affect the cache fingerprint.
 
-mistral5-nano drafts with its own MTP head (`--spec mtp`, selected by default): one layer applied
-up to three times, each draft the greedy argmax of the shared BF16 head, verified as a one-hot
-proposal under every sampler. `--draft-tokens N` sets K in `0..3` (0 selects 3);
-`--adaptive-draft`, the default, lets the shared online picker choose K0–K3 per round from
-Program-wide hop hazards, each request's evidence and measured round times, with one probe
-round in 32. `--lm-head-draft` and the `--dflash-*` options are rejected. On the measured C1 prompt
-a K3 round costs about 2.5 plain decode steps, because its four verified tokens route to about
-four times the distinct experts and half of them sit in host memory, so the picker settles at K0.
+Mistral 5 Nano uses its MTP head when present (`--spec mtp`, selected by default): one layer
+applied up to three times. `--draft-tokens N` sets the ceiling in 0..3, where 0 selects 3. Adaptive
+MTP (`--adaptive-draft`, the default) chooses K0 through that ceiling. Draft steps use greedy
+proposals from the NVFP4 output-head copy. Verification uses the BF16 head and one-hot proposals
+under every sampler. Nano rejects `--lm-head-draft` and the DFlash options.
+
+On these two models the [chain controller](maintainer/concurrent-inference-architecture.md#adaptive-chain-width)
+selects one width per compact batch. A K0 round still verifies the root, so the speculative
+allocation stays in place.
 The companion is text-only internally, but a `--vision` Engine supplies it target hidden
 features after Vision embedding composition and uses target MRoPE positions for verification.
 `--lm-head-draft` selects the optimized proposal head and requires `--spec dflash`.
@@ -194,7 +197,7 @@ The RTX 5090 tree investigation is in
 | `--xattn-tau F` | XAttention prompt-prefill block skipping on NVFP4 KV: keep the 128-key blocks covering attention mass `F` `(0,1]` once more than 8,192 keys are visible. `1` is dense; exclusive with `--keep-frac` below `1`; decode and verify stay dense | `1` |
 | `--spec none\|dflash\|mtp` | explicit backend override; `mtp` is mistral5-nano's MTP head and other targets reject it | DFlash2 if present; MTP for mistral5-nano; otherwise off |
 | `--draft-tokens N` | DFlash2 `1..7`; MTP `0..3` (0 selects 3) | `7` with automatic DFlash2, `3` with automatic MTP; otherwise unset |
-| `--adaptive-draft` | pick the live draft arm by `E[Y]/T(arm,C,L)` (nested hop acceptance; DFlash learns engine-global hop hazards from one exploration round in 32, and tree depth hazards from every tree round; forgetting least-squares T that discounts every arm each round at its batch size; an arm without fresh timing evidence is predicted by a line in verify tokens through the fresh arms, from the nearest batch size when its own has too few, and runs only when the model's error band cannot exclude it; a cold engine runs the smallest and largest chain arm first; a switch margin of 1 ms on Qwen3.8-27B and none on the Qwen4 family, whose arms each have their own captured graphs). DFlash with `--draft-tokens N` (N=5..7) captures chains `{3..N}` plus a `k=2` chain for batches of nine or more, `--draft-tokens 4` stays `{4}`; Qwen3.8 DFlash2 adds the `W=12` tree arm for batches of up to four; MTP chooses among K0..N with Program-wide hop hazards and no switch margin | on with automatic DFlash2 or MTP; otherwise off |
+| `--adaptive-draft` | Qwen3.8-27B and Flash-Next: pick the live draft arm by `E[Y]/T(arm,C,L)` (nested hop acceptance; DFlash learns engine-global hop hazards from one exploration round in 32, and tree depth hazards from every tree round; forgetting least-squares T that discounts every arm each round at its batch size; an arm without fresh timing evidence is predicted by a line in verify tokens through the fresh arms, from the nearest batch size when its own has too few, and runs only when the model's error band cannot exclude it; a cold engine runs the smallest and largest chain arm first; a switch margin of 1 ms on Qwen3.8-27B and none on the Qwen4 family, whose arms each have their own captured graphs). DFlash with `--draft-tokens N` (N=5..7) captures chains `{3..N}` plus a `k=2` chain for batches of nine or more, `--draft-tokens 4` stays `{4}`; Qwen3.8 DFlash2 adds the `W=12` tree arm for batches of up to four. On Qwen4-35B-A3B and Mistral 5 Nano, choose one available chain width for the live batch from estimated published tokens per second; the Engine learns during generation and periodically tests other widths | on with automatic DFlash2 or MTP; otherwise off |
 | `--dflash-verify-width N` | pin the draft window's DFlash verify width (`W=k+1` chain, wider: packed tree, at most 16) for every batch size and disable the adaptive tree arm; chain-only targets require `W=k+1` | auto |
 | `--dflash-p-less-draft-temperature T` | Pins the DFlash2 draft temperature `0..2` for p-less requests: drafts are drawn from the 16-candidate path-select softmax at `T` and verified against that proposal, so output stays exactly the p-less target distribution. `0` drafts greedily. Unset, the engine calibrates it online per p-less `--temperature` and draft length: every chain round scores eight candidate temperatures against the verified target distribution and the next round uses the best ([calibration](performance.md#dflash2-p-less-proposal-calibration-2026-10-03)) | calibrated |
 | `--lm-head-draft` | optimized proposal head | on with automatic DFlash2; otherwise off |
@@ -212,7 +215,7 @@ The RTX 5090 tree investigation is in
 | `--expert-residency-x4-rate N` | adaptive only: exchanges touching the helper started per settled boundary (0 stops them) | `1` |
 | `--expert-residency-gate on\|off` | adaptive only: start 5090 <-> helper exchanges only while the helper's busy time exceeds the 5090's by 5% | `on` |
 | `--expert-route-profile PATH` | Qwen4 family only: keep a history of cumulative decode/verify routed-set snapshots in a per-start directory beside `PATH`; Qwen4-35B-A3B records them only while this is set, with one extra launch per layer per round | unset |
-| `--speculation-log PATH` | Qwen4-family identities with DFlash2 only: append numeric lane-round, batch-timing and request statistics as JSONL to a regular file (not a symlink); see [format and collection](serving.md#flash-next-traffic-telemetry) | unset |
+| `--speculation-log PATH` | Qwen4-family DFlash2 or Mistral 5 Nano MTP: append numeric lane, batch and request statistics as JSONL to a regular file (not a symlink); see [format and collection](serving.md#flash-next-traffic-telemetry) | unset |
 | `--qsa-select-budget 512\|1024\|2048` | Qwen4-family identities only: complete four-token QSA blocks each query attends to beyond its tail | `512` |
 | `--expert-prefill-activation a8\|a16` | Qwen4-family identities only: activations of the routed experts in prefill. `a8` quantizes each expert input row to E4M3 with an FP32 row scale (with the Flash-Next helper, on both cards, sending the helper half the activation bytes); `a16` keeps BF16. A8 is faster with higher measured mean KL (see the Flash-Next plan). Dense prefill, decode, and verification stay A16. Other targets reject it | `a8` |
 | `--capture-context-checkpoint` | pin the current resume frontier `E` on an exact-hit / decode-only request (the same one-slot turn-rollback head automatic occupy-append already writes). A fresh one-shot run has `E == 0`, so this is a no-op unless a retained lane already exists in the process. | off |
@@ -464,8 +467,9 @@ with `--expert-helper-pci`, and K7 for Qwen4-35B-A3B. `--spec none` disables it;
 in [0,7] (the drafter's block of eight bounds it), and `--adaptive-draft` turns that value into
 the ceiling. Each round runs one shared arm. Primary-only Flash-Next caps the FX1 table arm at
 the configured ceiling, with no exploration or online switching. With a positive ceiling, K0 is
-used only when no row can draft. Helper Flash-Next and Qwen4-35B use the online picker also
-used by Qwen3.8-27B: it maximizes the batch's expected published tokens per second, with the
+used only when no row can draft. Qwen4-35B-A3B uses the
+[chain controller](maintainer/concurrent-inference-architecture.md#adaptive-chain-width). Helper
+Flash-Next uses the online picker also used by Qwen3.8-27B: it maximizes the batch's expected published tokens per second, with the
 expected tokens from per-hop rejection hazards adjusted by each request's own
 hazard evidence, and the seconds from each arm's device round time at the current batch size and
 context length. Round-time evidence ages with every round at its batch size. An arm without
