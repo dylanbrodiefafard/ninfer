@@ -608,7 +608,7 @@ precision in the bands that matter. W0 is 4 MB below the ceiling, each IQ → MX
 about 10 MB, and the c3b drops free about 0.5 GB. That funds roughly 50 upgrades for the Monday
 swap.
 
-## Monday candidate gates and loop recovery (2026-12-20)
+## Monday candidate gates and loop recovery (2026-12-20–21)
 
 Candidates were gated from NVMe copies: 03u4n (byte-identical to 03u4m, sha `9ed34711…`) and 03n (W0, sha `bd0ddde7…`). The storage decision is in the decision log.
 
@@ -625,7 +625,26 @@ Candidates were gated from NVMe copies: 03u4n (byte-identical to 03u4m, sha `9ed
 | Loops | 0 | 0 |
 | Server recoveries | 0 | 1 (on a loop trial scored non-loop) |
 
-4a, BOS stage: passed outright, within 10% at every layer. The protected damage screen first ran to completion on this candidate; its OOM fix is commit 24f2b68c7.
+W0 (03n) 4b attempt 2 passed beat-cal1. The blind worklist had 77 items: W0 had 26
+`COMPLETE` and 1 `LEAK`; cal1 had 40 `COMPLETE` and 10 `LEAK`.
+
+**03u4n 4a.** Attempt 2 failed only the protected sink check; KL did not run. First-token
+BOS peaks were within 10% of full at every layer. The turn NLL deltas passed (maximum 0.08),
+and the outlier screen detected no damage. Of 13.47 million massive BOS-channel values,
+408,664 (3.0%) differed from full by more than 20%, in L20–39 and mostly L27–39. The median
+relative error among those deviations was 0.32, with about 10,000 sign flips. The check
+allowed zero such deviations; there was no cal1 sink baseline.
+
+Attempt 3 reran the screen and passed beat-cal1 with precision report-only. BOS peaks were
+within 5% of full; the protected sink check remained out of tolerance. The paired gain is
+`KL(full ‖ cal1) − KL(full ‖ B-with-margin)`; positive means closer to full.
+
+| Set | Gain (nats/token) | Paired family 95% CI | Rows |
+|---|---:|---|---:|
+| Work (11 families) | 0.0158 | [0.0073, 0.0254] | 19,675 |
+| Decomp | 0.0435 | [0.0316, 0.0578] | 6,508 |
+
+Absolute per-arm KL was not recorded for this attempt.
 
 **Loop recovery was hidden in the multi-context screen.**
 
@@ -636,18 +655,33 @@ Candidates were gated from NVMe copies: 03u4n (byte-identical to 03u4m, sha `9ed
   - server repeated-reasoning retries, local candidate vs local cal1 only.
 - 4b has no such filter: a byte mismatch fails the whole block, visibly.
 
-03u4n multi-context results (279/300 rows, unjudged):
+**Multi-context results.** The local cal1 arm used the cal1 profile of the same 03u4n
+superset. The judged comparison used the following scored draws:
 
-| Measure | 03u4n | Hosted full model |
-|---|---|---|
-| Server repeated-reasoning recoveries | 31 rows (11%), 165k discarded reasoning tokens | none (no server recovery) |
-| Visible loops | 33 | 18 |
+| Measure | B-with-margin | Local cal1 | Hosted full model |
+|---|---:|---:|---:|
+| Scored draws | 279 | 281 | 300 |
+| Visible loops | 33 | 25 | 18 |
+| Server repeated-reasoning retries | 31 | 26 | No telemetry |
+| Precursor events in the scored verdict | 1 (pass) | 16 (fail) | — |
+| Judged leak or cut | 3 (2.8% upper bound) | 5 (3.7% upper bound) | 0 |
+| Tool needed, passes | 80/81 | 82/84 | — |
+| Tool unneeded, passes | 2/75 | 0/75 | — |
+| Broken calls | 1 | 0 | 0 |
 
-- Both arms concentrate their loops in tool contexts 6–8.
-- Outcomes of 03u4n's 31 recoveries: 28 valid tool calls, 2 answers, 1 length.
-- Outcomes of the hosted model's 18 loops: 14 ran to the length cap with no output, 4 ended in a valid tool call.
-- So the full model loops on these contexts too. Ours mostly settles, at a latency cost.
-- The open question is 03u4n's recovery rate against cal1's on the same panel (local cal1 arm).
+Both local arms exceeded the 2.0% upper-bound limit for leak or cut. On the blind worklists,
+B's 23 rows were `COMPLETE` 20, `LEAK` 1 and `CUT_MISSING_SECTION` 2; cal1's 42 were
+`COMPLETE` 37, `LEAK` 3 and `CUT` 2. The cuts were at the length limit. B had fewer leaks
+and more visible loops than cal1, but the loop increase was not statistically significant.
+Of B's 31 repeated-reasoning retries, 28 ended in valid tool calls, two in answers and one
+at the length limit, with about 165,000 discarded reasoning tokens. Of the 18 hosted loops,
+14 ran to the length cap without output and four ended in valid tool calls.
+
+The harness excluded 42 distinct valid tool-nudge or duplicate-call recovery rows across
+the two local arms, symmetrically by affected context. CPU rescoring at `78bbb1b75` verified
+300 unique first draws per arm and left the visible loop and repeated-reasoning retry counts
+unchanged. The narrower framing check at `49a410b11` excluded those recoveries again;
+that is why the judged comparison has short local denominators.
 
 **Two targets for the next codec raises (mixed codec, 3-bit, MXFP4 experts).**
 
@@ -662,7 +696,20 @@ Candidates were gated from NVMe copies: 03u4n (byte-identical to 03u4m, sha `9ed
 
 Neither target may regress paired KL (4a), tool-call accuracy or answer completeness.
 
-**Process defect found.** The multi-context `inner.sh` teardown loop kept holding the GPU locks after its container was gone; it was killed by PID. The fix is an open item. Incident capture and the gate-tooling changes are recorded in the decision log (2026-12-20).
+## Candidate 4 selection and encoder checks (2026-12-21)
+
+The [selection draft][c4-selection] (`deepseek-1214-c4sel`, `fe2c6536a`) ranks 15,360
+records and reports three draft maps. The margin map is at B's byte budget (184 KB below
+W0): 48 tentative IQ raises, two native restores retained, two native raises replaced by
+IQ2_XS (17 MB saved), and seven drops retained. The +1 GB and +3 GB maps have 1,832 and
+3,788 raises, respectively. These are draft inventory counts and byte estimates, not quality
+results; the IQ replacements have not been compared with their native controls.
+
+[c4-selection]: https://github.com/dylanbrodiefafard/ninfer/blob/deepseek-1214-c4sel/plans/deepseek-1214-c4-selection.md
+
+The encoder check (`bf78b5f2d`) matched the legacy bytes on seven IQ planes. Single-thread IQ
+encoding took about 15–20 seconds per record; copying a native MXFP4 donor took about 0.1
+seconds per record. No independent clean-pack comparison was available.
 
 ## Open items
 
@@ -677,6 +724,4 @@ Neither target may regress paired KL (4a), tool-call accuracy or answer complete
 - Incident teacher-forced diagnostic: full vs cal1 unquantized vs cal1 quantized.
 - Per-turn producer labels at the next data intake.
 - Decomp KL reported separately for Fantasy Life (1214) and Fire Emblem (1017).
-- Multi-context: local cal1 arm, 03u4n missing-row fill, then private judging of both arms. Compare repeated-reasoning recovery rates for 03u4n vs cal1 per context.
 - Every later candidate reports both targets, turn control and looping (visible loops plus server recoveries), on the same panels.
-- Fix `multictx/inner.sh` teardown: it reports the container present after removal and holds the locks.
