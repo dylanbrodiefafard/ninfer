@@ -20,13 +20,17 @@ MORE = ("reasoning_content", "More", True)
 ORPHAN = ("reasoning_content", "\n\n", False)
 ANSWER = ("content", "Answer.", True)
 REPEAT = ("reasoning_content", "Again.\n", True)
+HELD_OPENER = ("content", "", c.DSML_BLOCK_OPENER[:6])
 VOCAB = {s.encode(): i for i, (_, s, _) in enumerate((REASON, MORE, ORPHAN, ANSWER, REPEAT))}
+VOCAB[HELD_OPENER[2]] = len(VOCAB)
 
 
 def stream(
     segments=(REASON, MORE, ANSWER),
     *,
     cause=None,
+    outcome="retried",
+    attempts=1,
     discarded=0,
     response_id="test",
     hosted=False,
@@ -54,7 +58,10 @@ def stream(
         usage["prompt_tokens_details"] = dict(
             ninfer=dict(
                 recovery=dict(
-                    outcome="retried", cause=cause, attempts=1, discarded_reasoning_tokens=discarded
+                    outcome=outcome,
+                    cause=cause,
+                    attempts=attempts,
+                    discarded_reasoning_tokens=discarded,
                 )
             )
         )
@@ -100,10 +107,40 @@ class RecoveryTest(unittest.TestCase):
         logged = c.parse_local(stream((REASON, logged_separator, ANSWER)).splitlines(), [], VOCAB)
         self.assertEqual(logged["reasoning_published"], 2)
 
+    def test_tool_nudge_and_duplicate_call_retry_boundaries(self):
+        for outcome, cause, attempts in (
+            ("nudged", "tool_loop_nudge", 1),
+            ("affirmed_repeat", "tool_loop_nudge", 1),
+            ("tool_free_answer", "tool_loop_escalation", 2),
+        ):
+            with self.subTest(outcome=outcome):
+                raw = stream(
+                    (REASON, ORPHAN, ANSWER), cause=cause, outcome=outcome, attempts=attempts
+                )
+                row = c.parse_local(raw.splitlines(), [], VOCAB)
+                self.assertEqual((row["recovery_retried"], row["recovery_cause"]), (1, cause))
+                self.assertEqual(row["reasoning_published"], 1)
+        raw = stream((REASON, HELD_OPENER, ORPHAN, MORE, ANSWER), cause="duplicate_tool_call")
+        row = c.parse_local(raw.splitlines(), [], VOCAB)
+        self.assertEqual(row["recovery_cause"], "duplicate_tool_call")
+        self.assertEqual(row["reasoning_published"], 2)
+        self.assertIsNone(row["broken_call"])
+        self.assertEqual(row["action"], "answer")
+        with self.assertRaisesRegex(c.RowError, "^content_byte_mismatch$"):
+            raw = stream((REASON, HELD_OPENER, MORE, ANSWER), cause="duplicate_tool_call")
+            c.parse_local(raw.splitlines(), [], VOCAB)
+
+    def test_multiple_separators_need_multiple_started_attempts(self):
+        segments = (REASON, ORPHAN, MORE, ORPHAN, ANSWER)
+        raw = stream(segments, cause="repeated_reasoning", attempts=2)
+        self.assertEqual(c.parse_local(raw.splitlines(), [], VOCAB)["reasoning_published"], 2)
+        with self.assertRaisesRegex(c.RowError, "^reasoning_byte_mismatch$"):
+            raw = stream(segments, cause="repeated_reasoning", attempts=1)
+            c.parse_local(raw.splitlines(), [], VOCAB)
+
     def test_invalid_orphans_fail_even_if_final_text_would_match(self):
         for segments in (
             (ORPHAN, REASON, ANSWER),
-            (REASON, ANSWER, ORPHAN),
             (REASON, ORPHAN, ORPHAN, ANSWER),
             # Prior text is not evidence of a prior token: its logprob arrives too late.
             ((*REASON[:2], False), ORPHAN, ("reasoning_content", "", b"Reason"), ANSWER),
@@ -201,14 +238,15 @@ class DrawSelectionTest(unittest.TestCase):
             ),
         )
 
-    def archive(self, stamp):
+    def archive(self, stamp, *, cause="repeated_reasoning", outcome="retried"):
         (self.directory / f"seed-7.failed-{stamp}.json").write_text(
             '{"reason": "reasoning_byte_mismatch"}'
         )
         (self.directory / f"seed-7.failed-{stamp}.sse").write_bytes(
             stream(
                 (REASON, ORPHAN, ANSWER),
-                cause="repeated_reasoning",
+                cause=cause,
+                outcome=outcome,
                 discarded=stamp,
                 response_id=f"retry-{stamp}",
             )
@@ -253,7 +291,7 @@ class DrawSelectionTest(unittest.TestCase):
         return analyze.score_arm(self.root, "cal1", self.manifest, self.manifest_sha, VOCAB)
 
     def test_archive_only_resume_does_not_fetch_and_joins_archive(self):
-        self.archive(9)
+        self.archive(9, cause="tool_loop_nudge", outcome="nudged")
         self.log(("retry-9", "eos"))
         self.assertIn('stop causes {"eos": 1}', self.resume())
         self.assertFalse((self.directory / "seed-7.sse").exists())

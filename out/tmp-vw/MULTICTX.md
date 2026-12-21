@@ -100,10 +100,10 @@ parses; the SSE file is written last and is the commit point.
   200 content tokens. This uses the same rule across local and hosted arms and excludes server
   recovery telemetry.
 - Loop recovery: compare the local candidate with local cal1 using `repeated_reasoning_retries`.
-  Each selected row with final `outcome: retried` and `cause: repeated_reasoning` counts once,
-  even if the published text does not repeat. The final usage record is not a per-attempt
-  ledger. `other_recovery_retries` counts retry rows by other reported causes (unrecognized or
-  missing causes are `unknown`); these are not loop recoveries. `discarded_reasoning_tokens` is
+  Each selected row with a started retry (`attempts > 0`) and final `cause: repeated_reasoning`
+  counts once, even if the published text does not repeat. The final usage record is not a
+  per-attempt ledger. `other_recovery_retries` counts retry rows by other reported causes
+  (unrecognized or missing causes are `unknown`); these are not loop recoveries. `discarded_reasoning_tokens` is
   reported separately. The hosted arm exposes no recovery telemetry and is excluded from this
   comparison. Neither loop measure is part of the verdict.
 - Finish mechanism: `stop`, `tool_calls`, `length_content`, `length_reasoning`, hosted
@@ -167,6 +167,18 @@ The selected capture must join its own stop-cause record; a failed join leaves t
 rather than choosing or fetching another draw. The rows and judging work list identify the selected
 file and digest, and the summary reports `reclassified` separately from historical failed attempts.
 Neither the archive nor the seal is changed. Run analysis only after the arm finishes.
+
+In the `multictx-20261219T2350Z` screen, all 82 failed measured attempts in `ctxg`
+(38 decomp, 32 cal1) and `ctxi` (6 each) were `reasoning_byte_mismatch`.
+Joining by seed and finish timestamp gives EOS on every attempt, with one retry: `tool_loop_nudge`
+for the about 30k-token prompt and `duplicate_tool_call` for the about 140k-token prompt.
+Both fit the 262,144-token context limit with the 12,288-token output cap. The reader must accept
+retry separators up to the reported attempt count, regardless of the terminal recovery outcome,
+and validate each side of a retry boundary separately if the rejected tool attempt left a held
+opener in the content logprobs. To refill, launch the same arm/profile with the original
+`--superset` and `-- --contexts ctxg,ctxi`. The worker reuses
+strictly valid archives and seals, fetching only still-missing draws (plus a warmup for any
+context that needs it).
 
 **Judging stage (after each arm, before the verdict).** The terminator hides the close token but
 not the leak: in the EOT A/B, 12 of the 26 terminator stops end a visible post-answer
