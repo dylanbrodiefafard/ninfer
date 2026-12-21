@@ -35,8 +35,8 @@ A world needs a traced campaign point with the controller run (`new`) and every 
 `CANDIDATE` is a directory holding `runtime/generation/adaptive_chain.h`. `sim.cpp` options:
 `--content coupled|fresh|position` (default coupled); `--rho`, `--elasticity` and `--own
 white|tape` shape the timing model (defaults: the calibrated fit below); `--switch` adds a
-first-round cost to a width change; `--trace DIR` writes the controller's rounds as chain logs
-that `log_checks.py` and the live-log analyses read; `--predict` prints the controller's
+first-round cost to a width change; `--trace DIR` writes the controller's rounds as one chain log
+per world and replicate, which `log_checks.py` and the live-log analyses read; `--predict` prints the controller's
 predicted yield and panel price per width against the forced runs. Loss against F is charged per
 round at F's cost for the same round index, so rounds taken in slow phases are not blamed for
 the level.
@@ -71,9 +71,13 @@ Validation on held-out live runs of the d21222842 controller (three blocks each)
 744–767 tok/s against live 746–748, within the sim's forced-rate offset at C8 (0.6–2.4%). Nano
 C12: sim 842–860 against live 842–864. 35B C1 and C4 agree within 0.4% on the mean rate. Role and
 arm shares at Nano C12 are close (confirm 24–28% sim vs 30% live, K0 77–85% vs 89%). Wide-arm
-time is not: the sim spends 17–35% at K1–K3 against 8–13% live.
+time varies widely between replicates of one world: 9–35% at K1–K3 over eight replicates at Nano
+C12, with a K1/K0 panel price ratio of 1.8–2.7. The live runs (8–13%, 2.3–2.5) fall inside that
+range.
 
 ## Findings (controller at d21222842, calibrated timing)
+
+These findings precede level-scaled prices; the last item covers that change.
 
 * Homogeneous points have little headroom. The hindsight per-64-round oracle beats the best
   fixed width by 0–3.7% on 35B, 2–3% at Nano C8 and 0.1–0.4% at Nano C12.
@@ -84,6 +88,16 @@ time is not: the sim spends 17–35% at K1–K3 against 8–13% live.
   width by 14%. The Nano C12 shortfall is wide-arm exploration: funded challenges, audits and
   acceptance probes, which the credits budget at about β, plus Use episodes and anchors after
   price replacements and invalidations.
+* That spread across replicates comes from a level-triggered sampling bias. A K0 hold's K1
+  challenge gate compares a stored K1 price with K0's current price. The gate therefore opens
+  when a slow phase raises K0's price toward a high stale K1 price. K1 is then measured in slow
+  phases, and its price stays pessimistic. A stale fast-phase price likewise looks cheap against
+  K0 in a slow phase. Each session settles into one state by chance (Nano C12 sessions: 9–35%
+  wide-arm time). Level-scaled panel prices remove this bias: each drafting price is scaled by
+  K0's price move since that price was measured, shrunk by the share K0's own noise explains.
+  With them, Nano C12 rises from .968 to .975 (.973–.974 per block at 24 replicates, +.002 to
+  +.011 under every timing shape tried). C8 moves by −.001 to +.008, and 35B points and streams by
+  at most ±.001.
 * 35B greedy C1/C2 with identical content per width: .980/.994. A live gap there comes mostly
   from each fixed width producing different text.
 * Per-row heterogeneous widths: the ideal-packing bound on a 50/50 code/prose batch is

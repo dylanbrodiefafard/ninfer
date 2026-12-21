@@ -39,7 +39,10 @@
 // both chain anchors, by linear interpolation in K + 1 between priced chains, or for K0 at
 // t_1 / sqrt(2). A suggestion never counts as a measurement and is discarded once the arm has its
 // own observation. One-round blocks (constant membership churn) leave a provisional singleton mean
-// that ranks only where no block measurement exists.
+// that ranks only where no block measurement exists. Round times share a level (under a
+// host-backed expert cache, misses move every width together), so the panel scales each drafting
+// arm's price by K0's price move since that price last changed, shrunk by the share K0's own price
+// noise explains (level_scale): comparisons with a stale price happen at one level.
 //
 // Decisions happen at block boundaries in priority order: a funded audit of the oldest arm (by
 // coverage stamp), a requested confirmation, the anchors (the geometric midpoint M, then K1, then
@@ -558,6 +561,7 @@ private:
         std::uint64_t stamp             = 0; // cell clock of the last block measurement; 0 never
         std::uint64_t provisional_stamp = 0;
         std::uint32_t audits            = 0; // completed audits
+        double paired = 0.0; // K0's price when this price last changed (0: K0 had none)
     };
 
     struct Cell {
@@ -688,10 +692,29 @@ private:
         return std::nullopt;
     }
 
+    // The factor that puts a drafting arm's measured price on K0's current level: K0's price now
+    // over K0's price when the arm's price last changed, its log shrunk toward zero by the share
+    // that the noise of a difference of two K0 price means explains (positive-part shrinkage with
+    // the cell's relative spread over K0's contributing rounds). 1 without both K0 prices. Round
+    // times share a level (host expert misses move every width together), so a price measured in a
+    // fast phase must not look cheap against K0 in a slow one, nor a price measured in a slow phase
+    // stay dear; the stored price never changes.
+    [[nodiscard]] static double level_scale(const Cell& cell, const ArmPrice& price,
+                                            std::uint32_t c) noexcept {
+        const ArmPrice& k0 = cell.arms[0];
+        if (k0.weight == 0 || price.paired <= 0.0) { return 1.0; }
+        const double move = std::log(k0.seconds / price.paired);
+        if (move == 0.0 || cell.spread_rounds < kChainPriceWeight) { return std::exp(move); }
+        const double k0_rounds = std::max(1.0, static_cast<double>(k0.rows) / c);
+        const double noise     = 2.0 * cell.spread / k0_rounds;
+        return std::exp(move * std::max(0.0, 1.0 - noise / (move * move)));
+    }
+
     [[nodiscard]] Panel price_panel(std::uint32_t k, std::span<const ChainRow<MaxK>> rows,
                                     std::uint32_t z) const {
         Panel panel;
         const Cell& cell      = cells_[k];
+        const auto c          = static_cast<std::uint32_t>(rows.size());
         const std::uint32_t m = geometric_arm(z);
         for (std::uint32_t arm = 0; arm <= z; ++arm) {
             double tokens   = 0.0;
@@ -705,7 +728,7 @@ private:
             panel.variance[arm]   = variance;
             const ArmPrice& price = cell.arms[arm];
             if (price.weight > 0) {
-                panel.seconds[arm] = price.seconds;
+                panel.seconds[arm] = price.seconds * (arm == 0 ? 1.0 : level_scale(cell, price, c));
                 panel.sources[arm] = ChainPriceSource::Measured;
             } else if (price.provisionals > 0) {
                 panel.seconds[arm] = price.provisional;
@@ -974,6 +997,7 @@ private:
         if (replace) { price.weight = 0; }
         price.weight = std::min(price.weight + 1, kChainPriceWeight);
         price.seconds += (seconds - price.seconds) / price.weight;
+        price.paired            = cell.arms[0].seconds;
         price.stamp             = std::max<std::uint64_t>(cell.clock, 1);
         price.rows              = std::min(price.rows + clean * c, c * kChainMemory);
         price.provisional       = 0.0;

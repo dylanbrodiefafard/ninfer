@@ -27,7 +27,7 @@
 //                  [--content coupled|fresh|position] [--trace DIR] [--quiet] [--predict] WORLD...
 // --rho, --elasticity and --own shape the timing model (chain_sim::TimingShape; the defaults are
 // the calibrated fit) and --switch adds a first-round switch cost. --trace writes the controller's
-// rounds of the first replicate as one chain log per world into DIR, for log_checks.py and the same
+// rounds as one chain log per world and replicate into DIR, for log_checks.py and the same
 // analyses as live logs. --predict adds the controller's mean predicted tokens per round and panel
 // price per width against the forced runs' realized values. Loss against F is charged per round
 // at F's cost for the same round index, so rounds taken in slow phases are not blamed for the
@@ -219,10 +219,10 @@ Run simulate(const Point& point, const chain_sim::Timing& timing, int forced, Co
                        << R"(,"membership":1,"timing":"clean","discarded":false,"arm":)" << arm
                        << R"(,"role":")" << kRoleNames[static_cast<std::size_t>(role)]
                        << R"(","block":)" << block << R"(,"position":)" << position
-                       << R"(,"seconds":)" << seconds << R"(,"host_reads":0,"incumbent":)"
-                       << static_cast<int>(panel.incumbent) << R"(,"events":)"
-                       << controller.trace().events << R"(,"prior_events":)" << panel.prior_events
-                       << R"(,"tokens":[)";
+                       << R"(,"seconds":)" << seconds << R"(,"published":)" << round_tokens
+                       << R"(,"host_reads":0,"incumbent":)" << static_cast<int>(panel.incumbent)
+                       << R"(,"events":)" << controller.trace().events << R"(,"prior_events":)"
+                       << panel.prior_events << R"(,"tokens":[)";
                 for (std::uint32_t k = 0; k <= w.kmax; ++k) {
                     *trace << (k ? "," : "") << panel.tokens[k];
                 }
@@ -305,9 +305,9 @@ void report(const Point& point, const Options& options) {
         log_h64 += std::log(hindsight(runs, 64) / best) / reps;
         log_h512 += std::log(hindsight(runs, 512) / best) / reps;
         std::ofstream trace;
-        if (j == 0 && !options.trace_dir.empty()) {
+        if (!options.trace_dir.empty()) {
             const std::string stem = w.name.substr(0, w.name.rfind('.'));
-            trace.open(options.trace_dir + "/" + stem + ".chain.jsonl");
+            trace.open(options.trace_dir + "/" + stem + "_r" + std::to_string(j) + ".chain.jsonl");
             if (!trace) {
                 throw std::runtime_error("cannot write a trace into " + options.trace_dir);
             }
