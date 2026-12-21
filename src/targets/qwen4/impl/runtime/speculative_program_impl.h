@@ -560,25 +560,7 @@ void Program::log_chain_round(std::span<const std::int32_t> counts,
         .seconds    = seconds,
         .device_ms  = last_round_.replay_ms,
         .host_reads = sides.tail.misses[0] + sides.tail.misses[1]};
-    if (pending_chain_) {
-        const auto& trace     = chain_.trace();
-        item.cell             = trace.cell;
-        item.role             = trace.role;
-        item.incumbent        = trace.incumbent;
-        item.block            = trace.block;
-        item.position         = trace.position;
-        item.length           = trace.length;
-        item.events           = trace.events;
-        item.head_tail        = trace.head_tail;
-        item.head_seconds     = trace.head_seconds;
-        item.tail_seconds     = trace.tail_seconds;
-        item.audit_credit     = trace.audit_credit;
-        item.challenge_credit = trace.challenge_credit;
-        static_assert(runtime::kChainLogMaxK >= kDflashMaxK);
-        std::copy(trace.tokens.begin(), trace.tokens.end(), item.tokens.begin());
-        std::copy(trace.seconds.begin(), trace.seconds.end(), item.arm_seconds.begin());
-        std::copy(trace.sources.begin(), trace.sources.end(), item.sources.begin());
-    }
+    if (pending_chain_) { runtime::chain_log_trace(item, chain_.trace()); }
     records[0] = item;
     for (std::size_t row = 0; row < counts.size(); ++row) {
         const auto& config = round_sampling_[row];

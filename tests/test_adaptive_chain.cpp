@@ -15,6 +15,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -281,8 +282,9 @@ void test_membership_interrupts() {
     loop.replace_requests();
     loop.step(world, 4, run);
     expect(loop.controller().trace().block != block, "replacement starts a new block");
-    expect((loop.controller().trace().events & rt::kChainEventBlockCut) != 0,
-           "replacement cuts the previous block");
+    expect((loop.controller().trace().prior_events & rt::kChainEventBlockCut) != 0 &&
+               (loop.controller().trace().events & rt::kChainEventBlockCut) == 0,
+           "replacement cuts the previous block, reported apart from the new block's events");
 }
 
 // Excluded rounds learn acceptance but never seed a price.
@@ -301,6 +303,141 @@ void test_excluded_rounds() {
         expect(loop.controller().trace().sources[arm] == rt::ChainPriceSource::Missing ||
                    loop.controller().trace().sources[arm] == rt::ChainPriceSource::Interpolated,
                "no price from excluded rounds");
+    }
+}
+
+// One row driven directly through the controller at a fixed cell: every draft rejected and
+// 10 (1 + K) ms rounds unless a step says otherwise.
+class Direct {
+public:
+    explicit Direct(std::uint32_t rows) : controller_(rows, 1 << 20), evidence_(rows) {
+        for (Evidence& evidence : evidence_) {
+            rt::chain_reset(evidence, rt::AdaptiveDraftLaw::Greedy);
+        }
+    }
+
+    // Chooses over the first c rows and resolves; partial marks the rows whose publication was
+    // cut inside the walk.
+    rt::ChainDecision step(std::uint32_t c, double seconds = -1.0,
+                           std::span<const bool> partial = {}) {
+        std::array<Row, 12> rows{};
+        for (std::uint32_t r = 0; r < c; ++r) {
+            rows[r] = Row{.evidence = &evidence_[r], .cap = 3};
+        }
+        const rt::ChainDecision decision =
+            controller_.choose(std::span<const Row>(rows).first(c), 3, 1000, false, 1,
+                               rt::AdaptiveTimingSample::Clean);
+        std::array<Outcome, 12> outcomes{};
+        for (std::uint32_t r = 0; r < c; ++r) {
+            const bool cut = !partial.empty() && partial[r];
+            outcomes[r]    = Outcome{.evidence  = &evidence_[r],
+                                     .extent    = decision.arm,
+                                     .depth     = 0,
+                                     .committed = true,
+                                     .complete  = !cut};
+        }
+        controller_.resolve(seconds >= 0.0 ? seconds : 0.010 * (1 + decision.arm),
+                            rt::AdaptiveTimingSample::Clean,
+                            std::span<const Outcome>(outcomes).first(c));
+        return decision;
+    }
+
+    Controller& controller() { return controller_; }
+
+    Evidence& evidence(std::uint32_t row) { return evidence_[row]; }
+
+private:
+    Controller controller_;
+    std::vector<Evidence> evidence_;
+};
+
+// A positive publication cut inside the walk ends the block without pricing the shape or earning
+// credit; the complete round before it stays a provisional singleton.
+void test_partial_publication() {
+    Direct direct(2);
+    const rt::ChainDecision first = direct.step(1, 0.010);
+    expect(first.arm == 2 && first.role == rt::ChainRole::Anchor, "the first anchor is M = K2");
+    const std::array<bool, 1> cut{true};
+    direct.step(1, 0.100, cut);
+    const auto& events = direct.controller().trace().events;
+    expect((events & rt::kChainEventBlockCut) != 0 && (events & rt::kChainEventSlowBase) == 0,
+           "a partial round cuts the block without raising the base");
+    std::array<Row, 1> rows{Row{.evidence = &direct.evidence(0), .cap = 3}};
+    static_cast<void>(
+        direct.controller().choose(rows, 3, 1000, false, 1, rt::AdaptiveTimingSample::Clean));
+    const auto& trace = direct.controller().trace();
+    expect(trace.sources[2] == rt::ChainPriceSource::Singleton,
+           "the complete round stays a provisional singleton");
+    expect_near(trace.seconds[2], 0.010, 1e-12, "the partial round never enters the price");
+    expect_near(trace.audit_credit, rt::kChainCreditShare * 0.010, 1e-12,
+                "only the complete round earns credit");
+    expect(trace.length == 2, "the next block keeps the base length");
+}
+
+// In a mixed batch the complete row is a trial, the cut row only ages and the round is unpriced.
+void test_mixed_partial_batch() {
+    Direct direct(2);
+    const std::array<bool, 2> cut{false, true};
+    direct.step(2, 0.010, cut);
+    expect(direct.evidence(0).common[0].trials > 0.0F, "the complete row teaches acceptance");
+    expect(direct.evidence(1).common[0].trials == 0.0F, "the cut row adds no trial");
+    expect(direct.controller().trace().audit_credit == 0.0 &&
+               (direct.controller().trace().events & rt::kChainEventBlockCut) != 0,
+           "a mixed round earns nothing and cuts its block");
+}
+
+// Runs until the next audit starts and returns its arm and length.
+std::pair<std::uint32_t, std::uint32_t> next_audit(Direct& direct, std::uint64_t limit) {
+    for (std::uint64_t i = 0; i < limit; ++i) {
+        std::array<Row, 1> rows{Row{.evidence = &direct.evidence(0), .cap = 3}};
+        const rt::ChainDecision decision =
+            direct.controller().choose(rows, 3, 1000, false, 1, rt::AdaptiveTimingSample::Clean);
+        const auto& trace = direct.controller().trace();
+        if (decision.role == rt::ChainRole::Audit && trace.position == 0) {
+            return {decision.arm, trace.length};
+        }
+        std::array<Outcome, 1> outcome{Outcome{.evidence  = &direct.evidence(0),
+                                               .extent    = decision.arm,
+                                               .depth     = 0,
+                                               .committed = true,
+                                               .complete  = true}};
+        direct.controller().resolve(0.010 * (1 + decision.arm), rt::AdaptiveTimingSample::Clean,
+                                    outcome);
+    }
+    return {rt::kChainNoArm, 0};
+}
+
+// Resolves the pending first round of an audit and the rest of it until its last round, which a
+// partial publication cuts when cut_last, or cuts it after the first round otherwise.
+void interrupt_audit(Direct& direct, std::uint32_t arm, std::uint32_t length, bool cut_last) {
+    std::array<Outcome, 1> outcome{Outcome{.evidence  = &direct.evidence(0),
+                                           .extent    = arm,
+                                           .depth     = 0,
+                                           .committed = true,
+                                           .complete  = true}};
+    direct.controller().resolve(0.010 * (1 + arm), rt::AdaptiveTimingSample::Clean, outcome);
+    if (!cut_last) {
+        direct.controller().interrupt();
+        return;
+    }
+    for (std::uint32_t i = 1; i + 1 < length; ++i) { direct.step(1); }
+    const std::array<bool, 1> cut{true};
+    direct.step(1, -1.0, cut);
+}
+
+// A cut audit (a singleton by interruption, or a partial last round) stays owed: the next funded
+// audit returns to the same arm at the same length instead of rotating it to the back.
+void test_owed_audit() {
+    for (const bool cut_last : {false, true}) {
+        Direct direct(1);
+        const auto [arm, length] = next_audit(direct, 20000);
+        expect(length >= 2, "an audit was funded");
+        if (length < 2) { return; }
+        interrupt_audit(direct, arm, length, cut_last);
+        const auto [again, again_length] = next_audit(direct, 20000);
+        expect(again == arm && again_length == length,
+               cut_last ? "a partial last round leaves the audit owed"
+                        : "an interrupted audit stays first in the owed order");
     }
 }
 
@@ -457,6 +594,27 @@ void test_crossover() {
 // Heavy-tailed round times (Nano C8 medians, host expert loads as isolated slow rounds): K1 leads
 // K0 by about 9% in expectation. Slow rounds must not replace prices or send the batch to K0
 // reference checks; confirmations of the arm in use cost nothing and are not limited.
+// K1 priced just above the K0 hold's probe gate: it costs 21 ms (K0 wins) until round 1000 and
+// 16 ms after (K1 wins by about 10%). The hold's funded K1 challenge refreshes the stale price, so
+// the batch returns to K1 instead of waiting for an audit.
+void test_overpriced_k1_under_k0() {
+    const std::array<double, 3> hops{0.67, 0.58, 0.50};
+    const World world{
+        .seconds =
+            [](std::uint32_t k, std::uint32_t, std::uint64_t round) {
+                return std::array{10.5, round < 1000 ? 21.0 : 16.0, 27.0, 34.0}[k] * 1e-3;
+            },
+        .accept = [&](std::uint32_t hop, std::uint32_t, std::uint64_t) { return hops[hop - 1]; },
+        .noise  = 0.08};
+    Loop loop(3, 8, 22);
+    Run run;
+    loop.run(world, 8, 4000, run);
+    const double best = 8.0 * (1.0 + 0.67) / 16e-3;
+    const double rate = window_rate(run, 1024);
+    std::cerr << "overpriced K1: final window " << rate / best << " of best fixed\n";
+    expect(rate >= 0.97 * best, "a stale K1 price under a K0 hold is measured again");
+}
+
 void test_spiky_timing() {
     const std::array<double, 4> median_ms{10.5, 16.0, 27.0, 34.0};
     const std::array<double, 3> hops{0.67, 0.58, 0.50};
@@ -573,11 +731,15 @@ int main() {
     test_room_and_compulsory();
     test_membership_interrupts();
     test_excluded_rounds();
+    test_partial_publication();
+    test_mixed_partial_batch();
+    test_owed_audit();
     test_stationary();
     test_credit_and_coverage();
     test_k0_recovery();
     test_crossover();
     test_spiky_timing();
+    test_overpriced_k1_under_k0();
     test_transfer();
     test_churn();
     test_change_detector();

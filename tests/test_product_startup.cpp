@@ -61,8 +61,9 @@ int main() {
             !admits(EngineOptions{}, "qwen3.8-27b")) {
             throw std::runtime_error("identity-owned options reached the wrong identities");
         }
-        // Speculation logging and qualification widths belong to the Qwen4 family and to Nano
-        // only while it drafts with MTP; a forced width also needs adaptive drafting.
+        // Speculation logging belongs to the Qwen4 family and to Nano only while it drafts with
+        // MTP. Qualification widths belong to the chain controller's targets (35B and Nano MTP),
+        // not Flash-Next, and need adaptive drafting.
         EngineOptions logging;
         logging.speculation_log_path     = "spec.jsonl";
         EngineOptions nano_logging       = logging;
@@ -77,8 +78,9 @@ int main() {
         if (!admits(logging, "qwen4-35b-a3b") || !admits(logging, "qwen3.8-flash-next") ||
             admits(logging, "mistral5-nano") || !admits(nano_logging, "mistral5-nano") ||
             admits(logging, "qwen3.8-27b") || !admits(forced, "qwen4-35b-a3b") ||
-            admits(forced, "mistral5-nano") || !admits(nano_forced, "mistral5-nano") ||
-            admits(forced, "qwen3.8-27b") || admits(unadaptive, "qwen4-35b-a3b")) {
+            admits(forced, "qwen3.8-flash-next") || admits(forced, "mistral5-nano") ||
+            !admits(nano_forced, "mistral5-nano") || admits(forced, "qwen3.8-27b") ||
+            admits(unadaptive, "qwen4-35b-a3b")) {
             throw std::runtime_error("speculation logging or a forced width reached the wrong "
                                      "identities");
         }

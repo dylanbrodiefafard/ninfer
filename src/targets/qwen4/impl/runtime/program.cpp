@@ -60,11 +60,19 @@ void validate_speculative_options(const SpeculativeOptions& options) {
     if (options.draft_tokens > kDflashMaxK) {
         throw std::invalid_argument("qwen4 --draft-tokens must be in [0,7]");
     }
+#if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
     if (options.forced_draft_tokens &&
         (!options.adaptive_draft || *options.forced_draft_tokens > options.draft_tokens)) {
         throw std::invalid_argument(
             "qwen4 --qualify-draft-tokens requires --adaptive-draft and K in [0, ceiling]");
     }
+#else
+    // The qualification override drives the chain controller only; the helper's capture plan
+    // can hold fewer widths than the ceiling.
+    if (options.forced_draft_tokens) {
+        throw std::invalid_argument("--qualify-draft-tokens is unsupported on qwen3.8-flash-next");
+    }
+#endif
     if (options.proposal_head != ProposalHead::Full || options.dflash_verify_width != 0) {
         throw std::invalid_argument(
             "qwen4 uses the full shared proposal head and automatic "

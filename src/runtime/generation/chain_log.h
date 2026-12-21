@@ -1,7 +1,7 @@
 #pragma once
 
 // The numeric speculation log of the adaptive chain controller's Programs (Qwen4-35B-A3B DFlash2
-// and Mistral 5 Nano MTP), schema version 2: one start record per Program, one batch record per
+// and Mistral 5 Nano MTP), schema version 3: one start record per Program, one batch record per
 // settled or discarded speculative round with its row records, and one record per finished
 // request. No text or token ids. tools/debug/adaptive_chain/analyze_chain_log.py reads it.
 
@@ -9,6 +9,7 @@
 #include "runtime/generation/adaptive_draft.h"
 #include "runtime/generation/record_log.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <string>
@@ -65,6 +66,13 @@ struct ChainLogBatch {
     double tail_seconds         = 0.0;
     double audit_credit         = 0.0;
     double challenge_credit     = 0.0;
+    std::uint16_t prior_events  = 0;
+    std::uint8_t ranked         = kChainNoArm;
+    std::uint64_t age           = 0;
+    std::uint8_t update_arm     = kChainNoArm;
+    double update_before        = 0.0;
+    double update_after         = 0.0;
+    double update_band          = 0.0;
     std::array<double, kChainLogMaxK + 1> tokens{};
     std::array<double, kChainLogMaxK + 1> arm_seconds{};
     std::array<ChainPriceSource, kChainLogMaxK + 1> sources{};
@@ -110,6 +118,34 @@ using ChainLogRecord = std::variant<ChainLogStart, ChainLogBatch, ChainLogRow, C
 
 [[nodiscard]] std::string encode_chain_log_record(const ChainLogRecord& record);
 
-using ChainLog = RecordLog<ChainLogRecord, encode_chain_log_record, 2>;
+using ChainLog = RecordLog<ChainLogRecord, encode_chain_log_record, 3>;
+
+// Copies an adaptive round's controller trace into its batch record.
+template <std::uint32_t MaxK>
+void chain_log_trace(ChainLogBatch& batch, const ChainTrace<MaxK>& trace) noexcept {
+    static_assert(kChainLogMaxK >= MaxK);
+    batch.cell             = trace.cell;
+    batch.role             = trace.role;
+    batch.incumbent        = trace.incumbent;
+    batch.block            = trace.block;
+    batch.position         = trace.position;
+    batch.length           = trace.length;
+    batch.events           = trace.events;
+    batch.prior_events     = trace.prior_events;
+    batch.head_tail        = trace.head_tail;
+    batch.head_seconds     = trace.head_seconds;
+    batch.tail_seconds     = trace.tail_seconds;
+    batch.audit_credit     = trace.audit_credit;
+    batch.challenge_credit = trace.challenge_credit;
+    batch.ranked           = trace.ranked;
+    batch.age              = trace.age;
+    batch.update_arm       = trace.update_arm;
+    batch.update_before    = trace.update_before;
+    batch.update_after     = trace.update_after;
+    batch.update_band      = trace.update_band;
+    std::ranges::copy(trace.tokens, batch.tokens.begin());
+    std::ranges::copy(trace.seconds, batch.arm_seconds.begin());
+    std::ranges::copy(trace.sources, batch.sources.begin());
+}
 
 } // namespace ninfer::runtime

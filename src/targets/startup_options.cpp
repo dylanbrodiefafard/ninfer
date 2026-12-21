@@ -107,22 +107,21 @@ void validate_identity_options(const EngineOptions& options, std::string_view mo
         reject(options.expert_prefill_activation.has_value(), "--expert-prefill-activation");
         reject(!options.expert_route_profile_path.empty(), "--expert-route-profile");
     }
-    // The numeric speculation log and the qualification width override serve the adaptive
-    // drafters of the Qwen4 family and Mistral 5 Nano's MTP head.
+    // The numeric speculation log serves the adaptive drafters of the Qwen4 family and Mistral 5
+    // Nano's MTP head. The qualification width override serves only the chain controller's
+    // targets: Flash-Next's helper captures fewer widths than its ceiling at C >= 3, so a forced
+    // width there could name a shape with no graph.
     const bool mtp =
         model_id == "mistral5-nano" && options.speculative.backend == SpeculativeBackend::Mtp;
-    if (!qwen4_family(model_id) && !mtp) {
-        if (!options.speculation_log_path.empty()) {
-            throw std::invalid_argument("--speculation-log applies only to qwen3.8-flash-next, "
-                                        "qwen4-35b-a3b and mistral5-nano with --spec mtp, not '" +
-                                        std::string(model_id) + "'");
-        }
-        if (options.speculative.forced_draft_tokens) {
-            throw std::invalid_argument("--qualify-draft-tokens applies only to "
-                                        "qwen3.8-flash-next, qwen4-35b-a3b and mistral5-nano "
-                                        "with --spec mtp, not '" +
-                                        std::string(model_id) + "'");
-        }
+    if (!qwen4_family(model_id) && !mtp && !options.speculation_log_path.empty()) {
+        throw std::invalid_argument("--speculation-log applies only to qwen3.8-flash-next, "
+                                    "qwen4-35b-a3b and mistral5-nano with --spec mtp, not '" +
+                                    std::string(model_id) + "'");
+    }
+    if (options.speculative.forced_draft_tokens && model_id != "qwen4-35b-a3b" && !mtp) {
+        throw std::invalid_argument("--qualify-draft-tokens applies only to qwen4-35b-a3b and "
+                                    "mistral5-nano with --spec mtp, not '" +
+                                    std::string(model_id) + "'");
     }
     if (options.speculative.forced_draft_tokens && !options.speculative.adaptive_draft) {
         throw std::invalid_argument("--qualify-draft-tokens requires --adaptive-draft");

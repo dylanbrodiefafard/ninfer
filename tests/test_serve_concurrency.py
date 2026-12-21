@@ -106,3 +106,30 @@ def test_qwen4_35b_uses_its_table_and_full_head(tmp_path: Path) -> None:
     assert command[command.index("--ngram-table") + 1] == str(tmp_path / "table.bin")
     assert "--lm-head-draft" not in command
     assert bench.proposal_head(point, args) == "full"
+
+
+def test_chain_log_report_rejects_a_log_without_batches(tmp_path: Path) -> None:
+    points, _args = nano_args(
+        tmp_path, "--mode", "mtp3", "--adaptive-draft", "--qualify-draft-tokens", "2"
+    )
+    (point,) = points
+    log = tmp_path / "chain.jsonl"
+    log.write_text(
+        '{"type": "session", "version": 3}\n{"type": "start", "selection": "forced"}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(CampaignError, match="no batches"):
+        bench.chain_log_report(log, point, {"requests": 0, "completion_tokens": 0})
+
+
+def test_corpus_seed_blocks_are_separate_streams(tmp_path: Path) -> None:
+    points, args = nano_args(tmp_path, "--suite", "corpus-makespan")
+    point = next(point for point in points if point.suite == "corpus-makespan")
+    fixtures = corpus.load_fixtures()
+    published = bench.build_jobs(point, fixtures, args)
+    assert {job.seed for job in published} == set(corpus.SEEDS)
+    args.seed_block = 1
+    other = bench.build_jobs(point, fixtures, args)
+    assert not {job.seed for job in other} & set(corpus.SEEDS)
+    assert [job.case_index for job in other] != [job.case_index for job in published]
+    assert sorted(job.case_index for job in other) == sorted(job.case_index for job in published)

@@ -726,25 +726,7 @@ void Program::log_round(std::span<const std::int32_t> counts,
         .exchange   = pending_exchange_,
         .discarded  = std::ranges::none_of(counts, [](std::int32_t count) { return count > 0; }),
         .seconds    = seconds};
-    if (pending_chain_) {
-        const auto& trace     = chain_.trace();
-        item.cell             = trace.cell;
-        item.role             = trace.role;
-        item.incumbent        = trace.incumbent;
-        item.block            = trace.block;
-        item.position         = trace.position;
-        item.length           = trace.length;
-        item.events           = trace.events;
-        item.head_tail        = trace.head_tail;
-        item.head_seconds     = trace.head_seconds;
-        item.tail_seconds     = trace.tail_seconds;
-        item.audit_credit     = trace.audit_credit;
-        item.challenge_credit = trace.challenge_credit;
-        static_assert(runtime::kChainLogMaxK >= static_cast<std::uint32_t>(kMaxDrafts));
-        std::ranges::copy(trace.tokens, item.tokens.begin());
-        std::ranges::copy(trace.seconds, item.arm_seconds.begin());
-        std::ranges::copy(trace.sources, item.sources.begin());
-    }
+    if (pending_chain_) { runtime::chain_log_trace(item, chain_.trace()); }
     records[0]         = item;
     const bool learned = selection != runtime::ChainLogSelection::Fixed;
     for (std::size_t row = 0; row < counts.size(); ++row) {

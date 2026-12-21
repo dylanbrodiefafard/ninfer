@@ -1,5 +1,5 @@
 // The adaptive chain controller's numeric speculation log (runtime/generation/chain_log.h): the
-// schema-2 session header, each record type's JSON fields, decision fields only on adaptive
+// schema-3 session header, each record type's JSON fields, decision fields only on adaptive
 // batches, opaque 64-bit ids kept exact, and the drop count written at shutdown.
 
 #include "runtime/generation/chain_log.h"
@@ -50,10 +50,17 @@ void check_records(const std::filesystem::path& path) {
                                .exchange   = true,
                                .seconds    = 0.025,
                                .device_ms  = 20.0};
-    adaptive.tokens      = {1.0, 1.5, 1.75, 1.875};
-    adaptive.arm_seconds = {0.01, 0.02, 0.03, 0.04};
-    adaptive.sources     = {rt::ChainPriceSource::Missing, rt::ChainPriceSource::Measured,
-                            rt::ChainPriceSource::Interpolated, rt::ChainPriceSource::Transferred};
+    adaptive.prior_events  = rt::kChainEventBlockCut;
+    adaptive.ranked        = 1;
+    adaptive.age           = 40;
+    adaptive.update_arm    = 1;
+    adaptive.update_before = 0.02;
+    adaptive.update_after  = 0.025;
+    adaptive.update_band   = 0.25;
+    adaptive.tokens        = {1.0, 1.5, 1.75, 1.875};
+    adaptive.arm_seconds   = {0.01, 0.02, 0.03, 0.04};
+    adaptive.sources = {rt::ChainPriceSource::Missing, rt::ChainPriceSource::Measured,
+                        rt::ChainPriceSource::Interpolated, rt::ChainPriceSource::Transferred};
     const rt::ChainLogBatch forced{.batch     = 8,
                                    .c         = 1,
                                    .arm       = 0,
@@ -97,7 +104,7 @@ void check_records(const std::filesystem::path& path) {
     }
     const auto rows = read_lines(path);
     check(rows.size() >= 7, "missing records");
-    check(rows[0] == json{{"type", "session"}, {"version", 2}}, "bad session header");
+    check(rows[0] == json{{"type", "session"}, {"version", 3}}, "bad session header");
     check(rows[1]["type"] == "start" && rows[1]["backend"] == "mtp" && rows[1]["ceiling"] == 3 &&
               rows[1]["lanes"] == 12 && rows[1]["context_tokens"] == 16384,
           "bad start record");
@@ -105,7 +112,9 @@ void check_records(const std::filesystem::path& path) {
     check(a["type"] == "batch" && a["selection"] == "adaptive" && a["role"] == "anchor" &&
               a["incumbent"].is_null() && a["cell"] == 11 && a["legal_max"] == 3 && a["arm"] == 2 &&
               a["exchange"] == true && a["timing"] == "clean" && a["tokens"].size() == 4 &&
-              a["sources"][2] == "interpolated" && a["arm_seconds"][3] == 0.04,
+              a["sources"][2] == "interpolated" && a["arm_seconds"][3] == 0.04 &&
+              a["prior_events"] == rt::kChainEventBlockCut && a["ranked"] == 1 && a["age"] == 40 &&
+              a["update_arm"] == 1 && a["update_after"] == 0.025 && a["update_band"] == 0.25,
           "bad adaptive batch record");
     const json& r = rows[3];
     check(r["type"] == "row" && r["id"].get<std::uint64_t>() == kOpaque && r["law"] == "p-less" &&
@@ -114,7 +123,7 @@ void check_records(const std::filesystem::path& path) {
           "bad row record");
     const json& f = rows[4];
     check(f["selection"] == "forced" && f["discarded"] == true && f["timing"] == "kv_overlap" &&
-              !f.contains("role") && !f.contains("tokens"),
+              !f.contains("role") && !f.contains("tokens") && !f.contains("ranked"),
           "a forced batch carried decision fields");
     check(rows[5]["type"] == "request" && rows[5]["outcome"] == "cancelled" &&
               rows[5]["law"] == "sampled" && rows[5]["id"].get<std::uint64_t>() == kOpaque,

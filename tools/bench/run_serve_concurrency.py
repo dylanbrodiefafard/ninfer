@@ -30,7 +30,11 @@ if str(REPO_ROOT) not in sys.path:
 from tools.bench import run_serve_corpus as corpus  # noqa: E402
 from tools.debug.adaptive_chain import analyze_chain_log  # noqa: E402
 
-SUITES = ("decode-saturation", "corpus-makespan")
+SUITES = ("decode-saturation", "decode-wave", "corpus-makespan")
+# One request per slot from simultaneous release. decode-saturation requires every request to
+# reach its output limit and scores the full-batch steady interval; decode-wave lets requests stop
+# early (independent prompt pairs under greedy) and also scores the whole wave.
+WAVE_SUITES = ("decode-saturation", "decode-wave")
 DEFAULT_STATS_INTERVAL_MS = 1000
 PENDING_TIMEOUT_MS = 24 * 60 * 60 * 1000
 SATURATION_FIXTURE = "long_decode_aime26_15"
@@ -65,7 +69,7 @@ class TargetProfile:
     optimized_proposal_head: bool = False
     # Whether it requires --ngram-table (the Qwen4 family's 8-bit n-gram table).
     ngram_table: bool = False
-    # Whether its drafting writes the adaptive chain controller's numeric log (schema 2).
+    # Whether its drafting writes the adaptive chain controller's numeric log (schema 3).
     chain_log: bool = False
     # Whether it runs under CUDA Graphs (mistral5-nano runs without them).
     cuda_graph: bool = True
@@ -302,7 +306,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=int,
         default=0,
         metavar="N",
-        help="decode-saturation seed block: 0 is the published seed set, each other N an "
+        help="seed block of decode-saturation, decode-wave and corpus-makespan: 0 is the published "
+        "seed set (and corpus order), each other N an "
         "independent reproducible set (default: 0)",
     )
     parser.add_argument(
@@ -502,7 +507,7 @@ def saturation_seed(slot: int, block: int) -> int:
 def build_jobs(
     point: Point, fixtures: dict[str, corpus.Fixture], args: argparse.Namespace
 ) -> list[Job]:
-    if point.suite == "decode-saturation":
+    if point.suite in WAVE_SUITES:
         slot_fixtures = saturation_job_fixtures(fixtures, args, point.concurrency)
         return [
             Job(
@@ -515,13 +520,20 @@ def build_jobs(
             for index in range(point.concurrency)
         ]
 
+    # Block 0 is the published stream; each later seed block is a separate stream of the same
+    # fixtures with its own request seeds and order.
+    block = getattr(args, "seed_block", 0)
     names = corpus.block_fixture_names(point.speculative_backend)
     cases = [
-        (fixture_index * len(corpus.SEEDS) + seed_index, name, seed)
+        (
+            fixture_index * len(corpus.SEEDS) + seed_index,
+            name,
+            (seed + block * 0x9E3779B97F4A7C15) % (1 << 64),
+        )
         for fixture_index, name in enumerate(names)
         for seed_index, seed in enumerate(corpus.SEEDS)
     ]
-    random.Random(CORPUS_ORDER_SEED).shuffle(cases)
+    random.Random(corpus_order_seed(block)).shuffle(cases)
     return [
         Job(
             index=index,
@@ -534,11 +546,16 @@ def build_jobs(
     ]
 
 
-def workload_order(point: Point) -> dict[str, Any]:
+def corpus_order_seed(block: int) -> int:
+    """The corpus shuffle seed of a seed block; block 0 is the published order."""
+    return CORPUS_ORDER_SEED + block
+
+
+def workload_order(point: Point, block: int = 0) -> dict[str, Any]:
     if point.suite == "corpus-makespan":
         return {
             "kind": "fixed_shuffle",
-            "seed": CORPUS_ORDER_SEED,
+            "seed": corpus_order_seed(block),
             "dispatch": "ordered_http_send",
         }
     return {
@@ -547,8 +564,8 @@ def workload_order(point: Point) -> dict[str, Any]:
     }
 
 
-def workload_order_label(point: Point) -> str:
-    order = workload_order(point)
+def workload_order_label(point: Point, block: int = 0) -> str:
+    order = workload_order(point, block)
     if "seed" in order:
         return f"{order['kind']} seed={order['seed']}"
     return str(order["kind"])
@@ -572,21 +589,28 @@ def chain_log_path(point: Point, server_log: Path, args: argparse.Namespace) -> 
     return server_log.with_suffix(".chain.jsonl")
 
 
-def chain_log_report(path: Path, point: Point) -> dict[str, Any]:
+def chain_log_report(path: Path, point: Point, totals: dict[str, Any]) -> dict[str, Any]:
     """Summarizes one point's chain log and rejects an incomplete log or a mismatched control.
 
-    A forced control must verify its width on every batch in which some row has room to draft
-    (a batch with none is compulsory K0), and an adaptive point must choose: either running as
-    the other would make the comparison meaningless.
+    The log must pass the analyzer's integrity checks (every batch with exactly its c rows,
+    unbroken numbering, a terminal drops record, published tokens reconciled with the request
+    records) and its last requests, the measured ones after the server's warm-up, must account for
+    the point's completion tokens. A forced control must verify its width on every batch in which
+    some row has room to draft (a batch with none is compulsory K0) and on at least one; an
+    adaptive point must choose on at least one clean batch: either running as the other would
+    make the comparison meaningless.
     """
     sessions = analyze_chain_log.analyze([path])
     if len(sessions) != 1:
         raise corpus.CampaignError(f"{path}: expected one logged session, found {len(sessions)}")
     (session,) = sessions
-    if session.drops or session.gaps or session.unjoined_rows or session.roomless_drafting:
+    if errors := session.integrity_errors():
+        raise corpus.CampaignError(f"{path}: incomplete chain log ({'; '.join(errors)})")
+    measured = session.request_outputs[-int(totals["requests"]) :]
+    if len(measured) != totals["requests"] or sum(measured) != totals["completion_tokens"]:
         raise corpus.CampaignError(
-            f"{path}: incomplete chain log (drops={session.drops} gaps={session.gaps} "
-            f"unjoined_rows={session.unjoined_rows} roomless_drafting={session.roomless_drafting})"
+            f"{path}: logged requests do not reconcile with the point's "
+            f"{totals['requests']} requests and {totals['completion_tokens']} completion tokens"
         )
     rounds_by_arm: collections.Counter[int] = collections.Counter()
     off_width = 0
@@ -612,6 +636,17 @@ def chain_log_report(path: Path, point: Point) -> dict[str, Any]:
             f"{path}: forced K{point.forced_draft_tokens} control verified K0 in {off_width} "
             f"batches but only {session.roomless} had no room"
         )
+    if point.forced_draft_tokens is not None and not rounds_by_arm[point.forced_draft_tokens]:
+        raise corpus.CampaignError(
+            f"{path}: forced K{point.forced_draft_tokens} control never verified its width"
+        )
+    chosen = sum(
+        cell.rounds
+        for role, cell in session.roles.items()
+        if role not in ("excluded", "compulsory")
+    )
+    if point.forced_draft_tokens is None and point.adaptive_draft and not chosen:
+        raise corpus.CampaignError(f"{path}: adaptive point made no clean choice")
     adaptive_rounds = sum(cell.rounds for cell in session.roles.values())
     adaptive_seconds = sum(cell.seconds for cell in session.roles.values())
     explore = [
@@ -1279,13 +1314,14 @@ def analyze_point(
     if makespan <= 0.0:
         raise corpus.CampaignError("campaign makespan is not positive")
     metrics: dict[str, Any]
-    if point.suite == "decode-saturation":
-        if any(
+    if point.suite in WAVE_SUITES:
+        if point.suite == "decode-saturation" and any(
             event.get("result", {}).get("finish_reason") != "output_limit" for event in request_done
         ):
             raise corpus.CampaignError("decode-saturation request stopped before its output limit")
         metrics = {
             "wave_makespan_seconds": makespan,
+            "wave_decode_tokens_per_second": int(done_totals["decode_tokens"]) / makespan,
             "steady": steady_or_request_done_metrics(
                 throughput, request_done, point.concurrency, makespan
             ),
@@ -1347,7 +1383,8 @@ def run_point(
     command = server_command(serve, point, server_log, args)
     print(
         f"start {point.target}/{point.speculative_mode}/{point.suite} "
-        f"C={point.concurrency} requests={len(jobs)} order={workload_order_label(point)}",
+        f"C={point.concurrency} requests={len(jobs)} "
+        f"order={workload_order_label(point, getattr(args, 'seed_block', 0))}",
         flush=True,
     )
 
@@ -1374,15 +1411,20 @@ def run_point(
         campaign_end,
     )
     report["seed_block"] = getattr(args, "seed_block", 0)
+    report["workload_order"] = workload_order(point, report["seed_block"])
     log_path = chain_log_path(point, server_log, args)
     if log_path is not None:
-        report["speculation_log"] = chain_log_report(log_path, point)
+        report["speculation_log"] = chain_log_report(
+            log_path,
+            point,
+            {"requests": len(results), "completion_tokens": report["totals"]["completion_tokens"]},
+        )
     point_path = output_dir / "points" / f"{point.key}.json"
     point_path.write_text(
         json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
         encoding="utf-8",
     )
-    if point.suite == "decode-saturation":
+    if point.suite in WAVE_SUITES:
         steady = report["metrics"]["steady"]
         batch = steady.get("average_decode_batch")
         batch_text = "n/a" if batch is None else f"{batch:.2f}"
@@ -1432,7 +1474,7 @@ def add_speedups(reports: Sequence[dict[str, Any]]) -> None:
         baseline = baselines.get(key)
         if baseline is None:
             continue
-        if report["suite"] == "decode-saturation":
+        if report["suite"] in WAVE_SUITES:
             current = decode_saturation_tok_s(report)
             reference = decode_saturation_tok_s(baseline)
             report["speedup_vs_c1"] = current / reference
@@ -1487,7 +1529,7 @@ def summary_row(report: dict[str, Any]) -> dict[str, Any]:
         "workload_decode_tokens_per_second": None,
         "speedup_vs_c1": report.get("speedup_vs_c1"),
     }
-    if report["suite"] == "decode-saturation":
+    if report["suite"] in WAVE_SUITES:
         row["average_decode_batch"] = report["metrics"]["steady"]["average_decode_batch"]
         if row["average_decode_batch"] is None:
             row["average_decode_batch"] = report["decode_batch"]["average_size"]
@@ -1557,7 +1599,7 @@ def write_summaries(reports: Sequence[dict[str, Any]], output_dir: Path) -> None
     for (target, weights_id, mode, suite), group in groups.items():
         group.sort(key=lambda row: int(row["concurrency"]))
         title = f"## {target} / {weights_id} / {mode} / {suite}"
-        if suite == "decode-saturation":
+        if suite in WAVE_SUITES:
             table = markdown_table(
                 ("C", "Requests", "Steady s", "Avg batch", "Decode tok/s", "Speedup"),
                 [
@@ -1635,7 +1677,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         for point in points:
             log_path = output_dir / "server" / f"{point.key}.jsonl"
             jobs = build_jobs(point, fixtures, args)
-            print(f"# {point.key}: {len(jobs)} request(s), order={workload_order_label(point)}")
+            print(
+                f"# {point.key}: {len(jobs)} request(s), "
+                f"order={workload_order_label(point, getattr(args, 'seed_block', 0))}"
+            )
             print(shlex.join(server_command(serve, point, log_path, args)))
         return 0
 
