@@ -332,9 +332,10 @@ conflict checks still apply.
 
 The object is validated even when effort takes precedence. Non-object `thinking` (including
 `null`), a missing or non-string `type`, or any type other than `enabled` or `disabled` returns
-HTTP 400 `invalid_thinking`. Only `type` is accepted; any extra key returns HTTP 400
-`unknown_parameter`. This extension does not apply to Anthropic Messages or Responses token
-counting.
+HTTP 400 `invalid_thinking`. Extra keys are accepted and ignored. In particular,
+`thinking.budget_tokens` does not set a reasoning cap: use `thinking_token_budget` in Chat
+Completions or `ninfer.thinking_token_budget` in Responses. This extension does not apply to
+Anthropic Messages or Responses token counting.
 
 `preserve_thinking` controls whether reasoning from closed assistant turns remains in later
 prompts. It defaults to the server setting, which is off unless `--preserve-thinking` is used. If
@@ -1049,7 +1050,7 @@ curl http://127.0.0.1:8080/v1/messages/count_tokens \
 
 ### Per-request reasoning limit
 
-A positive uint32 cap is accepted through Chat Completions `thinking_token_budget`, Responses `ninfer.thinking_token_budget`, or Anthropic Messages `thinking.budget_tokens`. `ninfer-serve --default-thinking-token-budget N|off` sets the cap inherited when that exact request field is omitted; the built-in default is `off` (unlimited). Explicit null disables the server cap, and an explicit positive integer overrides it. Null `ninfer` or `thinking` wrappers do not opt out. Zero, fractional, negative and overflowing values are rejected; `4294967295` is supported.
+A positive uint32 cap is accepted through Chat Completions `thinking_token_budget`, Responses `ninfer.thinking_token_budget`, or Anthropic Messages `thinking.budget_tokens`. On the OpenAI routes, `thinking.budget_tokens` is ignored. `ninfer-serve --default-thinking-token-budget N|off` sets the cap inherited when that exact request field is omitted; the built-in default is `off` (unlimited). Explicit null disables the server cap, and an explicit positive integer overrides it. Null `ninfer` or `thinking` wrappers do not opt out. Zero, fractional, negative and overflowing values are rejected; `4294967295` is supported.
 
 The cap resolves after final thinking and reasoning effort. An inherited cap is inactive when thinking is disabled, while an explicit positive cap with disabled thinking is a 400 error. A positive supported effort can enable thinking and inherit the cap even when the server defaults thinking off. Anthropic adaptive thinking without a budget inherits the server cap. Reasoning effort itself is unchanged. The resolved effective cap is passed to the Engine and request log; server-start logs record the configured default. The deployment Compose command sets this default to `16384`. No public strategy selector is provided.
 

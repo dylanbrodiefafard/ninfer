@@ -917,13 +917,8 @@ void apply_openai_thinking(const Json& body, GenerationRequest& out) {
         bad_request("thinking.type must be 'enabled' or 'disabled'", "thinking.type",
                     "invalid_thinking");
     }
-    for (auto it = thinking.begin(); it != thinking.end(); ++it) {
-        if (it.key() != "type") {
-            const std::string param = "thinking." + it.key();
-            bad_request("unknown parameter: " + param, param, "unknown_parameter");
-        }
-    }
 
+    // SDK passthroughs can include other keys; only type controls OpenAI thinking.
     // Explicit effort supersedes the DeepSeek toggle, not the native enable_thinking option.
     if (out.reasoning_effort) { return; }
     const bool enabled = type == "enabled";

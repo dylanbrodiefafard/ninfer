@@ -594,9 +594,13 @@ int test_deepseek_thinking() {
                           reject({{"type", 1}}, "invalid_thinking", "thinking.type") &&
                           reject({{"type", "adaptive"}}, "invalid_thinking", "thinking.type"),
                       "Chat did not reject invalid thinking.type despite explicit effort");
-    failures += check(reject({{"type", "enabled"}, {"budget_tokens", nullptr}}, "unknown_parameter",
-                             "thinking.budget_tokens"),
-                      "Chat did not reject extra DeepSeek thinking fields");
+    body["thinking"] = {{"type", "enabled"}, {"budget_tokens", 1024}, {"display", "omitted"}};
+    server.default_thinking_token_budget = 4096;
+    const auto passthrough               = resolve(body);
+    failures += check(passthrough.enable_thinking &&
+                          passthrough.reasoning_effort == ninfer::ReasoningEffort::Low &&
+                          passthrough.thinking_token_budget == 4096,
+                      "Chat extra thinking keys changed effort or the inherited cap");
     return failures;
 }
 

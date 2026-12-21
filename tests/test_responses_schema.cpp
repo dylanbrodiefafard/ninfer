@@ -256,6 +256,15 @@ int test_deepseek_thinking() {
     failures += check(enabled.enable_thinking && !enabled.reasoning_effort,
                       "DeepSeek enabled did not turn on Responses thinking at the default effort");
 
+    body["thinking"]["budget_tokens"] = 1024;
+    const auto passthrough            = resolve();
+    failures += check(passthrough.enable_thinking && !passthrough.thinking_token_budget,
+                      "Responses extra thinking keys changed the toggle or set a cap");
+    body["ninfer"] = {{"thinking_token_budget", 4096}};
+    failures += check(resolve().thinking_token_budget == 4096,
+                      "Responses nested thinking budget overrode ninfer.thinking_token_budget");
+    body.erase("ninfer");
+
     body["thinking"]["type"] = "adaptive";
     failures += check(api_code([&] { (void)resolve(); }) == "invalid_thinking",
                       "Responses did not reject unknown DeepSeek thinking.type");
