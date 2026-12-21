@@ -203,6 +203,18 @@ token but no reasoning token. It is not matched as a caller stop string; a stop 
 in preceding text keeps its usual behavior. A reasoning-budget close still only transitions to
 the answer phase.
 
+The private DeepSeek close experiment is disabled by default. On an isolated server started with
+`NINFER_EXPERIMENT_DEEPSEEK_NOTHINK_CLOSE=request`, Chat Completions accepts the per-request
+`ninfer.deepseek_close_experiment` value `stop`, `mask`, or `continue`. Only parsed requests with
+thinking off use the selected policy. Thinking-on requests keep the production stop even when
+recovery reopens an attempt without reasoning. `mask` excludes the content close; `continue`
+hides and forwards the first eligible close in an attempt and ends on the second. Explicit Engine
+stop IDs and ordinary output limits still apply; HTTP stop strings do not name reserved token IDs.
+For experiment requests, terminal request logs record each committed hidden close and its
+attempt-local visible UTF-8 byte count, without logging any text. Streaming requests also log the
+events as they are delivered to the server, so an interrupted draw may have a partial trace.
+The mask does not measure what an unmasked sampler would have drawn.
+
 Declared tools always constrain the answer to free text followed by at most one DSML block
 (`\n\n<｜DSML｜ calls>`, one or more `invoke` elements,
 `</｜DSML｜ calls>`) and then the end of the turn; each invoke names a declared tool, its

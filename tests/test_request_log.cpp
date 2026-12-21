@@ -548,6 +548,24 @@ int main() {
                       record.at("result").at("stop_cause") == cause,
                   "request_done must distinguish token stops without changing finish reason");
     }
+    failures += check(!done.contains("deepseek_close"), "ordinary requests omit close telemetry");
+    {
+        GenerationOutcome continued;
+        continued.deepseek_close_trace = ninfer::DeepSeekCloseTrace{
+            ninfer::DeepSeekClosePolicy::Continue,
+            {{.action = ninfer::DeepSeekCloseAction::Continue, .visible_text_bytes = 0},
+             {.action = ninfer::DeepSeekCloseAction::ContinueBound, .visible_text_bytes = 12}}};
+        const Json record =
+            Json::parse(format_request_done_json("serve-test", 3000, context, continued));
+        const Json expected = {
+            {"requested_policy", "continue"},
+            {"events",
+             Json::array(
+                 {{{"action", "hidden_continue"}, {"attempt", 0}, {"visible_text_bytes", 0}},
+                  {{"action", "hidden_bound"}, {"attempt", 0}, {"visible_text_bytes", 12}}})}};
+        failures += check(record.at("deepseek_close") == expected,
+                          "close telemetry identifies each committed event without output text");
+    }
     failures += check(done.at("result").at("prompt_tokens") == 401, "prompt tokens missing");
     failures += check(done.at("result").at("computed_prefill_tokens") == 300,
                       "computed prefill tokens missing");

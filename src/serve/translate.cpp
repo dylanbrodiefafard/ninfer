@@ -265,10 +265,11 @@ ninfer::RequestOptions to_request_options(const GenerationRequest& request,
     options.execution.allow_prefix_reuse         = server.allow_prefix_reuse;
     options.execution.cache_write                = request.cache_write;
     options.execution.capture_context_checkpoint = request.capture_context_checkpoint;
-    options.execution.sampling             = resolve_sampling_overrides(request.sampling, server);
-    options.output.thinking_token_budget   = semantics.thinking_token_budget;
-    options.output.raw                     = false;
-    options.output.preserve_special_tokens = request.uses_tools() || request.has_tool_history();
+    options.execution.sampling               = resolve_sampling_overrides(request.sampling, server);
+    options.output.thinking_token_budget     = semantics.thinking_token_budget;
+    options.output.deepseek_close_experiment = request.deepseek_close_experiment;
+    options.output.raw                       = false;
+    options.output.preserve_special_tokens   = request.uses_tools() || request.has_tool_history();
     if (request.top_logprobs) {
         options.output.top_logprobs = static_cast<std::uint32_t>(*request.top_logprobs);
     }

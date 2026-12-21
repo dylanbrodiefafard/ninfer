@@ -549,6 +549,21 @@ struct ExecutionOptions {
 // Largest number of ranked alternatives a TokenLogprob carries.
 inline constexpr std::uint32_t kMaximumTopLogprobs = 20;
 
+// Private DeepSeek experiment selector; absent uses production behavior without tracing.
+enum class DeepSeekClosePolicy : std::uint8_t { Stop, Mask, Continue };
+enum class DeepSeekCloseAction : std::uint8_t { Stop, Continue, ContinueBound };
+
+struct DeepSeekCloseEvent {
+    DeepSeekCloseAction action;
+    std::uint32_t attempt = 0; // Zero-based, including attempts later discarded.
+    std::size_t visible_text_bytes;
+};
+
+struct DeepSeekCloseTrace {
+    DeepSeekClosePolicy requested_policy;
+    std::vector<DeepSeekCloseEvent> events;
+};
+
 struct OutputOptions {
     bool raw                     = false;
     bool preserve_special_tokens = false;
@@ -557,6 +572,7 @@ struct OutputOptions {
     std::optional<std::uint32_t> top_logprobs;
     // Newly generated reasoning-body IDs across all attempts; absent means unlimited.
     std::optional<std::uint32_t> thinking_token_budget;
+    std::optional<DeepSeekClosePolicy> deepseek_close_experiment;
 };
 
 struct RequestOptions {
@@ -840,6 +856,9 @@ public:
     virtual void publish(OutputDelta delta) = 0;
 
     virtual void recovery_event(const RecoveryEvent&) {}
+
+    // Private experiment diagnostics, not a text or logprob publication.
+    virtual void deepseek_close_event(const DeepSeekCloseEvent&) {}
 };
 
 class CancellationView {
@@ -1023,9 +1042,10 @@ struct GenerationResult {
     std::vector<std::string> undeclared_tool_call_names;
     GenerationRecoveryStats recovery;
     ReasoningLimitStats reasoning_limit;
-    std::uint32_t reasoning_tokens     = 0;
-    FinishReason finish_reason         = FinishReason::None;
-    StopTokenKind stop_token_kind      = StopTokenKind::Other;
+    std::uint32_t reasoning_tokens = 0;
+    FinishReason finish_reason     = FinishReason::None;
+    StopTokenKind stop_token_kind  = StopTokenKind::Other;
+    std::optional<DeepSeekCloseTrace> deepseek_close_trace;
     std::uint32_t reused_prompt_tokens = 0;
     // Tokens restored from a retained system-prefix RAM entry.
     std::uint32_t system_prompt_cache_hit_tokens = 0;

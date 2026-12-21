@@ -860,7 +860,9 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
     for (const bool thinking : {false, true}) {
         ninfer::PromptInput input = user_prompt("Read main.cpp.", thinking);
         input.options.tool_jsons  = {read_file};
-        auto session = frontend.make_output_session(frontend.prepare(std::move(input)), {}, {});
+        auto session              = frontend.make_output_session(
+            frontend.prepare(std::move(input)), {},
+            {.deepseek_close_experiment = ninfer::DeepSeekClosePolicy::Mask});
         if (thinking) { static_cast<void>(run_masked(session, Tokens{fi::kThinkCloseToken})); }
         check(session.suppressed_reasoning_end_token().has_value() != thinking,
               "the sampler suppresses an answer-phase close only in chat mode");
@@ -1416,8 +1418,10 @@ void continued_content_close(const ds::Frontend& frontend, const fi::Tokenizer& 
     const Tokens close{fi::kThinkCloseToken};
     const Tokens eos{fi::kEosToken};
     const auto prompt = frontend.prepare(user_prompt("Answer briefly.", false));
-    auto session      = frontend.make_output_session(prompt, {});
-    const auto root   = root_mask(session);
+    const ninfer::OutputOptions output{.deepseek_close_experiment =
+                                           ninfer::DeepSeekClosePolicy::Continue};
+    auto session    = frontend.make_output_session(prompt, {}, output);
+    const auto root = root_mask(session);
     check(admits(root, close.front()) && !session.suppressed_reasoning_end_token(),
           "the continue arm admits a framing transition before visible text");
     const auto prefix = tokenizer.encode_trusted("Hello");
@@ -1441,15 +1445,18 @@ void continued_content_close(const ds::Frontend& frontend, const fi::Tokenizer& 
     check(!session.preview(round, 1000, ninfer::FinishReason::OutputLimit).finished(),
           "discarded previews do not consume the hidden close allowance");
     const auto published = session.commit_preview();
+    const auto hidden    = session.committed_content_close();
     check(published.size() == 1 && published.begin()->text == "Hello" &&
-              session.reasoning_tokens() == 0,
+              session.reasoning_tokens() == 0 && hidden &&
+              hidden->action == ninfer::DeepSeekCloseAction::Continue &&
+              hidden->visible_text_bytes == 5,
           "the first committed close publishes only the preceding visible text");
     const auto answer = run(session, concat({suffix, eos}));
     check(answer.content == " world." && answer.finish == ninfer::FinishReason::StopToken,
           "ordinary text and EOS can follow a hidden close");
 
     for (const bool progress : {false, true}) {
-        auto bounded      = frontend.make_output_session(prompt, {});
+        auto bounded      = frontend.make_output_session(prompt, {}, output);
         const auto before = run(bounded, progress ? concat({close, prefix}) : close);
         const auto stop =
             bounded.preview(concat({close, suffix}), 1000, ninfer::FinishReason::OutputLimit);
@@ -1461,7 +1468,7 @@ void continued_content_close(const ds::Frontend& frontend, const fi::Tokenizer& 
     }
     for (const auto limit :
          {ninfer::FinishReason::OutputLimit, ninfer::FinishReason::ContextCapacity}) {
-        auto capped = frontend.make_output_session(prompt, {});
+        auto capped = frontend.make_output_session(prompt, {}, output);
         static_cast<void>(run(capped, close));
         const auto end = capped.preview(close, 1, limit);
         check(end.finish_reason == limit && end.accepted_tokens == 1 &&
@@ -1470,14 +1477,14 @@ void continued_content_close(const ds::Frontend& frontend, const fi::Tokenizer& 
     }
     {
         const ninfer::StopPolicy stops{.strings = {{.text = "Hello world"}}};
-        auto stopped   = frontend.make_output_session(prompt, stops);
+        auto stopped   = frontend.make_output_session(prompt, stops, output);
         const auto out = run(stopped, round);
         check(out.finish == ninfer::FinishReason::StopString && out.content.empty(),
               "a caller stop string can span a hidden close without an intermediate flush");
     }
     {
         const ninfer::StopPolicy stops{.token_ids = close};
-        auto stopped = frontend.make_output_session(prompt, stops);
+        auto stopped = frontend.make_output_session(prompt, stops, output);
         check(!admits(root_mask(stopped), close.front()), "the caller stop requires visible text");
         const auto out = run(stopped, concat({prefix, close}));
         check(out.finish == ninfer::FinishReason::StopToken && out.content == "Hello",
@@ -1487,7 +1494,7 @@ void continued_content_close(const ds::Frontend& frontend, const fi::Tokenizer& 
         auto input               = user_prompt("Read a file.", false);
         input.options.tool_jsons = {
             R"({"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{}}}})"};
-        auto tool = frontend.make_output_session(frontend.prepare(std::move(input)), {});
+        auto tool = frontend.make_output_session(frontend.prepare(std::move(input)), {}, output);
         static_cast<void>(run_masked(tool, close));
         const auto call =
             tokenizer.encode_trusted("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read_file\">\n"
@@ -1505,7 +1512,8 @@ void continued_content_close(const ds::Frontend& frontend, const fi::Tokenizer& 
         auto input = user_prompt("Make a JSON object.", false);
         input.options.output_constraint =
             ninfer::OutputConstraint{ninfer::OutputConstraintKind::JsonObject, {}};
-        auto structured = frontend.make_output_session(frontend.prepare(std::move(input)), {});
+        auto structured =
+            frontend.make_output_session(frontend.prepare(std::move(input)), {}, output);
         check(!admits(root_mask(structured), close.front()),
               "a structured answer must be complete before the close is eligible");
         static_cast<void>(run_masked(structured, tokenizer.encode_trusted("{}")));
@@ -1516,14 +1524,11 @@ void continued_content_close(const ds::Frontend& frontend, const fi::Tokenizer& 
     }
     {
         const auto thinking_prompt = frontend.prepare(user_prompt("Answer briefly.", true));
-        auto thinking              = frontend.make_output_session(thinking_prompt, {});
+        auto thinking              = frontend.make_output_session(thinking_prompt, {}, output);
         const auto out             = run(thinking, concat({prefix, close, suffix, close}));
         check(out.reasoning == "Hello" && out.content == " world." && thinking.terminal(),
               "the continue arm does not change thinking-on output");
-        auto reopened = frontend.make_output_session(prompt, {}, {}, true, &thinking);
-        check(reopened.suppressed_reasoning_end_token() == close.front(),
-              "a retry from a thinking-on turn keeps its existing policy when reopened in chat");
-        auto clean = frontend.make_output_session(prompt, {}, {}, true, &session);
+        auto clean = frontend.make_output_session(prompt, {}, output, true, &session);
         check(run(clean, close).finish == ninfer::FinishReason::None,
               "a clean thinking-off retry starts with a fresh bound in the same arm");
     }
@@ -1538,11 +1543,8 @@ int main() {
     const auto bytes = reader.payload("frontend/bpe_vocabulary.json").data;
     const std::string_view vocabulary(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     const auto checkpoint = ds::artifact_checkpoint(reader);
-    const ds::Frontend frontend(vocabulary, checkpoint, ds::ThinkingOffClosePolicy::Mask);
-    const ds::Frontend stop_frontend(vocabulary, checkpoint);
-    const ds::Frontend continue_frontend(vocabulary, checkpoint,
-                                         ds::ThinkingOffClosePolicy::Continue);
-    continued_content_close(continue_frontend, *tokenizer);
+    const ds::Frontend frontend(vocabulary, checkpoint);
+    continued_content_close(frontend, *tokenizer);
     check_chat_profiles(vocabulary, *tokenizer);
 
     const Tokens thinking_prompt{fi::kBosToken, fi::kUserToken, 100, fi::kAssistantToken,
@@ -1573,8 +1575,8 @@ int main() {
         stop.publish_stop_token = true;
         stop.strings.push_back(ninfer::StopString{.text = "</think>"});
         stop.strings.push_back(ninfer::StopString{.text = "Hello there"});
-        auto session = stop_frontend.make_output_session(
-            stop_frontend.prepare_tokens(thinking ? thinking_prompt : chat_prompt), stop, {});
+        auto session = frontend.make_output_session(
+            frontend.prepare_tokens(thinking ? thinking_prompt : chat_prompt), stop, {});
         if (thinking) {
             const Published framing = run(session, close);
             check(framing.finish == ninfer::FinishReason::None && framing.reasoning.empty() &&
@@ -1614,7 +1616,9 @@ int main() {
               "the content close stops the turn without publishing its spelling");
     }
     {
-        auto session = frontend.make_output_session(frontend.prepare_tokens(chat_prompt), {}, {});
+        auto session = frontend.make_output_session(
+            frontend.prepare_tokens(chat_prompt), {},
+            {.deepseek_close_experiment = ninfer::DeepSeekClosePolicy::Mask});
         check(session.suppressed_reasoning_end_token() == fi::kThinkCloseToken &&
                   !session.has_token_masks(),
               "unconstrained chat suppresses the close without allocating a grammar mask");

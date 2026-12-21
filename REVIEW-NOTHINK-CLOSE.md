@@ -497,3 +497,17 @@ successes. Loopback-only traffic, disabled Docker logging, a private directory a
 Verification: source review, offline binary/receipt and request digest checks, and
 `git diff --check`. No build, GPU use, GPU lock acquisition, launcher execution or
 production request. Observed host `MemAvailable` stayed above 77 GiB.
+
+### Follow-up implementation
+
+The experimental server enables a private Chat Completions selector once at startup; each
+request selects its own arm. The original thinking request fixes the effective policy to the
+production stop, including reasoning-free recovery. Close diagnostics record committed events
+with attempt-local UTF-8 offsets; the launcher reports exposure only for an actual hidden
+continuation. The masked counterfactual is not sampled and is reported as unknown.
+
+The private launcher funds one startup, submits all three arms per prompt/seed block, and
+runs the primary panel before the secondary panel. It separates complete matched receipts
+from incomplete, invalid and superseded draws. The private judgments classify nonzero close
+boundaries against the answer prefix rather than inferring correctness from a clean finish.
+The p-less comparator is unchanged.

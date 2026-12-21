@@ -161,6 +161,8 @@ public:
     // stop tokens, so the exclusion never blocks leaving reasoning or ending the turn.
     [[nodiscard]] bool reasoning_cycle_exclusion_allowed(TokenId token) const noexcept;
 
+    // The unpublished content close, if any, in the most recently committed preview.
+    [[nodiscard]] std::optional<DeepSeekCloseEvent> committed_content_close() const noexcept;
     [[nodiscard]] bool has_token_grammar() const noexcept;
 
     // Whether the next sampled token of a non-terminal session is restricted by
@@ -200,9 +202,6 @@ private:
     friend class Frontend;
 };
 
-// Experiment only; remove the selector when the thinking-off policy is chosen.
-enum class ThinkingOffClosePolicy : std::uint8_t { Stop, Mask, Continue };
-
 /**
  * The DeepSeek-V4.1-Flash frontend: the identity's tokenizer, chat encoding and grammar compiler.
  * Copies share the immutable tokenizer and the compiler, and are safe to use from several
@@ -232,8 +231,7 @@ public:
 
     // The artifact's frontend/bpe_vocabulary.json; std::invalid_argument when it is not this
     // identity's vocabulary.
-    Frontend(std::string_view bpe_vocabulary_json, Checkpoint checkpoint,
-             ThinkingOffClosePolicy thinking_off_close = ThinkingOffClosePolicy::Stop);
+    Frontend(std::string_view bpe_vocabulary_json, Checkpoint checkpoint);
 
     /**
      * Renders and tokenizes a chat (render_chat_prompt, client text as literal spans): thinking
@@ -307,7 +305,6 @@ public:
 
 private:
     Checkpoint checkpoint_;
-    ThinkingOffClosePolicy thinking_off_close_;
     std::shared_ptr<const frontend_internal::Tokenizer> tokenizer_;
     // Shared by copies; compilation is serialized inside it.
     std::shared_ptr<frontend_internal::TokenGrammarCompiler> grammar_;

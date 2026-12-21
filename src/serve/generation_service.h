@@ -84,6 +84,7 @@ struct GenerationOutcome {
     std::size_t streamed_content_bytes    = 0;
     ninfer::FinishReason finish_reason    = ninfer::FinishReason::OutputLimit;
     ninfer::StopTokenKind stop_token_kind = ninfer::StopTokenKind::Other;
+    std::optional<ninfer::DeepSeekCloseTrace> deepseek_close_trace;
     GenerationMetrics metrics;
 };
 
@@ -94,6 +95,7 @@ struct StreamSink {
                                        std::span<const TokenLogprobEntry> logprobs)>;
     OnDelta on_content;
     OnDelta on_reasoning;
+    std::function<void(const ninfer::DeepSeekCloseEvent&)> on_deepseek_close;
     std::function<bool()> is_cancelled;
 };
 

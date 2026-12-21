@@ -963,11 +963,24 @@ Json reasoning_limit_json(const ninfer::ReasoningLimitStats& stats) {
         {"forced_tokens", std::move(forced)}};
 }
 
-void apply_ninfer_object(const Json& ninfer, GenerationRequest& out) {
+void apply_ninfer_object(const Json& ninfer, GenerationRequest& out, const RequestLimits& limits) {
     if (!ninfer.is_object()) { bad_request("ninfer must be an object", "ninfer"); }
     for (auto it = ninfer.begin(); it != ninfer.end(); ++it) {
-        if (it.key() != "capture_context_checkpoint" && it.key() != "cache_write" &&
-            it.key() != "thinking_token_budget") {
+        if (it.key() == "deepseek_close_experiment" && limits.allow_deepseek_close_experiment) {
+            constexpr auto param = "ninfer.deepseek_close_experiment";
+            if (!it->is_string()) { bad_request("expected stop, mask or continue", param); }
+            const auto& arm = it->get_ref<const std::string&>();
+            if (arm == "stop") {
+                out.deepseek_close_experiment = ninfer::DeepSeekClosePolicy::Stop;
+            } else if (arm == "mask") {
+                out.deepseek_close_experiment = ninfer::DeepSeekClosePolicy::Mask;
+            } else if (arm == "continue") {
+                out.deepseek_close_experiment = ninfer::DeepSeekClosePolicy::Continue;
+            } else {
+                bad_request("expected stop, mask or continue", param);
+            }
+        } else if (it.key() != "capture_context_checkpoint" && it.key() != "cache_write" &&
+                   it.key() != "thinking_token_budget") {
             bad_request("ninfer." + it.key() + " is not supported", "ninfer",
                         "ninfer_option_not_supported");
         }
@@ -1053,7 +1066,7 @@ GenerationRequest parse_chat_completion_request(const Json& body, const RequestL
             bad_request("Chat uses top-level thinking_token_budget",
                         "ninfer.thinking_token_budget");
         }
-        apply_ninfer_object(body.at("ninfer"), out);
+        apply_ninfer_object(body.at("ninfer"), out, limits);
     }
 
     std::optional<int> max_tokens = get_int(body, "max_completion_tokens");

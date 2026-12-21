@@ -281,6 +281,7 @@ public:
           reasoning_logprobs_(reasoning_logprobs) {}
 
     void recovery_event(const ninfer::RecoveryEvent& event) override;
+    void deepseek_close_event(const ninfer::DeepSeekCloseEvent& event) override;
     void publish(ninfer::OutputDelta delta) override;
     void finish_logprobs(const ninfer::GenerationResult& result, GenerationOutcome& outcome) const;
 
@@ -296,6 +297,10 @@ private:
 
 void GenerationOutputHandoff::recovery_event(const ninfer::RecoveryEvent& event) {
     if (on_recovery_) { on_recovery_(event); }
+}
+
+void GenerationOutputHandoff::deepseek_close_event(const ninfer::DeepSeekCloseEvent& event) {
+    if (sink_ && sink_->on_deepseek_close) { sink_->on_deepseek_close(event); }
 }
 
 void GenerationOutputHandoff::publish(ninfer::OutputDelta delta) {
@@ -577,6 +582,7 @@ GenerationService::run(PreparedRequest& prepared, const StreamSink* sink,
     outcome.reasoning_tokens        = static_cast<int>(result.reasoning_tokens);
     outcome.finish_reason           = result.finish_reason;
     outcome.stop_token_kind         = result.stop_token_kind;
+    outcome.deepseek_close_trace    = std::move(result.deepseek_close_trace);
     outcome.metrics.recovery        = result.recovery;
     outcome.metrics.reasoning_limit = result.reasoning_limit;
 

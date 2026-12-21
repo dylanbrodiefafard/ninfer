@@ -8,7 +8,6 @@
 #include "artifact/reader.h"
 #include "targets/startup_options.h"
 
-#include <cstdlib>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -171,17 +170,7 @@ std::unique_ptr<LoadedModel> Package::load(const artifact::Reader& reader, Devic
 }
 
 Package::Frontend Package::make_frontend(const LoadedModel& model) {
-    // Startup-only experiment switch. Remove it when the policy is chosen.
-    const char* value          = std::getenv("NINFER_EXPERIMENT_DEEPSEEK_NOTHINK_CLOSE");
-    const std::string_view arm = value == nullptr ? "stop" : value;
-    const auto policy          = [arm] {
-        if (arm == "stop") { return ThinkingOffClosePolicy::Stop; }
-        if (arm == "mask") { return ThinkingOffClosePolicy::Mask; }
-        if (arm == "continue") { return ThinkingOffClosePolicy::Continue; }
-        throw std::invalid_argument(
-            "NINFER_EXPERIMENT_DEEPSEEK_NOTHINK_CLOSE must be stop, mask or continue");
-    }();
-    return Frontend(model.bpe_vocabulary_json(), model.checkpoint(), policy);
+    return Frontend(model.bpe_vocabulary_json(), model.checkpoint());
 }
 
 std::unique_ptr<Package::Program> Package::create_program(const LoadedModel& model,

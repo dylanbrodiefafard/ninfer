@@ -36,7 +36,8 @@ parse_thinking_token_budget(const nlohmann::ordered_json& value, std::string_vie
 // Null when no recovery outcome was recorded.
 [[nodiscard]] nlohmann::ordered_json
 recovery_outcome_json(const ninfer::GenerationRecoveryStats& recovery);
-void apply_ninfer_object(const nlohmann::ordered_json& ninfer, GenerationRequest& out);
+void apply_ninfer_object(const nlohmann::ordered_json& ninfer, GenerationRequest& out,
+                         const RequestLimits& limits = {});
 
 std::optional<bool> parse_openai_preserve_thinking(const nlohmann::ordered_json& body);
 std::optional<bool> parse_openai_enable_thinking(const nlohmann::ordered_json& body);

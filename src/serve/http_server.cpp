@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -526,9 +527,13 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
 
     GenerationRequest request;
     try {
-        RequestLimits limits;
-        limits.default_max_tokens = options_.default_max_tokens;
-        request                   = parse_chat_completion_request(body, limits);
+        static const bool allow_close_experiment = [] {
+            const char* value = std::getenv("NINFER_EXPERIMENT_DEEPSEEK_NOTHINK_CLOSE");
+            return value && std::string_view(value) == "request";
+        }();
+        const RequestLimits limits{.default_max_tokens              = options_.default_max_tokens,
+                                   .allow_deepseek_close_experiment = allow_close_experiment};
+        request = parse_chat_completion_request(body, limits);
         // Single-resident-model server: the OpenAI `model` field is informational only. Any
         // identifier is accepted, served by the one resident model, and echoed back on the
         // wire (llama.cpp-compatible); it never selects a model. This lets front-ends (LiteLLM,
@@ -631,8 +636,8 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
     res.set_chunked_content_provider(
         "text/event-stream",
         [this, stream, id, created, model, include_usage, tool_capable, logprobs,
-         generation_started, generation_tools, generation_capture,
-         generation_media](std::size_t, httplib::DataSink& sink) -> bool {
+         close_policy = request.deepseek_close_experiment, generation_started, generation_tools,
+         generation_capture, generation_media](std::size_t, httplib::DataSink& sink) -> bool {
             const auto& context = stream->log_context;
             if (stream->started) {
                 sink.done();
@@ -667,6 +672,11 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
                     return stream->cancelled.load(std::memory_order_acquire) ||
                            (sink.is_writable && !sink.is_writable());
                 };
+                if (close_policy) {
+                    output.on_deepseek_close = [&](const DeepSeekCloseEvent& event) {
+                        request_jsonl_.write_deepseek_close(context, *close_policy, event);
+                    };
+                }
 
                 GenerationOutcome outcome =
                     service_->run(stream->prepared, &output, {}, recovery_callback(context.id),

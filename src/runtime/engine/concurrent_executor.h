@@ -230,6 +230,13 @@ public:
     Submission submit(PreparedPrompt prompt, PromptSummary prompt_summary, double prepare_seconds,
                       ResolvedRequestOptions options, OutputDelivery delivery,
                       Clock::time_point pending_deadline = {}, HostInputLease host_input = {}) {
+        if constexpr (!requires(const OutputSession& output) {
+                          output.committed_content_close();
+                      }) {
+            if (options.output.deepseek_close_experiment) {
+                throw std::invalid_argument("the close experiment requires DeepSeek");
+            }
+        }
         const Clock::time_point submitted = Clock::now();
         if (pending_deadline == Clock::time_point{}) {
             pending_deadline = submitted + pending_timeout_;
@@ -552,34 +559,39 @@ private:
         std::exception_ptr caller_error;
         std::vector<OutputDelta> events;
         std::vector<RecoveryEvent> recovery_events;
+        std::vector<DeepSeekCloseEvent> close_events;
         for (;;) {
             events.clear();
             recovery_events.clear();
+            close_events.clear();
             bool done = false;
             {
                 std::unique_lock lock(request->mutex);
+                const auto ready = [&] {
+                    return request->done || !request->events.empty() ||
+                           !request->recovery_events.empty() ||
+                           !request->close_notifications.empty();
+                };
                 if (cancellation.armed()) {
-                    request->cv.wait_for(lock, std::chrono::milliseconds(10), [&] {
-                        return request->done || !request->events.empty() ||
-                               !request->recovery_events.empty();
-                    });
+                    request->cv.wait_for(lock, std::chrono::milliseconds(10), ready);
                 } else {
-                    request->cv.wait(lock, [&] {
-                        return request->done || !request->events.empty() ||
-                               !request->recovery_events.empty();
-                    });
+                    request->cv.wait(lock, ready);
                 }
                 events.swap(request->events);
                 recovery_events.swap(request->recovery_events);
+                close_events.swap(request->close_notifications);
                 done = request->done;
             }
 
-            if (caller_error == nullptr && sink != nullptr) {
+            if (sink != nullptr) {
                 try {
-                    for (const auto& event : recovery_events) { sink->recovery_event(event); }
-                    for (OutputDelta& event : events) { sink->publish(std::move(event)); }
+                    for (const auto& event : close_events) { sink->deepseek_close_event(event); }
+                    if (caller_error == nullptr) {
+                        for (const auto& event : recovery_events) { sink->recovery_event(event); }
+                        for (OutputDelta& event : events) { sink->publish(std::move(event)); }
+                    }
                 } catch (...) {
-                    caller_error = std::current_exception();
+                    if (caller_error == nullptr) { caller_error = std::current_exception(); }
                     request->cancelled.store(true, std::memory_order_release);
                     signal_control();
                 }
@@ -655,6 +667,7 @@ private:
         std::vector<TokenLogprob> content_logprobs;
         std::vector<TokenLogprob> reasoning_logprobs;
         std::vector<ReasoningLimitForcedToken> forced_reasoning_tokens;
+        std::vector<DeepSeekCloseEvent> deepseek_close_events;
         std::optional<std::uint32_t> lane;
         std::atomic<bool> cancelled{false};
         std::array<bool, kMaximumConcurrency> preservation_unavailable{};
@@ -745,6 +758,7 @@ private:
         std::condition_variable cv;
         std::vector<OutputDelta> events;
         std::vector<RecoveryEvent> recovery_events;
+        std::vector<DeepSeekCloseEvent> close_notifications;
         GenerationResult result;
         std::exception_ptr error;
         bool done              = false;
@@ -923,6 +937,21 @@ private:
             }
         }
         auto published = request->output.commit_preview();
+        if constexpr (requires { request->output.committed_content_close(); }) {
+            if (request->options.output.deepseek_close_experiment) {
+                if (auto close = request->output.committed_content_close()) {
+                    close->attempt = request->recovery.attempts;
+                    request->deepseek_close_events.push_back(*close);
+                    if (request->delivery == OutputDelivery::Streaming) {
+                        {
+                            std::lock_guard lock(request->mutex);
+                            request->close_notifications.push_back(*close);
+                        }
+                        request->cv.notify_one();
+                    }
+                }
+            }
+        }
         commit_reasoning_limit_provenance(request, records);
         attach_token_logprobs(published, std::move(records));
         return published;
@@ -1195,8 +1224,12 @@ private:
         }
         result.reasoning_tokens =
             request->previous_reasoning_tokens + request->output.reasoning_tokens();
-        result.finish_reason           = reason;
-        result.stop_token_kind         = stop_token_kind;
+        result.finish_reason   = reason;
+        result.stop_token_kind = stop_token_kind;
+        if (const auto arm = request->options.output.deepseek_close_experiment) {
+            result.deepseek_close_trace =
+                DeepSeekCloseTrace{*arm, std::move(request->deepseek_close_events)};
+        }
         result.timings.prepare_seconds = request->prepare_seconds;
         if (request->begin) {
             result.reused_prompt_tokens           = request->begin->reused_prompt_tokens;

@@ -24,6 +24,7 @@ struct PreparedPromptData {
     double prepare_seconds = 0.0;
     // The generation header opens reasoning (it ends with the think-open token).
     bool starts_in_reasoning = false;
+    bool requested_thinking  = false;
     // The declared tools, whose DSML calls the output session publishes.
     std::vector<std::string> tools;
     // The request's response or tool grammar; nullptr when output is unconstrained.
@@ -216,6 +217,7 @@ PreparedPromptData encode_chat(const fi::Tokenizer& tokenizer, PromptInput input
     data.token_ids = tokenizer.encode(rendered.text, rendered.literal_spans);
     data.starts_in_reasoning =
         !data.token_ids.empty() && data.token_ids.back() == fi::kThinkOpenToken;
+    data.requested_thinking     = input.options.enable_thinking;
     data.tools                  = std::move(options.tools);
     data.system_prompt_frontier = system_prefix_frontier(data.token_ids, system_prefix);
     return data;
@@ -323,7 +325,9 @@ public:
         bool in_reasoning              = false;
         bool has_content               = false;
         bool hid_content_close         = false;
-        bool terminal                  = false;
+        std::size_t visible_text_bytes = 0;
+        std::optional<DeepSeekCloseEvent> close_event;
+        bool terminal = false;
         // Retry: the token that used up the budget requested a clean retry.
         bool limit_retry_pending = false;
     };
@@ -331,11 +335,11 @@ public:
     Impl(std::shared_ptr<const fi::Tokenizer> tokenizer_, StopPolicy policy_, bool raw_,
          State initial, std::shared_ptr<const fi::TokenGrammarData> grammar_,
          std::shared_ptr<const runtime::GenerationRecoveryContext> recovery_,
-         runtime::ReasoningLimitAction limit_action_, ThinkingOffClosePolicy thinking_off_close_)
+         runtime::ReasoningLimitAction limit_action_, DeepSeekClosePolicy close_policy_)
         : tokenizer(std::move(tokenizer_)), policy(std::move(policy_)), raw(raw_),
-          opened_in_reasoning(initial.in_reasoning), thinking_off_close(thinking_off_close_),
-          state(initial), preview_state(std::move(initial)), grammar(std::move(grammar_)),
-          recovery(std::move(recovery_)), limit_action(limit_action_) {
+          close_policy(close_policy_), state(initial), preview_state(std::move(initial)),
+          grammar(std::move(grammar_)), recovery(std::move(recovery_)),
+          limit_action(limit_action_) {
         if (grammar) {
             // A model stop the caller disabled continues generation; the grammar must not treat
             // it as the end of the document.
@@ -357,8 +361,9 @@ public:
 
     static void publish_text(State& s, runtime::PublishedOutput& out, OutputChannel channel,
                              std::string text) {
-        if (channel == OutputChannel::Content && !s.has_content) {
-            s.has_content = fi::has_non_whitespace(text);
+        if (channel == OutputChannel::Content) {
+            s.visible_text_bytes += text.size();
+            if (!s.has_content) { s.has_content = fi::has_non_whitespace(text); }
         }
         publish(out, channel, std::move(text));
     }
@@ -449,15 +454,13 @@ public:
     }
 
     [[nodiscard]] bool content_close_is_stop() const {
-        return (policy.include_model_defaults &&
-                (opened_in_reasoning || thinking_off_close == ThinkingOffClosePolicy::Stop)) ||
+        return (policy.include_model_defaults && close_policy == DeepSeekClosePolicy::Stop) ||
                stop_token(fi::kThinkCloseToken);
     }
 
     [[nodiscard]] bool can_hide_content_close() const {
-        return !raw && !opened_in_reasoning && policy.include_model_defaults &&
-               thinking_off_close == ThinkingOffClosePolicy::Continue &&
-               !stop_token(fi::kThinkCloseToken);
+        return !raw && policy.include_model_defaults &&
+               close_policy == DeepSeekClosePolicy::Continue && !stop_token(fi::kThinkCloseToken);
     }
 
     [[nodiscard]] static bool at_limit(const State& s) noexcept {
@@ -468,8 +471,7 @@ public:
     std::shared_ptr<const fi::Tokenizer> tokenizer;
     StopPolicy policy;
     bool raw = false;
-    const bool opened_in_reasoning;
-    const ThinkingOffClosePolicy thinking_off_close;
+    const DeepSeekClosePolicy close_policy;
     State state;
     State preview_state;
     runtime::PublishedOutput preview_output;
@@ -507,6 +509,11 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
     m.preview_output.clear();
     m.preview_channels.clear();
     Impl::State& s = m.preview_state;
+    s.close_event.reset();
+    const auto record_close = [&s](DeepSeekCloseAction action) {
+        s.close_event =
+            DeepSeekCloseEvent{.action = action, .visible_text_bytes = s.visible_text_bytes};
+    };
 
     enum class GrammarClose : std::uint8_t { AsSampled, AsEos, Omit };
     const auto complete = [&](std::uint32_t count, FinishReason reason,
@@ -559,6 +566,7 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
             // The sampler excludes model stops in reasoning; a round sampled before that exclusion
             // (speculation) is rejected.
             m.preview_state = m.state;
+            m.preview_state.close_event.reset();
             m.preview_output.clear();
             return complete(0, FinishReason::None);
         }
@@ -573,6 +581,7 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
                                            ? std::string_view{}
                                            : m.tokenizer->token_bytes(token);
             const bool matched_stop = m.close(s, m.preview_output, Impl::Flush::Yes, stopped_bytes);
+            if (content_close) { record_close(DeepSeekCloseAction::Stop); }
             const bool published =
                 !content_close && (m.policy.publish_stop_token || m.raw) && !m.preview_tool_issue;
             m.preview_channels.push_back(published ? std::optional(OutputChannel::Content)
@@ -605,7 +614,9 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
             // One hidden transition is enough to test whether the model can resume normally.
             // A second close stops even if text advanced, and necessarily also without progress.
             if (count == budget_remaining || s.hid_content_close) {
-                if (m.close(s, m.preview_output, Impl::Flush::Yes)) {
+                const bool matched_stop = m.close(s, m.preview_output, Impl::Flush::Yes);
+                record_close(DeepSeekCloseAction::ContinueBound);
+                if (matched_stop) {
                     return complete(count, FinishReason::StopString, GrammarClose::Omit);
                 }
                 if (count == budget_remaining) {
@@ -617,6 +628,7 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
             // Settle at the first marker so the next round sees the committed bound; the parser,
             // held text and matcher are unaffected by this transition in the model context.
             s.hid_content_close = true;
+            record_close(DeepSeekCloseAction::Continue);
             return complete(count, FinishReason::None, GrammarClose::Omit);
         } else {
             const bool closes = s.in_reasoning && token == fi::kThinkCloseToken;
@@ -693,6 +705,7 @@ runtime::OutputDecision OutputSession::preview_terminal(FinishReason reason) {
         throw std::invalid_argument("terminal preview needs a limit or cancellation reason");
     }
     impl_->preview_state = impl_->state;
+    impl_->preview_state.close_event.reset();
     impl_->preview_output.clear();
     impl_->preview_channels.clear();
     // The caller's reason stands even when the flushed text completes a stop string.
@@ -791,6 +804,10 @@ bool OutputSession::reasoning_cycle_exclusion_allowed(TokenId token) const noexc
     return impl_ != nullptr && impl_->state.in_reasoning && !impl_->raw && token >= 0 &&
            static_cast<std::size_t>(token) < kFrontendTokenDomain &&
            token != fi::kThinkCloseToken && token != fi::kEosToken && !impl_->stop_token(token);
+}
+
+std::optional<DeepSeekCloseEvent> OutputSession::committed_content_close() const noexcept {
+    return impl_ ? impl_->state.close_event : std::nullopt;
 }
 
 bool OutputSession::has_token_grammar() const noexcept {
@@ -983,9 +1000,8 @@ std::vector<std::string> Frontend::unconstrained_tool_call_names(std::string_vie
     return names;
 }
 
-Frontend::Frontend(std::string_view bpe_vocabulary_json, Checkpoint checkpoint,
-                   ThinkingOffClosePolicy thinking_off_close)
-    : checkpoint_(checkpoint), thinking_off_close_(thinking_off_close),
+Frontend::Frontend(std::string_view bpe_vocabulary_json, Checkpoint checkpoint)
+    : checkpoint_(checkpoint),
       tokenizer_(std::make_shared<const fi::Tokenizer>(
           fi::TokenizerResources{.bpe_vocabulary_json = bpe_vocabulary_json})),
       grammar_(std::make_shared<fi::TokenGrammarCompiler>(tokenizer_)),
@@ -1141,6 +1157,7 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids) const {
     }
     auto data                 = std::make_unique<PreparedPromptData>();
     data->starts_in_reasoning = token_ids.back() == fi::kThinkOpenToken;
+    data->requested_thinking  = data->starts_in_reasoning;
     data->token_ids           = std::move(token_ids);
     return PreparedPrompt(std::move(data));
 }
@@ -1200,14 +1217,17 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         .reasoning_tokens = 0,
         .in_reasoning     = reasoning,
         .has_content      = false,
+        .close_event      = std::nullopt,
         .terminal         = false,
     };
     // An originally thinking-on turn keeps its existing policy even if recovery reopens it
     // without reasoning. A clean retry starts a fresh close bound, not a new policy arm.
-    auto close_policy = reasoning ? ThinkingOffClosePolicy::Mask : thinking_off_close_;
+    auto close_policy = data.requested_thinking
+                            ? DeepSeekClosePolicy::Stop
+                            : output.deepseek_close_experiment.value_or(DeepSeekClosePolicy::Stop);
     // A replacement refunds the body tokens but retains budget intervention provenance.
     if (continued) {
-        close_policy                             = recovery_source->impl_->thinking_off_close;
+        close_policy                             = recovery_source->impl_->close_policy;
         const OutputSession::Impl::State& source = recovery_source->impl_->state;
         initial.limit                            = source.limit;
         runtime::refund_reasoning_attempt(initial.limit, source.limit_retry_pending);

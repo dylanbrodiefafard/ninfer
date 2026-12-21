@@ -293,6 +293,8 @@ public:
                              RequestFailure failure, std::string_view published_response_id,
                              const ninfer::ReasoningLimitStats* reasoning_limit = nullptr) noexcept;
     void write_recovery(std::uint64_t request_id, const ninfer::RecoveryEvent& event) noexcept;
+    void write_deepseek_close(const RequestLogContext& context, ninfer::DeepSeekClosePolicy policy,
+                              const ninfer::DeepSeekCloseEvent& event) noexcept;
     void write_throughput(const ThroughputReport& report) noexcept;
 
 private:

@@ -824,6 +824,7 @@ struct Outcome {
     std::optional<ninfer::RequestErrorKind> error_kind;
     std::vector<ninfer::RecoveryEvent> events;
     std::vector<ninfer::OutputDelta> deltas;
+    std::vector<ninfer::DeepSeekCloseEvent> close_events;
     std::uint32_t widest_decode_round_tokens = 0;
 };
 
@@ -839,6 +840,10 @@ public:
         outcome_.events.push_back(event);
     }
 
+    void deepseek_close_event(const ninfer::DeepSeekCloseEvent& event) override {
+        outcome_.close_events.push_back(event);
+    }
+
 private:
     Outcome& outcome_;
 };
@@ -849,7 +854,8 @@ Outcome run(const ds::Frontend& frontend, ScriptProgram& program, const ninfer::
             rt::ReasoningLimitAction action, std::optional<std::uint32_t> thinking_budget = {},
             const ninfer::PromptInput* follow_up = nullptr, const ninfer::StopPolicy& stop = {},
             std::uint32_t output_tokens = 20000, CancelRetry cancel_retry = CancelRetry::No,
-            ninfer::OutputDelivery delivery = ninfer::OutputDelivery::TerminalOnly) {
+            ninfer::OutputDelivery delivery = ninfer::OutputDelivery::TerminalOnly,
+            std::optional<ninfer::DeepSeekClosePolicy> close_policy = {}) {
     std::latch retry_gate(1);
     if (cancel_retry == CancelRetry::Prefill) { program.retry_prefill_gate = &retry_gate; }
     if (cancel_retry == CancelRetry::Settlement) { program.rejected_retry_gate = &retry_gate; }
@@ -870,6 +876,7 @@ Outcome run(const ds::Frontend& frontend, ScriptProgram& program, const ninfer::
     request.execution.sampling.temperature    = 1.5F;
     request.execution.requested_output_tokens = output_tokens;
     request.output.thinking_token_budget      = thinking_budget;
+    request.output.deepseek_close_experiment  = close_policy;
     request.stop                              = stop;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     Outcome outcome;
@@ -2571,6 +2578,29 @@ void reasoning_limit(const ds::Frontend& frontend, const fi::Tokenizer& tokenize
                         thinking_limit);
     retry_respects_admission_frontier(frontend, input, program.attempts[0], program.attempts[1],
                                       growth, thinking_limit);
+
+    for (const auto arm : {ninfer::DeepSeekClosePolicy::Stop, ninfer::DeepSeekClosePolicy::Mask,
+                           ninfer::DeepSeekClosePolicy::Continue}) {
+        ScriptProgram reopened;
+        reopened.attempts = {
+            program.attempts[0],
+            concat({tokenizer.encode_trusted("Four."), Tokens{fi::kThinkCloseToken},
+                    tokenizer.encode_trusted(" Unreachable."), Tokens{fi::kEosToken}})};
+        const auto retry =
+            run(frontend, reopened, input, rt::ReasoningLimitAction::Retry, thinking_limit, nullptr,
+                {}, 20000, CancelRetry::No, ninfer::OutputDelivery::TerminalOnly, arm);
+        const auto& trace = retry.result.deepseek_close_trace;
+        check(
+            retry.error.empty() && retry.result.recovery.attempts == 1 &&
+                retry.result.content == "Four." &&
+                retry.result.stop_token_kind == ninfer::StopTokenKind::ContentClose && trace &&
+                trace->requested_policy == arm && trace->events.size() == 1 &&
+                trace->events.front().attempt == 1 &&
+                trace->events.front().action == ninfer::DeepSeekCloseAction::Stop &&
+                trace->events.front().visible_text_bytes == 5,
+            "a thinking request reopened without reasoning still stops on the production close: " +
+                retry.error);
+    }
 }
 
 void cancel_completing_prefill(const ds::Frontend& frontend) {
@@ -2637,7 +2667,8 @@ void hidden_close_settlement(const ds::Frontend& frontend, const fi::Tokenizer& 
     program.attempts     = {response, concat({suffix, Tokens{fi::kEosToken}})};
     program.verification = std::pair{0U, prefix.size() - 1};
     const auto out = run(frontend, program, input, rt::ReasoningLimitAction::Close, {}, &follow_up,
-                         {}, 20000, CancelRetry::No, ninfer::OutputDelivery::Streaming);
+                         {}, 20000, CancelRetry::No, ninfer::OutputDelivery::Streaming,
+                         ninfer::DeepSeekClosePolicy::Continue);
     std::string streamed;
     for (const auto& delta : out.deltas) {
         if (delta.channel == ninfer::OutputChannel::Content) { streamed += delta.text; }
@@ -2648,6 +2679,11 @@ void hidden_close_settlement(const ds::Frontend& frontend, const fi::Tokenizer& 
               streamed == "The answer is four." && out.result.content == streamed,
           "a speculative hidden close settles in the model ledger and stays out of streaming: " +
               out.error);
+    check(out.close_events.size() == 1 && out.close_events.front().attempt == 0 &&
+              out.close_events.front().action == ninfer::DeepSeekCloseAction::Continue &&
+              out.close_events.front().visible_text_bytes ==
+                  std::string_view("The answer is").size(),
+          "the hidden close creates one separate diagnostic at its visible text boundary");
     check(program.reused.size() == 2 &&
               program.reused.back() == program.prefilled.front().size() - 1,
           "re-encoded history without the marker reuses the matching turn checkpoint, not the "
@@ -2664,8 +2700,7 @@ int main() {
     const std::string_view vocabulary(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     const auto checkpoint = ds::artifact_checkpoint(reader);
     const ds::Frontend frontend(vocabulary, checkpoint);
-    hidden_close_settlement(
-        ds::Frontend(vocabulary, checkpoint, ds::ThinkingOffClosePolicy::Continue), *tokenizer);
+    hidden_close_settlement(frontend, *tokenizer);
     duplicate_tool_call(frontend, *tokenizer);
     repeated_reasoning(frontend, *tokenizer);
     cycle_at_reasoning_limit(frontend, *tokenizer);

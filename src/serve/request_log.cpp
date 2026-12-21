@@ -1092,6 +1092,39 @@ std::string format_request_rejected_json(const std::string& server_instance_id,
     return record.dump();
 }
 
+namespace {
+
+std::string_view deepseek_close_policy_name(DeepSeekClosePolicy policy) {
+    switch (policy) {
+    case DeepSeekClosePolicy::Stop:
+        return "stop";
+    case DeepSeekClosePolicy::Mask:
+        return "mask";
+    case DeepSeekClosePolicy::Continue:
+        return "continue";
+    }
+    throw std::logic_error("invalid DeepSeek close policy");
+}
+
+Json deepseek_close_event_json(const DeepSeekCloseEvent& event) {
+    const auto action = [](DeepSeekCloseAction kind) -> std::string_view {
+        switch (kind) {
+        case DeepSeekCloseAction::Stop:
+            return "hidden_stop";
+        case DeepSeekCloseAction::Continue:
+            return "hidden_continue";
+        case DeepSeekCloseAction::ContinueBound:
+            return "hidden_bound";
+        }
+        throw std::logic_error("invalid DeepSeek close action");
+    };
+    return {{"action", action(event.action)},
+            {"attempt", event.attempt},
+            {"visible_text_bytes", event.visible_text_bytes}};
+}
+
+} // namespace
+
 std::string format_request_done_json(const std::string& server_instance_id,
                                      std::uint64_t timestamp_unix_ms,
                                      const RequestLogContext& context,
@@ -1115,6 +1148,15 @@ std::string format_request_done_json(const std::string& server_instance_id,
                                       outcome.metrics.captured_context_checkpoint_tokens)},
              {"tool_call_count", outcome.tool_calls.size()},
              {"ignored_qwen_tool_call_names", outcome.ignored_qwen_tool_call_names}};
+    if (const auto& trace = outcome.deepseek_close_trace) {
+        Json events = Json::array();
+        for (const auto& event : trace->events) {
+            events.push_back(deepseek_close_event_json(event));
+        }
+        record["deepseek_close"] = {
+            {"requested_policy", deepseek_close_policy_name(trace->requested_policy)},
+            {"events", std::move(events)}};
+    }
     const GenerationRecoveryStats& recovery = outcome.metrics.recovery;
     record["reasoning_limit"]               = reasoning_limit_json(outcome.metrics.reasoning_limit);
     record["recovery"] = Json{{"attempts", recovery.attempts},
@@ -1402,6 +1444,19 @@ void JsonlRequestLog::write_request_rejected(const RequestRejectionLogContext& c
             record.json =
                 format_request_rejected_json(server_instance_id_, unix_time_ms(), context);
         }
+    });
+}
+
+void JsonlRequestLog::write_deepseek_close(const RequestLogContext& context,
+                                           DeepSeekClosePolicy policy,
+                                           const DeepSeekCloseEvent& event) noexcept {
+    if (!enabled()) { return; }
+    emit([&](Record& record) {
+        Json json       = event_base(server_instance_id_, unix_time_ms(), "deepseek_close");
+        json["request"] = {{"id", context.id}, {"seed", context.sampling.seed}};
+        json["requested_policy"] = deepseek_close_policy_name(policy);
+        json["close"]            = deepseek_close_event_json(event);
+        record.json              = json.dump();
     });
 }
 

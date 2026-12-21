@@ -205,6 +205,33 @@ int test_ninfer_capture_object() {
     return failures;
 }
 
+int test_deepseek_close_experiment() {
+    Json body{{"model", "m"},
+              {"messages", Json::array({Json{{"role", "user"}, {"content", "hello"}}})},
+              {"ninfer", {{"deepseek_close_experiment", "continue"}}}};
+    int failures                           = check(api_code([&] {
+                             (void)parse_chat_completion_request(body, default_limits());
+                                                   }) == "ninfer_option_not_supported",
+                                                   "ordinary servers reject the private close selector");
+    auto limits                            = default_limits();
+    limits.allow_deepseek_close_experiment = true;
+    for (const auto& [value, policy] :
+         {std::pair{"stop", ninfer::DeepSeekClosePolicy::Stop},
+          std::pair{"mask", ninfer::DeepSeekClosePolicy::Mask},
+          std::pair{"continue", ninfer::DeepSeekClosePolicy::Continue}}) {
+        body["ninfer"]["deepseek_close_experiment"] = value;
+        const auto parsed                           = parse_chat_completion_request(body, limits);
+        failures +=
+            check(test_request_options(parsed, default_server()).output.deepseek_close_experiment ==
+                      policy,
+                  "the selected close experiment arm reaches Engine output options");
+    }
+    body["ninfer"]["deepseek_close_experiment"] = "unknown";
+    failures += check(throws_api([&] { (void)parse_chat_completion_request(body, limits); }),
+                      "the private close selector rejects invalid arms");
+    return failures;
+}
+
 int test_preserve_thinking_options() {
     const Json base = {
         {"model", "m"},
@@ -1797,6 +1824,7 @@ int main() {
     int failures = 0;
     failures += test_parse_string_content();
     failures += test_ninfer_capture_object();
+    failures += test_deepseek_close_experiment();
     failures += test_preserve_thinking_options();
     failures += test_reasoning_effort();
     failures += test_default_thinking_budget();

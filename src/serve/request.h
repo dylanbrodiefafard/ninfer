@@ -49,7 +49,8 @@ private:
 
 // Server-side context needed while parsing/validating a request.
 struct RequestLimits {
-    int default_max_tokens = 8192;
+    int default_max_tokens               = 8192;
+    bool allow_deepseek_close_experiment = false;
 };
 
 struct CompletionUsage {
@@ -247,6 +248,7 @@ struct GenerationRequest {
     bool stream         = false;
     bool include_usage  = false;
     // Presence belongs to the exact budget leaf: explicit null disables the server default.
+    std::optional<ninfer::DeepSeekClosePolicy> deepseek_close_experiment;
     bool thinking_token_budget_specified = false;
     std::optional<std::uint32_t> thinking_token_budget;
     std::string thinking_token_budget_param = "thinking_token_budget";
