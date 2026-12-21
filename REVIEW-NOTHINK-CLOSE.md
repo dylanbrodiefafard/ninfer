@@ -511,3 +511,60 @@ runs the primary panel before the secondary panel. It separates complete matched
 from incomplete, invalid and superseded draws. The private judgments classify nonzero close
 boundaries against the answer prefix rather than inferring correctness from a clean finish.
 The p-less comparator is unchanged.
+
+## Independent review of the per-request screen (`07102db42..cc07ff57c`)
+
+**Code: GO. Launcher: GO as an exploratory screen.** No blocking finding. The accepted strict
+p-less tie difference is not reconsidered.
+
+### Code
+
+1. **Thinking-on requests keep the production close.** `make_output_session` fixes `Stop` from
+   the request's thinking mode, and a replacement inherits the source session's policy, not
+   the reopened prompt's mode (`src/targets/deepseek_v4_1_flash/impl/frontend/frontend.cpp:1223–1237`).
+   The executor's only recovery construction passes that source
+   (`src/runtime/engine/concurrent_executor.h:1674–1676`). The new test covers a reasoning-limit
+   retry reopened without reasoning under all three selectors; other retries use the same call.
+2. **`stop`, and an absent selector, match `5bda55aba` for thinking-off requests.** The stop
+   predicate, mask fill and preview take the production branches; the additions there only
+   record a diagnostic. As in production, `stop` excludes the close until non-whitespace text is
+   visible, while `continue` admits it from the first token. A `continue` close at zero bytes
+   therefore has no `stop` counterpart.
+3. **The selector is isolated.** It is parsed into the request's own output options, held const
+   in its session, and applied through per-lane suppression and per-row masks. Only Chat
+   Completions on a server started with the environment value `request` accepts it; other
+   servers and protocols reject the key.
+4. **The trace is sound.** Events are recorded at commit, not preview, with the attempt index.
+   A first close that lands on the output limit is logged as `hidden_bound`, so it does not
+   count as continuing.
+
+### Launcher (`launch.py`, private)
+
+Checked by reading, by an offline `validate()`, by calling the production guard while
+production was up (it refused), and by rendering a report from synthetic receipts in a
+scratch directory. Matched, missing, timed-out and unexercised draws were separated correctly.
+The binary is newer than the last source edit, and it and its receipt match their pins. The
+three incident prompt counts match the production log. Arms share a block in six different
+orders; both locks, the lease watchdog, the cutoff, resume and private outputs are intact, and
+there is no clock-time start.
+
+Limits to know before launching; none blocks:
+
+1. **The run may expose no close at all.** The two incident draws ran at a mean decode
+   concurrency of about 4.4 and 4.8 with most of the prompt cached. Here they run cold at three
+   lanes, so their trajectories can diverge before the close. In that log 12 of 1,954 completed
+   thinking-off requests ended on a content close. If the summary shows no set with a committed
+   `continue` transition, the result is inconclusive, not a tie. More seeds on the incident
+   prompts would be the useful follow-up; the time below leaves room for them.
+2. **`mask` exposure has only a proxy.** Use a `hidden_stop` in the matched `stop` draw as a hint
+   that the mask mattered; the trajectories are not guaranteed to be the same.
+3. **A repeatable failure blocks later sets.** `run()` stops the visit after any retryable draw
+   and resumes from the first pending block (`launch.py:759–778`). If the same block fails twice,
+   inspect it instead of resuming again.
+
+**Time.** The launcher budgets about 40 minutes, with a 55-minute serving cutoff and up to
+5 minutes of teardown. The incident log shows about 3,700 tokens/s for large prefills and
+75–110 tokens/s per lane at three lanes, so about 20 minutes is more likely. Private grading
+is extra.
+
+Verification: no build, GPU use, launcher run or production request.
