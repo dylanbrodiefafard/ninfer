@@ -23,6 +23,7 @@ from pm6_handoff import (
     TERM,
     Custody,
     StopRun,
+    bounded_command,
     containers_absent,
     kfd_idle,
     nvidia_idle,
@@ -122,14 +123,15 @@ def control(unit, args, deadline, log, *, capture=False):
     remaining = deadline - time.time()
     if remaining <= 0:
         return None
+    seconds = min(2, remaining)
     try:
         return subprocess.run(
-            ["systemctl", "--user", *args, "--", unit],
+            bounded_command(["systemctl", "--user", *args, "--", unit], seconds),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE if capture else log,
             stderr=log,
             text=True,
-            timeout=min(2, remaining),
+            timeout=seconds + 0.1,
             check=False,
         )
     except subprocess.TimeoutExpired:

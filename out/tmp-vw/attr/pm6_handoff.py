@@ -126,7 +126,7 @@ def publish_launch(path, inventory):
         os.close(fd)
 
 
-def keep_locks(channel, paths, admit_by, deadline, identities, driver_pid):
+def keep_locks(channel, paths, admit_by, deadline, identities, driver):
     # This sibling service owns both descriptors independently of the driver and workers.
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, signal.SIG_IGN)
@@ -142,7 +142,7 @@ def keep_locks(channel, paths, admit_by, deadline, identities, driver_pid):
             {
                 "window": START,
                 "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-                "driver": pid_identity(driver_pid),
+                "driver": driver,
                 "keeper": pid_identity(os.getpid()),
                 "worker_slice": str(worker_slice),
                 "units": {},
@@ -177,7 +177,7 @@ class Custody:
     def __init__(self, paths, admit_by, deadline, identities=IDENTITIES):
         self.identities = identities
         self.units = {}
-        self.container_ids = set()
+        driver = pid_identity(os.getpid())
         self.channel, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         try:
             with peer:
@@ -201,7 +201,7 @@ class Custody:
                         str(admit_by),
                         str(deadline),
                         str(identities),
-                        str(os.getpid()),
+                        json.dumps(driver),
                         *map(str, paths),
                     ],
                     stdin=peer,
@@ -227,11 +227,7 @@ class Custody:
     def record(self):
         publish(
             self.identities,
-            {
-                **self.inventory,
-                "units": self.units,
-                "container_ids": sorted(self.container_ids),
-            },
+            {**self.inventory, "units": self.units},
         )
 
     def release(self, deadline):
@@ -245,12 +241,22 @@ class Custody:
             raise StopRun("PM6 keeper did not acknowledge the verified handoff")
 
 
+def bounded_command(args, seconds):
+    # Keep probes in the interlock's process group for the independent outer cutoff.
+    return ["timeout", "--foreground", "--signal=KILL", f"{max(0.000001, seconds):.6f}s", *args]
+
+
 def query(args, deadline):
     remaining = deadline - time.time()
     if remaining <= 0:
         raise StopRun("PM6 handoff probe is out of time")
+    seconds = min(2, remaining)
     return subprocess.check_output(
-        args, stdin=subprocess.DEVNULL, text=True, timeout=min(2, remaining)
+        bounded_command(args, seconds),
+        stdin=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        timeout=seconds + 0.1,
     )
 
 
@@ -264,16 +270,13 @@ def container_ids(deadline, *, label=None, run=query):
 
 
 def containers_absent(custody, deadline, *, run=query):
-    # Native PM6 creates no containers, but remember all full IDs seen under its reserved
-    # label (including stopped containers) even if a subsequent query no longer sees it.
-    labelled = container_ids(deadline, label=CONTAINER_LABEL, run=run)
-    if not labelled <= custody.container_ids:
-        custody.container_ids.update(labelled)
-        custody.record()
-    present = (
-        container_ids(deadline, run=run) & custody.container_ids if custody.container_ids else set()
+    # Native PM6 creates no containers. Seeing the label is a clearance failure,
+    # never evidence of ownership to publish in the identity record.
+    owned = set(custody.inventory["container_ids"])
+    return not (
+        container_ids(deadline, label=CONTAINER_LABEL, run=run)
+        or (owned and container_ids(deadline, run=run) & owned)
     )
-    return not (labelled or present)
 
 
 def nvidia_idle(deadline, *, run=query):
@@ -342,7 +345,16 @@ if __name__ == "__main__":
     os.umask(0o077)
     # systemd-cat gives the keeper its own journal socket. Logging must not delay exit.
     os.set_blocking(sys.stderr.fileno(), False)
-    admit_by, deadline, identities, driver_pid, *paths = sys.argv[1:]
+    if sys.argv[1] != "--keeper":
+        # A separate process enforces the lease even if the keeper cannot handle SIGALRM.
+        remaining = float(sys.argv[2]) - time.time()
+        if remaining <= 0:
+            sys.exit(1)
+        os.execvp(
+            "timeout",
+            bounded_command([sys.executable, __file__, "--keeper", *sys.argv[1:]], remaining),
+        )
+    admit_by, deadline, identities, driver, *paths = sys.argv[2:]
     with socket.socket(fileno=0) as channel:
         try:
             sys.exit(
@@ -352,7 +364,7 @@ if __name__ == "__main__":
                     float(admit_by),
                     float(deadline),
                     Path(identities),
-                    int(driver_pid),
+                    json.loads(driver),
                 )
             )
         except (OSError, StopRun, KeyError, ValueError) as exc:

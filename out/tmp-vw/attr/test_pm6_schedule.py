@@ -249,25 +249,18 @@ class HandoffTest(unittest.TestCase):
                 )
                 self.assertEqual(clock(), arrival if expected else 5)
 
-    def test_docker_checks_stopped_labels_and_remembers_full_ids(self):
-        container = "c" * 64
-        custody = SimpleNamespace(container_ids=set(), record=Mock())
-        responses = iter((container, container, "", container, "", ""))
-
-        def run(args, deadline):
-            self.assertIn("--all", args)
-            self.assertIn("--no-trunc", args)
-            self.assertEqual(deadline, 10)
-            return next(responses)
-
-        run = Mock(side_effect=run)
-        self.assertFalse(handoff.containers_absent(custody, 10, run=run))
+    def test_docker_checks_stopped_labels_without_claiming_ownership(self):
+        custody = SimpleNamespace(inventory={"container_ids": []}, record=Mock())
+        run = Mock(side_effect=("c" * 64, ""))
         self.assertFalse(handoff.containers_absent(custody, 10, run=run))
         self.assertTrue(handoff.containers_absent(custody, 10, run=run))
-        self.assertIn(f"label={handoff.CONTAINER_LABEL}", run.call_args_list[0].args[0])
-        self.assertNotIn("--filter", run.call_args_list[3].args[0])
-        self.assertEqual(custody.container_ids, {container})
-        custody.record.assert_called_once()
+        args, deadline = run.call_args_list[0].args
+        self.assertEqual(deadline, 10)
+        self.assertIn("--all", args)
+        self.assertIn("--no-trunc", args)
+        self.assertIn(f"label={handoff.CONTAINER_LABEL}", args)
+        self.assertEqual(custody.inventory["container_ids"], [])
+        custody.record.assert_not_called()
 
 
 class ProductionTest(unittest.TestCase):
@@ -294,27 +287,32 @@ class ProductionTest(unittest.TestCase):
                 path.touch()
             publish(identities, self.inventory())
             with (
-                patch("sys.stdout", new_callable=io.StringIO) as out,
-                patch.object(production, "kill_pid") as kill,
+                patch.object(production, "Diagnostic") as diagnostic,
+                patch.object(
+                    production, "inspect_locks", wraps=production.inspect_locks
+                ) as inspect,
+                patch.object(production, "release_holders") as release,
                 patch.object(production, "verify_handoff") as verify,
                 patch.object(production, "query") as query,
                 patch.object(production.os, "execvp") as execute,
+                production.clearance(dry_run=True, identities=identities, paths=paths),
             ):
-                production.handoff([], dry_run=True, identities=identities, paths=paths)
-            for path in paths:
-                self.assertIn(f"fuser {path}:", out.getvalue())
-            for mock in (kill, verify, query, execute):
+                pass
+            self.assertEqual(inspect.call_args.args[0], paths)
+            self.assertIn("Nothing killed", diagnostic.return_value.write.call_args.args[0])
+            for mock in (release, verify, query, execute):
                 mock.assert_not_called()
 
     def test_only_latest_owned_ids_are_targeted_and_idle_failure_denies_exec(self):
         unit = f"ninfer-pm6-chunk-{'a' * 32}.service"
         owned = "b" * 64
         other = "c" * 64
+        id_only = "d" * 64
         initial = self.inventory()
         final = {
             **initial,
             "units": {unit: {"launcher": {"pid": 411}, "pgids": []}},
-            "container_ids": [owned],
+            "container_ids": [owned, id_only],
         }
         for idle in (True, False):
             with self.subTest(idle=idle), tempfile.TemporaryDirectory() as tmp:
@@ -323,7 +321,9 @@ class ProductionTest(unittest.TestCase):
                     path.touch()
                 clock = FakeClock(handoff.HANDOFF_START)
 
-                def verify(settled, containers, nvidia, kfd, deadline, *, paths=paths, clock=clock):
+                def verify(
+                    settled, containers, nvidia, kfd, deadline, *, log, paths=paths, clock=clock
+                ):
                     for path in paths:
                         with path.open() as fd, self.assertRaises(BlockingIOError):
                             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -336,16 +336,18 @@ class ProductionTest(unittest.TestCase):
                         clock=clock,
                         elapsed=clock,
                         sleep=clock.sleep,
-                        log=io.StringIO(),
+                        log=log,
                     )
 
                 with (
                     patch.object(
                         production, "time", SimpleNamespace(time=clock, sleep=clock.sleep)
                     ),
-                    patch.object(production, "read_inventory", side_effect=(initial, final)),
-                    patch.object(production, "inspect_locks") as inspect,
-                    patch.object(production, "kill_pid") as kill,
+                    patch.object(
+                        production, "read_inventory", side_effect=(initial, initial, final)
+                    ),
+                    patch.object(production, "release_holders") as release,
+                    patch.object(production, "same_pid", return_value=False),
                     patch.object(production, "finish") as finish,
                     patch.object(production, "unit_empty", return_value=True),
                     patch.object(production, "query") as query,
@@ -353,29 +355,175 @@ class ProductionTest(unittest.TestCase):
                         production,
                         "container_ids",
                         side_effect=lambda _deadline, label=None: (
-                            set() if label else {other} if query.called else {owned, other}
+                            {owned, other} if label and not query.called else set()
                         ),
                     ),
                     patch.object(production, "verify_handoff", side_effect=verify),
                     patch.object(production, "nvidia_idle", return_value=True),
                     patch.object(production, "kfd_idle", return_value=idle),
-                    patch.object(production.os, "execvp") as execute,
                 ):
                     if idle:
-                        production.handoff(["job"], paths=paths)
-                        execute.assert_called_once_with("job", ["job"])
-                        self.assertEqual(clock(), handoff.PRODUCTION + 5)
+                        with production.clearance(paths=paths) as files:
+                            self.assertEqual(len(files), 2)
+                        self.assertEqual(clock(), handoff.HANDOFF + 5)
                     else:
-                        with self.assertRaisesRegex(handoff.StopRun, "GPU clearance denied"):
-                            production.handoff(["job"], paths=paths)
-                        execute.assert_not_called()
-                        self.assertEqual(clock(), handoff.PRODUCTION + 15)
-                inspect.assert_called_once_with(paths)
-                self.assertEqual([call.args[0]["pid"] for call in kill.call_args_list], [410, 411])
+                        with (
+                            self.assertRaisesRegex(handoff.StopRun, "GPU clearance denied"),
+                            production.clearance(paths=paths),
+                        ):
+                            self.fail("uncleared GPUs allowed production")
+                        self.assertEqual(clock(), handoff.PRODUCTION)
+                release.assert_called_once_with(final, paths, handoff.PRODUCTION)
                 self.assertEqual(finish.call_args.args[0], unit)
                 query.assert_called_once_with(
                     [*handoff.DOCKER, "rm", "--force", owned], handoff.PRODUCTION
                 )
+
+    def test_removal_requires_both_id_and_label(self):
+        owned, id_only, label_only = (char * 64 for char in "abc")
+        with (
+            patch.object(production, "container_ids", return_value={owned, label_only}) as ids,
+            patch.object(production, "query") as query,
+        ):
+            production.remove_owned_containers({owned, id_only}, 10)
+        ids.assert_called_once_with(10, label=handoff.CONTAINER_LABEL)
+        query.assert_called_once_with([*handoff.DOCKER, "rm", "--force", owned], 10)
+
+    def test_stopped_holder_escalates_but_recorded_openers_and_reused_pids_do_not(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            queue, gpu = (Path(tmp) / name for name in ("queue", "gpu"))
+            queue.touch()
+            gpu.touch()
+            script = """
+import fcntl, os, signal, sys
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open(sys.argv[1]) as fd:
+    if sys.argv[2] == "lock":
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    os.kill(os.getpid(), signal.SIGSTOP)
+    while True:
+        signal.pause()
+"""
+            with (
+                gpu.open() as unrelated,
+                subprocess.Popen([sys.executable, "-c", script, queue, "lock"]) as keeper,
+                subprocess.Popen([sys.executable, "-c", script, queue, "open"]) as opener,
+            ):
+                fcntl.flock(unrelated, fcntl.LOCK_EX)
+                try:
+                    pid, status = os.waitpid(keeper.pid, os.WUNTRACED)
+                    self.assertTrue(os.WIFSTOPPED(status))
+                    _, status = os.waitpid(opener.pid, os.WUNTRACED)
+                    self.assertTrue(os.WIFSTOPPED(status))
+                    me = handoff.pid_identity(os.getpid())
+                    record = {
+                        "keeper": handoff.pid_identity(pid),
+                        "driver": handoff.pid_identity(opener.pid),
+                        "units": {
+                            "submitter": {"launcher": {**me, "start_ticks": me["start_ticks"] + 1}}
+                        },
+                    }
+                    with patch.object(
+                        signal, "pidfd_send_signal", wraps=signal.pidfd_send_signal
+                    ) as send:
+                        production.release_holders(record, (queue, gpu), time.time() + 5)
+                    self.assertEqual(keeper.wait(timeout=1), -signal.SIGKILL)
+                    self.assertEqual(
+                        [call.args[1] for call in send.call_args_list],
+                        [signal.SIGCONT, signal.SIGTERM, signal.SIGKILL],
+                    )
+                    with queue.open() as fd:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    for child in (keeper, opener):
+                        if child.poll() is None:
+                            child.kill()
+
+    def test_stalled_external_probes_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            lock = directory / "queue"
+            lock.touch()
+            for name in ("fuser", "docker", "nvidia-smi"):
+                tool = directory / name
+                tool.write_text(
+                    f"#!{sys.executable}\nimport os, signal\nos.kill(os.getpid(), signal.SIGSTOP)\n"
+                )
+                tool.chmod(0o700)
+            with patch.dict(os.environ, {"PATH": f"{tmp}:{os.environ['PATH']}"}):
+                with self.assertRaisesRegex(handoff.StopRun, "inconclusive fuser"):
+                    production.inspect_locks((lock,), time.time() + 0.2)
+                for probe in (handoff.container_ids, handoff.nvidia_idle):
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        probe(time.time() + 0.2)
+
+    def test_outer_cutoff_even_with_full_stderr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            worker = Path(tmp) / "hung.py"
+            worker.write_text("import os, signal\nos.kill(os.getpid(), signal.SIGSTOP)\n")
+            driver = """
+import sys, time
+import pm6_production as production
+production.__file__ = sys.argv[1]
+raise SystemExit(production.main([str(time.clock_gettime(time.CLOCK_BOOTTIME) - 239.5), '--dry-run']))
+"""
+            env = {**os.environ, "PYTHONPATH": str(Path(__file__).parent)}
+            cmd = [sys.executable, "-c", driver, worker]
+            visible = subprocess.run(cmd, env=env, capture_output=True, timeout=3, check=False)
+            self.assertNotEqual(visible.returncode, 0)
+            self.assertIn(b"DO NOT START: 4-minute hard timeout expired", visible.stderr)
+            reader, writer = os.pipe()
+            try:
+                os.set_blocking(writer, False)
+                with self.assertRaises(BlockingIOError):
+                    while True:
+                        os.write(writer, b"x" * 4096)
+                os.set_blocking(writer, True)
+                blocked = subprocess.run(cmd, env=env, stderr=writer, timeout=3, check=False)
+                self.assertNotEqual(blocked.returncode, 0)
+                self.assertTrue(os.get_blocking(writer))
+            finally:
+                os.close(writer)
+                os.close(reader)
+
+    def test_clearance_transfers_locks_without_timing_out_production(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [str(Path(tmp) / name) for name in ("queue", "gpu")]
+            for path in paths:
+                Path(path).touch()
+            worker = Path(tmp) / "checked.py"
+            worker.write_text(
+                "import fcntl, socket, sys\n"
+                f"files = [open(path) for path in {paths!r}]\n"
+                "for file in files: fcntl.flock(file, fcntl.LOCK_EX)\n"
+                "with socket.socket(fileno=int(sys.argv[2])) as peer:\n"
+                "    socket.send_fds(peer, [b'R'], [file.fileno() for file in files])\n"
+            )
+            job = """
+import fcntl, sys, time
+time.sleep(1.1)
+for path in sys.argv[1:]:
+    with open(path) as fd:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            continue
+        raise AssertionError(f'lock not held: {path}')
+raise SystemExit(42)
+"""
+            driver = """
+import sys
+import pm6_production as production
+production.__file__ = sys.argv[1]
+raise SystemExit(production.supervise([sys.executable, '-c', *sys.argv[2:]], False, 1))
+"""
+            result = subprocess.run(
+                [sys.executable, "-c", driver, worker, job, *paths],
+                env={**os.environ, "PYTHONPATH": str(Path(__file__).parent)},
+                timeout=4,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 42)
 
     def test_busy_lock_denies_production_without_targeting_its_opener(self):
         clock = FakeClock(handoff.HANDOFF_START)
@@ -387,7 +535,7 @@ class ProductionTest(unittest.TestCase):
                 paths[1].open() as held,
                 patch.object(production, "time", SimpleNamespace(time=clock, sleep=clock.sleep)),
                 patch.object(production, "read_inventory", return_value=self.inventory()),
-                patch.object(production, "kill_pid") as kill,
+                patch.object(production, "same_pid", return_value=False),
                 patch.object(production, "verify_handoff") as verify,
                 patch.object(
                     production,
@@ -399,19 +547,14 @@ class ProductionTest(unittest.TestCase):
                 patch.object(production.os, "execvp") as execute,
             ):
                 fcntl.flock(held, fcntl.LOCK_EX)
-                with self.assertRaisesRegex(handoff.StopRun, "timed out acquiring gpu"):
-                    production.handoff(["job"], paths=paths)
+                with (
+                    self.assertRaisesRegex(handoff.StopRun, "timed out acquiring gpu"),
+                    production.clearance(paths=paths),
+                ):
+                    self.fail("acquired an unrelated process's lock")
             self.assertEqual(clock(), handoff.PRODUCTION)
-            self.assertEqual(kill.call_args.args[0]["pid"], 410)
             verify.assert_not_called()
             execute.assert_not_called()
-
-    def test_pid_reuse_is_not_signalled(self):
-        identity = handoff.pid_identity(os.getpid())
-        identity["start_ticks"] += 1
-        with patch.object(signal, "pidfd_send_signal") as send:
-            production.kill_pid(identity, handoff.PRODUCTION)
-        send.assert_not_called()
 
 
 class NativeScopeTest(unittest.TestCase):
@@ -436,15 +579,18 @@ class NativeScopeTest(unittest.TestCase):
                 self.assertEqual(initial["keeper"], handoff.pid_identity(initial["keeper"]["pid"]))
                 self.assertEqual(initial["container_labels"], [handoff.CONTAINER_LABEL])
                 self.assert_held(paths)
-                custody.container_ids.add("c" * 64)
-                custody.record()
-                self.assertEqual(production.read_inventory(identities)["container_ids"], ["c" * 64])
                 identities.with_suffix(".partial").mkdir()
-                custody.container_ids.add("d" * 64)
                 with self.assertRaises(IsADirectoryError):
                     custody.record()
-                self.assertEqual(production.read_inventory(identities)["container_ids"], ["c" * 64])
-                os.kill(initial["keeper"]["pid"], signal.SIGTERM)
+                self.assertEqual(production.read_inventory(identities)["container_ids"], [])
+                os.kill(initial["keeper"]["pid"], signal.SIGSTOP)
+                proc_stat = Path(f"/proc/{initial['keeper']['pid']}/stat")
+                while time.time() < cutoff - 0.5:
+                    if proc_stat.read_text().rsplit(") ", 1)[1].startswith("T "):
+                        break
+                    time.sleep(0.01)
+                else:
+                    self.fail("keeper did not stop before the cutoff")
                 self.assert_held(paths)
                 self.assertNotEqual(
                     custody.client.wait(timeout=max(0, cutoff - time.time()) + 1), 0
@@ -479,7 +625,12 @@ class NativeScopeTest(unittest.TestCase):
                 with patch.object(handoff, "locks", side_effect=open_locks) as acquire:
                     self.assertEqual(
                         handoff.keep_locks(
-                            channel, paths, handoff.TERM, handoff.LEASE_END, identities, os.getpid()
+                            channel,
+                            paths,
+                            handoff.TERM,
+                            handoff.LEASE_END,
+                            identities,
+                            handoff.pid_identity(os.getpid()),
                         ),
                         1,
                     )
@@ -490,7 +641,12 @@ class NativeScopeTest(unittest.TestCase):
                     identities.with_suffix(".partial").mkdir()
                     with self.assertRaises(IsADirectoryError):
                         handoff.keep_locks(
-                            channel, paths, handoff.TERM, handoff.LEASE_END, identities, os.getpid()
+                            channel,
+                            paths,
+                            handoff.TERM,
+                            handoff.LEASE_END,
+                            identities,
+                            handoff.pid_identity(os.getpid()),
                         )
                     acquire.assert_called_once()
             fake_signal.setitimer.assert_any_call(fake_signal.ITIMER_REAL, 4 * 3600 + 4 * 60)
