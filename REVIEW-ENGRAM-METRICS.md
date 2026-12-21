@@ -83,3 +83,23 @@ Reviewed `8592bf2c4` against `5bda55aba`, the result of
   test was run before I caught that it opens a short-lived loopback HTTP fixture, contrary to
   the no-server constraint. No inference server or GPU ran, and no production files were read.
   Checked host `MemAvailable` stayed above 81 million kB. CUDA/HIP execution was not tested.
+
+## Re-check of `7e96d36fe`
+
+**GO for the host helper-join phase metric.** Re-checked only the changes since `c8ffb6926`.
+The renamed `ninfer_expert_helper_decode_host_join_phase_seconds` family, its JSON summary, HELP,
+and the API and serving docs agree with the existing interval: through the final helper join
+check, including CUDA status queries, HIP stream waits, and host coordination, but not the later
+CUDA synchronization or Hot device bind. HIP can still wait on primary work; the sample is not
+isolated helper latency or additive with Engram gather time.
+
+The timer boundaries and error-handling order are unchanged. The timed helper phase still uses
+exactly two clock reads and one histogram observation per successful round, with no new waits,
+allocations, or atomics. The scrape snapshot, histogram units and buckets, graph integration,
+and Engram accounting are unchanged. The two low findings were not re-reviewed.
+
+The affected build and metrics test passed, as did changed-line clang-tidy and `git diff --check`.
+The CPU-labelled run passed 23 tests; four skipped without an artifact, and the unchanged route
+counts test failed on its stale `100 rounds` expectation (the tool emits `100 served rounds`).
+The metrics test exercised the response handlers directly; the separate loopback test was
+excluded. No GPU workload or server was started. Build `MemAvailable` stayed above 78 GB.
