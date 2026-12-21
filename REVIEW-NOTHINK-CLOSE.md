@@ -568,3 +568,71 @@ Limits to know before launching; none blocks:
 is extra.
 
 Verification: no build, GPU use, launcher run or production request.
+
+## Independent review of the exposure-screen launcher
+
+Private `launch.py`, SHA-256 `fb2f7caf7416…`, against the version cleared above. The server is
+unchanged (`cc07ff57c`). **NO-GO until finding 1 is fixed.** Line numbers are the launcher's
+unless a file is named.
+
+### Findings
+
+1. **Blocking: the worst `continue` outcome is dropped, not counted.** When answer text repeats
+   persistently, the server does not end the turn normally. It fails the request with
+   `generation_recovery_exhausted` (`src/runtime/engine/concurrent_executor.h:2139–2153`), and
+   the client sees an SSE error. The launcher turns that into a retryable `error` (`:413`,
+   `:825`), repeats the same seed, and abandons the draw after a second failure (`:610`). A loop
+   after a hidden close therefore never becomes an exposure, a successful retry replaces it, and
+   two such draws retire the prompt. An invalid tool call after the close (`:429`, `:545`) is
+   treated the same way. This removes only bad outcomes after the cut, so it favors `continue`.
+   In a synthetic run of the scheduler where half of the closes were followed by a loop, 15
+   exposures were abandoned and the report still showed 12 clean ones. The detector needs 4,096
+   repeated tokens, so it can fire within the 8,192-token cap. The production log has no such
+   event, but it also has no turn that continued past a close.
+
+   Smallest fix: keep a server-declared generation failure, or an invalid published call, as a
+   finished, non-retryable draw. Take the first close from the visit's `deepseek_close` records
+   (as `recover_partial_traces` does), cut the text already streamed at that offset, and record
+   the ending as `server failed the turn` or `invalid tool call`. Retry only transport errors,
+   timeouts and cutoffs.
+2. **Wording: the two policies do not follow exactly the same law before the cut** (`:91–92`).
+   With tools declared, the parser holds back a trailing newline as a possible tool-block opener.
+   `continue` bans the close there (`output_parser.h:66`), while `stop` allows it. `continue`
+   also allows a close before visible text. The effect looks negligible: none of the 12
+   production closes followed trailing whitespace. Say "nearly the same" and name the exception.
+3. **Minor: a cutoff can hide long endings.** A draw killed at the deadline after its close is
+   listed as unfinished. The 180-second margin covers the token cap at the logged four-lane
+   speed, so this matters only if the run is slow. Read "closes seen" in that list before
+   comparing.
+
+### What holds
+
+- **Safety code.** Production refusal, memory check, container command, entry point, lock
+  custody, lease watchdog, hash checks, guard, teardown and readiness code are textually
+  identical to the cleared version. The image, pack, engram, binary and receipt pins are the
+  same. The guard refused while production was up, and `validate()` passed offline for all 12
+  prompts. The cutoff is 45 minutes. Resume requires an unchanged manifest and launcher.
+- **Shared draw.** Apart from finding 2, the text before a first-attempt close is what `stop`
+  returns, with finish reason `stop` and no tool calls: a close is not admitted inside or after
+  a tool block. The offset counts published bytes, and nothing is held back at an admitted close.
+- **Priming.** A primed lane keeps a checkpoint one token before the prompt's end. Each
+  `cache_write: false` draw forks it into another lane and never evicts its source. Twelve primed
+  prompts plus four draws use exactly the 16 lanes, and finished disposable lanes are evicted
+  first. The prompts total about 730,000 tokens in a 2,970,000-token pool. Priming can change
+  rounding, as cached production turns did, but not the seed or policy; p-less is off.
+- **Rebuilt prompts.** The log holds no hash of the messages, so exact text cannot be proven. The
+  evidence is strong. For `close-2473` and `close-2581` the system hash, tool names, message
+  count and prompt tokens match. So does the logged prompt length of every earlier request in the
+  same conversation (77 of 77 and 84 of 84), re-rendered from the rebuilt body. The two incident
+  prompts pass the same test (8 of 8 and 3 of 3). `close-2917` matches at all 65 points after its
+  compaction.
+- **Stopping rules.** The target and the four-per-prompt cap stop only new draws; draws already
+  running are finished and counted, so neither selects on what follows the cut. The abandonment
+  rule does, through finding 1. The report states that the rates are not production rates, that
+  mask draws are not matched trajectories, and that no safety claim or production decision follows.
+
+**Time after the fix.** At most 45 minutes of serving plus 5 of teardown. Expect most of it to be
+used unless closes are frequent on these prompts; the number of exposures cannot be predicted.
+
+Verification: source comparison, offline validation, synthetic receipts in a scratch directory,
+and prompt rendering on the CPU. No build, GPU use, launcher run or production request.
