@@ -1,0 +1,76 @@
+import tempfile
+import unittest
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+
+from tools.reference.deepseek_v4_1_flash.engram_hot_rank import (
+    hits_for_scale,
+    load_messages,
+    ranked_rows,
+    sessions,
+    spans,
+    traffic_source,
+)
+from tools.reference.deepseek_v4_1_flash.engram_scale_index import PAGE_BYTES, ROW_BYTES, scale_bits
+
+
+class EngramHotRankTest(unittest.TestCase):
+    def test_rank_blend_and_fill_with_incumbent_order(self):
+        traffic = SimpleNamespace(counts=np.array([0, 1, 2, 0, 2]), positions=5)
+        english = SimpleNamespace(counts=np.array([0, 0, 0, 0, 4]), positions=4)
+        code = SimpleNamespace(counts=np.array([0, 0, 0, 1, 0]), positions=1)
+        incumbent = np.array([3, 0, 4, 1, 2], dtype=np.uint32)
+        np.testing.assert_array_equal(ranked_rows(traffic, [], 0, incumbent, 4), [2, 4, 1, 3])
+        np.testing.assert_array_equal(
+            ranked_rows(traffic, [english, code], 0.5, incumbent, 3), [4, 2, 3]
+        )
+
+    def test_scale_baseline_counts_exact_ties(self):
+        pages = bytearray(2 * PAGE_BYTES)
+        for row, block, bits in [(0, 1, 0xB800), (0, 7, 0x3C00), (1, 4, 0xBC00), (28, 0, 0x4000)]:
+            offset = (row // 28) * PAGE_BYTES + (row % 28) * ROW_BYTES + block * 18
+            pages[offset : offset + 2] = bits.to_bytes(2, "little")
+        scales = scale_bits(pages, 29)
+        self.assertEqual(scales[[0, 1, 28]].tolist(), [0x3C00, 0x3C00, 0x4000])
+        evaluate = np.zeros(29, dtype=np.uint32)
+        evaluate[[0, 1, 28]] = [3, 7, 5]
+        self.assertEqual(hits_for_scale(scales, evaluate, [2, 3]), [8, 15])
+
+    def test_only_allowlisted_sessions_and_no_inherited_decode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events.jsonl"
+            past = '{"type":"message_end","message":{"role":"assistant","provider":"local","model":"work","timestamp":0,"content":"past"}}\n'
+            future = '{"type":"message_end","message":{"role":"assistant","provider":"local","model":"work","timestamp":2000,"content":"future"}}\n'
+            path.write_text(
+                'journal preamble\n{"type":"session","timestamp":"1970-01-01T00:00:01Z"}\n'
+                + past
+                + future,
+                encoding="utf-8",
+            )
+            messages = load_messages(path, {"local:work"})
+            cut = datetime.fromtimestamp(1, tz=UTC)
+            self.assertEqual(list(sessions(Path(tmp), [Path(tmp)])), [(cut, path.resolve())])
+            decode = [
+                text for text, kind, _ in spans(messages, cut, cut, True, False) if kind == "decode"
+            ]
+            self.assertEqual(decode, ["future"])
+            path.write_text(past + future.replace('"work"', '"other"'), encoding="utf-8")
+            self.assertEqual(load_messages(path, {"local:work"}), [])
+
+    def test_work_rollout_boundaries(self):
+        cases = (
+            ("2026-12-18T09:29:59-06:00", "work_1017"),
+            ("2026-12-18T09:30:00-06:00", "work_1214_cal1"),
+            ("2026-12-21T08:55:00-06:00", "work_1214_b"),
+        )
+        for stamp, source in cases:
+            instant = datetime.fromisoformat(stamp)
+            self.assertEqual(traffic_source(False, instant), source)
+            self.assertEqual(traffic_source(True, instant), "hosted_1214")
+
+
+if __name__ == "__main__":
+    unittest.main()

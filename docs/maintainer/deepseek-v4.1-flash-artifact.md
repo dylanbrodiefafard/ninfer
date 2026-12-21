@@ -237,6 +237,46 @@ written file has 4,194,304 hot pages (16 GiB, 113,246,208 rows): 129.53 GB in al
 files are local data and are never committed; the header records only their digests and token
 total.
 
+### Evaluating a 1214 ranking refresh
+
+`python3.11 -m tools.reference.deepseek_v4_1_flash.engram_hot_rank --help` describes the offline
+CPU tool. Point its work and hosted inputs at private directories of original pi sessions or
+final-message events, with exact provider/model aliases. It rejects mixed-model sessions and
+classifies work-alias turns by the serving rollout timestamps. Supply the 1017 serving artifact
+to admit 1017 observations: the tool compares its serialized BPE vocabulary and all Engram
+addressing tensors with the 1214 artifact. Telemetry containing token counts but no token IDs or
+text cannot contribute lookups. Later sessions are held out; inherited pre-cutoff messages supply
+context only. Text is re-tokenized with the native 1214 tokenizer. Reconstructed framing, sampled
+reasoning, output and tool calls approximate committed decode, not speculative or replayed
+lookups. Identical token spans with identical incoming three-token history are counted once per
+prompt/decode class across the splits.
+
+Training weights decode positions 4:1 over prompt positions. Supply independent English and code
+UTF-8 documents (plain text or JSONL with a `text` field) or neither. Each corpus contributes half
+the prior's unit mass, then the combined prior is scaled by `w` times the weighted traffic mass.
+Evaluate `w` in `{0, 0.1, 0.25, 0.5}` on held-out decode lookups only; choose by 4 GiB hit rate,
+then 8 GiB, then smaller `w`. Zero-score slots use the incumbent section order. With no prior,
+positive-weight arms are unavailable. Capacities include the row store's resident bitmap and
+prefix index, but not its separate SSD page/cache traffic. A static RAM hit is not a latency
+measurement.
+
+The incumbent comparator reads only IDs from the hot-section pages. Unlike Qwen4, the incumbent
+DeepSeek tier is already frequency-ranked, not scale-ranked. For an additional scale baseline,
+`python3.11 -m tools.reference.deepseek_v4_1_flash.engram_scale_index --help` describes the
+reusable index from one sequential, rate-limited body pass. IQ4_NL has eight block scales rather
+than a single row scale, so this comparator uses the largest absolute block scale, breaking ties
+by ascending row ID. Evaluate both sizes on the same IQ4_NL table; the results do not model a
+different row codec.
+
+The private output is `ranked-rows.u32`, a contiguous little-endian array of absolute row IDs, and
+`report.json`, which records its binding, realized coverage and held-out hit rates. No server flag
+is needed: the proposed offline packer validates the binding and unique in-range IDs, reads base
+pages in ascending page order, and places exact IQ4_NL row bytes in ranked order into replacement
+hot pages. Stage a separate table (reflink the original where supported), preserve its body and
+source identity, and update only the hot descriptor and suffix. Use the existing `--ngram-table`
+and `--ngram-ram-capacity` flags to load the refreshed tier on a later restart. Do not edit the
+live file in place.
+
 ## 8. Conversion and validation
 
 ```text
