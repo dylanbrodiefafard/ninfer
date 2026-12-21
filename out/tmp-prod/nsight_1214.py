@@ -25,11 +25,14 @@ from typing import NamedTuple
 from nsight_capture_1214 import (
     CAPTURE_SECONDS,
     CELLS,
+    METRICS_AFTER,
+    METRICS_BEFORE,
     OVERRIDE_CELLS,
     PORT,
     SESSION,
     START_TRACE_FLAGS,
     analyze,
+    server_metrics_delta,
     validate_usage,
 )
 
@@ -552,6 +555,51 @@ def draft_length_summary(rows, fields, min_confident_rounds):
     return lines
 
 
+def server_metrics_summary(rows):
+    """Report host-side Engram and helper times from the server's own counters."""
+
+    def number(value):
+        return "—" if value is None else f"{value:.3f}"
+
+    def times(histogram, *keys):
+        return " / ".join(number(histogram and histogram[key]) for key in keys)
+
+    lines = [
+        "",
+        "## Host timings from the server's /metrics",
+        "",
+        "Counter changes from just before `nsys start` to just after `nsys stop`, divided by the",
+        "decode rounds the server counted between them. The window is wider than the trace: decoding",
+        "continues while Nsight starts, stops and exports. It includes rounds of every draft length",
+        "and batch size, and graph builds. Gather time is host time, not proven GPU stall: the GPU can",
+        "work during a gather. Compare it with the GPU idle in the pre-H2D window above. p95 is the",
+        "upper bound of its histogram bucket.",
+        "",
+        "| Cell | Window s | Rounds | Rows per round (RAM hot / row cache / disk) | Disk KiB per round | Disk batches per round | Disk batch ms (mean / p95 ≤) | Gather ms per round (mean / p95 ≤) | Helper host join ms per round (mean / p95 ≤) |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for name, row in rows.items():
+        host = row["server_metrics"]
+        if host["status"] != "measured":
+            lines.append(f"| {name} | {host['status']} |" + " — |" * 7)
+            continue
+        rounds = host["decode_rounds"]
+        sources = " / ".join(number(value) for value in host["rows_per_round"].values())
+        disk_bytes, batch = host["disk_bytes_per_round"], host["disk_batch"]
+        cells = (
+            number(host["window_seconds"]),
+            f"{rounds:.0f}",
+            sources,
+            number(None if disk_bytes is None else disk_bytes / 1024),
+            number(batch and batch["observations"] / rounds),
+            times(batch, "mean_ms", "p95_at_most_ms"),
+            times(host["gather"], "ms_per_round", "p95_at_most_ms"),
+            times(host["helper_host_join"], "ms_per_round", "p95_at_most_ms"),
+        )
+        lines.append(f"| {name} | " + " | ".join(cells) + " |")
+    return lines
+
+
 def summary(campaign):
     root, cells, override = campaign
     min_confident_rounds = 30
@@ -610,7 +658,7 @@ def summary(campaign):
             "Pre-H2D idle is a subset of total idle, not proof of a disk stall.",
             f"Cells with fewer than {min_confident_rounds} settled decode rounds are low-confidence.",
             "Acquire/join is a primary CUDA kernel, not an AMD execution-time measurement.",
-            "Standalone host gather duration and disk-miss rows per round are not exposed by this build.",
+            "Host gather time and row sources are not in the trace; see the server /metrics section.",
             "",
             "| Phase | " + " | ".join(cells) + " |",
             "|---|" + "---:|" * len(cells),
@@ -635,6 +683,7 @@ def summary(campaign):
             values.append(text)
         lines.append(f"| {label} | " + " | ".join(values) + " |")
     lines.extend(draft_length_summary(rows, fields, min_confident_rounds))
+    lines.extend(server_metrics_summary(rows))
     text = "\n".join(lines) + "\n"
     tmp = root / "summary.md.tmp"
     tmp.write_text(text)
@@ -660,6 +709,10 @@ def publish_capture(campaign, stage, name):
         metrics = analyze(stage / "capture.sqlite", cell.concurrency)
         metrics["prompt_tokens"] = [prompt for prompt, _ in usages]
         metrics["cached_tokens"] = sum(cached for _, cached in usages)
+        host = server_metrics_delta(stage / METRICS_BEFORE, stage / METRICS_AFTER)
+        metrics["server_metrics"] = host
+        if host["status"] == "measured":
+            metrics["engram_disk_rows_per_round"] = host["rows_per_round"]["disk_read"]
         if campaign.override is not None:
             metrics["server_build_override"] = campaign.override._asdict()
     except (ValueError, sqlite3.DatabaseError) as exc:

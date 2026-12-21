@@ -307,6 +307,11 @@ class WorkloadTest(unittest.TestCase):
             system = next(worker.archive_sections(cell.context))
             streams = []
             traced = threading.Event()
+            calls = []
+
+            def scrape(url, **_kwargs):
+                calls.append(url)
+                raise ConnectionRefusedError("no metrics")
 
             def stream(body, gate, ready, _stop, **_kwargs):
                 streams.append(body)
@@ -324,6 +329,7 @@ class WorkloadTest(unittest.TestCase):
                 return 4, [cell.context, cell.context - 100]
 
             def nsys(operation, *_args):
+                calls.append(operation)
                 if operation == "stop":
                     for suffix in (".sqlite", ".nsys-rep"):
                         (stage / f"capture{suffix}").write_text("fixture")
@@ -333,9 +339,13 @@ class WorkloadTest(unittest.TestCase):
                 patch.object(worker, "long_prefix", return_value=system),
                 patch.object(worker, "stream_request", side_effect=stream),
                 patch.object(worker, "nsys", side_effect=nsys),
+                patch.object(worker, "urlopen", side_effect=scrape),
                 patch.object(worker, "CAPTURE_SECONDS", 0),
             ):
                 worker.capture(name, stage / "capture", worker.CELLS)
+            # Both scrapes fail, and the capture still flushes below.
+            url = f"http://127.0.0.1:{worker.PORT}/metrics"
+            self.assertEqual(calls, [url, "start", "stop", url])
             self.assertEqual(len({body["messages"][1]["content"] for body in streams}), 7)
             self.assertEqual(
                 json.loads((stage / "flushed").read_text()),
@@ -514,6 +524,62 @@ class AttributionTest(unittest.TestCase):
             self.assertAlmostEqual(metrics["median_round_share_pct"]["helper_join"], 10 / 3)
 
 
+class ServerMetricsTest(unittest.TestCase):
+    @staticmethod
+    def scrape(clock, rounds, rows, disk_bytes, batches, seconds):
+        def histogram(name, count, total):
+            return (
+                f"# TYPE {name} histogram\n"
+                f'{name}_bucket{{le="0.001"}} {count // 2}\n'
+                f'{name}_bucket{{le="0.0025"}} {count}\n'
+                f'{name}_bucket{{le="+Inf"}} {count}\n'
+                f"{name}_sum {total}\n{name}_count {count}\n"
+            )
+
+        return (
+            f"{worker.SCRAPE_CLOCK} {clock}\n"
+            + "".join(
+                f'ninfer_engram_row_lookups_total{{outcome="{outcome}"}} {value}\n'
+                for outcome, value in zip(("ram_hot", "row_cache", "disk_read"), rows, strict=True)
+            )
+            + f"ninfer_engram_disk_read_bytes_total {disk_bytes}\n"
+            + histogram("ninfer_engram_disk_read_batch_seconds", batches, batches * 0.0005)
+            + histogram(worker.GATHER, rounds, seconds)
+        )
+
+    def test_deltas_per_round_missing_series_and_bad_scrapes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            before, after = (Path(directory) / name for name in ("before", "after"))
+            self.assertEqual(worker.server_metrics_delta(before, after)["status"], "scrape failed")
+            before.write_text(self.scrape(10, 100, (1000, 100, 10), 4096, 20, 0.1))
+            after.write_text(self.scrape(15, 300, (5000, 500, 210), 823296, 120, 0.4))
+            host = worker.server_metrics_delta(before, after)
+            after.write_text("garbage\n")
+            self.assertEqual(worker.server_metrics_delta(before, after)["status"], "scrape failed")
+            for path in (before, after):
+                path.write_text("ninfer_response_store_records 0\n")
+            absent = worker.server_metrics_delta(before, after)
+        self.assertEqual((host["window_seconds"], host["decode_rounds"]), (5, 200))
+        self.assertEqual(host["rows_per_round"], {"ram_hot": 20, "row_cache": 2, "disk_read": 1})
+        self.assertEqual(host["disk_bytes_per_round"], 4096)
+        self.assertAlmostEqual(host["disk_batch"]["mean_ms"], 0.5)
+        self.assertAlmostEqual(host["gather"]["ms_per_round"], 1.5)
+        self.assertEqual(host["gather"]["p95_at_most_ms"], 2.5)
+        self.assertIsNone(host["helper_host_join"])
+        self.assertEqual(absent, {"status": "not exposed"})
+        report = "\n".join(
+            launch.server_metrics_summary(
+                {"c4": {"server_metrics": host}, "c1": {"server_metrics": absent}}
+            )
+        )
+        self.assertIn(
+            "| c4 | 5.000 | 200 | 20.000 / 2.000 / 1.000 | 4.000 | 0.500 | 0.500 / 2.500 | "
+            "1.500 / 2.500 | — / — |",
+            report,
+        )
+        self.assertIn("| c1 | not exposed | — |", report)
+
+
 class DraftLengthTest(unittest.TestCase):
     def test_mixed_widths_rebuilds_and_ungraphed_forwards_stay_separate(self):
         """Replay K3, a K3 recapture, K5, an eager forward, K1, then K0 at C4."""
@@ -605,7 +671,9 @@ class DraftLengthTest(unittest.TestCase):
         self.assertAlmostEqual(k3["median_before_target_ms"], 1e-4)
         self.assertAlmostEqual(k3["median_target_ms"], 9e-4)
         self.assertAlmostEqual(k3["median_round_share_pct"]["sampling_dspark"], 1.5)
-        metrics.update(prompt_tokens=[88] * 4, cached_tokens=0)
+        metrics.update(
+            prompt_tokens=[88] * 4, cached_tokens=0, server_metrics={"status": "not exposed"}
+        )
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "c4").mkdir()
@@ -678,6 +746,7 @@ class ServerBuildOverrideTest(unittest.TestCase):
             metrics = dict(
                 draft_lengths=[],
                 ungraphed_forwards=0,
+                server_metrics={"status": "not exposed"},
                 rounds=42,
                 mean_ms=12,
                 median_ms=11,
@@ -1125,6 +1194,7 @@ class LauncherTest(unittest.TestCase):
             metrics = dict(
                 draft_lengths=[],
                 ungraphed_forwards=0,
+                server_metrics={"status": "not exposed"},
                 rounds=42,
                 mean_ms=12,
                 median_ms=11,
@@ -1154,6 +1224,7 @@ class LauncherTest(unittest.TestCase):
                         dict(
                             draft_lengths=[],
                             ungraphed_forwards=0,
+                            server_metrics={"status": "not exposed"},
                             rounds=rounds,
                             prompt_tokens=[launch.CELLS[cell].context],
                             cached_tokens=0,

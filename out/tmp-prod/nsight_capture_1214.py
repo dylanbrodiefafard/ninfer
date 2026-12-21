@@ -55,6 +55,10 @@ CAPTURE_SECONDS = 3.5
 JOIN = "pair_mailbox_acquire_join"
 COMMIT = "kv_compress_commit_kernel"
 ACCEPT = "speculative_sampling_partial_topk_kernel"
+METRICS_BEFORE = "server-metrics-before.prom"
+METRICS_AFTER = "server-metrics-after.prom"
+SCRAPE_CLOCK = "nsight_scrape_monotonic_seconds"  # Prepended to each saved scrape.
+GATHER = "ninfer_engram_decode_gather_seconds"  # Observed once per decode or verify round.
 ENGRAM_COLUMN_BYTES = 24 * 144  # One upload per module, with IQ4_NL rows.
 DRAFT_MARKERS = {"dspark_markov_topk_kernel", "dspark_draft_merge_kernel"}
 
@@ -276,6 +280,90 @@ def stream_request(body, gate, ready, stop, *, timeout=40):
                     ready.set()
 
 
+def save_server_metrics(path):
+    """Save one /metrics scrape. A failure is logged and must not cost the capture."""
+    try:
+        with urlopen(f"http://127.0.0.1:{PORT}/metrics", timeout=5) as response:
+            text = response.read().decode()
+        path.write_text(f"{SCRAPE_CLOCK} {time.monotonic()}\n{text}")
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        print(f"{path.name}: /metrics scrape failed: {exc!r}", flush=True)
+
+
+def read_server_metrics(path):
+    samples = {}
+    for line in path.read_text().splitlines():
+        if line and not line.startswith("#"):
+            series, value = line.rsplit(" ", 1)
+            samples[series] = float(value)
+    return samples
+
+
+def histogram_delta(name, delta, rounds):
+    """Per-round host time of one histogram, or None if the server does not export it."""
+    count = delta(f"{name}_count")
+    total = delta(f"{name}_sum")
+    if count is None or total is None:
+        return None
+    prefix = f'{name}_bucket{{le="'
+    p95_at_most_ms = None
+    if count:
+        for series in delta.after:
+            if series.startswith(prefix) and delta(series) >= 0.95 * count:
+                bound = series[len(prefix) :].partition('"')[0]
+                p95_at_most_ms = None if bound == "+Inf" else 1e3 * float(bound)
+                break
+    return dict(
+        observations=count,
+        ms_per_round=1e3 * total / rounds,
+        mean_ms=1e3 * total / count if count else None,
+        p95_at_most_ms=p95_at_most_ms,
+    )
+
+
+class CounterDelta(NamedTuple):
+    before: dict
+    after: dict
+
+    def __call__(self, series):
+        if series not in self.before or series not in self.after:
+            return None
+        return self.after[series] - self.before[series]
+
+
+def server_metrics_delta(before, after):
+    """Compare two saved scrapes per decode round. Never raises for a missing or bad scrape."""
+    try:
+        delta = CounterDelta(read_server_metrics(before), read_server_metrics(after))
+        rounds = delta(f"{GATHER}_count")
+        if rounds is None:
+            return dict(status="not exposed")
+        if rounds <= 0:
+            return dict(status="no decode rounds between scrapes")
+
+        def per_round(series):
+            value = delta(series)
+            return None if value is None else value / rounds
+
+        return dict(
+            status="measured",
+            window_seconds=delta(SCRAPE_CLOCK),
+            decode_rounds=rounds,
+            rows_per_round={
+                outcome: per_round(f'ninfer_engram_row_lookups_total{{outcome="{outcome}"}}')
+                for outcome in ("ram_hot", "row_cache", "disk_read")
+            },
+            disk_bytes_per_round=per_round("ninfer_engram_disk_read_bytes_total"),
+            disk_batch=histogram_delta("ninfer_engram_disk_read_batch_seconds", delta, rounds),
+            gather=histogram_delta(GATHER, delta, rounds),
+            helper_host_join=histogram_delta(
+                "ninfer_expert_helper_decode_host_join_phase_seconds", delta, rounds
+            ),
+        )
+    except (OSError, ValueError) as exc:
+        return dict(status="scrape failed", error=str(exc))
+
+
 def capture(name, dest, cells):
     cell = cells[name]
     stop = threading.Event()
@@ -308,6 +396,7 @@ def capture(name, dest, cells):
                     raise RuntimeError(f"{name} did not get all streams into decode")
                 stop.wait(0.04)
             time.sleep(cell.warmup)
+            save_server_metrics(dest.with_name(METRICS_BEFORE))
             nsys(
                 "start",
                 f"--session={SESSION}",
@@ -317,6 +406,7 @@ def capture(name, dest, cells):
             )
             time.sleep(CAPTURE_SECONDS)
             nsys("stop", f"--session={SESSION}")
+            save_server_metrics(dest.with_name(METRICS_AFTER))
             for suffix in (".nsys-rep", ".sqlite"):
                 if not dest.with_suffix(suffix).stat().st_size:
                     raise RuntimeError(f"empty Nsight export: {dest.with_suffix(suffix)}")

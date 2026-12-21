@@ -49,6 +49,14 @@ override is written to `launch.json`, every `metrics.json` and `summary.md`, and
 output directory. The latest manifest must still name `deepseek-1214-max-c2`: after production
 moves to another build, this launcher refuses until its build pin is updated.
 
+A missing or unfinished build directory is only caught inside the container, which with
+`--stop-prod` is after production has stopped. Check the receipt first; it must print the
+revision and SHA-256 passed above:
+
+```sh
+docker exec ninfer-builder-dylan cat /build/deepseek-main/source-revision
+```
+
 The override also selects the drafting cells, in this order: `c4`, `c1`, `c8`, `c12`, `c6-100k`,
 `c6-190k`. `c4` (short prompts) replaces `c16`, so the budget stays at 60 minutes with the
 90-minute cap. Each of these cells decodes at full batch for five seconds before its trace
@@ -133,6 +141,22 @@ python3.11 -B out/tmp-prod/nsight_experts_1214.py <output directory>/c4/capture.
 apply to both. The launch and settlement sequence of a round is also the same; `deepseek-main`
 keeps the draft and target graphs of a shape together and evicts them together.
 
+### Host timings from /metrics
+
+Each cell saves the profiled server's `/metrics` just before `nsys start` and just after
+`nsys stop` (`server-metrics-before.prom` and `server-metrics-after.prom`). `summary.md` and
+`server_metrics` in `metrics.json` give the changes per decode round: Engram rows by source (hot
+RAM, row cache, disk), disk bytes, disk batch latency, host gather time, and the host's helper
+join phase. The denominator is the number of rounds the server counted in the same window.
+
+That window is wider than the trace, because decoding continues while Nsight starts, stops and
+exports; its length is reported. It mixes draft lengths, includes graph builds, and can include
+smaller batches if streams end during the export. Gather time is host time, not proven GPU
+stall. A gather can hold a round up only where the GPU is idle in the pre-H2D window, so read the
+two together. A build without these series, such as `deepseek-1214-max-c2`, is reported as "not
+exposed". A failed scrape is logged in `capture.log`, reported as "scrape failed", and does not
+affect the capture.
+
 ### Reading the attribution
 
 The report uses complete, settled decode/verify rounds at the requested concurrency. For
@@ -158,7 +182,7 @@ they are not measured host gather or disk service time. A dash means unavailable
 The row store serves hot RAM rows, then its LRU row cache, then coalesced O_DIRECT page reads.
 The pinned server does not export per-round row-source counters to NVTX or other traced
 activity. H2D bytes include hits and misses alike, so neither hot-section misses nor disk
-row misses can be inferred from this trace.
+row misses can be inferred from this trace; use the `/metrics` section where it is available.
 
 GPU idle means no traced CUDA kernel, copy or memset, with a separate share for idle before
 the target graph launch. It can indicate host-side delays but not their cause. Compare the two
