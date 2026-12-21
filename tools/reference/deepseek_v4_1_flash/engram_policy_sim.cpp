@@ -1,8 +1,8 @@
 // CPU-only replay of the 1214 Engram gather. No row payloads are needed.
 // Build: g++ -std=c++20 -O3 -Wall -Wextra -Werror engram_policy_sim.cpp -o engram-policy-sim
-// Run: chrt --idle 0 ionice -c 3 ./engram-policy-sim SCRATCH COUNTS_DIR TRAIN_START_MS
-//      HOLDOUT_START_MS HOLDOUT_END_MS [PREFILL_CHUNK_TOKENS]
-// Prepare SCRATCH with engram_policy_trace.py. Only aggregate JSON lines go to stdout.
+// Run: chrt --idle 0 ionice -c 3 ./engram-policy-sim PRIVATE_ROOT SCRATCH COUNTS_DIR
+//      TRAIN_START_MS HOLDOUT_START_MS HOLDOUT_END_MS [PREFILL_CHUNK_TOKENS]
+// Prepare SCRATCH under PRIVATE_ROOT with engram_policy_trace.py. Only aggregates go to stdout.
 
 #include <algorithm>
 #include <array>
@@ -97,7 +97,7 @@ void guard(bool force = false) {
     throw std::runtime_error("Cannot read MemAvailable");
 }
 
-void setup(const fs::path& scratch) {
+void setup(const fs::path& private_root, const fs::path& scratch) {
     ::umask(0077);
     require(::sched_getscheduler(0) == SCHED_IDLE &&
                 (::syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0) >> IOPRIO_CLASS_SHIFT) ==
@@ -107,10 +107,12 @@ void setup(const fs::path& scratch) {
     require(::getrlimit(RLIMIT_AS, &limit) == 0, "getrlimit failed");
     limit.rlim_cur = std::min({limit.rlim_cur, limit.rlim_max, rlim_t{12} << 30});
     require(::setrlimit(RLIMIT_AS, &limit) == 0, "setrlimit failed");
+    const auto child = scratch.lexically_relative(private_root);
     struct stat info{};
-    require(scratch.string().starts_with("/ssdpool2nvme/") && ::stat(scratch.c_str(), &info) == 0 &&
-                S_ISDIR(info.st_mode) && (info.st_mode & 077) == 0 && info.st_uid == ::getuid(),
-            "Scratch must be an owner-only directory on /ssdpool2nvme");
+    require(!child.empty() && *child.begin() != ".." && child != "." &&
+                ::stat(scratch.c_str(), &info) == 0 && S_ISDIR(info.st_mode) &&
+                (info.st_mode & 077) == 0 && info.st_uid == ::getuid(),
+            "Scratch must be an owner-only directory inside the private root");
     guard(true);
 }
 
@@ -379,7 +381,7 @@ void add_corpus_fallback(std::vector<U32>& owner, std::span<const U32> corpus) {
 
 void write_rows(const fs::path& path, const Hash& hash, std::string_view ids,
                 std::span<Turn> test) {
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    std::ofstream out(path, std::ios::binary);
     out.exceptions(std::ios::badbit | std::ios::failbit);
     U64 rowsets = 0;
     std::vector<Rows> buffer;
@@ -825,6 +827,8 @@ void run(const fs::path& scratch, const fs::path& counts, U64 train_ms, U64 cuto
          U32 chunk) {
     require(train_ms < cutoff_ms && cutoff_ms < end_ms && chunk > 0 && chunk <= 16384,
             "Invalid trace interval or prefill chunk");
+    const auto rows_path = scratch / "heldout-rows.bin";
+    require(!fs::exists(fs::symlink_status(rows_path)), "Held-out row output already exists");
     const Hash hash(scratch / "hash.bin");
     const Mapping tokens(scratch / "tokens.bin", 2 * kGiB);
     const auto turns = read_turns(scratch / "turns.bin", tokens.bytes().size());
@@ -859,8 +863,8 @@ void run(const fs::path& scratch, const fs::path& counts, U64 train_ms, U64 cuto
     auto owner        = trace_rank(hash, tokens.bytes(), train);
     std::cout << "{\"positive_traffic_rank_rows_capped\":" << owner.size() << "}\n" << std::flush;
     add_corpus_fallback(owner, corpus);
-    write_rows(scratch / "heldout-rows.bin", hash, tokens.bytes(), test);
-    const Mapping row_file(scratch / "heldout-rows.bin", 5 * kGiB);
+    write_rows(rows_path, hash, tokens.bytes(), test);
+    const Mapping row_file(rows_path, 5 * kGiB);
     const auto* rows = reinterpret_cast<const Rows*>(row_file.bytes().data());
     for (U32 width : {1, 4, 8}) {
         const auto plan = schedule(test, width, chunk);
@@ -912,16 +916,17 @@ void run(const fs::path& scratch, const fs::path& counts, U64 train_ms, U64 cuto
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 6 && argc != 7) {
-            throw std::runtime_error(
-                "Expected scratch counts-dir train-start-ms cutoff-ms end-ms [prefill-chunk]");
+        if (argc != 7 && argc != 8) {
+            throw std::runtime_error("Expected private-root scratch counts-dir train-start-ms "
+                                     "cutoff-ms end-ms [prefill-chunk]");
         }
-        const auto scratch = fs::canonical(argv[1]);
-        setup(scratch);
-        const U64 chunk = argc == 7 ? parse_integer(argv[6]) : 4096;
+        const auto private_root = fs::canonical(argv[1]);
+        const auto scratch      = fs::canonical(argv[2]);
+        setup(private_root, scratch);
+        const U64 chunk = argc == 8 ? parse_integer(argv[7]) : 4096;
         require(chunk > 0 && chunk <= 16384, "Invalid prefill chunk");
-        run(scratch, argv[2], parse_integer(argv[3]), parse_integer(argv[4]),
-            parse_integer(argv[5]), static_cast<U32>(chunk));
+        run(scratch, argv[3], parse_integer(argv[4]), parse_integer(argv[5]),
+            parse_integer(argv[6]), static_cast<U32>(chunk));
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return EXIT_FAILURE;

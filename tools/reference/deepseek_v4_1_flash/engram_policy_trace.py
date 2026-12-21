@@ -1,7 +1,7 @@
 """Build private, token-only Engram policy replay input from Pi session journals.
 
 Run with chrt --idle 0 ionice -c 3 python3. Use the offline tokenizer copy, not
-an inference artifact. The output directory must already be private scratch.
+an inference artifact. The scratch directory must be owner-only and inside --private.
 The binary layout is documented by the writers below and consumed by
 engram_policy_sim.cpp. No journal contents or per-request results go to stdout.
 """
@@ -15,6 +15,7 @@ import os
 import re
 import resource
 import signal
+import stat
 import struct
 import sys
 from collections import Counter
@@ -245,12 +246,15 @@ def main():
     parser.add_argument("--end", type=lambda s: milliseconds(s, 0), default=(1 << 63) - 1)
     args = parser.parse_args()
     setup()
+    info = args.scratch.stat()
     if (
-        not args.scratch.is_relative_to("/ssdpool2nvme")
-        or args.scratch.stat().st_mode & 0o077
-        or args.scratch.stat().st_uid != os.getuid()
+        args.scratch == args.private
+        or not args.scratch.is_relative_to(args.private)
+        or not stat.S_ISDIR(info.st_mode)
+        or info.st_mode & 0o077
+        or info.st_uid != os.getuid()
     ):
-        parser.error("scratch must be an owner-only directory on /ssdpool2nvme")
+        parser.error("scratch must be an owner-only directory inside --private")
     if sys.byteorder != "little" or array.array("I").itemsize != 4:
         parser.error("requires little-endian 32-bit unsigned ints")
     extract(args)
