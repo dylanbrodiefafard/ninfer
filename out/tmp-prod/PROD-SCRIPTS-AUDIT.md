@@ -152,7 +152,7 @@ instance or falls back to another pack.
    statuses, then rerun with `--execute` instead of `--dry-run`. Add `--accept-gate-status`
    only for an explicit owner decision. A returned container ID is not readiness.
 4. Check from the proxy network with
-   `docker exec gateway-container python -c 'import urllib.request as u; print(u.urlopen("http://ninfer:8002/health", timeout=5).status)'`.
+   `docker run --rm --pull never --network proxy --entrypoint python3 "$(docker inspect -f '{{.Image}}' ninfer-builder-dual-gpu)" -c 'import urllib.request as u; print(u.urlopen("http://ninfer:8002/health", timeout=5).status)'`.
    Expect 200 after startup; on failure check the private `console.log` printed by the launcher.
 
 Both candidate dry runs passed with explicit acceptance and checked the pinned executable.

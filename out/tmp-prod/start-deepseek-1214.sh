@@ -26,6 +26,11 @@ Stop/restart, or recover after a reboot (manual):
      Add --accept-gate-status only after reviewing the displayed gate statuses.
   3. Execute waits for HTTP readiness inside the exact new container before recording
      a deployment. If startup fails, inspect attempt.json and the private console.log.
+  4. It then checks that the private client reaches production through the user unit
+     ninfer-serve-forward.service. A failed check only warns: the deployment stands.
+     The unit resolves the container's address when it starts, so after a restart it can
+     still forward to the old one:
+     systemctl --user restart ninfer-serve-forward.service
 
 Manual cal1 rollback (from /ssdpool2nvme/local_llm/ninfer-dylan):
   1. Do not launch 1214 again. Stop it if present:
@@ -41,8 +46,20 @@ Manual cal1 rollback (from /ssdpool2nvme/local_llm/ninfer-dylan):
      correct, skip this step; if it differs, disconnect only the builder's proxy
      endpoint first. Do not displace an unrelated alias or address owner.
   3. DEEPSEEK_SERVE_INCIDENT_LOG=off bash out/tmp-prod/start-clientlog-2026-12-16.sh
-  4. Require HTTP 200 from the proxy, not host loopback:
-     docker exec gateway-container python -c 'import urllib.request as u; print(u.urlopen("http://ninfer:8002/health", timeout=5).status)'
+  4. Require HTTP 200 through the proxy network's alias, not host loopback. This uses the
+     builder's local image in a throwaway container:
+     docker run --rm --pull never --network proxy --entrypoint python3 \
+       "$(docker inspect -f '{{.Image}}' ninfer-builder-dual-gpu)" \
+       -c 'import urllib.request as u; print(u.urlopen("http://ninfer:8002/health", timeout=5).status)'
+  5. Point the private client's forward at the builder. The user unit
+     ninfer-serve-forward.service targets the container ninfer-serve-1214-prod on the
+     proxy network, so the VM has no server until this is done:
+     systemctl --user edit --full ninfer-serve-forward.service
+       (in ExecStart, replace ninfer-serve-1214-prod with ninfer-builder-dual-gpu)
+     systemctl --user restart ninfer-serve-forward.service
+     ssh -o BatchMode=yes -o ConnectTimeout=5 user@192.0.2.1 \
+       curl -fsS --max-time 5 http://127.0.0.1:8081/health
+     Change the name back before the next 1214 start.
 
 Execution rehashes the read-only pack, Engram and server before loading the model
 (about 224 GB total for 03u4n/03n; allow roughly 2½ minutes for hashing alone).
@@ -114,7 +131,28 @@ queue_lock=/tmp/ninfer-gpu-queue.lock
 gpu_lock=/ssdpool2nvme/local_llm/.ninfer-coordination/gpu.lock
 primary_gpu=GPU-2c11f547-4542-3c8e-19b2-2ed0ce6fc810
 
+vm_check=(
+  timeout 20 ssh -n -o BatchMode=yes -o ConnectTimeout=5 user@192.0.2.1
+  curl -fsS --max-time 5 -o /dev/null http://127.0.0.1:8081/health
+)
+
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+# The private client reaches production through a separate user unit, which may still be reconnecting.
+# Its state never changes the outcome of a start that is already ready.
+check_vm() {
+  local attempt
+  for attempt in 1 2 3; do
+    if "${vm_check[@]}"; then
+      printf 'private client reaches production.\n'
+      return 0
+    fi
+    [[ $attempt == 3 ]] || sleep 5
+  done
+  printf 'WARNING: production is ready, but the private client cannot reach it on 127.0.0.1:8081.\n' >&2
+  printf 'WARNING: check ninfer-serve-forward.service: it must target %s; then run\n' "$launch_container" >&2
+  printf 'WARNING:   systemctl --user restart ninfer-serve-forward.service\n' >&2
+}
 
 check_companion() {
   local companion
@@ -543,6 +581,7 @@ if [[ $mode == --dry-run ]]; then
   printf 'Docker argv: '; printf '%q ' "${docker_argv[@]}"; printf '\n'
   printf 'Incident files: %s/{request.jsonl,console.log,attempt.json,manifest.json}\n' "$incident"
   printf 'Manifest gate decision: %s\n' "$gate_decision"
+  printf 'private client check after readiness: '; print_command "${vm_check[@]}"
 fi
 if [[ $gates_non_passing == true && $accept != true ]]; then
   fail 'review the non-passing gate statuses and use --accept-gate-status to proceed'
@@ -642,6 +681,7 @@ sys.exit(not ready)
       "$incident/attempt.json" > "$incident/manifest.tmp"
     mv -T -- "$incident/manifest.tmp" "$incident/manifest.json"
     printf 'Ready deployment: %s/manifest.json\n' "$incident"
+    check_vm
     exit 0
   fi
   sleep 2
