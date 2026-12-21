@@ -1,20 +1,35 @@
-"""CPU contract checks for the matched decode gate and production readiness history."""
+"""CPU contract checks for the DeepSeek main gate and production readiness history."""
 
+import contextlib
+import hashlib
+import io
 import json
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
+from unittest import mock
 
+import deepseek_main_gate as gate
 from deepseek_main_gate import (
-    CELLS,
+    PAIRS,
     WINDOW_FIRST,
-    WINDOW_LAST,
+    ab_report,
     client_metrics,
     graph_witness,
+    pair_cells,
+    pair_order,
     require_placement,
+    require_replay,
     round_metrics,
 )
 from deepseek_main_lineage import LEGACY_INCIDENT, LEGACY_REVISION, LEGACY_SHA, last_revision
+
+WINDOW_LAST = 192
+
+
+def timing(k, captures=0):
+    return {"type": "timing", "c": 16, "k": k, "graph_preparations": captures}
 
 
 class GateTest(unittest.TestCase):
@@ -27,10 +42,11 @@ class GateTest(unittest.TestCase):
                 "finish": "length",
             },
         ]
-        client = client_metrics(results)
+        client = client_metrics([results], WINDOW_LAST)
         self.assertEqual(client["matched_tokens"], 2 * (WINDOW_LAST - WINDOW_FIRST))
         self.assertEqual(client["client_decode_s"], WINDOW_LAST - WINDOW_FIRST + 1)
         self.assertEqual(client["p95_itg_ms"], 1000)
+        self.assertEqual(client["full_width_tok_s"], 2)
         old = []
         for batch in range(WINDOW_LAST // 2):
             old.extend(
@@ -59,28 +75,140 @@ class GateTest(unittest.TestCase):
             else r
             for r in old
         ]
-        baseline = round_metrics(old, results, 2, "production")
+        baseline = round_metrics([(old, results)], 2, WINDOW_LAST, "production")
         self.assertEqual(baseline["round_forward_ms"], 10)
         self.assertEqual(baseline["tokens_per_round"], 4)
-        self.assertEqual(round_metrics(main, results, 2, "main"), baseline)
+        self.assertEqual(
+            round_metrics([(main, results)], 2, WINDOW_LAST, "main"),
+            baseline | {"graph_preparations": 0},
+        )
         with self.assertRaisesRegex(RuntimeError, "timing format"):
-            round_metrics(old, results, 2, "main")
+            round_metrics([(old, results)], 2, WINDOW_LAST, "main")
         with self.assertRaisesRegex(RuntimeError, "ended before"):
-            client_metrics([results[0], results[1] | {"arrivals": [0]}])
+            client_metrics([[results[0], results[1] | {"arrivals": [0]}]], WINDOW_LAST)
+        self.assertEqual(require_replay(old, results, 2, "production"), WINDOW_LAST // 2)
+        capturing = [r | {"graph_preparations": 1} if r["type"] == "timing" else r for r in main]
+        with self.assertRaisesRegex(RuntimeError, "0 full-width replay"):
+            require_replay(capturing, results, 2, "main")
 
-    def test_c16_witness_rejects_recapture_and_placement_drift(self):
-        def timing(k, captures=0):
-            return {"type": "timing", "c": 16, "k": k, "graph_preparations": captures}
-
-        first = [timing(2, 2), *[timing(2)] * 13]
-        second = [timing(5, 2), *[timing(5)] * 13]
-        result = graph_witness("adaptive", [], [first, second])
-        self.assertEqual(result["first_use_captures"], {2: 2, 5: 2})
-        with self.assertRaisesRegex(RuntimeError, "recaptured"):
-            graph_witness("adaptive", [], [first, [*second, timing(2, 1)]])
+    def test_c16_witness_covers_startup_capture_and_the_warm_up(self):
+        plain = [timing(0)] * 160
+        self.assertEqual(graph_witness("k0", [plain, plain, plain])["first_use_captures"], {})
+        with self.assertRaisesRegex(RuntimeError, "recaptured K0"):
+            graph_witness("k0", [plain, [timing(0, 1), *plain]])
+        fixed = [timing(5)] * 20
+        result = graph_witness("k5", [[timing(5, 2), *fixed], fixed, fixed])
+        self.assertEqual((result["first_use_captures"], result["recaptures"]), ({5: 2}, {}))
+        # A ramp may evict the arm once; the capture in the warm-up counts as its first use.
+        result = graph_witness("k5", [[timing(5, 2), *fixed], [timing(5, 2), *fixed], fixed])
+        self.assertEqual(result["recaptures"], {5: 1})
+        again = [timing(5, 2), *fixed]
+        with self.assertRaisesRegex(RuntimeError, "persistently recaptured K5 in wave 2"):
+            graph_witness("k5", [again, again, again])
+        with self.assertRaisesRegex(RuntimeError, "persistently recaptured K5 in wave 1"):
+            graph_witness("k5", [again, [*fixed, timing(5, 1)]])
+        with self.assertRaisesRegex(RuntimeError, "did not witness"):
+            graph_witness("k5", [fixed, fixed])
+        with self.assertRaisesRegex(RuntimeError, "required arms"):
+            graph_witness("adaptive", [plain, plain])
+        mixed = [timing(2, 2), *plain, timing(2)]
+        self.assertEqual(graph_witness("adaptive", [mixed, plain])["first_use_captures"], {2: 2})
         with self.assertRaisesRegex(RuntimeError, "placement differs"):
             require_placement("123", "456", "C16")
-        self.assertEqual({c for _, c, _ in CELLS}, {1, 2, 4, 6, 12, 16})
+
+    def test_pairs_are_balanced_and_the_interval_uses_restart_pairs(self):
+        orders = [pair_order(pair) for pair in range(PAIRS)]
+        self.assertEqual(orders.count(gate.ARMS), PAIRS // 2)
+        pairs = []
+        for pair in range(PAIRS):
+            cells = {
+                arm: {
+                    cell.name: dict.fromkeys(
+                        ("cohort_tok_s", "full_width_tok_s", "round_forward_ms"),
+                        100.0
+                        * (1 + 0.1 * pair)
+                        * (1.2 + 0.01 * (-1) ** pair if arm == "main" else 1),
+                    )
+                    for cell in pair_cells(pair)
+                }
+                for arm in gate.ARMS
+            }
+            pairs.append({arm: {"cells": cells[arm]} for arm in gate.ARMS})
+        report = {entry["c"]: entry for entry in ab_report(pairs)}
+        self.assertEqual(set(report), {1, 2, 4, 6, 12, 16})
+        primary = report[4]["cohort_tok_s"]
+        # Drift shared by both visits of a pair cancels; only the +/-1 point pair noise remains.
+        self.assertAlmostEqual(primary["delta_pct"], 20, delta=0.01)
+        self.assertAlmostEqual(primary["half_width_pct"], 2.571 * 1.0954 / 6**0.5, delta=0.01)
+        self.assertEqual(len(primary["pair_deltas_pct"]), PAIRS)
+        self.assertEqual(len(report[12]["cohort_tok_s"]["pair_deltas_pct"]), gate.SCREEN_PAIRS)
+        self.assertGreater(
+            report[4]["panels"]["code"]["visit_spread_pct"]["main"]["cohort_tok_s"], 5
+        )
+
+    def test_a_failed_visit_leaves_no_receipt(self):
+        @contextmanager
+        def failing_server(output, *_args):
+            yield output / "speculation.jsonl", 0, "digest", 1.0
+            raise RuntimeError("server exited during its visit")
+
+        def measured(_cell, _pair, _arm, _log, offset, _deadline):
+            return offset, {}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (
+                mock.patch.object(gate, "panel_server", failing_server),
+                mock.patch.object(gate, "measure_cell", measured),
+                self.assertRaisesRegex(RuntimeError, "exited during"),
+            ):
+                gate.ab_gate(root, root / "attempt", {}, float("inf"))
+            self.assertFalse(list(root.rglob("*.json")))
+
+    def test_private_copies_must_match_the_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base, main, verified = (root / name for name in ("base", "main", "verified"))
+            verified.mkdir()
+            for path, data in (
+                (base / gate.SERVER, b"old"),
+                (main / gate.SERVER, b"new"),
+                (main / gate.ENGINE_TEST, b"engine"),
+                (root / "artifact", b"weights"),
+                (root / "engram", b"rows"),
+            ):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+
+            def sha(data):
+                return hashlib.sha256(data).hexdigest()
+
+            (main / "source-revision").write_text(f"rev {sha(b'new')}\n")
+            config = {
+                "gate_sha256": gate.gate_sources(),
+                "source_revision": "rev",
+                "production_sha256": sha(b"old"),
+                "release_sha256": sha(b"new"),
+                "engine_test_sha256": sha(b"engine"),
+                "artifact_sha256": sha(b"weights"),
+                "engram_sha256": sha(b"rows"),
+                "argv": ["server", str(root / "artifact")],
+                "engram": str(root / "engram"),
+            }
+            with (
+                mock.patch.multiple(gate, BASE=base, MAIN=main, VERIFIED=verified),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                gate.verify_inputs(config)
+                # A rebuild after verification does not reach the copy that runs.
+                (main / gate.SERVER).write_bytes(b"rebuilt")
+                self.assertEqual((verified / "main-ninfer-serve").read_bytes(), b"new")
+                verified.chmod(0o755)
+                for copy in verified.iterdir():
+                    copy.chmod(0o755)
+                with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
+                    gate.verify_inputs(config)
+                verified.chmod(0o755)
 
     def test_only_ready_production_advances_history(self):
         with tempfile.TemporaryDirectory() as tmp:

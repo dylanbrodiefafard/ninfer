@@ -62,35 +62,71 @@ nothink-close branch was not merged.
 ## Run after production is stopped
 
 ```sh
-python3.11 out/tmp-prod/deepseek_main_gate.py --dry-run
-python3.11 out/tmp-prod/deepseek_main_gate.py --execute
+python3.11 -B out/tmp-prod/deepseek_main_gate.py --dry-run
+python3.11 -B out/tmp-prod/deepseek_main_gate.py --execute --only engine
+python3.11 -B out/tmp-prod/deepseek_main_gate.py --execute --only c16
+python3.11 -B out/tmp-prod/deepseek_main_gate.py --execute --only ab
 out/tmp-prod/start-deepseek-1214.sh --pack max-1214-protected-03u4n --dry-run
 ```
+
+| Part | Estimate | Cap | Resumes by |
+|---|---:|---:|---|
+| `engine` | 15 min | 22 min | Engine case |
+| `c16` | 9 min | 13 min | mode (K0, K5, adaptive) |
+| `ab` | 47 min | 55 min | restart pair |
+| all | 71 min | 90 min | |
+
+Without `--only`, `--execute` runs all three under one lock acquisition. The estimates come from
+earlier Engine logs, server starts and decode rates, not from a run of this gate. Times start
+after both locks are acquired and include one hash pass of the artifact and n-gram table per
+launch (about 3 minutes). Repeat a command to resume it. Receipts are under
+`out/tmp-prod/deepseek-main-gate/`: `engine.json`, `c16.json` and `ab.json`, then `complete.json`
+once all three exist and used the same expert placement. `complete.json` records completion of the
+campaign, not a performance verdict or deploy approval.
 
 The gate neither stops nor contacts production. It checks that production and the legacy server
 are down, waits for both GPU locks without a scheduled start time, and re-acquires the same lock
 inodes inside a network-isolated container. The worker and GPU children inherit the descriptors.
-The 72-minute execution deadline starts after acquiring both locks (lock wait excluded); a cutoff
-leaves completed Engine, C16 qualification, and arm/cell receipts under
-`out/tmp-prod/deepseek-main-gate/`. Run the same command to resume. The Engine cases cover replay
-and profile-specific retained/SSD transitions on 03u4n and the ordered helpers. Next, three main
-starts at 16 lanes and the production KV budget (2,970,000 requested tokens) qualify fixed K0,
-fixed K5, and repeated adaptive decode. They must start, match owner/mirror placement, witness
-real full-width captures followed by sustained replay, and avoid warm recapture or allocation
-failure. The server logs graph allocation failures even if eviction allows a retry.
 
-The A/B copies the production flags, uses matched seeds, code-agent turns with tools and prose,
-and alternates AB/BA at C1/C2/C4/C6/C12/C16. Adjacent visits to one arm reuse its startup. Each
-pair must match the startup digest over ordered durable owners and both mirror banks; C16 must
-also match the graph qualification. The separate main smoke checks `thinking.type=disabled`.
+The plan binds both servers, the Engine test, the inputs and the gate scripts. The Engine test
+hash is pinned in the script for the exact main server it was built with; a new build needs a new
+entry. The worker copies the three binaries into a private in-memory directory, hashes the copies,
+and runs only those, so a rebuild in the shared volume cannot change the bytes under test. A
+served receipt is written only after its server passed the closing liveness and allocation checks.
 
-`complete.json` uses client-side wall-clock decode tok/s as the primary metric: exactly 160
-emitted tokens per lane, from arrival of token 32 to token 192. The cohort clock starts at the
-first lane's token 32 and ends at the last lane's token 192. Short streams cannot contribute
-partial work. Client p95 inter-token gap uses the same ranks; tokens in one SSE publication
-share the arrival time. Logprobs are enabled equally to count emitted tokens; speculation logs
-are not used to compute client speed. The secondary metric uses only full-width rounds entirely
-inside those logical progress bounds in committed-token telemetry, with forward-only timing:
-max-c2's `replay_ms` is already forward-only, while main subtracts `settlement_ms`. Report mean
-forward round time, committed tokens/round, arm counts and acceptance separately. The receipt
-records completion of the campaign, not a performance verdict or deploy approval.
+**Engine.** Replay and profile-specific retained/SSD transitions on 03u4n and the ordered helpers.
+
+**C16.** Three main starts at 16 lanes and the production KV budget (2,970,000 requested tokens):
+fixed K0, fixed K5 and adaptive, each with a warm-up and two measured waves. The server captures
+the plain K0 graph of every width before it is ready, so K0 must replay with no later preparation.
+A drafting arm must be captured at its first full-width use, warm-up included, and then replay.
+One recapture of an arm across the ramp between waves is reported; a recapture while its wave runs
+at full width, or a second one, fails. The adaptive server also runs the `thinking.type=disabled`
+smoke. The server logs graph allocation failures even if eviction allows a retry; any fails.
+
+**A/B.** Six pairs of adjacent visits, alternating AB and BA; every visit is a fresh server start
+with the production flags. Prompts and seeds match within a pair and differ between pairs. Pairs
+2 and 3 reverse the cell order.
+
+| Width | Cells per visit | Pairs | Purpose |
+|---|---|---:|---|
+| C4 | code and prose, 3 waves each, 512 measured tokens per lane | 6 | decision, target half-width 5% |
+| C6 | code and prose, 2 waves each, 512 measured tokens per lane | 6 | decision, target half-width 5% |
+| C1, C2 | code and prose, 3 and 2 waves, 256 tokens per lane | 4 | screen for a slowdown of about 10% |
+| C12, C16 | code, 1 wave, 256 tokens per lane | 4 | screen for a slowdown of about 10% |
+
+Each cell first runs a full-width warm-up that must include at least 12 rounds without a graph
+preparation. Production does not log preparations; it runs only K0 from C4 up, whose graphs exist
+before readiness, so there the check covers full width alone. A wave in which a stream ends before
+the window is replaced whole, at most twice, under the same rule in both arms, and counted.
+
+The primary metric is client wall-clock cohort decode: output ranks 32 to 544 (288 for screens) of
+every lane, from the first lane's first rank to the last lane's last. It includes arrival stagger
+and the wait for the slowest lane, which penalizes drafting because plain lanes advance in
+lockstep. `full_width_tok_s` counts all tokens while every lane is inside the window; read the two
+together. `ab.json` gives the mean main/production ratio per width and panel with a 95% Student t
+interval over restart pairs, every pair's delta, each arm's spread across visits (an upper bound
+on restart noise, since prompts differ between pairs), and whether the half-width met its target.
+Lanes and waves are never counted as independent replicates. The per-visit records add p95
+inter-token gap, forward-only round time (max-c2's `replay_ms` is already forward-only; main
+subtracts `settlement_ms`), tokens per round, arm counts, acceptance and graph preparations.
