@@ -7,9 +7,9 @@ read-write for worker.py instead of the 4b inputs.
 usage: cmd.py ROOT ARM PROFILE --superset PATH [--name NAME] [--cpu-check] [--write]
               [-- WORKER_ARGS...]
 ROOT must be a real directory inside the private store; it is checked before anything is
-written. With --write, save a Docker create command to ROOT/arms/cmd-ARM-<time>.json (0600),
-with a unique cidfile; print its command path, cidfile path and name as a JSON array.
-The launcher starts that ID separately and owns its removal. Without --write, print a
+written. With --write, save a Docker create command to ROOT/arms/cmd-ARM-<launch>.json (0600)
+with a unique ownership label; print its command path, label and name as a JSON array.
+The launcher resolves the label to a container ID, starts that ID and owns its removal. Without --write, print a
 self-contained Docker run command. --cpu-check uses 4b's CPU container form
 (runc, NVIDIA_VISIBLE_DEVICES=void, empty GPU visibility, no devices) and runs worker.py --check.
 """
@@ -17,9 +17,9 @@ self-contained Docker run command. --cpu-check uses 4b's CPU container form
 import argparse
 import json
 import sys
-import time
 from argparse import Namespace
 from pathlib import Path
+from uuid import uuid4
 
 HERE = Path(__file__).resolve().parent
 TMPVW = HERE.parent
@@ -86,11 +86,9 @@ def main():
         image,
     ]
     if args.write:
-        launch = f"{args.arm}-{time.time_ns()}"
-        cidfile = c.private_file(arms, f"cid-{launch}")
-        if cidfile.exists():
-            raise c.RowError("cidfile_exists")
-        head.insert(2, f"--cidfile={cidfile}")
+        launch = uuid4().hex
+        owner = f"org.ninfer.multictx.launch={launch}"
+        head[2:2] = ["--label", owner]
     worker = [
         python,
         "/multictx/worker.py",
@@ -104,9 +102,9 @@ def main():
         worker.append("--check")
     command = json.dumps(head + worker + extra)
     if args.write:
-        target = c.private_file(arms, f"cmd-{launch}.json")
+        target = c.private_file(arms, f"cmd-{args.arm}-{launch}.json")
         c.write_private(target, command)
-        print(json.dumps([str(target), str(cidfile), name]))
+        print(json.dumps([str(target), owner, name]))
     else:
         print(command)
 

@@ -66,48 +66,54 @@ def docker(*args, seconds=5):
     return capture(["docker", *args], seconds)
 
 
-def verify_container(cid, name):
-    """Return whether the recorded ID exists; fail closed on a name mismatch or failed query."""
+def find_container(owner):
+    """Resolve this launch's daemon-side label to one immutable ID and its current name."""
     rc, found = docker(
-        "ps", "-a", "--no-trunc", "--filter", f"id={cid}", "--format", "{{.ID}} {{.Names}}"
+        "ps", "-a", "--no-trunc", "--filter", f"label={owner}", "--format", "{{.ID}} {{.Names}}"
     )
-    if rc or found.strip() not in ("", f"{cid} {name}"):
+    fields = found.split()
+    if not rc and not fields:
+        return None
+    if rc or len(fields) != 2 or not CID.fullmatch(fields[0]):
         raise ValueError("container identity not verified")
-    return bool(found.strip())
+    return tuple(fields)
 
 
-def teardown(cidfile, name, *, create_uncertain):
-    try:
-        cid = cidfile.read_text()
-    except FileNotFoundError:
-        # A failed create (e.g. a foreign client won the name) gives us no ID to touch.
-        return not create_uncertain
-    except (OSError, ValueError):
-        return False
-    if not cid:
-        return not create_uncertain  # A failed create may leave an empty cidfile.
-    if not CID.fullmatch(cid):
-        return False
+def teardown(owner, name, cid, *, require_observation):
+    # The label is installed by the daemon as part of create. Even a client that never
+    # receives a response can discover the owned ID without considering a foreign name.
     stopped = False
-    for _ in range(5):
+    observed = None
+    for remaining in range(5, -1, -1):
         try:
-            if not verify_container(cid, name):
-                return True
-            if not stopped:
-                stopped = True
-                docker("stop", "-t", "150", cid, seconds=155)
-                if not verify_container(cid, name):
-                    return True
-            rc, _ = docker("rm", "-f", cid)
-            if not rc:
-                continue  # Confirm absence immediately after a successful remove.
+            found = find_container(owner)
+            if found is None:
+                if cid is not None or not require_observation:
+                    return
+            else:
+                observed = found
+                found_cid, found_name = found
+                if cid is None:
+                    cid = found_cid
+                if remaining and (cid, name) == (found_cid, found_name):
+                    if not stopped:
+                        stopped = True
+                        docker("stop", "-t", "150", cid, seconds=155)
+                    rc, _ = docker("rm", "-f", cid)
+                    if not rc:
+                        continue  # Confirm absence immediately after a successful remove.
         except (OSError, ValueError, sp.TimeoutExpired):
-            pass  # Retry verification, never a destructive call against an unknown ID/name.
-        time.sleep(POLL_SECONDS)
-    try:
-        return not verify_container(cid, name)
-    except (OSError, ValueError, sp.TimeoutExpired):
-        return False
+            pass  # Retry the lookup; a failed query cannot prove absence.
+        if remaining:
+            time.sleep(POLL_SECONDS)
+    identity = f"name={name!r}, label={owner!r}"
+    if cid is not None:
+        identity += f", id={cid}"
+    if observed is not None and observed != (cid, name):
+        identity += f", observed id={observed[0]}, name={observed[1]!r}"
+    raise ArmExit(
+        9, f"container removal not verified: {identity}; inspect Docker before another arm"
+    )
 
 
 def idle_sample():
@@ -201,22 +207,23 @@ class Arm:
             rc, paths = capture([sys.executable, HERE / "cmd.py", "--write", *argv], 30)
             if rc:
                 raise ArmExit(2, "arm command failed")
-            command_path, cidfile, name = json.loads(paths)
+            command_path, owner, name = json.loads(paths)
             command = json.loads(Path(command_path).read_bytes())
         except (OSError, ValueError, sp.TimeoutExpired):
             raise ArmExit(2, "arm command unavailable") from None
-        cidfile = Path(cidfile)
         self.check_signal()
-        uncertain = True
-        job = None
+        # After a timeout or a killed client, an empty lookup can race an in-flight create.
+        require_observation = True
+        cid = job = None
         try:
             rc, _ = capture(command, 30)
-            uncertain = rc == 0
             if rc:
+                require_observation = rc < 0
                 raise ArmExit(5, "container create failed")
-            cid = cidfile.read_text()
-            if not CID.fullmatch(cid) or not verify_container(cid, name):
+            found = find_container(owner)
+            if found is None or found[1] != name:
                 raise ArmExit(5, "created container identity not verified")
+            cid = found[0]
             self.check_signal()
             job = start(["docker", "start", "--attach", cid])
             return self.monitor(job)
@@ -224,10 +231,7 @@ class Arm:
             raise ArmExit(5, "container launch failed") from None
         finally:
             client_gone = job is None or job.poll() is not None or kill_client(job)
-            if not teardown(cidfile, name, create_uncertain=uncertain):
-                raise ArmExit(
-                    9, "container removal not verified; inspect Docker before another arm"
-                ) from None
+            teardown(owner, name, cid, require_observation=require_observation)
             if not client_gone:
                 raise ArmExit(8, "attached Docker client survived KILL") from None
             self.check_signal()

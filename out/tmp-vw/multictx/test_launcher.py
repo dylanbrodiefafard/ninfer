@@ -16,6 +16,7 @@ import run_arm as launcher
 HERE = Path(__file__).resolve().parent
 CONTAINER_ID = "f" * 64
 NAME = "multictx-stub"
+OWNER = "org.ninfer.multictx.launch=" + "a" * 32
 
 
 @pytest.mark.parametrize(
@@ -30,14 +31,16 @@ NAME = "multictx-stub"
         ("signal", 143, ["stop", "rm"]),
         ("stop-hung", 0, ["stop", "rm"]),
         ("create-hung", 5, ["stop", "rm"]),
-        ("create-unrecorded", 9, []),
+        ("create-unobserved", 9, []),
+        ("create-failed", 5, ["stop", "rm"]),
+        ("create-failed-offline", 9, []),
+        ("create-failed-removal", 9, ["stop", *["rm"] * 5]),
     ],
 )
 def test_arm_teardown_and_locks(tmp_path, monkeypatch, scenario, status, destructive):
-    cid = tmp_path / "cid"
     locks = [tmp_path / "queue.lock", tmp_path / "device.lock"]
     command = tmp_path / "command.json"
-    command.write_text(json.dumps(["docker", "create", str(cid)]))
+    command.write_text(json.dumps(["docker", "create", "--label", OWNER, "--name", NAME]))
     stub = tmp_path / "docker"
     stub.write_text(
         f"#!{sys.executable}\n"
@@ -53,21 +56,25 @@ state = root / 'state'
 scenario = {scenario!r}
 identity = {CONTAINER_ID!r}
 name = {NAME!r}
+owner = {OWNER!r}
 action, *args = sys.argv[1:]
 with (root / 'calls.jsonl').open('a') as log:
     print(json.dumps(sys.argv[1:]), file=log)
 
 if action == 'create':
+    assert args == ['--label', owner, '--name', name]
     if scenario == 'conflict':
+        state.write_text('foreign')
         sys.exit(1)
-    if scenario == 'create-unrecorded':
+    if scenario == 'create-unobserved':
         time.sleep(8)
-    Path(args[0]).write_bytes(identity.encode())
-    state.write_text(name)
+    state.write_text('offline' if scenario == 'create-failed-offline' else name)
     if scenario == 'create-hung':
         time.sleep(8)
+    if scenario.startswith('create-failed'):
+        sys.exit(1)
 elif action == 'ps':
-    assert f'id={{identity}}' in args
+    assert f'label={{owner}}' in args
     if state.exists():
         found = state.read_text()
         if found == 'offline':
@@ -85,6 +92,8 @@ elif action == 'stop':
     if scenario == 'stop-hung':
         time.sleep(8)
 elif action == 'rm':
+    if scenario == 'create-failed-removal':
+        sys.exit(1)
     state.unlink()
 else:
     sys.exit(88)
@@ -102,7 +111,7 @@ else:
     def arm_capture(argv, seconds):
         if argv[1] == HERE / "cmd.py":
             assert argv[2:] == ["--write", *args]
-            return 0, json.dumps([str(command), str(cid), NAME])
+            return 0, json.dumps([str(command), OWNER, NAME])
         if argv[1] in ("create", "stop"):
             seconds = 1
         return capture(argv, seconds)
@@ -121,6 +130,11 @@ else:
             with pytest.raises(launcher.ArmExit) as error:
                 arm.run(args, locks=locks)
             assert error.value.status == status
+            if status == 9:
+                message = str(error.value)
+                assert f"name={NAME!r}" in message and f"label={OWNER!r}" in message
+                if scenario in ("renamed", "offline", "create-failed-removal"):
+                    assert f"id={CONTAINER_ID}" in message
         else:
             assert arm.run(args, locks=locks) == 0
     finally:
@@ -130,8 +144,11 @@ else:
     changes = [args for args in calls if args[0] in ("stop", "kill", "rm")]
     assert [args[0] for args in changes] == destructive
     assert all(args[-1] == CONTAINER_ID for args in changes)
-    if scenario == "reused":
+    if scenario in ("conflict", "reused"):
         assert (tmp_path / "state").read_text() == "foreign"
+    if scenario in ("create-failed", "create-hung"):
+        assert not (tmp_path / "state").exists()
+        assert "start" not in {args[0] for args in calls}
     if scenario in ("stuck", "signal"):
         pid = int((tmp_path / "client-pid").read_text())
         with pytest.raises(ProcessLookupError):
@@ -175,8 +192,11 @@ def test_cmd_requires_and_mounts_explicit_superset(tmp_path, monkeypatch, capsys
 
     monkeypatch.setattr(sys, "argv", [*sys.argv, "--write"])
     runpy.run_path(str(command), run_name="__main__")
-    path, cid, name = json.loads(capsys.readouterr().out)
+    path, owner, name = json.loads(capsys.readouterr().out)
     create = json.loads(Path(path).read_bytes())
     assert name == "multictx-test-arm"
-    assert create == ["docker", "create", f"--cidfile={cid}", *cmd[3:]]
-    assert not Path(cid).exists()
+    assert owner.startswith("org.ninfer.multictx.launch=")
+    assert create == ["docker", "create", "--label", owner, *cmd[3:]]
+    runpy.run_path(str(command), run_name="__main__")
+    next_path, next_owner, next_name = json.loads(capsys.readouterr().out)
+    assert next_path != path and next_owner != owner and next_name == name

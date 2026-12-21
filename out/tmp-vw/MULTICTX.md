@@ -16,8 +16,8 @@ only. The scripts are in `out/tmp-vw/multictx/`.
   non-symlinked files; contexts, manifest, labels, configs, rows, sidecars, failure records and
   server logs are all read through it.
 - `cmd.py --write` checks the root first, then creates `ROOT/work/tmpdir` (0700), writes the
-  per-launch Docker create command (0600) and names the cidfile. The container's `/qualification`
-  is `ROOT/work`.
+  per-launch Docker create command (0600) with a unique ownership label. The container's
+  `/qualification` is `ROOT/work`.
 - Console output is counts, rates, fixed reason codes and exception class names. Failure reasons
   read back from disk are printed only when they match `^[a-z0-9_]{1,64}$`. A failed attempt
   records only its reason code, plus a regex-sanitized provider type and code for hosted errors;
@@ -74,10 +74,11 @@ parses; the SSE file is written last and is the commit point.
   standalone `delta: {"reasoning_content":"\n\n"}` with `logprobs` containing `reasoning_content: []`,
   `content: null` and `refusal: null`. It follows a nonempty, byte-matched reasoning prefix,
   possibly after content from the earlier attempt. The parser excludes it from token scoring
-  and validates content on each side independently. A logged newline remains a token. At most
-  two ordinary attempts can emit this separator. A capped nudge and the terminal tool-free retry
-  cannot emit it; subtract `tool_free_retry` from the started-attempt budget. Final usage is not
-  a per-attempt ledger and the ending recovery outcome alone does not identify the boundary.
+  and validates content on each side independently. A logged newline remains a token. The parser
+  requires final recovery cause `repeated_reasoning` and bounds separators by the smaller of two
+  and the number of started nonterminal attempts. Final usage is not a per-attempt ledger. It
+  cannot distinguish an ordinary nudge from a capped nudge, so `tool_loop_nudge` and other causes
+  do not authorize a separator.
 - Hosted: JSON events with `:` heartbeat lines skipped; any error event, event after `[DONE]`,
   missing terminator, second choice or second finish rejects the row. The route omits
   `reasoning_tokens` when the model did not reason, so that field is optional there.
@@ -179,9 +180,13 @@ In the `multictx-20261219T2350Z` screen, all 82 failed measured attempts in `ctx
 (38 decomp, 32 cal1) and `ctxi` (6 each) were `reasoning_byte_mismatch`.
 Joining by seed and finish timestamp gives EOS on every attempt, with one retry: `tool_loop_nudge`
 for the about 30k-token prompt and `duplicate_tool_call` for the about 140k-token prompt.
-Both fit the 262,144-token context limit with the 12,288-token output cap. CPU rescoring with the
-strict retry framing yielded 25 rows per context (300 per arm) for `u4n-decomp` and `cal1-u4n`.
-Neither arm needs an inference refill.
+The saved 300-row snapshots used a parser that allowed separators for both tool-recovery
+causes. Compared with the earlier counts, they select 23 such rows for decomp (19 nudges and
+four duplicate-call retries, two replacing clean redraws) and 19 for cal1 (16 and three).
+None adds a visible loop or a `repeated_reasoning` retry. The saved loop/repeated-reasoning
+counts are 33/31 for decomp (all 31 retries from archives), 25/26 for cal1 (all 26 sealed),
+and 18/not reported for hosted. These are snapshot counts, not a replay under the stricter
+separator policy.
 
 **Judging stage (after each arm, before the verdict).** The terminator hides the close token but
 not the leak: in the EOT A/B, 12 of the 26 terminator stops end a visible post-answer
@@ -420,8 +425,8 @@ CPU rehearsal:
 | `common.py` | constants, private-path and atomic-write helpers, arm-config binding, local and hosted row parsers, exact bounds, tool gate and verdict |
 | `prepare.py` | creates a new private root, copies the contexts and writes the manifest |
 | `worker.py` | in-container arm worker: serves like 4b (`max_gpu.leak_server`, `stage1_gpu.server_command`: 16 lanes, KV 2.97M, DSpark adaptive, replay prefill, both helpers, thinking budget 8,192, nice −10) plus `--request-log-jsonl`, and checks the live settings and the pinned server sha256; warmup per context, rolling pool of 8; validates and seals each row; resumable under a writer lock and a bound config (a row is done only when both files exist and it still parses); joins every sealed row to its stop cause after the server exits; `--check` is the in-image CPU check; `--fake-port` targets a replay server |
-| `cmd.py` | Docker argv derived from `max_profile.container` (4b step 5: c2 image, build volume `deepseek-1214-max-c2`, Engram, devices); `/qualification` remapped to `ROOT/work`; explicit `--superset PATH`; `--write` checks the root and writes a per-launch create command with a cidfile; `--cpu-check` uses runc, `NVIDIA_VISIBLE_DEVICES=void` and no devices |
-| `run_arm.sh`, `run_arm.py` | The supervisor alone owns both GPU locks. It requires 5 s of continuous GPU idle and MemAvailable ≥ 25 GiB, then creates and starts the recorded container. A signal, MemAvailable below 20 GiB or the 4.5 h cap ends the attached-client wait. Teardown verifies the recorded ID and name before stopping or removing by ID only. Both locks close after bounded teardown on success or failure. Exit 9 means removal could not be verified: check Docker before another launch. Exit 8 means the attached client survived KILL after verified container removal. |
+| `cmd.py` | Docker argv derived from `max_profile.container` (4b step 5: c2 image, build volume `deepseek-1214-max-c2`, Engram, devices); `/qualification` remapped to `ROOT/work`; explicit `--superset PATH`; `--write` checks the root and writes a Docker create command with a per-launch ownership label; `--cpu-check` uses runc, `NVIDIA_VISIBLE_DEVICES=void` and no devices |
+| `run_arm.sh`, `run_arm.py` | The supervisor alone owns both GPU locks. It requires 5 s of continuous GPU idle and MemAvailable ≥ 25 GiB, then creates and starts the container by ID. A signal, MemAvailable below 20 GiB or the 4.5 h cap ends the attached-client wait. Teardown searches by the ownership label even after a failed create, verifies the name, and stops and removes only by immutable ID. Both locks close after bounded teardown on success or failure. Exit 9 reports the exact name and label and, if known, the ID: check Docker before another launch. Exit 8 means the attached client survived KILL after verified container removal. |
 | `hosted.py` | hosted full arm over the HOSTED-4B Gateway client (key read at runtime, no config change), width 4, client cap, validated rows, resumable under the writer lock; `--probe` sends one 32-token request per context |
 | `analyze.py` | exact key set per arm, re-parses every row, joins every local row to its stop cause, checks row and config identity, counts missing, invalid and failed attempts, writes the judging work lists and applies any judgement that covers one exactly, labels and their freeze, per-context table, the five-part verdict; writes private analysis files |
 | `judge.py` | judging-stage helper: `status` (counts and coverage) and `render` (prints one work-list row's reasoning tail and visible answer, for the Claude judge only) |

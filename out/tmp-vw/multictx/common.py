@@ -693,8 +693,9 @@ def parse_local(lines, tools, vocab):
 
     - Every published token needs a finite log probability and exactly 20 alternatives, so a
       zero precursor means zero probability above the top-20 floor, not absent telemetry.
-    - Visible text must equal the logprob bytes. An ordinary retry may insert a standalone,
-      empty-logprob reasoning separator after a logged prefix, even after earlier content.
+    - Visible text must equal the logprob bytes. With a reported repeated_reasoning retry,
+      allow standalone, empty-logprob reasoning framing after a logged prefix, even after
+      earlier content.
       Logprob bytes can include a held DSML opener at the end of an attempt. Opener-only entries
       are dropped as in 4b; a token straddling answer bytes and the opener stays. On the final
       attempt a held opener is normal at tool_calls, cut off at length, and discarded at stop.
@@ -784,15 +785,17 @@ def parse_local(lines, tools, vocab):
         or discarded < 0
     ):
         raise RowError("malformed_event")
-    # The two ordinary retries can emit framing; the extra capped nudge and the final
-    # tool-free attempt cannot. Usage is not a per-attempt ledger, so this is an upper bound.
-    if boundaries and (
-        "tool_free_retry" not in recovery or len(boundaries) > min(2, attempts - tool_free)
-    ):
-        raise RowError("reasoning_byte_mismatch")
     cause = recovery.get("cause")
     if not isinstance(cause, str) or cause not in RECOVERY_CAUSES:
         cause = "unknown"
+    # Final usage supplies only one cause, not a per-attempt ledger. In particular,
+    # a tool_loop_nudge report cannot distinguish a capped nudge from an ordinary one.
+    if boundaries and (
+        cause != "repeated_reasoning"
+        or "tool_free_retry" not in recovery
+        or len(boundaries) > min(2, attempts - tool_free)
+    ):
+        raise RowError("reasoning_byte_mismatch")
     content, reasoning = "".join(text["content"]), "".join(text["reasoning_content"])
     raw = b"".join(e[0] for e in entries["reasoning_content"])
     if not capture._text_matches_bytes(reasoning, raw, finish):
