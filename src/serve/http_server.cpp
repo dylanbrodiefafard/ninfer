@@ -586,7 +586,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
             GenerationOutcome outcome = service_->run(
                 prepared, nullptr,
                 [&req] { return req.is_connection_alive && !req.is_connection_alive(); },
-                recovery_callback(log_context.id));
+                recovery_callback(log_context.id), ReasoningLogprobs::Report);
             const CompletionUsage usage{outcome.prompt_tokens, outcome.completion_tokens,
                                         outcome.metrics.reasoning_limit};
             const CompletionTimings timings = completion_timings_from_outcome(outcome);
