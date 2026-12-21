@@ -1,7 +1,8 @@
 # Single-GPU serving performance
 
-MTP measurements and commands in this document are historical. Current builds disable MTP
-execution and support ordinary decoding and DFlash2.
+Qwen MTP measurements and commands in this document are historical. Current builds disable MTP
+execution on the Qwen targets, which support ordinary decoding and DFlash2. Mistral 5 Nano
+drafts with its own MTP head.
 
 Tested Git revisions:
 
@@ -21,6 +22,51 @@ Tested Git revisions:
 - Qwen3.8-27B NVFP4 EvalScope accuracy (INT8 and NVFP4 KV):
   `c0f4ec2cfe234b3e3988f79f0399d077de8178b6`.
 - Qwen4-35B-A3B decode across concurrency: `3a7b2f19e`.
+- Adaptive chain controller, Qwen4-35B-A3B DFlash2 and Mistral 5 Nano MTP: `0776f7783`.
+
+## Adaptive chain controller against the best fixed width (2026-12-21)
+
+The [chain controller](maintainer/concurrent-inference-architecture.md#adaptive-chain-width)
+picks one width per compact batch for Qwen4-35B-A3B DFlash2 (K0–7) and Mistral 5 Nano MTP
+(K0–3). Its target is at least .97 of the best fixed width at every point. Each point here
+compares the controller with one fixed width F, measured in the same seed block on the same
+adaptive build with `--qualify-draft-tokens K`. F is the width that was fastest at that point in
+an earlier campaign that measured every forced width K0–Kmax in each block. These runs did not
+re-measure the other widths, so each ratio compares with that named control, not with the best
+width of its own block.
+
+Setup: RTX 5090, CUDA 13.1, `ninfer-builder`. Decode saturation on the reasoning corpus, p-less
+sampling (Nano at temperature 1.0), 8192 decode tokens, NVFP4 KV on 35B and FP8 on Nano, three
+seed blocks per point, one server per run:
+
+```bash
+python3 -m tools.bench.run_serve_concurrency --serve build/apps/ninfer-serve \
+  --artifact mistral5_nano=/models/mistral5/mistral5-nano-mxfp4-mxfp8.ninfer --mode mtp3 \
+  --adaptive-draft --suite decode-saturation --concurrency 12 --decode-tokens 8192 \
+  --max-context 16384 --kv-capacity auto --sampling p-less --p-less-temperature 1.0 \
+  --seed-block 0 --output out/chain/nano-c12-b0 [--qualify-draft-tokens 0]
+```
+
+| Point | F (control) | Controller / F per block | Mean |
+|---|---|---|---|
+| 35B C1 | K4 | .977, .955, 1.042 | .991 |
+| 35B C4 | K3 | .977, .982, .976 | .978 |
+| Nano C8 | K1 | .969, .999, .985 | .984 |
+| Nano C12 | K0 | .933, .967, .961 (traced repeat .938, .983, .987) | .962 |
+
+- Nano C12 is the weakest point. K0 beats K1 there by 14%, and a hindsight oracle that picks the
+  best width every 64 rounds gains only .1% over K0, so every exploratory round costs throughput.
+  One run can differ from another by about 2.3% in rate, so six runs cannot resolve
+  differences under about 1%.
+- `tools/debug/adaptive_chain/sim` replays the controller against worlds built from the
+  all-width campaign's traced runs (every forced width per block), with a round-time model
+  calibrated on live logs; the 2026-12-21 runs above are not inputs to it. It gives .973–.976 at Nano C12, .978–.995 on every
+  35B point and .985–.990 on the other Nano points.
+- In the sim, the C12 shortfall is budgeted exploration (about 1.6%) plus rounds on a wrongly
+  ranked width (1.0%). Five remedy families tested in the sim moved C12 by at most .002 or lost
+  ground (sim README).
+- An earlier campaign on the pre-review controller measured the replaced online picker on the
+  same harness. Per point, the controller ran at .94–1.02 of the online picker's rate.
 
 ## Qwen4-35B-A3B decode across concurrency (2026-12-06)
 

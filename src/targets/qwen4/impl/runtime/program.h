@@ -20,7 +20,9 @@
 #include "ninfer/types.h"
 #include "targets/qwen4/impl/runtime/state.h"
 #include "runtime/engine/paged_program/program_types.h"
+#include "runtime/generation/adaptive_chain.h"
 #include "runtime/generation/adaptive_draft.h"
+#include "runtime/generation/chain_log.h"
 
 #include "core/device.h"
 #ifdef NINFER_QWEN4_EXPERT_HELPER
@@ -45,6 +47,14 @@
 #include <vector>
 
 namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {
+
+// The --speculation-log writer: the adaptive chain controller's numeric trace on a
+// resident-expert leaf, the online picker's trace otherwise.
+#if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
+using ProgramSpeculationLog = runtime::ChainLog;
+#else
+using ProgramSpeculationLog = SpeculationLog;
+#endif
 
 // The leaf's resident model, defined by its binder (NINFER_QWEN4_LEAF_MODEL).
 class LoadedModel;
@@ -329,7 +339,7 @@ public:
     void resolve_round(std::span<const std::int32_t> counts,
                        std::span<const std::uint64_t> request_ids = {});
 
-    [[nodiscard]] SpeculationLog* speculation_log() const noexcept {
+    [[nodiscard]] ProgramSpeculationLog* speculation_log() const noexcept {
         return speculation_log_.get();
     }
 
@@ -413,8 +423,10 @@ private:
     // Every write adds a snapshot file to the start's directory. Forced writes serve startup and
     // destruction; I/O and CUDA failures propagate.
     void write_route_profile(bool force = false);
+#if !NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
     void log_settled_round(std::span<const std::int32_t> counts,
                            std::span<const std::uint64_t> request_ids) noexcept;
+#endif
 #ifdef NINFER_QWEN4_EXPERT_HELPER
     // Destruction diagnostic: lifetime decode lookups by tier and the share mirrors moved from
     // the helper to the 5090. Synchronizes the stream; CUDA failures propagate.
@@ -482,7 +494,7 @@ private:
     std::optional<std::int32_t> forced_adaptive_arm_;
     std::filesystem::path expert_route_profile_path_; // per-start snapshot directory
     std::uint64_t route_profile_sequence_ = 0;
-    std::unique_ptr<SpeculationLog> speculation_log_;
+    std::unique_ptr<ProgramSpeculationLog> speculation_log_;
     std::uint64_t logged_batch_                                  = 0;
     const std::chrono::steady_clock::time_point profile_started_ = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point profile_written_{};
@@ -501,6 +513,31 @@ private:
     std::int32_t pending_k_   = 0;
     bool pending_batch_       = false;
     bool pending_speculative_ = false;
+#if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
+    // Adaptive DFlash2 width (runtime/generation/adaptive_chain.h): the chain controller's cells
+    // and the bookkeeping of its pending round. membership_ advances on every lifecycle change
+    // of a lane or request (open, reuse, restore, close, resize, prefill, prompt completion) and
+    // when a round's ordered compact lanes differ from the previous round's; the controller ends
+    // its timing block on a change.
+    runtime::ChainController<kDflashMaxK> chain_;
+    std::uint64_t membership_  = 0;
+    std::size_t previous_rows_ = 0;     // the previous round's compact lanes, pending_lanes_ prefix
+    bool pending_chain_        = false; // the pending round's arm came from chain_
+    // Host steady clock at the start of decode_round: a round's service time runs from there to
+    // the end of resolve_round's settlement.
+    std::chrono::steady_clock::time_point round_started_{};
+    runtime::AdaptiveTimingSample pending_timing_sample_ = runtime::AdaptiveTimingSample::Clean;
+    // The pending round's decision inputs and, with the speculation log, each row's expected
+    // published tokens at its extent and common first-hop estimate before the round's update.
+    std::int64_t pending_frontier_   = 0;
+    std::uint32_t pending_legal_max_ = 0;
+    bool pending_exchange_           = false;
+    std::array<std::uint32_t, kMaxLanes> pending_caps_{};
+    std::array<double, kMaxLanes> pending_predicted_{}, pending_first_hop_{};
+    // Writes the settled round's batch and row records; seconds is its service time.
+    void log_chain_round(std::span<const std::int32_t> counts,
+                         std::span<const std::uint64_t> request_ids, double seconds) noexcept;
+#else
     // Adaptive DFlash2 width (runtime/generation/adaptive_draft.h): the Program-wide hop
     // hazards, and per compact batch size (index batch - 1) the round-time model and the live
     // arm. Every arm in [0, startup ceiling] is captured, so each is a candidate.
@@ -511,17 +548,16 @@ private:
     }();
     // The picker's switch margin is zero: every arm has its own captured graphs, so changing arms
     // costs only the new arm's own round time. A fixed margin is a large share of this family's
-    // short rounds; on Qwen4-35B-A3B at C1, the Qwen3.6 family's 1 ms (about 15% of a round) held
-    // an incumbent K7 against a 13% faster K4.
+    // short rounds: the Qwen3.6 family's 1 ms is about 15% of a C1 round.
     static constexpr float kAdaptiveSwitchSeconds = 0.0F;
     runtime::AdaptiveHopRates adaptive_hops_{};
     static_assert(static_cast<std::uint32_t>(kMaxLanes) <= kMaximumConcurrency,
                   "the round-time model holds one table per batch size up to kMaximumConcurrency");
     runtime::AdaptiveRoundTimeModel adaptive_time_{};
-#if NINFER_QWEN4_LEAF_EXPERT_HELPER
+#    if NINFER_QWEN4_LEAF_EXPERT_HELPER
     std::array<runtime::AdaptiveTailTiming, kMaxLanes> adaptive_tail_{};
     bool pending_incumbent_ = false;
-#endif
+#    endif
     std::array<runtime::AdaptiveBatchKState, kMaxLanes> adaptive_batch_{};
     // The pending round's longest committed context (the round-time model's length), set by
     // decode_round on adaptive rounds; whether its arm was an exploration override, and the
@@ -531,11 +567,16 @@ private:
     std::int32_t pending_length_                         = 0;
     runtime::AdaptiveRoundRole pending_role_             = runtime::AdaptiveRoundRole::Selected;
     runtime::AdaptiveTimeSource pending_time_source_     = runtime::AdaptiveTimeSource::Unknown;
-    [[nodiscard]] static runtime::AdaptiveDraftLaw draft_law(const LaneSampling& sampling) noexcept;
     // The adaptive arm of a round over `lanes`, whose rows may draft at most room[row] tokens;
     // decode_round has set pending_length_. Sets pending_role_ and pending_time_source_.
     [[nodiscard]] std::int32_t choose_arm(std::span<const Lane> lanes,
                                           std::span<const std::int64_t> room);
+#endif
+    [[nodiscard]] static runtime::AdaptiveDraftLaw draft_law(const LaneSampling& sampling) noexcept;
+    // A lane or request lifecycle change: on a resident-expert leaf it advances membership_ and
+    // ends the chain controller's timing block (at the next choice when a round is pending);
+    // the online picker's rounds carry no timing block.
+    void note_lifecycle();
     [[nodiscard]] bool helper_placement() const noexcept;
     void initialize_speculative(Lane lane, RestorePhase phase = RestorePhase::Prompt);
 };

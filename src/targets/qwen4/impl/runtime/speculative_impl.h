@@ -348,6 +348,7 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
         }
         licensed_counts_[row] = output.counts[row];
         mask_row_errors_[row] = {};
+        mask_valid_[row]      = exchange_masks && mask_results[row].error ? 0 : 1;
         if (exchange_masks && mask_results[row].error) {
             const auto safe       = static_cast<std::int32_t>(mask_results[row].safe_columns);
             licensed_counts_[row] = std::min(licensed_counts_[row], safe);
@@ -367,12 +368,14 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
     const auto span = [](const auto& array, std::size_t size) {
         return std::span(array).first(size);
     };
-    return {.width      = width,
-            .tokens     = span(output.tokens, count),
-            .counts     = span(licensed_counts_, lanes.size()),
-            .raw_counts = span(output.counts, lanes.size()),
-            .accepted   = span(licensed_accepted_, lanes.size()),
-            .row_errors = span(mask_row_errors_, lanes.size()),
+    return {.width        = width,
+            .tokens       = span(output.tokens, count),
+            .counts       = span(licensed_counts_, lanes.size()),
+            .raw_counts   = span(output.counts, lanes.size()),
+            .mask_valid   = span(mask_valid_, lanes.size()),
+            .accepted     = span(licensed_accepted_, lanes.size()),
+            .raw_accepted = span(output.accepted, lanes.size()),
+            .row_errors   = span(mask_row_errors_, lanes.size()),
             .calibration =
                 span(output.calibration, lanes.size() * static_cast<std::size_t>(k) *
                                              ops::kPLessProposalCalibrationTemperatureCount),

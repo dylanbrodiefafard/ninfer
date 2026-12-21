@@ -9,11 +9,18 @@
 
 namespace ninfer::targets::NINFER_QWEN4_LEAF_NS::dflash_metadata {
 
-// The continuation ends in this host-encoded block. Its final word identifies the schema
-// (including the units of hazard exposure); the same tag keys DFlash SSD snapshots.
-inline constexpr std::size_t kBytes         = 256;
+// The continuation ends in this host-encoded block. Its final word identifies the schema; the
+// same tag keys DFlash SSD snapshots. A resident-expert leaf carries the adaptive chain
+// controller's per-hop acceptance counts (512 bytes, 0x51440004); the helper leaf carries the
+// online picker's hazard sums in their units (256 bytes, 0x51440003).
+#if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
+inline constexpr std::size_t kBytes     = 512;
+inline constexpr std::uint32_t kVersion = 0x51440004U;
+#else
+inline constexpr std::size_t kBytes     = 256;
+inline constexpr std::uint32_t kVersion = 0x51440003U;
+#endif
 inline constexpr std::size_t kVersionOffset = kBytes - sizeof(std::uint32_t);
-inline constexpr std::uint32_t kVersion     = 0x51440003U;
 
 inline void write_version(std::byte* footer) {
     std::memcpy(footer + kVersionOffset, &kVersion, sizeof(kVersion));

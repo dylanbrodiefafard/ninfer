@@ -26,8 +26,9 @@ server must accept image or video input. Speculative residency is likewise froze
 a supported Qwen3.8-27B NVFP4 file containing DFlash2 selects seven draft tokens, adaptive drafting
 and the optimized proposal head. A Flash-Next companion selects adaptive drafting with a K3
 ceiling, or with `--expert-helper-pci`, K7 at compact C1–C2 and K5 at C3–C12,
-and the full shared head. A mistral5-nano artifact selects its MTP head, adaptive with a K3
-ceiling ([CLI](cli.md#speculative-decoding)). A base file stays non-speculative. `--spec none`
+and the full shared head. A Qwen4-35B-A3B companion selects adaptive DFlash2 through K7 with the
+full shared head, and a mistral5-nano artifact selects its MTP head, adaptive with a K3 ceiling;
+on both the chain controller picks one width per batch ([CLI](cli.md#speculative-decoding)). A base file stays non-speculative. `--spec none`
 disables speculation explicitly. `--spec mtp` is accepted only by mistral5-nano; MTP execution is
 disabled for the Qwen targets.
 `--lm-head-draft` additionally loads the optimized proposal head. Qwen3.8-27B DFlash2 is available
@@ -978,8 +979,9 @@ curl http://127.0.0.1:8080/v1/models \
 | `--keep-frac F` | Sparge prompt-prefill tile skipping on NVFP4 KV: per 128-query tile, keep the top fraction `F` `(0,1]` of 64-key tiles by mean-Q·mean-K score, plus forced leading-sink and local-window tiles. `1` is dense; decode, verify and ≤6-token chunks stay dense | `1` |
 | `--xattn-tau F` | XAttention prompt-prefill block skipping on NVFP4 KV: keep the 128-key blocks covering attention mass `F` `(0,1]` once more than 8,192 keys are visible. `1` is dense; exclusive with `--keep-frac` below `1`; decode and verify stay dense | `1` |
 | `--spec none\|dflash\|mtp` | explicit backend override; `mtp` is mistral5-nano's MTP head and other targets reject it | DFlash2 if present; MTP for mistral5-nano; otherwise off |
-| `--draft-tokens N` | 27B DFlash2 `1..7`; Flash-Next `0..3`; mistral5-nano MTP `0..3` (0 selects 3) | automatic: `7` for 27B, ceiling `3` for Flash-Next and mistral5-nano; otherwise `0` |
-| `--adaptive-draft` | pick the live draft arm by `E[Y]/T(arm,C,L)`, one picker for Qwen3.8-27B and the Qwen4 family (nested hop acceptance; DFlash learns engine-global hop hazards from one exploration round in 32, and tree depth hazards from every tree round; forgetting least-squares T that discounts every arm each round at its batch size; an arm without fresh timing evidence is predicted by a line in verify tokens through the fresh arms, from the nearest batch size when its own has too few, and runs only when the model's error band cannot exclude it; a cold engine runs the smallest and largest chain arm first; a switch margin of 1 ms on Qwen3.8-27B and none on the Qwen4 family or mistral5-nano's MTP drafter). Qwen4-family and mistral5-nano arms are K0 up to the startup ceiling. DFlash with `--draft-tokens N` (N=5..7) captures chains `{3..N}` plus a `k=2` chain for batches of nine or more, `--draft-tokens 4` stays `{4}`; Qwen3.8 DFlash2 adds the `W=12` tree arm for batches of up to four | on with automatic DFlash2 or MTP; otherwise off |
+| `--draft-tokens N` | DFlash2: 27B `1..7`, Flash-Next and Qwen4-35B-A3B `0..7` (with `--adaptive-draft`, the ceiling); mistral5-nano MTP `0..3` (0 selects 3) | automatic: `7` for 27B and Qwen4-35B-A3B, ceiling `3` for Flash-Next (`7` with `--expert-helper-pci`, capped at K5 from C3) and mistral5-nano; otherwise `0` |
+| `--adaptive-draft` | Qwen3.8-27B and helper Flash-Next: pick the live draft arm by `E[Y]/T(arm,C,L)` (nested hop acceptance; DFlash learns engine-global hop hazards from one exploration round in 32, and tree depth hazards from every tree round; forgetting least-squares T that discounts every arm each round at its batch size; an arm without fresh timing evidence is predicted by a line in verify tokens through the fresh arms, from the nearest batch size when its own has too few, and runs only when the model's error band cannot exclude it; a cold engine runs the smallest and largest chain arm first; a switch margin of 1 ms on Qwen3.8-27B and none on helper Flash-Next, whose arms are K0 up to the startup ceiling). Primary-only Flash-Next takes its FX1 table width within the ceiling, without exploration. DFlash with `--draft-tokens N` (N=5..7) captures chains `{3..N}` plus a `k=2` chain for batches of nine or more, `--draft-tokens 4` stays `{4}`; Qwen3.8 DFlash2 adds the `W=12` tree arm for batches of up to four. On Qwen4-35B-A3B and Mistral 5 Nano, choose one available chain width for the live batch from estimated published tokens per second; the Engine learns during generation and periodically tests other widths | on with automatic DFlash2 or MTP; otherwise off |
+| `--qualify-draft-tokens K` | benchmark qualification only, Qwen4-35B-A3B DFlash2 or Mistral 5 Nano MTP with `--adaptive-draft`: every round of every request in the process verifies width K in 0..ceiling instead of the controller's choice, clipped to each row's room (a batch with no room runs K0), so one adaptive build measures each captured width. Requires an explicit `--spec` and `--adaptive-draft`. Not a serving control | unset |
 | `--dflash-verify-width N` | 27B only: pin the draft window's DFlash verify width (`W=k+1` chain, wider: packed tree, at most 16) for every batch size and disable the adaptive tree arm; chain-only targets require `W=k+1` | auto |
 | `--dflash-p-less-draft-temperature T` | Pins the DFlash2 draft temperature `0..2` for p-less requests: drafts are drawn from the 16-candidate path-select softmax at `T` and verified against that proposal, so output stays exactly the p-less target distribution. `0` drafts greedily. Unset, the engine calibrates it online per p-less `--temperature` and draft length: every chain round scores eight candidate temperatures against the verified target distribution and the next round uses the best ([calibration](performance.md#dflash2-p-less-proposal-calibration-2026-10-03)) | calibrated |
 | `--lm-head-draft` | 27B optimized proposal head; unsupported on Flash-Next | on with automatic 27B DFlash2; otherwise off |
@@ -993,7 +995,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--expert-ram-capacity all\|N` | mistral5-nano only: N MiB of pinned host RAM for the routed-expert records its VRAM slots do not hold, read through mapped memory; the rest are read from the artifact on demand ([CLI](cli.md#context-and-memory)). Other targets reject it | `all` |
 | `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON` | unset |
 | `--expert-route-profile PATH` | Qwen4 family only: keep a history of cumulative decode/verify routed-set snapshots in a per-start directory beside `PATH`; Qwen4-35B-A3B records them only while this is set, with one extra launch per layer per round | unset |
-| `--speculation-log PATH` | Qwen4-family identities with DFlash2 only: append numeric lane-round, batch-timing and request statistics as JSONL | unset |
+| `--speculation-log PATH` | appends numeric lane, batch and request statistics for Qwen4-family DFlash2 or Mistral 5 Nano MTP as JSONL | unset |
 | `--qsa-select-budget 512\|1024\|2048` | Qwen4-family identities only: complete four-token QSA blocks each query attends to beyond its tail | `512` |
 | `--expert-prefill-activation a8\|a16` | Qwen4-family identities only: activations of the routed experts in prefill. `a8` quantizes each expert input row to E4M3 with an FP32 row scale (with the Flash-Next helper, on both cards, sending the helper half the activation bytes); `a16` keeps BF16. A8 is faster with higher measured mean KL (see the Flash-Next plan). Dense prefill, decode, and verification stay A16. There is no per-request field. Other targets reject it | `a8` |
 | `--no-thinking` | disable thinking by default | thinking on |
@@ -1053,10 +1055,14 @@ policy over such a series and sets the measured serving shares beside the static
 the same counts; its `--startup-flex-slots` is the `flex-slots-F3=` field of the server's
 `expert-helper tiers` line, which the startup placement's bank order depends on.
 
-`--speculation-log PATH` requires DFlash2 (including its K0 rounds). It records no tokens,
-text, client IDs, seeds, or addresses. The Engine's opaque numeric request IDs and batch
-counters are scoped by a JSONL `session` record (`version: 1`) at every open. Each settled
-lane-round records:
+`--speculation-log PATH` requires DFlash2 (including its K0 rounds) or Nano's MTP head. It
+records no tokens, text, client IDs, seeds, or addresses. Qwen4-35B-A3B and Mistral 5 Nano write
+the chain controller's schema (`session` record `version: 3`): a start record per Program, one
+batch record per settled or discarded speculative round with the controller's decision trace and
+its row records, and one record per finished request. `src/runtime/generation/chain_log.h`
+defines the fields and `tools/debug/adaptive_chain/analyze_chain_log.py` reads them. Flash-Next
+writes the schema below. Its opaque numeric request IDs and batch counters are scoped by a JSONL
+`session` record (`version: 1`) at every open. Each settled lane-round records:
 
 - `type: "round"`, request `id`, `batch`, compact batch size `c` and the Program's `helper`
   placement flag (not the fraction of routes actually executed on the helper).

@@ -712,6 +712,10 @@ std::string format_server_start_json(const std::string& server_instance_id,
         {"kv_disk_entry_count", memory.kv_disk_entry_count},
         {"speculative_backend", product::speculative_backend_name(options.speculative.backend)},
         {"speculative_draft_window", options.speculative.draft_tokens},
+        {"speculative_adaptive", options.speculative.adaptive_draft},
+        {"speculative_forced_draft_tokens", options.speculative.forced_draft_tokens
+                                                ? Json(*options.speculative.forced_draft_tokens)
+                                                : Json(nullptr)},
         {"proposal_head", options.speculative.backend == ninfer::SpeculativeBackend::DFlash
                               ? proposal_head_name(options.speculative.proposal_head)
                               : "none"}};

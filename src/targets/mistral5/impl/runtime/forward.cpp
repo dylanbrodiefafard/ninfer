@@ -995,12 +995,17 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
                                cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     auto& out = *static_cast<Egress*>(egress_.data());
+    // The device walk before licensing, which the clamp below rewrites in place.
+    std::copy_n(out.counts.begin(), rows, raw_counts_.begin());
+    std::copy_n(out.accepted.begin(), rows, raw_accepted_.begin());
+    std::fill_n(mask_valid_.begin(), rows, std::uint8_t{1});
     std::span<const std::exception_ptr> row_errors;
     if (masks) {
         const auto results = token_masks_.value().results();
         for (std::size_t row = 0; row < results.size(); ++row) {
             const auto safe       = static_cast<std::int32_t>(results[row].safe_columns);
             mask_row_errors_[row] = safe == 0 ? results[row].error : std::exception_ptr{};
+            mask_valid_[row]      = results[row].error ? 0 : 1;
             if (results[row].error) {
                 out.counts[row]   = std::min(out.counts[row], safe);
                 out.accepted[row] = std::min(out.accepted[row], out.counts[row]);
@@ -1020,6 +1025,9 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
         .tokens       = std::span<const std::int32_t>(out.tokens.data(), licensed_size),
         .counts       = std::span<const std::int32_t>(out.counts.data(), count),
         .accepted     = std::span<const std::int32_t>(out.accepted.data(), count),
+        .raw_counts   = std::span<const std::int32_t>(raw_counts_).first(count),
+        .raw_accepted = std::span<const std::int32_t>(raw_accepted_).first(count),
+        .mask_valid   = std::span<const std::uint8_t>(mask_valid_).first(count),
         .row_errors   = row_errors,
         .logprobs     = std::span<const float>(out.logprobs.data(), licensed_size),
         .top_ids      = std::span<const std::int32_t>(out.top_ids.data(), ranked),

@@ -31,6 +31,15 @@
 //   discard   A speculative round resolved with count 0 leaves the lane's continuation image
 //             byte-identical, and the lane then continues the solo continuation.
 //
+// Then, on a Program with the adaptive MTP drafter (K0-3):
+//
+//   adaptive  Greedy decoding under the chain controller publishes the solo greedy continuation.
+//   forced    Forced counts K0, K3, K1 and K0 (one round each, repeated) run their own width
+//             with the drafter enabled (K0 included), switch freely, publish the solo greedy
+//             continuation, and age the request's evidence at K0 without a trial; a Preserve image
+//             carries the evidence exactly, a Checkpoint image only its law, and an image whose
+//             counts are invalid is rejected.
+//
 // Then, on a Program with the drafter whose prefill chunk spans two forward sub-chunks:
 //
 //   subchunk  A prompt of kSubChunkTokens + 300 tokens appended in one chunk (run block by block
@@ -56,6 +65,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -466,6 +476,113 @@ int discard_case(nano::Program& program, const Trace& solo, cudaStream_t stream)
     return failures;
 }
 
+// Whether two evidence values hold the same counts, law and last arm.
+bool same_evidence(const nano::MtpLaneState& a, const nano::MtpLaneState& b) {
+    const auto same = [](const auto& x, const auto& y) {
+        return x.success == y.success && x.trials == y.trials;
+    };
+    return std::equal(a.adaptive.common.begin(), a.adaptive.common.end(), b.adaptive.common.begin(),
+                      same) &&
+           std::equal(a.adaptive.width.begin(), a.adaptive.width.end(), b.adaptive.width.begin(),
+                      same) &&
+           a.adaptive.law == b.adaptive.law && a.adaptive.last_arm == b.adaptive.last_arm;
+}
+
+int adaptive_case(nano::Program& program, const Trace& solo, cudaStream_t stream) {
+    Trace trace;
+    const nano::Lane lane = open_prompt(program, kProse, trace, stream);
+    const std::array lanes{lane};
+    const std::array<Trace*, 1> traces{&trace};
+    const std::int32_t rounds            = decode_speculative(program, lanes, traces);
+    const ninfer::SpeculativeStats stats = program.speculative_stats(lane);
+    program.close_lane(lane);
+    const int failures = expect_tokens("adaptive", trace, solo);
+    std::cout << (failures == 0 ? "ok" : "FAIL") << " adaptive: " << kSteps << " tokens in "
+              << rounds << " rounds, rounds per draft count:";
+    for (const std::uint64_t n : stats.rounds_per_draft) { std::cout << ' ' << n; }
+    std::cout << '\n';
+    return failures;
+}
+
+int forced_case(nano::Program& program, const Trace& solo, cudaStream_t stream) {
+    Trace trace;
+    const nano::Lane lane = open_prompt(program, kProse, trace, stream);
+    const std::array lanes{lane};
+    const auto wanted = static_cast<std::size_t>(kSteps) + 1;
+    constexpr std::array<std::int32_t, 4> kArms{0, nano::kMaxDrafts, 1, 0};
+    int failures      = 0;
+    std::size_t round = 0;
+    while (trace.tokens.size() < wanted) {
+        const std::int32_t arm = kArms.at(round % kArms.size());
+        program.force_adaptive_arm(arm);
+        const auto limit = static_cast<std::uint32_t>(wanted - trace.tokens.size());
+        const std::array anchors{trace.tokens.back()};
+        const std::array limits{limit};
+        const nano::MtpLaneState before = program.state().mtp_lane(lane);
+        const nano::RoundRows packet =
+            program.decode_round(lanes, anchors, limits, nano::RoundLogprobs::Skip);
+        if (packet.width != (limit > 1 ? arm : 0) + 1) {
+            std::cerr << "FAIL: forced: K" << arm << " ran width " << packet.width << '\n';
+            ++failures;
+        }
+        const std::array counts{packet.counts[0]};
+        trace.tokens.insert(trace.tokens.end(), packet.tokens.begin(),
+                            packet.tokens.begin() + counts[0]);
+        program.resolve_round(counts);
+        if (packet.width == 1) {
+            nano::MtpLaneState aged = before;
+            ninfer::runtime::chain_observe(aged.adaptive, 0, 0, std::nullopt);
+            if (!same_evidence(program.state().mtp_lane(lane), aged)) {
+                std::cerr << "FAIL: forced: a K0 round did not age the evidence alone\n";
+                ++failures;
+            }
+        }
+        ++round;
+    }
+    program.force_adaptive_arm(std::nullopt);
+    failures += expect_tokens("forced", trace, solo);
+
+    // Image round trips of the evidence.
+    const std::size_t bytes = program.state().continuation_bytes();
+    ninfer::PinnedHostBuffer image(bytes);
+    const nano::MtpLaneState kept = program.state().mtp_lane(lane);
+    program.state().pack_continuation(lane, image.data(), stream, nano::HazardEvidence::Preserve);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    ninfer::runtime::chain_reset(program.state().mtp_lane(lane).adaptive, kept.adaptive.law);
+    program.state().unpack_continuation(lane, image.data(), stream);
+    if (!same_evidence(program.state().mtp_lane(lane), kept)) {
+        std::cerr << "FAIL: forced: a Preserve image changed the evidence\n";
+        ++failures;
+    }
+    program.state().pack_continuation(lane, image.data(), stream, nano::HazardEvidence::Checkpoint);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    program.state().unpack_continuation(lane, image.data(), stream);
+    nano::MtpLaneState stripped;
+    ninfer::runtime::chain_reset(stripped.adaptive, kept.adaptive.law);
+    if (!same_evidence(program.state().mtp_lane(lane), stripped)) {
+        std::cerr << "FAIL: forced: a Checkpoint image kept acceptance evidence\n";
+        ++failures;
+    }
+    // A success count above its trials is not evidence; the image is rejected before any of it
+    // replaces the lane's state.
+    nano::MtpLaneState invalid = kept;
+    invalid.adaptive.common[0] = {.success = 2.0F, .trials = 1.0F};
+    std::memcpy(static_cast<std::byte*>(image.data()) + bytes - sizeof(nano::MtpLaneState),
+                &invalid, sizeof(invalid));
+    bool rejected = false;
+    try {
+        program.state().unpack_continuation(lane, image.data(), stream);
+    } catch (const std::invalid_argument&) { rejected = true; }
+    if (!rejected) {
+        std::cerr << "FAIL: forced: an image with invalid evidence was accepted\n";
+        ++failures;
+    }
+    program.close_lane(lane);
+    std::cout << (failures == 0 ? "ok" : "FAIL") << " forced: K0/K3/K1/K0 in " << round
+              << " rounds, evidence through images\n";
+    return failures;
+}
+
 // The subchunk case's prompt: two forward sub-chunks, the second partial.
 constexpr std::int32_t kLongPrompt  = nano::Forward::kSubChunkTokens + 300;
 constexpr std::int64_t kLongReserve = std::int64_t{kLongPrompt} + kSteps + 1;
@@ -586,6 +703,13 @@ int main() {
             nano::Program program(model, options, device);
             failures += mtp_case(program, solo, device.stream);
             failures += discard_case(program, solo, device.stream);
+        }
+        {
+            nano::ProgramOptions adaptive = options;
+            adaptive.draft_selection      = nano::DraftSelection::Adaptive;
+            nano::Program program(model, adaptive, device);
+            failures += adaptive_case(program, solo, device.stream);
+            failures += forced_case(program, solo, device.stream);
         }
         {
             nano::ProgramOptions wide = options;

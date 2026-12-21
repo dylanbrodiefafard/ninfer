@@ -90,10 +90,14 @@ void dflash_program_cases(const Inputs& inputs) {
         fn::Program program(model, options, device);
         std::array<fn::Lane, 3> lanes{};
         std::array<std::int32_t, 3> anchors{};
+        // The chain controller prices each length band [2^b, 2^(b+1)) separately, so its anchor
+        // rounds need frontiers that stay in one band: 32 prompt tokens leave the 32 the anchors
+        // can publish.
+        constexpr std::uint32_t kPrompt = NINFER_QWEN4_LEAF_RESIDENT_EXPERTS ? 32 : 1;
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             // The whole 128-token context keeps eight rounds' room above the widest chain.
             lanes[row]        = program.open_lane(128, {}).value();
-            const auto prompt = prompt_tokens(1, 73U + static_cast<std::uint32_t>(row));
+            const auto prompt = prompt_tokens(kPrompt, 73U + static_cast<std::uint32_t>(row));
             anchors[row]      = program.prefill_step(lanes[row], prompt).next_token;
         }
         // Limits above the widest chain leave every row's cap at the ceiling.
@@ -135,13 +139,6 @@ void dflash_program_cases(const Inputs& inputs) {
             require(first > 0 && second > 0 && first <= fn::kDflashMaxK &&
                         second <= fn::kDflashMaxK && (first != 1 || second != fn::kDflashMaxK),
                     "Flash-Next warm start ran the cold K1/K7 bracket or did not draft");
-#else
-            // The unseeded resident leaf measures the two ends of the captured chain first.
-            for (const std::int32_t arm : {1, fn::kDflashMaxK}) {
-                require(settle(lanes, anchors, limits) == arm,
-                        "a cold engine did not run its two bracket arms");
-            }
-#endif
             const auto chosen = settle(lanes, anchors, limits);
             require(chosen >= 0 && chosen <= fn::kDflashMaxK, "the picker left the captured arms");
             // A row that drafts nothing ages its evidence, so K0 does not trap the picker.
@@ -160,6 +157,37 @@ void dflash_program_cases(const Inputs& inputs) {
                                 aged.hazard_exposure[hop] * ninfer::runtime::kAdaptiveDiscount,
                         "a K0 round did not age the request's hazard evidence");
             }
+#else
+            // The cold chain controller anchors at the geometric arm M = 3 of the K7 ceiling,
+            // then at K1, each for one base block of two rounds (adaptive_chain.h).
+            for (const std::int32_t arm : {3, 3, 1, 1}) {
+                require(settle(lanes, anchors, limits) == arm,
+                        "a cold engine did not run its M and K1 anchor blocks");
+            }
+            const auto chosen = settle(lanes, anchors, limits);
+            require(chosen >= 0 && chosen <= fn::kDflashMaxK, "the picker left the captured arms");
+            // A row that drafts nothing ages its evidence without a trial, so K0 does not trap
+            // the picker.
+            const auto aged = program.state().dflash_lane(lanes[0]).adaptive;
+            require(std::any_of(aged.common.begin(), aged.common.end(),
+                                [](const auto& hop) { return hop.trials > 0.0F; }),
+                    "the drafting rounds left no acceptance evidence to age");
+            program.force_adaptive_arm(0);
+            require(settle(lanes, anchors, limits) == 0, "the forced K0 round drafted");
+            program.force_adaptive_arm(std::nullopt);
+            auto expected = aged;
+            ninfer::runtime::chain_observe(expected, 0, 0, std::nullopt);
+            const auto& relaxed = program.state().dflash_lane(lanes[0]).adaptive;
+            const auto same     = [](const auto& a, const auto& b) {
+                return a.success == b.success && a.trials == b.trials;
+            };
+            require(std::equal(relaxed.common.begin(), relaxed.common.end(),
+                               expected.common.begin(), same) &&
+                        std::equal(relaxed.width.begin(), relaxed.width.end(),
+                                   expected.width.begin(), same) &&
+                        relaxed.last_arm == 0,
+                    "a K0 round did not age the request's acceptance evidence");
+#endif
             const auto lone = settle(std::span(lanes).first(1), std::span(anchors).first(1),
                                      std::span(limits).first(1));
             require(lone >= 0 && lone <= fn::kDflashMaxK, "the picker left the captured arms");

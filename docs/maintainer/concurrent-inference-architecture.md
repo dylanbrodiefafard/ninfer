@@ -1,8 +1,9 @@
 # NInfer Small-Scale Concurrent Inference Architecture
 
-Current product execution supports ordinary decoding and DFlash2 only. MTP execution is
-rejected at Engine admission. MTP algorithms and layouts below describe dormant private
-machinery, not an available product backend.
+For the Qwen targets, product execution supports ordinary decoding and DFlash2 only: their MTP
+execution is rejected at Engine admission, and the MTP algorithms and layouts below describe
+dormant private machinery, not an available backend. Mistral 5 Nano drafts with its own MTP
+head.
 
 This document defines the execution architecture by which NInfer supports a small number of
 concurrent requests on one NVIDIA primary GPU with a single model instance. A typical `max_concurrency` is
@@ -145,6 +146,22 @@ answers:
   1 ms, backing off to 64 ms while an orphaned readback stays busy.
 
 ---
+
+### Adaptive chain width
+
+The Qwen4-35B-A3B and Mistral 5 Nano Programs select one width for each compact speculative
+batch. The shared host controller (`src/runtime/generation/adaptive_chain.h`) sums expected
+prefix progress within row limits and divides by observed service time for that batch shape.
+Repeated measurements are interruptible at every scheduling boundary. Membership changes, prefill
+and copy overlap break continuity. Only resolved, observable walks supply trials. Aborted work
+still consumes time. Acceptance evidence survives live suspension. Timing and exploration state
+remain in the Program. Drafting prices are compared at K0's current level, because under a
+host-backed expert cache every width's round time moves with the expert miss rate. The header
+documents the decision order, credits and change handling. The CPU tests
+(`tests/test_adaptive_chain.cpp`) and the trace-driven simulator
+(`tools/debug/adaptive_chain/sim`) qualify changes before any GPU run. Measured results are in
+[performance](../performance.md#adaptive-chain-controller-against-the-best-fixed-width-2026-12-21).
+Flash-Next keeps its FX1 table and helper picker, and Qwen3.8-27B keeps its chain/tree picker.
 
 ## 2. Core invariants
 

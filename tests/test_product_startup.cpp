@@ -1,4 +1,5 @@
 #include "artifact_fixture.h"
+#include "product/speculative_options.h"
 #include "product/startup_options.h"
 #include "targets/startup_options.h"
 
@@ -60,6 +61,48 @@ int main() {
             !admits(residency, "qwen3.8-flash-next") || admits(residency, "qwen4-35b-a3b") ||
             !admits(EngineOptions{}, "qwen3.8-27b")) {
             throw std::runtime_error("identity-owned options reached the wrong identities");
+        }
+        // Speculation logging belongs to the Qwen4 family and to Nano only while it drafts with
+        // MTP. Qualification widths belong to the chain controller's targets (35B and Nano MTP),
+        // not Flash-Next, and need adaptive drafting.
+        EngineOptions logging;
+        logging.speculation_log_path     = "spec.jsonl";
+        EngineOptions nano_logging       = logging;
+        nano_logging.speculative.backend = SpeculativeBackend::Mtp;
+        EngineOptions forced;
+        forced.speculative.adaptive_draft      = true;
+        forced.speculative.forced_draft_tokens = 0;
+        EngineOptions nano_forced              = forced;
+        nano_forced.speculative.backend        = SpeculativeBackend::Mtp;
+        EngineOptions unadaptive               = forced;
+        unadaptive.speculative.adaptive_draft  = false;
+        if (!admits(logging, "qwen4-35b-a3b") || !admits(logging, "qwen3.8-flash-next") ||
+            admits(logging, "mistral5-nano") || !admits(nano_logging, "mistral5-nano") ||
+            admits(logging, "qwen3.8-27b") || !admits(forced, "qwen4-35b-a3b") ||
+            admits(forced, "qwen3.8-flash-next") || admits(forced, "mistral5-nano") ||
+            !admits(nano_forced, "mistral5-nano") || admits(forced, "qwen3.8-27b") ||
+            admits(unadaptive, "qwen4-35b-a3b")) {
+            throw std::runtime_error("speculation logging or a forced width reached the wrong "
+                                     "identities");
+        }
+        // A qualification width needs explicit speculation with adaptive selection: without a
+        // backend (automatic startup) or without --adaptive-draft the option shape is rejected
+        // before startup could drop it.
+        for (const bool with_backend : {false, true}) {
+            SpeculativeOptions shape;
+            shape.forced_draft_tokens = 0;
+            if (with_backend) { shape.backend = SpeculativeBackend::Mtp; }
+            bool rejected = false;
+            try {
+                product::validate_speculative_cli_options(shape);
+            } catch (const std::invalid_argument& error) {
+                rejected =
+                    std::string(error.what()).find("--qualify-draft-tokens") != std::string::npos;
+            }
+            if (!rejected) {
+                throw std::runtime_error("a qualification width passed without explicit adaptive "
+                                         "speculation");
+            }
         }
 
         using targets::resolve_kv_idle_headroom;

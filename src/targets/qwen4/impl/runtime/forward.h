@@ -274,7 +274,14 @@ struct SpeculativeRows {
     // Device acceptance before matcher licensing; only fully published raw walks
     // may train the adaptive policy. Empty for ordinary non-speculative packets.
     std::span<const std::int32_t> raw_counts;
+    // 1 when mask exchange left every column of the row valid (always for a round without
+    // masks), 0 when a mask error marked any column invalid, even if the licensed count fit
+    // below it. Empty for ordinary non-speculative packets.
+    std::span<const std::uint8_t> mask_valid;
+    // Accepted drafts after licensing (at most counts), and the device walk's accepted drafts
+    // before it (the raw depth the speculation log records).
     std::span<const std::int32_t> accepted;
+    std::span<const std::int32_t> raw_accepted;
     // Root constraint failures only; hypothetical failures clip counts and retry at the root.
     std::span<const std::exception_ptr> row_errors;
     std::span<const float> calibration;
@@ -996,6 +1003,7 @@ private:
     // Licensed views differ from the raw egress when a matcher rejects a hypothetical
     // node. Keep raw sampled counts for exact token-count rollback during resolution.
     std::array<std::int32_t, kMaxLanes> licensed_counts_{}, licensed_accepted_{};
+    std::array<std::uint8_t, kMaxLanes> mask_valid_{};
     std::array<std::exception_ptr, kMaxLanes> mask_row_errors_{};
     bool speculative_pending_            = false;
     std::int32_t pending_verify_width_   = 0;

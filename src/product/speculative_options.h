@@ -33,12 +33,19 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
     if (options.backend == SpeculativeBackend::None) {
         if (options.draft_tokens != 0 || options.proposal_head != ProposalHead::Full ||
             options.dflash_verify_width != 0 || options.adaptive_draft ||
+            options.forced_draft_tokens.has_value() ||
             options.dflash_p_less_draft_temperature.has_value()) {
-            throw std::invalid_argument("--draft-tokens and --adaptive-draft require --spec dflash "
-                                        "or mtp; --lm-head-draft and --dflash-* require --spec "
-                                        "dflash");
+            throw std::invalid_argument("--draft-tokens, --adaptive-draft and "
+                                        "--qualify-draft-tokens require --spec dflash or mtp; "
+                                        "--lm-head-draft and --dflash-* require --spec dflash");
         }
         return;
+    }
+    // The qualification override only replaces the adaptive policy's choice, so it needs an
+    // explicit speculative backend with --adaptive-draft (automatic startup would rebuild the
+    // options without it).
+    if (options.forced_draft_tokens.has_value() && !options.adaptive_draft) {
+        throw std::invalid_argument("--qualify-draft-tokens requires --adaptive-draft");
     }
     if (options.backend == SpeculativeBackend::Mtp &&
         (options.proposal_head != ProposalHead::Full || options.dflash_verify_width != 0 ||

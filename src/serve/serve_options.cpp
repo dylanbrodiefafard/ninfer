@@ -152,7 +152,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--response-store-max-records N] [--response-store-max-mib N] "
            "[--kv-dtype bf16|int8|nvfp4|fp8] [--sage] [--keep-frac F] [--xattn-tau F] "
            "[--spec none|dflash|mtp --draft-tokens N] "
-           "[--adaptive-draft] "
+           "[--adaptive-draft] [--qualify-draft-tokens K] "
            "[--dflash-verify-width N] [--dflash-p-less-draft-temperature T] "
            "[--default-max-tokens N] "
            "[--vision] [--no-cuda-graph] [--no-prefix-reuse] "
@@ -220,8 +220,11 @@ std::string serve_usage_text(const char* argv0) {
            "       cumulative decode route snapshots (one file each) beside PATH every five "
            "minutes and at\n"
            "       clean shutdown.\n"
-           "       --speculation-log PATH appends numeric Qwen4-family DFlash2 statistics as\n"
-           "       JSONL.\n"
+           "       --speculation-log PATH appends numeric speculative-round statistics as JSONL\n"
+           "       (Qwen4-family DFlash2, mistral5-nano MTP).\n"
+           "       --qualify-draft-tokens K is for benchmark qualification only: with\n"
+           "       --adaptive-draft every round verifies width K instead of the picker's\n"
+           "       (qwen4-35b-a3b DFlash2, mistral5-nano MTP).\n"
            "       qwen3.8-flash-next and qwen4-35b-a3b require --ngram-table (the 8-bit n-gram "
            "table file) and "
            "accept --ngram-ram-capacity off|N (N MiB of unlocked host RAM for a scale-ranked "
@@ -415,6 +418,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 parse_nonnegative_int(require_value("--draft-tokens"), "draft-tokens"));
         } else if (arg == "--adaptive-draft") {
             options.speculative.adaptive_draft = true;
+        } else if (arg == "--qualify-draft-tokens") {
+            options.speculative.forced_draft_tokens =
+                static_cast<std::uint32_t>(parse_nonnegative_int(
+                    require_value("--qualify-draft-tokens"), "qualify-draft-tokens"));
         } else if (arg == "--dflash-verify-width") {
             options.speculative.dflash_verify_width =
                 static_cast<std::uint32_t>(parse_nonnegative_int(

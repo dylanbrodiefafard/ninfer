@@ -492,6 +492,7 @@ run_python_suite() {
     tests/targets/qwen3_8_flash_next \
     tests/targets/qwen4_35b_a3b \
     tests/targets/mistral5_nano \
+    tests/test_analyze_chain_log.py \
     tests/test_bench_matrix.py \
     tests/test_serve_concurrency.py \
     tests/test_serve_corpus.py)

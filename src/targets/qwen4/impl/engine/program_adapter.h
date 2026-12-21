@@ -233,6 +233,17 @@ inline void log_program_request(Program& program, std::uint64_t request,
                                 const ResolvedSamplingParameters& sampling,
                                 std::optional<FinishReason> reason) noexcept {
     if (auto* log = program.speculation_log()) {
+#if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
+        const runtime::ChainLogRecord record = runtime::ChainLogRequest{
+            .request       = request,
+            .prompt_tokens = prompt_tokens,
+            .output_tokens = output_tokens,
+            .law           = runtime::adaptive_draft_law(sampling.temperature, sampling.p_less),
+            .temperature   = sampling.temperature,
+            .outcome = !reason                              ? runtime::ChainLogOutcome::Failed
+                       : *reason == FinishReason::Cancelled ? runtime::ChainLogOutcome::Cancelled
+                                                            : runtime::ChainLogOutcome::Completed};
+#else
         const SpeculationLogRecord record = LoggedSpeculationRequest{
             .request       = request,
             .prompt_tokens = prompt_tokens,
@@ -242,6 +253,7 @@ inline void log_program_request(Program& program, std::uint64_t request,
             .outcome       = !reason                              ? LoggedOutcome::Failed
                              : *reason == FinishReason::Cancelled ? LoggedOutcome::Cancelled
                                                                   : LoggedOutcome::Completed};
+#endif
         log->submit(std::span(&record, 1));
     }
 }

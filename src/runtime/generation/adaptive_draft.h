@@ -148,6 +148,13 @@ inline constexpr double kAdaptiveTimeOptimismFloor   = 0.5;
 enum class AdaptiveDraftLaw : std::uint8_t { Greedy, PLess, Sampled };
 inline constexpr std::uint32_t kAdaptiveDraftLaws = 3;
 
+// The target law of a request's sampling: greedy at zero temperature, else p-less or sampled.
+[[nodiscard]] constexpr AdaptiveDraftLaw adaptive_draft_law(float temperature,
+                                                            bool p_less) noexcept {
+    if (temperature <= 0.0F) { return AdaptiveDraftLaw::Greedy; }
+    return p_less ? AdaptiveDraftLaw::PLess : AdaptiveDraftLaw::Sampled;
+}
+
 // Engine-global DFlash hop hazards learned from exploration rounds (see the header).
 // Block lengths above kAdaptiveHopTableMaxK share its row.
 struct AdaptiveHopRates {

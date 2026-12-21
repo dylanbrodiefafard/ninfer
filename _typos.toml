@@ -42,6 +42,7 @@ optin = "optin"    # cudaDevAttrMaxSharedMemoryPerBlockOptin
 Parms = "Parms"    # cudaMemcpy3DParms
 ND = "ND"          # UTF8PROC_CATEGORY_ND
 restat = "restat"  # ninja -t restat
+countr = "countr"  # std::countr_zero / std::countr_one (<bit>)
 # Deliberately truncated token fragments in tokenizer and recovery tests.
 thi = "thi"
 clos = "clos"

@@ -37,7 +37,9 @@ add_library(ninfer_core STATIC
   runtime/engine/admission_policy.cpp
   runtime/engine/kv_capacity.cpp
   runtime/engine/public_types.cpp
-  runtime/engine/request_memory.cpp)
+  runtime/engine/request_memory.cpp
+  runtime/generation/chain_log.cpp
+  runtime/generation/record_log.cpp)
 ninfer_internal_includes(ninfer_core)
 ninfer_cuda_archive(ninfer_core)
 target_link_libraries(ninfer_core
