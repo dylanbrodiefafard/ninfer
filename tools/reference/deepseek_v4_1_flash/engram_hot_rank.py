@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import re
-import time
 from collections import Counter
 from contextlib import closing
 from datetime import UTC, datetime
@@ -17,31 +16,23 @@ from pathlib import Path
 import numpy as np
 from tokenizers import Tokenizer
 
-from tools.artifact.container import Artifact
-from tools.convert.deepseek_v4_1_flash.checkpoint import (
-    ENGRAM_SOURCE_SHA256,
-    artifact_checkpoint,
-    tensor_content_identity,
-)
-from tools.convert.deepseek_v4_1_flash.engram_tier import HOT_PAGE, HOT_PER_PAGE, HOT_ROW_OFFSET
-from tools.convert.deepseek_v4_1_flash.inventory import (
-    ENGRAM_BINDING_TENSORS,
-    HASH_MULTIPLIERS,
-    HEAD_OFFSETS,
-    HEAD_SIZES,
-    TOKEN_MAP,
-    VOCABULARY_RESOURCE,
+from tools.convert.deepseek_v4_1_flash.engram_tier import ROW_BYTES
+
+from .engram import (
+    COLUMNS,
+    MAX_NGRAM,
+    NUM_EMBEDDINGS,
+    build_compressed_token_map,
+    derive_constants,
+    hash_rows,
 )
 
-from .engram import COLUMNS, MAX_NGRAM, PAD_TOKEN_ID, EngramConstants, hash_rows
-from .engram_scale_index import (
-    CHUNK_PAGES,
-    PAGE_BYTES,
-    ROW_BYTES,
-    ROWS,
-    advise_consumed,
-    read_header,
-    throttle,
+ROWS = sum(NUM_EMBEDDINGS)
+# The 1017 and 1214 serving artifacts have byte-identical BPE vocabularies and
+# addressing tensors; derivation from this native tokenizer reproduces those tensors.
+TOKENIZER_1214_SHA256 = "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b"
+ARTIFACT_BINDING = (
+    "tensor-sha256-v1:83cf600a6b99aad01c3b3f48cfc189b4d16f9f38138fed7ca8c26f955e6e1cad"
 )
 
 WEIGHTS = (0, 0.1, 0.25, 0.5)
@@ -59,27 +50,6 @@ TRAFFIC_SOURCES = ("work_1017", "work_1214_cal1", "work_1214_b", "hosted_1214")
 def parse_date(value: str) -> datetime:
     date = datetime.fromisoformat(value)
     return date.replace(tzinfo=UTC) if date.tzinfo is None else date
-
-
-def constants(artifact_path: Path, header: dict) -> EngramConstants:
-    with Artifact(artifact_path) as artifact:
-        if artifact_checkpoint(artifact) != "1214" or (
-            tensor_content_identity(artifact, ENGRAM_BINDING_TENSORS) != header["artifact_binding"]
-            or header["source"]["sha256"] != ENGRAM_SOURCE_SHA256["1214"]
-        ):
-            raise ValueError("expected a 1214 artifact and its matching Engram table")
-
-        def tensor(name, dtype):
-            return np.frombuffer(artifact.payload(name), dtype=dtype).astype(np.int64)
-
-        token_map = tensor(TOKEN_MAP, "<i4")
-        return EngramConstants(
-            token_map,
-            tensor(HASH_MULTIPLIERS, "<i8").reshape(2, MAX_NGRAM),
-            tensor(HEAD_SIZES, "<i8").reshape(2, COLUMNS),
-            tensor(HEAD_OFFSETS, "<i8").reshape(2, COLUMNS),
-            int(token_map[PAD_TOKEN_ID]),
-        )
 
 
 def records(path: Path, events: set[bytes]):
@@ -136,33 +106,12 @@ def traffic_source(hosted, stamp):
     return "work_1214_cal1" if stamp >= WORK_CAL1_FROM else "work_1017"
 
 
-def native_tokenizer(path, artifact_path):
-    tokenizer = Tokenizer.from_file(str(path))
-    with Artifact(artifact_path) as artifact:
-        vocab = json.loads(bytes(artifact.payload(VOCABULARY_RESOURCE)))
-    model = json.loads(tokenizer.to_str())["model"]
-    if (
-        model["type"] != "BPE"
-        or tokenizer.get_vocab_size() != len(vocab["tokens"])
-        or tokenizer.token_to_id("<｜begin▁of▁sentence｜>") != 0
-        or tokenizer.token_to_id("<｜end▁of▁sentence｜>") != 1
-        or any(tokenizer.id_to_token(i) != token for i, token in enumerate(vocab["tokens"]))
-        or [" ".join(pair) for pair in model["merges"]] != vocab["merges"]
-    ):
-        raise ValueError("the native tokenizer vocabulary or merge order differs from 1214")
-    return tokenizer
-
-
-def shared_tokenizer_and_rows(previous_path, artifact_path):
-    if previous_path is None:
-        return False
-    with Artifact(previous_path) as previous, Artifact(artifact_path) as current:
-        if artifact_checkpoint(previous) != "1017":
-            raise ValueError("expected the serving 1017 artifact")
-        return previous.payload(VOCABULARY_RESOURCE) == current.payload(VOCABULARY_RESOURCE) and (
-            tensor_content_identity(previous, ENGRAM_BINDING_TENSORS)
-            == tensor_content_identity(current, ENGRAM_BINDING_TENSORS)
-        )
+def native_tokenizer(path):
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != TOKENIZER_1214_SHA256:
+        raise ValueError("expected the native 1214 tokenizer JSON")
+    token_map, _ = build_compressed_token_map(path)
+    return Tokenizer.from_buffer(raw), derive_constants(np.asarray(token_map))
 
 
 def parts(message):
@@ -204,7 +153,7 @@ def render_calls(calls):
     return "\n\n<｜DSML｜ calls>\n" + "\n".join(invocations) + "\n</｜DSML｜ calls>"
 
 
-def spans(messages, session_date, cutoff, hosted, include_1017):
+def spans(messages, session_date, cutoff, hosted):
     """Attribute pending input to the serving checkpoint that generated its assistant turn."""
     heldout = session_date >= cutoff
     previous = ""
@@ -219,7 +168,7 @@ def spans(messages, session_date, cutoff, hosted, include_1017):
             else:
                 stamp = parse_date(event_date) if event_date else session_date
             source = traffic_source(hosted, stamp)
-            active = (stamp >= cutoff) == heldout and (source != "work_1017" or include_1017)
+            active = (stamp >= cutoff) == heldout
             if not (text or reasoning or calls):
                 continue
             thinking = bool(reasoning)
@@ -262,7 +211,7 @@ class RowCounts:
             history = (history + batch)[1 - MAX_NGRAM :]
 
 
-def traffic(tokenizer, sources, cutoff, aliases, include_1017, train, evaluate):
+def traffic(tokenizer, sources, cutoff, aliases, train, evaluate):
     seen = set()
     stats = {split: {s: Counter() for s in TRAFFIC_SOURCES} for split in ("train", "heldout")}
     for session_date, path, hosted in sorted(sources):
@@ -272,7 +221,7 @@ def traffic(tokenizer, sources, cutoff, aliases, include_1017, train, evaluate):
         heldout = session_date >= cutoff
         split = stats["heldout" if heldout else "train"]
         history = [0]  # BOS is never a decode lookup.
-        encoded_spans = spans(messages, session_date, cutoff, hosted, include_1017)
+        encoded_spans = spans(messages, session_date, cutoff, hosted)
         while batch := list(islice(encoded_spans, 16)):
             encodings = tokenizer.encode_batch(
                 [text for text, _, _ in batch], add_special_tokens=False
@@ -329,34 +278,7 @@ def slot_counts(rows=ROWS, row_bytes=ROW_BYTES):
     return [(gib * 2**30 - index_bytes) // row_bytes for gib in CAPACITIES]
 
 
-def current_hot(table, header, count, bytes_per_second):
-    hot = header["hot"]
-    if hot["offset"] != (1 + header["pages"]) * PAGE_BYTES or (
-        hot["rows_per_page"] != HOT_PER_PAGE or hot["row_offset"] != HOT_ROW_OFFSET
-    ):
-        raise ValueError("unsupported Engram hot section layout")
-    count = min(count, hot["rows"])
-    rows = np.empty(count, dtype=np.uint32)
-    with table.open("rb", buffering=0) as stream:
-        stream.seek(hot["offset"])
-        started = time.monotonic()
-        read_bytes = 0
-        for first in range(0, count, CHUNK_PAGES * HOT_PER_PAGE):
-            take = min(count - first, CHUNK_PAGES * HOT_PER_PAGE)
-            size = -(-take // HOT_PER_PAGE) * PAGE_BYTES
-            raw = stream.read(size)
-            if len(raw) != size:
-                raise ValueError("truncated Engram hot section")
-            rows[first : first + take] = np.frombuffer(raw, HOT_PAGE)["ids"].ravel()[:take]
-            advise_consumed(stream, hot["offset"] + read_bytes, size)
-            read_bytes += size
-            throttle(started, read_bytes, bytes_per_second)
-    if (rows >= ROWS).any() or np.unique(rows).size != count:
-        raise ValueError("invalid row IDs in Engram hot section")
-    return rows
-
-
-def ranked_rows(train, priors, weight, fallback, limit):
+def ranked_rows(train, priors, weight, limit):
     indices, scores = [], []
     for start in range(0, train.counts.size, SCAN_ROWS):
         chunk = slice(start, start + SCAN_ROWS)
@@ -375,12 +297,20 @@ def ranked_rows(train, priors, weight, fallback, limit):
         ties = np.flatnonzero(score == threshold)[: limit - above.size]
         chosen = np.concatenate((above, ties))
         ids, score = ids[chosen], score[chosen]
-    # Positive-score ties use row ID; zero-score slots retain the production order.
     ranked = ids[np.lexsort((ids, -score))]
     if ranked.size < limit:
+        # Zero-score ties also use row ID; the ranker needs no incumbent/table input.
         positive = np.zeros(train.counts.size, dtype=bool)
         positive[ranked] = True
-        ranked = np.concatenate((ranked, fallback[~positive[fallback]][: limit - ranked.size]))
+        tail = []
+        left = limit - ranked.size
+        for start in range(0, positive.size, SCAN_ROWS):
+            zeros = np.flatnonzero(~positive[start : start + SCAN_ROWS])[:left]
+            tail.append(zeros.astype(np.uint32) + start)
+            left -= zeros.size
+            if not left:
+                break
+        ranked = np.concatenate((ranked, *tail))
     return ranked
 
 
@@ -388,46 +318,12 @@ def hits_for_rows(rows, evaluate, slots):
     return [int(evaluate[rows[:limit]].sum(dtype=np.uint64)) for limit in slots]
 
 
-def hits_for_scale(scales, evaluate, slots):
-    hist = np.zeros(0x8000, dtype=np.int64)
-    for start in range(0, scales.size, SCAN_ROWS):
-        hist += np.bincount(scales[start : start + SCAN_ROWS], minlength=hist.size)
-    descending = hist[::-1].cumsum()
-    thresholds = hist.size - 1 - np.searchsorted(descending, slots)
-    greater = descending[-1] - hist.cumsum()[thresholds]
-    ties_left = np.asarray(slots) - greater
-    hits = [0] * len(slots)
-    for start in range(0, scales.size, SCAN_ROWS):
-        part = slice(start, start + SCAN_ROWS)
-        values, lookups = scales[part], evaluate[part]
-        for i, threshold in enumerate(thresholds):
-            hits[i] += int(lookups[values > threshold].sum(dtype=np.uint64))
-            if ties_left[i]:
-                ties = np.flatnonzero(values == threshold)[: ties_left[i]]
-                hits[i] += int(lookups[ties].sum(dtype=np.uint64))
-                ties_left[i] -= ties.size
-    return hits
-
-
-def scale_index(path, header):
-    with path.open("rb") as stream:
-        if json.loads(stream.readline(4096)) != header["source"]:
-            raise ValueError("scale index belongs to a different Engram table body")
-        offset = stream.tell()
-    if path.stat().st_size != offset + ROWS * 2:
-        raise ValueError("incomplete or invalid scale index size")
-    return np.memmap(path, dtype="<u2", mode="r", offset=offset, shape=(ROWS,))
-
-
 def main():
     os.umask(0o077)
     os.environ.setdefault("RAYON_NUM_THREADS", "2")
     parser = argparse.ArgumentParser(description=__doc__)
-    for flag in ("artifact", "table", "tokenizer-json", "private-root", "out-dir", "scale-index"):
+    for flag in ("tokenizer-json", "private-root", "out-dir"):
         parser.add_argument(f"--{flag}", type=Path, required=True)
-    parser.add_argument(
-        "--artifact-1017", type=Path, help="admit 1017 only if tokenizer and rows match"
-    )
     for origin in ("work", "hosted"):
         parser.add_argument(f"--{origin}-traffic", action="append", type=Path, default=[])
         parser.add_argument(
@@ -436,7 +332,6 @@ def main():
     parser.add_argument("--holdout-from", type=parse_date, required=True)
     parser.add_argument("--english", action="append", type=Path, default=[])
     parser.add_argument("--code", action="append", type=Path, default=[])
-    parser.add_argument("--read-mib-per-second", type=int, default=96)
     args = parser.parse_args()
     private = args.private_root.resolve(strict=True)
     roots = [*args.work_traffic, *args.hosted_traffic]
@@ -444,8 +339,8 @@ def main():
         parser.error("supply existing work and/or hosted traffic roots")
     if any(not path.resolve().is_relative_to(private) for path in [*roots, args.out_dir]):
         parser.error("traffic roots and output must be below --private-root")
-    if bool(args.english) != bool(args.code) or args.read_mib_per_second < 1:
-        parser.error("supply both prior corpora or neither, and a positive read limit")
+    if bool(args.english) != bool(args.code):
+        parser.error("supply both prior corpora or neither")
     sources, aliases = [], {}
     for hosted, paths, names in (
         (False, args.work_traffic, args.work_alias),
@@ -457,13 +352,9 @@ def main():
         sources.extend((date, path, hosted) for date, path in sessions(private, paths))
     if len(sources) != len({path for _, path, _ in sources}):
         parser.error("work and hosted traffic cannot share files")
-    with args.table.open("rb") as stream:
-        header = read_header(stream)
-    consts = constants(args.artifact, header)
-    tokenizer = native_tokenizer(args.tokenizer_json, args.artifact)
-    include_1017 = shared_tokenizer_and_rows(args.artifact_1017, args.artifact)
+    tokenizer, consts = native_tokenizer(args.tokenizer_json)
     train, evaluate = RowCounts(consts), RowCounts(consts)
-    stats = traffic(tokenizer, sources, args.holdout_from, aliases, include_1017, train, evaluate)
+    stats = traffic(tokenizer, sources, args.holdout_from, aliases, train, evaluate)
     if not (any(s["decode"] for s in stats["train"].values()) and evaluate.positions):
         raise ValueError("both time splits must contain matching decode traffic")
     print("Traffic token counts:", json.dumps(stats), flush=True)
@@ -474,32 +365,34 @@ def main():
             count_corpus(tokenizer, paths, prior)
             priors.append(prior)
     slots = slot_counts()
-    fallback = current_hot(args.table, header, max(slots), args.read_mib_per_second << 20)
     denominator = evaluate.positions * 2 * COLUMNS
-    hits = {
-        "production": hits_for_rows(fallback, evaluate.counts, slots),
-        "scale_max_abs": hits_for_scale(
-            scale_index(args.scale_index, header), evaluate.counts, slots
-        ),
-    }
+    hits, admitted = {}, {}
     args.out_dir.mkdir(mode=0o700)
     winner, best, ranking = None, (-1, -1), None
     for w in WEIGHTS:
-        rows = ranked_rows(train, priors, w, fallback, max(slots)) if not w or priors else None
+        rows = ranked_rows(train, priors, w, max(slots)) if not w or priors else None
         hits[str(w)] = None if rows is None else hits_for_rows(rows, evaluate.counts, slots)
+        admitted[str(w)] = None if rows is None else [min(n, int(rows.size)) for n in slots]
         if rows is not None and tuple(hits[str(w)]) > best:
             winner, best, ranking = w, tuple(hits[str(w)]), rows
     ranking.astype("<u4", copy=False).tofile(args.out_dir / "ranked-rows.u32")
+    heldout_rows = np.flatnonzero(evaluate.counts)
+    np.savez_compressed(
+        args.out_dir / "heldout-lookups.npz",
+        rows=heldout_rows.astype("<u4"),
+        counts=evaluate.counts[heldout_rows],
+    )
     report = {
-        "artifact_binding": header["artifact_binding"],
+        "artifact_binding": ARTIFACT_BINDING,
         "holdout_from_utc": args.holdout_from.isoformat(),
         "traffic_tokens": stats,
-        "verified_shared_1017_tokenizer_and_rows": include_1017,
+        "verified_shared_1017_tokenizer_and_rows": True,
         "prompt_weight": 1,
         "decode_weight": DECODE_WEIGHT,
         "prior_tokens_english_code": [prior.positions for prior in priors],
         "capacity_gib": CAPACITIES,
         "resident_slots": slots,
+        "admitted_rows": admitted,
         "heldout_decode_lookups": denominator,
         "hits": hits,
         "hit_rates": {

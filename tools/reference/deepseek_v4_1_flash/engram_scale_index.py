@@ -64,31 +64,45 @@ def throttle(started, read_bytes, bytes_per_second):
 def scan(table, index, bytes_per_second):
     with table.open("rb", buffering=0) as src:
         header = read_header(src)
-        with index.open("xb", buffering=1 << 20) as out:
-            try:
+        with index.open("a+b", buffering=1 << 20) as out:
+            length = out.seek(0, os.SEEK_END)
+            if length:
+                out.seek(0)
+                if json.loads(out.readline(4096)) != header["source"]:
+                    raise ValueError("scale index belongs to a different Engram body")
+            else:
                 # The hot section can change independently of the base rows.
                 out.write(json.dumps(header["source"], sort_keys=True).encode() + b"\n")
-                started = time.monotonic()
-                for page in range(0, header["pages"], CHUNK_PAGES):
-                    count = min(CHUNK_PAGES, header["pages"] - page)
-                    data = src.read(count * PAGE_BYTES)
-                    if len(data) != count * PAGE_BYTES:
-                        raise ValueError("truncated Engram body")
-                    rows = min(count * ROWS_PER_PAGE, ROWS - page * ROWS_PER_PAGE)
-                    bits = scale_bits(data, rows)
-                    if np.any(bits >= 0x7C00):
-                        raise ValueError("nonfinite IQ4_NL scale")
-                    out.write(bits.astype("<u2", copy=False).tobytes())
-                    advise_consumed(src, HEADER_BYTES + page * PAGE_BYTES, len(data))
-                    throttle(started, (page + count) * PAGE_BYTES, bytes_per_second)
-            except BaseException:
-                index.unlink()
-                raise
+                length = out.tell()
+            offset = out.tell()
+            if length == offset + ROWS * 2:
+                return
+            if length > offset + ROWS * 2:
+                raise ValueError("scale index exceeds the table row count")
+            # A kill or partial write can only damage the last, incomplete chunk.
+            resume_page = ((length - offset) // (2 * ROWS_PER_PAGE * CHUNK_PAGES)) * CHUNK_PAGES
+            out.truncate(offset + resume_page * ROWS_PER_PAGE * 2)
+            src.seek(HEADER_BYTES + resume_page * PAGE_BYTES)
+            started = time.monotonic()
+            for page in range(resume_page, header["pages"], CHUNK_PAGES):
+                count = min(CHUNK_PAGES, header["pages"] - page)
+                data = src.read(count * PAGE_BYTES)
+                if len(data) != count * PAGE_BYTES:
+                    raise ValueError("truncated Engram body")
+                rows = min(count * ROWS_PER_PAGE, ROWS - page * ROWS_PER_PAGE)
+                bits = scale_bits(data, rows)
+                if np.any(bits >= 0x7C00):
+                    raise ValueError("nonfinite IQ4_NL scale")
+                out.write(bits.astype("<u2", copy=False).tobytes())
+                out.flush()
+                advise_consumed(src, HEADER_BYTES + page * PAGE_BYTES, len(data))
+                throttle(started, (page + count - resume_page) * PAGE_BYTES, bytes_per_second)
 
 
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--production-down", action="store_true", required=True)
     parser.add_argument("--table", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--read-mib-per-second", type=int, default=96)

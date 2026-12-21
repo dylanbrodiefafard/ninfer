@@ -1,13 +1,16 @@
+import json
 import tempfile
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 
+from tools.reference.deepseek_v4_1_flash import engram_scale_index
+from tools.reference.deepseek_v4_1_flash.engram_hot_compare import hits_for_scale
 from tools.reference.deepseek_v4_1_flash.engram_hot_rank import (
-    hits_for_scale,
     load_messages,
     ranked_rows,
     sessions,
@@ -18,15 +21,12 @@ from tools.reference.deepseek_v4_1_flash.engram_scale_index import PAGE_BYTES, R
 
 
 class EngramHotRankTest(unittest.TestCase):
-    def test_rank_blend_and_fill_with_incumbent_order(self):
+    def test_rank_blend_and_fill_without_table(self):
         traffic = SimpleNamespace(counts=np.array([0, 1, 2, 0, 2]), positions=5)
         english = SimpleNamespace(counts=np.array([0, 0, 0, 0, 4]), positions=4)
         code = SimpleNamespace(counts=np.array([0, 0, 0, 1, 0]), positions=1)
-        incumbent = np.array([3, 0, 4, 1, 2], dtype=np.uint32)
-        np.testing.assert_array_equal(ranked_rows(traffic, [], 0, incumbent, 4), [2, 4, 1, 3])
-        np.testing.assert_array_equal(
-            ranked_rows(traffic, [english, code], 0.5, incumbent, 3), [4, 2, 3]
-        )
+        np.testing.assert_array_equal(ranked_rows(traffic, [], 0, 4), [2, 4, 1, 0])
+        np.testing.assert_array_equal(ranked_rows(traffic, [english, code], 0.5, 3), [4, 2, 3])
 
     def test_scale_baseline_counts_exact_ties(self):
         pages = bytearray(2 * PAGE_BYTES)
@@ -38,6 +38,37 @@ class EngramHotRankTest(unittest.TestCase):
         evaluate = np.zeros(29, dtype=np.uint32)
         evaluate[[0, 1, 28]] = [3, 7, 5]
         self.assertEqual(hits_for_scale(scales, evaluate, [2, 3]), [8, 15])
+
+    def test_resume_scale_index_after_incomplete_page(self):
+        source = {"sha256": "fixture"}
+        header = {
+            "format": "deepseek-v4.1-engram-iq4nl",
+            "version": 1,
+            "rows": 29,
+            "row_bytes": ROW_BYTES,
+            "row_codec": "IQ4_NL",
+            "page_bytes": PAGE_BYTES,
+            "rows_per_page": 28,
+            "pages_offset": PAGE_BYTES,
+            "pages": 2,
+            "source": source,
+        }
+        meta = json.dumps(source).encode() + b"\n"
+        first_page = b"\x01\x00" * 28
+        with tempfile.TemporaryDirectory() as tmp:
+            table, index = Path(tmp) / "table", Path(tmp) / "index"
+            body = bytearray(2 * PAGE_BYTES)
+            body[:2] = b"\x01\x00"
+            body[PAGE_BYTES : PAGE_BYTES + 2] = b"\x02\x00"
+            table.write_bytes(json.dumps(header).encode().ljust(PAGE_BYTES, b"\0") + body)
+            index.write_bytes(meta + first_page + b"\xff")
+            with (
+                patch.object(engram_scale_index, "ROWS", 29),
+                patch.object(engram_scale_index, "CHUNK_PAGES", 1),
+            ):
+                engram_scale_index.scan(table, index, 1 << 30)
+                engram_scale_index.scan(table, index, 1 << 30)
+            self.assertEqual(index.read_bytes(), meta + first_page + b"\x02\x00")
 
     def test_only_allowlisted_sessions_and_no_inherited_decode(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -53,9 +84,7 @@ class EngramHotRankTest(unittest.TestCase):
             messages = load_messages(path, {"local:work"})
             cut = datetime.fromtimestamp(1, tz=UTC)
             self.assertEqual(list(sessions(Path(tmp), [Path(tmp)])), [(cut, path.resolve())])
-            decode = [
-                text for text, kind, _ in spans(messages, cut, cut, True, False) if kind == "decode"
-            ]
+            decode = [text for text, kind, _ in spans(messages, cut, cut, True) if kind == "decode"]
             self.assertEqual(decode, ["future"])
             path.write_text(past + future.replace('"work"', '"other"'), encoding="utf-8")
             self.assertEqual(load_messages(path, {"local:work"}), [])
