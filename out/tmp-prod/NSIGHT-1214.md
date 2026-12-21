@@ -34,18 +34,19 @@ and HIP devices and on-start SHA-256 checks follow `start-deepseek-1214.sh`. All
 hashing and model startup.
 
 The container mounts the same queue and GPU lock files as production and acquires them
-non-blockingly, in that order, before hashing or starting Nsight. The profiled workload holds
-both locks even if host cleanup fails or the detached host guard is killed. The container
-watchdog ends the server process tree before releasing the locks. Do not unlink or replace
-the lock files during production or profiling.
+non-blockingly, in that order, before hashing or starting Nsight. The watchdog, boot process
+and server share the locked file descriptions, so killing the watchdog does not drop the locks
+under a live server. Do not unlink or replace the lock files during production or profiling.
 
 Docker writes the full container ID to the attempt's `container-id` file before startup.
-Client exit (including SIGKILL) or `--until` triggers host cleanup. The guard (or the surviving
-client if the guard dies) retries removal by that ID and checks that the NVIDIA primary and
-both AMD helpers have no compute processes. `nvidia-smi` and `amd-smi` must be on `PATH`.
-Host cleanup stops trying after four minutes; if it fails, the watchdog still stops the
-workload independently. To remove a leftover container, use the reported `docker rm -f <full-id>`
-command or construct it from `container-id`. Verify GPU idleness before restarting production.
+Completion, client exit (including SIGKILL), or `--until` triggers host cleanup. The guard (or
+surviving client if the guard dies) runs `docker stop --time 60 <full-id>` so the watchdog can
+signal and reap the workload, then removes the stopped container with `docker rm <full-id>`.
+Force removal is a last resort if stop or normal removal fails. Cleanup checks that the NVIDIA
+primary and both AMD helpers have no compute processes; `nvidia-smi` and `amd-smi` must be on
+`PATH`. If cleanup cannot verify success within four minutes, it reports the commands for the
+recorded ID. The watchdog still enforces its own deadline and heartbeat. Verify GPU idleness
+before restarting production.
 
 Results go to `profiles/nsys/deepseek-1214-prod/<pack>/<identity>/`. Completed `c1`, `c8`,
 `c12`, and `c16` directories hold the `.nsys-rep`, SQLite export and metrics. `summary.md` is

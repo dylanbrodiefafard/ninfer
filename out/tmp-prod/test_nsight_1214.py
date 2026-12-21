@@ -115,9 +115,12 @@ def write_manifest(incidents, pack, stamp):
 FAKE_COMMAND = r"""
 import json
 import os
+import select
+import signal
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 root = Path(os.environ["NSIGHT_TEST_ROOT"])
 args = sys.argv[1:]
@@ -142,17 +145,38 @@ match Path(sys.argv[0]).name, args:
         entry[9] = str(launch.parent / "heartbeat")
         entry[11:] = ['sleep 300 & echo $! > "$1/worker-pid"; touch "$1/started"; '
                       'while [ -e "$1/present" ]; do sleep .05; done', "sh", str(root)]
-        subprocess.Popen(["/bin/sh", *entry], start_new_session=True,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL)
+        watchdog = subprocess.Popen(["/bin/sh", *entry], start_new_session=True,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL)
+        (root / "watchdog-pid").write_text(str(watchdog.pid))
     case "docker", ["exec", target, "python3", "-B", _, "capture", concurrency, _] if target == cid:
         (root / f"captured-{concurrency}").touch()
-    case "docker", ["rm", "-f", target] if target == cid:
+    case "docker", ["stop", "--time", "60", target] if target == cid:
+        if (root / "docker-fails").exists():
+            sys.exit("stop unavailable")
+        try:
+            fd = os.pidfd_open(int((root / "watchdog-pid").read_text()))
+        except ProcessLookupError:
+            pass
+        else:
+            try:
+                with suppress(ProcessLookupError):
+                    signal.pidfd_send_signal(fd, signal.SIGTERM)
+                assert select.select([fd], [], [], 5)[0] == [fd]
+            finally:
+                os.close(fd)
+        (root / "stopped").touch()
+    case "docker", ["rm", target] if target == cid:
+        assert (root / "stopped").exists()
+        if (root / "plain-rm-fails").exists():
+            sys.exit("plain removal unavailable")
+        (root / "present").unlink()
         (root / "removal").touch()
-        if (root / "rm-fails").exists():
-            print("removal unavailable", file=sys.stderr)
-            sys.exit(1)
+    case "docker", ["rm", "-f", target] if target == cid:
+        if (root / "docker-fails").exists():
+            sys.exit("force removal unavailable")
         (root / "present").unlink(missing_ok=True)
+        (root / "force-removal").touch()
     case "docker", ["container", "ls", "--all", "--no-trunc", "--filter", target, "--format", "{{.ID}}"] if target == f"id={cid}":
         (root / "checked-id").touch()
         if (root / "query-hangs").exists():
@@ -431,13 +455,68 @@ class LauncherTest(unittest.TestCase):
                 finally:
                     if proc.poll() is None:
                         proc.kill()
-                    for marker in ("present", "rm-fails", "primary-busy", "helper-busy"):
+                    for marker in ("present", "docker-fails", "primary-busy", "helper-busy"):
                         (root / marker).unlink(missing_ok=True)
                     self.wait_for(partial(self.locks_available, root))
 
+    def watchdog_argv(self, root, until, *boot):
+        paths = [root / name for name in ("queue.lock", "gpu.lock", "heartbeat")]
+        for path in paths:
+            path.touch()
+        queue, gpu, heartbeat = map(str, paths)
+        return [
+            "/bin/sh",
+            "-ec",
+            launch.ENTRYPOINT,
+            "sh",
+            str(root / "console.log"),
+            queue,
+            gpu,
+            launch.WATCHDOG,
+            until,
+            "30",
+            heartbeat,
+            "60",
+            *boot,
+        ]
+
+    def test_watchdog_sigkill_leaves_both_locks_with_the_sleeping_child(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            argv = self.watchdog_argv(
+                root, "", 'echo $$ > "$1/pid"; exec sleep 30', "sh", directory
+            )
+            with subprocess.Popen(argv) as watchdog:
+                try:
+                    pid_file = root / "pid"
+                    self.wait_for(
+                        lambda: pid_file.exists() and pid_file.read_text().strip().isdigit()
+                    )
+                    pid = int(pid_file.read_text())
+                    child = os.pidfd_open(pid)
+                    try:
+                        self.wait_for(
+                            lambda: Path(f"/proc/{pid}/comm").read_text().strip() == "sleep"
+                        )
+                        watchdog.kill()
+                        self.assertEqual(watchdog.wait(timeout=5), -signal.SIGKILL)
+                        self.assertFalse(select.select([child], [], [], 0)[0])
+                        self.check_locks_held(root)
+                    finally:
+                        with contextlib.suppress(ProcessLookupError):
+                            signal.pidfd_send_signal(child, signal.SIGKILL)
+                        try:
+                            self.assertEqual(select.select([child], [], [], 5)[0], [child])
+                        finally:
+                            os.close(child)
+                    self.assertTrue(self.locks_available(root))
+                finally:
+                    watchdog.kill()
+                    watchdog.wait(timeout=5)
+
     def test_client_kill_triggers_removal_and_idle_verification(self):
         with self.client("hold") as (root, proc):
-            (root / "rm-fails").touch()
+            (root / "docker-fails").touch()
             (root / "primary-busy").touch()
             (root / "helper-busy").touch()
             self.wait_for((root / "started").exists)
@@ -447,9 +526,11 @@ class LauncherTest(unittest.TestCase):
                 self.wait_for((root / "checked-id").exists)
                 self.check_locks_held(root)
                 self.assertFalse((root / "checked-primary").exists())
-                (root / "rm-fails").unlink()
+                (root / "docker-fails").unlink()
                 self.wait_for((root / "checked-primary").exists)
                 self.wait_for(partial(self.locks_available, root))
+                self.assertTrue((root / "removal").exists())
+                self.assertFalse((root / "force-removal").exists())
                 self.assertFalse((root / "present").exists())
                 self.assertFalse((root / "checked-helpers").exists())
                 (root / "primary-busy").unlink()
@@ -459,21 +540,23 @@ class LauncherTest(unittest.TestCase):
             finally:
                 os.close(guard)
 
-    def test_surviving_client_cleans_up_after_guard_death(self):
+    def test_surviving_client_falls_back_to_force_removal_if_plain_removal_fails(self):
         with self.client("hold") as (root, proc):
             self.wait_for((root / "started").exists)
             self.check_locks_held(root)
+            (root / "plain-rm-fails").touch()
             os.kill(int((root / "guard-pid").read_text()), signal.SIGKILL)
             proc.terminate()
             _, stderr = proc.communicate(timeout=5)
             self.assertIn("cleanup guard exited unexpectedly", stderr)
-            self.assertTrue((root / "removal").exists())
+            self.assertTrue((root / "stopped").exists())
+            self.assertTrue((root / "force-removal").exists())
             self.assertTrue((root / "checked-helpers").exists())
             self.wait_for(partial(self.locks_available, root))
 
     def test_watchdog_hard_timeout_without_guard_or_working_docker(self):
         with self.client("hard-timeout") as (root, proc):
-            (root / "rm-fails").touch()
+            (root / "docker-fails").touch()
             self.wait_for((root / "started").exists)
             self.check_locks_held(root)
             os.kill(int((root / "guard-pid").read_text()), signal.SIGKILL)
@@ -510,7 +593,7 @@ class LauncherTest(unittest.TestCase):
 
     def test_cleanup_cutoff_does_not_release_either_live_container_lock(self):
         with self.client("bounded") as (root, proc):
-            (root / "rm-fails").touch()
+            (root / "docker-fails").touch()
             (root / "query-hangs").touch()
             self.wait_for((root / "checked-id").exists)
             _, stderr = proc.communicate(timeout=5)
@@ -524,29 +607,16 @@ class LauncherTest(unittest.TestCase):
             self.wait_for((root / "started").exists)
             _, stderr = proc.communicate(timeout=5)
             self.assertIn("--until reached", stderr)
+            self.assertTrue((root / "removal").exists())
+            self.assertFalse((root / "force-removal").exists())
             self.assertFalse((root / "present").exists())
             self.assertTrue((root / "checked-helpers").exists())
             self.wait_for(partial(self.locks_available, root))
             # Exercise the container cutoff separately from the host alarm and guard.
-            (heartbeat,) = root.glob("attempt-*/heartbeat")
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "-B",
-                    "-c",
-                    launch.WATCHDOG,
-                    str(time.time() + 0.3),
-                    "2700",
-                    str(heartbeat),
-                    "60",
-                    "exec sleep 30",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=3,
-                check=False,
-            )
-            self.assertIn("Container deadline reached", result.stderr)
+            argv = self.watchdog_argv(root, str(time.time() + 0.3), "exec sleep 30")
+            result = subprocess.run(argv, timeout=3, check=False)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("Container deadline reached", (root / "console.log").read_text())
 
     def test_capture_admission_with_and_without_cutoff(self):
         self.assertEqual(launch.campaign_timeout(1), 1485)
@@ -565,6 +635,8 @@ class LauncherTest(unittest.TestCase):
                     check=False,
                 )
                 self.assertTrue((root / "started").exists(), result.stderr)
+                self.assertTrue((root / "removal").exists(), result.stderr)
+                self.assertFalse((root / "force-removal").exists())
                 self.wait_for(partial(self.locks_available, root))
                 captured = {p.name for p in root.glob("captured-*")}
                 if mode == "complete":

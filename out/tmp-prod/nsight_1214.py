@@ -57,17 +57,20 @@ CAPTURE_TIMEOUT = 270  # Includes startup of the worker, streaming, drain, and e
 READY_TIMEOUT = 12 * 60
 HEARTBEAT_INTERVAL = 10
 HEARTBEAT_MAX_AGE = 60
-PRODUCTION_STOP_TIMEOUT = 65
+DOCKER_STOP_TIMEOUT = 65
 LOCK_MOUNTS = ("/locks/gpu-queue", "/locks/gpu")
 TELEMETRY_FLAGS = ("--expert-route-profile", "--speculation-log")
 LAUNCH_TRACE_FLAGS = ("--trace=cuda,nvtx", "--cuda-graph-trace=node")
 
 # Match production's queue-then-device order on the same bind-mounted inodes.
-# The watchdog is PID 1 and inherits both locks, keeping them through teardown.
+# The FD form of flock locks the open descriptions shared by PID 1 and its workload.
 ENTRYPOINT = r"""
 exec >>"$1" 2>&1
-queue=$2; gpu=$3; shift 3
-exec flock -n -F --verbose "$queue" flock -n -F --verbose "$gpu" python3 -B -c "$@"
+exec 8<"$2" 9<"$3"
+shift 3
+flock -n --verbose 8
+flock -n --verbose 9
+exec python3 -B -c "$@"
 """
 WATCHDOG = r"""
 import os
@@ -83,9 +86,17 @@ deadline = time.monotonic() + (float(until) - time.time() if until else int(budg
 heartbeat = Path(heartbeat)
 max_age = int(max_age)
 namespace_init = os.getpid() == 1
+stopping = False
+
+def request_stop(_signum, _frame):
+    global stopping
+    stopping = True
+
+signal.signal(signal.SIGTERM, request_stop)
+
 child = None
 try:
-    while True:
+    while not stopping:
         left = deadline - time.monotonic()
         if left <= 0:
             sys.exit('Container deadline reached')
@@ -96,18 +107,25 @@ try:
         if freshness <= 0:
             sys.exit('Host heartbeat expired')
         if child is None:
-            child = subprocess.Popen(['/bin/sh', '-ec', *boot], start_new_session=not namespace_init)
+            child = subprocess.Popen(['/bin/sh', '-ec', *boot], pass_fds=(8, 9),
+                                     start_new_session=not namespace_init)
         if (status := child.poll()) is not None:
             sys.exit(status)
         time.sleep(min(1, left, freshness))
 finally:
     if child is not None:
         if namespace_init:
-            # Nsight can detach descendants. Kill the private namespace's processes
-            # and reap the adopted descendants before releasing either lock.
+            # Nsight can detach descendants. Signal the whole private namespace
+            # and reap its adopted processes before closing PID 1's descriptors.
             with suppress(ProcessLookupError):
-                os.kill(-1, signal.SIGKILL)
+                os.kill(-1, signal.SIGTERM)
+            grace = time.monotonic() + 5
             with suppress(ChildProcessError):
+                while time.monotonic() < grace:
+                    if os.waitpid(-1, os.WNOHANG)[0] == 0:
+                        time.sleep(0.05)
+                with suppress(ProcessLookupError):
+                    os.kill(-1, signal.SIGKILL)
                 while True:
                     os.waitpid(-1, 0)
         else:
@@ -118,8 +136,8 @@ finally:
 """
 
 # Match the production read-only input checks and keep the verified executable open.
-# Nsight may close inherited descriptors; the boot shell owns fd 7 until Nsight exits,
-# and the app wrapper opens its own request-log fd after Nsight launches it.
+# The boot shell owns the verified executable on fd 7 until Nsight exits.
+# The app wrapper verifies the lock descriptors survived Nsight before starting the server.
 BOOT = r"""
 pack_sha=$1; engram_sha=$2; server_sha=$3; engram=$4; session=$5; shift 5
 verify() {
@@ -144,7 +162,13 @@ wait "$engram_pid"
 wait "$pack_pid"
 LD_LIBRARY_PATH="/src/out/nsyslibs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
   nsys launch --session="$session" @TRACE_FLAGS@ \
-    nice -n -10 /bin/bash -ec 'exec 3>>/incident/request.jsonl; fd=$1; shift; exec -a "$1" "$fd" "${@:2}"' \
+    nice -n -10 /bin/bash -ec '
+      if ! [[ /proc/$$/fd/8 -ef /locks/gpu-queue && /proc/$$/fd/9 -ef /locks/gpu ]]; then
+        echo "Nsight did not preserve both GPU lock descriptors" >&2
+        exit 1
+      fi
+      exec 3>>/incident/request.jsonl; fd=$1; shift; exec -a "$1" "$fd" "${@:2}"
+    ' \
     bash "$server_fd" "$@"
 """
 
@@ -203,7 +227,7 @@ def production_cutover(argv, *, preview):
     if not preview:
         if docker("ps", "--no-trunc", "-q", "--filter", f"name=^/{PROD}$") != cid:
             raise LaunchError(f"{PROD} changed; nothing was stopped")
-        docker("stop", "--time", "60", cid, timeout=PRODUCTION_STOP_TIMEOUT)
+        docker("stop", "--time", "60", cid, timeout=DOCKER_STOP_TIMEOUT)
 
 
 def pins_for(pack, artifact_host):
@@ -362,6 +386,7 @@ def create_argv(argv, telemetry, artifact_host, pins, attempt, until, pending):
         "--cidfile",
         str(attempt / "container-id"),
         "--init=false",
+        "--stop-signal=SIGTERM",
         "--log-driver",
         "none",
         "--pull=never",
@@ -552,45 +577,48 @@ def guard_report(**status):
         os.write(sys.stdout.fileno(), (json.dumps(status) + "\n").encode())
 
 
-def cleanup_command(cid):
-    return shlex.join(["docker", "rm", "-f", cid])
-
-
 def remove_and_verify(cid, deadline):
-    def run(*argv):
+    def run(*argv, limit=15):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise LaunchError("cleanup deadline reached")
-        return command(*argv, timeout=min(15, remaining))
+        return command(*argv, timeout=min(limit, remaining))
 
     removed = False
     while True:
         try:
             if not removed:
                 try:
-                    run("docker", "rm", "-f", cid)
-                except LaunchError:
-                    # A previous attempt may have removed the container. A failed
-                    # query is not evidence of absence.
-                    if run(
-                        "docker",
-                        "container",
-                        "ls",
-                        "--all",
-                        "--no-trunc",
-                        "--filter",
-                        f"id={cid}",
-                        "--format",
-                        "{{.ID}}",
-                    ):
-                        raise
+                    run("docker", "stop", "--time", "60", cid, limit=DOCKER_STOP_TIMEOUT)
+                    run("docker", "rm", cid)
+                except OPERATION_ERRORS:
+                    # Force removal bypasses PID 1; the server still owns its lock FDs.
+                    try:
+                        run("docker", "rm", "-f", cid)
+                    except OPERATION_ERRORS:
+                        # A previous attempt may have removed the container. A failed
+                        # query is not evidence of absence.
+                        if run(
+                            "docker",
+                            "container",
+                            "ls",
+                            "--all",
+                            "--no-trunc",
+                            "--filter",
+                            f"id={cid}",
+                            "--format",
+                            "{{.ID}}",
+                        ):
+                            raise
                 removed = True
             verify_gpu_idle(run)
         except OPERATION_ERRORS as exc:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise LaunchError(
-                    f"cleanup not verified: {exc}\nCleanup command: {cleanup_command(cid)}"
+                    f"cleanup not verified: {exc}\n"
+                    f"Cleanup: docker stop --time 60 {cid} && docker rm {cid}\n"
+                    f"Last resort: docker rm -f {cid}"
                 ) from exc
             time.sleep(min(1, remaining))
         else:
@@ -852,7 +880,7 @@ def main():
     )
     if options.dry_run:
         if pending:
-            require_capture_window(until, reserve=PRODUCTION_STOP_TIMEOUT if production else 0)
+            require_capture_window(until, reserve=DOCKER_STOP_TIMEOUT if production else 0)
             if production:
                 production_cutover(argv, preview=True)
         if until is None:
@@ -899,7 +927,7 @@ def main():
             if running(PROD):
                 if not production or not options.stop_prod:
                     raise LaunchError(f"{PROD} started during preflight; nothing was stopped")
-                require_capture_window(until, reserve=PRODUCTION_STOP_TIMEOUT)
+                require_capture_window(until, reserve=DOCKER_STOP_TIMEOUT)
                 production_cutover(argv, preview=False)
             run_attempt(root, argv, telemetry, artifact_host, pins, until, manifest)
         print(summary(root), end="")
