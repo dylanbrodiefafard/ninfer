@@ -34,6 +34,7 @@
 #include "artifact/reader.h"
 #include "core/expert_mailbox.h"
 #include "ninfer/ops/iq_clamped_experts_helper.h"
+#include "ops/iq_expert_graph_timing.h"
 #include "ops/iq_expert_record_reference.h"
 #include "ops/r9700/iq_clamped_experts_mailbox.h"
 
@@ -355,7 +356,8 @@ struct MappedFlag {
 // the Op to the call's N).
 std::vector<std::uint16_t> run(const Bank& bank, DeviceCall& dev, const Call& call, int max_tokens,
                                const MappedFlag* flag, std::int32_t count = -1,
-                               const ops::IqHelperExpertBank* override_bank = nullptr) {
+                               const ops::IqHelperExpertBank* override_bank = nullptr,
+                               const test::IqGraphTiming* timing            = nullptr) {
     const auto n = static_cast<std::size_t>(call.tokens);
     if (count == -1) { count = call.tokens; }
     dev.tokens.upload(&count, sizeof(count));
@@ -368,19 +370,30 @@ std::vector<std::uint16_t> run(const Bank& bank, DeviceCall& dev, const Call& ca
     const std::uint64_t value = 0x5EED0000ULL + n;
     dev.signal_value.upload(&value, sizeof(value));
     if (flag != nullptr) { __atomic_store_n(flag->host, 0, __ATOMIC_RELEASE); }
-    ops::iq_clamped_experts_helper(
-        ops::IqClampedExpertsHelperArgs{
-            .tokens     = dev.tokens.as<std::int32_t>(),
-            .max_tokens = max_tokens,
-            .x          = {.codes = dev.codes.as<std::int8_t>(), .scales = dev.scales.as<float>()},
-            .routes     = {.experts = dev.experts.as<std::int32_t>(),
+    const auto launch = [&](hipStream_t stream) {
+        ops::iq_clamped_experts_helper(
+            ops::IqClampedExpertsHelperArgs{
+                .tokens     = dev.tokens.as<std::int32_t>(),
+                .max_tokens = max_tokens,
+                .x      = {.codes = dev.codes.as<std::int8_t>(), .scales = dev.scales.as<float>()},
+                .routes = {.experts = dev.experts.as<std::int32_t>(),
                            .weights = dev.weights.as<float>()},
-            .bank       = override_bank != nullptr ? *override_bank : bank.metadata,
-            .y          = dev.y.as<std::uint16_t>(),
-            .completion = {.flag = flag != nullptr ? flag->device : nullptr,
-                           .value =
-                               flag != nullptr ? dev.signal_value.as<std::uint64_t>() : nullptr}},
-        dev.workspace, nullptr);
+                .bank   = override_bank != nullptr ? *override_bank : bank.metadata,
+                .y      = dev.y.as<std::uint16_t>(),
+                .completion = {.flag  = flag != nullptr ? flag->device : nullptr,
+                               .value = flag != nullptr ? dev.signal_value.as<std::uint64_t>()
+                                                        : nullptr}},
+            dev.workspace, stream);
+    };
+    if (timing != nullptr) {
+        const HipStream stream;
+        HipGraph replay(stream);
+        launch(static_cast<hipStream_t>(stream.get()));
+        replay.instantiate();
+        timing->measure(max_tokens, [&] { replay.launch(stream); }, [&] { stream.synchronize(); });
+        return {};
+    }
+    launch(nullptr);
     hip_check(hipDeviceSynchronize(), "call");
     if (flag != nullptr && __atomic_load_n(flag->host, __ATOMIC_ACQUIRE) != value) {
         throw std::runtime_error("completion signal missing");
@@ -949,6 +962,31 @@ constexpr std::array<IqExpertCodecPair, kDistinct> kMixedPairs{{
     {i3, i3},
 }};
 
+void run_projection_timing() {
+    constexpr IqExpertCodecPair pair{IqExpertCodec::Iq1M, IqExpertCodec::Iq1M};
+    constexpr auto width = test::kIqTimingWidth;
+    constexpr auto seed  = test::kIqTimingSeed;
+    for (const int groups : {1, 2, 3}) {
+        const test::IqGraphTiming layout(groups, false);
+        const auto bank = make_bank(pair, seed, {}, width, layout.mixed());
+        for (const int tokens : {16, 47, 48, 49, 64}) {
+            DeviceCall dev(tokens, groups == 1 ? ops::IqExpertSchedule::Homogeneous
+                                               : ops::IqExpertSchedule::Mixed);
+            for (const bool empty : {false, true}) {
+                if (groups == 1 && empty) { continue; }
+                std::mt19937_64 rng(seed);
+                Call call;
+                call.tokens = tokens;
+                fill_activations(call, rng);
+                fill_uniform_routes(call, rng, {0, 1, 2, 3, 4, 5});
+                test::IqGraphTiming timing(groups, empty);
+                timing.route(call.experts, ops::kIqHelperInactiveExpert);
+                static_cast<void>(run(bank, dev, call, tokens, nullptr, -1, nullptr, &timing));
+            }
+        }
+    }
+}
+
 void check_mixed_staged(Totals& totals, const MappedFlag& flag) {
     constexpr auto cap = ops::kIqHelperMaxTokens;
     DeviceCall dev(cap, ops::IqExpertSchedule::Mixed);
@@ -1198,6 +1236,10 @@ int main(int argc, char** argv) {
             return kSkip;
         }
         hip_check(hipSetDevice(device), "hipSetDevice");
+        if (argc > 1 && std::string_view(argv[1]) == "--mixed-speed") {
+            run_projection_timing();
+            return 0;
+        }
         MappedFlag flag;
         hip_check(hipHostMalloc(reinterpret_cast<void**>(&flag.host), sizeof(std::uint64_t),
                                 hipHostMallocMapped),

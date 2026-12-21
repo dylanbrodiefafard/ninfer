@@ -13,6 +13,7 @@
 //                         Work publication at the fault layer before failing Cold submission.
 //   --marked-prefill-trace  Trace a settled marked decomp full-prefill DMA round on both roles,
 //                          including the codec pairs that actually executed.
+//   --marked-replay-prefill-trace  The same trace for replay's encoder and tail, without a fault.
 //   --program-fault       Program level, static residency: after a good decode round, a runtime
 //                         join fault in the next one throws HipError and commits nothing; the
 //                         poisoned helper then refuses the next decode round and a prefill on
@@ -46,6 +47,7 @@
 #include "runtime/expert_offload/expert_helper.h"
 #include "runtime/expert_offload/expert_helper_set.h"
 #include "runtime/expert_offload/expert_movement.h"
+#include "runtime/expert_offload/prefill_profiler.h"
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/program.h"
 #include "targets/registry.h"
@@ -155,7 +157,7 @@ Executor::Submission submit(Executor& executor, const Instance& instance, std::u
 // The registered instance and executor the Engine builds, so the fault can be armed on the
 // Program before the executor's worker runs its first round; a fault armed from this thread
 // while the worker runs would race the helper set's round calls.
-enum class EngineFault { Join, PairReplaySubmit, MixedPairReplaySubmit, None };
+enum class EngineFault { Join, PairReplaySubmit, MixedPairReplaySubmit, TraceFull, TraceReplay };
 
 using DmaTrace                                = std::array<std::vector<eo::PrefillDmaTrace>, 2>;
 constexpr std::uint32_t kReplayTailFirstLayer = 20;
@@ -248,9 +250,10 @@ void require_dma_trace(const DmaTrace& trace, const ds::ExpertRecordFiles& recor
 }
 
 void engine_fault(const Inputs& inputs, EngineFault fault) {
-    const bool pair   = fault != EngineFault::Join;
-    const bool replay = pair && fault != EngineFault::None;
-    const bool marked = fault == EngineFault::MixedPairReplaySubmit || fault == EngineFault::None;
+    const bool pair       = fault != EngineFault::Join;
+    const bool trace_only = fault == EngineFault::TraceFull || fault == EngineFault::TraceReplay;
+    const bool replay     = pair && fault != EngineFault::TraceFull;
+    const bool marked     = fault == EngineFault::MixedPairReplaySubmit || trace_only;
     DmaTrace dma;
     ninfer::EngineOptions options;
     options.artifact_path      = inputs.artifact;
@@ -282,7 +285,7 @@ void engine_fault(const Inputs& inputs, EngineFault fault) {
         auto& hot = helpers->hot();
         hot.trace_prefill(dma[0]);
         helpers->helper(eo::ExpertHelperRole::Cold).trace_prefill(dma[1]);
-        if (replay) {
+        if (fault == EngineFault::MixedPairReplaySubmit) {
             const auto& placement = instance.program->program().experts();
             std::optional<std::uint32_t> fault_layer;
             for (std::int32_t layer = 0; layer < static_cast<std::int32_t>(kReplayTailFirstLayer);
@@ -343,13 +346,20 @@ void engine_fault(const Inputs& inputs, EngineFault fault) {
         Executor executor(instance, options);
         require(executor.available(), "a fresh Engine reports itself unavailable");
         if (marked) {
-            static_cast<void>(
-                submit(executor, instance, 600, 31).wait(nullptr, ninfer::CancellationView{}));
+            const auto tagged = [&] {
+                static_cast<void>(
+                    submit(executor, instance, 600, 31).wait(nullptr, ninfer::CancellationView{}));
+            };
+            if (eo::PrefillProfiler::enabled()) {
+                eo::PrefillProfiler::get().selected(tagged);
+            } else {
+                tagged();
+            }
             require_dma_trace(dma, records, inputs, replay);
             std::cout << "marked prefill: both role rings drained; DMA overlap requires "
                          "correlated copy timestamps\n";
         }
-        if (fault != EngineFault::None) {
+        if (!trace_only) {
             const auto started = std::chrono::steady_clock::now();
             std::vector<Executor::Submission> submissions;
             submissions.push_back(submit(executor, instance, 600, 31));
@@ -381,7 +391,7 @@ void engine_fault(const Inputs& inputs, EngineFault fault) {
             require(rejected, "a poisoned Engine accepted a request");
         }
     }
-    if (replay) {
+    if (replay && !trace_only) {
         require(helpers->hot().round_poisoned() &&
                     helpers->helper(eo::ExpertHelperRole::Cold).round_poisoned(),
                 "partial enqueue did not poison both started mailboxes");
@@ -389,8 +399,8 @@ void engine_fault(const Inputs& inputs, EngineFault fault) {
     // As Engine teardown: the executor first, then a drain, then the instance.
     device.synchronize_all();
     owned->reset();
-    if (fault == EngineFault::None) {
-        std::cout << "marked full prefill: teardown completed\n";
+    if (trace_only) {
+        std::cout << "marked prefill: teardown completed\n";
     } else {
         std::cout
             << "engine fault: in-flight requests failed with HipError, the Engine is unavailable, "
@@ -633,15 +643,16 @@ void residency_schedule(const Inputs& inputs) {
 
 int main(int argc, char** argv) {
     const std::string_view mode = argc >= 2 ? std::string_view(argv[1]) : std::string_view{};
+    const bool trace = mode == "--marked-prefill-trace" || mode == "--marked-replay-prefill-trace";
     const bool marked =
         argc == 3 && mode == "--pair-replay-fault" && std::string_view(argv[2]) == "decomp";
-    if (!marked &&
-        (argc != 2 || (mode != "--pair-replay-fault" && mode != "--engine-fault" &&
-                       mode != "--program-fault" && mode != "--residency-fault" &&
-                       mode != "--residency-schedule" && mode != "--marked-prefill-trace"))) {
+    if (!marked && (argc != 2 || (mode != "--pair-replay-fault" && mode != "--engine-fault" &&
+                                  mode != "--program-fault" && mode != "--residency-fault" &&
+                                  mode != "--residency-schedule" && !trace))) {
         std::cerr << "usage: " << argv[0]
                   << " --engine-fault | --pair-replay-fault [decomp] | --program-fault |"
-                     " --residency-fault | --residency-schedule | --marked-prefill-trace\n";
+                     " --residency-fault | --residency-schedule | --marked-prefill-trace |"
+                     " --marked-replay-prefill-trace\n";
         return 2;
     }
     const char* artifact = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS");
@@ -655,8 +666,7 @@ int main(int argc, char** argv) {
     }
     try {
         const char* cold = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI");
-        if ((mode == "--pair-replay-fault" || mode == "--marked-prefill-trace") &&
-            (cold == nullptr || *cold == '\0')) {
+        if ((mode == "--pair-replay-fault" || trace) && (cold == nullptr || *cold == '\0')) {
             std::cout << "skip: the pair needs NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI\n";
             return 77;
         }
@@ -669,8 +679,9 @@ int main(int argc, char** argv) {
         } else if (mode == "--pair-replay-fault") {
             engine_fault(inputs, marked ? EngineFault::MixedPairReplaySubmit
                                         : EngineFault::PairReplaySubmit);
-        } else if (mode == "--marked-prefill-trace") {
-            engine_fault(inputs, EngineFault::None);
+        } else if (trace) {
+            engine_fault(inputs, mode == "--marked-prefill-trace" ? EngineFault::TraceFull
+                                                                  : EngineFault::TraceReplay);
         } else if (mode == "--program-fault") {
             program_fault(inputs);
         } else if (mode == "--residency-fault") {

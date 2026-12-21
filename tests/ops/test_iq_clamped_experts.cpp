@@ -48,6 +48,7 @@
 #include "core/decode_graph.h"
 #include "ninfer/ops/i8g32_activation.h"
 #include "ninfer/ops/iq_clamped_experts.h"
+#include "ops/iq_expert_graph_timing.h"
 #include "ops/iq_expert_record_reference.h"
 #include "ops/op_tester.h"
 #include "ops/sanitizer_scope.h"
@@ -363,7 +364,8 @@ Call reversed(const Call& call) {
 
 // Runs `call` through the public Op; returns y [N][5120]. Every element starts as a NaN sentinel,
 // so an unwritten element fails the numeric check. A supplied record table can omit unread records.
-std::vector<float> run(const Bank& bank, const Call& call, const DeviceBuffer* records = nullptr) {
+std::vector<float> run(const Bank& bank, const Call& call, const DeviceBuffer* records = nullptr,
+                       const test::IqGraphTiming* timing = nullptr) {
     const int n            = call.tokens;
     const int route_count  = call.routes;
     const int expert_count = bank.experts;
@@ -450,6 +452,17 @@ std::vector<float> run(const Bank& bank, const Call& call, const DeviceBuffer* r
         ops::iq_clamped_experts(x, ids, weights, table, call.local.empty() ? nullptr : &local, y,
                                 workspace, stream);
     };
+    if (timing != nullptr) {
+        const CudaStream stream;
+        DecodeGraphDefinition graph;
+        graph.capture(stream.get(), [&] { launch(stream.get()); });
+        DecodeGraphExecutable replay;
+        replay.instantiate(graph);
+        timing->measure(
+            n, [&] { replay.launch(stream.get()); },
+            [&] { cuda_check(cudaStreamSynchronize(stream.get()), "timed mixed graph replay"); });
+        return {};
+    }
     launch(nullptr);
     test::cuda_synchronize();
     cuda_check(cudaMemcpy(out.data(), y.data, out.size() * 4, cudaMemcpyDeviceToHost), "y");
@@ -748,6 +761,30 @@ std::vector<int> uniform_experts(std::mt19937_64& rng, int experts, int routes) 
     std::shuffle(pool.begin(), pool.end(), rng);
     pool.resize(static_cast<std::size_t>(routes));
     return pool;
+}
+
+void run_projection_timing() {
+    constexpr IqExpertCodecPair pair{IqExpertCodec::Iq1M, IqExpertCodec::Iq1M};
+    constexpr auto width = test::kIqTimingWidth;
+    constexpr auto seed  = test::kIqTimingSeed;
+    for (const int groups : {1, 2, 3}) {
+        const test::IqGraphTiming layout(groups, false);
+        const auto bank =
+            make_bank(pair, IqExpertRouting::Target, seed, {}, width, 0, layout.mixed());
+        for (const int tokens : {16, 47, 48, 49, 64}) {
+            for (const bool empty : {false, true}) {
+                if (groups == 1 && empty) { continue; }
+                std::mt19937_64 rng(seed);
+                Call call;
+                call.tokens = tokens;
+                fill_activations(call, rng);
+                fill_uniform_routes(call, rng, {0, 1, 2, 3, 4, 5});
+                test::IqGraphTiming timing(groups, empty);
+                timing.route(call.experts, ops::kInactiveExpertRoute);
+                static_cast<void>(run(bank, call, nullptr, &timing));
+            }
+        }
+    }
 }
 
 void run_projection_buckets(Totals& totals, bool sanitizer) {
@@ -1100,6 +1137,10 @@ int main(int argc, char** argv) {
         const bool real = argc > 1 && std::string(argv[1]) == "--real";
         Totals totals;
         const std::string_view mode = argc > 1 ? argv[1] : "";
+        if (mode == "--mixed-speed") {
+            run_projection_timing();
+            return 0;
+        }
         if (mode == "--mixed" || mode == "--mixed-sanitizer") {
             run_projection_buckets(totals, mode == "--mixed-sanitizer");
         } else if (real) {

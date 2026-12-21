@@ -418,6 +418,7 @@ def wave(model, c, repeat, long, *, decode_timing=False):
         "completion_tokens": tokens,
         "completion_tok_s": tokens / wall,
         "p95_sse_ms": 1000 * gaps[math.ceil(0.95 * len(gaps)) - 1],
+        "ttft_ms": 1000 * statistics.median(stamps[0] - start for _, start, stamps in rows),
     }
     if decode_timing:
         # Streaming exposes emission times and final usage, not per-token GPU timestamps.

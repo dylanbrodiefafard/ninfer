@@ -4,6 +4,7 @@
 #include "ninfer/ops/moe_helper_experts.h"
 #include "ops/r9700/iq_clamped_experts_mailbox.h"
 #include "runtime/expert_offload/expert_helper.h"
+#include "runtime/expert_offload/prefill_profiler.h"
 #include "runtime/expert_offload/round_geometry.h"
 
 #include <hip/hip_runtime.h>
@@ -606,21 +607,36 @@ void ExpertHelperExecution::launch_prefill(const ExpertPrefillShape& shape, std:
                          slot * std::size_t{impl_->prefill_capacity} * impl_->geometry.result_bytes;
     // Reuse only after the previous export finished reading this slot, including on cancel.
     // The first lap needs no wait: the preceding round already drained both streams.
-    const bool reuse = shape.request >= kExpertPrefillRing;
-    auto& exported   = impl_->exported[slot];
-    auto& computed   = impl_->computed[slot];
-    if (reuse) { exported.wait(impl_->stream); }
+    const bool reuse  = shape.request >= kExpertPrefillRing;
+    auto& exported    = impl_->exported[slot];
+    auto& computed    = impl_->computed[slot];
+    const auto tagged = [&](const HipStream& stream, const char* label, auto&& submit) {
+        if (trace != nullptr && PrefillProfiler::enabled()) {
+            PrefillProfiler::get().range(stream, expert_prefill_ticket(round, shape.request), label,
+                                         submit);
+        } else {
+            submit();
+        }
+    };
+    if (reuse) {
+        tagged(impl_->stream, "wait", [&] { exported.wait(impl_->stream); });
+    }
     // Sample the predecessor's trailing event before re-recording it. This does not distinguish
     // the payload DMA from the subsequent header publication and event marker.
     const bool prior_export_pending = trace != nullptr && reuse && !exported.ready();
     expert_mailbox_hip_prefill_import(impl_->prefill, shape, impl_->prefill_x.data(),
                                       impl_->prefill_scales.data(), impl_->prefill_ids.data(),
                                       impl_->prefill_weights.data(), count, impl_->stream);
-    impl_->enqueue_prefill_experts(shape.layer, shape.tokens, shape.form.scale_bytes != 0, count,
-                                   result);
+    tagged(impl_->stream, "compute", [&] {
+        impl_->enqueue_prefill_experts(shape.layer, shape.tokens, shape.form.scale_bytes != 0,
+                                       count, result);
+    });
     computed.record(impl_->stream);
     computed.wait(impl_->response_stream);
-    expert_mailbox_hip_prefill_export(impl_->prefill, shape, result, count, impl_->response_stream);
+    tagged(impl_->response_stream, "export", [&] {
+        expert_mailbox_hip_prefill_export(impl_->prefill, shape, result, count,
+                                          impl_->response_stream);
+    });
     exported.record(impl_->response_stream);
     if (trace != nullptr) {
         auto& exported_ticket = impl_->traced_export[slot];

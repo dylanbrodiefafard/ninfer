@@ -32,8 +32,15 @@ while :; do
       "${profile_args[@]}" --prefill-mode "$mode" --expert-helper-pci "$HOT_PCI" \
       --expert-helper-pci "$COLD_PCI" --kv-capacity "$kv" \
       --ranked-mirror-parity "$stem.f32" --out "$stem.json" "$@" 2>"$stem.stderr"; then
-      copies=$(jq -er '.ranked_mirror_parity.verify.copy_routes | select(type == "number" and . >= 0)' "$stem.json")
-      jq -e '.ok == true' "$stem.json" >/dev/null
+      copies=$(python3.11 -c '
+import json, sys
+with open(sys.argv[1]) as stream:
+    report = json.load(stream)
+copies = report["ranked_mirror_parity"]["verify"]["copy_routes"]
+if report["ok"] is not True or type(copies) is not int or copies < 0:
+    raise SystemExit("invalid live verify receipt")
+print(copies)
+' "$stem.json")
       if [[ $copies != 0 ]]; then continue; fi
     else
       status=$?
@@ -54,7 +61,14 @@ while :; do
     kv=$AUDIT_KV
     continue
   fi
-  jq -es 'map(.ranked_mirror_parity) | .[0] == .[1]' "$attempt/base.json" "$attempt/reviewed.json" >/dev/null
+  python3.11 -c '
+import json, sys
+def receipt(path):
+    with open(path) as stream:
+        return json.load(stream)["ranked_mirror_parity"]
+if receipt(sys.argv[1]) != receipt(sys.argv[2]):
+    raise SystemExit("live placement, inputs or assignments differ")
+' "$attempt/base.json" "$attempt/reviewed.json"
   cmp "$attempt/base.f32" "$attempt/reviewed.f32"
   printf '%s\n' "$kv" >"$out/passed-kv"
   break

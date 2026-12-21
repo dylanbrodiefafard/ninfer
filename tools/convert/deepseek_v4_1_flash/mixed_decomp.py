@@ -138,7 +138,17 @@ def _assemble_router(w0, layer, spec, part, active, selected, restore_router):
 
 
 def assemble_mixed_decomp(
-    w0, output, changes, *, protected, ceiling_bytes, restore_router, supply_plane, audited_inputs
+    w0,
+    output,
+    changes,
+    *,
+    protected,
+    ceiling_bytes,
+    restore_router,
+    supply_plane,
+    audited_inputs,
+    inactive_base=None,
+    code_source=None,
 ):
     """Publish a create-only mixed rewrite and return an exact plane/byte receipt.
 
@@ -159,11 +169,34 @@ def assemble_mixed_decomp(
         spec.name == "text/layers/0/router/decomp/rows" for spec in extensions
     ):
         raise ValueError("mixed decomp assembly requires a sealed legacy decomp base")
-    existing = [
-        p.object_spec(obj)
-        for obj in w0.objects
-        if "/router/decomp/" not in obj.name and "/" + p.DECOMP.extra_path not in obj.name
+    if inactive_base is not None and code_source is not None:
+        raise ValueError("choose either an inactive-profile base or a code-only source")
+    inactive = inactive_base if inactive_base is not None else w0
+    if inactive.identity != w0.identity or p.core_keep(inactive) != core:
+        raise ValueError("inactive-profile base differs from W0 checkpoint/core")
+    other = p.validate_profile_directory(inactive) if inactive is not w0 else extensions
+    if p.DECOMP_CODEC_VERSION in other:
+        raise ValueError("inactive-profile base must be unmarked")
+    copied = [
+        (inactive, p.object_spec(obj))
+        for obj in inactive.objects
+        if "/router/decomp/" not in obj.name
+        and "/" + p.DECOMP.extra_path not in obj.name
+        and obj.name != p.DECOMP_MIRROR_FLOOR
     ]
+    copied.append((w0, p.object_spec(w0.find(p.DECOMP_MIRROR_FLOOR))))
+    if code_source is not None:
+        if code_source.identity != w0.identity or p.core_keep(code_source) != core:
+            raise ValueError("code source differs from W0 checkpoint/core")
+        code_specs = [
+            spec
+            for spec in p.validate_profile_directory(code_source)
+            if "/router/code/" in spec.name or "/" + p.CODE.extra_path in spec.name
+        ]
+        if not code_specs:
+            raise ValueError("code source needs a code profile")
+        copied.extend((code_source, spec) for spec in code_specs)
+    existing = [spec for _, spec in copied]
     added = [p.DECOMP_CODEC_VERSION]
     layers = []
     total = 0
@@ -220,8 +253,8 @@ def assemble_mixed_decomp(
     with tempfile.TemporaryDirectory(dir=output.parent) as stage:
         packed = Path(stage) / "mixed.ninfer"
         with ArtifactWriter(packed, w0.identity, existing + added) as writer:
-            for spec in existing:
-                with w0.payload(spec.name) as raw:
+            for donor, spec in copied:
+                with donor.payload(spec.name) as raw:
                     writer.write(spec.name, raw)
             writer.write(p.DECOMP_CODEC_VERSION.name, b"\x01\x00\x00\x00")
             for layer, (active, old, ordered, extras, rows, specs, groups) in enumerate(layers):

@@ -5,33 +5,47 @@ Candidate 3 stays on native MXFP4 upgrades. Do not book until the CPU preflight 
 
 ## Bookings and evidence
 
-| Session | Target (range), min | Independently resumable cells |
+**Owner decision, 2026-12-21 00:50 CST:** production runs replay prefill only. Run A and B
+unchanged, including both B modes. Run C–F in replay, plus **one** compact full-prefill Program
+check in C. This is a replay-scoped decision, not a full-prefill GO.
+
+| Section | Target min | Independently resumable evidence |
 |---|---:|---|
-| A. Backend correctness | 18 (14–24) | Incumbent receipts; CUDA and HIP numerical oracles; three bounded CUDA sanitizer tools; Hot and Cold wire. |
-| B. Legacy and W0 | 32 (26–42) | Four durable identities, eight live profile/mode pairs, full/replay W0, two compact inactive-marked arms. |
-| C. Marked Program | 18 (14–24) | Full and replay each: P5/frontier, both-bank packet audit, live DSpark. |
-| D. Marked Engine | 26 (20–36) | Full and replay each: same-profile writer/restart, both foreign namespaces, tagged DMA; one replay partial-submit fault. |
-| E. Served | 17 (14–25) | Explicit cal1 identity per mode, production admission, warmed C1/C8 controls and sampled smoke. |
-| F. Speed isolation and attribution | 16 (14–24) | Per-mode W0 ABBA, two backend Op blocks, matched deployed P5. |
+| A. Backend correctness | 18 | CUDA and HIP numerical oracles; three CUDA sanitizer tools; Hot and Cold wire. |
+| B. Legacy and W0 | 32 | Four durable identities, eight live profile/mode pairs, full/replay W0, two inactive marks. |
+| C. Program | 11 | Replay P5/frontier, both-bank packets and live DSpark; one compact full-prefill frontier/append check. |
+| D. Engine | 10 | Replay writer/restart, one foreign namespace, tagged encoder and tail DMA. |
+| E. Served | 11 | Replay admission, explicit-cal1 identity, warmed sentinel and W0 waves, sampled smoke. |
+| F. Speed | 8 | Replay W0 ABBA, two backend Op blocks, matched deployed replay P5. |
 
-Reviewer baseline: **118 min target, 96–163 min range**. Retain the two compact inactive-marked
-arms (+2–4 min total) and the second foreign namespace per mode (+2–4 min per mode). With both
-restored observations the total is **127 min target, 102–175 min range** (node minutes, not
-card-hours). Add missing incumbent receipt costs separately. Estimates assume sealed receipts,
-warm local storage, bounded inputs and consolidated runners. The archived incumbent compact P5
-control took ~54 s (12 lanes, 256-token prompts, eight steps, including startup/teardown); that
-is not a mixed, sanitizer, SSD or served timing receipt.
+**90 node-minutes target** (unmeasured, with warm weights and sealed inputs), plus missing
+incumbent controls (allow 8–14 minutes) and booking/drain margins. The previous 127-minute
+estimate covered both modes and all observations; it is not the budget for this booking.
+Individual cell caps are deliberately above their target times; `mixcodec_qual.py --list`
+prints them. The order is A → production admission → replay Program and Engine → compact
+full Program prefill → B → remaining replay serving → F. This puts arithmetic, production
+fit and continuation/transport ahead of broader parity and performance. The archived W0 P5
+control (~54 s at B12, 256-token prompts, 8 steps) is only a sizing lead, not a transferable
+candidate receipt.
 
-Each GPU session/booking has a **120 min hard limit including drain**. Before launch, list every
-cell as pending in the campaign ledger; record immutable inputs, commands, named outputs and
-outcomes per fresh attempt. Stop launching by minute 110 and bound each process group by the
-remaining time less drain margin (TERM, then KILL if needed). Mark unrun/interrupted cells
-**pending**, not skipped or waived. A timeout, skip (including 77), failed assertion, missing
-witness or unclean teardown is not a pass. Publish a cell's outputs only after it passes. Resume
-explicitly at the first incomplete cell in a new booking of at most 120 min, reusing passing
-outputs; never splice a matched timing block such as ABBA across bookings. Stop at a failed
-correctness gate for offline diagnosis before proceeding. Time limits never cut evidence or
-relax thresholds. Do not declare GO until all required cells pass.
+Deferred by owner decision, **not passed**: the full P5 decode/verify/copy and DSpark sweep in
+C; full Engine writer/restart, namespace and DMA checks in D; full served identity in E;
+full ABBA and deployed timing in F; the replay partial-submit transfer fault and the second
+foreign namespace (code) in D. B’s full-mode controls still run. Keep the candidate
+code-bearing so a later Engine booking can exercise the deferred code namespace without
+repacking or changing its decomp selection.
+
+Each exclusive three-card booking has a **120-minute hard limit including drain**. The
+locked launcher drains the attached container before releasing either lock. The driver
+pre-lists every active cell (default pending) and the deferred cells in the ledger, records
+immutable inputs, process arguments, roles and outputs, and seals successful attempts
+atomically. It stops launching by minute 110 and bounds each cell by its cap and the booking
+end less drain. It leaves unrun/interrupted cells **pending**; timeout, skip (including 77),
+failed assertion, missing witness and unclean teardown are not passes. Resume at the first
+incomplete cell with the same seal and results directory. Never splice an ABBA or other
+matched block across bookings. Stop at a failed gate; resume it with `--retry CELL` only
+after offline diagnosis. At 09:00 report only sealed results and explicit pending/deferred
+cells. Do not convert replay-scoped completion into full qualification.
 
 ## CPU preflight (outside the bookings)
 
@@ -104,7 +118,7 @@ in D. CUDA instrumentation cannot qualify HIP stream dependencies, LDS or system
   builds. Use the runner below. It records the passing KV and checks exact owner/stocked maps,
   compact assignments, input/published IDs and FP32 dumps with nonzero live verify copies on
   **both** builds. If either arm has no copy at production capacity, rerun both at the same
-  preapproved `AUDIT_KV` (or start there with `LIVE_KV` if preflight established the need). No
+  predeclared `AUDIT_KV=2000000` (or start there with `LIVE_KV` if preflight established the need). No
   copy at the diagnostic capacity is still a failed fixture, not a pass. Unrelated errors do not
   trigger the fallback.
 
@@ -114,46 +128,46 @@ bash out/tmp-vw/live_legacy_parity.sh "$BASE_BUILD" "$BUILD" "$weights" "$profil
     "$ENGRAM" "$fresh_cell_out" "${DSPARK_PROMPTS[@]}"
 ```
 
-## C. Marked Program, per mode
+## C. Marked Program
 
-Use the same-capacity `CANDIDATE` Program for P5 and `--check-stocked-copies` where possible.
+Replay runs P5 and `--check-stocked-copies` in one `CANDIDATE` Program at the sealed capacity.
 Require eager/graph equality, and solo/batched and verify/sequential top-1 ≥0.95 and mean KL
-≤0.025 where routes differ. Keep a direct prefill frontier observation and a chunk-boundary
-versus sequential or fresh-append comparison at equivalent state semantics. Do not equate
-replay and full. Diagnose unexplained drift against W0 and the first divergent layer/route.
+≤0.025 where routes differ. Observe the actual prefill head row before any decode. For the
+split-append comparison use an equivalent short append inside the replay window; do not
+compare full and replay or equate two different replay boundaries. Diagnose unexplained drift
+against W0 and the first divergent layer/route.
 
-Read actual resident bytes and replay the whole joined BF16 packet with the same mask, compact
-extent/count and original slots. Require mixed copy packets on **each** bank in decode and T=64
-verify. Use production placement if it can realize the witnesses; use the separate diagnostic
-placement only if needed. In the live DSpark diagnostic require verify copy use, mixed packet
-use and a nonzero number of published logprobs checked against independent live-column
-log-softmax (absolute error ≤0.0001). No duplicate packet sweep after both banks and phases at
-that mode qualify.
+Read resident bytes and replay the joined BF16 packet with the same mask, compact extent/count
+and original slots. Require mixed copy packets on **each** bank in decode and T=64 verify.
+Use production placement if it realizes the witnesses; do not silently switch to a diagnostic
+capacity mid-cell. The separate live DSpark Program requires a verify copy, mixed packet use
+and nonzero published logprobs checked against live-column log-softmax (absolute error ≤0.0001).
 
-## D. Marked Engine, per mode
+The sole full candidate cell is `--prefill-only`: read the actual head frontier on the matched
+panel and compare fresh prefill against a split append at equivalent state, using the same
+route floor. Require real heterogeneous routed records on a helper in full prefill. It does
+not qualify full decode, verify, copy selection, DSpark, Engine or speed.
 
-Set `NINFER_DEEPSEEK_V4_1_FLASH_{WEIGHTS,ENGRAM,HELPER_PCI,HELPER_COLD_PCI}` to the frozen pack,
-Engram and ordered pair. Run `ninfer_deepseek_v4_1_flash_engine_real_test --expert-profiles`
-(add `--prefill-mode replay` for replay). The static pinned-map decomp arm must prove a
-resident disposable fork and same-profile SSD writer/restart at both frontier and checkpoint,
-with matching DSpark state and logprobs. Preserve the production-size pool. Require decomp to
-reject readable cal1 **and code** seeds from the same root in each mode (retained LOSSY
-observation). Require both `SSD namespace rejection: active=decomp` lines with passing frontier
-and checkpoint; no unseeded root or implicit default profile counts.
+## D. Marked Engine, replay only
 
-Trace only the tagged short marked Engine-executor fixture, not startup or the SSD soak.
-Run `ninfer_deepseek_v4_1_flash_helper_real_test --marked-prefill-trace` for full. For replay run
-`ninfer_deepseek_v4_1_flash_helper_real_test --pair-replay-fault decomp` once, last in the replay
-cell: it first completes the successful encoder/tail trace, then injects the destructive fault
-on the same executor. Wrap each process in the booking limit (for example
-`timeout --kill-after=30s 12m` if it fits). Capture both stdout and stderr. The trace records
-profile, PCI role, span, round, real ticket/entry and HIP compute-to-export event and prior export
-wait edges. The CUDA acquire snapshots the Work headers and routed IDs into a preallocated ring;
-the normal round join precedes reading it. For each settled Work ticket the trace reports distinct
-layer-local IDs with their gate/up and down codecs. Each role in each span must have a reuse wait
-on its predecessor ticket and a mixed-schedule Work packet that routed at least two distinct
-codec pairs; the schedule bit or an empty Work packet does not count. The fixture's PASS checks
-these dependencies and the Work packets, not physical DMA overlap.
+Set `NINFER_DEEPSEEK_V4_1_FLASH_{WEIGHTS,ENGRAM,HELPER_PCI,HELPER_COLD_PCI}` to the frozen
+pack, Engram and ordered pair. Run `ninfer_deepseek_v4_1_flash_engine_real_test
+--decomp-cal1-tier --prefill-mode replay`. The static pinned-budget decomp arm must prove a
+resident disposable fork and same-profile SSD writer/restart at frontier and checkpoint with
+matching DSpark state and logprobs. Preserve the production-size pool. Require a readable cal1
+seed in the same SSD root and `SSD namespace rejection: active=decomp foreign=cal1
+frontier=pass checkpoint=pass`; an unseeded root or implicit default profile does not count.
+The code seed and partial-submit transfer fault are deferred, not witnessed by this run.
+
+Profile only the tagged short `ninfer_deepseek_v4_1_flash_helper_real_test
+--marked-replay-prefill-trace` transaction with ROCprofiler-SDK selected regions, not startup
+or the SSD soak. Capture stdout and stderr and require explicit teardown/PASS. The fixture
+records PCI role, span, round, real ticket/entry, streams and export-wait edges. The CUDA acquire
+snapshots Work headers and routed IDs into a preallocated ring. The normal round join precedes
+reading it. Each role in each of the encoder and tail spans must have a predecessor reuse wait
+and a mixed-schedule Work packet with at least two distinct routed codec pairs. Tag the HIP
+reuse-wait, compute enqueue and response export API ranges with the stream and ticket. A
+schedule bit, empty Work packet or recorded pending event is not physical overlap evidence.
 
 HIP's trailing export event covers the response DMA, header publication and event marker.
 Neither its pending bit nor a stream marker provides the copy engine's start and completion
@@ -171,20 +185,15 @@ starting the write before completion would race the DMA reader on the same slot.
 kernel, pending event, ambiguous match, or missing copy timestamp cannot pass this gate. If the
 profiler cannot establish the ordering, leave D unqualified.
 
-On the fault arm, the selected layer must reach an acquired Hot Work response covering multiple
-routed codec pairs **before** Cold submit fails. Require the causal HipError,
-both mailboxes poisoned, refusal of further work, the internal <15 s delivery check and the
-outer process limit with explicit teardown/PASS. Do not treat fault delivery as teardown.
+## E. Served, replay only
 
-## E. Served
-
-- In the approved Python-enabled GDB runner call `max_gpu.identity(ENGRAM, prod_kv, cal1_kv,
-  cal1_weights=CAL1_IDENTITY_WEIGHTS, modes=(mode,))` per mode. Set `max_gpu.PROD` and
+- First confirm production admission. In the approved Python-enabled GDB runner then call `max_gpu.identity(ENGRAM, prod_kv, cal1_kv,
+  cal1_weights=CAL1_IDENTITY_WEIGHTS, modes=("replay",))`. Set `max_gpu.PROD` and
   `stage1_gpu.INCUMBENT` to the sealed incumbent inputs and `stage1_gpu.BUILD` to the reviewed
   build. Use a fresh `stage1_gpu.WORK` per attempt. Require exact stocked/owner maps, served IDs
   and logprobs, and live verify on both binaries. Keep the actual artifact/profile/ELF/KV and
   the live-verify receipt, not a native-vs-native surrogate.
-- With `stage1_gpu.SUPER=CANDIDATE`, first admit decomp with the production pair and static
+- With `stage1_gpu.SUPER=CANDIDATE`, admit decomp with the production pair and static
   residency, 16 lanes, 262,144 context, 2,970,000 requested KV tokens (46,407 pages), replay,
   adaptive DSpark, 6 GiB KV RAM with 16 system prompts and 4 GiB Engram RAM. Require no tail or
   shrink, and reconcile actual usable/native/IQ/mirror/spare bytes and 224/320 buckets with
@@ -196,9 +205,9 @@ outer process limit with explicit teardown/PASS. Do not treat fault delivery as 
   visits, outside timed waves. This is smoke, not a change to any statistical quality or speed
   gate or evidence of a multi-seed failure rate.
 
-## F. Speed isolation and attribution
+## F. Speed isolation and attribution, replay only
 
-After correctness, run same-content pinned-map W0 ABBA in each mode with identical warms and
+After correctness, run same-content pinned-map replay W0 ABBA with identical warms and
 teacher-forced B1/4/8/12/16 (64 rounds, including warmup). Pass `--mirror-dispatch durable` to
 P5 on both legacy and marked arms, keeping mirrors stocked but routing only to the durable owners,
 and require every resulting owner/stocked map to match B's map. This isolates format and schedule
