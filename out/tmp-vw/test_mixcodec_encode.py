@@ -16,8 +16,8 @@ import gguf
 import mixcodec_encode as enc
 import pytest
 from mixcodec_clean_reference import Checkpoint, clean_iq, clean_plane
-from mixcodec_inputs import binding
-from mixcodec_pack import ApprovedPlanes, approval_digest
+from mixcodec_inputs import SealedW0, binding
+from mixcodec_pack import approval_digest, pack
 from mixcodec_qual import file_identity
 from mixcodec_source import AuditedSource, snapshot_source
 
@@ -64,21 +64,25 @@ def test_replaced_checkpoint_shard_is_refused_even_with_same_size_and_mtime(tmp_
 
 
 @pytest.fixture
-def sealed_encoder(tmp_path):
+def sealed_encoder(tmp_path, monkeypatch):
     root = tmp_path / "w0"
-    step1, step2 = root / "step1", root / "step2"
-    step1.mkdir(parents=True)
-    step2.mkdir()
+    step0, step1, step2 = (root / f"step{i}" for i in range(3))
+    root.mkdir()
+    for path in (step0, step1, step2):
+        path.mkdir()
     donor = step2 / "superset.ninfer"
     identity = ArtifactIdentity("fixture", "w0")
     spec = TensorSpec("donor", (1,), "I32", "contiguous-le-v1")
     write_pack(donor, identity, {spec: words([1])})
     artifact = file_identity(donor.stat())
-    freeze = enc.json_bytes({"durable_bytes": 1})
-    (step1 / "freeze.json").write_bytes(freeze)
-    (step1 / "protected.json").write_bytes(
-        enc.json_bytes({"kept_experts": {str(layer): [] for layer in range(40)}})
+    protected = enc.json_bytes(
+        {"kept_experts": {str(layer): [1] if layer == 0 else [] for layer in range(40)}}
     )
+    (step1 / "protected.json").write_bytes(protected)
+    screen = enc.json_bytes({"ablation": {"inputs": {"PROTECTED.json": enc.digest(protected)}}})
+    (step0 / "screen.json").write_bytes(screen)
+    freeze = enc.json_bytes({"durable_bytes": 1 << 30, "screen_sha256": enc.digest(screen)})
+    (step1 / "freeze.json").write_bytes(freeze)
     collection = {"imatrix_sha256": "fixture"}
     swap = enc.json_bytes(
         {"inputs": {"freeze/freeze.json": enc.digest(freeze)}, "collection": collection}
@@ -95,26 +99,42 @@ def sealed_encoder(tmp_path):
         }
     )
     (step2 / "verdict").write_bytes(verdict)
-    (step2 / "pack-digest.json").write_bytes(
-        enc.json_bytes(
-            {
-                "sha256": enc.digest(donor.read_bytes()),
-                "artifact": artifact,
-                "verdict_sha256": enc.digest(verdict),
-            }
-        )
+    donor_sha = enc.sha(donor)
+    pack_digest = enc.json_bytes(
+        {"sha256": donor_sha, "artifact": artifact, "verdict_sha256": enc.digest(verdict)}
     )
+    (step2 / "pack-digest.json").write_bytes(pack_digest)
+    monkeypatch.setattr("mixcodec_inputs.W0_SHA", donor_sha)
+    monkeypatch.setattr("mixcodec_inputs.W0_PACK_DIGEST_SHA", enc.digest(pack_digest))
     pairs = tmp_path / "pairs.json"
-    pairs.write_text('{"0:1":"dropped"}')
+    pairs.write_text('{"0:1":"dropped", "0:2":{"gate_up":"iq1_m","down":"iq2_xxs"}}')
     return SimpleNamespace(
         w0=root, pair_map=pairs, out=tmp_path / "publish" / "bundle", identity=identity, spec=spec
     )
 
 
+def test_protected_drop_cannot_be_enabled_by_editing_only_the_sidecar(sealed_encoder, monkeypatch):
+    args = sealed_encoder
+    monkeypatch.setattr(p, "core_keep", lambda _: [[2]])
+    old = {source: mix.FileRecord(p.default_pair(0), "", 0) for source in (1, 2)}
+    monkeypatch.setattr(mix, "_w0_records", lambda *_: ([1, 2], old))
+    monkeypatch.setattr(enc, "populate", lambda *_: pytest.fail("encoded a protected drop"))
+
+    with pytest.raises(ValueError, match="cannot drop source 1"):
+        enc.encode(args)
+    sidecar = args.w0 / "step1/protected.json"
+    edited = json.loads(sidecar.read_bytes())
+    edited["kept_experts"]["0"].remove(1)
+    sidecar.write_bytes(enc.json_bytes(edited))
+    # The W0 artifact, seal, freeze and selection are unchanged.
+    with pytest.raises(ValueError, match=r"protected\.json: audited digest mismatch"):
+        enc.encode(args)
+    assert not args.out.exists()
+
+
 def test_replaced_w0_cannot_supply_selection_or_bytes(sealed_encoder, monkeypatch, tmp_path):
     args = sealed_encoder
     donor = args.w0 / "step2/superset.ninfer"
-    monkeypatch.setattr("mixcodec_inputs.W0_SHA", enc.digest(donor.read_bytes()))
     replacement = tmp_path / "replacement"
     write_pack(replacement, args.identity, {args.spec: words([2])})
     before = donor.stat()
@@ -134,8 +154,6 @@ def test_replaced_w0_cannot_supply_selection_or_bytes(sealed_encoder, monkeypatc
 
 def test_create_only_bundle_publication(sealed_encoder, monkeypatch):
     args = sealed_encoder
-    donor = args.w0 / "step2/superset.ninfer"
-    monkeypatch.setattr("mixcodec_inputs.W0_SHA", enc.digest(donor.read_bytes()))
     monkeypatch.setattr(enc, "requests", lambda *_: ([], {}, []))
 
     def populate(_, stage, w0, audit, pair_map, *_jobs):
@@ -182,6 +200,7 @@ import mixcodec_inputs
 
 root = Path(sys.argv[1])
 mixcodec_inputs.W0_SHA = enc.sha(root / "step2/superset.ninfer")
+mixcodec_inputs.W0_PACK_DIGEST_SHA = enc.sha(root / "step2/pack-digest.json")
 enc.requests = lambda *_: ([], {}, [])
 
 def populate(_, stage, *_jobs):
@@ -192,7 +211,7 @@ def populate(_, stage, *_jobs):
 
 enc.populate = populate
 sys.argv = ["mixcodec_encode", "--w0", str(root), "--pair-map", sys.argv[2],
-            "--out", sys.argv[3], "--collection", ".", "--collection-step1", "."]
+            "--out", sys.argv[3], "--collection", ".", "--collection-step1", ".", "--code", "."]
 enc.main()
 """
     env = os.environ | {
@@ -298,7 +317,7 @@ def native_record(source, expert):
     )
 
 
-def bounded_w0(real, source, sample):
+def bounded_donors(real, source, sample, code_path):
     ids = object_bytes(real, p.CORE_IDS)
     full_core = struct.unpack_from("<192i", ids)
     inherited = {
@@ -340,8 +359,9 @@ def bounded_w0(real, source, sample):
                 data[active.index(src) * width : (active.index(src) + 1) * width] for src in ordered
             )
 
-    preserved.update(routing("code", [7], gather))
-    add_planes(preserved, CORE_PLANES + "extra/", DEFAULT, [extra])
+    code = routing("code", [7], gather)
+    add_planes(code, CORE_PLANES + "extra/", DEFAULT, [extra])
+    write_pack(code_path, real.identity, code_inventory(preserved, code))
     baseline = preserved | routing("decomp", [1, 7], gather)
     add_planes(baseline, extra_dir, DEFAULT, [extra])
     baseline[TensorSpec(extra_dir + "native/source_ids", (2,), "I32", "contiguous-le-v1")] = words(
@@ -357,10 +377,16 @@ def bounded_w0(real, source, sample):
         ],
     )
     write_pack(sample, real.identity, baseline)
-    return inherited, preserved
+    return inherited, preserved, code
 
 
-def clean_pack(args, inputs, source, inherited, preserved, work, identity):
+def code_inventory(preserved, code):
+    return {
+        spec: payload for spec, payload in preserved.items() if spec.name != p.DECOMP_MIRROR_FLOOR
+    } | code
+
+
+def clean_pack(args, inputs, source, inherited, preserved, code, work, identity):
     reader = gguf.GGUFReader(inputs.imatrix)
     groups = {NATIVE: [(1, native_record(source, 1)), (6, native_record(source, 6))]}
     for expert in (0, 3, 4):
@@ -375,10 +401,11 @@ def clean_pack(args, inputs, source, inherited, preserved, work, identity):
         )
         down = inherited[expert][1] if expert == 4 else clean_plane(pair[1], blocks["down"])
         groups[pair] = [(expert, (gate, down))]
-    # Keep inactive objects in donor order, then append the decomp floor and inventory marker.
+    # Keep W0's inactive objects in donor order, then append the floor and sorted code overlay.
     floor = next(spec for spec in preserved if spec.name == p.DECOMP_MIRROR_FLOOR)
     objects = {spec: payload for spec, payload in preserved.items() if spec != floor}
     objects[floor] = preserved[floor]
+    objects.update((spec, code[spec]) for spec in sorted(code, key=lambda spec: spec.name))
     objects[
         TensorSpec(
             "text/routed_experts/decomp_codec_inventory_version", (1,), "I32", "contiguous-le-v1"
@@ -410,11 +437,14 @@ def test_real_clean_pack_and_worker_scaling(tmp_path, monkeypatch):
         workers=1,
     )
     sealed_w0, _, freeze, audit = binding(args.w0)
-    inputs = enc.collection_inputs(args, audit["w0_collection"], tmp_path)
+    inputs = enc.collection_inputs(
+        args, audit["w0_collection"], audit["w0_collection_seal_sha256"], tmp_path
+    )
     source = Checkpoint(inputs.root)
     baseline = tmp_path / "sample.ninfer"
+    args.code = tmp_path / "code.ninfer"
     with sealed_w0.open() as real:
-        inherited, preserved = bounded_w0(real, source, baseline)
+        inherited, preserved, code = bounded_donors(real, source, baseline, args.code)
         identity = real.identity
     # Only the fixture's count/keep is reduced. Model dimensions, codecs and the production
     # splice, descriptor and profile-directory validation all run unmodified.
@@ -423,6 +453,8 @@ def test_real_clean_pack_and_worker_scaling(tmp_path, monkeypatch):
     monkeypatch.setattr(p, "CODE_WIDTHS", (4,))
     monkeypatch.setattr(p, "CODE_KEEP", hashlib.sha256(words([*CORE, 7])).hexdigest())
     monkeypatch.setattr(enc, "collection_inputs", lambda *_: inputs)
+    sample = SealedW0(baseline, tuple(file_identity(baseline.stat())))
+    monkeypatch.setattr("mixcodec_pack.binding", lambda _: (sample, {(0, 1)}, freeze, audit.copy()))
     selections = {
         f"0:{expert}": "native"
         if choice == NATIVE
@@ -436,8 +468,8 @@ def test_real_clean_pack_and_worker_scaling(tmp_path, monkeypatch):
     pair_path.write_bytes(pair_data)
     changes = mix.read_pair_map(pair_path)
     with Artifact.open(baseline) as w0:
-        jobs = enc.requests(w0, changes, set(), freeze["durable_bytes"])
-        clean = clean_pack(args, inputs, source, inherited, preserved, tmp_path, identity)
+        jobs = enc.requests(w0, changes, {(0, 1)}, freeze["durable_bytes"])
+        clean = clean_pack(args, inputs, source, inherited, preserved, code, tmp_path, identity)
         for workers in map(int, os.environ.get("C4_WORKERS", "1").split(",")):
             args.workers = workers
             output = tmp_path / f"bundle-{workers}"
@@ -459,20 +491,28 @@ def test_real_clean_pack_and_worker_scaling(tmp_path, monkeypatch):
             draft["selection_review"] = enc.store(output, "review.json", enc.json_bytes(review))
             approval = output / "approval.json"
             approval.write_bytes(enc.json_bytes(draft))
-            supplier = ApprovedPlanes(approval, audit)
-            spliced = tmp_path / f"spliced-{workers}.ninfer"
-            mix.assemble_mixed_decomp(
-                w0,
-                spliced,
-                changes,
-                protected=set(),
-                ceiling_bytes=freeze["durable_bytes"],
-                restore_router=supplier.router,
-                supply_plane=supplier.plane,
-                audited_inputs=audit,
+            pack_dir = tmp_path / f"pack-{workers}"
+            pack_dir.mkdir()
+            code_path = pack_dir / "code.ninfer"
+            pack_args = SimpleNamespace(
+                w0=args.w0, output=pack_dir, kind="candidate", approval=approval
             )
-            supplier.complete()
-            with Artifact.open(clean) as expected, Artifact.open(spliced) as got:
+            if workers == 1:
+                # Change a copiable byte without changing the checkpoint, code keep or descriptors.
+                spec = next(spec for spec in code if spec.name.endswith("/gate_up"))
+                payload = code[spec]
+                edited = code | {spec: bytes([payload[0] ^ 1]) + payload[1:]}
+                write_pack(code_path, identity, code_inventory(preserved, edited))
+                with pytest.raises(ValueError, match="code donor differs from approval"):
+                    pack(pack_args)
+                assert not (pack_dir / "candidate.ninfer").exists()
+                code_path.unlink()
+            os.link(args.code, code_path)
+            pack(pack_args)
+            with (
+                Artifact.open(clean) as expected,
+                Artifact.open(pack_dir / "candidate.ninfer") as got,
+            ):
                 assert expected.identity == got.identity
                 assert expected.objects == got.objects
                 for obj in expected.objects:

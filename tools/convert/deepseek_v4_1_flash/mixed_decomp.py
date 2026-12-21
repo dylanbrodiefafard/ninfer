@@ -140,6 +140,21 @@ def _assemble_router(w0, layer, spec, part, active, selected, restore_router):
     return data
 
 
+def code_specs(artifact):
+    """Validate the code donor and return its copied objects in canonical order."""
+    specs = sorted(
+        (
+            spec
+            for spec in p.validate_profile_directory(artifact)
+            if "/router/code/" in spec.name or "/" + p.CODE.extra_path in spec.name
+        ),
+        key=lambda spec: spec.name,
+    )
+    if not specs:
+        raise ValueError("code source needs a code profile")
+    return specs
+
+
 def assemble_mixed_decomp(
     w0,
     output,
@@ -191,14 +206,7 @@ def assemble_mixed_decomp(
     if code_source is not None:
         if code_source.identity != w0.identity or p.core_keep(code_source) != core:
             raise ValueError("code source differs from W0 checkpoint/core")
-        code_specs = [
-            spec
-            for spec in p.validate_profile_directory(code_source)
-            if "/router/code/" in spec.name or "/" + p.CODE.extra_path in spec.name
-        ]
-        if not code_specs:
-            raise ValueError("code source needs a code profile")
-        copied.extend((code_source, spec) for spec in code_specs)
+        copied.extend((code_source, spec) for spec in code_specs(code_source))
     existing = [spec for _, spec in copied]
     added = [p.DECOMP_CODEC_VERSION]
     layers = []

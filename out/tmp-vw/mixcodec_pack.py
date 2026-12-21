@@ -4,9 +4,10 @@ import contextlib
 import hashlib
 import json
 import os
+from dataclasses import asdict
 
 from mixcodec_inputs import binding, describe
-from mixcodec_qual import load, require, write
+from mixcodec_qual import file_identity, load, require, write
 
 from tools.artifact.container import Artifact
 from tools.convert.deepseek_v4_1_flash import mixed_decomp as mix
@@ -90,6 +91,57 @@ def forbidden(*_args):
     raise ValueError("same-content rewrite unexpectedly requested a supplied plane or router row")
 
 
+@contextlib.contextmanager
+def code_donor(path):
+    """Hash the exact code objects to be copied, and hold their descriptor through use."""
+    before = file_identity(path.stat())
+    with Artifact.open(path) as code:
+        require(before == file_identity(os.fstat(code.fileno())), "code donor changed during open")
+        specs = mix.code_specs(code)
+        hashed = hashlib.sha256()
+        hashed.update(
+            json.dumps([asdict(code.identity), *map(asdict, specs)], sort_keys=True).encode()
+        )
+        for spec in specs:
+            with code.payload(spec.name) as data:
+                hashed.update(data)
+        require(
+            before == file_identity(os.fstat(code.fileno())), "code donor changed during digest"
+        )
+        yield code, hashed.hexdigest()
+        require(before == file_identity(os.fstat(code.fileno())), "code donor changed during use")
+
+
+def candidate_changes(path, *, expected_sha256=None):
+    changes = mix.read_pair_map(path, expected_sha256=expected_sha256)
+    # A native-only or inherited-only selection cannot exercise mixed IQ.
+    require(
+        any(
+            isinstance(pair, tuple) and pair != p.NATIVE_PAIR and pair != p.default_pair(layer)
+            for (layer, _), pair in changes.items()
+        ),
+        "candidate must select a changed IQ codec pair",
+    )
+    return changes
+
+
+def selection_audit(data):
+    return {
+        **data["w0"]["selection_policy"],
+        "pair_map_sha256": data["pair_map"]["sha256"],
+        "code_sha256": data["code_sha256"],
+    }
+
+
+AUDITS = (
+    "checkpoint_audit",
+    "collection_audit",
+    "encoder_audit",
+    "selection_audit",
+    "selection_review",
+)
+
+
 def approval_digest(data):
     """Bind the owner's selection review to all inputs and outputs, excluding the review itself."""
     payload = {key: value for key, value in data.items() if key != "selection_review"}
@@ -107,16 +159,13 @@ class ApprovedPlanes:
         self.sha256 = hashlib.sha256(raw).hexdigest()
         self.data = json.loads(raw)
         self.used = set()
-        require(
-            self.data["w0_sha256"] == w0_inputs["w0_sha256"]
-            and self.data["collection"] == w0_inputs["w0_collection"],
-            "approved selection does not bind the W0 collection",
-        )
+        require(self.data["w0"] == w0_inputs, "approved selection does not bind the W0 seal")
         require(self.data["selection_review"] is not None, "bundle has no owner selection review")
-        audit = {
-            key: self.checked_document(self.data[key])
-            for key in ("checkpoint_audit", "collection_audit", "encoder_audit", "selection_review")
-        }
+        audit = {key: self.checked_document(self.data[key]) for key in AUDITS}
+        require(
+            audit["selection_audit"] == selection_audit(self.data),
+            "selection audit does not bind the exact policy, pair map and code donor",
+        )
         review = audit["selection_review"]
         require(
             review["approval_payload_sha256"] == approval_digest(self.data)
@@ -125,7 +174,8 @@ class ApprovedPlanes:
         )
         collection = audit["collection_audit"]
         require(
-            all(collection[key] == value for key, value in self.data["collection"].items()),
+            collection["seal_sha256"] == w0_inputs["w0_collection_seal_sha256"]
+            and all(collection[key] == value for key, value in w0_inputs["w0_collection"].items()),
             "encoder collection audit differs from W0",
         )
         checkpoint = audit["checkpoint_audit"]
@@ -133,7 +183,7 @@ class ApprovedPlanes:
         for entry in self.data["planes"].values():
             donor = entry["donor"]
             if donor["kind"] == "inherited-cal1":
-                require(donor["seal"] == self.data["w0_sha256"], "cal1 donor differs from W0")
+                require(donor["seal"] == w0_inputs["w0_sha256"], "cal1 donor differs from W0")
                 continue
             require(
                 donor["checkpoint"] == checkpoint["canonical"], "plane source differs from audit"
@@ -147,16 +197,7 @@ class ApprovedPlanes:
             else:
                 require(donor["kind"] == "source-mxfp4", "unknown plane donor")
         path = self.checked_path(self.data["pair_map"])
-        self.changes = mix.read_pair_map(path, expected_sha256=self.data["pair_map"]["sha256"])
-        require(self.changes, "candidate selection is empty")
-        # W0 may contain native overlays, but a native-only swap cannot exercise mixed IQ.
-        require(
-            any(
-                isinstance(pair, tuple) and pair != p.NATIVE_PAIR and pair != p.default_pair(layer)
-                for (layer, _), pair in self.changes.items()
-            ),
-            "candidate must select a changed IQ codec pair",
-        )
+        self.changes = candidate_changes(path, expected_sha256=self.data["pair_map"]["sha256"])
 
     def checked_path(self, identity):
         path = (self.root / identity["path"]).resolve(strict=True)
@@ -245,12 +286,11 @@ def pack(args):
     output = args.output
     target = output / f"{args.kind}.ninfer"
     ledger = output / f"{args.kind}.json"
-    if ledger.exists():
-        receipt = load(ledger)
-        require(receipt["artifact"] == describe(target), f"{args.kind} pack changed")
+    if args.kind != "candidate" and ledger.exists():
+        require(load(ledger)["artifact"] == describe(target), f"{args.kind} pack changed")
         return
-    require(not target.exists(), f"unsealed output: {target}; move offline before retrying")
     if args.kind == "code":
+        require(not target.exists(), f"unsealed output: {target}; move offline before retrying")
         # The build command runs the canonical code packer, which audits collection/source/keep.
         # Publish only after independently checking all retained production bytes, including DSpark.
         checked = validate_code(args.prod, args.code_staging)
@@ -271,17 +311,27 @@ def pack(args):
         approval = ApprovedPlanes(args.approval, audited)
         changes = approval.changes
         audited["approval_sha256"] = approval.sha256
-        audited["encoding_audits"] = {
-            key: approval.data[key]["sha256"]
-            for key in ("checkpoint_audit", "collection_audit", "encoder_audit", "selection_review")
-        }
+        audited["encoding_audits"] = {key: approval.data[key]["sha256"] for key in AUDITS}
     pending = output / f".{args.kind}.unchecked.ninfer"
     with contextlib.ExitStack() as context:
         w0 = context.enter_context(sealed_w0.open())
         extras = {}
-        if args.kind != "marked_w0":
+        if approval:
+            code, code_sha = context.enter_context(code_donor(output / "code.ninfer"))
+            require(code_sha == approval.data["code_sha256"], "code donor differs from approval")
+            audited["code_sha256"] = code_sha
+            if ledger.exists():
+                receipt = load(ledger)
+                require(
+                    receipt["inputs"] == audited and receipt["artifact"] == describe(target),
+                    "candidate pack or its audited inputs changed",
+                )
+                return
+            extras["code_source"] = code
+        elif args.kind == "marked_code":
             code = context.enter_context(Artifact.open(output / "code.ninfer"))
-            extras["inactive_base" if args.kind == "marked_code" else "code_source"] = code
+            extras["inactive_base"] = code
+        require(not target.exists(), f"unsealed output: {target}; move offline before retrying")
         receipt = mix.assemble_mixed_decomp(
             w0,
             pending,

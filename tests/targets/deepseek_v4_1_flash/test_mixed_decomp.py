@@ -264,7 +264,12 @@ def test_encoder_bundle_supplies_exact_splice_inputs(tmp_path, monkeypatch):
     _write_w0(w0, core)
     gate, down = p.default_pair(0)
     new_down = next(codec for codec in p.IQ_SLUGS if codec != down)
-    audited = {"w0_sha256": "fixture", "w0_collection": {"imatrix_sha256": "fixture"}}
+    audited = {
+        "w0_sha256": "fixture",
+        "w0_collection": {"imatrix_sha256": "fixture"},
+        "w0_collection_seal_sha256": "fixture",
+        "selection_policy": {"protected_sha256": "fixture"},
+    }
     sealed_w0 = SealedW0(w0, tuple(file_identity(w0.stat())))
     monkeypatch.setattr(
         encoder, "binding", lambda _: (sealed_w0, set(), {"durable_bytes": 2**30}, audited)
@@ -278,7 +283,7 @@ def test_encoder_bundle_supplies_exact_splice_inputs(tmp_path, monkeypatch):
             shards={},
             metadata={},
             checkpoint_audit={"canonical": "/fixture"},
-            collection_audit=audited["w0_collection"],
+            collection_audit={**audited["w0_collection"], "seal_sha256": "fixture"},
         ),
     )
     monkeypatch.setattr(encoder, "AuditedSource", lambda *_: None)
@@ -319,6 +324,7 @@ def test_encoder_bundle_supplies_exact_splice_inputs(tmp_path, monkeypatch):
             pair_map=pairs,
             w0=w0,
             collection=tmp_path,
+            code=w0,
             workers=1,
             quantizer=None,
         )
@@ -347,6 +353,8 @@ def test_encoder_bundle_supplies_exact_splice_inputs(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="selection review does not approve"):
         ApprovedPlanes(approval, audited)
     approval.write_text(json.dumps(draft))
+    with pytest.raises(ValueError, match="does not bind the W0 seal"):
+        ApprovedPlanes(approval, audited | {"selection_policy": {"protected_sha256": "edited"}})
     supplied = ApprovedPlanes(approval, audited)
     with Artifact.open(w0) as artifact:
         mix.assemble_mixed_decomp(

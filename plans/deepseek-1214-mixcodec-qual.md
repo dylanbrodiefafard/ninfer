@@ -83,7 +83,8 @@ cells. Do not convert replay-scoped completion into full qualification.
 
 ### Candidate 4 plane intake
 
-From the mixed-codec worktree, with the selected sparse `PAIR_MAP` and an approved I/O window:
+From the mixed-codec worktree, with the selected sparse `PAIR_MAP`, the published `CODE_SUPERSET`
+(`code.ninfer` in the pack output directory), and an approved I/O window:
 
 ```bash
 ROOT=/ssdpool2nvme/local_llm/ninfer-dylan
@@ -96,16 +97,20 @@ CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= TMPDIR=/dev/shm
   PYTHONPATH="$PWD:$LLAMA:$LLAMA/gguf-py" chrt --idle 0 \
   "$ROOT/out/tmp-1214/pipeline/.venv/bin/python3.11" out/tmp-vw/mixcodec_encode.py \
   --w0 "$C4_W0" --collection "$C4_COLLECTION" --collection-step1 "$C4_DONOR_STEP1" \
-  --workers 2 --pair-map "$PAIR_MAP" --out "$PACKS/mixcodec-c4-20261221/approved"
+  --workers 2 --pair-map "$PAIR_MAP" --code "$CODE_SUPERSET" \
+  --out "$PACKS/mixcodec-c4-20261221/approved"
 ```
 
 The bundle contains only the packer's W0-relative inputs: changed IQ planes, any required
 exact cal1 planes not currently selected by W0, losslessly retiled source MXFP4 planes and
 restored router rows. The packer reads unchanged planes and fully inherited rows from W0.
-Both tools verify the opened W0 descriptor against the file incarnation bound by the 03n
-artifact digest and freeze receipt before resolving selections or reusing donor bytes.
-The encoder re-audits W0's donor collection with its exact freeze, native overlay and ordered
-keep, and reads a private verified imatrix snapshot. It reads the **canonical audited 1214
+Both tools verify the opened W0 descriptor against the incarnation in the pinned 03n
+pack receipt. Its freeze binds the durable ceiling and screen; the screen binds the exact
+`protected.json` bytes. The approval manifest and `selection-audit.json` bind those policy
+digests, the exact sparse pair map and the code donor's copied descriptors and payloads.
+The candidate packer checks the bindings again before using supplied planes or copying code.
+The encoder re-audits the pinned W0 donor collection seal with its exact freeze, native overlay
+and ordered keep, and reads a private verified imatrix snapshot. It reads the **canonical audited 1214
 checkpoint only**, not an alternate pathname or HDD copy: metadata is snapshotted by digest and
 shard descriptors are opened against the audited device, inode, size, mtime and ctime. A mismatch
 requires re-audit, not a pathname override. The source, collection and actual encoder (including
@@ -152,8 +157,8 @@ CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= TMPDIR=/dev/shm
 On a Ryzen 9 7950X3D with the pinned cal1 CPU build, warmed source reads and tmpfs staging,
 encoding and staging four IQ and two native planes took **74.58 s (1 worker), 34.29 s (2.17×),
 and 22.52 s (3.31×)** at one, two and four workers respectively. The timer includes worker
-startup and bundle writes, not the one-time collection audit, clean reference or splice assembly.
-All three splices matched the clean pack's payloads in that timing run. Omit `C4_WORKERS` to
+startup and bundle writes, not the one-time collection audit, code-donor hashing, clean reference
+or splice assembly. All three splices matched the clean pack's payloads in that timing run. Omit `C4_WORKERS` to
 check only the default worker count. Price the real map by its missing planes per codec; this
 small run does not establish campaign throughput.
 

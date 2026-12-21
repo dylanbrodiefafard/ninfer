@@ -25,7 +25,12 @@ from mixcodec_qual import (
 )
 
 from tools.artifact.container import Artifact
+from tools.convert.deepseek_v4_1_flash.inventory import LAYERS
 
+# Pin the 03n receipt itself; its artifact SHA alone does not authenticate its verdict chain.
+W0_PACK_DIGEST_SHA = "dc40dbd670c5bbad3f80629348c0b6f872e9c7d524c87ff4099345ba0f0e5038"
+# The adopted 02 collection seal binds the worker receipt and thus its canonical fit receipt.
+W0_COLLECTION_SEAL_SHA = "b5f7a930010554d0ff05ab14dfd08269111f0bc0abbf05893955ad0585fe43f6"
 W0_SHA = "bd0ddde7887d21fffd0e1258ccf4f1a9a796b893f87494d2c7e9c05e013e0941"
 BASE = "7a2ac0d939ab39426c5922b2adceb0ead9b8a206"
 REVIEWED = "d114dfcf2b5f7e4157a632b22f7a42758edade69"
@@ -62,10 +67,17 @@ class SealedW0:
         return tuple(file_identity(os.fstat(artifact.fileno()))) == self.incarnation
 
 
+def sealed_json(path, expected):
+    """Parse the exact bytes verified against an independently supplied digest."""
+    data = path.read_bytes()
+    require(hashlib.sha256(data).hexdigest() == expected, f"{path}: audited digest mismatch")
+    return json.loads(data)
+
+
 def binding(root):
     artifact = root / "step2/superset.ninfer"
     freeze_path = root / "step1/freeze.json"
-    digest = load(root / "step2/pack-digest.json")
+    digest = sealed_json(root / "step2/pack-digest.json", W0_PACK_DIGEST_SHA)
     verdict_bytes = (root / "step2/verdict").read_bytes()
     verdict = json.loads(verdict_bytes)
     snapshot = file_identity(artifact.stat())
@@ -89,18 +101,28 @@ def binding(root):
         and receipt["collection"]["imatrix_sha256"] == verdict["importance"]["imatrix_sha256"],
         "W0 freeze or collection mismatch",
     )
-    protected = load(root / "step1/protected.json")["kept_experts"]
     freeze = json.loads(freeze_bytes)
-    require(protected.keys() == {str(layer) for layer in range(40)}, "wrong protected inventory")
+    screen = sealed_json(root / "step0/screen.json", freeze["screen_sha256"])
+    protected_sha = screen["ablation"]["inputs"]["PROTECTED.json"]
+    protected = sealed_json(root / "step1/protected.json", protected_sha)["kept_experts"]
+    require(
+        protected.keys() == {str(layer) for layer in range(LAYERS)}, "wrong protected inventory"
+    )
     return (
         SealedW0(artifact, tuple(snapshot)),
         {(int(layer), i) for layer, ids in protected.items() for i in ids},
         freeze,
         {
             "w0_sha256": W0_SHA,
-            "w0_freeze_sha256": freeze_sha,
+            "w0_pack_digest_sha256": W0_PACK_DIGEST_SHA,
             "w0_swap_receipt_sha256": swap_sha,
             "w0_collection": receipt["collection"],
+            "w0_collection_seal_sha256": W0_COLLECTION_SEAL_SHA,
+            "selection_policy": {
+                "freeze_sha256": freeze_sha,
+                "screen_sha256": freeze["screen_sha256"],
+                "protected_sha256": protected_sha,
+            },
         },
     )
 
@@ -192,6 +214,8 @@ def check_roster(fixture):
 
 
 def seal(args):
+    from mixcodec_pack import code_donor
+
     output = args.output
     w0, _, _, inputs = binding(args.w0)
     paths = {
@@ -206,6 +230,16 @@ def seal(args):
         ledger = output / f"{pack_name}.json"
         require(load(ledger)["artifact"] == describe(paths[pack_name]), f"unsealed {pack_name}")
         paths[f"{pack_name}_ledger"] = ledger
+    candidate_inputs = load(paths["candidate_freeze"])["inputs"]
+    require(
+        all(candidate_inputs.get(key) == value for key, value in inputs.items())
+        and candidate_inputs.get("encoding_audits", {}).get("selection_audit"),
+        "candidate pack does not bind the audited W0 selection policy",
+    )
+    with code_donor(paths["code"]) as (_, code_sha):
+        require(
+            code_sha == candidate_inputs["code_sha256"], "candidate used a different code donor"
+        )
     fixture = load(args.fixture)
     check_roster(fixture)
     paths.update({f"panel_{i}": Path(path) for i, path in enumerate(fixture["panels"])})

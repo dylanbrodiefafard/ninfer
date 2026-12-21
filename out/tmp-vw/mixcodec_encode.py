@@ -22,8 +22,8 @@ from types import SimpleNamespace
 import gguf
 import numpy as np
 import torch
-from mixcodec_inputs import binding
-from mixcodec_pack import approval_digest
+from mixcodec_inputs import binding, sealed_json
+from mixcodec_pack import approval_digest, candidate_changes, code_donor, selection_audit
 from mixcodec_qual import file_identity, load, require, sha, write
 from mixcodec_source import AuditedSource, check_source, snapshot_source
 
@@ -50,19 +50,13 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def sealed_json(path, expected):
-    data = path.read_bytes()
-    require(digest(data) == expected, f"{path}: audited digest mismatch")
-    return json.loads(data)
-
-
 def collection_order(freeze, receipt):
     keep = freeze["ordered_keep"]
     require(receipt["kept_experts"] == keep, "collector row order differs from the donor freeze")
     return keep
 
 
-def collection_inputs(args, sealed, work):
+def collection_inputs(args, sealed, seal_sha, work):
     """Re-audit the donor collection using the same private freeze and imatrix used for encoding."""
     root = args.collection.resolve(strict=True)
     require(root.name == f"max-profile-{sealed['campaign']}", "wrong W0 donor collection")
@@ -73,7 +67,6 @@ def collection_inputs(args, sealed, work):
         path.write_bytes(data)
     freeze = load(freeze_path)
     seal_path = root / "manifest-audit-result.json"
-    seal_sha = sha(seal_path)
     seal = sealed_json(seal_path, seal_sha)
     receipt = root / "worker/extras.receipt.json"
     receipt_sha = seal["bindings"][str(receipt)]
@@ -274,12 +267,22 @@ def encoder_identity(args, needs_iq):
     root = Path(__file__).resolve().parents[2]
     files = (
         Path(__file__),
-        *(Path(__file__).with_name(name) for name in ("mixcodec_inputs.py", "mixcodec_source.py")),
+        *(
+            Path(__file__).with_name(name)
+            for name in (
+                "mixcodec_inputs.py",
+                "mixcodec_pack.py",
+                "mixcodec_qual.py",
+                "mixcodec_source.py",
+            )
+        ),
         *(
             root / "tools/convert/deepseek_v4_1_flash" / (module + ".py")
             for module in ("pack_1214", "pack_1214_delta", "convert", "mixed_decomp", "profiles")
         ),
+        root / "tools/artifact/container.py",
         root / "tools/artifact/ggml_layouts.py",
+        root / "tools/reference/deepseek_v4_1_flash/extras_audit_1214.py",
     )
     quantizer = None
     if needs_iq:
@@ -325,7 +328,12 @@ def populate(args, output, w0, audited, pair_map, work, donors, encodes, restore
     router_rows = {}
     low_support = {}
     collection = audited["w0_collection"]
-    inputs = collection_inputs(args, collection, work)
+    with code_donor(args.code) as (code, code_sha):
+        require(
+            code.identity == w0.identity and p.core_keep(code) == p.core_keep(w0),
+            "code donor differs from the W0 checkpoint/core",
+        )
+    inputs = collection_inputs(args, collection, audited["w0_collection_seal_sha256"], work)
     source = AuditedSource(inputs.root, inputs.snapshot, inputs.shards)
     needs_iq = any(codec != "mxfp4" for _, _, codec in encodes)
     implementation = encoder_identity(args, needs_iq)
@@ -379,9 +387,9 @@ def populate(args, output, w0, audited, pair_map, work, donors, encodes, restore
             router_rows[key] = store(output, f"router/{layer}-{expert}-{part}.bin", data)
     check_source(inputs.root, inputs.metadata | inputs.shards)
     require(implementation == encoder_identity(args, needs_iq), "encoder changed during encode")
-    return {
-        "w0_sha256": audited["w0_sha256"],
-        "collection": collection,
+    approval = {
+        "w0": audited,
+        "code_sha256": code_sha,
         "pair_map": pair_map,
         "planes": planes,
         "recipes": recipes,
@@ -396,6 +404,10 @@ def populate(args, output, w0, audited, pair_map, work, donors, encodes, restore
         "low_support_iq": low_support,
         "selection_review": None,
     }
+    approval["selection_audit"] = store(
+        output, "selection-audit.json", json_bytes(selection_audit(approval))
+    )
+    return approval
 
 
 def json_bytes(data):
@@ -438,8 +450,7 @@ def encode(args):
             pair_map = work / "pair-map.json"
             # Parse the exact bytes the manifest will name, not a second read of the caller's path.
             pair_map.write_bytes(args.pair_map.read_bytes())
-            changes = mix.read_pair_map(pair_map)
-            require(changes, "candidate selection is empty")
+            changes = candidate_changes(pair_map)
             with sealed_w0.open() as w0:
                 donors, encodes, restored = requests(
                     w0, changes, protected, freeze["durable_bytes"]
@@ -470,6 +481,7 @@ def main():
         "--collection-step1", type=Path, required=True, help="donor freeze and overlay directory"
     )
     parser.add_argument("--pair-map", type=Path, required=True)
+    parser.add_argument("--code", type=Path, required=True, help="published code donor for C4")
     parser.add_argument(
         "--out", type=Path, required=True, help="create-only approval bundle directory"
     )
