@@ -191,7 +191,9 @@ improvement in 4b or paired KL is unchanged. Without the flag, a precision failu
 have a completed `screen-receipt.json` from the same campaign and selected step 3 receipt; its
 verdict need not have passed. 4a verifies both source readout hashes, records their provenance
 in its verdict, and applies the new attempt's release rule to the adopted measurements. The
-current 4b admission and paired KL still apply.
+current 4b admission and paired KL still apply. The normal retry rule still requires the
+immediately preceding attempt to have failed; an earlier screen may be valid without a later
+attempt being admissible.
 
 ## Freeze and qualification order
 
@@ -221,6 +223,15 @@ averaging can hide a failure. `bos.json` records the two peaks, relative error a
 This gate is distinct from the disjoint diverse panel's per-channel 20% massive-value and local
 IQ2_XS damage checks. On that disjoint panel retain the 0.25-nat packed-vs-native-same-keep mean NLL
 limit per observed turn-control family; this comparison alone does not prove improvement over cal1.
+
+**4a KL readouts.** `kl-{work,decomp}.json` reports `cal1` and `candidate` KL against the full
+model in nats/token (`mean_kl_nats`). Each set mean gives equal weight to its scored families,
+just like `gain_nats`; the arm and gain `paired_family_ci95_nats` use the same whole-family
+bootstrap draws. `family_mean_kl_nats` lists each arm's mean by audited family ID after all score
+exclusions. `mean_top1_agreement` is the fraction of scored tokens whose argmax matches the
+full model. The verdict's `kl` section carries the per-set aggregates, including results from
+completed panels on failure; `readouts` binds the detailed files. The absolute measurements
+are diagnostic and do not change the release rule.
 
 **4a diagnostics.** `temperature-grid-{work,decomp}.json` uses the existing paired head's
 full-vocabulary FP32 distributions, with full held at temperature 1. For candidate and cal1

@@ -1029,6 +1029,24 @@ def quality_screen_verdict(receipt):
     return {key: receipt[key] for key in keys if key in receipt}
 
 
+def quality_kl_verdict(work, *, complete):
+    """Summarize published KL panels and bind the summary to their exact JSON bytes."""
+    kl, readouts = {}, {}
+    for view in ("work", "decomp"):
+        path = work / f"kl-{view}.json"
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            if complete:
+                raise
+            continue
+        report = json.loads(raw)
+        del report["family_mean_kl_nats"]
+        kl[view] = report
+        readouts[path.name] = hashlib.sha256(raw).hexdigest()
+    return kl, readouts
+
+
 def qualify_quality(args, work, guard, fds, gpu_env):
     numerics, tested = numerics_receipt(work, args)
     screened = require_leak_completion(work, args, numerics)
@@ -1102,16 +1120,12 @@ def qualify_quality(args, work, guard, fds, gpu_env):
         "screen readouts changed during 4a",
     )
     evidence = quality_screen_verdict(screen)
-    evidence["readouts"] = screen["readouts"] | {
-        name: file_sha256(work / name) for name in ("kl-work.json", "kl-decomp.json")
-    }
+    kl, kl_readouts = quality_kl_verdict(work, complete=True)
+    evidence["readouts"] = screen["readouts"] | kl_readouts
     require(
         not relative
         or screened["improved_over_cal1"]
-        or any(
-            load(work / f"kl-{view}.json")["paired_family_ci95_nats"][0] > 0
-            for view in ("work", "decomp")
-        ),
+        or any(report["paired_family_ci95_nats"][0] > 0 for report in kl.values()),
         "beat-cal1 needs an improvement in 4b or paired KL",
     )
     publish_verdict(
@@ -1121,6 +1135,7 @@ def qualify_quality(args, work, guard, fds, gpu_env):
             release_rule=args.release_rule,
             leak=screened,
             bos=bos,
+            kl=kl,
             executable=executable,
             artifact=artifact,
             **evidence,
@@ -1528,6 +1543,10 @@ def main():
                         screen = work / SCREEN_RECEIPT
                         if screen.is_file():
                             receipt.update(quality_screen_verdict(load(screen)))
+                        kl, kl_readouts = quality_kl_verdict(work, complete=False)
+                        if kl:
+                            receipt["kl"] = kl
+                            receipt["readouts"] = receipt.get("readouts", {}) | kl_readouts
                     staged.write_text(json.dumps(receipt, allow_nan=False) + "\n")
                 else:
                     staged.write_text(status + "\n")

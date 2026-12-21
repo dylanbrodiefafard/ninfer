@@ -21,7 +21,7 @@ from max_confirmation import check_bos, confirms_massive_activation
 from max_gpu import admission, sentinel_comparison
 from max_inputs import file_stamp, open_packed_snapshot
 from max_profile import predecessor, predecessor_verdict
-from stage1_kl import kl_passes
+from stage1_kl import kl_passes, summarize_kl
 
 from tools.artifact.container import (
     Artifact,
@@ -931,6 +931,7 @@ def test_required_quality_seals_only_the_tested_inputs(
     if precision_blocked:
         error = "protected precision gate failed"
     gain_intervals = dict.fromkeys(("work", "decomp"), [-1, 1] if relative else [1, 2])
+    kl_summaries = {}
 
     def run(command, *_args, **_kwargs):
         workers.append(command[1].name)
@@ -947,8 +948,15 @@ def test_required_quality_seals_only_the_tested_inputs(
             snapshot = command[-1]
             for view, ci in gain_intervals.items():
                 passed = kl_passes(ci, non_inferior=non_inferior)
+                kl_summaries[view] = dict(
+                    gain_nats=0.125,
+                    paired_family_ci95_nats=ci,
+                    passed=passed,
+                    cal1=dict(mean_kl_nats=0.5),
+                    candidate=dict(mean_kl_nats=0.375),
+                )
                 max_leak.write_seal(
-                    work / f"kl-{view}.json", dict(paired_family_ci95_nats=ci, passed=passed)
+                    work / f"kl-{view}.json", dict(kl_summaries[view], family_mean_kl_nats={})
                 )
                 assert passed
             if change == "artifact_after":
@@ -980,6 +988,7 @@ def test_required_quality_seals_only_the_tested_inputs(
             leak=max_profile.require_leak_completion(work, args),
             bos=bos,
             precision=precision,
+            kl=kl_summaries,
             readouts={
                 name: max_profile.file_sha256(work / name)
                 for name in ("bos.json", "precision.json", "kl-work.json", "kl-decomp.json")
@@ -1025,6 +1034,41 @@ def test_required_quality_seals_only_the_tested_inputs(
 def test_kl_uses_the_bound_for_each_release_rule(gain_ci, strict, relative):
     assert kl_passes(gain_ci, non_inferior=False) == strict
     assert kl_passes(gain_ci, non_inferior=True) == relative
+
+
+def test_kl_readout_uses_paired_equal_family_bootstrap():
+    # The first family has twice as many rows as either of the other two families.
+    groups = np.array([2, 7, 2, 11])
+    pairs = np.array([[0, 1, 2, 0], [4, 0, 2, 1], [2, 1, 2, 1], [7, 0, 5, 1]], dtype=np.float32)
+    report = summarize_kl(pairs, groups, non_inferior=True)
+    cal1 = np.array([1, 4, 7])
+    candidate = np.array([2, 2, 5])
+    draws = np.random.default_rng(1214).integers(3, size=(10_000, 3))
+
+    def ci(means):
+        return np.quantile(means[draws].mean(axis=1), [0.025, 0.975]).tolist()
+
+    assert report == {
+        "rows": 4,
+        "families": 3,
+        "gain_nats": 1,
+        "paired_family_ci95_nats": ci(cal1 - candidate),
+        "passed": True,
+        "family_mean_kl_nats": {
+            "cal1": {"2": 1, "7": 4, "11": 7},
+            "candidate": {"2": 2, "7": 2, "11": 5},
+        },
+        "cal1": {
+            "mean_kl_nats": 4,
+            "paired_family_ci95_nats": ci(cal1),
+            "mean_top1_agreement": 0.5,
+        },
+        "candidate": {
+            "mean_kl_nats": 3,
+            "paired_family_ci95_nats": ci(candidate),
+            "mean_top1_agreement": 0.75,
+        },
+    }
 
 
 def test_reference_worker_rejects_a_same_shape_artifact_replacement(tmp_path):

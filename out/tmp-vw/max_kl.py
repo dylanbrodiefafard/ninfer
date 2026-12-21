@@ -1,4 +1,4 @@
-"""Run paired KL on held-out families and score only non-Opus targets."""
+"""Report absolute and paired-gain KL on held-out families, scoring only non-Opus targets."""
 
 import argparse
 import hashlib

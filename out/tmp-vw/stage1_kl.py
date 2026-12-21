@@ -94,6 +94,52 @@ def kl_passes(gain_ci, *, non_inferior):
     return upper >= 0 if non_inferior else lower > 0
 
 
+def summarize_kl(pair_metrics, groups, *, non_inferior):
+    """Summarize the two full-to-arm KL/agreement pairs on the same scored rows."""
+    import numpy as np
+    from tools.reference.deepseek_v4_1_flash.measure_sensitivity import paired_reduction
+
+    family_ids, families = np.unique(groups, return_inverse=True)
+    counts = np.bincount(families)
+    require(len(counts) >= 2, "not enough scored families for a paired CI")
+    units = np.arange(len(counts))
+    zeros = np.zeros(len(counts))
+
+    def family_means(values):
+        return np.bincount(families, weights=values) / counts
+
+    def reduce(means):
+        # Each family contributes one observation. The reference reducer seeds identical
+        # whole-family draws for the gain and both absolute intervals.
+        mean, ci, _ = paired_reduction(means, zeros, units, len(counts))
+        return mean, ci.tolist()
+
+    cal1_kl, cal1_agree, candidate_kl, candidate_agree = pair_metrics.astype(np.float64).T
+    gain, gain_ci = reduce(family_means(cal1_kl - candidate_kl))
+    by_family = {}
+    report = {
+        "rows": len(groups),
+        "families": len(counts),
+        "gain_nats": gain,
+        "paired_family_ci95_nats": gain_ci,
+        "passed": bool(kl_passes(gain_ci, non_inferior=non_inferior)),
+        "family_mean_kl_nats": by_family,
+    }
+    for arm, kl, agree in (
+        ("cal1", cal1_kl, cal1_agree),
+        ("candidate", candidate_kl, candidate_agree),
+    ):
+        means = family_means(kl)
+        mean, ci = reduce(means)
+        report[arm] = {
+            "mean_kl_nats": mean,
+            "paired_family_ci95_nats": ci,
+            "mean_top1_agreement": float(agree.mean()),
+        }
+        by_family[arm] = dict(zip(map(str, family_ids), means.tolist(), strict=True))
+    return report
+
+
 def replay(
     work,
     keep_path=None,
@@ -109,7 +155,6 @@ def replay(
     import torch
     from stage1 import KEEP
     from stage1_kl_weights import PackedLayerWeights, PackedWeights
-    from tools.reference.deepseek_v4_1_flash.measure_sensitivity import paired_reduction
     from tools.reference.deepseek_v4_1_flash.measure_watchdog import note_progress
     from tools.reference.deepseek_v4_1_flash.measure_weights import (
         SOURCE_EXPERTS,
@@ -230,23 +275,10 @@ def replay(
                         score_rows=indices,
                     )
             require(np.isfinite(metrics).all(), "native KL has unscored positions")
-            _, families = np.unique(groups, return_inverse=True)
-            counts = np.bincount(families)
             # The reference head emits one entropy per stream, then KL and agreement per pair.
-            cal1_kl, candidate_kl = metrics[:, len(variants) :: 2].astype(np.float64).T
-            delta = cal1_kl - candidate_kl
-            means = np.bincount(families, weights=delta) / counts
-            require(len(means) >= 2, "not enough scored families for a paired CI")
-            mean, ci, _ = paired_reduction(
-                means, np.zeros_like(means), np.arange(len(means)), len(means)
+            reports[view] = summarize_kl(
+                metrics[:, len(variants) :], groups, non_inferior=non_inferior
             )
-            reports[view] = {
-                "rows": len(indices),
-                "families": len(means),
-                "gain_nats": mean,
-                "paired_family_ci95_nats": ci.tolist(),
-                "passed": bool(kl_passes(ci, non_inferior=non_inferior)),
-            }
             if exclude_rows is not None:
                 reports[view]["targets_excluded"] = len(exclude_rows[view])
                 reports[view]["scored_rows_excluded"] = rows_excluded
