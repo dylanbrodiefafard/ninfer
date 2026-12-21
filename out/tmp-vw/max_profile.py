@@ -1293,6 +1293,11 @@ def main():
     parser.add_argument("--repeats", type=int, default=4)
     parser.add_argument("--speed-only", action="store_true", help="run optional 4a speed bands")
     parser.add_argument(
+        "--measure-only",
+        action="store_true",
+        help="4a: absolute candidate KL and top-1 vs full, without a gate verdict",
+    )
+    parser.add_argument(
         "--release-rule",
         choices=leak.RELEASE_RULES,
         help="required 4a and 4b rule (default: strict)",
@@ -1334,6 +1339,28 @@ def main():
     args = parser.parse_args()
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,47}", args.id):
         parser.error("invalid campaign ID")
+    if args.measure_only:
+        from max_kl_measure import CAMPAIGNS, launch
+
+        if (
+            args.step != 4
+            or args.id not in CAMPAIGNS
+            or not (args.dry_run or args.execute_reviewed)
+            or args.keep is not None
+            or args.speed_only
+            or args.release_rule is not None
+            or args.precision_report_only
+            or args.reuse_screen is not None
+            or args.leak_attempt is not None
+            or args.allow_before_leak
+            or args.attempt != 1
+            or args.previous_attempt != 1
+        ):
+            parser.error("measurement-only 4a selects 03u4n or 03n, without gate options")
+        os.umask(0o077)
+        os.environ.update(GPU_OFF, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1")
+        launch(args.id, dry_run=args.dry_run)
+        return 0
     if (args.keep is None) != args.seal_pack_digest or (args.seal_pack_digest and args.step != 2):
         parser.error(
             "every step needs the campaign keep; only step 2's --seal-pack-digest omits it"
@@ -1545,6 +1572,7 @@ if __name__ == "__main__":
         os.execve(
             MPY,
             [str(MPY), "-u", __file__, *sys.argv[1:]],
-            env(REFERENCE_ENV) | {"PYTHONDONTWRITEBYTECODE": "1"},
+            env(HYBRID_ENV if "--measure-only" in sys.argv else REFERENCE_ENV)
+            | {"PYTHONDONTWRITEBYTECODE": "1", "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"},
         )
     sys.exit(main())

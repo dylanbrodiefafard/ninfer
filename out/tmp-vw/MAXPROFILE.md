@@ -236,6 +236,37 @@ matches the full model. Paired and absolute panels are published atomically. Run
 absolute panels, including completed panels on failure. Missing or incomplete diagnostics report
 `unavailable`; neither verdict publication nor retry admission reads them.
 
+**Measurement-only 4a (B-with-margin and W0).** The existing 03u4n and 03n temperature grids
+already contain token-mean KL at temperature 1, but do not contain family-mean KL or individual
+candidate top-1 agreement: their flip split is the union of cal1 and candidate disagreements.
+Their paired-gain files and on-disk caches contain no reusable full-vocabulary logits.
+
+```bash
+# CPU-only plan: run for each ID; does not acquire GPU locks or write files.
+for id in max-1214-protected-03u4n max-1214-protected-03n; do
+  out/tmp-vw/4-max-qualify.sh --measure-only --dry-run "$id"
+done
+# Only in an approved idle-GPU slot. Repeat the same command to resume.
+for id in max-1214-protected-03u4n max-1214-protected-03n; do
+  out/tmp-vw/4-max-qualify.sh --measure-only --execute-reviewed "$id" || break
+done
+```
+
+This path reads the existing sealed packs and uses the same audited score masks, full causal
+prefixes and native reference arithmetic as 4a. On a cold panel the first candidate runs with
+full in the same sweep, sharing the Engram reads; the other candidate runs against those exact
+cached full logits. It skips cal1, BOS, protected precision, temperature and residual diagnostics,
+and neither requires nor writes a 3/4a/4b gate verdict. Kernel tiling within a routed group can
+differ from the three-stream gate; the report is not a bitwise reproduction of that run.
+
+Private results are under `~/ai/deepseek-1214-calib/private/max-4a-measure/<id>/` as
+`kl-absolute-{work,decomp}.json`, with family-weighted forward KL and its bootstrap interval,
+token-weighted forward KL, and token top-1 agreement. Atomically completed panels and full-cache
+files are reused on retry. A cold run needs about 13.5 GB for the shared FP32 logit cache. Budget
+roughly **2.5–3 GPU hours total cold** for both candidates, or **1.5–2 hours total** with both
+full panels cached. These are planning estimates from the historical RTX 5090 three-stream replays
+(133–137 min per candidate); the measurement mode has not been timed on GPU.
+
 **4a diagnostics.** `temperature-grid-{work,decomp}.json` uses the existing paired head's
 full-vocabulary FP32 distributions, with full held at temperature 1. For candidate and cal1
 separately, it reports row count, mean forward KL in nats and the ratio of mean arm entropy to

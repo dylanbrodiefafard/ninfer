@@ -88,6 +88,29 @@ def load_panel(view):
     return sessions, indices, groups[indices]
 
 
+def replay_panel(view, excluded_families=(), excluded_rows=None):
+    """Keep only sessions with scores, preserving their whole causal prefixes."""
+    import numpy as np
+
+    sessions, indices, groups = load_panel(view)
+    rows_excluded = 0
+    if excluded_rows is not None:
+        include = ~np.isin(indices, excluded_rows)
+        rows_excluded = int(np.count_nonzero(~include))
+        indices, groups = indices[include], groups[include]
+    include = ~np.isin(groups, excluded_families)
+    indices, groups = indices[include], groups[include]
+    replay_sessions, replay_indices, offset = [], [], 0
+    for session in sessions:
+        lo, hi = np.searchsorted(indices, (session.offset, session.offset + session.length))
+        if lo != hi:
+            replay_sessions.append(replace(session, offset=offset))
+            replay_indices.append(indices[lo:hi] - session.offset + offset)
+            offset += session.length
+    require(replay_sessions, "no sessions with release scores")
+    return replay_sessions, np.concatenate(replay_indices), groups, rows_excluded
+
+
 def kl_passes(gain_ci, *, non_inferior):
     """Test the paired gain (cal1 KL minus candidate KL) against zero."""
     lower, upper = gain_ci
@@ -172,26 +195,11 @@ def replay(
         native_ids = [list(range(SOURCE_EXPERTS))] * ref.ref.N_LAYERS
         capacity = ref.tile_capacity(args, len(variants))
         for view in ("work", "decomp"):
-            sessions, indices, groups = load_panel(view)
-            rows_excluded = 0
-            if exclude_rows is not None:
-                include = ~np.isin(indices, exclude_rows[view])
-                rows_excluded = int(np.count_nonzero(~include))
-                indices, groups = indices[include], groups[include]
-            if exclude:
-                include = ~np.isin(groups, exclude[view])
-                indices, groups = indices[include], groups[include]
-            # Keep whole causal prefixes for scored sessions; sessions without an included
-            # score cannot affect them. Rebase only the flat spool and score coordinates.
-            replay_sessions, replay_indices, offset = [], [], 0
-            for session in sessions:
-                lo, hi = np.searchsorted(indices, (session.offset, session.offset + session.length))
-                if lo != hi:
-                    replay_sessions.append(replace(session, offset=offset))
-                    replay_indices.append(indices[lo:hi] - session.offset + offset)
-                    offset += session.length
-            require(replay_sessions, "no sessions with release scores")
-            indices = np.concatenate(replay_indices)
+            replay_sessions, indices, groups, rows_excluded = replay_panel(
+                view,
+                exclude[view] if exclude else (),
+                exclude_rows[view] if exclude_rows is not None else None,
+            )
             plan = list(ref.sweeps(replay_sessions, len(variants), 32 * GIB, capacity))
             require(plan and not any(s.disk for s in plan), "native KL requires RAM-only sweeps")
             metrics = np.full(
