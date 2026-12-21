@@ -56,8 +56,7 @@ Other 1017 scripts are not interchangeable baselines. The December 15 one-shot e
 
 ## 2. One Monday launcher (original proposal)
 
-This is the historical source-only proposal. Section 4 supersedes its entry point, build path,
-container/image strategy, release admission rule, and retirement timing.
+This is the historical source-only proposal. Section 4 is the active launch and recovery procedure.
 
 Keep **`out/tmp-prod/start-deepseek-pair-serve.sh` as the sole production entry point** and make it explicitly 1214 NVMe production rather than a generic 1017 launcher. Use the full cal1 argv above with exactly these changes:
 
@@ -97,8 +96,8 @@ Original audit scope: static inspection only; no request/response logs, private 
 `out/tmp-prod/start-deepseek-1214.sh --pack <campaign-id> (--dry-run|--execute) [--accept-gate-status]`
 is the sole 1214 launcher. Keep the schedule external. Run `--dry-run` for the selected pack
 first; it uses neither GPU locks nor devices, writes no incident files, and creates or changes
-no containers. `--execute` takes both existing locks without waiting and runs in the foreground.
-Neither mode stops another instance or falls back to another pack.
+no containers. `--execute` starts a detached named container; neither mode stops another
+instance or falls back to another pack.
 
 - **Gate decision.** The launcher reports every campaign gate verdict (steps 0–3, 4b, 4a, and
   speed-only attempts if present), including missing or unbound attempts. The latest attempt
@@ -107,34 +106,59 @@ Neither mode stops another instance or falls back to another pack.
   manifest would record, including all attempt statuses and verdict hashes, the non-passing
   gates, and whether the owner accepted them. The separate multi-context campaign has no
   campaign-local release receipt consumed by this launcher; consider its readout separately.
-- **Identity is not overridable.** The published step 3 receipt supplies the pack SHA-256
-  and server SHA-256 pins. Reuse the receipt's pack hash only for the unchanged file instance
-  it describes; otherwise rehash the deployed file. At launch, verify the mounted pack
-  instance again and hash the mounted executable before starting it.
-- **Monday launch path.** The old `ninfer-builder-dual-gpu` is on image `sha256:148f8718…`,
-  with `ninfer-dual-gpu-build-cache` at `/build` and the checkout, models and AI data at
-  `/src`, `/models` and `/ai`. It does not have the gated binary. `--execute` starts a
-  separate foreground `ninfer-serve-1214-prod` container from the exact step 3 image
-  (`sha256:deda9bff…` for both candidates), with the `deepseek-1214-max-c2` subpath of
-  `ninfer-dylan-varwidth-build` mounted read-only at `/build/deepseek-1214-max-c2`. It shares
-  only the old container's network namespace, preserving `ninfer` / `172.20.0.19:8002`
-  without moving the proxy attachment. The pack and Engram mounts are read-only, and the
-  per-launch telemetry directory is writable. `--dry-run` hashes the same volume's binary
-  through the existing `ninfer-builder-dylan` build mount; execution checks its own mount
-  and does not depend on that reader. Unlike Monday's path, December 18 cal1 used
-  `docker exec` in the old container with `/build/deepseek-1214-prod/apps/ninfer-serve` from
-  the old build cache (section 1).
-- **Production-only occupancy check.** Inspect the old container's process names, the
-  companion container name, and TCP port 8002 in the production namespace and on the host.
-  The host-wide lookup in the original launcher found the `ninfer-serve` process in
-  `multictx-cal1-u4n`, a gate arm on port 18079 in its own network namespace; it was not
-  production. The launch does not depend on that container or inspect any request bodies.
+- **Identity is not overridable.** The published step 3 receipt supplies the pack and
+  executable SHA-256 pins and image ID. The Engram pin is the SHA-256 of the exact table
+  identified by the `03u4n` 4b attempt-2 receipt: the receipt's `binding_sha256` matched
+  `max-leak-max-1214-protected-03u4n-abba/inputs.json`, and the table's device, inode, size,
+  mtime and ctime matched its sealed Engram stamp before and after hashing. Both campaigns'
+  step 3 gate commands use that same table. The launch wrapper hashes all three read-only
+  mounts before exec; the two large files hash in parallel, with no host pack/Engram pre-hash.
+  This reads about **224 GB** (94.4 GB pack, 129.5 GB Engram, 71 MB server), or about two
+  minutes at 2 GB/s aggregate, before model loading; allow longer if storage or CPU is busy.
+  Single-file mounts pin the pack and table inodes; the wrapper hashes and execs the binary
+  through one open descriptor. Do not write to deployed inputs in place from the host or
+  another container: read-only binds are not host write protection. Publish replacements as
+  separate file instances and relaunch to use them.
+- **Proxy ownership.** Read-only `docker network inspect proxy` found the two gateways on
+  that bridge with the old `ninfer-builder-dual-gpu` endpoint. Gateway's mounted `config.json`
+  names `http://ninfer:8002`, and the second gateway's configuration uses the same name for health.
+  `ninfer-serve-1214-prod` attaches directly to `proxy` as `ninfer`, with no fixed IP or host
+  port publication. Execution refuses an existing owner of that DNS name, a legacy server in
+  the builder, or an existing 1214 container. Dry run reports an occupied alias as cutover work.
+- **GPU ownership.** The cal1 pair launcher and the 1017 launcher both wrapped `docker exec`
+  in the queue and coordination flocks. The 1214 wrapper takes both locks on the same host
+  inodes without waiting, then the server inherits the descriptors, so neither an attached
+  Docker client nor an external waiter determines their lifetime. Do not unlink or replace
+  lock files while production or qualification is active.
+- **Container and logs.** Execution uses the step 3 image (`sha256:deda9bff…` for both packs)
+  and mounts the `deepseek-1214-max-c2` subpath of `ninfer-dylan-varwidth-build` read-only.
+  The dry run checks the executable through the existing `ninfer-builder-dylan` reader;
+  execution does not depend on that reader. The manifest records all three pins. The only
+  writable binds are private console/JSONL files and per-launch telemetry; Docker logging
+  is disabled. FD 3 carries request JSONL only.
 
-At the December 20 dry run, both packs passed their pack, executable and deployment
-preflight. `03u4n` had 4b PASS on attempt 2 and 4a FAIL on both attempts; `03n` had no 4a or
-4b verdict. Both exited only for lack of owner acceptance without the flag, and passed
-with the flag, previewing `owner_accepted_gate_status: true` and those non-passing gates.
-The production container and GPU launch path were not exercised.
+**Operator sequence (manual restart and reboot):**
+
+1. At the first cutover only, disable legacy start jobs and stop any legacy server. If
+   the builder still has its `ninfer` endpoint, run
+   `docker network disconnect proxy ninfer-builder-dual-gpu`. Do not reattach it as `ninfer`.
+2. If present, run `docker stop --time 60 ninfer-serve-1214-prod`. Confirm
+   `docker ps -a --filter name=^/ninfer-serve-1214-prod$` has no row. The server uses `--rm`
+   and has no automatic restart policy. After reboot, wait for Docker, model/build storage,
+   and the proxy; there is no need to start the builder.
+3. Run `out/tmp-prod/start-deepseek-1214.sh --pack <campaign-id> --dry-run`, review the gate
+   statuses, then rerun with `--execute` instead of `--dry-run`. Add `--accept-gate-status`
+   only for an explicit owner decision. A returned container ID is not readiness.
+4. Check from the proxy network with
+   `docker exec gateway-container python -c 'import urllib.request as u; print(u.urlopen("http://ninfer:8002/health", timeout=5).status)'`.
+   Expect 200 after startup; on failure check the private `console.log` printed by the launcher.
+
+Both candidate dry runs passed with explicit acceptance and checked the pinned executable.
+`03u4n` had 4b PASS on attempt 2 and 4a FAIL on both attempts; `03n` had no 4a or 4b verdict.
+The dry runs did not rehash the large inputs. A local CPU smoke test of the entry wrapper
+checked digest failure for each input, lock contention, lock inheritance through exec and
+release on exit, and FD 3 isolation. No GPU, container lifecycle action, live proxy request
+or private request/response body was used to verify this change.
 
 Delete the following only after Monday, December 21, 2026, once the new entry point is in use
 and no scheduled job still references the old scripts. Remove the deployed and worktree copies
@@ -150,7 +174,7 @@ where both exist. No deletions are part of this change.
 | `out/tmp-prod/start-prod-at-0930.sh` | December 18 one-shot selecting cal2 or cal1; release failure must not select another pack. |
 | `out/tmp-prod/stop-prod-at-1700.sh` | December 18 stop job targets only the cal1 binary and must not be reused. |
 | `out/tmp-prod/start-1214-cal2.sh` | Superseded cal2-only gate and launcher. |
-| `out/tmp-prod/start-clientlog-2026-12-16.sh` | Superseded detached cal1 wrapper; the new foreground launcher owns private request and console capture. |
+| `out/tmp-prod/start-clientlog-2026-12-16.sh` | Superseded detached cal1 wrapper; the 1214 container owns private request and console capture. |
 | `out/tmp-prod/dry-run.sh` | Legacy 1017 smoke script actually starts and stops a server; its name is not a safe preflight. |
 | `out/tmp-prod/dry-run-pair.sh` | Legacy pair smoke script also starts and stops a server and depends on the retired launcher. |
 

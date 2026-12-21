@@ -2,9 +2,41 @@
 # Launch one selected 1214 pack. Preflight only inspects files and existing containers.
 set -euo pipefail
 
+usage() {
+  printf 'Usage: %s --pack <campaign-id> (--dry-run|--execute) [--accept-gate-status]\n' "$0"
+  cat <<'HELP'
+
+One-time cutover: disable the legacy start jobs and stop any legacy server.
+If the old builder still owns the alias, release it (do not reconnect it as ninfer):
+  docker network disconnect proxy ninfer-builder-dual-gpu
+
+Stop/restart, or recover after a reboot (manual; the builder need not be up):
+  1. If present: docker stop --time 60 ninfer-serve-1214-prod
+     Confirm `docker ps -a --filter name=^/ninfer-serve-1214-prod$` has no row.
+  2. After Docker, the model/build storage and the proxy are up, set PACK to the
+     chosen campaign ID and run:
+     out/tmp-prod/start-deepseek-1214.sh --pack "$PACK" --dry-run
+     out/tmp-prod/start-deepseek-1214.sh --pack "$PACK" --execute
+     Add --accept-gate-status only after reviewing the displayed gate statuses.
+  3. Once initialized, check readiness on the proxy network:
+     docker exec gateway-container python -c 'import urllib.request as u; print(u.urlopen("http://ninfer:8002/health", timeout=5).status)'
+     A container ID is not readiness. If startup fails, check the private console.log.
+
+Execution rehashes the read-only pack, Engram and server before loading the model
+(about 224 GB total for 03u4n/03n, roughly two minutes at 2 GB/s aggregate).
+Dry run does not read the large files in full.
+Do not modify deployed inputs in place or unlink/replace the GPU lock files
+while production or qualification is active.
+HELP
+}
+
+if [[ $# == 1 && $1 == --help ]]; then
+  usage
+  exit 0
+fi
 if [[ $# -lt 3 || $# -gt 4 || $1 != --pack || ! $2 =~ ^[a-z0-9][a-z0-9-]*$ ||
       ( $3 != --dry-run && $3 != --execute ) || ( $# == 4 && $4 != --accept-gate-status ) ]]; then
-  printf 'Usage: %s --pack <campaign-id> (--dry-run|--execute) [--accept-gate-status]\n' "$0" >&2
+  usage >&2
   exit 2
 fi
 
@@ -13,8 +45,10 @@ mode=$3
 accept=false
 [[ $# != 4 ]] || accept=true
 checkout=/ssdpool2nvme/local_llm/ninfer-dylan
-container=ninfer-builder-dual-gpu
+legacy_container=ninfer-builder-dual-gpu
 launch_container=ninfer-serve-1214-prod
+proxy_network=proxy
+proxy_alias=ninfer
 build_reader=ninfer-builder-dylan
 port=8002
 build_volume=ninfer-dylan-varwidth-build
@@ -27,6 +61,8 @@ artifact_host="$checkout$artifact"
 run="$checkout/out/worktrees/deepseek-1214-max-c2/out/tmp-vw/runs/max-$pack"
 engram=/ai/deepseek-v4.1-flash-1214-ninfer/engram/deepseek-v4.1-flash-1214-engram-iq4nl.bin
 engram_host="/home/battlefront$engram"
+# Full table SHA-256 of the unchanged Engram instance sealed by 03u4n 4b.
+engram_sha=321a822ed5c54a3ad7907d3234187ff614ea698599111d772d50db14ce881757
 incident_root=/home/battlefront/ai/deepseek-1214-calib/private/prod-incidents
 queue_lock=/tmp/ninfer-gpu-queue.lock
 gpu_lock=/ssdpool2nvme/local_llm/.ninfer-coordination/gpu.lock
@@ -34,15 +70,6 @@ primary_gpu=GPU-2c11f547-4542-3c8e-19b2-2ed0ce6fc810
 
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
-if [[ $mode == --execute ]]; then
-  # Hold both locks across preflight and the attached Docker run. Never queue a launch.
-  exec 8>> "$queue_lock" 9>> "$gpu_lock"
-  flock -n 8 || fail 'GPU queue lock is busy or unavailable'
-  flock -n 9 || fail 'GPU coordination lock is busy or unavailable'
-fi
-
-instance_format='%d:%i:%s:%y:%z'
-pack_instance=$(TZ=UTC stat -Lc "$instance_format" -- "$artifact_host") || fail 'cannot stat deployed pack'
 bindings=$(python3.11 - "$run" "$artifact_host" "$build" "$accept" <<'PY'
 import fcntl
 import hashlib
@@ -189,28 +216,14 @@ def gate_statuses(run, attempts, step3, pin):
     return gates
 
 
-def check_pack(source, path, instance, identity):
-    if instance == identity.get("snapshot"):
-        print("Pack: SHA-256 from step 3 matches the unchanged file instance", file=sys.stderr)
-    else:
-        print(f"Pack: hashing {instance[2]} bytes against step 3", file=sys.stderr)
-        if hashlib.file_digest(source, "sha256").hexdigest() != identity["sha256"]:
-            raise ValueError("deployed pack SHA-256 does not match step 3")
-    if instance != snapshot(os.fstat(source.fileno())) or instance != snapshot(path.stat()):
-        raise ValueError("deployed pack changed during verification")
-
-
 def main():
     run, artifact = map(Path, sys.argv[1:3])
     build, accept = sys.argv[3:]
     attempts = gate_attempts(run)
-    with artifact.open("rb") as source:
-        instance = snapshot(os.fstat(source.fileno()))
-        step3, pin = select_pin(attempts["step3"], build, instance)
-        gates = gate_statuses(run, attempts, step3, pin)
-        if not pin:
-            raise ValueError("no published step 3 receipt with pack and server identity pins")
-        check_pack(source, artifact, instance, pin["artifact"])
+    step3, pin = select_pin(attempts["step3"], build, snapshot(artifact.stat()))
+    gates = gate_statuses(run, attempts, step3, pin)
+    if not pin:
+        raise ValueError("no published step 3 receipt with pack and server identity pins")
     non_passing = [gate for gate, result in gates.items() if result["status"] != "PASS"]
     decision = dict(owner_accepted_gate_status=accept == "true", non_passing_gates=non_passing,
                     gates=gates)
@@ -224,7 +237,7 @@ try:
 except (OSError, ValueError) as exc:
     sys.exit(f"Receipt preflight: {exc}")
 PY
-) || fail 'could not verify pack and step 3 pins'
+) || fail 'could not select step 3 pins'
 mapfile -t pins <<< "$bindings"
 server_sha=${pins[0]}
 pinned_image=${pins[1]}
@@ -233,31 +246,32 @@ step3_receipt=${pins[3]}
 step3_sha=${pins[4]}
 gates_non_passing=${pins[5]}
 gate_decision=${pins[6]}
-[[ $(TZ=UTC stat -Lc "$instance_format" -- "$artifact_host") == "$pack_instance" ]] ||
-  fail 'deployed pack changed during preflight'
-
-# The old container keeps the proxy address. Check its processes (including pre-bind startup)
-# and listeners in its network namespace, plus host listeners on the production port.
-production_id=$(docker inspect -f '{{.Id}}' "$container") || fail "cannot inspect $container"
-proxy=$(docker inspect -f '{{.State.Running}} {{with index .NetworkSettings.Networks "proxy"}}{{.IPAddress}} {{.Aliases}}{{end}}' "$production_id") ||
-  fail 'cannot inspect the production network'
-[[ $proxy == 'true 172.20.0.19 [ninfer]' ]] || fail 'expected running production network anchor ninfer/172.20.0.19'
-processes=$(docker top "$production_id" -eo pid,comm) || fail "cannot inspect processes in $container"
-if grep -Eq '[[:blank:]]ninfer-serve$' <<< "$processes"; then
-  fail "ninfer-serve is already running in $container; nothing was stopped"
+# A stopped or absent builder is fine. A live legacy server or another owner of the
+# proxy DNS name is not, even though its separate network namespace can bind the same port.
+legacy=$(docker ps -q --filter "name=^/${legacy_container}$") || fail 'cannot check legacy container'
+if [[ -n $legacy ]]; then
+  processes=$(docker top "$legacy" -eo pid,comm) || fail "cannot inspect processes in $legacy_container"
+  if grep -Eq '[[:blank:]]ninfer-serve[[:blank:]]*$' <<< "$processes"; then
+    fail "ninfer-serve is already running in $legacy_container; nothing was stopped"
+  fi
 fi
-companion=$(docker ps -aq --filter "name=^/${launch_container}$") || fail 'cannot check the production companion name'
+companion=$(docker ps -aq --filter "name=^/${launch_container}$") || fail 'cannot check the production container name'
 [[ -z $companion ]] || fail "$launch_container already exists; nothing was stopped"
-printf -v port_hex '%04X' "$port"
-listeners=$(docker exec "$production_id" awk -v "port=:$port_hex" \
-  '$2 ~ (port "$") && $4 == "0A" {print $2}' /proc/net/tcp /proc/net/tcp6) ||
-  fail "cannot inspect port $port in $container"
-[[ -z $listeners ]] || fail "port $port is in use in $container's network namespace"
-listeners=$(ss -H -ltn "sport = :$port") || fail "cannot inspect host port $port"
-[[ -z $listeners ]] || fail "host port $port is in use"
-printf 'Production idle: port %s and %s\n' "$port" "$container"
+endpoints=$(docker network inspect -f '{{range $id, $endpoint := .Containers}}{{println $id}}{{end}}' "$proxy_network") ||
+  fail "cannot inspect Docker network $proxy_network"
+if [[ -n $endpoints ]]; then
+  mapfile -t endpoint_ids <<< "$endpoints"
+  names=$(docker container inspect -f '{{with index .NetworkSettings.Networks "proxy"}}{{range .DNSNames}}{{println .}}{{end}}{{end}}' \
+    "${endpoint_ids[@]}") || fail "cannot inspect DNS names on $proxy_network"
+  if grep -Fxiq -- "$proxy_alias" <<< "$names"; then
+    message="$proxy_alias already exists on $proxy_network; release the old alias before execute (see --help)"
+    [[ $mode == --dry-run ]] || fail "$message"
+    printf 'Cutover required: %s\n' "$message" >&2
+  fi
+fi
 
-[[ -s $engram_host && -r $engram_host ]] || fail "1214 Engram table missing or unreadable: $engram_host"
+[[ -f $artifact_host && -s $artifact_host && -r $artifact_host ]] || fail "pack missing or unreadable: $artifact_host"
+[[ -f $engram_host && -s $engram_host && -r $engram_host ]] || fail "1214 Engram table missing or unreadable: $engram_host"
 docker image inspect -f 'Launch image: {{.Id}}' "$pinned_image" || fail 'pinned launch image is not local'
 
 if [[ $mode == --dry-run ]]; then
@@ -288,26 +302,42 @@ server_argv=(
   --temperature 1.0 --top-p 1.0 --no-p-less-sampling
   --request-log-jsonl /dev/fd/3
 )
-# Verify the mounted inputs in the launch container itself before touching the GPU. FD 3
-# carries JSONL only, even if the pre-exec checks or the server print to standard output.
+# Hash the files in the server's namespace. The single-file model mounts and open
+# executable descriptor keep atomic host replacements from changing what is served.
 launch_check=$(cat <<'SH'
-exec 3>&1 1>&2
-stamp=$1; digest=$2; format=$3; table=$4; shift 4
-if [ "$(TZ=UTC stat -Lc "$format" -- "$2")" != "$stamp" ]; then
-  echo "Mounted pack is not the verified file instance" >&2; exit 1
-fi
-test -r "$table" && test -s "$table" || { echo "Mounted Engram table is unreadable" >&2; exit 1; }
-test -x "$1" || { echo "Pinned server is not executable" >&2; exit 1; }
-actual=$(sha256sum -- "$1")
-if [ "${actual%% *}" != "$digest" ]; then
-  echo "Mounted server SHA-256 does not match its pin" >&2; exit 1
-fi
-exec nice -n -10 "$@"
+exec >>/incident/console.log 2>&1 3>>/incident/request.jsonl
+fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+pack_sha=$1; table_sha=$2; binary_sha=$3; table=$4; shift 4
+# flock locks the host inodes via descriptors inherited by the actual server, not Docker.
+exec 8</locks/gpu-queue 9</locks/gpu
+flock -n 8 || fail 'GPU queue lock is busy or unavailable'
+flock -n 9 || fail 'GPU coordination lock is busy or unavailable'
+
+format='%d:%i:%s:%y:%z'
+verify() {
+  before=$(stat -Lc "$format" -- "$2") || return 1
+  actual=$(openssl dgst -sha256 -r < "$2") || return 1
+  [ "${actual%% *}" = "$3" ] || fail "Mounted $1 SHA-256 does not match its pin"
+  [ "$(stat -Lc "$format" -- "$2")" = "$before" ] || fail "Mounted $1 changed during hashing"
+}
+exec 7<"$1"
+test -x /proc/self/fd/7 || fail 'Pinned server is not executable'
+printf 'Rehashing mounted pack, Engram and server before startup.\n'
+# The large files are on separate storage; hash them concurrently.
+verify Engram "$table" "$table_sha" &
+table_pid=$!
+verify pack "$2" "$pack_sha" &
+pack_pid=$!
+wait "$table_pid" || fail 'Engram verification failed'
+wait "$pack_pid" || fail 'pack verification failed'
+verify server /proc/self/fd/7 "$binary_sha" || fail 'server verification failed'
+printf 'Mounted file SHA-256 checks passed; starting server.\n'
+exec nice -n -10 /bin/bash -c 'exec -a "$0" /proc/self/fd/7 "$@"' "$@"
 SH
 )
 docker_argv=(
-  docker run --rm --init --pull=never --name "$launch_container"
-  --network "container:$production_id" --entrypoint /bin/sh --workdir /src
+  docker run --detach --rm --init --log-driver none --pull=never --name "$launch_container"
+  --network "$proxy_network" --network-alias "$proxy_alias" --entrypoint /bin/sh --workdir /src
   --device "nvidia.com/gpu=$primary_gpu" --device /dev/kfd
   --device /dev/dri/renderD128 --device /dev/dri/renderD129 --group-add 993
   --cap-add SYS_NICE --ulimit core=0:0 --ulimit memlock=-1:-1 --ulimit nice=30:30
@@ -316,8 +346,12 @@ docker_argv=(
   --mount "type=volume,src=$build_volume,dst=$build,volume-subpath=$build_subpath,volume-nocopy,readonly"
   --mount "type=bind,src=$artifact_host,dst=$artifact,readonly"
   --mount "type=bind,src=$engram_host,dst=$engram,readonly"
+  --mount "type=bind,src=$queue_lock,dst=/locks/gpu-queue,readonly"
+  --mount "type=bind,src=$gpu_lock,dst=/locks/gpu,readonly"
+  --mount "type=bind,src=$incident/console.log,dst=/incident/console.log"
+  --mount "type=bind,src=$incident/request.jsonl,dst=/incident/request.jsonl"
   --mount "type=bind,src=$checkout/$telemetry,dst=/src/$telemetry"
-  "$pinned_image" -ec "$launch_check" sh "$pack_instance" "$server_sha" "$instance_format" "$engram" "${server_argv[@]}"
+  "$pinned_image" -ec "$launch_check" sh "$artifact_sha" "$engram_sha" "$server_sha" "$engram" "${server_argv[@]}"
 )
 
 if [[ $mode == --dry-run ]]; then
@@ -333,17 +367,22 @@ if [[ $mode == --dry-run ]]; then
   exit 0
 fi
 
+# A reboot can clear /tmp; open without truncating or replacing an existing lock inode.
+: >> "$queue_lock"
+: >> "$gpu_lock"
 umask 077
 mkdir -p -- "${incident%/*}" "$checkout/${telemetry%/*}"
 mkdir -- "$incident" "$checkout/$telemetry"
-python3.11 - "$started" "$pack" "$artifact_sha" "$server_sha" "$pinned_image" "$engram" \
-  "$step3_receipt" "$step3_sha" "$gate_decision" "$build_volume" "$build_subpath" "$container" \
-  "$launch_container" "${server_argv[@]}" > "$incident/manifest.json" <<'PY'
+: > "$incident/console.log"
+: > "$incident/request.jsonl"
+python3.11 - "$started" "$pack" "$artifact_sha" "$server_sha" "$pinned_image" "$engram" "$engram_sha" \
+  "$step3_receipt" "$step3_sha" "$gate_decision" "$build_volume" "$build_subpath" "$proxy_network" \
+  "$proxy_alias" "$launch_container" "${server_argv[@]}" > "$incident/manifest.json" <<'PY'
 import json
 import sys
 
-(started, pack, artifact_sha, server_sha, image_id, engram, step3, step3_sha, decision,
- volume, subpath, network_container, container, *argv) = sys.argv[1:]
+(started, pack, artifact_sha, server_sha, image_id, engram, engram_sha, step3, step3_sha,
+ decision, volume, subpath, network, alias, container, *argv) = sys.argv[1:]
 json.dump({
     "start_time_utc": started,
     "pack": pack,
@@ -353,9 +392,11 @@ json.dump({
     "image_id": image_id,
     "build_volume": volume,
     "build_subpath": subpath,
-    "network_container": network_container,
+    "network": network,
+    "network_alias": alias,
     "launch_container": container,
     "engram_path": engram,
+    "engram_sha256": engram_sha,
     "step3_receipt": step3,
     "step3_receipt_sha256": step3_sha,
     "gate_decision": json.loads(decision),
@@ -368,5 +409,5 @@ json.dump({
 }, sys.stdout, indent=2)
 print()
 PY
-printf 'Private incident capture: %s\n' "$incident" >&2
-exec "${docker_argv[@]}" > "$incident/request.jsonl" 2> "$incident/console.log"
+printf 'Private incident capture: %s (startup status in console.log)\n' "$incident" >&2
+exec "${docker_argv[@]}"
