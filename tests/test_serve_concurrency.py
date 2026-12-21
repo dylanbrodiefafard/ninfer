@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from tools.bench import run_serve_concurrency as bench
+from tools.bench import run_serve_corpus as corpus
 from tools.bench.run_serve_corpus import CampaignError
 
 
@@ -50,8 +51,17 @@ def test_modes_and_kv_storage_follow_the_target(tmp_path: Path) -> None:
         nano_args(tmp_path, "--mode", "dflash7")
     with pytest.raises(CampaignError, match="not supported"):
         nano_args(tmp_path, "--kv-dtype", "nvfp4")
-    with pytest.raises(CampaignError, match="no corpus"):
-        nano_args(tmp_path, "--suite", "corpus-makespan")
+
+
+def test_nano_mtp_serves_the_speculative_corpus(tmp_path: Path) -> None:
+    points, args = nano_args(tmp_path, "--suite", "corpus-makespan")
+    point = next(
+        point
+        for point in points
+        if point.speculative_mode == "mtp3" and point.suite == "corpus-makespan"
+    )
+    names = {job.fixture.name for job in bench.build_jobs(point, corpus.load_fixtures(), args)}
+    assert set(corpus.block_fixture_names("dflash")) == names
 
 
 def test_forced_width_is_a_recorded_adaptive_control(tmp_path: Path) -> None:

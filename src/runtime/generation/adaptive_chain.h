@@ -1055,15 +1055,14 @@ private:
             events_ |= kChainEventConfirmation | kChainEventSampleDeferred;
         };
         // A tail outside the band is confirmed by an alarm block of the same arm before its price
-        // moves: K0 slower while used or faster right after another K0 block, and a drafting arm
-        // slower right after itself. A short tail can hold several slow rounds by chance; the
-        // alarm's longer tail replaces the price, and a confirmed drafting slowdown schedules the
-        // K0 reference check (the alarm rules above).
-        if (a == 0 && ((tail > t && role == ChainRole::Use) || (same && tail < t))) {
-            defer(0);
-        } else if (same && a > 0 && tail > t) {
-            defer(a);
-        } else if (role == ChainRole::Use && !same) {
+        // moves: K0 slower while used or faster right after another K0 block, a drafting arm
+        // slower right after itself, and a used arm departing after another arm. A short tail can
+        // hold several slow rounds by chance; the alarm's longer tail replaces the price, and a
+        // confirmed drafting slowdown schedules the K0 reference check (the alarm rules above).
+        const bool k0_alarm =
+            a == 0 && ((tail > t && role == ChainRole::Use) || (same && tail < t));
+        const bool drafting_slowdown = same && a > 0 && tail > t;
+        if (k0_alarm || drafting_slowdown || (role == ChainRole::Use && !same)) {
             defer(a);
         } else {
             update_price(cell, a, tail, clean, c, true);

@@ -414,8 +414,8 @@ def build_points(artifacts: Sequence[tuple[str, Path]], args: argparse.Namespace
                 raise corpus.CampaignError(
                     f"--qualify-draft-tokens {forced} exceeds the {mode_name} ceiling"
                 )
-            # The fixed corpus is defined per 27B mode (run_serve_corpus.block_fixture_names).
-            if "corpus-makespan" in args.suite and backend not in ("none", "dflash"):
+            # The fixed corpus is defined per backend (run_serve_corpus.block_fixture_names).
+            if "corpus-makespan" in args.suite and backend not in ("none", "dflash", "mtp"):
                 raise corpus.CampaignError(f"corpus-makespan has no corpus for --mode {mode_name}")
             for suite in args.suite:
                 for concurrency in args.concurrency:
