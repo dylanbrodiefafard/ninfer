@@ -93,8 +93,8 @@ Original audit scope: static inspection only; no request/response logs, private 
 
 ## 4. Production entry point and post-Monday retirement
 
-`out/tmp-prod/start-deepseek-1214.sh --pack <campaign-id> (--dry-run|--execute) [--accept-gate-status]`
-is the sole 1214 launcher. Keep the schedule external. Run `--dry-run` for the selected pack
+`out/tmp-prod/start-deepseek-1214.sh --pack <campaign-id> (--dry-run|--execute) [--accept-gate-status] [--yes]`
+is the sole 1214 launcher. The owner starts it by hand. Run `--dry-run` for the selected pack
 first; it uses neither GPU locks nor devices, writes no incident files, and creates or changes
 no containers. `--execute` starts a detached named container; neither mode stops another
 instance or falls back to another pack.
@@ -113,8 +113,9 @@ instance or falls back to another pack.
   mtime and ctime matched its sealed Engram stamp before and after hashing. Both campaigns'
   step 3 gate commands use that same table. The launch wrapper hashes all three read-only
   mounts before exec; the two large files hash in parallel, with no host pack/Engram pre-hash.
-  This reads about **224 GB** (94.4 GB pack, 129.5 GB Engram, 71 MB server), or about two
-  minutes at 2 GB/s aggregate, before model loading; allow longer if storage or CPU is busy.
+  This reads about **224 GB** (94.4 GB pack, 129.5 GB Engram, 71 MB server) before model
+  loading; budget roughly 2½ minutes for hashing and allow longer if storage or CPU is busy.
+  Follow the printed console path for each input's byte size and elapsed hash time.
   Single-file mounts pin the pack and table inodes; the wrapper hashes and execs the binary
   through one open descriptor. Do not write to deployed inputs in place from the host or
   another container: read-only binds are not host write protection. Publish replacements as
@@ -123,13 +124,15 @@ instance or falls back to another pack.
   that bridge with the old `ninfer-builder-dual-gpu` endpoint. Gateway's mounted `config.json`
   names `http://ninfer:8002`, and the second gateway's configuration uses the same name for health.
   `ninfer-serve-1214-prod` attaches directly to `proxy` as `ninfer`, with no fixed IP or host
-  port publication. Execution refuses an existing owner of that DNS name, a legacy server in
-  the builder, or an existing 1214 container. Dry run reports an occupied alias as cutover work.
+  port publication. Execution refuses an unrelated owner of that DNS name, a legacy server in
+  the builder, or an existing 1214 container. If the builder owns the alias, dry run previews
+  the disconnect and execution shows the same command and prompts unless `--yes` is given.
 - **GPU ownership.** The cal1 pair launcher and the 1017 launcher both wrapped `docker exec`
-  in the queue and coordination flocks. The 1214 wrapper takes both locks on the same host
-  inodes without waiting, then the server inherits the descriptors, so neither an attached
-  Docker client nor an external waiter determines their lifetime. Do not unlink or replace
-  lock files while production or qualification is active.
+  in the queue and coordination flocks. The host preflight reports a busy lock's PID and
+  command without waiting. The 1214 wrapper takes both locks on the same host inodes without
+  waiting and execs the server in the acquiring process, preserving the lock descriptors and
+  holder PID independently of the Docker client. Do not unlink or replace lock files while
+  production or qualification is active.
 - **Container and logs.** Execution uses the step 3 image (`sha256:deda9bff…` for both packs)
   and mounts the `deepseek-1214-max-c2` subpath of `ninfer-dylan-varwidth-build` read-only.
   The dry run checks the executable through the existing `ninfer-builder-dylan` reader;
@@ -139,9 +142,8 @@ instance or falls back to another pack.
 
 **Operator sequence (manual restart and reboot):**
 
-1. At the first cutover only, disable legacy start jobs and stop any legacy server. If
-   the builder still has its `ninfer` endpoint, run
-   `docker network disconnect proxy ninfer-builder-dual-gpu`. Do not reattach it as `ninfer`.
+1. At the first cutover only, disable any legacy start jobs and stop the legacy server if
+   running. Drain active and queued GPU jobs before starting 1214.
 2. If present, run `docker stop --time 60 ninfer-serve-1214-prod`. Confirm
    `docker ps -a --filter name=^/ninfer-serve-1214-prod$` has no row. The server uses `--rm`
    and has no automatic restart policy. After reboot, wait for Docker, model/build storage,
@@ -160,13 +162,12 @@ checked digest failure for each input, lock contention, lock inheritance through
 release on exit, and FD 3 isolation. No GPU, container lifecycle action, live proxy request
 or private request/response body was used to verify this change.
 
-Delete the following only after Monday, December 21, 2026, once the new entry point is in use
-and no scheduled job still references the old scripts. Remove the deployed and worktree copies
-where both exist. No deletions are part of this change.
+Retire the following after the new entry point is in use and no scheduled job or rollback
+procedure still needs the script. Remove the deployed and worktree copies where both exist.
 
 | Script | Reason to retire |
 |---|---|
-| `out/tmp-prod/start-deepseek-pair-serve.sh` | Generic 1017 defaults and override surface; the self-contained 1214 launcher owns admission, two-helper settings and incident capture. |
+| `out/tmp-prod/start-deepseek-pair-serve.sh` | Generic 1017 defaults and override surface; retained while cal1 rollback depends on it. |
 | `out/sol/serve/start-deepseek-serve.sh` | Legacy single-helper 1017 defaults; not a 1214 production or rollback entry point. |
 | `out/tmp-prod/start-at-0915.sh` | Stale one-shot at 09:15 for the generic deployment. |
 | `out/tmp-prod/start-at-0915-2026-12-15.sh` | December 15 one-shot pinned to the old 1017 build. |
@@ -174,9 +175,10 @@ where both exist. No deletions are part of this change.
 | `out/tmp-prod/start-prod-at-0930.sh` | December 18 one-shot selecting cal2 or cal1; release failure must not select another pack. |
 | `out/tmp-prod/stop-prod-at-1700.sh` | December 18 stop job targets only the cal1 binary and must not be reused. |
 | `out/tmp-prod/start-1214-cal2.sh` | Superseded cal2-only gate and launcher. |
-| `out/tmp-prod/start-clientlog-2026-12-16.sh` | Superseded detached cal1 wrapper; the 1214 container owns private request and console capture. |
+| `out/tmp-prod/start-clientlog-2026-12-16.sh` | Detached cal1 wrapper; retain until cal1 rollback is no longer needed. |
 | `out/tmp-prod/dry-run.sh` | Legacy 1017 smoke script actually starts and stops a server; its name is not a safe preflight. |
 | `out/tmp-prod/dry-run-pair.sh` | Legacy pair smoke script also starts and stops a server and depends on the retired launcher. |
 
-Keep qualification tooling and historical evidence. Any separately approved cal1 rollback is an
-operator procedure, not a launcher default.
+Keep qualification tooling and historical evidence. Follow `start-deepseek-1214.sh --help`
+for manual cal1 rollback. `--rollback-network` only restores the builder's proxy endpoint;
+it does not launch cal1.

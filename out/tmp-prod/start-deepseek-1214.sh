@@ -3,12 +3,14 @@
 set -euo pipefail
 
 usage() {
-  printf 'Usage: %s --pack <campaign-id> (--dry-run|--execute) [--accept-gate-status]\n' "$0"
+  printf 'Usage: %s --pack <campaign-id> (--dry-run|--execute) [--accept-gate-status] [--yes]\n' "$0"
+  printf '       %s --rollback-network (--dry-run|--execute)\n' "$0"
   cat <<'HELP'
 
-One-time cutover: disable the legacy start jobs and stop any legacy server.
-If the old builder still owns the alias, release it (do not reconnect it as ninfer):
-  docker network disconnect proxy ninfer-builder-dual-gpu
+Manual cutover: disable any legacy start jobs, stop any legacy server, and drain
+active and queued GPU jobs. If the old builder still owns the ninfer alias,
+execute shows the exact disconnect command and asks before removing its entire
+proxy endpoint. --yes skips only that confirmation; dry run never disconnects.
 
 Stop/restart, or recover after a reboot (manual; the builder need not be up):
   1. If present: docker stop --time 60 ninfer-serve-1214-prod
@@ -22,9 +24,27 @@ Stop/restart, or recover after a reboot (manual; the builder need not be up):
      docker exec gateway-container python -c 'import urllib.request as u; print(u.urlopen("http://ninfer:8002/health", timeout=5).status)'
      A container ID is not readiness. If startup fails, check the private console.log.
 
+Manual cal1 rollback (from /ssdpool2nvme/local_llm/ninfer-dylan):
+  1. Do not launch 1214 again. Stop it if present:
+     docker stop --time 60 ninfer-serve-1214-prod
+     Require `docker ps -a --filter 'name=^/ninfer-serve-1214-prod$'` to return no row.
+     Keep other GPU jobs out. Ensure ninfer-builder-dual-gpu is running without
+     a legacy server, and ninfer and 172.20.0.19 are free on proxy or already
+     owned by that builder at that address.
+  2. If the builder has no proxy endpoint, restore it:
+     docker network connect --ip 172.20.0.19 --alias ninfer proxy ninfer-builder-dual-gpu
+     Or use --rollback-network --execute (preview with --rollback-network --dry-run).
+     The helper refuses any existing builder proxy attachment. If it is already
+     correct, skip this step; if it differs, disconnect only the builder's proxy
+     endpoint first. Do not displace an unrelated alias or address owner.
+  3. DEEPSEEK_SERVE_INCIDENT_LOG=off bash out/tmp-prod/start-clientlog-2026-12-16.sh
+  4. Require HTTP 200 from the proxy, not host loopback:
+     docker exec gateway-container python -c 'import urllib.request as u; print(u.urlopen("http://ninfer:8002/health", timeout=5).status)'
+
 Execution rehashes the read-only pack, Engram and server before loading the model
-(about 224 GB total for 03u4n/03n, roughly two minutes at 2 GB/s aggregate).
-Dry run does not read the large files in full.
+(about 224 GB total for 03u4n/03n; allow roughly 2½ minutes for hashing alone).
+Follow the printed console.log path for each input's size and elapsed hash time.
+Dry run does not read the large files in full or take GPU locks.
 Do not modify deployed inputs in place or unlink/replace the GPU lock files
 while production or qualification is active.
 HELP
@@ -34,31 +54,46 @@ if [[ $# == 1 && $1 == --help ]]; then
   usage
   exit 0
 fi
-if [[ $# -lt 3 || $# -gt 4 || $1 != --pack || ! $2 =~ ^[a-z0-9][a-z0-9-]*$ ||
-      ( $3 != --dry-run && $3 != --execute ) || ( $# == 4 && $4 != --accept-gate-status ) ]]; then
-  usage >&2
-  exit 2
-fi
+usage_error() { usage >&2; exit 2; }
 
-pack=$2
-mode=$3
 accept=false
-[[ $# != 4 ]] || accept=true
+yes=false
+rollback=false
+case ${1-} in
+  --rollback-network)
+    [[ $# == 2 ]] || usage_error
+    rollback=true
+    mode=$2
+    ;;
+  --pack)
+    [[ $# -ge 3 && $2 =~ ^[a-z0-9][a-z0-9-]*$ ]] || usage_error
+    pack=$2
+    mode=$3
+    shift 3
+    for option; do
+      case $option in
+        --accept-gate-status) [[ $accept == false ]] || usage_error; accept=true ;;
+        --yes) [[ $yes == false ]] || usage_error; yes=true ;;
+        *) usage_error ;;
+      esac
+    done
+    ;;
+  *) usage_error ;;
+esac
+[[ $mode == --dry-run || $mode == --execute ]] || usage_error
+
 checkout=/ssdpool2nvme/local_llm/ninfer-dylan
 legacy_container=ninfer-builder-dual-gpu
 launch_container=ninfer-serve-1214-prod
 proxy_network=proxy
 proxy_alias=ninfer
+legacy_proxy_ip=172.20.0.19
 build_reader=ninfer-builder-dylan
 port=8002
 build_volume=ninfer-dylan-varwidth-build
 build_subpath=deepseek-1214-max-c2
 build="/build/$build_subpath"
 server="$build/apps/ninfer-serve"
-pack_dir="deepseek-1214-packs/$pack/step2"
-artifact="/models/$pack_dir/superset.ninfer"
-artifact_host="$checkout$artifact"
-run="$checkout/out/worktrees/deepseek-1214-max-c2/out/tmp-vw/runs/max-$pack"
 engram=/ai/deepseek-v4.1-flash-1214-ninfer/engram/deepseek-v4.1-flash-1214-engram-iq4nl.bin
 engram_host="/home/battlefront$engram"
 # Full table SHA-256 of the unchanged Engram instance sealed by 03u4n 4b.
@@ -69,6 +104,116 @@ gpu_lock=/ssdpool2nvme/local_llm/.ninfer-coordination/gpu.lock
 primary_gpu=GPU-2c11f547-4542-3c8e-19b2-2ed0ce6fc810
 
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+check_companion() {
+  local companion
+  companion=$(docker ps -aq --filter "name=^/${launch_container}$") || fail 'cannot check the production container name'
+  [[ -z $companion ]] || fail "$launch_container already exists; nothing was stopped"
+}
+
+check_legacy() {
+  local processes
+  legacy=$(docker ps -q --filter "name=^/${legacy_container}$") || fail 'cannot check legacy container'
+  if [[ -n $legacy ]]; then
+    processes=$(docker top "$legacy" -eo pid,comm) || fail "cannot inspect processes in $legacy_container"
+    if grep -Eq '[[:blank:]]ninfer-serve[[:blank:]]*$' <<< "$processes"; then
+      fail "ninfer-serve is already running in $legacy_container; nothing was stopped"
+    fi
+  fi
+}
+
+inspect_proxy() {
+  local endpoints rows line owner ip name
+  local -a endpoint_ids endpoint
+  builder_alias=false
+  endpoints=$(docker network inspect -f '{{range $id, $endpoint := .Containers}}{{println $id}}{{end}}' "$proxy_network") ||
+    fail "cannot inspect Docker network $proxy_network"
+  [[ -n $endpoints ]] || return 0
+  mapfile -t endpoint_ids <<< "$endpoints"
+  rows=$(docker container inspect -f '{{.Name}} {{with index .NetworkSettings.Networks "proxy"}}{{.IPAddress}}{{range .DNSNames}} {{.}}{{end}}{{end}}' \
+    "${endpoint_ids[@]}") || fail "cannot inspect endpoints on $proxy_network"
+  while read -r line; do
+    read -r -a endpoint <<< "$line"
+    owner=${endpoint[0]}
+    ip=${endpoint[1]-}
+    if [[ $owner == "/$legacy_container" ]]; then
+      [[ $rollback == false ]] || fail "$legacy_container is already attached to $proxy_network"
+    elif [[ $rollback == true && $ip == "$legacy_proxy_ip" ]]; then
+      fail "$owner already uses $legacy_proxy_ip on $proxy_network"
+    fi
+    for name in "${endpoint[@]:2}"; do
+      [[ ${name,,} == "$proxy_alias" ]] || continue
+      [[ $owner == "/$legacy_container" ]] || fail "$owner already owns $proxy_alias on $proxy_network"
+      builder_alias=true
+    done
+  done <<< "$rows"
+}
+
+print_command() {
+  printf '%q' "$1"
+  shift
+  printf ' %q' "$@"
+  printf '\n'
+}
+
+if [[ $rollback == true ]]; then
+  check_companion
+  inspect_proxy
+  check_legacy
+  [[ -n $legacy ]] || fail "$legacy_container must already be running"
+  connect=(docker network connect --ip "$legacy_proxy_ip" --alias "$proxy_alias" "$proxy_network" "$legacy_container")
+  print_command "${connect[@]}"
+  [[ $mode == --execute ]] || exit 0
+  exec "${connect[@]}"
+fi
+
+check_gpu_locks() {
+  python3.11 - "$queue_lock" "$gpu_lock" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+
+paths = {}
+for arg in sys.argv[1:]:
+    path = Path(arg)
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        continue  # /tmp can be empty after a reboot.
+    paths[(os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)] = path
+
+# Match host inodes even if the holder opened a bind mount or another path.
+# A blocked flock has an extra '->' field and is not a holder.
+busy = False
+with open("/proc/locks", encoding="ascii") as locks:
+    for line in locks:
+        fields = line.split()
+        if fields[1] != "FLOCK":
+            continue
+        pid = fields[4]
+        major, minor, inode = fields[5].split(":")
+        path = paths.get((int(major, 16), int(minor, 16), int(inode)))
+        if path is None:
+            continue
+        try:
+            command = Path(f"/proc/{pid}/comm").read_text(errors="replace").strip()
+        except OSError:
+            command = "unavailable"
+        print(f"ERROR: {path} held by PID {pid} ({command})", file=sys.stderr)
+        busy = True
+sys.exit(busy)
+PY
+}
+
+if [[ $mode == --execute ]]; then
+  check_gpu_locks || fail 'GPU lock preflight failed; nothing was launched'
+fi
+
+pack_dir="deepseek-1214-packs/$pack/step2"
+artifact="/models/$pack_dir/superset.ninfer"
+artifact_host="$checkout$artifact"
+run="$checkout/out/worktrees/deepseek-1214-max-c2/out/tmp-vw/runs/max-$pack"
 
 bindings=$(python3.11 - "$run" "$artifact_host" "$build" "$accept" <<'PY'
 import fcntl
@@ -248,26 +393,13 @@ gates_non_passing=${pins[5]}
 gate_decision=${pins[6]}
 # A stopped or absent builder is fine. A live legacy server or another owner of the
 # proxy DNS name is not, even though its separate network namespace can bind the same port.
-legacy=$(docker ps -q --filter "name=^/${legacy_container}$") || fail 'cannot check legacy container'
-if [[ -n $legacy ]]; then
-  processes=$(docker top "$legacy" -eo pid,comm) || fail "cannot inspect processes in $legacy_container"
-  if grep -Eq '[[:blank:]]ninfer-serve[[:blank:]]*$' <<< "$processes"; then
-    fail "ninfer-serve is already running in $legacy_container; nothing was stopped"
-  fi
-fi
-companion=$(docker ps -aq --filter "name=^/${launch_container}$") || fail 'cannot check the production container name'
-[[ -z $companion ]] || fail "$launch_container already exists; nothing was stopped"
-endpoints=$(docker network inspect -f '{{range $id, $endpoint := .Containers}}{{println $id}}{{end}}' "$proxy_network") ||
-  fail "cannot inspect Docker network $proxy_network"
-if [[ -n $endpoints ]]; then
-  mapfile -t endpoint_ids <<< "$endpoints"
-  names=$(docker container inspect -f '{{with index .NetworkSettings.Networks "proxy"}}{{range .DNSNames}}{{println .}}{{end}}{{end}}' \
-    "${endpoint_ids[@]}") || fail "cannot inspect DNS names on $proxy_network"
-  if grep -Fxiq -- "$proxy_alias" <<< "$names"; then
-    message="$proxy_alias already exists on $proxy_network; release the old alias before execute (see --help)"
-    [[ $mode == --dry-run ]] || fail "$message"
-    printf 'Cutover required: %s\n' "$message" >&2
-  fi
+check_legacy
+check_companion
+inspect_proxy
+disconnect=(docker network disconnect "$proxy_network" "$legacy_container")
+if [[ $builder_alias == true && $mode == --dry-run ]]; then
+  printf 'Cutover command: ' >&2
+  print_command "${disconnect[@]}" >&2
 fi
 
 [[ -f $artifact_host && -s $artifact_host && -r $artifact_host ]] || fail "pack missing or unreadable: $artifact_host"
@@ -304,21 +436,24 @@ server_argv=(
 )
 # Hash the files in the server's namespace. The single-file model mounts and open
 # executable descriptor keep atomic host replacements from changing what is served.
-launch_check=$(cat <<'SH'
+launch_entry=$(cat <<'SH'
 exec >>/incident/console.log 2>&1 3>>/incident/request.jsonl
+# Keep the acquiring PID through server exec so host lock diagnostics name the live holder.
+exec flock -n -F --verbose /locks/gpu-queue flock -n -F --verbose /locks/gpu /bin/sh -ec "$@"
+SH
+)
+launch_check=$(cat <<'SH'
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 pack_sha=$1; table_sha=$2; binary_sha=$3; table=$4; shift 4
-# flock locks the host inodes via descriptors inherited by the actual server, not Docker.
-exec 8</locks/gpu-queue 9</locks/gpu
-flock -n 8 || fail 'GPU queue lock is busy or unavailable'
-flock -n 9 || fail 'GPU coordination lock is busy or unavailable'
-
-format='%d:%i:%s:%y:%z'
+format='%s:%d:%i:%y:%z'
 verify() {
   before=$(stat -Lc "$format" -- "$2") || return 1
+  started=$(date +%s) || return 1
   actual=$(openssl dgst -sha256 -r < "$2") || return 1
   [ "${actual%% *}" = "$3" ] || fail "Mounted $1 SHA-256 does not match its pin"
   [ "$(stat -Lc "$format" -- "$2")" = "$before" ] || fail "Mounted $1 changed during hashing"
+  finished=$(date +%s) || return 1
+  printf 'Mounted %s SHA-256 PASS: %s bytes in %s s\n' "$1" "${before%%:*}" "$((finished - started))"
 }
 exec 7<"$1"
 test -x /proc/self/fd/7 || fail 'Pinned server is not executable'
@@ -328,9 +463,9 @@ verify Engram "$table" "$table_sha" &
 table_pid=$!
 verify pack "$2" "$pack_sha" &
 pack_pid=$!
+verify server /proc/self/fd/7 "$binary_sha" || fail 'server verification failed'
 wait "$table_pid" || fail 'Engram verification failed'
 wait "$pack_pid" || fail 'pack verification failed'
-verify server /proc/self/fd/7 "$binary_sha" || fail 'server verification failed'
 printf 'Mounted file SHA-256 checks passed; starting server.\n'
 exec nice -n -10 /bin/bash -c 'exec -a "$0" /proc/self/fd/7 "$@"' "$@"
 SH
@@ -351,7 +486,7 @@ docker_argv=(
   --mount "type=bind,src=$incident/console.log,dst=/incident/console.log"
   --mount "type=bind,src=$incident/request.jsonl,dst=/incident/request.jsonl"
   --mount "type=bind,src=$checkout/$telemetry,dst=/src/$telemetry"
-  "$pinned_image" -ec "$launch_check" sh "$artifact_sha" "$engram_sha" "$server_sha" "$engram" "${server_argv[@]}"
+  "$pinned_image" -ec "$launch_entry" sh "$launch_check" sh "$artifact_sha" "$engram_sha" "$server_sha" "$engram" "${server_argv[@]}"
 )
 
 if [[ $mode == --dry-run ]]; then
@@ -366,6 +501,19 @@ if [[ $mode == --dry-run ]]; then
   printf 'Dry run PASS; nothing launched.\n'
   exit 0
 fi
+
+if [[ $builder_alias == true ]]; then
+  printf 'Cutover command: ' >&2
+  print_command "${disconnect[@]}" >&2
+  if [[ $yes == false ]]; then
+    [[ -t 0 ]] || fail 'interactive confirmation required for proxy cutover (or use --yes)'
+    printf 'Disconnect the builder proxy endpoint and launch 1214? [y/N] ' >&2
+    read -r answer && [[ ${answer,,} == y || ${answer,,} == yes ]] || fail 'cutover cancelled'
+  fi
+fi
+# Check again after preflight and any prompt. The wrapper still acquires the locks
+# itself so they survive client exit and a competitor cannot race into GPU use.
+check_gpu_locks || fail 'GPU lock preflight failed; nothing was launched'
 
 # A reboot can clear /tmp; open without truncating or replacing an existing lock inode.
 : >> "$queue_lock"
@@ -409,5 +557,8 @@ json.dump({
 }, sys.stdout, indent=2)
 print()
 PY
-printf 'Private incident capture: %s (startup status in console.log)\n' "$incident" >&2
+if [[ $builder_alias == true ]]; then
+  "${disconnect[@]}" || fail 'could not disconnect the builder proxy endpoint; nothing was launched'
+fi
+printf 'Startup and hash progress: %s/console.log\n' "$incident" >&2
 exec "${docker_argv[@]}"
