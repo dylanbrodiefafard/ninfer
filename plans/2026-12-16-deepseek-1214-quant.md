@@ -535,7 +535,7 @@ BOS diagnosis result (DIAG-C2-BOS14, 2026-12-19 17:00): the 4a BOS failure comes
 
 ### Decisions (user, 2026-12-21)
 
-- **Monday production.** The owner starts B-with-margin (03u4n) for 09:20 on 2026-12-21. From
+- **Monday production.** At the owner's request, the agent starts B-with-margin (03u4n) for 09:20 on 2026-12-21 (scheduled 09:08). From
   the main checkout, run `bash out/tmp-prod/start-deepseek-1214.sh --pack max-1214-protected-03u4n --execute`.
   Drain GPU jobs before startup. No gate override is needed. Check proxy health and a smoke
   request; roll back to cal1 if startup or the smoke fails.
