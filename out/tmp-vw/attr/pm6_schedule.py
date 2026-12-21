@@ -11,10 +11,16 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 from pm6_handoff import (
+    FIT_END,
     GPU,
+    HANDOFF,
+    KILL,
+    LEASE_END,
+    LOCKS,
+    START,
+    TERM,
     Custody,
     StopRun,
     containers_absent,
@@ -39,10 +45,6 @@ from pm6_plan import (
 )
 
 HERE = Path(__file__).resolve().parent
-LOCKS = (
-    Path("/tmp/ninfer-gpu-queue.lock"),
-    Path("/ssdpool2nvme/local_llm/.ninfer-coordination/gpu.lock"),
-)
 ENV = (
     "CUDA_VISIBLE_DEVICES",
     "CUDA_CACHE_PATH",
@@ -60,13 +62,6 @@ ENV = (
 )
 
 
-def at(hour, minute, second=0):
-    return datetime(
-        2026, 12, 21, hour, minute, second, tzinfo=ZoneInfo("America/Chicago")
-    ).timestamp()
-
-
-START, FIT_END, TERM, KILL, HANDOFF = at(5, 15), at(5, 20), at(9, 15), at(9, 17), at(9, 18)
 # Relative costs: the long encoder carries the full pair, index sources scan that prefix,
 # and the first decoder layer compresses it once. Later decoder layers see only replay rows.
 LAYER_COSTS = (3, 5, 7, 3, 3, 3, 3, 3, 7, 3, 3, 3, 3, 3, 8, 3, 3, 3, 3, 5, 4, *((0.5,) * 19))
@@ -233,13 +228,33 @@ class ProcessGroups:
         # Persist the exact unit ID before systemd can start anything. It covers descendants
         # even when they change process group or the systemd-run client has already exited.
         self.clients[unit] = None
-        self.custody.units[unit] = None
+        self.custody.units[unit] = {"launcher": None, "pgids": []}
         self.custody.record()
 
     def started(self, unit, client):
         self.clients[unit] = client
-        self.custody.units[unit] = pid_identity(client.pid)
+        self.custody.units[unit]["launcher"] = pid_identity(client.pid)
         self.custody.record()
+
+    def poll(self, unit, client):
+        entry = self.custody.units[unit]
+        if not entry["pgids"]:
+            try:
+                pids = (self.worker_slice / unit / "cgroup.procs").read_text().split()
+            except FileNotFoundError:
+                pids = []
+            for pid in pids:
+                try:
+                    identity = pid_identity(int(pid))
+                except FileNotFoundError:
+                    continue
+                # Record the service's own group, never an inherited manager group. The
+                # prepublished unit ID also covers children that later detach into new groups.
+                if identity["pid"] == identity["pgid"]:
+                    entry["pgids"].append(identity["pgid"])
+            if entry["pgids"]:
+                self.custody.record()
+        return client.poll()
 
     def finish(self, unit, deadline, log):
         finish(unit, self.worker_slice / unit, self.clients[unit], deadline, log)
@@ -301,11 +316,13 @@ def step(groups, name, args, log, *, estimate, term, kill, clean_by, cpu_idle=Fa
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
     try:
         groups.register(unit)
-        client = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+        client = subprocess.Popen(
+            command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True
+        )
         groups.started(unit, client)
         signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         return wait_worker(
-            client.poll,
+            lambda: groups.poll(unit, client),
             lambda sig: unit_signal(unit, sig, kill if sig == "TERM" else clean_by, log),
             term,
             kill,
@@ -434,12 +451,11 @@ def check_resume_idle(groups):
 def execute():
     if not START <= time.time() < TERM:
         raise StopRun("outside the Dec 21 05:15-09:15 CST PM6 window")
-    # A stuck driver exits on time. The independent keeper retains both locks and writes
-    # the failure marker without depending on this process unwinding.
+    # A stuck driver exits by 09:18; the independent keeper has its own 09:19 cutoff.
     signal.signal(signal.SIGALRM, signal.SIG_DFL)
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
     signal.setitimer(signal.ITIMER_REAL, max(0.000001, HANDOFF - time.time()))
-    with Custody(LOCKS, TERM, HANDOFF) as custody:
+    with Custody(LOCKS, TERM, LEASE_END) as custody:
         groups = ProcessGroups(custody)
         try:
             weights = weights_binding()

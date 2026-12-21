@@ -9,26 +9,49 @@ identified systemd user units (cgroup v2). The unit watchdog and driver use abso
 clock deadlines; the manager also enforces a runtime limit. PM6 uses the 5090 at nice −5,
 without R9700 helpers.
 
-**Production interlock:** The keeper releases both locks only on a verified handoff: every
-worker, preflight and report has joined (wait on each launcher's PID, with manager job state
-and kernel cgroup emptiness confirming the whole group, including detached descendants);
-Docker finds no container under `io.ninfer.workload=pm6` or any observed full PM6 container
-ID, including stopped containers; and host `nvidia-smi` and the host KFD compute PID
-inventory (also used by ROCm SMI) are clean for five seconds of polling. The checks require
-no compute clients on the 5090 or anywhere in KFD, which includes both R9700s. Errors and
-busy samples restart the idle interval. A native PM6 run creates no containers.
+**Keeper and production interlock (all times CST):** At the 05:15 launch, the keeper
+atomically publishes `/tmp/claude-1000/s/926272966620/scratchpad/pm6-identities.json` before
+opening either lock. If publication fails, PM6 cannot take custody. The file contains the
+keeper, driver and live submitters' PIDs, process-group IDs and start ticks, exact worker
+unit/cgroup IDs registered before submission, worker PGIDs as observed, the reserved Docker
+label and full container IDs as observed. PM6 is native and launches no container. Updates
+are atomic; the file remains after exit. A new launch may replace only a verified record
+whose keeper and driver have gone. After an unverified exit, archive the record only once
+the named scopes, both locks and all GPU clients have been independently checked clear.
 
-At the 09:16 production check, a busy lock means **do not start**. The live inventory
-`pm6-ACTIVE` in the launcher scratchpad records exact systemd unit names, the worker slice
-for finding their member PIDs, full container IDs, and PID/start-time pairs for the driver,
-keeper and outstanding launcher clients. Target only those owned workload units, live PIDs
-with matching identities, or full owned container IDs. If handoff cannot be proved by
-09:18, the driver exits nonzero and the keeper writes `pm6-HOLDING-LOCKS` alongside the
-live inventory and holds both locks even after the driver exits. Do not kill the keeper to
-make production start. After independently verifying the same teardown and five-second
-GPU checks, an operator can kill the exact keeper PID (verify its recorded start time),
-then acquire both locks in order before clearing the two scratchpad records or starting
-production. Never unlink either lock file.
+The keeper releases early only after the PM6 driver confirms every worker, preflight and
+report has joined (launcher exit, manager job state and kernel cgroup emptiness, including
+detached descendants) and verifies five seconds without Docker, NVIDIA or KFD clients.
+The driver stops by 09:18. The keeper exits and releases both locks **by 09:19** regardless
+of the driver, GPU probes or scratchpad writes. If not verified, it logs a critical warning
+(`journalctl --user -t ninfer-pm6-keeper`); no failure marker is needed. Lock availability
+alone is not clearance.
+
+At 09:16 the production job runs the following **as the PM6 launch account** (the scratchpad
+is private). Replace `PRODUCTION_COMMAND [ARG ...]` with the actual job; it must keep the
+inherited lock descriptors open for its workload and must not reacquire the same locks.
+
+```bash
+/tmp/claude-1000/s/926272966620/scratchpad/pm6-handoff.sh -- PRODUCTION_COMMAND [ARG ...]
+```
+
+1. Read and validate `pm6-identities.json` and run `fuser` on **each** lock file. Openers
+   are diagnostic, not a kill list. Missing or invalid identity data is not clearance.
+2. Give PM6 until 09:18 for its own teardown. If necessary, kill the recorded driver by
+   PID and matching start ticks, wait for it, then reread the file. Kill any matching
+   recorded submitters and the processes in only the exact registered worker units; confirm
+   that the manager and kernel agree the units are empty. Remove only still-present,
+   recorded full container IDs, including stopped ones. A label alone is not authority
+   to kill a container. Never kill the keeper or unrelated `fuser` PIDs or unlink the locks.
+3. Wait for and acquire both existing flocks in queue-then-GPU order before 09:20. At 09:20,
+   with both held, require five consecutive seconds of confirmed empty units, no recorded or
+   PM6-labelled Docker containers, no `nvidia-smi` compute PIDs on the 5090 and no host KFD
+   compute PIDs (covering both R9700s). Errors and busy samples restart the interval. If
+   checks do not pass by 09:20:15 or either lock cannot be acquired, exit nonzero without
+   starting production. Otherwise exec the command with both locks still held.
+
+`pm6-handoff.sh --dry-run` reads the identity file, runs both `fuser` checks and prints the
+scoped plan. It does not signal processes, remove containers, query GPUs or start a job.
 
 ## Panel, fit and run order
 
