@@ -11,6 +11,9 @@ from pathlib import Path
 LEGACY_REVISION = "5bda55aba93f0ae1134a6a2dfb6a8e5cb7c51301"
 LEGACY_SHA = "50f515b7624b66af6febc906827fb9f0c7bc7e9801ccd29096261ad7469df097"
 FIRST_RELEASE = (LEGACY_REVISION, "839e7ab0fe68cc067ed3d8bfe969026759245396")
+LEGACY_INCIDENT = Path(
+    "max-1214-protected-03u4n/2026-12-21T145527.358993574Z-9ed34711781c/manifest.json"
+)
 
 
 def git(checkout, *args):
@@ -26,17 +29,22 @@ def last_revision(incidents):
             if not start.is_dir():
                 continue
             try:
-                manifests.append(json.loads((start / "manifest.json").read_text()))
+                path = start / "manifest.json"
+                record = json.loads(path.read_text())
             except FileNotFoundError:
                 continue
+            if record.get("ready_time_utc"):
+                manifests.append((record["start_time_utc"], record["source_revision"], False))
+            elif (
+                path.relative_to(incidents) == LEGACY_INCIDENT
+                and record["server_sha256"] == LEGACY_SHA
+            ):
+                # This specific pre-lineage deployment was observed listening and serving.
+                manifests.append((record["start_time_utc"], LEGACY_REVISION, True))
     if not manifests:
-        return None
-    last = max(manifests, key=lambda item: item["start_time_utc"])
-    if "source_revision" in last:
-        return last["source_revision"]
-    if last["server_sha256"] == LEGACY_SHA:
-        return None  # The legacy manifest predates revision recording.
-    raise ValueError("last production manifest has no known source revision")
+        return None, True
+    _, revision, bootstrap = max(manifests)
+    return revision, bootstrap
 
 
 def verify(checkout, incidents, revision, allow_rollback):
@@ -47,8 +55,8 @@ def verify(checkout, incidents, revision, allow_rollback):
 
     candidate = commit(revision)
     main = git(checkout, "rev-parse", "--verify", "refs/heads/deepseek-main^{commit}")
-    previous = last_revision(incidents)
-    required = tuple(map(commit, FIRST_RELEASE if previous is None else (previous,)))
+    previous, bootstrap = last_revision(incidents)
+    required = tuple(map(commit, FIRST_RELEASE if bootstrap else (previous,)))
     status = subprocess.run(
         ["git", "-C", checkout, "merge-base", "--is-ancestor", candidate, main], check=False
     ).returncode

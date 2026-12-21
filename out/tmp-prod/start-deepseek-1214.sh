@@ -24,9 +24,8 @@ Stop/restart, or recover after a reboot (manual):
      out/tmp-prod/start-deepseek-1214.sh --pack "$PACK" --dry-run
      out/tmp-prod/start-deepseek-1214.sh --pack "$PACK" --execute
      Add --accept-gate-status only after reviewing the displayed gate statuses.
-  3. Once initialized, check readiness on the proxy network:
-     docker exec gateway-container python -c 'import urllib.request as u; print(u.urlopen("http://ninfer:8002/health", timeout=5).status)'
-     A container ID is not readiness. If startup fails, check the private console.log.
+  3. Execute waits for HTTP readiness inside the exact new container before recording
+     a deployment. If startup fails, inspect attempt.json and the private console.log.
 
 Manual cal1 rollback (from /ssdpool2nvme/local_llm/ninfer-dylan):
   1. Do not launch 1214 again. Stop it if present:
@@ -542,7 +541,7 @@ docker_argv=(
 
 if [[ $mode == --dry-run ]]; then
   printf 'Docker argv: '; printf '%q ' "${docker_argv[@]}"; printf '\n'
-  printf 'Incident files: %s/{request.jsonl,console.log,manifest.json}\n' "$incident"
+  printf 'Incident files: %s/{request.jsonl,console.log,attempt.json,manifest.json}\n' "$incident"
   printf 'Manifest gate decision: %s\n' "$gate_decision"
 fi
 if [[ $gates_non_passing == true && $accept != true ]]; then
@@ -578,7 +577,7 @@ mkdir -- "$incident" "$checkout/$telemetry"
 python3.11 - "$started" "$pack" "$artifact_sha" "$server_sha" "$pinned_image" "$engram" "$engram_sha" \
   "$step3_receipt" "$step3_sha" "$gate_decision" "$build_volume" "$build_subpath" "$proxy_network" \
   "$proxy_alias" "$launch_container" "$source_revision" "${allow_rollback[0]:-}" "${server_argv[@]}" \
-  > "$incident/manifest.tmp" <<'PY'
+  > "$incident/attempt.tmp" <<'PY'
 import json
 import sys
 
@@ -612,9 +611,39 @@ json.dump({
 }, sys.stdout, indent=2)
 print()
 PY
-mv -T -- "$incident/manifest.tmp" "$incident/manifest.json"
+mv -T -- "$incident/attempt.tmp" "$incident/attempt.json"
 if [[ $builder_alias == true ]]; then
   "${disconnect[@]}" || fail 'could not disconnect the builder proxy endpoint; nothing was launched'
 fi
 printf 'Startup and hash progress: %s/console.log\n' "$incident" >&2
-exec "${docker_argv[@]}"
+container_id=$("${docker_argv[@]}") || fail "could not launch; attempt recorded in $incident"
+[[ $container_id =~ ^[0-9a-f]{64}$ ]] || fail 'unexpected container ID; no deployment recorded'
+printf 'Waiting for readiness of %s\n' "$container_id" >&2
+ready_deadline=$((SECONDS + 900))
+while ((SECONDS < ready_deadline)); do
+  [[ $(docker inspect -f '{{.State.Running}}' "$container_id") == true ]] ||
+    fail "server exited before readiness; attempt recorded in $incident"
+  if docker exec "$container_id" python3 -c '
+import http.client
+import sys
+
+try:
+    connection = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=2)
+    connection.request("GET", "/health")
+    ready = connection.getresponse().status == 200
+    connection.close()
+except (OSError, http.client.HTTPException):
+    ready = False
+sys.exit(not ready)
+' "$port"; then
+    ready_time=$(date -u '+%Y-%m-%dT%H:%M:%S.%NZ')
+    jq --arg time "$ready_time" --arg cid "$container_id" \
+      '. + {ready_time_utc: $time, container_id: $cid}' \
+      "$incident/attempt.json" > "$incident/manifest.tmp"
+    mv -T -- "$incident/manifest.tmp" "$incident/manifest.json"
+    printf 'Ready deployment: %s/manifest.json\n' "$incident"
+    exit 0
+  fi
+  sleep 2
+done
+fail "readiness timed out; attempt recorded in $incident"

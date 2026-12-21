@@ -4,10 +4,12 @@
 from a committed revision on that line. `/build/deepseek-main/source-revision` names the exact
 source snapshot used for that build and its server SHA-256, on one line separated by a space;
 publish it atomically only after a successful build. The gate binds that revision and server
-SHA-256 to its results. The production launcher records the revision in the new incident manifest. It checks
-both main ancestry and retention of the last recorded production revision. For the first
-migration, the required revisions are max-c2 `5bda55aba` and cal1 prod `839e7ab0f`. The explicit
-`--allow-rollback` exception lists omitted production commits and does not waive other pins.
+SHA-256 to its results. The production launcher writes `attempt.json` before starting, and
+publishes `manifest.json` only after `/health` returns 200 inside that exact new container.
+Failed and unconfirmed attempts do not change lineage. The observed serving max-c2 launch
+`5bda55aba` is admitted as the one historical readiness record. For the first migration,
+both it and cal1 prod `839e7ab0f` are required; after that, check the last confirmed deployment.
+The explicit `--allow-rollback` exception lists omitted commits and does not waive other pins.
 
 ## Merge conflicts
 
@@ -68,20 +70,27 @@ out/tmp-prod/start-deepseek-1214.sh --pack max-1214-protected-03u4n --dry-run
 The gate neither stops nor contacts production. It checks that production and the legacy server
 are down, waits for both GPU locks without a scheduled start time, and re-acquires the same lock
 inodes inside a network-isolated container. The worker and GPU children inherit the descriptors.
-The 70-minute execution deadline starts after acquiring both locks (lock wait excluded); a cutoff
-leaves completed Engine and arm/cell receipts under `out/tmp-prod/deepseek-main-gate/`. Run the
-same command to resume. The two Engine cases cover replay and the profile-specific retained/SSD
-transitions on the actual 03u4n pack and ordered helpers. The A/B uses its recorded production
-arguments otherwise, fresh waves with matched seeds, tool-bearing code-agent turns and prose at
-C1/C2/C4/C6/C12, plain sampling, and alternating AB/BA pairs. Consecutive visits to one arm
-reuse that arm's server startup. The separate main smoke checks
-`thinking.type=disabled` yields content without reasoning.
+The 72-minute execution deadline starts after acquiring both locks (lock wait excluded); a cutoff
+leaves completed Engine, C16 qualification, and arm/cell receipts under
+`out/tmp-prod/deepseek-main-gate/`. Run the same command to resume. The Engine cases cover replay
+and profile-specific retained/SSD transitions on 03u4n and the ordered helpers. Next, three main
+starts at 16 lanes and the production KV budget (2,970,000 requested tokens) qualify fixed K0,
+fixed K5, and repeated adaptive decode. They must start, match owner/mirror placement, witness
+real full-width captures followed by sustained replay, and avoid warm recapture or allocation
+failure. The server logs graph allocation failures even if eviction allows a retry.
 
-`complete.json` reports pooled compact-width decode throughput (published tokens divided by
-settled round time), mean round time and tokens/round, arm counts, acceptance, and client p95
-inter-token gap from streamed token logprob arrivals (tokens in one publication have zero
-within-publication interval). Logprobs are enabled equally on both arms to count token emissions;
-ITG excludes prefill and includes transport/publication delays. Late, lower-concurrency tail
-rounds are not included in compact-width throughput; they are still in the stream-gap measure.
-The report includes the startup placement digests from both servers to identify placement drift.
-The receipt records completion of the campaign, not a performance verdict or deploy approval.
+The A/B copies the production flags, uses matched seeds, code-agent turns with tools and prose,
+and alternates AB/BA at C1/C2/C4/C6/C12/C16. Adjacent visits to one arm reuse its startup. Each
+pair must match the startup digest over ordered durable owners and both mirror banks; C16 must
+also match the graph qualification. The separate main smoke checks `thinking.type=disabled`.
+
+`complete.json` uses client-side wall-clock decode tok/s as the primary metric: exactly 160
+emitted tokens per lane, from arrival of token 32 to token 192. The cohort clock starts at the
+first lane's token 32 and ends at the last lane's token 192. Short streams cannot contribute
+partial work. Client p95 inter-token gap uses the same ranks; tokens in one SSE publication
+share the arrival time. Logprobs are enabled equally to count emitted tokens; speculation logs
+are not used to compute client speed. The secondary metric uses only full-width rounds entirely
+inside those logical progress bounds in committed-token telemetry, with forward-only timing:
+max-c2's `replay_ms` is already forward-only, while main subtracts `settlement_ms`. Report mean
+forward round time, committed tokens/round, arm counts and acceptance separately. The receipt
+records completion of the campaign, not a performance verdict or deploy approval.

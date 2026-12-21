@@ -16,10 +16,10 @@ import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from itertools import groupby
+from itertools import groupby, pairwise
 from pathlib import Path
 
-from deepseek_main_lineage import LEGACY_SHA
+from deepseek_main_lineage import LEGACY_INCIDENT, LEGACY_SHA
 from deepseek_main_lineage import verify as verify_lineage
 from engram_ab_worker import atomic_json, connection, get
 
@@ -27,7 +27,7 @@ CHECKOUT = Path("/ssdpool2nvme/local_llm/ninfer-dylan")
 ROOT = CHECKOUT / "out/tmp-prod/deepseek-main-gate"
 INCIDENTS = Path("/home/battlefront/ai/deepseek-1214-calib/private/prod-incidents")
 PACK = "max-1214-protected-03u4n"
-MANIFEST = INCIDENTS / PACK / "2026-12-21T145527.358993574Z-9ed34711781c/manifest.json"
+MANIFEST = INCIDENTS / LEGACY_INCIDENT
 BUILDER = "ninfer-builder-dylan"
 VOLUME = "ninfer-dylan-varwidth-build"
 BASE, MAIN = map(Path, ("/build/deepseek-1214-max-c2", "/build/deepseek-main"))
@@ -39,10 +39,13 @@ GPU = "GPU-2c11f547-4542-3c8e-19b2-2ed0ce6fc810"
 HELPERS = ("0000:03:00.0", "0000:16:00.0")
 LOCKS = (Path("/tmp/ninfer-gpu-queue.lock"), CHECKOUT.parent / ".ninfer-coordination/gpu.lock")
 FDS = (8, 9)
-CAP_SECONDS = 70 * 60
+CAP_SECONDS = 72 * 60
 ENGINE_SECONDS = 36 * 60
 MIN_AVAILABLE_KIB = 30 * 1024 * 1024
-WIDTHS = (1, 2, 4, 6, 12)
+WIDTHS = (1, 2, 4, 6, 12, 16)
+WINDOW_FIRST = 32
+WINDOW_LAST = 192
+C16_CAPACITY = "2970000"
 PANELS = ("code", "prose")
 ARMS = ("production", "main")
 CELLS = [
@@ -50,6 +53,7 @@ CELLS = [
     for index, c in enumerate(WIDTHS)
     for slot, panel in enumerate(PANELS[:: 1 if index % 2 == 0 else -1])
 ]
+C16_MODES = ("k0", "k5", "adaptive")
 ENGINE_CASES = {
     "profile-tiers": ["--expert-profiles", "--prefill-mode", "replay"],
     "engine-replay": ["--prefill-mode", "replay"],
@@ -72,7 +76,7 @@ ENTRY = """
 exec 8</locks/queue 9</locks/gpu
 flock -n -E 75 8
 flock -n -E 75 9
-exec timeout --foreground --kill-after=20s 70m python3 -B /gate/deepseek_main_gate.py --worker
+exec timeout --foreground --kill-after=20s "$1" python3 -B /gate/deepseek_main_gate.py --worker
 """
 
 
@@ -116,6 +120,13 @@ def plan():
     argv = checks["server_argv"]
     if argv[:2] != [str(BASE / SERVER), checks["artifact_path"]]:
         raise RuntimeError("unexpected production command")
+    for flag, value in {
+        "--kv-capacity": C16_CAPACITY,
+        "--max-concurrency": "16",
+        "--max-context": "262144",
+    }.items():
+        if argv[argv.index(flag) + 1] != value:
+            raise RuntimeError(f"unexpected production {flag}; C16 requires the production budget")
     revision, release_sha = run(
         "docker", "exec", BUILDER, "cat", str(MAIN / "source-revision")
     ).split()
@@ -197,6 +208,8 @@ def launch_argv(config):
         config["image"],
         "-ec",
         ENTRY,
+        "sh",
+        str(CAP_SECONDS),
     ]
 
 
@@ -220,7 +233,14 @@ def host(dry_run):
     if dry_run:
         print(
             json.dumps(
-                {"plan": config, "engine": ENGINE_CASES, "cells": CELLS, "docker": argv}, indent=2
+                {
+                    "plan": config,
+                    "engine": ENGINE_CASES,
+                    "c16_graph_gate": C16_MODES,
+                    "cells": CELLS,
+                    "docker": argv,
+                },
+                indent=2,
             )
         )
         return
@@ -339,8 +359,7 @@ def request(body, gate, deadline):
                 if message.get("reasoning_content") or not message.get("content", "").strip():
                     raise RuntimeError("thinking-off smoke emitted reasoning or no answer")
                 return message["content"]
-            last = None
-            gaps = []
+            arrivals = []
             usage = finish = None
             while line := response.readline():
                 if line.rstrip() == b"data: [DONE]":
@@ -356,16 +375,12 @@ def request(body, gate, deadline):
                     finish = choice.get("finish_reason") or finish
                     logs = choice.get("logprobs") or {}
                     n = len(logs.get("content") or []) + len(logs.get("reasoning_content") or [])
-                    if n:
-                        if last is not None:
-                            gaps.append(1000 * (now - last))
-                        gaps.extend([0.0] * (n - 1))
-                        last = now
+                    arrivals.extend([now] * min(n, WINDOW_LAST - len(arrivals)))
             else:
                 raise RuntimeError("missing [DONE]")
-            if not usage or finish not in ("length", "stop", "tool_calls") or not gaps:
+            if not usage or finish not in ("length", "stop", "tool_calls"):
                 raise RuntimeError(f"unusable completion: {finish}, {usage}")
-            return {"tokens": usage["completion_tokens"], "finish": finish, "gaps_ms": gaps}
+            return {"tokens": usage["completion_tokens"], "finish": finish, "arrivals": arrivals}
 
 
 def wave(panel, c, deadline, *, warm=False):
@@ -396,7 +411,39 @@ def records(path, offset, c, deadline):
     raise RuntimeError("speculation telemetry did not finish flushing")
 
 
-def summarize(rows, results, c):
+def client_metrics(results):
+    # Use the same number of emitted tokens per lane and the same client-clock rule in both
+    # arms. Co-emitted tokens share one arrival time. Neither timestamps nor token counts come
+    # from the speculation log; first and last are one-based output token ranks.
+    windows = [result["arrivals"][WINDOW_FIRST - 1 : WINDOW_LAST] for result in results]
+    if not windows or any(len(times) != WINDOW_LAST - WINDOW_FIRST + 1 for times in windows):
+        raise RuntimeError("a stream ended before the matched decode window")
+    seconds = max(times[-1] for times in windows) - min(times[0] for times in windows)
+    if seconds <= 0:
+        raise RuntimeError("empty client decode interval")
+    gaps = sorted(1000 * (b - a) for times in windows for a, b in pairwise(times))
+    return {
+        "decode_tok_s": len(gaps) / seconds,
+        "client_decode_s": seconds,
+        "matched_tokens": len(gaps),
+        "p95_itg_ms": gaps[math.ceil(0.95 * len(gaps)) - 1],
+        "completion_tokens": [result["tokens"] for result in results],
+        "finishes": dict(Counter(result["finish"] for result in results)),
+    }
+
+
+def forward_ms(row, arm):
+    # max-c2 logs before settlement. Main logs the forward and settlement together.
+    if ("settlement_ms" in row) != (arm == "main"):
+        raise RuntimeError(f"unexpected {arm} timing format")
+    settlement = row.get("settlement_ms", 0)
+    milliseconds = row["replay_ms"] - settlement
+    if not math.isfinite(milliseconds) or milliseconds <= 0 or settlement < 0:
+        raise RuntimeError("nonpositive or nonfinite forward interval")
+    return milliseconds
+
+
+def interior_rounds(rows, results, c):
     done = {r["id"]: r["output_tokens"] for r in rows if r["type"] == "request"}
     if len(done) != c or sorted(done.values()) != sorted(r["tokens"] for r in results):
         raise RuntimeError("stream token totals disagree with speculation telemetry")
@@ -404,36 +451,50 @@ def summarize(rows, results, c):
     for row in rows:
         if row["type"] == "round":
             lanes[row["batch"]].append(row)
-    rounds, mix = [], Counter()
-    accepted = drafted = 0
+    # Prefill emits the first token. Compare full compact rounds entirely inside the same
+    # logical progress window. Check the terminal totals rather than assuming no lost records.
+    progress = dict.fromkeys(done, 1)
     for row in rows:
         if row["type"] != "timing":
             continue
         batch = lanes.pop(row["batch"])
-        if len(batch) != row["c"] or any(r["id"] not in done or r["k"] != row["k"] for r in batch):
+        if (
+            len(batch) != row["c"]
+            or len({r["id"] for r in batch}) != row["c"]
+            or any(r["id"] not in done or r["k"] != row["k"] for r in batch)
+        ):
             raise RuntimeError("inconsistent speculation batch")
-        if row["c"] == c:
-            mix[row["k"]] += 1
-            if row["valid"] and math.isfinite(row["replay_ms"]) and row["replay_ms"] > 0:
-                rounds.append((row["replay_ms"], sum(r["published"] for r in batch)))
-                accepted += sum(r["accepted"] for r in batch)
-                drafted += sum(r["extent"] for r in batch)
-    if lanes or min(len(rounds), sum(mix.values())) < 12:
-        raise RuntimeError(f"insufficient full-width C{c} timing rounds")
-    gaps = sorted(g for result in results for g in result["gaps_ms"])
-    ms, tokens = map(sum, zip(*rounds, strict=True))
+        inside = all(
+            WINDOW_FIRST <= progress[r["id"]] < progress[r["id"]] + r["published"] <= WINDOW_LAST
+            for r in batch
+        )
+        for r in batch:
+            progress[r["id"]] += r["published"]
+        if row["c"] == c and inside:
+            yield row, batch
+    if lanes or progress != done:
+        raise RuntimeError(f"incomplete C{c} round telemetry")
+
+
+def round_metrics(rows, results, c, arm):
+    measured, mix = [], Counter()
+    accepted = drafted = 0
+    for row, batch in interior_rounds(rows, results, c):
+        mix[row["k"]] += 1
+        if row["valid"]:
+            measured.append((forward_ms(row, arm), sum(r["published"] for r in batch)))
+            accepted += sum(r["accepted"] for r in batch)
+            drafted += sum(r["extent"] for r in batch)
+    if len(measured) < 8:
+        raise RuntimeError(f"insufficient matched-window C{c} timing rounds")
+    ms, tokens = map(sum, zip(*measured, strict=True))
     return {
-        "decode_tok_s": tokens * 1000 / ms,
-        "round_ms": ms / len(rounds),
-        "tokens_per_round": tokens / len(rounds),
-        "rounds": len(rounds),
+        "round_forward_ms": ms / len(measured),
+        "tokens_per_round": tokens / len(measured),
+        "rounds": len(measured),
         "arm_rounds": dict(mix),
         "draft_accepted": accepted,
         "drafted": drafted,
-        "p95_itg_ms": gaps[math.ceil(0.95 * len(gaps)) - 1],
-        "itg_samples": len(gaps),
-        "completion_tokens": list(done.values()),
-        "finishes": dict(Counter(result["finish"] for result in results)),
     }
 
 
@@ -504,18 +565,22 @@ def ready(server, deadline):
             return
 
 
-def run_panel(root, output, config, arm, cells, deadline, *, smoke_due):
-    todo = [(panel, c) for panel, c in cells if not cell_path(root, panel, c, arm).exists()]
-    smoke = root / "thinking-off.json"
-    smoke_due = smoke_due and not smoke.is_file()
-    if not todo and not smoke_due:
-        return
+@contextmanager
+def panel_server(output, config, arm, deadline, mode="adaptive"):
     check_memory()
     output.mkdir()
     log = output / "speculation.jsonl"
     argv = list(config["argv"])
     if arm == "main":
         argv[0] = str(MAIN / SERVER)
+    env = os.environ.copy()
+    env.pop("NINFER_DEEPSEEK_FIXED_K0", None)
+    if mode != "adaptive":
+        argv.remove("--adaptive-draft")
+        if mode == "k0":
+            env["NINFER_DEEPSEEK_FIXED_K0"] = "1"
+        else:
+            argv.extend(("--draft-tokens", "5"))
     for key, value in {
         "--host": "127.0.0.1",
         "--speculation-log": str(log),
@@ -523,9 +588,11 @@ def run_panel(root, output, config, arm, cells, deadline, *, smoke_due):
         "--request-log-jsonl": str(output / "requests.jsonl"),
     }.items():
         argv[argv.index(key) + 1] = value
-    print(f"Starting {arm}: {output}", flush=True)
-    with workload(["nice", "-n", "-10", *argv], output / "server.log") as server:
-        ready(server, min(deadline, time.monotonic() + 5 * 60))
+    print(f"Starting {arm} ({mode}): {output}", flush=True)
+    started = time.monotonic()
+    with workload(["nice", "-n", "-10", *argv], output / "server.log", env=env) as server:
+        ready(server, min(deadline, started + 5 * 60))
+        startup_s = time.monotonic() - started
         # The startup route snapshot witnesses the actual placement, not just the prior.
         (snapshot,) = output.glob("routes.json.*/routes-000000-*.json")
         placement = json.loads(snapshot.read_text())
@@ -537,7 +604,40 @@ def run_panel(root, output, config, arm, cells, deadline, *, smoke_due):
             raise RuntimeError(f"unexpected startup route snapshot: {snapshot}")
         # Wait for the built-in warmup completion to reach the asynchronous log writer.
         offset, _ = records(log, 0, 1, min(deadline, time.monotonic() + 10))
+        yield log, offset, placement["static_placement_digest"], startup_s
+        if server.poll() is not None:
+            raise RuntimeError(f"{arm} server exited during its visit: {server.returncode}")
+    console = (output / "server.log").read_text().lower()
+    if any(
+        text in console
+        for text in ("out of memory", "allocation failed", "memory allocation error")
+    ):
+        raise RuntimeError(f"allocation failure in {arm} ({mode}): {output / 'server.log'}")
+
+
+def require_placement(expected, actual, context):
+    if not isinstance(expected, str) or not expected or expected != actual:
+        raise RuntimeError(
+            f"{context}: owner/mirror placement differs ({expected!r} vs {actual!r})"
+        )
+
+
+def run_panel(root, output, config, arm, cells, deadline, *, smoke_due):
+    todo = [(panel, c) for panel, c in cells if not cell_path(root, panel, c, arm).exists()]
+    smoke = root / "thinking-off.json"
+    smoke_due = smoke_due and not smoke.is_file()
+    if not todo and not smoke_due:
+        return
+    with panel_server(output, config, arm, deadline) as (log, initial_offset, placement, startup_s):
+        offset = initial_offset
         for panel, c in todo:
+            counterpart = cell_path(root, panel, c, "production" if arm == "main" else "main")
+            if counterpart.is_file():
+                require_placement(
+                    json.loads(counterpart.read_text())["placement_digest"],
+                    placement,
+                    f"{panel} C{c}",
+                )
             check_memory()
             print(f"{arm} {panel} C{c}", flush=True)
             warm_deadline = min(deadline, time.monotonic() + 60)
@@ -545,19 +645,102 @@ def run_panel(root, output, config, arm, cells, deadline, *, smoke_due):
             offset, _ = records(log, offset, c, warm_deadline)
             cell_deadline = min(deadline, time.monotonic() + 120)
             results = wave(panel, c, cell_deadline)
+            values = client_metrics(results)
             offset, rows = records(log, offset, c, cell_deadline)
-            values = summarize(rows, results, c)
+            values.update(round_metrics(rows, results, c, arm))
             atomic_json(
                 cell_path(root, panel, c, arm),
                 values
                 | {
                     "log": str(log.relative_to(root)),
-                    "placement_digest": placement["static_placement_digest"],
+                    "placement_digest": placement,
+                    "startup_s": startup_s,
                 },
             )
         if smoke_due:
             content = wave("smoke", 1, min(deadline, time.monotonic() + 30))[0]
             atomic_json(smoke, {"status": "pass", "content": content})
+
+
+def graph_witness(mode, warmup, waves):
+    expected = {"k0": {0}, "k5": {5}}.get(mode)
+    cold_captures = sum(
+        row["graph_preparations"]
+        for row in warmup
+        if row["type"] == "timing" and row["c"] == 16 and (expected is None or row["k"] in expected)
+    )
+    seen, preparations = set(), Counter()
+    summaries = []
+    for rows in waves:
+        hits, mix = 0, Counter()
+        for row in rows:
+            if row["type"] != "timing" or row["c"] != 16:
+                continue
+            arm = row["k"]
+            captures = row["graph_preparations"]
+            mix[arm] += 1
+            if captures:
+                preparations[arm] += captures
+                if arm in seen:
+                    raise RuntimeError(f"C16 {mode} recaptured the K{arm} graph during warm decode")
+            else:
+                hits += 1
+            seen.add(arm)
+        if hits < 12:
+            raise RuntimeError(f"C16 {mode} did not sustain warm full-width replay")
+        summaries.append({"arm_rounds": dict(mix), "replayed_rounds": hits})
+    if (expected is not None and seen != expected) or (
+        mode == "adaptive" and (len(seen) < 2 or max(seen) == 0)
+    ):
+        raise RuntimeError(f"C16 {mode} did not exercise the required arms: {sorted(seen)}")
+    if cold_captures + sum(preparations.values()) == 0:
+        raise RuntimeError(f"C16 {mode} did not witness a full-width graph capture")
+    return {
+        "waves": summaries,
+        "warmup_captures": cold_captures,
+        "first_use_captures": dict(preparations),
+    }
+
+
+def c16_gate(root, output, config, deadline):
+    previous = None
+    for mode in C16_MODES:
+        receipt = root / f"c16-{mode}.json"
+        if not receipt.is_file():
+            waves = []
+            with panel_server(output / f"c16-{mode}", config, "main", deadline, mode) as (
+                log,
+                initial_offset,
+                placement,
+                startup_s,
+            ):
+                offset = initial_offset
+                if previous is not None:
+                    require_placement(previous, placement, f"C16 {mode}")
+                warm_deadline = min(deadline, time.monotonic() + 90)
+                wave("prose", 16, warm_deadline, warm=True)
+                offset, warmup = records(log, offset, 16, warm_deadline)
+                for _ in range(2 if mode == "adaptive" else 1):
+                    cell_deadline = min(deadline, time.monotonic() + 180)
+                    results = wave("prose", 16, cell_deadline)
+                    client_metrics(results)
+                    offset, rows = records(log, offset, 16, cell_deadline)
+                    waves.append([row for row, _ in interior_rounds(rows, results, 16)])
+                witness = graph_witness(mode, warmup, waves)
+            atomic_json(
+                receipt,
+                witness
+                | {
+                    "placement_digest": placement,
+                    "startup_s": startup_s,
+                    "log": str(log.relative_to(root)),
+                },
+            )
+        value = json.loads(receipt.read_text())["placement_digest"]
+        if previous is not None:
+            require_placement(previous, value, f"C16 {mode}")
+        previous = value
+    return previous
 
 
 def cell_path(root, panel, c, arm):
@@ -593,6 +776,7 @@ def worker():
     output = Path(tempfile.mkdtemp(prefix="attempt-", dir=root))
     output.chmod(0o755)
     engine_tests(root, output, config, min(deadline, time.monotonic() + ENGINE_SECONDS))
+    c16_placement = c16_gate(root, output, config, deadline)
     # Execute each pair AB or BA before the next one; adjacent visits to the same arm
     # share one server startup. The last main visit also runs the thinking-off smoke.
     visits = [(arm, panel, c) for panel, c, order in CELLS for arm in order]
@@ -614,21 +798,30 @@ def worker():
     for panel, c, order in CELLS:
         values = {arm: json.loads(cell_path(root, panel, c, arm).read_text()) for arm in order}
         gain = 100 * (values["main"]["decode_tok_s"] / values["production"]["decode_tok_s"] - 1)
-        same_placement = (
-            values["main"]["placement_digest"] == values["production"]["placement_digest"]
+        require_placement(
+            values["production"]["placement_digest"],
+            values["main"]["placement_digest"],
+            f"{panel} C{c}",
         )
+        if c == 16:
+            require_placement(
+                c16_placement, values["main"]["placement_digest"], f"{panel} C16 against graph gate"
+            )
         report.append(
             {
                 "panel": panel,
                 "c": c,
                 "order": order,
                 "decode_delta_pct": gain,
-                "same_placement": same_placement,
+                "same_placement": True,
                 **values,
             }
         )
         print(f"{panel:5} C{c:2} {gain:+.1f}% decode; {values}", flush=True)
-    atomic_json(root / "complete.json", config | {"status": "complete", "cells": report})
+    atomic_json(
+        root / "complete.json",
+        config | {"status": "complete", "cells": report, "c16_placement_digest": c16_placement},
+    )
 
 
 def main():
