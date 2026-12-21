@@ -3,7 +3,7 @@
 set -euo pipefail
 
 usage() {
-  printf 'Usage: %s --pack <campaign-id> (--dry-run|--execute) [--accept-gate-status] [--yes]\n' "$0"
+  printf 'Usage: %s --pack <campaign-id> (--dry-run|--execute) [--build deepseek-main|deepseek-1214-max-c2] [--allow-rollback] [--accept-gate-status] [--yes]\n' "$0"
   printf '       %s --rollback-network (--dry-run|--execute)\n' "$0"
   cat <<'HELP'
 
@@ -12,7 +12,11 @@ active and queued GPU jobs. If the old builder still owns the ninfer alias,
 execute shows the exact disconnect command and asks before removing its entire
 proxy endpoint. --yes skips only that confirmation; dry run never disconnects.
 
-Stop/restart, or recover after a reboot (manual; the builder need not be up):
+Production defaults to the qualified deepseek-main build. --allow-rollback permits a
+lineage exception after printing the missing commits; it does not waive build or gate pins.
+A dry run can preview a pending main gate or an occupied proxy without changing either.
+
+Stop/restart, or recover after a reboot (manual):
   1. If present: docker stop --time 60 ninfer-serve-1214-prod
      Confirm `docker ps -a --filter name=^/ninfer-serve-1214-prod$` has no row.
   2. After Docker, the model/build storage and the proxy are up, set PACK to the
@@ -59,6 +63,8 @@ usage_error() { usage >&2; exit 2; }
 accept=false
 yes=false
 rollback=false
+allow_rollback=()
+build_choice=
 case ${1-} in
   --rollback-network)
     [[ $# == 2 ]] || usage_error
@@ -70,12 +76,17 @@ case ${1-} in
     pack=$2
     mode=$3
     shift 3
-    for option; do
-      case $option in
+    while (($#)); do
+      case $1 in
         --accept-gate-status) [[ $accept == false ]] || usage_error; accept=true ;;
         --yes) [[ $yes == false ]] || usage_error; yes=true ;;
+        --allow-rollback) ((${#allow_rollback[@]} == 0)) || usage_error; allow_rollback=("$1") ;;
+        --build)
+          [[ -z $build_choice && ( ${2-} == deepseek-main || ${2-} == deepseek-1214-max-c2 ) ]] || usage_error
+          build_choice=$2; shift ;;
         *) usage_error ;;
       esac
+      shift
     done
     ;;
   *) usage_error ;;
@@ -91,7 +102,8 @@ legacy_proxy_ip=172.20.0.19
 build_reader=ninfer-builder-dylan
 port=8002
 build_volume=ninfer-dylan-varwidth-build
-build_subpath=deepseek-1214-max-c2
+build_subpath=${build_choice:-deepseek-main}
+pack_gate_build=/build/deepseek-1214-max-c2
 build="/build/$build_subpath"
 server="$build/apps/ninfer-serve"
 engram=/ai/deepseek-v4.1-flash-1214-ninfer/engram/deepseek-v4.1-flash-1214-engram-iq4nl.bin
@@ -215,7 +227,7 @@ artifact="/models/$pack_dir/superset.ninfer"
 artifact_host="$checkout$artifact"
 run="$checkout/out/worktrees/deepseek-1214-max-c2/out/tmp-vw/runs/max-$pack"
 
-bindings=$(python3.11 - "$run" "$artifact_host" "$build" "$accept" <<'PY'
+bindings=$(python3.11 - "$run" "$artifact_host" "$pack_gate_build" "$accept" <<'PY'
 import fcntl
 import hashlib
 import json
@@ -391,11 +403,60 @@ step3_receipt=${pins[3]}
 step3_sha=${pins[4]}
 gates_non_passing=${pins[5]}
 gate_decision=${pins[6]}
-# A stopped or absent builder is fine. A live legacy server or another owner of the
-# proxy DNS name is not, even though its separate network namespace can bind the same port.
-check_legacy
-check_companion
-inspect_proxy
+# The max-c2 receipt continues to pin the qualified pack and image. For main, the separate
+# Engine/served campaign binds the replacement executable to those same inputs.
+legacy_server_sha=$server_sha
+if [[ $build == "$pack_gate_build" ]]; then
+  [[ $server_sha == 50f515b7624b66af6febc906827fb9f0c7bc7e9801ccd29096261ad7469df097 ]] ||
+    fail 'no source revision mapping for that max-c2 binary'
+  revision=5bda55aba93f0ae1134a6a2dfb6a8e5cb7c51301
+else
+  identity=$(docker exec "$build_reader" sh -ec 'test -x "$1/apps/ninfer-serve"; cat "$1/source-revision"' sh "$build") ||
+    fail 'cannot read the main build identity'
+  [[ $identity =~ ^([0-9a-f]{40})\ ([0-9a-f]{64})$ ]] || fail 'invalid main build identity'
+  revision=${BASH_REMATCH[1]}
+  revision_server_sha=${BASH_REMATCH[2]}
+fi
+lineage=(python3.11 "$(dirname -- "$0")/deepseek_main_lineage.py" "$checkout" "$incident_root" "$revision" "${allow_rollback[@]}")
+source_revision=$("${lineage[@]}") || fail 'source lineage preflight failed'
+printf 'Source revision: %s\n' "$source_revision"
+
+if [[ $mode == --dry-run || $build != "$pack_gate_build" ]]; then
+  docker inspect -f '{{range .Mounts}}{{if and (eq .Destination "/build") (eq .Type "volume")}}{{println .Name}}{{end}}{{end}}' \
+    "$build_reader" | grep -Fxq "$build_volume" || fail "$build_reader does not expose $build_volume at /build"
+  actual=$(docker exec "$build_reader" sh -ec 'test -x "$1"; sha256sum -- "$1"' sh "$server") ||
+    fail 'cannot read the server from the build volume'
+  if [[ $build == "$pack_gate_build" ]]; then
+    [[ ${actual%% *} == "$server_sha" ]] || fail "server SHA-256 does not match $server_sha"
+  else
+    server_sha=${actual%% *}
+    [[ $server_sha == "$revision_server_sha" ]] || fail 'main server SHA-256 differs from its build identity'
+    release_gate="$checkout/out/tmp-prod/deepseek-main-gate/complete.json"
+    if [[ ! -f $release_gate && $mode == --dry-run ]]; then
+      printf 'Main release gate pending: %s (execute will refuse).\n' "$release_gate"
+    else
+      jq -e --arg revision "$source_revision" --arg server "$server_sha" \
+        --arg old "$legacy_server_sha" --arg pack "$artifact_sha" --arg engram "$engram_sha" \
+        --arg image "$pinned_image" \
+        '.status == "complete" and .source_revision == $revision and .release_sha256 == $server
+         and .production_sha256 == $old and .artifact_sha256 == $pack and .engram_sha256 == $engram
+         and .image == $image' "$release_gate" >/dev/null || fail 'no matching completed main release gate'
+      printf 'Main release gate receipt: %s\n' "$release_gate"
+    fi
+  fi
+  printf 'Server SHA-256: %s\n' "$server_sha"
+fi
+
+builder_alias=false
+if [[ $mode == --execute ]]; then
+  check_legacy
+  check_companion
+  inspect_proxy
+elif [[ -z $(docker ps -q --filter "name=^/${launch_container}$") ]]; then
+  inspect_proxy
+else
+  printf 'Production is running; preview only. Execute will refuse until it is stopped.\n'
+fi
 disconnect=(docker network disconnect "$proxy_network" "$legacy_container")
 if [[ $builder_alias == true && $mode == --dry-run ]]; then
   printf 'Cutover command: ' >&2
@@ -405,16 +466,6 @@ fi
 [[ -f $artifact_host && -s $artifact_host && -r $artifact_host ]] || fail "pack missing or unreadable: $artifact_host"
 [[ -f $engram_host && -s $engram_host && -r $engram_host ]] || fail "1214 Engram table missing or unreadable: $engram_host"
 docker image inspect -f 'Launch image: {{.Id}}' "$pinned_image" || fail 'pinned launch image is not local'
-
-if [[ $mode == --dry-run ]]; then
-  # Read the named volume through its existing full mount, not a transient qualification arm.
-  docker inspect -f '{{range .Mounts}}{{if and (eq .Destination "/build") (eq .Type "volume")}}{{println .Name}}{{end}}{{end}}' \
-    "$build_reader" | grep -Fxq "$build_volume" || fail "$build_reader does not expose $build_volume at /build"
-  actual=$(docker exec "$build_reader" sh -ec 'test -x "$1"; sha256sum -- "$1"' sh "$server") ||
-    fail 'cannot read the gated server from the build volume'
-  [[ ${actual%% *} == "$server_sha" ]] || fail "server SHA-256 does not match $server_sha"
-  printf 'Server SHA-256 PASS: %s\n' "$server_sha"
-fi
 
 started=$(date -u '+%Y-%m-%dT%H:%M:%S.%NZ')
 start_id="$pack/${started//:/}-${artifact_sha:0:12}"
@@ -514,6 +565,7 @@ fi
 # Check again after preflight and any prompt. The wrapper still acquires the locks
 # itself so they survive client exit and a competitor cannot race into GPU use.
 check_gpu_locks || fail 'GPU lock preflight failed; nothing was launched'
+"${lineage[@]}" >/dev/null || fail 'source lineage changed during preflight'
 
 # A reboot can clear /tmp; open without truncating or replacing an existing lock inode.
 : >> "$queue_lock"
@@ -525,12 +577,13 @@ mkdir -- "$incident" "$checkout/$telemetry"
 : > "$incident/request.jsonl"
 python3.11 - "$started" "$pack" "$artifact_sha" "$server_sha" "$pinned_image" "$engram" "$engram_sha" \
   "$step3_receipt" "$step3_sha" "$gate_decision" "$build_volume" "$build_subpath" "$proxy_network" \
-  "$proxy_alias" "$launch_container" "${server_argv[@]}" > "$incident/manifest.json" <<'PY'
+  "$proxy_alias" "$launch_container" "$source_revision" "${allow_rollback[0]:-}" "${server_argv[@]}" \
+  > "$incident/manifest.tmp" <<'PY'
 import json
 import sys
 
 (started, pack, artifact_sha, server_sha, image_id, engram, engram_sha, step3, step3_sha,
- decision, volume, subpath, network, alias, container, *argv) = sys.argv[1:]
+ decision, volume, subpath, network, alias, container, source_revision, rollback, *argv) = sys.argv[1:]
 json.dump({
     "start_time_utc": started,
     "pack": pack,
@@ -540,6 +593,8 @@ json.dump({
     "image_id": image_id,
     "build_volume": volume,
     "build_subpath": subpath,
+    "source_revision": source_revision,
+    "lineage_override": bool(rollback),
     "network": network,
     "network_alias": alias,
     "launch_container": container,
@@ -557,6 +612,7 @@ json.dump({
 }, sys.stdout, indent=2)
 print()
 PY
+mv -T -- "$incident/manifest.tmp" "$incident/manifest.json"
 if [[ $builder_alias == true ]]; then
   "${disconnect[@]}" || fail 'could not disconnect the builder proxy endpoint; nothing was launched'
 fi

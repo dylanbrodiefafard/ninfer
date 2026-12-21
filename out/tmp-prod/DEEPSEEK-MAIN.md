@@ -1,0 +1,87 @@
+# DeepSeek main: 1214 integration and release gate
+
+`deepseek-main` is the production source line. Merge finished DeepSeek work into it and build
+from a committed revision on that line. `/build/deepseek-main/source-revision` names the exact
+source snapshot used for that build and its server SHA-256, on one line separated by a space;
+publish it atomically only after a successful build. The gate binds that revision and server
+SHA-256 to its results. The production launcher records the revision in the new incident manifest. It checks
+both main ancestry and retention of the last recorded production revision. For the first
+migration, the required revisions are max-c2 `5bda55aba` and cal1 prod `839e7ab0f`. The explicit
+`--allow-rollback` exception lists omitted production commits and does not waive other pins.
+
+## Merge conflicts
+
+| File | Resolution |
+|---|---|
+| `AGENTS.md` | Retained the profile-specific routing priors and matched-keep rule. |
+| `docs/maintainer/quantization-damage.md` | Retained the extended max-profile decision-metric, gap attribution, and gate process; prod's baseline process is included there. |
+| `docs/serving.md` | Added prod's vendor reasoning replay precedence and validation; kept max-c2's Qwen-only framing guard and DeepSeek content-close contract. |
+| `plans/deepseek-1214-quantization-damage.md` | Retained the candidate results and current routed-first gate order; prod's conflicting pending-gate table and ordering were superseded. |
+| `src/serve/generation_service.cpp` | Kept protocol-selected reasoning logprobs and used the existing recovery callback to log once, rather than introducing a second console emission in the handoff. |
+| `src/serve/generation_service.h` | Kept protocol selection and the existing recovery callback signature; the callback captures the request ID. |
+| `src/serve/http_server.cpp` | Kept chat reasoning logprobs for both stream and non-stream and the owned log context on stream callbacks; imported the warning on longer ignored reasoning. |
+| `src/targets/deepseek_v4_1_flash/impl/engine/engine_program.cpp` | Initialize the S30 picker and open tiers with max-c2's bound model identity. |
+| `src/targets/deepseek_v4_1_flash/impl/frontend/frontend.cpp` | Carry token origins through channel stop-string holds/refunds; detect visible content and terminate on content think-close with max-c2's policy. |
+| `src/targets/deepseek_v4_1_flash/impl/frontend/output_parser.h` | Kept turn-terminator semantics with prod's committed-token attribution parameter. |
+| `tests/ops/test_iq_clamped_experts.cpp` | Kept mixed MXFP4/IQ coverage and added prod's 20-column pure-IQ shape. |
+| `tests/targets/deepseek_v4_1_flash/test_converter.py` | Kept wrong-family rejection and the mixed-keep rejection case. |
+| `tests/targets/deepseek_v4_1_flash/test_engine_real.cpp` | Kept the profile/SSD transitions, but use fixed K5 in existing numerical comparisons instead of allowing S30 to change the arithmetic route. |
+| `tests/targets/deepseek_v4_1_flash/test_output_session.cpp` | Kept the EOS/think-close terminator mask case. |
+| `tools/convert/deepseek_v4_1_flash/route_counts.py` | Retained both the audited full-model source-ID mode and the assistant-generated packed-keep mode under mutually exclusive flags. |
+
+Thinking-type `f881437c8` and Engram metrics `2ff4a80f0` merged without conflicts. The
+nothink-close branch was not merged.
+
+## Placement, picker and flag comparison
+
+- The 03u4n invocation selects **decomp**, whose active source IDs join the audited full-1214
+  count table. `2502f9a8b` measures a 192-wide pruned cal1 keep; it cannot supply counts for
+  decomp-only records and reflects a different model/route policy. Leave decomp's existing
+  planner input untouched (the full count table is byte-identical). The generated count and keep
+  arrays in `2502f9a8b` match the incumbent cal1 policy already shipped in max-c2 exactly. Keep that
+  policy for cal1 and the teacher-forced policy for code.
+- K3 full walks from today's plain-sampling log had survival by hop of 0.821 / 0.632 / 0.477
+  (342,209 walks; 0.644 accepted per drafted token). The 1017 pooled startup prior transferred
+  to plain sampling predicts 0.727 / 0.556 / 0.438 (0.574). With the seed times it still ranks
+  K3 first at C4, K4 narrowly first at C6 and K2 first at C12; substituting today's survival
+  through K3 still favors drafting over K0 at each of those widths. This is a startup sanity
+  check, not a speed prediction. Clean timings supersede seed timings per arm/context; request
+  hazards update on each eligible settled round with roughly 11 rounds' evidence half-life.
+  Probe opportunities occur about every 32 rounds, with the pooled and timing roles split;
+  cross-arm calibration takes longer than request-local adaptation. No priors were retuned.
+- Compared `start-deepseek-1214.sh` with `start-clientlog-2026-12-16.sh` and its pair wrapper.
+  Same helpers/ordering, static residency, DSpark adaptive flag, replay prefill, C16/context/KV
+  and RAM/Engram capacity, sampler and telemetry; explicit T=1, top-p=1 match cal1 defaults.
+  The substantive execution change is **03u4n decomp vs cal1**: broader active inventory and
+  different record codecs/placement can change per-round cost and acceptance. The production
+  binary's missing S30, not a flag change, explains K0 at C4+. Startup rehashes affect readiness,
+  not warmed decode.
+
+## Run after production is stopped
+
+```sh
+python3.11 out/tmp-prod/deepseek_main_gate.py --dry-run
+python3.11 out/tmp-prod/deepseek_main_gate.py --execute
+out/tmp-prod/start-deepseek-1214.sh --pack max-1214-protected-03u4n --dry-run
+```
+
+The gate neither stops nor contacts production. It checks that production and the legacy server
+are down, waits for both GPU locks without a scheduled start time, and re-acquires the same lock
+inodes inside a network-isolated container. The worker and GPU children inherit the descriptors.
+The 70-minute execution deadline starts after acquiring both locks (lock wait excluded); a cutoff
+leaves completed Engine and arm/cell receipts under `out/tmp-prod/deepseek-main-gate/`. Run the
+same command to resume. The two Engine cases cover replay and the profile-specific retained/SSD
+transitions on the actual 03u4n pack and ordered helpers. The A/B uses its recorded production
+arguments otherwise, fresh waves with matched seeds, tool-bearing code-agent turns and prose at
+C1/C2/C4/C6/C12, plain sampling, and alternating AB/BA pairs. Consecutive visits to one arm
+reuse that arm's server startup. The separate main smoke checks
+`thinking.type=disabled` yields content without reasoning.
+
+`complete.json` reports pooled compact-width decode throughput (published tokens divided by
+settled round time), mean round time and tokens/round, arm counts, acceptance, and client p95
+inter-token gap from streamed token logprob arrivals (tokens in one publication have zero
+within-publication interval). Logprobs are enabled equally on both arms to count token emissions;
+ITG excludes prefill and includes transport/publication delays. Late, lower-concurrency tail
+rounds are not included in compact-width throughput; they are still in the stream-gap measure.
+The report includes the startup placement digests from both servers to identify placement drift.
+The receipt records completion of the campaign, not a performance verdict or deploy approval.
