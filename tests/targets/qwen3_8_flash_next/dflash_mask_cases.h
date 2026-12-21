@@ -155,6 +155,17 @@ void dflash_mask_clamp_case(const fn::LoadedModel& model,
     require(close.has_value(), "clamp fixture prefill did not charge a reasoning token");
     const std::array lanes{lane};
     const std::array<std::uint32_t, 1> limits{4};
+#if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
+    // The request's acceptance counts are what an observation changes; a committed walk that
+    // licensing truncated ages them without a trial.
+    const auto same_content = [](const auto& a, const auto& b) {
+        const auto same = [](const auto& x, const auto& y) {
+            return x.success == y.success && x.trials == y.trials;
+        };
+        return std::equal(a.common.begin(), a.common.end(), b.common.begin(), same) &&
+               std::equal(a.width.begin(), a.width.end(), b.width.begin(), same);
+    };
+#else
     // The request's hazard sums are what an acceptance observation changes.
     const auto same_content = [](const auto& a, const auto& b) {
         return std::equal(std::begin(a.hazard_failures), std::end(a.hazard_failures),
@@ -163,6 +174,7 @@ void dflash_mask_clamp_case(const fn::LoadedModel& model,
                           std::begin(b.hazard_exposure)) &&
                a.observed == b.observed;
     };
+#endif
     for (const bool suppress_close : {false, true}) {
         if (suppress_close) { sampling.suppressed_tokens.push_back(close.value()); }
         program.set_sampling(lane, sampling);
@@ -199,8 +211,8 @@ void dflash_mask_clamp_case(const fn::LoadedModel& model,
             }
         }
         require(selected, "clamp fixture found no accepted reasoning draft in 16 probes");
-        const auto before_counts  = mask_token_counts(program, lane, device);
-        const auto before_content = program.state().dflash_lane(lane).adaptive;
+        const auto before_counts = mask_token_counts(program, lane, device);
+        auto before_content      = program.state().dflash_lane(lane).adaptive;
         capped.fill_token_masks(root, root_parent, root_mask);
         program.set_allowed_tokens(lane, root_mask, &capped);
         const std::array anchors{published.back()};
@@ -220,6 +232,9 @@ void dflash_mask_clamp_case(const fn::LoadedModel& model,
             const auto token = packet.tokens[0];
             const std::array<std::int32_t, 1> commit{packet.counts[0]};
             program.resolve_round(commit);
+#if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
+            ninfer::runtime::chain_observe(before_content, 3, 3, std::nullopt);
+#endif
             auto expected = before_counts;
             ++expected[static_cast<std::size_t>(token)];
             require(mask_token_counts(program, lane, device) == expected,

@@ -19,20 +19,34 @@ namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {
 // The fixed 256-byte DFlash metadata block that ends a continuation image, independent of host
 // struct padding: the pending feature count (I32), the p-less draft temperature (FP32), the
 // proposal calibration sums (FP64) and counts (U64) per grid temperature, then the adaptive-width
-// evidence's discounted failures and exposure per hop (FP32 [kDflashMaxK] each).
+// evidence: on a resident-expert leaf the chain controller's acceptance counts, otherwise the
+// online picker's discounted failures and exposure per hop (FP32 [kDflashMaxK] each).
 // Padding before the schema word is zero.
 namespace dflash_metadata {
-constexpr std::size_t kGrid           = ops::kPLessProposalCalibrationTemperatureCount;
-constexpr std::size_t kHops           = kDflashMaxK;
-constexpr std::size_t kPending        = 0;
-constexpr std::size_t kTemperature    = 4;
-constexpr std::size_t kSums           = 8;
-constexpr std::size_t kCounts         = kSums + kGrid * sizeof(double);
-constexpr std::size_t kHazardFailures = kCounts + kGrid * sizeof(std::uint64_t);
+constexpr std::size_t kGrid        = ops::kPLessProposalCalibrationTemperatureCount;
+constexpr std::size_t kHops        = kDflashMaxK;
+constexpr std::size_t kPending     = 0;
+constexpr std::size_t kTemperature = 4;
+constexpr std::size_t kSums        = 8;
+constexpr std::size_t kCounts      = kSums + kGrid * sizeof(double);
+constexpr std::size_t kEvidence    = kCounts + kGrid * sizeof(std::uint64_t);
+#if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
+// ChainEvidence's (success, trials) FP32 pairs: kHops common hops, then the triangular width
+// prefixes, then the law (U8) and the last committed arm (U8, 0xFF before one).
+constexpr std::size_t kCommonPairs = kHops;
+constexpr std::size_t kWidthPairs  = DraftEvidence::kWidthPairs;
+constexpr std::size_t kLaw =
+    kEvidence + (kCommonPairs + kWidthPairs) * sizeof(runtime::ChainHopCount);
+constexpr std::size_t kLastArm = kLaw + 1;
+static_assert(sizeof(runtime::ChainHopCount) == 2 * sizeof(float));
+static_assert(kLastArm + sizeof(std::uint8_t) <= kVersionOffset);
+#else
+constexpr std::size_t kHazardFailures = kEvidence;
 constexpr std::size_t kHazardExposure = kHazardFailures + kHops * sizeof(float);
 constexpr std::size_t kLaw            = kHazardExposure + kHops * sizeof(float);
 static_assert(kLaw + sizeof(std::uint8_t) <= kVersionOffset);
 static_assert(kHops <= runtime::kAdaptiveMaxHops);
+#endif
 } // namespace dflash_metadata
 
 namespace {
@@ -404,12 +418,24 @@ void State::pack_continuation(std::int32_t lane, void* destination, cudaStream_t
         // A rewrite image may be indexed as a host execution frontier, but it was never
         // the completed turn. Strip the evidence at capture, regardless of its future label.
         if (hazards == HazardEvidence::Preserve) {
+#if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
+            std::memcpy(bytes + m::kEvidence, metadata.adaptive.common.data(),
+                        sizeof(metadata.adaptive.common));
+            std::memcpy(bytes + m::kEvidence + sizeof(metadata.adaptive.common),
+                        metadata.adaptive.width.data(), sizeof(metadata.adaptive.width));
+#else
             std::memcpy(bytes + m::kHazardFailures, metadata.adaptive.hazard_failures,
                         m::kHops * sizeof(float));
             std::memcpy(bytes + m::kHazardExposure, metadata.adaptive.hazard_exposure,
                         m::kHops * sizeof(float));
+#endif
         }
         bytes[m::kLaw] = static_cast<std::byte>(metadata.adaptive.law);
+#if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
+        bytes[m::kLastArm] =
+            static_cast<std::byte>(hazards == HazardEvidence::Preserve ? metadata.adaptive.last_arm
+                                                                       : runtime::kChainNoArm);
+#endif
     }
 }
 
@@ -433,19 +459,33 @@ void State::unpack_continuation(std::int32_t lane, const void* source, cudaStrea
                     sizeof(restored.calibration_sum));
         std::memcpy(restored.calibration_count.data(), header + m::kCounts,
                     sizeof(restored.calibration_count));
+#if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
+        std::memcpy(restored.adaptive.common.data(), header + m::kEvidence,
+                    sizeof(restored.adaptive.common));
+        std::memcpy(restored.adaptive.width.data(),
+                    header + m::kEvidence + sizeof(restored.adaptive.common),
+                    sizeof(restored.adaptive.width));
+        restored.adaptive.last_arm = std::to_integer<std::uint8_t>(header[m::kLastArm]);
+        const bool evidence_valid  = runtime::chain_counts_valid(restored.adaptive) &&
+                                     (restored.adaptive.last_arm <= kDflashMaxK ||
+                                      restored.adaptive.last_arm == runtime::kChainNoArm);
+#else
         std::memcpy(restored.adaptive.hazard_failures, header + m::kHazardFailures,
                     m::kHops * sizeof(float));
         std::memcpy(restored.adaptive.hazard_exposure, header + m::kHazardExposure,
                     m::kHops * sizeof(float));
         const auto valid_sum = [](float value) { return std::isfinite(value) && value >= 0.0F; };
+        const bool evidence_valid =
+            std::all_of(restored.adaptive.hazard_failures,
+                        restored.adaptive.hazard_failures + m::kHops, valid_sum) &&
+            std::all_of(restored.adaptive.hazard_exposure,
+                        restored.adaptive.hazard_exposure + m::kHops, valid_sum);
+#endif
         if (restored.pending < 0 || restored.pending > kDflashWidth ||
             !std::isfinite(restored.draft_temperature) ||
             !std::all_of(restored.calibration_sum.begin(), restored.calibration_sum.end(),
                          [](double value) { return std::isfinite(value) && value >= 0.0; }) ||
-            !std::all_of(restored.adaptive.hazard_failures,
-                         restored.adaptive.hazard_failures + m::kHops, valid_sum) ||
-            !std::all_of(restored.adaptive.hazard_exposure,
-                         restored.adaptive.hazard_exposure + m::kHops, valid_sum)) {
+            !evidence_valid) {
             throw std::invalid_argument("qwen4 continuation has invalid DFlash metadata");
         }
     }

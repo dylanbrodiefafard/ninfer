@@ -12,6 +12,7 @@
 
 #include "core/arena.h"
 #include "runtime/engine/paged_program/program_types.h"
+#include "runtime/generation/adaptive_chain.h"
 #include "runtime/generation/adaptive_draft.h"
 #include "core/cyclic_kv_cache.h"
 #include "core/gdn_replay_records.h"
@@ -89,14 +90,23 @@ namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {
  * may have been partly applied by a failed round is ambiguous (mark_gdn_ambiguous): settling or
  * exporting it throws std::logic_error until it is closed or overwritten.
  */
+#if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
+using DraftEvidence = runtime::ChainEvidence<kDflashMaxK>;
+#else
+using DraftEvidence = runtime::AdaptiveDraftState;
+#endif
+
 struct DflashLaneState {
     std::int32_t pending    = 0;
     float draft_temperature = 0.4F;
     std::array<double, ops::kPLessProposalCalibrationTemperatureCount> calibration_sum{};
     std::array<std::uint64_t, ops::kPLessProposalCalibrationTemperatureCount> calibration_count{};
-    // The request's adaptive-width content factors (runtime/generation/adaptive_draft.h). Only
-    // their hazard sums over hops [0, kDflashMaxK) predict; they travel with the continuation.
-    runtime::AdaptiveDraftState adaptive;
+    // The request's adaptive-width evidence, which travels with the continuation: on a
+    // resident-expert leaf the chain controller's per-hop acceptance counts
+    // (runtime/generation/adaptive_chain.h); otherwise the online picker's content factors
+    // (runtime/generation/adaptive_draft.h), of which only the hazard sums over hops
+    // [0, kDflashMaxK) predict.
+    DraftEvidence adaptive;
 };
 
 class State {

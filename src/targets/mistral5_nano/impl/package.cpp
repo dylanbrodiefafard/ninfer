@@ -69,6 +69,18 @@ void Package::validate_options(const EngineOptions& options) {
         throw std::invalid_argument("mistral5-nano --draft-tokens must be in [0, " +
                                     std::to_string(kMaxDrafts) + "]");
     }
+    // The qualification width is in [0, ceiling], the ceiling kMaxDrafts when draft_tokens is 0.
+    const std::uint32_t ceiling = speculative.draft_tokens == 0
+                                      ? static_cast<std::uint32_t>(kMaxDrafts)
+                                      : speculative.draft_tokens;
+    if (speculative.forced_draft_tokens &&
+        (speculative.backend != SpeculativeBackend::Mtp || !speculative.adaptive_draft ||
+         *speculative.forced_draft_tokens > ceiling)) {
+        throw std::invalid_argument("mistral5-nano --qualify-draft-tokens requires --spec mtp "
+                                    "--adaptive-draft and K in [0, ceiling]");
+    }
+    reject(speculative.backend != SpeculativeBackend::Mtp && !options.speculation_log_path.empty(),
+           "--speculation-log without --spec mtp");
     reject(!options.context_checkpoint_marks.empty(),
            "context checkpoints (--context-checkpoints)");
     reject(options.enable_vision, "Vision (--vision)");

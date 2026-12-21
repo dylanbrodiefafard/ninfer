@@ -51,6 +51,11 @@ inline constexpr std::int32_t kPageTokens = ops::kDsaPageTokens;
                                : static_cast<std::int32_t>(options.speculative.draft_tokens);
         out.draft_selection =
             options.speculative.adaptive_draft ? DraftSelection::Adaptive : DraftSelection::Fixed;
+        if (options.speculative.forced_draft_tokens) {
+            out.forced_draft_tokens =
+                static_cast<std::int32_t>(*options.speculative.forced_draft_tokens);
+        }
+        out.speculation_log_path = options.speculation_log_path;
     }
     return out;
 }
@@ -90,21 +95,40 @@ inline void log_program_startup(const Program& program, const ProgramOptions& op
               << " extents\n";
 }
 
-// The continuation depends only on the artifact, the DSA pool layout and the image size, which the
-// shared fingerprint already binds.
-inline void complete_disk_fingerprint(qwen3_6::detail::DiskFingerprint& /*fingerprint*/,
-                                      const EngineOptions& /*options*/,
-                                      const ProgramOptions& /*program_options*/) {}
-
-// No speculation log: the drafter's statistics travel in each request's SpeculativeStats.
-[[nodiscard]] inline bool program_speculation_logging(const Program& /*program*/) noexcept {
-    return false;
+// The continuation depends on the artifact, the DSA pool layout and the image size, which the
+// shared fingerprint already binds, and with the MTP drafter on the byte layout of its drafting
+// evidence, which a padded image size could hide.
+inline void complete_disk_fingerprint(qwen3_6::detail::DiskFingerprint& fingerprint,
+                                      const EngineOptions& options,
+                                      const ProgramOptions& /*program_options*/) {
+    if (options.speculative.backend == SpeculativeBackend::Mtp) {
+        fingerprint.snapshot_version = kMtpEvidenceVersion;
+    }
 }
 
-inline void log_program_request(Program& /*program*/, std::uint64_t /*request*/,
-                                std::uint32_t /*prompt_tokens*/, std::size_t /*output_tokens*/,
-                                const ResolvedSamplingParameters& /*sampling*/,
-                                std::optional<FinishReason> /*reason*/) noexcept {}
+// Whether the Program writes the --speculation-log, which takes the Engine's request ids.
+[[nodiscard]] inline bool program_speculation_logging(const Program& program) noexcept {
+    return program.speculation_log() != nullptr;
+}
+
+// Writes a finished request's record to the speculation log, if the Program writes one.
+inline void log_program_request(Program& program, std::uint64_t request,
+                                std::uint32_t prompt_tokens, std::size_t output_tokens,
+                                const ResolvedSamplingParameters& sampling,
+                                std::optional<FinishReason> reason) noexcept {
+    if (auto* log = program.speculation_log()) {
+        const runtime::ChainLogRecord record = runtime::ChainLogRequest{
+            .request       = request,
+            .prompt_tokens = prompt_tokens,
+            .output_tokens = output_tokens,
+            .law           = runtime::adaptive_draft_law(sampling.temperature, sampling.p_less),
+            .temperature   = sampling.temperature,
+            .outcome = !reason                              ? runtime::ChainLogOutcome::Failed
+                       : *reason == FinishReason::Cancelled ? runtime::ChainLogOutcome::Cancelled
+                                                            : runtime::ChainLogOutcome::Completed};
+        log->submit(std::span(&record, 1));
+    }
+}
 
 // The residency's lookups by traffic class, its file reads and its current slots.
 [[nodiscard]] inline std::optional<RoutedExpertStats>

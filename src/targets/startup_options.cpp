@@ -106,7 +106,26 @@ void validate_identity_options(const EngineOptions& options, std::string_view mo
         reject(options.qsa_select_budget.has_value(), "--qsa-select-budget");
         reject(options.expert_prefill_activation.has_value(), "--expert-prefill-activation");
         reject(!options.expert_route_profile_path.empty(), "--expert-route-profile");
-        reject(!options.speculation_log_path.empty(), "--speculation-log");
+    }
+    // The numeric speculation log and the qualification width override serve the adaptive
+    // drafters of the Qwen4 family and Mistral 5 Nano's MTP head.
+    const bool mtp =
+        model_id == "mistral5-nano" && options.speculative.backend == SpeculativeBackend::Mtp;
+    if (!qwen4_family(model_id) && !mtp) {
+        if (!options.speculation_log_path.empty()) {
+            throw std::invalid_argument("--speculation-log applies only to qwen3.8-flash-next, "
+                                        "qwen4-35b-a3b and mistral5-nano with --spec mtp, not '" +
+                                        std::string(model_id) + "'");
+        }
+        if (options.speculative.forced_draft_tokens) {
+            throw std::invalid_argument("--qualify-draft-tokens applies only to "
+                                        "qwen3.8-flash-next, qwen4-35b-a3b and mistral5-nano "
+                                        "with --spec mtp, not '" +
+                                        std::string(model_id) + "'");
+        }
+    }
+    if (options.speculative.forced_draft_tokens && !options.speculative.adaptive_draft) {
+        throw std::invalid_argument("--qualify-draft-tokens requires --adaptive-draft");
     }
     (void)resolve_kv_idle_headroom(options.kv_idle_headroom, options.kv_idle_timeout,
                                    options.kv_ram_capacity_bytes, model_id);

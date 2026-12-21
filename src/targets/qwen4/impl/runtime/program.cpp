@@ -52,13 +52,18 @@ void validate_speculative_options(const SpeculativeOptions& options) {
     if (options.backend == SpeculativeBackend::None) {
         if (options.draft_tokens != 0 || options.adaptive_draft ||
             options.proposal_head != ProposalHead::Full || options.dflash_verify_width != 0 ||
-            options.dflash_p_less_draft_temperature) {
+            options.dflash_p_less_draft_temperature || options.forced_draft_tokens) {
             throw std::invalid_argument("qwen4 speculation options require --spec dflash");
         }
         return;
     }
     if (options.draft_tokens > kDflashMaxK) {
         throw std::invalid_argument("qwen4 --draft-tokens must be in [0,7]");
+    }
+    if (options.forced_draft_tokens &&
+        (!options.adaptive_draft || *options.forced_draft_tokens > options.draft_tokens)) {
+        throw std::invalid_argument(
+            "qwen4 --qualify-draft-tokens requires --adaptive-draft and K in [0, ceiling]");
     }
     if (options.proposal_head != ProposalHead::Full || options.dflash_verify_width != 0) {
         throw std::invalid_argument(
@@ -742,6 +747,18 @@ private:
     std::jthread thread_;
 };
 
+#if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
+// Whether a row's walk is an acceptance trial: it was published (published > 0), its device count
+// is its depth plus the root, mask exchange left every column valid, and licensing and
+// publication kept the whole count.
+[[nodiscard]] bool complete_walk(const SpeculativeRows& round, std::size_t row,
+                                 std::int32_t published) noexcept {
+    const auto raw = round.raw_counts[row];
+    return published > 0 && round.mask_valid[row] != 0 && raw == round.accepted[row] + 1 &&
+           round.counts[row] == raw && published == raw;
+}
+#endif
+
 } // namespace
 
 void ExpertRecords::release_on_teardown() noexcept {
@@ -816,7 +833,24 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
       expert_route_profile_path_(reserve_expert_route_profile(options.expert_route_profile_path)),
       speculation_log_(options.speculation_log_path.empty()
                            ? nullptr
-                           : std::make_unique<SpeculationLog>(options.speculation_log_path)) {
+                           : std::make_unique<ProgramSpeculationLog>(options.speculation_log_path))
+#if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
+      ,
+      chain_(static_cast<std::uint32_t>(options.lanes), options.context_tokens)
+#endif
+{
+#if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
+    if (speculation_log_) {
+        const runtime::ChainLogRecord start = runtime::ChainLogStart{
+            .backend   = runtime::ChainLogBackend::DFlash,
+            .selection = speculative_options_.adaptive_draft ? runtime::ChainLogSelection::Adaptive
+                                                             : runtime::ChainLogSelection::Fixed,
+            .ceiling   = static_cast<std::uint32_t>(speculative_options_.draft_tokens),
+            .lanes     = static_cast<std::uint32_t>(options.lanes),
+            .context_tokens = options.context_tokens};
+        speculation_log_->submit(std::span(&start, 1));
+    }
+#endif
     bool ngram_loaded = false;
 #ifdef NINFER_QWEN4_EXPERT_HELPER
     if (helper_) {
@@ -945,6 +979,9 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                                   speculative_options_.draft_tokens);
     }
 #endif
+    if (const auto forced = speculative_options_.forced_draft_tokens) {
+        force_adaptive_arm(static_cast<std::int32_t>(*forced));
+    }
 }
 
 #ifdef NINFER_QWEN4_EXPERT_HELPER
@@ -1309,6 +1346,7 @@ std::optional<Lane> Program::open_lane(std::int64_t reserve_tokens, const LaneSa
     lanes_.at(static_cast<std::size_t>(*lane)) =
         LaneControl{.phase = LanePhase::Prompt, .sampling = sampling, .mask_armed = false};
     initialize_speculative(*lane);
+    note_lifecycle();
     return lane;
 }
 
@@ -1319,6 +1357,7 @@ void Program::close_lane(Lane lane) {
     state_.close(lane, stream_);
     control = LaneControl{};
     lend_kv_pages();
+    note_lifecycle();
 }
 
 void Program::resize_lane(Lane lane, std::int32_t frontier, std::int64_t reserve_tokens) {
@@ -1333,6 +1372,7 @@ void Program::resize_lane(Lane lane, std::int32_t frontier, std::int64_t reserve
     }
     state_.resize(lane, frontier, reserve_tokens, stream_);
     lend_kv_pages();
+    note_lifecycle();
 }
 
 void Program::reuse_lane(Lane lane, std::int64_t reserve_tokens,
@@ -1350,6 +1390,7 @@ void Program::reuse_lane(Lane lane, std::int64_t reserve_tokens,
     state_.reset_sampling(lane, stream_);
     control = LaneControl{.phase = LanePhase::Prompt, .sampling = sampling, .mask_armed = false};
     initialize_speculative(lane, phase);
+    note_lifecycle();
 }
 
 void Program::restore_lane(Lane lane, std::span<const std::int32_t> prefix,
@@ -1372,6 +1413,7 @@ void Program::restore_lane(Lane lane, std::span<const std::int32_t> prefix,
                           .mask_armed = false};
     initialize_speculative(lane, phase);
     if (cumulative_stats != nullptr) { control.speculative = *cumulative_stats; }
+    note_lifecycle();
 }
 
 void Program::set_sampling(Lane lane, const LaneSampling& sampling) {
@@ -1391,6 +1433,7 @@ void Program::set_sampling(Lane lane, const LaneSampling& sampling) {
             calibration              = {};
             calibration.pending      = pending;
             calibration.adaptive.law = law;
+            note_lifecycle();
         }
     }
 }
@@ -1473,6 +1516,7 @@ PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remai
         throw std::out_of_range("qwen4 Program: the remaining prompt is empty or "
                                 "exceeds the lane's reservation");
     }
+    note_lifecycle();
     if (dflash_) {
         const std::array lanes{lane};
         dflash_->flush(lanes);
@@ -1497,6 +1541,7 @@ PrefillStep Program::finish_prompt(Lane lane) {
         throw std::logic_error("qwen4 finalization requires a complete prompt frontier");
     }
     settle_expert_refill();
+    note_lifecycle();
     PrefillStep step;
     step.complete = true;
     upload_masks();

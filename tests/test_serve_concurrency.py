@@ -52,3 +52,47 @@ def test_modes_and_kv_storage_follow_the_target(tmp_path: Path) -> None:
         nano_args(tmp_path, "--kv-dtype", "nvfp4")
     with pytest.raises(CampaignError, match="no corpus"):
         nano_args(tmp_path, "--suite", "corpus-makespan")
+
+
+def test_forced_width_is_a_recorded_adaptive_control(tmp_path: Path) -> None:
+    points, args = nano_args(
+        tmp_path, "--mode", "mtp3", "--adaptive-draft", "--qualify-draft-tokens", "0"
+    )
+    (point,) = points
+    assert point.adaptive_draft and point.forced_draft_tokens == 0
+    assert point.key.startswith("mistral5_nano_mtp3_adaptive_forced0_")
+    command = bench.server_command(Path("ninfer-serve"), point, tmp_path / "log.jsonl", args)
+    assert command[command.index("--qualify-draft-tokens") + 1] == "0"
+    with pytest.raises(CampaignError, match="needs --adaptive-draft"):
+        nano_args(tmp_path, "--qualify-draft-tokens", "1")
+    with pytest.raises(CampaignError, match="exceeds"):
+        nano_args(tmp_path, "--mode", "mtp2", "--adaptive-draft", "--qualify-draft-tokens", "3")
+
+
+def test_qwen4_35b_uses_its_table_and_full_head(tmp_path: Path) -> None:
+    artifact = tmp_path / "35b.ninfer"
+    artifact.write_bytes(b"")
+    common = [
+        "--artifact",
+        f"qwen4_35b_a3b={artifact}",
+        "--suite",
+        "decode-saturation",
+        "--concurrency",
+        "4",
+        "--output",
+        str(tmp_path / "out"),
+        "--mode",
+        "dflash7",
+        "--adaptive-draft",
+    ]
+    args = bench.parse_args(common)
+    bench.validate_args(args)
+    with pytest.raises(CampaignError, match="requires --ngram-table"):
+        bench.build_points(bench.parse_artifacts(args.artifact), args)
+    args = bench.parse_args([*common, "--ngram-table", str(tmp_path / "table.bin")])
+    (point,) = bench.build_points(bench.parse_artifacts(args.artifact), args)
+    assert point.kv_dtype == "nvfp4"
+    command = bench.server_command(Path("ninfer-serve"), point, tmp_path / "log.jsonl", args)
+    assert command[command.index("--ngram-table") + 1] == str(tmp_path / "table.bin")
+    assert "--lm-head-draft" not in command
+    assert bench.proposal_head(point, args) == "full"

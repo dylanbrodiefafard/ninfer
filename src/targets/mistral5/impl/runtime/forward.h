@@ -58,6 +58,12 @@ struct SpeculativeRows {
     std::span<const std::int32_t> tokens;
     std::span<const std::int32_t> counts;
     std::span<const std::int32_t> accepted;
+    // Per row the device count and accepted drafts before the matcher's licensing clamp, and 1
+    // when mask exchange left every column valid (always for a round without masks), 0 when a
+    // mask error marked any column invalid, even if the licensed count fit below it.
+    std::span<const std::int32_t> raw_counts;
+    std::span<const std::int32_t> raw_accepted;
+    std::span<const std::uint8_t> mask_valid;
     std::span<const std::exception_ptr> row_errors;
     std::span<const float> logprobs;
     std::span<const std::int32_t> top_ids;
@@ -456,6 +462,8 @@ private:
     std::optional<CudaStream> mask_stream_;
     std::optional<qwen3_6::TokenMaskExchange> token_masks_;
     std::array<std::exception_ptr, kMaxLanes> mask_row_errors_{};
+    std::array<std::int32_t, kMaxLanes> raw_counts_{}, raw_accepted_{};
+    std::array<std::uint8_t, kMaxLanes> mask_valid_{};
     // The pending speculative round: its width, rows and lanes, until settle_round.
     bool round_pending_       = false;
     std::int32_t round_width_ = 0;

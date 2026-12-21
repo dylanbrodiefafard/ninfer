@@ -13,27 +13,30 @@ namespace {
 
 constexpr auto kPageTokens = static_cast<std::int64_t>(ops::kDsaPageTokens);
 
-// The adaptive picker's arms: draft counts 0 .. kMaxDrafts, of which a Program offers the first
-// draft_tokens + 1.
-constexpr std::array<std::uint32_t, kMaxDrafts + 1> kAdaptiveArms = [] {
-    std::array<std::uint32_t, kMaxDrafts + 1> arms{};
-    for (std::uint32_t k = 0; k < arms.size(); ++k) { arms.at(k) = k; }
-    return arms;
-}();
-
 // Pages that hold `tokens` tokens; the caller bounds tokens by one lane's capacity.
 std::uint32_t pages_for_tokens(std::int64_t tokens) {
     return static_cast<std::uint32_t>((tokens + kPageTokens - 1) / kPageTokens);
 }
 
-// The validated draft count; throws std::invalid_argument outside [0, kMaxDrafts] or for an
-// adaptive selection without drafts.
+// The validated draft count; throws std::invalid_argument outside [0, kMaxDrafts], for an
+// adaptive selection without drafts, or for a forced count without adaptive selection or above
+// the draft count.
 std::int32_t draft_tokens(const ProgramOptions& options) {
     if (options.draft_tokens < 0 || options.draft_tokens > kMaxDrafts ||
         (options.draft_tokens == 0 && options.draft_selection == DraftSelection::Adaptive)) {
         throw std::invalid_argument("mistral5 Program: draft tokens must be in [0, " +
                                     std::to_string(kMaxDrafts) +
                                     "], and adaptive selection needs at least one");
+    }
+    if (options.forced_draft_tokens &&
+        (options.draft_selection != DraftSelection::Adaptive || *options.forced_draft_tokens < 0 ||
+         *options.forced_draft_tokens > options.draft_tokens)) {
+        throw std::invalid_argument("mistral5 Program: a forced draft count requires adaptive "
+                                    "selection and a count in [0, draft tokens]");
+    }
+    if (!options.speculation_log_path.empty() && options.draft_tokens == 0) {
+        throw std::invalid_argument("mistral5 Program: the speculation log requires the MTP "
+                                    "drafter");
     }
     return options.draft_tokens;
 }
@@ -142,8 +145,38 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
       controls_(static_cast<std::size_t>(options.lanes)),
       mask_staging_(sizeof(std::uint32_t) *
                     static_cast<std::size_t>(State::kAllowedTokenWordStride) *
-                    static_cast<std::size_t>(options.lanes)) {
+                    static_cast<std::size_t>(options.lanes)),
+      chain_(static_cast<std::uint32_t>(options.lanes), options.context_tokens),
+      forced_arm_(options.forced_draft_tokens),
+      speculation_log_(options.speculation_log_path.empty()
+                           ? nullptr
+                           : std::make_unique<runtime::ChainLog>(options.speculation_log_path)) {
     flex_demand_ = plan_flex_demand(experts_, extents_);
+    if (speculation_log_) {
+        const runtime::ChainLogRecord start =
+            runtime::ChainLogStart{.backend        = runtime::ChainLogBackend::Mtp,
+                                   .selection      = draft_selection_ == DraftSelection::Adaptive
+                                                         ? runtime::ChainLogSelection::Adaptive
+                                                         : runtime::ChainLogSelection::Fixed,
+                                   .ceiling        = static_cast<std::uint32_t>(draft_tokens_),
+                                   .lanes          = static_cast<std::uint32_t>(options.lanes),
+                                   .context_tokens = options.context_tokens};
+        speculation_log_->submit(std::span(&start, 1));
+    }
+}
+
+void Program::note_lifecycle() {
+    ++membership_;
+    if (!chain_.pending()) { chain_.interrupt(); }
+}
+
+void Program::force_adaptive_arm(std::optional<std::int32_t> arm) {
+    if (!uses_online_draft_picker() || (arm && (*arm < 0 || *arm > draft_tokens_))) {
+        throw std::invalid_argument(
+            "mistral5 forced adaptive arm requires adaptive MTP and K in [0, draft tokens]");
+    }
+    forced_arm_ = arm;
+    note_lifecycle();
 }
 
 Program::LaneControl& Program::open_control(Lane lane) {
@@ -163,6 +196,7 @@ std::optional<Lane> Program::open_lane(std::int64_t reserve_tokens, const LaneSa
     controls_.at(static_cast<std::size_t>(*lane)) = LaneControl{
         .phase = LanePhase::Prompt, .sampling = sampling, .mask_armed = false, .speculative = {}};
     initialize_speculative(*lane, RestorePhase::Prompt, nullptr);
+    note_lifecycle();
     return lane;
 }
 
@@ -179,14 +213,10 @@ void Program::initialize_speculative(Lane lane, RestorePhase phase,
         return;
     }
     // Drafts are greedy argmax whatever the target law, but acceptance depends on the target's
-    // law, which selects the hazard table.
-    const LaneSampling& sampling        = control.sampling;
-    const runtime::AdaptiveDraftLaw law = sampling.temperature <= 0.0F
-                                              ? runtime::AdaptiveDraftLaw::Greedy
-                                          : sampling.p_less ? runtime::AdaptiveDraftLaw::PLess
-                                                            : runtime::AdaptiveDraftLaw::Sampled;
-    runtime::seed_adaptive_draft_state(state_.mtp_lane(lane).adaptive, runtime::kAdaptiveNoArm,
-                                       law);
+    // law, which the evidence records.
+    const LaneSampling& sampling = control.sampling;
+    runtime::chain_reset(state_.mtp_lane(lane).adaptive,
+                         runtime::adaptive_draft_law(sampling.temperature, sampling.p_less));
     control.speculative = SpeculativeStats{
         .backend      = SpeculativeBackend::Mtp,
         .enabled      = true,
@@ -201,6 +231,7 @@ void Program::close_lane(Lane lane) {
     state_.close(lane, stream_);
     control = LaneControl{};
     extents_.give_back(experts_);
+    note_lifecycle();
 }
 
 void Program::resize_lane(Lane lane, std::int32_t frontier, std::int64_t reserve_tokens) {
@@ -215,6 +246,7 @@ void Program::resize_lane(Lane lane, std::int32_t frontier, std::int64_t reserve
     }
     state_.resize(lane, frontier, reserve_tokens, stream_);
     extents_.give_back(experts_);
+    note_lifecycle();
 }
 
 void Program::reuse_lane(Lane lane, std::int64_t reserve_tokens,
@@ -233,6 +265,7 @@ void Program::reuse_lane(Lane lane, std::int64_t reserve_tokens,
         .phase = LanePhase::Prompt, .sampling = sampling, .mask_armed = false, .speculative = {}};
     // Another request: its drafting statistics and evidence start afresh.
     initialize_speculative(lane, RestorePhase::Prompt, nullptr);
+    note_lifecycle();
 }
 
 void Program::restore_lane(Lane lane, std::span<const std::int32_t> prefix,
@@ -255,12 +288,23 @@ void Program::restore_lane(Lane lane, std::span<const std::int32_t> prefix,
                           .mask_armed  = false,
                           .speculative = {}};
     initialize_speculative(lane, phase, cumulative_stats);
+    note_lifecycle();
 }
 
 void Program::set_sampling(Lane lane, const LaneSampling& sampling) {
     LaneControl& control = open_control(lane);
     validate_sampling(sampling);
+    const auto law = runtime::adaptive_draft_law(sampling.temperature, sampling.p_less);
+    if (drafter_enabled() && pending_round_ && state_.mtp_lane(lane).adaptive.law != law) {
+        throw std::logic_error("mistral5 cannot change the sampling law mid-round");
+    }
     control.sampling = sampling;
+    // A law change is a request-control operation at a settled boundary: the evidence learned
+    // under the previous law does not describe the new one. The same law keeps it.
+    if (drafter_enabled() && state_.mtp_lane(lane).adaptive.law != law) {
+        runtime::chain_reset(state_.mtp_lane(lane).adaptive, law);
+        note_lifecycle();
+    }
 }
 
 void Program::set_allowed_tokens(Lane lane, std::span<const std::uint32_t> words,
@@ -335,6 +379,7 @@ PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remai
     if (token_limit < 0) {
         throw std::invalid_argument("mistral5 Program: a negative prefill token limit");
     }
+    note_lifecycle();
     std::size_t count =
         std::min(remaining.size(), static_cast<std::size_t>(forward_.max_chunk_tokens()));
     if (token_limit > 0) { count = std::min(count, static_cast<std::size_t>(token_limit)); }
@@ -357,6 +402,7 @@ PrefillStep Program::finish_prompt(Lane lane) {
     if (control.phase != LanePhase::Prompt || state_.committed(lane) == 0) {
         throw std::logic_error("mistral5 finalization requires a complete prompt frontier");
     }
+    note_lifecycle();
     upload_masks();
     const SampledRows rows =
         forward_.sample_retained(lane, sampling_config(lane), control.sampling.top_logprobs);
@@ -444,41 +490,36 @@ void Program::resolve_round(std::span<const std::int32_t> counts,
             throw std::invalid_argument("mistral5 resolution exceeds its licensed packet");
         }
     }
-    if (drafter_enabled()) { resolve_speculative(counts); }
+    if (drafter_enabled()) { resolve_speculative(counts, request_ids); }
     pending_round_ = false;
 }
 
-std::int32_t Program::choose_drafts(std::span<const Lane> lanes,
-                                    std::span<const std::int32_t> room) {
-    pending_role_ = runtime::AdaptiveRoundRole::Selected;
-    if (std::ranges::none_of(room, [](std::int32_t r) { return r > 0; })) { return 0; }
-    if (draft_selection_ == DraftSelection::Fixed) { return draft_tokens_; }
-    const std::size_t rows = lanes.size();
-    std::array<const runtime::AdaptiveDraftState*, kMaxLanes> states{};
-    std::array<runtime::AdaptiveDraftLaw, kMaxLanes> laws{};
-    std::array<std::uint32_t, kMaxLanes> caps{};
-    std::uint32_t cap_k = 0;
-    for (std::size_t row = 0; row < rows; ++row) {
-        const runtime::AdaptiveDraftState& evidence = state_.mtp_lane(lanes[row]).adaptive;
-        states.at(row)                              = &evidence;
-        laws.at(row)                                = evidence.law;
-        caps.at(row)                                = static_cast<std::uint32_t>(room[row]);
-        cap_k                                       = std::max(cap_k, caps.at(row));
+std::int32_t Program::choose_drafts(std::span<const Lane> lanes, std::span<const std::int32_t> room,
+                                    bool exchange, runtime::AdaptiveTimingSample timing_sample) {
+    pending_chain_     = false;
+    pending_legal_max_ = 0;
+    for (std::size_t row = 0; row < lanes.size(); ++row) {
+        pending_caps_.at(row) = static_cast<std::uint32_t>(room[row]);
+        pending_legal_max_    = std::max(pending_legal_max_, pending_caps_.at(row));
     }
-    const auto arms     = std::span<const std::uint32_t>(kAdaptiveArms)
-                              .first(static_cast<std::size_t>(draft_tokens_) + 1);
-    const auto row_caps = std::span<const std::uint32_t>(caps).first(rows);
-    // The picker maximizes the batch's expected published tokens per second of estimated round
-    // time over arms [0, draft_tokens]; a probe overrides it for one round.
-    const std::uint32_t incumbent = runtime::adaptive_batch_next(
-        adaptive_batch_.at(rows - 1),
-        std::span<const runtime::AdaptiveDraftState* const>(states).first(rows), row_caps, arms,
-        &adaptive_time_, pending_length_, &adaptive_hops_, kAdaptiveSwitchSeconds);
-    const std::optional<std::uint32_t> probe = runtime::adaptive_explore_k(
-        adaptive_hops_, arms, adaptive_time_, cap_k,
-        std::span<const runtime::AdaptiveDraftLaw>(laws).first(rows), row_caps, pending_length_);
-    if (probe) { pending_role_ = runtime::AdaptiveRoundRole::PoolProbe; }
-    return static_cast<std::int32_t>(probe.value_or(incumbent));
+    if (draft_selection_ == DraftSelection::Fixed || forced_arm_) {
+        // Fixed and forced counts keep their width until every row is root-only; output clipping
+        // alone must not change a symmetric proposal's width.
+        if (pending_legal_max_ == 0) { return 0; }
+        return forced_arm_.value_or(draft_tokens_);
+    }
+    std::array<runtime::ChainRow<static_cast<std::uint32_t>(kMaxDrafts)>, kMaxLanes> rows{};
+    for (std::size_t row = 0; row < lanes.size(); ++row) {
+        rows.at(row) = {.evidence = &state_.mtp_lane(lanes[row]).adaptive,
+                        .cap      = pending_caps_.at(row)};
+    }
+    pending_chain_ = true;
+    return static_cast<std::int32_t>(
+        chain_
+            .choose(std::span<const runtime::ChainRow<static_cast<std::uint32_t>(kMaxDrafts)>>(rows)
+                        .first(lanes.size()),
+                    pending_legal_max_, pending_length_, exchange, membership_, timing_sample)
+            .arm);
 }
 
 RoundRows Program::speculative_round(std::span<const Lane> lanes,
@@ -492,12 +533,20 @@ RoundRows Program::speculative_round(std::span<const Lane> lanes,
         throw std::invalid_argument("mistral5 decode round has invalid membership or pending "
                                     "state");
     }
+    round_started_ = std::chrono::steady_clock::now();
+    // pending_lanes_ still holds the previous round's compact lanes.
+    if (lanes.size() != previous_rows_ ||
+        !std::equal(lanes.begin(), lanes.end(), pending_lanes_.begin())) {
+        ++membership_;
+    }
+    previous_rows_         = lanes.size();
     const std::size_t rows = lanes.size();
     std::array<ops::SamplingConfig, kMaxLanes> configs{};
     std::array<const qwen3_6::OutputSession*, kMaxLanes> outputs{};
     std::array<std::int32_t, kMaxLanes> report{};
     std::array<std::int32_t, kMaxLanes> room{};
     std::int32_t length = 0;
+    bool exchange       = false;
     for (std::size_t row = 0; row < rows; ++row) {
         const Lane lane            = lanes[row];
         const LaneControl& control = open_control(lane);
@@ -518,20 +567,52 @@ RoundRows Program::speculative_round(std::span<const Lane> lanes,
                                        {static_cast<std::int64_t>(output_limits[row]) - 1,
                                         funded - 1, static_cast<std::int64_t>(draft_tokens_)}));
         length       = std::max(length, state_.committed(lane));
+        // A session-backed row puts the round on the mask-exchange path (Forward::speculate
+        // exchanges masks at every positive count), a price cell of its own.
+        exchange = exchange || outputs.at(row) != nullptr;
     }
-    pending_length_      = static_cast<std::uint32_t>(length);
-    const std::int32_t k = choose_drafts(lanes, std::span<const std::int32_t>(room).first(rows));
+    pending_length_      = length;
+    pending_exchange_    = exchange;
+    const std::int32_t k = choose_drafts(lanes, std::span<const std::int32_t>(room).first(rows),
+                                         exchange, timing_sample);
     for (std::size_t row = 0; row < rows; ++row) {
         pending_extents_.at(row) = std::min(k, room.at(row));
+        if (speculation_log_ && uses_online_draft_picker()) {
+            const auto& evidence = state_.mtp_lane(lanes[row]).adaptive;
+            pending_predicted_.at(row) =
+                runtime::chain_row_yield(evidence, static_cast<std::uint32_t>(k),
+                                         pending_caps_.at(row))
+                    .tokens;
+            pending_first_hop_.at(row) = runtime::chain_first_hop(evidence);
+        }
     }
-    upload_masks();
-    const auto started = std::chrono::steady_clock::now();
-    const SpeculativeRows packet =
-        forward_.speculate(lanes, anchors, std::span(configs).first(rows), k,
-                           std::span<const std::int32_t>(pending_extents_).first(rows),
-                           std::span(report).first(rows), std::span(outputs).first(rows), experts_);
-    pending_seconds_ =
-        std::chrono::duration<float>(std::chrono::steady_clock::now() - started).count();
+    std::ranges::copy(lanes, pending_lanes_.begin());
+    SpeculativeRows packet;
+    try {
+        upload_masks();
+        packet = forward_.speculate(lanes, anchors, std::span(configs).first(rows), k,
+                                    std::span<const std::int32_t>(pending_extents_).first(rows),
+                                    std::span(report).first(rows), std::span(outputs).first(rows),
+                                    experts_);
+    } catch (...) {
+        // A failed round charges its work and teaches no acceptance.
+        if (pending_chain_) {
+            std::array<runtime::ChainOutcome<static_cast<std::uint32_t>(kMaxDrafts)>, kMaxLanes>
+                outcomes{};
+            for (std::size_t row = 0; row < rows; ++row) {
+                outcomes.at(row).evidence = &state_.mtp_lane(lanes[row]).adaptive;
+            }
+            chain_.resolve(
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - round_started_)
+                    .count(),
+                timing_sample,
+                std::span<const runtime::ChainOutcome<static_cast<std::uint32_t>(kMaxDrafts)>>(
+                    outcomes)
+                    .first(rows));
+            pending_chain_ = false;
+        }
+        throw;
+    }
     for (std::size_t row = 0; row < rows; ++row) {
         auto& control       = controls_.at(static_cast<std::size_t>(lanes[row]));
         control.mask_armed  = false;
@@ -542,12 +623,14 @@ RoundRows Program::speculative_round(std::span<const Lane> lanes,
     std::ranges::copy(packet.tokens, round_tokens_.begin());
     std::ranges::copy(packet.counts, round_counts_.begin());
     std::ranges::copy(packet.accepted, pending_accepted_.begin());
+    std::ranges::copy(packet.raw_counts, pending_raw_counts_.begin());
+    std::ranges::copy(packet.raw_accepted, pending_raw_accepted_.begin());
+    std::ranges::copy(packet.mask_valid, pending_mask_valid_.begin());
     if (logprobs == RoundLogprobs::Report) {
         std::ranges::copy(packet.logprobs, round_logprobs_.begin());
         std::ranges::copy(packet.top_ids, round_top_ids_.begin());
         std::ranges::copy(packet.top_logprobs, round_top_logprobs_.begin());
     }
-    std::ranges::copy(lanes, pending_lanes_.begin());
     pending_drafts_        = k;
     pending_timing_sample_ = timing_sample;
     pending_round_         = true;
@@ -563,15 +646,10 @@ RoundRows Program::speculative_round(std::span<const Lane> lanes,
     };
 }
 
-void Program::resolve_speculative(std::span<const std::int32_t> counts) {
+void Program::resolve_speculative(std::span<const std::int32_t> counts,
+                                  std::span<const std::uint64_t> request_ids) {
     forward_.settle_round(counts);
-    const bool adaptive = uses_online_draft_picker();
-    const auto k        = static_cast<std::uint32_t>(pending_drafts_);
-    if (adaptive) {
-        runtime::adaptive_observe_round_time(
-            adaptive_time_, static_cast<std::uint32_t>(counts.size()), k, pending_seconds_,
-            pending_length_, pending_timing_sample_);
-    }
+    const auto k = static_cast<std::uint32_t>(pending_drafts_);
     for (std::size_t row = 0; row < counts.size(); ++row) {
         if (counts[row] == 0) { continue; }
         const Lane lane             = pending_lanes_.at(row);
@@ -590,15 +668,106 @@ void Program::resolve_speculative(std::span<const std::int32_t> counts) {
                 ++stats.accepted_per_position.at(static_cast<std::size_t>(hop));
             }
         }
-        // Only a fully published packet is an acceptance observation; a prefix cut by a stop or
-        // an output limit says nothing about the drafts after it. A row that drafts nothing ages
-        // the evidence without a trial.
-        if (adaptive && counts[row] == round_counts_.at(row)) {
-            runtime::adaptive_record_round(
-                state_.mtp_lane(lane).adaptive, static_cast<std::uint32_t>(accepted),
-                static_cast<std::uint32_t>(extent), k, &adaptive_hops_, pending_role_);
+    }
+    // The round's service time ends with its settlement, before any trace formatting.
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - round_started_).count();
+    if (uses_online_draft_picker()) {
+        // Only a completely observed walk is an acceptance trial; a prefix cut by licensing, a
+        // stop or an output limit only ages the evidence. A forced count teaches acceptance only.
+        std::array<runtime::ChainOutcome<static_cast<std::uint32_t>(kMaxDrafts)>, kMaxLanes>
+            outcomes{};
+        for (std::size_t row = 0; row < counts.size(); ++row) {
+            outcomes.at(row) = {.evidence = &state_.mtp_lane(pending_lanes_.at(row)).adaptive,
+                                .extent   = static_cast<std::uint32_t>(pending_extents_.at(row)),
+                                .depth = static_cast<std::uint32_t>(pending_raw_accepted_.at(row)),
+                                .committed = counts[row] > 0,
+                                .complete  = complete_walk(row, counts[row])};
+        }
+        const auto rows =
+            std::span<const runtime::ChainOutcome<static_cast<std::uint32_t>(kMaxDrafts)>>(outcomes)
+                .first(counts.size());
+        if (pending_chain_) {
+            chain_.resolve(seconds, pending_timing_sample_, rows);
+        } else {
+            chain_.learn(k, rows);
         }
     }
+    if (speculation_log_ && !request_ids.empty()) { log_round(counts, request_ids, seconds); }
+    pending_chain_ = false;
+}
+
+bool Program::complete_walk(std::size_t row, std::int32_t published) const noexcept {
+    const std::int32_t raw = pending_raw_counts_.at(row);
+    return published > 0 && pending_mask_valid_.at(row) != 0 &&
+           raw == pending_raw_accepted_.at(row) + 1 && round_counts_.at(row) == raw &&
+           published == raw;
+}
+
+void Program::log_round(std::span<const std::int32_t> counts,
+                        std::span<const std::uint64_t> request_ids, double seconds) noexcept {
+    std::array<runtime::ChainLogRecord, kMaxLanes + 1> records;
+    const auto batch     = ++logged_batch_;
+    const auto selection = pending_chain_ ? runtime::ChainLogSelection::Adaptive
+                           : forced_arm_  ? runtime::ChainLogSelection::Forced
+                                          : runtime::ChainLogSelection::Fixed;
+    runtime::ChainLogBatch item{
+        .batch    = batch,
+        .start_us = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(round_started_.time_since_epoch())
+                .count()),
+        .c          = static_cast<std::uint32_t>(counts.size()),
+        .membership = membership_,
+        .frontier   = pending_length_,
+        .legal_max  = pending_legal_max_,
+        .arm        = static_cast<std::uint32_t>(pending_drafts_),
+        .selection  = selection,
+        .timing     = pending_timing_sample_,
+        .exchange   = pending_exchange_,
+        .discarded  = std::ranges::none_of(counts, [](std::int32_t count) { return count > 0; }),
+        .seconds    = seconds};
+    if (pending_chain_) {
+        const auto& trace     = chain_.trace();
+        item.cell             = trace.cell;
+        item.role             = trace.role;
+        item.incumbent        = trace.incumbent;
+        item.block            = trace.block;
+        item.position         = trace.position;
+        item.length           = trace.length;
+        item.events           = trace.events;
+        item.head_tail        = trace.head_tail;
+        item.head_seconds     = trace.head_seconds;
+        item.tail_seconds     = trace.tail_seconds;
+        item.audit_credit     = trace.audit_credit;
+        item.challenge_credit = trace.challenge_credit;
+        static_assert(runtime::kChainLogMaxK >= static_cast<std::uint32_t>(kMaxDrafts));
+        std::ranges::copy(trace.tokens, item.tokens.begin());
+        std::ranges::copy(trace.seconds, item.arm_seconds.begin());
+        std::ranges::copy(trace.sources, item.sources.begin());
+    }
+    records[0]         = item;
+    const bool learned = selection != runtime::ChainLogSelection::Fixed;
+    for (std::size_t row = 0; row < counts.size(); ++row) {
+        const LaneSampling& sampling =
+            controls_.at(static_cast<std::size_t>(pending_lanes_.at(row))).sampling;
+        records[row + 1] = runtime::ChainLogRow{
+            .batch       = batch,
+            .request     = request_ids[row],
+            .row         = static_cast<std::uint32_t>(row),
+            .law         = state_.mtp_lane(pending_lanes_.at(row)).adaptive.law,
+            .temperature = sampling.temperature,
+            .cap         = pending_caps_.at(row),
+            .extent      = static_cast<std::uint32_t>(pending_extents_.at(row)),
+            .depth       = static_cast<std::uint32_t>(pending_raw_accepted_.at(row)),
+            .raw_count   = static_cast<std::uint32_t>(pending_raw_counts_.at(row)),
+            .licensed    = static_cast<std::uint32_t>(round_counts_.at(row)),
+            .published   = static_cast<std::uint32_t>(counts[row]),
+            .mask_valid  = pending_mask_valid_.at(row) != 0,
+            .complete    = complete_walk(row, counts[row]),
+            .predicted   = learned ? pending_predicted_.at(row) : 0.0,
+            .first_hop   = learned ? pending_first_hop_.at(row) : 0.0};
+    }
+    speculation_log_->submit(std::span(records).first(counts.size() + 1));
 }
 
 SpeculativeStats Program::speculative_stats(Lane lane) const {

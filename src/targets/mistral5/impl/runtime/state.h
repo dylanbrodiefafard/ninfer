@@ -14,7 +14,7 @@
 #include "ninfer/ops/dsa.h"
 #include "ninfer/ops/gated_delta_product.h"
 #include "runtime/engine/paged_program/program_types.h"
-#include "runtime/generation/adaptive_draft.h"
+#include "runtime/generation/adaptive_chain.h"
 
 #include <cuda_runtime.h> // cudaStream_t
 
@@ -28,13 +28,18 @@
 
 namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS {
 
-// A lane's host-side drafting evidence: the adaptive picker's per-request state
-// (runtime/generation/adaptive_draft.h): its target law and its request's hop-hazard evidence.
-// It travels with a Preserve continuation image, so a live suspension resumes with it; a
-// Checkpoint image keeps only the law, and a new request resets it.
+// A lane's host-side drafting evidence: the adaptive chain controller's per-request state
+// (runtime/generation/adaptive_chain.h): its target law and its request's per-hop acceptance
+// counts. It travels with a Preserve continuation image, so a live suspension resumes with it; a
+// Checkpoint image keeps only the law, and a new request resets it. The continuation stores it as
+// bytes, which the disk tier identifies by kMtpEvidenceVersion.
 struct MtpLaneState {
-    runtime::AdaptiveDraftState adaptive;
+    runtime::ChainEvidence<static_cast<std::uint32_t>(kMaxDrafts)> adaptive;
 };
+
+// The schema tag of MtpLaneState in continuation images: the snapshot version of an MTP Program's
+// SSD tier.
+inline constexpr std::uint32_t kMtpEvidenceVersion = 0x4D540001U;
 
 /**
  * The recurrent and attention state of `lanes` lanes, in one device allocation. Lane l owns slot l

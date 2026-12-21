@@ -16,7 +16,8 @@
 #include "core/paged_kv_cache.h"
 #include "ninfer/types.h"
 #include "runtime/engine/paged_program/program_types.h"
-#include "runtime/generation/adaptive_draft.h"
+#include "runtime/generation/adaptive_chain.h"
+#include "runtime/generation/chain_log.h"
 
 #include <cuda_runtime.h>
 
@@ -25,6 +26,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <vector>
@@ -53,10 +56,9 @@ using runtime::paged_program::RoundLogprobs;
 enum class DraftSelection : std::uint8_t {
     // Every round drafts ProgramOptions::draft_tokens (fewer only where a row has no room).
     Fixed,
-    // The shared online picker (runtime/generation/adaptive_draft.h) chooses each round's count
-    // in [0, draft_tokens] from the Program's hop hazards, each request's evidence and the
-    // measured round times; one round in kAdaptiveExploreEvery probes a uniform arm, so every arm
-    // keeps fresh hazards and times.
+    // The adaptive chain controller (runtime/generation/adaptive_chain.h) chooses each round's
+    // count in [0, draft_tokens] from each request's acceptance evidence and the measured service
+    // time of each count at the round's batch size, exchange path and length band.
     Adaptive,
 };
 
@@ -82,6 +84,12 @@ struct ProgramOptions {
     // Draft tokens per round at most with the MTP drafter, in [0, kMaxDrafts]; 0 runs without it.
     std::int32_t draft_tokens      = 0;
     DraftSelection draft_selection = DraftSelection::Fixed;
+    // Qualification only, with adaptive selection: every round drafts this count in
+    // [0, draft_tokens] (force_adaptive_arm).
+    std::optional<std::int32_t> forced_draft_tokens;
+    // With the drafter, the numeric speculation log (runtime/generation/chain_log.h); empty for
+    // none.
+    std::filesystem::path speculation_log_path;
 };
 
 /** Device bytes of the Program's parts, for memory reporting. */
@@ -242,6 +250,18 @@ public:
         return drafter_enabled() && draft_selection_ == DraftSelection::Adaptive;
     }
 
+    // Qualification control: every later adaptive round drafts `arm`, in [0, draft_tokens], in
+    // place of the controller's choice, until called with nullopt. Rows draft at most their room,
+    // and the round narrows to K0 only when no row has room. Its acceptance still trains each
+    // request's evidence; its time trains no price. Throws std::invalid_argument without adaptive
+    // selection or for an arm outside that range.
+    void force_adaptive_arm(std::optional<std::int32_t> arm);
+
+    // The --speculation-log writer, or null.
+    [[nodiscard]] runtime::ChainLog* speculation_log() const noexcept {
+        return speculation_log_.get();
+    }
+
     // The open lane's request statistics (disabled without the drafter).
     [[nodiscard]] SpeculativeStats speculative_stats(Lane lane) const;
 
@@ -280,25 +300,34 @@ private:
         SpeculativeStats speculative;
     };
 
-    // The adaptive picker's switching margin, in seconds added to every arm but the incumbent:
-    // none, since the eager forward has no per-arm state (such as captured graphs) to switch.
-    static constexpr float kAdaptiveSwitchSeconds = 0.0F;
-
     [[nodiscard]] bool drafter_enabled() const noexcept { return draft_tokens_ > 0; }
 
     // Starts a request's drafting statistics and evidence on the lane (new request), or keeps
     // them (a live resume, which adopts the cumulative statistics and the image's evidence).
     void initialize_speculative(Lane lane, RestorePhase phase,
                                 const SpeculativeStats* cumulative_stats);
-    // The round's draft count: the picker's arm, or the fixed count while any row has room.
+    // The round's draft count over rows whose room is room[i]: the controller's arm, the forced
+    // arm or the fixed count while any row has room, else 0. Sets pending_chain_.
     [[nodiscard]] std::int32_t choose_drafts(std::span<const Lane> lanes,
-                                             std::span<const std::int32_t> room);
+                                             std::span<const std::int32_t> room, bool exchange,
+                                             runtime::AdaptiveTimingSample timing_sample);
+    // A lane or request lifecycle change: advances membership_ and ends the controller's timing
+    // block (at the next choice when a round is pending).
+    void note_lifecycle();
+    // Writes the settled round's batch and row records; seconds is its service time.
+    void log_round(std::span<const std::int32_t> counts, std::span<const std::uint64_t> request_ids,
+                   double seconds) noexcept;
     [[nodiscard]] RoundRows speculative_round(std::span<const Lane> lanes,
                                               std::span<const std::int32_t> anchors,
                                               std::span<const std::uint32_t> output_limits,
                                               RoundLogprobs logprobs,
                                               runtime::AdaptiveTimingSample timing_sample);
-    void resolve_speculative(std::span<const std::int32_t> counts);
+    void resolve_speculative(std::span<const std::int32_t> counts,
+                             std::span<const std::uint64_t> request_ids);
+    // Whether the pending round's row walked completely and published every column of it (a
+    // trial for the evidence): device count = accepted + 1, every mask column valid, and the
+    // licensed and published counts equal to the device count.
+    [[nodiscard]] bool complete_walk(std::size_t row, std::int32_t published) const noexcept;
 
     // The lane's control after checking that it is open; throws std::out_of_range otherwise.
     [[nodiscard]] LaneControl& open_control(Lane lane);
@@ -323,24 +352,39 @@ private:
     // allowed-token storage.
     PinnedHostBuffer mask_staging_;
     bool masks_staged_ = false;
-    // The adaptive picker's per-batch-size incumbents, the Program's hop hazards (by target law)
-    // and round-time model, and the role of the pending round's arm.
-    std::array<runtime::AdaptiveBatchKState, kMaxLanes> adaptive_batch_{};
-    runtime::AdaptiveHopRates adaptive_hops_{};
-    runtime::AdaptiveRoundTimeModel adaptive_time_{};
-    runtime::AdaptiveRoundRole pending_role_ = runtime::AdaptiveRoundRole::Selected;
-    // The pending round: its rows' lanes, draft count, extents, packet counts and accepted
-    // drafts, its wall time and timing class, and the longest committed length it ran at.
+    // The adaptive chain controller and the Program's membership generation, which advances on
+    // every lifecycle change of a lane or request and when a round's ordered compact lanes differ
+    // from the previous round's.
+    runtime::ChainController<static_cast<std::uint32_t>(kMaxDrafts)> chain_;
+    std::uint64_t membership_  = 0;
+    std::size_t previous_rows_ = 0; // the previous round's compact lanes, pending_lanes_ prefix
+    std::optional<std::int32_t> forced_arm_;
+    std::unique_ptr<runtime::ChainLog> speculation_log_;
+    std::uint64_t logged_batch_ = 0;
+    // The pending round: its rows' lanes, draft count, room caps, extents, packet counts, device
+    // walks before licensing and mask validity, whether the controller chose its count, its start
+    // on the host steady clock (its service time runs from there to the end of its settlement),
+    // its timing class, longest committed length and exchange path, and, with the log, each row's
+    // expected published tokens and common first-hop estimate before its update.
     static constexpr std::size_t kRoundColumns = static_cast<std::size_t>(kMaxLanes) * kVerifyWidth;
     bool pending_round_                        = false;
+    bool pending_chain_                        = false;
+    bool pending_exchange_                     = false;
     std::int32_t pending_rows_                 = 0;
     std::int32_t pending_drafts_               = 0;
+    std::uint32_t pending_legal_max_           = 0;
     std::array<Lane, kMaxLanes> pending_lanes_ = {};
-    std::array<std::int32_t, kMaxLanes> pending_extents_  = {};
-    std::array<std::int32_t, kMaxLanes> pending_accepted_ = {};
-    float pending_seconds_                                = 0.0F;
-    std::uint32_t pending_length_                         = 0;
-    runtime::AdaptiveTimingSample pending_timing_sample_  = runtime::AdaptiveTimingSample::Clean;
+    std::array<std::uint32_t, kMaxLanes> pending_caps_        = {};
+    std::array<std::int32_t, kMaxLanes> pending_extents_      = {};
+    std::array<std::int32_t, kMaxLanes> pending_accepted_     = {};
+    std::array<std::int32_t, kMaxLanes> pending_raw_counts_   = {};
+    std::array<std::int32_t, kMaxLanes> pending_raw_accepted_ = {};
+    std::array<std::uint8_t, kMaxLanes> pending_mask_valid_   = {};
+    std::array<double, kMaxLanes> pending_predicted_          = {};
+    std::array<double, kMaxLanes> pending_first_hop_          = {};
+    std::chrono::steady_clock::time_point round_started_{};
+    std::int64_t pending_length_                         = 0;
+    runtime::AdaptiveTimingSample pending_timing_sample_ = runtime::AdaptiveTimingSample::Clean;
     // The pending round's packet storage.
     std::array<std::int32_t, kRoundColumns> round_tokens_                 = {};
     std::array<std::int32_t, kMaxLanes> round_counts_                     = {};
