@@ -95,14 +95,14 @@ class Model(ExitStack):
             self.source.weight("head.weight", self.device).to(torch.bfloat16),
         )
 
-    def engram_rows(self, L, path, length):
-        """Source Engram rows [T, 24 * 256 / ...] of one sequence (as every reference arm)."""
+    def engram_rows(self, L, path, length, *, lo=0, hi=None):
+        """Decode one source Engram tile with its preceding token history."""
         session = base.Session(Path(path), 0, length, True)
-        window = base.Window(session, 0, length)
+        window = base.Window(session, lo, length if hi is None else hi)
         encoded = base.engram_tile([window], L, self.source, None, self.constants, self.pages)
         block = SimpleNamespace(variant="full", bank=None)
         e = base.decode_engram(encoded, 0, block, self.device)
-        return e.reshape(length, -1)
+        return e.reshape(window.rows, -1)
 
 
 class Bank:

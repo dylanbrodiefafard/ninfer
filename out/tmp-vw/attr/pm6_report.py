@@ -3,8 +3,18 @@
 import os
 
 import numpy as np
-from pm6 import ARMS, DROPS, RAISES
-from pm6_panel import ROOT, load, publish
+from pm6_plan import (
+    ARMS,
+    BASE,
+    DROPS,
+    KL,
+    ORDER,
+    RAISES,
+    completed,
+    panel_input,
+    publish,
+    weights_binding,
+)
 
 
 def means(terms):
@@ -92,13 +102,21 @@ def diagnostic(values):
 
 def summarize(result):
     values = result["values"]
+    gaps = {
+        key: {arm: np.asarray(m["terms"][arm]) - m["terms"]["full"] for arm in ARMS[1:]}
+        for key, m in values.items()
+    }
     return {
         "seconds": result["seconds"],
         "metrics": result["metrics"],
         "full_relative_logp": {
-            key: {arm: means(np.asarray(m["terms"][arm]) - m["terms"]["full"]) for arm in ARMS[1:]}
-            for key, m in values.items()
+            key: {arm: means(delta) for arm, delta in arms.items()} for key, arms in gaps.items()
         },
+        "full_relative_mean_absolute_logp_gap_nats": {
+            key: {arm: means(abs(delta)) for arm, delta in arms.items()}
+            for key, arms in gaps.items()
+        },
+        KL: {key: {arm: means(m[KL][arm]) for arm in ARMS} for key, m in values.items()},
         "interventions": contrast(values),
         **diagnostic(values),
     }
@@ -106,16 +124,21 @@ def summarize(result):
 
 def main():
     os.umask(0o077)
-    base = ROOT / "analysis/pm6"
+    weights = weights_binding()
     results = {}
-    for i in (6, 7, 8):
-        path = base / f"c{i}/result.json"
-        if path.is_file():
-            results[f"c{i}"] = summarize(load(path))
-    if not results:
-        raise SystemExit("no completed PM6 chunks")
-    publish(base / "summary.json", results)
-    print("summarized " + ", ".join(results))
+    for name, _ in ORDER:
+        directory = BASE / name
+        try:
+            panel, _ = panel_input(directory)
+        except (FileNotFoundError, ValueError, TypeError, KeyError):
+            print(f"{name}: no valid prepared panel")
+            continue
+        result = completed(directory, {"panel": panel, "weights": weights})
+        if result is not None:
+            results[directory.name] = summarize(result)
+    # Empty is authoritative too: an old summary must not describe invalid/stale results.
+    publish(BASE / "summary.json", results)
+    print("summarized " + (", ".join(results) or "no completed PM6 chunks"))
 
 
 if __name__ == "__main__":

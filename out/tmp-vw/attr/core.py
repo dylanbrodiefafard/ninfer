@@ -611,6 +611,7 @@ def layer(
     fields=None,
     out_device=None,
     shared_prefix=None,
+    residual_bf16=False,
 ):
     """One layer over rows X [n, HC, DIM] (BF16-valued), pre [n, HC]. Decoder layers under replay
     prefill get X from replay_start on (first_position = replay_start); the decoder's first
@@ -624,7 +625,17 @@ def layer(
     state (compressed rows, selections, pool) stays on the bank's device either way.
     `shared_prefix=(end, donor)` may reuse whole phase-2 chunks from a sequence with identical
     causal inputs and policy before absolute row `end`. The caller owns that invariant; donor
-    fields must match this call. Phase 1 still produces this branch's attention inputs."""
+    fields must match this call. Phase 1 still produces this branch's attention inputs.
+    In quantized inference, `residual_bf16` streams the already BF16-rounded X directly into
+    one host allocation, including the donor rows. It does not change the represented values.
+    """
+    if residual_bf16 and (
+        torch.is_grad_enabled()
+        or not CFG.quant
+        or out_device != "cpu"
+        or (fields is not None and "X" not in fields)
+    ):
+        raise ValueError("BF16 residual storage requires quantized host-output inference")
     L, W, ratio, geo, chunk, kv, main_new, st = _prepare(
         bank, policy, X, pre, state, first_position, replay_start, engram, chunk
     )
@@ -632,15 +643,22 @@ def layer(
     outs = []
     sels, pools = [], []
     begin = geo.dec
+    residual = (
+        torch.empty((geo.n - geo.dec, *X.shape[1:]), dtype=torch.bfloat16, device="cpu")
+        if residual_bf16
+        else None
+    )
     if shared_prefix is not None:
         end, donor = shared_prefix
         begin = end - geo.x0
         rows = begin - geo.dec
         if not (rows > 0 and begin < geo.n and rows % chunk == 0):
             raise ValueError("shared prefix must end at a phase-2 chunk boundary before the tail")
+        if residual is not None:
+            residual[:rows].copy_(donor.X[:rows])
         outs.append(
             {
-                k: v[:rows] if v is not None else None
+                k: v[:rows] if v is not None and (k != "X" or residual is None) else None
                 for k, v in (
                     (k, getattr(donor, "X_unrounded" if k == "Xu" else k))
                     for k in ("X", "Xu", "pre", "out", "y", "ids", "weights", "rows")
@@ -684,6 +702,8 @@ def layer(
             keep_rows=keep_rows,
             inject_out=inject_out[r0:r1] if inject_out is not None else None,
         )
+        if residual is not None:
+            residual[r0:r1].copy_(o.pop("X"))
         if fields is not None:
             o = {k: (v if k in fields or k in ("sel", "pool") else None) for k, v in o.items()}
         if out_device is not None:
@@ -707,7 +727,7 @@ def layer(
         return torch.cat([o[k] for o in outs]) if outs[0][k] is not None else None
 
     return LayerOut(
-        cat("X"),
+        residual if residual is not None else cat("X"),
         cat("pre"),
         st,
         cat("out"),

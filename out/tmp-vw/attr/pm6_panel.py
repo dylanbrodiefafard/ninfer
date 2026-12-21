@@ -8,26 +8,13 @@ import json
 import os
 import re
 from collections import defaultdict
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+from pm6_plan import BASE, COHORTS, ROOT, SOURCE, WINDOW, load, publish
 from tokenizers import Tokenizer
 
-ROOT = Path.home() / "ai/deepseek-1214-calib/private/multictx-20261219T2350Z"
-SOURCE = Path("/ssdpool2nvme/local_llm/models/deepseek_v4.1_flash_1214")
-ARMS = ("u4n-decomp", "cal1-u4n", "hosted")
-WINDOW = 32
-
-
-def load(path):
-    return json.loads(path.read_bytes())
-
-
-def publish(path, value):
-    tmp = path.with_suffix(".partial")
-    tmp.write_text(json.dumps(value, allow_nan=False))
-    tmp.replace(path)
+DRAW_ARM = "u4n-decomp"
 
 
 def token_readers():
@@ -79,7 +66,7 @@ def loop_onset(raw):
     return len(text[:start].encode()), kind
 
 
-def reasoning(path, vocabulary, tokenizer, hosted, limit, *, witness=False):
+def reasoning(path, vocabulary, limit, *, witness=False):
     """Read just the initial reasoning segment. Never join across retry or content framing."""
     ids, spans, raw = [], [], bytearray()
     with path.open("rb") as stream:
@@ -99,44 +86,27 @@ def reasoning(path, vocabulary, tokenizer, hosted, limit, *, witness=False):
                 break
             entries = logprobs.get("reasoning_content") or []
             start = len(raw)
-            if hosted:
-                if text:
-                    raw.extend(text.encode())
-                if len(raw) > limit * 8:
-                    break
-            else:
-                if text and not entries:
-                    break
-                for entry in entries:
-                    piece = bytes(entry["bytes"])
-                    matches = vocabulary.get(piece, ())
-                    if len(matches) != 1:
-                        return [], [], b""
-                    token = next(iter(matches))
-                    if token in (0, 1, 128821, 128822):
-                        return ids, spans, bytes(raw)
-                    spans.append(len(raw))
-                    ids.append(token)
-                    raw.extend(piece)
-                if len(ids) >= limit:
-                    break
-            if witness and b"\n" in raw[start:] and loop_onset(raw):
+            if text and not entries:
                 break
-    if hosted:
-        text = raw.decode()
-        encoded = tokenizer.encode(text, add_special_tokens=False)
-        offsets = [0]
-        for char in text:
-            offsets.append(offsets[-1] + len(char.encode()))
-        ids = encoded.ids
-        spans = [offsets[a] for a, _ in encoded.offsets]
+            for entry in entries:
+                piece = bytes(entry["bytes"])
+                matches = vocabulary.get(piece, ())
+                if len(matches) != 1:
+                    return [], [], b""
+                token = next(iter(matches))
+                if token in (0, 1, 128821, 128822):
+                    return ids, spans, bytes(raw)
+                spans.append(len(raw))
+                ids.append(token)
+                raw.extend(piece)
+            if len(ids) >= limit or (witness and b"\n" in raw[start:] and loop_onset(raw)):
+                break
     return ids[:limit], spans[:limit], bytes(raw)
 
 
-def capture(row, arm, readers, limit, *, witness=False):
-    path = ROOT / "arms" / arm / row["capture_file"]
-    tokenizer, vocab, _ = readers
-    return reasoning(path, vocab, tokenizer, arm == "hosted", limit, witness=witness)
+def capture(row, readers, limit, *, witness=False):
+    path = ROOT / "arms" / DRAW_ARM / row["capture_file"]
+    return reasoning(path, readers[1], limit, witness=witness)
 
 
 def prompt_ids(request, readers):
@@ -158,36 +128,32 @@ def probes(ids, prompt_length, offset, window):
     ]
 
 
-def select(rows, readers):
-    # The screen resolves same-seed redraws to the earliest eligible capture; never open other
-    # captures. Prefer a B loop and a B control at the same reasoning-token depth.
-    for arm in ARMS:
-        for row in rows[arm]:
-            if not row["loop"] or not row["s37_repetition"]:
+def select(rows, readers, *, omit_loop=None):
+    # The screen resolves redraws to the earliest eligible capture. Both cohorts must be B.
+    for row in rows:
+        if row["sample"] == omit_loop or not row["loop"] or not row["s37_repetition"]:
+            continue
+        ids, spans, raw = capture(row, readers, 8192, witness=True)
+        found = loop_onset(raw)
+        if found is None:
+            continue
+        onset, kind = found
+        offset = max((i for i, byte in enumerate(spans) if byte <= onset), default=-1)
+        if not WINDOW <= offset < len(ids) - 1:
+            continue
+        for control in rows:
+            if control["loop"] or control.get("recovery_retried") or control["censored"]:
                 continue
-            ids, spans, raw = capture(row, arm, readers, 8192, witness=True)
-            found = loop_onset(raw)
-            if found is None:
+            length = control.get("reasoning_published") or control["reasoning_tokens"]
+            if length is not None and length <= offset + 1:
                 continue
-            onset, kind = found
-            offset = max((i for i, byte in enumerate(spans) if byte <= onset), default=-1)
-            if not WINDOW <= offset < len(ids) - 1:
-                continue
-            for control_arm in (arm, *(a for a in ARMS if a != arm)):
-                for control in rows[control_arm]:
-                    if control["loop"] or control.get("recovery_retried") or control["censored"]:
-                        continue
-                    length = control.get("reasoning_published") or control["reasoning_tokens"]
-                    if length is not None and length <= offset + 1:
-                        continue
-                    cids, _, _ = capture(control, control_arm, readers, offset + 2)
-                    if len(cids) <= offset + 1:
-                        continue
-                    return offset, kind, [(arm, row, ids), (control_arm, control, cids)]
-    raise ValueError("no matched reasoning window")
+            cids, _, _ = capture(control, readers, offset + 2)
+            if len(cids) > offset + 1:
+                return offset, kind, [(row, ids), (control, cids)]
+    raise ValueError("no matched B/B reasoning window")
 
 
-def prepare(context, base, *, tiny=False):
+def prepare(context, base, *, tiny=False, extra=False):
     readers = token_readers()
     item = next(c for c in load(ROOT / "manifest.json")["contexts"] if c["index"] == context)
     key = item["key"]
@@ -203,9 +169,13 @@ def prepare(context, base, *, tiny=False):
             ),
             key=lambda r: r["sample"],
         )
-        for arm in ARMS
+        for arm in (DRAW_ARM, "hosted")
     }
-    offset, kind, pair = select(rows, readers)
+    omit = None
+    if extra:
+        _, _, canonical = select(rows[DRAW_ARM], readers)
+        omit = canonical[0][0]["sample"]
+    offset, criterion, pair = select(rows[DRAW_ARM], readers, omit_loop=omit)
     prompt = prompt_ids(load(path), readers)
     count = next(r["prompt_tokens"] for r in rows["hosted"] if r["prompt_tokens"])
     if len(prompt) != count or prompt[0] != 0 or prompt[-1] != 128821:
@@ -216,42 +186,52 @@ def prepare(context, base, *, tiny=False):
     else:
         window = WINDOW
     group = {
-        "name": f"c{context}",
+        "name": base.name,
         "replay": True,
         "prompt_length": len(prompt),
         "continuations": [],
     }
-    for (arm, row, ids), kind in zip(pair, ("loop", "control"), strict=True):
+    for (row, ids), cohort in zip(pair, COHORTS, strict=True):
         sequence = prompt + ids[: offset + 1]
-        file = base / f"{kind}.u32"
+        file = base / f"{cohort}.u32"
         np.asarray(sequence, dtype="<u4").tofile(file)
         group["continuations"].append(
             dict(
-                name=kind,
+                name=cohort,
                 path=str(file),
                 length=len(sequence),
                 probes=probes(sequence, len(prompt), offset, window),
-                draw=arm,
+                draw=DRAW_ARM,
                 sample=row["sample"],
                 capture_file=row["capture_file"],
             )
         )
     publish(
         base / "panel.json",
-        {"groups": [group], "prompt_mode": "source-template", "onset": offset, "criterion": kind},
+        {
+            "groups": [group],
+            "prompt_mode": "source-template",
+            "onset": offset,
+            "criterion": criterion,
+        },
     )
-    return len(prompt), offset, [(arm, row["sample"]) for arm, row, _ in pair]
+    return len(prompt), offset, [(DRAW_ARM, row["sample"]) for row, _ in pair]
 
 
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("context", type=int, choices=(6, 7, 8))
-    parser.add_argument("--tiny", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--tiny", action="store_true")
+    mode.add_argument("--extra", action="store_true")
     args = parser.parse_args()
-    base = ROOT / "analysis/pm6" / ("dry" if args.tiny else f"c{args.context}")
+    if args.extra and args.context != 6:
+        parser.error("--extra is the supplemental context-6 window")
+    name = "dry" if args.tiny else f"c{args.context}"
+    base = BASE / (f"{name}-extra" if args.extra else name)
     try:
-        length, offset, pair = prepare(args.context, base, tiny=args.tiny)
+        length, offset, pair = prepare(args.context, base, tiny=args.tiny, extra=args.extra)
     except Exception as error:
         # Some tokenizer exceptions contain input text. Never forward their messages.
         raise SystemExit(f"panel c{args.context} failed ({type(error).__name__})") from None

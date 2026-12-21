@@ -62,16 +62,24 @@ def metric_weights(seq, specs):
     return out
 
 
-def head_terms(X, pre, rows, targets, norm_w, head_w):
-    """[P, 3]: log P(tc), log P(eos), log P(probe target) at the probe rows."""
-    Xf = X[rows].float() if core.CFG.quant else X[rows].to(core.CFG.dtype)
+def head_logits(X, pre, norm_w, head_w):
+    """Unmasked vocabulary logits for the supplied rows at the reference head boundary."""
+    Xf = X.float() if core.CFG.quant else X.to(core.CFG.dtype)
     nw = norm_w if core.CFG.quant else norm_w.to(core.CFG.dtype)
-    h = core.norm(ref.hc_pre(Xf, pre[rows]), nw)
-    logp = torch.log_softmax(
-        core.mm(core.lp(h), head_w.T if core.CFG.quant else head_w.to(core.CFG.dtype).T), dim=-1
-    )
+    h = core.norm(ref.hc_pre(Xf, pre), nw)
+    return core.mm(core.lp(h), head_w.T if core.CFG.quant else head_w.to(core.CFG.dtype).T)
+
+
+def logp_terms(logp, targets):
     return torch.stack(
         (logp[:, S.TC], logp[:, S.EOS], logp.gather(1, targets[:, None])[:, 0]), dim=1
+    )
+
+
+def head_terms(X, pre, rows, targets, norm_w, head_w):
+    """[P, 3]: log P(tc), log P(eos), log P(probe target) at the probe rows."""
+    return logp_terms(
+        torch.log_softmax(head_logits(X[rows], pre[rows], norm_w, head_w), -1), targets
     )
 
 
