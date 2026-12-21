@@ -230,6 +230,10 @@ Run simulate(const Point& point, const chain_sim::Timing& timing, int forced, Co
                 for (std::uint32_t k = 0; k <= w.kmax; ++k) {
                     *trace << (k ? "," : "") << panel.seconds[k];
                 }
+                *trace << R"(],"level_seconds":[)";
+                for (std::uint32_t k = 0; k <= w.kmax; ++k) {
+                    *trace << (k ? "," : "") << timing.level_seconds(k, i);
+                }
                 *trace << "]}\n";
             }
             run.round_roles.push_back(static_cast<std::uint8_t>(role));

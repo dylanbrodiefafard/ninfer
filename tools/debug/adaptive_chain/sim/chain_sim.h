@@ -188,6 +188,15 @@ public:
         return price_[k] * factor * (switched ? 1.0 + shape_.switch_cost : 1.0);
     }
 
+    // Width k's expected round time at this round's shared level, its own noise averaged out
+    // (lognormal mean of the own term), for traces that compare prices with the truth.
+    [[nodiscard]] double level_seconds(std::size_t k, std::size_t round) const {
+        const std::vector<double>& common = (*residuals_)[0];
+        const std::size_t back            = (round + 3 * offset_) % common.size();
+        const double shared               = common[common.size() - 1 - back];
+        return price_[k] * std::exp(shared_[k] * shared + 0.5 * own_[k] * own_[k]) / norm_[k];
+    }
+
 private:
     [[nodiscard]] double log_factor(std::size_t k, std::size_t round) const {
         const std::vector<double>& common = (*residuals_)[0];

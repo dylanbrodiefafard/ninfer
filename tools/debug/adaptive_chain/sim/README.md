@@ -36,7 +36,9 @@ A world needs a traced campaign point with the controller run (`new`) and every 
 `--content coupled|fresh|position` (default coupled); `--rho`, `--elasticity` and `--own
 white|tape` shape the timing model (defaults: the calibrated fit below); `--switch` adds a
 first-round cost to a width change; `--trace DIR` writes the controller's rounds as one chain log
-per world and replicate, which `log_checks.py` and the live-log analyses read; `--predict` prints the controller's
+per world and replicate, which `log_checks.py` and the live-log analyses read (each round also
+carries `level_seconds`, every width's expected round time at that round's shared level, so prices
+can be compared with the truth); `--predict` prints the controller's
 predicted yield and panel price per width against the forced runs. Loss against F is charged per
 round at F's cost for the same round index, so rounds taken in slow phases are not blamed for
 the level.
@@ -98,6 +100,15 @@ These findings precede level-scaled prices; the last item covers that change.
   With them, Nano C12 rises from .968 to .975 (.973–.974 per block at 24 replicates, +.002 to
   +.011 under every timing shape tried). C8 moves by −.001 to +.008, and 35B points and streams by
   at most ±.001.
+* With level-scaled prices, the Nano C12 shortfall (about 2.5%) splits into exploration that the
+  credits budget (challenges .6%, audits .35%, learn blocks .35%, confirmations .3%) and use of a
+  wrong arm (1.0%). When the wrong arm is in use, K0's price stands a median 20% above K0's true
+  level: about half is error when it was measured (short tails), half level drift since. Four
+  general remedies each moved C12 by at most +.002 at 24 replicates: timing variance in the
+  challenge optimism, optimism for weak or stale prices, challenge debits at realized lost seconds,
+  and optimism by the best arm's price move since the challenger was measured. Scaling every price
+  to the incumbent's level lost .02, because drafting widths move about 1.4 times as much as K0.
+  The sim's C12 hindsight headroom is .1%, so any exploration there is pure cost.
 * 35B greedy C1/C2 with identical content per width: .980/.994. A live gap there comes mostly
   from each fixed width producing different text.
 * Per-row heterogeneous widths: the ideal-packing bound on a 50/50 code/prose batch is
