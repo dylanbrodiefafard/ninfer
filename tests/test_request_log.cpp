@@ -280,6 +280,7 @@ int main() {
              {ninfer::RecoveryEventKind::RetryStarted, "retry_started"},
              {ninfer::RecoveryEventKind::RetryPrefillComplete, "retry_prefill_complete"},
              {ninfer::RecoveryEventKind::ReplayDiscarded, "replay_discarded"},
+             {ninfer::RecoveryEventKind::ForcedToolCall, "forced_tool_call"},
              {ninfer::RecoveryEventKind::Finished, "finished"},
              {ninfer::RecoveryEventKind::Exhausted, "exhausted"}}) {
         recovery_event.kind                 = kind;

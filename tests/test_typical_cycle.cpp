@@ -1,6 +1,9 @@
 // Suffix-square detector: exact at p<256, Hamming ≤ 2p/512 otherwise, through p=2048.
 #include "runtime/contract/typical_cycle.h"
+#include "runtime/contract/answer_cycle.h"
 #include "runtime/contract/reasoning_recovery.h"
+
+#include <bit>
 
 #include <iostream>
 #include <span>
@@ -421,6 +424,72 @@ int singleton_trap_lemma() {
     return failures;
 }
 
+int answer_cycle_evidence() {
+    using ninfer::OutputChannel;
+    using ninfer::runtime::RepeatedAnswerSpan;
+    using ninfer::runtime::RepeatedChannelSpan;
+    constexpr auto content = OutputChannel::Content;
+    // One byte per synthetic token. Paragraphs can differ in length and wording without
+    // stopping the return of complete adjacent lines in the rest of each unit.
+    const auto alphabet = [] {
+        std::array<char, 128> bytes{};
+        for (std::size_t i = 0; i < bytes.size(); ++i) { bytes[i] = static_cast<char>(i); }
+        return bytes;
+    }();
+    const auto token_bytes = [&](TokenId token) {
+        return std::string_view(&alphabet.at(static_cast<std::size_t>(token)), 1);
+    };
+    std::string answer;
+    for (int copy = 0; copy < 24; ++copy) {
+        answer += "Write.\nScore.\nCompare.\nDone.\n";
+        if (copy % 2 != 0) { answer += "Well.\n"; }
+        answer += copy % 3 == 0 ? "Proceed.\n" : "Proceed now.\n";
+    }
+    const std::vector<TokenId> loop(answer.begin(), answer.end());
+    const auto first_hit = [&]() {
+        RepeatedAnswerSpan detector;
+        for (std::size_t i = 1; i <= loop.size(); ++i) {
+            if (detector.observe(std::span(loop).first(i), token_bytes)) { return i; }
+        }
+        return std::size_t{0};
+    }();
+    int failures = check(first_hit >= 256 && first_hit < 450,
+                         "rotating substitutions, insertions and deletions escaped detection");
+
+    constexpr std::string_view hex = "0123456789abcdef";
+    std::string truth_table, counters, enumeration, hex_dump, checklist, inline_counters;
+    for (unsigned row = 0; row < 256; ++row) {
+        for (unsigned bit = 8; bit-- > 0;) {
+            truth_table += (row & (1u << bit)) != 0 ? "| 1 " : "| 0 ";
+        }
+        truth_table += "| " + std::to_string(std::popcount(row) % 2) + " |\n";
+        const auto number = std::to_string(1000 + row);
+        counters += "counter = " + number + "\n";
+        enumeration += "record " + number + " [active]\n";
+        hex_dump += std::string{hex[row >> 4], hex[row & 15u]} +
+                    "00  00 ff 00 ff 00 ff 00 ff 00 ff 00 ff 00 ff ff ff\n";
+        checklist += number + ". [ ] Check status\n    Check result\n    Save result\n    Done\n";
+        inline_counters += "Counter value now " + number + "; ";
+    }
+    for (const auto* text :
+         {&truth_table, &counters, &enumeration, &hex_dump, &checklist, &inline_counters}) {
+        const std::vector<TokenId> entries(text->begin(), text->end());
+        RepeatedAnswerSpan advancing;
+        failures += check(!advancing.observe(entries, token_bytes),
+                          "progress through low-vocabulary records is not an answer loop");
+    }
+
+    RepeatedChannelSpan<RepeatedAnswerSpan> attributed;
+    std::vector<std::optional<OutputChannel>> channels(loop.size(), content);
+    for (std::size_t i = 150; i < channels.size(); i += 150) { channels[i].reset(); }
+    attributed.observe(loop, channels, content, {}, token_bytes);
+    failures += check(!attributed.detected(), "framing gaps cannot combine into loop evidence");
+    std::ranges::fill(channels, content);
+    attributed.observe(loop, channels, content, {}, token_bytes);
+    failures += check(attributed.detected(), "a contiguous content loop still latches after a gap");
+    return failures;
+}
+
 // Closed class: if Square_p and the next token is c, the suffix remains a square.
 int closed_class_stay_leave() {
     std::vector<TokenId> u(kTypicalCyclePeriodMin);
@@ -458,6 +527,7 @@ int main() {
     failures += detector_fuzzy_budget();
     failures += detector_new_long_periods();
     failures += persistent_recovery_evidence();
+    failures += answer_cycle_evidence();
     failures += detector_non_square_permutation();
     failures += host_gates();
     failures += singleton_trap_lemma();

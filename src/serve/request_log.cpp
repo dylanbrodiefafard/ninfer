@@ -684,6 +684,8 @@ const char* recovery_stage_name(ninfer::RecoveryEventKind kind) noexcept {
         return "finished";
     case ninfer::RecoveryEventKind::Exhausted:
         return "exhausted";
+    case ninfer::RecoveryEventKind::ForcedToolCall:
+        return "forced_tool_call";
     case ninfer::RecoveryEventKind::ToolGrammar:
         return "tool_grammar";
     }

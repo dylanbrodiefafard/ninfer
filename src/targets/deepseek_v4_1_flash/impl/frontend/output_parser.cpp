@@ -336,8 +336,17 @@ void OutputParser::push(std::span<const TokenId> tokens, OutputPublication& out,
     }
 }
 
-void OutputParser::finish(OutputPublication& out, std::string_view stopped_bytes) {
+void OutputParser::finish(OutputPublication& out, std::string_view stopped_bytes,
+                          UnfinishedOpener opener) {
     if (phase_ == Phase::Terminal) { return; }
+    if (opener == UnfinishedOpener::Forced && phase_ == Phase::Content && !pending_.bytes.empty() &&
+        kBlockTrigger.starts_with(pending_.bytes)) {
+        fail(out, "turn ended inside DSML opener", pending_.bytes.size(), {},
+             ToolGrammarIssue::Truncated);
+        pending_ = {};
+        phase_   = Phase::Terminal;
+        return;
+    }
     if (phase_ == Phase::Content && !tool_names_.empty() && !stopped_bytes.empty() &&
         pending_.bytes.size() < kBlockTrigger.size() && kBlockTrigger.starts_with(pending_.bytes)) {
         const auto rest = kBlockTrigger.substr(pending_.bytes.size());

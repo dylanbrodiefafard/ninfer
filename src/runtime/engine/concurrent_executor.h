@@ -3,6 +3,7 @@
 // Small fixed-capacity request scheduling and batched decode execution for every backend.
 
 #include "ninfer/types.h"
+#include "runtime/contract/answer_cycle.h"
 #include "runtime/contract/generation_recovery.h"
 #include "runtime/contract/published_output.h"
 #include "runtime/contract/reasoning_recovery.h"
@@ -102,6 +103,8 @@ public:
     using PreparedPrompt                      = typename Frontend::PreparedPrompt;
     using OutputSession                       = typename Frontend::OutputSession;
     static constexpr bool kGenerationRecovery = Frontend::supports_generation_recovery;
+    static constexpr bool kContentLoopToolCall =
+        requires(OutputSession& output) { output.arm_content_loop_tool_call(std::uint32_t{}); };
     using RecoveryContext = typename detail::RecoveryVocabulary<Frontend>::Context;
     using RecoveryNotice  = typename detail::RecoveryVocabulary<Frontend>::Notice;
 
@@ -694,8 +697,10 @@ private:
         std::uint32_t withheld_content_tokens = 0;
         std::size_t recovery_reasoning_begin  = 0;
         std::vector<ChatMessage> prior_recovery_feedback;
-        RepeatedChannelSpan reasoning_cycle;
-        RepeatedChannelSpan content_cycle;
+        RepeatedChannelSpan<> reasoning_cycle;
+        RepeatedChannelSpan<> content_cycle;
+        std::unique_ptr<RepeatedChannelSpan<RepeatedAnswerSpan>> tool_content_cycle;
+        bool forced_tool_attempt                = false;
         bool guard_repeated_reasoning           = false;
         bool guard_repeated_content             = false;
         std::uint32_t previous_reasoning_tokens = 0;
@@ -1178,7 +1183,8 @@ private:
     }
 
     [[nodiscard]] static bool has_recovery_activity(const Request& request) noexcept {
-        return request.cycle_exclusions != 0 || !request.recovery_cause.empty();
+        return request.cycle_exclusions != 0 || !request.recovery_cause.empty() ||
+               request.recovery.forced_tool_call;
     }
 
     [[nodiscard]] static RecoveryEvent
@@ -1984,8 +1990,10 @@ private:
         request->recovery_reasoning_begin = request->reasoning.size();
         request->reasoning_cycle          = {};
         request->content_cycle            = {};
-        request->guard_repeated_content   = generation_recovery_;
-        request->stop_suppression_active  = !request->output.model_stop_tokens_allowed();
+        request->tool_content_cycle.reset();
+        request->guard_repeated_content  = generation_recovery_;
+        request->forced_tool_attempt     = false;
+        request->stop_suppression_active = !request->output.model_stop_tokens_allowed();
         // Synchronize against the retry plan's sampler state, not the failed attempt's.
         // The first prefill sample can already close reasoning.
         request->options.execution.suppressed_token_ids   = execution.suppressed_token_ids;
@@ -2170,9 +2178,24 @@ private:
             }
         }
         if (!request->guard_repeated_content) { return; }
-        if (!request->output.preview_free_text_content()) {
-            // Native publication knows that literal closing markup is still
-            // argument data. Conservatively end answer monitoring for this response.
+        const bool free_text = request->output.preview_free_text_content();
+        if constexpr (kContentLoopToolCall) {
+            auto& early = request->tool_content_cycle;
+            if (request->output.preview_content_loop_tools_enabled()) {
+                if (!free_text) {
+                    early.reset();
+                    return;
+                }
+                if (!early) { early = std::make_unique<RepeatedChannelSpan<RepeatedAnswerSpan>>(); }
+                early->observe(tokens, channels, OutputChannel::Content, {}, [&](TokenId token) {
+                    return instance_.loaded->frontend.token_bytes(token);
+                });
+                return;
+            }
+            early.reset();
+        }
+        if (!free_text) {
+            // Literal closing markup may still be argument data; stop watching this response.
             request->guard_repeated_content = false;
             request->content_cycle          = {};
             return;
@@ -2180,11 +2203,25 @@ private:
         request->content_cycle.observe(tokens, channels, OutputChannel::Content);
     }
 
-    bool fail_repeated_content(const std::shared_ptr<Request>& request) {
-        if (!request->guard_repeated_content || !request->content_cycle.detected()) {
+    // A settled, nonterminal proof can redirect the next sample without changing KV or
+    // retracting output. The attempt remains subject to the ordinary tool grammar and budget.
+    bool handle_repeated_content(const std::shared_ptr<Request>& request, bool can_continue) {
+        const bool early = request->tool_content_cycle && request->tool_content_cycle->detected();
+        if (!request->guard_repeated_content || (!early && !request->content_cycle.detected())) {
             return false;
         }
-        if (request->nonthinking_recovery && request->content.empty()) {
+        if constexpr (kContentLoopToolCall) {
+            if (early && can_continue && !request->recovery.forced_tool_call &&
+                request->output.arm_content_loop_tool_call(request->budget->remaining())) {
+                request->recovery.forced_tool_call = true;
+                request->forced_tool_attempt       = true;
+                request->tool_content_cycle.reset();
+                publish_recovery(request, RecoveryEventKind::ForcedToolCall, "repeated_content");
+                return false;
+            }
+        }
+        if (!request->recovery.forced_tool_call && request->nonthinking_recovery &&
+            request->content.empty()) {
             PublishedOutput unpublished;
             return recover_unpublished_attempt(request, unpublished, "repeated_content");
         }
@@ -2209,7 +2246,7 @@ private:
                                        "tool_loop_escalation");
                     return;
                 }
-                if (fail_repeated_content(request)) { return; }
+                if (handle_repeated_content(request, false)) { return; }
             }
             if ((reason == FinishReason::StopToken || reason == FinishReason::StopString) &&
                 request->output.has_answer_content()) {
@@ -2266,7 +2303,12 @@ private:
                 "output_budget");
             return;
         }
-        if (fail_repeated_content(request)) { return; }
+        if (handle_repeated_content(request, false)) { return; }
+        if (calls.empty() && request->forced_tool_attempt) {
+            recovery_exhausted(request, "forced DSML opener did not produce a complete tool call",
+                               "repeated_content");
+            return;
+        }
         const auto reasoning =
             std::string_view(request->reasoning).substr(request->recovery_reasoning_begin);
         auto proof        = tool_cycle_action(*request, calls, reasoning);
@@ -2301,6 +2343,9 @@ private:
             request->nonthinking_recovery |= request->tool_escalation || capped;
             queue_recovery(request);
             return;
+        }
+        if (request->forced_tool_attempt && action == ToolCycleAction::Publish) {
+            set_recovery_outcome(*request, RecoveryOutcome::ForcedToolCall, "repeated_content");
         }
         complete_success(request, reason, stop_token_kind);
     }
@@ -2362,7 +2407,8 @@ private:
             if (!issue) { throw std::logic_error("invalid tool preview has no diagnostic"); }
             request->output.discard_preview();
             const auto count = static_cast<std::uint32_t>(tokens.size());
-            if (issue->cause == ToolGrammarIssue::FramingMismatch) {
+            if (issue->cause == ToolGrammarIssue::FramingMismatch &&
+                !request->forced_tool_attempt) {
                 issue->outcome = "not_retried";
                 record_tool_diagnostic(request, std::move(*issue), tokens, source);
                 const auto error = std::make_exception_ptr(
@@ -2377,7 +2423,7 @@ private:
             // Both settlement paths handle their cancellation snapshot before previewing a row.
             // A later cancellation belongs to the next boundary, including a queued retry.
             const bool retry = generation_recovery_ && request->recovery_context &&
-                               !has_streamed_prose(*request) &&
+                               !request->forced_tool_attempt && !has_streamed_prose(*request) &&
                                !clean_retries_forbidden(*request) && !request->tool_escalation &&
                                reason == FinishReason::None &&
                                request->recovery.attempts < maximum_recovery_attempts() &&
@@ -2393,7 +2439,9 @@ private:
                 PublishedOutput unpublished;
                 (void)recover_unpublished_attempt(request, unpublished, "tool_schema_invalid");
             } else {
-                recovery_exhausted(request, detail, "tool_schema_invalid");
+                recovery_exhausted(request, detail,
+                                   request->forced_tool_attempt ? "repeated_content"
+                                                                : "tool_schema_invalid");
             }
         } else {
             throw std::logic_error("output session reported an unsupported tool failure");
@@ -5183,7 +5231,7 @@ private:
             if (terminal[row]) {
                 finish_generation(request, finish_reasons[row], stop_token_kinds[row]);
             } else {
-                (void)fail_repeated_content(request);
+                (void)handle_repeated_content(request, true);
             }
         }
 

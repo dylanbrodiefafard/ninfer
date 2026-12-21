@@ -2,6 +2,7 @@
 
 #include "ninfer/types.h"
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -59,6 +60,30 @@ template <typename TokenBytes>
     return digits;
 }
 
+// Rolling fingerprint only locates candidates. Callers compare represented token IDs exactly.
+template <std::size_t Width>
+class RepetitionWindowHash {
+public:
+    [[nodiscard]] std::uint64_t push(std::span<const TokenId> tokens, std::size_t index) {
+        if (index >= Width) { hash_ -= atom(tokens[index - Width]) * power_; }
+        hash_ = hash_ * base_ + atom(tokens[index]);
+        return hash_;
+    }
+
+private:
+    static constexpr std::uint64_t atom(TokenId token) {
+        return static_cast<std::uint32_t>(token) + std::uint64_t{1};
+    }
+
+    static constexpr std::uint64_t base_  = 0x100000001b3ULL;
+    static constexpr std::uint64_t power_ = [] {
+        std::uint64_t result = 1;
+        for (std::size_t i = 1; i < Width; ++i) { result *= base_; }
+        return result;
+    }();
+    std::uint64_t hash_ = 0;
+};
+
 // Three non-overlapping occurrences of the same 256-token passage,
 // plus >=4096 distinct generated tokens covered by repeat passages. Overlapping
 // windows count their covered tokens only once. This leaves room for shorter
@@ -74,12 +99,10 @@ public:
     [[nodiscard]] bool observe(std::span<const TokenId> generated) {
         if (generated.size() < processed_) { *this = {}; }
         while (processed_ < generated.size()) {
-            const auto i = processed_++;
-            if (i >= window) { hash_ -= atom(generated[i - window]) * power_; }
-            hash_ = hash_ * base_ + atom(generated[i]);
+            const auto hash = hash_.push(generated, processed_++);
             if (processed_ < window) { continue; }
             const auto begin        = processed_ - window;
-            const auto [first, end] = occurrences_.equal_range(hash_);
+            const auto [first, end] = occurrences_.equal_range(hash);
             bool found              = false;
             for (auto candidate = first; candidate != end; ++candidate) {
                 auto& occurrence = candidate->second;
@@ -99,7 +122,7 @@ public:
                 if (has_three_ && repeated_tokens_ >= minimum_repeated_tokens) { return true; }
                 break;
             }
-            if (!found) { occurrences_.emplace(hash_, Occurrence{begin, processed_, 1}); }
+            if (!found) { occurrences_.emplace(hash, Occurrence{begin, processed_, 1}); }
         }
         return false;
     }
@@ -108,51 +131,48 @@ private:
         std::size_t first_begin, last_end, copies;
     };
 
-    static constexpr std::uint64_t atom(TokenId token) {
-        return static_cast<std::uint32_t>(token) + std::uint64_t{1};
-    }
-
-    static constexpr std::uint64_t base_  = 0x100000001b3ULL;
-    static constexpr std::uint64_t power_ = [] {
-        std::uint64_t result = 1;
-        for (std::size_t i = 1; i < window; ++i) { result *= base_; }
-        return result;
-    }();
     std::size_t processed_       = 0;
     std::size_t repeated_tokens_ = 0, covered_end_ = 0;
-    bool has_three_     = false;
-    std::uint64_t hash_ = 0;
+    bool has_three_ = false;
+    RepetitionWindowHash<window> hash_;
     std::unordered_multimap<std::uint64_t, Occurrence> occurrences_;
 };
 
 // Only genuine contiguous tokens of the selected channel are evidence. Other
 // channels, tool arguments and framing gaps cannot manufacture a repeated span.
 // A proved repeat stays latched even if the same decode round later reaches EOS.
+template <typename Detector = RepeatedTokenSpan>
 class RepeatedChannelSpan {
 public:
+    template <typename... DetectorArgs>
     void observe(std::span<const TokenId> tokens,
                  std::span<const std::optional<OutputChannel>> channels, OutputChannel channel,
-                 std::span<const std::uint8_t> digit_tokens = {}) {
+                 std::span<const std::uint8_t> digit_tokens = {}, const DetectorArgs&... args) {
         if (tokens.size() != channels.size()) {
             throw std::logic_error("repetition attribution size mismatch");
         }
         for (std::size_t i = 0; i < tokens.size() && !detected_; ++i) {
             if (channels[i] != channel) {
-                tokens_.clear();
-                detector_ = {};
+                break_span();
                 continue;
             }
             const auto token = static_cast<std::size_t>(tokens[i]);
             // The synthetic ID is outside the model vocabulary. Non-digit IDs stay exact.
             tokens_.push_back(token < digit_tokens.size() && digit_tokens[token] ? -1 : tokens[i]);
-            detected_ = detector_.observe(tokens_);
+            detected_ = detector_.observe(tokens_, args...);
         }
+    }
+
+    void break_span() {
+        if (tokens_.empty()) { return; }
+        tokens_.clear();
+        detector_ = {};
     }
 
     [[nodiscard]] bool detected() const noexcept { return detected_; }
 private:
     std::vector<TokenId> tokens_;
-    RepeatedTokenSpan detector_;
+    Detector detector_;
     bool detected_ = false;
 };
 

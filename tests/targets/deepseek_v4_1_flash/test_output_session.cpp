@@ -1384,6 +1384,65 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
               "an ambiguous ordinary suffix without the complete trigger still publishes");
     }
     {
+        ninfer::PromptInput input = user_prompt("Read main.cpp.", false);
+        input.options.tool_jsons  = {read_file};
+        const auto prompt         = frontend.prepare(std::move(input));
+        auto session              = frontend.make_output_session(prompt, {}, {});
+        const auto opener         = tokenizer.encode_trusted("\n\n<｜DSML｜ calls>\n");
+        check(!session.arm_content_loop_tool_call(static_cast<std::uint32_t>(opener.size())),
+              "forcing an opener requires output budget for a call after it");
+        check(session.arm_content_loop_tool_call(200), "tool grammar admits the forced opener");
+
+        Tokens hypotheses{0};
+        hypotheses.insert(hypotheses.end(), opener.begin(), opener.end());
+        hypotheses.push_back(fi::kEosToken);
+        std::vector<std::int32_t> parents{-1};
+        for (std::size_t i = 0; i < opener.size(); ++i) {
+            parents.push_back(static_cast<std::int32_t>(i));
+        }
+        parents.push_back(0);
+        constexpr auto mask_words = (ds::kFrontendTokenDomain + 31) / 32;
+        std::vector<std::uint32_t> masks(hypotheses.size() * mask_words);
+        session.fill_token_masks(hypotheses, parents, masks);
+        for (std::size_t i = 0; i < opener.size(); ++i) {
+            const auto row = std::span(masks).subspan(i * mask_words, mask_words);
+            check(admits(row, opener[i]) &&
+                      std::ranges::count_if(row, [](std::uint32_t word) { return word != 0; }) ==
+                          1 &&
+                      std::has_single_bit(row[static_cast<std::size_t>(opener[i]) / 32]),
+                  "every reachable proposal position forces exactly the next opener token");
+        }
+        const auto body = std::span(masks).subspan(opener.size() * mask_words, mask_words);
+        check(!admits(body, fi::kEosToken) &&
+                  std::ranges::any_of(body, [](auto word) { return word != 0; }),
+              "after the opener the tool grammar requires a call, not an EOS");
+        check(std::ranges::all_of(std::span(masks).last(mask_words),
+                                  [](auto word) { return word == 0; }),
+              "a hypothetical token outside the forced path has no continuation");
+
+        static_cast<void>(
+            session.preview(std::span(opener).first(2), 200, ninfer::FinishReason::OutputLimit));
+        check(std::ranges::none_of(session.preview_token_channels(),
+                                   [](auto channel) { return channel.has_value(); }),
+              "the forced prefix is unscored tool framing even before the parser enters DSML");
+        session.discard_preview();
+        check(admits(root_mask(session), opener.front()),
+              "discarded proposals do not advance the forced opener");
+        const auto published = run_masked(session, opener);
+        check(published.content.empty() && !published.invalid_tool_output &&
+                  !admits(root_mask(session), fi::kEosToken),
+              "committed forced framing stays private and advances the grammar into the call");
+
+        auto interrupted = frontend.make_output_session(prompt, {}, {});
+        check(interrupted.arm_content_loop_tool_call(200), "tool grammar admits the forced opener");
+        const auto partial   = run_masked(interrupted, Tokens{opener.front()});
+        const auto cancelled = interrupted.preview_terminal(ninfer::FinishReason::Cancelled);
+        check(partial.content.empty() &&
+                  cancelled.finish_reason == ninfer::FinishReason::Cancelled &&
+                  interrupted.commit_preview().empty() && interrupted.tool_calls().empty(),
+              "cancellation before the forced trigger must not publish its prefix");
+    }
+    {
         // The string flag of an integer parameter is outside the grammar.
         ninfer::PromptInput input = user_prompt("Read main.cpp.", false);
         input.options.tool_jsons  = {read_file};

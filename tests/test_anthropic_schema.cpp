@@ -785,17 +785,16 @@ int test_count_tokens_and_error() {
     ApiError server;
     server.status           = 500;
     server.message          = "boom";
-    server.recovery         = {.outcome  = ninfer::RecoveryOutcome::Exhausted,
-                               .cause    = "tool_loop_escalation",
-                               .period   = 1,
-                               .count    = 6,
-                               .attempts = 1};
+    server.recovery         = {.outcome          = ninfer::RecoveryOutcome::Exhausted,
+                               .cause            = "repeated_content",
+                               .forced_tool_call = true};
     const Json server_body  = Json::parse(make_messages_error_body(server));
     const Json stream_error = parse_sse(messages_sse_error_event(server));
-    failures +=
-        check(server_body.at("error").at("ninfer").at("recovery").at("outcome") == "exhausted" &&
-                  stream_error == server_body,
-              "Messages lost exhaustion metadata");
+    failures += check(
+        server_body.at("error").at("ninfer").at("recovery").at("outcome") == "exhausted" &&
+            server_body.at("error").at("ninfer").at("recovery").at("forced_tool_call") == true &&
+            stream_error == server_body,
+        "Messages lost forced opener provenance on exhaustion");
     failures += check(server_body.at("error").at("type") == "api_error", "500 -> api_error");
 
     std::string type;

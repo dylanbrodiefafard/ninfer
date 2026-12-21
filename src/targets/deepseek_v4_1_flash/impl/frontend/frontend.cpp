@@ -314,11 +314,12 @@ public:
         std::string raw_pending;
         std::vector<ToolCall> calls;
         ReasoningLimitStats limit;
-        std::uint32_t reasoning_tokens = 0;
-        std::uint32_t token_position   = 0;
-        bool in_reasoning              = false;
-        bool has_content               = false;
-        bool terminal                  = false;
+        std::size_t forced_opener_cursor = 0;
+        std::uint32_t reasoning_tokens   = 0;
+        std::uint32_t token_position     = 0;
+        bool in_reasoning                = false;
+        bool has_content                 = false;
+        bool terminal                    = false;
         // Retry: the token that used up the budget requested a clean retry.
         bool limit_retry_pending = false;
     };
@@ -427,7 +428,11 @@ public:
                 matched = feed_text(s, OutputChannel::Content, take_raw_text(s, true), out);
             } else {
                 fi::OutputPublication tail;
-                s.parser.finish(tail, stopped_bytes);
+                using Opener = fi::OutputParser::UnfinishedOpener;
+                const bool partial_forced_opener =
+                    s.forced_opener_cursor != 0 && s.forced_opener_cursor < forced_opener.size();
+                s.parser.finish(tail, stopped_bytes,
+                                partial_forced_opener ? Opener::Forced : Opener::Native);
                 preview_tool_issue = std::move(tail.tool_issue);
                 matched            = feed(s, std::move(tail), out);
             }
@@ -475,6 +480,7 @@ public:
     std::optional<runtime::grammar::TokenGrammarState> grammar_state;
     std::shared_ptr<const runtime::GenerationRecoveryContext> recovery;
     runtime::ReasoningLimitAction limit_action = runtime::ReasoningLimitAction::Close;
+    std::vector<TokenId> forced_opener;
 };
 
 OutputSession::OutputSession() noexcept                           = default;
@@ -576,6 +582,13 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
                                                        : StopTokenKind::Other;
             return complete(count, FinishReason::StopToken, grammar_stop, kind);
         }
+        const bool forced_framing = s.forced_opener_cursor < m.forced_opener.size();
+        if (forced_framing) {
+            if (token != m.forced_opener[s.forced_opener_cursor]) {
+                throw std::logic_error("sampler bypassed the forced DSML opener");
+            }
+            ++s.forced_opener_cursor;
+        }
         bool matched = false;
         if (m.raw) {
             m.preview_channels.push_back(OutputChannel::Content);
@@ -589,7 +602,10 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
             throw std::logic_error("sampler selected a disabled DeepSeek turn terminator");
         } else {
             const bool closes = s.in_reasoning && token == fi::kThinkCloseToken;
-            m.preview_channels.push_back(closes ? std::nullopt : s.parser.channel());
+            // The known opener is tool framing even while the parser is still buffering its
+            // prefix in text mode. It has no published text or channel logprob.
+            m.preview_channels.push_back(closes || forced_framing ? std::nullopt
+                                                                  : s.parser.channel());
             if (s.in_reasoning) {
                 if (closes) {
                     if (Impl::at_limit(s)) { ++s.limit.forced_closes; }
@@ -734,6 +750,33 @@ std::optional<TokenId> OutputSession::reasoning_limit_forced_close_token() const
     return fi::kThinkCloseToken;
 }
 
+bool OutputSession::arm_content_loop_tool_call(std::uint32_t remaining_tokens) {
+    if (!impl_) { return false; }
+    Impl& m = *impl_;
+    if (m.preview_ready) { throw std::logic_error("cannot arm a DSML opener during preview"); }
+    auto* grammar = m.grammar_state ? &*m.grammar_state : nullptr;
+    if (m.raw || m.state.terminal || m.state.in_reasoning || !m.state.calls.empty() ||
+        m.state.parser.channel() != OutputChannel::Content || grammar == nullptr ||
+        m.grammar->mask->kind != runtime::grammar::TokenGrammarKind::Tools ||
+        !m.forced_opener.empty()) {
+        return false;
+    }
+    auto opener = m.tokenizer->encode_trusted(std::string(fi::kBlockOpen) + ">\n");
+    if (remaining_tokens <= opener.size() ||
+        std::ranges::any_of(opener, [&](TokenId token) { return m.stop_token(token); }) ||
+        !grammar->admits_prefix(opener)) {
+        return false;
+    }
+    // Both consumers must enter the block from the current frontier, including any partial
+    // markup held by the parser. Do not replace or rewind committed text to make the opener fit.
+    auto parser = m.state.parser;
+    fi::OutputPublication publication;
+    parser.push(opener, publication);
+    if (publication.tool_issue || parser.channel()) { return false; }
+    m.forced_opener = std::move(opener);
+    return true;
+}
+
 bool OutputSession::has_answer_content() const noexcept {
     return impl_ != nullptr && (impl_->state.has_content || !impl_->state.calls.empty());
 }
@@ -744,6 +787,12 @@ bool OutputSession::preview_free_text_content() const noexcept {
         impl_->grammar->mask->kind == runtime::grammar::TokenGrammarKind::Response;
     return impl_ != nullptr && impl_->preview_ready && !impl_->raw && !response_grammar &&
            impl_->preview_state.parser.channel() == OutputChannel::Content;
+}
+
+bool OutputSession::preview_content_loop_tools_enabled() const noexcept {
+    return impl_ != nullptr && impl_->preview_ready && !impl_->raw && impl_->grammar_state &&
+           impl_->grammar->mask->kind == runtime::grammar::TokenGrammarKind::Tools &&
+           impl_->preview_state.calls.empty();
 }
 
 bool OutputSession::model_stop_tokens_allowed() const noexcept {
@@ -791,22 +840,27 @@ void OutputSession::fill_token_masks(std::span<const TokenId> tokens,
         std::fill(words.begin(), words.end(), ~std::uint32_t{0});
     }
 
+    // Track policy-forced framing along each hypothesis; grammar masks still own the DSML body.
+    // A hypothesis that diverged from a forced opener cannot be reached by verification.
     // Replay only the free-text prefix whose visibility is not yet known. Raw token bytes may
     // be held by UTF-8, DSML framing or a stop string. The tool grammar permits no further
     // free text once the parser enters the tool block.
     struct Node {
-        bool in_reasoning  = false;
-        bool has_content   = false;
-        std::uint32_t used = 0;
+        std::size_t opener_cursor = 0;
+        bool reachable            = true;
+        bool in_reasoning         = false;
+        bool has_content          = false;
+        std::uint32_t used        = 0;
         std::optional<Impl::State> unpublished;
     };
 
     const bool stop_on_close = m.content_close_is_stop();
     std::vector<Node> nodes(tokens.size());
-    nodes[0] = Node{.in_reasoning = m.state.in_reasoning,
-                    .has_content  = m.state.has_content,
-                    .used         = m.state.limit.used_tokens,
-                    .unpublished  = {}};
+    nodes[0] = Node{.opener_cursor = m.state.forced_opener_cursor,
+                    .in_reasoning  = m.state.in_reasoning,
+                    .has_content   = m.state.has_content,
+                    .used          = m.state.limit.used_tokens,
+                    .unpublished   = {}};
     if (stop_on_close && !m.state.has_content && tokens.size() > 1 &&
         m.state.parser.channel() == OutputChannel::Content && m.state.calls.empty()) {
         nodes[0].unpublished = m.state;
@@ -824,6 +878,10 @@ void OutputSession::fill_token_masks(std::span<const TokenId> tokens,
             const TokenId token = tokens[node];
             Node& n             = nodes[node];
             n                   = nodes[previous];
+            if (n.opener_cursor < m.forced_opener.size()) {
+                n.reachable &= token == m.forced_opener[n.opener_cursor];
+                ++n.opener_cursor;
+            }
             if (n.in_reasoning) {
                 if (token == fi::kThinkCloseToken) {
                     n.in_reasoning = false;
@@ -864,6 +922,17 @@ void OutputSession::fill_token_masks(std::span<const TokenId> tokens,
         }
         const std::span<std::uint32_t> row = words.subspan(node * kMaskWords, kMaskWords);
         const Node& n                      = nodes[node];
+        if (!n.reachable) {
+            std::ranges::fill(row, 0U);
+            continue;
+        }
+        if (n.opener_cursor < m.forced_opener.size()) {
+            const auto token   = static_cast<std::size_t>(m.forced_opener[n.opener_cursor]);
+            const auto allowed = row[token / 32] & (std::uint32_t{1} << (token % 32));
+            std::ranges::fill(row, 0U);
+            row[token / 32] = allowed;
+            continue;
+        }
         if (!n.in_reasoning) {
             // The content close aliases EOS only after visible text. Descendants of either
             // terminator cannot commit.

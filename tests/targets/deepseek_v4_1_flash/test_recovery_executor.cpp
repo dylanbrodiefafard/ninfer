@@ -17,11 +17,14 @@
 // must be armed exactly while the request reasons. The script uses the real tokenizer, read
 // from NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS, and does not bind a device.
 
+#include "answer_cycle_probes.h"
 #include "vocabulary.h"
 
 #include "runtime/engine/concurrent_executor.h"
 #include "runtime/kv_tiers/kv_disk_snapshot.h"
 #include "runtime/kv_tiers/kv_ram_snapshot.h"
+#include "serve/anthropic_schema.h"
+#include "serve/openai_schema.h"
 #include "targets/qwen3_6/impl/runtime/kv_gpu_snapshot.h"
 
 #include <ninfer/targets/deepseek_v4_1_flash/frontend.h>
@@ -54,6 +57,9 @@ using Tokens = std::vector<TokenId>;
 
 constexpr std::uint32_t kPageTokens      = 64;
 constexpr std::uint32_t kContextCapacity = 32768;
+
+// Long-lived pressure-test rows need no particular text, but must not simulate a stalled model.
+constexpr TokenId advancing_token(std::size_t index) { return 256 + static_cast<TokenId>(index); }
 
 constexpr std::uint32_t pages_for(std::uint32_t positions) noexcept {
     return (positions + kPageTokens - 1) / kPageTokens;
@@ -117,6 +123,7 @@ public:
 
     // Every prefilled prompt, its reused prefix length and its output allowance.
     std::vector<Tokens> prefilled;
+    bool scored = false;
     std::vector<std::uint32_t> reused;
     std::vector<std::uint32_t> prefill_output_tokens;
     std::vector<bool> prefill_cache_writes;
@@ -369,6 +376,7 @@ public:
         result.host_input_consumed     = true;
         state.sampled.front()          = next(state);
         result.round.tokens            = std::span(state.sampled).first(1);
+        if (scored) { result.round.logprobs = scores(1); }
         if (state.script == 1 && completing_prefill_gate) {
             cancelled_completion_reuse = reuse;
             completing_prefill.store(true, std::memory_order_release);
@@ -404,6 +412,7 @@ public:
         });
         round.row_stride  = verify ? kVerifyWidth : 1;
         round.tokens      = std::span(sampled_).first(lanes.size() * round.row_stride);
+        if (scored) { round.logprobs = scores(round.tokens.size()); }
         if (verify) { round.row_counts = std::span(row_counts_).first(lanes.size()); }
         verifying_ = verify;
         for (std::size_t row = 0; row < lanes.size(); ++row) {
@@ -426,9 +435,12 @@ public:
             if (ram && state.script == ram->peer_script) {
                 ram->peer_decoding.store(true);
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                state.sampled.front() =
-                    ram->finish_peer.load() ? fi::kEosToken : attempts.at(state.script).front();
-                row_counts_[row] = 1;
+                // Keep the independent peer making progress while its test fence is held.
+                // Its content is not part of the pressure scenario.
+                state.sampled.front() = ram->finish_peer.load()
+                                            ? fi::kEosToken
+                                            : advancing_token(state.generated.size());
+                row_counts_[row]      = 1;
             } else {
                 const auto licensed = std::min<std::size_t>(
                     {round.row_stride, budgets[row].generated_tokens_remaining,
@@ -747,6 +759,16 @@ public:
 private:
     static constexpr std::uint32_t kVerifyWidth = 4;
     static constexpr std::size_t kLanes         = 4;
+
+    [[nodiscard]] static rt::RoundLogprobs scores(std::size_t slots) {
+        static constexpr std::array<float, kLanes * kVerifyWidth> values{};
+        static constexpr std::array<TokenId, values.size() * ninfer::kMaximumTopLogprobs> ids{};
+        static constexpr std::array<float, ids.size()> alternatives{};
+        const auto top_slots = slots * ninfer::kMaximumTopLogprobs;
+        return {std::span(values).first(slots), std::span(ids).first(top_slots),
+                std::span(alternatives).first(top_slots)};
+    }
+
     std::array<TokenId, kLanes * kVerifyWidth> sampled_{};
     std::array<std::int32_t, kLanes> row_counts_{};
     bool verifying_                = false;
@@ -895,6 +917,10 @@ Outcome run(const ds::Frontend& frontend, ScriptProgram& program, const ninfer::
     request.execution.requested_output_tokens = output_tokens;
     request.output.thinking_token_budget      = thinking_budget;
     request.stop                              = stop;
+    if (program.scored) {
+        request.execution.token_logprobs = true;
+        request.output.top_logprobs      = 0;
+    }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     Outcome outcome;
     bool cancellation_sent = false;
@@ -1379,23 +1405,24 @@ void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& toke
                                    rt::GenerationRecoveryNotice::ToolLoopNudge, 1,
                                    std::span(&repeated, 1));
             ScriptProgram unrelated_failure;
-            unrelated_failure.attempts = {candidate, concat({Tokens{fi::kThinkCloseToken}, prose})};
+            const Tokens single_word_loop(256, sentence.front());
+            unrelated_failure.attempts = {
+                candidate, concat({Tokens{fi::kThinkCloseToken}, single_word_loop,
+                                   tokenizer.encode_trusted("\n\n<｜DSML｜ calls>\n"),
+                                   Tokens{fi::kEosToken}})};
             const auto failed =
                 run(frontend, unrelated_failure, poll, rt::ReasoningLimitAction::Close);
             const auto& stats = failed.result.recovery;
-            check(failed.error.find("persistent repeated answer text") != std::string::npos &&
+            check(failed.error_kind == ninfer::RequestErrorKind::RecoveryExhausted &&
+                      stats.forced_tool_call &&
                       stats.outcome == ninfer::RecoveryOutcome::Exhausted &&
                       stats.cause == "repeated_content" && stats.period == 0 && stats.count == 0 &&
                       stats.attempts == 1 && trigger_count(failed, "tool_loop_nudge") == 1,
                   "an unrelated exhaustion must clear the earlier nudge's proof: " + failed.error);
-            check(std::ranges::count_if(failed.events,
-                                        [](const auto& event) {
-                                            return event.kind ==
-                                                       ninfer::RecoveryEventKind::Finished ||
-                                                   event.kind ==
-                                                       ninfer::RecoveryEventKind::Exhausted;
-                                        }) == 1 &&
-                      failed.events.back().kind == ninfer::RecoveryEventKind::Exhausted,
+            check(std::ranges::count(failed.events, ninfer::RecoveryEventKind::Exhausted,
+                                     &ninfer::RecoveryEvent::kind) == 1 &&
+                      std::ranges::find(failed.events, ninfer::RecoveryEventKind::Finished,
+                                        &ninfer::RecoveryEvent::kind) == failed.events.end(),
                   "explicit exhaustion must emit exactly one terminal recovery event");
 
             ScriptProgram capped_nudge;
@@ -1953,6 +1980,198 @@ void sustained_exclusions(const ds::Frontend& frontend, const fi::Tokenizer& tok
     }
 }
 
+void check_forced_tool_responses(const ninfer::GenerationResult& result,
+                                 const fi::Tokenizer& tokenizer) {
+    using namespace ninfer::serve;
+    const auto& native = result.tool_calls.front();
+    const ToolCall call{
+        .id = "call_check", .name = native.name, .arguments_json = native.arguments_json};
+    std::vector<TokenLogprobEntry> scores;
+    scores.reserve(result.content_logprobs.size());
+    for (const auto& record : result.content_logprobs) {
+        scores.push_back({.bytes   = std::string(tokenizer.token_bytes(record.token)),
+                          .logprob = record.logprob,
+                          .top     = {}});
+    }
+    const auto chat    = nlohmann::json::parse(make_chat_completion_tool_response(
+        "id", "deepseek", 0, result.content, result.reasoning, {call}, {}, nullptr,
+        ChatLogprobs{.content = scores, .reasoning = {}}));
+    const auto& choice = chat.at("choices").at(0);
+    std::string scored_text;
+    for (const auto& score : choice.at("logprobs").at("content")) {
+        scored_text += score.at("token").get<std::string>();
+    }
+    check(scored_text == result.content && choice.at("message").at("content") == result.content &&
+              choice.at("finish_reason") == "tool_calls",
+          "Chat Completions must report scores for published prose and no DSML bytes");
+
+    const auto messages = nlohmann::json::parse(make_messages_response(
+        "id", "deepseek", result.content, result.reasoning, {call}, "tool_use", {}));
+    const auto& blocks  = messages.at("content");
+    check(blocks.size() == 2 && blocks.at(0).at("type") == "text" &&
+              blocks.at(0).at("text") == result.content && blocks.at(1).at("type") == "tool_use" &&
+              blocks.at(1).at("name") == "check" &&
+              blocks.at(1).at("input").at("action") == "ready",
+          "Anthropic Messages must report prose before the call, without a framing block");
+}
+
+void forced_content_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {
+    ninfer::PromptInput input;
+    input.messages = {
+        text_message(ninfer::ChatRole::User, "Report readiness with the check tool.")};
+    input.options.enable_thinking = false;
+    input.options.tool_jsons      = {
+        R"({"type":"function","function":{"name":"check","parameters":{"type":"object","properties":{"action":{"type":"string","pattern":"^ready$"}},"required":["action"],"additionalProperties":false}}})"};
+    const auto word = tokenizer.encode_trusted(" Proceed").front();
+    const Tokens prose(256, word);
+    const auto opener = tokenizer.encode_trusted("\n\n<｜DSML｜ calls>\n");
+    const auto call   = [&](std::string_view action) {
+        return tokenizer.encode_trusted(
+            "<｜DSML｜ invoke name=\"check\">\n<｜DSML｜ parameter name=\"action\" "
+            "string=\"true\">" +
+            std::string(action) + "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>");
+    };
+
+    struct Case {
+        bool thinking;
+        bool valid;
+    };
+
+    for (const auto [thinking, valid] : {Case{false, true}, Case{false, false}, Case{true, true}}) {
+        auto chat                    = input;
+        chat.options.enable_thinking = thinking;
+        const auto before_opener = thinking ? concat({Tokens{fi::kThinkCloseToken}, prose}) : prose;
+        ScriptProgram program;
+        program.scored       = true;
+        program.verification = std::pair<std::size_t, std::size_t>{0, before_opener.size()};
+        program.attempts     = {
+            concat({before_opener, opener, call(valid ? "ready" : "wait"), Tokens{fi::kEosToken}})};
+        const auto outcome =
+            run(frontend, program, chat, rt::ReasoningLimitAction::Close, {}, nullptr, {}, 1000,
+                CancelRetry::No, ninfer::OutputDelivery::Streaming);
+        const auto& result = outcome.result;
+        const auto forced =
+            std::ranges::find(outcome.events, ninfer::RecoveryEventKind::ForcedToolCall,
+                              &ninfer::RecoveryEvent::kind);
+        std::string published;
+        Tokens scored;
+        for (const auto& delta : outcome.deltas) {
+            check(delta.channel == ninfer::OutputChannel::Content && !delta.text.empty(),
+                  "empty reasoning and forced framing must not emit any deltas");
+            published += delta.text;
+            for (const auto& score : delta.logprobs) { scored.push_back(score.token); }
+        }
+        check(scored == prose,
+              "streaming Chat scores must cover prose only, not the forced opener");
+        std::string expected;
+        for (const auto token : prose) { expected += tokenizer.token_bytes(token); }
+        check(forced != outcome.events.end() && forced->cause == "repeated_content" &&
+                  forced->generated_tokens == before_opener.size() &&
+                  result.recovery.forced_tool_call && result.recovery.attempts == 0 &&
+                  program.prefilled.size() == 1 && published == expected,
+              "force once at the settled content frontier without replaying or retracting prose: " +
+                  outcome.error);
+        if (valid) {
+            check(outcome.error.empty() &&
+                      result.recovery.outcome == ninfer::RecoveryOutcome::ForcedToolCall &&
+                      result.content == published && result.reasoning.empty() &&
+                      result.reasoning_tokens == 0 && result.reasoning_logprobs.empty() &&
+                      std::ranges::equal(result.content_logprobs, prose, {},
+                                         &ninfer::TokenLogprob::token) &&
+                      result.tool_calls.size() == 1 && result.tool_calls.front().name == "check" &&
+                      result.tool_calls.front().arguments_json == R"({"action": "ready"})" &&
+                      outcome.widest_decode_round_tokens == 4,
+                  "a valid forced block publishes one native tool call across verification: " +
+                      outcome.error);
+            if (result.tool_calls.size() == 1) { check_forced_tool_responses(result, tokenizer); }
+        } else {
+            check(outcome.error_kind == ninfer::RequestErrorKind::RecoveryExhausted &&
+                      result.recovery.outcome == ninfer::RecoveryOutcome::Exhausted &&
+                      result.recovery.cause == "repeated_content" && result.tool_calls.empty() &&
+                      std::ranges::any_of(outcome.events,
+                                          [](const auto& event) {
+                                              return event.tool_grammar &&
+                                                     event.tool_grammar->cause ==
+                                                         ninfer::ToolGrammarIssue::SchemaInvalid;
+                                          }),
+                  "the forced block still validates decoded arguments and never retries: " +
+                      outcome.error);
+        }
+    }
+
+    auto repeated = input;
+    for (unsigned i = 0; i < 3; ++i) {
+        auto assistant = text_message(ninfer::ChatRole::Assistant, "");
+        const auto id  = "check_" + std::to_string(i);
+        assistant.tool_calls.push_back(
+            {.id = id, .name = "check", .arguments_json = R"({"action":"ready"})"});
+        auto result         = text_message(ninfer::ChatRole::Tool, "pending");
+        result.tool_call_id = id;
+        repeated.messages.push_back(std::move(assistant));
+        repeated.messages.push_back(std::move(result));
+    }
+    ScriptProgram relapse;
+    relapse.attempts    = {concat({prose, opener, call("ready"), Tokens{fi::kEosToken}}),
+                           Tokens(600, word)};
+    const auto recurred = run(frontend, relapse, repeated, rt::ReasoningLimitAction::Close);
+    check(recurred.error_kind == ninfer::RequestErrorKind::RecoveryExhausted &&
+              recurred.result.recovery.cause == "repeated_content" &&
+              recurred.result.recovery.attempts == 1 && relapse.prefilled.size() == 2 &&
+              std::ranges::count(recurred.events, ninfer::RecoveryEventKind::ForcedToolCall,
+                                 &ninfer::RecoveryEvent::kind) == 1 &&
+              trigger_count(recurred, "tool_loop_nudge") == 1,
+          "a loop after a duplicate-tool nudge must not force a second opener: " + recurred.error);
+
+    input.options.tool_jsons.clear();
+    ScriptProgram no_tools;
+    no_tools.attempts   = {concat({Tokens(600, word), Tokens{fi::kEosToken}})};
+    const auto finished = run(frontend, no_tools, input, rt::ReasoningLimitAction::Close);
+    check(finished.error.empty() &&
+              finished.result.finish_reason == ninfer::FinishReason::StopToken &&
+              finished.result.generated_token_ids.size() == 601 &&
+              !finished.result.recovery.forced_tool_call,
+          "without enabled tools, a short answer loop must reach its natural stop");
+
+    ScriptProgram long_loop;
+    long_loop.attempts = {Tokens(5000, word)};
+    const auto failed  = run(frontend, long_loop, input, rt::ReasoningLimitAction::Close);
+    constexpr auto exact_frontier =
+        rt::RepeatedTokenSpan::window + rt::RepeatedTokenSpan::minimum_repeated_tokens;
+    check(
+        failed.error_kind == ninfer::RequestErrorKind::RecoveryExhausted &&
+            failed.result.recovery.cause == "repeated_content" &&
+            !failed.result.recovery.forced_tool_call && !failed.events.empty() &&
+            failed.events.back().generated_tokens == exact_frontier,
+        "without enabled tools, exact long-span repetition must still exhaust at its old frontier");
+}
+
+void answer_cycle_recheck_probes(const fi::Tokenizer& tokenizer) {
+    using enum deepseek_tests::AnswerCycleExpectation;
+    for (const auto& probe : deepseek_tests::answer_cycle_probes()) {
+        const auto tokens = tokenizer.encode_trusted(probe.text);
+        rt::RepeatedAnswerSpan detector;
+        std::size_t hit = 0;
+        for (std::size_t n = 1; n <= tokens.size(); ++n) {
+            if (detector.observe(std::span(tokens).first(n),
+                                 [&](TokenId token) { return tokenizer.token_bytes(token); })) {
+                hit = n;
+                break;
+            }
+        }
+        if (probe.expectation == MayDetect) {
+            // This known early false positive is confined to tool-enabled requests. It must
+            // not be mistaken for a long exact repeat by the tools-off path.
+            rt::RepeatedTokenSpan exact;
+            check(!exact.observe(tokens), std::string(probe.name) + ": unexpected exact repeat");
+            continue;
+        }
+        const bool expected = probe.expectation == Ignore
+                                  ? hit == 0
+                                  : hit != 0 && hit <= deepseek_tests::kEarlyAnswerCycleDeadline;
+        check(expected, std::string(probe.name) + ": unexpected early detection result");
+    }
+}
+
 void invalid_tool_output(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {
     ninfer::PromptInput input;
     input.messages                = {text_message(ninfer::ChatRole::User, "Check status.")};
@@ -2172,10 +2391,12 @@ void invalid_tool_output(const ds::Frontend& frontend, const fi::Tokenizer& toke
     ScriptProgram mixed;
     mixed.lane_count = mixed.kv_pages = 3;
     mixed.verification                = std::pair{1U, trigger->generated_tokens - 2};
-    const auto baseline   = concat({Tokens{fi::kThinkCloseToken},
-                                    tokenizer.encode_trusted("Baseline."), Tokens{fi::kEosToken}});
-    const auto peer_token = tokenizer.encode_trusted(" working").front();
-    Tokens peer_output(invalid.size() + 8, peer_token);
+    const auto baseline = concat({Tokens{fi::kThinkCloseToken},
+                                  tokenizer.encode_trusted("Baseline."), Tokens{fi::kEosToken}});
+    Tokens peer_output;
+    for (std::size_t i = 0; i < invalid.size() + 8; ++i) {
+        peer_output.push_back(advancing_token(i));
+    }
     peer_output.push_back(fi::kEosToken);
     mixed.attempts = {baseline, invalid, peer_output, valid, valid};
     ScriptLoaded loaded{frontend};
@@ -2618,7 +2839,10 @@ void retry_respects_admission_frontier(const ds::Frontend& frontend,
     program.paged_context = true;
     program.lane_count    = 3;
     program.kv_pages      = donor_pages + survivor_pages + growth.retry_pages;
-    Tokens donor_output(script.size() + 8, answer.front());
+    Tokens donor_output;
+    for (std::size_t i = 0; i < script.size() + 8; ++i) {
+        donor_output.push_back(advancing_token(i));
+    }
     donor_output.push_back(fi::kEosToken);
     program.attempts = {std::move(donor_output), {answer.front()}, script, answer};
     if (unedited_next) {
@@ -2781,6 +3005,8 @@ int main() {
     sustained_exclusions(frontend, *tokenizer);
     reasoning_limit(frontend, *tokenizer);
     invalid_tool_output(frontend, *tokenizer);
+    forced_content_tool_call(frontend, *tokenizer);
+    answer_cycle_recheck_probes(*tokenizer);
     cancel_completing_prefill(frontend);
     if (failures == 0) { std::cout << "PASS\n"; }
     return failures == 0 ? 0 : 1;

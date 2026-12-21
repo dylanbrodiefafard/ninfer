@@ -790,6 +790,7 @@ enum class RecoveryEventKind : std::uint8_t {
     ReplayDiscarded,
     Finished,
     Exhausted,
+    ForcedToolCall,
     ToolGrammar,
 };
 
@@ -942,6 +943,7 @@ enum class RecoveryOutcome : std::uint8_t {
     Nudged,
     AffirmedRepeat,
     ToolFreeAnswer,
+    ForcedToolCall,
     Retried,
     Exhausted
 };
@@ -970,6 +972,8 @@ struct GenerationRecoveryStats {
     std::uint32_t framing_repairs          = 0;
     std::uint32_t discarded_content_tokens = 0;
     bool tool_free_retry                   = false;
+    // Request-wide, including when the opener did not produce a valid tool call.
+    bool forced_tool_call = false;
 };
 
 struct ReasoningLimitForcedToken {

@@ -1355,6 +1355,21 @@ int test_response_serialization() {
                           recovery_details.at("recovery").at("tool_free_retry") == true &&
                           recovered_response.at("choices").at(0).at("finish_reason") == "stop",
                       "recovery work was hidden or changed the completion ledger");
+    const ninfer::GenerationRecoveryStats forced{.outcome = ninfer::RecoveryOutcome::ForcedToolCall,
+                                                 .cause   = "repeated_content",
+                                                 .forced_tool_call = true};
+    const auto forced_timings = make_completion_timings(10, 300, 0.25, 1.0, 0, 0, 0, 0, 0, forced);
+    const auto forced_usage =
+        parse_sse(make_chat_chunk_usage("id", "m", 1, CompletionUsage{10, 300}, &forced_timings))
+            .at("usage");
+    const auto& forced_recovery =
+        forced_usage.at("prompt_tokens_details").at("ninfer").at("recovery");
+    failures += check(forced_recovery.at("outcome") == "forced_tool_call" &&
+                          forced_recovery.at("forced_tool_call") == true &&
+                          forced_recovery.at("cause") == "repeated_content" &&
+                          forced_recovery.at("attempts") == 0 &&
+                          forced_usage.at("completion_tokens") == 300,
+                      "forcing tool framing is visible in final usage without charging a retry");
     recovery.outcome                    = ninfer::RecoveryOutcome::Retried;
     recovery.cause                      = "repeated_reasoning";
     recovery.period                     = 0;

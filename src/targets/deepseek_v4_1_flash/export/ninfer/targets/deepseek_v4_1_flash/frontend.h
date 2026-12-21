@@ -150,10 +150,16 @@ public:
 
     // The reasoning close while the budget forces it as the next committed token (Close only).
     [[nodiscard]] std::optional<TokenId> reasoning_limit_forced_close_token() const noexcept;
+
+    // Arms a native DSML opener from committed free text if the tool grammar admits it.
+    // Must run between previews; false leaves the session unchanged.
+    [[nodiscard]] bool arm_content_loop_tool_call(std::uint32_t remaining_tokens);
     // Committed non-whitespace content or a published tool call.
     [[nodiscard]] bool has_answer_content() const noexcept;
     // During a preview: the round ended in free content text (not reasoning, not a DSML block).
     [[nodiscard]] bool preview_free_text_content() const noexcept;
+    // During a preview: a tool grammar is active and no call has been produced, even in this round.
+    [[nodiscard]] bool preview_content_loop_tools_enabled() const noexcept;
     [[nodiscard]] bool model_stop_tokens_allowed() const noexcept;
     [[nodiscard]] std::optional<TokenId> suppressed_reasoning_end_token() const noexcept;
     // Whether the cycle exit may exclude `token` as the next reasoning token: in reasoning (not

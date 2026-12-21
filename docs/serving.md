@@ -820,6 +820,22 @@ or a stop token. DeepSeek has no reasoning replay, so framing repair never trigg
 Explicit caller string/token stops and cancellation terminate without a recovery retry.
 A natural model end-of-turn can still expose a confirmed duplicate call and trigger recovery.
 
+DeepSeek applies early answer-loop detection only to free answer text on requests with an
+active tool grammar and before the first tool call. It applies with thinking on or off. The
+heuristic looks for recurring lines or passages; repeated boilerplate can still trigger it,
+for example in a checklist with advancing lettered batches. Tool arguments and structured
+response bodies are not evidence. Requests without enabled tools (including
+`tool_choice: "none"`) retain only the pre-existing exact long-span detector and its recovery
+behavior.
+
+On a live early hit, NInfer can force one native DSML calls opener per request without
+retrying the prompt or retracting published text. The same tool grammar constrains the call,
+including the selected function for a named `tool_choice`. The opener counts toward the
+attempt's remaining completion budget but, as tool framing, is not published as text or channel logprobs.
+If the opener cannot be forced, the forced call is incomplete or invalid, or the loop recurs,
+published repetition fails with `generation_recovery_exhausted`. Explicit caller stops and
+cancellation still take precedence.
+
 If a repeated-reasoning or framing retry cannot recover, or the final tool-free attempt fails to
 complete a text answer, the request fails with `generation_recovery_exhausted` (`server_error`,
 HTTP 500 before streaming headers, or the protocol's stream error after headers). A retry must
@@ -848,8 +864,10 @@ Recovery augments terminal metadata without changing standard stop reasons or us
 usage), `usage.ninfer.recovery` in Responses and Anthropic Messages (in streaming Responses'
 terminal `response` and in Anthropic's `message_delta`), and `error.ninfer.recovery` on recovery
 errors. `outcome` is `nudged` (a nudge ran), `affirmed_repeat` (a nudged repeat was published),
-`tool_free_answer` (terminal escalation completed a text answer), `retried` (another replacement
-ran), or `exhausted`. The accompanying `cause` identifies the intervention, `period` and `count`
+`tool_free_answer` (terminal escalation completed a text answer), `forced_tool_call` (the forced
+opener completed a call), `retried` (another replacement ran), or `exhausted`.
+`forced_tool_call: true` records that the opener was selected, even if generation later failed.
+The accompanying `cause` identifies the intervention, `period` and `count`
 identify the selected proof (zero without a tool proof; count saturates at six), and `attempts`
 counts started replacements. An unrelated exhaustion clears an earlier tool proof. If the
 final tool-free attempt fails recovery validation, exhaustion retains the escalation's proof
@@ -867,7 +885,7 @@ unchanged. Raw output does not use internal recovery.
 
 For an unintervened diagnostic baseline, launch with `--no-generation-recovery`.
 This startup-only option disables both repetition-driven token exclusions and internal
-reasoning/duplicate-tool retries for every request. It leaves tool grammar, p-less sampling
+reasoning/duplicate-tool retries and answer-loop intervention for every request. It leaves tool grammar, p-less sampling
 at all speculative target positions, and ordinary stopping/cancellation/budgets unchanged.
 Omit the flag to restore the default enabled policy. Disabled recovery can allow a loop
 to consume the entire output budget; it is not recommended as a general cure for loops.
@@ -885,8 +903,9 @@ object reports discarded-generation retries, whereas cycle exclusions are logged
 The server emits live `[req N] recovery` console records for streaming and non-streaming
 requests on all three HTTP surfaces. `retry_triggered` identifies causes such as
 `repeated_reasoning`, `duplicate_tool_call`, `tool_loop_nudge`, and `tool_loop_escalation`;
-`retry_started` marks the retry prefill, and
-`retry_prefill_complete` marks its completion. `exhausted` is a warning before the request
+`retry_started` marks the retry prefill, and `retry_prefill_complete` marks its completion.
+`forced_tool_call` with cause `repeated_content` marks the committed frontier where the next
+sample was restricted to the DSML opener. `exhausted` is a warning before the request
 error. `finished` reports other terminal outcomes (including cancellation, output limits,
 `request_error` for a request-local failure, or `engine_error` for an engine failure), not a
 claim that the task succeeded. Records include started attempt count,

@@ -254,6 +254,10 @@ evidence, including through RAM/SSD. Turn and system checkpoints carry no hazard
 The 1214 pair's adaptive performance requires GPU qualification with the native companion.
 DSpark reports published tokens' log probabilities from their live verify columns. The router
 skips padding routes only without helpers.
+Early answer-loop detection runs only with an active tool grammar and before any tool call;
+tool-free requests retain only the exact long-span detector and its existing behavior. An early
+hit can force the native DSML opener once per request, preserving published text within the
+attempt's remaining output budget; a malformed forced call or a recurring loop exhausts recovery.
 `--speculation-log` (DSpark) and `--expert-route-profile` write the Flash-Next formats. JSON-schema, `json_object` and grammar output constraints and declared tool schemas
 constrain decoding with masks built during the forward. DSML string arguments use the native raw
 form; embedded JSON escapes the fullwidth DSML bar. A deferred, decoded argument assertion can

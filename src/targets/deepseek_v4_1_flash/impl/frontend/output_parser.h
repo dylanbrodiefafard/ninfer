@@ -59,8 +59,10 @@ public:
               std::uint32_t first_token = 0);
     // Ends the turn (a turn terminator, a caller stop or a limit): an unfinished block is
     // discarded, not converted to answer text. A caller stop may itself complete the reserved
-    // trigger.
-    void finish(OutputPublication& out, std::string_view stopped_bytes = {});
+    // trigger. A known forced prefix is reserved even if interrupted before reaching that trigger.
+    enum class UnfinishedOpener : std::uint8_t { Native, Forced };
+    void finish(OutputPublication& out, std::string_view stopped_bytes = {},
+                UnfinishedOpener opener = UnfinishedOpener::Native);
 
     // The channel the next token's text enters: reasoning or content, or none inside a DSML
     // block and after the turn has ended.

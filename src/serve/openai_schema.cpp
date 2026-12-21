@@ -1040,6 +1040,8 @@ Json recovery_outcome_json(const ninfer::GenerationRecoveryStats& recovery) {
             return "affirmed_repeat";
         case RecoveryOutcome::ToolFreeAnswer:
             return "tool_free_answer";
+        case RecoveryOutcome::ForcedToolCall:
+            return "forced_tool_call";
         case RecoveryOutcome::Retried:
             return "retried";
         case RecoveryOutcome::Exhausted:
@@ -1047,13 +1049,18 @@ Json recovery_outcome_json(const ninfer::GenerationRecoveryStats& recovery) {
         }
         throw std::logic_error("invalid recovery outcome");
     }();
-    if (outcome.empty()) { return nullptr; }
-    return Json{{"outcome", outcome},
-                {"cause", recovery.cause},
-                {"period", recovery.period},
-                {"count", recovery.count},
-                {"attempts", recovery.attempts},
-                {"discarded_output_tokens", recovery.discarded_output_tokens}};
+    if (outcome.empty() && !recovery.forced_tool_call) { return nullptr; }
+    auto result = Json::object();
+    if (!outcome.empty()) {
+        result = Json{{"outcome", outcome},
+                      {"cause", recovery.cause},
+                      {"period", recovery.period},
+                      {"count", recovery.count},
+                      {"attempts", recovery.attempts},
+                      {"discarded_output_tokens", recovery.discarded_output_tokens}};
+    }
+    if (recovery.forced_tool_call) { result["forced_tool_call"] = true; }
+    return result;
 }
 
 Json reasoning_limit_json(const ninfer::ReasoningLimitStats& stats) {
