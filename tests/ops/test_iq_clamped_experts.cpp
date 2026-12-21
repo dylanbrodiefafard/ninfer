@@ -23,13 +23,16 @@
 //                contributions) and delta = 2e-3 is a margin (not derived) over the Op's FP32
 //                sums and rare rounding-boundary flips of an h code.
 // plus exact checks: a repeated call is bit-identical; reversing the tokens of a call reverses
-// its output columns bit for bit (a column depends only on its own inputs at a given T); with a
-// local-expert bitset only the local entries are computed and a token without one is +0; every
-// output element is written.
+// its output columns bit for bit (a column depends only on its own inputs at a given T); in a
+// call of eight columns a column's output does not depend on how many columns share its experts'
+// jobs (per-16-scale codecs map jobs of up to four columns and of five to eight columns onto the
+// MMA differently); with a local-expert bitset only the local entries are computed and a token
+// without one is +0; every output element is written.
 //
 // The extents cover each route and its boundaries: the decode route's four-column jobs (T <= 4)
 // and eight-column jobs (T <= 48, with experts of more than eight columns split over several
-// jobs), the wide route's 64-column jobs (T >= 49, an expert of more than 64 columns split),
+// jobs, and jobs of up to four columns at T = 5, 8, 12, 16, 20 and 48), the wide route's
+// 64-column jobs (T >= 49, an expert of more than 64 columns split),
 // the FP32/BF16 contribution boundary at 48/49, records in device-mapped pinned host memory, and
 // 4096 columns with one expert holding half of them.
 //
@@ -40,8 +43,8 @@
 // stored bytes exactly, which binds the Op's record layout to the artifact's. The oracle then
 // evaluates the unpacked segments under the same criteria.
 // With --sanitizer, one call per kernel route and codec in each projection, with a short check,
-// local-expert bitset calls on the decode and wide routes, padded calls with expert 0's record
-// unavailable, one call on mapped host records and a hot expert split over several wide jobs.
+// both per-16 job-width mappings, local-expert bitsets on the decode and wide routes, padded
+// calls with expert 0's record unavailable, mapped host records and a hot expert split over jobs.
 
 #include "artifact/reader.h"
 #include "ninfer/ops/i8g32_activation.h"
@@ -678,6 +681,48 @@ std::vector<int> uniform_experts(std::mt19937_64& rng, int experts, int routes) 
     return pool;
 }
 
+// Two calls of eight columns whose token 0 has the same activation and route entries: in one,
+// tokens 0..5 all route to token 0's experts (jobs of six or more columns); in the other, no other
+// token does (jobs of one column). Token 0's output column must be the same bits in both, and
+// both pass the numeric check.
+void job_width_case(Totals& totals, const Bank& bank, std::mt19937_64& rng,
+                    const std::string& name) {
+    const int routes = ops::iq_routing_routes(bank.routing);
+    Call shared;
+    shared.tokens = 8;
+    shared.routes = routes;
+    fill_activations(shared, rng);
+    fill_random_routes(shared, bank.experts, rng);
+    const std::vector<int> fixed = uniform_experts(rng, bank.experts, routes);
+    for (int t = 0; t < 6; ++t) {
+        std::copy(fixed.begin(), fixed.end(),
+                  shared.experts.begin() + static_cast<std::ptrdiff_t>(t) * routes);
+    }
+    Call alone = shared;
+    std::vector<int> others;
+    for (int e = 0; e < bank.experts; ++e) {
+        if (std::find(fixed.begin(), fixed.end(), e) == fixed.end()) { others.push_back(e); }
+    }
+    // Consecutive indices into `others` keep a token's entries distinct (routes < others.size()).
+    for (int t = 1; t < alone.tokens; ++t) {
+        for (int j = 0; j < routes; ++j) {
+            alone.experts[static_cast<std::size_t>(t) * routes + j] =
+                others[static_cast<std::size_t>(t * routes + j) % others.size()];
+        }
+    }
+    const std::vector<float> y_shared = run(bank, shared);
+    const std::vector<float> y_alone  = run(bank, alone);
+    Verdict v;
+    check_numeric(bank, shared, y_shared, {0}, v);
+    check_numeric(bank, alone, y_alone, {0}, v);
+    const bool same = std::equal(
+        y_shared.begin(), y_shared.begin() + kHidden, y_alone.begin(), [](float a, float b) {
+            return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b);
+        });
+    if (!same) { fail(v, "token 0 differs between six-column and one-column jobs"); }
+    report(totals, name, v);
+}
+
 // The full sweep of one codec pair at `routing`. `extents` are the router-like call widths.
 void run_mixed(Totals& totals) {
     constexpr IqExpertCodecPair pair{IqExpertCodec::Iq1M, IqExpertCodec::Iq1M};
@@ -737,6 +782,7 @@ void run_pair(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t see
         fill_uniform_routes(call, rng, fixed);
         routed_case(totals, bank, call, "per-expert T=" + std::to_string(t), 8, false);
     }
+    job_width_case(totals, bank, rng, "job width T=8");
 }
 
 // At B4/K4 and B10/K4, row 0 has only its anchor. The latter has T=50 and 46 live columns,
@@ -1030,6 +1076,9 @@ int main(int argc, char** argv) {
                                " T=" + std::to_string(n),
                            v);
                 }
+                job_width_case(totals, bank, rng,
+                               std::string(codec_name(pair.gate_up)) + "/" + codec_name(pair.down) +
+                                   " job width T=8");
             }
             // The local-expert bitset of helper-split rounds, records in mapped host memory and
             // an expert split over several jobs.
@@ -1037,8 +1086,8 @@ int main(int argc, char** argv) {
                         totals, SpecialScope::Sanitizer);
         } else {
             run_mixed(totals);
-            const std::vector<int> full     = {1,  2,  3,  4,  5,   6,   8,   12,  16,   24,  36,
-                                               48, 49, 64, 96, 128, 129, 200, 512, 1000, 4096};
+            const std::vector<int> full     = {1,  2,  3,  4,  5,  6,   8,   12,  16,  20,   24,
+                                               36, 48, 49, 64, 96, 128, 129, 200, 512, 1000, 4096};
             const std::vector<int> brief    = {1, 4, 8, 48, 49, 4096};
             const std::vector<int> splits   = {1, 3, 4, 5, 8, 9, 17, 48, 49, 64, 65, 300};
             const std::vector<int> few_cuts = {9, 49};

@@ -2,6 +2,7 @@
 
 import argparse
 import ctypes
+import hashlib
 import http.client
 import json
 import math
@@ -11,6 +12,7 @@ import runpy
 import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -24,14 +26,15 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 WORKTREES = HERE.parents[2]
 MOUNT = Path("/src/out/worktrees")
-CHECKOUT = MOUNT / "deepseek-1214"
+CHECKOUT = MOUNT / "deepseek-1214-prod"
 RUNNER = CHECKOUT / "out/tmp-1214w/gpu_gate.py"
 REFERENCE = "deepseek-prod-1217/out"
 CONTAINER = "ninfer-builder-dual-gpu"
-BUILD = Path("/build/deepseek-1214")
+BUILD = Path("/build/deepseek-1214-prod")
+CONTROL_BUILD = Path("/build/deepseek-prod-1217")
 CLANG = "/opt/rocm/core-10.0/lib/llvm/bin/clang++"
 SERVERS = {
-    "A": Path("/build/deepseek-client-log/apps/ninfer-serve"),
+    "A": CONTROL_BUILD / "apps/ninfer-serve",
     "B": BUILD / "apps/ninfer-serve",
 }
 ART = Path("/ai/deepseek-v4.1-flash-ninfer")
@@ -50,11 +53,20 @@ ASSETS = {
         ENGRAM_1214,
     ),
 }
-# Exact byte sizes guard against a partial or wrong publication.
-ASSET_BYTES = {
-    "A": (76_478_166_016, 129_530_646_528),
-    "B": (76_478_166_016, 129_530_646_528),
+ASSET_BYTES = (76_478_166_016, 129_530_646_528)
+# These are the loader's tensor-sha256-v1 norm identities and Engram source digests.
+CHECKPOINT_DIGESTS = {
+    "1017": (
+        "106d923ec10eacd33ab35b4c7cc49feca6b3393ec2d1915ae1008ee999c813cf",
+        "3dac4c54893ad7aa89103c0028500eadc78e74112cef3a2930a97e67dc9fb4f3",
+    ),
+    "1214": (
+        "c4fee5b978b28fc40f4ab0011a6e65beb293bff966838c32dcf9728575888cd6",
+        "3cdd2f60798e829eb1c826ed78ce6b93b8406de0c12e3ac6b3649706b673bbe8",
+    ),
 }
+# The cal1 keep list encoded as the artifact's layer-major little-endian I32 tensor.
+CAL1_KEEP_SHA256 = "a489b87c3403f9ab0b625b04d74f2ead7f661cd85ec1dd317c9f8ae8a5ec5393"
 ENGINE_CASE = "ninfer_deepseek_v4_1_flash_engine_real_test"
 HELPERS = ("0000:03:00.0", "0000:16:00.0")
 VISIBILITY = {
@@ -145,6 +157,62 @@ def ctest():
     return ["ctest", "--test-dir", BUILD, "--parallel", "1", "-R", f"^{ENGINE_CASE}$"]
 
 
+def check_asset_pair(weights, engram, checkpoint):
+    for path, size in zip((weights, engram), ASSET_BYTES, strict=True):
+        if not path.is_file() or not os.access(path, os.R_OK) or path.stat().st_size != size:
+            raise RuntimeError(f"wrong size or unreadable artifact: {path}")
+
+    norm_digest, engram_digest = CHECKPOINT_DIGESTS[checkpoint]
+    # Read only the v2 directory and the small identity tensors, not the matrix payloads.
+    with weights.open("rb") as stream:
+        magic, size = struct.unpack("<8sQ", stream.read(16))
+        if magic != b"NINFER\0\x02" or not 0 < size <= 16 * (1 << 20):
+            raise RuntimeError(f"{weights}: unexpected NInfer directory")
+        directory = json.loads(stream.read(size))
+        if directory["identity"] != {
+            "model_id": "deepseek-v4.1-flash",
+            "weights_id": "gsq-rco-coder",
+        }:
+            raise RuntimeError(f"{weights}: wrong model identity")
+        payload_start = (16 + size + 4095) // 4096 * 4096
+
+        def tensor(name, shape, fmt, size_bytes):
+            (obj,) = (obj for obj in directory["objects"] if obj["name"] == name)
+            if (obj["kind"], obj["shape"], obj["format"], obj["bytes"]) != (
+                "tensor",
+                shape,
+                fmt,
+                size_bytes,
+            ):
+                raise RuntimeError(f"{weights}: unexpected {name} tensor")
+            stream.seek(payload_start + obj["offset"])
+            payload = stream.read(size_bytes)
+            if len(payload) != size_bytes:
+                raise RuntimeError(f"{weights}: truncated {name} tensor")
+            return obj, payload
+
+        obj, norm = tensor("text/output_norm", [5120], "FP32", 5120 * 4)
+        descriptor = [obj["name"], obj["shape"], obj["format"], obj["layout"], [[0, obj["bytes"]]]]
+        digest = hashlib.sha256(json.dumps(descriptor, separators=(",", ":")).encode() + norm)
+        if digest.hexdigest() != norm_digest:
+            raise RuntimeError(
+                f"{weights}: text/output_norm does not identify checkpoint {checkpoint}"
+            )
+        if checkpoint == "1214":
+            _, keep = tensor("text/routed_experts/kept_experts", [40, 192], "I32", 40 * 192 * 4)
+            if hashlib.sha256(keep).hexdigest() != CAL1_KEEP_SHA256:
+                raise RuntimeError(f"{weights}: kept-experts SHA-256 does not match cal1")
+
+    with engram.open("rb") as stream:
+        header = json.loads(stream.read(4096).split(b"\0", 1)[0])
+    if header["format"] != "deepseek-v4.1-engram-iq4nl" or header["row_codec"] != "IQ4_NL":
+        raise RuntimeError(f"{engram}: not an IQ4_NL Engram table")
+    if header["source"]["sha256"] != engram_digest:
+        raise RuntimeError(
+            f"{engram}: Engram source SHA-256 does not match checkpoint {checkpoint}"
+        )
+
+
 def check_inputs():
     if any(os.environ.get(key) != "" for key in VISIBILITY):
         raise RuntimeError("offline preflight requires empty GPU visibility variables")
@@ -167,15 +235,18 @@ def check_inputs():
     for key, value in expected.items():
         if cache.get(key) != value:
             raise RuntimeError(f"{BUILD}: {key} must be {value}; see RUN.md")
-    for arm, pair in ASSETS.items():
-        for path, size in zip(pair, ASSET_BYTES[arm], strict=True):
-            if not path.is_file() or not os.access(path, os.R_OK) or path.stat().st_size != size:
-                raise RuntimeError(f"wrong size or unreadable artifact: {path}")
+    control_cache = (CONTROL_BUILD / "CMakeCache.txt").read_text().splitlines()
+    if f"CMAKE_HOME_DIRECTORY:INTERNAL={MOUNT / 'deepseek-prod-1217'}" not in control_cache:
+        raise RuntimeError(f"{CONTROL_BUILD}: wrong source worktree")
+    for arm, checkpoint in (("A", "1017"), ("B", "1214")):
+        pair = ASSETS[arm]
+        check_asset_pair(*pair, checkpoint)
         help_text = subprocess.check_output([SERVERS[arm], "--help"], text=True, timeout=5)
         flags = set(re.findall(r"--[\w-]+", help_text))
         for arg in server_args(arm, HERE, "offline"):
             if isinstance(arg, str) and arg.startswith("--") and arg not in flags:
                 raise RuntimeError(f"{arm} lacks {arg}")
+        print(f"{arm}: {SERVERS[arm]} ({pair[0]}, {pair[1]})")
     inventory = json.loads(subprocess.check_output([*ctest(), "--show-only=json-v1"], timeout=5))
     (test,) = inventory["tests"]
     exe = BUILD / "tests" / ENGINE_CASE

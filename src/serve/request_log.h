@@ -133,7 +133,12 @@ struct RequestLogContext {
     bool requested_output_tokens_client_set = false;
     std::size_t tool_count                  = 0;
     ToolChoice tool_choice;
-    bool has_tool_history = false;
+    bool has_tool_history                 = false;
+    std::size_t assistant_message_count   = 0;
+    std::size_t assistant_reasoning_count = 0;
+    std::string history_reasoning_fields;
+    std::size_t history_reasoning_conflict_count     = 0;
+    std::size_t history_reasoning_longer_loser_count = 0;
     std::optional<std::uint32_t> thinking_token_budget;
     std::string thinking_token_budget_param;
     bool enable_thinking                   = true;
@@ -206,6 +211,8 @@ RequestRejectionLogContext make_request_rejection_log_context(std::uint64_t id,
 // Compact console records retained for operator visibility.
 std::string format_request_prepare(const RequestPreparationLogContext& context);
 std::string format_request_start(const RequestLogContext& context, const RequestClientLog& client);
+// Emits one metadata-only console warning if the parsed request has substantially longer losers.
+void log_longer_reasoning_sources(std::uint64_t request_id, const GenerationRequest& request);
 std::string format_recovery_event(std::uint64_t request_id, const ninfer::RecoveryEvent& event);
 std::string format_request_rejected(const RequestRejectionLogContext& context);
 std::string format_request_done(const RequestLogContext& context, const GenerationOutcome& outcome);

@@ -28,29 +28,37 @@ double average(double total, std::uint64_t samples) noexcept {
 }
 } // namespace
 
+bool DecodeRoundTiming::attribution_enabled() noexcept {
+    const char* value = std::getenv("NINFER_DEEPSEEK_ROUND_TIMING");
+    return value != nullptr && std::string_view(value) == "attribution";
+}
+
 std::unique_ptr<DecodeRoundTiming> DecodeRoundTiming::from_environment(const DeviceContext& device,
                                                                        std::int32_t max_columns,
                                                                        std::size_t banks) {
     const char* value = std::getenv("NINFER_DEEPSEEK_ROUND_TIMING");
     if (value == nullptr) { return nullptr; }
     const std::string_view text(value);
-    std::uint64_t skip      = 0;
-    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), skip);
-    if (error != std::errc{} || end != text.data() + text.size()) {
-        throw std::invalid_argument(
-            "NINFER_DEEPSEEK_ROUND_TIMING must be the number of decode/verify forwards to skip");
+    const bool attribution = text == "attribution";
+    std::uint64_t skip     = 0;
+    if (!attribution) {
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), skip);
+        if (error != std::errc{} || end != text.data() + text.size()) {
+            throw std::invalid_argument("NINFER_DEEPSEEK_ROUND_TIMING requires a skip count or "
+                                        "'attribution'");
+        }
     }
     if (banks == 0 || banks > kMaxExpertHelpers) {
         throw std::invalid_argument("DeepSeek round timing: expected one or two helper banks");
     }
     return std::unique_ptr<DecodeRoundTiming>(
-        new DecodeRoundTiming(device, max_columns, skip, banks));
+        new DecodeRoundTiming(device, max_columns, skip, banks, attribution));
 }
 
 DecodeRoundTiming::DecodeRoundTiming(const DeviceContext& device, std::int32_t max_columns,
-                                     std::uint64_t skip, std::size_t banks)
-    : max_columns_(max_columns), bank_count_(banks), skip_(skip), timer_(device),
-      device_stamps_(bank_count_ * sizeof(ExpertCudaRoundTimes)),
+                                     std::uint64_t skip, std::size_t banks, bool attribution)
+    : max_columns_(max_columns), bank_count_(banks), skip_(skip), attribution_(attribution),
+      timer_(device), device_stamps_(bank_count_ * sizeof(ExpertCudaRoundTimes)),
       stamps_(device_stamps().size_bytes()),
       routes_(static_cast<std::size_t>(max_columns) * kRoutes * kLayers * sizeof(std::int32_t)) {
     // The unsplit kernels only write the active layers' three stamps.
@@ -135,6 +143,7 @@ void DecodeRoundTiming::settle(eo::RoundShape shape, const eo::ExpertHelperSet& 
         for (auto& bank : std::span(banks_).first(bank_count_)) {
             bank.ledger.add(eo::RoundSides{.shape = shape, .helper = true, .valid = false});
         }
+        if (attribution_) { throw std::logic_error("invalid route ID in attributed round"); }
         // The unknown lookups make the reuse windows crossing this round incomplete.
         std::ranges::fill(last_tail_round_, 0);
         round_ = 0;
@@ -190,7 +199,20 @@ void DecodeRoundTiming::settle(eo::RoundShape shape, const eo::ExpertHelperSet& 
         return sides;
     };
     const eo::RoundSides sides = collect(0, helpers.hot(), tail);
-    if (bank_count_ == 2) { collect(1, helpers.helper(eo::ExpertHelperRole::Cold), {}); }
+    if (bank_count_ == 2) {
+        const auto cold = collect(1, helpers.helper(eo::ExpertHelperRole::Cold), {});
+        if (attribution_) {
+            constexpr double invalid_wait = -1.0;
+            AttributedRound round{.shape      = shape,
+                                  .forward_ms = replay_ms,
+                                  .wait_us    = {sides.valid ? sides.cuda_wait_us : invalid_wait,
+                                                 cold.valid ? cold.cuda_wait_us : invalid_wait},
+                                  .tail       = tail,
+                                  .layers     = {}};
+            attribute(round, routes, helpers);
+            attributed_.push_back(round);
+        }
+    }
     if (!sides.valid) { return; }
     TailStats& stats = tail_stats_[shape];
     if (tail.lookups == 0) {
@@ -208,6 +230,32 @@ void DecodeRoundTiming::settle(eo::RoundShape shape, const eo::ExpertHelperSet& 
     if (round_ > kReuseWindows.back()) {
         stats.reuse_lookups += tail.lookups;
         for (std::size_t w = 0; w < kReuseWindows.size(); ++w) { stats.reused[w] += reused[w]; }
+    }
+}
+
+void DecodeRoundTiming::attribute(AttributedRound& round, std::span<const std::int32_t> routes,
+                                  const eo::ExpertHelperSet& helpers) const {
+    const auto per_layer = routes.size() / kLayers;
+    for (std::size_t layer = 0; layer < round.layers.size(); ++layer) {
+        auto& [primary, hot, cold] = round.layers[layer];
+        for (const auto id : routes.subspan(layer * per_layer, per_layer)) {
+            if (id < 0) { throw std::logic_error("inactive route on a helper pair"); }
+            primary.set(static_cast<std::size_t>(id));
+        }
+        const auto read_packet = [&](const eo::ExpertHelper& helper, std::bitset<kExperts>& side) {
+            for (const auto id : helper.joined_a8_packet(static_cast<std::uint32_t>(layer)).ids) {
+                if (id == ops::kInactiveExpertRoute) { continue; }
+                if (id < 0 || id >= kExperts || !primary.test(static_cast<std::size_t>(id))) {
+                    throw std::logic_error("helper packet route absent from primary ranks");
+                }
+                side.set(static_cast<std::size_t>(id));
+            }
+        };
+        // The partition assigns each record to one side for every column that uses it.
+        read_packet(helpers.hot(), hot);
+        read_packet(helpers.helper(eo::ExpertHelperRole::Cold), cold);
+        if ((hot & cold).any()) { throw std::logic_error("route split across helper banks"); }
+        primary &= ~(hot | cold);
     }
 }
 
@@ -265,6 +313,27 @@ void DecodeRoundTiming::write_report(std::ostream& out) const {
         }
     }
     out << report.str();
+    for (const auto& round : attributed_) {
+        std::ostringstream line;
+        line << "round-attribution " << round.shape.rows << ' ' << round.shape.width << ' '
+             << std::setprecision(9) << round.forward_ms << ' ' << round.wait_us[0] << ' '
+             << round.wait_us[1] << ' ' << round.tail.misses << ' ' << round.tail.record_bytes;
+        // Least significant nibble first: the first hex digit describes packed IDs 0..3.
+        for (const auto& layer : round.layers) {
+            for (const auto& side : layer) {
+                line << ' ';
+                for (std::size_t id = 0; id < side.size(); id += 4) {
+                    unsigned nibble = 0;
+                    for (unsigned bit = 0; bit < 4; ++bit) {
+                        if (side.test(id + bit)) { nibble |= 1U << bit; }
+                    }
+                    line << "0123456789abcdef"[nibble];
+                }
+            }
+        }
+        line << '\n';
+        out << line.str();
+    }
 }
 
 } // namespace ninfer::targets::deepseek_v4_1_flash

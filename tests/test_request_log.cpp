@@ -1,4 +1,5 @@
 #include "serve/console_log.h"
+#include "serve/openai_schema.h"
 #include "serve/request_log.h"
 #include "serve/translate.h"
 #include "product/context_checkpoint_format.h"
@@ -38,6 +39,83 @@ std::string_view console_client_json(std::string_view line) {
     line.remove_prefix(begin + marker.size());
     line.remove_suffix(suffix.size());
     return line;
+}
+
+int check_history_reasoning_log() {
+    const auto body    = nlohmann::ordered_json::parse(R"({
+        "model":"m",
+        "messages":[
+            {"role":"user", "content":"ask"},
+            {"role":"assistant", "content":"answer", "reasoning_content":"private thought one",
+             "reasoning":"private alternate", "reasoning_details":[
+                {"type":"reasoning.text", "text":"private gateway text"}]},
+            {"role":"assistant", "content":"answer", "reasoning_details":[
+                {"type":"reasoning.summary", "summary":"private summary"},
+                {"type":"reasoning.encrypted", "data":"private payload"}]},
+            {"role":"assistant", "content":"answer", "reasoning_content":"private thought two",
+             "reasoning":"private alternate two"}
+        ]
+    })");
+    const auto request = parse_chat_completion_request(body, RequestLimits{});
+    const auto context = make_request_log_context(1, "openai", request, PreparedRequest{}, 0.0);
+    const auto line    = format_request_start(context, RequestClientLog{});
+    return check(
+        line.find(
+            " history_reasoning=2/3(reasoning,reasoning_content,reasoning_details;conflicts=2) ") !=
+                std::string::npos &&
+            line.find("private") == std::string::npos,
+        "submission log should count conflicts once per message and include ignored field names "
+        "without reasoning text");
+}
+
+int check_longer_reasoning_warning() {
+    using OrderedJson = nlohmann::ordered_json;
+    auto body =
+        OrderedJson::parse(R"({"model":"m", "messages":[{"role":"user", "content":"ask"}]})");
+    const auto unaffected = parse_chat_completion_request(body, RequestLimits{});
+    std::string chunk;
+    for (int i = 0; i < 64; ++i) { chunk += "\xC3\xA9"; }
+    const OrderedJson details = OrderedJson::array({
+        {{"type", "reasoning.text"}, {"text", chunk}},
+        {{"type", "reasoning.summary"}, {"summary", "private summary"}},
+        {{"type", "reasoning.text"}, {"text", chunk + "private"}},
+    });
+    for (int i = 0; i < 9; ++i) {
+        body.at("messages")
+            .push_back({{"role", "assistant"},
+                        {"content", "private answer"},
+                        {"reasoning", "secret"},
+                        {"reasoning_details", details}});
+    }
+    body.at("messages").at(8)["reasoning_text"] = std::string(262, 'x');
+    const auto request = parse_chat_completion_request(body, RequestLimits{});
+    const auto context =
+        make_request_log_context(42, "openai_chat_completions", request, PreparedRequest{}, 0.0);
+    const auto line = format_request_start(context, RequestClientLog{});
+    std::ostringstream console;
+    std::streambuf* original_cerr = std::cerr.rdbuf(console.rdbuf());
+    log_longer_reasoning_sources(41, unaffected);
+    log_longer_reasoning_sources(42, request);
+    std::cerr.rdbuf(original_cerr);
+
+    std::string expected =
+        "[warning] ninfer-serve: [req 42] assistant reasoning replay: longer_loser=10";
+    for (int index = 1; index <= 8; ++index) {
+        expected += "; messages[" + std::to_string(index) + "] winner=reasoning(6 bytes)";
+        if (index == 8) { expected += " longer=reasoning_text(262 bytes)"; }
+        expected += " longer=reasoning_details(263 bytes)";
+    }
+    expected += '\n';
+    const std::string warning = console.str();
+    return check(
+               line.find(
+                   " history_reasoning=9/"
+                   "9(reasoning,reasoning_details,reasoning_text;conflicts=9;longer_loser=10) ") !=
+                   std::string::npos,
+               "submission counts all qualifying sources, including those beyond the warning cap") +
+           check(warning.ends_with(expected) && warning.find('\n') == warning.size() - 1,
+                 "one metadata-only warning lists at most eight message indices and reports UTF-8 "
+                 "byte lengths");
 }
 
 int check_client_log() {
@@ -171,7 +249,8 @@ int check_client_log_limits() {
 } // namespace
 
 int main() {
-    int failures = check_client_log() + check_wire_referer_log() + check_client_log_limits();
+    int failures = check_client_log() + check_wire_referer_log() + check_client_log_limits() +
+                   check_history_reasoning_log() + check_longer_reasoning_warning();
 
     ninfer::RecoveryEvent recovery_event{.kind = ninfer::RecoveryEventKind::RetryTriggered,
                                          .attempt_cycle_exclusions   = 17,
@@ -181,6 +260,7 @@ int main() {
                                          .cycle_exclusions           = 17,
                                          .discarded_tool_calls       = 0,
                                          .discarded_reasoning_tokens = 6568,
+                                         .discarded_output_tokens    = 6568,
                                          .framing_repairs            = 1,
                                          .discarded_content_tokens   = 570,
                                          .generated_tokens           = 7000,
@@ -191,7 +271,8 @@ int main() {
                   " cycle_exclusions=17 attempt_cycle_exclusions=17 exclusion_1=500"
                   " exclusion_10=2000 exclusion_20=0 discarded_tool_calls=0"
                   " discarded_reasoning_tokens=6568"
-                  " framing_repairs=1 discarded_content_tokens=570 gen=7000 remaining=25000",
+                  " framing_repairs=1 discarded_output_tokens=6568 discarded_content_tokens=570"
+                  " gen=7000 remaining=25000",
               "reasoning recovery log lost request identity or accounting");
     for (const auto& [kind, name] : std::vector<std::pair<ninfer::RecoveryEventKind, std::string>>{
              {ninfer::RecoveryEventKind::CycleExclusion, "cycle_exclusion"},

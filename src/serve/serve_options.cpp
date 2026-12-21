@@ -172,6 +172,8 @@ std::string serve_usage_text(const char* argv0) {
            "       omitted --spec enables adaptive DFlash K7 with its optimized head when the\n"
            "       Qwen3.8 NVFP4 artifact contains DFlash2, or adaptive DSpark when DeepSeek\n"
            "       contains its dspark/ companion; otherwise speculation stays off\n"
+           "       --adaptive-draft with DSpark selects K0 through the draft-token ceiling\n"
+           "       online, using batch round times and predicted acceptance\n"
            "       --spec none disables speculation; MTP execution is disabled\n"
            "       --kv-capacity defaults to auto. On qwen3.8-27b it uses free GPU memory "
            "except --kv-capacity-headroom "

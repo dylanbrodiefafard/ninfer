@@ -6,14 +6,19 @@
 // (ops/kernel/moe_grouping.cuh). The lane decode and the MMA token mapping are in
 // ops/kernel/iq_expert_mma.cuh.
 //
-// Arithmetic (both routes). Per 32-K sub-block of 16 rows and 8 columns one m16n8k32 s8 MMA (two
-// for a per-16-scale codec at more than four columns, each restricted to one 16-K half) forms the
-// exact int32 sums of weight codes times activation codes. For the GGUF codecs the sum times its
-// integer level 2 s + 1 (per-16 codecs: each half's sum times its own level, added in int32) is an
-// integer of magnitude below 32 * 43 * 127 * 31 < 2^24, so its FP32 conversion is exact; the
-// decode route multiplies it by the FP32 product of the row's d / 8 and the column's activation
-// group scale and accumulates in FP32 in ascending K; the wide route accumulates it times the
-// activation group scale over the super-block's eight sub-blocks, then adds that sum times d / 8.
+// Arithmetic (both routes). Per 32-K sub-block of 16 rows and 8 columns m16n8k32 s8 MMAs form the
+// exact int32 sums of weight codes times activation codes. A per-16-scale codec needs each 16-K
+// half's sum separately (iq_mma::MmaMode): a decode job of at most four columns gets both from
+// one MMA whose B columns carry the halves apart, a decode job of five to eight columns and every
+// wide job from two MMAs, each restricted to one half. For the GGUF codecs the sum times its
+// integer level 2 s + 1 (per-16 codecs: each half's sum times its own level, the two added in
+// int32 except in the TMax = 4 decode kernels, which add the halves' FP32 accumulators after the
+// K loop) is an integer of magnitude below 32 * 43 * 127 * 31 < 2^24, so its FP32 conversion is
+// exact; the decode route multiplies it by the FP32 product of the row's d / 8 and the column's
+// activation group scale and accumulates in FP32 in ascending K; the wide route accumulates it
+// times the activation group scale over the super-block's eight sub-blocks, then adds that sum
+// times d / 8. Both per-16 decode mappings of a TMax = 8 kernel form the same int32 values and FP32
+// chain, so a column's result does not depend on which one its job took.
 // For MXFP4 the sum (below 32 * 12 * 127 < 2^16, exact in FP32) is multiplied by the FP32 product
 // of its sub-block scale 2^(s - 128) and the activation group scale; the decode route accumulates
 // these in FP32 in ascending K, the wide route sums a super-block's eight sub-blocks first and adds
@@ -178,26 +183,30 @@ __device__ __forceinline__ void mma(int (&c)[4], const std::uint32_t (&w)[2][2],
 // One warp's share of a 16-row tile: `kb_count` chunks from `chunks` (super-blocks kb_first..),
 // against an I8G32 activation whose column n of the job is cols[n]. `first` is the lane's part
 // of the first chunk, loaded by the caller before its grid-staging barrier so that the record's
-// first DRAM read overlaps it. Per super-block the lane loads its eight B operands and sixteen
-// column scales before decoding, so their latency is exposed once per super-block rather than
-// per sub-block. Returns acc[r][j] = partial
-// dot of row g + 8 r with job column mma_d_token(Mode, t, j) (SplitHalves: valid in lanes t < 2
-// after the exchange).
+// first DRAM read overlaps it. Per super-block the lane loads its eight B operands and its
+// columns' scales before decoding, so their latency is exposed once per super-block rather than
+// per sub-block. Returns acc[r][j] = partial dot of row g + 8 r with job column
+// mma_d_token(Mode, t, j) for j < mma_lane_tokens(Mode) (SplitHalves: valid in lanes t < 2 after
+// the exchange).
 template <class Codec, MmaMode Mode>
 __device__ __forceinline__ void
 decode_warp_tile(const std::uint8_t* chunks, int kb_first, int kb_count, const std::int8_t* x_codes,
                  std::int64_t code_stride, const float* x_params, std::int64_t param_stride,
                  const int* cols, int tokens, const typename Codec::GridWord* grid, int lane,
                  const typename Codec::Raw& first, float (&acc)[2][2]) {
-    const int g            = lane >> 2;
-    const int t            = lane & 3;
-    const bool b_active[2] = {iq_mma::mma_b_token(Mode, g, t, 0, tokens) >= 0,
-                              iq_mma::mma_b_token(Mode, g, t, 1, tokens) >= 0};
-    const bool b_load      = b_active[0] || b_active[1];
-    const int b_col        = cols[!b_load ? 0 : Mode == MmaMode::SplitHalves ? (g & 3) : g];
-    int d_col[2];
+    constexpr int kLaneTokens = iq_mma::mma_lane_tokens(Mode);
+    const int g               = lane >> 2;
+    const int t               = lane & 3;
+    const bool b_active[2]    = {iq_mma::mma_b_token(Mode, g, t, 0, tokens) >= 0,
+                                 iq_mma::mma_b_token(Mode, g, t, 1, tokens) >= 0};
+    const bool b_load         = b_active[0] || b_active[1];
+    const int b_token         = Mode == MmaMode::SplitHalves      ? (g & 3)
+                                : Mode == MmaMode::AdjacentHalves ? (g >> 1)
+                                                                  : g;
+    const int b_col           = cols[b_load ? b_token : 0];
+    int d_col[kLaneTokens];
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {
+    for (int j = 0; j < kLaneTokens; ++j) {
         const int token = iq_mma::mma_d_token(Mode, t, j);
         d_col[j]        = token < tokens ? cols[token] : -1;
     }
@@ -217,7 +226,7 @@ decode_warp_tile(const std::uint8_t* chunks, int kb_first, int kb_count, const s
         }
         const std::int64_t group0 = static_cast<std::int64_t>(kb_first + q) * iq_mma::kSubBlocks;
         uint2 acts[iq_mma::kSubBlocks];
-        float scales[iq_mma::kSubBlocks][2];
+        float scales[iq_mma::kSubBlocks][kLaneTokens];
 #pragma unroll
         for (int ib = 0; ib < iq_mma::kSubBlocks; ++ib) {
             const std::int64_t group = group0 + ib;
@@ -227,7 +236,7 @@ decode_warp_tile(const std::uint8_t* chunks, int kb_first, int kb_count, const s
                     x_codes + group * code_stride + 32 * static_cast<std::int64_t>(b_col) + 8 * t));
             }
 #pragma unroll
-            for (int j = 0; j < 2; ++j) {
+            for (int j = 0; j < kLaneTokens; ++j) {
                 scales[ib][j] = d_col[j] >= 0 ? __ldg(x_params + group * param_stride +
                                                       2 * static_cast<std::int64_t>(d_col[j]))
                                               : 0.0F;
@@ -237,9 +246,8 @@ decode_warp_tile(const std::uint8_t* chunks, int kb_first, int kb_count, const s
         for (int ib = 0; ib < iq_mma::kSubBlocks; ++ib) {
             std::uint32_t w[2][2];
             Codec::decode(cur, ib, grid, w);
-            const uint2 act   = acts[ib];
-            const float xs[2] = {scales[ib][0], scales[ib][1]};
-            int v[2][2];
+            const uint2 act = acts[ib];
+            int v[2][kLaneTokens];
             if constexpr (Mode == MmaMode::MaskedHalves) {
                 int c0[4];
                 int c1[4];
@@ -254,15 +262,26 @@ decode_warp_tile(const std::uint8_t* chunks, int kb_first, int kb_count, const s
                         v[r][j] = c0[2 * r + j] * l0 + c1[2 * r + j] * l1;
                     }
                 }
+            } else if constexpr (Mode == MmaMode::AdjacentHalves) {
+                // D columns 2 t and 2 t + 1 are token t's half-0 and half-1 sums: the same int32
+                // combine as MaskedHalves' c0 and c1 of that token.
+                int c[4];
+                mma(c, w, b_active[0] ? act.x : 0U, b_active[0] ? act.y : 0U);
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    v[r][0] = c[2 * r] * Codec::level(cur, quad, r, ib, 0) +
+                              c[2 * r + 1] * Codec::level(cur, quad, r, ib, 1);
+                }
             } else {
                 int c[4];
                 mma(c, w, b_active[0] ? act.x : 0U, b_active[0] ? act.y : 0U);
-                const int h = iq_mma::mma_d_half(Mode, t, 0);
 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
                     int l = 1;
-                    if constexpr (!Codec::kSubBlockScales) {
-                        l = Codec::level(cur, quad, r, ib, h);
+                    if constexpr (Mode == MmaMode::SplitHalves) {
+                        l = Codec::level(cur, quad, r, ib, t >> 1);
+                    } else if constexpr (!Codec::kSubBlockScales) {
+                        l = Codec::level(cur, quad, r, ib, 0);
                     }
 #pragma unroll
                     for (int j = 0; j < 2; ++j) { v[r][j] = c[2 * r + j] * l; }
@@ -276,8 +295,9 @@ decode_warp_tile(const std::uint8_t* chunks, int kb_first, int kb_count, const s
 #pragma unroll
             for (int r = 0; r < 2; ++r) {
 #pragma unroll
-                for (int j = 0; j < 2; ++j) {
-                    acc[r][j] = fmaf(static_cast<float>(v[r][j]), row_scale[r] * xs[j], acc[r][j]);
+                for (int j = 0; j < kLaneTokens; ++j) {
+                    acc[r][j] =
+                        fmaf(static_cast<float>(v[r][j]), row_scale[r] * scales[ib][j], acc[r][j]);
                 }
             }
         }
@@ -302,11 +322,27 @@ __device__ __forceinline__ void store_partial(float* partial, const float (&acc)
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const int token = 2 * t + j;
+        for (int j = 0; j < iq_mma::mma_lane_tokens(Mode); ++j) {
+            const int token = iq_mma::mma_d_token(Mode, t, j);
             if (token < tokens) { partial[(g + 8 * r) * 8 + token] = acc[r][j]; }
         }
     }
+}
+
+// Runs body.template operator()<Mode>() with the MMA mode of a job of `count` tokens in a decode
+// kernel instantiated for TMax: the kernel's mode, except that a per-16-scale codec's job of at
+// most iq_mma::kHalvesMaxTokens tokens in a TMax > 4 kernel takes AdjacentHalves, one MMA per
+// sub-block instead of MaskedHalves' two. `count` is uniform over the CTA.
+template <class Codec, int TMax, class Body>
+__device__ __forceinline__ void with_job_mode(int count, Body&& body) {
+    constexpr MmaMode kMode = iq_mma::mma_mode<Codec, TMax>();
+    if constexpr (kMode == MmaMode::MaskedHalves) {
+        if (count <= iq_mma::kHalvesMaxTokens) {
+            body.template operator()<MmaMode::AdjacentHalves>();
+            return;
+        }
+    }
+    body.template operator()<kMode>();
 }
 
 // Quantizes the eight h values `v` of this lane (rows 8 q .. 8 q + 7 of intermediate group
@@ -339,8 +375,7 @@ __device__ __forceinline__ void store_contribution(const IqKernelParams& p, int 
 template <class G, class Codec, int TMax>
 __global__ void __launch_bounds__(kDecodeGateUpThreads, decode_gate_up_blocks<Codec>())
     iq_gate_up_decode_kernel(const __grid_constant__ IqKernelParams p) {
-    constexpr MmaMode kMode = iq_mma::mma_mode<Codec, TMax>();
-    const int job_index     = static_cast<int>(blockIdx.y);
+    const int job_index = static_cast<int>(blockIdx.y);
     __shared__ __align__(16) typename Codec::GridWord grid[iq_mma::iq_grid_array_words<Codec>()];
     __shared__ float partial[kDecodeGateUpSplit][kDecodeTiles][kIqTileRows * 8];
     __shared__ int cols[8];
@@ -366,10 +401,13 @@ __global__ void __launch_bounds__(kDecodeGateUpThreads, decode_gate_up_blocks<Co
     }
     __syncthreads();
 
-    float acc[2][2];
-    decode_warp_tile<Codec, kMode>(chunks, kb0, kb1 - kb0, p.x_codes, p.x_code_stride, p.x_params,
-                                   p.x_param_stride, cols, job.count, grid, lane, first, acc);
-    store_partial<kMode>(partial[ks][local], acc, lane, job.count);
+    with_job_mode<Codec, TMax>(job.count, [&]<MmaMode Mode>() {
+        float acc[2][2];
+        decode_warp_tile<Codec, Mode>(chunks, kb0, kb1 - kb0, p.x_codes, p.x_code_stride,
+                                      p.x_params, p.x_param_stride, cols, job.count, grid, lane,
+                                      first, acc);
+        store_partial<Mode>(partial[ks][local], acc, lane, job.count);
+    });
     __syncthreads();
 
     // Warp 0, lane 4 n + q: column n, intermediate rows 8 q .. 8 q + 7 of the CTA's group, which
@@ -398,8 +436,7 @@ __global__ void __launch_bounds__(kDecodeGateUpThreads, decode_gate_up_blocks<Co
 template <class Codec, int TMax>
 __global__ void __launch_bounds__(kDecodeDownThreads, decode_down_blocks<Codec>())
     iq_down_decode_kernel(const __grid_constant__ IqKernelParams p) {
-    constexpr MmaMode kMode = iq_mma::mma_mode<Codec, TMax>();
-    const int job_index     = static_cast<int>(blockIdx.y);
+    const int job_index = static_cast<int>(blockIdx.y);
     // The job table and the records are complete (the gate|up kernel launched this grid only after
     // each of its CTAs had waited for the grouping); h is not until the wait below.
     pdl::trigger_dependents();
@@ -432,10 +469,13 @@ __global__ void __launch_bounds__(kDecodeDownThreads, decode_down_blocks<Codec>(
     pdl::wait_for_dependencies();
     __syncthreads();
 
-    float acc[2][2];
-    decode_warp_tile<Codec, kMode>(chunks, kb0, kb1 - kb0, p.h_codes, p.h_code_stride, p.h_params,
-                                   p.h_param_stride, cols, job.count, grid, lane, first, acc);
-    store_partial<kMode>(partial[ks][local], acc, lane, job.count);
+    with_job_mode<Codec, TMax>(job.count, [&]<MmaMode Mode>() {
+        float acc[2][2];
+        decode_warp_tile<Codec, Mode>(chunks, kb0, kb1 - kb0, p.h_codes, p.h_code_stride,
+                                      p.h_params, p.h_param_stride, cols, job.count, grid, lane,
+                                      first, acc);
+        store_partial<Mode>(partial[ks][local], acc, lane, job.count);
+    });
     __syncthreads();
 
     constexpr int kRows = kDecodeTiles * kIqTileRows;

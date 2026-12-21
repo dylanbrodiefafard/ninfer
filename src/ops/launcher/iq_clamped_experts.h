@@ -15,9 +15,10 @@ namespace ninfer::ops::detail {
 }
 
 // Tokens one job (one expert's group of assignments) holds at most, by the call's T: the decode
-// route takes jobs of up to four tokens (T <= 4, where a per-16-scale codec splits one MMA's eight
-// columns into four tokens times two K halves) or eight (T <= kIqDecodeRouteMaxTokens), with
-// every weight read straight into registers; wider calls take the activation-staged route of
+// route takes jobs of up to four tokens (T <= 4) or eight (T <= kIqDecodeRouteMaxTokens), with
+// every weight read straight into registers; a per-16-scale codec's job of at most four tokens
+// splits one MMA's eight columns into four tokens times two K halves, a larger job takes one MMA
+// per half (ops/kernel/iq_expert_mma.cuh MmaMode); wider calls take the activation-staged route of
 // 64-token jobs. The crossover at 48 is measured on the RTX 5090 (router-like routing over 192
 // experts: the routes tie between 48 and 64 columns, and the staged route is faster above). An
 // expert with more tokens than the tile has several jobs, each reading its record.

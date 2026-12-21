@@ -281,8 +281,8 @@ int main() {
                                    "ninfer_recovery_discarded_content_tokens_total 1140\n"),
                       "replay event or terminal discard counters were lost");
     for (const auto detail :
-         {ninfer::runtime::kRecoveryAdmittedBudgetExhausted,
-          ninfer::runtime::kRecoveryBudgetExhausted, ninfer::runtime::kRecoveryKvExhausted}) {
+         {ninfer::runtime::kRecoveryBudgetExhausted, ninfer::runtime::kRecoveryKvExhausted,
+          ninfer::runtime::kRecoveryOutputSpent}) {
         ninfer::RecoveryEvent event;
         event.kind  = ninfer::RecoveryEventKind::Exhausted;
         event.cause = detail;
@@ -299,19 +299,18 @@ int main() {
         return std::string(ninfer::serve::prometheus_recovery_cause(kind, detail));
     };
     // Every detail the executor publishes on an exhausted event.
-    failures += check(
-        cause("exhausted", "persistent reasoning exhausted its retry or output-token budget") ==
-                "retry_budget" &&
-            cause("exhausted", "no retry or output-token budget remains") == "retry_budget" &&
-            cause("exhausted", ninfer::runtime::kRecoveryPrologueExhausted) == "prologue" &&
-            cause("exhausted", ninfer::runtime::kRecoveryLaneExhausted) == "lane_rebuild" &&
-            cause("retry_triggered", "repeated_reasoning") == "repeated_reasoning" &&
-            cause("retry_triggered", "tool_loop_nudge") == "tool_loop_nudge" &&
-            cause("retry_triggered", "tool_loop_escalation") == "tool_loop_escalation" &&
-            cause("exhausted", "repeated_content") == "repeated_content" &&
-            cause("finished", "tool_calls") == "tool_calls" &&
-            cause("exhausted", "garbage") == "other",
-        "exhausted causes did not map to the closed set");
+    failures +=
+        check(cause("exhausted", ninfer::runtime::kRecoveryRetryLimitExhausted) == "retry_budget" &&
+                  cause("exhausted", ninfer::runtime::kRecoveryOutputSpent) == "output_budget" &&
+                  cause("exhausted", ninfer::runtime::kRecoveryPrologueExhausted) == "prologue" &&
+                  cause("exhausted", ninfer::runtime::kRecoveryLaneExhausted) == "lane_rebuild" &&
+                  cause("retry_triggered", "repeated_reasoning") == "repeated_reasoning" &&
+                  cause("retry_triggered", "tool_loop_nudge") == "tool_loop_nudge" &&
+                  cause("retry_triggered", "tool_loop_escalation") == "tool_loop_escalation" &&
+                  cause("exhausted", "repeated_content") == "repeated_content" &&
+                  cause("finished", "tool_calls") == "tool_calls" &&
+                  cause("exhausted", "garbage") == "other",
+              "exhausted causes did not map to the closed set");
 
     GenerationOutcome skipped;
     skipped.prompt_tokens                   = 32;

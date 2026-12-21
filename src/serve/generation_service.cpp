@@ -277,8 +277,8 @@ public:
     GenerationOutputHandoff(const ninfer::Engine& engine, const StreamSink* sink,
                             std::function<void(const ninfer::RecoveryEvent&)> on_recovery,
                             ReasoningLogprobs reasoning_logprobs)
-        : engine_(engine), sink_(sink), on_recovery_(std::move(on_recovery)),
-          reasoning_logprobs_(reasoning_logprobs) {}
+        : engine_(engine), sink_(sink), reasoning_logprobs_(reasoning_logprobs),
+          on_recovery_(std::move(on_recovery)) {}
 
     void recovery_event(const ninfer::RecoveryEvent& event) override;
     void publish(ninfer::OutputDelta delta) override;
@@ -289,9 +289,9 @@ public:
 private:
     const ninfer::Engine& engine_;
     const StreamSink* sink_;
+    ReasoningLogprobs reasoning_logprobs_;
     std::size_t content_bytes_ = 0;
     std::function<void(const ninfer::RecoveryEvent&)> on_recovery_;
-    ReasoningLogprobs reasoning_logprobs_;
 };
 
 void GenerationOutputHandoff::recovery_event(const ninfer::RecoveryEvent& event) {

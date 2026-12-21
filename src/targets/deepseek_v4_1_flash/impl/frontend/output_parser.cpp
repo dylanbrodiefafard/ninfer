@@ -233,14 +233,17 @@ std::size_t complete_utf8_prefix(std::string_view text) noexcept {
     return size;
 }
 
-void append_valid_utf8(std::string& out, std::string_view bytes) {
+namespace {
+
+template <typename Append>
+void scan_utf8(std::string_view bytes, Append append) {
     for (std::size_t i = 0; i < bytes.size();) {
         const auto lead         = static_cast<unsigned char>(bytes[i]);
         std::size_t length      = 0;
         std::uint32_t codepoint = 0;
         std::uint32_t minimum   = 0;
         if (lead < 0x80U) {
-            out.push_back(bytes[i++]);
+            append(i++, 1, false);
             continue;
         }
         if ((lead & 0xE0U) == 0xC0U) {
@@ -258,13 +261,38 @@ void append_valid_utf8(std::string& out, std::string_view bytes) {
         }
         if (valid != 0 && valid == length && codepoint >= minimum && codepoint <= 0x10FFFF &&
             (codepoint < 0xD800 || codepoint > 0xDFFF)) {
-            out.append(bytes.substr(i, length));
+            append(i, length, false);
             i += length;
         } else {
-            out.append("\xEF\xBF\xBD");
-            i += std::max<std::size_t>(valid, 1);
+            const auto consumed = std::max<std::size_t>(valid, 1);
+            append(i, consumed, true);
+            i += consumed;
         }
     }
+}
+
+constexpr std::string_view kReplacement = "\xEF\xBF\xBD";
+
+} // namespace
+
+void append_valid_utf8(std::string& out, std::string_view bytes) {
+    scan_utf8(bytes, [&](std::size_t begin, std::size_t count, bool replace) {
+        out.append(replace ? kReplacement : bytes.substr(begin, count));
+    });
+}
+
+runtime::AttributedText valid_utf8_prefix(const runtime::AttributedText& text, std::size_t count) {
+    runtime::AttributedText out;
+    std::size_t valid_begin = 0;
+    scan_utf8(std::string_view(text.bytes).substr(0, count),
+              [&](std::size_t begin, std::size_t size, bool replace) {
+                  if (!replace) { return; }
+                  out.append_slice(text, valid_begin, begin - valid_begin);
+                  out.append_replacement(kReplacement, text, begin, size);
+                  valid_begin = begin + size;
+              });
+    out.append_slice(text, valid_begin, count - valid_begin);
+    return out;
 }
 
 OutputParser::OutputParser(std::shared_ptr<const Tokenizer> tokenizer, ThinkingMode mode,
@@ -276,17 +304,11 @@ OutputParser::OutputParser(std::shared_ptr<const Tokenizer> tokenizer, ThinkingM
     for (const std::string& tool : tools) { tool_names_.push_back(declared_tool_name(tool)); }
 }
 
-void OutputParser::append(OutputChannel channel, std::string text, OutputPublication& out) {
-    if (text.empty()) { return; }
-    if (!out.deltas.empty() && out.deltas.back().channel == channel) {
-        out.deltas.back().text.append(text);
-        return;
-    }
-    out.deltas.push_back(OutputDelta{.channel = channel, .text = std::move(text), .logprobs = {}});
-}
-
-void OutputParser::push(std::span<const TokenId> tokens, OutputPublication& out) {
+void OutputParser::push(std::span<const TokenId> tokens, OutputPublication& out,
+                        std::uint32_t first_token) {
     for (const TokenId token : tokens) {
+        const auto position = first_token;
+        if (first_token != 0) { ++first_token; }
         if (out.tool_issue) { return; }
         if (phase_ == Phase::Terminal) {
             throw std::logic_error("DeepSeek output continued after the turn ended");
@@ -300,7 +322,10 @@ void OutputParser::push(std::span<const TokenId> tokens, OutputPublication& out)
             phase_ = Phase::Content;
             continue;
         }
-        pending_.append(tokenizer_->token_bytes(token));
+        // An unfinished tool block cannot publish as text. Only the newest token could
+        // contain both its closing delimiter and subsequent prose.
+        if (phase_ == Phase::Block) { pending_.origins.clear(); }
+        pending_.append(tokenizer_->token_bytes(token), position);
         if (phase_ == Phase::Block) {
             if (const Scan result = scan_block(out); result != Scan::Incomplete) {
                 close_block(result, out);
@@ -314,16 +339,17 @@ void OutputParser::push(std::span<const TokenId> tokens, OutputPublication& out)
 void OutputParser::finish(OutputPublication& out, std::string_view stopped_bytes) {
     if (phase_ == Phase::Terminal) { return; }
     if (phase_ == Phase::Content && !tool_names_.empty() && !stopped_bytes.empty() &&
-        pending_.size() < kBlockTrigger.size() && kBlockTrigger.starts_with(pending_)) {
-        const auto rest = kBlockTrigger.substr(pending_.size());
-        if (stopped_bytes.starts_with(rest)) { pending_.append(rest); }
+        pending_.bytes.size() < kBlockTrigger.size() && kBlockTrigger.starts_with(pending_.bytes)) {
+        const auto rest = kBlockTrigger.substr(pending_.bytes.size());
+        if (stopped_bytes.starts_with(rest)) { pending_.append(rest, 0); }
     }
     drain(true, out);
     // A caller limit or stop can cut a viable block before any call may publish.
     if (phase_ == Phase::Block && !out.tool_issue) {
-        fail(out, "turn ended inside DSML block", pending_.size(), {}, ToolGrammarIssue::Truncated);
+        fail(out, "turn ended inside DSML block", pending_.bytes.size(), {},
+             ToolGrammarIssue::Truncated);
     }
-    pending_.clear();
+    pending_ = {};
     block_calls_.clear();
     phase_ = Phase::Terminal;
 }
@@ -347,23 +373,22 @@ void OutputParser::drain(bool final, OutputPublication& out) {
         phase_ == Phase::Reasoning ? OutputChannel::Reasoning : OutputChannel::Content;
     const bool tools = phase_ == Phase::Content && !tool_names_.empty();
     if (tools) {
-        if (const std::size_t open = pending_.find(kBlockTrigger); open != std::string::npos) {
-            std::string text;
-            append_valid_utf8(text, std::string_view(pending_).substr(0, open));
-            append(channel, std::move(text), out);
-            pending_.erase(0, open);
-            if (!pending_.starts_with(kBlockOpen)) {
-                const bool viable = kBlockOpen.starts_with(pending_);
+        if (const std::size_t open = pending_.bytes.find(kBlockTrigger);
+            open != std::string::npos) {
+            out.deltas.append_text(channel, valid_utf8_prefix(pending_, open));
+            pending_.erase_prefix(open);
+            if (!pending_.bytes.starts_with(kBlockOpen)) {
+                const bool viable = kBlockOpen.starts_with(pending_.bytes);
                 if (final || !viable) {
                     fail(out, viable ? "turn ended inside DSML opener" : "invalid DSML opener",
-                         pending_.size(), {},
+                         pending_.bytes.size(), {},
                          viable ? ToolGrammarIssue::Truncated : ToolGrammarIssue::FramingMismatch);
-                    pending_.clear();
-                    phase_ = Phase::Terminal;
+                    pending_ = {};
+                    phase_   = Phase::Terminal;
                 }
                 return;
             }
-            pending_.erase(0, kBlockOpen.size());
+            pending_.erase_prefix(kBlockOpen.size());
             phase_       = Phase::Block;
             block_state_ = BlockState::ExpectInvoke;
             segment_     = 0;
@@ -376,31 +401,30 @@ void OutputParser::drain(bool final, OutputPublication& out) {
             return;
         }
     }
-    std::size_t publish = pending_.size();
+    std::size_t publish = pending_.bytes.size();
     if (!final) {
         if (tools) {
             // Hold back the longest suffix that could begin the block opener.
-            for (std::size_t hold = std::min(pending_.size(), kBlockOpen.size() - 1); hold > 0;
-                 --hold) {
-                if (kBlockOpen.starts_with(std::string_view(pending_).substr(publish - hold))) {
+            for (std::size_t hold = std::min(pending_.bytes.size(), kBlockOpen.size() - 1);
+                 hold > 0; --hold) {
+                if (kBlockOpen.starts_with(
+                        std::string_view(pending_.bytes).substr(publish - hold))) {
                     publish -= hold;
                     break;
                 }
             }
         }
-        publish = complete_utf8_prefix(std::string_view(pending_).substr(0, publish));
+        publish = complete_utf8_prefix(std::string_view(pending_.bytes).substr(0, publish));
     }
-    std::string text;
-    append_valid_utf8(text, std::string_view(pending_).substr(0, publish));
-    append(channel, std::move(text), out);
-    pending_.erase(0, publish);
+    out.deltas.append_text(channel, valid_utf8_prefix(pending_, publish));
+    pending_.erase_prefix(publish);
 }
 
 OutputParser::Scan OutputParser::fail(OutputPublication& out, std::string_view detail,
                                       std::size_t offset, std::string_view name,
                                       ToolGrammarIssue cause) const {
     constexpr std::size_t excerpt_bytes = 2048;
-    const auto bytes                    = std::string_view(pending_);
+    const auto bytes                    = std::string_view(pending_.bytes);
     const auto begin   = std::min(offset > excerpt_bytes / 2 ? offset - excerpt_bytes / 2 : 0,
                                   bytes.size() > excerpt_bytes ? bytes.size() - excerpt_bytes : 0);
     const auto prefix  = phase_ == Phase::Block ? kBlockOpen : std::string_view{};
@@ -474,14 +498,16 @@ OutputParser::Scan OutputParser::scan_block(OutputPublication& out) {
         for (std::size_t k = 0; k < stop_count; ++k) {
             const std::size_t back = stops[k].size() - 1;
             const std::size_t from = std::max(segment_, scanned_ > back ? scanned_ - back : 0);
-            const std::size_t at   = pending_.find(stops[k], from);
+            const std::size_t at   = pending_.bytes.find(stops[k], from);
             if (at < found) {
                 found      = at;
                 found_stop = k;
             }
         }
-        const std::string_view segment = std::string_view(pending_).substr(
-            segment_, found == std::string::npos ? std::string::npos : found - segment_);
+        const std::string_view segment =
+            std::string_view(pending_.bytes)
+                .substr(segment_,
+                        found == std::string::npos ? std::string::npos : found - segment_);
         if (found == std::string::npos) {
             // Reject text that can no longer become well formed without waiting for EOS.
             bool viable = true;
@@ -508,7 +534,7 @@ OutputParser::Scan OutputParser::scan_block(OutputPublication& out) {
                 break;
             }
             if (!viable) { return fail(out, "unexpected text before DSML delimiter", segment_); }
-            scanned_ = pending_.size();
+            scanned_ = pending_.bytes.size();
             return Scan::Incomplete;
         }
         const std::size_t found_len = stops[found_stop].size();
@@ -605,7 +631,7 @@ OutputParser::Scan OutputParser::scan_block(OutputPublication& out) {
 void OutputParser::close_block(Scan result, OutputPublication& out) {
     if (result == Scan::Malformed) {
         // Sampling committed to a tool envelope; never reinterpret it as answer text.
-        pending_.clear();
+        pending_ = {};
         block_calls_.clear();
         phase_ = Phase::Terminal;
         return;
@@ -613,7 +639,7 @@ void OutputParser::close_block(Scan result, OutputPublication& out) {
     out.tool_calls.insert(out.tool_calls.end(), std::make_move_iterator(block_calls_.begin()),
                           std::make_move_iterator(block_calls_.end()));
     block_calls_.clear();
-    pending_.erase(0, segment_);
+    pending_.erase_prefix(segment_);
     phase_ = Phase::Content;
     drain(false, out);
 }

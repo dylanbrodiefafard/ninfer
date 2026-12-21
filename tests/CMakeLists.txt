@@ -321,6 +321,7 @@ ninfer_add_test(ninfer_qwen3_6_recovery_executor_test
 target_include_directories(ninfer_qwen3_6_recovery_executor_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/impl)
+set_tests_properties(ninfer_qwen3_6_recovery_executor_test PROPERTIES LABELS cpu)
 ninfer_add_test(ninfer_qwen3_6_schema_grammar_test
   SOURCES targets/qwen3_6/test_schema_grammar.cpp
   LIBRARIES ninfer_token_grammar)
@@ -374,7 +375,10 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   set_tests_properties(ninfer_deepseek_v4_1_flash_pair_residency_test PROPERTIES LABELS cpu)
 endif()
 
-# The DSpark round width: per-row extents under the shared verify width. Host only.
+ninfer_add_test(ninfer_adaptive_draft_test SOURCES test_adaptive_draft.cpp)
+set_tests_properties(ninfer_adaptive_draft_test PROPERTIES LABELS cpu)
+
+# DSpark online selection, ragged observations and the host-tier continuation codec.
 ninfer_add_test(ninfer_deepseek_v4_1_flash_dspark_policy_test
   SOURCES targets/deepseek_v4_1_flash/test_dspark_policy.cpp
   LIBRARIES ninfer_deepseek_v4_1_flash)
@@ -581,7 +585,7 @@ ninfer_add_test(ninfer_json_input_test
   LIBRARIES ninfer_serve ninfer_text ninfer_product_prompt_input)
 ninfer_add_test(ninfer_openai_schema_test
   SOURCES test_openai_schema.cpp
-  LIBRARIES ninfer_serve)
+  LIBRARIES ninfer_serve ninfer_deepseek_v4_1_flash_frontend)
 ninfer_add_test(ninfer_serve_stream_http_test
   SOURCES test_serve_stream_http.cpp
   LIBRARIES ninfer_serve CUDA::cudart)

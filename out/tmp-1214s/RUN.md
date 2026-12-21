@@ -1,7 +1,7 @@
 # DeepSeek 1214 cal1 served speed gate
 
 Prepared and dry-run only. No GPU work ran during preparation; the speed gap and its cause are
-not yet measured. Run from the `deepseek-1214` worktree with the `ninfer-builder-dual-gpu`
+not yet measured. Run from the `deepseek-1214-prod` worktree with the `ninfer-builder-dual-gpu`
 container and the sibling `deepseek-prod-1217` worktree mounted as in the production gate.
 
 ```sh
@@ -16,7 +16,7 @@ the packed keep tensor from each DSpark artifact without loading weights or acqu
 | Arm | Server under `/build` | DSpark and Engram inputs |
 | --- | --- | --- |
 | A | `deepseek-prod-1217/apps/ninfer-serve` | `deepseek-v4.1-flash-gsq-rco-coder-dspark.ninfer` and `deepseek-v4.1-engram-iq4nl.bin` under `/ai/deepseek-v4.1-flash-ninfer` |
-| B | `deepseek-1214/apps/ninfer-serve` | `/models/deepseek-v4.1-flash-1214-cal1/deepseek-v4.1-flash-1214-cal1-dspark.ninfer` and `/ai/deepseek-v4.1-flash-1214-ninfer/engram/deepseek-v4.1-flash-1214-engram-iq4nl.bin` |
+| B | `deepseek-1214-prod/apps/ninfer-serve` | `/models/deepseek-v4.1-flash-1214-cal1/deepseek-v4.1-flash-1214-cal1-dspark.ninfer` and `/ai/deepseek-v4.1-flash-1214-ninfer/engram/deepseek-v4.1-flash-1214-engram-iq4nl.bin` |
 
 ## Operator only: exclusive window
 

@@ -229,10 +229,13 @@ void check_calibrated_pair(const Inventory& inventory) {
             "unmatched 1214 packed order must use uniform counts");
     const auto counts = ds::expert_route_prior(ds::Checkpoint::V1214, keep, "code");
     require(std::ranges::equal(counts, ds::kExpertRouteCounts1214),
-            "matched 1214 keep order must use the calibrated prior");
+            "matched 1214 keep order must use the assistant-generated prior");
+    constexpr std::uint64_t kGeneratedPositions = 185'418;
+    constexpr auto kLayerLookups                = 6 * kGeneratedPositions;
+    const auto total_lookups                    = kLayerLookups * inventory.size();
     for (std::size_t layer = 0; layer < inventory.size(); ++layer) {
         const auto row = counts.subspan(layer * ds::kExperts, ds::kExperts);
-        require(std::accumulate(row.begin(), row.end(), std::uint64_t{0}) == 6'000'000 &&
+        require(std::accumulate(row.begin(), row.end(), std::uint64_t{0}) == kLayerLookups &&
                     std::ranges::min(row) != std::ranges::max(row),
                 "each 1214 layer needs six lookups per position and nonuniform counts");
     }
@@ -252,10 +255,10 @@ void check_calibrated_pair(const Inventory& inventory) {
         require(records[side] > 0 && plan.bytes[side] + mirror_bytes <= budgets[side],
                 "1214 ranked mirrors must fit the ranked pair without an empty side");
         std::printf("    1214 side %zu: %zu records, %.3f GB durable, %.3f GB mirrors, "
-                    "%.2f%% of calibration hits\n",
+                    "%.2f%% of assistant-generated lookups\n",
                     side, records[side], static_cast<double>(plan.bytes[side]) * 1e-9,
                     static_cast<double>(mirror_bytes) * 1e-9,
-                    100.0 * static_cast<double>(hits[side]) / 240'000'000.0);
+                    100.0 * static_cast<double>(hits[side]) / static_cast<double>(total_lookups));
     }
 }
 

@@ -234,6 +234,34 @@ void check_chat_profiles(std::string_view vocabulary, const fi::Tokenizer& token
             R"([{"role":"user","content":"<｜deepseek_image｜>","content_blocks":[{"type":"text","text":"ignored"}]}])"),
         native_json, "image placeholder");
 
+    // Source selection happens before native rendering: a losing source must neither add
+    // tokens nor trigger 1214's image-placeholder rejection.
+    Json replay               = Json::parse(R"({"model":"deepseek","messages":[
+        {"role":"user","content":"Locate it."},
+        {"role":"assistant","content":"Found it.","reasoning_content":"Use <｜point｜>."},
+        {"role":"user","content":"Explain."}
+    ]})");
+    const auto prepare_replay = [&](bool preserve) {
+        const auto request = ninfer::serve::parse_chat_completion_request(replay, {});
+        return native.prepare(ninfer::serve::to_prompt_input(
+            request, {.enable_thinking = true, .preserve_thinking = preserve}, {}));
+    };
+    const auto selected = prepare_replay(true);
+    auto& assistant     = replay.at("messages").at(1);
+    assistant["reasoning_details"] =
+        Json::array({{{"type", "reasoning.text"}, {"text", "Ignored <｜deepseek_image｜>."}}});
+    check(std::ranges::equal(prepare_replay(true).token_ids(), selected.token_ids()),
+          "1214 replay ignores conflicting lower-priority reasoning before rendering");
+    const auto dropped = prepare_replay(false);
+    assistant.erase("reasoning_content");
+    assistant["reasoning_details"][0]["text"] = "Use <｜point｜>.";
+    check(std::ranges::equal(prepare_replay(true).token_ids(), selected.token_ids()),
+          "1214 fallback reasoning renders the same native tokens");
+    assistant.erase("reasoning_details");
+    check(std::ranges::equal(prepare_replay(false).token_ids(), dropped.token_ids()) &&
+              !std::ranges::equal(prepare_replay(true).token_ids(), selected.token_ids()),
+          "1214 replay preserves reasoning only when the prompt retains it");
+
     auto bad                               = parse(messages, true, native_json);
     bad.messages.back().parts.front().text = "<｜deepseek_image｜>";
     try {

@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -235,9 +236,25 @@ requested_reasoning_effort_name(RequestedReasoningEffort effort) noexcept {
     return {};
 }
 
+struct ReasoningReplayFieldLength {
+    std::string_view field; // Static Chat Completions field name, never message text.
+    std::size_t bytes;
+};
+
+struct ReasoningReplayLongerSources {
+    std::size_t message_index;
+    ReasoningReplayFieldLength winner;
+    std::vector<ReasoningReplayFieldLength> longer_sources;
+};
+
 struct GenerationRequest {
     std::string model;
     std::vector<ChatTurn> messages;
+    // Chat Completions history metadata for logging without reasoning text.
+    std::set<std::string> history_reasoning_fields;
+    std::size_t history_reasoning_conflict_count     = 0; // Assistant messages, not fields.
+    std::size_t history_reasoning_longer_loser_count = 0; // Sources, including unlisted ones.
+    std::vector<ReasoningReplayLongerSources> history_reasoning_longer_sources; // First 8 messages.
     std::vector<ToolDefinition> tools;
     std::size_t tool_name_max_length = 64;
     ToolChoice tool_choice;
@@ -256,8 +273,9 @@ struct GenerationRequest {
     std::optional<bool> preserve_thinking;
     bool preserve_thinking_semantic_change = false;
     SamplingParams sampling;
-    // Set to report every content token's logprob with this many ranked alternatives (0..20).
+    // Set to report logprobs for the selected channels with this many ranked alternatives.
     std::optional<int> top_logprobs;
+    ninfer::LogprobChannels logprob_channels = ninfer::LogprobChannels::Content;
     std::optional<ninfer::OutputConstraint> output_constraint;
     std::string output_constraint_param = "response_format";
     bool cache_write                    = true;

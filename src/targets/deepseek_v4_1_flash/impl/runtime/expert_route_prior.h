@@ -24,8 +24,8 @@ expert_route_prior(Checkpoint checkpoint, std::span<const std::byte> keep,
     if (std::ranges::equal(keep, std::as_bytes(std::span{kExpertKeep1214}))) {
         return profile == "code" ? kExpertRouteCounts1214 : kIncumbentRouteCounts1214;
     }
-    // Routes are measured under a specific pruning mask. A different mask (including the dry
-    // build) has no matched 1214 observations; do not assign another expert's traffic to a slot.
+    // Assistant-generated routes are measured under a specific pruning mask. A different mask
+    // (including the dry build) cannot use the packed counts because its slots name other experts.
     static constexpr auto uniform = [] {
         auto counts = kExpertRouteCounts1214;
         counts.fill(1);

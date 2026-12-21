@@ -211,7 +211,7 @@ Retention, turn checkpoints and the tiers hold the replayed state. It
 serves one to sixteen requests under the same Engine scheduling and reserves output KV to
 completion. A request that allows prefix reuse leaves its lane retained at the exact state of the
 tokens it appended (sliding-window rings, compressor pending pairs, its compressed-KV pages,
-Engram history, DSpark rings and calibration, committed tokens) for exact-prefix reuse at that
+Engram history, DSpark rings and frontier hazard evidence, committed tokens) for exact-prefix reuse at that
 frontier, or at a turn checkpoint (a slot and DSpark-ring snapshot at its last prompt's final
 position minus one; the append-only pool needs no page copy); disposable turns fork it into
 another lane and take no turn checkpoint of their own, and admission releases retained lanes,
@@ -219,7 +219,7 @@ disposable first, then least recently used.
 Its opt-in RAM tier (`--kv-ram-capacity`, recommended 8 GiB, at most 16 GiB) stores a cache-writing
 lane before admission releases it, in the shared tiers of `src/runtime/kv_tiers` with a token-only
 identity: its pages, its tokens and opaque continuation images (slot, DSpark rings, Engram history
-and calibration) of its frontier and turn checkpoint; a later prompt extending either restores it
+and any frontier hazard evidence) of its frontier and turn checkpoint; a later prompt extending either restores it
 into an empty lane bitwise. The SSD tier behind it (`--kv-disk-*`) is keyed by the artifact's
 tensor content, the page geometry, the continuation layout, the prefill mode and the Engram tier's
 content identity,
@@ -239,8 +239,19 @@ invalidates the turn checkpoint, the retry can run on a disposable lane beside t
 or after saving it to RAM. If neither fits, the retry may replace the source and its next turn can
 reuse only the other matching continuations still available. Chunked execution stays
 off; it has no idle eviction, suspension or context-checkpoint ladder. Its DSpark
-companion supports fixed K1–5 or adaptive speculation. With two helpers the adaptive defaults
-are K5 at batch size 1, K3 at 2–3 and K0 at 4–16; otherwise unmeasured batches of 13–16 run K0.
+companion supports fixed K1–5 or online adaptive K0–5 at all batch sizes. `--adaptive-draft`
+uses the December 14 1017 pair sweep as shared startup priors for both checkpoints, then selects
+one batch arm by predicted published tokens per second with each row's own funded extent. The shared picker learns
+law-specific pooled DSpark hop hazards only from uniform drafting probes, with no width factor;
+request evidence only predicts. Live rounds fit settled Program time by compact batch size and
+context length, excluding graph capture or reinstantiation, KV-copy overlap (including SSD
+restore scatters), and clamped rounds. Offline timings are fallbacks, not regression samples.
+Context adjustment requires enough live samples and within-arm length spread to fit a shared
+slope and stays within each arm's observed range. Clamped or partially published walks do not
+train hazard evidence. Draft-temperature calibration
+resets for each request. Same-law exact-frontier appends inherit one quarter of the hop-hazard
+evidence, including through RAM/SSD. Turn and system checkpoints carry no hazard evidence.
+The 1214 pair's adaptive performance requires GPU qualification with the native companion.
 DSpark reports published tokens' log probabilities from their live verify columns. The router
 skips padding routes only without helpers.
 `--speculation-log` (DSpark) and `--expert-route-profile` write the Flash-Next formats. JSON-schema, `json_object` and grammar output constraints and declared tool schemas
@@ -260,8 +271,12 @@ request output limits and logical identities remain unchanged. RAM-off uses comp
 General preemptive continuous batching, priority/QoS scheduling, additional
 checkpoint targets, and retargeting to another execution platform are outside the current
 product. Optional reasoning-token budgets count newly committed reasoning body IDs in the current attempt and survive KV suspension.
-A clean retry refunds discarded reasoning against that allowance, not against completion usage or
-the output limit. At the cap, any cycle evidence in the current attempt prefers a funded ordinary
+Every replacement refunds discarded reasoning against both allowances, even if it streamed,
+and unpublished answer and tool tokens against the output allowance, not against standard
+completion usage. Streamed answer text and scores or tool calls stay charged. Reasoning streams
+eagerly regardless of `preserve_thinking`. Completion reservations
+are re-funded at the refunded size without clipping for KV or context. At the cap, any cycle
+evidence in the current attempt prefers a funded ordinary
 repeated-reasoning retry; otherwise sampling forces the native close. Total output/context limits
 and caller stops retain precedence. After a forced close, published analysis stays visible and
 ordinary clean retries stop. A selected tool-cycle intervention first nudges with tools enabled
@@ -274,7 +289,7 @@ of reasoning-free proof, recovery nudges once if an ordinary retry remains; an a
 publishes and disarms the proof for the request. Matching proofs are evaluated independently, and
 terminal escalation takes precedence over weaker proofs. Without a forced close, a matching
 six-cycle proof or an unnudged matching proof after both ordinary retries takes the terminal
-attempt directly. That one final attempt admits text but no tool block. It shares the original budget
+attempt directly. That one final attempt admits text but no tool block. It uses the same refund rule
 and returns a normal answer on completion, or an exhausted error if recovery fails. Per-request `cache_write: false` supports disposable turns that fork coherent cached
 state into independent allocations, preserve the original through initialization, suppress reuse
 checkpoint captures and RAM/disk writes for the branch, and prioritize disposable idle state for
@@ -339,7 +354,8 @@ them, updating the corresponding authorities and implementation together.
 | `src/runtime` | common contracts, generated-token transaction/publication policy, public Engine PIMPL, the ConcurrentExecutor's frontend, prepared-prompt and output-session types taken from the target instance (a closed variant over the concrete frontends in the Engine), and target-neutral token grammars (`src/runtime/grammar`) | model mathematics, target state, or a virtual frontend interface |
 | `src/runtime/kv_tiers` | the target-neutral host KV tiers: the pinned RAM tier and the SSD tier (entry container, index, LRU, pinned arena, spill worker, file format and fingerprint), their reuse readiness rule, and transport of core state containers and of opaque target continuation images keyed by a target identity codec and target-state descriptor | a target's identity semantics, prefix hash, continuation layout or reuse decision |
 | `src/runtime/expert_offload` | the target-neutral expert-offload runtime over the MoE and IQ record codecs and the mapped mailbox: the helper set and its lifecycle (one or two helpers), round submission and join, bank, slot and side directories, primary residency with mirrors and flex refill, adaptive residency movement and its policy, round timing and route profiles, parameterized by a target's model view, compiled routing counts, warm flex assignments and per-round refill weight | model mathematics, record codecs, routing formulas, a scheduler of its own, or a target's record value, flex ranking and KV-extent lending |
-| `src/runtime/speculation` | the target-neutral speculative width policy (the shape and validity rule of a measured per-batch arm table, request-local acceptance step-down with probes), the p-less proposal calibrations (Engine-wide prefix acceptance per target temperature and draft length; request-local mean overlap), and the chain-commit host rules (round statistics, partial-commit trim, sampling-count rollback, mask-withheld calibration) | a target's measured tables, drafter mathematics or target state |
+| `src/runtime/generation/adaptive_draft.h` | the shared online arm picker, timing regression, exploration, and pooled and request-local hazard estimation | target-specific priors, draft/verify execution, or continuation storage |
+| `src/runtime/speculation` | the measured per-batch width policy and request-local step-down used by Flash-Next, the p-less proposal calibrations (Engine-wide prefix acceptance per target temperature and draft length; request-local mean overlap), and the chain-commit host rules (round statistics, partial-commit trim, sampling-count rollback, mask-withheld calibration) | a target's measured tables, drafter mathematics or target state |
 | `src/media/decode` | consuming already-owned bytes | URL/path/data acquisition, which belongs to `src/product/media_acquire`, CLI, or serving and is not linked into a target |
 | `src/product/prompt_input` | the shared product-side JSON/message-to-owning-input adapter | |
 | `src/serve` | protocol translation and transport | |

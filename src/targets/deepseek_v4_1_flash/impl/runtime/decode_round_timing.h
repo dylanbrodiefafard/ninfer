@@ -8,6 +8,7 @@
 #include "runtime/expert_offload/round_timing.h"
 
 #include <array>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -30,10 +31,13 @@ class Forward;
 // sampled-token readback) on the primary stream, and settles before any residency commits.
 class DecodeRoundTiming {
 public:
-    // Null unless NINFER_DEEPSEEK_ROUND_TIMING is set to the number of forwards to skip.
+    // Null unless NINFER_DEEPSEEK_ROUND_TIMING is set to the number of forwards to skip
+    // or to "attribution" (all forwards, with per-round routes on a static pair).
     // A malformed value throws std::invalid_argument; device allocation errors propagate.
     [[nodiscard]] static std::unique_ptr<DecodeRoundTiming>
     from_environment(const DeviceContext& device, std::int32_t max_columns, std::size_t banks);
+
+    [[nodiscard]] static bool attribution_enabled() noexcept;
 
     [[nodiscard]] std::span<ExpertCudaRoundTimes> device_stamps() const noexcept {
         return {static_cast<ExpertCudaRoundTimes*>(device_stamps_.p), bank_count_};
@@ -86,12 +90,26 @@ private:
     void collect_pair_latency(runtime::expert_offload::RoundShape shape,
                               std::span<const ExpertCudaRoundTimes, 2> stamps);
 
+    struct AttributedRound {
+        runtime::expert_offload::RoundShape shape;
+        float forward_ms;
+        std::array<double, kMaxExpertHelpers> wait_us;
+        runtime::expert_offload::TailDemand tail;
+        // Executed side (primary, Hot, Cold), including helper-mode padding routes.
+        std::array<std::array<std::bitset<kExperts>, 3>, kLayers> layers;
+    };
+
+    void attribute(AttributedRound& round, std::span<const std::int32_t> routes,
+                   const runtime::expert_offload::ExpertHelperSet& helpers) const;
+
     DecodeRoundTiming(const DeviceContext& device, std::int32_t max_columns, std::uint64_t skip,
-                      std::size_t banks);
+                      std::size_t banks, bool attribution);
 
     const std::int32_t max_columns_;
     const std::size_t bank_count_;
     std::uint64_t skip_;
+    const bool attribution_;
+    std::vector<AttributedRound> attributed_;
     CudaEventTimer timer_;
     DeviceBuffer device_stamps_;
     PinnedHostBuffer stamps_, routes_;

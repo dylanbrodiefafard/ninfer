@@ -345,7 +345,6 @@ endif()
 add_library(ninfer_engine STATIC
   targets/registry.cpp
   runtime/contract/generation_recovery.cpp
-  runtime/contract/published_output.cpp
   runtime/contract/sampling.cpp
   runtime/engine/engine.cpp
   runtime/engine/recovery_prefill.cpp)
