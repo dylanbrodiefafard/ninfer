@@ -537,12 +537,15 @@ public:
     }
 
     void note_decode_forward(double seconds, runtime::AdaptiveTimingSample sample,
-                             std::uint64_t graph_preparations,
+                             const GraphActivity& graphs_before,
                              double draft_seconds = 0.0) noexcept {
-        const auto prepared = program.graph_preparations() - graph_preparations;
+        const GraphActivity& graphs = program.graph_activity();
+        const auto prepared         = graphs.preparations - graphs_before.preparations;
         round_timing = {.forward_seconds    = seconds,
                         .draft_seconds      = draft_seconds,
                         .graph_preparations = prepared,
+                        .graph_evictions    = graphs.evictions - graphs_before.evictions,
+                        .graph_recaptures   = graphs.recaptures - graphs_before.recaptures,
                         .sample = prepared != 0 ? runtime::AdaptiveTimingSample::GraphPreparation
                                                 : sample};
     }
@@ -788,7 +791,7 @@ public:
                 return width;
             }};
         const auto sample             = timing_sample();
-        const auto graph_preparations = program.graph_preparations();
+        const auto graphs_before      = program.graph_activity();
         const auto started            = Clock::now();
         const SpeculativeRound result = program.speculate(
             std::span<const Lane>(decode_lanes).first(live),
@@ -844,7 +847,7 @@ public:
             ++i;
         }
         note_decode_forward(seconds, any_clamped ? runtime::AdaptiveTimingSample::Clamped : sample,
-                            graph_preparations, result.draft_seconds);
+                            graphs_before, result.draft_seconds);
         pending_size        = live;
         pending_speculative = true;
         spec_width          = result.width;
@@ -1063,6 +1066,8 @@ public:
             .draft = spec::LoggedDraftTiming{.draft_ms      = round_timing.draft_seconds * 1e3,
                                              .settlement_ms = round_timing.settlement_seconds * 1e3,
                                              .graph_preparations = round_timing.graph_preparations,
+                                             .graph_evictions    = round_timing.graph_evictions,
+                                             .graph_recaptures   = round_timing.graph_recaptures,
                                              .role               = role}};
         speculation_log->submit(std::span(logged).first(lanes.size() + 1));
     }
@@ -1569,9 +1574,9 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
     // host while the forward runs.
     const RoundMasks masks{.masked = std::span<const std::uint8_t>(self.decode_masked).first(batch),
                            .fill   = self.mask_fill(lanes)};
-    const auto sample             = self.timing_sample();
-    const auto graph_preparations = self.program.graph_preparations();
-    const auto started            = Clock::now();
+    const auto sample        = self.timing_sample();
+    const auto graphs_before = self.program.graph_activity();
+    const auto started       = Clock::now();
     self.program.decode(std::span<const Lane>(self.decode_lanes).first(batch),
                         std::span<const TokenId>(self.decode_inputs).first(batch),
                         std::span<SampledToken>(self.decode_next).first(batch),
@@ -1614,9 +1619,8 @@ EngineProgram::decode_batch(std::span<const std::uint32_t> lanes,
                           static_cast<std::ptrdiff_t>(row * kMaximumTopLogprobs));
         }
     }
-    self.note_decode_forward(seconds,
-                             pending != batch ? runtime::AdaptiveTimingSample::Clamped : sample,
-                             graph_preparations);
+    self.note_decode_forward(
+        seconds, pending != batch ? runtime::AdaptiveTimingSample::Clamped : sample, graphs_before);
     self.pending_size = pending;
     std::copy_n(excluded.begin(), batch, round.cycle_exclusions.begin());
     round.tokens     = std::span<const TokenId>(self.round_tokens).first(batch);

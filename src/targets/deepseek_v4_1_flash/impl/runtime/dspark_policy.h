@@ -63,10 +63,13 @@ dspark_kv_timing_sample(std::uint64_t disk_restore_ticket, bool copy_stream_busy
 // One Program transaction, not the intervening executor publication decision. Plain decode
 // settles inside its forward call; DSpark settles in a separate call after publication.
 struct DsparkRoundTiming {
-    double forward_seconds               = 0.0;
-    double settlement_seconds            = 0.0;
-    double draft_seconds                 = 0.0;
+    double forward_seconds    = 0.0;
+    double settlement_seconds = 0.0;
+    double draft_seconds      = 0.0;
+    // Graphs captured, and shapes evicted and built again after an eviction (GraphActivity).
     std::uint64_t graph_preparations     = 0;
+    std::uint64_t graph_evictions        = 0;
+    std::uint64_t graph_recaptures       = 0;
     runtime::AdaptiveTimingSample sample = runtime::AdaptiveTimingSample::Clean;
 
     [[nodiscard]] double settled_seconds() const noexcept {

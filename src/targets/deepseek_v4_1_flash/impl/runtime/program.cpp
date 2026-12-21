@@ -32,6 +32,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 
 namespace ninfer::targets::deepseek_v4_1_flash {
 namespace {
@@ -41,11 +42,19 @@ constexpr std::int32_t kInputRows = 3;
 
 // DSpark rounds: at most 5 drafts, so a speculative verify is at most 6 columns per lane.
 constexpr std::int32_t kSpecMaxWidth = kDsparkBlock + 1;
-// Device memory a speculative graph instantiation leaves free inside the startup reserve
-// (ProgramOptions::device_reserve_bytes): headroom for lazily loaded kernel modules and the
-// runtime's own allocations, which the graph caches must not consume.
+// Free device memory below which the lazily captured graphs stop growing (GraphResidency). It keeps
+// part of the startup reserve (ProgramOptions::device_reserve_bytes) for lazily loaded kernel
+// modules and the runtime's own allocations.
 constexpr std::size_t kGraphFreeFloorBytes = std::size_t{256} << 20;
-constexpr std::int32_t kCalibration        = ops::kPLessProposalCalibrationTemperatureCount;
+
+[[nodiscard]] std::size_t free_device_bytes() {
+    std::size_t free_bytes  = 0;
+    std::size_t total_bytes = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    return free_bytes;
+}
+
+constexpr std::int32_t kCalibration = ops::kPLessProposalCalibrationTemperatureCount;
 static_assert(kMaxLanes * kSpecMaxWidth <= kFeatureColumns && kMaxLanes <= ops::kDsparkMaxBatch);
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 // The helper's round width covers a DSpark verify round.
@@ -266,7 +275,8 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
       sampled_(1), logits_(1),
       routes_(static_cast<std::size_t>(kLayers) * kRoutes *
               static_cast<std::size_t>(options_.prefill_chunk) * sizeof(std::int32_t)),
-      lanes_(static_cast<std::size_t>(options_.lanes)), spec_host_(1) {
+      lanes_(static_cast<std::size_t>(options_.lanes)), graph_residency_(kGraphFreeFloorBytes),
+      spec_host_(1) {
     device_.bind_to_current_thread();
     verify_lanes_.reserve(lanes_.size());
     verify_tokens_.reserve(lanes_.size() *
@@ -517,7 +527,12 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
         // position 0 stands in for the batch's inputs, and the commit and sampling read only
         // their device lists and configurations.
         for (std::int32_t b = 1; b <= options_.lanes; ++b) {
-            prepare(decode_graphs_[static_cast<std::size_t>(b - 1)], [this, b] {
+            const auto prepare_width = [this, b](std::vector<Graph>& graphs,
+                                                 const std::function<void()>& enqueue) {
+                static_cast<void>(
+                    prepare(graph_version(graphs[static_cast<std::size_t>(b - 1)]), enqueue));
+            };
+            prepare_width(decode_graphs_, [this, b] {
                 const auto engram = enqueue_engram(b, device_.stream);
                 forward_->layers(b, 0, 0, WindowWrite::Append, device_.stream, engram);
                 forward_->commit(b, forward_->buffers().iota_columns, b, device_.stream);
@@ -526,8 +541,8 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                 forward_->sample(0, b, ops::kSamplePurposeDecode, device_.stream);
             });
             // The grammar graph forks the mask exchange; capture needs only its fixed addresses.
-            prepare(grammar_graphs_[static_cast<std::size_t>(b - 1)],
-                    [this, b] { enqueue_grammar_decode(b, device_.stream); });
+            prepare_width(grammar_graphs_,
+                          [this, b] { enqueue_grammar_decode(b, device_.stream); });
         }
         CUDA_CHECK(cudaStreamSynchronize(device_.stream));
     }
@@ -971,63 +986,93 @@ Program::GraphVersion& Program::graph_version(Graph& graph) const noexcept {
     return graph[static_cast<std::size_t>(experts_->has_active_mirrors())];
 }
 
-void Program::prepare(Graph& graph, const std::function<void()>& enqueue,
-                      const GraphVersion* companion) {
-    if (options_.execution == DecodeExecution::Eager) { return; }
-    auto& version    = graph_version(graph);
-    version.last_use = ++graph_clock_;
-    if (version.executable.ready()) { return; }
-    ++graph_preparations_;
-    version.definition.capture(device_.stream, enqueue);
-    instantiate_within_reserve(version, companion);
+GraphShape Program::begin_shape(GraphFamily family, std::int32_t batch, std::int32_t width) {
+    const GraphShape shape{.family   = family,
+                           .batch    = batch,
+                           .width    = width,
+                           .mirrored = experts_->has_active_mirrors()};
+    ShapeGraphs& graphs = shape_graphs_[shape];
+    if (options_.execution == DecodeExecution::Eager || graphs.eager) { return shape; }
+    if (graph_residency_.use(shape)) {
+        if (std::exchange(graphs.evicted, false)) { ++graph_activity_.recaptures; }
+        evict(graph_residency_.begin_build(&shape, free_device_bytes()));
+    }
+    return shape;
 }
 
-void Program::instantiate_within_reserve(GraphVersion& version, const GraphVersion* companion) {
-    const auto out_of_memory = [](const CudaGraphError& error) {
-        return error.status() == cudaErrorMemoryAllocation;
-    };
+void Program::finish_shape(const GraphShape& shape) {
+    if (graph_residency_.building()) {
+        evict(graph_residency_.finish_build(&shape, free_device_bytes()));
+    }
+}
+
+DecodeExecution Program::prepare(GraphVersion& version, const std::function<void()>& enqueue,
+                                 const GraphShape* shape) {
+    if (options_.execution == DecodeExecution::Eager ||
+        (shape != nullptr && shape_graphs_.at(*shape).eager)) {
+        return DecodeExecution::Eager;
+    }
+    if (version.executable.ready()) { return DecodeExecution::Graph; }
+    if (shape == nullptr) { evict(graph_residency_.begin_build(nullptr, free_device_bytes())); }
+    ++graph_activity_.preparations;
+    version.definition.capture(device_.stream, enqueue);
+    if (!instantiate(version, shape)) {
+        // The shape's draft has settled if its forward is the graph that did not fit.
+        ShapeGraphs& graphs = shape_graphs_.at(*shape);
+        graphs              = ShapeGraphs{};
+        graphs.eager        = true;
+        graph_residency_.forget(*shape);
+        std::clog << "DeepSeek CUDA graph allocation failed with no other shape to evict; B="
+                  << shape->batch << " W=" << shape->width << " runs without graphs\n";
+        return DecodeExecution::Eager;
+    }
+    if (shape == nullptr) { evict(graph_residency_.finish_build(nullptr, free_device_bytes())); }
+    return DecodeExecution::Graph;
+}
+
+void Program::launch(GraphVersion& version, DecodeExecution execution,
+                     const std::function<void()>& enqueue) {
+    if (execution == DecodeExecution::Eager) {
+        enqueue();
+        return;
+    }
+    version.executable.launch(device_.stream);
+}
+
+bool Program::instantiate(GraphVersion& version, const GraphShape* shape) {
     for (;;) {
         try {
             version.executable.instantiate(version.definition);
             version.executable.upload(device_.stream);
-            break;
+            return true;
         } catch (const CudaGraphError& error) {
             version.executable.reset();
             // The failed call's status is not sticky, but it stays the runtime's last error,
             // which a later launch check would otherwise report.
             static_cast<void>(cudaGetLastError());
-            if (!out_of_memory(error) || (!evict_speculative_graph(version, companion) &&
-                                          !evict_speculative_graph(version, nullptr))) {
-                throw;
+            if (error.status() != cudaErrorMemoryAllocation) { throw; }
+            const auto victim = graph_residency_.evict_oldest(shape);
+            if (!victim) {
+                if (shape == nullptr) { throw; }
+                return false;
             }
+            evict(victim);
             std::clog << "DeepSeek CUDA graph allocation failed; retrying after eviction\n";
         }
     }
-    std::size_t free_bytes  = 0;
-    std::size_t total_bytes = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-    while (free_bytes < kGraphFreeFloorBytes && evict_speculative_graph(version, companion)) {
-        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-    }
 }
 
-bool Program::evict_speculative_graph(const GraphVersion& keep,
-                                      const GraphVersion* companion) noexcept {
-    GraphVersion* oldest = nullptr;
-    for (auto* cache : {&verify_graphs_, &draft_graphs_, &speculative_graphs_}) {
-        for (auto& entry : *cache) {
-            for (GraphVersion& version : entry.second) {
-                if (&version == &keep || &version == companion || !version.executable.ready()) {
-                    continue;
-                }
-                if (oldest == nullptr || version.last_use < oldest->last_use) { oldest = &version; }
-            }
-        }
+void Program::evict(const std::optional<GraphShape>& shape) noexcept {
+    if (!shape) { return; }
+    ShapeGraphs& graphs = shape_graphs_.find(*shape)->second;
+    graphs              = ShapeGraphs{};
+    graphs.evicted      = true;
+    if (graph_activity_.evictions++ == 0) {
+        std::fprintf(stderr,
+                     "DeepSeek graph cache is full with %zu shapes kept; new shapes replace the "
+                     "least recently used\n",
+                     graph_residency_.resident());
     }
-    if (oldest == nullptr) { return false; }
-    oldest->executable.reset();
-    oldest->definition.reset();
-    return true;
 }
 
 bool Program::bind_masks(const RoundMasks* masks, std::size_t rows) {
@@ -1074,16 +1119,6 @@ private:
 };
 
 } // namespace
-
-void Program::run(Graph& graph, const std::function<void()>& enqueue,
-                  const GraphVersion* companion) {
-    if (options_.execution == DecodeExecution::Eager) {
-        enqueue();
-        return;
-    }
-    prepare(graph, enqueue, companion);
-    graph_version(graph).executable.launch(device_.stream);
-}
 
 void Program::advance(LaneControl& control, std::span<const std::int32_t> tokens) {
     control.position += static_cast<std::int64_t>(tokens.size());
@@ -1139,7 +1174,7 @@ EngramStats Program::engram_stats() const noexcept {
     return stats;
 }
 
-void Program::run_round(std::int32_t rows, std::int32_t width,
+void Program::run_round(std::int32_t rows, std::int32_t width, DecodeExecution execution,
                         const std::function<void()>& forward) {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (helpers_) {
@@ -1150,7 +1185,7 @@ void Program::run_round(std::int32_t rows, std::int32_t width,
             // Eager submission can stall behind an already enqueued Cold acquire. A primary
             // graph needs only one launch, so its pre-layer work can overlap the Cold launch.
             using ColdLaunch = eo::ExpertHelperSet::ColdLaunch;
-            const bool eager = options_.execution == DecodeExecution::Eager;
+            const bool eager = execution == DecodeExecution::Eager;
             helpers_->begin_round(rows, width, eo::HelperRoundSplit::Whole,
                                   eager ? ColdLaunch::BeforePrimary : ColdLaunch::AfterPrimary);
             const bool measure     = round_timing_ && round_timing_->begin();
@@ -1178,6 +1213,7 @@ void Program::run_round(std::int32_t rows, std::int32_t width,
 #endif
     static_cast<void>(rows);
     static_cast<void>(width);
+    static_cast<void>(execution);
     forward();
 }
 
@@ -1574,7 +1610,8 @@ void Program::decode(std::span<const Lane> lanes, std::span<const std::int32_t> 
     // Capture the selected variant before starting the helper's round. The grammar graph's
     // mask exchange runs inside that round: sampling waits for masks, and finish waits for
     // sampling.
-    auto& graph = (masked ? grammar_graphs_ : decode_graphs_)[static_cast<std::size_t>(b - 1)];
+    GraphVersion& graph =
+        graph_version((masked ? grammar_graphs_ : decode_graphs_)[static_cast<std::size_t>(b - 1)]);
     const auto enqueue = [this, b, s, masked] {
         if (masked) {
             enqueue_grammar_decode(b, s);
@@ -1587,8 +1624,8 @@ void Program::decode(std::span<const Lane> lanes, std::span<const std::int32_t> 
         forward_->head(0, b, s);
         forward_->sample(0, b, ops::kSamplePurposeDecode, s);
     };
-    prepare(graph, enqueue);
-    run_round(b, 1, [&] { run(graph, enqueue); });
+    const DecodeExecution execution = prepare(graph, enqueue);
+    run_round(b, 1, execution, [&] { launch(graph, execution, enqueue); });
     last_head_columns_ = b;
     if (report) { forward_->logprobs(b, s); }
     read_sampled(lanes, report, next);
@@ -1647,15 +1684,17 @@ void Program::verify(std::span<const Lane> lanes, std::span<const std::int32_t> 
     upload_columns(segments, t, WindowWrite::Append);
     cudaStream_t s = device_.stream;
     const RoundDrain drain(s, feeder_.get());
-    Graph& graph                        = verify_graphs_[{b, width}];
+    const GraphShape shape              = begin_shape(GraphFamily::Verify, b, width);
+    GraphVersion& graph                 = shape_graphs_.at(shape).forward;
     const std::function<void()> enqueue = [this, t, s] {
         const auto engram = enqueue_engram(t, s);
         forward_->layers(t, 0, 0, WindowWrite::Append, s, engram);
         forward_->head(0, t, s);
     };
     // A first-use capture runs before the helper's round starts, outside its layer deadlines.
-    prepare(graph, enqueue);
-    run_round(b, width, [&] { run(graph, enqueue); });
+    const DecodeExecution execution = prepare(graph, enqueue, &shape);
+    finish_shape(shape);
+    run_round(b, width, execution, [&] { launch(graph, execution, enqueue); });
     CUDA_CHECK(cudaStreamSynchronize(s));
     feeder_->check_failure();
     feeder_->record_decode_gather();
@@ -1840,11 +1879,12 @@ SpeculativeRound Program::speculate(std::span<const Lane> lanes,
                                  static_cast<std::size_t>(b) * sizeof(std::int32_t),
                                  static_cast<std::size_t>(b) * sizeof(std::int32_t), 2,
                                  cudaMemcpyHostToDevice, s));
-    Graph& draft_graph = draft_graphs_[{b, k}];
-    Graph& round_graph = speculative_graphs_[{b, width}];
-    run(
-        draft_graph, [this, b, k, device_configs, s] { dspark_->draft(b, k, device_configs, s); },
-        &graph_version(round_graph));
+    const GraphShape shape                    = begin_shape(GraphFamily::Speculative, b, width);
+    ShapeGraphs& graphs                       = shape_graphs_.at(shape);
+    const std::function<void()> draft_enqueue = [this, b, k, device_configs, s] {
+        dspark_->draft(b, k, device_configs, s);
+    };
+    launch(graphs.draft, prepare(graphs.draft, draft_enqueue, &shape), draft_enqueue);
     const std::size_t draft_bytes = layout.draft_columns * sizeof(std::int32_t);
     CUDA_CHECK(cudaMemcpyAsync(host + layout.drafts, db.drafts.data, draft_bytes,
                                cudaMemcpyDeviceToHost, s));
@@ -1948,8 +1988,9 @@ SpeculativeRound Program::speculate(std::span<const Lane> lanes,
             device_configs, workspace, s, &selector_ids, &selector_q, &out.calibration);
     };
     // A first-use capture runs before the helper's round starts, outside its layer deadlines.
-    prepare(round_graph, round_enqueue, &graph_version(draft_graph));
-    run_round(b, width, [&] { run(round_graph, round_enqueue, &graph_version(draft_graph)); });
+    const DecodeExecution execution = prepare(graphs.forward, round_enqueue, &shape);
+    finish_shape(shape);
+    run_round(b, width, execution, [&] { launch(graphs.forward, execution, round_enqueue); });
     // Rows that report log probabilities score their licensed tokens against the verify logits,
     // outside the graph so that rounds without them pay nothing.
     std::int32_t* const report = host + layout.host_logprobs;

@@ -12,6 +12,7 @@
 #include "targets/deepseek_v4_1_flash/impl/runtime/engram_feeder.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/expert_placement.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/forward.h"
+#include "targets/deepseek_v4_1_flash/impl/runtime/graph_residency.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/mask_exchange.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/state.h"
 
@@ -75,6 +76,16 @@ enum class FlexRefillPhase : std::uint8_t;
 // How decode and verify forwards run: replays of their captured CUDA Graphs, or the same enqueue
 // issued eagerly (the graph's bit-identity reference).
 enum class DecodeExecution : std::uint8_t { Graph, Eager };
+
+// Totals over a Program's lifetime. A replay of a resident graph counts nowhere.
+struct GraphActivity {
+    // Graphs captured and instantiated, at construction or later.
+    std::uint64_t preparations = 0;
+    // Shapes (GraphShape) whose graphs were destroyed to make room, and shapes built again after
+    // such an eviction.
+    std::uint64_t evictions  = 0;
+    std::uint64_t recaptures = 0;
+};
 
 struct ProgramOptions {
     std::filesystem::path engram_tier;
@@ -312,8 +323,8 @@ public:
 
     [[nodiscard]] std::int32_t lanes() const noexcept { return options_.lanes; }
 
-    // Changes on capture or reinstantiation, not on replay. Inspect on the Program's host thread.
-    [[nodiscard]] std::uint64_t graph_preparations() const noexcept { return graph_preparations_; }
+    // Inspect on the Program's host thread.
+    [[nodiscard]] const GraphActivity& graph_activity() const noexcept { return graph_activity_; }
 
     [[nodiscard]] const ProgramOptions& options() const noexcept { return options_; }
 
@@ -686,14 +697,23 @@ private:
     struct GraphVersion {
         DecodeGraphDefinition definition;
         DecodeGraphExecutable executable;
-        // graph_clock_ at the version's latest prepare or launch: the eviction order.
-        std::uint64_t last_use = 0;
     };
 
     // The durable-only graph omits the layer partitions. Its workspace and addresses are shared
     // with the mirrored graph, and it is captured lazily if all mirrors are reclaimed.
     using Graph = std::array<GraphVersion, 2>;
     [[nodiscard]] GraphVersion& graph_version(Graph& graph) const noexcept;
+
+    // The graphs of one GraphShape, resident and evicted together: a DSpark round runs `draft`
+    // and then `forward`; a verify runs only `forward`.
+    struct ShapeGraphs {
+        GraphVersion draft;
+        GraphVersion forward;
+        bool evicted = false;
+        // Set for the Program's lifetime when device memory could not hold the shape's graphs even
+        // with every other shape evicted: its rounds run eagerly.
+        bool eager = false;
+    };
 
     // std::logic_error while a verify awaits commit_verify().
     void require_no_pending_verify() const;
@@ -733,32 +753,36 @@ private:
     // The decode forward of b columns with the mask exchange forked at its start and joined
     // before sampling: the body of the grammar graphs.
     void enqueue_grammar_decode(std::int32_t b, cudaStream_t s);
-    // Runs `enqueue` as the graph `graph` (captured on first use) or eagerly; prepare does only
-    // the first-use capture (nothing in Eager execution), so a caller can capture before a
-    // helper round begins.
-    void prepare(Graph& graph, const std::function<void()>& enqueue,
-                 const GraphVersion* companion = nullptr);
-    void run(Graph& graph, const std::function<void()>& enqueue,
-             const GraphVersion* companion = nullptr);
-    // Instantiates and uploads `version`'s captured definition within the device reserve: the
-    // speculative graph caches (verify, draft and round graphs per shape) are bounded by
-    // memory, not by count. When instantiation or upload runs out of device memory, or leaves
-    // less than kGraphFreeFloorBytes free, the least recently used speculative executable other
-    // than `version` and its current round's `companion` is evicted. The floor is best effort:
-    // evicting either half of a DSpark transaction to maintain it can force both halves to be
-    // recaptured on every round. Actual allocation failure can evict the companion as a last
-    // resort and propagates if no executable is left to evict.
-    void instantiate_within_reserve(GraphVersion& version, const GraphVersion* companion);
-    // Destroys the least recently used unprotected ready speculative executable, or returns
-    // false if none remain. CUDA releases in-flight executables after completion.
-    [[nodiscard]] bool evict_speculative_graph(const GraphVersion& keep,
-                                               const GraphVersion* companion) noexcept;
+    // The current round's shape in graph_residency_, made most recently used. A shape without
+    // graphs starts a build, which may evict another shape; finish_shape ends it once prepare has
+    // run for each graph of the shape.
+    [[nodiscard]] GraphShape begin_shape(GraphFamily family, std::int32_t batch,
+                                         std::int32_t width);
+    void finish_shape(const GraphShape& shape);
+    // Captures, instantiates and uploads `version` unless it is ready, and returns how `launch`
+    // must issue it. A caller prepares before a helper round begins, outside its layer deadlines.
+    // `shape` is the version's cached shape, null for the permanent decode and grammar graphs.
+    // When device memory runs out, the least recently used other shapes are evicted one at a time;
+    // if none is left, a cached shape falls back to eager execution and a permanent graph throws.
+    [[nodiscard]] DecodeExecution prepare(GraphVersion& version,
+                                          const std::function<void()>& enqueue,
+                                          const GraphShape* shape = nullptr);
+    void launch(GraphVersion& version, DecodeExecution execution,
+                const std::function<void()>& enqueue);
+    // Instantiates and uploads the captured definition; false if device memory ran out with no
+    // shape other than `shape` left to evict.
+    [[nodiscard]] bool instantiate(GraphVersion& version, const GraphShape* shape);
+    // Destroys the graphs of a shape that graph_residency_ gave up. Every earlier round has
+    // settled, so none of them is in flight.
+    void evict(const std::optional<GraphShape>& shape) noexcept;
     // Runs `forward`, the enqueue of one decode or verification forward of rows x width columns,
     // inside the helper's round (begin_round, then finish_round, which joins the stream); without
     // a helper it only enqueues. run_prefill_round does the same for the banks' independent
     // requests of one sub-chunk. On failure the set's rounds are cancelled and drained
     // before the exception propagates, so no result of the round is used.
-    void run_round(std::int32_t rows, std::int32_t width, const std::function<void()>& forward);
+    // `execution` is how `forward` issues its work.
+    void run_round(std::int32_t rows, std::int32_t width, DecodeExecution execution,
+                   const std::function<void()>& forward);
     void pause_prefill_copies();
     void run_prefill_round(LayerSpan span, const std::function<void()>& forward);
     [[nodiscard]] std::optional<ExpertHelperMemorySummary> helper_memory() const noexcept;
@@ -879,14 +903,12 @@ private:
     // Decode graphs per batch 1 .. lanes: plain, and with the mask exchange.
     std::vector<Graph> decode_graphs_;
     std::vector<Graph> grammar_graphs_;
-    std::map<std::pair<std::int32_t, std::int32_t>, Graph> verify_graphs_;
-    // DSpark: the drafter and the draft and speculative round graphs per (batch, K).
+    // The lazily captured graphs, resident as graph_residency_ decides. Entries outlive eviction.
+    std::map<GraphShape, ShapeGraphs> shape_graphs_;
+    GraphResidency graph_residency_;
+    // DSpark: the drafter.
     std::unique_ptr<Dspark> dspark_;
-    std::map<std::pair<std::int32_t, std::int32_t>, Graph> draft_graphs_;
-    std::map<std::pair<std::int32_t, std::int32_t>, Graph> speculative_graphs_;
-    // Increments at every graph prepare and launch (GraphVersion::last_use).
-    std::uint64_t graph_clock_        = 0;
-    std::uint64_t graph_preparations_ = 0;
+    GraphActivity graph_activity_;
     // Round buffers use SpecLayout and SpecViews. The pinned staging holds the pending round's
     // extents and licensed counts until resolve_speculation() consumes them.
     DeviceBuffer spec_device_;

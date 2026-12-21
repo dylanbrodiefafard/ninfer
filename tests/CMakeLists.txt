@@ -384,6 +384,12 @@ ninfer_add_test(ninfer_deepseek_v4_1_flash_dspark_policy_test
   LIBRARIES ninfer_deepseek_v4_1_flash)
 set_tests_properties(ninfer_deepseek_v4_1_flash_dspark_policy_test PROPERTIES LABELS cpu)
 
+# Which lazily captured graph shapes stay resident at the free-memory floor.
+ninfer_add_test(ninfer_deepseek_v4_1_flash_graph_residency_test
+  SOURCES targets/deepseek_v4_1_flash/test_graph_residency.cpp
+  LIBRARIES ninfer_deepseek_v4_1_flash)
+set_tests_properties(ninfer_deepseek_v4_1_flash_graph_residency_test PROPERTIES LABELS cpu)
+
 # The DeepSeek-V4.1-Flash Engram hash exact against the S0 engram.py fixture.
 ninfer_add_test(ninfer_deepseek_v4_1_flash_engram_hash_test
   SOURCES targets/deepseek_v4_1_flash/test_engram_hash.cpp

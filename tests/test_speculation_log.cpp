@@ -95,6 +95,8 @@ void check_log(const std::filesystem::path& path) {
                           .draft       = LoggedDraftTiming{.draft_ms           = 10.25,
                                                            .settlement_ms      = 0.5,
                                                            .graph_preparations = 2,
+                                                           .graph_evictions    = 1,
+                                                           .graph_recaptures   = 1,
                                                            .role               = "pool_probe"}};
     const std::vector<SpeculationLogRecord> too_many(SpeculationLogQueue::capacity + 1, round);
     {
@@ -166,6 +168,8 @@ void check_log(const std::filesystem::path& path) {
                               {"draft_ms", 10.25},
                               {"settlement_ms", 0.5},
                               {"graph_preparations", 2},
+                              {"graph_evictions", 1},
+                              {"graph_recaptures", 1},
                               {"role", "pool_probe"}};
     check(rows.size() >= 10 && rows[0] == header, "missing shutdown flush or bad session header");
     // A periodic drop marker can precede the batch if the worker wakes between submissions.

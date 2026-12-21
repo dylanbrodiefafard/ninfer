@@ -5096,8 +5096,14 @@ clean ordinary rounds fit the forgetting least-squares time model by batch size 
 active context; the sweep times are fallbacks, not regression samples. A timing-only probe from
 K0 skips a challenger only if both arms have measured timings supported at the current context
 and the challenger cannot win even at perfect acceptance. Uniform hazard probes are unchanged.
-Draft and verify graphs of the active shape cannot evict each other just to enforce
-the best-effort free-memory floor. The shared context slope
+Draft and verify graphs of one shape stay resident and are evicted together. Destroying a graph
+executable does not raise free device memory (249 MiB stayed free from B7 to B16 above), so
+evicting until the 256 MiB floor is met emptied the cache at every shape switch: in the December 17
+B2 leg, after 31 shapes, 168 of 168 switches recaptured both graphs and none of 577 same-shape
+rounds did, at about 5 ms per C1 round. `GraphResidency` replaces one least recently used shape per
+new shape instead. On the production cal1 trace (405,151 drafting rounds, 29 shapes) a cache of 25
+shapes recaptures 4 times in simulation, against 12,447 for the emptying policy. The shared context
+slope
 uses only arms with sufficient discounted sample weight and length spread. Each live estimate
 stays within its arm's observed length range; without slope support it uses the unadjusted live
 mean. All arms are priced at Program settlement: the decode call for K0, the sum of speculate

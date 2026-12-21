@@ -61,6 +61,8 @@ struct LoggedDraftTiming {
     double draft_ms                  = 0.0;
     double settlement_ms             = 0.0;
     std::uint64_t graph_preparations = 0;
+    std::uint64_t graph_evictions    = 0;
+    std::uint64_t graph_recaptures   = 0;
     // Static label for the policy decision, shared by the whole batch.
     std::string_view role;
 };

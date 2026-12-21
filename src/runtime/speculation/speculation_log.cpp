@@ -63,6 +63,8 @@ json encode(const SpeculationLogRecord& record) {
                     timing["draft_ms"]           = row.draft->draft_ms;
                     timing["settlement_ms"]      = row.draft->settlement_ms;
                     timing["graph_preparations"] = row.draft->graph_preparations;
+                    timing["graph_evictions"]    = row.draft->graph_evictions;
+                    timing["graph_recaptures"]   = row.draft->graph_recaptures;
                     timing["role"]               = row.draft->role;
                 }
                 if (!row.transfers) { return timing; }
