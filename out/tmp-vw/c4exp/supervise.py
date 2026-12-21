@@ -68,7 +68,7 @@ def diagnostics(text):
 
 @contextmanager
 def open_lock(path, flags):
-    fd = os.open(path, flags | os.O_CLOEXEC)
+    fd = os.open(path, flags | os.O_CLOEXEC, 0o666)
     try:
         yield fd
     finally:
@@ -90,8 +90,9 @@ def take_lock(fd, path, deadline):
 @contextmanager
 def locks(paths, deadline):
     with ExitStack() as stack:
-        # Neither filesystem open may delay release of the other lock.
-        fds = [stack.enter_context(open_lock(path, os.O_RDWR)) for path in paths]
+        # Like production's append opens, create absent inodes without truncating existing ones.
+        # Open both before taking either flock so a filesystem open cannot hold up its release.
+        fds = [stack.enter_context(open_lock(path, os.O_RDWR | os.O_CREAT)) for path in paths]
         for path, fd in zip(paths, fds, strict=True):
             take_lock(fd, path, deadline)
         yield fds
@@ -304,12 +305,30 @@ def unit_empty(unit, deadline):
         return True
 
 
-def finish(unit, deadline):
-    if unit_empty(unit, deadline):
+def retry_manager(probe, deadline):
+    """Return None on repeated manager-command failure, not on a successful busy result."""
+    # Leave the rest of the handoff budget for the independent clearance probes.
+    for attempt in range(3):
+        try:
+            return probe(deadline)
+        except (OSError, subprocess.SubprocessError):
+            if attempt < 2:
+                time.sleep(min(0.25, max(0, deadline - time.time())))
+    return None
+
+
+def finish(unit, deadline, *, handoff=False):
+    def probe(action):
+        return retry_manager(action, deadline) if handoff else action(deadline)
+
+    def empty(when):
+        return unit_empty(unit, when)
+
+    if probe(empty) is True:
         return
     # KillMode=control-group also covers descendants which have called setsid().
-    systemctl(unit, ["stop", "--no-block"], deadline, check=False)
-    while not unit_empty(unit, deadline):
+    probe(lambda when: systemctl(unit, ["stop", "--no-block"], when, check=handoff))
+    while probe(empty) is False:
         time.sleep(0.1)
 
 
@@ -605,8 +624,7 @@ def stop_recorded_worker(record, deadline):
         if time.time() >= deadline:
             raise StopRun("C4 submitter did not exit")
         time.sleep(0.1)
-    finish(unit, deadline)
-    verify_handoff(lambda when: unit_empty(unit, when), deadline)
+    finish(unit, deadline, handoff=True)
     signal_pid(record["keeper"], signal.SIGKILL)
 
 
@@ -633,6 +651,13 @@ def workers_empty(deadline):
     )
 
 
+def lock_users_clear(paths, deadline):
+    # The interlock holds both flocks; fuser must see it and no other users of either inode.
+    return all(
+        query(["fuser", str(path)], deadline).stdout.split() == [str(os.getpid())] for path in paths
+    )
+
+
 def clear_for_production(path, channel, deadline):
     # Exclude prepublication races through clearance and transfer. A launch admitted after
     # transfer must acquire the same GPU locks before it can submit a worker.
@@ -641,7 +666,17 @@ def clear_for_production(path, channel, deadline):
         if record is not None:
             stop_recorded_worker(record, deadline)
         with locks(LOCKS, deadline) as fds:
-            verify_handoff(workers_empty, deadline)
+
+            def settled(when):
+                empty = retry_manager(workers_empty, when)
+                if empty is not None:
+                    return empty
+                return (
+                    record is None
+                    or not any(alive(record[key]) for key in ("driver", "launcher", "keeper"))
+                ) and lock_users_clear(LOCKS, when)
+
+            verify_handoff(settled, deadline)
             # Publication records identity, not clearance. Transfer needs no scratchpad write.
             socket.send_fds(channel, [b"R"], fds)
 

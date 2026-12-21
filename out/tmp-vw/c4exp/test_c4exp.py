@@ -30,8 +30,7 @@ class KeeperTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             paths = [root / name for name in ("queue", "gpu")]
-            for path in paths:
-                path.touch()
+            paths[1].touch()
             scratch = root / "c4exp"
             scratch.mkdir()
             read, write = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -106,7 +105,7 @@ with socket.socket(fileno=int(fd)) as channel:
     def test_heartbeat_cannot_extend_until_cutoff(self):
         self.run_keeper(cutoff=time.time() + 1.2, lease=20, renew_once=True)
 
-    def test_verified_release(self):
+    def test_keeper_creates_missing_queue_lock(self):
         self.run_keeper(release=True)
 
     def test_worker_keeps_both_locks_after_keeper_is_killed(self):
@@ -129,12 +128,13 @@ with socket.socket(fileno=int(fd)) as channel:
 class HandoffTest(unittest.TestCase):
     UNIT = "ninfer-c4exp-" + "0" * 32 + ".service"
 
-    def exercise_transfer(self, *, missing=False, stale=False):
+    def exercise_transfer(self, *, missing=False, stale=False, cold_boot=False):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             paths = tuple(root / name for name in ("queue", "gpu"))
-            for path in paths:
-                path.touch()
+            for lock in paths[1:] if cold_boot else paths:
+                lock.touch()
+            gpu_inode = paths[1].stat().st_ino
             path = root / "c4exp/launch.json"
             boot_id = S.BOOT.read_text().strip()
             if not missing:
@@ -164,7 +164,7 @@ class HandoffTest(unittest.TestCase):
                 patch.object(
                     S, "publish", side_effect=OSError(28, "No space left on device")
                 ) as write,
-                patch.object(S.time, "monotonic", side_effect=[0, 5, 6, 11]),
+                patch.object(S.time, "monotonic", side_effect=[0, 5]),
                 patch.object(S.time, "sleep"),
             ):
                 S.clear_for_production(path, sender, time.time() + 4)
@@ -180,13 +180,114 @@ class HandoffTest(unittest.TestCase):
                         with lock.open("r+") as probe, self.assertRaises(BlockingIOError):
                             fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
+            self.assertEqual(paths[1].stat().st_ino, gpu_inode)
             if stale:
                 current = dict(record, boot_id=boot_id)
                 S.publish_launch(path, current)
                 self.assertEqual(S.inventory(path), current)
 
     def test_previous_boot_cannot_signal_current_pids_or_block_relaunch(self):
-        self.exercise_transfer(stale=True)
+        self.exercise_transfer(stale=True, cold_boot=True)
+
+    def record_departed_worker(self, root):
+        path = root / "c4exp/launch.json"
+        path.parent.mkdir()
+        departed = {"pid": 2**30, "start_ticks": 1, "pgid": 1}
+        R.publish(
+            path,
+            dict(
+                boot_id=S.BOOT.read_text().strip(),
+                unit=self.UNIT,
+                driver=departed,
+                keeper=departed,
+                launcher=None,
+            ),
+        )
+        return path
+
+    def test_scope_query_failures_retry_before_and_after_stop(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            paths = tuple(root / name for name in ("queue", "gpu"))
+            path = self.record_departed_worker(root)
+            calls = root / "calls"
+            systemctl = root / "systemctl"
+            systemctl.write_text(
+                f"#!{sys.executable}\n"
+                "import sys, time\n"
+                "from pathlib import Path\n"
+                f"calls = Path({str(calls)!r})\n"
+                "action = sys.argv[2]\n"
+                "with calls.open('a') as log: print(action, file=log)\n"
+                "if action == 'show':\n"
+                "    count = calls.read_text().splitlines().count('show')\n"
+                "    if count == 1: time.sleep(30)\n"
+                "    if count == 3: sys.exit(1)\n"
+                "    state = 'active' if count == 2 else 'inactive'\n"
+                "    print(f'ActiveState={state}\\nControlGroup=\\nJob=')\n"
+            )
+            systemctl.chmod(0o700)
+            receiver, sender = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+            with (
+                receiver,
+                sender,
+                patch.dict(os.environ, {"PATH": f"{root}:{os.environ['PATH']}"}),
+                patch.object(S, "LOCKS", paths),
+                patch.object(
+                    S, "lock_users_clear", side_effect=AssertionError("unexpected fallback")
+                ),
+                patch.object(S, "gpu_idle", return_value=True) as gpu,
+                patch.object(S.time, "monotonic", side_effect=[0, 5]),
+                patch.object(S.time, "sleep"),
+            ):
+                S.clear_for_production(path, sender, time.time() + 4)
+                receiver.settimeout(1)
+                with S.receive_locks(receiver, b"R"):
+                    gpu.assert_called()
+                self.assertEqual(
+                    calls.read_text().splitlines(),
+                    ["show", "show", "stop", "show", "show", "list-units", "list-units"],
+                )
+
+    def test_manager_unavailable_falls_back_to_real_lock_users(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            paths = tuple(root / name for name in ("queue", "gpu"))
+            path = self.record_departed_worker(root)
+            paths[1].touch()
+            systemctl = root / "systemctl"
+            systemctl.write_text("#!/bin/sh\nexit 1\n")
+            systemctl.chmod(0o700)
+            receiver, sender = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+            with (
+                receiver,
+                sender,
+                patch.dict(os.environ, {"PATH": f"{root}:{os.environ['PATH']}"}),
+                patch.object(S, "LOCKS", paths),
+                patch.object(S, "gpu_idle", return_value=True) as gpu,
+                patch.object(S.time, "monotonic", side_effect=[0, 5]),
+                patch.object(S.time, "sleep"),
+                subprocess.Popen(
+                    ["sh", "-c", 'exec 9<"$1"; echo ready; read -r _', "sh", paths[1]],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                ) as other_user,
+            ):
+                try:
+                    self.assertEqual(other_user.stdout.readline(), b"ready\n")
+                    with self.assertRaisesRegex(S.StopRun, "clearance unverified"):
+                        S.clear_for_production(path, sender, time.time() + 1)
+                    gpu.assert_not_called()
+                finally:
+                    other_user.stdin.close()
+                    other_user.wait(timeout=1)
+                S.clear_for_production(path, sender, time.time() + 4)
+                receiver.settimeout(1)
+                with S.receive_locks(receiver, b"R"):
+                    for lock in paths:
+                        with lock.open("r+") as probe, self.assertRaises(BlockingIOError):
+                            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(gpu.call_count, 2)
 
     def test_stuck_submitter_is_killed_before_worker_and_gpu_clearance(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -227,7 +328,7 @@ class HandoffTest(unittest.TestCase):
                         patch.object(S, "unit_empty", side_effect=empty) as scope,
                         patch.object(S, "workers_empty", return_value=True),
                         patch.object(S, "gpu_idle", return_value=True) as gpu,
-                        patch.object(S.time, "monotonic", side_effect=[0, 5, 6, 11]),
+                        patch.object(S.time, "monotonic", side_effect=[0, 5]),
                         patch.object(S.time, "sleep"),
                     ):
                         S.clear_for_production(path, sender, time.time() + 4)

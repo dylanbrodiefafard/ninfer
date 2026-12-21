@@ -23,10 +23,13 @@ out/tmp-vw/c4exp/launch.sh --handoff -- PRODUCTION_COMMAND [ARG ...]
 ```
 
 The production command must retain the inherited locks and must not reacquire them. The keeper
-acquires the NVIDIA queue and shared GPU locks in that order. Before launch it publishes the
-kernel boot ID, its identity, the driver PID/start time/group, and the exact worker service. The
-worker submitter records its own PID identity under the publication lock before calling `systemd-run`. The worker and its replay process inherit both locked file descriptions. The locks
-remain held until the last holder exits, including during service teardown after keeper death.
+acquires the NVIDIA queue and shared GPU locks in that order. Both entry points create missing
+lock files without replacing existing inodes, including when `/tmp` is empty after a reboot.
+Before launch the keeper publishes the kernel boot ID, its identity, the driver PID/start
+time/group, and the exact worker service. The worker submitter records its own PID identity under
+the publication lock before calling `systemd-run`. The worker and its replay process inherit both
+locked file descriptions. The locks remain held until the last holder exits, including during
+service teardown after keeper death.
 The service contains every descendant (including new process groups) and covers checks, replay,
 and reporting. Normal teardown waits for the service and verifies GPU clearance before releasing
 the keeper. The keeper's own lease ends no later than `--until` plus four minutes, or four minutes
@@ -34,13 +37,15 @@ from the last renewal without `--until`.
 
 The handoff independently has a four-minute cutoff, including without `--until`. Its external
 probes and service-control calls run under kill-on-timeout limits. It serializes clearance with
-launch publication, stops the identified driver and submitter, and then settles the exact worker
-scope. The submitter's exit does not prove scope teardown. A missing or previous-boot record
-identifies nothing to stop; the interlock still acquires both locks and independently checks for
-remaining C4 worker scopes and compute on the 5090 and KFD. It transfers the locks to
-production only after clearance, without requiring a successful scratchpad write. If clearance
-fails, it returns nonzero without starting production; a free lock alone does not authorize
-restart. No production service configuration is modified by the launcher.
+launch publication, stops the identified driver and submitter, and tries to settle the exact
+worker scope before stopping the keeper. A missing or previous-boot record identifies nothing to
+stop. After taking both flocks, the interlock checks for remaining C4 worker scopes and requires
+five clean seconds on the 5090 and KFD. It retries manager query failures; if the queries remain
+unavailable, it instead requires that `fuser` reports only the interlock on both lock files and
+that no current-boot recorded PID is alive, in addition to GPU clearance. A successful query
+reporting an uncleared scope still blocks handoff. It transfers the locks to production only after
+clearance, without requiring a successful scratchpad write. If clearance fails, it returns nonzero
+without starting production. No production service configuration is modified by the launcher.
 
 ## Units and resume
 
