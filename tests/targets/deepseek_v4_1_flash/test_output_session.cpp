@@ -1433,6 +1433,16 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
                   !admits(root_mask(session), fi::kEosToken),
               "committed forced framing stays private and advances the grammar into the call");
 
+        auto visible = frontend.make_output_session(prompt, {}, {});
+        static_cast<void>(run_masked(visible, tokenizer.encode_trusted("Checking.")));
+        check(admits(root_mask(visible), fi::kThinkCloseToken),
+              "visible answer text makes the content close eligible");
+        check(visible.arm_content_loop_tool_call(200), "tool grammar admits the forced opener");
+        const auto forced_root = root_mask(visible);
+        check(admits(forced_root, opener.front()) && !admits(forced_root, fi::kThinkCloseToken) &&
+                  !admits(forced_root, fi::kEosToken),
+              "a forced opener takes precedence over both turn terminators");
+
         auto interrupted = frontend.make_output_session(prompt, {}, {});
         check(interrupted.arm_content_loop_tool_call(200), "tool grammar admits the forced opener");
         const auto partial   = run_masked(interrupted, Tokens{opener.front()});

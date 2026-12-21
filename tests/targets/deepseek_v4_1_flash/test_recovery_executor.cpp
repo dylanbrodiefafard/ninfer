@@ -1195,6 +1195,12 @@ void retry_capture_pressure(const ds::Frontend& frontend, const ninfer::PromptIn
                             rt::GenerationRecoveryNotice notice, std::uint32_t cap,
                             std::span<const ninfer::ToolCall> rejected = {});
 
+auto trigger_count(const Outcome& response, std::string_view cause) {
+    return std::ranges::count_if(response.events, [cause](const auto& event) {
+        return event.kind == ninfer::RecoveryEventKind::RetryTriggered && event.cause == cause;
+    });
+}
+
 void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {
     std::string thought;
     for (int word = 0; word < 70; ++word) { thought += "step" + std::to_string(word) + " "; }
@@ -1247,11 +1253,6 @@ void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& toke
 
     const auto answer =
         concat({tokenizer.encode_trusted("Result pending."), Tokens{fi::kEosToken}});
-    const auto trigger_count = [](const Outcome& response, std::string_view cause) {
-        return std::ranges::count_if(response.events, [cause](const auto& event) {
-            return event.kind == ninfer::RecoveryEventKind::RetryTriggered && event.cause == cause;
-        });
-    };
     {
         ScriptProgram edited;
         edited.lane_count = 2;
@@ -2121,6 +2122,10 @@ void forced_content_tool_call(const ds::Frontend& frontend, const fi::Tokenizer&
                                  &ninfer::RecoveryEvent::kind) == 1 &&
               trigger_count(recurred, "tool_loop_nudge") == 1,
           "a loop after a duplicate-tool nudge must not force a second opener: " + recurred.error);
+    check(recurred.result.recovery.discarded_output_tokens == relapse.attempts.front().size() &&
+              relapse.prefill_output_tokens.size() == 2 &&
+              relapse.prefill_output_tokens.front() == relapse.prefill_output_tokens.back(),
+          "the nudge after a forced duplicate call refunds the whole unpublished attempt");
 
     input.options.tool_jsons.clear();
     ScriptProgram no_tools;
