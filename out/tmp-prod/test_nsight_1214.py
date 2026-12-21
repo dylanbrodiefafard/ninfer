@@ -8,6 +8,7 @@ import os
 import select
 import shlex
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -149,8 +150,8 @@ match Path(sys.argv[0]).name, args:
                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL)
         (root / "watchdog-pid").write_text(str(watchdog.pid))
-    case "docker", ["exec", target, "python3", "-B", _, "capture", concurrency, _] if target == cid:
-        (root / f"captured-{concurrency}").touch()
+    case "docker", ["exec", target, "python3", "-B", _, "capture", cell, _] if target == cid:
+        (root / f"captured-{cell}").touch()
     case "docker", ["stop", "--time", "60", target] if target == cid:
         if (root / "docker-fails").exists():
             sys.exit("stop unavailable")
@@ -223,16 +224,16 @@ launch.wait_ready = ready
 launch.publish_capture = lambda *_: None  # The fake capture command has no report to analyze.
 until = None
 if mode == "deadline":
-    launch.CAPTURE_TIMEOUT = 1
+    launch.CELLS = {"c1": launch.CELLS["c1"]._replace(timeout=1)}
     until = time.time() + 2
 elif mode == "too-short":
-    launch.CAPTURE_TIMEOUT = 2
+    launch.CELLS = {"c6-190k": launch.CELLS["c6-190k"]._replace(timeout=2)}
     until = time.time() + 3
 if mode in ("bounded", "hard-timeout"):
     launch.CLEANUP_GRACE = 1
 if mode == "hard-timeout":
-    launch.CONCURRENCIES = (1,)
-    launch.CAPTURE_TIMEOUT = launch.READY_TIMEOUT = 1
+    launch.CELLS = {"c1": launch.CELLS["c1"]._replace(timeout=1)}
+    launch.READY_TIMEOUT = 1
 signal.signal(signal.SIGTERM, launch.interrupted)
 signal.signal(signal.SIGALRM, launch.stop_at_deadline)
 if mode == "deadline":
@@ -251,10 +252,15 @@ except launch.LaunchError as exc:
 
 
 class WorkloadTest(unittest.TestCase):
-    def stream(self, concurrency, index, cached_tokens):
+    def stream(self, cell, index, cached_tokens):
         chunks = [b'data: {"choices":[{"delta":{"content":"text"}}],"usage":null}\n\n'] * 4
         if cached_tokens is not None:
-            usage = {"usage": {"prompt_tokens_details": {"cached_tokens": cached_tokens}}}
+            usage = {
+                "usage": {
+                    "prompt_tokens": 88,
+                    "prompt_tokens_details": {"cached_tokens": cached_tokens},
+                }
+            }
             chunks.append(f"data: {json.dumps(usage)}\n\n".encode())
         chunks.append(b"data: [DONE]\n\n")
         response = io.BytesIO(b"".join(chunks))
@@ -264,9 +270,9 @@ class WorkloadTest(unittest.TestCase):
             conn = connect.return_value
             conn.getresponse.return_value = response
             result = worker.stream_request(
-                concurrency, index, threading.Barrier(1), ready, threading.Event()
+                worker.request_body(cell, index), threading.Barrier(1), ready, threading.Event()
             )
-        self.assertEqual(result, (4, 0))
+        self.assertEqual(result, (4, [88, cached_tokens]))
         self.assertTrue(ready.is_set())
         method, path, payload, _ = conn.request.call_args.args
         self.assertEqual((method, path), ("POST", "/v1/chat/completions"))
@@ -274,9 +280,11 @@ class WorkloadTest(unittest.TestCase):
 
     def test_request_shape_and_cold_prefixes(self):
         prefixes = set()
-        for concurrency in worker.CONCURRENCIES:
-            for index in range(concurrency):
-                body = self.stream(concurrency, index, 0)
+        for cell in worker.CELLS.values():
+            if cell.context:
+                continue
+            for index in range(cell.concurrency):
+                body = self.stream(cell, index, 0)
                 self.assertNotIn("cache_write", body)
                 self.assertEqual(body["ninfer"], {"cache_write": False})
                 self.assertIs(body["ninfer"]["cache_write"], False)
@@ -284,12 +292,183 @@ class WorkloadTest(unittest.TestCase):
                 prefix = body["messages"][0]["content"].split(". ", 1)[0]
                 self.assertNotIn(prefix, prefixes)
                 prefixes.add(prefix)
-        self.assertEqual(self.stream(8, 0, 0), self.stream(8, 0, 0))
+        cell = worker.CELLS["c8"]
+        self.assertEqual(self.stream(cell, 0, 0), self.stream(cell, 0, 0))
 
-    def test_missing_or_nonzero_usage_fails_the_stream(self):
-        for count, error in ((None, "missing prefix reuse usage"), (1, "expected zero cached")):
-            with self.subTest(count=count), self.assertRaisesRegex(RuntimeError, error):
-                self.stream(1, 0, count)
+    def test_missing_usage_fails_the_stream(self):
+        with self.assertRaisesRegex(RuntimeError, "without prompt usage"):
+            self.stream(worker.CELLS["c1"], 0, None)
+
+    def test_long_captures_prime_same_system_prefix_and_verify_every_hit(self):
+        def check(name, stage):
+            cell = worker.CELLS[name]
+            system = next(worker.archive_sections(cell.context))
+            streams = []
+            traced = threading.Event()
+
+            def stream(body, gate, ready, _stop, **_kwargs):
+                streams.append(body)
+                self.assertEqual(body["messages"][0], {"role": "system", "content": system})
+                if gate is None:
+                    self.assertEqual(len(streams), 1)
+                    self.assertEqual(body["ninfer"], {"cache_write": True})
+                    self.assertEqual(body["max_tokens"], 1)
+                    return 1, [cell.context, 0]
+                self.assertEqual(body["ninfer"], {"cache_write": False})
+                self.assertEqual(body["max_tokens"], 768)
+                gate.wait(timeout=5)
+                ready.set()
+                self.assertTrue(traced.wait(timeout=5))
+                return 4, [cell.context, cell.context - 100]
+
+            def nsys(operation, *_args):
+                if operation == "stop":
+                    for suffix in (".sqlite", ".nsys-rep"):
+                        (stage / f"capture{suffix}").write_text("fixture")
+                    traced.set()
+
+            with (
+                patch.object(worker, "long_prefix", return_value=system),
+                patch.object(worker, "stream_request", side_effect=stream),
+                patch.object(worker, "nsys", side_effect=nsys),
+                patch.object(worker, "CAPTURE_SECONDS", 0),
+            ):
+                worker.capture(name, stage / "capture")
+            self.assertEqual(len({body["messages"][1]["content"] for body in streams}), 7)
+            self.assertEqual(
+                json.loads((stage / "flushed").read_text()),
+                [[cell.context, cell.context - 100]] * 6,
+            )
+            with self.assertRaisesRegex(ValueError, "shared prefix reuse"):
+                worker.validate_usage(cell, cell.context, 0)
+            with self.assertRaisesRegex(ValueError, "prompt tokens"):
+                worker.validate_usage(cell, cell.context // 2, cell.context // 2)
+
+        for name in ("c6-100k", "c6-190k"):
+            with self.subTest(cell=name), tempfile.TemporaryDirectory() as directory:
+                check(name, Path(directory))
+
+    def test_long_context_sizing_uses_served_token_count(self):
+        def count(body):
+            return len(body["messages"][0]["content"]) // 4 + 113
+
+        with patch.object(worker, "count_prompt_tokens", side_effect=count):
+            for cell in (worker.CELLS["c6-100k"], worker.CELLS["c6-190k"]):
+                prefix = worker.long_prefix(cell)
+                self.assertTrue(
+                    worker.near_context(cell, count(worker.request_body(cell, 0, prefix)))
+                )
+                self.assertEqual(prefix, worker.long_prefix(cell))
+
+
+class AttributionTest(unittest.TestCase):
+    def test_sqlite_round_attribution(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "capture.sqlite"
+            with contextlib.closing(sqlite3.connect(path)) as db, db:
+                db.executescript("""
+                    CREATE TABLE StringIds(id, value);
+                    CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL(start,end,correlationId,shortName,gridX,gridY);
+                    CREATE TABLE CUPTI_ACTIVITY_KIND_RUNTIME(start,end,correlationId,nameId,globalTid);
+                    CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY(start,end,correlationId,copyKind,bytes,streamId);
+                    CREATE TABLE CUPTI_ACTIVITY_KIND_MEMSET(start,end);
+                    CREATE TABLE NVTX_EVENTS(start,end,text,textId);
+                """)
+                names = {}
+
+                def symbol(name):
+                    if name not in names:
+                        names[name] = len(names) + 1
+                        db.execute("INSERT INTO StringIds VALUES (?,?)", (names[name], name))
+                    return names[name]
+
+                def api(start, end, corr, name):
+                    db.execute(
+                        "INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (?,?,?,?,1)",
+                        (start, end, corr, symbol(name)),
+                    )
+
+                def kernel(start, end, corr, name, x=1, y=1):
+                    db.execute(
+                        "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?,?,?,?,?,?)",
+                        (start, end, corr, symbol(name), x, y),
+                    )
+
+                def copy(start, end, corr, kind, size):
+                    db.execute(
+                        "INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES (?,?,?,?,?,7)",
+                        (start, end, corr, kind, size),
+                    )
+
+                for i, (base, settle, width) in enumerate(
+                    ((0, 1000, 1), (1000, 3000, 1), (3000, 6000, 2), (6000, None, 2))
+                ):
+                    corr = 100 * (i + 1)
+                    api(base + 100, base + 104, corr, "cudaGraphLaunch_v10000")
+                    if width == 2:
+                        api(base + 10, base + 15, corr - 1, "cudaGraphLaunch_v10000")
+                        kernel(base + 20, base + 50, corr - 1, "iq_down_decode_kernel")
+                        kernel(base + 50, base + 60, corr - 1, "dspark_draft_merge_kernel")
+                        kernel(base + 390, base + 395, corr, worker.ACCEPT, 6, width)
+                    for layer in range(40):
+                        start = base + 200 + layer * 3
+                        kernel(start, start + 2, corr, worker.JOIN, 6 * width)
+                    if settle is None:
+                        continue
+                    for j in range(3):
+                        start = base + 400 + 4 * j
+                        commit_corr = corr if width == 1 else corr + j + 1
+                        if width > 1:
+                            api(start - 1, start, commit_corr, "cudaLaunchKernel_v7000")
+                        kernel(start, start + 2, commit_corr, worker.COMMIT)
+                    api(base + 440, base + 444, corr + 4, "cudaMemcpyAsync_v3020")
+                    copy(base + 450, base + 460, corr + 4, 2, 24)
+                    api(base + 445, settle, corr + 5, "cudaStreamSynchronize_v3020")
+                    size = 6 * width * 3456
+                    copy(base + 105, base + 109, corr, 1, size + 1)
+                    copy(base + 110, base + 120, corr, 1, size)
+                    if width == 1:  # Missing one upload in the verify export is not a zero.
+                        copy(base + 135, base + 145, corr, 1, size)
+                    kernel(base + 120, base + 130, corr, "engram_activation_kernel")
+                    kernel(base + 125, base + 150, corr, "sparse_mqa_attention_kernel")
+                    kernel(base + 150, base + 160, corr, "iq_gate_up_decode_kernel")
+                    db.execute(
+                        "INSERT INTO CUPTI_ACTIVITY_KIND_MEMSET VALUES (?,?)",
+                        (base + 180, base + 190),
+                    )
+                    if width > 1:
+                        db.execute(
+                            "INSERT INTO NVTX_EVENTS VALUES (?,?,NULL,?)",
+                            (base + 85, base + 95, symbol("token_grammar.masks")),
+                        )
+
+            metrics = worker.analyze(path, 6)
+            self.assertEqual(metrics["rounds"], 2)
+            decode, verify = metrics["decode_rounds"]
+            self.assertEqual((decode["verify_width"], verify["verify_width"]), (1, 2))
+            self.assertEqual(
+                decode["share_pct"],
+                {
+                    "engram_compute": 0.5,
+                    "engram_h2d": 1.0,
+                    "engram_pre_h2d_window": 1.25,
+                    "engram_pre_h2d_gpu_idle": 0.3,
+                    "helper_join": 4.0,
+                    "attention": 1.55,
+                    "moe_expert": 0.5,
+                    "sampling_dspark": 0.0,
+                    "other_cuda": 0.0,
+                    "gpu_idle": 92.0,
+                    "gpu_idle_before_target": 5.0,
+                    "grammar_masks_nvtx": 0.0,
+                },
+            )
+            self.assertAlmostEqual(verify["share_pct"]["sampling_dspark"], 100 * 45 / 3000)
+            self.assertAlmostEqual(verify["share_pct"]["grammar_masks_nvtx"], 100 * 10 / 3000)
+            self.assertIsNone(verify["share_pct"]["engram_h2d"])
+            self.assertIsNone(metrics["engram_disk_rows_per_round"])
+            self.assertEqual(metrics["attribution_rounds"]["engram_h2d"], 1)
+            self.assertAlmostEqual(metrics["median_round_share_pct"]["helper_join"], 10 / 3)
 
 
 class LauncherTest(unittest.TestCase):
@@ -387,7 +566,8 @@ class LauncherTest(unittest.TestCase):
             self.assertIn(f"Would stop: docker stop --time 60 {CID}", plan)
             self.assertIn("--pack active-pack --execute", plan)
             self.assertIn("--network none", plan)
-            self.assertIn("Container timeout: 2700 seconds from startup", plan)
+            self.assertIn("Campaign estimate: 3600 seconds before margin", plan)
+            self.assertIn("Container timeout: 5400 seconds from startup", plan)
             self.assertRegex(plan, r"Capture cutoff: \d{4}-\d{2}-\d{2} 23:59")
             self.assertIn(f"src={artifact},dst={PRODUCTION_ARGV[1]},readonly", plan)
             self.assertIn(shlex.join(PRODUCTION_ARGV), plan)
@@ -399,7 +579,9 @@ class LauncherTest(unittest.TestCase):
             attempt = Path(directory)
             manifest = write_manifest(attempt, "active-pack", Path(TELEMETRY).name)
             argv, telemetry, pins = launch.production_invocation(manifest)
-            command = launch.create_argv(argv, telemetry, attempt / "artifact", pins, attempt, 0, 4)
+            command = launch.create_argv(
+                argv, telemetry, attempt / "artifact", pins, attempt, 0, worker.CELLS
+            )
             self.assertEqual(command[-len(PRODUCTION_ARGV) :], PRODUCTION_ARGV)
             binds = [value for flag, value in pairwise(command) if flag == "--mount"]
             self.assertIn(f"type=bind,src={launch.LOCKS[0]},dst=/locks/gpu-queue,readonly", binds)
@@ -619,9 +801,15 @@ class LauncherTest(unittest.TestCase):
             self.assertIn("Container deadline reached", (root / "console.log").read_text())
 
     def test_capture_admission_with_and_without_cutoff(self):
-        self.assertEqual(launch.campaign_timeout(1), 1485)
-        self.assertEqual(launch.campaign_timeout(4), 2700)
-        self.assertEqual(launch.campaign_timeout(12), 3600)
+        self.assertEqual(launch.campaign_timeout(["c1"]), 1485)
+        self.assertEqual(launch.campaign_timeout(["c6-190k"]), 2700)
+        self.assertEqual(launch.campaign_timeout(worker.CELLS), 5400)
+        with patch.object(launch.time, "time", return_value=0):
+            launch.require_capture_window(721, "c6-100k")
+            with self.assertRaisesRegex(launch.LaunchError, "c6-190k"):
+                launch.require_capture_window(1079, "c6-190k")
+            with self.assertRaisesRegex(launch.LaunchError, "c6-100k"):
+                launch.require_capture_window(750, "c6-100k", reserve=65)
         for mode in ("complete", "too-short"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -641,7 +829,7 @@ class LauncherTest(unittest.TestCase):
                 captured = {p.name for p in root.glob("captured-*")}
                 if mode == "complete":
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(captured, {f"captured-{c}" for c in worker.CONCURRENCIES})
+                    self.assertEqual(captured, {f"captured-{name}" for name in worker.CELLS})
                 else:
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("not enough time before --until", result.stderr)
@@ -661,7 +849,9 @@ class LauncherTest(unittest.TestCase):
             self.assertEqual(launch.resume_identity(pins, argv), identity)
             # Resume under the same key without substituting old paths at launch.
             self.assertEqual(
-                launch.create_argv(argv, telemetry, newer, pins, incidents, None, 4)[-len(argv) :],
+                launch.create_argv(argv, telemetry, newer, pins, incidents, None, worker.CELLS)[
+                    -len(argv) :
+                ],
                 argv,
             )
             changed_worker = incidents / "changed_worker.py"
@@ -678,7 +868,7 @@ class LauncherTest(unittest.TestCase):
         self.assertNotEqual(launch.resume_identity(PINS, argv), identity)
         for key, value in (
             ("ENGRAM_SHA", "e" * 64),
-            ("CONCURRENCIES", (1, 8)),
+            ("CELLS", {"c1": worker.CELLS["c1"]}),
             ("SESSION", "other-session"),
             ("CAPTURE_SECONDS", 2 * worker.CAPTURE_SECONDS),
             ("LAUNCH_TRACE_FLAGS", ("--trace=cuda", "--cuda-graph-trace=node")),
@@ -694,14 +884,14 @@ class LauncherTest(unittest.TestCase):
                 stage = root / f"attempt-test/c{c}"
                 stage.mkdir(parents=True)
                 (stage / "capture.nsys-rep").write_bytes(b"trace")
-            (root / "attempt-test/c1/flushed").write_text("[0]\n")
+            (root / "attempt-test/c1/flushed").write_text("[[88, 0]]\n")
             metrics = dict(
                 rounds=42,
                 mean_ms=12,
                 median_ms=11,
                 p95_ms=15,
-                helper_share=25,
-                top_kernels=[("pair_mailbox_acquire_join", 25)],
+                median_round_share_pct={"helper_join": 25},
+                attribution_rounds={"helper_join": 42},
             )
             with patch.object(launch, "analyze", return_value=metrics) as analyze:
                 launch.resume_captures(root)
@@ -710,19 +900,23 @@ class LauncherTest(unittest.TestCase):
             self.assertTrue((root / "c1/capture.nsys-rep").is_file())
             self.assertFalse((root / "c8").exists())
             summary = (root / "summary.md").read_text()
-            self.assertIn("Prefix reuse (cached tokens)", summary)
-            self.assertIn("| 1 | 0 | 42 | 12.00 / 11.00 / 15.00 | 25.00%", summary)
-            self.assertIn("| 8 | pending |", summary)
+            self.assertIn("Prefix reuse (cached tokens, total)", summary)
+            self.assertIn("| c1 | 88-88 | 0 | 42 | 12.00 / 11.00 / 15.00 |", summary)
+            self.assertIn("| R9700 acquire/join | 25.00% | — |", summary)
+            self.assertIn("| c6-190k | pending |", summary)
 
     def test_resume_rejects_unverified_cold_prefix(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             stage = root / "attempt-test/c1"
             stage.mkdir(parents=True)
-            for receipt in ("[]", "[1]"):
+            for receipt, error in (
+                ("[]", "from every stream"),
+                ("[[88, 1]]", "zero cached tokens"),
+            ):
                 with self.subTest(receipt=receipt):
                     (stage / "flushed").write_text(receipt)
-                    with self.assertRaisesRegex(launch.LaunchError, "expected zero cached tokens"):
+                    with self.assertRaisesRegex(launch.LaunchError, error):
                         launch.resume_captures(root)
                     self.assertTrue((stage / "rejected").is_file())
                     self.assertFalse((root / "c1").exists())

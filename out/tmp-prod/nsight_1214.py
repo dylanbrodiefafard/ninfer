@@ -23,11 +23,12 @@ from pathlib import Path
 
 from nsight_capture_1214 import (
     CAPTURE_SECONDS,
-    CONCURRENCIES,
+    CELLS,
     PORT,
     SESSION,
     START_TRACE_FLAGS,
     analyze,
+    validate_usage,
 )
 
 CHECKOUT = Path("/ssdpool2nvme/local_llm/ninfer-dylan")
@@ -53,7 +54,7 @@ SHA = r"[0-9a-f]{64}"
 INCIDENTS = Path("/home/battlefront/ai/deepseek-1214-calib/private/prod-incidents")
 STAMP = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}\.[0-9]{9}Z-[0-9a-f]{12}"
 CLEANUP_GRACE = 4 * 60
-CAPTURE_TIMEOUT = 270  # Includes startup of the worker, streaming, drain, and export.
+CAMPAIGN_CAP = 90 * 60
 READY_TIMEOUT = 12 * 60
 HEARTBEAT_INTERVAL = 10
 HEARTBEAT_MAX_AGE = 60
@@ -364,7 +365,7 @@ def resume_identity(pins, argv):
         stable_argv,
         LAUNCH_TRACE_FLAGS,
         worker,
-        (PORT, SESSION, CONCURRENCIES, CAPTURE_SECONDS, START_TRACE_FLAGS),
+        (PORT, SESSION, CELLS, CAPTURE_SECONDS, START_TRACE_FLAGS),
     ]
     return hashlib.sha256(json.dumps(key).encode()).hexdigest()[:20]
 
@@ -373,9 +374,16 @@ def mount(src, dest, *, readonly=True):
     return ["--mount", f"type=bind,src={src},dst={dest}" + (",readonly" if readonly else "")]
 
 
+def pending_cells(root):
+    return [name for name in CELLS if not (root / name).is_dir()]
+
+
+def campaign_estimate(pending):
+    return READY_TIMEOUT + sum(CELLS[name].timeout for name in pending)
+
+
 def campaign_timeout(pending):
-    estimate = READY_TIMEOUT + pending * CAPTURE_TIMEOUT
-    return min(60 * 60, (3 * estimate + 1) // 2)
+    return min(CAMPAIGN_CAP, (3 * campaign_estimate(pending) + 1) // 2)
 
 
 def create_argv(argv, telemetry, artifact_host, pins, attempt, until, pending):
@@ -458,26 +466,60 @@ def summary(root):
     lines = [
         "# DeepSeek 1214 production Nsight",
         "",
-        "Short-context synthetic SSE workload, 3.5 s CUDA graph-node captures.",
-        "Complete full-width decode rounds only; time is between settled stream sync returns.",
-        "Shares are summed CUDA kernel duration divided by round wall time; kernels may overlap.",
-        "Helper acquire/join includes the primary GPU's wait; this is not an AMD kernel trace.",
+        "Short and long synthetic SSE workload, 3.5 s CUDA graph-node captures.",
+        "Complete full-batch decode rounds only; time is between settled stream sync returns.",
         "",
-        "| C | Prefix reuse (cached tokens) | Rounds | Round ms (mean / p50 / p95) | Helper acquire/join | Top CUDA kernels (% of round) |",
-        "|---:|---:|---:|---:|---:|---|",
+        "| Cell | Prompt tokens (min-max) | Prefix reuse (cached tokens, total) | Rounds | Round ms (mean / p50 / p95) |",
+        "|---|---:|---:|---:|---:|",
     ]
-    for c in CONCURRENCIES:
-        receipt = root / f"c{c}/metrics.json"
+    rows = {}
+    for name in CELLS:
+        receipt = root / name / "metrics.json"
         if not receipt.is_file():
-            lines.append(f"| {c} | pending | — | — | — | — |")
+            lines.append(f"| {name} | pending | — | — | — |")
             continue
-        row = json.loads(receipt.read_text())
+        row = rows[name] = json.loads(receipt.read_text())
         times = " / ".join(f"{row[key]:.2f}" for key in ("mean_ms", "median_ms", "p95_ms"))
-        top = "; ".join(f"`{name}` {share:.2f}%" for name, share in row["top_kernels"])
-        lines.append(
-            f"| {c} | {row['cached_tokens']} | {row['rounds']} | {times} | "
-            f"{row['helper_share']:.2f}% | {top} |"
-        )
+        prompts = row["prompt_tokens"]
+        tokens = f"{min(prompts)}-{max(prompts)}"
+        lines.append(f"| {name} | {tokens} | {row['cached_tokens']} | {row['rounds']} | {times} |")
+
+    fields = {
+        "engram_h2d": "Engram H2D",
+        "engram_pre_h2d_window": "Pre-H2D window (host gather upper bound)",
+        "engram_pre_h2d_gpu_idle": "GPU idle in pre-H2D window",
+        "engram_compute": "Engram CUDA kernels",
+        "helper_join": "R9700 acquire/join",
+        "attention": "Attention/KV kernels",
+        "moe_expert": "MoE/expert kernels",
+        "sampling_dspark": "Sampling/DSpark",
+        "gpu_idle": "GPU idle",
+        "gpu_idle_before_target": "GPU idle before target launch",
+        "grammar_masks_nvtx": "Grammar masks (NVTX)",
+        "other_cuda": "Other CUDA kernels",
+    }
+    lines.extend(
+        [
+            "",
+            "Median per-round wall-time shares. Categories can overlap; GPU idle excludes traced kernels,",
+            "memcpy and memset. Pre-H2D idle is a subset of total idle, not proof of a disk stall.",
+            "Acquire/join is a primary CUDA kernel, not an AMD execution-time measurement.",
+            "Standalone host gather duration and disk-miss rows per round are not exposed by this build.",
+            "",
+            "| Phase | " + " | ".join(CELLS) + " |",
+            "|---|" + "---:|" * len(CELLS),
+        ]
+    )
+    for key, label in fields.items():
+        values = []
+        for name in CELLS:
+            row = rows.get(name)
+            value = row["median_round_share_pct"].get(key) if row else None
+            text = "—" if value is None else f"{value:.2f}%"
+            if value is not None and row["attribution_rounds"][key] != row["rounds"]:
+                text += f" ({row['attribution_rounds'][key]}/{row['rounds']})"
+            values.append(text)
+        lines.append(f"| {label} | " + " | ".join(values) + " |")
     text = "\n".join(lines) + "\n"
     tmp = root / "summary.md.tmp"
     tmp.write_text(text)
@@ -485,37 +527,39 @@ def summary(root):
     return text
 
 
-def publish_capture(root, stage, concurrency):
+def publish_capture(root, stage, name):
     receipt = stage / "flushed"
     if not receipt.is_file():
-        raise LaunchError(f"C{concurrency} did not flush a complete report: {stage}")
+        raise LaunchError(f"{name} did not flush a complete report: {stage}")
+    cell = CELLS[name]
     try:
-        cached_tokens = json.loads(receipt.read_text())
+        usages = json.loads(receipt.read_text())
         if (
-            not isinstance(cached_tokens, list)
-            or len(cached_tokens) != concurrency
-            or any(type(count) is not int or count != 0 for count in cached_tokens)
+            not isinstance(usages, list)
+            or len(usages) != cell.concurrency
+            or any(not isinstance(usage, list) or len(usage) != 2 for usage in usages)
         ):
-            raise ValueError("expected zero cached tokens from every stream")
-        metrics = analyze(stage / "capture.sqlite", concurrency)
-        metrics["cached_tokens"] = sum(cached_tokens)
+            raise ValueError("expected prompt and cached token counts from every stream")
+        for usage in usages:
+            validate_usage(cell, *usage)
+        metrics = analyze(stage / "capture.sqlite", cell.concurrency)
+        metrics["prompt_tokens"] = [prompt for prompt, _ in usages]
+        metrics["cached_tokens"] = sum(cached for _, cached in usages)
     except (ValueError, sqlite3.DatabaseError) as exc:
         # Keep the trace for diagnosis without retrying analysis on the next invocation.
         receipt.rename(stage / "rejected")
-        raise LaunchError(f"C{concurrency} trace rejected: {exc}") from exc
+        raise LaunchError(f"{name} trace rejected: {exc}") from exc
     (stage / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
-    final = root / f"c{concurrency}"
+    final = root / name
     stage.rename(final)
     summary(root)
-    print(f"Saved C{concurrency}: {final}", flush=True)
+    print(f"Saved {name}: {final}", flush=True)
 
 
 def resume_captures(root):
-    for c in CONCURRENCIES:
-        if (root / f"c{c}").is_dir():
-            continue
-        for marker in sorted(root.glob(f"attempt-*/c{c}/flushed")):
-            publish_capture(root, marker.parent, c)
+    for name in pending_cells(root):
+        for marker in sorted(root.glob(f"attempt-*/{name}/flushed")):
+            publish_capture(root, marker.parent, name)
             break
 
 
@@ -687,18 +731,18 @@ def refresh_heartbeat(path, guard, stop):
         path.touch()
 
 
-def require_capture_window(until, *, reserve=0):
-    if until is not None and until - time.time() <= CAPTURE_TIMEOUT + reserve:
-        raise LaunchError("not enough time before --until to finish another capture")
+def require_capture_window(until, name, *, reserve=0):
+    if until is not None and until - time.time() <= CELLS[name].timeout + reserve:
+        raise LaunchError(f"not enough time before --until to finish {name}")
 
 
 def run_attempt(root, argv, telemetry, artifact_host, pins, until, manifest):
-    require_capture_window(until)
+    pending = pending_cells(root)
+    require_capture_window(until, pending[0])
     attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=root))
     print(f"Profiling logs: {attempt}", flush=True)
     (attempt / "telemetry").mkdir()
-    pending = [c for c in CONCURRENCIES if not (root / f"c{c}").is_dir()]
-    create = create_argv(argv, telemetry, artifact_host, pins, attempt, until, len(pending))
+    create = create_argv(argv, telemetry, artifact_host, pins, attempt, until, pending)
     launch = {"create": create, "production_manifest": str(manifest)}
     (attempt / "launch.json").write_text(json.dumps(launch, indent=2) + "\n")
     # /tmp may be empty after a reboot. Create missing files without replacing the
@@ -739,15 +783,15 @@ def run_attempt(root, argv, telemetry, artifact_host, pins, until, manifest):
             raise LaunchError(status["startup_error"])
         cid = status["cid"]
         wait_ready(cid)
-        for c in pending:
+        for name in pending:
             if guard.poll() is not None:
                 raise guard_failure(attempt)
-            stage = attempt / f"c{c}"
+            require_capture_window(until, name)
+            stage = attempt / name
             stage.mkdir()
             log = stage / "capture.log"
             with log.open("w") as output:
-                require_capture_window(until)
-                print(f"Capturing C{c}", flush=True)
+                print(f"Capturing {name}", flush=True)
                 result = subprocess.run(
                     [
                         "docker",
@@ -757,17 +801,17 @@ def run_attempt(root, argv, telemetry, artifact_host, pins, until, manifest):
                         "-B",
                         INSIDE_WORKER,
                         "capture",
-                        str(c),
-                        f"/incident/c{c}/capture",
+                        name,
+                        f"/incident/{name}/capture",
                     ],
                     stdout=output,
                     stderr=subprocess.STDOUT,
-                    timeout=CAPTURE_TIMEOUT,
+                    timeout=CELLS[name].timeout,
                     check=False,
                 )
             if result.returncode != 0:
-                raise LaunchError(f"C{c} capture failed ({result.returncode}); see {log}")
-            publish_capture(root, stage, c)
+                raise LaunchError(f"{name} capture failed ({result.returncode}); see {log}")
+            publish_capture(root, stage, name)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -794,7 +838,7 @@ def run_attempt(root, argv, telemetry, artifact_host, pins, until, manifest):
 def main():
     parser = argparse.ArgumentParser(
         prog="nsight-1214.sh",
-        description="Profile the pinned production build in an isolated container. Resume completed C1/C8/C12/C16 captures automatically.",
+        description="Profile the pinned production build in an isolated container. Resume completed short and long cells automatically.",
         epilog="The container holds both GPU locks for the profiled workload. Host cleanup retries by recorded container ID for up to four minutes.",
     )
     parser.add_argument(
@@ -872,19 +916,21 @@ def main():
     docker("volume", "inspect", "--format", "{{.Name}}", BUILD_VOLUME)
     identity = resume_identity(pins, argv)
     root = CHECKOUT / f"profiles/nsys/deepseek-1214-prod/{options.pack}/{identity}"
-    pending = [c for c in CONCURRENCIES if not (root / f"c{c}").is_dir()]
+    pending = pending_cells(root)
     print(
-        f"Production manifest: {manifest}\nOutput: {root}\n"
-        f"Pending: {', '.join(f'C{c}' for c in pending) or 'none'}",
+        f"Production manifest: {manifest}\nOutput: {root}\nPending: {', '.join(pending) or 'none'}",
         flush=True,
     )
     if options.dry_run:
         if pending:
-            require_capture_window(until, reserve=DOCKER_STOP_TIMEOUT if production else 0)
+            require_capture_window(
+                until, pending[0], reserve=DOCKER_STOP_TIMEOUT if production else 0
+            )
             if production:
                 production_cutover(argv, preview=True)
         if until is None:
-            print(f"Container timeout: {campaign_timeout(len(pending))} seconds from startup")
+            print(f"Campaign estimate: {campaign_estimate(pending)} seconds before margin")
+            print(f"Container timeout: {campaign_timeout(pending)} seconds from startup")
         else:
             print(f"Capture cutoff: {time.strftime('%Y-%m-%d %H:%M %Z', time.localtime(until))}")
         print("Locks (in order):", *LOCKS)
@@ -900,7 +946,7 @@ def main():
                         pins,
                         root / "attempt-PLAN",
                         until,
-                        len(pending),
+                        pending,
                     ),
                 ]
             ),
@@ -917,7 +963,7 @@ def main():
         except BlockingIOError as exc:
             raise LaunchError(f"profile already active: {root}") from exc
         resume_captures(root)
-        if any(not (root / f"c{c}").is_dir() for c in CONCURRENCIES):
+        if pending := pending_cells(root):
             for probe in ("nvidia-smi", "amd-smi"):
                 if shutil.which(probe) is None:
                     raise LaunchError(f"missing {probe}; cannot verify GPU cleanup")
@@ -927,7 +973,7 @@ def main():
             if running(PROD):
                 if not production or not options.stop_prod:
                     raise LaunchError(f"{PROD} started during preflight; nothing was stopped")
-                require_capture_window(until, reserve=DOCKER_STOP_TIMEOUT)
+                require_capture_window(until, pending[0], reserve=DOCKER_STOP_TIMEOUT)
                 production_cutover(argv, preview=False)
             run_attempt(root, argv, telemetry, artifact_host, pins, until, manifest)
         print(summary(root), end="")
