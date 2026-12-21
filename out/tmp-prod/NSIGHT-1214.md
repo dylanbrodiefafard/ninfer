@@ -79,14 +79,17 @@ does not invalidate completed captures.
 
 The report uses complete, settled decode/verify rounds at the requested concurrency. For
 each phase it takes the median of the individual round wall-time shares, not the fraction of
-all captured time. JSON includes the per-round shares and verify width. Durations within each
-kernel class are unioned; different classes can overlap across streams, so the shares are not
-a partition. The current DeepSeek path exposes `token_grammar.masks` NVTX where applicable,
-not per-phase NVTX. The analyzer uses phase-specific CUDA names for attention/KV, MoE/expert,
-Engram activation and sampling, and identifies the DSpark draft graph by its CUDA sampler
-nodes. Generic kernels without a reliable phase label stay in `other_cuda`, so identified
-kernel shares are lower bounds on the named phase's GPU activity. `pair_mailbox_acquire_join`
-includes the NVIDIA wait for the R9700s and the partial-sum join, not the helpers' kernel time.
+all captured time. The share table shows the settled round count beside each cell's medians
+and flags fewer than 30 rounds as low-confidence. JSON includes the per-round shares and
+verify width. Each kernel belongs to one class, and durations within a class are unioned.
+Different kernels can overlap across streams, so the shares are not a partition. The current
+DeepSeek path exposes `token_grammar.masks` NVTX where applicable, not per-phase NVTX. The
+analyzer uses phase-specific CUDA names for attention/KV, routed experts, Engram activation
+and sampling. In the target graph it identifies the shared expert's projections and SwiGLU
+by launch geometry and demangled signatures; DSpark draft graphs are attributed to sampling.
+Generic kernels without a reliable phase label stay in `other_cuda`. `pair_mailbox_acquire_join`
+is reported separately from MoE and includes the NVIDIA wait for the R9700s and the partial-sum
+join, not the helpers' kernel time.
 
 Engram's feeder executes two host callbacks, each followed by a `24 × 144 bytes × verify
 columns` H2D copy. The analyzer matches both copies by target launch, direction, size and

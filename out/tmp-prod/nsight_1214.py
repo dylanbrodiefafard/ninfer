@@ -463,6 +463,7 @@ def create_argv(argv, telemetry, artifact_host, pins, attempt, until, pending):
 
 
 def summary(root):
+    min_confident_rounds = 30
     lines = [
         "# DeepSeek 1214 production Nsight",
         "",
@@ -501,8 +502,10 @@ def summary(root):
     lines.extend(
         [
             "",
-            "Median per-round wall-time shares. Categories can overlap; GPU idle excludes traced kernels,",
-            "memcpy and memset. Pre-H2D idle is a subset of total idle, not proof of a disk stall.",
+            "Median per-round wall-time shares. Each kernel is assigned to one category;",
+            "different kernels can overlap in time. GPU idle excludes traced kernels, memcpy and memset.",
+            "Pre-H2D idle is a subset of total idle, not proof of a disk stall.",
+            f"Cells with fewer than {min_confident_rounds} settled decode rounds are low-confidence.",
             "Acquire/join is a primary CUDA kernel, not an AMD execution-time measurement.",
             "Standalone host gather duration and disk-miss rows per round are not exposed by this build.",
             "",
@@ -510,6 +513,14 @@ def summary(root):
             "|---|" + "---:|" * len(CELLS),
         ]
     )
+    counts = []
+    for name in CELLS:
+        if name not in rows:
+            counts.append("—")
+            continue
+        count = rows[name]["rounds"]
+        counts.append(f"{count} (low-confidence)" if count < min_confident_rounds else str(count))
+    lines.append("| Settled decode rounds | " + " | ".join(counts) + " |")
     for key, label in fields.items():
         values = []
         for name in CELLS:

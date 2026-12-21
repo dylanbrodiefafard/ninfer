@@ -45,8 +45,7 @@ ACCEPT = "speculative_sampling_partial_topk_kernel"
 ENGRAM_COLUMN_BYTES = 24 * 144  # One upload per module, with IQ4_NL rows.
 DRAFT_MARKERS = {"dspark_markov_topk_kernel", "dspark_draft_merge_kernel"}
 
-# Shared projection, quantization and residual kernels outside identifiable
-# subgraphs remain in other_cuda.
+# Generic kernels without a recognizable phase remain in other_cuda.
 KERNEL_PHASES = {
     "attention": ("sparse_mqa_", "swa_", "kv_compress_", "index_slice_", "index_merge_"),
     "moe_expert": (
@@ -58,6 +57,8 @@ KERNEL_PHASES = {
         "pair_round_partition",
         "moe_partition_",
         "moe_route_",
+        "moe_group_kernel",
+        "moe_merge_kernel",
     ),
     "sampling_dspark": (
         "sample_row_",
@@ -336,10 +337,10 @@ def settlements(kernels, api, dtoh):
         for i, j in zip(graphs, [*graphs[1:], len(worker)], strict=True):
             launch, _, target_corr, _ = worker[i]
             target = by_correlation[target_corr]
-            joins = [x for _, _, _, name, x, _ in target if name == JOIN]
+            joins = [x for _, _, _, name, x, *_ in target if name == JOIN]
             if len(joins) != 40 or len(set(joins)) != 1:
                 continue
-            widths = [y for _, _, _, name, _, y in target if name == ACCEPT]
+            widths = [y for _, _, _, name, _, y, _ in target if name == ACCEPT]
             if len(widths) > 1 or (widths and widths[0] < 2):
                 raise ValueError("unexpected DSpark verifier shape")
             width = widths[0] if widths else 1
@@ -408,11 +409,27 @@ def clip(intervals, lo, hi):
     return [(max(lo, start), min(hi, end)) for start, end in intervals if start < hi and end > lo]
 
 
-def phase(name, corr, drafts):
+def is_shared_expert(name, grid_x, signature):
+    if name == "i8g32_produce_kernel":
+        return "I8G32ClampedSwigluSource" in signature
+    if "S8A8Q5kWeights" not in signature:
+        return False
+    # Decode fuses the two 2304-row gate/up projections at 16 rows per CTA.
+    # Shared down and attention output both launch 320 CTAs; only shared down
+    # uses programmatic launch (the final boolean template argument).
+    if name == "s8_a8_linear_kernel":
+        return grid_x == 288 or (grid_x == 320 and "(bool)1>" in signature)
+    # Staged gate and up launch separately at 64 rows per CTA; down uses 128.
+    return name == "s8_a8_staged_kernel" and grid_x in (36, 40)
+
+
+def phase(name, corr, grid_x, signature, target_corr, drafts):
     if name == JOIN:
         return "helper_join"
     if corr in drafts:
         return "sampling_dspark"
+    if corr == target_corr and is_shared_expert(name, grid_x, signature):
+        return "moe_expert"
     for label, prefixes in KERNEL_PHASES.items():
         if name.startswith(prefixes):
             return label
@@ -421,8 +438,8 @@ def phase(name, corr, drafts):
 
 def round_shares(lo, hi, launch, target_corr, columns, kernels, copies, memsets, masks, drafts):
     groups = defaultdict(list)
-    for start, end, corr, name, *_ in kernels:
-        groups[phase(name, corr, drafts)].append((start, end))
+    for start, end, corr, name, grid_x, _, signature in kernels:
+        groups[phase(name, corr, grid_x, signature, target_corr, drafts)].append((start, end))
 
     # Feeder callbacks run serially on a transfer branch. CUDA does not time the
     # gathers themselves: graph submission and the first H2D's end bound the two
@@ -470,8 +487,9 @@ def analyze(path, concurrency):
         if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
             raise ValueError(f"invalid Nsight export: {path}")
         kernels = db.execute(
-            """SELECT k.start,k.end,k.correlationId,s.value,k.gridX,k.gridY
-            FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON k.shortName=s.id ORDER BY k.start"""
+            """SELECT k.start,k.end,k.correlationId,s.value,k.gridX,k.gridY,d.value
+            FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON k.shortName=s.id
+            JOIN StringIds d ON k.demangledName=d.id ORDER BY k.start"""
         ).fetchall()
         api = db.execute(
             """SELECT r.start,r.end,r.correlationId,s.value,r.globalTid FROM CUPTI_ACTIVITY_KIND_RUNTIME r
@@ -519,9 +537,9 @@ def analyze(path, concurrency):
         ):
             continue
         window = kernels[bisect.bisect_left(starts, lo) : bisect.bisect_left(starts, hi)]
-        if sum(name == JOIN for _, _, _, name, _, _ in window) != 40:
+        if sum(name == JOIN for _, _, _, name, *_ in window) != 40:
             continue
-        if sum(name == COMMIT for _, _, _, name, _, _ in window) != 3:
+        if sum(name == COMMIT for _, _, _, name, *_ in window) != 3:
             continue
         if any(end > hi for _, end, *_ in window):
             continue
@@ -535,7 +553,7 @@ def analyze(path, concurrency):
                 ),
             )
         )
-        for start, end, _, name, _, _ in window:
+        for start, end, _, name, *_ in window:
             tally[name] += end - start
     if not durations:
         raise ValueError(f"{path}: no complete C{concurrency} decode rounds")

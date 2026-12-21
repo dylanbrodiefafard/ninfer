@@ -368,7 +368,8 @@ class AttributionTest(unittest.TestCase):
             with contextlib.closing(sqlite3.connect(path)) as db, db:
                 db.executescript("""
                     CREATE TABLE StringIds(id, value);
-                    CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL(start,end,correlationId,shortName,gridX,gridY);
+                    CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL(
+                        start,end,correlationId,shortName,gridX,gridY,demangledName);
                     CREATE TABLE CUPTI_ACTIVITY_KIND_RUNTIME(start,end,correlationId,nameId,globalTid);
                     CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY(start,end,correlationId,copyKind,bytes,streamId);
                     CREATE TABLE CUPTI_ACTIVITY_KIND_MEMSET(start,end);
@@ -388,10 +389,20 @@ class AttributionTest(unittest.TestCase):
                         (start, end, corr, symbol(name)),
                     )
 
-                def kernel(start, end, corr, name, x=1, y=1):
+                def kernel(start, end, corr, name, x=1, y=1, *, signature=None):
                     db.execute(
-                        "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?,?,?,?,?,?)",
-                        (start, end, corr, symbol(name), x, y),
+                        "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?,?,?,?,?,?,?)",
+                        (start, end, corr, symbol(name), x, y, symbol(signature or name)),
+                    )
+
+                def projection(start, end, name, x, template_args):
+                    kernel(
+                        base + start,
+                        base + end,
+                        corr,
+                        name,
+                        x,
+                        signature=f"void {name}<S8A8Q5kWeights, {template_args}>(S8A8LinearArgs)",
                     )
 
                 def copy(start, end, corr, kind, size):
@@ -432,6 +443,34 @@ class AttributionTest(unittest.TestCase):
                     kernel(base + 120, base + 130, corr, "engram_activation_kernel")
                     kernel(base + 125, base + 150, corr, "sparse_mqa_attention_kernel")
                     kernel(base + 150, base + 160, corr, "iq_gate_up_decode_kernel")
+                    kernel(base + 320, base + 330, corr, "moe_group_kernel")
+                    kernel(base + 325, base + 335, corr, "moe_merge_kernel")
+                    linear = "s8_a8_linear_kernel"
+                    staged = "s8_a8_staged_kernel"
+                    if width == 1:
+                        projection(335, 345, linear, 288, "(int)1, (int)10, float, (bool)0")
+                        projection(355, 365, linear, 320, "(int)1, (int)10, float, (bool)1")
+                        projection(365, 375, linear, 320, "(int)1, (int)10, float, (bool)0")
+                    else:
+                        projection(335, 340, staged, 36, "(int)5, (int)4, (int)2, float")
+                        projection(340, 345, staged, 36, "(int)5, (int)4, (int)2, float")
+                        projection(355, 365, staged, 40, "(int)5, (int)8, (int)1, float")
+                        projection(365, 375, staged, 80, "(int)5, (int)4, (int)2, float")
+                    producer = "i8g32_produce_kernel"
+                    kernel(
+                        base + 345,
+                        base + 355,
+                        corr,
+                        producer,
+                        signature=f"void {producer}<(I8G32ProducerLaunch)1, I8G32ClampedSwigluSource>",
+                    )
+                    kernel(
+                        base + 375,
+                        base + 380,
+                        corr,
+                        producer,
+                        signature=f"void {producer}<(I8G32ProducerLaunch)0, I8G32Fp32Source>",
+                    )
                     db.execute(
                         "INSERT INTO CUPTI_ACTIVITY_KIND_MEMSET VALUES (?,?)",
                         (base + 180, base + 190),
@@ -455,14 +494,16 @@ class AttributionTest(unittest.TestCase):
                     "engram_pre_h2d_gpu_idle": 0.3,
                     "helper_join": 4.0,
                     "attention": 1.55,
-                    "moe_expert": 0.5,
+                    "moe_expert": 2.75,
                     "sampling_dspark": 0.0,
-                    "other_cuda": 0.0,
-                    "gpu_idle": 92.0,
+                    "other_cuda": 0.75,
+                    "gpu_idle": 89.0,
                     "gpu_idle_before_target": 5.0,
                     "grammar_masks_nvtx": 0.0,
                 },
             )
+            self.assertAlmostEqual(verify["share_pct"]["moe_expert"], 100 * 55 / 3000)
+            self.assertAlmostEqual(verify["share_pct"]["other_cuda"], 100 * 15 / 3000)
             self.assertAlmostEqual(verify["share_pct"]["sampling_dspark"], 100 * 45 / 3000)
             self.assertAlmostEqual(verify["share_pct"]["grammar_masks_nvtx"], 100 * 10 / 3000)
             self.assertIsNone(verify["share_pct"]["engram_h2d"])
@@ -904,6 +945,31 @@ class LauncherTest(unittest.TestCase):
             self.assertIn("| c1 | 88-88 | 0 | 42 | 12.00 / 11.00 / 15.00 |", summary)
             self.assertIn("| R9700 acquire/join | 25.00% | — |", summary)
             self.assertIn("| c6-190k | pending |", summary)
+
+    def test_share_summary_marks_only_cells_below_thirty_rounds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for cell, rounds in (("c6-100k", 29), ("c6-190k", 30)):
+                (root / cell).mkdir()
+                (root / cell / "metrics.json").write_text(
+                    json.dumps(
+                        dict(
+                            rounds=rounds,
+                            prompt_tokens=[launch.CELLS[cell].context],
+                            cached_tokens=0,
+                            mean_ms=50,
+                            median_ms=50,
+                            p95_ms=55,
+                            median_round_share_pct={"moe_expert": 25},
+                            attribution_rounds={"moe_expert": rounds},
+                        )
+                    )
+                )
+            summary = launch.summary(root)
+            self.assertIn(
+                "| Settled decode rounds | — | — | — | — | 29 (low-confidence) | 30 |", summary
+            )
+            self.assertIn("| MoE/expert kernels | — | — | — | — | 25.00% | 25.00% |", summary)
 
     def test_resume_rejects_unverified_cold_prefix(self):
         with tempfile.TemporaryDirectory() as directory:
