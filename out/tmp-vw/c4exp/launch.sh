@@ -4,7 +4,8 @@ set -euo pipefail
 umask 077
 
 read -r started _ < /proc/uptime
-here=$(dirname -- "$(timeout --signal=KILL 2s realpath -- "$0")")
+script=$(timeout --signal=KILL 2s realpath -- "$0")
+here=${script%/*}
 hostpy=/home/battlefront/.local/bin/python3.11
 
 usage() {

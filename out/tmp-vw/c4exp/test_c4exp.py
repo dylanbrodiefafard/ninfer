@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+import uuid
 from contextlib import contextmanager
 from importlib.machinery import PathFinder
 from pathlib import Path
@@ -126,33 +127,39 @@ with socket.socket(fileno=int(fd)) as channel:
 
 
 class HandoffTest(unittest.TestCase):
-    def exercise_transfer(self, *, missing):
+    UNIT = "ninfer-c4exp-" + "0" * 32 + ".service"
+
+    def exercise_transfer(self, *, missing=False, stale=False):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             paths = tuple(root / name for name in ("queue", "gpu"))
             for path in paths:
                 path.touch()
             path = root / "c4exp/launch.json"
+            boot_id = S.BOOT.read_text().strip()
             if not missing:
                 path.parent.mkdir()
-                departed = {"pid": 2**30, "start_ticks": 1, "pgid": 1}
-                R.publish(
-                    path,
-                    dict(
-                        boot_id=S.BOOT.read_text().strip(),
-                        unit="ninfer-c4exp-" + "0" * 32 + ".service",
-                        driver=departed,
-                        keeper=departed,
-                        launcher=None,
-                    ),
+                identity = (
+                    S.pid_identity(os.getpid())
+                    if stale
+                    else {"pid": 2**30, "start_ticks": 1, "pgid": 1}
                 )
+                record = dict(
+                    boot_id=str(uuid.uuid4()) if stale else boot_id,
+                    unit=self.UNIT,
+                    driver=identity,
+                    keeper=identity,
+                    launcher=identity if stale else None,
+                )
+                R.publish(path, record)
             receiver, sender = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
             with (
                 receiver,
                 sender,
                 patch.object(S, "LOCKS", paths),
                 patch.object(S, "workers_empty", return_value=True) as scopes,
-                patch.object(S, "unit_empty", return_value=True),
+                patch.object(S, "unit_empty", return_value=True) as identified_scope,
+                patch.object(S, "signal_pid", wraps=None if stale else S.signal_pid) as send_signal,
                 patch.object(S, "gpu_idle", return_value=True) as gpu,
                 patch.object(
                     S, "publish", side_effect=OSError(28, "No space left on device")
@@ -164,11 +171,158 @@ class HandoffTest(unittest.TestCase):
                 scopes.assert_called()
                 gpu.assert_called()
                 write.assert_not_called()
+                if stale:
+                    send_signal.assert_not_called()
+                    identified_scope.assert_not_called()
                 receiver.settimeout(1)
                 with S.receive_locks(receiver, b"R"):
                     for lock in paths:
                         with lock.open("r+") as probe, self.assertRaises(BlockingIOError):
                             fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            if stale:
+                current = dict(record, boot_id=boot_id)
+                S.publish_launch(path, current)
+                self.assertEqual(S.inventory(path), current)
+
+    def test_previous_boot_cannot_signal_current_pids_or_block_relaunch(self):
+        self.exercise_transfer(stale=True)
+
+    def test_stuck_submitter_is_killed_before_worker_and_gpu_clearance(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            paths = tuple(root / name for name in ("queue", "gpu"))
+            for lock in paths:
+                lock.touch()
+            path = root / "c4exp/launch.json"
+            path.parent.mkdir()
+            departed = {"pid": 2**30, "start_ticks": 1, "pgid": 1}
+            receiver, sender = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+            with (
+                receiver,
+                sender,
+                subprocess.Popen(
+                    [sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True
+                ) as client,
+            ):
+                try:
+                    R.publish(
+                        path,
+                        dict(
+                            boot_id=S.BOOT.read_text().strip(),
+                            unit=self.UNIT,
+                            driver=departed,
+                            keeper=departed,
+                            launcher=S.pid_identity(client.pid),
+                        ),
+                    )
+
+                    def empty(unit, _deadline):
+                        self.assertEqual(unit, self.UNIT)
+                        self.assertEqual(client.wait(timeout=0.5), -signal.SIGKILL)
+                        return True
+
+                    with (
+                        patch.object(S, "LOCKS", paths),
+                        patch.object(S, "unit_empty", side_effect=empty) as scope,
+                        patch.object(S, "workers_empty", return_value=True),
+                        patch.object(S, "gpu_idle", return_value=True) as gpu,
+                        patch.object(S.time, "monotonic", side_effect=[0, 5, 6, 11]),
+                        patch.object(S.time, "sleep"),
+                    ):
+                        S.clear_for_production(path, sender, time.time() + 4)
+                        scope.assert_called()
+                        gpu.assert_called()
+                        receiver.settimeout(1)
+                        with S.receive_locks(receiver, b"R"):
+                            for lock in paths:
+                                with lock.open("r+") as probe, self.assertRaises(BlockingIOError):
+                                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    if client.poll() is None:
+                        client.kill()
+
+    def test_worker_submitter_registers_the_pid_that_execs_systemd_run(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "c4exp/launch.json"
+            path.parent.mkdir()
+            owner = S.pid_identity(os.getpid())
+            R.publish(
+                path,
+                dict(
+                    boot_id=S.BOOT.read_text().strip(),
+                    unit=self.UNIT,
+                    driver=owner,
+                    keeper=owner,
+                    launcher=None,
+                ),
+            )
+            submit = root / "systemd-run"
+            submit.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os\n"
+                f"with open({str(path)!r}) as f: record = json.load(f)\n"
+                "assert record['launcher']['pid'] == os.getpid()\n"
+            )
+            submit.chmod(0o700)
+            env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}")
+            for key in S.ENV:
+                env.setdefault(key, "")
+            subprocess.run(
+                [
+                    sys.executable,
+                    S.__file__,
+                    "submit",
+                    path,
+                    self.UNIT,
+                    str(time.time() + 4),
+                    "0",
+                    sys.executable,
+                    "codec",
+                ],
+                env=env,
+                check=True,
+                timeout=4,
+            )
+
+    def test_handoff_deadline_does_not_exec_production_with_publication_blocked(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "c4exp/launch.json"
+            deadline = time.time() + 0.3
+            with (
+                S.publication_lock(path, deadline),
+                patch.object(S.os, "execvp") as execute,
+                self.assertRaisesRegex(S.StopRun, "did not clear"),
+            ):
+                S.production(path, ["production"], deadline)
+            execute.assert_not_called()
+
+    def test_external_probe_ignoring_term_is_killed_at_its_deadline(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            probe = root / "systemctl"
+            ready = root / "ready"
+            probe.write_text(
+                f"#!{sys.executable}\n"
+                "import os, signal, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f"with open({str(ready)!r}, 'w') as f: f.write(str(os.getpid()))\n"
+                "time.sleep(30)\n"
+            )
+            probe.chmod(0o700)
+            with (
+                patch.dict(os.environ, {"PATH": f"{root}:{os.environ['PATH']}"}),
+                self.assertRaises(subprocess.CalledProcessError) as error,
+            ):
+                S.systemctl(self.UNIT, ["show"], time.time() + 0.5)
+            self.assertEqual(error.exception.returncode, -signal.SIGKILL)
+            try:
+                fields = Path(f"/proc/{int(ready.read_text())}/stat").read_text()
+            except FileNotFoundError:
+                pass  # Already reaped.
+            else:
+                self.assertIn(fields.rsplit(") ", 1)[1].split()[0], ("Z", "X"))
 
     def test_missing_scratch_directory_does_not_block_transfer(self):
         self.exercise_transfer(missing=True)

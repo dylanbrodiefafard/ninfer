@@ -149,10 +149,11 @@ def signal_pid(identity, sig):
             signal.pidfd_send_signal(fd, sig)
 
 
-def inventory(path):
+def inventory(path, *, allow_stale=False):
     record = json.loads(path.read_text())
     if (
-        record["boot_id"] != BOOT.read_text().strip()
+        not isinstance(record["boot_id"], str)
+        or str(uuid.UUID(record["boot_id"])) != record["boot_id"]
         or not WORKER_UNIT.fullmatch(record["unit"])
         or not all(
             record[k] is None
@@ -165,7 +166,11 @@ def inventory(path):
         or record["driver"] is None
         or record["keeper"] is None
     ):
-        raise StopRun("invalid C4 launch identity (or a different boot)")
+        raise StopRun("invalid C4 launch identity")
+    if record["boot_id"] != BOOT.read_text().strip():
+        if allow_stale:
+            return None
+        raise StopRun("C4 launch identity is from a different boot")
     return record
 
 
@@ -179,8 +184,9 @@ def publication_lock(path, deadline):
 
 
 def optional_inventory(path):
+    # Callers hold the publication lock. Old-boot PIDs and unit names confer no custody.
     try:
-        return inventory(path)
+        return inventory(path, allow_stale=True)
     except (FileNotFoundError, PermissionError):
         return None
 
@@ -259,7 +265,7 @@ def keep(channel, cutoff, path, unit, driver, *, watchdog, paths=LOCKS, lease=LE
 
 
 def bounded(args, seconds):
-    return ["timeout", "--foreground", "--signal=KILL", f"{max(0.000001, seconds):.6f}s", *args]
+    return ["timeout", "--signal=KILL", f"{max(0.000001, seconds):.6f}s", *args]
 
 
 def query(args, deadline, *, check=True):
@@ -421,8 +427,7 @@ def queue(py, units, fds):
     return 0
 
 
-def worker_command(path, unit, end, py, units):
-    launch_by = min(time.time() + 5, end) if end else time.time() + 5
+def worker_command(path, unit, launch_by, end, py, units):
     return [
         "systemd-run",
         "--user",
@@ -456,6 +461,32 @@ def worker_command(path, unit, end, py, units):
         py,
         *units,
     ]
+
+
+def submit_worker(path, unit, launch_by, end, py, units):
+    # Register the PID that will exec systemd-run before it can send the start request.
+    # If handoff wins this lock, it either sees this PID or stops our driver first.
+    with publication_lock(path, launch_by):
+        record = inventory(path)
+        if (
+            time.time() >= launch_by
+            or record["unit"] != unit
+            or record["launcher"] is not None
+            or not alive(record["driver"])
+            or not alive(record["keeper"])
+        ):
+            raise StopRun("C4 worker submission expired or lost custody")
+        record["launcher"] = pid_identity(os.getpid())
+        publish(path, record)
+    os.execvp("systemd-run", worker_command(path, unit, launch_by, end, py, units))
+
+
+def reap_submitter(client, deadline, *, grace=0.0):
+    try:
+        return client.wait(timeout=max(0, min(grace, deadline - time.time())))
+    except subprocess.TimeoutExpired:
+        client.kill()
+        return client.wait(timeout=max(0, deadline - time.time()))
 
 
 def launch(path, end, py, units):
@@ -497,10 +528,21 @@ def launch(path, end, py, units):
         try:
             with receive_locks(channel, b"READY") as fds:
                 record = inventory(path)
+                launch_by = min(time.time() + 5, end) if end else time.time() + 5
                 sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
                 with sender, receiver:
                     client = subprocess.Popen(
-                        worker_command(path, unit, end, py, units),
+                        [
+                            sys.executable,
+                            __file__,
+                            "submit",
+                            str(path),
+                            unit,
+                            str(launch_by),
+                            str(end),
+                            py,
+                            *units,
+                        ],
                         stdin=receiver,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
@@ -508,8 +550,6 @@ def launch(path, end, py, units):
                     )
                     receiver.close()
                     socket.send_fds(sender, [b"READY"], fds)
-            record["launcher"] = pid_identity(client.pid)
-            publish(path, record)
             next_probe = time.monotonic() + 6  # Let the manager complete the five-second start.
             while client.poll() is None:
                 if end and time.time() >= end:
@@ -527,14 +567,18 @@ def launch(path, end, py, units):
         finally:
             # No renewals during teardown. Both the manager and the kernel must report exit.
             deadline = min(time.time() + 25, cutoff) if cutoff else time.time() + 25
-            if client is not None:
-                finish(unit, deadline)
-                client.wait(timeout=max(0, deadline - time.time()))
-                verify_handoff(lambda when: unit_empty(unit, when), deadline)
-            if record is not None:
-                channel.sendall(b"R")
-                if keeper.wait(timeout=max(0, deadline - time.time())) != 0:
-                    raise StopRun("C4 keeper did not acknowledge release")
+            try:
+                if client is not None:
+                    reap_submitter(client, deadline, grace=1)
+                    finish(unit, deadline)
+                    verify_handoff(lambda when: unit_empty(unit, when), deadline)
+                if record is not None:
+                    channel.sendall(b"R")
+                    if keeper.wait(timeout=max(0, deadline - time.time())) != 0:
+                        raise StopRun("C4 keeper did not acknowledge release")
+            finally:
+                # The lease itself is manager-owned; killing its waiter does not release it.
+                reap_submitter(keeper, deadline)
         if end and time.time() >= end:
             return 0
         if client.returncode:
@@ -542,7 +586,7 @@ def launch(path, end, py, units):
         return 0
 
 
-def stop_recorded_worker(path, record, deadline):
+def stop_recorded_worker(record, deadline):
     unit = record["unit"]
     signal_pid(record["driver"], signal.SIGTERM)
     grace = min(deadline, time.time() + 30)
@@ -554,15 +598,15 @@ def stop_recorded_worker(path, record, deadline):
         if time.time() >= deadline:
             raise StopRun("C4 driver did not exit")
         time.sleep(0.1)
-    # The exiting driver may have recorded the submitter since the initial read.
-    updated = optional_inventory(path)
-    if updated is not None:
-        if updated["unit"] != unit:
-            raise StopRun("C4 launch identity changed during production handoff")
-        record = updated
-    # Do not reap/kill a systemd submitter as a substitute for stopping the service.
+    # Registration is excluded by the publication lock. Stop submissions before
+    # settling the manager job, which can outlive the client that enqueued it.
+    signal_pid(record["launcher"], signal.SIGKILL)
+    while alive(record["launcher"]):
+        if time.time() >= deadline:
+            raise StopRun("C4 submitter did not exit")
+        time.sleep(0.1)
     finish(unit, deadline)
-    verify_handoff(lambda when: not alive(record["launcher"]) and unit_empty(unit, when), deadline)
+    verify_handoff(lambda when: unit_empty(unit, when), deadline)
     signal_pid(record["keeper"], signal.SIGKILL)
 
 
@@ -595,7 +639,7 @@ def clear_for_production(path, channel, deadline):
     with publication_lock(path, deadline):
         record = optional_inventory(path)
         if record is not None:
-            stop_recorded_worker(path, record, deadline)
+            stop_recorded_worker(record, deadline)
         with locks(LOCKS, deadline) as fds:
             verify_handoff(workers_empty, deadline)
             # Publication records identity, not clearance. Transfer needs no scratchpad write.
@@ -608,24 +652,27 @@ def production(path, command, deadline):
     seconds = deadline - time.time()
     if seconds <= 0 or not command:
         raise StopRun("handoff requires a production command and an unexpired cutoff")
+    stop_by = time.monotonic() + seconds
+    kill_by = stop_by - min(0.2, seconds / 2)  # Reserve time to reap the watchdog.
     receiver, sender = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
     with receiver, sender:
-        status = subprocess.run(
-            [
-                "timeout",
-                "--signal=KILL",
-                f"{seconds:.6f}s",
-                sys.executable,
-                __file__,
-                "clear",
-                str(path),
-                str(sender.fileno()),
-                str(deadline),
-            ],
+        watchdog = subprocess.Popen(
+            bounded(
+                [sys.executable, __file__, "clear", str(path), str(sender.fileno()), str(deadline)],
+                kill_by - time.monotonic(),
+            ),
             pass_fds=(sender.fileno(),),
-            check=False,
-        ).returncode
-        if status or time.time() >= deadline:
+            start_new_session=True,
+        )
+        try:
+            status = watchdog.wait(timeout=max(0, kill_by - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            # GNU timeout can itself wait for a process stuck in the kernel after SIGKILL.
+            with suppress(ProcessLookupError):
+                os.killpg(watchdog.pid, signal.SIGKILL)
+            watchdog.wait(timeout=max(0, stop_by - time.monotonic()))
+            raise StopRun("C4 production handoff did not clear within four minutes") from None
+        if status or time.monotonic() >= stop_by or time.time() >= deadline:
             raise StopRun("C4 production handoff did not clear within four minutes")
         receiver.setblocking(False)
         with receive_locks(receiver, b"R") as fds:
@@ -673,6 +720,9 @@ def main(args):
         path, started, *command = args
         elapsed = time.clock_gettime(time.CLOCK_BOOTTIME) - float(started)
         return production(Path(path), command, time.time() + 240 - elapsed)
+    if mode == "submit":
+        path, unit, launch_by, end, py, *units = args
+        return submit_worker(Path(path), unit, float(launch_by), float(end), py, units)
     if mode == "launch":
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, interrupted)
