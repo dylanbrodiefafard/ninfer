@@ -16,7 +16,8 @@
 
 namespace ninfer::targets::NINFER_QWEN4_LEAF_NS {
 
-// The fixed 256-byte DFlash metadata block that ends a continuation image, independent of host
+// The fixed DFlash metadata block that ends a continuation image (continuation_metadata.h:
+// 512 bytes on a resident-expert leaf, 256 on the helper leaf), independent of host
 // struct padding: the pending feature count (I32), the p-less draft temperature (FP32), the
 // proposal calibration sums (FP64) and counts (U64) per grid temperature, then the adaptive-width
 // evidence: on a resident-expert leaf the chain controller's acceptance counts, otherwise the

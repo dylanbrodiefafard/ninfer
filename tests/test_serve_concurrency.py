@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -120,6 +121,95 @@ def test_chain_log_report_rejects_a_log_without_batches(tmp_path: Path) -> None:
     )
     with pytest.raises(CampaignError, match="no batches"):
         bench.chain_log_report(log, point, {"requests": 0, "completion_tokens": 0})
+
+
+def chain_log_lines(*records: dict) -> str:
+    return "".join(json.dumps(record) + "\n" for record in records)
+
+
+def test_width_checks_ignore_warm_up_batches(tmp_path: Path) -> None:
+    # A warm-up request (id 1) drafts K2; the measured request (id 2) only ever sees a roomless
+    # compulsory K0 batch, so neither a forced K2 control nor an adaptive point has evidence.
+    def batch(number: int, arm: int, selection: str, role: str | None) -> dict:
+        record = {
+            "type": "batch",
+            "batch": number,
+            "c": 1,
+            "arm": arm,
+            "selection": selection,
+            "seconds": 0.01,
+            "discarded": False,
+            "timing": "clean",
+        }
+        if role is not None:
+            record["role"] = role
+        return record
+
+    def row(number: int, request: int, cap: int, published: int) -> dict:
+        return {
+            "type": "row",
+            "batch": number,
+            "request": request,
+            "row": 0,
+            "cap": cap,
+            "published": published,
+            "complete": True,
+            "predicted": 1.0,
+            "mask_valid": True,
+        }
+
+    def request(number: int, output: int) -> dict:
+        return {
+            "type": "request",
+            "request": number,
+            "output_tokens": output,
+            "outcome": "completed",
+        }
+
+    totals = {"requests": 1, "completion_tokens": 2}
+    for selection, role, extra in (
+        ("forced", None, ("--qualify-draft-tokens", "2")),
+        ("adaptive", "use", ()),
+    ):
+        points, _args = nano_args(tmp_path, "--mode", "mtp3", "--adaptive-draft", *extra)
+        (point,) = points
+        log = tmp_path / f"{selection}.jsonl"
+        log.write_text(
+            chain_log_lines(
+                {"type": "session", "version": 3},
+                {"type": "start", "selection": selection},
+                batch(1, 2, selection, role),
+                row(1, 1, 3, 3),
+                request(1, 4),
+                batch(2, 0, selection, "compulsory" if role else None),
+                row(2, 2, 0, 1),
+                request(2, 2),
+                {"type": "drops", "count": 0},
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(CampaignError, match="measured"):
+            bench.chain_log_report(log, point, totals)
+
+
+def test_decode_wave_speedup_includes_the_drain() -> None:
+    def report(c: int, steady: float, wave: float) -> dict:
+        return {
+            "target": "t",
+            "weights_id": "w",
+            "speculative_mode": "m",
+            "sampling_mode": "s",
+            "suite": "decode-wave",
+            "concurrency": c,
+            "metrics": {
+                "wave_decode_tokens_per_second": wave,
+                "steady": {"decode_tokens_per_second": steady},
+            },
+        }
+
+    reports = [report(1, 100.0, 90.0), report(4, 300.0, 180.0)]
+    bench.add_speedups(reports)
+    assert reports[1]["speedup_vs_c1"] == pytest.approx(2.0)
 
 
 def test_corpus_seed_blocks_are_separate_streams(tmp_path: Path) -> None:

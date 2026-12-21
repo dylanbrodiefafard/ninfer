@@ -612,41 +612,38 @@ def chain_log_report(path: Path, point: Point, totals: dict[str, Any]) -> dict[s
             f"{path}: logged requests do not reconcile with the point's "
             f"{totals['requests']} requests and {totals['completion_tokens']} completion tokens"
         )
+    expected = (
+        "forced"
+        if point.forced_draft_tokens is not None
+        else "adaptive"
+        if point.adaptive_draft
+        else "fixed"
+    )
     rounds_by_arm: collections.Counter[int] = collections.Counter()
-    off_width = 0
     for (_c, selection, arm), cell in session.cells.items():
-        expected = (
-            "forced"
-            if point.forced_draft_tokens is not None
-            else "adaptive"
-            if point.adaptive_draft
-            else "fixed"
-        )
         if selection != expected:
             raise corpus.CampaignError(f"{path}: {selection} batches in a {expected} point")
-        if point.forced_draft_tokens is not None and arm != point.forced_draft_tokens:
-            if arm != 0:
-                raise corpus.CampaignError(
-                    f"{path}: forced K{point.forced_draft_tokens} control verified K{arm}"
-                )
-            off_width += cell.rounds
         rounds_by_arm[arm] += cell.rounds
-    if off_width > session.roomless:
-        raise corpus.CampaignError(
-            f"{path}: forced K{point.forced_draft_tokens} control verified K0 in {off_width} "
-            f"batches but only {session.roomless} had no room"
-        )
-    if point.forced_draft_tokens is not None and not rounds_by_arm[point.forced_draft_tokens]:
-        raise corpus.CampaignError(
-            f"{path}: forced K{point.forced_draft_tokens} control never verified its width"
-        )
-    chosen = sum(
-        cell.rounds
-        for role, cell in session.roles.items()
-        if role not in ("excluded", "compulsory")
-    )
-    if point.forced_draft_tokens is None and point.adaptive_draft and not chosen:
-        raise corpus.CampaignError(f"{path}: adaptive point made no clean choice")
+    # Width checks cover the batches that served a measured request: warm-up batches can neither
+    # satisfy nor break them.
+    measured_ids = set(session.request_ids[-int(totals["requests"]) :])
+    measured = [batch for batch in session.batch_summaries if batch.requests & measured_ids]
+    if point.forced_draft_tokens is not None:
+        forced = point.forced_draft_tokens
+        if off := [batch.arm for batch in measured if batch.room > 0 and batch.arm != forced]:
+            raise corpus.CampaignError(
+                f"{path}: forced K{forced} control verified K{off[0]} in a measured batch with room"
+            )
+        if not any(batch.room > 0 and batch.arm == forced for batch in measured):
+            raise corpus.CampaignError(
+                f"{path}: forced K{forced} control never verified its width in a measured batch "
+                "with room"
+            )
+    elif point.adaptive_draft and not any(
+        batch.room > 0 and batch.clean and batch.role not in ("excluded", "compulsory")
+        for batch in measured
+    ):
+        raise corpus.CampaignError(f"{path}: adaptive point made no clean measured choice")
     adaptive_rounds = sum(cell.rounds for cell in session.roles.values())
     adaptive_seconds = sum(cell.seconds for cell in session.roles.values())
     explore = [
@@ -1432,6 +1429,11 @@ def run_point(
             f"decode={steady['decode_tokens_per_second']:.1f}tok/s "
             f"source={steady.get('source', 'steady_interval')} batch={batch_text}"
         )
+        if point.suite == "decode-wave":
+            result_text += (
+                f" wave={report['metrics']['wave_decode_tokens_per_second']:.1f}tok/s "
+                f"makespan={report['metrics']['wave_makespan_seconds']:.2f}s"
+            )
     else:
         result_text = (
             f"makespan={report['metrics']['makespan_seconds']:.2f}s "
@@ -1448,6 +1450,15 @@ def decode_saturation_tok_s(report: dict[str, Any]) -> float:
         if aggregate is not None:
             return float(aggregate)
     return float(steady["decode_tokens_per_second"])
+
+
+def wave_comparison_tok_s(report: dict[str, Any]) -> float:
+    """The rate a wave suite's speedup compares: decode-saturation's steady rate, or a decode
+    wave's whole-wave rate, whose drain (requests finishing at different times) is part of what
+    the wave measures."""
+    if report["suite"] == "decode-wave":
+        return float(report["metrics"]["wave_decode_tokens_per_second"])
+    return decode_saturation_tok_s(report)
 
 
 def add_speedups(reports: Sequence[dict[str, Any]]) -> None:
@@ -1475,8 +1486,8 @@ def add_speedups(reports: Sequence[dict[str, Any]]) -> None:
         if baseline is None:
             continue
         if report["suite"] in WAVE_SUITES:
-            current = decode_saturation_tok_s(report)
-            reference = decode_saturation_tok_s(baseline)
+            current = wave_comparison_tok_s(report)
+            reference = wave_comparison_tok_s(baseline)
             report["speedup_vs_c1"] = current / reference
         else:
             current = float(report["metrics"]["makespan_seconds"])
@@ -1499,6 +1510,7 @@ SUMMARY_FIELDS = (
     "average_decode_batch",
     "steady_seconds",
     "steady_decode_tokens_per_second",
+    "wave_decode_tokens_per_second",
     "makespan_seconds",
     "requests_per_second",
     "workload_prefill_tokens_per_second",
@@ -1523,6 +1535,7 @@ def summary_row(report: dict[str, Any]) -> dict[str, Any]:
         "average_decode_batch": report["decode_batch"]["average_size"],
         "steady_seconds": None,
         "steady_decode_tokens_per_second": None,
+        "wave_decode_tokens_per_second": None,
         "makespan_seconds": None,
         "requests_per_second": None,
         "workload_prefill_tokens_per_second": None,
@@ -1535,6 +1548,7 @@ def summary_row(report: dict[str, Any]) -> dict[str, Any]:
             row["average_decode_batch"] = report["decode_batch"]["average_size"]
         row["steady_seconds"] = report["metrics"]["steady"]["seconds"]
         row["steady_decode_tokens_per_second"] = decode_saturation_tok_s(report)
+        row["wave_decode_tokens_per_second"] = report["metrics"]["wave_decode_tokens_per_second"]
         row["makespan_seconds"] = report["metrics"]["wave_makespan_seconds"]
     else:
         row["makespan_seconds"] = report["metrics"]["makespan_seconds"]
@@ -1601,7 +1615,16 @@ def write_summaries(reports: Sequence[dict[str, Any]], output_dir: Path) -> None
         title = f"## {target} / {weights_id} / {mode} / {suite}"
         if suite in WAVE_SUITES:
             table = markdown_table(
-                ("C", "Requests", "Steady s", "Avg batch", "Decode tok/s", "Speedup"),
+                (
+                    "C",
+                    "Requests",
+                    "Steady s",
+                    "Avg batch",
+                    "Steady tok/s",
+                    "Makespan s",
+                    "Wave tok/s",
+                    "Speedup",
+                ),
                 [
                     (
                         str(row["concurrency"]),
@@ -1609,6 +1632,8 @@ def write_summaries(reports: Sequence[dict[str, Any]], output_dir: Path) -> None
                         format_number(row["steady_seconds"]),
                         format_number(row["average_decode_batch"]),
                         format_number(row["steady_decode_tokens_per_second"], 1),
+                        format_number(row["makespan_seconds"]),
+                        format_number(row["wave_decode_tokens_per_second"], 1),
                         format_number(row["speedup_vs_c1"]),
                     )
                     for row in group
@@ -1649,8 +1674,8 @@ def write_summaries(reports: Sequence[dict[str, Any]], output_dir: Path) -> None
         )
     markdown = (
         "# Concurrent serving benchmark\n\n"
-        "Saturated decode rates use only complete intervals whose decode batch equals the "
-        "configured concurrency. Corpus makespan spans simultaneous client release through the "
+        "Steady decode rates use only complete intervals whose decode batch equals the "
+        "configured concurrency; decode-wave speedups compare whole-wave rates, drain included. Corpus makespan spans simultaneous client release through the "
         f"last complete HTTP response.{corpus_order_note}\n\n" + "\n\n".join(sections) + "\n"
     )
     (output_dir / "summary.md").write_text(markdown, encoding="utf-8")

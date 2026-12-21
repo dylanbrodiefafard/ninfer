@@ -46,6 +46,16 @@ class Calibration:
 
 
 @dataclass
+class BatchSummary:
+    requests: frozenset
+    room: int  # the largest row cap: 0 is a compulsory K0 batch
+    selection: str
+    arm: int
+    role: str | None  # the controller's role, adaptive batches only
+    clean: bool  # clean timing and every row's complete walk published
+
+
+@dataclass
 class Session:
     start: dict | None = None
     batches: int = 0
@@ -70,6 +80,10 @@ class Session:
     # output minus one prefill-sampled token per request.
     published: int = 0
     request_outputs: list = field(default_factory=list)
+    # Request ids in request-record order, and one summary per batch (BatchSummary) so a caller can
+    # restrict checks to the batches that served particular requests.
+    request_ids: list = field(default_factory=list)
+    batch_summaries: list = field(default_factory=list)
     requests: collections.Counter = field(default_factory=collections.Counter)
     drops: int = 0
     gaps: int = 0
@@ -118,11 +132,25 @@ def analyze(paths: list[Path]) -> list[Session]:
     published = 0
     max_cap = 0
     row_indices: list[int] = []
+    row_requests: set[int] = set()
+    rows_complete = True
 
     def close_batch() -> None:
-        nonlocal batch, published, max_cap
+        nonlocal batch, published, max_cap, rows_complete
         if batch is None or current is None:
             return
+        current.batch_summaries.append(
+            BatchSummary(
+                requests=frozenset(row_requests),
+                room=max_cap,
+                selection=batch["selection"],
+                arm=batch["arm"],
+                role=batch["role"] if batch["selection"] == "adaptive" else None,
+                clean=batch["timing"] == "clean" and rows_complete and not batch["discarded"],
+            )
+        )
+        row_requests.clear()
+        rows_complete = True
         current.short_batches += sorted(row_indices) != list(range(batch["c"]))
         row_indices.clear()
         current.published += published
@@ -171,6 +199,8 @@ def analyze(paths: list[Path]) -> list[Session]:
                 continue
             published += record["published"]
             row_indices.append(record["row"])
+            row_requests.add(record["request"])
+            rows_complete = rows_complete and record["complete"]
             max_cap = max(max_cap, record["cap"])
             current.invalid_masks += not record["mask_valid"]
             if record["published"] > 0 and not record["complete"]:
@@ -183,6 +213,7 @@ def analyze(paths: list[Path]) -> list[Session]:
         elif kind == "request":
             current.requests[record["outcome"]] += 1
             current.request_outputs.append(record["output_tokens"])
+            current.request_ids.append(record["request"])
         elif kind == "drops":
             current.drops = record["count"]
             current.terminated = True

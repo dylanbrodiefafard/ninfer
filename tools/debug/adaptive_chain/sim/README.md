@@ -108,12 +108,15 @@ These findings precede level-scaled prices; the last item covers that change.
   challenge optimism, optimism for weak or stale prices, challenge debits at realized lost seconds,
   and optimism by the best arm's price move since the challenger was measured. Scaling every price
   to the incumbent's level lost .02, because drafting widths move about 1.4 times as much as K0.
-  The sim's C12 hindsight headroom is .1%, so any exploration there is pure cost.
-* 35B greedy C1/C2 with identical content per width: .980/.994. A live gap there comes mostly
-  from each fixed width producing different text.
+  The sim's C12 hindsight headroom is .1%, so any exploration there is pure cost. Correcting the
+  review's controller findings (no K0 hold across requests, drafting prices rebased to K0's level
+  before a new block is averaged in, audit rotation under singleton churn) then raised C12 to .978
+  (.976 minimum over four timing shapes at 24 replicates), with every other point unchanged.
+* 35B greedy C1/C2 with identical content per width: .980/.994. A hypothesis the sim cannot
+  test: a live gap there comes mostly from each fixed width producing different text.
 * Per-row heterogeneous widths: the ideal-packing bound on a 50/50 code/prose batch is
-  +5.0/+9.5/+4.9/+5.1% at C2/4/8/12 (cost at the mean width, no padding or graph overhead), below
-  a 6% bar at both C4 and C8.
+  +5.0/+9.5/+4.9/+5.1% at C2/4/8/12 (cost at the mean width, no padding or graph overhead): only
+  C4 clears a 6% bar.
 * 35B heterogeneous streams: controller / best fixed width .996–1.055, / a per-C table that
   knows the mix and the prices .997–1.070, with the gains where content shifts over time at C2–C8.
 * Rejected candidates:

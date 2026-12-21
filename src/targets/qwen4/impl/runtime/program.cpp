@@ -143,7 +143,7 @@ std::int32_t checked_lanes(const NgramTable& table, const LoadedModel& model,
     }
     validate_speculative_options(options.speculative);
     if (!options.speculation_log_path.empty() && !speculative_enabled(options)) {
-        throw std::invalid_argument("--speculation-log requires Flash-Next DFlash2 speculation");
+        throw std::invalid_argument("--speculation-log requires DFlash2 speculation");
     }
     if (speculative_enabled(options) && !model.view().dflash) {
         throw std::invalid_argument("qwen4 speculation requires companion weights");
@@ -199,8 +199,11 @@ ForwardOptions forward_options(const LoadedModel& model, const ProgramOptions& o
             }
         }
 #endif
-        forward.capture_proposal_confidence =
-            !options.speculation_log_path.empty() && forward.max_verify_width > 1;
+        // Only Flash-Next's speculation log records proposal confidence; the chain log has no
+        // use for it, so resident-expert leaves never stage it.
+        forward.capture_proposal_confidence = !NINFER_QWEN4_LEAF_RESIDENT_EXPERTS &&
+                                              !options.speculation_log_path.empty() &&
+                                              forward.max_verify_width > 1;
     }
     forward.expert_window_bytes =
         static_cast<std::size_t>(options.expert_window_layers * static_cast<double>(largest)) /

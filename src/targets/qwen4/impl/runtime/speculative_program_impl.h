@@ -565,7 +565,7 @@ void Program::log_chain_round(std::span<const std::int32_t> counts,
     for (std::size_t row = 0; row < counts.size(); ++row) {
         const auto& config = round_sampling_[row];
         const auto raw     = pending_round_.raw_counts[row];
-        const auto depth   = pending_round_.accepted[row];
+        const auto depth   = pending_round_.raw_accepted[row];
         const bool valid   = pending_round_.mask_valid[row] != 0;
         records[row + 1]   = runtime::ChainLogRow{
             .batch             = batch,

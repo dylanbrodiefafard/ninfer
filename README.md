@@ -395,7 +395,8 @@ per request, p-less sampling at temperature 1.5, NVFP4 KV; total tokens per seco
 Every concurrency from 1 to 12, all fixed widths and the method are in
 [performance.md](docs/performance.md#qwen4-35b-a3b-decode-across-concurrency-2026-12-06).
 The adaptive column there was measured with the earlier online picker. The chain controller
-that replaced it runs at .978–.991 of the best fixed width at C1 and C4
+that replaced it runs at .978–.991 of the width that was fastest at C1 and C4 in an earlier
+all-width campaign
 ([2026-12-21](docs/performance.md#adaptive-chain-controller-against-the-best-fixed-width-2026-12-21)).
 Single runs at C1 compare different sampled texts and vary by up to ±30% across seeds.
 

@@ -1,8 +1,9 @@
 # NInfer Small-Scale Concurrent Inference Architecture
 
-Current product execution supports ordinary decoding and DFlash2 only. MTP execution is
-rejected at Engine admission. MTP algorithms and layouts below describe dormant private
-machinery, not an available product backend.
+For the Qwen targets, product execution supports ordinary decoding and DFlash2 only: their MTP
+execution is rejected at Engine admission, and the MTP algorithms and layouts below describe
+dormant private machinery, not an available backend. Mistral 5 Nano drafts with its own MTP
+head.
 
 This document defines the execution architecture by which NInfer supports a small number of
 concurrent requests on one NVIDIA primary GPU with a single model instance. A typical `max_concurrency` is

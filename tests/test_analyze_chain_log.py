@@ -23,16 +23,20 @@ def batch(number, arm, seconds, selection="adaptive", role="use", discarded=Fals
         "selection": selection,
         "seconds": seconds,
         "discarded": discarded,
+        "timing": "clean",
     }
     if selection == "adaptive":
         row["role"] = role
     return row
 
 
-def row(number, published, complete=True, predicted=2.0, mask_valid=True, cap=7, index=0):
+def row(
+    number, published, complete=True, predicted=2.0, mask_valid=True, cap=7, index=0, request=1
+):
     return {
         "type": "row",
         "batch": number,
+        "request": request,
         "row": index,
         "cap": cap,
         "published": published,
@@ -58,8 +62,8 @@ def test_rates_roles_and_calibration(tmp_path) -> None:
             batch(3, 0, 0.004, selection="forced", discarded=True),
             row(3, 0, complete=False, cap=0),
             row(3, 0, complete=False, cap=0, index=1),
-            {"type": "request", "outcome": "completed", "output_tokens": 8},
-            {"type": "request", "outcome": "completed", "output_tokens": 4},
+            {"type": "request", "request": 1, "outcome": "completed", "output_tokens": 8},
+            {"type": "request", "request": 2, "outcome": "completed", "output_tokens": 4},
             {"type": "drops", "count": 0},
         ],
     )
@@ -117,7 +121,7 @@ def test_integrity_fails_closed(tmp_path) -> None:
             batch(3, 1, 0.01),
             row(3, 2),
             row(3, 2, index=1),
-            {"type": "request", "outcome": "completed", "output_tokens": 9},
+            {"type": "request", "request": 1, "outcome": "completed", "output_tokens": 9},
             {"type": "drops", "count": 0},
         ],
     )

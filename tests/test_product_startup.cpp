@@ -1,4 +1,5 @@
 #include "artifact_fixture.h"
+#include "product/speculative_options.h"
 #include "product/startup_options.h"
 #include "targets/startup_options.h"
 
@@ -83,6 +84,25 @@ int main() {
             admits(unadaptive, "qwen4-35b-a3b")) {
             throw std::runtime_error("speculation logging or a forced width reached the wrong "
                                      "identities");
+        }
+        // A qualification width needs explicit speculation with adaptive selection: without a
+        // backend (automatic startup) or without --adaptive-draft the option shape is rejected
+        // before startup could drop it.
+        for (const bool with_backend : {false, true}) {
+            SpeculativeOptions shape;
+            shape.forced_draft_tokens = 0;
+            if (with_backend) { shape.backend = SpeculativeBackend::Mtp; }
+            bool rejected = false;
+            try {
+                product::validate_speculative_cli_options(shape);
+            } catch (const std::invalid_argument& error) {
+                rejected =
+                    std::string(error.what()).find("--qualify-draft-tokens") != std::string::npos;
+            }
+            if (!rejected) {
+                throw std::runtime_error("a qualification width passed without explicit adaptive "
+                                         "speculation");
+            }
         }
 
         using targets::resolve_kv_idle_headroom;

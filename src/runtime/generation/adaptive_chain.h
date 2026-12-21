@@ -33,13 +33,14 @@
 // independent rows would allow at level beta.
 //
 // Prices. The controller owns one cell per (C, exchange path, length band). A cell's price for an
-// arm is the arithmetic mean of the tails of repeated-arm blocks: a block of m clean rounds
-// discards its first floor(m / 2) durations, which absorbs one round of carried work at the base
-// length of two. Missing prices are suggested for ranking only, from the nearest donor cell with
-// both chain anchors, by linear interpolation in K + 1 between priced chains, or for K0 at
-// t_1 / sqrt(2). A suggestion never counts as a measurement and is discarded once the arm has its
-// own observation. One-round blocks (constant membership churn) leave a provisional singleton mean
-// that ranks only where no block measurement exists. Round times share a level (under a
+// arm is the running mean of the tails of repeated-arm blocks, equal weights over its first
+// kChainPriceWeight blocks and exponentially weighted (1 / kChainPriceWeight) after: a block of m
+// clean rounds discards its first floor(m / 2) durations, which absorbs one round of carried work
+// at the base length of two. Missing prices are suggested for ranking only, from the nearest donor
+// cell with both chain anchors, by linear interpolation in K + 1 between priced chains, or for K0
+// at t_1 / sqrt(2). A suggestion never counts as a measurement and is discarded once the arm has
+// its own observation. One-round blocks (constant membership churn) leave a provisional singleton
+// mean that ranks only where no block measurement exists. Round times share a level (under a
 // host-backed expert cache, misses move every width together), so the panel scales each drafting
 // arm's price by K0's price move since that price last changed, shrunk by the share K0's own price
 // noise explains (level_scale): comparisons with a stale price happen at one level.
@@ -60,8 +61,9 @@
 // beta W + D, which bounds funded challenge time by beta W / sqrt(epsilon) + D, D the costliest
 // block. Neither bound covers alarm blocks (confirmations and reference checks).
 //
-// Shock handling compares each block's tail mean T with the arm's price t. Each price also keeps
-// the discounted spread of its individual clean durations; a departure must exceed both delta and
+// Shock handling compares each block's tail mean T with the arm's price t. The cell keeps one
+// discounted relative spread of clean durations around their arm's price, pooled over arms (a
+// heuristic: expert-load noise scales with the round); a departure must exceed both delta and
 // the two-sided beta-level interval of a mean of that many rounds under this spread, so noisy
 // rounds (demand expert loads under a host-backed cache) average into the price instead of
 // replacing it. A departure replaces a price, requests a confirmation block (which defers the
@@ -112,7 +114,7 @@ inline constexpr double kChainHysteresis = 0.01;
 // delta: the relative price departure treated as a shock, and the optimism of an unobserved price.
 inline constexpr double kChainShock = 0.25;
 // The two-sided standard normal quantile at level beta. A mean of n clean durations departs its
-// price only beyond delta and beyond this many standard errors of the arm's own round-time spread,
+// price only beyond delta and beyond this many standard errors of the cell's pooled spread,
 // so isolated slow rounds (a demand expert load, a cache promotion) are averaged into the price
 // rather than read as a change of regime.
 inline constexpr double kChainDepartureZ = 2.5758293035489004;
@@ -397,7 +399,6 @@ public:
         const auto c                  = static_cast<std::uint32_t>(rows.size());
         const std::uint32_t k         = cell_index(c, exchange, max_frontier);
         const bool membership_changed = membership != membership_;
-        update_                       = PriceUpdate{};
         if (k != cell_ || membership_changed || legal_max != legal_max_ ||
             timing != AdaptiveTimingSample::Clean) {
             if (block_.active) { end_block(false); }
@@ -406,7 +407,7 @@ public:
         // Events since the last resolve belong to the preceding block (this cut, or interrupt).
         const auto prior_events = static_cast<std::uint16_t>(events_);
         events_                 = 0;
-        if (membership_changed) { cells_[k].zero_run = 0; }
+        if (cells_[k].hold_membership != membership) { cells_[k].zero_run = 0; }
         cell_       = k;
         membership_ = membership;
         legal_max_  = legal_max;
@@ -432,7 +433,7 @@ public:
                     timing != AdaptiveTimingSample::Clean
                         ? ChainDecision{.arm  = cell.incumbent <= legal_max ? cell.incumbent : m,
                                         .role = ChainRole::Excluded}
-                        : decide(k, c, legal_max, m, panel);
+                        : decide(k, c, legal_max, m, panel, ranked);
             }
         }
         trace_.prior_events     = prior_events;
@@ -501,7 +502,10 @@ public:
             cell.last_seconds = seconds;
         }
         if (pending_arm_ == 0) {
-            if (clean) { cell.zero_run = std::min(cell.zero_run + 1, kChainMemory); }
+            if (clean) {
+                cell.zero_run        = std::min(cell.zero_run + 1, kChainMemory);
+                cell.hold_membership = membership_;
+            }
         } else {
             cell.zero_run = 0;
         }
@@ -566,15 +570,21 @@ private:
 
     struct Cell {
         std::array<ArmPrice, kArms> arms{};
-        std::uint8_t incumbent    = kChainNoArm;
-        std::uint8_t confirm      = kChainNoArm;
-        bool reference_check      = false;
-        std::uint32_t zero_run    = 0;
-        std::uint32_t base_rounds = kChainBaseRounds;
-        std::uint64_t clock       = 0; // clean rounds observed: the coverage clock
-        double last_seconds       = 0.0;
-        double audit_credit       = 0.0;
-        double challenge_credit   = 0.0;
+        std::uint8_t incumbent = kChainNoArm;
+        std::uint8_t confirm   = kChainNoArm;
+        bool reference_check   = false;
+        std::uint32_t zero_run = 0;
+        // The membership generation whose clean K0 rounds built zero_run: a hold never carries
+        // over to another set of requests, in this cell or one entered later.
+        std::uint64_t hold_membership = 0;
+        std::uint32_t base_rounds     = kChainBaseRounds;
+        // Set when a block is cut to at most one clean round, cleared when a block completes:
+        // while set, singleton churn is all the cell gets, and audits rotate by any observation.
+        bool churn              = false;
+        std::uint64_t clock     = 0; // clean rounds observed: the coverage clock
+        double last_seconds     = 0.0;
+        double audit_credit     = 0.0;
+        double challenge_credit = 0.0;
         // Discounted mean squared relative deviation of clean tail durations from their arm's price
         // at the time, pooled over arms over the last spread_rounds (at most kChainLongRounds)
         // rounds. Timing noise from expert loads scales with the round, so one dimensionless
@@ -603,6 +613,13 @@ private:
         std::array<double, kArms> variance{};
         std::array<double, kArms> seconds{};
         std::array<ChainPriceSource, kArms> sources{};
+
+        // Expected tokens per second, or 0 for an arm with no positive finite price yet (a cold
+        // cell without a donor), which then never outranks a priced arm.
+        [[nodiscard]] double rate(std::uint32_t arm) const noexcept {
+            const double t = seconds[arm];
+            return t > 0.0 && std::isfinite(t) ? tokens[arm] / t : 0.0;
+        }
     };
 
     void publish_events() noexcept {
@@ -612,6 +629,7 @@ private:
         trace_.update_before = update_.before;
         trace_.update_after  = update_.after;
         trace_.update_band   = update_.band;
+        update_              = PriceUpdate{};
     }
 
     [[nodiscard]] std::uint32_t cell_index(std::uint32_t c, bool exchange,
@@ -798,10 +816,10 @@ private:
     }
 
     // Step 5's ordinary ranking: the best rate, keeping the incumbent (or M) unless another arm
-    // leads it by more than epsilon.
+    // leads it by more than epsilon. kChainNoArm while no arm has a price.
     [[nodiscard]] static std::uint32_t rank(const Cell& cell, const Panel& panel, std::uint32_t z,
                                             std::uint32_t m) noexcept {
-        const auto rate = [&](std::uint32_t arm) { return panel.tokens[arm] / panel.seconds[arm]; };
+        const auto rate       = [&](std::uint32_t arm) { return panel.rate(arm); };
         const std::uint32_t j = cell.incumbent <= z ? cell.incumbent : m;
         std::uint32_t h       = j;
         for (std::uint32_t arm = 0; arm <= z; ++arm) {
@@ -810,25 +828,31 @@ private:
                 h = arm;
             }
         }
-        return h;
+        return rate(h) > 0.0 ? h : kChainNoArm;
     }
 
+    // ranked: rank()'s result for this panel. The anchors run before any use of it, and every
+    // arm has a positive price once they are done.
     ChainDecision decide(std::uint32_t k, std::uint32_t c, std::uint32_t z, std::uint32_t m,
-                         const Panel& panel) {
+                         const Panel& panel, std::uint32_t ranked) {
         Cell& cell            = cells_[k];
         const std::uint32_t b = cell.base_rounds;
         // 1. Audit the oldest arm when its credit covers the block. Age is the last block
-        // measurement's stamp (never measured first); a provisional singleton only rotates arms of
-        // equal measured age, so constant churn still cycles coverage while an owed repeated
-        // audit that a cut reduced to one round stays first until a block completes it.
+        // measurement's stamp (never measured first), a provisional singleton breaking ties, so an
+        // owed repeated audit that a cut reduced to one round stays first once blocks complete
+        // again. During singleton churn (cell.churn) age is the newer of both stamps instead, so
+        // coverage rotates over every arm rather than repeating the owed one, which keeps its
+        // completed count and stays owed.
         if (cell.last_seconds > 0.0) {
+            const auto age = [&](const ArmPrice& price) {
+                return cell.churn ? std::max(price.stamp, price.provisional_stamp) : price.stamp;
+            };
             std::uint32_t oldest = 0;
             for (std::uint32_t arm = 1; arm <= z; ++arm) {
                 const ArmPrice& price = cell.arms[arm];
                 const ArmPrice& best  = cell.arms[oldest];
-                if (price.stamp < best.stamp ||
-                    (price.stamp == best.stamp &&
-                     price.provisional_stamp < best.provisional_stamp)) {
+                if (age(price) < age(best) ||
+                    (age(price) == age(best) && price.provisional_stamp < best.provisional_stamp)) {
                     oldest = arm;
                 }
             }
@@ -852,7 +876,7 @@ private:
             }
         }
         // 3. Anchors: M, then K1, then K0 when it could beat both.
-        const auto rate = [&](std::uint32_t arm) { return panel.tokens[arm] / panel.seconds[arm]; };
+        const auto rate = [&](std::uint32_t arm) { return panel.rate(arm); };
         if (panel.sources[m] == ChainPriceSource::Missing ||
             panel.sources[m] == ChainPriceSource::Interpolated) {
             return start(k, c, m, ChainRole::Anchor, b);
@@ -876,7 +900,7 @@ private:
             return start(k, c, 0, ChainRole::Reference, length);
         }
         // 5. Rank, keeping the incumbent within the hysteresis.
-        const std::uint32_t h = rank(cell, panel, z, m);
+        const std::uint32_t h = ranked;
         // A K0 run holds for H rounds, then buys one funded K1 round for acceptance only when K1
         // could pay for itself at the prior first-hop rate, or one funded K1 block for timing when
         // K1's price is within one shock above that gate on weak or stale evidence.
@@ -985,6 +1009,17 @@ private:
         events_ |= kChainEventInvalidated;
     }
 
+    // Moves a drafting arm's stored price (and its drift reference) to K0's current level, the
+    // level its quote uses, before a new block is compared with and averaged into it, so the mean
+    // never mixes two levels. A price measured before K0 had one is paired at its next update.
+    static void rebase(Cell& cell, ArmPrice& price, std::uint32_t c) noexcept {
+        if (price.weight == 0 || cell.arms[0].weight == 0 || price.paired <= 0.0) { return; }
+        const double scale = level_scale(cell, price, c);
+        price.seconds *= scale;
+        price.reference *= scale;
+        price.paired = cell.arms[0].seconds;
+    }
+
     // Ends the current K0 run, so the next decision ranks freely.
     static void release_hold(Cell& cell) noexcept { cell.zero_run = 0; }
 
@@ -1062,6 +1097,8 @@ private:
         const bool alarm      = role == ChainRole::Confirm || role == ChainRole::Reference;
         events_ |= completed ? kChainEventBlockCompleted : kChainEventBlockCut;
         block_.active = false;
+        if (!completed && m <= 1) { cell.churn = true; }
+        if (completed && m >= 2) { cell.churn = false; }
         if (m == 0) {
             previous_arm_ = kChainNoArm;
             return;
@@ -1104,8 +1141,10 @@ private:
             return;
         }
         const double departure = band(cell, tail_rounds);
+        if (a > 0) { rebase(cell, cell.arms[a], block_.rows); }
         observe_spread(cell, cell.arms[a], head, m);
-        apply_rules(cell, a, tail, departure, role, block_.previous == a, m, block_.rows);
+        apply_rules(cell, a, tail, departure, role, block_.previous == a, completed, m,
+                    block_.rows);
         if (completed && role == ChainRole::Audit) {
             cell.arms[a].audits =
                 std::min(cell.arms[a].audits + 1, std::numeric_limits<std::uint32_t>::max() - 1);
@@ -1115,7 +1154,7 @@ private:
 
     // departure: the relative band within which the tail agrees with the arm's price (band()).
     void apply_rules(Cell& cell, std::uint32_t a, double tail, double departure, ChainRole role,
-                     bool same, std::uint32_t clean, std::uint32_t c) {
+                     bool same, bool completed, std::uint32_t clean, std::uint32_t c) {
         const ArmPrice& price = cell.arms[a];
         const bool alarm      = role == ChainRole::Confirm || role == ChainRole::Reference;
         if (price.weight == 0) {
@@ -1135,7 +1174,7 @@ private:
             update_price(cell, a, tail, clean, c, true, departure);
             return;
         }
-        if (role == ChainRole::Audit && clean >= kChainMemory) {
+        if (role == ChainRole::Audit && completed && clean >= kChainMemory) {
             update_price(cell, a, tail, clean, c, true, departure);
             return;
         }

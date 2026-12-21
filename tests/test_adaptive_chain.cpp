@@ -16,6 +16,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -715,6 +716,173 @@ void test_spiky_timing() {
     expect(reference_share < 0.03, "isolated slow rounds rarely trigger K0 reference checks");
 }
 
+// One row driven directly at a chosen frontier and membership, every draft accepted or rejected,
+// with a noise-free round time per arm.
+class Probe {
+public:
+    explicit Probe(std::uint32_t ceiling) : controller_(1, 1 << 20), ceiling_(ceiling) {
+        rt::chain_reset(evidence_, rt::AdaptiveDraftLaw::Greedy);
+    }
+
+    rt::ChainDecision round(std::int64_t frontier, std::uint64_t membership, bool accept,
+                            const std::function<double(std::uint32_t)>& seconds) {
+        const std::array<Row, 1> rows{Row{.evidence = &evidence_, .cap = ceiling_}};
+        const rt::ChainDecision decision = controller_.choose(
+            rows, ceiling_, frontier, false, membership, rt::AdaptiveTimingSample::Clean);
+        const std::array<Outcome, 1> outcome{Outcome{.evidence  = &evidence_,
+                                                     .extent    = decision.arm,
+                                                     .depth     = accept ? decision.arm : 0,
+                                                     .committed = true,
+                                                     .complete  = true}};
+        controller_.resolve(seconds(decision.arm), rt::AdaptiveTimingSample::Clean, outcome);
+        return decision;
+    }
+
+    void replace_request() {
+        controller_.interrupt();
+        rt::chain_reset(evidence_, rt::AdaptiveDraftLaw::Greedy);
+    }
+
+    Controller& controller() { return controller_; }
+
+private:
+    Controller controller_;
+    Evidence evidence_;
+    std::uint32_t ceiling_;
+};
+
+// A cold cell has no price to rank: the first decisions are anchors, an excluded cold round runs
+// M, and nothing divides by an unpriced round time (the sanitizer build traps on that).
+void test_cold_choice() {
+    Probe probe(7);
+    const auto seconds            = [](std::uint32_t k) { return 0.010 * (1 + k); };
+    const rt::ChainDecision first = probe.round(100, 1, false, seconds);
+    expect(first.role == rt::ChainRole::Anchor && first.arm == 3,
+           "a cold cell starts with the geometric anchor");
+    expect(probe.controller().trace().ranked == rt::kChainNoArm,
+           "a cold cell traces no ranked arm");
+    const rt::ChainDecision second = probe.round(101, 1, false, seconds);
+    expect(second.role == rt::ChainRole::Anchor, "the second cold decision is still an anchor");
+
+    Controller excluded(1, 1 << 20);
+    Evidence evidence;
+    rt::chain_reset(evidence, rt::AdaptiveDraftLaw::Greedy);
+    const std::array<Row, 1> rows{Row{.evidence = &evidence, .cap = 7}};
+    const rt::ChainDecision decision =
+        excluded.choose(rows, 7, 100, false, 1, rt::AdaptiveTimingSample::KvCopyOverlap);
+    expect(decision.role == rt::ChainRole::Excluded && decision.arm == 3,
+           "an excluded cold round runs M");
+}
+
+// A K0 hold built by one request never binds the next one, also in a band the new request only
+// reaches later: rejected drafts hold K0 at frontier 1000, then a new request that accepts every
+// draft grows from 490 into that band, where K1 (1.94 tokens per 15 ms) beats K0 (1 per 10 ms).
+void test_hold_membership() {
+    Probe probe(1);
+    const auto seconds = [](std::uint32_t k) { return k == 0 ? 0.010 : 0.015; };
+    for (int i = 0; i < 6; ++i) { static_cast<void>(probe.round(1000, 1, false, seconds)); }
+    probe.replace_request();
+    std::int64_t frontier    = 490;
+    std::uint32_t k0_in_band = 0;
+    bool drafted_in_band     = false;
+    while (frontier < 600 && !drafted_in_band) {
+        const rt::ChainDecision decision = probe.round(frontier, 2, true, seconds);
+        if (frontier >= 512) {
+            if (decision.arm == 0) {
+                ++k0_in_band;
+            } else {
+                drafted_in_band = true;
+            }
+        }
+        frontier += decision.arm + 1;
+    }
+    std::cerr << "hold membership: K0 rounds in the held band before drafting " << k0_in_band
+              << "\n";
+    expect(drafted_in_band && k0_in_band <= 2,
+           "a previous request's K0 hold does not keep a new request at K0");
+}
+
+// A common 20% rise of every width's round time: a drafting price refreshed after the rise
+// averages its old rounds at the new level, so K1's quote never falls back toward the old level.
+void test_rebased_price() {
+    Probe probe(1);
+    constexpr std::uint64_t kStep = 3000;
+    std::uint64_t round           = 0;
+    const auto seconds            = [&](std::uint32_t k) {
+        return (k == 0 ? 0.010 : 0.017) * (round >= kStep ? 1.2 : 1.0);
+    };
+    double lowest = 1.0;
+    for (; round < 2 * kStep; ++round) {
+        static_cast<void>(probe.round(12000, 1, false, seconds));
+        const auto& trace = probe.controller().trace();
+        if (round >= kStep + 256 && trace.sources[1] == rt::ChainPriceSource::Measured) {
+            lowest = std::min(lowest, trace.seconds[1]);
+        }
+    }
+    std::cerr << "rebased price: lowest K1 quote after the rise " << lowest * 1e3 << " ms\n";
+    expect(lowest >= 0.95 * 0.017 * 1.2, "a refreshed price stays at the new level");
+}
+
+// Constant singleton churn rotates audits over every arm instead of repeating the one arm whose
+// last audit was cut.
+void test_churn_rotation() {
+    Direct direct(1);
+    for (int i = 0; i < 101; ++i) { static_cast<void>(direct.step(1)); }
+    std::array<std::uint32_t, 4> audits{};
+    for (int i = 0; i < 4899; ++i) {
+        const rt::ChainDecision decision = direct.step(1);
+        if (decision.role == rt::ChainRole::Audit) { ++audits[decision.arm]; }
+        direct.controller().interrupt();
+    }
+    const auto audited =
+        std::count_if(audits.begin(), audits.end(), [](std::uint32_t count) { return count > 0; });
+    expect(audited >= 2, "singleton churn rotates audits");
+}
+
+// A long audit cut after 16 clean rounds keeps its clean prefix under the ordinary rules: one slow
+// round cannot replace the price, which only a completed long audit may do unconditionally. The
+// cut's price change reaches the trace with the next resolve.
+void test_cut_long_audit() {
+    Direct direct(1);
+    std::uint32_t arm    = rt::kChainNoArm;
+    std::uint32_t length = 0;
+    for (int attempt = 0; attempt < 64 && length != 32; ++attempt) {
+        std::tie(arm, length) = next_audit(direct, 200000);
+        if (length == 32 || length == 0) { break; }
+        const std::array<Outcome, 1> outcome{Outcome{.evidence  = &direct.evidence(0),
+                                                     .extent    = arm,
+                                                     .depth     = 0,
+                                                     .committed = true,
+                                                     .complete  = true}};
+        direct.controller().resolve(0.010 * (1 + arm), rt::AdaptiveTimingSample::Clean, outcome);
+        for (std::uint32_t i = 1; i < length; ++i) { static_cast<void>(direct.step(1)); }
+    }
+    expect(length == 32, "a 32-round audit was funded");
+    if (length != 32) { return; }
+    const double price = 0.010 * (1 + arm);
+    for (std::uint32_t i = 0; i < 16; ++i) {
+        const std::array<Outcome, 1> outcome{Outcome{.evidence  = &direct.evidence(0),
+                                                     .extent    = arm,
+                                                     .depth     = 0,
+                                                     .committed = true,
+                                                     .complete  = true}};
+        if (i != 0) {
+            const std::array<Row, 1> rows{Row{.evidence = &direct.evidence(0), .cap = 3}};
+            static_cast<void>(direct.controller().choose(rows, 3, 1000, false, 1,
+                                                         rt::AdaptiveTimingSample::Clean));
+        }
+        direct.controller().resolve(i == 15 ? 1.2 * price : price, rt::AdaptiveTimingSample::Clean,
+                                    outcome);
+    }
+    direct.controller().interrupt();
+    static_cast<void>(direct.step(1));
+    const auto& trace = direct.controller().trace();
+    expect((trace.prior_events & rt::kChainEventBlockCut) != 0 &&
+               (trace.prior_events & rt::kChainEventPriceReplaced) == 0,
+           "a cut long audit does not replace the price");
+    expect(trace.update_arm == arm, "the cut's price update reaches the trace");
+}
+
 // A measured neighbor suggests prices for a new C without marking them measured.
 void test_transfer() {
     const World world{.seconds = [](std::uint32_t k, std::uint32_t c,
@@ -801,6 +969,11 @@ int main() {
     test_spiky_timing();
     test_overpriced_k1_under_k0();
     test_shared_level();
+    test_cold_choice();
+    test_hold_membership();
+    test_rebased_price();
+    test_churn_rotation();
+    test_cut_long_audit();
     test_transfer();
     test_churn();
     test_change_detector();
