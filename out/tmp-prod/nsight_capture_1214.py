@@ -405,8 +405,9 @@ def capture(name, dest, cells):
                 str(dest),
             )
             time.sleep(CAPTURE_SECONDS)
-            nsys("stop", f"--session={SESSION}")
+            # Scrape before stopping: nsys exports for seconds while decoding continues.
             save_server_metrics(dest.with_name(METRICS_AFTER))
+            nsys("stop", f"--session={SESSION}")
             for suffix in (".nsys-rep", ".sqlite"):
                 if not dest.with_suffix(suffix).stat().st_size:
                     raise RuntimeError(f"empty Nsight export: {dest.with_suffix(suffix)}")

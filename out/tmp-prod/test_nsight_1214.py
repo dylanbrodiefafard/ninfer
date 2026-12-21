@@ -345,7 +345,7 @@ class WorkloadTest(unittest.TestCase):
                 worker.capture(name, stage / "capture", worker.CELLS)
             # Both scrapes fail, and the capture still flushes below.
             url = f"http://127.0.0.1:{worker.PORT}/metrics"
-            self.assertEqual(calls, [url, "start", "stop", url])
+            self.assertEqual(calls, [url, "start", url, "stop"])
             self.assertEqual(len({body["messages"][1]["content"] for body in streams}), 7)
             self.assertEqual(
                 json.loads((stage / "flushed").read_text()),

@@ -143,15 +143,14 @@ keeps the draft and target graphs of a shape together and evicts them together.
 
 ### Host timings from /metrics
 
-Each cell saves the profiled server's `/metrics` just before `nsys start` and just after
+Each cell saves the profiled server's `/metrics` just before `nsys start` and just before
 `nsys stop` (`server-metrics-before.prom` and `server-metrics-after.prom`). `summary.md` and
 `server_metrics` in `metrics.json` give the changes per decode round: Engram rows by source (hot
 RAM, row cache, disk), disk bytes, disk batch latency, host gather time, and the host's helper
 join phase. The denominator is the number of rounds the server counted in the same window.
 
-That window is wider than the trace, because decoding continues while Nsight starts, stops and
-exports; its length is reported. It mixes draft lengths, includes graph builds, and can include
-smaller batches if streams end during the export. Gather time is host time, not proven GPU
+That window is slightly wider than the trace, because decoding continues while Nsight starts; its
+length is reported. It mixes draft lengths and includes graph builds. Gather time is host time, not proven GPU
 stall. A gather can hold a round up only where the GPU is idle in the pre-H2D window, so read the
 two together. A build without these series, such as `deepseek-1214-max-c2`, is reported as "not
 exposed". A failed scrape is logged in `capture.log`, reported as "scrape failed", and does not
