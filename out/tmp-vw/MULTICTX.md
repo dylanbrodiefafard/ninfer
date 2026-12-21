@@ -406,7 +406,7 @@ CPU rehearsal:
 | `prepare.py` | creates a new private root, copies the contexts and writes the manifest |
 | `worker.py` | in-container arm worker: serves like 4b (`max_gpu.leak_server`, `stage1_gpu.server_command`: 16 lanes, KV 2.97M, DSpark adaptive, replay prefill, both helpers, thinking budget 8,192, nice −10) plus `--request-log-jsonl`, and checks the live settings and the pinned server sha256; warmup per context, rolling pool of 8; validates and seals each row; resumable under a writer lock and a bound config (a row is done only when both files exist and it still parses); joins every sealed row to its stop cause after the server exits; `--check` is the in-image CPU check; `--fake-port` targets a replay server |
 | `cmd.py` | docker argv derived from `max_profile.container` (4b step 5: c2 image, build volume `deepseek-1214-max-c2`, step-2 superset, Engram, devices); `/qualification` remapped to `ROOT/work`; `--superset PATH` for another artifact; `--write` checks the root, creates `work/tmpdir`, writes the command and a cidfile path; `--cpu-check` uses runc, `NVIDIA_VISIBLE_DEVICES=void` and no devices |
-| `run_arm.sh`, `inner.sh` | both GPU locks, with `inner.sh` as the leader of its own process group (setsid); 5 s of continuous idle by timestamps on the 5090 (by UUID) and both R9700s, a failed query never idle; MemAvailable ≥ 25 GiB at admission; `cmd.py --write` checks privacy before any write; a single watchdog stops the container below 20 GiB or at 4.5 h and re-issues stop/kill every 30 s; signals stop the container instead of ending the shell; teardown holds the locks until the container is absent by name and by cidfile ID with both docker queries succeeding; every other process of the group is then terminated and verified gone before unlock |
+| `run_arm.sh`, `inner.sh`, `container.sh` | Both GPU locks are owned by the `flock` supervisors, not inherited by arm processes. `inner.sh` leads its own group, requires 5 s of continuous GPU idle and MemAvailable ≥ 25 GiB, and watches for MemAvailable below 20 GiB or a 4.5 h arm. After the worker exits it checks for absence by name and any recorded ID, stops/removes a lingering container with time-limited Docker calls, and terminates remaining group processes. Exit 9 means removal could not be verified within the retry budget: check Docker before another launch. Exit 8 means group processes survived KILL after verified container removal. |
 | `hosted.py` | hosted full arm over the HOSTED-4B Gateway client (key read at runtime, no config change), width 4, client cap, validated rows, resumable under the writer lock; `--probe` sends one 32-token request per context |
 | `analyze.py` | exact key set per arm, re-parses every row, joins every local row to its stop cause, checks row and config identity, counts missing, invalid and failed attempts, writes the judging work lists and applies any judgement that covers one exactly, labels and their freeze, per-context table, the five-part verdict; writes private analysis files |
 | `judge.py` | judging-stage helper: `status` (counts and coverage) and `render` (prints one work-list row's reasoning tail and visible answer, for the Claude judge only) |
@@ -518,15 +518,18 @@ M=/ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-1214-max-c2/out/tm
 export PYTHONPATH=/ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-1214-turnctl:/ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-1214-max-c2/out/tmp-vw:/ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-1214-measure/out/tmp-measure/.venv/lib/python3.11/site-packages
 umask 077
 
+# Set SUPERSET to the selected campaign's pack, or the original pack when refilling an arm.
+: "${SUPERSET:?set to the selected campaign's superset.ninfer}"
+
 # 0. (CPU) in-image check without devices: expects "pinned": true
-python3.11 $M/cmd.py $R check decomp --cpu-check > $R/arms/cmd-check.json
+python3.11 $M/cmd.py $R check decomp --superset "$SUPERSET" --cpu-check > $R/arms/cmd-check.json
 nice -n 19 python3 -c "import json,subprocess,sys; sys.exit(subprocess.call(json.load(open(sys.argv[1]))))" $R/arms/cmd-check.json
 
 # 1. Candidate 2 (decomp), GPU, ~1 h; resumable: rerun the same command after a stop.
-bash $M/run_arm.sh $R c2-decomp decomp
+bash $M/run_arm.sh $R c2-decomp decomp --superset "$SUPERSET"
 
 # 1b. Local loop-recovery control: start cal1 under a fresh arm name with the same frozen labels
-bash $M/run_arm.sh $R c2-cal1-recovery cal1
+bash $M/run_arm.sh $R c2-cal1-recovery cal1 --superset "$SUPERSET"
 
 # 1c. Another artifact from the same image (for example candidate 3)
 bash $M/run_arm.sh $R c3-decomp decomp --superset /path/to/candidate3/superset.ninfer

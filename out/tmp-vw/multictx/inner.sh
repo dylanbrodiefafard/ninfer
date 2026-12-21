@@ -1,6 +1,6 @@
 #!/bin/bash
-# One arm under both GPU locks (started by run_arm.sh through setsid, so this shell leads its own
-# session and process group; every child inherits the lock descriptors and stays in the group).
+# One arm under both GPU locks. run_arm.sh starts this shell as a process-group leader;
+# the two flock supervisors own the locks without passing descriptors into the arm.
 #   1. 5 s of continuous idle, by timestamps with no sample gap above 2 s, on the serving 5090
 #      (by UUID) and both R9700s; a failed query is not idle.
 #   2. Host MemAvailable >= 25 GiB at admission (4b's floor).
@@ -8,9 +8,8 @@
 #      and the cidfile path (the container's immutable ID).
 #   4. The container runs; one watchdog stops it below 20 GiB MemAvailable or at the 4.5 h cap and
 #      keeps re-issuing stop/kill every 30 s until the container exits.
-#   5. Teardown: the container must be absent by name and by ID, with both docker queries
-#      succeeding; until then the locks stay held. Then every other process of this group is
-#      terminated and verified gone, and only then does this shell return and flock unlock.
+#   5. Teardown verifies absence by name and any recorded ID, with bounded cleanup and an
+#      explicit failure if Docker cannot confirm removal. Then the remaining group is reaped.
 # Prints status words and counts only.
 set -uo pipefail
 ROOT=$1; ARM=$2; PROFILE=$3; shift 3
@@ -63,43 +62,17 @@ avail=$(avail_gib); echo "available_gib=$avail"
 paths=$(python3.11 "$HERE/cmd.py" "$ROOT" "$ARM" "$PROFILE" --name "$NAME" --write "$@") || exit 2
 read -r CMD CID <<< "$paths"
 
-container_state() {  # 0 gone, 1 present, 2 query failed
-  local found id
-  found=$(docker ps -a -q --no-trunc --filter "name=^/${NAME}\$") || return 2
-  [ -n "$found" ] && return 1
-  if [ -s "$CID" ]; then
-    read -r id < "$CID" || return 2
-    found=$(docker ps -a -q --no-trunc --filter "id=$id") || return 2
-    [ -n "$found" ] && return 1
-  fi
-  return 0
-}
-stop_container() {
-  docker stop -t 150 "$NAME" >/dev/null 2>&1 || docker kill "$NAME" >/dev/null 2>&1 || true
-}
-teardown() {  # Returns only when the container is verified absent; the locks stay held until then.
-  local i=0
-  stop_container
-  while :; do
-    container_state && return 0
-    i=$((i + 1))
-    if [ $((i % 6)) -eq 0 ]; then
-      docker kill "$NAME" >/dev/null 2>&1; docker rm -f "$NAME" >/dev/null 2>&1
-      [ -s "$CID" ] && { read -r id < "$CID" && docker rm -f "$id" >/dev/null 2>&1; }
-    fi
-    [ $i -eq 60 ] && echo "container removal not verified after 5 min; holding the locks"
-    nap 5
-  done
-}
+# shellcheck source=out/tmp-vw/multictx/container.sh
+source "$HERE/container.sh"
 signal_group() {  # Send $1 to every other process of this process group (builtins only).
-  local d line rest
+  local d line rest state pgrp
   OTHERS=0
   for d in /proc/[0-9]*; do
     [ "${d#/proc/}" = "$$" ] && continue
     { read -r line < "$d/stat"; } 2>/dev/null || continue
     rest=${line##*) }
-    read -r _ _ pgrp _ <<< "$rest"
-    if [ "$pgrp" = "$$" ]; then
+    read -r state _ pgrp _ <<< "$rest"
+    if [[ $pgrp = "$$" && $state != Z && $state != X ]]; then
       OTHERS=$((OTHERS + 1))
       [ -n "$1" ] && kill "-$1" "${d#/proc/}" 2>/dev/null
     fi
@@ -116,9 +89,8 @@ reap_group() {
 
 container_state; state=$?
 [ $state -eq 0 ] || { echo "container name or ID in use, or docker query failed"; exit 5; }
-# From here on a signal stops the container instead of ending this shell, so the locks cannot
-# be released while it runs.
-trap 'echo "signal; stopping"; stop_container' INT TERM HUP
+# A signal requests a stop instead of skipping the final verification.
+trap 'interrupted=1; echo "signal; stopping"; stop_container' INT TERM HUP
 python3 -c "import json,os,sys; c=json.load(open(sys.argv[1])); os.execvp(c[0], c)" "$CMD" &
 JOB=$!
 (
@@ -134,10 +106,14 @@ JOB=$!
     nap 5
   done
 ) &
-rc=0
-while kill -0 "$JOB" 2>/dev/null; do wait "$JOB"; rc=$?; done
-teardown
+while :; do
+  interrupted=0
+  wait "$JOB"; rc=$?
+  [ "$interrupted" -eq 0 ] && break
+done
 trap '' INT TERM HUP
-reap_group || { echo "group processes survive KILL"; exit 8; }
+teardown; cleanup_rc=$?
+reap_group || { echo "group processes survive KILL"; [ "$cleanup_rc" -ne 0 ] || exit 8; }
+[ "$cleanup_rc" -eq 0 ] || exit "$cleanup_rc"
 echo "container rc=$rc gone=yes $(date +%T)"
-exit $rc
+exit "$rc"

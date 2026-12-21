@@ -388,9 +388,12 @@ def predecessor(work, args):
     return False
 
 
-def container(args, work, live, *, image_id=None, timing=False):
+def container_command(
+    step, work, live, *, build, image, timing=False, leak_inputs=(), superset=None
+):
+    """Shared runner resources; an independent multi-context arm supplies its own artifact."""
     mounts = ["-v", f"{WT}:/repo:ro", "-e", "PYTHONPATH=/repo"]
-    if args.step == 3 and live and not timing:
+    if step == 3 and live and not timing:
         mounts += [
             "--cap-add",
             "SYS_PTRACE",
@@ -399,7 +402,7 @@ def container(args, work, live, *, image_id=None, timing=False):
             "-v",
             f"{work.parent / 'step1/freeze.json'}:/input/freeze.json:ro",
         ]
-    if args.step == 5:
+    if step == 5:
         packages = MPY.parents[1] / "lib/python3.11/site-packages"
         mounts += [
             "-v",
@@ -411,27 +414,42 @@ def container(args, work, live, *, image_id=None, timing=False):
             "-v",
             f"{SOURCE}/tokenizer.json:/input/tokenizer.json:ro",
         ]
-        if live:
-            # Private request bytes travel only over the isolated container's loopback.
-            mounts += [
-                "-v",
-                f"{args.request}:{args.request}:ro",
-                "-v",
-                f"{args.loop_panel}:{args.loop_panel}:ro",
-                "-v",
-                f"{args.leak_out}:{args.leak_out}:rw",
-            ]
-    build = getattr(args, "build_dir", C2_BUILD)
-    command = docker_command(
+        mounts.extend(leak_inputs)
+    return docker_command(
         work,
-        args.step,
+        step,
         live,
         build=build,
         worker="max_gpu.py",
         mounts=mounts,
-        image=image_id if image_id is not None else args.image,
+        image=image,
         volume_subpath=Path(build).name,
         speed_priority=True,
+        superset=superset,
+    )
+
+
+def container(args, work, live, *, image_id=None, timing=False):
+    build = getattr(args, "build_dir", C2_BUILD)
+    leak_inputs = []
+    if args.step == 5 and live:
+        # Private request bytes travel only over the isolated container's loopback.
+        leak_inputs = [
+            "-v",
+            f"{args.request}:{args.request}:ro",
+            "-v",
+            f"{args.loop_panel}:{args.loop_panel}:ro",
+            "-v",
+            f"{args.leak_out}:{args.leak_out}:rw",
+        ]
+    command = container_command(
+        args.step,
+        work,
+        live,
+        build=build,
+        image=image_id if image_id is not None else args.image,
+        timing=timing,
+        leak_inputs=leak_inputs,
     )
     return [
         *command,

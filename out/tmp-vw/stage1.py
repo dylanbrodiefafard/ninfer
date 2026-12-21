@@ -269,6 +269,7 @@ def docker_command(
     image=IMAGE,
     volume_subpath=None,
     speed_priority=False,
+    superset=None,
 ):
     python = Path(sys.executable).resolve()
     subpath = f",volume-subpath={volume_subpath}" if volume_subpath else ""
@@ -308,6 +309,7 @@ def docker_command(
             ),
         ]
     if gpu:
+        pack = superset if superset is not None else work.parent / "step2/superset.ninfer"
         cmd += [
             "--device",
             f"nvidia.com/gpu={UUID}",
@@ -332,7 +334,7 @@ def docker_command(
             "-v",
             f"{ENGRAM}:{ENGRAM}:ro",
             "-v",
-            f"{work.parent / 'step2' / 'superset.ninfer'}:/input/superset.ninfer:ro",
+            f"{pack}:/input/superset.ninfer:ro",
             "-v",
             f"{work}:/qualification:rw",
         ]
