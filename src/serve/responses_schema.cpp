@@ -597,6 +597,7 @@ void reject_unknown_top_level(const Json& body) {
         "stream_options",
         "temperature",
         "text",
+        "thinking",
         "tool_choice",
         "tools",
         "top_logprobs",
@@ -747,6 +748,7 @@ ResponsesRequest parse_request_impl(const Json& body, const RequestLimits& limit
     parse_tools(body, out);
     parse_tool_choice(body, out);
     parse_reasoning(body, out);
+    apply_openai_thinking(body, out.generation);
     parse_logprobs(body, out);
     out.generation.preserve_thinking = parse_openai_preserve_thinking(body);
     if (body.contains("ninfer") && !body.at("ninfer").is_null()) {

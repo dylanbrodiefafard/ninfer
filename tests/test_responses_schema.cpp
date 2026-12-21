@@ -226,6 +226,51 @@ int test_reasoning_effort() {
     return failures;
 }
 
+int test_deepseek_thinking() {
+    Json body = {{"model", "m"}, {"input", "hello"}, {"thinking", {{"type", "disabled"}}}};
+    ServeOptions server;
+    const auto resolve = [&] {
+        return resolve_request_semantics(parse_responses_request(body, limits()).generation, server,
+                                         effort_capabilities());
+    };
+    int failures           = 0;
+    server.enable_thinking = true;
+    const auto disabled    = resolve();
+    failures += check(!disabled.enable_thinking && !disabled.reasoning_effort,
+                      "DeepSeek disabled did not override the Responses thinking default");
+
+    body["reasoning"] = {{"effort", "low"}};
+    const auto low    = resolve();
+    failures += check(low.enable_thinking && low.reasoning_effort == ninfer::ReasoningEffort::Low,
+                      "Responses explicit low effort did not override DeepSeek disabled");
+
+    body["thinking"]["type"]    = "enabled";
+    body["reasoning"]["effort"] = "none";
+    const auto none             = resolve();
+    failures += check(!none.enable_thinking && !none.reasoning_effort,
+                      "Responses explicit none effort did not override DeepSeek enabled");
+
+    body.erase("reasoning");
+    server.enable_thinking = false;
+    const auto enabled     = resolve();
+    failures += check(enabled.enable_thinking && !enabled.reasoning_effort,
+                      "DeepSeek enabled did not turn on Responses thinking at the default effort");
+
+    body["thinking"]["budget_tokens"] = 1024;
+    const auto passthrough            = resolve();
+    failures += check(passthrough.enable_thinking && !passthrough.thinking_token_budget,
+                      "Responses extra thinking keys changed the toggle or set a cap");
+    body["ninfer"] = {{"thinking_token_budget", 4096}};
+    failures += check(resolve().thinking_token_budget == 4096,
+                      "Responses nested thinking budget overrode ninfer.thinking_token_budget");
+    body.erase("ninfer");
+
+    body["thinking"]["type"] = "adaptive";
+    failures += check(api_code([&] { (void)resolve(); }) == "invalid_thinking",
+                      "Responses did not reject unknown DeepSeek thinking.type");
+    return failures;
+}
+
 int test_preserve_thinking_options_and_inheritance() {
     const Json base = {{"model", "m"}, {"input", "hello"}};
     int failures    = 0;
@@ -800,6 +845,7 @@ int main() {
     failures += test_instruction_message_order();
     failures += test_preserve_thinking_options_and_inheritance();
     failures += test_reasoning_effort();
+    failures += test_deepseek_thinking();
     failures += test_typed_items_and_tools();
     failures += test_explicit_rejections();
     failures += test_response_object();

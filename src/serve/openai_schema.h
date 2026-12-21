@@ -41,6 +41,10 @@ void apply_ninfer_object(const nlohmann::ordered_json& ninfer, GenerationRequest
 std::optional<bool> parse_openai_preserve_thinking(const nlohmann::ordered_json& body);
 std::optional<bool> parse_openai_enable_thinking(const nlohmann::ordered_json& body);
 
+// Validate the DeepSeek thinking object, then apply its fallback after explicit effort and
+// native thinking controls have been parsed. Throws ApiException on invalid input.
+void apply_openai_thinking(const nlohmann::ordered_json& body, GenerationRequest& out);
+
 [[nodiscard]] CompletionTimings
 make_completion_timings(int prompt_tokens, int completion_tokens, double prefill_seconds,
                         double decode_seconds, int draft_n = 0, int draft_n_accepted = 0,

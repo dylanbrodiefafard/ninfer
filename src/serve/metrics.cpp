@@ -216,6 +216,7 @@ constexpr const char* kApiErrorCodes[] = {
     "invalid_output_constraint",
     "modality_not_supported",
     "reasoning_effort_not_supported",
+    "invalid_thinking",
     "conflicting_template_option",
     "response_not_found",
     "response_store_capacity_exceeded",
