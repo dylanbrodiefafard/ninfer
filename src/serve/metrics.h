@@ -23,7 +23,7 @@ namespace ninfer::serve {
 
 inline constexpr const char* kPrometheusContentType = "text/plain; version=0.0.4; charset=utf-8";
 
-// Rendered family inventory, in exposition order.
+// Rendered family inventory, including target-specific families, in exposition order.
 inline constexpr std::string_view kMetricFamilies[] = {
     "ninfer_engine_info",
     "ninfer_build_info",
@@ -136,6 +136,11 @@ inline constexpr std::string_view kMetricFamilies[] = {
     "ninfer_recovery_framing_repairs_total",
     "ninfer_recovery_discarded_content_tokens_total",
     "ninfer_recovery_attempts",
+    "ninfer_engram_row_lookups_total",
+    "ninfer_engram_disk_read_bytes_total",
+    "ninfer_engram_disk_read_batch_seconds",
+    "ninfer_engram_decode_gather_seconds",
+    "ninfer_expert_helper_decode_join_seconds",
     "ninfer_response_store_records",
     "ninfer_response_store_bytes",
     "ninfer_response_store_max_records",

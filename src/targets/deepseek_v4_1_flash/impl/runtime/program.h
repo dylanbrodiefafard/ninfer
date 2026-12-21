@@ -548,6 +548,8 @@ public:
     [[nodiscard]] bool dspark() const noexcept { return dspark_ != nullptr; }
 
     // The Engram tier file's content identity (EngramFeeder::content_identity).
+    [[nodiscard]] EngramStats engram_stats() const noexcept;
+
     [[nodiscard]] const std::string& engram_identity() const noexcept {
         return feeder_->content_identity();
     }
@@ -828,6 +830,7 @@ private:
     std::unique_ptr<ExpertPlacement> experts_;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     std::unique_ptr<runtime::expert_offload::ExpertHelperSet> helpers_;
+    StallHistogram helper_joins_;
     // Drained before teardown can release the shared staging or the destination KV pool.
     std::unique_ptr<PrimaryFlexCopy> flex_copy_;
     std::unique_ptr<PairExpertCopy> pair_copy_;

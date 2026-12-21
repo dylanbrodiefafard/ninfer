@@ -1121,6 +1121,14 @@ void Program::emit_logits(std::int64_t first, std::int32_t count, const LogitsSi
     }
 }
 
+EngramStats Program::engram_stats() const noexcept {
+    auto stats = feeder_->metrics();
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helpers_) { stats.round_helper_join = helper_joins_.snapshot(); }
+#endif
+    return stats;
+}
+
 void Program::run_round(std::int32_t rows, std::int32_t width,
                         const std::function<void()>& forward) {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
@@ -1143,7 +1151,9 @@ void Program::run_round(std::int32_t rows, std::int32_t width,
                 round_timing_->enqueue_readback(*forward_, rows * width, device_.stream);
             }
             if (!eager) { helpers_->launch_cold_round(); }
-            helpers_->finish_round();
+            std::chrono::nanoseconds join_elapsed{};
+            helpers_->finish_round(&join_elapsed);
+            helper_joins_.observe(join_elapsed);
             if (pair_copy_) { pair_copy_->note_round({.rows = rows, .width = width}, pair_sample); }
             if (measure) {
                 round_timing_->settle(eo::RoundShape{.rows = rows, .width = width}, *helpers_,
@@ -1572,6 +1582,7 @@ void Program::decode(std::span<const Lane> lanes, std::span<const std::int32_t> 
     last_head_columns_ = b;
     if (report) { forward_->logprobs(b, s); }
     read_sampled(lanes, report, next);
+    feeder_->record_decode_gather();
     for (std::int32_t i = 0; i < b; ++i) {
         advance(lanes_[static_cast<std::size_t>(lanes[static_cast<std::size_t>(i)])],
                 tokens.subspan(static_cast<std::size_t>(i), 1));
@@ -1637,6 +1648,7 @@ void Program::verify(std::span<const Lane> lanes, std::span<const std::int32_t> 
     run_round(b, width, [&] { run(graph, enqueue); });
     CUDA_CHECK(cudaStreamSynchronize(s));
     feeder_->check_failure();
+    feeder_->record_decode_gather();
     last_head_columns_ = t;
     verify_lanes_.assign(lanes.begin(), lanes.end());
     verify_tokens_.assign(tokens.begin(), tokens.end());
@@ -1952,6 +1964,7 @@ SpeculativeRound Program::speculate(std::span<const Lane> lanes,
                                cudaMemcpyDeviceToHost, s));
     CUDA_CHECK(cudaStreamSynchronize(s));
     feeder_->check_failure();
+    feeder_->record_decode_gather();
     last_head_columns_ = t;
     verify_lanes_.assign(lanes.begin(), lanes.end());
     verify_width_ = width;

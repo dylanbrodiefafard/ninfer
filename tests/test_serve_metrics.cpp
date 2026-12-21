@@ -168,12 +168,45 @@ int main() {
                           !contains(second, "ninfer_kv_window_extensions_total 36\n"),
                       "window-extension absolute counter accumulated across scrapes");
 
+    auto& engram                   = inputs.stats.engram.emplace();
+    engram.resident_rows           = 20;
+    engram.cached_rows             = 10;
+    engram.disk_rows               = 3;
+    engram.disk_read_bytes         = 8192;
+    engram.disk_read_batch.bins[8] = 1;
+    engram.disk_read_batch.bins[9] = 1;
+    engram.disk_read_batch.sum_ns  = 3'000'000;
+    engram.round_gather.bins[9]    = 1;
+    engram.round_gather.sum_ns     = 2'000'000;
+    failures += check(!contains(text, "ninfer_engram_") &&
+                          !contains(metrics.snapshot(inputs).prometheus_text(),
+                                    "ninfer_expert_helper_decode_join_seconds"),
+                      "target-specific series leaked onto an unsupported execution path");
+    auto& join                 = engram.round_helper_join.emplace();
+    join.bins[10]              = 1;
+    join.sum_ns                = 4'000'000;
+    const std::string deepseek = metrics.snapshot(inputs).prometheus_text();
+    failures += check(
+        contains(deepseek, "ninfer_engram_row_lookups_total{outcome=\"ram_hot\"} 20\n") &&
+            contains(deepseek, "ninfer_engram_row_lookups_total{outcome=\"row_cache\"} 10\n") &&
+            contains(deepseek, "ninfer_engram_row_lookups_total{outcome=\"disk_read\"} 3\n") &&
+            contains(deepseek, "ninfer_engram_disk_read_bytes_total 8192\n") &&
+            contains(deepseek, "ninfer_engram_disk_read_batch_seconds_bucket{le=\"0.001\"} 1\n") &&
+            contains(deepseek, "ninfer_engram_disk_read_batch_seconds_bucket{le=\"0.0025\"} 2\n") &&
+            contains(deepseek, "ninfer_engram_disk_read_batch_seconds_bucket{le=\"+Inf\"} 2\n") &&
+            contains(deepseek, "ninfer_engram_disk_read_batch_seconds_sum 0.003\n") &&
+            contains(deepseek, "ninfer_engram_disk_read_batch_seconds_count 2\n") &&
+            contains(deepseek, "ninfer_engram_decode_gather_seconds_count 1\n") &&
+            contains(deepseek, "ninfer_expert_helper_decode_join_seconds_sum 0.004\n"),
+        "Engram counters or stall histograms lost their Prometheus format");
+    inputs.stats.engram.reset();
+
     std::set<std::string> rendered;
     std::string::size_type cursor = 0;
-    while ((cursor = text.find("# TYPE ", cursor)) != std::string::npos) {
+    while ((cursor = deepseek.find("# TYPE ", cursor)) != std::string::npos) {
         cursor += 7;
-        const auto end = text.find(' ', cursor);
-        rendered.insert(text.substr(cursor, end - cursor));
+        const auto end = deepseek.find(' ', cursor);
+        rendered.insert(deepseek.substr(cursor, end - cursor));
     }
     std::set<std::string> catalog;
     for (std::size_t i = 0; i < kMetricFamilyCount; ++i) { catalog.emplace(kMetricFamilies[i]); }

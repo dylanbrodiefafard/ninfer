@@ -10,6 +10,7 @@
 #include "targets/expert_helper_roles.h"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -222,7 +223,8 @@ public:
     // waits on 5090 work that waits on the other helper is still bounded only by the 5090's layer
     // deadline or that helper's watchdog. With two helpers a successful finish leaves the hot
     // device current, as launch_cold_round does.
-    void finish_round();
+    // If requested, reports the host wall time in the HIP joins, before the CUDA join.
+    void finish_round(std::chrono::nanoseconds* hip_join_elapsed = nullptr);
     // Exception and teardown path: cancels every helper's active round, then drains them in role
     // order (ExpertHelper::cancel_and_drain); a helper whose drain leaves it poisoned aborts the
     // rounds of the helpers after it before their drains, as finish_round does. Benign

@@ -4,6 +4,8 @@
 // pool, a set-associative row cache, and an optional RAM-resident tier. The store moves record
 // bytes only; record codecs, row addressing and tier policy belong to its users.
 
+#include "core/stall_histogram.h"
+
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -173,8 +175,9 @@ class PagedRowStore {
 public:
     struct Options {
         PagedRowLayout layout;
-        std::size_t cache_rows  = std::size_t{1} << 20; // rounded down to whole 8-row sets
-        std::int32_t io_threads = 48;                   // besides the calling thread
+        std::size_t cache_rows    = std::size_t{1} << 20; // rounded down to whole 8-row sets
+        std::int32_t io_threads   = 48;                   // besides the calling thread
+        bool measure_disk_batches = false;
     };
 
     PagedRowStore(PagedRowFile file, const Options& options);
@@ -202,7 +205,7 @@ public:
     // Row accesses of every successful gather since construction, and those the resident tier
     // and the row cache served (the rest came from page reads).
     [[nodiscard]] std::uint64_t row_accesses() const noexcept {
-        return row_accesses_.load(std::memory_order_relaxed);
+        return resident_row_accesses() + cached_row_accesses() + disk_row_accesses();
     }
 
     [[nodiscard]] std::uint64_t resident_row_accesses() const noexcept {
@@ -211,6 +214,15 @@ public:
 
     [[nodiscard]] std::uint64_t cached_row_accesses() const noexcept {
         return cached_row_accesses_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] std::uint64_t disk_row_accesses() const noexcept {
+        return disk_row_accesses_.load(std::memory_order_relaxed);
+    }
+
+    // One elapsed sample per nonempty parallel page-read batch, excluding startup scans.
+    [[nodiscard]] StallHistogramSnapshot disk_read_batches() const noexcept {
+        return disk_read_batches_.snapshot();
     }
 
     // Bytes a resident tier needs besides its records: a residency bit per row and a 32-bit slot
@@ -352,9 +364,11 @@ private:
     PagedRowLayout layout_;
     std::size_t record_bytes_ = 0;
     std::atomic<std::uint64_t> pages_read_{0};
-    std::atomic<std::uint64_t> row_accesses_{0};
+    std::atomic<std::uint64_t> disk_row_accesses_{0};
     std::atomic<std::uint64_t> resident_row_accesses_{0};
     std::atomic<std::uint64_t> cached_row_accesses_{0};
+    const bool measure_disk_batches_;
+    StallHistogram disk_read_batches_;
 
     std::size_t cache_sets_ = 0;
     std::vector<CacheWay> cache_ways_;

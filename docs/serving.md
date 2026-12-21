@@ -1413,6 +1413,21 @@ no runtime placement JSON input is supported.
 counter totals and histogram `count` / `sum`, not rates. Both stay unauthenticated. Scrape does
 not call `cudaMemGetInfo`.
 
+DeepSeek-V4.1-Flash exposes Engram demand from both prefill and decode:
+`ninfer_engram_row_lookups_total` counts logical lookups by `outcome` (`ram_hot`, `row_cache`, or
+`disk_read`), while `ninfer_engram_disk_read_bytes_total` counts whole pages issued (including
+failed reads, but not the startup hot-section load). `ninfer_engram_disk_read_batch_seconds`
+records one wall-time sample per parallel batch of missing pages, including dispatch and the wait
+for the last page.
+
+`ninfer_engram_decode_gather_seconds` records the combined host service time of the two Engram
+store gathers per decode or verification round. It excludes hashing, callback scheduling and H2D
+transfers, and some of the measured time can overlap GPU compute: it is not a measurement of the
+GPU's exposed stall. With expert helpers, `ninfer_expert_helper_decode_join_seconds` measures the
+existing host HIP joins once per round, excluding the subsequent CUDA join. It is not the sum of
+per-layer device-side waits. `/metrics.json` includes the corresponding counters and histogram
+count/sum summaries.
+
 Windowed KV activity is exposed in `/metrics.json` under `kv_execution`: `window_tokens`,
 `growth_blocked_requests`, `suspended_requests`, `window_extensions`, `suspensions`, and `resumes`.
 Prometheus uses `ninfer_kv_execution_window_tokens`, `ninfer_kv_growth_blocked_requests`,

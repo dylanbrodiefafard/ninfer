@@ -410,6 +410,9 @@ public:
         // Background spill changes tier counters while the scheduler sleeps idle, so observers
         // read the RAM tier live and the disk tier whenever its index lock is free.
         assign_kv_ram_stats(out, instance_.program->kv_ram_snapshot());
+        if constexpr (requires { instance_.program->engram_stats(); }) {
+            out.engram = instance_.program->engram_stats();
+        }
         return out;
     }
 

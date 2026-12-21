@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -175,7 +176,8 @@ PagedRowStore::AnonymousRegion::operator=(AnonymousRegion&& other) noexcept {
 }
 
 PagedRowStore::PagedRowStore(PagedRowFile file, const Options& options)
-    : file_(std::move(file)), layout_(options.layout) {
+    : file_(std::move(file)), layout_(options.layout),
+      measure_disk_batches_(options.measure_disk_batches) {
     if (options.io_threads < 1 || options.cache_rows < kRowStoreCacheWays) {
         throw std::invalid_argument(
             "paged row store: io_threads >= 1 and cache_rows >= 8 required");
@@ -581,6 +583,8 @@ void PagedRowStore::drain_requests(std::uint8_t* page) {
 }
 
 void PagedRowStore::read_pages(std::uint8_t* out) {
+    using Clock                = std::chrono::steady_clock;
+    const auto started         = measure_disk_batches_ ? Clock::now() : Clock::time_point{};
     const std::size_t requests = page_starts_.size() - 1;
     pending_out_               = out;
     finished_requests_.store(0, std::memory_order_relaxed);
@@ -601,6 +605,7 @@ void PagedRowStore::read_pages(std::uint8_t* out) {
          finished != requests; finished = finished_requests_.load(std::memory_order_acquire)) {
         finished_requests_.wait(finished, std::memory_order_acquire);
     }
+    if (measure_disk_batches_) { disk_read_batches_.observe(Clock::now() - started); }
     pages_read_.fetch_add(requests, std::memory_order_relaxed);
     std::exception_ptr failure;
     {
@@ -677,7 +682,7 @@ void PagedRowStore::gather(std::span<const std::int64_t> rows, std::span<std::ui
         page_starts_.push_back(misses_.size());
         read_pages(out.data());
     }
-    row_accesses_.fetch_add(accesses_.size(), std::memory_order_relaxed);
+    disk_row_accesses_.fetch_add(misses_.size(), std::memory_order_relaxed);
     resident_row_accesses_.fetch_add(resident_hits, std::memory_order_relaxed);
     cached_row_accesses_.fetch_add(cache_hits, std::memory_order_relaxed);
     if (replay == RowReplay::Immediate) {

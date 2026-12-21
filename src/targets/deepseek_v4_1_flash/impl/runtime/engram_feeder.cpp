@@ -3,6 +3,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -130,9 +131,10 @@ EngramFeeder::EngramFeeder(OpenedTier tier, const EngramHash& hash,
     : hash_(hash), max_tokens_(max_tokens), staging_(staging_bytes(max_tokens)) {
     auto& header      = tier.header;
     content_identity_ = std::move(header.content_identity);
-    store_            = std::make_unique<PagedRowStore>(
-        std::move(tier.file),
-        PagedRowStore::Options{.layout = header.layout, .io_threads = kIoThreads});
+    store_ = std::make_unique<PagedRowStore>(std::move(tier.file),
+                                             PagedRowStore::Options{.layout     = header.layout,
+                                                                    .io_threads = kIoThreads,
+                                                                    .measure_disk_batches = true});
     if (ram_capacity_bytes > 0 && header.hot.entries > 0) {
         resident_rows_ = std::min(store_->resident_slots(ram_capacity_bytes), header.hot.entries);
         if (!store_->load_resident_ranked(header.hot, resident_rows_)) {
@@ -213,9 +215,16 @@ void CUDART_CB EngramFeeder::gather_module(void* payload) noexcept {
                 throw std::logic_error(
                     "Engram feeder: prepared column count differs from the forward");
             }
+            const auto started = std::chrono::steady_clock::now();
             feeder.store_->gather(
                 std::span<const std::int64_t>(feeder.rows_).subspan(Module * count, count), out,
                 RowReplay::Immediate);
+            const auto elapsed = std::chrono::steady_clock::now() - started;
+            if constexpr (Module == 0) {
+                feeder.gather_elapsed_ = elapsed;
+            } else {
+                feeder.gather_elapsed_ += elapsed;
+            }
             return;
         } catch (...) { feeder.failure_ = std::current_exception(); }
     }
@@ -223,6 +232,16 @@ void CUDART_CB EngramFeeder::gather_module(void* payload) noexcept {
     // forward may update device state from zero inputs. The owner rethrows before publication;
     // the failure is Engine-fatal, not a recoverable round error.
     std::ranges::fill(out, std::uint8_t{0});
+}
+
+EngramStats EngramFeeder::metrics() const noexcept {
+    return {.resident_rows     = store_->resident_row_accesses(),
+            .cached_rows       = store_->cached_row_accesses(),
+            .disk_rows         = store_->disk_row_accesses(),
+            .disk_read_bytes   = store_->pages_read() * kRowStorePageBytes,
+            .disk_read_batch   = store_->disk_read_batches(),
+            .round_gather      = decode_gathers_.snapshot(),
+            .round_helper_join = std::nullopt};
 }
 
 void EngramFeeder::check_failure() const {

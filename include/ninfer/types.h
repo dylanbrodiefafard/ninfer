@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ninfer/stall_histogram_snapshot.h"
+
 #include <array>
 #include <charconv>
 #include <cstddef>
@@ -1176,6 +1178,16 @@ kv_disk_drop_reason_name(KvDiskDropReason reason) noexcept {
     return "unknown";
 }
 
+struct EngramStats {
+    std::uint64_t resident_rows   = 0;
+    std::uint64_t cached_rows     = 0;
+    std::uint64_t disk_rows       = 0;
+    std::uint64_t disk_read_bytes = 0;
+    StallHistogramSnapshot disk_read_batch;
+    StallHistogramSnapshot round_gather;
+    std::optional<StallHistogramSnapshot> round_helper_join;
+};
+
 struct RuntimeStats {
     // Actual prompt tokens evaluated by prefill; resident prefix hits are excluded.
     std::uint64_t computed_prefill_tokens = 0;
@@ -1249,6 +1261,8 @@ struct RuntimeStats {
     double kv_disk_h2d_seconds = 0;
     // RAM or disk restore failed and the request was requeued for cold prefill.
     std::uint64_t kv_cache_fallbacks = 0;
+    // DeepSeek's observations are sampled directly on the observer thread.
+    std::optional<EngramStats> engram;
 };
 
 enum class ScoreSchedule : std::uint8_t {

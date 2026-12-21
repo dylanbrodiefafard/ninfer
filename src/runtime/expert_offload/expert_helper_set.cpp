@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <exception>
 #include <functional>
@@ -454,9 +455,16 @@ void ExpertHelperSet::run_prefill_round(std::span<const std::uint32_t> requests,
         });
 }
 
-void ExpertHelperSet::finish_round() {
-    helper_round::finish(std::span(helpers_).first(count_),
-                         [&](std::size_t role) noexcept { return join_checked(role); });
+void ExpertHelperSet::finish_round(std::chrono::nanoseconds* hip_join_elapsed) {
+    using Clock        = std::chrono::steady_clock;
+    const auto started = hip_join_elapsed != nullptr ? Clock::now() : Clock::time_point{};
+    helper_round::finish(std::span(helpers_).first(count_), [&](std::size_t role) noexcept {
+        const bool joined = join_checked(role);
+        if (hip_join_elapsed != nullptr && role + 1 == count_) {
+            *hip_join_elapsed = Clock::now() - started;
+        }
+        return joined;
+    });
     if (count_ == kMaxExpertHelpers) { hot().bind_device(); }
 }
 
