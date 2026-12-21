@@ -10,6 +10,8 @@ from pathlib import Path
 
 LEGACY_REVISION = "5bda55aba93f0ae1134a6a2dfb6a8e5cb7c51301"
 LEGACY_SHA = "50f515b7624b66af6febc906827fb9f0c7bc7e9801ccd29096261ad7469df097"
+# Production lines: deepseek-main, and the candidate that extends it until the line advances.
+RELEASE_LINES = ("deepseek-main", "deepseek-main-next")
 FIRST_RELEASE = (LEGACY_REVISION, "839e7ab0fe68cc067ed3d8bfe969026759245396")
 LEGACY_INCIDENT = Path(
     "max-1214-protected-03u4n/2026-12-21T145527.358993574Z-9ed34711781c/manifest.json"
@@ -54,18 +56,21 @@ def verify(checkout, incidents, revision, allow_rollback):
         return git(checkout, "rev-parse", "--verify", f"{value}^{{commit}}")
 
     candidate = commit(revision)
-    main = git(checkout, "rev-parse", "--verify", "refs/heads/deepseek-main^{commit}")
     previous, bootstrap = last_revision(incidents)
     required = tuple(map(commit, FIRST_RELEASE if bootstrap else (previous,)))
-    status = subprocess.run(
-        ["git", "-C", checkout, "merge-base", "--is-ancestor", candidate, main], check=False
-    ).returncode
-    if status not in (0, 1):
-        raise ValueError("cannot inspect deepseek-main ancestry")
-    off_main = status == 1
+    statuses = [
+        subprocess.run(
+            ["git", "-C", checkout, "merge-base", "--is-ancestor", candidate, f"refs/heads/{line}"],
+            check=False,
+        ).returncode
+        for line in RELEASE_LINES
+    ]
+    if any(status not in (0, 1) for status in statuses):
+        raise ValueError("cannot inspect the production line ancestry")
+    off_main = 0 not in statuses
     lost = git(checkout, "log", "--oneline", *required, "--not", candidate)
     if off_main:
-        print(f"Source {candidate} is not on deepseek-main ({main})", file=sys.stderr)
+        print(f"Source {candidate} is not on {' or '.join(RELEASE_LINES)}", file=sys.stderr)
     if lost:
         print(f"Production commits missing from {candidate}:\n{lost}", file=sys.stderr)
     if off_main or lost:

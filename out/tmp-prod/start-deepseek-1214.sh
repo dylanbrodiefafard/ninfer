@@ -3,7 +3,7 @@
 set -euo pipefail
 
 usage() {
-  printf 'Usage: %s --pack <campaign-id> (--dry-run|--execute) [--build deepseek-main|deepseek-1214-max-c2] [--allow-rollback] [--accept-gate-status] [--yes]\n' "$0"
+  printf 'Usage: %s --pack <campaign-id> (--dry-run|--execute) [--build deepseek-main-next|deepseek-main|deepseek-1214-max-c2] [--allow-rollback] [--accept-gate-status] [--yes]\n' "$0"
   printf '       %s --rollback-network (--dry-run|--execute)\n' "$0"
   cat <<'HELP'
 
@@ -12,7 +12,8 @@ active and queued GPU jobs. If the old builder still owns the ninfer alias,
 execute shows the exact disconnect command and asks before removing its entire
 proxy endpoint. --yes skips only that confirmation; dry run never disconnects.
 
-Production defaults to the qualified deepseek-main build. --allow-rollback permits a
+Production defaults to the deepseek-main-next build; each main build needs its own
+completed gate. --allow-rollback permits a
 lineage exception after printing the missing commits; it does not waive build or gate pins.
 A dry run can preview a pending main gate or an occupied proxy without changing either.
 
@@ -98,7 +99,7 @@ case ${1-} in
         --yes) [[ $yes == false ]] || usage_error; yes=true ;;
         --allow-rollback) ((${#allow_rollback[@]} == 0)) || usage_error; allow_rollback=("$1") ;;
         --build)
-          [[ -z $build_choice && ( ${2-} == deepseek-main || ${2-} == deepseek-1214-max-c2 ) ]] || usage_error
+          [[ -z $build_choice && ${2-} =~ ^(deepseek-main-next|deepseek-main|deepseek-1214-max-c2)$ ]] || usage_error
           build_choice=$2; shift ;;
         *) usage_error ;;
       esac
@@ -118,7 +119,7 @@ legacy_proxy_ip=172.20.0.19
 build_reader=ninfer-builder-dylan
 port=8002
 build_volume=ninfer-dylan-varwidth-build
-build_subpath=${build_choice:-deepseek-main}
+build_subpath=${build_choice:-deepseek-main-next}
 pack_gate_build=/build/deepseek-1214-max-c2
 build="/build/$build_subpath"
 server="$build/apps/ninfer-serve"
@@ -468,7 +469,7 @@ if [[ $mode == --dry-run || $build != "$pack_gate_build" ]]; then
   else
     server_sha=${actual%% *}
     [[ $server_sha == "$revision_server_sha" ]] || fail 'main server SHA-256 differs from its build identity'
-    release_gate="$checkout/out/tmp-prod/deepseek-main-gate/complete.json"
+    release_gate="$checkout/out/tmp-prod/$build_subpath-gate/complete.json"
     if [[ ! -f $release_gate && $mode == --dry-run ]]; then
       printf 'Main release gate pending: %s (execute will refuse).\n' "$release_gate"
     else

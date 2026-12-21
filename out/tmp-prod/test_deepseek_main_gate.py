@@ -269,6 +269,8 @@ class GateTest(unittest.TestCase):
                 (base / gate.SERVER, b"old"),
                 (main / gate.SERVER, b"new"),
                 (main / gate.ENGINE_TEST, b"engine"),
+                (main / gate.SAMPLER_TEST, b"sampler"),
+                (root / gate.RECOVERY_CASES, b"[]"),
                 (root / "artifact", b"weights"),
                 (root / "engram", b"rows"),
             ):
@@ -285,13 +287,15 @@ class GateTest(unittest.TestCase):
                 "production_sha256": sha(b"old"),
                 "release_sha256": sha(b"new"),
                 "engine_test_sha256": sha(b"engine"),
+                "sampler_test_sha256": sha(b"sampler"),
+                "recovery_cases_sha256": sha(b"[]"),
                 "artifact_sha256": sha(b"weights"),
                 "engram_sha256": sha(b"rows"),
                 "argv": ["server", str(root / "artifact")],
                 "engram": str(root / "engram"),
             }
             with (
-                mock.patch.multiple(gate, BASE=base, MAIN=main, VERIFIED=verified),
+                mock.patch.multiple(gate, BASE=base, MAIN=main, VERIFIED=verified, PRIVATE=root),
                 contextlib.redirect_stdout(io.StringIO()),
             ):
                 gate.verify_inputs(config)
@@ -304,6 +308,102 @@ class GateTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
                     gate.verify_inputs(config)
                 verified.chmod(0o755)
+
+    def test_campaign_fits_the_window_and_is_separate_from_deepseek_main(self):
+        self.assertLessEqual(gate.cap_seconds(gate.PARTS), 100 * 60)
+        self.assertLessEqual(gate.PARTS["recovery"][1], 10)
+        self.assertEqual(gate.ROOT.name, "deepseek-main-next-gate")
+        self.assertEqual(gate.MAIN.name, "deepseek-main-next")
+
+    def test_recovery_requests_keep_thinking_off_and_fit_one_wave(self):
+        def case(name, kind):
+            return {"name": name, "kind": kind, "messages": [], "tools": []}
+
+        cases = [case("a", "loop"), case("b", "control")]
+        self.assertEqual(
+            gate.recovery_plan(cases),
+            {"chat": "probe", "messages": "probe", "a": "loop", "b": "control"},
+        )
+        with self.assertRaisesRegex(RuntimeError, "fit one"):
+            gate.recovery_plan([case(str(i), "loop") for i in range(14)] + cases[1:])
+        for entry in ("chat", "messages"):
+            self.assertEqual(gate.recovery_request(entry)[1]["thinking"], {"type": "disabled"})
+        self.assertIs(gate.recovery_request(cases[0])[1]["enable_thinking"], False)
+
+    def test_recovery_verdict_covers_forced_calls_and_controls(self):
+        def chunk(delta, scores=b"", finish=None):
+            logs = {"content": [{"bytes": list(scores)}]} if scores else None
+            return {"choices": [{"delta": delta, "logprobs": logs, "finish_reason": finish}]}
+
+        def usage(**recovery):
+            details = {"ninfer": {"recovery": recovery}} if recovery else {}
+            return {
+                "choices": [],
+                "usage": {"completion_tokens": 300, "prompt_tokens_details": details},
+            }
+
+        def call(arguments):
+            function = {"name": gate.PROBE_TOOL, "arguments": arguments}
+            return chunk({"tool_calls": [{"index": 0, "function": function}]})
+
+        text = chunk({"content": "Fine."}, b"Fine.")
+        tool = call('{"pipe": "copper"}')
+        done = chunk({}, finish="tool_calls")
+        forced = usage(forced_tool_call=True, outcome="forced_tool_call", cause="repeated_content")
+
+        def problem(kind, *events):
+            return gate.recovery_problem(kind, gate.chat_reply(events))
+
+        self.assertIsNone(problem("probe", text, tool, done, forced))
+        for events, reason in (
+            ((text, tool, done, usage()), "did not end in a forced"),
+            ((text, call('{"pipe": "lead"}'), done, forced), "one valid call"),
+            ((text, call('{"pipe": '), done, forced), "one valid call"),
+            ((tool, text, done, forced), "followed the tool call"),
+            ((text, chunk({}, b"<"), tool, done, forced), "logprobs"),
+        ):
+            self.assertIn(reason, problem("probe", *events))
+        self.assertIsNone(problem("control", text, tool, done, usage()))
+        self.assertIn("answer loop", problem("control", text, tool, done, forced))
+        exhausted = {
+            "error": {
+                "code": "generation_recovery_exhausted",
+                "ninfer": {"recovery": {"cause": "repeated_content", "outcome": "exhausted"}},
+            }
+        }
+        self.assertIsNone(problem("loop", text, exhausted))
+        self.assertIn("answer loop", problem("control", text, exhausted))
+        self.assertIn("server error", problem("loop", text, {"error": {"code": "internal"}}))
+        self.assertIn("without a finish", problem("loop", text))
+
+        def block(index, content, delta):
+            return [
+                {"type": "content_block_start", "index": index, "content_block": content},
+                {"type": "content_block_delta", "index": index, "delta": delta},
+            ]
+
+        prose = block(0, {"type": "text"}, {"type": "text_delta", "text": "Fine."})
+        use = {"type": "tool_use", "name": gate.PROBE_TOOL}
+        final = {
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use"},
+            "usage": {
+                "output_tokens": 300,
+                "ninfer": {
+                    "recovery": {"forced_tool_call": True, "outcome": "forced_tool_call"},
+                },
+            },
+        }
+        arguments = {"type": "input_json_delta", "partial_json": '{"pipe": "copper"}'}
+        ordered = [*prose, *block(1, use, arguments), final]
+        self.assertIsNone(gate.recovery_problem("probe", gate.messages_reply(ordered)))
+        for event in prose:
+            event["index"] = 1
+        reordered = [*block(0, use, arguments), *prose, final]
+        self.assertIn(
+            "followed the tool call",
+            gate.recovery_problem("probe", gate.messages_reply(reordered)),
+        )
 
     def test_only_ready_production_advances_history(self):
         with tempfile.TemporaryDirectory() as tmp:

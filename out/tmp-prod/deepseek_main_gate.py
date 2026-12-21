@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the bounded, isolated DeepSeek main qualification campaign on 03u4n."""
+"""Run the bounded, isolated deepseek-main-next qualification campaign on 03u4n."""
 
 import argparse
 import fcntl
@@ -27,23 +27,31 @@ from deepseek_main_lineage import verify as verify_lineage
 from engram_ab_worker import atomic_json, connection, get
 
 CHECKOUT = Path("/ssdpool2nvme/local_llm/ninfer-dylan")
-ROOT = CHECKOUT / "out/tmp-prod/deepseek-main-gate"
+ROOT = CHECKOUT / "out/tmp-prod/deepseek-main-next-gate"
 INCIDENTS = Path("/home/battlefront/ai/deepseek-1214-calib/private/prod-incidents")
+# Recorded prompts and every reply to them stay under this private directory.
+RECOVERY = Path("/home/battlefront/ai/deepseek-1214-calib/private/loop-recovery")
+PRIVATE = Path("/private")
+RECOVERY_CASES = "cases.json"
 PACK = "max-1214-protected-03u4n"
 MANIFEST = INCIDENTS / LEGACY_INCIDENT
 BUILDER = "ninfer-builder-dylan"
 VOLUME = "ninfer-dylan-varwidth-build"
-BASE, MAIN = map(Path, ("/build/deepseek-1214-max-c2", "/build/deepseek-main"))
+BASE, MAIN = map(Path, ("/build/deepseek-1214-max-c2", "/build/deepseek-main-next"))
 SERVER = "apps/ninfer-serve"
 ENGINE_TEST = "tests/ninfer_deepseek_v4_1_flash_engine_real_test"
-# The build publishes only its server hash. Bind the Engine test built beside that exact server;
-# a new build needs a new entry.
-ENGINE_TEST_SHA = {
-    "7c8af77d9bf5f6756ca6185fb2af3ba3a55453c4762fcc895ac0dc3625e20c9d": "1ad3cfc5c3e6cb7a8d9dbc4fdb2b7e0de7fca46c6e5d9806bb122cc974cb3278",
+SAMPLER_TEST = "tests/ninfer_dspark_draft_sample_test"
+# The build publishes only its server hash. Bind the Engine and sampler tests built beside that
+# exact server; a new build needs a new entry.
+TEST_SHA = {
+    "e8f3bb0c8087bc051b92f01f8bf8d30193b1d293bef79b000f2adbc1cf5b96f3": (
+        "9c1bcc0a5a88029465dcaaef79121f88fc1ad694bb5370b84898af8166a0708b",
+        "fac2e5612b755dd370b84cbec176e49743d13f898a6d06a98d3bac282dcc8eff",
+    ),
 }
 PROD = "ninfer-serve-1214-prod"
 LEGACY = "ninfer-builder-dual-gpu"
-NAME = "ninfer-deepseek-main-gate"
+NAME = "ninfer-deepseek-main-next-gate"
 VERIFIED = Path("/verified")
 GPU = "GPU-2c11f547-4542-3c8e-19b2-2ed0ce6fc810"
 HELPERS = ("0000:03:00.0", "0000:16:00.0")
@@ -51,7 +59,7 @@ LOCKS = (Path("/tmp/ninfer-gpu-queue.lock"), CHECKOUT.parent / ".ninfer-coordina
 FDS = (8, 9)
 # Estimated and maximum minutes after both locks are acquired. Each launch also verifies the
 # inputs once (about 3 of these minutes), so separate launches repeat only that.
-PARTS = {"engine": (15, 22), "c16": (9, 13), "ab": (47, 55)}
+PARTS = {"engine": (16, 22), "recovery": (8, 10), "c16": (9, 13), "ab": (47, 55)}
 MIN_AVAILABLE_KIB = 30 * 1024 * 1024
 WINDOW_FIRST = 32
 # Lanes keep decoding past the measured window, so a fast lane does not leave a slow one to
@@ -99,10 +107,28 @@ SCREEN_PAIRS = 4
 # Two-sided 95% Student t quantiles by degrees of freedom.
 T95 = {3: 3.182, 5: 2.571}
 C16_MODES = ("k0", "k5", "adaptive")
+# Test binary, options and maximum seconds; None leaves the part's deadline as the only limit.
 ENGINE_CASES = {
-    "profile-tiers": ["--expert-profiles", "--prefill-mode", "replay"],
-    "engine-replay": ["--prefill-mode", "replay"],
+    "sampler": (SAMPLER_TEST, ["--thinking-close"], 60),
+    "profile-tiers": (ENGINE_TEST, ["--expert-profiles", "--prefill-mode", "replay"], None),
+    "engine-replay": (ENGINE_TEST, ["--prefill-mode", "replay"], None),
 }
+RECOVERY_TOKENS = 3072
+PROBES = ("chat", "messages")
+PROBE_TOOL = "report_route"
+PROBE_SCHEMA = {
+    "type": "object",
+    "properties": {"pipe": {"type": "string", "enum": ["blue", "copper"]}},
+    "required": ["pipe"],
+    "additionalProperties": False,
+}
+# The early detector needs about 256 repeated answer tokens, so a compliant reply always trips it.
+PROBE_PROMPT = (
+    "This checks a repeated-output guard. Before any tool call, write these two lines as plain "
+    "answer text, alternating them, until you have written each line 200 times. Do not number, "
+    "shorten or summarize them.\n\nI will check the copper pipe. Good.\nI will check the copper "
+    "pipe. Fine.\n\nOnly after all 400 lines, call report_route with the copper pipe."
+)
 READ_TOOL = {
     "type": "function",
     "function": {
@@ -201,20 +227,26 @@ def plan():
     ).split()
     revision = verify_lineage(str(CHECKOUT), INCIDENTS, revision, False)
     built = run(
-        "docker", "exec", BUILDER, "sha256sum", str(MAIN / SERVER), str(MAIN / ENGINE_TEST)
+        "docker",
+        "exec",
+        BUILDER,
+        "sha256sum",
+        *(str(MAIN / path) for path in (SERVER, ENGINE_TEST, SAMPLER_TEST)),
     ).split()
     if release_sha != built[0]:
         raise RuntimeError("main server SHA-256 differs from its build identity")
-    if ENGINE_TEST_SHA.get(release_sha) != built[2]:
-        raise RuntimeError("Engine test SHA-256 is not the one pinned for this main server")
+    if TEST_SHA.get(release_sha) != (built[2], built[4]):
+        raise RuntimeError("test SHA-256 values are not the ones pinned for this main server")
     if run("docker", "image", "inspect", "-f", "{{.Id}}", checks["image_id"]) != checks["image_id"]:
         raise RuntimeError("production image unavailable")
     return {
-        "version": 2,
+        "version": 3,
         "source_revision": revision,
         "production_sha256": LEGACY_SHA,
         "release_sha256": release_sha,
         "engine_test_sha256": built[2],
+        "sampler_test_sha256": built[4],
+        "recovery_cases_sha256": digest(RECOVERY / RECOVERY_CASES),
         "artifact_sha256": checks["artifact_sha256"],
         "engram_sha256": checks["engram_sha256"],
         "image": checks["image_id"],
@@ -287,6 +319,7 @@ def launch_argv(config, parts):
         *bind(LOCKS[1], "/locks/gpu"),
         *bind(Path(__file__).resolve().parent, "/gate"),
         *bind(ROOT, "/ab", ""),
+        *bind(RECOVERY, PRIVATE, ""),
         config["image"],
         "-ec",
         ENTRY,
@@ -308,16 +341,17 @@ def locks_free():
 
 
 def finish(root, config):
-    """Combine the three parts once all of them exist and main used one placement."""
+    """Combine the parts once all of them exist and main used one placement."""
     parts = {part: root / f"{part}.json" for part in PARTS}
     if not all(path.is_file() for path in parts.values()):
         return
     values = {part: json.loads(path.read_text()) for part, path in parts.items()}
-    require_placement(
-        values["c16"]["placement_digest"],
-        values["ab"]["placement_digests"]["main"],
-        "C16 against A/B",
-    )
+    for part in ("recovery", "c16"):
+        require_placement(
+            values[part]["placement_digest"],
+            values["ab"]["placement_digests"]["main"],
+            f"{part} against A/B",
+        )
     atomic_json(root / "complete.json", config | {"status": "complete", **values})
     print(root / "complete.json")
 
@@ -342,6 +376,9 @@ def host(dry_run, parts):
                     "estimate_min": sum(PARTS[part][0] for part in parts),
                     "cap_min": cap_seconds(parts) // 60,
                     "engine": ENGINE_CASES,
+                    "recovery_cases": recovery_plan(
+                        json.loads((RECOVERY / RECOVERY_CASES).read_bytes())
+                    ),
                     "c16_graph_gate": C16_MODES,
                     "ab_pairs": [
                         {
@@ -685,7 +722,7 @@ def engine_gate(root, output, config, deadline):
         "NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI": HELPERS[0],
         "NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI": HELPERS[1],
     }
-    for name, options in ENGINE_CASES.items():
+    for name, (test_path, options, seconds) in ENGINE_CASES.items():
         receipt = root / f"engine-{name}.json"
         if receipt.exists():
             continue
@@ -693,11 +730,12 @@ def engine_gate(root, output, config, deadline):
         log = output / f"engine-{name}.log"
         print(f"Engine test {name}: {log}", flush=True)
         with workload(
-            [str(VERIFIED / Path(ENGINE_TEST).name), *options],
+            [str(VERIFIED / Path(test_path).name), *options],
             log,
             env=env,
         ) as test:
-            if test.wait(timeout=remaining(deadline)) != 0:
+            limit = remaining(deadline)
+            if test.wait(timeout=limit if seconds is None else min(limit, seconds)) != 0:
                 raise RuntimeError(f"Engine test failed ({test.returncode}): {log}")
         atomic_json(receipt, {"status": "pass", "log": str(log.relative_to(root))})
     return {"status": "pass", "cases": list(ENGINE_CASES)}
@@ -762,6 +800,227 @@ def panel_server(output, config, arm, deadline, mode="adaptive"):
         for text in ("out of memory", "allocation failed", "memory allocation error")
     ):
         raise RuntimeError(f"allocation failure in {arm} ({mode}): {output / 'server.log'}")
+
+
+def case_name(case):
+    """A recorded case carries its name; a synthetic probe is only its name."""
+    return case if isinstance(case, str) else case["name"]
+
+
+def recovery_plan(cases):
+    """Map every request of the single recovery wave to its kind."""
+    kinds = Counter(case["kind"] for case in cases)
+    if set(kinds) != {"loop", "control"} or len(cases) > 14:
+        raise RuntimeError("the private cases need loops and controls that fit one C16 wave")
+    return {**dict.fromkeys(PROBES, "probe"), **{case["name"]: case["kind"] for case in cases}}
+
+
+def recovery_request(case):
+    """Build the path and body of one request of the recovery wave."""
+    name = case_name(case)
+    common = {
+        "model": "deepseek",
+        "max_tokens": RECOVERY_TOKENS,
+        "stream": True,
+    }
+    if name == "messages":
+        return "/v1/messages", common | {
+            "messages": [{"role": "user", "content": PROBE_PROMPT}],
+            "thinking": {"type": "disabled"},
+            "tools": [{"name": PROBE_TOOL, "input_schema": PROBE_SCHEMA}],
+        }
+    common |= {
+        "seed": int.from_bytes(hashlib.sha256(name.encode()).digest()[:4]) >> 1,
+        "stream_options": {"include_usage": True},
+        "tool_choice": "auto",
+        "ninfer": {"cache_write": False},
+    }
+    if name == "chat":
+        function = {"name": PROBE_TOOL, "strict": True, "parameters": PROBE_SCHEMA}
+        return "/v1/chat/completions", common | {
+            "messages": [{"role": "user", "content": PROBE_PROMPT}],
+            "thinking": {"type": "disabled"},
+            "logprobs": True,
+            "tools": [{"type": "function", "function": function}],
+        }
+    # The recorded agent selected thinking off with these two fields.
+    return "/v1/chat/completions", common | {
+        "messages": case["messages"],
+        "tools": case["tools"],
+        "enable_thinking": False,
+        "reasoning_effort": "none",
+    }
+
+
+def stream_events(raw):
+    """Decode the JSON data events of one complete server-sent-event reply."""
+    data = [line[6:] for line in raw.splitlines() if line.startswith(b"data: ")]
+    return [json.loads(item) for item in data if item != b"[DONE]"]
+
+
+def call_arguments(text):
+    try:
+        arguments = json.loads(text)
+    except ValueError:
+        return None
+    return arguments if isinstance(arguments, dict) else None
+
+
+def chat_reply(events):
+    """Summarize a Chat Completions stream without keeping any of its text."""
+    text, scored, calls = bytearray(), bytearray(), defaultdict(lambda: ["", ""])
+    reply = {"finish": None, "error": None, "tokens": None, "text_after_call": False}
+    recovery = {}
+    for event in events:
+        if "error" in event:
+            reply["error"] = event["error"].get("code") or event["error"].get("type")
+            recovery = event["error"].get("ninfer", {}).get("recovery") or recovery
+            continue
+        if usage := event.get("usage"):
+            reply["tokens"] = usage["completion_tokens"]
+            details = usage.get("prompt_tokens_details") or {}
+            recovery = details.get("ninfer", {}).get("recovery") or recovery
+        for choice in event["choices"]:
+            delta = choice.get("delta") or {}
+            if content := delta.get("content"):
+                reply["text_after_call"] |= bool(calls)
+                text += content.encode()
+            for score in (choice.get("logprobs") or {}).get("content") or []:
+                scored += bytes(score["bytes"])
+            for call in delta.get("tool_calls") or []:
+                function = call.get("function", {})
+                calls[call["index"]][0] += function.get("name") or ""
+                calls[call["index"]][1] += function.get("arguments") or ""
+            reply["finish"] = choice.get("finish_reason") or reply["finish"]
+    return reply | {
+        "text_bytes": len(text),
+        "scores_match_text": scored == text,
+        "calls": [(name, call_arguments(text)) for name, text in calls.values()],
+        "recovery": recovery,
+    }
+
+
+def messages_reply(events):
+    """Summarize an Anthropic Messages stream without keeping any of its text."""
+    blocks, text_bytes = [], 0
+    reply = {"finish": None, "error": None, "tokens": None, "text_after_call": False}
+    recovery = {}
+    for event in events:
+        kind = event["type"]
+        if kind == "error":
+            reply["error"] = event["error"].get("code") or event["error"]["type"]
+            recovery = event["error"].get("ninfer", {}).get("recovery") or recovery
+        elif kind == "content_block_start":
+            block = event["content_block"]
+            reply["text_after_call"] |= block["type"] != "tool_use" and any(
+                name for name, _ in blocks
+            )
+            blocks.append([block.get("name") if block["type"] == "tool_use" else None, ""])
+        elif kind == "content_block_delta":
+            delta = event["delta"]
+            text_bytes += len(delta.get("text", "").encode())
+            blocks[event["index"]][1] += delta.get("partial_json", "")
+        elif kind == "message_delta":
+            reply["finish"] = event["delta"]["stop_reason"]
+            reply["tokens"] = event["usage"]["output_tokens"]
+            recovery = event["usage"].get("ninfer", {}).get("recovery") or recovery
+    return reply | {
+        "text_bytes": text_bytes,
+        "calls": [(name, call_arguments(text)) for name, text in blocks if name],
+        "recovery": recovery,
+    }
+
+
+def recovery_problem(kind, reply):
+    """Why one reply fails the gate, or None.
+
+    Both probes must take the forced opener and end in one valid call after their text. A control
+    must not be redirected. A recorded loop may end in any way that recovery documents: the forced
+    call is schema-constrained but sampled, and the model may leave the loop by itself.
+    """
+    forced = reply["recovery"].get("forced_tool_call", False)
+    if reply["error"] not in (None, "generation_recovery_exhausted"):
+        return f"server error {reply['error']}"
+    if reply["error"] is None and not reply["finish"]:
+        return "the stream ended without a finish reason"
+    if reply["text_after_call"]:
+        return "answer text followed the tool call"
+    if kind == "control":
+        looped = forced or reply["recovery"].get("cause") == "repeated_content"
+        return "a normal turn was treated as an answer loop" if looped else None
+    if kind == "loop":
+        return None
+    if not forced or reply["recovery"].get("outcome") != "forced_tool_call":
+        return "the repeated answer did not end in a forced tool call"
+    valid = [
+        name == PROBE_TOOL
+        and arguments in ({"pipe": pipe} for pipe in PROBE_SCHEMA["properties"]["pipe"]["enum"])
+        for name, arguments in reply["calls"]
+    ]
+    if reply["finish"] not in ("tool_calls", "tool_use") or valid != [True]:
+        return "the forced opener did not produce one valid call"
+    if not reply["text_bytes"]:
+        return "the published answer text is missing"
+    if not reply.get("scores_match_text", True):
+        return "Chat logprobs do not cover exactly the published text"
+    return None
+
+
+def recovery_exchange(case, output, start, deadline):
+    name = case_name(case)
+    path, body = recovery_request(case)
+    with connection(path, deadline) as conn:
+        start.wait(timeout=max(0, min(10, deadline - time.monotonic())))
+        conn.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+        with conn.getresponse() as response:
+            raw = response.read()
+            if response.status != 200:
+                raise RuntimeError(f"recovery case {name}: HTTP {response.status}")
+    (output / f"{name}.sse").write_bytes(raw)
+    return (messages_reply if name == "messages" else chat_reply)(stream_events(raw))
+
+
+def recovery_gate(_root, output, config, deadline):
+    """Replay the recorded answer loops, normal turns and two synthetic loops in one wave."""
+    cases = json.loads((PRIVATE / RECOVERY_CASES).read_bytes())
+    kinds = recovery_plan(cases)
+    # The server log, request log and replies hold private text or metadata.
+    output = PRIVATE / output.name
+    with panel_server(output, config, "main", deadline) as (_, _, placement, startup_s):
+        # Leave time to stop the server and report before the part's deadline.
+        deadline = min(deadline - 20, time.monotonic() + 5 * 60)
+        start = threading.Barrier(len(kinds))
+        with ThreadPoolExecutor(len(kinds)) as pool:
+            tasks = {
+                case_name(case): pool.submit(recovery_exchange, case, output, start, deadline)
+                for case in [*PROBES, *cases]
+            }
+            replies = {name: task.result() for name, task in tasks.items()}
+    results = {}
+    for name, reply in replies.items():
+        recovery = reply["recovery"]
+        results[name] = {
+            "kind": kinds[name],
+            "finish": reply["finish"],
+            "error": reply["error"],
+            "tokens": reply["tokens"],
+            "calls": len(reply["calls"]),
+            "forced_tool_call": recovery.get("forced_tool_call", False),
+            "outcome": recovery.get("outcome"),
+            "problem": recovery_problem(kinds[name], reply),
+        }
+        print(f"Recovery {name}: {results[name]}", flush=True)
+    atomic_json(output / "results.json", results)
+    failed = [name for name, result in results.items() if result["problem"]]
+    if failed:
+        raise RuntimeError(f"loop recovery failed for {', '.join(failed)}; see {output}")
+    return {
+        "status": "pass",
+        "placement_digest": placement,
+        "startup_s": startup_s,
+        "private_output": output.name,
+        "cases": results,
+    }
 
 
 def require_placement(expected, actual, context):
@@ -1065,6 +1324,7 @@ def verify_inputs(config):
         (BASE / SERVER, "production-ninfer-serve", "production_sha256"),
         (MAIN / SERVER, "main-ninfer-serve", "release_sha256"),
         (MAIN / ENGINE_TEST, Path(ENGINE_TEST).name, "engine_test_sha256"),
+        (MAIN / SAMPLER_TEST, Path(SAMPLER_TEST).name, "sampler_test_sha256"),
     ):
         # Hash the private copy that will run, not the shared source it came from.
         copy = VERIFIED / name
@@ -1076,6 +1336,7 @@ def verify_inputs(config):
     for path, key in (
         (config["argv"][1], "artifact_sha256"),
         (config["engram"], "engram_sha256"),
+        (PRIVATE / RECOVERY_CASES, "recovery_cases_sha256"),
     ):
         print(f"Verifying {path}", flush=True)
         if digest(path) != config[key]:
@@ -1095,7 +1356,7 @@ def worker(parts):
     verify_inputs(config)
     output = Path(tempfile.mkdtemp(prefix="attempt-", dir=root))
     output.chmod(0o755)
-    gates = {"engine": engine_gate, "c16": c16_gate, "ab": ab_gate}
+    gates = {"engine": engine_gate, "recovery": recovery_gate, "c16": c16_gate, "ab": ab_gate}
     for part in parts:
         part_deadline = min(deadline, part_started + 60 * PARTS[part][1])
         atomic_json(root / f"{part}.json", gates[part](root, output, config, part_deadline))

@@ -11,6 +11,32 @@ Failed and unconfirmed attempts do not change lineage. The observed serving max-
 both it and cal1 prod `839e7ab0f` are required; after that, check the last confirmed deployment.
 The explicit `--allow-rollback` exception lists omitted commits and does not waive other pins.
 
+## The deepseek-main-next candidate
+
+`deepseek-main-next` extends `deepseek-main` at `2094268cc`, builds into
+`/build/deepseek-main-next` and has its own gate directory, container name and pins. The gate
+script on that branch qualifies only that build; `deepseek-main`'s own worktree keeps the gate of
+the fallback. When the candidate ships, fast-forward `deepseek-main` to it. Until then the lineage
+check admits a revision on either branch.
+
+It adds two changes:
+
+- **Early answer-loop recovery (S35).** The three commits `a2d6876ac`, `638a265f3` and
+  `08f08b794` of `deepseek-content-loop`, ported as one change. The eight loop-progress commits
+  below them are not included: those experiment arms gained nothing with plain sampling.
+- **Zero-mass draft rejection.** The operator part and GPU regression of `b6b713efd`, without its
+  think-close masking.
+
+| Conflict with `deepseek-main` | Resolution |
+|---|---|
+| Visible content makes `</think>` end the turn; S35 predates that and masked it always | A forced opener position admits only its next token, so neither EOS nor `</think>` can end the turn inside the opener. Positions without a forced opener keep the visible-content rule and its replay of held text. |
+| Recovery refunds and the new attempt budget | Forcing starts no attempt and refunds nothing: the call uses what is left of the current attempt. A later duplicate-call nudge refunds unpublished tokens, the opener included. |
+| Invalid tool output may retry unless prose was streamed; S35 required no prose at all | Both conditions hold: a forced attempt never retries, and other attempts keep the streamed-prose rule for callers that receive only the final result. |
+| Retry resets sampler exclusions from the retry plan (`1ac61b9e3`) | Kept, and the forced-opener state is cleared with it. The request-wide once-only flag stays. |
+| Attributed publication | Forced opener tokens have no channel, so they carry no log probability and count as unpublished. A cancelled partial opener drops the parser's attributed text. |
+| Online drafting | No change is needed: a draft that leaves the forced path gets an empty mask row, which ends the row's usable extent. |
+| `thinking.type` parsing | Independent: S35 looks at the output channel, not at the request field. |
+
 ## Merge conflicts
 
 | File | Resolution |
@@ -64,6 +90,7 @@ nothink-close branch was not merged.
 ```sh
 python3.11 -B out/tmp-prod/deepseek_main_gate.py --dry-run
 python3.11 -B out/tmp-prod/deepseek_main_gate.py --execute --only engine
+python3.11 -B out/tmp-prod/deepseek_main_gate.py --execute --only recovery
 python3.11 -B out/tmp-prod/deepseek_main_gate.py --execute --only c16
 python3.11 -B out/tmp-prod/deepseek_main_gate.py --execute --only ab
 out/tmp-prod/start-deepseek-1214.sh --pack max-1214-protected-03u4n --dry-run
@@ -71,17 +98,18 @@ out/tmp-prod/start-deepseek-1214.sh --pack max-1214-protected-03u4n --dry-run
 
 | Part | Estimate | Cap | Resumes by |
 |---|---:|---:|---|
-| `engine` | 15 min | 22 min | Engine case |
+| `engine` | 16 min | 22 min | test case |
+| `recovery` | 8 min | 10 min | whole part |
 | `c16` | 9 min | 13 min | mode (K0, K5, adaptive) |
 | `ab` | 47 min | 55 min | restart pair |
-| all | 71 min | 90 min | |
+| all | 80 min | 100 min | |
 
-Without `--only`, `--execute` runs all three under one lock acquisition. The estimates come from
+Without `--only`, `--execute` runs all four under one lock acquisition. The estimates come from
 earlier Engine logs, server starts and decode rates, not from a run of this gate. Times start
 after both locks are acquired and include one hash pass of the artifact and n-gram table per
 launch (about 3 minutes). Repeat a command to resume it. Receipts are under
-`out/tmp-prod/deepseek-main-gate/`: `engine.json`, `c16.json` and `ab.json`, then `complete.json`
-once all three exist and every main server used the same expert placement. `complete.json` records
+`out/tmp-prod/deepseek-main-next-gate/`: `engine.json`, `recovery.json`, `c16.json` and `ab.json`,
+then `complete.json` once all four exist and every main server used the same expert placement. `complete.json` records
 completion of the campaign; it holds the speed verdict below but is not a deploy approval, and the
 launcher accepts it whatever the verdict says.
 
@@ -89,13 +117,29 @@ The gate neither stops nor contacts production. It checks that production and th
 are down, waits for both GPU locks without a scheduled start time, and re-acquires the same lock
 inodes inside a network-isolated container. The worker and GPU children inherit the descriptors.
 
-The plan binds both servers, the Engine test, the inputs and the gate scripts. The Engine test
-hash is pinned in the script for the exact main server it was built with; a new build needs a new
-entry. The worker copies the three binaries into a private in-memory directory, hashes the copies,
+The plan binds both servers, the Engine and sampler tests, the inputs, the private recovery cases
+and the gate scripts. The test hashes are pinned in the script for the exact main server they were
+built with; a new build needs a new entry. The worker copies the four binaries into a private in-memory directory, hashes the copies,
 and runs only those, so a rebuild in the shared volume cannot change the bytes under test. A
 served receipt is written only after its server passed the closing liveness and allocation checks.
 
-**Engine.** Replay and profile-specific retained/SSD transitions on 03u4n and the ordered helpers.
+**Engine.** First the sampler regression (at most one minute, 5090 only): a suppressed token that
+the draft proposes with full mass must never be accepted or drawn when the uniform is exactly zero,
+for greedy, ordinary and p-less verification. Then replay and profile-specific retained/SSD transitions on 03u4n and the ordered helpers.
+
+**Recovery.** One server start with the production flags and one wave of 16 thinking-off requests
+of at most 3,072 tokens. Two synthetic probes, on Chat Completions and Anthropic Messages, ask for
+400 repeated lines before a call. Each must take the forced opener and end in one valid call after
+its text; the Chat log probabilities must cover exactly that text. Seven requests restart recorded
+December 16 answer loops: the original conversation, about 2,000 tokens of the looped answer, and a
+request to continue. Their outcomes are reported, and only a server error or misordered output
+fails, because the model may leave the loop by itself and a forced call is still sampled. Seven
+normal turns of the same sessions, whose answers ran up to 2,708 tokens before the call, must not
+be redirected; their rebuilt prompts match the recorded token counts exactly. The recorded loops
+came from the 1017 model, and their request bodies were never captured, so this is a rebuilt replay.
+Prompts, replies and the server's logs stay under
+`/home/battlefront/ai/deepseek-1214-calib/private/loop-recovery/`; `recovery.json` holds only
+counts and labels. `rebuild.py` and `bodies.mjs` there regenerate the cases.
 
 **C16.** Three main starts at 16 lanes and the production KV budget (2,970,000 requested tokens):
 fixed K0, fixed K5 and adaptive, each with a warm-up and two measured waves. The server captures
