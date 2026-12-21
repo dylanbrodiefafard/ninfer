@@ -1,4 +1,4 @@
-"""Measurement-only 4a: reuse the full-law logits across packed candidates."""
+"""Measurement-only 4a: resume exact-input full-law logits and candidate reports."""
 
 import argparse
 import fcntl
@@ -6,11 +6,13 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess as sp
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from max_inputs import file_stamp, open_packed_snapshot
+from max_inputs import PACK_DIGEST, artifact_identity, file_stamp, open_packed_snapshot, stamp
 from max_kl import opus_rows
 from max_kl_readout import VIEWS
 from max_leak import sync_directory, write_seal
@@ -18,13 +20,16 @@ from stage1 import (
     GIB,
     HERE,
     KL_GROUP_FLOOR,
+    MEASURE,
     MPY,
     PRIVATE,
     ROOT,
     SOURCE,
     V4,
+    WT,
     Supervisor,
     check_idle,
+    check_ram,
     load,
     require,
 )
@@ -34,6 +39,50 @@ CAMPAIGNS = ("max-1214-protected-03u4n", "max-1214-protected-03n")
 PROFILE = "decomp"
 STORE = PRIVATE / "max-4a-measure"
 SPOOL_BYTES = 32 * GIB
+LOGITS_DTYPE = np.dtype("<f4")
+CACHE_FORMAT = 2
+# Linux fcntl ABI; the measurement interpreter does not expose the seal constants.
+F_ADD_SEALS = 1033
+F_SEAL_SEAL, F_SEAL_SHRINK, F_SEAL_GROW, F_SEAL_WRITE = 1, 2, 4, 8
+
+
+@dataclass(frozen=True)
+class Panel:
+    inputs: dict | None
+    sweep: object
+    rows: np.ndarray
+    families: np.ndarray
+
+    @property
+    def key(self):
+        return None if self.inputs is None else digest_json(self.inputs)
+
+
+class Tokens:
+    """Snapshot the exact audited bytes consumed by every embedding and Engram read."""
+
+    def __init__(self, stack):
+        self.stack = stack
+        self.digests = {}
+
+    def __call__(self, session, expected):
+        raw = session.path.read_bytes()
+        require(
+            len(raw) >= session.length * 4 and hashlib.sha256(raw).hexdigest() == expected,
+            "stale numeric holdout tokens",
+        )
+        fd = os.memfd_create("4a-tokens", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        stream = self.stack.enter_context(os.fdopen(fd, "wb"))
+        stream.write(memoryview(raw)[: session.length * 4])
+        stream.flush()
+        fcntl.fcntl(
+            fd,
+            F_ADD_SEALS,
+            F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL,
+        )
+        path = Path(f"/proc/self/fd/{fd}")
+        self.digests[path] = expected
+        return path
 
 
 def replay_args(ref):
@@ -53,57 +102,125 @@ def digest_json(value):
 
 def source_snapshot():
     index = SOURCE / "model.safetensors.index.json"
+    identity = file_stamp(index)
     shards = set(load(index)["weight_map"].values())
-    return {
+    require(shards and all(Path(name).name == name for name in shards), "invalid source index")
+    snapshot = {
         name: file_stamp(SOURCE / name)
         for name in sorted(shards | {index.name, "tokenizer.json", "config.json"})
     }
+    require(snapshot[index.name] == identity, "source index changed during admission")
+    return snapshot
 
 
-def input_panels(campaign):
-    from max_profile import file_sha256, require_published_pack
+def source_digests(snapshot, *, progress=None):
+    """Reuse SHA-256s only for the exact previously hashed source file instances."""
+    from tools.reference.deepseek_v4_1_flash.manifest_audit_1214 import sha256
+
+    record = STORE / "source-digests.json"
+    previous = load(record) if record.is_file() else {}
+    digests = {}
+    for name, identity in snapshot.items():
+        cached = previous.get(name, {})
+        if cached.get("snapshot") != identity or not sha256(cached.get("sha256")):
+            if progress is None:
+                return None
+            cached = artifact_identity(SOURCE / name)
+            require(cached["snapshot"] == identity, "source changed while hashing")
+            progress()
+        digests[name] = cached
+    require(source_snapshot() == snapshot, "source changed during digest verification")
+    if digests != previous:
+        write_seal(record, digests)
+    return {name: entry["sha256"] for name, entry in digests.items()}
+
+
+def harness_identity():
+    def revision(root, paths):
+        def git(*args):
+            return sp.check_output(["git", "-C", root, *args])
+
+        return dict(
+            commit=git("rev-parse", "HEAD").decode().strip(),
+            changes_sha256=hashlib.sha256(
+                git("diff", "--binary", "HEAD", "--", *paths)
+            ).hexdigest(),
+        )
+
+    return dict(
+        measurement=revision(WT, ("out/tmp-vw", "tools")),
+        reference=revision(MEASURE, ("tools",)),
+    )
+
+
+def input_panels(campaign, tokens, harness, *, progress=None):
+    from max_profile import require_published_pack
+    from tools.reference.deepseek_v4_1_flash.manifest_audit_1214 import sha256
 
     from tools.convert.deepseek_v4_1_flash.profiles import PROFILES, read_keep
     from tools.reference.deepseek_v4_1_flash import measure_1214 as ref
 
     pack = ROOT / "models/deepseek-1214-packs" / campaign
     raw, seal = require_published_pack(pack / "step2/verdict")
-    freeze, confirmation = pack / "step1/freeze.json", pack / "step0/screen.json"
-    require(file_sha256(freeze) == seal["freeze_sha256"], "packed selection changed")
-    require(file_sha256(confirmation) == load(freeze)["screen_sha256"], "confirmation changed")
+    freeze_raw = (pack / "step1/freeze.json").read_bytes()
+    require(
+        hashlib.sha256(freeze_raw).hexdigest() == seal["freeze_sha256"], "packed selection changed"
+    )
+    freeze = json.loads(freeze_raw)
+    confirmation = (pack / "step0/screen.json").read_bytes()
+    require(
+        hashlib.sha256(confirmation).hexdigest() == freeze["screen_sha256"], "confirmation changed"
+    )
+    reserved = json.loads(confirmation)["reserved_families"]
     profile = next(p for p in PROFILES if p.name == PROFILE)
     selected = read_keep(pack / "step1/keep.json", profile)
-    require(selected == load(freeze)["ordered_keep"], "keep differs from packed selection")
+    require(selected == freeze["ordered_keep"], "keep differs from packed selection")
     artifact = pack / "step2/superset.ninfer"
     binding = dict(pack_seal=hashlib.sha256(raw).hexdigest(), profile=PROFILE)
+    pack_digest = load(artifact.with_name(PACK_DIGEST))
+    require(
+        pack_digest["verdict_sha256"] == binding["pack_seal"]
+        and pack_digest["artifact"] == seal["artifact"]
+        and sha256(pack_digest["sha256"]),
+        "pack SHA-256 is not bound to the admitted instance",
+    )
+    snapshot = source_snapshot()
+    source = source_digests(snapshot, progress=progress)
+    require(Path(ref.__file__).is_relative_to(MEASURE), "replay must use the measurement checkout")
     reference = dict(
-        source=source_snapshot(),
-        # The host forward is imported from the sibling measurement checkout, not this branch.
-        code={p.name: file_sha256(p) for p in Path(ref.__file__).parent.glob("*.py")},
+        **binding,
+        pack_sha256=pack_digest["sha256"],
+        source_sha256=source,
+        harness=harness,
         torch=ref.torch.__version__,
+        cuda=ref.torch.version.cuda,
         geometry=vars(replay_args(ref)),
+        dtype=LOGITS_DTYPE.str,
+        format=CACHE_FORMAT,
     )
     panels = {}
     for view in VIEWS:
+        receipt = V4 / f"audit/{view}.receipt.json"
+        receipt_stamp = file_stamp(receipt)
+        receipt_sha = hashlib.sha256(receipt.read_bytes()).hexdigest()
         sessions, rows, families, _ = replay_panel(
-            view, load(confirmation)["reserved_families"][view], opus_rows(view)
+            view, reserved[view], opus_rows(view), snapshot_tokens=tokens
         )
+        require(file_stamp(receipt) == receipt_stamp, "panel receipt changed during admission")
         args = replay_args(ref)
         capacity = ref.tile_capacity(args, 3)
         plan = list(ref.sweeps(sessions, 3, SPOOL_BYTES, capacity))
         require(len(plan) == 1 and not plan[0].disk, f"{view}: expected one 4a RAM sweep")
-        key = digest_json(
-            dict(
-                **reference,
-                format="fp32-head-logits-1",
-                view=view,
-                receipt=file_sha256(V4 / f"audit/{view}.receipt.json"),
-                rows=rows.tolist(),
-                families=families.tolist(),
-            )
+        inputs = dict(
+            **reference,
+            view=view,
+            receipt_sha256=receipt_sha,
+            sessions=[[tokens.digests[s.path], s.offset, s.length, s.base] for s in sessions],
+            rows=rows.tolist(),
+            families=families.tolist(),
         )
-        panels[view] = (key, plan[0], rows, families)
-    return artifact, seal["artifact"], profile, selected, binding, reference["source"], panels
+        panels[view] = Panel(inputs if source is not None else None, plan[0], rows, families)
+    return artifact, seal["artifact"], profile, selected, binding, snapshot, panels
 
 
 def cache_path(view, key):
@@ -115,37 +232,63 @@ def report_path(campaign, view):
 
 
 def pending(campaign, binding, panels):
-    for view, (key, *_) in panels.items():
+    for view, panel in panels.items():
         path = report_path(campaign, view)
-        expected = dict(**binding, full_cache_key=key, format=1)
-        if not path.is_file() or load(path)["measurement"] != expected:
+        if (
+            panel.key is None
+            or not path.is_file()
+            or load(path)["measurement"]
+            != dict(**binding, full_cache_key=panel.key, format=CACHE_FORMAT)
+        ):
             yield view
 
 
 @contextmanager
-def write_logits(path, shape):
+def write_logits(path, shape, inputs):
     """Publish a complete represented FP32 logit array; interrupted panels are never reusable."""
     staged = path.with_suffix(".partial.npy")
     staged.unlink(missing_ok=True)
-    require(shutil.disk_usage(path.parent).free > np.prod(shape) * 4 + GIB, "no room for logits")
+    require(
+        shutil.disk_usage(path.parent).free > np.prod(shape) * LOGITS_DTYPE.itemsize + GIB,
+        "no room for logits",
+    )
     try:
         # Keep a single owner of the mapping. Tiles write into it in score order.
-        logits = np.lib.format.open_memmap(staged, mode="w+", dtype="<f4", shape=shape)
+        logits = np.lib.format.open_memmap(staged, mode="w+", dtype=LOGITS_DTYPE, shape=shape)
         yield logits
         logits.flush()
         with staged.open("r+b") as stream:
             os.fsync(stream.fileno())
         staged.replace(path)
         sync_directory(path.parent)
+        # Publish the binding last; an interrupted replacement cannot match the old file identity.
+        write_seal(path.with_suffix(".json"), dict(inputs=inputs, artifact=file_stamp(path)))
     finally:
         staged.unlink(missing_ok=True)
 
 
-def read_logits(path, shape):
-    # Mode 'c' gives torch a writable buffer without changing the reference file.
-    logits = np.load(path, mmap_mode="c", allow_pickle=False)
-    require(logits.shape == shape and logits.dtype == np.dtype("<f4"), "invalid full logit cache")
-    return logits
+def cache_matches(path, inputs, identity):
+    try:
+        return load(path.with_suffix(".json")) == dict(inputs=inputs, artifact=identity)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return False
+
+
+def read_logits(path, shape, inputs):
+    try:
+        stream = path.open("rb")
+    except FileNotFoundError:
+        return None
+    with stream:
+        fd = stream.fileno()
+        identity = stamp(os.fstat(fd))
+        if not cache_matches(path, inputs, identity):
+            return None
+        # Map the verified instance. Mode 'c' gives torch a writable buffer without modifying it.
+        logits = np.load(f"/proc/self/fd/{fd}", mmap_mode="c", allow_pickle=False)
+        if logits.shape != shape or logits.dtype != LOGITS_DTYPE:
+            return None
+        return logits, identity
 
 
 def score_head(ref, full_logits, scores, progress):
@@ -255,8 +398,9 @@ def summarize(scores, groups):
     )
 
 
-def worker(campaign):
+def worker(campaign, expected_harness):
     from stage1_kl_weights import PackedWeights
+    from tools.reference.deepseek_v4_1_flash.measure_watchdog import note_progress
     from tools.reference.deepseek_v4_1_flash.measure_weights import ReadFiles, Source
 
     from tools.convert.deepseek_v4_1_flash.profiles import validate_profile_directory
@@ -272,65 +416,102 @@ def worker(campaign):
             # for its router and record indices without needing the source expert bank.
             return None
 
-    path, stamp, profile, selected, binding, snapshot, panels = input_panels(campaign)
-    device = ref.gated_device()
-    with ReadFiles() as files, open_packed_snapshot(path, stamp) as artifact:
+    harness = harness_identity()
+    require(digest_json(harness) == expected_harness, "measurement harness changed before replay")
+    with ReadFiles() as files:
+        path, packed_stamp, profile, selected, binding, snapshot, panels = input_panels(
+            campaign, Tokens(files), harness, progress=note_progress
+        )
+        require(harness_identity() == harness, "measurement harness changed during planning")
+        todo = list(pending(campaign, binding, panels))
+        if not todo:
+            return
+        device = ref.gated_device()
+        artifact = files.enter_context(open_packed_snapshot(path, packed_stamp))
+        for name, identity in snapshot.items():
+            fd = files.fileno(SOURCE / name)
+            require(stamp(os.fstat(fd)) == identity, "source changed before replay opened it")
         source, packed_source = Source(SOURCE, files), PackedSource(SOURCE, files)
         ref.check_source(source, range(ref.ref.N_LAYERS))
         token_map, _ = build_compressed_token_map(SOURCE / "tokenizer.json")
         constants = derive_constants(np.asarray(token_map, dtype=np.int64))
         validate_profile_directory(artifact)
         packed = PackedWeights(artifact, packed_source, selected, profile)
-        for view in pending(campaign, binding, panels):
-            key, sweep, rows, families = panels[view]
+        for view in todo:
+            panel = panels[view]
+            key = panel.key
             cache = cache_path(view, key)
-            shape = (len(rows), ref.ref.VOCAB)
-            scores = np.full((len(rows), 2), np.nan, dtype=np.float32)
-            capture = not cache.exists()
+            shape = (len(panel.rows), ref.ref.VOCAB)
+            scores = np.full((len(panel.rows), 2), np.nan, dtype=np.float32)
+            warm = read_logits(cache, shape, panel.inputs)
+            capture = warm is None
             print(
                 f"{view}: packed pass with {'live' if capture else 'cached'} full logits",
                 flush=True,
             )
-            with ExitStack() as panel:
-                logits = (
-                    panel.enter_context(write_logits(cache, shape))
-                    if capture
-                    else read_logits(cache, shape)
-                )
+            with ExitStack() as publish:
+                if capture:
+                    logits = publish.enter_context(write_logits(cache, shape, panel.inputs))
+                else:
+                    logits, cached_stamp = warm
                 run_pass(
                     ref,
                     source if capture else packed_source,
                     packed,
                     selected,
                     constants,
-                    sweep,
-                    rows,
+                    panel.sweep,
+                    panel.rows,
                     device,
                     logits,
                     scores,
                     capture=capture,
                 )
-                require(file_stamp(path) == stamp, "packed artifact changed during replay")
+                require(file_stamp(path) == packed_stamp, "packed artifact changed during replay")
                 require(source_snapshot() == snapshot, "full reference changed during replay")
-            del logits
-            report = summarize(scores, families)
-            report["measurement"] = dict(**binding, full_cache_key=key, format=1)
+                require(harness_identity() == harness, "measurement harness changed during replay")
+                if not capture:
+                    require(
+                        file_stamp(cache) == cached_stamp, "full logit cache changed during replay"
+                    )
+            del logits, warm
+            report = summarize(scores, panel.families)
+            report["measurement"] = dict(**binding, full_cache_key=key, format=CACHE_FORMAT)
             write_seal(report_path(campaign, view), report)
+
+
+def admit(guard, stack):
+    """Acquire GPU custody and enforce the live RAM and idle requirements before replay."""
+    fds = guard.locks(stack)
+    check_ram(61 * GIB, KL_GROUP_FLOOR)
+    check_idle(61 * GIB, KL_GROUP_FLOOR, check=guard.check)
+    return fds
 
 
 def launch(campaign, *, dry_run):
     """Plan without devices, or supervise the resumable worker under both GPU locks."""
+    from max_kl_keeper import run
     from max_profile import HYBRID_ENV, env
 
     from tools.reference.deepseek_v4_1_flash import measure_watchdog as watch
 
+    harness = harness_identity()
+
     def plan():
-        *_, binding, _, panels = input_panels(campaign)
+        with ExitStack() as snapshots:
+            *_, binding, _, panels = input_panels(campaign, Tokens(snapshots), harness)
         views = list(pending(campaign, binding, panels))
         for view in views:
-            key, _, rows, _ = panels[view]
-            mode = "cached reference" if cache_path(view, key).exists() else "full reference needed"
-            print(f"{view}: {len(rows):,} scored rows, {mode}", flush=True)
+            panel = panels[view]
+            key = panel.key
+            mode = "full reference needed"
+            if key is None:
+                mode = "source SHA-256 verification needed"
+            elif (cache := cache_path(view, key)).is_file() and cache_matches(
+                cache, panel.inputs, file_stamp(cache)
+            ):
+                mode = "cached reference"
+            print(f"{view}: {len(panel.rows):,} scored rows, {mode}", flush=True)
         print(f"Measurement reports: {STORE / campaign}", flush=True)
         return views
 
@@ -347,8 +528,7 @@ def launch(campaign, *, dry_run):
         work.mkdir(mode=0o700, exist_ok=True)
         beat = work / "heartbeat"
         guard = Supervisor(work, 4, estimate=10_800)
-        fds = [lock.fileno(), *guard.locks(stack)]
-        check_idle(61 * GIB, KL_GROUP_FLOOR, check=guard.check)
+        fds = [lock.fileno(), *admit(guard, stack)]
         worker_env = env(HYBRID_ENV, gpu=True) | {watch.HEARTBEAT_ENV: str(beat)}
         for key in ("TMPDIR", "CUDA_CACHE_PATH", "TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR"):
             directory = STORE / key.lower()
@@ -357,8 +537,9 @@ def launch(campaign, *, dry_run):
         log = stack.enter_context((work / "measurement.log").open("a"))
         try:
             beat.unlink(missing_ok=True)
-            guard.run(
-                [MPY, HERE / "max_kl_measure.py", campaign],
+            run(
+                guard,
+                [MPY, HERE / "max_kl_measure.py", campaign, digest_json(harness)],
                 fds,
                 stdout=log,
                 progress=beat,
@@ -371,4 +552,6 @@ def launch(campaign, *, dry_run):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("campaign", choices=CAMPAIGNS)
-    worker(parser.parse_args().campaign)
+    parser.add_argument("harness_sha256")
+    args = parser.parse_args()
+    worker(args.campaign, args.harness_sha256)

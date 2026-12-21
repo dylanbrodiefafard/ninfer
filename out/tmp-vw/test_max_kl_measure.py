@@ -1,7 +1,16 @@
 """CPU checks for sparse-head scoring and resumable measurement files."""
 
+import fcntl
+import hashlib
+import json
+import os
+import select
+import subprocess as sp
+import sys
 import tempfile
+import time
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -35,7 +44,8 @@ class MeasurementTest(unittest.TestCase):
         scores = np.full((len(rows), 2), np.nan, dtype=np.float32)
         with tempfile.TemporaryDirectory() as temp:
             cache = Path(temp) / "full.npy"
-            with measure.write_logits(cache, (len(rows), 3)) as logits:
+            inputs = dict(view="work", rows=rows.tolist(), dtype="<f4")
+            with measure.write_logits(cache, (len(rows), 3), inputs) as logits:
                 head = measure.score_head(ref, logits, scores, lambda: None)
                 head(
                     dict(full=full, promoted=packed),
@@ -49,7 +59,7 @@ class MeasurementTest(unittest.TestCase):
                     None,
                     score_rows=rows,
                 )
-            logits = measure.read_logits(cache, (len(rows), 3))
+            logits, _ = measure.read_logits(cache, (len(rows), 3), inputs)
             np.testing.assert_array_equal(logits, full[selected].numpy())
             warm_scores = np.full_like(scores, np.nan)
             head = measure.score_head(ref, logits, warm_scores, lambda: None)
@@ -83,7 +93,7 @@ class MeasurementTest(unittest.TestCase):
             cache = measure.cache_path("work", "key")
             with (
                 self.assertRaisesRegex(RuntimeError, "interrupted"),
-                measure.write_logits(cache, (2, 3)) as logits,
+                measure.write_logits(cache, (2, 3), {}) as logits,
             ):
                 logits[0] = 0
                 raise RuntimeError("interrupted")
@@ -91,12 +101,148 @@ class MeasurementTest(unittest.TestCase):
             path = measure.report_path(campaign, "work")
             path.parent.mkdir()
             binding = dict(pack_seal="pack", profile="decomp")
-            write_seal(path, dict(measurement=dict(**binding, full_cache_key="key", format=1)))
-            panels = dict(work=("key",), decomp=("other",))
+            work = measure.Panel(dict(view="work"), None, np.array([1]), np.array([0]))
+            decomp = measure.Panel(dict(view="decomp"), None, np.array([1]), np.array([0]))
+            report = dict(**binding, full_cache_key=work.key, format=measure.CACHE_FORMAT)
+            write_seal(path, dict(measurement=report))
+            panels = dict(work=work, decomp=decomp)
             self.assertEqual(list(measure.pending(campaign, binding, panels)), ["decomp"])
             self.assertEqual(
                 list(measure.pending(campaign, dict(pack_seal="new"), panels)), ["work", "decomp"]
             )
+
+    def test_cache_requires_exact_inputs_and_published_instance(self):
+        inputs = dict(
+            pack_sha256="pack",
+            source_sha256={"shard": "source"},
+            view="work",
+            rows=[1, 2],
+            sessions=[["prefix", 0, 3, False]],
+            harness={"commit": "head"},
+            dtype="<f4",
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            cache = Path(temp) / "full.npy"
+            with measure.write_logits(cache, (2, 3), inputs) as logits:
+                logits[:] = 0
+            self.assertIsNotNone(measure.read_logits(cache, (2, 3), inputs))
+            for field, changed in dict(
+                pack_sha256="other",
+                source_sha256={"shard": "changed"},
+                view="decomp",
+                rows=[1, 3],
+                sessions=[["new-prefix", 0, 3, False]],
+                harness={"commit": "other"},
+                dtype="<f2",
+            ).items():
+                with self.subTest(field=field):
+                    different = inputs | {field: changed}
+                    self.assertNotEqual(measure.digest_json(inputs), measure.digest_json(different))
+                    self.assertIsNone(measure.read_logits(cache, (2, 3), different))
+            replacement = cache.with_name("replacement.npy")
+            np.save(replacement, np.ones((2, 3), dtype="<f4"))
+            replacement.replace(cache)
+            self.assertIsNone(measure.read_logits(cache, (2, 3), inputs))
+
+    def test_repeated_token_reads_use_verified_snapshot(self):
+        raw = np.arange(6, dtype="<u4").tobytes()
+        expected = hashlib.sha256(raw).hexdigest()
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+            path = Path(temp) / "tokens.u32"
+            path.write_bytes(raw)
+            tokens = measure.Tokens(stack)
+            session = SimpleNamespace(path=path, length=5)
+            snapshot = tokens(session, expected)
+            path.write_bytes(bytes(len(raw)))
+            with self.assertRaisesRegex(RuntimeError, "stale numeric holdout tokens"):
+                tokens(session, expected)
+            for start in (0, 2, 3):
+                np.testing.assert_array_equal(
+                    np.fromfile(snapshot, dtype="<u4", count=2, offset=start * 4),
+                    np.arange(start, start + 2),
+                )
+
+    def test_source_digest_is_not_reused_for_a_changed_shard(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "model.safetensors.index.json").write_text('{"weight_map":{"x":"shard"}}')
+            (root / "tokenizer.json").write_text("{}")
+            (root / "config.json").write_text("{}")
+            shard = root / "shard"
+            shard.write_bytes(b"a")
+            with patch.multiple(measure, SOURCE=root, STORE=root):
+                before = measure.source_snapshot()
+                first = measure.source_digests(before, progress=lambda: None)
+                self.assertEqual(measure.source_digests(before), first)
+                shard.write_bytes(b"b")
+                after = measure.source_snapshot()
+                self.assertIsNone(measure.source_digests(after))
+                second = measure.source_digests(after, progress=lambda: None)
+                self.assertEqual(second["shard"], hashlib.sha256(b"b").hexdigest())
+                self.assertNotEqual(first, second)
+
+    def test_keeper_releases_both_locks_after_launcher_sigkill(self):
+        script = """
+import fcntl, os, sys
+from contextlib import ExitStack
+from pathlib import Path
+from max_kl_keeper import run
+from stage1 import Supervisor
+
+root = Path(sys.argv[1])
+worker = '''
+import signal, sys, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path(sys.argv[1]).touch()
+time.sleep(60)
+'''
+with ExitStack() as stack:
+    files = [stack.enter_context((root / name).open('a')) for name in ('gpu1', 'gpu2')]
+    for file in files:
+        fcntl.flock(file, fcntl.LOCK_EX)
+    run(Supervisor(root, 4, estimate=20), [sys.executable, '-c', worker, root / 'ready'],
+        [file.fileno() for file in files], env=os.environ, stdout=None, progress=root / 'beat')
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            locks = [root / name for name in ("gpu1", "gpu2")]
+
+            def free(path):
+                with path.open("a") as file:
+                    try:
+                        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        return False
+                    return True
+
+            with (root / "log").open("w") as log:
+                launcher = sp.Popen([sys.executable, "-c", script, root], stdout=log, stderr=log)
+                try:
+                    limit = time.monotonic() + 8
+                    while not (root / "ready").is_file() and time.monotonic() < limit:
+                        self.assertIsNone(launcher.poll(), (root / "log").read_text())
+                        time.sleep(0.05)
+                    self.assertTrue((root / "ready").is_file(), (root / "log").read_text())
+                    identity = json.loads((root / "keeper.json").read_text())
+                    self.assertEqual(identity["launcher"]["pid"], launcher.pid)
+                    worker = identity["worker"]["pid"]
+                    fd = os.pidfd_open(worker)
+                    try:
+                        launcher.kill()
+                        launcher.wait(timeout=2)
+                        self.assertEqual([free(path) for path in locks], [False, False])
+                        limit = time.monotonic() + 7
+                        while not all(map(free, locks)) and time.monotonic() < limit:
+                            time.sleep(0.05)
+                        self.assertEqual([free(path) for path in locks], [True, True])
+                        self.assertEqual(select.select([fd], [], [], 0)[0], [fd])
+                    finally:
+                        os.close(fd)
+                finally:
+                    if launcher.poll() is None:
+                        launcher.kill()
+                        launcher.wait(timeout=2)
 
 
 if __name__ == "__main__":

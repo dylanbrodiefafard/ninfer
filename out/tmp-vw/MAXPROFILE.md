@@ -253,19 +253,26 @@ done
 ```
 
 This path reads the existing sealed packs and uses the same audited score masks, full causal
-prefixes and native reference arithmetic as 4a. On a cold panel the first candidate runs with
-full in the same sweep, sharing the Engram reads; the other candidate runs against those exact
-cached full logits. It skips cal1, BOS, protected precision, temperature and residual diagnostics,
+prefixes and native reference arithmetic as 4a. On a cold panel the selected candidate runs with
+full in the same sweep, sharing the Engram reads. Every embedding and Engram read uses a sealed
+snapshot of the audited token bytes. It skips cal1, BOS, protected precision, temperature and
+residual diagnostics,
 and neither requires nor writes a 3/4a/4b gate verdict. Kernel tiling within a routed group can
 differ from the three-stream gate; the report is not a bitwise reproduction of that run.
 
 Private results are under `~/ai/deepseek-1214-calib/private/max-4a-measure/<id>/` as
 `kl-absolute-{work,decomp}.json`, with family-weighted forward KL and its bootstrap interval,
-token-weighted forward KL, and token top-1 agreement. Atomically completed panels and full-cache
-files are reused on retry. A cold run needs about 13.5 GB for the shared FP32 logit cache. Budget
-roughly **2.5–3 GPU hours total cold** for both candidates, or **1.5–2 hours total** with both
-full panels cached. These are planning estimates from the historical RTX 5090 three-stream replays
-(133–137 min per candidate); the measurement mode has not been timed on GPU.
+token-weighted forward KL, and token top-1 agreement. Retry reuses completed reports and verified
+FP32 logit cache files only for the same pack seal and SHA-256, source file SHA-256s, replay panel
+and row set, harness revisions and working changes, and dtype. The worker hashes source files on
+first use and reuses those digests only for unchanged file instances. Each pack needs about
+13.5 GB for its two full logit arrays; the measurement mode has not been timed on GPU.
+
+Admission requires both GPU locks, 61 GiB host and 40 GiB cgroup RAM headroom, and five continuous
+seconds of observed GPU idle. The lock-owning keeper records the launcher, keeper and worker
+identities before replay starts. Launcher death triggers bounded worker-group teardown; the keeper
+holds custody through teardown, with a hard cleanup cutoff and an error if group exit cannot be
+verified.
 
 **4a diagnostics.** `temperature-grid-{work,decomp}.json` uses the existing paired head's
 full-vocabulary FP32 distributions, with full held at temperature 1. For candidate and cal1

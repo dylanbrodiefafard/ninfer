@@ -39,7 +39,7 @@ def panel_receipt(view):
     return manifest, receipt
 
 
-def load_panel(view):
+def load_panel(view, *, snapshot_tokens=None):
     import numpy as np
     from tools.reference.deepseek_v4_1_flash.corrected_labels_1214 import load_labels
     from tools.reference.deepseek_v4_1_flash.measure_roles import role_file
@@ -58,7 +58,7 @@ def load_panel(view):
         all(bindings.get(path) == value for path, value in checkpoint.items()),
         "stale source checkpoint",
     )
-    families = []
+    families, replay_sessions = [], []
     for s, row in zip(sessions, load(manifest)["sessions"], strict=True):
         role = role_file(manifest.parent / "roles", s.path)
         require(
@@ -68,8 +68,13 @@ def load_panel(view):
             and role.resolve() == role,
             "holdout replay must use private token and role sidecars",
         )
-        for path in (s.path, role):
-            require(audit.digest(path) == bindings[str(path)], "stale numeric holdout input")
+        require(audit.digest(role) == bindings[str(role)], "stale numeric holdout roles")
+        token_sha = bindings[str(s.path)]
+        if snapshot_tokens is None:
+            require(audit.digest(s.path) == token_sha, "stale numeric holdout tokens")
+            replay_sessions.append(s)
+        else:
+            replay_sessions.append(replace(s, path=snapshot_tokens(s, token_sha)))
         p = row["provenance"]
         keys = (
             *map(tuple, p["keys"]),
@@ -85,14 +90,14 @@ def load_panel(view):
         for row in family:
             groups[row.offset : row.offset + row.length] = i
     require(np.all(groups >= 0), "incomplete pairing by family")
-    return sessions, indices, groups[indices]
+    return replay_sessions, indices, groups[indices]
 
 
-def replay_panel(view, excluded_families=(), excluded_rows=None):
+def replay_panel(view, excluded_families=(), excluded_rows=None, *, snapshot_tokens=None):
     """Keep only sessions with scores, preserving their whole causal prefixes."""
     import numpy as np
 
-    sessions, indices, groups = load_panel(view)
+    sessions, indices, groups = load_panel(view, snapshot_tokens=snapshot_tokens)
     rows_excluded = 0
     if excluded_rows is not None:
         include = ~np.isin(indices, excluded_rows)

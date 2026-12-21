@@ -185,6 +185,8 @@ def idle_probe(deadline, check, *, select_device=False):
             f"import json, stage1; print(json.dumps(stage1.idle_telemetry({select_device})))",
         ],
         cwd=HERE,
+        # The fresh interpreter does not inherit the launcher's tools.reference path override.
+        env=os.environ | {"PYTHONPATH": f"{MEASURE}:{WT}"},
         start_new_session=True,
         stdin=sp.DEVNULL,
         stdout=sp.PIPE,
