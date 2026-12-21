@@ -224,14 +224,17 @@ This gate is distinct from the disjoint diverse panel's per-channel 20% massive-
 IQ2_XS damage checks. On that disjoint panel retain the 0.25-nat packed-vs-native-same-keep mean NLL
 limit per observed turn-control family; this comparison alone does not prove improvement over cal1.
 
-**4a KL readouts.** `kl-{work,decomp}.json` reports `cal1` and `candidate` KL against the full
-model in nats/token (`mean_kl_nats`). Each set mean gives equal weight to its scored families,
-just like `gain_nats`; the arm and gain `paired_family_ci95_nats` use the same whole-family
-bootstrap draws. `family_mean_kl_nats` lists each arm's mean by audited family ID after all score
-exclusions. `mean_top1_agreement` is the fraction of scored tokens whose argmax matches the
-full model. The verdict's `kl` section carries the per-set aggregates, including results from
-completed panels on failure; `readouts` binds the detailed files. The absolute measurements
-are diagnostic and do not change the release rule.
+**4a KL readouts.** `kl-{work,decomp}.json` retains the paired gate measurements, with positive
+`gain_nats` (`cal1 − candidate`) favoring the candidate. A PASS verdict's `readouts` binds these
+files. Separate `kl-absolute-{work,decomp}.json` diagnostics report `D_KL(full || arm)` in
+nats/token (`mean_kl_nats`) for `cal1` and `candidate`. Each set mean gives equal weight to its
+scored families, just like the gain; the arm and gain confidence intervals use the same
+whole-family bootstrap draws. `family_mean_kl_nats` lists each arm's mean by audited family ID
+after all score exclusions. `mean_top1_agreement` is the fraction of scored tokens whose argmax
+matches the full model. Paired and absolute panels are published atomically. Run
+`python3.11 out/tmp-vw/max_kl_readout.py <4a-attempt-dir>` from the repository root to inspect both
+absolute panels, including completed panels on failure. Missing or incomplete diagnostics report
+`unavailable`; neither verdict publication nor retry admission reads them.
 
 **4a diagnostics.** `temperature-grid-{work,decomp}.json` uses the existing paired head's
 full-vocabulary FP32 distributions, with full held at temperature 1. For candidate and cal1

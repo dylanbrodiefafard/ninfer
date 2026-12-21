@@ -52,6 +52,7 @@ def opus_exclusions():
 
 
 if __name__ == "__main__":
+    from max_kl_readout import write_absolute_kl
     from max_quality_readouts import observe
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -72,6 +73,7 @@ if __name__ == "__main__":
         exclude=load(args.confirmation)["reserved_families"],
         exclude_rows=opus_exclusions(),
         diagnostics=observe,
+        absolute_readout=write_absolute_kl,
         packed_artifact=open_packed_snapshot(
             args.work.parent / "step2/superset.ninfer", args.snapshot
         ),

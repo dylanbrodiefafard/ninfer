@@ -20,8 +20,9 @@ import stage1
 from max_confirmation import check_bos, confirms_massive_activation
 from max_gpu import admission, sentinel_comparison
 from max_inputs import file_stamp, open_packed_snapshot
+from max_kl_readout import read_absolute_kl, write_absolute_kl
 from max_profile import predecessor, predecessor_verdict
-from stage1_kl import kl_passes, summarize_kl
+from stage1_kl import kl_passes
 
 from tools.artifact.container import (
     Artifact,
@@ -718,6 +719,44 @@ def test_admission_requires_completed_verdict_publication(
         admit()
 
 
+def test_interrupted_kl_publishes_failure_and_admits_retry(tmp_path, monkeypatch):
+    keep = tmp_path / "keep.json"
+    keep.touch()
+    campaign = tmp_path / "runs/max-test"
+    first = campaign / "step4"
+    cli = ["max_profile.py", "4", "--keep", str(keep), "test", "--execute-reviewed"]
+    monkeypatch.setattr(sys, "argv", cli)
+    monkeypatch.setattr(max_profile, "HERE", tmp_path)
+    monkeypatch.setattr(max_profile, "require_leak_completion", lambda *_: None)
+    monkeypatch.setattr(max_profile, "preflight", lambda *_: None)
+    monkeypatch.setattr(
+        max_profile,
+        "os",
+        SimpleNamespace(
+            **(vars(os) | dict(umask=lambda _: None, dup2=lambda *_: None, environ={}))
+        ),
+    )
+
+    def interrupted(_args, work):
+        assert work == first
+        (work / "kl-work.json").write_text('{"passed": true, "family_mean_kl_nats": {}}\n')
+        (work / "kl-decomp.json").write_text('{"passed":')
+        raise RuntimeError("KL worker stopped during publication")
+
+    monkeypatch.setattr(max_profile, "execute", interrupted)
+    with pytest.raises(RuntimeError, match="KL worker stopped during publication"):
+        max_profile.main()
+    assert (first / "verdict").read_bytes() == b'{"status": "FAIL", "release_rule": "strict"}\n'
+
+    def check_retry(args, work):
+        assert args.attempt == 2
+        assert work == campaign / "step4-attempt-2"
+
+    monkeypatch.setattr(max_profile, "preflight", check_retry)
+    cli[-1:] = ["--attempt", "2", "--dry-run"]
+    assert max_profile.main() == 0
+
+
 def test_live_required_quality_refuses_order_override(tmp_path, monkeypatch):
     keep = tmp_path / "keep.json"
     keep.touch()
@@ -931,7 +970,6 @@ def test_required_quality_seals_only_the_tested_inputs(
     if precision_blocked:
         error = "protected precision gate failed"
     gain_intervals = dict.fromkeys(("work", "decomp"), [-1, 1] if relative else [1, 2])
-    kl_summaries = {}
 
     def run(command, *_args, **_kwargs):
         workers.append(command[1].name)
@@ -948,17 +986,12 @@ def test_required_quality_seals_only_the_tested_inputs(
             snapshot = command[-1]
             for view, ci in gain_intervals.items():
                 passed = kl_passes(ci, non_inferior=non_inferior)
-                kl_summaries[view] = dict(
-                    gain_nats=0.125,
-                    paired_family_ci95_nats=ci,
-                    passed=passed,
-                    cal1=dict(mean_kl_nats=0.5),
-                    candidate=dict(mean_kl_nats=0.375),
-                )
                 max_leak.write_seal(
-                    work / f"kl-{view}.json", dict(kl_summaries[view], family_mean_kl_nats={})
+                    work / f"kl-{view}.json", dict(paired_family_ci95_nats=ci, passed=passed)
                 )
                 assert passed
+            # Neither a truncated absolute panel nor an absent one is a gate input.
+            (work / "kl-absolute-work.json").write_text('{"cal1":')
             if change == "artifact_after":
                 path.write_bytes(b"different")
             if change == "receipt_after":
@@ -988,7 +1021,6 @@ def test_required_quality_seals_only_the_tested_inputs(
             leak=max_profile.require_leak_completion(work, args),
             bos=bos,
             precision=precision,
-            kl=kl_summaries,
             readouts={
                 name: max_profile.file_sha256(work / name)
                 for name in ("bos.json", "precision.json", "kl-work.json", "kl-decomp.json")
@@ -1036,11 +1068,13 @@ def test_kl_uses_the_bound_for_each_release_rule(gain_ci, strict, relative):
     assert kl_passes(gain_ci, non_inferior=True) == relative
 
 
-def test_kl_readout_uses_paired_equal_family_bootstrap():
+def test_kl_readout_uses_paired_equal_family_bootstrap(tmp_path):
     # The first family has twice as many rows as either of the other two families.
     groups = np.array([2, 7, 2, 11])
     pairs = np.array([[0, 1, 2, 0], [4, 0, 2, 1], [2, 1, 2, 1], [7, 0, 5, 1]], dtype=np.float32)
-    report = summarize_kl(pairs, groups, non_inferior=True)
+    ids, families, counts = np.unique(groups, return_inverse=True, return_counts=True)
+    write_absolute_kl(tmp_path, "work", pairs, ids, families, counts)
+    report = read_absolute_kl(tmp_path, "work")
     cal1 = np.array([1, 4, 7])
     candidate = np.array([2, 2, 5])
     draws = np.random.default_rng(1214).integers(3, size=(10_000, 3))
@@ -1051,9 +1085,7 @@ def test_kl_readout_uses_paired_equal_family_bootstrap():
     assert report == {
         "rows": 4,
         "families": 3,
-        "gain_nats": 1,
-        "paired_family_ci95_nats": ci(cal1 - candidate),
-        "passed": True,
+        "status": "available",
         "family_mean_kl_nats": {
             "cal1": {"2": 1, "7": 4, "11": 7},
             "candidate": {"2": 2, "7": 2, "11": 5},
@@ -1069,6 +1101,13 @@ def test_kl_readout_uses_paired_equal_family_bootstrap():
             "mean_top1_agreement": 0.75,
         },
     }
+
+
+@pytest.mark.parametrize("partial", [None, '{"cal1":', '{"cal1": {"mean_kl_nats": 0.5}}'])
+def test_missing_or_partial_absolute_kl_is_unavailable(tmp_path, partial):
+    if partial is not None:
+        (tmp_path / "kl-absolute-decomp.json").write_text(partial)
+    assert read_absolute_kl(tmp_path, "decomp") == {"status": "unavailable"}
 
 
 def test_reference_worker_rejects_a_same_shape_artifact_replacement(tmp_path):
