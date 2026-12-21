@@ -7,10 +7,10 @@ read-write for worker.py instead of the 4b inputs.
 usage: cmd.py ROOT ARM PROFILE --superset PATH [--name NAME] [--cpu-check] [--write]
               [-- WORKER_ARGS...]
 ROOT must be a real directory inside the private store; it is checked before anything is
-written. With --write the command is written atomically (0600) to ROOT/arms/cmd-ARM.json, the
-container gets `--cidfile ROOT/arms/cid-ARM-<time>` (its immutable ID for teardown), the
-directories ROOT/work and ROOT/work/tmpdir are created or narrowed to 0700, and the two paths are
-printed as `CMD CIDFILE`; without it the JSON argv is printed. --cpu-check uses 4b's CPU container form
+written. With --write, save a Docker create command to ROOT/arms/cmd-ARM-<time>.json (0600),
+with a unique cidfile; print its command path, cidfile path and name as a JSON array.
+The launcher starts that ID separately and owns its removal. Without --write, print a
+self-contained Docker run command. --cpu-check uses 4b's CPU container form
 (runc, NVIDIA_VISIBLE_DEVICES=void, empty GPU visibility, no devices) and runs worker.py --check.
 """
 
@@ -72,24 +72,25 @@ def main():
             out += ["--runtime=runc", "-e", "NVIDIA_VISIBLE_DEVICES=void"]
         out.append(docker[i])
         i += 1
+    name = args.name or f"multictx-{args.arm}"
     head = [
         "docker",
-        "run",
-        "--rm",
+        *(["create"] if args.write else ["run", "--rm"]),
         *out[2:-1],
         "-v",
         f"{HERE}:/multictx:ro",
         "-v",
         f"{args.root}:{args.root}:rw",
         "--name",
-        args.name or f"multictx-{args.arm}",
+        name,
         image,
     ]
     if args.write:
-        cidfile = c.private_file(arms, f"cid-{args.arm}-{time.time_ns()}")
+        launch = f"{args.arm}-{time.time_ns()}"
+        cidfile = c.private_file(arms, f"cid-{launch}")
         if cidfile.exists():
             raise c.RowError("cidfile_exists")
-        head.insert(3, f"--cidfile={cidfile}")
+        head.insert(2, f"--cidfile={cidfile}")
     worker = [
         python,
         "/multictx/worker.py",
@@ -103,9 +104,9 @@ def main():
         worker.append("--check")
     command = json.dumps(head + worker + extra)
     if args.write:
-        target = c.private_file(arms, f"cmd-{args.arm}.json")
+        target = c.private_file(arms, f"cmd-{launch}.json")
         c.write_private(target, command)
-        print(target, cidfile)
+        print(json.dumps([str(target), str(cidfile), name]))
     else:
         print(command)
 

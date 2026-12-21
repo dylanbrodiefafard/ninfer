@@ -18,6 +18,8 @@ import common as c
 REASON = ("reasoning_content", "Reason", True)
 MORE = ("reasoning_content", "More", True)
 ORPHAN = ("reasoning_content", "\n\n", False)
+SEPARATOR_LOGPROBS = {"content": None, "refusal": None, "reasoning_content": []}
+ABSENT = object()
 ANSWER = ("content", "Answer.", True)
 REPEAT = ("reasoning_content", "Again.\n", True)
 HELD_OPENER = ("content", "", c.DSML_BLOCK_OPENER[:6])
@@ -31,7 +33,9 @@ def stream(
     cause=None,
     outcome="retried",
     attempts=1,
+    tool_free=False,
     discarded=0,
+    separator_logprobs=SEPARATOR_LOGPROBS,
     response_id="test",
     hosted=False,
     server_error=False,
@@ -40,11 +44,24 @@ def stream(
         choice = dict(index=0, delta=delta, finish_reason=finish)
         if channel is not None:
             entry = dict(bytes=list(token or delta[channel].encode()), logprob=-1.0)
-            choice["logprobs"] = {channel: [dict(entry, top_logprobs=[entry] * c.ALTERNATIVES)]}
+            choice["logprobs"] = {
+                "content": None,
+                "refusal": None,
+                channel: [dict(entry, top_logprobs=[entry] * c.ALTERNATIVES)],
+            }
+        elif delta == {"reasoning_content": "\n\n"} and separator_logprobs is not ABSENT:
+            choice["logprobs"] = separator_logprobs
         return chunk([choice], usage)
 
     def chunk(choices, usage):
-        return dict(id=response_id, object="chat.completion.chunk", choices=choices, usage=usage)
+        return dict(
+            id=response_id,
+            object="chat.completion.chunk",
+            created=0,
+            model="synthetic",
+            choices=choices,
+            usage=usage,
+        )
 
     usage = dict(
         prompt_tokens=100,
@@ -55,16 +72,12 @@ def stream(
         ),
     )
     if cause is not None:
-        usage["prompt_tokens_details"] = dict(
-            ninfer=dict(
-                recovery=dict(
-                    outcome=outcome,
-                    cause=cause,
-                    attempts=attempts,
-                    discarded_reasoning_tokens=discarded,
-                )
-            )
+        recovery = dict(
+            outcome=outcome, cause=cause, attempts=attempts, discarded_reasoning_tokens=discarded
         )
+        if tool_free is not ABSENT:
+            recovery["tool_free_retry"] = tool_free
+        usage["prompt_tokens_details"] = dict(ninfer=dict(recovery=recovery))
     events = [
         event(dict(role="assistant", content="")),
         *(
@@ -92,6 +105,7 @@ class RecoveryTest(unittest.TestCase):
         logged_separator = (*ORPHAN[:2], True)
         for segments, published in (
             ((REASON, ORPHAN, ANSWER), 1),
+            ((REASON, ANSWER, ORPHAN, ANSWER), 1),
             ((REASON, ORPHAN, logged_separator, MORE, ANSWER), 3),
             ((REASON, logged_separator, ANSWER), 2),
         ):
@@ -115,7 +129,11 @@ class RecoveryTest(unittest.TestCase):
         ):
             with self.subTest(outcome=outcome):
                 raw = stream(
-                    (REASON, ORPHAN, ANSWER), cause=cause, outcome=outcome, attempts=attempts
+                    (REASON, ORPHAN, ANSWER),
+                    cause=cause,
+                    outcome=outcome,
+                    attempts=attempts,
+                    tool_free=outcome == "tool_free_answer",
                 )
                 row = c.parse_local(raw.splitlines(), [], VOCAB)
                 self.assertEqual((row["recovery_retried"], row["recovery_cause"]), (1, cause))
@@ -138,6 +156,61 @@ class RecoveryTest(unittest.TestCase):
             raw = stream(segments, cause="repeated_reasoning", attempts=1)
             c.parse_local(raw.splitlines(), [], VOCAB)
 
+    def test_separator_needs_exact_logprobs_enabled_wire_shape(self):
+        for logprobs in (
+            ABSENT,
+            None,
+            {},
+            {"reasoning_content": []},
+            dict(SEPARATOR_LOGPROBS, reasoning_content=None),
+            dict(SEPARATOR_LOGPROBS, content=[]),
+            dict(SEPARATOR_LOGPROBS, refusal=[]),
+            dict(SEPARATOR_LOGPROBS, unknown=None),
+        ):
+            with (
+                self.subTest(logprobs=logprobs),
+                self.assertRaisesRegex(c.RowError, "^reasoning_byte_mismatch$"),
+            ):
+                raw = stream(
+                    (REASON, ORPHAN, ANSWER),
+                    cause="repeated_reasoning",
+                    separator_logprobs=logprobs,
+                )
+                c.parse_local(raw.splitlines(), [], VOCAB)
+        for channel, text, reason in (
+            ("reasoning_content", "\n", "reasoning_byte_mismatch"),
+            ("reasoning_content", "\n\n\n", "reasoning_byte_mismatch"),
+            ("content", "\n\n", "content_byte_mismatch"),
+        ):
+            with (
+                self.subTest(channel=channel, text=text),
+                self.assertRaisesRegex(c.RowError, f"^{reason}$"),
+            ):
+                raw = stream((REASON, (channel, text, False), ANSWER), cause="repeated_reasoning")
+                c.parse_local(raw.splitlines(), [], VOCAB)
+
+    def test_terminal_retry_does_not_fund_a_separator(self):
+        cases = (
+            (1, (REASON, ORPHAN, ANSWER)),
+            (2, (REASON, ORPHAN, MORE, ORPHAN, ANSWER)),
+            (4, (REASON, ORPHAN, MORE, ORPHAN, REASON, ORPHAN, ANSWER)),
+        )
+        for attempts, segments in cases:
+            with self.subTest(attempts=attempts):
+                options = dict(
+                    cause="tool_loop_escalation",
+                    outcome="tool_free_answer",
+                    attempts=attempts,
+                    tool_free=True,
+                )
+                raw = stream(segments, **options)
+                with self.assertRaisesRegex(c.RowError, "^reasoning_byte_mismatch$"):
+                    c.parse_local(raw.splitlines(), [], VOCAB)
+                valid = stream((*segments[:-2], ANSWER), **options)
+                self.assertEqual(
+                    c.parse_local(valid.splitlines(), [], VOCAB)["recovery_retried"], 1
+                )
+
     def test_invalid_orphans_fail_even_if_final_text_would_match(self):
         for segments in (
             (ORPHAN, REASON, ANSWER),
@@ -150,8 +223,12 @@ class RecoveryTest(unittest.TestCase):
                 self.assertRaisesRegex(c.RowError, "^reasoning_byte_mismatch$"),
             ):
                 c.parse_local(stream(segments, cause="repeated_reasoning").splitlines(), [], VOCAB)
-        with self.assertRaisesRegex(c.RowError, "^reasoning_byte_mismatch$"):
-            c.parse_local(stream((REASON, ORPHAN, ANSWER)).splitlines(), [], VOCAB)
+        for options in ({}, {"cause": "repeated_reasoning", "tool_free": ABSENT}):
+            with (
+                self.subTest(options=options),
+                self.assertRaisesRegex(c.RowError, "^reasoning_byte_mismatch$"),
+            ):
+                c.parse_local(stream((REASON, ORPHAN, ANSWER), **options).splitlines(), [], VOCAB)
 
     def test_visible_loops_and_local_recovery_are_independent(self):
         segments = (REPEAT,) * 20 + (ANSWER,)
@@ -342,6 +419,7 @@ class DrawSelectionTest(unittest.TestCase):
         rows, info = self.score()
         self.assertEqual(rows, {})
         self.assertEqual(info["invalid"], {"stop_cause_unattributed": 1})
+        self.assertEqual(info["gpu_refill_rows"], 1)
         out = c.private_dir(self.root / "analysis", create=True)
         analyze.judge(out, "cal1", rows, info)
         [item] = json.loads((out / "cal1-worklist.json").read_bytes())["rows"]
@@ -376,6 +454,7 @@ class DrawSelectionTest(unittest.TestCase):
         rows, info = self.score()
         self.assertEqual(rows, {})
         self.assertEqual(info["invalid"], {"stop_cause_unattributed": 1})
+        self.assertEqual(info["gpu_refill_rows"], 0)
 
 
 if __name__ == "__main__":

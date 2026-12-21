@@ -62,6 +62,7 @@ def score_arm(root, arm, manifest, manifest_sha, vocab):
         else:
             reasons.append(f"{arm}_stop_cause_log_not_configured")
     rows, missing, invalid, failed_attempts = {}, 0, Counter(), Counter()
+    gpu_refill_rows = 0
     errors = {}  # Unattributable stream errors: invalid, but listed for a rerun or a judgement.
     seen_ids = set()  # A response ID may back one measurement row only.
     for item in manifest["contexts"]:
@@ -94,8 +95,10 @@ def score_arm(root, arm, manifest, manifest_sha, vocab):
                     draw = c.select_local(directory, item["key"], item["seeds"][k], tools, vocab)
                     if draw is None:
                         missing += 1
+                        gpu_refill_rows += 1
                         continue
                     filename, raw, parsed, reclassified = draw
+                    gpu_refill_rows += parsed["finish_mechanism"] == "stream_error"
                 # Hash exactly the bytes scored, including when the first draw was archived.
                 capture_sha256 = hashlib.sha256(raw).hexdigest()
                 capture_file = f"{item['key']}/{filename}"
@@ -110,6 +113,10 @@ def score_arm(root, arm, manifest, manifest_sha, vocab):
                     )
             except c.RowError as error:
                 invalid[error.reason] += 1
+                # Match worker.needs_draw: a failed join or ambiguous seal cannot redraw.
+                gpu_refill_rows += (
+                    not hosted and parsed is None and (error.reason != "archive_seal_identity")
+                )
                 if (parsed or {}).get("finish_mechanism") == "stream_error" or (
                     error.reason == "hosted_stream_error"
                 ):
@@ -141,6 +148,7 @@ def score_arm(root, arm, manifest, manifest_sha, vocab):
             rows[(item["key"], k)] = row
     return rows, dict(
         missing=missing,
+        gpu_refill_rows=gpu_refill_rows,
         invalid=invalid,
         stream_errors=errors,
         failed_attempts=dict(failed_attempts),
@@ -316,7 +324,7 @@ def summarize(rows, info, manifest, labels):
 
 
 def main():
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(description="Rescore finished arms offline, including archives.")
     p.add_argument("root", type=Path)
     p.add_argument("--arms", required=True)
     p.add_argument("--candidate")
@@ -352,6 +360,8 @@ def main():
         infos[arm] = info
         judge(out, arm, rows, info)
         summary = summarize(rows, info, manifest, labels)
+        if not info["hosted"]:
+            summary["gpu_refill_rows"] = info["gpu_refill_rows"]
         summaries[arm] = (summary, rows)
         c.write_private(
             c.private_file(out, f"{arm}-rows.json"), json.dumps(list(rows.values()), default=str)

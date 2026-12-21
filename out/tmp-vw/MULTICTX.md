@@ -2,7 +2,7 @@
 
 This is the sampled incident screen of `docs/maintainer/quantization-damage.md`, Process item 11
 (REVIEW-DAMAGE-PROCESS.md section 4 item 8). The report holds counts, rates and token numbers
-only. The scripts are in `out/tmp-vw/multictx/` and are untracked.
+only. The scripts are in `out/tmp-vw/multictx/`.
 
 ## Privacy
 
@@ -15,9 +15,9 @@ only. The scripts are in `out/tmp-vw/multictx/` and are untracked.
   file opened with `O_NOFOLLOW`, fsync, rename). `read_private` reads only regular,
   non-symlinked files; contexts, manifest, labels, configs, rows, sidecars, failure records and
   server logs are all read through it.
-- The launcher writes nothing itself: `cmd.py --write` checks the root first, then creates
-  `ROOT/work/tmpdir` (0700), writes the docker command (0600) and names the cidfile. The container's
-  `/qualification` is `ROOT/work`.
+- `cmd.py --write` checks the root first, then creates `ROOT/work/tmpdir` (0700), writes the
+  per-launch Docker create command (0600) and names the cidfile. The container's `/qualification`
+  is `ROOT/work`.
 - Console output is counts, rates, fixed reason codes and exception class names. Failure reasons
   read back from disk are printed only when they match `^[a-z0-9_]{1,64}$`. A failed attempt
   records only its reason code, plus a regex-sanitized provider type and code for hosted errors;
@@ -70,12 +70,14 @@ parses; the SSE file is written last and is the commit point.
 - Local: the 4b `leak_gate_1214` `ChatStream` contract (one choice, one usage, `[DONE]`
   terminator, no events after it, logprobs on every published token, byte agreement of content
   and reasoning with their logprobs), exactly 20 finite alternatives per entry, every token in
-  the vocabulary, usage ≥ published tokens, reasoning telemetry present. A finish with
-  `recovery.outcome == "retried"` allows one standalone reasoning `\n\n` delta with no logprob:
-  it is server framing, not a token. It must follow a nonempty logged reasoning prefix and
-  precede any content; the replacement may go directly to the answer. The parser excludes it
-  from byte comparison. Zero or one unlogged separator is valid on a retry; two, or one without
-  a retry, are invalid. A logged separator remains a token.
+  the vocabulary, usage ≥ published tokens, reasoning telemetry present. Retry framing is a
+  standalone `delta: {"reasoning_content":"\n\n"}` with `logprobs` containing `reasoning_content: []`,
+  `content: null` and `refusal: null`. It follows a nonempty, byte-matched reasoning prefix,
+  possibly after content from the earlier attempt. The parser excludes it from token scoring
+  and validates content on each side independently. A logged newline remains a token. At most
+  two ordinary attempts can emit this separator. A capped nudge and the terminal tool-free retry
+  cannot emit it; subtract `tool_free_retry` from the started-attempt budget. Final usage is not
+  a per-attempt ledger and the ending recovery outcome alone does not identify the boundary.
 - Hosted: JSON events with `:` heartbeat lines skipped; any error event, event after `[DONE]`,
   missing terminator, second choice or second finish rejects the row. The route omits
   `reasoning_tokens` when the model did not reason, so that field is optional there.
@@ -167,18 +169,19 @@ The selected capture must join its own stop-cause record; a failed join leaves t
 rather than choosing or fetching another draw. The rows and judging work list identify the selected
 file and digest, and the summary reports `reclassified` separately from historical failed attempts.
 Neither the archive nor the seal is changed. Run analysis only after the arm finishes.
+For CPU-only rescoring, run `umask 077` and
+`chrt --idle 0 python3.11 out/tmp-vw/multictx/analyze.py "$R" --arms ARM[,ARM]`.
+This needs only the local analysis inputs and tokenizer: it does not take GPU locks, start a
+server or fetch. It writes the usual `<arm>-rows.json`, summary and work list under `ROOT/analysis`.
+`gpu_refill_rows` counts draws a worker resume would fetch; stop-cause join failures do not qualify.
 
 In the `multictx-20261219T2350Z` screen, all 82 failed measured attempts in `ctxg`
 (38 decomp, 32 cal1) and `ctxi` (6 each) were `reasoning_byte_mismatch`.
 Joining by seed and finish timestamp gives EOS on every attempt, with one retry: `tool_loop_nudge`
 for the about 30k-token prompt and `duplicate_tool_call` for the about 140k-token prompt.
-Both fit the 262,144-token context limit with the 12,288-token output cap. The reader must accept
-retry separators up to the reported attempt count, regardless of the terminal recovery outcome,
-and validate each side of a retry boundary separately if the rejected tool attempt left a held
-opener in the content logprobs. To refill, launch the same arm/profile with the original
-`--superset` and `-- --contexts ctxg,ctxi`. The worker reuses
-strictly valid archives and seals, fetching only still-missing draws (plus a warmup for any
-context that needs it).
+Both fit the 262,144-token context limit with the 12,288-token output cap. CPU rescoring with the
+strict retry framing yielded 25 rows per context (300 per arm) for `u4n-decomp` and `cal1-u4n`.
+Neither arm needs an inference refill.
 
 **Judging stage (after each arm, before the verdict).** The terminator hides the close token but
 not the leak: in the EOT A/B, 12 of the 26 terminator stops end a visible post-answer
@@ -417,8 +420,8 @@ CPU rehearsal:
 | `common.py` | constants, private-path and atomic-write helpers, arm-config binding, local and hosted row parsers, exact bounds, tool gate and verdict |
 | `prepare.py` | creates a new private root, copies the contexts and writes the manifest |
 | `worker.py` | in-container arm worker: serves like 4b (`max_gpu.leak_server`, `stage1_gpu.server_command`: 16 lanes, KV 2.97M, DSpark adaptive, replay prefill, both helpers, thinking budget 8,192, nice −10) plus `--request-log-jsonl`, and checks the live settings and the pinned server sha256; warmup per context, rolling pool of 8; validates and seals each row; resumable under a writer lock and a bound config (a row is done only when both files exist and it still parses); joins every sealed row to its stop cause after the server exits; `--check` is the in-image CPU check; `--fake-port` targets a replay server |
-| `cmd.py` | docker argv derived from `max_profile.container` (4b step 5: c2 image, build volume `deepseek-1214-max-c2`, step-2 superset, Engram, devices); `/qualification` remapped to `ROOT/work`; `--superset PATH` for another artifact; `--write` checks the root, creates `work/tmpdir`, writes the command and a cidfile path; `--cpu-check` uses runc, `NVIDIA_VISIBLE_DEVICES=void` and no devices |
-| `run_arm.sh`, `inner.sh`, `container.sh` | Both GPU locks are owned by the `flock` supervisors, not inherited by arm processes. `inner.sh` leads its own group, requires 5 s of continuous GPU idle and MemAvailable ≥ 25 GiB, and watches for MemAvailable below 20 GiB or a 4.5 h arm. After the worker exits it checks for absence by name and any recorded ID, stops/removes a lingering container with time-limited Docker calls, and terminates remaining group processes. Exit 9 means removal could not be verified within the retry budget: check Docker before another launch. Exit 8 means group processes survived KILL after verified container removal. |
+| `cmd.py` | Docker argv derived from `max_profile.container` (4b step 5: c2 image, build volume `deepseek-1214-max-c2`, Engram, devices); `/qualification` remapped to `ROOT/work`; explicit `--superset PATH`; `--write` checks the root and writes a per-launch create command with a cidfile; `--cpu-check` uses runc, `NVIDIA_VISIBLE_DEVICES=void` and no devices |
+| `run_arm.sh`, `run_arm.py` | The supervisor alone owns both GPU locks. It requires 5 s of continuous GPU idle and MemAvailable ≥ 25 GiB, then creates and starts the recorded container. A signal, MemAvailable below 20 GiB or the 4.5 h cap ends the attached-client wait. Teardown verifies the recorded ID and name before stopping or removing by ID only. Both locks close after bounded teardown on success or failure. Exit 9 means removal could not be verified: check Docker before another launch. Exit 8 means the attached client survived KILL after verified container removal. |
 | `hosted.py` | hosted full arm over the HOSTED-4B Gateway client (key read at runtime, no config change), width 4, client cap, validated rows, resumable under the writer lock; `--probe` sends one 32-token request per context |
 | `analyze.py` | exact key set per arm, re-parses every row, joins every local row to its stop cause, checks row and config identity, counts missing, invalid and failed attempts, writes the judging work lists and applies any judgement that covers one exactly, labels and their freeze, per-context table, the five-part verdict; writes private analysis files |
 | `judge.py` | judging-stage helper: `status` (counts and coverage) and `render` (prints one work-list row's reasoning tail and visible answer, for the Claude judge only) |
@@ -497,13 +500,9 @@ on the withheld record); broken calls fail even against a broken reference. Ever
 - The live root's hosted arm: 300 valid rows; 21-row work list (`analysis/hosted-worklist.json`)
   judged in place on 2026-12-20 (`analysis/hosted-judged.json`): COMPLETE 21, exact coverage, so
   the hosted reference has 0 judged leaks.
-- Launcher (`run_arm.sh`/`inner.sh` copies with scratch locks, stub `docker` and `nvidia-smi`, the
-  real `cmd.py --write` on the dry root): a normal run released both locks at once and the stub's
-  orphaned 40 s child, which held the inherited lock descriptors, was killed before unlock; a
-  failing `nvidia-smi` never counted as idle; a failing docker query at admission → exit 5; a
-  failing docker query during teardown kept the locks held until the query recovered; TERM to
-  `inner.sh` stopped the container and kept the locks until it was gone; killing the outer
-  `flock` did not release the lock while the container ran.
+- Launcher CPU tests use scratch locks and a Docker stub. They cover name conflicts and reuse,
+  a mismatched name, failed verification, a stuck attached client, signals, and time-limited
+  Docker calls. Both locks can be reacquired after each outcome.
 - In-image check (`cmd.py --cpu-check`): ninfer-serve sha256 `50f515b7…f097` (pinned), superset
   and Engram mounted, 12 contexts; container gone afterwards.
 - 4b gate: see its section; `test_max_profile.py` then `test_max_leak.py` at `04a49940e`:
@@ -522,7 +521,7 @@ about 1 h; c2-cal1 as a control about 1 h, optional; candidate 3 about 1 h.
 
 `ROOT/labels.json` (private adjudication, all 12 keys) exists and is bound into each candidate
 arm's config when the arm starts. Run each GPU command as its own background task. Check `free -g`
-and host-side `nvidia-smi` first; `inner.sh` enforces the RAM floor and idle GPUs under both locks.
+and host-side `nvidia-smi` first; `run_arm.py` enforces the RAM floor and idle GPUs under both locks.
 
 ```bash
 R=/home/battlefront/ai/deepseek-1214-calib/private/multictx-20261219T2350Z

@@ -693,8 +693,8 @@ def parse_local(lines, tools, vocab):
 
     - Every published token needs a finite log probability and exactly 20 alternatives, so a
       zero precursor means zero probability above the top-20 floor, not absent telemetry.
-    - Visible text must equal the logprob bytes. A started retry may insert an unlogged reasoning
-      separator after a logged reasoning prefix, including after content from the old attempt.
+    - Visible text must equal the logprob bytes. An ordinary retry may insert a standalone,
+      empty-logprob reasoning separator after a logged prefix, even after earlier content.
       Logprob bytes can include a held DSML opener at the end of an attempt. Opener-only entries
       are dropped as in 4b; a token straddling answer bytes and the opener stays. On the final
       attempt a held opener is normal at tool_calls, cut off at length, and discarded at stop.
@@ -711,7 +711,13 @@ def parse_local(lines, tools, vocab):
         for choice in stream.read(lines):
             delta = choice["delta"]
             logprobs = choice.get("logprobs") or {}
-            if delta.get("reasoning_content") == "\n\n" and not any(logprobs.values()):
+            if delta == {"reasoning_content": "\n\n"} and not logprobs.get("reasoning_content"):
+                # Chat's logprobs-enabled writer supplies an empty reasoning list, not an
+                # absent/null logprobs object. Other channels cannot ride on this delta.
+                if choice.keys() != {"index", "delta", "logprobs", "finish_reason"} or choice[
+                    "logprobs"
+                ] != {"content": None, "refusal": None, "reasoning_content": []}:
+                    raise RowError("reasoning_byte_mismatch")
                 prefix = "".join(text["reasoning_content"]).encode()
                 if not prefix or prefix != b"".join(e[0] for e in entries["reasoning_content"]):
                     raise RowError("reasoning_byte_mismatch")
@@ -767,13 +773,22 @@ def parse_local(lines, tools, vocab):
     recovery = ninfer.get("recovery", {}) if isinstance(ninfer, dict) else None
     if not isinstance(recovery, dict):
         raise RowError("malformed_event")
-    # The terminal outcome can be "nudged", "affirmed_repeat", or "tool_free_answer" even
-    # though a retry started. Only the attempt count bounds the number of separators.
     attempts = recovery.get("attempts", 0)
     discarded = recovery.get("discarded_reasoning_tokens", 0)
-    if type(attempts) is not int or attempts < 0 or type(discarded) is not int or discarded < 0:
+    tool_free = recovery.get("tool_free_retry", False)
+    if (
+        type(attempts) is not int
+        or type(tool_free) is not bool
+        or not tool_free <= attempts <= 4
+        or type(discarded) is not int
+        or discarded < 0
+    ):
         raise RowError("malformed_event")
-    if len(boundaries) > attempts:
+    # The two ordinary retries can emit framing; the extra capped nudge and the final
+    # tool-free attempt cannot. Usage is not a per-attempt ledger, so this is an upper bound.
+    if boundaries and (
+        "tool_free_retry" not in recovery or len(boundaries) > min(2, attempts - tool_free)
+    ):
         raise RowError("reasoning_byte_mismatch")
     cause = recovery.get("cause")
     if not isinstance(cause, str) or cause not in RECOVERY_CAUSES:
