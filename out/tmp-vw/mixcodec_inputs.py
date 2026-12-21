@@ -1,6 +1,8 @@
 """CPU-side assembly and evidence sealing for the mixed-codec qualification."""
 
 import argparse
+import hashlib
+import json
 import subprocess as sp
 import sys
 import tempfile
@@ -31,6 +33,8 @@ def binding(root):
     artifact = root / "step2/superset.ninfer"
     freeze_path = root / "step1/freeze.json"
     digest = load(root / "step2/pack-digest.json")
+    verdict_bytes = (root / "step2/verdict").read_bytes()
+    verdict = json.loads(verdict_bytes)
     current = artifact.stat()
     snapshot = [
         current.st_dev,
@@ -42,13 +46,25 @@ def binding(root):
     require(
         digest["sha256"] == W0_SHA
         and digest["artifact"] == snapshot
-        and digest["verdict_sha256"] == sha(root / "step2/verdict"),
+        and digest["verdict_sha256"] == hashlib.sha256(verdict_bytes).hexdigest()
+        and verdict["status"] == "PASS"
+        and verdict["supervised"] is True
+        and verdict["artifact"] == snapshot,
         "03n W0 receipt mismatch",
     )
-    receipt = load(root / "step2/swap-receipt.json")
-    require(receipt["inputs"]["freeze/freeze.json"] == sha(freeze_path), "W0 freeze mismatch")
+    swap = (root / "step2/swap-receipt.json").read_bytes()
+    swap_sha = hashlib.sha256(swap).hexdigest()
+    require(swap_sha == verdict["swap"]["receipt_sha256"], "W0 swap receipt mismatch")
+    receipt = json.loads(swap)
+    freeze_bytes = freeze_path.read_bytes()
+    freeze_sha = hashlib.sha256(freeze_bytes).hexdigest()
+    require(
+        receipt["inputs"]["freeze/freeze.json"] == verdict["freeze_sha256"] == freeze_sha
+        and receipt["collection"]["imatrix_sha256"] == verdict["importance"]["imatrix_sha256"],
+        "W0 freeze or collection mismatch",
+    )
     protected = load(root / "step1/protected.json")["kept_experts"]
-    freeze = load(freeze_path)
+    freeze = json.loads(freeze_bytes)
     require(protected.keys() == {str(layer) for layer in range(40)}, "wrong protected inventory")
     return (
         artifact,
@@ -56,8 +72,8 @@ def binding(root):
         freeze,
         {
             "w0_sha256": W0_SHA,
-            "w0_freeze_sha256": sha(freeze_path),
-            "w0_swap_receipt_sha256": sha(root / "step2/swap-receipt.json"),
+            "w0_freeze_sha256": freeze_sha,
+            "w0_swap_receipt_sha256": swap_sha,
             "w0_collection": receipt["collection"],
         },
     )

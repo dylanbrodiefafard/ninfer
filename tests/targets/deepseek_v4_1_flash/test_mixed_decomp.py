@@ -249,7 +249,7 @@ def test_encoder_bundle_supplies_exact_splice_inputs(tmp_path, monkeypatch):
     pytest.importorskip("conversion")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "out/tmp-vw"))
     import mixcodec_encode as encoder
-    from mixcodec_pack import ApprovedPlanes
+    from mixcodec_pack import ApprovedPlanes, approval_digest
 
     monkeypatch.setattr(p, "HIDDEN", 256)
     monkeypatch.setattr(p, "INTERMEDIATE", 256)
@@ -269,30 +269,30 @@ def test_encoder_bundle_supplies_exact_splice_inputs(tmp_path, monkeypatch):
     monkeypatch.setattr(
         encoder,
         "collection_inputs",
-        lambda *_, **_kwargs: (
-            {"source": "/fixture", "kept_experts": [[7, 193], []], "imatrix_sha256": "fixture"},
-            None,
-            None,
+        lambda *_: SimpleNamespace(
+            root=Path("/fixture"),
+            snapshot=None,
+            shards={},
+            metadata={},
+            checkpoint_audit={"canonical": "/fixture"},
+            collection_audit=audited["w0_collection"],
         ),
     )
-    monkeypatch.setattr(encoder, "stamp", lambda _: None)
-    monkeypatch.setattr(encoder, "Source", lambda directory: SimpleNamespace(directory=directory))
-    monkeypatch.setattr(encoder, "require_cal1_quantizer", lambda _: None)
-    monkeypatch.setattr(encoder.torch, "set_num_threads", lambda _: None)
+    monkeypatch.setattr(encoder, "AuditedSource", lambda *_: None)
+    monkeypatch.setattr(encoder, "encoder_identity", lambda *_: {"quantizer": "fixture"})
     calls = []
 
-    def encode_iq(_args, _source, _reader, layer, keep, batch, part, codec, *_):
-        assert keep == [7, 193]
-        for expert in batch:
-            calls.append((expert, part, codec))
-            yield _payload(layer, expert, part, codec)
+    def batches(_args, _inputs, work, jobs):
+        for index, ((layer, part, codec), ids) in enumerate(jobs.items()):
+            scratch = work / str(index)
+            scratch.mkdir()
+            for expert in ids:
+                if codec != "mxfp4":
+                    calls.append((expert, part, codec))
+                (scratch / f"{expert}.bin").write_bytes(_payload(layer, expert, part, codec))
+            yield (layer, part, codec, ids), scratch, {}
 
-    monkeypatch.setattr(encoder, "encode_iq_planes", encode_iq)
-    monkeypatch.setattr(
-        encoder,
-        "native_plane",
-        lambda _, layer, expert, part: _payload(layer, expert, part, "mxfp4"),
-    )
+    monkeypatch.setattr(encoder, "execute_batches", batches)
     monkeypatch.setattr(
         encoder,
         "router_payload",
@@ -316,7 +316,7 @@ def test_encoder_bundle_supplies_exact_splice_inputs(tmp_path, monkeypatch):
             pair_map=pairs,
             w0=w0,
             collection=tmp_path,
-            threads=1,
+            workers=1,
             quantizer=None,
         )
     )
@@ -334,9 +334,15 @@ def test_encoder_bundle_supplies_exact_splice_inputs(tmp_path, monkeypatch):
         assert entry["donor"]["kind"] == kind
         assert (output / entry["path"]).read_bytes() == _payload(0, expert, part, codec)
     assert set(draft["router_rows"]) == {"0:194:gate", "0:194:bias"}
-    for key in ("checkpoint_audit", "collection_audit", "encoder_audit", "selection_review"):
-        assert draft[key] is None
-        draft[key] = draft["pair_map"]  # This synthetic receipt stands in for owner approval.
+    assert draft["selection_review"] is None
+    review = {
+        "approval_payload_sha256": approval_digest(draft),
+        "approved_low_support_iq": {},
+    }
+    draft["selection_review"] = encoder.store(output, "review.json", json.dumps(review).encode())
+    approval.write_text(json.dumps(draft | {"low_support_iq": {"0:7:down:iq2_xs": 0}}))
+    with pytest.raises(ValueError, match="selection review does not approve"):
+        ApprovedPlanes(approval, audited)
     approval.write_text(json.dumps(draft))
     supplied = ApprovedPlanes(approval, audited)
     with Artifact.open(w0) as artifact:

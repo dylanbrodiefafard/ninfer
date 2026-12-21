@@ -32,8 +32,8 @@ class FileRecord:
     slot: int
 
 
-def read_pair_map(path):
-    """Read sparse W0-relative selections, rejecting duplicate JSON keys at any depth."""
+def read_pair_map(path, *, expected_sha256=None):
+    """Read sparse W0-relative selections from the exact reviewed bytes when sealed."""
 
     def unique(pairs):
         result = {}
@@ -43,7 +43,10 @@ def read_pair_map(path):
             result[key] = value
         return result
 
-    document = json.loads(path.read_bytes(), object_pairs_hook=unique)
+    data = path.read_bytes()
+    if expected_sha256 is not None and hashlib.sha256(data).hexdigest() != expected_sha256:
+        raise ValueError(f"{path}: reviewed pair map digest mismatch")
+    document = json.loads(data, object_pairs_hook=unique)
     if not isinstance(document, dict):
         raise ValueError("pair map must be a JSON object")
     result = {}

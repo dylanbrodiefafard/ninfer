@@ -3,69 +3,143 @@
 import argparse
 import hashlib
 import json
+import multiprocessing as mp
+import os
 import shutil
+import subprocess
+import sys
 import tempfile
 from collections import defaultdict
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from contextlib import closing
+from itertools import islice
 from pathlib import Path
+from types import SimpleNamespace
 
 import gguf
+import numpy as np
 import torch
 from mixcodec_inputs import binding
-from mixcodec_qual import load, require, sha, stamp, write
+from mixcodec_pack import approval_digest
+from mixcodec_qual import load, require, sha, write
+from mixcodec_source import AuditedSource, check_source, file_identity, snapshot_source
 
 from tools.artifact.container import Artifact
 from tools.convert.deepseek_v4_1_flash import mixed_decomp as mix
 from tools.convert.deepseek_v4_1_flash import profiles as p
-from tools.convert.deepseek_v4_1_flash.pack_1214 import LLAMA, PIN, Source
+from tools.convert.deepseek_v4_1_flash.pack_1214 import LLAMA, PIN
 from tools.convert.deepseek_v4_1_flash.pack_1214_delta import (
     IMATRIX,
     MAX_PRIOR_ROWS,
     MAX_RECIPE,
+    audited_row_count,
     encode_iq_planes,
     native_plane,
     require_cal1_quantizer,
     router_payload,
 )
+from tools.reference.deepseek_v4_1_flash.extras_audit_1214 import MIN_EXPERT_ROWS
 
 PARTS = ("gate_up", "down")
 BATCH_RECORDS = 8
 
 
-def collection_inputs(root, sealed, *, need_importance):
-    """Bind collector provenance to W0, opening the imatrix only for new IQ planes."""
-    root = root.resolve(strict=True)
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def sealed_json(path, expected):
+    data = path.read_bytes()
+    require(digest(data) == expected, f"{path}: audited digest mismatch")
+    return json.loads(data)
+
+
+def collection_order(freeze, receipt):
+    keep = freeze["ordered_keep"]
+    require(receipt["kept_experts"] == keep, "collector row order differs from the donor freeze")
+    return keep
+
+
+def collection_inputs(args, sealed, work):
+    """Re-audit the donor collection using the same private freeze and imatrix used for encoding."""
+    root = args.collection.resolve(strict=True)
+    require(root.name == f"max-profile-{sealed['campaign']}", "wrong W0 donor collection")
+    freeze_path, native = work / "freeze.json", work / "native.json"
+    for name, path in (("freeze", freeze_path), ("native", native)):
+        data = (args.collection_step1 / path.name).read_bytes()
+        require(digest(data) == sealed[name + "_sha256"], f"W0 donor {name} digest mismatch")
+        path.write_bytes(data)
+    freeze = load(freeze_path)
+    seal_path = root / "manifest-audit-result.json"
+    seal_sha = sha(seal_path)
+    seal = sealed_json(seal_path, seal_sha)
     receipt = root / "worker/extras.receipt.json"
-    imatrix = root / IMATRIX
-    audit = load(root / "manifest-audit-result.json")
-    receipt_bytes = receipt.read_bytes()
-    collection = json.loads(receipt_bytes)
-    bindings = audit["bindings"]
+    receipt_sha = seal["bindings"][str(receipt)]
+    collector = sealed_json(receipt, receipt_sha)
+    keep = collection_order(freeze, collector)
     require(
-        root.name == f"max-profile-{sealed['campaign']}"
-        and bindings[str(receipt)] == hashlib.sha256(receipt_bytes).hexdigest()
-        and collection["recipe"] == MAX_RECIPE
-        and collection["checkpoint"] == "1214"
-        and all(
-            collection[key] == sealed[key]
-            for key in ("freeze_sha256", "native_sha256", "imatrix_sha256")
-        )
-        and bindings[str(imatrix)] == sealed["imatrix_sha256"]
-        and audit["invocation"]["source"] == collection["source"],
-        "collection receipt does not match the audited W0 adoption",
+        all(
+            collector[k] == sealed[k] for k in ("freeze_sha256", "native_sha256", "imatrix_sha256")
+        ),
+        "collector receipt differs from W0 adoption",
     )
-    if not need_importance:
-        return collection, None, None
-    imatrix_stamp = stamp(imatrix)
+    fit_path = root.parent / "corrected-calib-1214-v4/audit/calibration.receipt.json"
+    fit = sealed_json(fit_path, collector["audit_receipt_sha256"])
+    canonical = Path(collector["source"])
+    imatrix = work / "collector.gguf"
+    shutil.copyfile(root / IMATRIX, imatrix)
     require(sha(imatrix) == sealed["imatrix_sha256"], "W0 collector imatrix digest mismatch")
+    watched = (fit_path, receipt, seal_path)
+    before = [file_identity(path.stat()) for path in watched]
+    rows = audited_row_count(
+        SimpleNamespace(
+            profile=p.DECOMP.name,
+            audit_receipt=fit_path,
+            source=canonical,
+            manifest=Path(collector["manifest"]),
+            collection=root,
+        ),
+        keep,
+        imatrix,
+        freeze=freeze_path,
+        native_path=native,
+        hot_floor=freeze["hot_mirror_min_bytes"],
+    )
+    require(before == [file_identity(path.stat()) for path in watched], "collection audit changed")
+    for path, expected in zip(
+        watched, (collector["audit_receipt_sha256"], receipt_sha, seal_sha), strict=True
+    ):
+        require(sha(path) == expected, f"{path}: changed during re-audit")
     reader = gguf.GGUFReader(imatrix)
     require(
         reader.fields["general.architecture"].contents() == "imatrix"
         and reader.fields["imatrix.datasets"].contents() == [MAX_RECIPE]
         and reader.fields["imatrix.chunk_count"].contents() == 1
-        and reader.fields["imatrix.chunk_size"].contents() == collection["imatrix_rows"],
+        and reader.fields["imatrix.chunk_size"].contents() == rows == collector["imatrix_rows"],
         "unexpected W0 collector imatrix metadata",
     )
-    return collection, reader, imatrix_stamp
+    snapshot = work / "source"
+    shards, metadata = snapshot_source(fit, canonical, snapshot)
+    return SimpleNamespace(
+        root=canonical,
+        snapshot=snapshot,
+        shards=shards,
+        metadata=metadata,
+        imatrix=imatrix,
+        keep=keep,
+        checkpoint_audit={
+            "canonical": str(canonical),
+            "calibration_receipt_sha256": collector["audit_receipt_sha256"],
+            "metadata_sha256": fit["checkpoint"],
+            "shard_identity": shards,
+        },
+        collection_audit={
+            **sealed,
+            "seal_sha256": seal_sha,
+            "collector_receipt_sha256": receipt_sha,
+            "rows": rows,
+        },
+    )
 
 
 def requests(w0, changes, protected, ceiling):
@@ -111,17 +185,146 @@ def store(root, name, data):
     return {"path": name, "sha256": hashlib.sha256(data).hexdigest()}
 
 
+def worker_init(inputs, work, quantizer, needs_iq):
+    global worker  # noqa: PLW0603 - The pool initializer owns this per-process state.
+    require(os.sched_getscheduler(0) == os.SCHED_IDLE, "encoder worker must run under chrt --idle")
+    torch.set_num_threads(1)
+    torch.set_num_interop_threads(1)
+    scratch = work / f"worker-{os.getpid()}"
+    scratch.mkdir(mode=0o700)
+    worker = SimpleNamespace(
+        args=SimpleNamespace(threads=1, quantizer=quantizer),
+        source=AuditedSource(inputs.root, inputs.snapshot, inputs.shards),
+        reader=gguf.GGUFReader(inputs.imatrix) if needs_iq else None,
+        keep=inputs.keep,
+        scratch=scratch,
+    )
+
+
+def encode_batch(job):
+    layer, part, codec, ids = job
+    folder = Path(tempfile.mkdtemp(dir=worker.scratch))
+    if codec == "mxfp4":
+        payloads = (native_plane(worker.source, layer, expert, part) for expert in ids)
+        low_support = {}
+    else:
+        keep = worker.keep[layer]
+        projection = "gate" if part == "gate_up" else "down"
+        name = f"blk.{layer}.ffn_{projection}_exps.weight.counts"
+        counts = next(t.data for t in worker.reader.tensors if t.name == name)
+        observed = dict(zip(keep, counts, strict=True))
+        low_support = {
+            f"{layer}:{expert}:{part}:{codec}": int(observed.get(expert, 0))
+            for expert in ids
+            if observed.get(expert, 0) < MIN_EXPERT_ROWS
+        }
+        payloads = encode_iq_planes(
+            worker.args,
+            worker.source,
+            worker.reader,
+            layer,
+            keep,
+            ids,
+            part,
+            codec,
+            folder,
+            worker.scratch / "metadata.gguf",
+        )
+    for expert, data in zip(ids, payloads, strict=True):
+        (folder / f"{expert}.bin").write_bytes(data)
+    return folder, low_support
+
+
+def record_batches(encodes, workers):
+    for (layer, part, codec), ids in sorted(encodes.items()):
+        batch = min(BATCH_RECORDS, (len(ids) + workers - 1) // workers)
+        for start in range(0, len(ids), batch):
+            yield layer, part, codec, ids[start : start + batch]
+
+
+def execute_batches(args, inputs, work, encodes):
+    """Keep at most one unpublished batch per worker; only the parent publishes planes."""
+    jobs = record_batches(encodes, args.workers)
+    if not encodes:
+        return
+    needs_iq = any(codec != "mxfp4" for _, _, codec in encodes)
+    with ProcessPoolExecutor(
+        max_workers=args.workers,
+        mp_context=mp.get_context("spawn"),
+        initializer=worker_init,
+        initargs=(inputs, work, args.quantizer, needs_iq),
+    ) as pool:
+        pending = {pool.submit(encode_batch, job): job for job in islice(jobs, args.workers)}
+        while pending:
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                job = pending.pop(future)
+                folder, low_support = future.result()
+                yield job, folder, low_support
+                shutil.rmtree(folder)
+                if next_job := next(jobs, None):
+                    pending[pool.submit(encode_batch, next_job)] = next_job
+
+
+def encoder_identity(args, needs_iq):
+    root = Path(__file__).resolve().parents[2]
+    files = (
+        Path(__file__),
+        Path(__file__).with_name("mixcodec_source.py"),
+        *(
+            root / "tools/convert/deepseek_v4_1_flash" / (module + ".py")
+            for module in ("pack_1214", "pack_1214_delta", "convert", "mixed_decomp", "profiles")
+        ),
+        root / "tools/artifact/ggml_layouts.py",
+    )
+    quantizer = None
+    if needs_iq:
+        require_cal1_quantizer(args.quantizer)
+        subprocess.run(
+            ["git", "-C", LLAMA, "diff", "--quiet", "HEAD", "--", "conversion", "gguf-py"],
+            check=True,
+        )
+        binary = args.quantizer.resolve(strict=True)
+        links = subprocess.check_output(["ldd", binary], text=True)
+        libraries = {}
+        for line in links.splitlines():
+            soname, _, target = line.partition(" => ")
+            if not soname.strip().startswith(("libllama", "libggml")):
+                continue
+            library = Path(target.split(" (")[0]).resolve(strict=True)
+            require(library.parent == binary.parent, f"quantizer uses another build: {library}")
+            libraries[library.name] = sha(library)
+        require(libraries, "expected the pinned shared-library CPU quantizer build")
+        quantizer = {
+            "llama_revision": PIN,
+            "binary_sha256": sha(binary),
+            "libraries_sha256": libraries,
+        }
+    return {
+        "code_sha256": {str(path.relative_to(root)): sha(path) for path in files},
+        "quantizer": quantizer,
+        "python": sys.version.split()[0],
+        "numpy": np.__version__,
+        "torch": torch.__version__,
+        "threads_per_worker": 1,
+        "workers": args.workers,
+        "layout": "iq-lane-tiles-v1",
+        "importance": MAX_RECIPE,
+        "prior_rows": MAX_PRIOR_ROWS,
+        "max_batch_records": BATCH_RECORDS,
+    }
+
+
 def populate(args, output, w0, audited, pair_map, work, donors, encodes, restored):
     planes = {}
     recipes = {}
     router_rows = {}
+    low_support = {}
     collection = audited["w0_collection"]
+    inputs = collection_inputs(args, collection, work)
+    source = AuditedSource(inputs.root, inputs.snapshot, inputs.shards)
     needs_iq = any(codec != "mxfp4" for _, _, codec in encodes)
-    if encodes or restored:
-        collector, reader, imatrix_stamp = collection_inputs(
-            args.collection, collection, need_importance=needs_iq
-        )
-        source = Source(Path(collector["source"]))
+    implementation = encoder_identity(args, needs_iq)
 
     def plane(layer, expert, part, codec, data, donor):
         key = f"{layer}:{expert}:{part}:{codec}"
@@ -153,63 +356,25 @@ def populate(args, output, w0, audited, pair_map, work, donors, encodes, restore
                 **origin,
             },
         )
-    if needs_iq:
-        require_cal1_quantizer(args.quantizer)
-        torch.set_num_threads(args.threads)
-    for (layer, part, codec), ids in sorted(encodes.items()):
-        if codec == "mxfp4":
+    with closing(execute_batches(args, inputs, work, encodes)) as batches:
+        for (layer, part, codec, ids), folder, batch_support in batches:
+            low_support.update(batch_support)
             for expert in ids:
-                plane(
-                    layer,
-                    expert,
-                    part,
-                    codec,
-                    native_plane(source, layer, expert, part),
-                    {
-                        "kind": "source-mxfp4",
-                        "checkpoint": str(source.directory),
-                    },
-                )
-            continue
-        for start in range(0, len(ids), BATCH_RECORDS):
-            batch = ids[start : start + BATCH_RECORDS]
-            with tempfile.TemporaryDirectory(dir=work) as scratch:
-                data = encode_iq_planes(
-                    args,
-                    source,
-                    reader,
-                    layer,
-                    collector["kept_experts"][layer],
-                    batch,
-                    part,
-                    codec,
-                    Path(scratch),
-                    work / "metadata.gguf",
-                )
-                for expert, payload in zip(batch, data, strict=True):
-                    plane(
-                        layer,
-                        expert,
-                        part,
-                        codec,
-                        payload,
-                        {
-                            "kind": "cal1-cpu-quantizer",
-                            "checkpoint": str(source.directory),
-                            "imatrix_sha256": collector["imatrix_sha256"],
-                            "importance": MAX_RECIPE,
-                            "prior_rows": MAX_PRIOR_ROWS,
-                        },
+                donor = {"checkpoint": str(inputs.root)}
+                if codec == "mxfp4":
+                    donor["kind"] = "source-mxfp4"
+                else:
+                    donor.update(
+                        kind="cal1-cpu-quantizer", imatrix_sha256=collection["imatrix_sha256"]
                     )
+                plane(layer, expert, part, codec, (folder / f"{expert}.bin").read_bytes(), donor)
     for layer, expert in restored:
         for part in ("gate", "bias"):
             key = f"{layer}:{expert}:{part}"
             data = router_payload(source, layer, [expert], part, 1).tobytes()
             router_rows[key] = store(output, f"router/{layer}-{expert}-{part}.bin", data)
-    if needs_iq:
-        require(
-            imatrix_stamp == stamp(args.collection / IMATRIX), "collector changed during encode"
-        )
+    check_source(inputs.root, inputs.metadata | inputs.shards)
+    require(implementation == encoder_identity(args, needs_iq), "encoder changed during encode")
     return {
         "w0_sha256": audited["w0_sha256"],
         "collection": collection,
@@ -217,16 +382,25 @@ def populate(args, output, w0, audited, pair_map, work, donors, encodes, restore
         "planes": planes,
         "recipes": recipes,
         "router_rows": router_rows,
-        "checkpoint_audit": None,
-        "collection_audit": None,
-        "encoder_audit": None,
+        "checkpoint_audit": store(
+            output, "checkpoint-audit.json", json_bytes(inputs.checkpoint_audit)
+        ),
+        "collection_audit": store(
+            output, "collection-audit.json", json_bytes(inputs.collection_audit)
+        ),
+        "encoder_audit": store(output, "encoder-audit.json", json_bytes(implementation)),
+        "low_support_iq": low_support,
         "selection_review": None,
     }
 
 
+def json_bytes(data):
+    return (json.dumps(data, sort_keys=True) + "\n").encode()
+
+
 def encode(args):
     w0_path, protected, freeze, audited = binding(args.w0)
-    w0_stamp = stamp(w0_path)
+    w0_stamp = file_identity(w0_path.stat())
     # Parse the exact bytes the manifest will name, not a second read of the caller's path.
     with tempfile.TemporaryDirectory(prefix="mixcodec-encode-") as scratch:
         work = Path(scratch)
@@ -244,25 +418,47 @@ def encode(args):
                 approval = populate(
                     args, args.out, w0, audited, identity, work, donors, encodes, restored
                 )
-                require(w0_stamp == stamp(w0_path), "W0 changed during encode")
+                require(w0_stamp == file_identity(w0_path.stat()), "W0 changed during encode")
                 write(args.out / "approval.json", approval)
             except BaseException:
                 shutil.rmtree(args.out)
                 raise
     print(f"Staged {len(approval['planes'])} planes in {args.out / 'approval.json'} (not approved)")
+    print(f"Selection review must bind approval_payload_sha256={approval_digest(approval)}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--w0", type=Path, required=True, help="sealed 03n campaign directory")
     parser.add_argument("--collection", type=Path, required=True, help="W0's adopted 02 collection")
+    parser.add_argument(
+        "--collection-step1", type=Path, required=True, help="donor freeze and overlay directory"
+    )
     parser.add_argument("--pair-map", type=Path, required=True)
     parser.add_argument(
         "--out", type=Path, required=True, help="create-only approval bundle directory"
     )
-    parser.add_argument("--threads", type=int, choices=range(1, 9), default=8)
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="single-threaded record workers (default: 1); pause during timed GPU runs",
+    )
     parser.set_defaults(quantizer=LLAMA / "build-cpu/bin/llama-quantize")
-    encode(parser.parse_args())
+    args = parser.parse_args()
+    if args.workers < 1:
+        parser.error("--workers must be positive")
+    if os.sched_getscheduler(0) != os.SCHED_IDLE:
+        parser.error("run this CPU encoder under chrt --idle 0")
+    for name in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "BLIS_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+    ):
+        os.environ[name] = "1"
+    encode(args)
 
 
 if __name__ == "__main__":

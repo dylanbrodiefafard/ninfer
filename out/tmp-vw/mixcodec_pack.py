@@ -2,10 +2,11 @@
 
 import contextlib
 import hashlib
+import json
 import os
 
 from mixcodec_inputs import binding, describe
-from mixcodec_qual import load, require, sha, write
+from mixcodec_qual import load, require, write
 
 from tools.artifact.container import Artifact
 from tools.convert.deepseek_v4_1_flash import mixed_decomp as mix
@@ -89,22 +90,64 @@ def forbidden(*_args):
     raise ValueError("same-content rewrite unexpectedly requested a supplied plane or router row")
 
 
+def approval_digest(data):
+    """Bind the owner's selection review to all inputs and outputs, excluding the review itself."""
+    payload = {key: value for key, value in data.items() if key != "selection_review"}
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
 class ApprovedPlanes:
     """Resolve only exact, audited encoded planes; this is not a calibration or donor selector."""
 
     def __init__(self, approval, w0_inputs):
         self.root = approval.parent.resolve()
-        self.data = load(approval)
+        raw = approval.read_bytes()
+        self.sha256 = hashlib.sha256(raw).hexdigest()
+        self.data = json.loads(raw)
         self.used = set()
         require(
             self.data["w0_sha256"] == w0_inputs["w0_sha256"]
             and self.data["collection"] == w0_inputs["w0_collection"],
             "approved selection does not bind the W0 collection",
         )
-        for key in ("checkpoint_audit", "collection_audit", "encoder_audit", "selection_review"):
-            self.checked_file(self.data[key])
-        path = self.checked_file(self.data["pair_map"])
-        self.changes = mix.read_pair_map(path)
+        require(self.data["selection_review"] is not None, "bundle has no owner selection review")
+        audit = {
+            key: self.checked_document(self.data[key])
+            for key in ("checkpoint_audit", "collection_audit", "encoder_audit", "selection_review")
+        }
+        review = audit["selection_review"]
+        require(
+            review["approval_payload_sha256"] == approval_digest(self.data)
+            and review["approved_low_support_iq"] == self.data["low_support_iq"],
+            "selection review does not approve these exact inputs and low-support IQ planes",
+        )
+        collection = audit["collection_audit"]
+        require(
+            all(collection[key] == value for key, value in self.data["collection"].items()),
+            "encoder collection audit differs from W0",
+        )
+        checkpoint = audit["checkpoint_audit"]
+        encoder = audit["encoder_audit"]
+        for entry in self.data["planes"].values():
+            donor = entry["donor"]
+            if donor["kind"] == "inherited-cal1":
+                require(donor["seal"] == self.data["w0_sha256"], "cal1 donor differs from W0")
+                continue
+            require(
+                donor["checkpoint"] == checkpoint["canonical"], "plane source differs from audit"
+            )
+            if donor["kind"] == "cal1-cpu-quantizer":
+                require(
+                    donor["imatrix_sha256"] == collection["imatrix_sha256"]
+                    and encoder["quantizer"],
+                    "IQ donor differs from audited collection or encoder",
+                )
+            else:
+                require(donor["kind"] == "source-mxfp4", "unknown plane donor")
+        path = self.checked_path(self.data["pair_map"])
+        self.changes = mix.read_pair_map(path, expected_sha256=self.data["pair_map"]["sha256"])
         require(self.changes, "candidate selection is empty")
         # W0 may contain native overlays, but a native-only swap cannot exercise mixed IQ.
         require(
@@ -115,11 +158,19 @@ class ApprovedPlanes:
             "candidate must select a changed IQ codec pair",
         )
 
-    def checked_file(self, identity):
+    def checked_path(self, identity):
         path = (self.root / identity["path"]).resolve(strict=True)
         require(path.is_relative_to(self.root), f"approval entry escapes its NVMe bundle: {path}")
-        require(sha(path) == identity["sha256"], f"approval digest mismatch: {path}")
         return path
+
+    def checked_document(self, identity):
+        path = self.checked_path(identity)
+        data = path.read_bytes()
+        require(
+            hashlib.sha256(data).hexdigest() == identity["sha256"],
+            f"approval digest mismatch: {path}",
+        )
+        return json.loads(data)
 
     def router(self, layer, source, part):
         return self.read("router_rows", f"{layer}:{source}:{part}")
@@ -138,12 +189,12 @@ class ApprovedPlanes:
             "donor": info["donor"],
             "source": self.data["checkpoint_audit"]["sha256"],
             "calibration": self.data["collection_audit"]["sha256"],
+            "encoder": self.data["encoder_audit"]["sha256"],
         }
 
     def read(self, table, key):
         info = self.data[table][key]
-        path = (self.root / info["path"]).resolve(strict=True)
-        require(path.is_relative_to(self.root), f"supplied plane escapes its NVMe bundle: {path}")
+        path = self.checked_path(info)
         if "offset" in info:
             # The approval can bind a byte range in a sealed encoded donor without staging a copy.
             require(info["offset"] >= 0 and 0 < info["bytes"] <= 32 << 20, "bad donor plane range")
@@ -219,7 +270,11 @@ def pack(args):
     if args.kind == "candidate":
         approval = ApprovedPlanes(args.approval, audited)
         changes = approval.changes
-        audited["approval_sha256"] = sha(args.approval)
+        audited["approval_sha256"] = approval.sha256
+        audited["encoding_audits"] = {
+            key: approval.data[key]["sha256"]
+            for key in ("checkpoint_audit", "collection_audit", "encoder_audit", "selection_review")
+        }
     pending = output / f".{args.kind}.unchecked.ninfer"
     with contextlib.ExitStack() as context:
         w0 = context.enter_context(Artifact.open(w0_path))

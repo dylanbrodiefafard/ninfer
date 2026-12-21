@@ -89,47 +89,68 @@ From the mixed-codec worktree, with the selected sparse `PAIR_MAP` and an approv
 ROOT=/ssdpool2nvme/local_llm/ninfer-dylan
 LLAMA=$ROOT/out/tmp-1214/llama.cpp
 PACKS=$ROOT/models/deepseek-1214-packs
+C4_DONOR_STEP1=$ROOT/out/worktrees/deepseek-1214-max-c2/out/tmp-vw/runs/max-max-1214-protected-02/step1
+C4_W0=$PACKS/max-1214-protected-03n
+C4_COLLECTION=$HOME/ai/deepseek-1214-calib/private/max-profile-max-1214-protected-02
 CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= TMPDIR=/dev/shm \
   PYTHONPATH="$PWD:$LLAMA:$LLAMA/gguf-py" chrt --idle 0 \
   "$ROOT/out/tmp-1214/pipeline/.venv/bin/python3.11" out/tmp-vw/mixcodec_encode.py \
-  --w0 "$PACKS/max-1214-protected-03n" \
-  --collection "$HOME/ai/deepseek-1214-calib/private/max-profile-max-1214-protected-02" \
-  --pair-map "$PAIR_MAP" --out "$PACKS/mixcodec-c4-20261221/approved"
+  --w0 "$C4_W0" --collection "$C4_COLLECTION" --collection-step1 "$C4_DONOR_STEP1" \
+  --workers 2 --pair-map "$PAIR_MAP" --out "$PACKS/mixcodec-c4-20261221/approved"
 ```
 
 The bundle contains only the packer's W0-relative inputs: changed IQ planes, any required
 exact cal1 planes not currently selected by W0, losslessly retiled source MXFP4 planes and
 restored router rows. The packer reads unchanged planes and fully inherited rows from W0.
-The CPU encoder uses the pinned cal1 quantizer and W0's ordered imatrix. It pools each projection's
-squared activation sums over the layer and adds 128 pseudo-observations per encoded source ID;
-records with zero observations get the pooled mean alone. A codec recipe identity binds these
-frozen inputs; each plane's donor field distinguishes inherited cal1 bytes, source MXFP4 and
-fresh IQ. `approval.json` leaves the four owner audit/review entries `null`; the owner must fill
-and seal them, including approval of any prior-only IQ rows, before qualification. The encoder
-does not assemble a model or approve a selection.
+The encoder re-audits W0's donor collection with its exact freeze, native overlay and ordered
+keep, and reads a private verified imatrix snapshot. It reads the **canonical audited 1214
+checkpoint only**, not an alternate pathname or HDD copy: metadata is snapshotted by digest and
+shard descriptors are opened against the audited device, inode, size, mtime and ctime. A mismatch
+requires re-audit, not a pathname override. The source, collection and actual encoder (including
+pinned quantizer and linked llama.cpp CPU build) are recorded in the bundle's audit files.
 
-CPU sizing (Ryzen 9 7950X3D, 8 threads at `chrt --idle 0`, pinned cal1 build, tmpfs staging):
-one source record (`0:0`, gate/up each 2304 × 5120, down 5120 × 2304) per codec. Each IQ result
-includes projected GGUF staging, quantization, checks and lane tiling; final bundle writes and
-one-time collection verification are excluded. The first IQ sample includes metadata setup.
+The encoder pools each projection's squared activation sums over the layer and adds 128
+pseudo-observations per encoded source ID. Zero-count and absent records get only the pooled
+prior. A plane's donor distinguishes inherited cal1 bytes, source MXFP4 and fresh IQ. The encoder
+does not assemble a model or approve a selection. After reviewing the map and machine audit
+files, the owner writes a JSON selection review with `approval_payload_sha256` (printed by the
+encoder) and `approved_low_support_iq` (the exact `low_support_iq` map in `approval.json`, keyed
+by plane, with the observed count, including zero). Set `selection_review` in `approval.json`
+to that file's bundle-relative `path` and `sha256`. An edit to any other field invalidates the
+review; do not publish if the map or calibration is unapproved.
 
-| Codec | Gate/up | Down |
-|---|---:|---:|
-| IQ1_M | 12.21 s | 8.26 s |
-| IQ2_XXS | 7.74 s | 7.80 s |
-| IQ2_XS | 7.77 s | 7.56 s |
-| Source MXFP4 (no quantization) | 0.086 s | 0.044 s |
+`--workers N` defaults to one; each process uses one Torch, BLAS and quantizer thread with
+private scratch. One parent validates and publishes the bundle. Records are grouped by
+layer, plane and codec in batches of at most eight. Keep scratch on tmpfs and pin workers to
+physical cores outside the inference CPU set (including its SMT siblings) when sharing the host.
+**Pause the whole encoder process group during timed or exclusive GPU runs** (for a foreground
+job, `Ctrl-Z` then `fg` after timing). `SCHED_IDLE` does not isolate DRAM, storage or package power.
 
-Single-record extrapolation in minutes, **without donor hits or the benefit of batching**:
+The bounded real-record proof runs the production splice against a clean pack independently
+staged from safetensors and the collector's exact row order. It uses the pinned quantizer as the
+IQ fitting definition, but builds its own input GGUF, imatrix and lane-tile byte streams. It
+compares exact object descriptors and bytes (both router words and padding, fresh and inherited
+planes, and retained dense, code and DSpark sample objects), including a core promotion and
+revert, an extra restore and drop, a one-plane swap and a native replacement. The proof uses a
+single layer with real matrix shapes; it does not read or assemble a full model.
 
-| Raised records | Gate/up only | Down only | Both IQ planes |
-|---|---:|---:|---:|
-| 100 | 13–20 | 13–14 | 26–34 |
-| 300 | 39–61 | 38–41 | 77–102 |
-| 1,000 | 129–203 | 126–138 | 255–341 |
+To reproduce with Python 3.11 and pytest available in the CPU environment:
 
-Price the actual map by its missing planes per codec. The tool batches up to eight IDs per
-layer/plane/codec to amortize setup; the single-record figures are not a batched throughput claim.
+```bash
+export C4_W0 C4_COLLECTION C4_DONOR_STEP1
+CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= TMPDIR=/dev/shm \
+  OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 BLIS_NUM_THREADS=1 \
+  C4_WORKERS=1,2,4 PYTHONPATH="$PWD:$LLAMA:$LLAMA/gguf-py" chrt --idle 0 \
+  "$ROOT/out/tmp-1214/pipeline/.venv/bin/python3.11" -m pytest -qs out/tmp-vw/test_mixcodec_encode.py
+```
+
+On a Ryzen 9 7950X3D with the pinned cal1 CPU build, warmed source reads and tmpfs staging,
+encoding and staging four IQ and two native planes took **74.58 s (1 worker), 34.29 s (2.17×),
+and 22.52 s (3.31×)** at one, two and four workers respectively. The timer includes worker
+startup and bundle writes, not the one-time collection audit, clean reference or splice assembly.
+All three splices matched the clean pack exactly. Omit `C4_WORKERS` to check only the default
+worker count. Price the real map by its missing planes per codec; this small run does not
+establish campaign throughput.
 
 ## A. Backend correctness
 
