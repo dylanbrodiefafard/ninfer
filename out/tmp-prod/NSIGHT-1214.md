@@ -32,9 +32,14 @@ GPU activity, or failing status probe and let the guard verify cleanup.
 
 Results go to `profiles/nsys/deepseek-1214-prod/<pack>/<identity>/`. Completed `c1`, `c8`,
 `c12`, and `c16` directories hold the `.nsys-rep`, SQLite export and metrics. `summary.md` is
-updated after each capture. Re-run the same command with a new cutoff to skip completed
-captures or recover a flushed trace. Incomplete or rejected traces remain with the attempt logs.
-The identity includes production input pins, the server argv and the measurement code.
+updated after each capture and reports total prefix reuse in cached tokens for each cell.
+Requests use deterministic, cell-specific prompt prefixes and `ninfer.cache_write: false`.
+After the timed trace ends, the worker drains each stream to read its usage: every stream
+must report zero cached tokens before the cell can be published. Allow time for this drain
+as well as the timed capture and export. Re-run the same command with a new cutoff to skip
+completed captures or recover a flushed trace with its usage receipt. Incomplete or rejected
+traces remain with the attempt logs. The identity includes production input pins, the server
+argv and the worker source.
 
 The December 17 whole-decode run (`NSIGHT-1217.md`; recovered driver and client in
 `/tmp/ninfer-nsys-1217.3dh064bm/`) launched an interactive Nsight session in the old dual-GPU

@@ -34,9 +34,10 @@ def nsys(*args):
     subprocess.run(["nsys", *args], env=env, timeout=100, check=True)
 
 
-def stream_request(index, gate, ready, stop):
+def stream_request(concurrency, index, gate, ready, stop):
+    # Distinguish each stream's prefix from other cells without depending on attempt order.
     prompt = (
-        f"Chapter {300 + index}, subject {10007 + 113 * index}: "
+        f"C{concurrency} case {index + 1}. Chapter {300 + index}, subject {10007 + 113 * index}: "
         "Write a long, detailed textbook chapter explaining the design and implementation of "
         "an incremental build system. Include careful examples of quiet failures, dependency "
         "tracking, cache invalidation, and distributed execution. Use full prose and long "
@@ -47,9 +48,10 @@ def stream_request(index, gate, ready, stop):
         model="deepseek",
         messages=[dict(role="user", content=prompt)],
         stream=True,
+        stream_options={"include_usage": True},
         max_tokens=3072,
         seed=3301 + index,
-        cache_write=False,
+        ninfer={"cache_write": False},
     )
     with closing(http.client.HTTPConnection("127.0.0.1", PORT, timeout=40)) as conn:
         conn.connect()
@@ -63,18 +65,32 @@ def stream_request(index, gate, ready, stop):
                     f"stream {index}: HTTP {response.status}: {response.read(4096)!r}"
                 )
             count = 0
+            cached_tokens = None
             while not stop.is_set():
                 line = response.readline()
-                if not line or line.rstrip() == b"data: [DONE]":
-                    break
-                if line.startswith(b"data: "):
-                    for choice in json.loads(line[6:]).get("choices", []):
-                        delta = choice.get("delta", {})
-                        if delta.get("content") or delta.get("reasoning_content"):
-                            count += 1
-                    if count >= 4:
-                        ready.set()
-    return count
+                if not line:
+                    raise RuntimeError(f"stream {index}: ended without [DONE]")
+                if line.rstrip() == b"data: [DONE]":
+                    if cached_tokens is None:
+                        raise RuntimeError(f"stream {index}: missing prefix reuse usage")
+                    return count, cached_tokens
+                if not line.startswith(b"data: "):
+                    continue
+                event = json.loads(line[6:])
+                if "error" in event:
+                    raise RuntimeError(f"stream {index}: {event['error']}")
+                if (usage := event.get("usage")) is not None:
+                    cached_tokens = usage.get("prompt_tokens_details", {}).get("cached_tokens")
+                    if type(cached_tokens) is not int or cached_tokens != 0:
+                        raise RuntimeError(
+                            f"stream {index}: expected zero cached tokens, got {cached_tokens!r}"
+                        )
+                for choice in event.get("choices", []):
+                    delta = choice.get("delta", {})
+                    if delta.get("content") or delta.get("reasoning_content"):
+                        count += 1
+                if count >= 4:
+                    ready.set()
 
 
 def capture(concurrency, dest):
@@ -82,7 +98,10 @@ def capture(concurrency, dest):
     stop = threading.Event()
     ready = [threading.Event() for _ in range(concurrency)]
     with ThreadPoolExecutor(concurrency) as pool:
-        futures = [pool.submit(stream_request, i, gate, ready[i], stop) for i in range(concurrency)]
+        futures = [
+            pool.submit(stream_request, concurrency, i, gate, ready[i], stop)
+            for i in range(concurrency)
+        ]
         try:
             deadline = time.monotonic() + 60
             while not all(event.is_set() for event in ready):
@@ -102,16 +121,19 @@ def capture(concurrency, dest):
                 str(dest),
             )
             time.sleep(CAPTURE_SECONDS)
-            # Flush before disconnecting clients. A cutoff during host analysis can
-            # resume from these exports without repeating a finished GPU capture.
             nsys("stop", f"--session={SESSION}")
             for suffix in (".nsys-rep", ".sqlite"):
                 if not dest.with_suffix(suffix).stat().st_size:
                     raise RuntimeError(f"empty Nsight export: {dest.with_suffix(suffix)}")
-            dest.with_name("flushed").touch(exist_ok=False)
+            # Usage arrives at completion. Resume only after exports and all cold-prefix
+            # observations are recorded; the drain is outside the measured window.
+            counts, cached_tokens = zip(*(future.result() for future in futures), strict=True)
+            receipt = dest.with_name("flushed.tmp")
+            receipt.write_text(json.dumps(cached_tokens) + "\n")
+            receipt.replace(dest.with_name("flushed"))
         finally:
             stop.set()
-        print(f"C{concurrency} SSE chunks: {[future.result() for future in futures]}", flush=True)
+        print(f"C{concurrency} SSE chunks: {list(counts)}", flush=True)
 
 
 def settlements(kernels, api, dtoh):

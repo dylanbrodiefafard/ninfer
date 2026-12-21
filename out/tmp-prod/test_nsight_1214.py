@@ -1,4 +1,4 @@
-"""CPU checks for the production profile's guard, deadline, and resume boundary."""
+"""CPU checks for the production profile's guard, workload, and resume boundary."""
 
 import contextlib
 import fcntl
@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from functools import partial
@@ -16,6 +17,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import nsight_1214 as launch
+import nsight_capture_1214 as worker
 
 TELEMETRY = "/src/out/serve/deepseek-1214/active-pack/2026-12-21T145527.358993574Z-9ed34711781c"
 PRODUCTION_ARGV = [
@@ -143,6 +145,48 @@ try:
 except launch.LaunchError as exc:
     sys.exit(str(exc))
 """
+
+
+class WorkloadTest(unittest.TestCase):
+    def stream(self, concurrency, index, cached_tokens):
+        chunks = [b'data: {"choices":[{"delta":{"content":"text"}}],"usage":null}\n\n'] * 4
+        if cached_tokens is not None:
+            usage = {"usage": {"prompt_tokens_details": {"cached_tokens": cached_tokens}}}
+            chunks.append(f"data: {json.dumps(usage)}\n\n".encode())
+        chunks.append(b"data: [DONE]\n\n")
+        response = io.BytesIO(b"".join(chunks))
+        response.status = 200
+        ready = threading.Event()
+        with patch.object(worker.http.client, "HTTPConnection") as connect:
+            conn = connect.return_value
+            conn.getresponse.return_value = response
+            result = worker.stream_request(
+                concurrency, index, threading.Barrier(1), ready, threading.Event()
+            )
+        self.assertEqual(result, (4, 0))
+        self.assertTrue(ready.is_set())
+        method, path, payload, _ = conn.request.call_args.args
+        self.assertEqual((method, path), ("POST", "/v1/chat/completions"))
+        return json.loads(payload)
+
+    def test_request_shape_and_cold_prefixes(self):
+        prefixes = set()
+        for concurrency in worker.CONCURRENCIES:
+            for index in range(concurrency):
+                body = self.stream(concurrency, index, 0)
+                self.assertNotIn("cache_write", body)
+                self.assertEqual(body["ninfer"], {"cache_write": False})
+                self.assertIs(body["ninfer"]["cache_write"], False)
+                self.assertIs(body["stream_options"]["include_usage"], True)
+                prefix = body["messages"][0]["content"].split(". ", 1)[0]
+                self.assertNotIn(prefix, prefixes)
+                prefixes.add(prefix)
+        self.assertEqual(self.stream(8, 0, 0), self.stream(8, 0, 0))
+
+    def test_missing_or_nonzero_usage_fails_the_stream(self):
+        for count, error in ((None, "missing prefix reuse usage"), (1, "expected zero cached")):
+            with self.subTest(count=count), self.assertRaisesRegex(RuntimeError, error):
+                self.stream(1, 0, count)
 
 
 class LauncherTest(unittest.TestCase):
@@ -325,7 +369,7 @@ class LauncherTest(unittest.TestCase):
                 stage = root / f"attempt-test/c{c}"
                 stage.mkdir(parents=True)
                 (stage / "capture.nsys-rep").write_bytes(b"trace")
-            (root / "attempt-test/c1/flushed").touch()
+            (root / "attempt-test/c1/flushed").write_text("[0]\n")
             metrics = dict(
                 rounds=42,
                 mean_ms=12,
@@ -341,8 +385,22 @@ class LauncherTest(unittest.TestCase):
             self.assertTrue((root / "c1/capture.nsys-rep").is_file())
             self.assertFalse((root / "c8").exists())
             summary = (root / "summary.md").read_text()
-            self.assertIn("| 1 | 42 | 12.00 / 11.00 / 15.00 | 25.00%", summary)
+            self.assertIn("Prefix reuse (cached tokens)", summary)
+            self.assertIn("| 1 | 0 | 42 | 12.00 / 11.00 / 15.00 | 25.00%", summary)
             self.assertIn("| 8 | pending |", summary)
+
+    def test_resume_rejects_unverified_cold_prefix(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stage = root / "attempt-test/c1"
+            stage.mkdir(parents=True)
+            for receipt in ("[]", "[1]"):
+                with self.subTest(receipt=receipt):
+                    (stage / "flushed").write_text(receipt)
+                    with self.assertRaisesRegex(launch.LaunchError, "expected zero cached tokens"):
+                        launch.resume_captures(root)
+                    self.assertTrue((stage / "rejected").is_file())
+                    self.assertFalse((root / "c1").exists())
 
 
 if __name__ == "__main__":

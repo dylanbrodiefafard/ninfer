@@ -299,18 +299,21 @@ def summary(root):
         "Shares are summed CUDA kernel duration divided by round wall time; kernels may overlap.",
         "Helper acquire/join includes the primary GPU's wait; this is not an AMD kernel trace.",
         "",
-        "| C | Rounds | Round ms (mean / p50 / p95) | Helper acquire/join | Top CUDA kernels (% of round) |",
-        "|---:|---:|---:|---:|---|",
+        "| C | Prefix reuse (cached tokens) | Rounds | Round ms (mean / p50 / p95) | Helper acquire/join | Top CUDA kernels (% of round) |",
+        "|---:|---:|---:|---:|---:|---|",
     ]
     for c in CONCURRENCIES:
         receipt = root / f"c{c}/metrics.json"
         if not receipt.is_file():
-            lines.append(f"| {c} | pending | — | — | — |")
+            lines.append(f"| {c} | pending | — | — | — | — |")
             continue
         row = json.loads(receipt.read_text())
         times = " / ".join(f"{row[key]:.2f}" for key in ("mean_ms", "median_ms", "p95_ms"))
         top = "; ".join(f"`{name}` {share:.2f}%" for name, share in row["top_kernels"])
-        lines.append(f"| {c} | {row['rounds']} | {times} | {row['helper_share']:.2f}% | {top} |")
+        lines.append(
+            f"| {c} | {row['cached_tokens']} | {row['rounds']} | {times} | "
+            f"{row['helper_share']:.2f}% | {top} |"
+        )
     text = "\n".join(lines) + "\n"
     tmp = root / "summary.md.tmp"
     tmp.write_text(text)
@@ -319,13 +322,22 @@ def summary(root):
 
 
 def publish_capture(root, stage, concurrency):
-    if not (stage / "flushed").is_file():
+    receipt = stage / "flushed"
+    if not receipt.is_file():
         raise LaunchError(f"C{concurrency} did not flush a complete report: {stage}")
     try:
+        cached_tokens = json.loads(receipt.read_text())
+        if (
+            not isinstance(cached_tokens, list)
+            or len(cached_tokens) != concurrency
+            or any(type(count) is not int or count != 0 for count in cached_tokens)
+        ):
+            raise ValueError("expected zero cached tokens from every stream")
         metrics = analyze(stage / "capture.sqlite", concurrency)
+        metrics["cached_tokens"] = sum(cached_tokens)
     except (ValueError, sqlite3.DatabaseError) as exc:
         # Keep the trace for diagnosis without retrying analysis on the next invocation.
-        (stage / "flushed").rename(stage / "rejected")
+        receipt.rename(stage / "rejected")
         raise LaunchError(f"C{concurrency} trace rejected: {exc}") from exc
     (stage / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
     final = root / f"c{concurrency}"
