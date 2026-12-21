@@ -1,30 +1,31 @@
 """Single-record policies for the ATTR §2.4 layer-streamed held-out replay."""
 
 import argparse
-import importlib
-import json
+import importlib.util
+import math
 import os
 import sys
 from collections import defaultdict
-from contextlib import redirect_stdout
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
-from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 
 import addback
 import gguf
 import numpy as np
+import receipts as R
+import tokenizers
 import torch
 
 from tools.artifact.container import Artifact
-from tools.convert.deepseek_v4_1_flash.profiles import DECOMP, native_ids
+from tools.convert.deepseek_v4_1_flash.profiles import DECOMP, layer_prefix, native_ids
 
 B = addback.B
 S = addback.S
 core = addback.core
 BASE = B.TMPVW / "runs/max-max-1214-protected-03"
-CONTROL = B.TMPVW / "runs/max-max-1214-protected-03u4n/step2"
+CONTROL = B.TMPVW / "runs/max-max-1214-protected-03u4n"
 
 
 @dataclass(frozen=True)
@@ -48,33 +49,34 @@ UNITS = {
     "protect": comparisons(15, 77, "drop")
     | comparisons(14, 98, "drop")
     | comparisons(12, 132, "drop"),
-    "pm11": comparisons(38, 215, "gate_up", "down", "native")
+    "downstream-ablation": comparisons(38, 215, "gate_up", "down", "native")
     | comparisons(37, 16, "gate_up", "down", "native"),
 }
 
 
-def load_json(path):
-    return json.loads(path.read_text())
-
-
-def publish(path, value):
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(value, allow_nan=False) + "\n")
-    temporary.replace(path)
-
-
-def iq_planes(edit, slot, count):
-    """Map the existing B diagnostic encoder output in the artifact's native slot order."""
-    path = CONTROL / f"iq2-control/layer-{edit.layer:02d}.gguf"
-    tensors = {t.name: t for t in gguf.GGUFReader(path).tensors}
+def iq_planes(stream, edit, ids):
+    """Verify before mapping; copy only selected projections from that same open file."""
+    before = R.stamp(os.fstat(stream.fileno()))
+    digest, _ = R.snapshot(stream)
+    R.require(digest == R.IQ_DIGESTS[edit.layer], "IQ donor sidecar SHA-256 mismatch")
+    tensors = {t.name: t for t in gguf.GGUFReader(R.fd_path(stream)).tensors}
+    slot, count = ids.index(edit.expert), len(ids)
     parts = {"down": (2304, 5120)}
     if edit.mode == "xs":
         parts |= {"gate": (5120, 2304), "up": (5120, 2304)}
+    planes, slices = {}, {}
     for part, (cols, rows) in parts.items():
-        tensor = tensors[f"blk.{edit.layer}.ffn_{part}_exps.weight"]
-        if tensor.tensor_type.name != "IQ2_XS" or tuple(tensor.shape) != (cols, rows, count, 1):
-            raise ValueError(f"{path.name}: unexpected {part} codec or geometry")
-        yield part, tensor.data.reshape(count, rows, cols // 256 * 74)[slot], (cols, rows)
+        name = f"blk.{edit.layer}.ffn_{part}_exps.weight"
+        tensor = tensors[name]
+        R.require(
+            tensor.tensor_type.name == "IQ2_XS" and tuple(tensor.shape) == (cols, rows, count, 1),
+            f"{name}: unexpected donor codec or geometry",
+        )
+        raw = tensor.data.reshape(count, rows, cols // 256 * 74)[slot].copy()
+        planes[part] = raw, (cols, rows)
+        slices[part] = {"tensor": name, "shape": [cols, rows], "sha256": R.sha(raw)}
+    R.require_fd(stream, before)
+    return planes, {"sha256": digest, "ids": ids, "slot": slot, "codec": "IQ2_XS", "slices": slices}
 
 
 @dataclass
@@ -116,11 +118,11 @@ class Bank(B.Bank):
     def __init__(self, model, layer):
         super().__init__(model, layer)
         self.controls = {}
-        for record, (edit, slot, count) in model.iq_controls.items():
+        for record, planes in model.iq_controls.items():
             if record[0] == layer:
                 self.controls[record[1]] = {
-                    part: (torch.from_numpy(raw.copy()).to(self.device), shape)
-                    for part, raw, shape in iq_planes(edit, slot, count)
+                    part: (torch.from_numpy(raw).to(self.device), shape)
+                    for part, (raw, shape) in planes.items()
                 }
 
     def expert(self, expert, kind):
@@ -143,91 +145,180 @@ class Bank(B.Bank):
         return super().expert(expert, kind)
 
 
+class SourceFiles(B.base.ReadFiles):
+    def __init__(self, binding):
+        super().__init__()
+        self.entries = binding["files"]
+
+    def fileno(self, path):
+        fd = super().fileno(path)
+        R.require_fd(self.files[path], self.entries[path.name]["canonical_stat"])
+        return fd
+
+    def verify(self):
+        for path, stream in self.files.items():
+            R.require_fd(stream, self.entries[path.name]["canonical_stat"])
+
+
+class Source(B.base.Source):
+    def __init__(self, files, index):
+        self.directory, self.files = B.SOURCE, files
+        self.index, self.headers = index, {}
+
+
 class Model(B.Model):
+    def __init__(self, device, stack, artifact, keep, natives, source, index, controls):
+        # The inherited model's path-based constructor would reopen the sealed inputs.
+        ExitStack.__init__(self)
+        self.device = device
+        self.files = stack.enter_context(SourceFiles(source))
+        self.source = Source(self.files, index)
+        tokenizer = B.SOURCE / "tokenizer.json"
+        self.files.fileno(tokenizer)
+        token_map, _ = B.build_compressed_token_map(R.fd_path(self.files.files[tokenizer]))
+        self.constants = B.derive_constants(np.asarray(token_map, dtype=np.int64))
+        self.artifact, self.keep, self.natives = artifact, [sorted(k) for k in keep], natives
+        self.quant = B.PackedWeights(artifact, self.source, self.keep, DECOMP)
+        self.decode = B.ExpertDecode(device)
+        self.pages = B.base.PageReads(self, B.base.Timing(device), 1 << 30, ())
+        self.iq_controls = controls
+
     def bank(self, layer):
         return Bank(self, layer)
 
 
-def inputs(work, units):
+def open_pack(stack, run, binding):
+    stream = stack.enter_context((run / "step2/superset.ninfer").open("rb"))
+    R.require_fd(stream, binding["artifact"])
+    stack.callback(R.require_fd, stream, binding["artifact"])
+    return stack.enter_context(Artifact.open(R.fd_path(stream)))
+
+
+def panel(stack, work):
     private = next(p for p in work.parents if p.name == "private")
-    reference = load_json(private / "attr-20261219-175116/holdout/addback.json")
-    manifest = Path(reference["manifest"])
-    if (
-        not manifest.resolve().is_relative_to(private)
-        or Path(reference["run"]).resolve() != BASE.resolve()
-        or reference["metrics"] != ["tc", "eos"]
-        or reference["layers"] != B.ref.N_LAYERS
-        or reference["labels"]
-        or reference["max_tokens"] is not None
-    ):
-        raise ValueError("reference is not the complete ATTR W0 served replay")
-    sessions = set((work / "inputs/sessions.txt").read_text().strip().split(","))
+    _, archive = R.read(work / "inputs/archive-seal.json")
+    reference_sha, reference = R.read(
+        private / "attr-20261219-175116/holdout/addback.json", archive["reference"]
+    )
+    manifest = Path(reference["manifest"]).resolve(strict=True)
+    R.require(
+        manifest.is_relative_to(private)
+        and Path(reference["run"]).resolve() == BASE.resolve()
+        and reference["metrics"] == ["tc", "eos"]
+        and reference["layers"] == B.ref.N_LAYERS
+        and not reference["labels"]
+        and reference["max_tokens"] is None,
+        "reference is not the complete ATTR W0 served replay",
+    )
+    stream = stack.enter_context(manifest.open("rb"))
+    before = R.stamp(os.fstat(stream.fileno()))
+    manifest_sha, _ = R.snapshot(stream)
+    R.require(manifest_sha == archive["manifest"], "manifest does not match archived comparators")
+    sessions_sha, selection = R.read(work / "inputs/sessions.txt", parse=False)
+    sessions = set(selection.decode().strip().split(","))
     names = [name for name in reference["values"] if name.split("-")[0] in sessions]
-    seqs = S.load(names, manifest=manifest)
-    if len(sessions) != 8 or sum(len(s.probes) for s in seqs) != 204:
-        raise ValueError("reference is not the ATTR held-out split")
+    seqs = S.load(names, manifest=R.fd_path(stream))
+    R.require_fd(stream, before)
+    R.require(
+        len(sessions) == 8 and sum(len(s.probes) for s in seqs) == 204,
+        "reference is not the ATTR held-out split",
+    )
+    rows, sealed_seqs = [], []
     for s in seqs:
-        if (
-            not Path(s.path).resolve().is_relative_to(private)
-            or Path(s.path).stat().st_size < 4 * s.length
-        ):
-            raise ValueError("held-out token input missing or truncated")
+        path = Path(s.path).resolve(strict=True)
+        R.require(path.is_relative_to(private), "held-out input is outside private/")
+        stream = stack.enter_context(path.open("rb"))
+        before = R.stamp(os.fstat(stream.fileno()))
+        digest, _ = R.snapshot(stream)
+        stack.callback(R.require_fd, stream, before)
+        sealed = replace(s, path=str(R.fd_path(stream)))
+        ids = sealed.ids()
+        for p in s.probes:
+            R.require(
+                s.replay_start <= p["pos"] < s.length - 1 and ids[p["pos"] + 1] == p["target"],
+                "held-out probe does not match its next token",
+            )
         for arm in ("full", "noise"):
-            if np.shape(reference["values"][s.name][arm]["terms"]) != (len(s.probes), 3):
-                raise ValueError("reference terms do not match held-out rows")
-    if not (B.SOURCE / "model.safetensors.index.json").is_file():
-        raise ValueError("source checkpoint index is missing")
-    keep = B.read_keep(BASE / "step1/keep.json", max_experts=320)
-    controls = {}
-    with Artifact.open(BASE / "step2/superset.ninfer") as base:
-        natives = [set(native_ids(base, layer, DECOMP)) for layer in range(B.ref.N_LAYERS)]
-        if sum(map(len, keep)) != 9363 or sum(map(len, natives)) != 223:
-            raise ValueError("unexpected W0 keep or native counts")
-        for unit in units:
-            for edit in UNITS[unit].values():
-                layer, expert, mode = edit.layer, edit.expert, edit.mode
-                present = expert in keep[layer]
-                if present == (mode == "admit_native") or (
-                    mode not in ("drop", "admit_native") and expert in natives[layer]
-                ):
-                    raise ValueError(f"{edit}: intervention would not match W0 membership/codec")
-                if mode.startswith("xs"):
-                    with Artifact.open(CONTROL / "superset.ninfer") as donor:
-                        ids = tuple(native_ids(donor, layer, DECOMP))
-                    control = (edit, ids.index(expert), len(ids))
-                    tuple(iq_planes(*control))  # Validate GGUF headers without decoding weights.
-                    controls[layer, expert] = control
-    return reference, manifest, seqs, controls
+            R.require(
+                np.shape(reference["values"][s.name][arm]["terms"]) == (len(s.probes), 3),
+                "reference terms do not match held-out rows",
+            )
+        rows.append(
+            dict(name=s.name, length=s.length, start=s.replay_start, probes=s.probes, sha256=digest)
+        )
+        sealed_seqs.append(sealed)
+    R.require(
+        R.sha(R.encode([(r["name"], r["sha256"]) for r in rows])) == archive["tokens"],
+        "token sidecars do not match archived comparators",
+    )
+    return (
+        reference,
+        sealed_seqs,
+        dict(reference=reference_sha, manifest=manifest_sha, sessions=sessions_sha, rows=rows),
+    )
 
 
-def replay(reference, manifest, seqs, controls, edits, directory):
+def interventions(stack, edits, keep, natives, base, w0):
+    binding, controls, codecs = {}, {}, {}
+    for edit in edits.values():
+        layer, expert, mode = edit.layer, edit.expert, edit.mode
+        present = expert in keep[layer]
+        R.require(
+            present != (mode == "admit_native")
+            and (mode in ("drop", "admit_native") or expert not in natives[layer]),
+            f"{edit}: intervention would not match W0 membership/codec",
+        )
+        if not present:
+            codec = ["pruned", "pruned"]
+        elif expert in natives[layer]:
+            codec = ["MXFP4", "MXFP4"]
+        else:
+            # The unmarked replay bank decodes core and extra planes with the layer codec.
+            prefix = layer_prefix(layer) + "routed_experts/"
+            codec = [base.find(prefix + part).format for part in ("gate_up", "down")]
+        codecs[f"{layer}:{expert}"] = codec
+        if mode.startswith("xs"):
+            expected = (
+                ["GGML_IQ2_XS", "GGML_IQ2_XXS"]
+                if mode == "xs_down"
+                else ["GGML_IQ2_XXS", "GGML_IQ1_M"]
+            )
+            R.require(codec == expected, f"{edit}: W0 codec pair differs from the planned contrast")
+            if not binding:
+                pack, _, swap = R.pack(CONTROL, w0)
+                R.require(
+                    swap["inputs"]["payload-source-receipt.json"] == R.SOURCE_SHA,
+                    "IQ donor source differs from the replay source",
+                )
+                donor = open_pack(stack, CONTROL, pack)
+                binding = {"pack": pack, "controls": {}}
+            ids = native_ids(donor, layer, DECOMP)
+            path = CONTROL / f"step2/iq2-control/layer-{layer:02d}.gguf"
+            with path.open("rb") as stream:
+                planes, receipt = iq_planes(stream, edit, ids)
+            binding["controls"][str(edit)] = receipt
+            controls[layer, expert] = planes
+    return binding, controls, codecs
+
+
+def replay(model, reference, seqs, edits, receipt):
     arms = [addback.Arm("null", mods=["null"], null=True)]
     arms.extend(RecordArm(name, edit) for name, edit in edits.items())
     specs = ["tc", "eos"]
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
-    with Model(torch.device("cuda"), run=BASE) as model:
-        model.iq_controls = controls
-        args = SimpleNamespace(layers=B.ref.N_LAYERS, chunk=4096)
-        values = addback.run(model, seqs, arms, specs, args, print)
+    args = SimpleNamespace(layers=B.ref.N_LAYERS, chunk=4096)
+    values = addback.run(model, seqs, arms, specs, args, print)
+    model.files.verify()
     # Full and perturbed-Full are invariant comparators from this exact W0 replay panel.
     # The packed base and independent packed null are replayed for every unit.
     for seq, scores in values.items():
         scores.update({arm: reference["values"][seq][arm] for arm in ("full", "noise")})
-    publish(
-        directory / "addback.json",
-        {
-            "metrics": specs,
-            "arms": [a.name for a in arms] + ["full", "noise"],
-            "mods": {a.name: a.mods for a in arms},
-            "layers": args.layers,
-            "run": str(BASE),
-            "manifest": str(manifest),
-            "labels": "",
-            "max_tokens": None,
-            "values": values,
-        },
-    )
+    return {
+        "receipt": receipt,
+        "arms": [a.name for a in arms] + ["full", "noise"],
+        "values": values,
+    }
 
 
 def contrasts(doc, edits, column):
@@ -284,11 +375,46 @@ def contrasts(doc, edits, column):
     return result
 
 
-def undefined_fraction(token):
-    # ATTR's normalized recovery is undefined for nonpositive recovery headroom.
-    if token == "NaN":
-        return None
-    raise ValueError(f"nonfinite ATTR result: {token}")
+def summary(doc, column, analyze):
+    """ATTR holdout recovery for rows/tc and rows/eos, in the sealed row order."""
+    names = ["base", *doc["arms"]]
+    seq = np.array(
+        [
+            name.split("-")[0]
+            for name, values in doc["values"].items()
+            for _ in values["base"]["terms"]
+        ]
+    )
+    lp = {
+        arm: np.concatenate(
+            [np.asarray(v[arm]["terms"])[:, column] for v in doc["values"].values()]
+        )
+        for arm in names
+    }
+    full = lp["full"]
+    gw, gn = abs(lp["base"] - full), abs(lp["noise"] - full)
+    entry = dict(
+        n=len(seq),
+        contexts=len(set(seq)),
+        w0_abs_gap=float(gw.mean()),
+        noise_abs_gap=float(gn.mean()),
+        null_vs_w0_abs=float(abs(lp["null"] - lp["base"]).mean()),
+    )
+    sel = np.ones(len(seq), bool)
+
+    def finite(value):
+        return None if math.isnan(value) else value
+
+    for arm in names:
+        if arm not in ("base", "full", "noise"):
+            gap = abs(lp[arm] - full)
+            net, ci = analyze.net_recovery(gw, gap, gn, seq, sel)
+            entry[arm] = dict(
+                abs_gap=float(gap.mean()),
+                net_vs_w0=finite(net),
+                ci90=[finite(bound) for bound in ci],
+            )
+    return entry
 
 
 def main():
@@ -296,32 +422,73 @@ def main():
     parser.add_argument("--check", action="store_true")
     parser.add_argument("units", nargs="+", choices=tuple(UNITS))
     args = parser.parse_args()
-    if not args.check:
-        if len(args.units) != 1:
-            parser.error("run one unit at a time through launch.sh")
-        os.setpriority(os.PRIO_PROCESS, 0, -5)
+    if not args.check and len(args.units) != 1:
+        parser.error("run one unit at a time through launch.sh")
     work = Path(os.environ["PI_WORKER_ROOT"]) / "c4exp"
-    sys.path.insert(0, str(work / "inputs"))
-    importlib.import_module("analyze")  # Holdout imports the original c3fwd bootstrap helper.
-    holdout = importlib.import_module("holdout")
-    reference, manifest, seqs, controls = inputs(work, args.units)
-    if args.check:
-        return
+    helper = work / "inputs/analyze.py"
+    helper_sha, helper_bytes = R.read(helper, parse=False)
+    spec = importlib.util.spec_from_file_location("analyze", helper)
+    analyze = importlib.util.module_from_spec(spec)
+    exec(compile(helper_bytes, str(helper), "exec"), analyze.__dict__)
+    impl = R.implementation()
+    impl["files"][str(helper)] = helper_sha
+    impl["runtime"] = dict(
+        python=sys.version,
+        torch=torch.__version__,
+        numpy=np.__version__,
+        tokenizers=tokenizers.__version__,
+        cuda=torch.version.cuda,
+    )
     unit = args.units[0]
-    edits = UNITS[unit]
-    directory = work / "results" / unit
-    raw = directory / "addback.json"
-    if not raw.is_file():
-        replay(reference, manifest, seqs, controls, edits, directory)
-    doc = load_json(raw)
-    sys.argv = [holdout.__file__, str(raw)]
-    with redirect_stdout(StringIO()) as output:
-        holdout.main()
-    summary = json.loads(output.getvalue(), parse_constant=undefined_fraction)
-    metrics = {}
-    for i, metric in enumerate(("rows/tc", "rows/eos")):
-        metrics[metric] = {"attr": summary[metric], "paired_nats_per_row": contrasts(doc, edits, i)}
-    publish(directory / "report.json", {"unit": unit, "metrics": metrics})
+    with ExitStack() as stack:
+        reference, seqs, panel_binding = panel(stack, work)
+        w0, keep, _ = R.pack(BASE)
+        base = open_pack(stack, BASE, w0)
+        natives = [frozenset(native_ids(base, layer, DECOMP)) for layer in range(B.ref.N_LAYERS)]
+        R.require(
+            sum(map(len, keep)) == 9363 and sum(map(len, natives)) == 223,
+            "unexpected W0 keep or native counts",
+        )
+        source, index = R.source_inputs(B.SOURCE, R.SOURCE_SHA)
+        common = dict(
+            panel=panel_binding,
+            w0=w0,
+            source=source,
+            implementation=impl,
+            geometry=dict(metrics=["tc", "eos"], layers=B.ref.N_LAYERS, chunk=4096),
+        )
+        for name in args.units:
+            donor, controls, codecs = interventions(stack, UNITS[name], keep, natives, base, w0)
+        if args.check:
+            R.verify_implementation(impl)
+            return
+        edits = UNITS[unit]
+        receipt = dict(
+            run=common,
+            unit=unit,
+            arms=[[name, str(edit)] for name, edit in edits.items()],
+            w0_codecs=codecs,
+            iq_donor=donor,
+        )
+        directory = work / "results" / unit / R.sha(R.encode(receipt))
+        raw_sha, doc, complete = R.load_result(directory, receipt)
+        if doc is None:
+            model = Model(torch.device("cuda"), stack, base, keep, natives, source, index, controls)
+            doc = replay(model, reference, seqs, edits, receipt)
+    R.verify_implementation(impl)
+    if complete:
+        print(f"{unit}: complete, verified skip")
+        return
+    if raw_sha is None:
+        directory.mkdir(parents=True, exist_ok=True)
+        R.publish(directory / "addback.json", doc)
+        raw_sha, doc, _ = R.load_result(directory, receipt)
+    metrics = {
+        metric: {"attr": summary(doc, i, analyze), "paired_nats_per_row": contrasts(doc, edits, i)}
+        for i, metric in enumerate(("rows/tc", "rows/eos"))
+    }
+    R.publish(directory / "report.json", dict(receipt=receipt, raw_sha256=raw_sha, metrics=metrics))
+    print(f"{unit}: complete")
 
 
 if __name__ == "__main__":

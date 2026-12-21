@@ -1,19 +1,41 @@
 # Candidate 4: held-out record queue
 
-From the `deepseek-1214-c4exp` worktree, after production stops:
+Set `PI_WORKER_ROOT` to the private worker directory used to stage the ATTR panel. From this
+worktree, after production stops:
 
 ```sh
-out/tmp-vw/c4exp/launch.sh
-# Or set a hard stop at the end of the GPU window:
-out/tmp-vw/c4exp/launch.sh --until '03:00'
+out/tmp-vw/c4exp/launch.sh --check   # CPU only; no GPU probes, locks, or result writes
+out/tmp-vw/c4exp/launch.sh --until 'tomorrow 03:00'
 ```
 
-`--unit UNIT` selects one unit. `--check` validates the staged inputs with devices hidden and
-without taking GPU locks. Do not use `chrt --idle` for the GPU launch; the worker sets nice −5.
-The launcher requires the existing ATTR/measure worktrees and installed measurement venv. The
-frozen held-out split and original analysis helper are staged under `PI_WORKER_ROOT/c4exp/inputs`.
-The launcher takes both shared GPU locks without waiting, requires both the 5090 and KFD compute
-clients to be idle, and checks 45 GiB of available host RAM before each unit.
+Omitting `--until` leaves the worker without a time-of-day cutoff. `--unit UNIT` selects one unit.
+Launch with the same systemd user manager as PM6, with cgroup v2 and the existing ATTR/measure
+worktrees and measurement venv. Do not use `chrt --idle` for GPU work. The worker requires five
+clean seconds on the 5090 and KFD and at least 45 GiB of host and applicable cgroup memory headroom.
+
+## Production handoff
+
+Run the production restart through this interlock under the same account and `PI_WORKER_ROOT`:
+
+```sh
+out/tmp-vw/c4exp/launch.sh --handoff -- PRODUCTION_COMMAND [ARG ...]
+```
+
+The production command must retain the inherited locks and must not reacquire them. The keeper
+alone holds the NVIDIA queue and shared GPU locks, in that order. It publishes its identity, the
+driver PID/start time/group, and the exact worker service before launch; the driver records the
+submitter. The worker service contains every descendant (including new process groups) and covers
+checks, replay, and reporting. Normal teardown waits for the service, then verifies GPU clearance
+before release. The keeper's hard release is no later than `--until` plus four minutes, or four
+minutes from a failure without `--until`; losing the supervisor never delays that release.
+
+The handoff independently has a four-minute cutoff, including without `--until`. It stops only the
+identified C4 scope, waits for worker exit, and checks the 5090 and KFD independently of keeper
+release. It transfers the locks to production only after verifying clearance. If clearance fails,
+it returns nonzero without starting production; a free lock alone does not authorize restart.
+No production service configuration is modified by the launcher.
+
+## Units and resume
 
 | Order | Unit | Independently changed arms | RTX 5090 estimate |
 |---|---|---|---:|
@@ -21,26 +43,35 @@ clients to be idle, and checks 45 GiB of available host RAM before each unit.
 | 2 | `promote-18` | Restore one missing slot, at source MXFP4 | 20–24 min |
 | 3 | `promote-19` | Restore one missing slot, at source MXFP4 | 20–24 min |
 | 4 | `protect` | Remove each protected slot separately, without changing other weights | 26–31 min |
-| 5 | `pm11` | Source gate/up, source down, and both, separately for each codec-test record | 20–24 min |
+| 5 | `downstream-ablation` | Source gate/up, source down, and both, separately for each codec-test record | 20–24 min |
 
-Estimates scale the historical ATTR §2.4 layer loads and forward times by held-out replay
-work and post-branch arm counts. Total: about 105–126 minutes, not including a wait for production.
-Cold reads and compiler caches can move the estimate. A stopped run can be relaunched with a
-new deadline: the launcher skips complete units, resumes reporting if the forward was published,
-and repeats only an interrupted forward. Raw scores, per-unit reports, logs, and caches stay
-under `PI_WORKER_ROOT/c4exp/`.
+Estimates scale the historical ATTR §2.4 layer loads and forward times by held-out replay work
+and post-branch arm counts. Total: about 105–126 minutes, excluding cold-start variation. Private
+logs are at `PI_WORKER_ROOT/c4exp/<unit>.log`; results are under `results/<unit>/<receipt-sha256>/`.
+The raw result and report carry the same run and unit receipt; the report also binds the exact raw
+result. Relaunch validates inputs and results even on a complete skip. A changed valid identity starts
+that unit in a fresh directory; an input that violates an admitted pack, source, donor or archived
+comparator seal is rejected, not rebound. Incomplete reporting can resume from valid raw scores.
 
-All comparisons use the exact ATTR W0 artifact and held-out served-replay rows. The existing
-ATTR runner recomputes downstream attention/index state and expert routes for each intervention.
-Each unit reruns W0 and a packed null; Full and perturbed-Full are the archived comparators for
-these same rows. The report applies ATTR's session-bootstrap recovery to `rows/tc` and
-`rows/eos`, with a fresh null floor and paired absolute-gap differences in nats per row. An
-IQ substitute should show resolved positive gain and an upper paired loss bound no greater
-than the null floor, on both metrics, before calling the native benefit retained.
+The private `inputs/archive-seal.json` ties the already-reviewed archived Full/noise results to
+its exact manifest and token sidecars. Its `reference` and `manifest` entries are SHA-256 of the
+original files; `tokens` is SHA-256 of the compact JSON array of `[sequence name, token-file SHA-256]`
+pairs in archived result order after applying `inputs/sessions.txt`. This is admission evidence for
+that archive, not a seal to regenerate from changed inputs. `inputs/analyze.py` is the original
+ATTR bootstrap helper and is bound by its contents. The worker verifies existing W0/B pack seals
+and the canonical source checkpoint's sealed per-file SHA-256s, without rehashing the multi-hundred-GB
+checkpoint. The IQ donor file is hashed through the same open descriptor used to extract the
+bound, ordered source-ID slices; its SHA-256 and per-projection digests are in the codec unit receipt.
 
-The IQ arms reuse the calibrated B diagnostic IQ2_XS planes, leaving the already-XS gate/up
-plane in W0 untouched where only down is raised. Both missing slots lack observed donor
-calibration rows, so the promotion units test native admission, not admission at matched
-precision. PM11 mixes source and W0 projections only in the reference calculation: it does not
-construct a hybrid packed artifact or qualify a production path. Protection results apply to
-the held-out decision rows, not to production loop incidence.
+All arms recompute downstream attention/index state and expert routes on the same held-out rows.
+Each unit reruns W0 and a packed null; Full and perturbed-Full are the archived comparators. Reports
+use ATTR's session-bootstrap recovery on `rows/tc` and `rows/eos`, a fresh null floor and paired
+absolute-gap differences. The IQ raises leave W0 gate/up untouched where only down is raised. The
+promotion units test native admission, not matched precision. Protection is a held-out decision-row
+ablation, not an estimate of production loop incidence.
+
+**PM11 disposition:** `downstream-ablation` is the native-vs-W0 downstream precursor in
+[the selection plan](../../../plans/deepseek-1214-c4-selection.md), not the PM11 projection probe.
+The later `pm11-projection-probes` unit is not in this queue. It must measure the frozen-input
+XXS/XS and source MXFP4 projection factorials, relative RMSE against clamped SwiGLU, sink-channel
+and gradient-dot-output effects at held-out decision and loop-entry rows before PM11 is proposed.

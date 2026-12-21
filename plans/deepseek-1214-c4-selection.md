@@ -126,7 +126,9 @@ status authority. A precision-only refresh adds W0 when available; it does not a
 
 ## Evidence gaps and measurements
 
-1. **PM11 and IQ substitution.** Start with the two source-proven kept records and a compact
+1. **PM11 and IQ substitution (later `pm11-projection-probes` unit).** The C4 queue's
+   `downstream-ablation` is only a native-vs-W0 downstream precursor on held-out `rows/tc` and
+   `rows/eos`, not this projection probe. Start with the two source-proven kept records and a compact
    panel of high-margin IQ nominations (L10–19 calibration, L20–29 incident, late direct
    attribution, BOS controls and route-matched quiet controls). Use frozen W0 replay activations,
    exact IDs, router weights, and source-calibrated packed candidates. Measure each record on the
