@@ -137,20 +137,43 @@ template <typename Draw>
     return depth;
 }
 
+// How round-time residuals split between a level shared by every width and each width's own part.
+enum class OwnResidual : std::uint8_t {
+    Tape,  // width k's forced residual tape in order (its slow drift kept)
+    White, // the same tape's values in hashed order (its distribution kept, no autocorrelation)
+};
+
+// The defaults are the fit to the Nano C8/C12 adaptive campaign logs (README.md, Model): one level
+// carries all of K0's variation, width k's log time moves with it by (s_k / s_0)^0.65 (1.43 for K1
+// at C8, the ratio of host expert reads' shares of round time) and the rest is white.
+struct TimingShape {
+    double rho         = 1.0;  // K0's shared share of its log spread
+    double elasticity  = 0.65; // shared amplitude of width k: rho s_0 (s_k / s_0)^elasticity
+    OwnResidual own    = OwnResidual::White;
+    double switch_cost = 0.0; // extra relative cost of the first round after a change of width
+};
+
 // Round seconds of width k at round i: the forced mean price times
-// exp(spread_k (rho z_common(i) + sqrt(1 - rho^2) z_k(i))), normalized to mean one over 8192
-// rounds. z_k is width k's own forced residual tape and z_common the K0 tape read backwards (its
-// autocorrelation kept, decorrelated from every forward tape). `offset` shifts every tape (one
-// replicate); the first round after a change of width costs 1 + switch_cost more.
+// exp(a_k z_common(i) + o_k z_k(i)), normalized to mean one over 8192 rounds. a_k is the shared
+// amplitude (TimingShape), capped at the width's forced log spread s_k, and o_k =
+// sqrt(s_k^2 - a_k^2) its own; with elasticity 1 every width keeps the share rho. z_common is the
+// K0 tape read backwards (its autocorrelation kept, decorrelated from every forward tape) and z_k
+// width k's own residual. `offset` shifts every tape (one replicate).
 class Timing {
 public:
-    Timing(std::vector<double> price_seconds, std::vector<double> log_spread,
-           const std::vector<std::vector<double>>* residuals, double rho, double switch_cost,
+    Timing(std::vector<double> price_seconds, const std::vector<double>& log_spread,
+           const std::vector<std::vector<double>>* residuals, const TimingShape& shape,
            std::size_t offset)
-        : price_(std::move(price_seconds)), spread_(std::move(log_spread)), residuals_(residuals),
-          rho_(rho), switch_cost_(switch_cost), offset_(offset), norm_(price_.size(), 1.0) {
-        if (residuals_->empty() || (*residuals_)[0].empty()) {
-            throw std::runtime_error("timing needs the K0 residual tape");
+        : price_(std::move(price_seconds)), shared_(price_.size(), 0.0), own_(price_.size(), 0.0),
+          residuals_(residuals), shape_(shape), offset_(offset), norm_(price_.size(), 1.0) {
+        if (residuals_->empty() || (*residuals_)[0].empty() || log_spread[0] <= 0.0) {
+            throw std::runtime_error("timing needs the K0 residual tape and spread");
+        }
+        for (std::size_t k = 0; k < price_.size(); ++k) {
+            const double s = log_spread[k];
+            shared_[k]     = std::min(s, shape.rho * log_spread[0] *
+                                             std::pow(s / log_spread[0], shape.elasticity));
+            own_[k]        = std::sqrt(std::max(0.0, s * s - shared_[k] * shared_[k]));
         }
         constexpr std::size_t kNormRounds = 8192;
         for (std::size_t k = 0; k < price_.size(); ++k) {
@@ -162,7 +185,7 @@ public:
 
     [[nodiscard]] double seconds(std::size_t k, std::size_t round, bool switched) const {
         const double factor = std::exp(log_factor(k, round)) / norm_[k];
-        return price_[k] * factor * (switched ? 1.0 + switch_cost_ : 1.0);
+        return price_[k] * factor * (switched ? 1.0 + shape_.switch_cost : 1.0);
     }
 
 private:
@@ -170,14 +193,20 @@ private:
         const std::vector<double>& common = (*residuals_)[0];
         const std::size_t back            = (round + 3 * offset_) % common.size();
         const double shared               = common[common.size() - 1 - back];
-        const std::vector<double>& own    = (*residuals_)[k];
-        const double mine                 = own.empty() ? 0.0 : own[(round + offset_) % own.size()];
-        return spread_[k] * (rho_ * shared + std::sqrt(1.0 - rho_ * rho_) * mine);
+        const std::vector<double>& tape   = (*residuals_)[k];
+        double mine                       = 0.0;
+        if (!tape.empty()) {
+            const std::size_t i = shape_.own == OwnResidual::Tape
+                                      ? round + offset_
+                                      : mix64(mix64(round ^ (offset_ << 32U)) ^ k);
+            mine                = tape[i % tape.size()];
+        }
+        return shared_[k] * shared + own_[k] * mine;
     }
 
-    std::vector<double> price_, spread_;
+    std::vector<double> price_, shared_, own_;
     const std::vector<std::vector<double>>* residuals_;
-    double rho_, switch_cost_;
+    TimingShape shape_;
     std::size_t offset_;
     std::vector<double> norm_;
 };

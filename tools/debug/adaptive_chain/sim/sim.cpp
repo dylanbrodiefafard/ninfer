@@ -23,10 +23,15 @@
 //   g++ -O3 -std=c++20 -I/src/src -I/src/include
 //       /src/tools/debug/adaptive_chain/sim/sim.cpp -o /tmp/chain_sim
 // Run:
-//   /tmp/chain_sim [--reps N] [--rho R] [--switch S] [--content coupled|fresh|position]
-//                  [--quiet] [--predict] WORLD...
-// --predict adds the controller's mean predicted tokens per round and panel price per width
-// against the forced runs' realized values.
+//   /tmp/chain_sim [--reps N] [--rho R] [--elasticity E] [--own white|tape] [--switch S]
+//                  [--content coupled|fresh|position] [--trace DIR] [--quiet] [--predict] WORLD...
+// --rho, --elasticity and --own shape the timing model (chain_sim::TimingShape; the defaults are
+// the calibrated fit) and --switch adds a first-round switch cost. --trace writes the controller's
+// rounds of the first replicate as one chain log per world into DIR, for log_checks.py and the same
+// analyses as live logs. --predict adds the controller's mean predicted tokens per round and panel
+// price per width against the forced runs' realized values. Loss against F is charged per round
+// at F's cost for the same round index, so rounds taken in slow phases are not blamed for the
+// level.
 
 #include "runtime/generation/adaptive_chain.h"
 
@@ -38,7 +43,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <fstream>
 #include <optional>
+#include <ostream>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -62,12 +69,12 @@ constexpr std::uint32_t kMaxRows      = 12;
 constexpr std::int64_t kContextTokens = std::int64_t{1} << 20;
 
 struct Options {
-    int reps           = 4;
-    double rho         = 0.8;
-    double switch_cost = 0.0;
-    Content content    = Content::Coupled;
-    bool quiet         = false;
-    bool predict       = false;
+    int reps = 4;
+    chain_sim::TimingShape timing;
+    std::string trace_dir;
+    Content content = Content::Coupled;
+    bool quiet      = false;
+    bool predict    = false;
 };
 
 // A world with its simulated conditionals a_k(h) (index [k][h], h = 1..k).
@@ -112,7 +119,8 @@ private:
 
 struct Run {
     double tokens = 0.0, seconds = 0.0;
-    std::vector<float> round_tokens, round_seconds; // forced runs
+    std::vector<float> round_tokens, round_seconds;
+    std::vector<std::uint8_t> round_roles, round_arms; // the controller's rounds
     std::array<double, kRoles> role_seconds{}, role_tokens{};
     std::array<double, kMaxWidths> arm_seconds{}, predicted_tokens{}, panel_seconds{};
     std::size_t decisions = 0;
@@ -121,10 +129,11 @@ struct Run {
 };
 
 // One policy over the world's lanes until the first lane exhausts its tape. forced: a fixed width,
-// or negative for the controller.
+// or negative for the controller. A non-null trace receives the controller's rounds as a chain log
+// (session, start and batch records with the fields log_checks.py reads).
 template <std::uint32_t MaxK>
 Run simulate(const Point& point, const chain_sim::Timing& timing, int forced, Content content,
-             std::uint64_t replicate) {
+             std::uint64_t replicate, std::ostream* trace = nullptr) {
     const World& w = point.world;
     std::vector<PositionTape> tapes;
     for (std::uint32_t r = 0; r < w.c; ++r) {
@@ -134,14 +143,18 @@ Run simulate(const Point& point, const chain_sim::Timing& timing, int forced, Co
     std::vector<rt::ChainEvidence<MaxK>> evidence(w.c);
     for (auto& e : evidence) { rt::chain_reset(e, law); }
     rt::ChainController<MaxK> controller(w.c, kContextTokens);
-    std::vector<std::int64_t> position(w.c, 0);
+    std::vector<std::int64_t> token_position(w.c, 0);
     std::vector<std::size_t> round(w.c, 0);
     Run run;
     std::optional<std::uint32_t> previous;
+    if (trace != nullptr) {
+        *trace << R"({"type":"session","version":3})" << '\n'
+               << R"({"type":"start","lanes":)" << w.c << R"(,"ceiling":)" << w.kmax << "}\n";
+    }
     for (std::size_t i = 0;; ++i) {
         for (std::uint32_t r = 0; r < w.c; ++r) {
             const std::vector<std::uint32_t>& tape = w.lanes[r % w.lanes.size()];
-            const bool done = content == Content::Position ? position[r] >= tapes[r].end()
+            const bool done = content == Content::Position ? token_position[r] >= tapes[r].end()
                                                            : round[r] >= tape.size();
             if (done) { return run; }
         }
@@ -149,21 +162,27 @@ Run simulate(const Point& point, const chain_sim::Timing& timing, int forced, Co
         for (std::uint32_t r = 0; r < w.c; ++r) {
             rows[r] = {.evidence = &evidence[r], .cap = w.kmax};
         }
-        auto arm  = static_cast<std::uint32_t>(forced);
-        auto role = rt::ChainRole::Use;
+        auto arm               = static_cast<std::uint32_t>(forced);
+        auto role              = rt::ChainRole::Use;
+        std::uint64_t block    = 0;
+        std::uint32_t position = 0;
+        rt::ChainTrace<MaxK> panel{};
         if (forced < 0) {
             const std::int64_t frontier =
-                w.prompt_tokens + *std::max_element(position.begin(), position.end());
+                w.prompt_tokens + *std::max_element(token_position.begin(), token_position.end());
             const rt::ChainDecision decision =
                 controller.choose(std::span(rows).first(w.c), w.kmax, frontier, false, 1,
                                   rt::AdaptiveTimingSample::Clean);
-            arm               = decision.arm;
-            role              = decision.role;
-            const auto& trace = controller.trace();
+            arm                 = decision.arm;
+            role                = decision.role;
+            const auto& decided = controller.trace();
             for (std::uint32_t k = 0; k <= w.kmax; ++k) {
-                run.predicted_tokens[k] += trace.tokens[k];
-                run.panel_seconds[k] += trace.seconds[k];
+                run.predicted_tokens[k] += decided.tokens[k];
+                run.panel_seconds[k] += decided.seconds[k];
             }
+            block    = decided.block;
+            position = decided.position;
+            panel    = decided;
             ++run.decisions;
         }
         std::array<rt::ChainOutcome<MaxK>, kMaxRows> outcomes{};
@@ -172,7 +191,7 @@ Run simulate(const Point& point, const chain_sim::Timing& timing, int forced, Co
             const std::vector<std::uint32_t>& tape = w.lanes[r % w.lanes.size()];
             std::uint32_t depth                    = 0;
             if (content == Content::Position) {
-                depth = tapes[r].accept(position[r], arm);
+                depth = tapes[r].accept(token_position[r], arm);
             } else if (content == Content::Fresh) {
                 depth = std::min(arm, tape[round[r]]);
             } else {
@@ -182,7 +201,7 @@ Run simulate(const Point& point, const chain_sim::Timing& timing, int forced, Co
                     [&](std::uint32_t h) { return chain_sim::uniform(replicate, r, round[r], h); });
             }
             ++round[r];
-            position[r] += depth + 1;
+            token_position[r] += depth + 1;
             round_tokens += depth + 1.0;
             outcomes[r] = {.evidence  = &evidence[r],
                            .extent    = arm,
@@ -195,10 +214,29 @@ Run simulate(const Point& point, const chain_sim::Timing& timing, int forced, Co
         if (forced < 0) {
             controller.resolve(seconds, rt::AdaptiveTimingSample::Clean,
                                std::span(outcomes).first(w.c));
-        } else {
-            run.round_tokens.push_back(static_cast<float>(round_tokens));
-            run.round_seconds.push_back(static_cast<float>(seconds));
+            if (trace != nullptr) {
+                *trace << R"({"type":"batch","batch":)" << i + 1 << R"(,"c":)" << w.c
+                       << R"(,"membership":1,"timing":"clean","discarded":false,"arm":)" << arm
+                       << R"(,"role":")" << kRoleNames[static_cast<std::size_t>(role)]
+                       << R"(","block":)" << block << R"(,"position":)" << position
+                       << R"(,"seconds":)" << seconds << R"(,"host_reads":0,"incumbent":)"
+                       << static_cast<int>(panel.incumbent) << R"(,"events":)"
+                       << controller.trace().events << R"(,"prior_events":)" << panel.prior_events
+                       << R"(,"tokens":[)";
+                for (std::uint32_t k = 0; k <= w.kmax; ++k) {
+                    *trace << (k ? "," : "") << panel.tokens[k];
+                }
+                *trace << R"(],"arm_seconds":[)";
+                for (std::uint32_t k = 0; k <= w.kmax; ++k) {
+                    *trace << (k ? "," : "") << panel.seconds[k];
+                }
+                *trace << "]}\n";
+            }
+            run.round_roles.push_back(static_cast<std::uint8_t>(role));
+            run.round_arms.push_back(static_cast<std::uint8_t>(arm));
         }
+        run.round_tokens.push_back(static_cast<float>(round_tokens));
+        run.round_seconds.push_back(static_cast<float>(seconds));
         run.tokens += round_tokens;
         run.seconds += seconds;
         run.role_seconds[static_cast<std::size_t>(role)] += seconds;
@@ -242,18 +280,23 @@ void report(const Point& point, const Options& options) {
     std::vector<double> forced_rate(w.kmax + 1, 0.0);
     double policy_rate = 0.0, log_ratio = 0.0, log_h64 = 0.0, log_h512 = 0.0;
     std::array<double, kRoles> role_share{}, role_loss{};
-    std::array<double, kMaxWidths> arm_share{}, predicted{}, realized{}, panel{}, forced_seconds{};
+    std::array<double, kMaxWidths> arm_share{}, arm_loss{}, predicted{}, realized{}, panel{},
+        forced_seconds{};
     for (int j = 0; j < reps; ++j) {
         const auto replicate = static_cast<std::uint64_t>(j);
-        const chain_sim::Timing timing(w.price_seconds, w.log_spread, &w.residuals, options.rho,
-                                       options.switch_cost, 7919U * static_cast<std::size_t>(j));
+        const chain_sim::Timing timing(w.price_seconds, w.log_spread, &w.residuals, options.timing,
+                                       7919U * static_cast<std::size_t>(j));
         std::vector<Run> runs;
-        double best = 0.0;
+        double best        = 0.0;
+        std::size_t best_k = 0;
         for (std::uint32_t k = 0; k <= w.kmax; ++k) {
             runs.push_back(
                 simulate<MaxK>(point, timing, static_cast<int>(k), options.content, replicate));
             forced_rate[k] += runs.back().rate() / reps;
-            best = std::max(best, runs.back().rate());
+            if (runs.back().rate() > best) {
+                best   = runs.back().rate();
+                best_k = k;
+            }
             realized[k] +=
                 runs.back().tokens / static_cast<double>(runs.back().round_tokens.size()) / reps;
             forced_seconds[k] +=
@@ -261,13 +304,35 @@ void report(const Point& point, const Options& options) {
         }
         log_h64 += std::log(hindsight(runs, 64) / best) / reps;
         log_h512 += std::log(hindsight(runs, 512) / best) / reps;
-        const Run policy = simulate<MaxK>(point, timing, -1, options.content, replicate);
+        std::ofstream trace;
+        if (j == 0 && !options.trace_dir.empty()) {
+            const std::string stem = w.name.substr(0, w.name.rfind('.'));
+            trace.open(options.trace_dir + "/" + stem + ".chain.jsonl");
+            if (!trace) {
+                throw std::runtime_error("cannot write a trace into " + options.trace_dir);
+            }
+            trace.precision(9);
+        }
+        const Run policy = simulate<MaxK>(point, timing, -1, options.content, replicate,
+                                          trace.is_open() ? &trace : nullptr);
+        if (trace.is_open() && !trace.flush()) { throw std::runtime_error("trace write failed"); }
         policy_rate += policy.rate() / reps;
         log_ratio += std::log(policy.rate() / best) / reps;
         for (std::size_t q = 0; q < kRoles; ++q) {
             role_share[q] += policy.role_seconds[q] / policy.seconds / reps;
-            role_loss[q] +=
-                (policy.role_seconds[q] - policy.role_tokens[q] / best) / policy.seconds / reps;
+        }
+        // Level-neutral loss: each round against F's cost per token at the same round index
+        // (the same timing draw), so rounds taken in slow phases are not charged for the level.
+        const Run& f              = runs[best_k];
+        const double f_tokens     = f.tokens / static_cast<double>(f.round_tokens.size());
+        const double f_mean_round = f.seconds / static_cast<double>(f.round_seconds.size());
+        for (std::size_t i = 0; i < policy.round_seconds.size(); ++i) {
+            const double f_seconds = i < f.round_seconds.size() ? f.round_seconds[i] : f_mean_round;
+            const double loss =
+                (policy.round_seconds[i] - policy.round_tokens[i] * f_seconds / f_tokens) /
+                policy.seconds / reps;
+            role_loss[policy.round_roles[i]] += loss;
+            arm_loss[policy.round_arms[i]] += loss;
         }
         for (std::uint32_t k = 0; k <= w.kmax; ++k) {
             arm_share[k] += policy.arm_seconds[k] / policy.seconds / reps;
@@ -297,12 +362,16 @@ void report(const Point& point, const Options& options) {
             std::printf(" %s %.1f/%.1f%%", kRoleNames[q], 100.0 * role_share[q], 100.0 * live);
         }
     }
-    std::printf("\n    loss vs F by role:");
+    std::printf("\n    loss vs F (same-round F cost) by role:");
     constexpr double kShownLoss = 0.0005;
     for (std::size_t q = 0; q < kRoles; ++q) {
         if (std::abs(role_loss[q]) > kShownLoss) {
             std::printf(" %s %+.2f%%", kRoleNames[q], 100.0 * role_loss[q]);
         }
+    }
+    std::printf(" | by arm:");
+    for (std::uint32_t k = 0; k <= w.kmax; ++k) {
+        std::printf(" k%u %+.2f%%", k, 100.0 * arm_loss[k]);
     }
     if (options.predict) {
         std::printf("\n    predicted/realized tokens per round, panel/forced price:");
@@ -368,9 +437,22 @@ int run_main(int argc, char** argv) {
         if (arg == "--reps") {
             options.reps = std::stoi(value());
         } else if (arg == "--rho") {
-            options.rho = std::stod(value());
+            options.timing.rho = std::stod(value());
+        } else if (arg == "--elasticity") {
+            options.timing.elasticity = std::stod(value());
+        } else if (arg == "--own") {
+            const std::string v = value();
+            if (v == "tape") {
+                options.timing.own = chain_sim::OwnResidual::Tape;
+            } else if (v == "white") {
+                options.timing.own = chain_sim::OwnResidual::White;
+            } else {
+                throw std::runtime_error("unknown --own " + v);
+            }
         } else if (arg == "--switch") {
-            options.switch_cost = std::stod(value());
+            options.timing.switch_cost = std::stod(value());
+        } else if (arg == "--trace") {
+            options.trace_dir = value();
         } else if (arg == "--content") {
             const std::string v = value();
             if (v == "coupled") {

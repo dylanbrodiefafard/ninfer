@@ -18,6 +18,7 @@
 //       /src/tools/debug/adaptive_chain/sim/stream.cpp -o /tmp/chain_stream
 // Run:
 //   /tmp/chain_stream --pool POOL [--reps N] [--rho R] WORLD... -- SCENARIO...
+// Timing uses the calibrated chain_sim::TimingShape; --rho overrides its shared share.
 // SCENARIO: 'slots=S requests=N mix=kind:w,kind:w[/kind:w,...] [seed=X]'; each '/' starts the
 // next equal share of the queue with another mix.
 
@@ -69,7 +70,7 @@ struct Model {
     std::vector<PriceSet> prices; // ascending c
     std::vector<Kind> kinds;
     std::vector<std::vector<double>> ratio; // r_k(h)
-    double rho = 0.8;
+    chain_sim::TimingShape timing;
 
     [[nodiscard]] const PriceSet& nearest(std::uint32_t c) const {
         return *std::min_element(prices.begin(), prices.end(),
@@ -297,7 +298,7 @@ Served serve(const Model& m, const Scenario& sc, Policy policy, std::uint32_t fi
         .tokens = 0.0, .seconds = 0.0, .arm_seconds = std::vector<double>(m.kmax + 1, 0.0)};
     std::vector<chain_sim::Timing> timings;
     for (const PriceSet& p : m.prices) {
-        timings.emplace_back(p.price_seconds, p.log_spread, &p.residuals, m.rho, 0.0, 0);
+        timings.emplace_back(p.price_seconds, p.log_spread, &p.residuals, m.timing, 0);
     }
     for (std::uint64_t i = 0;; ++i) {
         std::vector<std::uint32_t> active;
@@ -436,7 +437,7 @@ int run_main(int argc, char** argv) {
         } else if (arg == "--pool") {
             pool = value();
         } else if (arg == "--rho") {
-            m.rho = std::stod(value());
+            m.timing.rho = std::stod(value());
         } else if (arg == "--reps") {
             reps = std::stoi(value());
         } else {

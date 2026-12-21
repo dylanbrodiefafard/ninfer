@@ -6,6 +6,7 @@
   log_checks.py recovery LOG...     a width's round time by rounds since a change (adaptive)
   log_checks.py switchback LOG...   switch cost around timer-driven blocks (adaptive)
   log_checks.py common LOG...       is the slow round-time level shared across widths? (adaptive)
+  log_checks.py reads LOG...        round time against host expert reads per (C, width)
 
 history: per C, pooled per-hop conditional acceptance of adaptive rounds at width k > 0 by the
 preceding round's width (same width for >= 4 rounds = steady, rounds since a change, from K0,
@@ -18,7 +19,12 @@ switchback: for A^n B^m A^n with B a timer-driven block (n = 8), the excess of l
 before) over control windows A^n A^m A^n of A's own runs, and B's first versus later rounds.
 common: for the same windows, the slope and correlation of B's log time (relative to B's session
 median) on A's surrounding log time (relative to A's): a slope near 1 means one level moves every
-width together. Stdlib only; run with python3 -I.
+width together.
+reads: per (C, width) over full-C clean rounds, the least-squares fit of round time on the round's
+host expert reads (seconds = base + slope reads), its correlation, and the reads' share of the mean
+round time. Under a level that scales every width's misses, width k's log time moves with the level
+in proportion to that share, so share_k / share_0 is width k's elasticity relative to K0. Stdlib
+only; run with python3 -I.
 """
 
 from __future__ import annotations
@@ -316,12 +322,41 @@ def common(paths: list[Path]) -> None:
         )
 
 
+def reads(paths: list[Path]) -> None:
+    samples = collections.defaultdict(list)
+    for path in paths:
+        start, batches, _ = load(path)
+        for run in full_runs(batches, start["lanes"]):
+            for batch in run:
+                samples[(start["lanes"], batch["arm"])].append(
+                    (batch.get("host_reads", 0), batch["seconds"])
+                )
+    for (c, k), points in sorted(samples.items()):
+        if len(points) < MIN_FORCED_RUN:
+            continue
+        xs, ys = zip(*points, strict=True)
+        mx, my = statistics.fmean(xs), statistics.fmean(ys)
+        sxx = sum((x - mx) ** 2 for x in xs)
+        if sxx == 0:
+            print(f"  C={c:2d} k={k} rounds={len(xs):6d} no host reads")
+            continue
+        sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys, strict=True))
+        syy = sum((y - my) ** 2 for y in ys)
+        slope = sxy / sxx
+        print(
+            f"  C={c:2d} k={k} rounds={len(xs):6d} mean={my * 1e3:6.2f}ms reads={mx:6.1f} "
+            f"slope={slope * 1e6:5.1f}us/read base={(my - slope * mx) * 1e3:6.2f}ms "
+            f"r={sxy / math.sqrt(sxx * syy):.2f} read share={slope * mx / my:.2f}"
+        )
+
+
 CHECKS = {
     "history": history,
     "timing": timing,
     "recovery": recovery,
     "switchback": switchback,
     "common": common,
+    "reads": reads,
 }
 
 

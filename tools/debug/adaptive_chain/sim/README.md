@@ -33,10 +33,13 @@ A world needs a traced campaign point with the controller run (`new`) and every 
     sh streams.sh CANDIDATE DATA            # CANDIDATE=/src/src for production
 
 `CANDIDATE` is a directory holding `runtime/generation/adaptive_chain.h`. `sim.cpp` options:
-`--content coupled|fresh|position` (default coupled), `--rho` (shared share of the timing
-residual, default 0.8; results barely move between 0 and 0.95), `--switch` (first-round cost of a
-width change), `--predict` (the controller's predicted yield and panel price per width against
-the forced runs).
+`--content coupled|fresh|position` (default coupled); `--rho`, `--elasticity` and `--own
+white|tape` shape the timing model (defaults: the calibrated fit below); `--switch` adds a
+first-round cost to a width change; `--trace DIR` writes the controller's rounds as chain logs
+that `log_checks.py` and the live-log analyses read; `--predict` prints the controller's
+predicted yield and panel price per width against the forced runs. Loss against F is charged per
+round at F's cost for the same round index, so rounds taken in slow phases are not blamed for
+the level.
 
 ## Model
 
@@ -46,31 +49,53 @@ Each component was checked on the 2026-12 campaign logs with `log_checks.py`.
 |---|---|---|
 | Acceptance history | none: a round's acceptance does not depend on the preceding widths | `history`: first rounds of timer-driven blocks match steady rounds (35B C1 .768/.770, C12 .780/.777) |
 | Acceptance by width | per-hop conditionals depend on the executed width; latent uniforms per (request, round, hop) couple every width and policy | forced runs: 35B hop 1 .807 at K1 vs .755 at K7 (C4); Nano .664 vs .646 |
-| Content | Kmax tapes by round index; width ratios from the point's other blocks (out of sample) | forced rates predicted within about 1% per width on both targets; a common +0.5 to 1.5% timing offset, K0 included, cancels in ratios |
-| Timing | forced mean price × exp(spread (ρ z_common + √(1−ρ²) z_own)) from real residual tapes | `timing`: Nano round-time CV .23–.27, log-time autocorrelation .45 at lag 16 (C8/C12); 35B CV about 2% |
-| Shared level | one factor across widths | `common`: slope about 1 (r .5–.65) between a probe and its surrounding incumbent |
-| Switch cost | optional first-round cost (`--switch`) | `switchback`: +5 to 7.5% on Nano C8/C12, 0 on 35B |
+| Content | Kmax tapes by round index; width ratios from the point's other blocks (out of sample) | forced rates predicted within about 1% per width on both targets; a common +0.5 to 2.5% timing offset, K0 included, cancels in ratios |
+| Round time | log t_k = log p_k + a_k z(i) + o_k w_k(i): forced mean price, one shared level z (K0's forced residual tape) with amplitude a_k = s_0 (s_k / s_0)^0.65, and white own noise o_k = sqrt(s_k² − a_k²) (s_k: width k's forced log spread) | below |
+| Switch cost | optional first-round cost (`--switch`) | `switchback`: +5 to 7.5% on Nano C8/C12, 0 on 35B; no lasting warm-up (`recovery`) |
 
-Not modelled: the shared level's amplitude grows with width (Nano C8 slope 1.23), because wider
-rounds read more routed experts from host memory (Nano `host_reads` per round: K0 about 52, K1
-about 120, K2 160–216, K3 226–319). The simulator therefore understates the severity of K0
-confirmation storms at Nano C8: the production controller ran 3.6% below its prediction there,
-versus within 0.4% on 35B C1, C4 and Nano C12.
+Round-time evidence (Nano; 35B's 2% round-time CV makes its structure immaterial):
 
-## Findings (controller at d21222842)
+* `reads`: within a session and width, round time is base + about 80 µs per host expert read
+  (r .96–.99, residual CV 3–5%). The slow level is the expert miss rate, shared by every width.
+* `common` on K1 challenges inside K0 holds: K1 tracks its surrounding K0 with slope 1.2 (r
+  .83–.85, log-ratio sd .08–.10, 161 windows). Correcting for K0's own noise in the surround
+  gives an elasticity of about 1.43 at C8, that is η ≈ 0.65 in (s_1 / s_0)^η. The pooled
+  read-share ratios (1.9 at C8, 1.5 at C12) bound η at about 1. Simulated rates move less than
+  1% for η between 0.5 and 1.
+* The residual is fast: a 4-round block mean has residual sd .07–.09 against per-round sd
+  .11–.14. Each width's forced tape carries its session's own slow drift, and using it as the own
+  residual (`--own tape --rho 0.8 --elasticity 1`, the first model) halves that tracking (r
+  .20–.42). That invents relative K0/K1 phases worth 6% of hindsight headroom at Nano C8.
 
-* Homogeneous points have little headroom: the hindsight per-64-round oracle beats the best fixed
-  width by 0–3.7% on 35B and 1–6% on Nano (mostly unexploitable timing noise).
-* The controller reaches .976–.995 of the best fixed width on 35B and .968–1.010 on Nano.
+Validation on held-out live runs of the d21222842 controller (three blocks each). Nano C8: sim
+744–767 tok/s against live 746–748, within the sim's forced-rate offset at C8 (0.6–2.4%). Nano
+C12: sim 842–860 against live 842–864. 35B C1 and C4 agree within 0.4% on the mean rate. Role and
+arm shares at Nano C12 are close (confirm 24–28% sim vs 30% live, K0 77–85% vs 89%). Wide-arm
+time is not: the sim spends 17–35% at K1–K3 against 8–13% live.
+
+## Findings (controller at d21222842, calibrated timing)
+
+* Homogeneous points have little headroom. The hindsight per-64-round oracle beats the best
+  fixed width by 0–3.7% on 35B, 2–3% at Nano C8 and 0.1–0.4% at Nano C12.
+* The controller reaches .978–.995 of the best fixed width on 35B and .968–.990 on Nano. The
+  minimum is Nano C12 (.961–.973 per block; live .963–.983 against the forced K0 sessions).
+* Nano K0 confirmation storms cost almost nothing. At C8, K0 and K1 tie in steady state
+  (forced 748–752 against 747–776 tok/s), so holding K0 is free. At C12, K0 is the best fixed
+  width by 14%. The Nano C12 shortfall is wide-arm exploration: funded challenges, audits and
+  acceptance probes, which the credits budget at about β, plus Use episodes and anchors after
+  price replacements and invalidations.
 * 35B greedy C1/C2 with identical content per width: .980/.994. A live gap there comes mostly
   from each fixed width producing different text.
 * Per-row heterogeneous widths: the ideal-packing bound on a 50/50 code/prose batch is
   +5.0/+9.5/+4.9/+5.1% at C2/4/8/12 (cost at the mean width, no padding or graph overhead), below
   a 6% bar at both C4 and C8.
 * 35B heterogeneous streams: controller / best fixed width .996–1.055, / a per-C table that
-  knows the mix and the prices .997–1.071, with the gains where content shifts over time at C2–C8.
-* Rejected candidates: a controller-level width-gain table (+0.2 to 0.9% on homogeneous 35B, −0.9
-  to −2.3% on shifting streams: long memory confounds content with width); pooled request
-  difficulty (worse at 35B C1); rescaling every price by one shared level (alarms vanish but Nano
-  C12 falls to .913–.960, since one factor makes wide arms look cheapest in slow phases; a level
-  model needs per-width elasticity).
+  knows the mix and the prices .997–1.070, with the gains where content shifts over time at C2–C8.
+* Rejected candidates:
+  * A controller-level width-gain table: +0.2 to 0.9% on homogeneous 35B, −0.9 to −2.3% on
+    shifting streams. Long memory confounds content with width.
+  * Pooled request difficulty: worse at 35B C1.
+  * Rescaling every price by one shared level: Nano C12 falls to .897–.948, under both timing
+    models.
+  * A Use switch guarded by z standard errors of the price difference (z = 1, 2): no material
+    change (Nano C12 .970–.971, 35B ±.003).
