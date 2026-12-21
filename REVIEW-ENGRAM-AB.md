@@ -160,3 +160,65 @@ using disposable lock files confirmed both locks remained held by an inheriting 
 server after its parent was killed. The drift example and power check were computed on CPU.
 Observed host `MemAvailable` was above 80 million kB. No build, GPU probes or workload,
 production requests, or changes to launcher or metric code were made.
+
+## Independent re-review at `3b3d87c16`
+
+### A. Launcher — GO for a conditional round-latency comparison
+
+1. **Order bias fixed.** ABBA/BAAB puts opposite treatment signs on the same positions.
+   Each four-start contrast cancels its own intercept and linear drift. Replaying finding 1's
+   quadratic example gives −0.1998% and +0.2002%, pooling to 0.0000% with a 95% interval of
+   [−2.5092%, +2.5738%]. Adding linear drift and a block offset does not change the result.
+   The spread is visible, not mistaken for a precise null. The one-df interval and upward
+   sensitivity margin use the observed log contrasts, not round counts or assumed restart
+   noise (`out/tmp-prod/engram_ab_worker.py:23–24,60–62,616–637,708–727`).
+2. **Resume fixed.** Only an atomic block marker after four completed starts, clean server
+   exits and all 16 receipts makes a block eligible. A retry retains previously committed
+   blocks but restarts any uncommitted block at its first start in a new attempt. The report
+   reads only the marked directories; timestamps retain the session, block, start and cell
+   boundaries (`out/tmp-prod/engram_ab_worker.py:65–86,447–455,484–525,554–588,649–679`;
+   `out/tmp-prod/engram-ab-1214.py:87–100,127–146,509–513`). The CPU resume test kept
+   a stale partial receipt with a deliberately different latency and did not use it.
+3. **Cancellation and request deadlines fixed.** A container stop or stale heartbeat returns
+   nonzero; zero status still requires both blocks. Host stop signals are deferred during
+   cleanup but still cause a nonzero exit. Connect uses the remaining deadline, and a timer
+   shuts down a duplicate socket at the absolute cutoff, interrupting even a trickling SSE
+   line. Both generation waves share the cell deadline; health and scrape I/O are capped at
+   three seconds (`out/tmp-prod/engram-ab-1214.py:102–146,469–486,541–572,678–700`;
+   `out/tmp-prod/engram_ab_worker.py:103–145,228–231,288–335,433–444,474–481`).
+4. **Decision wording fixed.** The report and runbook limit the claim to host Program
+   round latency under the same submitted load, with common-support adjustment. They do not
+   claim equal decode work, isolated instrumentation cost or throughput. Evaluate each
+   concurrency separately: if the upper endpoint reaches about +1%, or support is insufficient,
+   that result is inconclusive. The example above is inconclusive. The interval is conditional
+   on the two-block model, not a guarantee of ~1% sensitivity
+   (`out/tmp-prod/engram_ab_worker.py:591–613,640–663,702–728`;
+   `out/tmp-prod/ENGRAM-AB-1214.md:41–56`).
+
+The 55-minute capture deadline starts before preflight and leaves four minutes for cleanup
+(59 minutes budgeted, not a guarantee of completion). `--until` only tightens that deadline;
+there is no clock-time start gate (`out/tmp-prod/engram-ab-1214.py:64–65,377–385,439–465,530–545,575–616`).
+Queue then device lock paths and inherited FDs 8/9 are unchanged; the private PID 1 holds them
+through reaping, and the worker passes them to the server
+(`out/tmp-prod/engram-ab-1214.py:60–77,127–146,343–345`;
+`out/tmp-prod/engram_ab_worker.py:466–472,554–560`). Both executables in the mounted build
+volume hashed to their launcher pins, and B contains the revised HELP literal. The pinned
+source blob also matches `HEAD:src/serve/metrics.cpp`
+(`out/tmp-prod/engram-ab-1214.py:30–43,236–247`).
+
+### B. Helper join metric — GO
+
+HELP and serving docs now name the exact host wall-time window, from helper-set finish entry
+through return of the last join check. The interval includes CUDA status queries, HIP waits and
+host coordination; it excludes the later mailbox finishes (including CUDA synchronization)
+and the final Hot device bind. The sample is observed after helper-set finish succeeds, not
+conditioned on the whole decode/verification round succeeding
+(`src/serve/metrics.cpp:1040–1047`; `docs/serving.md:1426–1433`;
+`src/runtime/expert_offload/expert_helper_set.cpp:458–476`;
+`src/runtime/expert_offload/helper_round_coordination.h:104–127`;
+`src/core/expert_mailbox.cpp:647–685`;
+`src/targets/deepseek_v4_1_flash/impl/runtime/program.cpp:1153–1159`).
+
+Seven Python 3.11 CPU tests passed, including partial-block resume and the local SSE trickle
+check. Host `MemAvailable` was above 83 million kB at both checks. No build, GPU probes or
+workload, or production requests were run.
