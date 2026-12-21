@@ -57,8 +57,9 @@ int check_history_reasoning_log() {
         ]
     })");
     const auto request = parse_chat_completion_request(body, RequestLimits{});
-    const auto context = make_request_log_context(1, "openai", request, PreparedRequest{}, 0.0);
-    const auto line    = format_request_start(context, RequestClientLog{});
+    const auto context =
+        make_request_log_context(1, "chatcmpl-1", "openai", request, PreparedRequest{}, 0.0);
+    const auto line = format_request_start(context, RequestClientLog{});
     return check(
         line.find(
             " history_reasoning=2/3(reasoning,reasoning_content,reasoning_details;conflicts=2) ") !=
@@ -89,9 +90,9 @@ int check_longer_reasoning_warning() {
     }
     body.at("messages").at(8)["reasoning_text"] = std::string(262, 'x');
     const auto request = parse_chat_completion_request(body, RequestLimits{});
-    const auto context =
-        make_request_log_context(42, "openai_chat_completions", request, PreparedRequest{}, 0.0);
-    const auto line = format_request_start(context, RequestClientLog{});
+    const auto context = make_request_log_context(42, "chatcmpl-42", "openai_chat_completions",
+                                                  request, PreparedRequest{}, 0.0);
+    const auto line    = format_request_start(context, RequestClientLog{});
     std::ostringstream console;
     std::streambuf* original_cerr = std::cerr.rdbuf(console.rdbuf());
     log_longer_reasoning_sources(41, unaffected);
