@@ -226,3 +226,136 @@ The private A/B stays separate from the GPU sampler test. It uses 12 serial, pai
 55-minute serving cutoff, and reports cap hits as censored. Its two binaries are tied to the
 reviewed source revisions by build receipts; the artifact, table and runtime image use the incident
 pins. The installed incident executable is not used as source provenance for the baseline arm.
+
+## Independent re-review of `b6b713efd`
+
+**Code: NO-GO against the requested no-change guarantee for positive mass; the masked-close
+safety fix itself checks out. GPU regression: GO to run when the locks are free. Launcher:
+NO-GO as a policy-decision experiment; the custody and cutoff fixes check out for a two-arm
+incident screen. Do not deploy the mask on these results alone.**
+
+### Code and GPU regression
+
+- **Positive-mass seeded regression.** `src/ops/kernel/speculative_round.cuh:112–153`
+  stops at a zero prefix correctly, but `<` also changes positive equalities. The actual
+  uniform has a 24-bit lattice (`src/ops/kernel/sampling_device.cuh:62–73`). For example,
+  a one-hop one-hot proposal with two equally weighted admitted target IDs has `h = 0.5`.
+  At `eta = 0.5` the old path licenses the draft and the new path emits the other ID from
+  the residual. This is one RNG value, not a new ban on any positive-support ID, but it
+  disproves both literal no-new-rejection and bitwise thinking-on stochastic equivalence.
+  Strict comparison is the correct half-open boundary (and removes the old extra acceptance
+  at exact thresholds); explicitly accept/document that seeded difference or narrow the fix
+  to zero thresholds if preserving old positive ties is mandatory. The current formula in
+  `include/ninfer/ops/speculative_round.h:75–100` describes the new rule, not seed parity.
+- **Masked draft cannot reach publication on supported rows.** DeepSeek calls the chain
+  verifier (`src/targets/deepseek_v4_1_flash/impl/runtime/program.cpp:1847–1877,1908–1920`).
+  Greedy matches the masked argmax; both ordinary stochastic paths already require positive
+  `q` and a half-open ratio test, and masked `p(d)` is zero
+  (`src/ops/kernel/speculative_round.cuh:280–298,405–443,764–801`). Both p-less chain paths
+  share the recurrence; even a zero uniform cannot license the zero-mass prefix or its
+  suffix (`speculative_round.cuh:112–153,344–393,1050–1124`). Tree verification is not a
+  DeepSeek path; its target-first walk only follows children matching eligible target draws
+  (`speculative_round.cuh:187–215,734–760,988–1045,1255–1289`). Grammar rejects an empty
+  effective root per request and clips later unusable columns
+  (`src/targets/deepseek_v4_1_flash/impl/engine/engine_program.cpp:692–704,744–767`). A draft can
+  still contain the close, but neither it nor a continuation beyond its rejection can trigger
+  the disabled-close preview throw (`src/targets/deepseek_v4_1_flash/impl/frontend/frontend.cpp:581–582`;
+  `src/runtime/engine/concurrent_executor.h:4989–5033`). No proposal-side exclusion is needed
+  for this safety property.
+- **Distribution and cost.** Ordinary correction still draws `max(p-q,0)` (with one-hot
+  exclusion as its special case); the accepted mass `min(p,q)` and correction reconstruct
+  the target, and bonus draws its own column. P-less still uses the weighted block residual
+  and the last-column bonus. The support scan only stops zero weights becoming its rounded-tail
+  fallback (`sampling_device.cuh:1092–1155`); p-less residual/tile paths already check eligibility
+  and positive mass (`sampling_device.cuh:1165–1229`; `speculative_round.cuh:822–891,1089–1116`).
+  These are the target laws up to the existing finite-precision CDF and RNG discretization,
+  not an exact distribution over real-valued uniforms. No scans, launches, scratch or copies
+  were added: one check per visited p-less hop can skip the remaining serial work, and one
+  positive-weight check is inside the existing ordinary support scan of at most 20 entries.
+  The thinking-on frontend policy is unchanged for attempts that actually open in reasoning;
+  retries reopened without it intentionally differ. The scope and explicit Engine stop versus
+  HTTP string distinction in `docs/serving.md:193–206` and the frontend mask contract in
+  `src/targets/deepseek_v4_1_flash/export/ninfer/targets/deepseek_v4_1_flash/frontend.h:152–184`
+  match the code.
+- **GPU regression is meaningful, not a device pass.** The test makes the close dominant on
+  both rows, suppresses it on exactly one, checks the actual DSpark draft and the licensed
+  correction/bonus and prefix (`tests/ops/test_dspark_draft_sample.cpp:423–551`). Recomputed
+  all five uniform fixtures offline: each has zero high 24 bits for the designated key.
+  The old p-less code would license the masked row at hop 1 or 2 because `eta == h == 0`;
+  ordinary acceptance/correction cases are controls and would already pass. This exercises
+  the production-width multi-block route, not the small-vocabulary kernel, a null selector,
+  or grammar-mask plumbing. The command mounts the production queue and GPU lock inodes,
+  acquires them in order and uses the production GPU UUID
+  (`out/tmp-prod/start-deepseek-1214.sh:102–104,438–443,484–485`). The 21:00 start instruction
+  at `REVIEW-NOTHINK-CLOSE.md:211–213` is a defect and is superseded: run whenever production
+  is down and both locks can be acquired. The command itself has no clock gate; keep its timeout.
+
+### Private launcher
+
+- **Custody, provenance and bounds check out by inspection.** `launch.py:55–107,272–305,323–353`
+  has the container acquire both inodes before verification/exec; PID 1 and the server inherit
+  custody. Launcher death closes the guard pipe; guard loss expires the lease, and neither
+  releases live server locks. Teardown targets the immutable container ID; ambiguous create
+  cannot start a server. `launch.py:187–193,280–289,524–555` refuses running production and
+  leaves the lock race to the container's nonblocking acquisition. No time-of-day gate; the
+  monotonic cutoff begins at launch and covers hashing/startup/serving, with bounded teardown
+  and an explicit unconfirmed-cleanup error (`launch.py:85–107,233–251,298–305,346–353,524–558`).
+  The incident fields and installed image ID match; both binary hashes, the receipt hash and
+  the identical settings hashes match the local files. The receipt names the actual base and
+  changed revisions; the baseline is a rebuild, not the incident executable. The mounted
+  binary, pack and Engram content checks run under both locks (`launch.py:110–130,478–521`).
+- **The paired incident screen is not a leak verdict.** Resume keeps complete receipts, tries
+  missing before retryable draws, and uses the same cap and two seeds per prompt on both arms
+  (`launch.py:398–443,447–451,509–582`). These are matched random keys, not matched generated
+  trajectories. Isolation and private outputs check out (`launch.py:58–59,217–227,323–334,400–409,601`).
+  Finish cause, published calls, censorship, and retryable outcomes are separate. But
+  `launch.py:420–443,454–475` can report a native EOS after visible rambling exactly as it
+  reports one after a clean answer. The private README's description of no-call EOS as clean
+  is valid only as a termination label. Judge the saved outputs in place for post-answer
+  deliberation, answer completeness and whether a call was actually needed. Report these
+  separately from stop causes, early no-attempt stops, repeat-bound hits, timeouts and missing
+  pairs. Do not publish payloads. The incident argv disables p-less; this launcher is not the
+  sampler regression. The existing two-arm panel does not test hidden continuation or the
+  historical post-answer failure cases, so cannot decide the proposed release policy.
+
+### Thinking-off policy decision
+
+`out/sol/deepseek-queue.md:663–666` and `DIAG-C2-LEAKS.md:23–48,131–166` support a
+credible recurrence risk, not a measured rate on 03u4n thinking-off. The compressed model
+put mass on the close after a complete answer while native EOS had little or none; masking
+redirected that mass into continued visible deliberation. Hosted full 1214 had 0/100 leaks
+and no comparable close spike on that panel. That supports the compression attribution but is
+not a matched thinking-off counterfactual and does not isolate pruning from quantization.
+Ending on the close can prevent *more* rambling; it cannot hide deliberation already streamed.
+The queue's later judged EOT result at lines 676–677 distinguishes terminal accounting from
+visible leaks. Conversely, the 03u4n thinking-off incident had two premature close stops before
+any tool attempt (`out/sol/NOTHINK-LEAK.md:28–41`); simply keeping the current stop is not a fix.
+
+Compare **stop-and-hide** (current), **mask** (branch, diagnostic), and **accept/hide/continue**
+(candidate) on the same seeds and settings. Include both early no-call incidents and prompts
+that expose the historical post-answer close spike, plus a tool control. If only two arms fit,
+prioritize current versus hidden continuation for the policy decision; the existing two arms
+are a useful diagnostic, not a replacement. Rebudget matched draws for three startups rather
+than promising all three under the current 55-minute plan. Continuing can give the model a
+real mode-transition token without ending a needed answer or call, but might still ramble or
+loop. Allow one hidden close per parsed thinking-off attempt initially, only at a safe parser
+boundary; on a repeat, use a distinct, explicitly reported bounded fallback (stop if safe,
+otherwise report an inconclusive bounded failure), not an unbounded skip loop. Explicit caller
+stop and ordinary output/context limits retain precedence.
+
+Hidden continuation needs a frontend/parser **policy and transactional state change**, not a
+new KV format. Today preview either ends the turn or throws (`frontend.cpp:538–584`) and
+ordinary grammar handling treats the close as a terminator, not an invisible transition
+(`frontend.cpp:797–877`). Give it no text, reasoning, logprob or tool delta; don't flush the
+parser or change its visible grammar state. Admit it only where it cannot bisect a DSML or
+structured-output construct. Count only committed repeats; use per-hypothesis mask state or
+settle at the marker before another verification round so drafts cannot bypass the bound.
+Commit the real ID normally so lengths, token usage, anchor and subsequent model/KV state see
+it (`src/runtime/engine/concurrent_executor.h:5020–5033,5078–5090`). Across a later API turn,
+canonical text re-encoding may omit the hidden token. Only reuse exact matching continuations;
+keeping it across re-encoded turns would require an explicit history/encoding contract, not a
+silent cache alias. Nothing in this review implements the third policy.
+
+Verification: read-only source and receipt inspection, offline RNG replay, Docker image/build
+mount metadata and `git diff --check`; no build, GPU use, lock acquisition, container launch or
+production request. Observed host `MemAvailable` stayed above 78 GiB at checks.
