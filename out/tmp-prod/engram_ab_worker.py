@@ -1,11 +1,13 @@
 """Isolated 1214 A/B workload and restart-level decode analysis (standard library only)."""
 
+import errno
 import hashlib
 import http.client
 import json
 import math
 import os
 import re
+import socket
 import statistics as stats
 import subprocess
 import sys
@@ -13,12 +15,13 @@ import threading
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from itertools import pairwise
 from pathlib import Path
 
 CONCURRENCIES = (1, 4, 8, 12)
-PASSES = "ABBAABBA"
+BLOCKS = ("ABBA", "BAAB")
+PASSES = "".join(BLOCKS)
 TOKENS = 1280
 WARMUP_TOKENS = 96
 SCRAPE_SECONDS = 15
@@ -26,6 +29,7 @@ CELL_SECONDS = 90
 READY_SECONDS = 90
 PORT = 8002
 LOCK_FDS = (8, 9)
+DEADLINE_EXIT = 124
 ROWS = "ninfer_engram_row_lookups_total"
 BYTES = "ninfer_engram_disk_read_bytes_total"
 DISK = "ninfer_engram_disk_read_batch_seconds"
@@ -53,14 +57,33 @@ BUCKETS_NS = (
 OUTCOMES = ("ram_hot", "row_cache", "disk_read")
 
 
-def cell_plan():
-    for index, arm in enumerate(PASSES):
-        order = CONCURRENCIES if index < 4 else CONCURRENCIES[::-1]
-        yield f"{index + 1:02d}-{arm}", arm, order
+def cell_plan(block):
+    order = CONCURRENCIES if block == 0 else CONCURRENCIES[::-1]
+    return [(f"{i + 1:02d}-{arm}", arm, order) for i, arm in enumerate(BLOCKS[block])]
 
 
-def complete(root, name, c):
-    return (root / name / f"c{c}.json").is_file()
+def receipt_paths(directory, block):
+    return [directory / name / f"c{c}.json" for name, _, order in cell_plan(block) for c in order]
+
+
+def require_receipts(directory, block):
+    for path in receipt_paths(directory, block):
+        if not path.is_file():
+            raise ValueError(f"missing expected receipt: {path}")
+
+
+def completed_blocks(root):
+    """A block is usable only after a single session publishes its commit marker."""
+    blocks = {}
+    for block, order in enumerate(BLOCKS):
+        markers = list(root.glob(f"attempt-*/block-{block + 1}-{order}/complete.json"))
+        if len(markers) > 1:
+            raise ValueError(f"multiple committed sessions for block {block + 1}")
+        if markers:
+            directory = markers[0].parent
+            require_receipts(directory, block)
+            blocks[block] = directory
+    return blocks
 
 
 def atomic_json(path, value):
@@ -72,8 +95,50 @@ def atomic_json(path, value):
     tmp.replace(path)
 
 
-def get(path):
-    with closing(http.client.HTTPConnection("127.0.0.1", PORT, timeout=3)) as conn:
+class DeadlineReached(RuntimeError):
+    pass
+
+
+@contextmanager
+def connection(path, deadline):
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError(f"{path}: I/O deadline expired")
+        return left
+
+    with closing(http.client.HTTPConnection("127.0.0.1", PORT, timeout=remaining())) as conn:
+        conn.connect()
+        # A per-read timeout cannot stop a peer trickling an incomplete SSE line. Shut
+        # down the socket at the absolute deadline, even if HTTPConnection has handed
+        # ownership of its descriptor over to the response's buffered reader.
+        with conn.sock.dup() as interrupt:
+            expired = threading.Event()
+
+            def expire():
+                expired.set()
+                try:
+                    interrupt.shutdown(socket.SHUT_RDWR)
+                except OSError as exc:
+                    if exc.errno != errno.ENOTCONN:
+                        raise
+
+            timer = threading.Timer(remaining(), expire)
+            timer.start()
+            try:
+                yield conn
+                remaining()
+            except (OSError, http.client.HTTPException, RuntimeError) as exc:
+                if expired.is_set():
+                    raise TimeoutError(f"{path}: I/O deadline expired") from exc
+                raise
+            finally:
+                timer.cancel()
+                timer.join()
+
+
+def get(path, deadline):
+    with connection(path, deadline) as conn:
         conn.request("GET", path)
         with conn.getresponse() as response:
             if response.status != 200:
@@ -162,7 +227,7 @@ class Scrapes:
             index = 0
             while not self.stop.wait(max(0, due - time.monotonic())):
                 started = time.monotonic()
-                text = get("/metrics")
+                text = get("/metrics", started + 3)
                 (self.directory / f"metrics-{index:03d}.prom").write_text(text)
                 row = read_metrics(text, self.changed)
                 if previous is not None and (
@@ -221,12 +286,8 @@ def request_body(c, index, tokens, *, warm):
 
 
 def request(c, index, tokens, gate, deadline, *, warm):
-    left = deadline - time.monotonic()
-    if left <= 0:
-        raise RuntimeError("cell deadline reached before request")
-    with closing(http.client.HTTPConnection("127.0.0.1", PORT, timeout=min(25, left))) as conn:
-        conn.connect()
-        gate.wait(timeout=10)
+    with connection("/v1/chat/completions", deadline) as conn:
+        gate.wait(timeout=min(10, max(0, deadline - time.monotonic())))
         conn.request(
             "POST",
             "/v1/chat/completions",
@@ -240,8 +301,6 @@ def request(c, index, tokens, gate, deadline, *, warm):
                 )
             usage = finish = None
             while line := response.readline():
-                if time.monotonic() >= deadline:
-                    raise RuntimeError("cell deadline reached during generation")
                 if line.rstrip() == b"data: [DONE]":
                     break
                 if not line.startswith(b"data: "):
@@ -293,7 +352,7 @@ def log_wave(path, offset, last_batch, c, tokens, deadline, *, startup=False):
                 row["outcome"] != 0 or not min_tokens <= row["output_tokens"] <= tokens
                 for row in done
             ):
-                raise ValueError("speculation log did not confirm expected completed work")
+                raise ValueError("speculation log did not confirm the expected completions")
             batches = [row["batch"] for row in records if row["type"] == "timing"]
             if (not batches and not startup) or batches != list(
                 range(last_batch + 1, last_batch + len(batches) + 1)
@@ -366,8 +425,8 @@ def timings(records, c):
 
 def check_window(deadline, seconds):
     if time.monotonic() + seconds >= deadline:
-        raise RuntimeError(
-            "not enough time to finish the next cell before the deadline; rerun to resume"
+        raise DeadlineReached(
+            "not enough time for the next start or cell; rerun to restart the incomplete block"
         )
 
 
@@ -377,7 +436,7 @@ def check_ready(server, deadline):
         if server.poll() is not None:
             raise RuntimeError(f"server exited ({server.returncode}); inspect server.log")
         try:
-            get("/health")
+            get("/health", min(time.monotonic() + 3, ready_by))
         except (OSError, RuntimeError, http.client.HTTPException):
             time.sleep(1)
         else:
@@ -385,13 +444,11 @@ def check_ready(server, deadline):
     raise RuntimeError("isolated server did not become ready")
 
 
-def run_pass(root, run, name, arm, order, argv, executable, deadline):
-    pending = [i for i, c in enumerate(order) if not complete(root, name, c)]
-    if not pending:
-        return
+def run_pass(directory, name, arm, order, argv, executable, deadline):
     check_window(deadline, READY_SECONDS + CELL_SECONDS)
-    directory = run / name
     directory.mkdir()
+    started = {"arm": arm, "concurrency_order": order, "started_at": time.time()}
+    atomic_json(directory / "start.json", started)
     log = directory / "speculation.jsonl"
     argv = list(argv)
     for key, value in {
@@ -423,9 +480,9 @@ def run_pass(root, run, name, arm, order, argv, executable, deadline):
                 # The server's built-in four-token warm-up runs before /health is available.
                 # Skip its log records and use the already-warmed counters as the idle baseline.
                 offset, last_batch, _ = log_wave(log, 0, 0, 1, 4, startup_end, startup=True)
-                # Replay completed predecessors to restore the same per-start cache history.
-                for c in order[: max(pending) + 1]:
+                for c in order:
                     check_window(deadline, CELL_SECONDS)
+                    cell_started = time.time()
                     cell_end = time.monotonic() + CELL_SECONDS
                     print(f"{name} C{c}", flush=True)
                     wave(c, WARMUP_TOKENS, cell_end, warm=True)
@@ -441,18 +498,18 @@ def run_pass(root, run, name, arm, order, argv, executable, deadline):
                     check_idle(before, after, batch_end - last_batch)
                     last_batch = batch_end
                     before = after
-                    if not complete(root, name, c):
-                        atomic_json(
-                            root / name / f"c{c}.json",
-                            {
-                                "rounds": rounds,
-                                "batches": count,
-                                "prompts": prompts,
-                                "tokens": c * TOKENS,
-                                "evidence": str(directory.relative_to(root)),
-                                "metrics_checked": True,
-                            },
-                        )
+                    atomic_json(
+                        directory / f"c{c}.json",
+                        {
+                            "started_at": cell_started,
+                            "finished_at": time.time(),
+                            "rounds": rounds,
+                            "batches": count,
+                            "prompts": prompts,
+                            "tokens": c * TOKENS,
+                            "metrics_checked": True,
+                        },
+                    )
         finally:
             if server.poll() is None:
                 server.terminate()
@@ -463,6 +520,9 @@ def run_pass(root, run, name, arm, order, argv, executable, deadline):
                     server.kill()
                     server.wait()
                     raise RuntimeError("isolated server did not shut down cleanly") from None
+        if server.returncode != 0:
+            raise RuntimeError(f"isolated server exited unsuccessfully ({server.returncode})")
+    atomic_json(directory / "finish.json", {"finished_at": time.time()})
 
 
 def snapshot(path):
@@ -504,18 +564,28 @@ def run_worker(run):
     with ThreadPoolExecutor(2) as pool:
         futures = {path: pool.submit(verify, path, pin) for path, pin in inputs.items()}
         snapshots = {path: future.result() for path, future in futures.items()}
-    for name, arm, order in cell_plan():
-        if all(complete(root, name, c) for c in order):
+    finished = completed_blocks(root)
+    for block, sequence in enumerate(BLOCKS):
+        if block in finished:
             continue
-        if any(snapshot(path) != state for path, state in snapshots.items()):
-            raise ValueError("mounted pack or Engram changed after verification")
-        binary, pin = plan["servers"][arm]
-        with Path(binary).open("rb") as executable:
-            if hashlib.file_digest(executable, "sha256").hexdigest() != pin:
-                raise ValueError(f"server SHA-256 mismatch: {binary}")
-            if not os.access(f"/proc/self/fd/{executable.fileno()}", os.X_OK):
-                raise RuntimeError(f"pinned server is not executable: {binary}")
-            run_pass(root, run, name, arm, order, plan["argv"], executable, deadline)
+        directory = run / f"block-{block + 1}-{sequence}"
+        passes = cell_plan(block)
+        atomic_json(
+            directory / "start.json",
+            {"session": run.name, "started_at": time.time(), "starts": passes},
+        )
+        for name, arm, order in passes:
+            if any(snapshot(path) != state for path, state in snapshots.items()):
+                raise ValueError("mounted pack or Engram changed after verification")
+            binary, pin = plan["servers"][arm]
+            with Path(binary).open("rb") as executable:
+                if hashlib.file_digest(executable, "sha256").hexdigest() != pin:
+                    raise ValueError(f"server SHA-256 mismatch: {binary}")
+                if not os.access(f"/proc/self/fd/{executable.fileno()}", os.X_OK):
+                    raise RuntimeError(f"pinned server is not executable: {binary}")
+                run_pass(directory / name, name, arm, order, plan["argv"], executable, deadline)
+        require_receipts(directory, block)
+        atomic_json(directory / "complete.json", {"finished_at": time.time()})
 
 
 def standardize(cells):
@@ -543,51 +613,74 @@ def standardize(cells):
     return means, overlap
 
 
-def contrast(means):
-    """OLS on log round means: a separate intercept and linear order drift per ABBA block."""
+def block_effects(means):
+    """Log B/A contrasts, orthogonal to each block's intercept and linear drift."""
     logs = [math.log(mean) for mean in means]
-    treatment = [-0.5, 0.5, 0.5, -0.5] * 2
-    drift = [-1.5, -0.5, 0.5, 1.5]
-    # Treatment is orthogonal to both intercepts and both drift terms.
-    estimate = sum(y * x for y, x in zip(logs, treatment, strict=True)) / 2
-    rss = 0.0
-    for i in (0, 4):
-        block = logs[i : i + 4]
-        intercept = stats.mean(block)
-        slope = sum(t * y for t, y in zip(drift, block, strict=True)) / 5
-        rss += sum(
-            (y - intercept - slope * t - estimate * x) ** 2
-            for y, t, x in zip(block, drift, treatment[i : i + 4], strict=True)
+    if len(logs) != len(PASSES):
+        raise ValueError("contrast requires both complete blocks")
+    return [
+        sum(
+            y * (0.5 if arm == "B" else -0.5) for arm, y in zip(order, logs[i : i + 4], strict=True)
         )
-    se = math.sqrt(rss / (3 * 2))
-    # Two-sided 95% t critical and 80%-power noncentrality for three residual degrees of freedom.
-    half = 3.182446 * se
-    return [100 * math.expm1(v) for v in (estimate, estimate - half, estimate + half, 4.2559 * se)]
+        for i, order in zip((0, 4), BLOCKS, strict=True)
+    ]
 
 
-def report(root):
+def percent(log_ratio):
+    return 100 * math.expm1(log_ratio)
+
+
+def contrast(effects):
+    estimate = stats.mean(effects)
+    # Use block-to-block spread, not the number of logged rounds, for uncertainty.
+    half = 12.706205 * stats.stdev(effects) / math.sqrt(len(effects))
+    return estimate, estimate - half, estimate + half, half
+
+
+def report(root, status):
+    finished = completed_blocks(root)
     lines = [
         "# DeepSeek 1214 Engram metrics: decode A/B",
         "",
-        "Two ABBA blocks, eight server starts. Positive change means B is slower.",
-        "Individual two-sided 95% CIs and plug-in 80%-power minimum detectable slowdown (MDE)",
-        "use restart-level variation, assuming independent Gaussian log-latency errors after",
-        "removing block intercepts and linear order trends (3 residual df). They do not account",
-        "for nonlinear drift or imply equivalence. Four CIs are not a simultaneous interval.",
+        f"Run status: **{status}**.",
+        "Latency comparison under the same submitted load; not an equal-work instrumentation",
+        "cost measurement. Positive change means B is slower.",
         "",
-        "| C | Timed rounds A/B | Draft acceptance A/B | Common support | Round ms A/B | Raw change | Adjusted change [95% CI] | Observed-noise MDE |",
-        "|--:|--:|--:|--:|--:|--:|--:|--:|",
     ]
-    for c in CONCURRENCIES:
-        ready = [
-            root / name / f"c{c}.json" for name, _, _ in cell_plan() if complete(root, name, c)
+    for block, order in enumerate(BLOCKS):
+        if block in finished:
+            directory = finished[block].relative_to(root)
+            lines.append(f"- Block {block + 1} ({order}): `{directory}`.")
+        else:
+            lines.append(f"- Block {block + 1} ({order}): pending; no committed block.")
+    lines.extend(
+        [
+            "",
+            "Run/session, block, start and cell timestamps are recorded with the evidence. Only",
+            "committed blocks contribute to estimates; incomplete attempts are diagnostic only.",
+            "The pooled interval is a two-sided 95% t interval (one df), using the spread of",
+            "the two block contrasts as if they were independent Gaussian estimates of one",
+            "effect. With two blocks this is a noisy, conditional sensitivity check, not a",
+            "bound on order drift or a simultaneous interval across concurrency levels.",
+            "",
+            "| C | Timed rounds A/B | Draft acceptance A/B | Common support | Round ms A/B | Raw change | Adjusted ABBA / BAAB | Pooled adjusted [95% CI] | Spread sensitivity (+ margin) |",
+            "|--:|--:|--:|--:|--:|--:|--:|--:|--:|",
         ]
-        if len(ready) != len(PASSES):
-            lines.append(f"| {c} | pending ({len(ready)}/{len(PASSES)} starts) | | | | | | |")
+    )
+    for c in CONCURRENCIES:
+        if len(finished) != len(BLOCKS):
+            lines.append(f"| {c} | pending | | | | | | | |")
             continue
-        cells = [json.loads(path.read_text()) for path in ready]
-        if len({(tuple(cell["prompts"]), cell["tokens"]) for cell in cells}) != 1:
-            raise ValueError(f"C{c}: generated work or prompt token counts differ")
+        cells = [
+            json.loads((finished[block] / name / f"c{c}.json").read_text())
+            for block in range(len(BLOCKS))
+            for name, _, _ in cell_plan(block)
+        ]
+        if (
+            any(cell["tokens"] != c * TOKENS for cell in cells)
+            or len({tuple(cell["prompts"]) for cell in cells}) != 1
+        ):
+            raise ValueError(f"C{c}: completion quota or prompt token counts differ")
         arms = [
             [
                 row
@@ -603,34 +696,37 @@ def report(root):
             total = sum(row[3] for row in rows)
             acceptance.append(f"{sum(row[2] for row in rows) / total:.2%}" if total else "K0 only")
         raw = [stats.mean(row[1] for row in cell["rounds"]) for cell in cells]
-        raw_change = contrast(raw)[0]
+        raw_change = percent(stats.mean(block_effects(raw)))
         left = f"| {c} | {counts} | {' / '.join(acceptance)} |"
         try:
             means, support = standardize(cells)
         except ValueError as exc:
-            lines.append(f"{left} {exc} | — | {raw_change:+.4f}% | not estimable | — |")
+            lines.append(f"{left} {exc} | — | {raw_change:+.4f}% | — | not estimable | — |")
             continue
         speed = [
             stats.geometric_mean(ms for arm, ms in zip(PASSES, means, strict=True) if arm == want)
             for want in "AB"
         ]
-        change, lo, hi, mde = contrast(means)
-        mde_time_ns = speed[0] * mde * 1e4
+        effects = block_effects(means)
+        change, lo, hi, margin = map(percent, contrast(effects))
+        by_block = " / ".join(f"{percent(effect):+.4f}%" for effect in effects)
         lines.append(
             f"{left} {support:.1%} | {speed[0]:.4f} / {speed[1]:.4f} | {raw_change:+.4f}% | "
-            f"{change:+.4f}% [{lo:+.4f}%, {hi:+.4f}%] | {mde:.4g}% ({mde_time_ns:.3g} ns) |"
+            f"{by_block} | {change:+.4f}% [{lo:+.4f}%, {hi:+.4f}%] | {margin:.4g}% |"
         )
     lines.extend(
         [
             "",
             "Shape adjustment: reweight to the common distribution of context half, K,",
             "mean draft extent (whole token bins) and mean accepted drafts (half-token bins).",
-            "Uses only full-concurrency, untruncated interior DSpark Program rounds. Equal",
-            f"work is {TOKENS} reported completion tokens per lane per cell (warm-up excluded).",
-            "Raw timing includes changes in the work mix. A wide CI or MDE above the expected",
-            "108-178 ns is not evidence of no cost. Conditioning does not remove route differences.",
-            "A validated receipt implies scheduled Prometheus scrapes passed for that cell; raw",
-            "scrapes and speculation/HTTP logs are in its attempt directory.",
+            "Uses only full-concurrency, untruncated interior DSpark Program rounds, with",
+            f"{TOKENS} requested completion tokens per lane per cell (warm-up excluded).",
+            "Neither raw nor adjusted timings establish matching tokens, routes or rounds.",
+            "Spread sensitivity is the upward CI margin relative to the pooled ratio. Compare",
+            "the upper endpoint against the ~1% slowdown of interest; an interval reaching",
+            "that threshold, or lack of common support, leaves the comparison inconclusive.",
+            "Receipts imply scheduled Prometheus scrapes passed for that cell; raw scrapes,",
+            "speculation and server request logs are in the same start directory.",
         ]
     )
     return "\n".join(lines) + "\n"
@@ -639,6 +735,9 @@ def report(root):
 if __name__ == "__main__":
     try:
         run_worker(Path(sys.argv[1]))
+    except DeadlineReached as exc:
+        print(f"CANCELLED: {exc}", file=sys.stderr)
+        raise SystemExit(DEADLINE_EXIT) from None
     except (
         OSError,
         KeyError,

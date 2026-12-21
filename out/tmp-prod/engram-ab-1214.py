@@ -19,7 +19,7 @@ from contextlib import suppress
 from itertools import pairwise
 from pathlib import Path
 
-from engram_ab_worker import CELL_SECONDS, READY_SECONDS, TOKENS, cell_plan, complete, report
+from engram_ab_worker import BLOCKS, CELL_SECONDS, READY_SECONDS, TOKENS, completed_blocks, report
 
 CHECKOUT = Path("/ssdpool2nvme/local_llm/ninfer-dylan")
 WORKER = Path(__file__).with_name("engram_ab_worker.py").resolve()
@@ -28,7 +28,8 @@ BUILDER = "ninfer-builder-dylan"
 LEGACY = "ninfer-builder-dual-gpu"
 PACK = "max-1214-protected-03u4n"
 BASE = "5bda55aba93f0ae1134a6a2dfb6a8e5cb7c51301"
-CHANGED = "b339b0149dfb8f04c81e11352e72481fc6a9deb8"
+METRICS_BASE = "b339b0149dfb8f04c81e11352e72481fc6a9deb8"
+METRICS_HELP_BLOB = "51d17a27cf8ff3ea97f7e78e17179c6bd7815383"
 BUILD_VOLUME = "ninfer-dylan-varwidth-build"
 SUBPATHS = ("deepseek-1214-max-c2", "engram-metrics-recheck.mRl5nq")
 SERVERS = {
@@ -38,7 +39,7 @@ SERVERS = {
     ],
     "B": [
         f"/build/{SUBPATHS[1]}/apps/ninfer-serve",
-        "ced978de58de6b7207af332508619fbf03fe9f8e0fa1fff5d514c43438279281",
+        "aca82185f7e5cf8b33471e8a2666c96e973fcb73637acb42581a09d2dc3136bc",
     ],
 }
 IMAGE = "sha256:deda9bffb853fab9fb70f3d9d7c2cb2054b1c0b1e81dbfbec43cb315a4ab6b62"
@@ -63,6 +64,7 @@ MIN_AVAILABLE_KIB = 30 * 1024 * 1024
 CAPTURE_CAP_SECONDS = 55 * 60
 CLEANUP_SECONDS = 4 * 60
 FIRST_CELL_RESERVE = 180 + READY_SECONDS + CELL_SECONDS
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 # Custody from deepseek-1214-nsight (c6bd165da): PID 1, its worker, and the
 # server inherit the same locked open descriptions. A dying client never unlocks them.
@@ -75,6 +77,7 @@ flock -n --verbose 9
 exec python3 -B -c "$@"
 """
 WATCHDOG = r"""
+import json
 import os
 import signal
 import subprocess
@@ -85,8 +88,16 @@ from pathlib import Path
 
 deadline, run, worker = sys.argv[1:]
 deadline = time.monotonic() + (float(deadline) - time.time())
+session = Path(run) / 'session.json'
 heartbeat = Path(run) / 'heartbeat'
+started = time.time()
 stopping = False
+
+
+def record_session(**end):
+    temp = session.with_suffix('.tmp')
+    temp.write_text(json.dumps({'started_at': started, **end}) + '\n')
+    temp.replace(session)
 
 def request_stop(_signum, _frame):
     global stopping
@@ -94,17 +105,26 @@ def request_stop(_signum, _frame):
 
 signal.signal(signal.SIGTERM, request_stop)
 child = None
-try:
+
+
+def supervise():
     while not stopping:
         if time.monotonic() >= deadline:
-            sys.exit('Container deadline reached')
+            print('Cancelled: container deadline reached', flush=True)
+            return 124
         if time.time() - heartbeat.stat().st_mtime >= 60:
-            sys.exit('Host heartbeat expired')
-        if child is None:
-            child = subprocess.Popen([sys.executable, '-B', worker, run], pass_fds=(8, 9))
+            print('Cancelled: host heartbeat expired', flush=True)
+            return 130
         if (status := child.poll()) is not None:
-            sys.exit(status)
+            return status
         time.sleep(1)
+    return 130
+
+
+record_session()
+try:
+    child = subprocess.Popen([sys.executable, '-B', worker, run], pass_fds=(8, 9))
+    status = supervise()
 finally:
     if child is not None:
         # Signal the private namespace, including any server left behind by its worker.
@@ -120,10 +140,19 @@ finally:
                 os.kill(-1, signal.SIGKILL)
             while True:
                 os.waitpid(-1, 0)
+if stopping:
+    print('Cancelled: container stop requested', flush=True)
+    status = 130
+record_session(finished_at=time.time(), exit_code=status)
+sys.exit(status)
 """
 
 
 class LaunchError(Exception):
+    pass
+
+
+class Cancelled(LaunchError):
     pass
 
 
@@ -345,8 +374,10 @@ def verify_gpu_idle(run):
         raise LaunchError("AMD helpers still have GPU processes or their state is unknown")
 
 
-def remove_and_verify(cid):
-    deadline = time.monotonic() + CLEANUP_SECONDS
+def remove_and_verify(cid, capture_deadline):
+    deadline = time.monotonic() + min(
+        CLEANUP_SECONDS, capture_deadline + CLEANUP_SECONDS - time.time()
+    )
 
     def run(*argv, limit=15):
         left = deadline - time.monotonic()
@@ -395,7 +426,7 @@ def send_status(**status):
 
 def cleanup_guard(attempt, deadline):
     """Detached parent owns create/start/removal. EOF also triggers cleanup after client SIGKILL."""
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    for sig in STOP_SIGNALS:
         signal.signal(sig, signal.SIG_IGN)
 
     def client_closed(wait):
@@ -423,16 +454,50 @@ def cleanup_guard(attempt, deadline):
         send_status(cid=cid)
         client_closed(max(0, deadline - time.time()))
     except ERRORS as exc:
-        send_status(startup_error=str(exc))
+        send_status(startup_error=str(exc), expired=time.time() >= deadline)
     finally:
         try:
             if target := cid or container_id(attempt):
-                remove_and_verify(target)
+                remove_and_verify(target, deadline)
         except ERRORS as exc:
             print(exc, file=sys.stderr, flush=True)
             send_status(cleanup_error=str(exc))
         else:
             send_status(cleanup_error=None)
+
+
+def require_completion(root):
+    finished = completed_blocks(root)
+    if len(finished) != len(BLOCKS):
+        raise LaunchError(f"missing completed blocks ({len(finished)}/{len(BLOCKS)})")
+
+
+def worker_finished(root, state, console):
+    live, code, oom = state.split()
+    if live == "true":
+        return False
+    if oom == "true":
+        raise LaunchError(f"worker ran out of memory; see {console}")
+    if code == "0":
+        require_completion(root)
+        return True
+    if code in {"124", "130", "137", "143"}:
+        raise Cancelled(f"worker stopped (exit {code}); see {console}")
+    raise LaunchError(f"worker exited ({code}); see {console}")
+
+
+def finish_guard(guard, attempt, deadline):
+    guard.stdin.close()
+    status = None
+    with guard.stdout:
+        for line in guard.stdout:
+            status = json.loads(line)
+    if guard.wait() or status is None or "cleanup_error" not in status:
+        if target := container_id(attempt):
+            remove_and_verify(target, deadline)
+        raise LaunchError(f"cleanup guard failed; see {attempt / 'guard.log'}")
+    if status["cleanup_error"]:
+        raise LaunchError(status["cleanup_error"])
 
 
 def run(root, plan, deadline):
@@ -461,39 +526,50 @@ def run(root, plan, deadline):
             raise LaunchError("cleanup guard exited before startup")
         status = json.loads(line)
         if "startup_error" in status:
-            raise LaunchError(status["startup_error"])
+            error_type = Cancelled if status["expired"] else LaunchError
+            raise error_type(status["startup_error"])
         while time.time() < deadline:
             check_memory()
             heartbeat.touch()
             cid = status["cid"]
-            state = docker("inspect", "--format", "{{.State.Running}} {{.State.ExitCode}}", cid)
-            if state == "false 0":
+            state = docker(
+                "inspect",
+                "--format",
+                "{{.State.Running}} {{.State.ExitCode}} {{.State.OOMKilled}}",
+                cid,
+            )
+            if worker_finished(root, state, attempt / "console.log"):
                 return
-            if not state.startswith("true "):
-                raise LaunchError(f"worker exited ({state}); see {attempt / 'console.log'}")
             time.sleep(min(5, max(0, deadline - time.time())))
-        raise LaunchError("capture deadline reached; completed cells can be resumed")
+        raise Cancelled("capture deadline reached; retry restarts any incomplete block")
     finally:
-        # Cleanup is owned by the detached guard, and may outlive the capture deadline.
-        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-            signal.signal(sig, signal.SIG_IGN)
-        guard.stdin.close()
-        status = None
-        with guard.stdout:
-            for line in guard.stdout:
-                status = json.loads(line)
-        if guard.wait() or status is None or "cleanup_error" not in status:
-            if target := container_id(attempt):
-                remove_and_verify(target)
-            raise LaunchError(f"cleanup guard failed; see {attempt / 'guard.log'}")
-        if status["cleanup_error"]:
-            raise LaunchError(status["cleanup_error"])
+        # Let the detached guard finish even after a stop signal, but never report success
+        # if a signal arrived during cleanup.
+        previous_error = sys.exception()
+        deferred = None
+
+        def defer_stop(signum, _frame):
+            nonlocal deferred
+            deferred = signum
+
+        for sig in STOP_SIGNALS:
+            signal.signal(sig, defer_stop)
+        try:
+            finish_guard(guard, attempt, deadline)
+        except ERRORS as exc:
+            if isinstance(previous_error, Cancelled) or deferred is not None:
+                print(f"ERROR: {exc}", file=sys.stderr)
+            else:
+                raise
+        finally:
+            for sig in STOP_SIGNALS:
+                signal.signal(sig, interrupted)
+        if deferred is not None:
+            interrupted(deferred, None)
 
 
 def interrupted(signum, _frame):
-    raise LaunchError(
-        f"interrupted by {signal.Signals(signum).name}; completed cells are resumable"
-    )
+    raise Cancelled(f"interrupted by {signal.Signals(signum).name}; incomplete blocks restart")
 
 
 def parse_until(value):
@@ -526,6 +602,8 @@ def main():
         help="optional local deadline including cleanup",
     )
     options = parser.parse_args()
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, interrupted)
     deadline = min(
         time.time() + CAPTURE_CAP_SECONDS,
         options.until - CLEANUP_SECONDS if options.until else float("inf"),
@@ -540,40 +618,41 @@ def main():
         "argv": argv,
         "inputs": INPUT_PINS,
         "servers": SERVERS,
-        "source_commits": [BASE, CHANGED],
+        "source": {
+            "A": {"commit": BASE},
+            "B": {"base_commit": METRICS_BASE, "metrics_cpp_blob": METRICS_HELP_BLOB},
+        },
     }
     identity = hashlib.sha256(json.dumps(plan, sort_keys=True).encode())
     for path in (Path(__file__), WORKER):
         identity.update(path.read_bytes())
     root = CHECKOUT / f"profiles/bench/engram-ab-1214/{identity.hexdigest()[:16]}"
 
-    def pending_cells():
+    def pending_blocks():
+        finished = completed_blocks(root)
         return [
-            f"{name}/C{c}"
-            for name, _, order in cell_plan()
-            for c in order
-            if not complete(root, name, c)
+            f"{block + 1} ({order})" for block, order in enumerate(BLOCKS) if block not in finished
         ]
 
-    pending = pending_cells()
-    print(f"A {BASE[:10]}, B {CHANGED[:10]}, pack {PACK}; output: {root}")
-    print(f"Pending: {', '.join(pending) or 'none'}", flush=True)
+    pending = pending_blocks()
+    print(f"A {BASE[:10]}, B {METRICS_BASE[:10]} + HELP fix, pack {PACK}; output: {root}")
+    print(f"Pending blocks: {', '.join(pending) or 'none'}", flush=True)
     if pending and deadline - time.time() <= FIRST_CELL_RESERVE + (65 if prod else 0):
         raise LaunchError("not enough time for input verification, startup and the first cell")
     if options.dry_run:
         if pending and prod:
             cutover(prod, argv, preview=True)
-        print(f"Two ABBA blocks; {TOKENS} completion tokens/lane/cell; /metrics every 15 s.")
+        print(f"ABBA then BAAB; {TOKENS} completion tokens/lane/cell; /metrics every 15 s.")
         print("Fresh run: estimate 30-40 min; hard budget 55 min + up to 4 min cleanup.")
-        print("Planning MDE: ~0.30% (80% power, 95% CI, assumed 0.10% restart residual SD).")
+        print(
+            "Same submitted load; report sensitivity from the observed block spread (~1% target)."
+        )
         print(
             "Docker:", shlex.join(["docker", *create_argv(root, root / "attempt-PLAN", deadline)])
         )
         print("Dry run: no GPU queries, model reads, requests, locks or container changes.")
         return
 
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(sig, interrupted)
     os.umask(0o077)
     root.mkdir(parents=True, exist_ok=True)
     with (root / "campaign.lock").open("a") as campaign:
@@ -581,8 +660,9 @@ def main():
             fcntl.flock(campaign, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise LaunchError(f"campaign already active: {root}") from exc
+        status = "failed"
         try:
-            if pending_cells():
+            if pending_blocks():
                 for probe in ("nvidia-smi", "amd-smi"):
                     if shutil.which(probe) is None:
                         raise LaunchError(f"missing {probe}; cannot verify GPU cleanup")
@@ -595,8 +675,13 @@ def main():
                         raise LaunchError("too late for authorized production cutover")
                     cutover(live, argv, preview=False)
                 run(root, plan, deadline)
+            require_completion(root)
+            status = "completed"
+        except Cancelled:
+            status = "cancelled"
+            raise
         finally:
-            text = report(root)
+            text = report(root, status)
             temp = root / "report.tmp"
             temp.write_text(text)
             temp.replace(root / "report.md")
@@ -609,5 +694,8 @@ if __name__ == "__main__":
             cleanup_guard(Path(sys.argv[2]), float(sys.argv[3]))
         else:
             main()
+    except Cancelled as exc:
+        print(f"CANCELLED: {exc}", file=sys.stderr)
+        raise SystemExit(130) from None
     except ERRORS as exc:
         raise SystemExit(f"ERROR: {exc}") from None

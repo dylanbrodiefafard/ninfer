@@ -1424,9 +1424,10 @@ for the last page.
 store gathers per decode or verification round. It excludes hashing, callback scheduling and H2D
 transfers, and some of the measured time can overlap GPU compute: it is not a measurement of the
 GPU's exposed stall. With expert helpers, `ninfer_expert_helper_decode_host_join_phase_seconds`
-records one host wall-time sample per successful decode or verification round. It includes CUDA
-status queries, HIP stream waits, and host coordination through the last helper's join check. It
-excludes CUDA stream synchronization and the final Hot device bind. A HIP stream can still be
+records one host wall-time sample per decode or verification round whose helper-set finish
+succeeds. It measures from helper-set finish entry through the last helper's join check, including
+CUDA status queries, HIP stream waits, and host coordination. It excludes the subsequent mailbox
+finishes (including CUDA stream synchronization) and the final Hot device bind. A HIP stream can still be
 waiting on primary GPU work, so this is not isolated helper latency. Do not add this histogram to
 the Engram gather histogram to estimate exposed stall. `/metrics.json` includes the corresponding
 counters and histogram count/sum summaries.

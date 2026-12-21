@@ -190,6 +190,13 @@ int main() {
                           nlohmann::json{{"count", 1}, {"sum", 0.004}},
                       "helper host join phase lost its JSON summary");
     failures += check(
+        contains(deepseek, "# HELP ninfer_expert_helper_decode_host_join_phase_seconds "
+                           "Host wall time from DeepSeek helper-set finish entry until the "
+                           "last helper join check returns, excluding later mailbox finishes and "
+                           "the final device bind. Observed for decode or verification after "
+                           "helper-set finish succeeds.\n"),
+        "helper host join HELP lost the timer or observation boundary");
+    failures += check(
         contains(deepseek, "ninfer_engram_row_lookups_total{outcome=\"ram_hot\"} 20\n") &&
             contains(deepseek, "ninfer_engram_row_lookups_total{outcome=\"row_cache\"} 10\n") &&
             contains(deepseek, "ninfer_engram_row_lookups_total{outcome=\"disk_read\"} 3\n") &&

@@ -1038,11 +1038,13 @@ std::string render_text(const MetricsSnapshotData& data) {
                           "Engram host gather service time summed per decode round.",
                           engram.round_gather);
         if (engram.round_helper_join) {
-            w.stall_histogram("ninfer_expert_helper_decode_host_join_phase_seconds",
-                              "Host helper join phase per DeepSeek decode or verification round, "
-                              "including CUDA status queries, HIP waits, and host coordination, "
-                              "but excluding CUDA stream synchronization.",
-                              *engram.round_helper_join);
+            w.stall_histogram(
+                "ninfer_expert_helper_decode_host_join_phase_seconds",
+                "Host wall time from DeepSeek helper-set finish entry until the "
+                "last helper join check returns, excluding later mailbox finishes and "
+                "the final device bind. Observed for decode or verification after "
+                "helper-set finish succeeds.",
+                *engram.round_helper_join);
         }
     }
     w.gauge("ninfer_response_store_records", "Stored response records.",
