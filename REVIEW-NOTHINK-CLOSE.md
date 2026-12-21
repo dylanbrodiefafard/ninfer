@@ -177,3 +177,52 @@ Verification: source review, offline request metadata and current executable dig
 and `git diff --check`. The private CPU receipt records an output-session and a mock
 recovery-executor pass; neither was rerun. No build, GPU command, GPU lock acquisition,
 launcher run or production request. Host available memory stayed above 79 GiB at checks.
+
+## Implementation notes for the independent re-check
+
+- **No proposal exclusion:** DeepSeek calls the chain verifier only
+  (`Program::speculate` in `impl/runtime/program.cpp`). The draft shortlist may return the close
+  with positive proposal mass, but every verifier column retains the row's independent suppression
+  list and intersects it with that column's optional eligibility mask. Greedy accepts only equality
+  with the masked `ops::argmax` target. Both ordinary stochastic chain routes form target support
+  from eligible IDs and use `q(d) > 0 && u < min(1, p(d)/q(d))`; neither a zero proposal mass nor a
+  zero target mass can pass. Both p-less chain routes share `speculative_p_less_block_verify`:
+  a masked draft gives `p'(d) = 0`, so the prefix recurrence stops there and cannot license that
+  prefix or any extension. The `eta < h` comparison also rejects a zero acceptance threshold on
+  a prefix with positive mass. The tree verifier is not a DeepSeek path; its greedy and stochastic
+  walks select an eligible target token before matching a child.
+- Correction and bonus can only return a target-support token: ordinary residuals skip nonpositive
+  weights and fall back to the eligible target support; the one-hot inverse CDF also skips zero
+  weights when retaining its last candidate. The p-less residuals and tiled draws intersect the
+  column domain, require positive mass when crossing the CDF, and fall back to an eligible target
+  draw or eligible argmax/runner-up, not a proposal ID. This includes `u = 0`. The grammar walk
+  treats rejected hypotheses as unreachable rather than committing them; its DeepSeek callback
+  rejects an empty effective root per request and clips later unusable columns before verification.
+  A thinking-off close without grammar is just an independently suppressed ID. Neither masked
+  hypotheses nor the suffix after rejection reach publication preview; state is resolved from the
+  published prefix, not the proposal. No additional draft-kernel work is needed.
+- The GPU regression uses production-width logits, two rows, actual DSpark proposal laws and
+  masked argmax, prefill/decode sampling, and chain verification in greedy, ordinary and p-less
+  modes. Its seeds pin zero for ordinary acceptance and correction and for interior/final p-less
+  acceptance thresholds. It intentionally proposes the suppressed close on the thinking-off row;
+  that row must license only its correction, while the thinking-on row accepts the drafts.
+  The target was built but not run. The CPU output-session test passed separately.
+
+**Nightly GPU regression:** allow one minute at 21:00 CST on December 21, after production releases
+both locks. The container acquires them in the production order; `timeout` bounds the test to
+55 seconds plus five seconds to kill. No run is scheduled by this change.
+
+```sh
+docker run --rm --pull never --network none --volumes-from ninfer-builder-dylan:ro \
+  --device nvidia.com/gpu=GPU-2c11f547-4542-3c8e-19b2-2ed0ce6fc810 \
+  --mount type=bind,src=/tmp/ninfer-gpu-queue.lock,dst=/queue.lock,readonly \
+  --mount type=bind,src=/ssdpool2nvme/local_llm/.ninfer-coordination/gpu.lock,dst=/gpu.lock,readonly \
+  --entrypoint /bin/sh sha256:148f8718d517290099e2bbb510abf9f36848ddec12192b4f40165ed2dc13f29b \
+  -ec 'exec 8</queue.lock 9</gpu.lock; flock -n 8; flock -n 9;
+       exec timeout -k 5s 55s /build/deepseek-1214-nothink-close/tests/ninfer_dspark_draft_sample_test --thinking-close'
+```
+
+The private A/B stays separate from the GPU sampler test. It uses 12 serial, paired draws and a
+55-minute serving cutoff, and reports cap hits as censored. Its two binaries are tied to the
+reviewed source revisions by build receipts; the artifact, table and runtime image use the incident
+pins. The installed incident executable is not used as source provenance for the baseline arm.

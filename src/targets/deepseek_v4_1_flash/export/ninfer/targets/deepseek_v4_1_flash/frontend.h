@@ -153,6 +153,8 @@ public:
     // During a preview: the round ended in free content text (not reasoning, not a DSML block).
     [[nodiscard]] bool preview_free_text_content() const noexcept;
     [[nodiscard]] bool model_stop_tokens_allowed() const noexcept;
+    // Independent sampler exclusion in parsed content when the turn policy disables a close as a
+    // content stop. Raw output and reasoning do not suppress the close through this policy.
     [[nodiscard]] std::optional<TokenId> suppressed_reasoning_end_token() const noexcept;
     // Whether the cycle exit may exclude `token` as the next reasoning token: in reasoning (not
     // raw), any vocabulary token except the dedicated reasoning close and the model's and caller's
@@ -171,8 +173,9 @@ public:
      * committed root (its token and parent are ignored); every other node consumes tokens[i]
      * after its parent parents[i] < i, and its row is the eligibility of the token after it. The
      * grammar's mask is intersected with the session's policy along each path: a node at the
-     * reasoning budget admits only the close. In content, the close requires visible non-whitespace
-     * answer text and EOS eligibility. Rows the grammar cannot reach cannot commit. The
+     * reasoning budget admits only the close. In parsed content, a close is allowed only if the
+     * attempt opened in reasoning or explicitly stops on the close token, and only after visible
+     * non-whitespace answer text where the grammar admits EOS. Unreachable rows cannot commit. The
      * walk advances and restores the committed grammar matcher, so it must not overlap a preview,
      * commit or another fill of this session. Throws std::logic_error unless has_token_masks() or
      * while a preview is pending, std::invalid_argument for a malformed shape, and

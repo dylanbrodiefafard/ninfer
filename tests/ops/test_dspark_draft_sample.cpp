@@ -1,7 +1,9 @@
 // dspark_draft_sample against an FP64 oracle at the registered geometry (V = 129280, rank 256):
 // the recorded candidates and law of every hop, the inverse-CDF draw under the Op's RNG stream,
 // the confidence logits, and a distribution test of the draws over many seeds.
+#include "ninfer/ops/argmax.h"
 #include "ninfer/ops/dspark_draft_sample.h"
+#include "ninfer/ops/speculative_round.h"
 #include "ops/op_tester.h"
 #include "ops/sanitizer_scope.h"
 
@@ -12,6 +14,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -417,14 +420,150 @@ int run_distribution(const Model& m, std::int32_t rounds) {
     return ok ? 0 : 1;
 }
 
+int thinking_close_sampling() {
+    constexpr int batch  = 2;
+    constexpr int hops   = 2;
+    constexpr int width  = hops + 1;
+    constexpr int close  = 128822;
+    constexpr int text   = 42;
+    constexpr int length = 40;
+    const std::vector<int> positions(batch, length + 1);
+    const auto positions_dev = to_device(positions);
+    const Tensor position_t(positions_dev.p, DType::I32, {batch});
+
+    // The proposal sees the same dominant close in both rows. Zero Markov tables leave the
+    // shortlist law determined by those logits, independently of the previous draft.
+    const std::vector<std::uint16_t> markov(std::size_t{kVocab} * kRank, 0);
+    Model model;
+    model.embed_dev      = to_device(markov);
+    model.head_dev       = to_device(markov);
+    model.confidence_dev = to_device(std::vector<float>(kConf, 0.0F));
+    Device draft(batch, hops);
+    std::vector<float> proposal(std::size_t{kVocab} * kBlock * batch, -128.0F);
+    for (int col = 0; col < kBlock * batch; ++col) {
+        proposal[std::size_t{kVocab} * col + close] = 128.0F;
+    }
+    draft.logits    = to_device(proposal);
+    draft.residual  = to_device(std::vector<float>(std::size_t{kH} * 4 * kBlock * batch, 0.0F));
+    draft.pre       = to_device(std::vector<float>(4 * kBlock * batch, 0.0F));
+    draft.anchors   = to_device(std::vector<int>(batch, text));
+    draft.positions = to_device(std::vector<int>(batch, length));
+
+    std::vector<std::uint16_t> plain(std::size_t{kVocab} * batch, f32_to_bf16(-128.0F));
+    std::vector<std::uint16_t> verify(std::size_t{kVocab} * width * batch);
+    for (int row = 0; row < batch; ++row) {
+        auto column   = plain.begin() + std::ptrdiff_t{kVocab} * row;
+        column[close] = f32_to_bf16(128.0F);
+        column[text]  = f32_to_bf16(0.0F);
+        for (int col = 0; col < width; ++col) {
+            auto dst = verify.begin() + std::ptrdiff_t{kVocab} * (row * width + col);
+            std::copy_n(column, kVocab, dst);
+            if (col == hops) { dst[close] = f32_to_bf16(-128.0F); }
+        }
+    }
+    const auto plain_dev  = to_device(plain);
+    const auto verify_dev = to_device(verify);
+    const Tensor plain_t(plain_dev.p, DType::BF16, {kVocab, batch});
+    const Tensor verify_t(verify_dev.p, DType::BF16, {kVocab, width, batch});
+    DeviceBuffer picks(batch * sizeof(int));
+    Tensor picks_t(picks.p, DType::I32, {batch});
+    DeviceBuffer targets(batch * width * sizeof(int));
+    Tensor flat_targets(targets.p, DType::I32, {width * batch});
+    const auto extents_dev = to_device(std::vector<int>(batch, hops));
+    const Tensor extents(extents_dev.p, DType::I32, {batch});
+    DeviceBuffer licensed_dev(width * batch * sizeof(int));
+    DeviceBuffer counts_dev(batch * sizeof(int));
+    DeviceBuffer accepted_dev(batch * sizeof(int));
+    Tensor licensed(licensed_dev.p, DType::I32, {width, batch});
+    Tensor counts(counts_dev.p, DType::I32, {batch});
+    Tensor accepted(accepted_dev.p, DType::I32, {batch});
+    DeviceBuffer sample_storage(ops::sampling_workspace_capacity_bytes(kVocab, batch, batch));
+    DeviceBuffer accept_storage(ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
+        kVocab, hops, hops, batch, batch));
+
+    // All stochastic cases pin a uniform to exactly zero at the stated purpose and hop.
+    struct Draw {
+        float temperature;
+        int p_less;
+        ops::SamplePurpose purpose;
+        unsigned int sub;
+        std::uint64_t seed;
+    };
+
+    constexpr Draw draws[] = {
+        {0.0F, 0, ops::kSamplePurposePrefill, 0, 0x53d60d93a4cbe88eULL},
+        {1.0F, 0, ops::kSamplePurposeSpeculativeAccept, 0, 0xa5f9bef5655bb160ULL},
+        {1.0F, 0, ops::kSamplePurposeSpeculativeCorrection, 0, 0x8a532021766c1f56ULL},
+        {1.0F, 1, ops::kSamplePurposeSpeculativeBlockAccept, 1, 0x5a1d1bb5654ae48eULL},
+        {1.0F, 1, ops::kSamplePurposeSpeculativeBlockAccept, 2, 0x4c04399743687e27ULL},
+    };
+    for (const Draw& draw : draws) {
+        if (uniform(draw.seed, length + 1, draw.purpose, draw.sub) != 0.0) {
+            throw std::logic_error("thinking-close fixture did not pin a zero uniform");
+        }
+        std::vector<ops::SamplingConfig> configs(batch);
+        for (auto& cfg : configs) {
+            cfg.temperature       = draw.temperature;
+            cfg.p_less            = draw.p_less;
+            cfg.draft_temperature = 1.0F;
+            cfg.seed              = draw.seed;
+        }
+        configs[0].suppressed_token_count = 1;
+        configs[0].suppressed_tokens[0]   = close;
+        draft.configs                     = to_device(configs);
+        const auto* cfgs = static_cast<const ops::SamplingConfig*>(draft.configs.p);
+        for (const auto purpose : {ops::kSamplePurposePrefill, ops::kSamplePurposeDecode}) {
+            DeviceArena workspace(DeviceSpan{sample_storage.p, sample_storage.bytes});
+            ops::sample(plain_t, picks_t, kVocab, cfgs, position_t, purpose, workspace, nullptr);
+            if (from_device<int>(picks.p, batch) != std::vector<int>{text, close}) {
+                std::cerr << "FAIL thinking-close plain sampling, purpose " << purpose << '\n';
+                return 1;
+            }
+        }
+        const Outputs proposal_out = draft.run(model);
+        if (proposal_out.drafts != std::vector<int>(batch * hops, close)) {
+            std::cerr << "FAIL thinking-close fixture did not propose the close on both rows\n";
+            return 1;
+        }
+        ops::argmax(verify_t.view({kVocab, width * batch}), flat_targets, kVocab, cfgs, width,
+                    nullptr);
+        const Tensor target_t(targets.p, DType::I32, {width, batch});
+        const Tensor drafts_t(draft.drafts.data(), DType::I32, {hops, batch});
+        const Tensor ids_t(draft.ids.data(), DType::I32, {kC, hops, batch});
+        const Tensor q_t(draft.q.data(), DType::FP32, {kC, hops, batch});
+        auto lengths_dev = to_device(std::vector<int>(batch, length));
+        auto anchors_dev = to_device(std::vector<int>(batch, text));
+        Tensor lengths(lengths_dev.p, DType::I32, {batch});
+        Tensor anchors(anchors_dev.p, DType::I32, {batch});
+        DeviceArena workspace(DeviceSpan{accept_storage.p, accept_storage.bytes});
+        ops::speculative_accept_greedy_drafts(target_t, verify_t, drafts_t, extents, lengths,
+                                              anchors, licensed, counts, accepted, kVocab, cfgs,
+                                              workspace, nullptr, &ids_t, &q_t);
+        if (from_device<int>(accepted_dev.p, batch) != std::vector<int>{0, hops} ||
+            from_device<int>(counts_dev.p, batch) != std::vector<int>{1, width} ||
+            from_device<int>(licensed_dev.p, width * batch) !=
+                std::vector<int>{text, 0, 0, close, close, text}) {
+            std::cerr << "FAIL thinking-close DSpark verification, temperature " << draw.temperature
+                      << ", zero uniform purpose " << draw.purpose << " sub " << draw.sub << '\n';
+            return 1;
+        }
+    }
+    std::cout << "PASS thinking-close plain and DSpark sampling\n";
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     if (const int status = require_cuda(); status != 0) { return status; }
     int failures = 0;
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--thinking-close") {
+            return thinking_close_sampling();
+        }
         const bool sanitizer = sanitizer_scope(argc, argv);
-        const Model model    = make_model(5U);
+        failures += thinking_close_sampling();
+        const Model model = make_model(5U);
         failures += run_case(
             model,
             Case{"dspark_draft_sample B=16 K=5 mixed", ops::kDsparkMaxBatch, 5, {1, 0, 2}, 31U});
