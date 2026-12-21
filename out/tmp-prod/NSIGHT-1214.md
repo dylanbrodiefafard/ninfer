@@ -1,20 +1,34 @@
 # Production DeepSeek 1214 Nsight launcher
 
 ```sh
-out/tmp-prod/nsight-1214.sh --pack max-1214-protected-03u4n --dry-run --until 18:00
-out/tmp-prod/nsight-1214.sh --pack max-1214-protected-03u4n --execute --until 18:00
+manifest=/path/to/the/production/incident/manifest.json
+out/tmp-prod/nsight-1214.sh --production-manifest "$manifest" --pack max-1214-protected-03u4n --dry-run --until 18:00
+out/tmp-prod/nsight-1214.sh --production-manifest "$manifest" --pack max-1214-protected-03u4n --execute --until 18:00
 ```
 
 Use a future cutoff **today in the host's local time**. The default is to refuse when
 `ninfer-serve-1214-prod` is running. Append `--stop-prod` to preview or authorize a stop of
-that exact container; the launcher prints the restart command for the running pack, which may
-not be the profiling pack. It never restarts it. The launch takes the existing queue and GPU
-locks non-blockingly, in that order, and holds both through container cleanup. The profiler has
-its own container and loopback namespace: no published ports, no proxy attachment, and no
-network alias. The image, read-only weights and build, CUDA and HIP devices, runtime options,
+that exact container by full ID. The manifest must match the running server's argv for an
+authorized stop. The launcher prints the restart command for that server and never restarts it.
+
+The profiler has its own container and loopback namespace: no published ports, no proxy
+attachment, and no network alias. It passes the manifest's server argv verbatim, including both
+telemetry paths. A writable bind overlays that exact container directory with the attempt's
+private `telemetry/` directory, so production telemetry files are never opened. If `--pack`
+explicitly selects a different pack, only the artifact argument changes. Use the same manifest
+when resuming. The image, read-only weights and build, CUDA and HIP devices, runtime options,
 and on-start SHA-256 checks follow `start-deepseek-1214.sh`. Allow time for hashing and model
-startup. Logs use a private attempt directory. The deadline covers startup and trace export;
-any in-progress capture can be interrupted, and container removal uses the recorded full ID.
+startup.
+
+The launch takes the existing queue and GPU locks non-blockingly, in that order. A detached
+host guard inherits both before it can start the container. Client exit (including SIGKILL) or
+the cutoff triggers removal by the recorded full ID. The guard releases the locks only after a
+successful all-state Docker listing confirms the ID is gone and the NVIDIA primary and both
+AMD helpers report no compute processes. `nvidia-smi` and `amd-smi` must be on `PATH`. If removal
+fails or cleanup cannot be verified, the launcher exits nonzero and prints the exact cleanup
+command; the guard keeps checking with both locks held. If the client was killed, the command
+is in the attempt's `guard.log`. Do not kill the guard to free the locks; resolve the container,
+GPU activity, or failing status probe and let the guard verify cleanup.
 
 Results go to `profiles/nsys/deepseek-1214-prod/<pack>/<identity>/`. Completed `c1`, `c8`,
 `c12`, and `c16` directories hold the `.nsys-rep`, SQLite export and metrics. `summary.md` is

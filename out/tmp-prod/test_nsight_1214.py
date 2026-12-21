@@ -4,14 +4,145 @@ import contextlib
 import fcntl
 import io
 import json
-import signal
+import os
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
+from functools import partial
+from itertools import pairwise
 from pathlib import Path
 from unittest.mock import patch
 
 import nsight_1214 as launch
+
+TELEMETRY = "/src/out/serve/deepseek-1214/active-pack/2026-12-21T145527.358993574Z-9ed34711781c"
+PRODUCTION_ARGV = [
+    launch.SERVER,
+    "/models/deepseek-1214-packs/active-pack/step2/superset.ninfer",
+    *["--expert-profile", "decomp"],
+    "--ngram-table",
+    launch.ENGRAM,
+    *[
+        "--ngram-ram-capacity",
+        "4096",
+        "--expert-helper-pci",
+        "0000:03:00.0",
+        "--expert-helper-pci",
+        "0000:16:00.0",
+    ],
+    *[
+        "--expert-residency",
+        "static",
+        "--spec",
+        "dspark",
+        "--adaptive-draft",
+        "--prefill-mode",
+        "replay",
+    ],
+    "--expert-route-profile",
+    f"{TELEMETRY}/deepseek-expert-route-profile.json",
+    "--speculation-log",
+    f"{TELEMETRY}/deepseek-speculation.jsonl",
+    *["--host", "0.0.0.0", "--port", "8002", "--model-id", "deepseek", "--max-concurrency", "16"],
+    *[
+        "--max-context",
+        "262144",
+        "--kv-capacity",
+        "2970000",
+        "--kv-ram-capacity",
+        "6144",
+        "--kv-ram-system-prompts",
+        "16",
+    ],
+    *[
+        "--default-thinking-token-budget",
+        "8192",
+        "--pending-timeout-ms",
+        "900000",
+        "--default-max-tokens",
+        "32768",
+    ],
+    *[
+        "--temperature",
+        "1.0",
+        "--top-p",
+        "1.0",
+        "--no-p-less-sampling",
+        "--request-log-jsonl",
+        "/dev/fd/3",
+    ],
+]
+CID = "c" * 64
+
+# Only the command boundary is faked. The client, detached guard, and tests use real flocks.
+FAKE_COMMAND = r"""
+import json
+import os
+import sys
+from pathlib import Path
+root = Path(os.environ["NSIGHT_TEST_ROOT"])
+args = sys.argv[1:]
+cid = "c" * 64
+match Path(sys.argv[0]).name, args:
+    case "docker", ["create", "--cidfile", path, *_]:
+        Path(path).write_text(cid)
+        (root / "present").touch()
+    case "docker", ["start", target] if target == cid:
+        (root / "started").touch()
+    case "docker", ["rm", "-f", target] if target == cid:
+        (root / "removal").touch()
+        if (root / "rm-fails").exists():
+            print("removal unavailable", file=sys.stderr)
+            sys.exit(1)
+        (root / "present").unlink()
+    case "docker", ["container", "ls", "--all", "--quiet", "--no-trunc", "--filter", target] if target == f"id={cid}":
+        (root / "checked-id").touch()
+        if (root / "present").exists():
+            print(cid)
+    case "nvidia-smi", [device, "--query-compute-apps=pid", "--format=csv,noheader,nounits"] if device.startswith("--id=GPU-"):
+        (root / "checked-primary").touch()
+        if (root / "primary-busy").exists():
+            print("12345")
+    case "amd-smi", ["process", "-g", "0000:03:00.0", "0000:16:00.0", "--json"]:
+        empty = [{"process_info": "No running processes detected"}]
+        busy = [{"process_info": {"pid": 12345}}] if (root / "helper-busy").exists() else empty
+        print(json.dumps([{"gpu": 0, "process_list": empty}, {"gpu": 1, "process_list": busy}]))
+        (root / "checked-helpers").touch()
+    case _:
+        sys.exit(f"unexpected command: {sys.argv}")
+"""
+
+CLIENT = r"""
+import signal
+import sys
+import time
+from contextlib import ExitStack
+from pathlib import Path
+import nsight_1214 as launch
+
+root = Path(sys.argv[1])
+launch.LOCKS = (root / "queue.lock", root / "gpu.lock")
+
+def not_ready(_cid):
+    if sys.argv[2] == "failure":
+        raise launch.LaunchError("startup failed")
+    time.sleep(30)
+
+launch.wait_ready = not_ready
+signal.signal(signal.SIGALRM, launch.stop_at_deadline)
+if sys.argv[2] == "deadline":
+    signal.setitimer(signal.ITIMER_REAL, 2)
+try:
+    with ExitStack() as stack:
+        launch.run_attempt(
+            root, ["/server", "/artifact"], "/telemetry", root / "artifact",
+            ("image", "server", "pack"), time.time() + 30, launch.acquire_locks(stack),
+        )
+except launch.LaunchError as exc:
+    sys.exit(str(exc))
+"""
 
 
 class LauncherTest(unittest.TestCase):
@@ -44,21 +175,31 @@ class LauncherTest(unittest.TestCase):
             (stage / "verdict.record").write_text(json.dumps(record))
             (stage / "verdict").hardlink_to(stage / "verdict.record")
 
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps({"server_argv": PRODUCTION_ARGV}))
+
             def read_only(*args):
                 match args[:2]:
                     case ("ps", "-q"):
                         return "id" if launch.PROD in args[-1] else ""
                     case ("container", "inspect"):
                         self.assertEqual(args[-1], launch.PROD)
-                        return json.dumps(
-                            ["/models/deepseek-1214-packs/active-pack/step2/superset.ninfer"]
-                        )
+                        return "\n".join(map(json.dumps, (CID, True, ["-ec", *PRODUCTION_ARGV])))
                     case ("volume" | "image", "inspect"):
                         return args[-1]
                     case _:
                         self.fail(f"dry-run issued a mutating command: {args}")
 
-            cli = ["nsight-1214.sh", "--pack", "profile-pack", "--dry-run", "--until", "23:59"]
+            cli = [
+                "nsight-1214.sh",
+                "--pack",
+                "profile-pack",
+                "--dry-run",
+                "--until",
+                "23:59",
+                "--production-manifest",
+                str(manifest),
+            ]
             output = io.StringIO()
             with (
                 patch.multiple(
@@ -73,59 +214,109 @@ class LauncherTest(unittest.TestCase):
                 cli.append("--stop-prod")
                 launch.main()
             plan = output.getvalue()
-            self.assertIn(f"Would stop: docker stop --time 60 {launch.PROD}", plan)
+            self.assertIn(f"Would stop: docker stop --time 60 {CID}", plan)
             self.assertIn("--pack active-pack --execute", plan)
             self.assertIn("--network none", plan)
             self.assertNotIn("--network-alias", plan)
             self.assertFalse((root / "profiles").exists())
 
-    def test_deadline_removes_only_recorded_id_with_locks_held(self):
+    def test_same_pack_reuses_every_production_arg_with_private_telemetry(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            locks = (root / "queue.lock", root / "gpu.lock")
-            cid = "c" * 64
-            removed = []
+            attempt = Path(directory)
+            manifest = attempt / "manifest.json"
+            manifest.write_text(json.dumps({"server_argv": PRODUCTION_ARGV}))
+            argv, telemetry = launch.production_invocation(manifest)
+            command = launch.create_argv(
+                argv, telemetry, attempt / "artifact", ("image", "server", "pack"), attempt, 0
+            )
+            self.assertEqual(command[-len(PRODUCTION_ARGV) :], PRODUCTION_ARGV)
+            binds = [value for flag, value in pairwise(command) if flag == "--mount"]
+            self.assertEqual(
+                [bind for bind in binds if f"dst={TELEMETRY}" in bind],
+                [f"type=bind,src={attempt / 'telemetry'},dst={TELEMETRY}"],
+            )
 
-            def docker(*args, timeout):
-                self.assertGreater(timeout, 0)
-                if args[0] == "create":
-                    Path(args[args.index("--cidfile") + 1]).write_text(cid)
-                    return cid
-                if args[0] == "start":
-                    self.assertEqual(args[1:], (cid,))
-                    signal.setitimer(signal.ITIMER_REAL, 0.02)
-                    time.sleep(1)
-                    self.fail("deadline did not interrupt startup")
-                self.assertEqual(args, ("rm", "-f", cid))
-                for lock in locks:
-                    with lock.open("a") as competitor, self.assertRaises(BlockingIOError):
-                        fcntl.flock(competitor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                removed.append(cid)
+    def wait_for(self, predicate):
+        deadline = time.monotonic() + 12
+        while not predicate():
+            if time.monotonic() >= deadline:
+                self.fail("timed out waiting for guard progress")
+            time.sleep(0.02)
 
-            saved = {
-                sig: signal.getsignal(sig)
-                for sig in (signal.SIGALRM, signal.SIGINT, signal.SIGTERM)
-            }
-            try:
-                signal.signal(signal.SIGALRM, launch.stop_at_deadline)
-                with (
-                    patch.multiple(launch, LOCKS=locks, docker=docker),
-                    contextlib.ExitStack() as stack,
-                ):
-                    launch.acquire_locks(stack)
-                    with self.assertRaisesRegex(launch.LaunchError, "--until reached"):
-                        launch.run_attempt(
-                            root,
-                            "/artifact",
-                            root / "artifact",
-                            ("image", "server", "pack"),
-                            time.time() + 1,
-                        )
-            finally:
-                signal.setitimer(signal.ITIMER_REAL, 0)
-                for sig, original in saved.items():
-                    signal.signal(sig, original)
-            self.assertEqual(removed, [cid])
+    def check_locks_held(self, root):
+        for name in ("queue.lock", "gpu.lock"):
+            with (root / name).open("a") as fd, self.assertRaises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def locks_available(self, root):
+        with contextlib.ExitStack() as stack:
+            for name in ("queue.lock", "gpu.lock"):
+                fd = stack.enter_context((root / name).open("a"))
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return False
+        return True
+
+    def test_guard_keeps_both_locks_until_container_gone_and_all_gpus_idle(self):
+        for mode in ("deadline", "failure", "sigkill"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                for name in ("docker", "nvidia-smi", "amd-smi"):
+                    script = root / name
+                    script.write_text(f"#!{sys.executable}\n{FAKE_COMMAND}")
+                    script.chmod(0o700)
+                primary, helper, present = (
+                    root / name for name in ("primary-busy", "helper-busy", "present")
+                )
+                primary.touch()
+                helper.touch()
+                if mode == "failure":
+                    (root / "rm-fails").touch()
+                env = dict(
+                    os.environ, PATH=f"{root}:{os.environ['PATH']}", NSIGHT_TEST_ROOT=str(root)
+                )
+                with subprocess.Popen(
+                    [sys.executable, "-B", "-c", CLIENT, str(root), mode],
+                    cwd=Path(launch.__file__).parent,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                ) as proc:
+                    try:
+                        self.wait_for((root / "started").exists)
+                        if mode == "sigkill":
+                            proc.kill()
+                        self.wait_for((root / "checked-id").exists)
+                        self.check_locks_held(root)
+                        if mode == "failure":
+                            _, stderr = proc.communicate(timeout=5)
+                            self.assertNotEqual(proc.returncode, 0)
+                            self.assertIn(f"Cleanup command: docker rm -f {CID}", stderr)
+                            self.assertTrue(present.is_file())
+                            self.check_locks_held(root)
+                            self.assertFalse((root / "checked-primary").exists())
+                            present.unlink()  # Simulate the operator executing the printed command.
+                        self.wait_for((root / "checked-primary").exists)
+                        self.check_locks_held(root)
+                        self.assertFalse((root / "checked-helpers").exists())
+                        primary.unlink()
+                        self.wait_for((root / "checked-helpers").exists)
+                        self.check_locks_held(root)
+                        helper.unlink()
+                        self.wait_for(partial(self.locks_available, root))
+                        _, stderr = proc.communicate(timeout=5)
+                        if mode == "deadline":
+                            self.assertNotEqual(proc.returncode, 0)
+                            self.assertIn("--until reached", stderr)
+                        self.assertFalse(present.exists())
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                        for marker in (present, primary, helper):
+                            marker.unlink(missing_ok=True)
+                        self.wait_for(partial(self.locks_available, root))
 
     def test_resume_promotes_a_flushed_capture_but_ignores_partial_output(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -7,13 +7,17 @@ import hashlib
 import json
 import os
 import re
+import select
 import shlex
+import shutil
 import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
+from itertools import pairwise
 from pathlib import Path
 
 from nsight_capture_1214 import CONCURRENCIES, PORT, SESSION, analyze
@@ -30,11 +34,13 @@ ENGRAM = "/ai/deepseek-v4.1-flash-1214-ninfer/engram/deepseek-v4.1-flash-1214-en
 ENGRAM_HOST = Path("/home/battlefront" + ENGRAM)
 ENGRAM_SHA = "321a822ed5c54a3ad7907d3234187ff614ea698599111d772d50db14ce881757"
 GPU = "GPU-2c11f547-4542-3c8e-19b2-2ed0ce6fc810"
+HELPERS = ("0000:03:00.0", "0000:16:00.0")
 LOCKS = (Path("/tmp/ninfer-gpu-queue.lock"), CHECKOUT.parent / ".ninfer-coordination/gpu.lock")
 LIBS = CHECKOUT / "out/nsyslibs"
 WORKER = Path(__file__).with_name("nsight_capture_1214.py").resolve()
 INSIDE_WORKER = "/src/nsight_capture_1214.py"
 PACK_PATTERN = r"[a-z0-9][a-z0-9-]*"
+ARTIFACT_PATTERN = rf"/models/deepseek-1214-packs/({PACK_PATTERN})/step2/superset\.ninfer"
 SHA = r"[0-9a-f]{64}"
 
 # Bound the container lifetime as well as the Docker client. This starts before hashing,
@@ -84,13 +90,15 @@ class LaunchError(Exception):
     pass
 
 
-def docker(*args, timeout=15):
-    result = subprocess.run(
-        ["docker", *args], text=True, capture_output=True, timeout=timeout, check=False
-    )
+def command(*argv, timeout=15):
+    result = subprocess.run(argv, text=True, capture_output=True, timeout=timeout, check=False)
     if result.returncode:
-        raise LaunchError(f"docker {args[0]}: {result.stderr.strip() or result.stdout.strip()}")
+        raise LaunchError(f"{shlex.join(argv)}: {result.stderr.strip() or result.stdout.strip()}")
     return result.stdout.strip()
+
+
+def docker(*args, timeout=15):
+    return command("docker", *args, timeout=timeout)
 
 
 def running(name):
@@ -105,15 +113,33 @@ def check_legacy():
         raise LaunchError(f"ninfer-serve is running in {LEGACY}; nothing was stopped")
 
 
-def restart_command():
-    argv = json.loads(docker("container", "inspect", "--format", "{{json .Args}}", PROD))
-    for arg in argv:
-        match = re.fullmatch(
-            rf"/models/deepseek-1214-packs/({PACK_PATTERN})/step2/superset\.ninfer", arg
-        )
-        if match:
-            return shlex.join([str(START), "--pack", match[1], "--execute"])
-    raise LaunchError(f"cannot identify {PROD}'s active pack to print its restart command")
+def production_cutover(argv, *, preview):
+    # Inspect the full ID and argv together; never stop a replacement by name.
+    cid, live, args = map(
+        json.loads,
+        docker(
+            "container",
+            "inspect",
+            "--format",
+            "{{json .Id}}\n{{json .State.Running}}\n{{json .Args}}",
+            PROD,
+        ).splitlines(),
+    )
+    if not re.fullmatch(SHA, cid) or not live:
+        raise LaunchError(f"{PROD} changed; nothing was stopped")
+    if args[-len(argv) :] != argv:
+        raise LaunchError("production argv differs from the supplied manifest; nothing was stopped")
+    pack = re.fullmatch(ARTIFACT_PATTERN, argv[1])[1]
+    restart = shlex.join([str(START), "--pack", pack, "--execute"])
+    print(f"{'Would stop' if preview else 'Authorized to stop'}: docker stop --time 60 {cid}")
+    print(
+        f"Restart production manually: {restart}\nReview gate status if prompted by the production launcher.",
+        flush=True,
+    )
+    if not preview:
+        if docker("ps", "--no-trunc", "-q", "--filter", f"name=^/{PROD}$") != cid:
+            raise LaunchError(f"{PROD} changed; nothing was stopped")
+        docker("stop", "--time", "60", cid, timeout=65)
 
 
 def pins_for(pack, artifact_host):
@@ -163,70 +189,42 @@ def pins_for(pack, artifact_host):
     return fallback
 
 
-def server_argv(artifact, telemetry):
-    # Maintain parity with server_argv in start-deepseek-1214.sh. Only the telemetry
-    # destinations are private to the profiling run; even the listen/model flags match.
-    return [
-        SERVER,
-        artifact,
-        "--expert-profile",
-        "decomp",
-        "--ngram-table",
-        ENGRAM,
-        "--ngram-ram-capacity",
-        "4096",
-        "--expert-helper-pci",
-        "0000:03:00.0",
-        "--expert-helper-pci",
-        "0000:16:00.0",
-        "--expert-residency",
-        "static",
-        "--spec",
-        "dspark",
-        "--adaptive-draft",
-        "--prefill-mode",
-        "replay",
-        "--expert-route-profile",
-        f"{telemetry}/deepseek-expert-route-profile.json",
-        "--speculation-log",
-        f"{telemetry}/deepseek-speculation.jsonl",
-        "--host",
-        "0.0.0.0",
-        "--port",
-        str(PORT),
-        "--model-id",
-        "deepseek",
-        "--max-concurrency",
-        "16",
-        "--max-context",
-        "262144",
-        "--kv-capacity",
-        "2970000",
-        "--kv-ram-capacity",
-        "6144",
-        "--kv-ram-system-prompts",
-        "16",
-        "--default-thinking-token-budget",
-        "8192",
-        "--pending-timeout-ms",
-        "900000",
-        "--default-max-tokens",
-        "32768",
-        "--temperature",
-        "1.0",
-        "--top-p",
-        "1.0",
-        "--no-p-less-sampling",
-        "--request-log-jsonl",
-        "/dev/fd/3",
-    ]
+def production_invocation(manifest):
+    """Read production's actual argv and validate the paths used as bind destinations."""
+    record = json.loads(manifest.read_text())
+    argv = record.get("server_argv") if isinstance(record, dict) else None
+    if not isinstance(argv, list) or len(argv) < 2 or not all(isinstance(x, str) for x in argv):
+        raise LaunchError(f"invalid server_argv in {manifest}")
+    pack = re.fullmatch(ARTIFACT_PATTERN, argv[1])
+    if argv[0] != SERVER or not pack:
+        raise LaunchError(f"unexpected executable or pack path in {manifest}")
+
+    def value(flag):
+        if argv.count(flag) != 1 or argv[-1] == flag:
+            raise LaunchError(f"expected exactly one {flag} value in {manifest}")
+        return argv[argv.index(flag) + 1]
+
+    telemetry = Path(value("--expert-route-profile")).parent.as_posix()
+    stamp = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}\.[0-9]{9}Z-[0-9a-f]{12}"
+    helpers = tuple(value for flag, value in pairwise(argv) if flag == "--expert-helper-pci")
+    if (
+        not re.fullmatch(rf"/src/out/serve/deepseek-1214/{pack[1]}/{stamp}", telemetry)
+        or value("--expert-route-profile") != f"{telemetry}/deepseek-expert-route-profile.json"
+        or value("--speculation-log") != f"{telemetry}/deepseek-speculation.jsonl"
+        or helpers != HELPERS
+        or value("--ngram-table") != ENGRAM
+        or value("--port") != str(PORT)
+        or value("--request-log-jsonl") != "/dev/fd/3"
+    ):
+        raise LaunchError(f"unexpected production paths or worker port in {manifest}")
+    return argv, telemetry
 
 
 def mount(src, dest, *, readonly=True):
     return ["--mount", f"type=bind,src={src},dst={dest}" + (",readonly" if readonly else "")]
 
 
-def create_argv(artifact, artifact_host, pins, attempt, until):
+def create_argv(argv, telemetry, artifact_host, pins, attempt, until):
     image, server_sha, pack_sha = pins
     return [
         "create",
@@ -270,11 +268,12 @@ def create_argv(artifact, artifact_host, pins, attempt, until):
         "HIP_VISIBLE_DEVICES=0,1",
         "--mount",
         f"type=volume,src={BUILD_VOLUME},dst={BUILD},volume-subpath={BUILD_SUBPATH},volume-nocopy,readonly",
-        *mount(artifact_host, artifact),
+        *mount(artifact_host, argv[1]),
         *mount(ENGRAM_HOST, ENGRAM),
         *mount(LIBS, "/src/out/nsyslibs"),
         *mount(WORKER, INSIDE_WORKER),
         *mount(attempt, "/incident", readonly=False),
+        *mount(attempt / "telemetry", telemetry, readonly=False),
         image,
         "-ec",
         WATCHDOG,
@@ -287,7 +286,7 @@ def create_argv(artifact, artifact_host, pins, attempt, until):
         server_sha,
         ENGRAM,
         SESSION,
-        *server_argv(artifact, "/incident"),
+        *argv,
     ]
 
 
@@ -362,6 +361,7 @@ def wait_ready(cid):
 
 
 def acquire_locks(stack):
+    descriptors = []
     for path in LOCKS:
         # Keep the inode and take the queue lock before the exclusive device lock.
         fd = stack.enter_context(path.open("a"))
@@ -369,6 +369,8 @@ def acquire_locks(stack):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise LaunchError(f"GPU coordination lock is busy: {path}") from exc
+        descriptors.append(fd.fileno())
+    return tuple(descriptors)
 
 
 def stop_at_deadline(_signum, _frame):
@@ -379,18 +381,146 @@ def interrupted(signum, _frame):
     raise LaunchError(f"interrupted by {signal.Signals(signum).name}")
 
 
-def run_attempt(root, artifact, artifact_host, pins, until):
+def verify_cleanup(cid):
+    # A failed inspect is not evidence of absence: require a successful all-state listing.
+    if docker("container", "ls", "--all", "--quiet", "--no-trunc", "--filter", f"id={cid}"):
+        raise LaunchError(f"container {cid} is still present")
+    if command(
+        "nvidia-smi", f"--id={GPU}", "--query-compute-apps=pid", "--format=csv,noheader,nounits"
+    ):
+        raise LaunchError("NVIDIA primary still has compute processes")
+    helpers = json.loads(command("amd-smi", "process", "-g", *HELPERS, "--json"))
+    if (
+        not isinstance(helpers, list)
+        or len(helpers) != len(HELPERS)
+        or any(not isinstance(row, dict) or type(row.get("gpu")) is not int for row in helpers)
+        or len({row["gpu"] for row in helpers}) != len(HELPERS)
+    ):
+        raise LaunchError("AMD process query did not identify both helpers")
+    if any(
+        row.get("process_list") not in ([], [{"process_info": "No running processes detected"}])
+        for row in helpers
+    ):
+        raise LaunchError("AMD helpers still have GPU processes or their state is unknown")
+
+
+OPERATION_ERRORS = (LaunchError, OSError, ValueError, subprocess.TimeoutExpired)
+
+
+def guard_report(**status):
+    if error := status.get("cleanup_error"):
+        # A failed log write must not release the locks or prevent the client report.
+        with suppress(OSError):
+            print(error, file=sys.stderr, flush=True)
+    # A killed client cannot receive status; its absence must not end cleanup.
+    with suppress(BrokenPipeError):
+        os.write(sys.stdout.fileno(), (json.dumps(status) + "\n").encode())
+
+
+def remove_and_verify(cid):
+    cleanup = shlex.join(["docker", "rm", "-f", cid])
+    try:
+        docker("rm", "-f", cid, timeout=30)
+    except OPERATION_ERRORS as exc:
+        guard_report(cleanup_error=f"removal failed: {exc}\nCleanup command: {cleanup}")
+        reported = True
+    else:
+        reported = False
+    # Give drivers time to retire contexts on ordinary shutdown. On failure, the
+    # client can exit while this process keeps polling with both locks still held.
+    settle = time.monotonic() + 10
+    while True:
+        try:
+            verify_cleanup(cid)
+        except OPERATION_ERRORS as exc:
+            if not reported and time.monotonic() >= settle:
+                guard_report(
+                    cleanup_error=f"cleanup not verified: {exc}\nCleanup command: {cleanup}"
+                )
+                reported = True
+            time.sleep(2)
+        else:
+            if not reported:
+                guard_report(cleanup_error=None)
+            return
+
+
+def cleanup_guard(attempt, until):
+    """Own the inherited flocks until cleanup verifies the full ID and all GPUs."""
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_IGN)
+
+    def client_closed(wait):
+        # The client never writes; readability means its end closed, even on SIGKILL.
+        return bool(select.select([sys.stdin], [], [], wait)[0])
+
+    def startup_timeout():
+        left = until - time.time()
+        if left <= 0 or client_closed(0):
+            raise LaunchError("profiling client exited or --until reached during startup")
+        return min(left, 45)
+
+    cid_file = attempt / "container-id"
+    cid = None
+    try:
+        try:
+            create = json.loads((attempt / "launch.json").read_text())
+            docker(*create, timeout=startup_timeout())
+            recorded = cid_file.read_text().strip()
+            if not re.fullmatch(SHA, recorded):
+                raise LaunchError(
+                    "Docker did not record a full container ID; no start was attempted"
+                )
+            cid = recorded
+            docker("start", cid, timeout=startup_timeout())
+        except OPERATION_ERRORS as exc:
+            guard_report(startup_error=str(exc))
+        else:
+            guard_report(cid=cid)
+            client_closed(max(0, until - time.time()))
+    finally:
+        if cid is None and cid_file.is_file():
+            recorded = cid_file.read_text().strip()
+            if re.fullmatch(SHA, recorded):
+                cid = recorded
+        if cid is not None:
+            remove_and_verify(cid)
+        else:
+            # An interrupted create can leave a stopped container with no published ID.
+            # Only this guard may start the container, and it never starts without that ID.
+            guard_report(cleanup_error=None)
+
+
+def guard_status(pipe, attempt):
+    line = pipe.readline()
+    if not line:
+        raise LaunchError(f"cleanup guard exited unexpectedly; see {attempt / 'guard.log'}")
+    return json.loads(line)
+
+
+def run_attempt(root, argv, telemetry, artifact_host, pins, until, lock_fds):
     attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=root))
     print(f"Profiling logs: {attempt}", flush=True)
-    create = create_argv(artifact, artifact_host, pins, attempt, until)
+    (attempt / "telemetry").mkdir()
+    create = create_argv(argv, telemetry, artifact_host, pins, attempt, until)
     (attempt / "launch.json").write_text(json.dumps(create, indent=2) + "\n")
-    cid_file = attempt / "container-id"
+    # The guard, not the client, starts the container. Inherited open file
+    # descriptions keep the locks even if the client dies immediately after start.
+    with (attempt / "guard.log").open("w") as log:
+        guard = subprocess.Popen(
+            [sys.executable, "-B", __file__, "--cleanup-guard", str(attempt), str(until)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=log,
+            text=True,
+            start_new_session=True,
+            pass_fds=lock_fds,
+        )
     try:
-        docker(*create, timeout=45)
-        cid = cid_file.read_text().strip()
-        if not re.fullmatch(SHA, cid):
-            raise LaunchError("Docker did not return a full container ID")
-        docker("start", cid, timeout=45)
+        status = guard_status(guard.stdout, attempt)
+        if "startup_error" in status:
+            raise LaunchError(status["startup_error"])
+        cid = status["cid"]
         wait_ready(cid)
         for c in CONCURRENCIES:
             if (root / f"c{c}").is_dir():
@@ -424,18 +554,16 @@ def run_attempt(root, artifact, artifact_host, pins, until):
         signal.setitimer(signal.ITIMER_REAL, 0)
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, signal.SIG_IGN)
-        if cid_file.is_file():
-            cid = cid_file.read_text().strip()
-            if not re.fullmatch(SHA, cid):
-                raise LaunchError(
-                    f"invalid container ID in {cid_file}; refusing name-based cleanup"
-                )
-            try:
-                docker("rm", "-f", cid, timeout=30)
-            except (LaunchError, subprocess.TimeoutExpired) as exc:
-                raise LaunchError(
-                    f"cleanup failed; check profiling container {cid}: {exc}"
-                ) from exc
+        guard.stdin.close()
+        with guard.stdout:
+            status = guard_status(guard.stdout, attempt)
+            if "cleanup_error" not in status:
+                # The deadline may have interrupted the initial status read.
+                status = guard_status(guard.stdout, attempt)
+        if status["cleanup_error"] is not None:
+            raise LaunchError(f"{status['cleanup_error']}\nGPU lock guard PID: {guard.pid}")
+        if guard.wait() != 0:
+            raise LaunchError(f"cleanup guard failed; see {attempt / 'guard.log'}")
 
 
 def main():
@@ -445,6 +573,12 @@ def main():
     )
     parser.add_argument(
         "--pack", required=True, help="production campaign ID (e.g. max-1214-protected-03u4n)"
+    )
+    parser.add_argument(
+        "--production-manifest",
+        required=True,
+        type=Path,
+        help="incident manifest.json from production",
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument(
@@ -490,6 +624,10 @@ def main():
     for path in (artifact_host, ENGRAM_HOST, LIBS / "libdw.so.1", LIBS / "libelf.so.1"):
         if not path.is_file() or not path.stat().st_size or not os.access(path, os.R_OK):
             raise LaunchError(f"missing or unreadable input: {path}")
+    production_argv, telemetry = production_invocation(options.production_manifest)
+    argv = [production_argv[0], artifact, *production_argv[2:]]
+    if argv != production_argv:
+        print(f"Profiling a different pack; only the artifact argument changes to {artifact}")
     pins = pins_for(options.pack, artifact_host)
     docker("image", "inspect", "--format", "{{.Id}}", pins[0])
     docker("volume", "inspect", "--format", "{{.Name}}", BUILD_VOLUME)
@@ -500,24 +638,16 @@ def main():
                 *pins,
                 ENGRAM_SHA,
                 hashlib.sha256(WORKER.read_bytes()).hexdigest(),
-                *server_argv(artifact, "/incident"),
+                *argv,
             ]
         ).encode()
     ).hexdigest()[:20]
     root = CHECKOUT / f"profiles/nsys/deepseek-1214-prod/{options.pack}/{identity}"
     pending = [c for c in CONCURRENCIES if not (root / f"c{c}").is_dir()]
     print(f"Output: {root}\nPending: {', '.join(f'C{c}' for c in pending) or 'none'}", flush=True)
-    restart = restart_command() if production and pending else None
-    if restart is not None:
-        print(
-            f"{'Would stop' if options.dry_run else 'Authorized to stop'}: docker stop --time 60 {PROD}",
-            flush=True,
-        )
-        print(
-            f"Restart production manually: {restart}\nReview gate status if prompted by the production launcher.",
-            flush=True,
-        )
     if options.dry_run:
+        if production and pending:
+            production_cutover(production_argv, preview=True)
         print(f"Cutoff: {time.strftime('%Y-%m-%d %H:%M %Z', time.localtime(until))}")
         print("Locks (in order):", *LOCKS)
         print(
@@ -525,7 +655,9 @@ def main():
             shlex.join(
                 [
                     "docker",
-                    *create_argv(artifact, artifact_host, pins, root / "attempt-PLAN", until),
+                    *create_argv(
+                        argv, telemetry, artifact_host, pins, root / "attempt-PLAN", until
+                    ),
                 ]
             ),
         )
@@ -542,22 +674,30 @@ def main():
             raise LaunchError(f"profile already active: {root}") from exc
         resume_captures(root)
         if any(not (root / f"c{c}").is_dir() for c in CONCURRENCIES):
+            for probe in ("nvidia-smi", "amd-smi"):
+                if shutil.which(probe) is None:
+                    raise LaunchError(f"missing {probe}; cannot verify GPU cleanup")
             # Production itself owns both locks, so any authorized stop precedes lock acquisition.
-            if running(PROD) and restart is not None:
+            if running(PROD):
+                if not production or not options.stop_prod:
+                    raise LaunchError(f"{PROD} started during preflight; nothing was stopped")
                 if until - time.time() <= 65:
                     raise LaunchError("less than 65 seconds remain; leaving production running")
-                docker("stop", "--time", "60", PROD, timeout=65)
+                production_cutover(production_argv, preview=False)
             with ExitStack() as stack:
-                acquire_locks(stack)
+                lock_fds = acquire_locks(stack)
                 if running(PROD):
                     raise LaunchError(f"{PROD} is running; no profile was started")
                 check_legacy()
-                run_attempt(root, artifact, artifact_host, pins, until)
+                run_attempt(root, argv, telemetry, artifact_host, pins, until, lock_fds)
         print(summary(root), end="")
 
 
 if __name__ == "__main__":
     try:
-        main()
-    except (LaunchError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        if len(sys.argv) == 4 and sys.argv[1] == "--cleanup-guard":
+            cleanup_guard(Path(sys.argv[2]), float(sys.argv[3]))
+        else:
+            main()
+    except OPERATION_ERRORS as exc:
         raise SystemExit(f"ERROR: {exc}") from None
