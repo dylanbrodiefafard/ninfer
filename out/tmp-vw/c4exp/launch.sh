@@ -12,6 +12,9 @@ usage() {
   echo 'usage: launch.sh [--until TIME] [--unit UNIT] [--check] | --handoff -- PRODUCTION_COMMAND [ARG ...]'
   echo 'units (in order): codec, promote-18, promote-19, protect, downstream-ablation'
   echo 'TIME is a future GNU date string in America/Chicago unless a zone is given.'
+  echo 'If the systemd user manager is unavailable and handoff stalls, run:'
+  echo '  fuser /tmp/ninfer-gpu-queue.lock /ssdpool2nvme/local_llm/.ninfer-coordination/gpu.lock'
+  echo 'Kill only confirmed C4 PIDs (ninfer-c4exp- unit/cgroup or this launcher path), then retry handoff.'
 }
 units=(codec promote-18 promote-19 protect downstream-ablation)
 check=0

@@ -38,14 +38,25 @@ from the last renewal without `--until`.
 The handoff independently has a four-minute cutoff, including without `--until`. Its external
 probes and service-control calls run under kill-on-timeout limits. It serializes clearance with
 launch publication, stops the identified driver and submitter, and tries to settle the exact
-worker scope before stopping the keeper. A missing or previous-boot record identifies nothing to
-stop. After taking both flocks, the interlock checks for remaining C4 worker scopes and requires
-five clean seconds on the 5090 and KFD. It retries manager query failures; if the queries remain
-unavailable, it instead requires that `fuser` reports only the interlock on both lock files and
-that no current-boot recorded PID is alive, in addition to GPU clearance. A successful query
-reporting an uncleared scope still blocks handoff. It transfers the locks to production only after
-clearance, without requiring a successful scratchpad write. If clearance fails, it returns nonzero
-without starting production. No production service configuration is modified by the launcher.
+worker scope before stopping the keeper. A missing, unreadable, invalid, or previous-boot record
+confers no identity. In that case the interlock uses `fuser` on both lock files and stops only lock
+users identified by the `ninfer-c4exp-` unit/cgroup prefix or the C4 launcher command line. After
+acquiring both flocks it requires that `fuser` sees only the interlock on each file. The interlock
+also checks for remaining C4 worker scopes and requires five clean seconds on the 5090 and KFD.
+It retries manager query failures; if the queries remain unavailable, it requires independent lock
+and GPU clearance and that no current-boot recorded PID is alive. A successful query reporting an
+uncleared scope still blocks handoff. It transfers the locks to production only after clearance,
+without requiring a successful scratchpad write. If clearance fails, it returns nonzero without
+starting production. No production service configuration is modified by the launcher.
+
+If the systemd user manager is unavailable and handoff stalls, list users of both lock files:
+
+```sh
+fuser /tmp/ninfer-gpu-queue.lock /ssdpool2nvme/local_llm/.ninfer-coordination/gpu.lock
+```
+
+Check each PID's cgroup or command line. Kill only confirmed C4 PIDs (`ninfer-c4exp-` unit/cgroup
+or this launcher's path), then retry `--handoff`. Do not use `fuser -k` or remove the lock files.
 
 ## Units and resume
 

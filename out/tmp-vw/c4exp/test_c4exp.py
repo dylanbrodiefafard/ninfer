@@ -431,6 +431,59 @@ class HandoffTest(unittest.TestCase):
     def test_unwritable_record_does_not_block_transfer(self):
         self.exercise_transfer(missing=False)
 
+    def test_corrupt_record_stops_only_owned_lock_users_and_still_checks_gpu(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            paths = tuple(root / name for name in ("queue", "gpu"))
+            path = root / "c4exp/launch.json"
+            path.parent.mkdir()
+            path.write_text("{")
+            launcher, foreign = (root / name for name in ("launch.sh", "foreign.sh"))
+            launcher.write_text('set -e\nexec 9>"$1"\nflock -n 9\necho ready\nread -r _\n')
+            foreign.write_text('set -e\nexec 9>"$1"\necho ready\nread -r _\n')
+            receiver, sender = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+            with (
+                receiver,
+                sender,
+                patch.object(S, "HERE", root),
+                patch.object(S, "LOCKS", paths),
+                patch.object(S, "workers_empty", return_value=True),
+                patch.object(S, "gpu_idle", return_value=True) as gpu,
+                subprocess.Popen(
+                    ["bash", launcher, paths[0]], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+                ) as c4,
+                subprocess.Popen(
+                    ["bash", foreign, paths[1], launcher],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                ) as other,
+            ):
+                try:
+                    for child in (c4, other):
+                        self.assertEqual(child.stdout.readline(), b"ready\n")
+                    with self.assertRaisesRegex(S.StopRun, "clearance unverified"):
+                        S.clear_for_production(path, sender, time.time() + 0.5)
+                    self.assertEqual(c4.wait(timeout=1), -signal.SIGKILL)
+                    self.assertIsNone(other.poll())
+                    gpu.assert_not_called()
+                finally:
+                    for child in (c4, other):
+                        child.stdin.close()
+                        child.wait(timeout=1)
+                # Valid JSON with a bad schema is also unusable, even after the lock users exit.
+                path.write_text(json.dumps(dict(boot_id=S.BOOT.read_text().strip(), unit=None)))
+                with (
+                    patch.object(S.time, "monotonic", side_effect=[0, 5]),
+                    patch.object(S.time, "sleep"),
+                ):
+                    S.clear_for_production(path, sender, time.time() + 4)
+                self.assertEqual(gpu.call_count, 2)
+                receiver.settimeout(1)
+                with S.receive_locks(receiver, b"R"):
+                    for lock in paths:
+                        with lock.open("r+") as fd, self.assertRaises(BlockingIOError):
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
     def test_missing_record_does_not_bypass_active_scope(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -439,17 +492,22 @@ class HandoffTest(unittest.TestCase):
                 path.touch()
             unit = "ninfer-c4exp-" + "0" * 32 + ".service"
             listed = subprocess.CompletedProcess([], 0, stdout=f"{unit} loaded active running\n")
+            real_query = S.query
+
+            def query(args, deadline):
+                return listed if args[0] == "systemctl" else real_query(args, deadline)
+
             receiver, sender = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
             with (
                 receiver,
                 sender,
                 patch.object(S, "LOCKS", paths),
-                patch.object(S, "query", return_value=listed),
+                patch.object(S, "query", side_effect=query),
                 patch.object(S, "unit_empty", return_value=False) as scope,
                 patch.object(S, "gpu_idle", return_value=True),
                 self.assertRaisesRegex(S.StopRun, "clearance unverified"),
             ):
-                S.clear_for_production(root / "c4exp/launch.json", sender, time.time() + 0.1)
+                S.clear_for_production(root / "c4exp/launch.json", sender, time.time() + 0.3)
             scope.assert_called()
 
 

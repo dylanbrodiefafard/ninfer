@@ -19,7 +19,8 @@ from receipts import publish
 
 HERE = Path(__file__).resolve().parent
 GPU = "GPU-2c11f547-4542-3c8e-19b2-2ed0ce6fc810"
-WORKER_UNIT = re.compile(r"ninfer-c4exp-[0-9a-f]{32}\.service")
+UNIT_PREFIX = "ninfer-c4exp-"
+WORKER_UNIT = re.compile(rf"{UNIT_PREFIX}[0-9a-f]{{32}}\.service")
 LOCKS = (
     Path("/tmp/ninfer-gpu-queue.lock"),
     Path("/ssdpool2nvme/local_llm/.ninfer-coordination/gpu.lock"),
@@ -88,11 +89,15 @@ def take_lock(fd, path, deadline):
 
 
 @contextmanager
-def locks(paths, deadline):
+def open_gpu_locks(paths):
+    # Create absent inodes without truncating existing ones, before taking either flock.
     with ExitStack() as stack:
-        # Like production's append opens, create absent inodes without truncating existing ones.
-        # Open both before taking either flock so a filesystem open cannot hold up its release.
-        fds = [stack.enter_context(open_lock(path, os.O_RDWR | os.O_CREAT)) for path in paths]
+        yield [stack.enter_context(open_lock(path, os.O_RDWR | os.O_CREAT)) for path in paths]
+
+
+@contextmanager
+def locks(paths, deadline):
+    with open_gpu_locks(paths) as fds:
         for path, fd in zip(paths, fds, strict=True):
             take_lock(fd, path, deadline)
         yield fds
@@ -158,9 +163,12 @@ def inventory(path, *, allow_stale=False):
         or not WORKER_UNIT.fullmatch(record["unit"])
         or not all(
             record[k] is None
-            or all(
-                type(record[k][f]) is int and record[k][f] > 0
-                for f in ("pid", "start_ticks", "pgid")
+            or (
+                all(
+                    type(record[k][f]) is int and record[k][f] > 0
+                    for f in ("pid", "start_ticks", "pgid")
+                )
+                and record[k]["pid"] < 2**31  # pidfd_open takes a Linux pid_t.
             )
             for k in ("driver", "keeper", "launcher")
         )
@@ -511,7 +519,7 @@ def reap_submitter(client, deadline, *, grace=0.0):
 def launch(path, end, py, units):
     # Give the independent manager watchdog time to reap a stopped keeper by end + 240.
     cutoff = end + 220 if end else 0
-    unit = f"ninfer-c4exp-{uuid.uuid4().hex}.service"
+    unit = f"{UNIT_PREFIX}{uuid.uuid4().hex}.service"
     channel, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     with channel, peer:
         keeper = subprocess.Popen(
@@ -629,8 +637,7 @@ def stop_recorded_worker(record, deadline):
 
 
 def workers_empty(deadline):
-    # Without a record we may not stop an unidentified service, but must still check
-    # the manager for any C4 worker (including jobs that have not started yet).
+    # Check for C4 jobs that may outlive their recorded submitters or lock users.
     units = query(
         [
             "systemctl",
@@ -640,7 +647,7 @@ def workers_empty(deadline):
             "--full",
             "--plain",
             "--no-legend",
-            "ninfer-c4exp-*.service",
+            f"{UNIT_PREFIX}*.service",
         ],
         deadline,
     )
@@ -651,34 +658,81 @@ def workers_empty(deadline):
     )
 
 
+def lock_users(path, deadline):
+    # The interlock has both files open, so even an otherwise unused inode has a user.
+    return {int(pid) for pid in query(["fuser", str(path)], deadline).stdout.split()}
+
+
 def lock_users_clear(paths, deadline):
-    # The interlock holds both flocks; fuser must see it and no other users of either inode.
-    return all(
-        query(["fuser", str(path)], deadline).stdout.split() == [str(os.getpid())] for path in paths
+    users = [lock_users(path, deadline) for path in paths]
+    return all(pids == {os.getpid()} for pids in users)
+
+
+def is_c4_lock_user(pid):
+    proc = Path(f"/proc/{pid}")
+    with suppress(OSError):
+        if any(part.startswith(UNIT_PREFIX) for part in (proc / "cgroup").read_text().split("/")):
+            return True
+    try:
+        argv = (proc / "cmdline").read_bytes().split(b"\0", 3)
+    except OSError:
+        return False
+    if len(argv) < 2:
+        return False
+    # Match the invoked script, not an arbitrary argument. Production uses the same
+    # supervisor but must never be stopped while it is about to exec with inherited locks.
+    return argv[1] == os.fsencode(HERE / "launch.sh") or (
+        argv[1] == os.fsencode(HERE / "supervise.py")
+        and len(argv) >= 3
+        and argv[2] in (b"launch", b"keeper", b"submit", b"guard", b"queue")
     )
+
+
+def stop_c4_lock_users(paths, deadline):
+    users = set().union(*(lock_users(path, deadline) for path in paths))
+    for pid in users - {os.getpid()}:
+        with suppress(ProcessLookupError, FileNotFoundError), pid_handle(pid_identity(pid)) as fd:
+            if fd is not None and is_c4_lock_user(pid):
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+
+
+def handoff_inventory(path):
+    # Unlike worker admission, handoff may proceed without a usable launch identity.
+    try:
+        return inventory(path, allow_stale=True)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, StopRun):
+        return None
 
 
 def clear_for_production(path, channel, deadline):
     # Exclude prepublication races through clearance and transfer. A launch admitted after
     # transfer must acquire the same GPU locks before it can submit a worker.
-    with publication_lock(path, deadline):
-        record = optional_inventory(path)
+    with publication_lock(path, deadline), open_gpu_locks(LOCKS) as fds:
+        record = handoff_inventory(path)
         if record is not None:
             stop_recorded_worker(record, deadline)
-        with locks(LOCKS, deadline) as fds:
+        else:
+            # This scan authorizes only signals to recognized C4 users. Clearance below
+            # still requires fresh probes, even if this first scan fails or races exit.
+            with suppress(OSError, subprocess.SubprocessError):
+                stop_c4_lock_users(LOCKS, deadline)
+        for lock, fd in zip(LOCKS, fds, strict=True):
+            take_lock(fd, lock, deadline)
 
-            def settled(when):
-                empty = retry_manager(workers_empty, when)
-                if empty is not None:
-                    return empty
-                return (
-                    record is None
-                    or not any(alive(record[key]) for key in ("driver", "launcher", "keeper"))
-                ) and lock_users_clear(LOCKS, when)
+        def settled(when):
+            empty = retry_manager(workers_empty, when)
+            if empty is False:
+                return False
+            if record is None:
+                return lock_users_clear(LOCKS, when)
+            return empty is True or (
+                not any(alive(record[key]) for key in ("driver", "launcher", "keeper"))
+                and lock_users_clear(LOCKS, when)
+            )
 
-            verify_handoff(settled, deadline)
-            # Publication records identity, not clearance. Transfer needs no scratchpad write.
-            socket.send_fds(channel, [b"R"], fds)
+        verify_handoff(settled, deadline)
+        # Publication records identity, not clearance. Transfer needs no scratchpad write.
+        socket.send_fds(channel, [b"R"], fds)
 
 
 def production(path, command, deadline):
