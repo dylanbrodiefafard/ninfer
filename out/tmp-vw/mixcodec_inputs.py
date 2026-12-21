@@ -3,12 +3,28 @@
 import argparse
 import hashlib
 import json
+import os
 import subprocess as sp
 import sys
 import tempfile
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
-from mixcodec_qual import KV, PROFILES, TARGET, TEST, load, require, sha, stamp, write
+from mixcodec_qual import (
+    KV,
+    PROFILES,
+    TARGET,
+    TEST,
+    file_identity,
+    load,
+    require,
+    sha,
+    stamp,
+    write,
+)
+
+from tools.artifact.container import Artifact
 
 W0_SHA = "bd0ddde7887d21fffd0e1258ccf4f1a9a796b893f87494d2c7e9c05e013e0941"
 BASE = "7a2ac0d939ab39426c5922b2adceb0ead9b8a206"
@@ -29,20 +45,30 @@ def describe(path, *, digest=False):
     return result
 
 
+@dataclass(frozen=True)
+class SealedW0:
+    path: Path
+    incarnation: tuple[int, ...]
+
+    @contextmanager
+    def open(self):
+        """Expose the mapped donor only while its descriptor matches the 03n seal."""
+        with Artifact.open(self.path) as artifact:
+            require(self.matches(artifact), "opened W0 differs from the sealed 03n artifact")
+            yield artifact
+            require(self.matches(artifact), "opened W0 changed during use")
+
+    def matches(self, artifact):
+        return tuple(file_identity(os.fstat(artifact.fileno()))) == self.incarnation
+
+
 def binding(root):
     artifact = root / "step2/superset.ninfer"
     freeze_path = root / "step1/freeze.json"
     digest = load(root / "step2/pack-digest.json")
     verdict_bytes = (root / "step2/verdict").read_bytes()
     verdict = json.loads(verdict_bytes)
-    current = artifact.stat()
-    snapshot = [
-        current.st_dev,
-        current.st_ino,
-        current.st_size,
-        current.st_mtime_ns,
-        current.st_ctime_ns,
-    ]
+    snapshot = file_identity(artifact.stat())
     require(
         digest["sha256"] == W0_SHA
         and digest["artifact"] == snapshot
@@ -67,7 +93,7 @@ def binding(root):
     freeze = json.loads(freeze_bytes)
     require(protected.keys() == {str(layer) for layer in range(40)}, "wrong protected inventory")
     return (
-        artifact,
+        SealedW0(artifact, tuple(snapshot)),
         {(int(layer), i) for layer, ids in protected.items() for i in ids},
         freeze,
         {
@@ -169,7 +195,7 @@ def seal(args):
     output = args.output
     w0, _, _, inputs = binding(args.w0)
     paths = {
-        "w0": w0,
+        "w0": w0.path,
         "prod": args.prod,
         "engram": args.engram,
         "candidate_freeze": output / "candidate.json",
@@ -290,7 +316,7 @@ def incumbent_controls(args):
     cuda = base + "iq_clamped_experts_test"
     hip = base + "iq_clamped_experts_helper_test"
     gpu = {"ROCR_VISIBLE_DEVICES": ROLES["hot"]["uuid"]}
-    weights = {"NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS": str(w0)}
+    weights = {"NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS": str(w0.path)}
     engine = weights | {
         "NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM": str(args.engram),
         "NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI": ROLES["hot"]["pci"],

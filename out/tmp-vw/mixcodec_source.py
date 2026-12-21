@@ -9,14 +9,11 @@ from pathlib import Path
 
 import numpy as np
 from gguf.utility import LocalTensor, LocalTensorRange
+from mixcodec_qual import file_identity
 
 from tools.convert.deepseek_v4_1_flash.pack_1214 import Source
 
 INDEX = "model.safetensors.index.json"
-
-
-def file_identity(stat):
-    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
 
 
 def stable_metadata(path, digest):

@@ -98,9 +98,12 @@ def sha(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def file_identity(info):
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
 def stamp(path):
-    info = path.stat()
-    return [info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    return file_identity(path.stat())[1:]
 
 
 def identical(left, right):

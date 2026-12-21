@@ -241,7 +241,7 @@ def validate_code(prod, code):
 
 
 def pack(args):
-    w0_path, protected, frozen, audited = binding(args.w0)
+    sealed_w0, protected, frozen, audited = binding(args.w0)
     output = args.output
     target = output / f"{args.kind}.ninfer"
     ledger = output / f"{args.kind}.json"
@@ -277,7 +277,7 @@ def pack(args):
         }
     pending = output / f".{args.kind}.unchecked.ninfer"
     with contextlib.ExitStack() as context:
-        w0 = context.enter_context(Artifact.open(w0_path))
+        w0 = context.enter_context(sealed_w0.open())
         extras = {}
         if args.kind != "marked_w0":
             code = context.enter_context(Artifact.open(output / "code.ninfer"))

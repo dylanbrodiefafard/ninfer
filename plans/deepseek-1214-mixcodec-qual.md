@@ -102,6 +102,8 @@ CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= TMPDIR=/dev/shm
 The bundle contains only the packer's W0-relative inputs: changed IQ planes, any required
 exact cal1 planes not currently selected by W0, losslessly retiled source MXFP4 planes and
 restored router rows. The packer reads unchanged planes and fully inherited rows from W0.
+Both tools verify the opened W0 descriptor against the file incarnation bound by the 03n
+artifact digest and freeze receipt before resolving selections or reusing donor bytes.
 The encoder re-audits W0's donor collection with its exact freeze, native overlay and ordered
 keep, and reads a private verified imatrix snapshot. It reads the **canonical audited 1214
 checkpoint only**, not an alternate pathname or HDD copy: metadata is snapshotted by digest and
@@ -120,19 +122,22 @@ to that file's bundle-relative `path` and `sha256`. An edit to any other field i
 review; do not publish if the map or calibration is unapproved.
 
 `--workers N` defaults to one; each process uses one Torch, BLAS and quantizer thread with
-private scratch. One parent validates and publishes the bundle. Records are grouped by
-layer, plane and codec in batches of at most eight. Keep scratch on tmpfs and pin workers to
-physical cores outside the inference CPU set (including its SMT siblings) when sharing the host.
+private scratch. One parent stages and syncs the complete bundle in a private sibling
+of `--out`, then publishes it with a create-only atomic rename. An interrupted or failed
+build leaves no partial bundle at `--out`. Records are grouped by layer, plane and codec in
+batches of at most eight. Keep scratch on tmpfs and pin workers to physical cores outside the
+inference CPU set (including its SMT siblings) when sharing the host.
 **Pause the whole encoder process group during timed or exclusive GPU runs** (for a foreground
 job, `Ctrl-Z` then `fg` after timing). `SCHED_IDLE` does not isolate DRAM, storage or package power.
 
 The bounded real-record proof runs the production splice against a clean pack independently
 staged from safetensors and the collector's exact row order. It uses the pinned quantizer as the
 IQ fitting definition, but builds its own input GGUF, imatrix and lane-tile byte streams. It
-compares exact object descriptors and bytes (both router words and padding, fresh and inherited
-planes, and retained dense, code and DSpark sample objects), including a core promotion and
-revert, an extra restore and drop, a one-plane swap and a native replacement. The proof uses a
-single layer with real matrix shapes; it does not read or assemble a full model.
+compares ordered object descriptors (including offsets) and exact payload bytes (both router
+words and padding, fresh and inherited planes, and retained dense, code and DSpark sample
+objects), including a core promotion and revert, an extra restore and drop, a one-plane swap
+and a native replacement. The proof uses a single layer with real matrix shapes; it does not
+read or assemble a full model.
 
 To reproduce with Python 3.11 and pytest available in the CPU environment:
 
@@ -148,9 +153,9 @@ On a Ryzen 9 7950X3D with the pinned cal1 CPU build, warmed source reads and tmp
 encoding and staging four IQ and two native planes took **74.58 s (1 worker), 34.29 s (2.17×),
 and 22.52 s (3.31×)** at one, two and four workers respectively. The timer includes worker
 startup and bundle writes, not the one-time collection audit, clean reference or splice assembly.
-All three splices matched the clean pack exactly. Omit `C4_WORKERS` to check only the default
-worker count. Price the real map by its missing planes per codec; this small run does not
-establish campaign throughput.
+All three splices matched the clean pack's payloads in that timing run. Omit `C4_WORKERS` to
+check only the default worker count. Price the real map by its missing planes per codec; this
+small run does not establish campaign throughput.
 
 ## A. Backend correctness
 

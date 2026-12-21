@@ -249,7 +249,9 @@ def test_encoder_bundle_supplies_exact_splice_inputs(tmp_path, monkeypatch):
     pytest.importorskip("conversion")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "out/tmp-vw"))
     import mixcodec_encode as encoder
+    from mixcodec_inputs import SealedW0
     from mixcodec_pack import ApprovedPlanes, approval_digest
+    from mixcodec_qual import file_identity
 
     monkeypatch.setattr(p, "HIDDEN", 256)
     monkeypatch.setattr(p, "INTERMEDIATE", 256)
@@ -263,8 +265,9 @@ def test_encoder_bundle_supplies_exact_splice_inputs(tmp_path, monkeypatch):
     gate, down = p.default_pair(0)
     new_down = next(codec for codec in p.IQ_SLUGS if codec != down)
     audited = {"w0_sha256": "fixture", "w0_collection": {"imatrix_sha256": "fixture"}}
+    sealed_w0 = SealedW0(w0, tuple(file_identity(w0.stat())))
     monkeypatch.setattr(
-        encoder, "binding", lambda _: (w0, set(), {"durable_bytes": 2**30}, audited)
+        encoder, "binding", lambda _: (sealed_w0, set(), {"durable_bytes": 2**30}, audited)
     )
     monkeypatch.setattr(
         encoder,

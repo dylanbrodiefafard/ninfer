@@ -1,11 +1,14 @@
 """Stage a CPU-only candidate 4 approval skeleton from a reviewed W0-relative pair map."""
 
 import argparse
+import ctypes
+import errno
 import hashlib
 import json
 import multiprocessing as mp
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -21,10 +24,9 @@ import numpy as np
 import torch
 from mixcodec_inputs import binding
 from mixcodec_pack import approval_digest
-from mixcodec_qual import load, require, sha, write
-from mixcodec_source import AuditedSource, check_source, file_identity, snapshot_source
+from mixcodec_qual import file_identity, load, require, sha, write
+from mixcodec_source import AuditedSource, check_source, snapshot_source
 
-from tools.artifact.container import Artifact
 from tools.convert.deepseek_v4_1_flash import mixed_decomp as mix
 from tools.convert.deepseek_v4_1_flash import profiles as p
 from tools.convert.deepseek_v4_1_flash.pack_1214 import LLAMA, PIN
@@ -182,6 +184,8 @@ def store(root, name, data):
     path = root / name
     with path.open("xb") as stream:
         stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
     return {"path": name, "sha256": hashlib.sha256(data).hexdigest()}
 
 
@@ -270,7 +274,7 @@ def encoder_identity(args, needs_iq):
     root = Path(__file__).resolve().parents[2]
     files = (
         Path(__file__),
-        Path(__file__).with_name("mixcodec_source.py"),
+        *(Path(__file__).with_name(name) for name in ("mixcodec_inputs.py", "mixcodec_source.py")),
         *(
             root / "tools/convert/deepseek_v4_1_flash" / (module + ".py")
             for module in ("pack_1214", "pack_1214_delta", "convert", "mixed_decomp", "profiles")
@@ -398,33 +402,64 @@ def json_bytes(data):
     return (json.dumps(data, sort_keys=True) + "\n").encode()
 
 
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def publish_bundle(stage, output):
+    """Publish a synced sibling directory without replacing even an empty destination."""
+    rename = ctypes.CDLL(None, use_errno=True).renameat2
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    rename_noreplace = 1  # Linux RENAME_NOREPLACE.
+    fd = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        if rename(fd, os.fsencode(stage.name), fd, os.fsencode(output.name), rename_noreplace) != 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), output)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def encode(args):
-    w0_path, protected, freeze, audited = binding(args.w0)
-    w0_stamp = file_identity(w0_path.stat())
-    # Parse the exact bytes the manifest will name, not a second read of the caller's path.
-    with tempfile.TemporaryDirectory(prefix="mixcodec-encode-") as scratch:
-        work = Path(scratch)
-        pair_map = work / "pair-map.json"
-        pair_map.write_bytes(args.pair_map.read_bytes())
-        changes = mix.read_pair_map(pair_map)
-        require(changes, "candidate selection is empty")
-        with Artifact.open(w0_path) as w0:
-            donors, encodes, restored = requests(w0, changes, protected, freeze["durable_bytes"])
-            args.out.mkdir(mode=0o700, parents=True)
-            try:
-                (args.out / "planes").mkdir()
-                (args.out / "router").mkdir()
-                identity = store(args.out, pair_map.name, pair_map.read_bytes())
-                approval = populate(
-                    args, args.out, w0, audited, identity, work, donors, encodes, restored
+    sealed_w0, protected, freeze, audited = binding(args.w0)
+    if os.path.lexists(args.out):
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), args.out)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".mixcodec-bundle-", dir=args.out.parent) as stage:
+        output = Path(stage)
+        with tempfile.TemporaryDirectory(prefix="mixcodec-encode-") as scratch:
+            work = Path(scratch)
+            pair_map = work / "pair-map.json"
+            # Parse the exact bytes the manifest will name, not a second read of the caller's path.
+            pair_map.write_bytes(args.pair_map.read_bytes())
+            changes = mix.read_pair_map(pair_map)
+            require(changes, "candidate selection is empty")
+            with sealed_w0.open() as w0:
+                donors, encodes, restored = requests(
+                    w0, changes, protected, freeze["durable_bytes"]
                 )
-                require(w0_stamp == file_identity(w0_path.stat()), "W0 changed during encode")
-                write(args.out / "approval.json", approval)
-            except BaseException:
-                shutil.rmtree(args.out)
-                raise
+                (output / "planes").mkdir()
+                (output / "router").mkdir()
+                identity = store(output, pair_map.name, pair_map.read_bytes())
+                approval = populate(
+                    args, output, w0, audited, identity, work, donors, encodes, restored
+                )
+        sync_directory(output / "planes")
+        sync_directory(output / "router")
+        write(output / "approval.json", approval)  # Also syncs the bundle directory.
+        publish_bundle(output, args.out)
     print(f"Staged {len(approval['planes'])} planes in {args.out / 'approval.json'} (not approved)")
     print(f"Selection review must bind approval_payload_sha256={approval_digest(approval)}")
+
+
+def interrupt(signum, _frame):
+    raise SystemExit(128 + signum)
 
 
 def main():
@@ -458,6 +493,8 @@ def main():
         "NUMEXPR_NUM_THREADS",
     ):
         os.environ[name] = "1"
+    signal.signal(signal.SIGTERM, interrupt)
+    signal.signal(signal.SIGINT, interrupt)
     encode(args)
 
 

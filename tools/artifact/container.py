@@ -326,6 +326,10 @@ class Artifact:
     def open(cls, path: str | Path) -> Artifact:
         return cls(path)
 
+    def fileno(self) -> int:
+        """Return the borrowed descriptor backing this artifact's mapping."""
+        return self._file.fileno()
+
     def find(self, name: str) -> ArtifactObject:
         return self._index[name]
 
