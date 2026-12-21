@@ -1038,8 +1038,10 @@ std::string render_text(const MetricsSnapshotData& data) {
                           "Engram host gather service time summed per decode round.",
                           engram.round_gather);
         if (engram.round_helper_join) {
-            w.stall_histogram("ninfer_expert_helper_decode_join_seconds",
-                              "Host wall time in the R9700 joins per DeepSeek decode round.",
+            w.stall_histogram("ninfer_expert_helper_decode_host_join_phase_seconds",
+                              "Host helper join phase per DeepSeek decode or verification round, "
+                              "including CUDA status queries, HIP waits, and host coordination, "
+                              "but excluding CUDA stream synchronization.",
                               *engram.round_helper_join);
         }
     }
@@ -1275,7 +1277,8 @@ Json render_json(const MetricsSnapshotData& data) {
                              {"disk_read_batch_seconds", stall_summary(engram.disk_read_batch)},
                              {"decode_gather_seconds", stall_summary(engram.round_gather)}};
         if (engram.round_helper_join) {
-            result["expert_helper_decode_join_seconds"] = stall_summary(*engram.round_helper_join);
+            result["expert_helper_decode_host_join_phase_seconds"] =
+                stall_summary(*engram.round_helper_join);
         }
     }
     return result;

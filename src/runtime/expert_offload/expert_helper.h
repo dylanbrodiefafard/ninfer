@@ -353,8 +353,8 @@ public:
     // round shape's pre-instantiated HIP graph (one layer program per geometry layer, or two for
     // a pipelined round: each layer's first half, then its second); std::logic_error without a
     // started decode round or for a second launch of one. A failed launch leaves the round active
-    // for the caller to drain. join_helper_streams joins the round's HIP streams only
-    // (ExpertMailbox::join_helper_streams) and returns false on a runtime fault. finish_round
+    // for the caller to drain. join_helper_streams queries CUDA status and joins the round's HIP
+    // streams without synchronizing CUDA. It returns false on a runtime fault. finish_round
     // joins whatever is left of the HIP streams and the CUDA stream and reports any first error
     // before callers may license output; on failure it drains the round (cancel_and_drain) before
     // rethrowing.

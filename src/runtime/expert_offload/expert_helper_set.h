@@ -211,9 +211,9 @@ public:
     // mailbox before any blocking drain. The caller owns any staging outside the transaction.
     void run_prefill_round(std::span<const std::uint32_t> requests,
                            const std::function<void()>& enqueue);
-    // Joins every helper's HIP streams in role order (ExpertHelper::join_helper_streams), then
-    // finishes every helper's round in role order (ExpertHelper::finish_round: the CUDA stream and
-    // the outcome). A runtime fault in one helper's HIP join aborts every other helper's round
+    // Queries CUDA status and joins HIP streams for each helper in role order, then finishes
+    // each helper's round in role order (joins the CUDA stream and checks the outcome). A runtime
+    // fault detected during a helper's join phase aborts every other helper's round
     // (ExpertHostAbort::OtherHelper) before the CUDA stream is joined. When a finish fails, every
     // helper not yet finished has its round aborted the same way if the failure poisoned the
     // failed helper, or cancelled if it was benign, so it drains at once instead of at its
@@ -223,8 +223,10 @@ public:
     // waits on 5090 work that waits on the other helper is still bounded only by the 5090's layer
     // deadline or that helper's watchdog. With two helpers a successful finish leaves the hot
     // device current, as launch_cold_round does.
-    // If requested, reports the host wall time in the HIP joins, before the CUDA join.
-    void finish_round(std::chrono::nanoseconds* hip_join_elapsed = nullptr);
+    // If requested, reports host wall time through the last helper's join check, including CUDA
+    // status queries, HIP stream waits, and host coordination. Excludes CUDA stream joins and
+    // the final Hot device bind.
+    void finish_round(std::chrono::nanoseconds* join_phase_elapsed = nullptr);
     // Exception and teardown path: cancels every helper's active round, then drains them in role
     // order (ExpertHelper::cancel_and_drain); a helper whose drain leaves it poisoned aborts the
     // rounds of the helpers after it before their drains, as finish_round does. Benign

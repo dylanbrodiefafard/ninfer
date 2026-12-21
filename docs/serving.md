@@ -1423,10 +1423,13 @@ for the last page.
 `ninfer_engram_decode_gather_seconds` records the combined host service time of the two Engram
 store gathers per decode or verification round. It excludes hashing, callback scheduling and H2D
 transfers, and some of the measured time can overlap GPU compute: it is not a measurement of the
-GPU's exposed stall. With expert helpers, `ninfer_expert_helper_decode_join_seconds` measures the
-existing host HIP joins once per round, excluding the subsequent CUDA join. It is not the sum of
-per-layer device-side waits. `/metrics.json` includes the corresponding counters and histogram
-count/sum summaries.
+GPU's exposed stall. With expert helpers, `ninfer_expert_helper_decode_host_join_phase_seconds`
+records one host wall-time sample per successful decode or verification round. It includes CUDA
+status queries, HIP stream waits, and host coordination through the last helper's join check. It
+excludes CUDA stream synchronization and the final Hot device bind. A HIP stream can still be
+waiting on primary GPU work, so this is not isolated helper latency. Do not add this histogram to
+the Engram gather histogram to estimate exposed stall. `/metrics.json` includes the corresponding
+counters and histogram count/sum summaries.
 
 Windowed KV activity is exposed in `/metrics.json` under `kv_execution`: `window_tokens`,
 `growth_blocked_requests`, `suspended_requests`, `window_extensions`, `suspensions`, and `resumes`.

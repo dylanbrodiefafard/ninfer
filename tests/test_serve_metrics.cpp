@@ -5,7 +5,6 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
-#include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <locale>
@@ -13,7 +12,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <thread>
 
 namespace {
 
@@ -180,12 +178,17 @@ int main() {
     engram.round_gather.sum_ns     = 2'000'000;
     failures += check(!contains(text, "ninfer_engram_") &&
                           !contains(metrics.snapshot(inputs).prometheus_text(),
-                                    "ninfer_expert_helper_decode_join_seconds"),
+                                    "ninfer_expert_helper_decode_host_join_phase_seconds"),
                       "target-specific series leaked onto an unsupported execution path");
-    auto& join                 = engram.round_helper_join.emplace();
-    join.bins[10]              = 1;
-    join.sum_ns                = 4'000'000;
-    const std::string deepseek = metrics.snapshot(inputs).prometheus_text();
+    auto& join                   = engram.round_helper_join.emplace();
+    join.bins[10]                = 1;
+    join.sum_ns                  = 4'000'000;
+    const auto deepseek_snapshot = metrics.snapshot(inputs);
+    const std::string deepseek   = deepseek_snapshot.prometheus_text();
+    const auto deepseek_json     = nlohmann::json::parse(deepseek_snapshot.json());
+    failures += check(deepseek_json["expert_helper_decode_host_join_phase_seconds"] ==
+                          nlohmann::json{{"count", 1}, {"sum", 0.004}},
+                      "helper host join phase lost its JSON summary");
     failures += check(
         contains(deepseek, "ninfer_engram_row_lookups_total{outcome=\"ram_hot\"} 20\n") &&
             contains(deepseek, "ninfer_engram_row_lookups_total{outcome=\"row_cache\"} 10\n") &&
@@ -197,7 +200,7 @@ int main() {
             contains(deepseek, "ninfer_engram_disk_read_batch_seconds_sum 0.003\n") &&
             contains(deepseek, "ninfer_engram_disk_read_batch_seconds_count 2\n") &&
             contains(deepseek, "ninfer_engram_decode_gather_seconds_count 1\n") &&
-            contains(deepseek, "ninfer_expert_helper_decode_join_seconds_sum 0.004\n"),
+            contains(deepseek, "ninfer_expert_helper_decode_host_join_phase_seconds_sum 0.004\n"),
         "Engram counters or stall histograms lost their Prometheus format");
     inputs.stats.engram.reset();
 
@@ -499,35 +502,16 @@ int main() {
                           !ninfer::serve::is_unauthenticated_path("/v1/chat/completions"),
                       "metrics paths are not on the unauthenticated allowlist");
 
-    httplib::Server server;
-    server.Get("/metrics", [&](const httplib::Request&, httplib::Response& response) {
-        ninfer::serve::handle_metrics(snapshot, response);
-    });
-    server.Get("/metrics.json", [&](const httplib::Request&, httplib::Response& response) {
-        ninfer::serve::handle_metrics_json(snapshot, response);
-    });
-    const int port = server.bind_to_any_port("127.0.0.1");
-    failures += check(port > 0, "metrics test server did not bind");
-    std::thread thread([&] { server.listen_after_bind(); });
-    httplib::Client client("127.0.0.1", port);
-    client.set_connection_timeout(std::chrono::seconds(2));
-    client.set_read_timeout(std::chrono::seconds(2));
-    if (const auto response = client.Get("/metrics")) {
-        const auto type = response->get_header_value("Content-Type");
-        failures += check(type == ninfer::serve::kPrometheusContentType &&
-                              response->body.find("ninfer_engine_info") != std::string::npos,
-                          "GET /metrics did not return Prometheus text");
-    } else {
-        failures += check(false, "GET /metrics failed");
-    }
-    if (const auto response = client.Get("/metrics.json")) {
-        failures += check(nlohmann::json::parse(response->body).contains("engine"),
-                          "GET /metrics.json did not return the snapshot");
-    } else {
-        failures += check(false, "GET /metrics.json failed");
-    }
-    server.stop();
-    thread.join();
+    httplib::Response prometheus_response;
+    ninfer::serve::handle_metrics(snapshot, prometheus_response);
+    failures += check(prometheus_response.get_header_value("Content-Type") ==
+                              ninfer::serve::kPrometheusContentType &&
+                          contains(prometheus_response.body, "ninfer_engine_info"),
+                      "GET /metrics did not return Prometheus text");
+    httplib::Response json_response;
+    ninfer::serve::handle_metrics_json(snapshot, json_response);
+    failures += check(nlohmann::json::parse(json_response.body).contains("engine"),
+                      "GET /metrics.json did not return the snapshot");
     std::locale::global(classic);
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

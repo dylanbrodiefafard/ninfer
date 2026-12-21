@@ -140,7 +140,7 @@ inline constexpr std::string_view kMetricFamilies[] = {
     "ninfer_engram_disk_read_bytes_total",
     "ninfer_engram_disk_read_batch_seconds",
     "ninfer_engram_decode_gather_seconds",
-    "ninfer_expert_helper_decode_join_seconds",
+    "ninfer_expert_helper_decode_host_join_phase_seconds",
     "ninfer_response_store_records",
     "ninfer_response_store_bytes",
     "ninfer_response_store_max_records",
