@@ -20,6 +20,7 @@ from urllib.request import urlopen
 
 PORT = 8002
 SESSION = "ninfer-1214-profile"
+START_TRACE_FLAGS = ("--sample=none", "--cpuctxsw=none", "--export=sqlite")
 CONCURRENCIES = (1, 8, 12, 16)
 CAPTURE_SECONDS = 3.5
 JOIN = "pair_mailbox_acquire_join"
@@ -114,9 +115,7 @@ def capture(concurrency, dest):
             nsys(
                 "start",
                 f"--session={SESSION}",
-                "--sample=none",
-                "--cpuctxsw=none",
-                "--export=sqlite",
+                *START_TRACE_FLAGS,
                 "-o",
                 str(dest),
             )

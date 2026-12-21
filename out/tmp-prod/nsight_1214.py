@@ -16,11 +16,11 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import ExitStack, suppress
+from contextlib import suppress
 from itertools import pairwise
 from pathlib import Path
 
-from nsight_capture_1214 import CONCURRENCIES, PORT, SESSION, analyze
+from nsight_capture_1214 import CONCURRENCIES, PORT, SESSION, START_TRACE_FLAGS, analyze
 
 CHECKOUT = Path("/ssdpool2nvme/local_llm/ninfer-dylan")
 PROD = "ninfer-serve-1214-prod"
@@ -47,10 +47,18 @@ STAMP = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}\.[0-9]{9}Z-[0-9a-f]{12}"
 CLEANUP_GRACE = 4 * 60
 CAPTURE_TIMEOUT = 270  # Includes startup of the worker, streaming, drain, and export.
 PRODUCTION_STOP_TIMEOUT = 65
-IDENTITY = "identity.json"
+LOCK_MOUNTS = ("/locks/gpu-queue", "/locks/gpu")
+TELEMETRY_FLAGS = ("--expert-route-profile", "--speculation-log")
+LAUNCH_TRACE_FLAGS = ("--trace=cuda,nvtx", "--cuda-graph-trace=node")
 
-# For scheduled runs, the container enforces the cutoff independently of the host client,
-# starting before model hashing. An ordinary run needs no container-wide timer.
+# Match production's queue-then-device order on the same bind-mounted inodes.
+# Keep the locks with the boot process independently of the host. The optional
+# watchdog bounds the full workload, including model hashing and startup.
+ENTRYPOINT = r"""
+exec >>"$1" 2>&1
+queue=$2; gpu=$3; shift 3
+exec flock -n -F --verbose "$queue" flock -n -F --verbose "$gpu" /bin/sh -ec "$@"
+"""
 WATCHDOG = r"""
 end=$1; shift
 [ -n "$end" ] || exec /bin/sh -ec "$@"
@@ -64,7 +72,6 @@ exec timeout --signal=KILL "$seconds" /bin/sh -ec "$@"
 # Nsight may close inherited descriptors; the boot shell owns fd 7 until Nsight exits,
 # and the app wrapper opens its own request-log fd after Nsight launches it.
 BOOT = r"""
-exec >>/incident/console.log 2>&1
 pack_sha=$1; engram_sha=$2; server_sha=$3; engram=$4; session=$5; shift 5
 verify() {
   format='%s:%d:%i:%y:%z'
@@ -87,7 +94,7 @@ verify "$server_fd" "$server_sha"
 wait "$engram_pid"
 wait "$pack_pid"
 LD_LIBRARY_PATH="/src/out/nsyslibs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-  nsys launch --session="$session" --trace=cuda,nvtx --cuda-graph-trace=node \
+  nsys launch --session="$session" @TRACE_FLAGS@ \
     nice -n -10 /bin/bash -ec 'exec 3>>/incident/request.jsonl; fd=$1; shift; exec -a "$1" "$fd" "${@:2}"' \
     bash "$server_fd" "$@"
 """
@@ -235,12 +242,13 @@ def production_invocation(manifest):
             raise LaunchError(f"expected exactly one {flag} value in {manifest}")
         return argv[argv.index(flag) + 1]
 
-    telemetry = Path(value("--expert-route-profile")).parent.as_posix()
+    route_profile, speculation_log = map(value, TELEMETRY_FLAGS)
+    telemetry = Path(route_profile).parent.as_posix()
     helpers = tuple(value for flag, value in pairwise(argv) if flag == "--expert-helper-pci")
     if (
         not re.fullmatch(rf"/src/out/serve/deepseek-1214/{pack[1]}/{STAMP}", telemetry)
-        or value("--expert-route-profile") != f"{telemetry}/deepseek-expert-route-profile.json"
-        or value("--speculation-log") != f"{telemetry}/deepseek-speculation.jsonl"
+        or route_profile != f"{telemetry}/deepseek-expert-route-profile.json"
+        or speculation_log != f"{telemetry}/deepseek-speculation.jsonl"
         or helpers != HELPERS
         or value("--ngram-table") != ENGRAM
         or value("--port") != str(PORT)
@@ -272,12 +280,13 @@ def profile_artifact(manifest_artifact, pack, override):
 
 
 def resume_identity(pins, argv):
-    # BOOT is the actual launcher script: hash every nsys launch switch, not a second list.
-    return hashlib.sha256(
-        json.dumps(
-            [pins, ENGRAM_SHA, argv, BOOT, SESSION, hashlib.sha256(WORKER.read_bytes()).hexdigest()]
-        ).encode()
-    ).hexdigest()[:20]
+    _, server_sha, pack_sha = pins
+    stable_argv = list(argv)
+    for flag in TELEMETRY_FLAGS:
+        i = stable_argv.index(flag) + 1
+        stable_argv[i] = Path(stable_argv[i]).name
+    key = [pack_sha, server_sha, ENGRAM_SHA, stable_argv, LAUNCH_TRACE_FLAGS, START_TRACE_FLAGS]
+    return hashlib.sha256(json.dumps(key).encode()).hexdigest()[:20]
 
 
 def mount(src, dest, *, readonly=True):
@@ -286,6 +295,7 @@ def mount(src, dest, *, readonly=True):
 
 def create_argv(argv, telemetry, artifact_host, pins, attempt, until):
     image, server_sha, pack_sha = pins
+    boot = BOOT.replace("@TRACE_FLAGS@", shlex.join(LAUNCH_TRACE_FLAGS))
     return [
         "create",
         "--cidfile",
@@ -330,16 +340,22 @@ def create_argv(argv, telemetry, artifact_host, pins, attempt, until):
         f"type=volume,src={BUILD_VOLUME},dst={BUILD},volume-subpath={BUILD_SUBPATH},volume-nocopy,readonly",
         *mount(artifact_host, argv[1]),
         *mount(ENGRAM_HOST, ENGRAM),
+        *mount(LOCKS[0], LOCK_MOUNTS[0]),
+        *mount(LOCKS[1], LOCK_MOUNTS[1]),
         *mount(LIBS, "/src/out/nsyslibs"),
         *mount(WORKER, INSIDE_WORKER),
         *mount(attempt, "/incident", readonly=False),
         *mount(attempt / "telemetry", telemetry, readonly=False),
         image,
         "-ec",
+        ENTRYPOINT,
+        "sh",
+        "/incident/console.log",
+        *LOCK_MOUNTS,
         WATCHDOG,
         "sh",
         "" if until is None else str(int(until * 1_000_000_000)),
-        BOOT,
+        boot,
         "sh",
         pack_sha,
         ENGRAM_SHA,
@@ -432,16 +448,6 @@ def wait_ready(cid):
     raise LaunchError("server did not become ready within 12 minutes; see console.log")
 
 
-def acquire_locks(stack, paths):
-    for path in paths:
-        # Keep the inode and take the queue lock before the exclusive device lock.
-        fd = stack.enter_context(path.open("a"))
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise LaunchError(f"GPU coordination lock is busy: {path}") from exc
-
-
 def stop_at_deadline(_signum, _frame):
     raise LaunchError("--until reached")
 
@@ -450,26 +456,12 @@ def interrupted(signum, _frame):
     raise LaunchError(f"interrupted by {signal.Signals(signum).name}")
 
 
-def verify_cleanup(cid):
-    # A failed query is not evidence of absence. A stopped container cannot hold a GPU
-    # context, but still require positive idleness from all cards before handing off.
-    state = docker(
-        "container",
-        "ls",
-        "--all",
-        "--no-trunc",
-        "--filter",
-        f"id={cid}",
-        "--format",
-        "{{.ID}}\t{{.State}}",
-    )
-    if state not in ("", f"{cid}\texited", f"{cid}\tdead"):
-        raise LaunchError(f"container {cid} is live or its state is unverified")
-    if command(
+def verify_gpu_idle(run):
+    if run(
         "nvidia-smi", f"--id={GPU}", "--query-compute-apps=pid", "--format=csv,noheader,nounits"
     ):
         raise LaunchError("NVIDIA primary still has compute processes")
-    helpers = json.loads(command("amd-smi", "process", "-g", *HELPERS, "--json"))
+    helpers = json.loads(run("amd-smi", "process", "-g", *HELPERS, "--json"))
     if (
         not isinstance(helpers, list)
         or len(helpers) != len(HELPERS)
@@ -489,7 +481,7 @@ OPERATION_ERRORS = (LaunchError, OSError, ValueError, subprocess.TimeoutExpired)
 
 def guard_report(**status):
     if error := status.get("cleanup_error"):
-        # A failed log write must not release the locks or prevent the client report.
+        # A failed log write must not prevent the client report.
         with suppress(OSError):
             print(error, file=sys.stderr, flush=True)
     # A killed client cannot receive status; its absence must not end cleanup.
@@ -501,34 +493,45 @@ def cleanup_command(cid):
     return shlex.join(["docker", "rm", "-f", cid])
 
 
-def remove_and_verify(cid):
-    # A transient daemon failure must not require manual removal. Give the drivers time
-    # to retire contexts before reporting failure to the client, then keep retrying.
-    settle = time.monotonic() + 10
-    reported = False
+def remove_and_verify(cid, deadline):
+    def run(*argv):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise LaunchError("cleanup deadline reached")
+        return command(*argv, timeout=min(15, remaining))
+
+    removed = False
     while True:
-        with suppress(*OPERATION_ERRORS):
-            docker("rm", "-f", cid)
         try:
-            verify_cleanup(cid)
+            if not removed:
+                try:
+                    run("docker", "rm", "-f", cid)
+                except LaunchError:
+                    # A previous attempt may have removed the container. A failed
+                    # query is not evidence of absence.
+                    if run(
+                        "docker",
+                        "container",
+                        "ls",
+                        "--all",
+                        "--no-trunc",
+                        "--filter",
+                        f"id={cid}",
+                        "--format",
+                        "{{.ID}}",
+                    ):
+                        raise
+                removed = True
+            verify_gpu_idle(run)
         except OPERATION_ERRORS as exc:
-            if not reported and time.monotonic() >= settle:
-                guard_report(
-                    cleanup_error=f"cleanup not verified: {exc}\n"
-                    f"Cleanup command: {cleanup_command(cid)}"
-                )
-                reported = True
-            time.sleep(1)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise LaunchError(
+                    f"cleanup not verified: {exc}\nCleanup command: {cleanup_command(cid)}"
+                ) from exc
+            time.sleep(min(1, remaining))
         else:
-            return reported
-
-
-def boot_id():
-    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-
-
-def start_ticks(pid):
-    return int(Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[19])
+            return
 
 
 def container_id(attempt):
@@ -539,51 +542,8 @@ def container_id(attempt):
     return cid if re.fullmatch(SHA, cid) else None
 
 
-def recover(identity):
-    record = json.loads(identity.read_text())
-    if not isinstance(record, dict):
-        raise LaunchError(f"invalid guard identity: {identity}")
-    pid, ticks, boot, cid, deadline = (
-        record.get(key)
-        for key in ("guard_pid", "guard_start_ticks", "boot_id", "container_id", "lease_until")
-    )
-    if (
-        type(pid) is not int
-        or pid <= 0
-        or type(ticks) is not int
-        or ticks <= 0
-        or not isinstance(boot, str)
-        or (deadline is not None and type(deadline) not in (int, float))
-        or not (cid is None or (isinstance(cid, str) and re.fullmatch(SHA, cid)))
-    ):
-        raise LaunchError(f"invalid guard identity: {identity}")
-    if deadline is not None and not time.time() >= deadline:
-        raise LaunchError("recovery is only allowed after the hard lease cutoff")
-    with ExitStack() as handles:
-        live_guard = None
-        if boot == boot_id():
-            # The pidfd binds any signal to this process even if its numeric PID is reused.
-            with suppress(FileNotFoundError, ProcessLookupError):
-                fd = os.pidfd_open(pid)
-                handles.callback(os.close, fd)
-                if start_ticks(pid) == ticks and not select.select([fd], [], [], 0)[0]:
-                    live_guard = fd
-        if deadline is None and live_guard is not None:
-            raise LaunchError("guard is active and no cleanup lease has started")
-        # A create can write its cidfile before the guard publishes both IDs.
-        if cid is None:
-            cid = container_id(identity.parent)
-        if cid is not None:
-            with suppress(*OPERATION_ERRORS):
-                docker("rm", "-f", cid)
-            verify_cleanup(cid)
-        if live_guard is not None:
-            with suppress(ProcessLookupError):
-                signal.pidfd_send_signal(live_guard, signal.SIGKILL)
-
-
-def cleanup_guard(attempt, until, cleanup_grace, paths):
-    """Hold the two production flocks independently of the client and Docker commands."""
+def cleanup_guard(attempt, until, cleanup_grace):
+    """Remove the recorded container even if the profiling client exits abruptly."""
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, signal.SIG_IGN)
 
@@ -597,111 +557,41 @@ def cleanup_guard(attempt, until, cleanup_grace, paths):
             raise LaunchError("profiling client exited or --until reached during startup")
         return min(left, 45)
 
-    identity = attempt / IDENTITY
     cid = None
-    locks = ExitStack()
-
-    def hard_cutoff(_signum, _frame):
-        # No Docker call, client exit, or log write is required to release custody.
-        locks.close()
+    try:
+        if running(PROD):
+            raise LaunchError(f"{PROD} is running; no profile was started")
+        check_legacy()
+        launch = json.loads((attempt / "launch.json").read_text())
+        manifest = Path(launch["production_manifest"])
+        docker(*launch["create"], timeout=startup_timeout())
+        cid = container_id(attempt)
+        if cid is None:
+            raise LaunchError("Docker did not record a full container ID; no start was attempted")
+        if latest_manifest(manifest.parents[2]) != manifest:
+            raise LaunchError("latest production manifest changed before profiling; rerun")
+        docker("start", cid, timeout=startup_timeout())
+    except OPERATION_ERRORS as exc:
+        guard_report(startup_error=str(exc))
+    else:
+        guard_report(cid=cid)
+        client_closed(None if until is None else max(0, until - time.time()))
+    finally:
+        # A create without a recorded ID cannot start a workload.
         try:
-            recovery = shlex.join(
-                [str(Path(__file__).with_name("nsight-1214.sh")), "--recover", str(identity)]
-            )
-            message = (
-                "CRITICAL: Nsight hard lease cutoff: locks released, GPU IDLENESS UNVERIFIED\n"
-            )
-            if cid is not None:
-                message += f"Cleanup command: {cleanup_command(cid)}\n"
-            os.write(sys.stderr.fileno(), (message + f"Recovery command: {recovery}\n").encode())
-        finally:
-            os._exit(1)  # Do not unwind into a subprocess wait after the lease expires.
-
-    def arm_lease(deadline):
-        signal.setitimer(signal.ITIMER_REAL, max(1e-6, deadline - time.time()))
-
-    signal.signal(signal.SIGALRM, hard_cutoff)
-    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
-    lease_until = None if until is None else until + cleanup_grace
-    if lease_until is not None:
-        arm_lease(lease_until)
-    reported = False
-    with locks:
-        record = {
-            "guard_pid": os.getpid(),
-            "guard_start_ticks": start_ticks(os.getpid()),
-            "boot_id": boot_id(),
-            "container_id": None,
-            "lease_until": lease_until,
-        }
-
-        def publish_identity():
-            tmp = identity.with_suffix(".tmp")
-            tmp.write_text(json.dumps(record, indent=2) + "\n")
-            tmp.replace(identity)
-
-        try:
-            startup_timeout()
-            acquire_locks(locks, paths)
-            if running(PROD):
-                raise LaunchError(f"{PROD} is running; no profile was started")
-            check_legacy()
-            publish_identity()
-            launch = json.loads((attempt / "launch.json").read_text())
-            manifest = Path(launch["production_manifest"])
-            docker(*launch["create"], timeout=startup_timeout())
-            cid = container_id(attempt)
-            if cid is None:
-                raise LaunchError(
-                    "Docker did not record a full container ID; no start was attempted"
-                )
-            record["container_id"] = cid
-            publish_identity()  # No path starts a GPU workload before publishing both IDs.
-            if latest_manifest(manifest.parents[2]) != manifest:
-                raise LaunchError("latest production manifest changed before profiling; rerun")
-            docker("start", cid, timeout=startup_timeout())
+            if target := cid or container_id(attempt):
+                remove_and_verify(target, time.monotonic() + cleanup_grace)
         except OPERATION_ERRORS as exc:
-            guard_report(startup_error=str(exc))
+            guard_report(cleanup_error=str(exc))
         else:
-            guard_report(cid=cid)
-            if until is None:
-                client_closed(None)
-            else:
-                while (remaining := until - time.time()) > 0 and not client_closed(
-                    min(1, remaining)
-                ):
-                    pass
-        finally:
-            # A create without a recorded ID cannot start. Docker's separate cidfile
-            # can still identify a private container created just before a client error.
-            if cid is None:
-                with suppress(OSError, ValueError):
-                    cid = container_id(attempt)
-            if cid is not None:
-                if lease_until is None:
-                    # Bound even the first cleanup operation; a stuck Docker probe cannot
-                    # defer the start of the lease in an ordinary run.
-                    lease_until = time.time() + cleanup_grace
-                    arm_lease(lease_until)
-                    record.update(container_id=cid, lease_until=lease_until)
-                    try:
-                        publish_identity()
-                    except OSError as exc:
-                        with suppress(OSError):
-                            print(
-                                f"Cannot record cleanup lease: {exc}", file=sys.stderr, flush=True
-                            )
-                reported = remove_and_verify(cid)
-    signal.setitimer(signal.ITIMER_REAL, 0)
-    if not reported:
-        guard_report(cleanup_error=None)
+            guard_report(cleanup_error=None)
 
 
-def guard_status(pipe, attempt):
-    line = pipe.readline()
-    if not line:
-        raise LaunchError(f"cleanup guard exited unexpectedly; see {attempt / 'guard.log'}")
-    return json.loads(line)
+def guard_failure(attempt):
+    message = f"cleanup guard exited unexpectedly; see {attempt / 'guard.log'}"
+    if cid := container_id(attempt):
+        message += f"\nCleanup command: {cleanup_command(cid)}"
+    return LaunchError(message)
 
 
 def require_capture_window(until, *, reserve=0):
@@ -717,7 +607,11 @@ def run_attempt(root, argv, telemetry, artifact_host, pins, until, manifest):
     create = create_argv(argv, telemetry, artifact_host, pins, attempt, until)
     launch = {"create": create, "production_manifest": str(manifest)}
     (attempt / "launch.json").write_text(json.dumps(launch, indent=2) + "\n")
-    # Only the detached guard holds the GPU locks. A hung client cannot extend the lease.
+    # /tmp may be empty after a reboot. Create missing files without replacing the
+    # inodes other launchers bind. Only the container acquires these flocks.
+    for path in LOCKS:
+        with path.open("a"):
+            pass
     with (attempt / "guard.log").open("w") as log:
         guard = subprocess.Popen(
             [
@@ -728,7 +622,6 @@ def run_attempt(root, argv, telemetry, artifact_host, pins, until, manifest):
                 str(attempt),
                 "" if until is None else str(until),
                 str(CLEANUP_GRACE),
-                *map(str, LOCKS),
             ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -737,7 +630,10 @@ def run_attempt(root, argv, telemetry, artifact_host, pins, until, manifest):
             start_new_session=True,
         )
     try:
-        status = guard_status(guard.stdout, attempt)
+        line = guard.stdout.readline()
+        if not line:
+            raise guard_failure(attempt)
+        status = json.loads(line)
         if "startup_error" in status:
             raise LaunchError(status["startup_error"])
         cid = status["cid"]
@@ -776,22 +672,21 @@ def run_attempt(root, argv, telemetry, artifact_host, pins, until, manifest):
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, signal.SIG_IGN)
         guard.stdin.close()
+        result = None
         with guard.stdout:
-            status = guard_status(guard.stdout, attempt)
-            if "cleanup_error" not in status:
-                # The deadline may have interrupted the initial status read.
-                status = guard_status(guard.stdout, attempt)
-        if status["cleanup_error"] is not None:
-            raise LaunchError(f"{status['cleanup_error']}\nGuard identity: {attempt / IDENTITY}")
-        if guard.wait() != 0:
-            raise LaunchError(f"cleanup guard failed; see {attempt / 'guard.log'}")
+            for line in guard.stdout:
+                result = json.loads(line)
+        if guard.wait() != 0 or result is None or "cleanup_error" not in result:
+            raise guard_failure(attempt)
+        if result["cleanup_error"] is not None:
+            raise LaunchError(result["cleanup_error"])
 
 
 def main():
     parser = argparse.ArgumentParser(
         prog="nsight-1214.sh",
         description="Profile the pinned production build in an isolated container. Resume completed C1/C8/C12/C16 captures automatically.",
-        epilog="Without --until, captures run to completion without a campaign deadline. The GPU locks expire four minutes after cleanup begins, or four minutes after --until for a scheduled run. Use --recover ATTEMPT/identity.json for targeted cleanup after expiry.",
+        epilog="The container holds both GPU locks for the profiled workload. Host cleanup retries by recorded container ID for up to four minutes.",
     )
     parser.add_argument(
         "--pack", required=True, help="production campaign ID (e.g. max-1214-protected-03u4n)"
@@ -880,12 +775,9 @@ def main():
             if production:
                 production_cutover(argv, preview=True)
         if until is None:
-            print("Capture cutoff: none (GPU lock lease begins at cleanup)")
+            print("Capture cutoff: none")
         else:
             print(f"Capture cutoff: {time.strftime('%Y-%m-%d %H:%M %Z', time.localtime(until))}")
-            print(
-                f"Lock cutoff: {time.strftime('%Y-%m-%d %H:%M %Z', time.localtime(until + CLEANUP_GRACE))}"
-            )
         print("Locks (in order):", *LOCKS)
         print(
             "Docker:",
@@ -928,15 +820,12 @@ def main():
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) == 7 and sys.argv[1] == "--cleanup-guard":
+        if len(sys.argv) == 5 and sys.argv[1] == "--cleanup-guard":
             cleanup_guard(
                 Path(sys.argv[2]),
                 float(sys.argv[3]) if sys.argv[3] else None,
                 float(sys.argv[4]),
-                tuple(map(Path, sys.argv[5:])),
             )
-        elif len(sys.argv) == 3 and sys.argv[1] == "--recover":
-            recover(Path(sys.argv[2]))
         else:
             main()
     except OPERATION_ERRORS as exc:

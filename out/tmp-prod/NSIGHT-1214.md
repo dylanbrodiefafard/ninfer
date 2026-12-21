@@ -30,24 +30,18 @@ build and input pins come from the manifest (except for the explicit artifact ov
 and HIP devices and on-start SHA-256 checks follow `start-deepseek-1214.sh`. Allow time for
 hashing and model startup.
 
-The detached guard is the sole holder of the existing queue and GPU locks. It takes them
-non-blockingly, in that order, and records the full container ID, its own PID and process start
-identity in the attempt's `identity.json` before starting the container. The record also
-contains the hard lock cutoff when the lease is armed.
-Client exit (including SIGKILL) or `--until` triggers removal by that ID. The guard retries
-removal and holds both locks until Docker confirms the container is absent or stopped and the
-NVIDIA primary and both AMD helpers report no compute processes. `nvidia-smi` and `amd-smi` must
-be on `PATH`.
+The container mounts the same queue and GPU lock files as production and acquires them
+non-blockingly, in that order, before hashing or starting Nsight. The profiled workload holds
+both locks even if host cleanup fails or the detached host guard is killed. Do not unlink or
+replace the lock files during production or profiling.
 
-The hard lock cutoff is **four minutes after cleanup starts** for an ordinary run, or
-**`--until` plus four minutes** for a scheduled run. At that cutoff the guard releases both locks
-even if it cannot verify cleanup. It records a critical warning and the exact cleanup command
-in `guard.log`. An unlocked GPU is not proof of idleness after this warning. Before restarting
-production, use the logged
-`out/tmp-prod/nsight-1214.sh --recover ATTEMPT/identity.json` command. It targets only the recorded
-container, verifies GPU idleness if the container could have started, and can signal only the
-recorded guard process, not a reused PID. Do not kill the guard directly or restart production
-while cleanup remains unverified.
+Docker writes the full container ID to the attempt's `container-id` file before startup.
+Client exit (including SIGKILL) or `--until` triggers host cleanup. The guard retries removal
+by that ID and checks that the NVIDIA primary and both AMD helpers have no compute processes.
+`nvidia-smi` and `amd-smi` must be on `PATH`. Host cleanup stops trying after four minutes;
+that limit does not release the locks of a running container. If cleanup fails, use the exact
+`docker rm -f <full-id>` command reported in `guard.log` or construct it from `container-id`
+if the guard was killed. Verify GPU idleness before restarting production.
 
 Results go to `profiles/nsys/deepseek-1214-prod/<pack>/<identity>/`. Completed `c1`, `c8`,
 `c12`, and `c16` directories hold the `.nsys-rep`, SQLite export and metrics. `summary.md` is
@@ -57,9 +51,10 @@ After the timed trace ends, the worker drains each stream to read its usage: eve
 must report zero cached tokens before the cell can be published. Allow time for this drain
 as well as the timed capture and export. Re-run the same command with a new cutoff to skip
 completed captures or recover a flushed trace with its usage receipt. Incomplete or rejected
-traces remain with the attempt logs. The resume identity includes the input pins, exact server
-argv, worker source, and launcher script and session used for `nsys launch`, including every
-trace switch. Capture settings can change the identity; a new cutoff or attempt path does not.
+traces remain with the attempt logs. The resume identity uses the pack, server and Engram
+SHA-256 pins, server argv with only the incident-specific telemetry directories omitted, and
+Nsight launch and start trace flags. A production restart with the same inputs and settings,
+a new cutoff, or a new attempt path does not invalidate completed captures.
 
 The December 17 whole-decode run (`NSIGHT-1217.md`; recovered driver and client in
 `/tmp/ninfer-nsys-1217.3dh064bm/`) launched an interactive Nsight session in the old dual-GPU
