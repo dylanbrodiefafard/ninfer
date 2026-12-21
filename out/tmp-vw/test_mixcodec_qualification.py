@@ -6,9 +6,11 @@ import json
 import subprocess as sp
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from itertools import chain
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from typing import ClassVar
 
@@ -182,6 +184,59 @@ def test_seal_refuses_prompt_replaced_after_roster_check(seal_inputs, monkeypatc
     with pytest.raises(ValueError, match=r"sealed input changed: .*prompt-0\.json"):
         intake.seal(args)
     assert not (args.output / "seal.json").exists()
+
+
+def test_overlapping_preflight_cannot_replace_the_seal(seal_inputs, monkeypatch):
+    args, _, _, _ = seal_inputs
+    seal_path = args.output / "seal.json"
+    revised_fixture = args.output / "revised-fixture.json"
+    revised = load(args.fixture)
+    revised["identity_kv"]["replay"] = [2, 3]
+    write(revised_fixture, revised)
+    retry = SimpleNamespace(**(vars(args) | {"fixture": revised_fixture}))
+    checking = Event()
+    resume = Event()
+    check_roster = intake.check_roster
+
+    def pause_original(fixture, *rest):
+        check_roster(fixture, *rest)
+        if fixture["identity_kv"]["replay"] == [1, 1]:
+            checking.set()
+            assert resume.wait(10), "original preflight was not released"
+
+    monkeypatch.setattr(intake, "check_roster", pause_original)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        original = pool.submit(intake.seal, args)
+        try:
+            assert checking.wait(10), "original preflight did not reach the roster check"
+            with pytest.raises(ValueError, match="preflight already running"):
+                intake.seal(retry)
+            assert not seal_path.exists()
+        finally:
+            resume.set()
+        original.result(timeout=10)
+
+    sealed = seal_path.read_bytes()
+    assert load(seal_path)["files"]["fixture"]["sha256"] == sha(args.fixture)
+    with pytest.raises(ValueError, match="preflight already sealed"):
+        intake.seal(retry)
+    assert seal_path.read_bytes() == sealed
+
+
+def test_seal_publication_does_not_clobber_a_late_destination(seal_inputs, monkeypatch):
+    args, _, _, _ = seal_inputs
+    seal_path = args.output / "seal.json"
+    check_roster = intake.check_roster
+    booked = {"fixture": "already booked"}
+
+    def create_destination(*args, **kwargs):
+        check_roster(*args, **kwargs)
+        write(seal_path, booked)
+
+    monkeypatch.setattr(intake, "check_roster", create_destination)
+    with pytest.raises(ValueError, match="preflight already sealed"):
+        intake.seal(args)
+    assert load(seal_path) == booked
 
 
 @pytest.fixture

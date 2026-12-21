@@ -1,6 +1,7 @@
 """CPU-side assembly and evidence sealing for the mixed-codec qualification."""
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -226,11 +227,42 @@ def check_roster(fixture, read_prompt=lambda _name, path: load(path)):
 
 
 def seal(args):
+    """Hold the campaign lock from the first input check through durable publication."""
+    path = args.output / "seal.json"
+    # Keep the lock pathname in place so all retries contend on the same inode.
+    with (args.output / ".preflight.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError("preflight already running") from error
+        require(not os.path.lexists(path), "preflight already sealed")
+        _publish_seal(path, _preflight(args, path))
+
+
+def _publish_seal(path, data):
+    # Only the completed, synced file may become visible at the booking pathname.
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".seal-") as temporary:
+        staged = Path(temporary) / path.name
+        with staged.open("x") as stream:
+            json.dump(data, stream, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(staged, path)
+        except FileExistsError as error:
+            raise ValueError("preflight already sealed") from error
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _preflight(args, path):
     from mixcodec_pack import code_donor
 
     output = args.output
-    path = output / "seal.json"
-    require(not path.exists(), "preflight already sealed")
     w0, _, _, inputs = binding(args.w0)
     files = {}
 
@@ -311,22 +343,19 @@ def seal(args):
         require(
             stamp(Path(entry["path"])) == entry["stat"], f"sealed input changed: {entry['path']}"
         )
-    write(
-        path,
-        dict(
-            files=files,
-            inputs=inputs,
-            roles=ROLES,
-            seal_path=str(path),
-            incarnation=builds,
-            build=builds["build"],
-            base_build=builds["base_build"],
-            prod_build=builds["prod_build"],
-            rocprof=builds["rocprof"],
-            incumbent_controls=controls["missing_commands"],
-            incumbent_engine=controls["engine_command"],
-            incumbent_engine_env=controls["engine_env"],
-        ),
+    return dict(
+        files=files,
+        inputs=inputs,
+        roles=ROLES,
+        seal_path=str(path),
+        incarnation=builds,
+        build=builds["build"],
+        base_build=builds["base_build"],
+        prod_build=builds["prod_build"],
+        rocprof=builds["rocprof"],
+        incumbent_controls=controls["missing_commands"],
+        incumbent_engine=controls["engine_command"],
+        incumbent_engine_env=controls["engine_env"],
     )
 
 
