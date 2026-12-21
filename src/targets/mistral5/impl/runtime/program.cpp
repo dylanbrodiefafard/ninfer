@@ -727,8 +727,12 @@ void Program::log_round(std::span<const std::int32_t> counts,
         .discarded  = std::ranges::none_of(counts, [](std::int32_t count) { return count > 0; }),
         .seconds    = seconds};
     if (pending_chain_) { runtime::chain_log_trace(item, chain_.trace()); }
-    records[0]         = item;
-    const bool learned = selection != runtime::ChainLogSelection::Fixed;
+    const ExpertLookupStats& lookups = experts_.stats().decode;
+    const std::uint64_t host_reads   = lookups.promotions + lookups.mapped_reads;
+    item.host_reads                  = host_reads - logged_host_reads_;
+    logged_host_reads_               = host_reads;
+    records[0]                       = item;
+    const bool learned               = selection != runtime::ChainLogSelection::Fixed;
     for (std::size_t row = 0; row < counts.size(); ++row) {
         const LaneSampling& sampling =
             controls_.at(static_cast<std::size_t>(pending_lanes_.at(row))).sampling;

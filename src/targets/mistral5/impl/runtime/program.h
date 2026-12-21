@@ -361,6 +361,9 @@ private:
     std::optional<std::int32_t> forced_arm_;
     std::unique_ptr<runtime::ChainLog> speculation_log_;
     std::uint64_t logged_batch_ = 0;
+    // Decode-class routed records served from host memory (promotions plus mapped reads) when the
+    // previous round was logged; a round's log records the difference.
+    std::uint64_t logged_host_reads_ = 0;
     // The pending round: its rows' lanes, draft count, room caps, extents, packet counts, device
     // walks before licensing and mask validity, whether the controller chose its count, its start
     // on the host steady clock (its service time runs from there to the end of its settlement),
