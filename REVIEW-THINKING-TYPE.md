@@ -100,3 +100,18 @@ quality blocker found. `git diff --check` passed. Re-ran the OpenAI, Responses a
 schema tests, response-store test and serving-metrics test from the existing branch build in
 `ninfer-builder-dylan`: 5/5 passed with GPU devices hidden and the local CPU CUDA driver shim.
 No server or GPU was used. Host `MemAvailable` was above 80 GB at the test checks.
+
+## Re-check: GO
+
+Reviewed only the fix in `61ca1ae8c`. The shared Chat Completions and Responses creation
+parser no longer rejects extra `thinking` keys. The object and `type` checks are unchanged:
+non-object `thinking` and missing, non-string, or unknown `type` still return HTTP 400
+`invalid_thinking`. The updated Chat test accepts `budget_tokens: 1024` and `display` without
+changing explicit effort or the inherited cap. The Responses test confirms that the same
+nested budget sets no cap and does not override `ninfer.thinking_token_budget`. The serving
+docs distinguish the ignored keys from each route's actual cap field.
+
+The affected serving targets rebuilt in `ninfer-builder-dylan`; all nine selected CPU tests
+passed with GPU devices hidden and the local CPU CUDA driver shim. No server was started;
+listener-based tests were excluded. Host `MemAvailable` stayed above 30 GB at the checks.
+Changed-line clang-tidy and `git diff --check` passed. The compatibility blocker is resolved.
