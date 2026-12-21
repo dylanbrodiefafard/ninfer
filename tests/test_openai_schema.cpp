@@ -539,6 +539,67 @@ int test_reasoning_effort() {
     return failures;
 }
 
+int test_deepseek_thinking() {
+    const Json base     = {{"model", "m"},
+                           {"messages", Json::array({{{"role", "user"}, {"content", "hello"}}})}};
+    ServeOptions server = default_server();
+    const auto resolve  = [&](const Json& body) {
+        return resolve_request_semantics(parse_chat_completion_request(body, default_limits()),
+                                         server, effort_capabilities());
+    };
+    int failures           = 0;
+    Json body              = base;
+    body["thinking"]       = {{"type", "disabled"}};
+    server.enable_thinking = true;
+    const auto disabled    = resolve(body);
+    failures += check(!disabled.enable_thinking && !disabled.reasoning_effort,
+                      "DeepSeek disabled did not override the Chat thinking default");
+
+    body["reasoning_effort"] = "low";
+    const auto low           = resolve(body);
+    failures += check(low.enable_thinking && low.reasoning_effort == ninfer::ReasoningEffort::Low,
+                      "Chat explicit low effort did not override DeepSeek disabled");
+
+    body["thinking"]["type"] = "enabled";
+    body["reasoning_effort"] = "none";
+    const auto none          = resolve(body);
+    failures += check(!none.enable_thinking && !none.reasoning_effort,
+                      "Chat explicit none effort did not override DeepSeek enabled");
+
+    body["reasoning_effort"] = nullptr;
+    server.enable_thinking   = false;
+    const auto enabled       = resolve(body);
+    failures += check(enabled.enable_thinking && !enabled.reasoning_effort,
+                      "DeepSeek enabled did not turn on Chat thinking at the default effort");
+
+    body["enable_thinking"] = false;
+    failures += check(api_code([&] { (void)resolve(body); }) == "conflicting_template_option",
+                      "Chat accepted contradictory thinking.type and enable_thinking");
+    body.erase("enable_thinking");
+    body["reasoning_effort"] = "low";
+    const auto reject = [&](const Json& thinking, std::string_view code, std::string_view param) {
+        body["thinking"] = thinking;
+        try {
+            (void)resolve(body);
+        } catch (const ApiException& error) {
+            return error.error().status == 400 && error.error().code == code &&
+                   error.error().param == param;
+        }
+        return false;
+    };
+    failures += check(reject("disabled", "invalid_thinking", "thinking") &&
+                          reject(nullptr, "invalid_thinking", "thinking"),
+                      "Chat did not reject non-object thinking with HTTP 400");
+    failures += check(reject(Json::object(), "invalid_thinking", "thinking.type") &&
+                          reject({{"type", 1}}, "invalid_thinking", "thinking.type") &&
+                          reject({{"type", "adaptive"}}, "invalid_thinking", "thinking.type"),
+                      "Chat did not reject invalid thinking.type despite explicit effort");
+    failures += check(reject({{"type", "enabled"}, {"budget_tokens", nullptr}}, "unknown_parameter",
+                             "thinking.budget_tokens"),
+                      "Chat did not reject extra DeepSeek thinking fields");
+    return failures;
+}
+
 int test_parse_parts_and_flatten() {
     int failures    = 0;
     const Json body = {
@@ -1799,6 +1860,7 @@ int main() {
     failures += test_ninfer_capture_object();
     failures += test_preserve_thinking_options();
     failures += test_reasoning_effort();
+    failures += test_deepseek_thinking();
     failures += test_default_thinking_budget();
     failures += test_parse_parts_and_flatten();
     failures += test_instruction_roles_preserved();

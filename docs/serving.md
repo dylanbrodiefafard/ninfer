@@ -96,7 +96,7 @@ The endpoint supports:
   current tool declarations and `tool_choice` is not `none`. Tool history alone does not
   authorize a new function. Markup on a
   tools-off request stays in `content` and ninfer-serve logs a warning.
-- the top-level `reasoning_effort` field;
+- the top-level `reasoning_effort` field and DeepSeek-style `thinking.type` toggle;
 - the `enable_thinking` extension and optional `thinking_token_budget` cap;
 - `chat_template_kwargs.preserve_thinking` and the top-level `preserve_thinking` alias.
 - the vendor `ninfer` object (`cache_write`, `capture_context_checkpoint`).
@@ -322,6 +322,20 @@ select the corresponding template effort when available. The other OpenAI protoc
 `enable_thinking` controls the same new-turn thinking switch; a contradictory combination with
 `reasoning_effort` returns `conflicting_template_option`.
 
+Chat Completions and Responses creation accept the DeepSeek-style `thinking` object.
+`{"type":"disabled"}` is equivalent to effort `none`; `{"type":"enabled"}` turns thinking on
+at the loaded model's default effort. An explicit non-null effort (`reasoning_effort` in Chat
+Completions, `reasoning.effort` in Responses) wins even if it contradicts `thinking.type`.
+In Chat Completions, without an explicit effort, a `thinking.type` that contradicts
+`enable_thinking` returns `conflicting_template_option`. Existing `enable_thinking` and effort
+conflict checks still apply.
+
+The object is validated even when effort takes precedence. Non-object `thinking` (including
+`null`), a missing or non-string `type`, or any type other than `enabled` or `disabled` returns
+HTTP 400 `invalid_thinking`. Only `type` is accepted; any extra key returns HTTP 400
+`unknown_parameter`. This extension does not apply to Anthropic Messages or Responses token
+counting.
+
 `preserve_thinking` controls whether reasoning from closed assistant turns remains in later
 prompts. It defaults to the server setting, which is off unless `--preserve-thinking` is used. If
 both OpenAI spellings are present they must carry the same boolean value. Unknown non-null
@@ -545,6 +559,7 @@ wire response contains typed `output` Items.
 | `top_p` | finite number in `[0,1]` |
 | `metadata` | at most 16 string pairs; keys at most 64 characters and values at most 512 |
 | `reasoning.effort` | `none` disables thinking; another value selects an effort the loaded model exposes (Qwen3.6-family templates: `low`, `medium`, `xhigh`; DeepSeek-V4.1-Flash: `low`, `medium`, `high`, `max`, with `xhigh` mapped to `high`); any other value returns `reasoning_effort_not_supported` |
+| `thinking` | DeepSeek-style `{"type":"enabled"}` or `{"type":"disabled"}`; explicit `reasoning.effort` takes precedence |
 | `chat_template_kwargs.preserve_thinking` | optional boolean controlling whether closed-turn reasoning remains in reconstructed prompts |
 | `preserve_thinking` | top-level alias for the same option; conflicting values are rejected |
 | `ninfer.thinking_token_budget` | positive uint32 reasoning-body cap; omitted inherits the server default, explicit null disables it |

@@ -903,6 +903,42 @@ void parse_openai_reasoning_effort(const Json& body, GenerationRequest& out) {
     out.reasoning_effort_param = "reasoning_effort";
 }
 
+void apply_openai_thinking(const Json& body, GenerationRequest& out) {
+    if (!body.contains("thinking")) { return; }
+    const Json& thinking = body.at("thinking");
+    if (!thinking.is_object()) {
+        bad_request("thinking must be an object", "thinking", "invalid_thinking");
+    }
+    if (!thinking.contains("type") || !thinking.at("type").is_string()) {
+        bad_request("thinking.type must be a string", "thinking.type", "invalid_thinking");
+    }
+    const auto& type = thinking.at("type").get_ref<const std::string&>();
+    if (type != "enabled" && type != "disabled") {
+        bad_request("thinking.type must be 'enabled' or 'disabled'", "thinking.type",
+                    "invalid_thinking");
+    }
+    for (auto it = thinking.begin(); it != thinking.end(); ++it) {
+        if (it.key() != "type") {
+            const std::string param = "thinking." + it.key();
+            bad_request("unknown parameter: " + param, param, "unknown_parameter");
+        }
+    }
+
+    // Explicit effort supersedes the DeepSeek toggle, not the native enable_thinking option.
+    if (out.reasoning_effort) { return; }
+    const bool enabled = type == "enabled";
+    if (out.enable_thinking && *out.enable_thinking != enabled) {
+        bad_request("thinking.type conflicts with enable_thinking", "thinking.type",
+                    "conflicting_template_option");
+    }
+    if (enabled) {
+        out.enable_thinking = true;
+    } else {
+        out.reasoning_effort       = RequestedReasoningEffort::None;
+        out.reasoning_effort_param = "thinking.type";
+    }
+}
+
 std::optional<std::uint32_t> parse_thinking_token_budget(const Json& value,
                                                          std::string_view param) {
     if (value.is_null()) { return std::nullopt; }
@@ -1047,6 +1083,7 @@ GenerationRequest parse_chat_completion_request(const Json& body, const RequestL
             parse_thinking_token_budget(body.at("thinking_token_budget"), "thinking_token_budget");
     }
     parse_openai_reasoning_effort(body, out);
+    apply_openai_thinking(body, out);
     out.preserve_thinking = parse_openai_preserve_thinking(body);
     if (body.contains("ninfer")) {
         if (body.at("ninfer").is_object() && body.at("ninfer").contains("thinking_token_budget")) {
