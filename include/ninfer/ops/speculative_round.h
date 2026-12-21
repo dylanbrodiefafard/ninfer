@@ -86,6 +86,8 @@ void speculative_prepare_verify_ids(const Tensor& anchors, const Tensor& drafts,
  *   p_extent, it accepts tau = max{i : eta_i < h_i} drafts and samples the correction from
  *   max(p_tau p'_tau - q_tau, 0), or the bonus from p'_extent when tau = extent. eta_i uses
  *   purpose kSamplePurposeSpeculativeBlockAccept at the round's first position with sub-key i.
+ *   The uniform is half-open [0, 1). Exact ties on its finite lattice no longer license that
+ *   prefix as they did with <=; a fixed seed can differ at positive ties as well as at zero.
  *   A one-hot q gives token verification's acceptance length.
  *   Only hop 0 applies the cycle-exit restriction p' of sampling.h (V without a typical exclude,
  *   or Dirac on the runner-up when V is that singleton); typical_exclude is cleared for later

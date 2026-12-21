@@ -208,9 +208,9 @@ launcher run or production request. Host available memory stayed above 79 GiB at
   that row must license only its correction, while the thinking-on row accepts the drafts.
   The target was built but not run. The CPU output-session test passed separately.
 
-**Nightly GPU regression:** allow one minute at 21:00 CST on December 21, after production releases
-both locks. The container acquires them in the production order; `timeout` bounds the test to
-55 seconds plus five seconds to kill. No run is scheduled by this change.
+**GPU regression:** allow one minute whenever production is down and both locks are available.
+The container acquires them in the production order; `timeout` bounds the test to 55 seconds plus
+five seconds to kill. No run is scheduled by this change.
 
 ```sh
 docker run --rm --pull never --network none --volumes-from ninfer-builder-dylan:ro \
@@ -222,7 +222,7 @@ docker run --rm --pull never --network none --volumes-from ninfer-builder-dylan:
        exec timeout -k 5s 55s /build/deepseek-1214-nothink-close/tests/ninfer_dspark_draft_sample_test --thinking-close'
 ```
 
-The private A/B stays separate from the GPU sampler test. It uses 12 serial, paired draws and a
+The earlier two-arm A/B was separate from the GPU sampler test. It used 12 serial, paired draws and a
 55-minute serving cutoff, and reports cap hits as censored. Its two binaries are tied to the
 reviewed source revisions by build receipts; the artifact, table and runtime image use the incident
 pins. The installed incident executable is not used as source provenance for the baseline arm.
@@ -286,9 +286,9 @@ incident screen. Do not deploy the mask on these results alone.**
   the production-width multi-block route, not the small-vocabulary kernel, a null selector,
   or grammar-mask plumbing. The command mounts the production queue and GPU lock inodes,
   acquires them in order and uses the production GPU UUID
-  (`out/tmp-prod/start-deepseek-1214.sh:102–104,438–443,484–485`). The 21:00 start instruction
-  at `REVIEW-NOTHINK-CLOSE.md:211–213` is a defect and is superseded: run whenever production
-  is down and both locks can be acquired. The command itself has no clock gate; keep its timeout.
+  (`out/tmp-prod/start-deepseek-1214.sh:102–104,438–443,484–485`). The earlier clock-time start
+  instruction is superseded: run whenever production is down and both locks can be acquired.
+  The command itself has no clock gate; keep its timeout.
 
 ### Private launcher
 
@@ -359,3 +359,39 @@ silent cache alias. Nothing in this review implements the third policy.
 Verification: read-only source and receipt inspection, offline RNG replay, Docker image/build
 mount metadata and `git diff --check`; no build, GPU use, lock acquisition, container launch or
 production request. Observed host `MemAvailable` stayed above 78 GiB at checks.
+
+## Three-arm experiment
+
+This branch is not for deployment. One experiment server reads
+`NINFER_EXPERIMENT_DEEPSEEK_NOTHINK_CLOSE=stop|mask|continue` at startup. Unset means `stop`,
+the production policy. Remove the switch when the policy is chosen. All three arms use strict
+p-less `eta < h`: the uniform is half-open `[0, 1)`, and exact lattice ties (including positive
+thresholds) can change the outcome for a fixed seed compared with `<=`. That sampler change
+is common to the arms, not part of their comparison; the incident settings disable p-less.
+
+`continue` admits a sampled marker at a parsed thinking-off content boundary, including before
+any text. It cannot interrupt UTF-8, a DSML opener or block, or an unfinished structured
+response. It commits the actual ID and settles the round there, so the next forward sees it
+but the parser, matcher and stream do not. It costs one completion token, not a reasoning
+token or a logprob entry. One hidden transition per attempt tests whether the model can resume
+without letting marker-only or interleaved loops run indefinitely. The second marker ends the
+turn with `content_close_repeat_bound`, including when no visible progress followed the first;
+caller stops and output/context limits take precedence. A clean retry resets the bound and
+retains its original policy. Thinking-on turns, their recovery, and raw output are unchanged
+by the arm switch.
+
+Retained state uses the real ledger. If the next turn re-encodes visible history without the
+marker, it can only reuse an earlier matching checkpoint or tier entry, never the mismatched
+frontier. Prefill interruption retains the request and its output session. DeepSeek does not
+live-suspend decode to RAM; no output-session serialization or KV format change is needed.
+
+The private launcher schedules 18 draws: one recorded seed for each incident and the tool
+control, plus the three decomp spike seeds from the single 4b prompt (request 875), re-run
+with thinking off. Two waves of three concurrent requests per arm at 6,144 tokens per draw
+are budgeted at about 27 minutes at 30 tokens/s/lane, including 65 seconds per wave for
+prefill/transport, plus about 24 minutes for three pinned starts and up to five minutes for
+final cleanup. The 55-minute serving cutoff leaves incomplete draws resumable; it is not a
+clock-time schedule. Inspect the listed private SSE files in place for answer completeness,
+post-answer rambling and whether a valid call satisfied the task; report those separately from
+stop cause, repeat-bound and cap hits. These selected prompts, matched keys and concurrent
+batches can expose gross regressions, not establish a leak rate or a release policy.

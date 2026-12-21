@@ -62,6 +62,11 @@ public:
     // block and after the turn has ended.
     [[nodiscard]] std::optional<OutputChannel> channel() const noexcept;
 
+    // A hidden marker cannot interrupt a DSML opener, a tool block or a UTF-8 sequence.
+    [[nodiscard]] bool at_content_boundary() const noexcept {
+        return phase_ == Phase::Content && pending_.empty();
+    }
+
 private:
     enum class Phase : std::uint8_t { Reasoning, Content, Block, Terminal };
     // The DSML block grammar of parse_tool_calls: each state reads up to the next of its stop

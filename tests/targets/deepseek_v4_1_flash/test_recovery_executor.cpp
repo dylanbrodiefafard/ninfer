@@ -2621,6 +2621,39 @@ void cancel_completing_prefill(const ds::Frontend& frontend) {
           "cancelling a completing step must leave the old frontier reusable");
 }
 
+void hidden_close_settlement(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {
+    ninfer::PromptInput input;
+    input.options.enable_thinking = false;
+    input.messages.push_back(text_message(ninfer::ChatRole::User, "Answer in one sentence."));
+    auto follow_up = input;
+    follow_up.messages.push_back(text_message(ninfer::ChatRole::Assistant, "The answer is four."));
+    follow_up.messages.push_back(text_message(ninfer::ChatRole::User, "Repeat it."));
+
+    const auto prefix = tokenizer.encode_trusted("The answer is");
+    const auto suffix = tokenizer.encode_trusted(" four.");
+    const auto response =
+        concat({prefix, Tokens{fi::kThinkCloseToken}, suffix, Tokens{fi::kEosToken}});
+    ScriptProgram program;
+    program.attempts     = {response, concat({suffix, Tokens{fi::kEosToken}})};
+    program.verification = std::pair{0U, prefix.size() - 1};
+    const auto out = run(frontend, program, input, rt::ReasoningLimitAction::Close, {}, &follow_up,
+                         {}, 20000, CancelRetry::No, ninfer::OutputDelivery::Streaming);
+    std::string streamed;
+    for (const auto& delta : out.deltas) {
+        if (delta.channel == ninfer::OutputChannel::Content) { streamed += delta.text; }
+    }
+    check(out.error.empty() && out.widest_decode_round_tokens == 4 &&
+              out.result.generated_token_ids == response && out.result.reasoning.empty() &&
+              out.result.stop_token_kind == ninfer::StopTokenKind::Eos &&
+              streamed == "The answer is four." && out.result.content == streamed,
+          "a speculative hidden close settles in the model ledger and stays out of streaming: " +
+              out.error);
+    check(program.reused.size() == 2 &&
+              program.reused.back() == program.prefilled.front().size() - 1,
+          "re-encoded history without the marker reuses the matching turn checkpoint, not the "
+          "frontier");
+}
+
 } // namespace
 
 int main() {
@@ -2628,9 +2661,11 @@ int main() {
     if (tokenizer == nullptr) { return kSkipExitCode; }
     const ninfer::artifact::Reader reader(std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS"));
     const auto bytes = reader.payload("frontend/bpe_vocabulary.json").data;
-    const ds::Frontend frontend(
-        std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()),
-        ds::artifact_checkpoint(reader));
+    const std::string_view vocabulary(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    const auto checkpoint = ds::artifact_checkpoint(reader);
+    const ds::Frontend frontend(vocabulary, checkpoint);
+    hidden_close_settlement(
+        ds::Frontend(vocabulary, checkpoint, ds::ThinkingOffClosePolicy::Continue), *tokenizer);
     duplicate_tool_call(frontend, *tokenizer);
     repeated_reasoning(frontend, *tokenizer);
     cycle_at_reasoning_limit(frontend, *tokenizer);

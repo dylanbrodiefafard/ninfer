@@ -322,6 +322,7 @@ public:
         std::uint32_t reasoning_tokens = 0;
         bool in_reasoning              = false;
         bool has_content               = false;
+        bool hid_content_close         = false;
         bool terminal                  = false;
         // Retry: the token that used up the budget requested a clean retry.
         bool limit_retry_pending = false;
@@ -330,10 +331,10 @@ public:
     Impl(std::shared_ptr<const fi::Tokenizer> tokenizer_, StopPolicy policy_, bool raw_,
          State initial, std::shared_ptr<const fi::TokenGrammarData> grammar_,
          std::shared_ptr<const runtime::GenerationRecoveryContext> recovery_,
-         runtime::ReasoningLimitAction limit_action_)
+         runtime::ReasoningLimitAction limit_action_, ThinkingOffClosePolicy thinking_off_close_)
         : tokenizer(std::move(tokenizer_)), policy(std::move(policy_)), raw(raw_),
-          opened_in_reasoning(initial.in_reasoning), state(initial),
-          preview_state(std::move(initial)), grammar(std::move(grammar_)),
+          opened_in_reasoning(initial.in_reasoning), thinking_off_close(thinking_off_close_),
+          state(initial), preview_state(std::move(initial)), grammar(std::move(grammar_)),
           recovery(std::move(recovery_)), limit_action(limit_action_) {
         if (grammar) {
             // A model stop the caller disabled continues generation; the grammar must not treat
@@ -448,8 +449,15 @@ public:
     }
 
     [[nodiscard]] bool content_close_is_stop() const {
-        return (opened_in_reasoning && policy.include_model_defaults) ||
+        return (policy.include_model_defaults &&
+                (opened_in_reasoning || thinking_off_close == ThinkingOffClosePolicy::Stop)) ||
                stop_token(fi::kThinkCloseToken);
+    }
+
+    [[nodiscard]] bool can_hide_content_close() const {
+        return !raw && !opened_in_reasoning && policy.include_model_defaults &&
+               thinking_off_close == ThinkingOffClosePolicy::Continue &&
+               !stop_token(fi::kThinkCloseToken);
     }
 
     [[nodiscard]] static bool at_limit(const State& s) noexcept {
@@ -461,6 +469,7 @@ public:
     StopPolicy policy;
     bool raw = false;
     const bool opened_in_reasoning;
+    const ThinkingOffClosePolicy thinking_off_close;
     State state;
     State preview_state;
     runtime::PublishedOutput preview_output;
@@ -499,19 +508,27 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
     m.preview_channels.clear();
     Impl::State& s = m.preview_state;
 
+    enum class GrammarClose : std::uint8_t { AsSampled, AsEos, Omit };
     const auto complete = [&](std::uint32_t count, FinishReason reason,
-                              std::optional<TokenId> grammar_stop = {},
-                              StopTokenKind stop_token_kind       = StopTokenKind::Other) {
+                              GrammarClose grammar_close    = GrammarClose::AsSampled,
+                              StopTokenKind stop_token_kind = StopTokenKind::Other) {
         m.preview_channels.resize(count);
         // Every accepted token was sampled under the grammar's mask; a violation is a broken
         // invariant (std::logic_error).
         if (m.grammar_state) {
             auto prefix = tokens.first(count);
             std::vector<TokenId> canonical;
-            if (grammar_stop) {
+            if (grammar_close != GrammarClose::AsSampled) {
                 canonical.assign(prefix.begin(), prefix.end());
-                canonical.back() = *grammar_stop;
-                prefix           = canonical;
+                canonical.back() = fi::kEosToken;
+                if (grammar_close == GrammarClose::Omit) {
+                    if (!m.grammar_state->admits_prefix(canonical)) {
+                        throw std::logic_error("hidden close is not at a grammar stop boundary");
+                    }
+                    prefix = prefix.first(count - 1);
+                } else {
+                    prefix = canonical;
+                }
             }
             if (reason != FinishReason::None && m.preview_tool_issue) {
                 m.preview_tool_issue->mask_admitted = m.grammar_state->admits_prefix(prefix);
@@ -551,7 +568,7 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
         if (stop) {
             // The parsed content close uses EOS framing but is never published, even when
             // caller stops are publishable. Only the matcher sees EOS in place of the sampled ID.
-            const auto grammar_stop  = content_close ? std::optional(fi::kEosToken) : std::nullopt;
+            const auto grammar_stop = content_close ? GrammarClose::AsEos : GrammarClose::AsSampled;
             const auto stopped_bytes = token == fi::kEosToken || content_close
                                            ? std::string_view{}
                                            : m.tokenizer->token_bytes(token);
@@ -581,7 +598,26 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
             // Disabled EOS has no text and does not end the turn. In reasoning it was rejected.
             m.preview_channels.push_back(std::nullopt);
         } else if (content_close) {
-            throw std::logic_error("sampler selected a disabled DeepSeek turn terminator");
+            if (!m.can_hide_content_close() || !s.parser.at_content_boundary()) {
+                throw std::logic_error("sampler selected a disabled DeepSeek turn terminator");
+            }
+            m.preview_channels.push_back(std::nullopt);
+            // One hidden transition is enough to test whether the model can resume normally.
+            // A second close stops even if text advanced, and necessarily also without progress.
+            if (count == budget_remaining || s.hid_content_close) {
+                if (m.close(s, m.preview_output, Impl::Flush::Yes)) {
+                    return complete(count, FinishReason::StopString, GrammarClose::Omit);
+                }
+                if (count == budget_remaining) {
+                    return complete(count, limit_reason, GrammarClose::Omit);
+                }
+                return complete(count, FinishReason::StopToken, GrammarClose::AsEos,
+                                StopTokenKind::ContentCloseRepeatBound);
+            }
+            // Settle at the first marker so the next round sees the committed bound; the parser,
+            // held text and matcher are unaffected by this transition in the model context.
+            s.hid_content_close = true;
+            return complete(count, FinishReason::None, GrammarClose::Omit);
         } else {
             const bool closes = s.in_reasoning && token == fi::kThinkCloseToken;
             m.preview_channels.push_back(closes ? std::nullopt : s.parser.channel());
@@ -745,7 +781,7 @@ bool OutputSession::model_stop_tokens_allowed() const noexcept {
 
 std::optional<TokenId> OutputSession::suppressed_reasoning_end_token() const noexcept {
     if (impl_ == nullptr || impl_->raw || impl_->state.in_reasoning ||
-        impl_->content_close_is_stop()) {
+        impl_->content_close_is_stop() || impl_->can_hide_content_close()) {
         return std::nullopt;
     }
     return fi::kThinkCloseToken;
@@ -764,6 +800,7 @@ bool OutputSession::has_token_grammar() const noexcept {
 bool OutputSession::has_token_masks() const noexcept {
     return impl_ != nullptr && !impl_->state.terminal &&
            (impl_->grammar_state || Impl::at_limit(impl_->state) ||
+            impl_->can_hide_content_close() ||
             (!impl_->raw && !impl_->state.in_reasoning && !impl_->state.has_content &&
              impl_->content_close_is_stop()));
 }
@@ -782,6 +819,47 @@ void OutputSession::fill_token_masks(std::span<const TokenId> tokens,
         m.grammar_state->fill_masks(tokens, parents, words);
     } else {
         std::fill(words.begin(), words.end(), ~std::uint32_t{0});
+    }
+
+    constexpr auto close = static_cast<std::size_t>(fi::kThinkCloseToken);
+    constexpr auto eos   = static_cast<std::size_t>(fi::kEosToken);
+    constexpr auto c     = std::uint32_t{1} << (close % 32);
+    const auto admits    = [](std::span<const std::uint32_t> row, std::size_t id) {
+        return id < kFrontendTokenDomain && (row[id / 32] & (std::uint32_t{1} << (id % 32))) != 0;
+    };
+    if (m.can_hide_content_close()) {
+        const auto set_close = [&](std::span<std::uint32_t> row, const fi::OutputParser* parser) {
+            if (parser != nullptr && parser->at_content_boundary() && admits(row, eos)) {
+                row[close / 32] |= c;
+            } else {
+                row[close / 32] &= ~c;
+            }
+        };
+        set_close(words.first(kMaskWords), &m.state.parser);
+        if (tokens.size() == 1) { return; }
+        std::vector<std::optional<fi::OutputParser>> parsers(tokens.size());
+        for (std::size_t node = 1; node < tokens.size(); ++node) {
+            const auto parent = static_cast<std::size_t>(parents[node]);
+            if (parent >= node) {
+                throw std::invalid_argument("token mask parent must precede its child");
+            }
+            const auto& hypothesis = parsers[parent];
+            const auto* previous =
+                parent == 0 ? &m.state.parser : (hypothesis ? &*hypothesis : nullptr);
+            const TokenId token = tokens[node];
+            auto& parser        = parsers[node];
+            // Preview settles at the marker, so no descendant of a close can commit in this round.
+            if (previous != nullptr && token != fi::kThinkCloseToken && !m.stop_token(token) &&
+                admits(words.subspan(parent * kMaskWords, kMaskWords),
+                       static_cast<std::size_t>(token))) {
+                auto& replay = parser.emplace(*previous);
+                fi::OutputPublication ignored;
+                replay.push(std::span(&token, 1), ignored);
+                if (ignored.tool_issue) { parser.reset(); }
+            }
+            set_close(words.subspan(node * kMaskWords, kMaskWords), parser ? &*parser : nullptr);
+        }
+        return;
     }
 
     // Replay only the free-text prefix whose visibility is not yet known. Raw token bytes may
@@ -804,9 +882,6 @@ void OutputSession::fill_token_masks(std::span<const TokenId> tokens,
         m.state.parser.channel() == OutputChannel::Content && m.state.calls.empty()) {
         nodes[0].unpublished = m.state;
     }
-    constexpr auto close = static_cast<std::size_t>(fi::kThinkCloseToken);
-    constexpr auto eos   = static_cast<std::size_t>(fi::kEosToken);
-    constexpr auto c     = std::uint32_t{1} << (close % 32);
     for (std::size_t node = 0; node < tokens.size(); ++node) {
         if (node != 0) {
             const std::int32_t parent = parents[node];
@@ -908,8 +983,9 @@ std::vector<std::string> Frontend::unconstrained_tool_call_names(std::string_vie
     return names;
 }
 
-Frontend::Frontend(std::string_view bpe_vocabulary_json, Checkpoint checkpoint)
-    : checkpoint_(checkpoint),
+Frontend::Frontend(std::string_view bpe_vocabulary_json, Checkpoint checkpoint,
+                   ThinkingOffClosePolicy thinking_off_close)
+    : checkpoint_(checkpoint), thinking_off_close_(thinking_off_close),
       tokenizer_(std::make_shared<const fi::Tokenizer>(
           fi::TokenizerResources{.bpe_vocabulary_json = bpe_vocabulary_json})),
       grammar_(std::make_shared<fi::TokenGrammarCompiler>(tokenizer_)),
@@ -1126,15 +1202,19 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         .has_content      = false,
         .terminal         = false,
     };
+    // An originally thinking-on turn keeps its existing policy even if recovery reopens it
+    // without reasoning. A clean retry starts a fresh close bound, not a new policy arm.
+    auto close_policy = reasoning ? ThinkingOffClosePolicy::Mask : thinking_off_close_;
     // A replacement refunds the body tokens but retains budget intervention provenance.
     if (continued) {
+        close_policy                             = recovery_source->impl_->thinking_off_close;
         const OutputSession::Impl::State& source = recovery_source->impl_->state;
         initial.limit                            = source.limit;
         runtime::refund_reasoning_attempt(initial.limit, source.limit_retry_pending);
     }
     return OutputSession(std::make_unique<OutputSession::Impl>(
         tokenizer_, std::move(policy), output.raw, std::move(initial), data.grammar, data.recovery,
-        action));
+        action, close_policy));
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return default_stop_; }

@@ -153,8 +153,8 @@ public:
     // During a preview: the round ended in free content text (not reasoning, not a DSML block).
     [[nodiscard]] bool preview_free_text_content() const noexcept;
     [[nodiscard]] bool model_stop_tokens_allowed() const noexcept;
-    // Independent sampler exclusion in parsed content when the turn policy disables a close as a
-    // content stop. Raw output and reasoning do not suppress the close through this policy.
+    // Independent sampler exclusion when the turn policy disables the content close entirely.
+    // Raw output and reasoning do not suppress the close through this policy.
     [[nodiscard]] std::optional<TokenId> suppressed_reasoning_end_token() const noexcept;
     // Whether the cycle exit may exclude `token` as the next reasoning token: in reasoning (not
     // raw), any vocabulary token except the dedicated reasoning close and the model's and caller's
@@ -165,7 +165,8 @@ public:
 
     // Whether the next sampled token of a non-terminal session is restricted by
     // fill_token_masks: under a token grammar, at the reasoning budget, or before visible
-    // answer text when the dedicated close can act as a content stop.
+    // answer text when the dedicated close can act as a content stop. Hidden continuation
+    // checks its parser boundary at every sample, including unconstrained output.
     [[nodiscard]] bool has_token_masks() const noexcept;
     /**
      * Eligibility bitsets (bit v % 32 of word v / 32, ceil(129280 / 32) words per node) of a
@@ -173,9 +174,10 @@ public:
      * committed root (its token and parent are ignored); every other node consumes tokens[i]
      * after its parent parents[i] < i, and its row is the eligibility of the token after it. The
      * grammar's mask is intersected with the session's policy along each path: a node at the
-     * reasoning budget admits only the close. In parsed content, a close is allowed only if the
-     * attempt opened in reasoning or explicitly stops on the close token, and only after visible
-     * non-whitespace answer text where the grammar admits EOS. Unreachable rows cannot commit. The
+     * reasoning budget admits only the close. In parsed content the stop policy admits the close
+     * after visible non-whitespace text where the grammar admits EOS. The continue arm instead
+     * checks for a parser boundary and EOS eligibility and settles the round at the marker.
+     * Unreachable rows cannot commit. The
      * walk advances and restores the committed grammar matcher, so it must not overlap a preview,
      * commit or another fill of this session. Throws std::logic_error unless has_token_masks() or
      * while a preview is pending, std::invalid_argument for a malformed shape, and
@@ -197,6 +199,9 @@ private:
 
     friend class Frontend;
 };
+
+// Experiment only; remove the selector when the thinking-off policy is chosen.
+enum class ThinkingOffClosePolicy : std::uint8_t { Stop, Mask, Continue };
 
 /**
  * The DeepSeek-V4.1-Flash frontend: the identity's tokenizer, chat encoding and grammar compiler.
@@ -227,7 +232,8 @@ public:
 
     // The artifact's frontend/bpe_vocabulary.json; std::invalid_argument when it is not this
     // identity's vocabulary.
-    Frontend(std::string_view bpe_vocabulary_json, Checkpoint checkpoint);
+    Frontend(std::string_view bpe_vocabulary_json, Checkpoint checkpoint,
+             ThinkingOffClosePolicy thinking_off_close = ThinkingOffClosePolicy::Stop);
 
     /**
      * Renders and tokenizes a chat (render_chat_prompt, client text as literal spans): thinking
@@ -301,6 +307,7 @@ public:
 
 private:
     Checkpoint checkpoint_;
+    ThinkingOffClosePolicy thinking_off_close_;
     std::shared_ptr<const frontend_internal::Tokenizer> tokenizer_;
     // Shared by copies; compilation is serialized inside it.
     std::shared_ptr<frontend_internal::TokenGrammarCompiler> grammar_;

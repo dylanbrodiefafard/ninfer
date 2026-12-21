@@ -261,6 +261,9 @@ const char* stop_cause_name(const GenerationOutcome& outcome) {
     case FinishReason::StopToken:
         if (outcome.stop_token_kind == StopTokenKind::Eos) { return "eos"; }
         if (outcome.stop_token_kind == StopTokenKind::ContentClose) { return "content_close"; }
+        if (outcome.stop_token_kind == StopTokenKind::ContentCloseRepeatBound) {
+            return "content_close_repeat_bound";
+        }
         return "other";
     case FinishReason::StopString:
         return "stop_string";

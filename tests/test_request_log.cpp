@@ -536,6 +536,7 @@ int main() {
     for (const auto& [kind, cause] :
          {std::pair{ninfer::StopTokenKind::Eos, "eos"},
           std::pair{ninfer::StopTokenKind::ContentClose, "content_close"},
+          std::pair{ninfer::StopTokenKind::ContentCloseRepeatBound, "content_close_repeat_bound"},
           std::pair{ninfer::StopTokenKind::Other, "other"}}) {
         GenerationOutcome stopped;
         stopped.finish_reason   = ninfer::FinishReason::StopToken;

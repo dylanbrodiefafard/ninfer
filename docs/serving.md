@@ -193,13 +193,8 @@ in the client's member order (an EBNF grammar is not rendered). The constrained 
 directly after the reasoning close, with no framing line feeds, as `encoding.py` renders it and the
 model answers unconstrained. Reasoning ends only at the
 dedicated `</think>` token, in the grammar as in the output parser: text that spells `</think>`
-with ordinary tokens stays reasoning. By default, the dedicated `</think>` token ends parsed
-answer content like EOS only on parsed attempts opened in thinking mode. On parsed attempts opened
-with thinking disabled, including retries that reopen without reasoning, the sampler masks that token;
-native EOS and caller stops still apply. Raw Engine output is unaffected. An explicit Engine
-`StopPolicy.token_ids` entry for `128822` opts back into the guarded content terminator. HTTP stop
-strings match decoded text and cannot re-enable the masked token. The answer-phase terminator,
-when enabled, is eligible only after at least
+with ordinary tokens stays reasoning. In parsed answer content, including when thinking is
+disabled, the dedicated `</think>` token ends the turn like EOS. It is eligible only after at least
 one visible non-whitespace answer character and where the output grammar admits EOS: never inside
 an unfinished DSML block or before a response document is complete. A text completion reports
 `finish_reason: "stop"`; a completed DSML batch still reports `tool_calls` in Chat Completions.

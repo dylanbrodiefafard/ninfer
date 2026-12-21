@@ -734,7 +734,7 @@ enum class FinishReason : std::uint8_t {
 };
 
 // The origin of a StopToken finish; Other also covers caller-selected token IDs.
-enum class StopTokenKind : std::uint8_t { Other, Eos, ContentClose };
+enum class StopTokenKind : std::uint8_t { Other, Eos, ContentClose, ContentCloseRepeatBound };
 
 struct TokenAlternative {
     TokenId token = 0;
