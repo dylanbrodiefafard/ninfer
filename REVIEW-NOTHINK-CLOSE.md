@@ -395,3 +395,105 @@ clock-time schedule. Inspect the listed private SSE files in place for answer co
 post-answer rambling and whether a valid call satisfied the task; report those separately from
 stop cause, repeat-bound and cap hits. These selected prompts, matched keys and concurrent
 batches can expose gross regressions, not establish a leak rate or a release policy.
+
+## Independent three-arm review of `7d4b9d56d` against `9c3552e0a`
+
+**Code: NO-GO for exact production parity. Launcher: NO-GO for choosing a policy in
+one allotment; usable as an isolated exploratory screen.**
+
+### Code
+
+1. **Production parity breaks when an originally thinking-on turn reopens without
+   reasoning.** `src/targets/deepseek_v4_1_flash/impl/frontend/frontend.cpp:451–460,781–787,1205–1215`
+   assigns `Mask` to the original session for every selector, inherits it into a retry,
+   and then excludes the close because that attempt did not open in reasoning.
+   `src/runtime/engine/concurrent_executor.h:1591–1608,1641–1644` takes exactly this route
+   for a nonthinking recovery, including terminal tool escalation. With model stops
+   enabled and answer text already visible, production's unconditional default content
+   stop (`5bda55aba:src/targets/deepseek_v4_1_flash/impl/frontend/frontend.cpp:449–451`)
+   admits the close where EOS is legal. The arms agree with one another on this route but
+   not with production, including `stop` and with p-less disabled. Use the production
+   policy for originally thinking-on turns, including their reopened attempts.
+2. **The shared sampler still differs from inclusive production p-less at positive
+   ties.** `src/ops/kernel/speculative_round.cuh:112–150` inherits this change from the
+   review base; it is not a new selector discrepancy. At a one-hop threshold of
+   0.5 and a uniform of exactly 0.5, inclusive production licenses the draft and this
+   build does not. The uniform has a discrete lattice
+   (`src/ops/kernel/sampling_device.cuh:61–75`). That breaks the literal fixed-seed
+   guarantee for p-less callers. The pinned incident argv disables p-less, so this
+   does not distinguish the three launched arms.
+
+**Continue and repeat bound check out by inspection.** The first close is admitted at a
+parser boundary (and only at an EOS boundary under a grammar). Preview omits it from the
+matcher transaction, emits no delta or logprob for it, and commits the allowance only
+on settlement; terminal repetition uses EOS framing, not the marker, in the matcher
+(`frontend.cpp:511–546,598–620,708–731,821–862`, same frontend path as above).
+The second close in an attempt terminates whether adjacent or separated by visible text;
+caller stops and output/context exhaustion still end the attempt. Retries start a new
+bounded transaction without changing the request's selected policy; retry and output
+budgets bound the whole request. DeepSeek can park a prefill on its lane but does not
+live-suspend decode (`src/targets/deepseek_v4_1_flash/export/ninfer/targets/deepseek_v4_1_flash/package.h:231–265`;
+`src/runtime/engine/concurrent_executor.h:4882–4894`).
+
+The real ID is the next input after prefill or plain decode. A verified close in the
+middle or last draft position cuts the accepted prefix there; a close from correction
+or bonus already ends the licensed prefix. The verify commit advances the old anchor
+and only the input columns preceding the new anchor, then forwards the close itself
+as that anchor in the next round. The discarded suffix does not count against output
+or remain in sampling counts. The close costs one completion token even though its
+publication channel is absent (`src/targets/deepseek_v4_1_flash/impl/engine/engine_program.cpp:835–857,1643–1721`;
+`src/targets/deepseek_v4_1_flash/impl/runtime/program.cpp:1646–1698,1995–2033`;
+`src/runtime/engine/concurrent_executor.h:852–884,2332–2357,4993–5036,5071–5082`).
+This is source evidence, not a new real-GPU test of the bonus or boundary cases.
+
+**No stale exact match found.** Retention records the exact appended IDs, including a
+forwarded hidden marker. An unforwarded next input is not part of the retained KV
+state. VRAM planning and reuse recheck the actual prefix; RAM and SSD narrow the search
+by identity but also compare the stored IDs. When re-rendering omits the marker, any
+frontier that contains it fails equality; a matching earlier checkpoint can still be
+used (`engine_program.cpp:569–600,1187–1212,1346–1391`, same engine path as above;
+`src/runtime/kv_tiers/prefix_identity.cpp:66–72`, `kv_ram_cache.cpp:1111`,
+`kv_disk_cache.cpp:4502`, in the same tier directory).
+
+### Private launcher
+
+Line numbers refer to the private `nothink-close-ab/launch.py`.
+
+1. **The report cannot establish that successful-looking draws exercised the candidate.**
+   `launch.py:372–403,450–470,482–524` shows a repeat-bound exit, but not the first
+   committed hidden transition or where it fell relative to the visible answer. A
+   complete answer or valid call in `continue` without that event is not evidence for
+   continuing past a marker. The three spike seeds reuse one prompt from a different
+   pack and thinking mode (`launch.py:54–68,549–563`); none is guaranteed to reproduce
+   a post-answer close here. The separate, response-bound manual grades in the private
+   README are appropriate: a clean stop is not a complete answer, and a structurally
+   valid call can fail the task. But `launch.py:666–673,692–698` treats collection or
+   report refresh as successful without grades or proof of exposure. For a policy
+   decision, record payload-free counts and positions of committed hidden transitions,
+   require reviewed matched cases with observed early and post-answer markers, and
+   explicitly mark ungraded or unexercised comparisons inconclusive.
+2. **The 55-minute cutoff is real; a useful matched panel within it is not secured.**
+   `launch.py:43–68,324–337,640–665` spends on both waves of each preceding arm before
+   admitting the next, and requires another 12m45s of runway for even one wave of that
+   next arm. The 51-minute serving estimate budgets starts and draws, but leaves only
+   four minutes for everything else, including two intermediate teardowns and input
+   validation. A timed-out draw also ends that arm's visit, even with a later missing
+   wave. Resume preserves labels and pins but can change batch shape, which changes
+   DSpark width and helper rounding. Budget a primary matched panel in all three arms
+   before spending the allowance on the secondary panel, or leave the decision
+   inconclusive when it does not fit. Treat the private reading time as separate from
+   GPU time; the cutoff does not fund or enforce it.
+
+**Operational checks pass by inspection for the trusted host.** The same binary, argv,
+model inputs and wave seeds are used with only the policy selector changing inference
+configuration. Validation binds the incident, build receipt and requests, then BOOT
+hashes the read-only mounts under both GPU locks. The detached keeper and namespace
+watchdog retain custody if the client dies; the guard refuses live production, the
+serving cutoff is monotonic, and there is no scheduled start. Resume is manifest-gated,
+retains old private visits and reports missing/censored draws instead of labeling them
+successes. Loopback-only traffic, disabled Docker logging, a private directory and
+`077` umask keep payloads private (`launch.py:71–145,202–243,248–368,528–568,620–647,682–705`).
+
+Verification: source review, offline binary/receipt and request digest checks, and
+`git diff --check`. No build, GPU use, GPU lock acquisition, launcher execution or
+production request. Observed host `MemAvailable` stayed above 77 GiB.
