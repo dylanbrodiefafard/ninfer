@@ -16,6 +16,7 @@
 #include <iterator>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -591,6 +592,14 @@ using LabelList = std::initializer_list<std::pair<std::string_view, std::string_
     return out;
 }
 
+[[nodiscard]] double seconds_from_ns(std::uint64_t ns) noexcept {
+    return static_cast<double>(ns) / 1e9;
+}
+
+[[nodiscard]] std::uint64_t stall_count(const StallHistogramSnapshot& histogram) noexcept {
+    return std::accumulate(histogram.bins.begin(), histogram.bins.end(), std::uint64_t{0});
+}
+
 class TextWriter {
 public:
     TextWriter() { out_.reserve(std::size_t{96} * 1024); }
@@ -620,21 +629,20 @@ public:
         sample("", value);
     }
 
-    // Emits `le` first; every histogram label name sorts after it.
     template <const auto& Bounds>
     void histogram(std::string_view labels, const Histogram<Bounds>& histogram) {
-        std::uint64_t cumulative = 0;
-        for (std::size_t i = 0; i <= std::size(Bounds); ++i) {
-            cumulative += histogram.buckets[i];
-            out_.append(name_).append("_bucket{le=\"");
-            out_.append(i < std::size(Bounds) ? Bounds[i].text : "+Inf").push_back('"');
-            if (!labels.empty()) { out_.append(",").append(labels); }
-            out_.append("} ");
-            append_number(out_, cumulative);
-            out_.push_back('\n');
-        }
-        line("_sum", labels, histogram.sum);
-        line("_count", labels, histogram.count);
+        emit_histogram(labels, histogram.buckets, histogram.sum, histogram.count,
+                       [](std::string& out, std::size_t i) { out.append(Bounds[i].text); });
+    }
+
+    void stall_histogram(std::string_view name, std::string_view help,
+                         const StallHistogramSnapshot& histogram) {
+        family(name, help, "histogram");
+        emit_histogram("", histogram.bins, seconds_from_ns(histogram.sum_ns),
+                       stall_count(histogram), [](std::string& out, std::size_t i) {
+                           append_number(out,
+                                         seconds_from_ns(StallHistogramSnapshot::bounds_ns[i]));
+                       });
     }
 
     template <const auto& Bounds>
@@ -647,6 +655,28 @@ public:
     [[nodiscard]] std::string take() { return std::move(out_); }
 
 private:
+    // Emits `le` first; every histogram label name sorts after it.
+    void emit_histogram(std::string_view labels, std::span<const std::uint64_t> bins, double sum,
+                        std::uint64_t count, auto append_bound) {
+        std::uint64_t cumulative = 0;
+        for (std::size_t i = 0; i < bins.size(); ++i) {
+            cumulative += bins[i];
+            out_.append(name_).append("_bucket{le=\"");
+            if (i + 1 == bins.size()) {
+                out_.append("+Inf");
+            } else {
+                append_bound(out_, i);
+            }
+            out_.push_back('"');
+            if (!labels.empty()) { out_.append(",").append(labels); }
+            out_.append("} ");
+            append_number(out_, cumulative);
+            out_.push_back('\n');
+        }
+        line("_sum", labels, sum);
+        line("_count", labels, count);
+    }
+
     template <typename Value>
     void line(std::string_view suffix, std::string_view labels, Value value) {
         out_.append(name_).append(suffix);
@@ -995,6 +1025,29 @@ std::string render_text(const MetricsSnapshotData& data) {
     w.histogram("ninfer_recovery_attempts", "Recovery attempts on terminal requests.",
                 series.recovery_attempts);
 
+    if (stats.engram) {
+        const auto& engram = *stats.engram;
+        w.family("ninfer_engram_row_lookups_total", "Engram row lookups by outcome.", "counter");
+        w.sample("outcome=\"ram_hot\"", engram.resident_rows);
+        w.sample("outcome=\"row_cache\"", engram.cached_rows);
+        w.sample("outcome=\"disk_read\"", engram.disk_rows);
+        w.counter("ninfer_engram_disk_read_bytes_total", "Engram demand disk read bytes issued.",
+                  engram.disk_read_bytes);
+        w.stall_histogram("ninfer_engram_disk_read_batch_seconds",
+                          "Engram parallel disk read batch wall time.", engram.disk_read_batch);
+        w.stall_histogram("ninfer_engram_decode_gather_seconds",
+                          "Engram host gather service time summed per decode round.",
+                          engram.round_gather);
+        if (engram.round_helper_join) {
+            w.stall_histogram(
+                "ninfer_expert_helper_decode_host_join_phase_seconds",
+                "Host wall time from DeepSeek helper-set finish entry until the "
+                "last helper join check returns, excluding later mailbox finishes and "
+                "the final device bind. Observed for decode or verification after "
+                "helper-set finish succeeds.",
+                *engram.round_helper_join);
+        }
+    }
     w.gauge("ninfer_response_store_records", "Stored response records.",
             static_cast<std::uint64_t>(data.inputs.response_records));
     w.gauge("ninfer_response_store_bytes", "Stored response bytes.",
@@ -1104,7 +1157,7 @@ Json render_json(const MetricsSnapshotData& data) {
     Json phases = Json::object();
     for (std::size_t i = 0; i < kPhaseCount; ++i) { phases[kPhases[i]] = summary(series.phase[i]); }
 
-    return Json{
+    Json result{
         {"engine", std::move(engine)},
         {"build", std::move(build)},
         {"start_time_unix_s", startup.start_time_unix_s},
@@ -1213,6 +1266,25 @@ Json render_json(const MetricsSnapshotData& data) {
           {"max_records", startup.response_max_records},
           {"max_bytes", startup.response_max_bytes}}},
     };
+    if (stats.engram) {
+        const auto& engram       = *stats.engram;
+        const auto stall_summary = [](const StallHistogramSnapshot& sample) {
+            return Json{{"count", stall_count(sample)}, {"sum", seconds_from_ns(sample.sum_ns)}};
+        };
+        auto& engram_json = result["engram"];
+        engram_json       = {{"row_lookups",
+                              {{"ram_hot", engram.resident_rows},
+                               {"row_cache", engram.cached_rows},
+                               {"disk_read", engram.disk_rows}}},
+                             {"disk_read_bytes", engram.disk_read_bytes},
+                             {"disk_read_batch_seconds", stall_summary(engram.disk_read_batch)},
+                             {"decode_gather_seconds", stall_summary(engram.round_gather)}};
+        if (engram.round_helper_join) {
+            result["expert_helper_decode_host_join_phase_seconds"] =
+                stall_summary(*engram.round_helper_join);
+        }
+    }
+    return result;
 }
 
 } // namespace

@@ -19,6 +19,7 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <numeric>
 #include <random>
 #include <set>
 #include <span>
@@ -286,8 +287,9 @@ int check_resident_scan(const StoreFile& file) {
 
 int check_ranked(const StoreFile& file) {
     int failures = 0;
-    ninfer::PagedRowStore store(ninfer::PagedRowFile(file.path),
-                                {.layout = layout(), .cache_rows = 256, .io_threads = 4});
+    ninfer::PagedRowStore store(
+        ninfer::PagedRowFile(file.path),
+        {.layout = layout(), .cache_rows = 256, .io_threads = 4, .measure_disk_batches = true});
     const ninfer::RankedRows ranked{.offset_bytes        = file.ranked_offset,
                                     .entries             = kRankedEntries,
                                     .entries_per_page    = kRankedPerPage,
@@ -321,6 +323,19 @@ int check_ranked(const StoreFile& file) {
     const std::vector<std::int64_t> hot(file.ranked.begin(), file.ranked.begin() + 700);
     LruModel model(256, store);
     failures += gather_round(store, model, hot, ninfer::RowReplay::Immediate, "ranked hot rows");
+    const auto cold = file.ranked[static_cast<std::size_t>(kLoaded)];
+    const std::array repeated{cold, cold};
+    failures +=
+        gather_round(store, model, repeated, ninfer::RowReplay::Immediate, "duplicate disk rows");
+    failures +=
+        gather_round(store, model, repeated, ninfer::RowReplay::Immediate, "duplicate cache hits");
+    const auto disk = store.disk_read_batches();
+    if (store.resident_row_accesses() != hot.size() || store.cached_row_accesses() != 2 ||
+        store.disk_row_accesses() != 2 || store.pages_read() != 1 ||
+        std::accumulate(disk.bins.begin(), disk.bins.end(), std::uint64_t{0}) != 1) {
+        std::cerr << "lookup counters did not distinguish logical rows from coalesced disk I/O\n";
+        ++failures;
+    }
     failures += gather_round(store, model, random_rows(700, 77), ninfer::RowReplay::Deferred,
                              "ranked mixed rows");
     rejected = false;

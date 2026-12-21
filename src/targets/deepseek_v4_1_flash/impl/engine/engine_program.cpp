@@ -1919,6 +1919,8 @@ qwen3_6::detail::KvGpuSnapshot EngineProgram::kv_gpu_snapshot() const noexcept {
 
 void EngineProgram::synchronize_all() { impl_->device.synchronize_all(); }
 
+EngramStats EngineProgram::engram_stats() const noexcept { return impl_->program.engram_stats(); }
+
 SpeculativeStats EngineProgram::speculative_stats_lane(std::uint32_t lane) const noexcept {
     if (lane >= kMaxLanes) { return {}; }
     try {

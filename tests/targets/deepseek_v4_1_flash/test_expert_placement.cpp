@@ -227,8 +227,11 @@ void check_calibrated_pair(const Inventory& inventory) {
     require(unmatched.size() == kRecords &&
                 std::ranges::all_of(unmatched, [](auto count) { return count == 1; }),
             "unmatched 1214 packed order must use uniform counts");
-    const auto counts = ds::expert_route_prior(ds::Checkpoint::V1214, keep, "code");
-    require(std::ranges::equal(counts, ds::kExpertRouteCounts1214),
+    require(std::ranges::equal(ds::expert_route_prior(ds::Checkpoint::V1214, keep, "code"),
+                               ds::kExpertRouteCounts1214),
+            "matched code keep must retain its teacher-forced prior");
+    const auto counts = ds::expert_route_prior(ds::Checkpoint::V1214, keep, "cal1");
+    require(std::ranges::equal(counts, ds::kIncumbentRouteCounts1214),
             "matched 1214 keep order must use the assistant-generated prior");
     constexpr std::uint64_t kGeneratedPositions = 185'418;
     constexpr auto kLayerLookups                = 6 * kGeneratedPositions;

@@ -15,8 +15,10 @@
 #include "core/paged_row_store.h"
 #include "core/tensor.h"
 #include "ninfer/ops/engram.h"
+#include "ninfer/types.h"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -83,6 +85,12 @@ public:
     void check_failure() const;
     void drain(cudaStream_t compute) noexcept;
 
+    // After a successful decode/verification gather has joined, record its host service time.
+    void record_decode_gather() noexcept { decode_gathers_.observe(gather_elapsed_); }
+
+    // Read from any thread without joining the feeder or reading its working state.
+    [[nodiscard]] EngramStats metrics() const noexcept;
+
     // Rows the resident tier holds (0 without one).
     [[nodiscard]] std::int64_t resident_rows() const noexcept { return resident_rows_; }
 
@@ -114,6 +122,9 @@ private:
     // Fixed payload addresses for graph replay; one per enqueued column count.
     std::vector<Gather> gathers_;
     std::exception_ptr failure_;
+    // Written by the serial host callbacks and read by the owner after the existing compute join.
+    std::chrono::nanoseconds gather_elapsed_{};
+    StallHistogram decode_gathers_;
     CudaEvent forked_{cudaEventDisableTiming};
     std::array<CudaEvent, kEngramLayerIds.size()> ready_{CudaEvent(cudaEventDisableTiming),
                                                          CudaEvent(cudaEventDisableTiming)};
