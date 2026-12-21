@@ -1406,24 +1406,23 @@ void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& toke
                                    rt::GenerationRecoveryNotice::ToolLoopNudge, 1,
                                    std::span(&repeated, 1));
             ScriptProgram unrelated_failure;
-            const Tokens single_word_loop(256, sentence.front());
-            unrelated_failure.attempts = {
-                candidate, concat({Tokens{fi::kThinkCloseToken}, single_word_loop,
-                                   tokenizer.encode_trusted("\n\n<｜DSML｜ calls>\n"),
-                                   Tokens{fi::kEosToken}})};
+            unrelated_failure.attempts = {candidate, concat({Tokens{fi::kThinkCloseToken}, prose})};
             const auto failed =
                 run(frontend, unrelated_failure, poll, rt::ReasoningLimitAction::Close);
             const auto& stats = failed.result.recovery;
-            check(failed.error_kind == ninfer::RequestErrorKind::RecoveryExhausted &&
-                      stats.forced_tool_call &&
+            check(failed.error.find("persistent repeated answer text") != std::string::npos &&
                       stats.outcome == ninfer::RecoveryOutcome::Exhausted &&
                       stats.cause == "repeated_content" && stats.period == 0 && stats.count == 0 &&
                       stats.attempts == 1 && trigger_count(failed, "tool_loop_nudge") == 1,
                   "an unrelated exhaustion must clear the earlier nudge's proof: " + failed.error);
-            check(std::ranges::count(failed.events, ninfer::RecoveryEventKind::Exhausted,
-                                     &ninfer::RecoveryEvent::kind) == 1 &&
-                      std::ranges::find(failed.events, ninfer::RecoveryEventKind::Finished,
-                                        &ninfer::RecoveryEvent::kind) == failed.events.end(),
+            check(std::ranges::count_if(failed.events,
+                                        [](const auto& event) {
+                                            return event.kind ==
+                                                       ninfer::RecoveryEventKind::Finished ||
+                                                   event.kind ==
+                                                       ninfer::RecoveryEventKind::Exhausted;
+                                        }) == 1 &&
+                      failed.events.back().kind == ninfer::RecoveryEventKind::Exhausted,
                   "explicit exhaustion must emit exactly one terminal recovery event");
 
             ScriptProgram capped_nudge;
@@ -2033,22 +2032,14 @@ void forced_content_tool_call(const ds::Frontend& frontend, const fi::Tokenizer&
             std::string(action) + "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>");
     };
 
-    struct Case {
-        bool thinking;
-        bool valid;
-    };
-
-    for (const auto [thinking, valid] : {Case{false, true}, Case{false, false}, Case{true, true}}) {
-        auto chat                    = input;
-        chat.options.enable_thinking = thinking;
-        const auto before_opener = thinking ? concat({Tokens{fi::kThinkCloseToken}, prose}) : prose;
+    for (const bool valid : {true, false}) {
         ScriptProgram program;
         program.scored       = true;
-        program.verification = std::pair<std::size_t, std::size_t>{0, before_opener.size()};
+        program.verification = std::pair<std::size_t, std::size_t>{0, prose.size()};
         program.attempts     = {
-            concat({before_opener, opener, call(valid ? "ready" : "wait"), Tokens{fi::kEosToken}})};
+            concat({prose, opener, call(valid ? "ready" : "wait"), Tokens{fi::kEosToken}})};
         const auto outcome =
-            run(frontend, program, chat, rt::ReasoningLimitAction::Close, {}, nullptr, {}, 1000,
+            run(frontend, program, input, rt::ReasoningLimitAction::Close, {}, nullptr, {}, 1000,
                 CancelRetry::No, ninfer::OutputDelivery::Streaming);
         const auto& result = outcome.result;
         const auto forced =
@@ -2058,7 +2049,7 @@ void forced_content_tool_call(const ds::Frontend& frontend, const fi::Tokenizer&
         Tokens scored;
         for (const auto& delta : outcome.deltas) {
             check(delta.channel == ninfer::OutputChannel::Content && !delta.text.empty(),
-                  "empty reasoning and forced framing must not emit any deltas");
+                  "forced framing must not emit any deltas");
             published += delta.text;
             for (const auto& score : delta.logprobs) { scored.push_back(score.token); }
         }
@@ -2067,9 +2058,9 @@ void forced_content_tool_call(const ds::Frontend& frontend, const fi::Tokenizer&
         std::string expected;
         for (const auto token : prose) { expected += tokenizer.token_bytes(token); }
         check(forced != outcome.events.end() && forced->cause == "repeated_content" &&
-                  forced->generated_tokens == before_opener.size() &&
-                  result.recovery.forced_tool_call && result.recovery.attempts == 0 &&
-                  program.prefilled.size() == 1 && published == expected,
+                  forced->generated_tokens == prose.size() && result.recovery.forced_tool_call &&
+                  result.recovery.attempts == 0 && program.prefilled.size() == 1 &&
+                  published == expected,
               "force once at the settled content frontier without replaying or retracting prose: " +
                   outcome.error);
         if (valid) {
@@ -2126,6 +2117,36 @@ void forced_content_tool_call(const ds::Frontend& frontend, const fi::Tokenizer&
               relapse.prefill_output_tokens.size() == 2 &&
               relapse.prefill_output_tokens.front() == relapse.prefill_output_tokens.back(),
           "the nudge after a forced duplicate call refunds the whole unpublished attempt");
+
+    // A thinking request keeps its whole answer, however repetitive, even in a replacement that
+    // opens without reasoning. Findings reports repeat short field lines around new descriptions,
+    // which the early detector mistakes for a loop.
+    const auto report = tokenizer.encode_trusted(deepseek_tests::findings_report());
+    rt::RepeatedAnswerSpan detector;
+    check(detector.observe(report, [&](TokenId token) { return tokenizer.token_bytes(token); }),
+          "the findings report must exercise the known early false positive");
+    auto thinking                    = input;
+    thinking.options.enable_thinking = true;
+    const auto thought               = tokenizer.encode_trusted("Collect the findings.");
+    const auto budget                = static_cast<std::uint32_t>(thought.size());
+    const auto answer                = concat({report, Tokens{fi::kEosToken}});
+    for (const bool replaced : {false, true}) {
+        ScriptProgram program;
+        if (replaced) {
+            program.attempts = {thought, answer};
+        } else {
+            program.attempts = {concat({thought, Tokens{fi::kThinkCloseToken}, answer})};
+        }
+        const auto outcome = run(frontend, program, thinking, rt::ReasoningLimitAction::Retry,
+                                 replaced ? budget : budget + 1);
+        check(outcome.error.empty() && !outcome.result.recovery.forced_tool_call &&
+                  outcome.result.recovery.attempts == (replaced ? 1U : 0U) &&
+                  outcome.result.finish_reason == ninfer::FinishReason::StopToken &&
+                  outcome.result.tool_calls.empty() &&
+                  outcome.result.content == deepseek_tests::findings_report(),
+              "a thinking request must publish its repetitive final report unchanged: " +
+                  outcome.error);
+    }
 
     input.options.tool_jsons.clear();
     ScriptProgram no_tools;

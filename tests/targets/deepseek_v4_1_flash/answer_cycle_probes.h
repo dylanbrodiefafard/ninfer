@@ -71,4 +71,22 @@ inline constexpr std::size_t kEarlyAnswerCycleDeadline = 1500;
     return probes;
 }
 
+// A legitimate final answer: every finding is new, but its short field lines recur.
+[[nodiscard]] inline std::string findings_report() {
+    constexpr std::array subjects{"parser",   "scheduler", "row cache", "log writer",
+                                  "importer", "exporter",  "installer", "monitor"};
+    constexpr std::array defects{
+        "drops the last record of a short batch", "keeps a stale handle after a restart",
+        "rounds the reported duration down", "accepts an empty name without a warning"};
+    std::string text = "{\n  \"findings\": [\n";
+    for (std::size_t i = 0; i < 16; ++i) {
+        text += std::string("    {\n      \"severity\": \"medium\",\n") +
+                "      \"confidence\": \"high\",\n      \"status\": \"open\",\n" +
+                "      \"description\": \"The " + subjects.at(i % subjects.size()) + " " +
+                defects.at(i / 4) + ".\",\n      \"blocking\": false\n    }" +
+                (i == 15 ? "\n" : ",\n");
+    }
+    return text + "  ]\n}";
+}
+
 } // namespace deepseek_tests

@@ -158,7 +158,8 @@ public:
     [[nodiscard]] bool has_answer_content() const noexcept;
     // During a preview: the round ended in free content text (not reasoning, not a DSML block).
     [[nodiscard]] bool preview_free_text_content() const noexcept;
-    // During a preview: a tool grammar is active and no call has been produced, even in this round.
+    // During a preview: the request opened without reasoning, a tool grammar is active and no call
+    // has been produced, even in this round. A replacement attempt keeps the request's mode.
     [[nodiscard]] bool preview_content_loop_tools_enabled() const noexcept;
     [[nodiscard]] bool model_stop_tokens_allowed() const noexcept;
     [[nodiscard]] std::optional<TokenId> suppressed_reasoning_end_token() const noexcept;

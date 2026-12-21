@@ -820,11 +820,12 @@ or a stop token. DeepSeek has no reasoning replay, so framing repair never trigg
 Explicit caller string/token stops and cancellation terminate without a recovery retry.
 A natural model end-of-turn can still expose a confirmed duplicate call and trigger recovery.
 
-DeepSeek applies early answer-loop detection only to free answer text on requests with an
-active tool grammar and before the first tool call. It applies with thinking on or off. The
-heuristic looks for recurring lines or passages; repeated boilerplate can still trigger it,
-for example in a checklist with advancing lettered batches. Tool arguments and structured
-response bodies are not evidence. Requests without enabled tools (including
+DeepSeek applies early answer-loop detection only to requests that open with thinking off, in
+free answer text, with an active tool grammar and before the first tool call. Replacement attempts
+keep the request's original mode. The heuristic looks for recurring lines or passages; repeated
+boilerplate can still trigger it, for example in a checklist with advancing lettered batches. Tool
+arguments and structured response bodies are not evidence. Thinking requests, whose final reports
+can legitimately repeat short field lines, and requests without enabled tools (including
 `tool_choice: "none"`) retain only the pre-existing exact long-span detector and its recovery
 behavior.
 

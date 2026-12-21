@@ -481,6 +481,8 @@ public:
     std::shared_ptr<const runtime::GenerationRecoveryContext> recovery;
     runtime::ReasoningLimitAction limit_action = runtime::ReasoningLimitAction::Close;
     std::vector<TokenId> forced_opener;
+    // The original prompt of the request opened in reasoning; its replacements inherit this.
+    bool thinking_request = false;
 };
 
 OutputSession::OutputSession() noexcept                           = default;
@@ -790,7 +792,8 @@ bool OutputSession::preview_free_text_content() const noexcept {
 }
 
 bool OutputSession::preview_content_loop_tools_enabled() const noexcept {
-    return impl_ != nullptr && impl_->preview_ready && !impl_->raw && impl_->grammar_state &&
+    return impl_ != nullptr && impl_->preview_ready && !impl_->raw && !impl_->thinking_request &&
+           impl_->grammar_state &&
            impl_->grammar->mask->kind == runtime::grammar::TokenGrammarKind::Tools &&
            impl_->preview_state.calls.empty();
 }
@@ -1207,9 +1210,11 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         initial.limit                            = source.limit;
         runtime::replace_reasoning_attempt(initial.limit, source.limit_retry_pending);
     }
-    return OutputSession(std::make_unique<OutputSession::Impl>(
-        tokenizer_, std::move(policy), output.raw, std::move(initial), data.grammar, data.recovery,
-        action));
+    auto impl = std::make_unique<OutputSession::Impl>(tokenizer_, std::move(policy), output.raw,
+                                                      std::move(initial), data.grammar,
+                                                      data.recovery, action);
+    impl->thinking_request = continued ? recovery_source->impl_->thinking_request : reasoning;
+    return OutputSession(std::move(impl));
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return default_stop_; }
