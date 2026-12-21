@@ -1,6 +1,9 @@
 """Byte-level tests of mixed decomp assembly from legacy compacted planes."""
 
 import hashlib
+import json
+from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -240,3 +243,111 @@ def test_mixed_pack_projects_independently_and_preserves_compacted_source_bytes(
     _write_w0(hybrid, core, orphan=True)
     with pytest.raises(ValueError, match="unknown decomp profile object"):
         pack(hybrid, rejected, {})
+
+
+def test_encoder_bundle_supplies_exact_splice_inputs(tmp_path, monkeypatch):
+    pytest.importorskip("conversion")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "out/tmp-vw"))
+    import mixcodec_encode as encoder
+    from mixcodec_pack import ApprovedPlanes
+
+    monkeypatch.setattr(p, "HIDDEN", 256)
+    monkeypatch.setattr(p, "INTERMEDIATE", 256)
+    core = list(range(192))
+    monkeypatch.setattr(p, "core_keep", lambda _: [core] * 2)
+    monkeypatch.setattr(p, "CODE_WIDTHS", (193, 193))
+    code_keep = np.asarray([[*core, 383]] * 2, dtype="<i4")
+    monkeypatch.setattr(p, "CODE_KEEP", hashlib.sha256(code_keep.tobytes()).hexdigest())
+    w0 = tmp_path / "w0.ninfer"
+    _write_w0(w0, core)
+    gate, down = p.default_pair(0)
+    new_down = next(codec for codec in p.IQ_SLUGS if codec != down)
+    audited = {"w0_sha256": "fixture", "w0_collection": {"imatrix_sha256": "fixture"}}
+    monkeypatch.setattr(
+        encoder, "binding", lambda _: (w0, set(), {"durable_bytes": 2**30}, audited)
+    )
+    monkeypatch.setattr(
+        encoder,
+        "collection_inputs",
+        lambda *_, **_kwargs: (
+            {"source": "/fixture", "kept_experts": [[7, 193], []], "imatrix_sha256": "fixture"},
+            None,
+            None,
+        ),
+    )
+    monkeypatch.setattr(encoder, "stamp", lambda _: None)
+    monkeypatch.setattr(encoder, "Source", lambda directory: SimpleNamespace(directory=directory))
+    monkeypatch.setattr(encoder, "require_cal1_quantizer", lambda _: None)
+    monkeypatch.setattr(encoder.torch, "set_num_threads", lambda _: None)
+    calls = []
+
+    def encode_iq(_args, _source, _reader, layer, keep, batch, part, codec, *_):
+        assert keep == [7, 193]
+        for expert in batch:
+            calls.append((expert, part, codec))
+            yield _payload(layer, expert, part, codec)
+
+    monkeypatch.setattr(encoder, "encode_iq_planes", encode_iq)
+    monkeypatch.setattr(
+        encoder,
+        "native_plane",
+        lambda _, layer, expert, part: _payload(layer, expert, part, "mxfp4"),
+    )
+    monkeypatch.setattr(
+        encoder,
+        "router_payload",
+        lambda _, layer, ids, part, _stride: np.frombuffer(_router(layer, ids[0], part), np.uint8),
+    )
+    pairs = tmp_path / "selection.json"
+    pairs.write_text(
+        json.dumps(
+            {
+                "0:7": {"gate_up": gate, "down": new_down},  # One exact cal1 slice, one re-encode.
+                "0:193": {"gate_up": gate, "down": new_down},  # W0 gate is not supplied.
+                "0:194": "native",  # New source: both planes and both router rows.
+                "1:192": "dropped",
+            }
+        )
+    )
+    output = tmp_path / "bundle"
+    encoder.encode(
+        SimpleNamespace(
+            out=output,
+            pair_map=pairs,
+            w0=w0,
+            collection=tmp_path,
+            threads=1,
+            quantizer=None,
+        )
+    )
+    assert calls == [(7, "down", new_down), (193, "down", new_down)]
+    approval = output / "approval.json"
+    draft = json.loads(approval.read_bytes())
+    for (expert, part, codec), kind in {
+        (7, "gate_up", gate): "inherited-cal1",
+        (7, "down", new_down): "cal1-cpu-quantizer",
+        (193, "down", new_down): "cal1-cpu-quantizer",
+        (194, "gate_up", "mxfp4"): "source-mxfp4",
+        (194, "down", "mxfp4"): "source-mxfp4",
+    }.items():
+        entry = draft["planes"][f"0:{expert}:{part}:{codec}"]
+        assert entry["donor"]["kind"] == kind
+        assert (output / entry["path"]).read_bytes() == _payload(0, expert, part, codec)
+    assert set(draft["router_rows"]) == {"0:194:gate", "0:194:bias"}
+    for key in ("checkpoint_audit", "collection_audit", "encoder_audit", "selection_review"):
+        assert draft[key] is None
+        draft[key] = draft["pair_map"]  # This synthetic receipt stands in for owner approval.
+    approval.write_text(json.dumps(draft))
+    supplied = ApprovedPlanes(approval, audited)
+    with Artifact.open(w0) as artifact:
+        mix.assemble_mixed_decomp(
+            artifact,
+            tmp_path / "mixed.ninfer",
+            supplied.changes,
+            protected=set(),
+            ceiling_bytes=2**30,
+            restore_router=supplied.router,
+            supply_plane=supplied.plane,
+            audited_inputs=audited,
+        )
+    supplied.complete()

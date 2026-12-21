@@ -472,6 +472,60 @@ def test_extras_importance_uses_candidate_order_and_support():
     )
 
 
+@pytest.mark.parametrize("part", ["gate_up", "down"])
+def test_mixed_plane_imatrix_has_exact_pooled_pseudocounts(tmp_path, monkeypatch, part):
+    pytest.importorskip("conversion")
+    import gguf
+
+    from tools.convert.deepseek_v4_1_flash import pack_1214_delta as delta
+
+    # Counts sum to 12 (two tokens at top-6); the zero-count row is present but unrouted.
+    keep = [24, 4, 17, 2]
+    selected = [2, 4, 11]
+    counts = [2, 0, 7, 3]
+    sums = [[9.5, 0.25], [0, 0], [19, 3.75], [0.75, 7.5]]
+    fields = {"imatrix.chunk_size": SimpleNamespace(contents=lambda: 2)}
+    names = [f"blk.0.ffn_{projection}_exps.weight" for projection in ("gate", "up", "down")]
+    tensors = []
+    for i, name in enumerate(names, start=1):
+        for suffix, values in ((".in_sum2", np.array(sums) * i), (".counts", counts)):
+            tensors.append(
+                SimpleNamespace(
+                    name=name + suffix,
+                    data=np.asarray(values, dtype=np.float32),
+                    tensor_type=delta.Q.F32,
+                )
+            )
+    monkeypatch.setattr(delta, "layer_spec", lambda *_: dict.fromkeys(names, (None, (2,))))
+    collected = SimpleNamespace(fields=fields, tensors=tensors)
+    path = tmp_path / "importance.gguf"
+    projections = delta.PLANE_PROJECTIONS[part]
+    delta.select_imatrix(
+        collected,
+        0,
+        keep,
+        selected,
+        path,
+        delta.MAX_RECIPE,
+        unobserved=True,
+        projections=projections,
+    )
+    result = {t.name: t.data for t in gguf.GGUFReader(path).tensors}
+    # Independent scalar recipe: 128 * (29.25, 11.5) / 12 gives (312, 368/3).
+    # The last two rows have no observations: one has a slot, and one is absent.
+    factor = {"gate": 1, "up": 2, "down": 3}
+    expected_names = set()
+    for projection in {"gate", "up"} if part == "gate_up" else {"down"}:
+        name = f"blk.0.ffn_{projection}_exps.weight"
+        expected_names.update((name + ".in_sum2", name + ".counts"))
+        want = np.asarray([[312.75, 368 / 3 + 7.5], [312, 368 / 3], [312, 368 / 3]], np.float64)
+        np.testing.assert_array_equal(
+            result[name + ".in_sum2"], (want * factor[projection]).astype(np.float32)
+        )
+        np.testing.assert_array_equal(result[name + ".counts"], [131, 128, 128])
+    assert result.keys() == expected_names
+
+
 def test_adopted_importance_reads_collected_order_and_priors_only_unobserved_controls():
     pytest.importorskip("conversion")
     from tools.convert.deepseek_v4_1_flash.pack_1214_delta import Q, routed_importance

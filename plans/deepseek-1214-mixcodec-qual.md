@@ -81,6 +81,56 @@ cells. Do not convert replay-scoped completion into full qualification.
   identities offline. Prepare the ROCprofiler-SDK timeline capture and ticket correlation for D
   before booking. Missing fixture/plumbing is pending, not permission to omit its observation.
 
+### Candidate 4 plane intake
+
+From the mixed-codec worktree, with the selected sparse `PAIR_MAP` and an approved I/O window:
+
+```bash
+ROOT=/ssdpool2nvme/local_llm/ninfer-dylan
+LLAMA=$ROOT/out/tmp-1214/llama.cpp
+PACKS=$ROOT/models/deepseek-1214-packs
+CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= TMPDIR=/dev/shm \
+  PYTHONPATH="$PWD:$LLAMA:$LLAMA/gguf-py" chrt --idle 0 \
+  "$ROOT/out/tmp-1214/pipeline/.venv/bin/python3.11" out/tmp-vw/mixcodec_encode.py \
+  --w0 "$PACKS/max-1214-protected-03n" \
+  --collection "$HOME/ai/deepseek-1214-calib/private/max-profile-max-1214-protected-02" \
+  --pair-map "$PAIR_MAP" --out "$PACKS/mixcodec-c4-20261221/approved"
+```
+
+The bundle contains only the packer's W0-relative inputs: changed IQ planes, any required
+exact cal1 planes not currently selected by W0, losslessly retiled source MXFP4 planes and
+restored router rows. The packer reads unchanged planes and fully inherited rows from W0.
+The CPU encoder uses the pinned cal1 quantizer and W0's ordered imatrix. It pools each projection's
+squared activation sums over the layer and adds 128 pseudo-observations per encoded source ID;
+records with zero observations get the pooled mean alone. A codec recipe identity binds these
+frozen inputs; each plane's donor field distinguishes inherited cal1 bytes, source MXFP4 and
+fresh IQ. `approval.json` leaves the four owner audit/review entries `null`; the owner must fill
+and seal them, including approval of any prior-only IQ rows, before qualification. The encoder
+does not assemble a model or approve a selection.
+
+CPU sizing (Ryzen 9 7950X3D, 8 threads at `chrt --idle 0`, pinned cal1 build, tmpfs staging):
+one source record (`0:0`, gate/up each 2304 × 5120, down 5120 × 2304) per codec. Each IQ result
+includes projected GGUF staging, quantization, checks and lane tiling; final bundle writes and
+one-time collection verification are excluded. The first IQ sample includes metadata setup.
+
+| Codec | Gate/up | Down |
+|---|---:|---:|
+| IQ1_M | 12.21 s | 8.26 s |
+| IQ2_XXS | 7.74 s | 7.80 s |
+| IQ2_XS | 7.77 s | 7.56 s |
+| Source MXFP4 (no quantization) | 0.086 s | 0.044 s |
+
+Single-record extrapolation in minutes, **without donor hits or the benefit of batching**:
+
+| Raised records | Gate/up only | Down only | Both IQ planes |
+|---|---:|---:|---:|
+| 100 | 13–20 | 13–14 | 26–34 |
+| 300 | 39–61 | 38–41 | 77–102 |
+| 1,000 | 129–203 | 126–138 | 255–341 |
+
+Price the actual map by its missing planes per codec. The tool batches up to eight IDs per
+layer/plane/codec to amortize setup; the single-record figures are not a batched throughput claim.
+
 ## A. Backend correctness
 
 Run `ninfer_iq_clamped_experts_test --mixed` on CUDA and `ninfer_iq_clamped_experts_helper_test
