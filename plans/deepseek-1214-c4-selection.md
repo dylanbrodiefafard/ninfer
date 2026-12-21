@@ -73,6 +73,28 @@ maps violate it; they need a separately authorized ceiling and real three-card a
 same KV capacity, with actual graph/workspace reserves, mirrors and codec launch classes priced.
 Even the margin map has not passed that admission.
 
+## PM6 disposition
+
+Keep the expanded map as the starting point, not as a qualified loop fix. In paired cold
+replay, the expanded arms tracked the source better than cal1 at the loop windows, but no
+expanded arm won across contexts. Very low full-vocabulary KL at saturated windows did not
+imply accurate think-close or EOS scores. The four raises and the subsequent seven drops were
+joint, conditional contrasts; neither cleared the historical ATTR decision-score floor. PM6
+had no matched repeat of its own and no calibrated KL floor. It was teacher-forced, not a
+serving or loop-rate measurement.
+
+Keep the ATTR calibration evidence separate from PM6. Test the two cheap IQ substitutes
+against their native controls first. Test admitting `18:307` and then `19:237` individually;
+these are route-exposure nominations, not measured gains. An isolated native add-back tests
+admission plus source precision, not admission alone. Do not assign native capacity until an
+admission-only control with supported packed weights is available and the gain is confirmed.
+Keep `15:77`, `14:98` and `12:132` at their current precision and off the funding list; use
+individual removals to test the cost of losing their slots. Keep other repeatably exposed
+records out of donor selection, and revisit the funding drop with observed loop exposure before
+approval. Unobserved window exposure does not make any other drop safe: prefix and indirect
+route effects remain possible. Do not infer a broad layer promotion from late amplification.
+The priced maps above remain unchanged; record-level evidence stays in the private PM6 readout.
+
 ## Evidence and column provenance
 
 `private/c4sel/records.csv` has all 40 × 384 source IDs, including absent records. `id` is
@@ -102,7 +124,7 @@ between runs. B has 408,512 failures out of 13,470,523 massive observations, con
 L27–39. W0's file was not yet published at the initial join; `ledger.json:precision` is the
 status authority. A precision-only refresh adds W0 when available; it does not alter the maps.
 
-## Evidence gaps and measurements (05:15 if booked, otherwise later)
+## Evidence gaps and measurements
 
 1. **PM11 and IQ substitution.** Start with the two source-proven kept records and a compact
    panel of high-margin IQ nominations (L10–19 calibration, L20–29 incident, late direct
@@ -136,8 +158,9 @@ status authority. A precision-only refresh adds W0 when available; it does not a
    reason to change a codec. Admit any owner-selected map with the replay-scoped mixed-format
    and equal-content controls; then step 3, paired 4a KL, 4b judged leaks/tool calls/answer
    completeness, and matched multi-context visible loops and server retries vs B/cal1. The
-   current 05:15 queue prefers PM6 loop localization; record its held-out loop-leading probes for
-   this panel. Do not replace that run, start packing, or claim qualification from this draft.
+   PM6 loop-leading probes nominate records for a separate, matched loop replay; the held-out
+   ATTR decision rows alone cannot qualify a loop fix. Do not start packing or claim
+   qualification from this draft.
 
 ## Reproduce on CPU
 
