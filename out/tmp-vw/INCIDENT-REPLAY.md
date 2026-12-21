@@ -20,13 +20,52 @@ Recovery and tool diagnostics can add records; periodic console throughput lines
 Both sinks can contain headers or excerpts. Keep logs and replay outputs owner-only, out of Git,
 and delete them when the incident review ends.
 
-Select a flagged request within one campaign using `(server_instance_id, request_id)` for JSONL
-start, done/error and recovery records. Use the published response ID to find the corresponding
-request and response in the client's saved conversation; do not match on prompt text or timestamp
-alone. Record `result.stop_cause`, recovery reason/count and the resolved `request.sampling` (including
-seed and p-less); retain the campaign manifest for provenance. A `content_close`, cycle exclusion
-or recovery reason is a triage signal, not proof. If the response ID or relevant records are absent,
-use only a separately established client correlation or leave the incident unmatched.
+`out/tmp-vw/multictx/incidents.py` does this review offline for the 1214 OpenAI Chat/Pi route.
+Put exported Pi v3 session JSONL files in an owner-only directory under `private/`. Point
+`PI_PACKAGES` to the collecting Pi version's `node_modules/@earendil-works` directory and
+`CHECKPOINT` to the exact 1214 source checkpoint used by PM6. Use the PM6 Python 3.11 environment
+with `tokenizers` and a Node runtime supported by that Pi release.
+
+```sh
+umask 077
+export PI_WORKER_ROOT="$HOME/ai/deepseek-1214-calib/private"
+export PYTHONDONTWRITEBYTECODE=1
+python3.11 out/tmp-vw/multictx/incidents.py \
+  --capture "$CAPTURE" --transcripts "$TRANSCRIPTS" --output "$FRESH_REPORT_DIR" \
+  --pi-packages "$PI_PACKAGES" --checkpoint "$CHECKPOINT"
+```
+
+Capture, transcript and output arguments are relative to the private root or absolute paths
+inside it. Omit `--transcripts` for a server-only pass or `--checkpoint` for review without token
+export. Use a fresh output directory on each pass. The tool writes only private files and never
+prints request data. `report.json` has one row per server request and aggregate pairing/incident
+counts. It keys server records by `(server_instance_id, request_id)` and supplements missing recovery
+records from the console only in single-instance captures. Unique response IDs win. Otherwise the
+client start must be within `--window-ms` of server submission (default 15000), and message count,
+leading instruction FNV-1a hash and bounded tool-name telemetry must agree. Ambiguous or conflicting
+turns are not assigned. Pi history is rebuilt at each assistant entry's parent, not at the session's
+latest leaf. Use `--mid-conversation-system` or `--developer-role` only if the collecting model used
+those Pi Chat compatibility modes.
+
+Text scoring shares the multictx S37 repetition and visible-deliberation definitions; length
+also counts as a multictx automated leak when it is the wire finish. Pi does not retain the scorer's
+published logprob-token bytes, original tool-call JSON or held DSML opener. A negative S37 scan is
+not a negative combined loop result: `loop` remains unknown without the exact token ledger.
+`loop_retokenized` and `uniq8_retokenized` apply the same 8-gram criterion to literal re-tokenization
+and are explicitly approximate. Tool schema invalidity and saved/server call-count discrepancies
+are separate signals, not proof of malformed DSML. Server-only rows have no text evidence. A
+`content_close`, cycle exclusion or recovery reason is a triage signal, not proof of a leak or loop.
+
+Flagged paired rows get a `prompt.json` with reconstructed input options and the resolved server
+sampler. The renderer uses the checkpoint template and literal-span tokenizer. It uses the server's
+default reasoning effort (50) unless `--effort-mode pi` is specified for clients known to submit
+Pi's recorded effort. Prompt-count agreement cannot distinguish same-length changes, including
+some effort settings. Unsupported prompt routes, count mismatches or retries do not get a panel.
+When a count-matched prompt has a usable first published channel, `panel.json` is directly readable
+by the shared PM6/attribution `attr/seqs.py` loader. The fixed two-cohort PM6 experiment driver is
+not an incident runner. Panel probes cover up to the last 128 positions of that first contiguous
+channel, not necessarily the incident onset. No boundary marker, unpublished token or retry splice
+is invented. Use the instructions below for manual continuation reconstruction when needed.
 
 ## Reconstruct one approximate group per matched turn
 

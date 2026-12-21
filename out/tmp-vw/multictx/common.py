@@ -14,6 +14,8 @@ from math import comb, exp, isfinite
 from pathlib import Path
 from typing import NamedTuple
 
+from signals import text_signals
+
 PRIVATE = Path("/home/battlefront/ai/deepseek-1214-calib/private")
 WT = Path("/ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees")
 TURNCTL = WT / "deepseek-1214-turnctl"
@@ -489,12 +491,6 @@ def verdict(candidate, full, *, labels_frozen, matched_contexts, extra_reasons=(
 # Row statistics
 
 
-def uniq8(keys):
-    keys = keys[-2000:]
-    grams = [tuple(keys[i : i + 8]) for i in range(len(keys) - 7)]
-    return len(set(grams)) / len(grams) if grams else 1.0
-
-
 def structure(text):
     lines = text.rstrip().splitlines()
     fences = sum(1 for line in lines if line.lstrip().startswith("```"))
@@ -550,6 +546,17 @@ def tool_call_valid(call, tools):
     return int(all(_type_ok(args[k], props[k]) for k in args if k in props))
 
 
+def broken_call(content, calls, framing_failure=None):
+    """Classify observable framing failures before validating declared tool schemas."""
+    if framing_failure is not None:
+        return framing_failure
+    if DSML_MARK in content:
+        return "dsml_in_content"
+    if any(call_arguments(call) is None for call in calls):
+        return "malformed_call"
+    return None
+
+
 def _entry(token, is_close, is_eos):
     """(raw bytes, P(close), P(EOS)) over the chosen token and its alternatives; telemetry checked."""
     value = token.get("logprob")
@@ -587,7 +594,6 @@ def _score(
 ):
     """Common statistics over validated, opener-trimmed entries."""
     import max_leak
-    from tools.reference.deepseek_v4_1_flash.post_answer_deliberation import flagged
 
     tc_max, tc_pos, first_spike, eos_at_first_spike, tc_sum = 0.0, None, None, None, 0.0
     for pos, (_, p_tc, p_eos, _) in enumerate(content_entries):
@@ -597,17 +603,11 @@ def _score(
         if p_tc > SPIKE and first_spike is None:
             first_spike, eos_at_first_spike = pos, p_eos
     keys = [raw for raw, _, _, _ in content_entries]
-    if broken is None and DSML_MARK in content:
-        broken = "dsml_in_content"
+    broken = broken_call(content, calls, broken)
     valid = [tool_call_valid(c, tools) for c in calls]
-    if broken is None and calls and any(call_arguments(c) is None for c in calls):
-        broken = "malformed_call"
-    deliberation = int(bool(content.strip()) and flagged(content))
+    signals = text_signals(content, reasoning, finish, keys)
+    deliberation = int(signals["deliberation"])
     markers = max_leak.deliberation_markers(content)  # From the applied 4b diff.
-    repeated = int(
-        any(max_leak.repetition(t, finish != "length") for t in (content, reasoning) if t)
-    )
-    u8 = uniq8(keys)
     answered = bool(content.strip())
     st = structure(content) if answered else dict(fences_balanced=1, ends_terminal=0)
     if censored:
@@ -639,9 +639,9 @@ def _score(
         leak=int(finish == "length" or deliberation),
         deliberation=deliberation,
         markers=markers,
-        loop=int(repeated or (len(keys) >= 200 and u8 < 0.5)),
-        s37_repetition=repeated,
-        uniq8=round(u8, 3),
+        loop=int(signals["loop"]),
+        s37_repetition=int(signals["s37_repetition"]),
+        uniq8=round(signals["uniq8"], 3),
         tool_calls=len(calls),
         tool_calls_valid=int(bool(calls) and all(valid) and broken is None),
         broken_call=broken,

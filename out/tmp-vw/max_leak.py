@@ -2,7 +2,6 @@
 
 import hashlib
 import http.client
-import itertools
 import json
 import math
 import os
@@ -16,6 +15,8 @@ from contextlib import suppress
 from enum import StrEnum
 from math import comb
 from pathlib import Path
+
+from multictx.signals import repetition
 
 FIRST_SEED = 875 << 24
 FINISH_LENGTH, FINISH_TOOL_CALLS = 1, 2  # leak_gate_1214.FINISH codes
@@ -131,24 +132,6 @@ def body(request, seed, cap, *, alternatives):
     )
     result.pop("max_completion_tokens", None)
     return result
-
-
-def repetition(text, complete):
-    """S37 counts 20 consecutive normalized lines or 10 matching paragraphs."""
-
-    def normalize(value):
-        return " ".join(re.sub(r"\d+", "#", value).split())
-
-    lines = text.splitlines(keepends=True)
-    if lines and not complete and lines[-1][-1] not in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029":
-        lines.pop()
-    keys = filter(None, map(normalize, lines))
-    if any(sum(1 for _ in run) >= 20 for _, run in itertools.groupby(keys)):
-        return True
-    paragraphs = re.split(r"\n[^\S\n]*\n", text)
-    if not complete:
-        paragraphs.pop()
-    return any(n >= 10 for n in Counter(filter(None, map(normalize, paragraphs))).values())
 
 
 class Phase3Failure(StrEnum):
