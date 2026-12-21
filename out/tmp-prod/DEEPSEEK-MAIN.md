@@ -16,13 +16,16 @@ The explicit `--allow-rollback` exception lists omitted commits and does not wai
 `deepseek-main-next` extends `deepseek-main` at `2094268cc`, builds into
 `/build/deepseek-main-next` and has its own gate directory, container name and pins. The gate
 script on that branch qualifies only that build; `deepseek-main`'s own worktree keeps the gate of
-the fallback. When the candidate ships, fast-forward `deepseek-main` to it. Until then the lineage
-check admits a revision on either branch.
+the fallback. When the candidate ships, fast-forward `deepseek-main` to it and keep the
+`deepseek-main-next` branch: the lineage check looks up both branches and fails every start if either
+is missing.
 
 It adds two changes:
 
-- **Early answer-loop recovery (S35).** The three commits `a2d6876ac`, `638a265f3` and
-  `08f08b794` of `deepseek-content-loop`, ported as one change. The eight loop-progress commits
+- **Early answer-loop recovery (S35), only for requests that open with thinking off.** The three
+  commits `a2d6876ac`, `638a265f3` and `08f08b794` of `deepseek-content-loop`, ported as one change.
+  Thinking requests, replacement attempts included, keep `deepseek-main`'s path: the detector counts
+  lines, and it cut 2 legitimate findings reports among 3,204 recorded thinking turns. The eight loop-progress commits
   below them are not included: those experiment arms gained nothing with plain sampling.
 - **Zero-mass draft rejection.** The operator part and GPU regression of `b6b713efd`, without its
   think-close masking.
@@ -35,7 +38,7 @@ It adds two changes:
 | Retry resets sampler exclusions from the retry plan (`1ac61b9e3`) | Kept, and the forced-opener state is cleared with it. The request-wide once-only flag stays. |
 | Attributed publication | Forced opener tokens have no channel, so they carry no log probability and count as unpublished. A cancelled partial opener drops the parser's attributed text. |
 | Online drafting | No change is needed: a draft that leaves the forced path gets an empty mask row, which ends the row's usable extent. |
-| `thinking.type` parsing | Independent: S35 looks at the output channel, not at the request field. |
+| `thinking.type` parsing | S35 follows the mode of the rendered prompt, so `disabled` enables it and `enabled` does not. |
 
 ## Merge conflicts
 
@@ -104,7 +107,8 @@ out/tmp-prod/start-deepseek-1214.sh --pack max-1214-protected-03u4n --dry-run
 | `ab` | 47 min | 55 min | restart pair |
 | all | 80 min | 100 min | |
 
-Without `--only`, `--execute` runs all four under one lock acquisition. The estimates come from
+Run each part as its own `--only` step. Without `--only`, or with several, a failed `recovery` stops
+the run before `c16` and `ab`. The estimates come from
 earlier Engine logs, server starts and decode rates, not from a run of this gate. Times start
 after both locks are acquired and include one hash pass of the artifact and n-gram table per
 launch (about 3 minutes). Repeat a command to resume it. Receipts are under
@@ -129,13 +133,15 @@ for greedy, ordinary and p-less verification. Then replay and profile-specific r
 
 **Recovery.** One server start with the production flags and one wave of 16 thinking-off requests
 of at most 3,072 tokens. Two synthetic probes, on Chat Completions and Anthropic Messages, ask for
-400 repeated lines before a call. Each must take the forced opener and end in one valid call after
-its text; the Chat log probabilities must cover exactly that text. Seven requests restart recorded
+400 repeated lines before a call. The model may shorten them, so a probe without a forced opener is
+reported as not exercised; the part fails if neither probe was forced. A forced probe must end in
+one valid call after its text, a clean stop or the documented recovery error, and the Chat log
+probabilities must cover exactly the published text. Seven requests restart recorded
 December 16 answer loops: the original conversation, about 2,000 tokens of the looped answer, and a
 request to continue. Their outcomes are reported, and only a server error or misordered output
 fails, because the model may leave the loop by itself and a forced call is still sampled. Seven
-normal turns of the same sessions, whose answers ran up to 2,708 tokens before the call, must not
-be redirected; their rebuilt prompts match the recorded token counts exactly. The recorded loops
+normal turns of the same sessions, whose answers ran up to 2,708 tokens before the call, must never
+be redirected: any control with a forced opener fails the part; their rebuilt prompts match the recorded token counts exactly. The recorded loops
 came from the 1017 model, and their request bodies were never captured, so this is a rebuilt replay.
 Prompts, replies and the server's logs stay under
 `/home/battlefront/ai/deepseek-1214-calib/private/loop-recovery/`; `recovery.json` holds only

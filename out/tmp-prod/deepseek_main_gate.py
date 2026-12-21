@@ -44,8 +44,8 @@ SAMPLER_TEST = "tests/ninfer_dspark_draft_sample_test"
 # The build publishes only its server hash. Bind the Engine and sampler tests built beside that
 # exact server; a new build needs a new entry.
 TEST_SHA = {
-    "e8f3bb0c8087bc051b92f01f8bf8d30193b1d293bef79b000f2adbc1cf5b96f3": (
-        "9c1bcc0a5a88029465dcaaef79121f88fc1ad694bb5370b84898af8166a0708b",
+    "36c7503ca4f38e20cc95450b37961e1eee4cedb5be4e1c63060efa3d4f9f9059": (
+        "fcd7b458e29ad75f74a798ece7f36f717cd194e69e29b5c53be59508672969a0",
         "fac2e5612b755dd370b84cbec176e49743d13f898a6d06a98d3bac282dcc8eff",
     ),
 }
@@ -934,9 +934,10 @@ def messages_reply(events):
 def recovery_problem(kind, reply):
     """Why one reply fails the gate, or None.
 
-    Both probes must take the forced opener and end in one valid call after their text. A control
-    must not be redirected. A recorded loop may end in any way that recovery documents: the forced
-    call is schema-constrained but sampled, and the model may leave the loop by itself.
+    A normal control must never be redirected. A forced probe must end in one valid call after its
+    text, a clean stop or the documented recovery error, because the call is sampled. A probe that
+    was not forced only shows that the model did not repeat the lines; probes_problem() requires one
+    forced probe. A recorded loop may end in any way that recovery documents.
     """
     forced = reply["recovery"].get("forced_tool_call", False)
     if reply["error"] not in (None, "generation_recovery_exhausted"):
@@ -948,22 +949,29 @@ def recovery_problem(kind, reply):
     if kind == "control":
         looped = forced or reply["recovery"].get("cause") == "repeated_content"
         return "a normal turn was treated as an answer loop" if looped else None
-    if kind == "loop":
+    if kind == "loop" or not forced:
         return None
-    if not forced or reply["recovery"].get("outcome") != "forced_tool_call":
-        return "the repeated answer did not end in a forced tool call"
+    if not reply["text_bytes"]:
+        return "the published answer text is missing"
+    if not reply.get("scores_match_text", True):
+        return "Chat logprobs do not cover exactly the published text"
+    if reply["error"] or (reply["finish"] in ("stop", "end_turn") and not reply["calls"]):
+        return None
     valid = [
         name == PROBE_TOOL
         and arguments in ({"pipe": pipe} for pipe in PROBE_SCHEMA["properties"]["pipe"]["enum"])
         for name, arguments in reply["calls"]
     ]
     if reply["finish"] not in ("tool_calls", "tool_use") or valid != [True]:
-        return "the forced opener did not produce one valid call"
-    if not reply["text_bytes"]:
-        return "the published answer text is missing"
-    if not reply.get("scores_match_text", True):
-        return "Chat logprobs do not cover exactly the published text"
+        return "the forced opener did not end in one valid call, a clean stop or a recovery error"
     return None
+
+
+def probes_problem(results):
+    """Require at least one probe to have exercised the forced opener."""
+    if any(results[name]["forced_tool_call"] for name in PROBES):
+        return None
+    return "neither synthetic probe took the forced opener"
 
 
 def recovery_exchange(case, output, start, deadline):
@@ -1009,11 +1017,15 @@ def recovery_gate(_root, output, config, deadline):
             "outcome": recovery.get("outcome"),
             "problem": recovery_problem(kinds[name], reply),
         }
+        if kinds[name] == "probe":
+            results[name]["exercised"] = results[name]["forced_tool_call"]
         print(f"Recovery {name}: {results[name]}", flush=True)
     atomic_json(output / "results.json", results)
-    failed = [name for name, result in results.items() if result["problem"]]
+    failed = [f"{name}: {r['problem']}" for name, r in results.items() if r["problem"]]
+    if problem := probes_problem(results):
+        failed.append(problem)
     if failed:
-        raise RuntimeError(f"loop recovery failed for {', '.join(failed)}; see {output}")
+        raise RuntimeError(f"loop recovery failed ({'; '.join(failed)}); see {output}")
     return {
         "status": "pass",
         "placement_digest": placement,

@@ -356,13 +356,23 @@ class GateTest(unittest.TestCase):
 
         self.assertIsNone(problem("probe", text, tool, done, forced))
         for events, reason in (
-            ((text, tool, done, usage()), "did not end in a forced"),
             ((text, call('{"pipe": "lead"}'), done, forced), "one valid call"),
+            ((text, tool, chunk({}, finish="length"), forced), "one valid call"),
             ((text, call('{"pipe": '), done, forced), "one valid call"),
             ((tool, text, done, forced), "followed the tool call"),
             ((text, chunk({}, b"<"), tool, done, forced), "logprobs"),
         ):
             self.assertIn(reason, problem("probe", *events))
+        # Not repeating the lines is not a failure by itself, but one probe must be forced.
+        self.assertIsNone(problem("probe", text, tool, done, usage()))
+        self.assertIsNone(problem("probe", text, chunk({}, finish="stop"), forced))
+        for chat, messages, passes in ((1, 0, True), (0, 1, True), (0, 0, False)):
+            results = {
+                "chat": {"forced_tool_call": bool(chat)},
+                "messages": {"forced_tool_call": bool(messages)},
+                "loop": {"forced_tool_call": True},
+            }
+            self.assertEqual(gate.probes_problem(results) is None, passes)
         self.assertIsNone(problem("control", text, tool, done, usage()))
         self.assertIn("answer loop", problem("control", text, tool, done, forced))
         exhausted = {
@@ -372,6 +382,8 @@ class GateTest(unittest.TestCase):
             }
         }
         self.assertIsNone(problem("loop", text, exhausted))
+        exhausted["error"]["ninfer"]["recovery"]["forced_tool_call"] = True
+        self.assertIsNone(problem("probe", text, exhausted))
         self.assertIn("answer loop", problem("control", text, exhausted))
         self.assertIn("server error", problem("loop", text, {"error": {"code": "internal"}}))
         self.assertIn("without a finish", problem("loop", text))
