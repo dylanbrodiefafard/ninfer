@@ -87,7 +87,7 @@ __device__ __forceinline__ void speculative_chain_hop_q_for_target(const std::in
 // column i and q_i the law draft d_i was drawn from: p_0 = 1,
 // p_i = min(p_{i-1} p'_{i-1}(d_{i-1}) / q_{i-1}(d_{i-1}), 1), h_extent = p_extent and, for
 // i < extent, h_i = Z_i / (Z_i + 1 - p_i) with Z_i = sum_x max(p_i p'_i(x) - q_i(x), 0).
-// tau = max{i : eta_i <= h_i}; the caller then samples max(p_tau p'_tau - q_tau, 0) at column
+// tau = max{i : eta_i < h_i}; the caller then samples max(p_tau p'_tau - q_tau, 0) at column
 // tau (tau < extent) or the bonus from p'_extent. The selector q is supported on at most
 // selector_k candidates S, so Z_i = p_i (1 - p'_i(S)) + sum_{x in S} max(p_i p'_i(x) - q_i(x), 0);
 // a null selector is one-hot at the draft, which reduces to token verification's acceptance.
@@ -112,7 +112,9 @@ speculative_p_less_block_verify(int extent, const std::int32_t* row_drafts,
         const float pd  = column_prob(i - 1, d);
         const float qd  = sampling_p_less_q_at(d, d, ids_j, q_j, q_n);
         const float p_i = qd > 0.0f ? fminf(p_prev * pd / qd, 1.0f) : 0.0f;
-        float h         = p_i;
+        // A zero-mass prefix and all its extensions are impossible under the target.
+        if (!(p_i > 0.0f)) { break; }
+        float h = p_i;
         if (i < extent) {
             const int* ids_i = nullptr;
             const float* q_i = nullptr;
@@ -145,7 +147,7 @@ speculative_p_less_block_verify(int extent, const std::int32_t* row_drafts,
         }
         const float eta = sampling_uniform(seed, length + 1, kSamplePurposeSpeculativeBlockAccept,
                                            static_cast<unsigned int>(i));
-        if (eta <= h) {
+        if (eta < h) {
             tau        = i;
             tau_weight = p_i;
         }

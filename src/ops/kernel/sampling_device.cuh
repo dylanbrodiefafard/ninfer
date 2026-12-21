@@ -1109,7 +1109,7 @@ __device__ __forceinline__ int sampling_pick_from_support(const int* cand_idx, c
     float acc        = 0.0f;
     int picked       = -1;
     for (int j = 0; j < n; ++j) {
-        if (cand_idx[j] == exclude) { continue; }
+        if (cand_idx[j] == exclude || !(prob[j] > 0.0f)) { continue; }
         acc += prob[j];
         picked = cand_idx[j];
         if (goal < acc) { return picked; }
