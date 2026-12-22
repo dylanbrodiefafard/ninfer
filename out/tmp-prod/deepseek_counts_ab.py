@@ -3,7 +3,8 @@
 
 The arms differ only in --expert-placement-counts, so the packs, kernels and draft rules are the same.
 The gain depends on which experts real text uses, so the requests are recorded ones: agent turns
-(coding and decompiling) and News. Both arms get the same requests and seeds, at 1, 4 and 8 requests.
+(coding and decompiling) and News. None is in the traffic or the collections that the counts come from.
+Both arms get the same requests and seeds, at 1, 4 and 8 requests.
 The other rounding changes the sampled text. The comparison therefore uses the decode rounds that had
 all lanes. Tokens per second decide; the time of a round is compared at equal draft lengths.
 
@@ -45,12 +46,26 @@ LOGS = pack.PRIVATE / "counts-ab"
 ARMS = ("compiled", "counts")
 PAIRS = 4
 # Minutes for both arms of a pair, each with a start and its long prompts, and the backstop.
-PAIR_MINUTES, CAP = 14, 40
+PAIR_MINUTES, CAP = 16, 40
 PARTS = tuple(f"pair-{pair}" for pair in range(PAIRS))
 WIDTHS = (1, 4, 8)
-# The shortest recorded contexts, about 45,000 tokens each: longer ones cost minutes of prefill.
-TURNS = ("ctxa", "ctxb", "ctxc", "ctxg")
+# Turns of three sessions recorded before 2026-12-19, of 46,000 to 124,000 tokens. The collections have
+# their system prompts, but under 2% of their other text. ctxg shares a quarter of its
+# tool results with them.
+TURNS = ("ctxa", "ctxc", "ctxd", "panel1")
 TURN_TOKENS = 500
+# Requests of stories from before 2026-12-21, from the part of the sample that no collection uses.
+NEWS = pack.PRIVATE / "news-sample-20261221/requests"
+NEWS_IDS = (
+    "topics-contrast-structure:094bc985d02c",
+    "bias:efc51da3e925",
+    "topics-timeline:ee22a7183806",
+    "topics-intl:6b612c8e6ce3",
+    "topics-contrast-region:1c4f125e251b",
+    "bias-gate:36635a4f759f",
+    "topics-contrast-intl:add095092fce",
+    "topics-region-summ:2d501ba2bd79",
+)
 NEWS_TOKENS = 700
 FIRST_SEED = 881 << 24
 REQUESTS = {1: 4, 4: 16, 8: 32}
@@ -91,9 +106,21 @@ def launch_argv(config, root, part):
     extra = [
         *bind(pack.CONTEXTS, "/contexts"),
         *bind(LOGS / config["pack"], "/logs", ""),
-        *bind(pack.CASE, "/case"),
+        *bind(NEWS, "/news"),
     ]
     return argv[:at] + extra + argv[at:]
+
+
+def news_request(name, directory=Path("/news")):
+    """A recorded News request without its answer schema, whose grammar would change the drafts.
+
+    `cache_prompt` belongs to another server's API.
+    """
+    with (directory / f"{name.split(':')[0]}.jsonl").open() as lines:
+        body = next(row["request"] for row in map(json.loads, lines) if row["id"] == name)
+    return {
+        key: value for key, value in body.items() if key not in ("response_format", "cache_prompt")
+    }
 
 
 def requests(kind, c, pair):
@@ -106,10 +133,9 @@ def requests(kind, c, pair):
             body = pack.reply_body(json.loads(path.read_text()), seed)
             body["max_tokens"] = TURN_TOKENS
         else:
-            import news_local  # Mounted at /case.
-
-            body = news_local.request_body("think-plain", index)
-            body |= {"seed": seed, "stream": False, "max_tokens": NEWS_TOKENS}
+            body = news_request(NEWS_IDS[index % len(NEWS_IDS)])
+            body |= {"model": "deepseek", "seed": seed, "stream": False, "max_tokens": NEWS_TOKENS}
+            body |= {"temperature": 1.0, "top_p": 1.0}  # Greedy lanes would repeat one text.
         bodies.append(body)
     return bodies
 
@@ -190,10 +216,11 @@ def worker(part, root=Path("/ab")):
     config = json.loads((root / "plan.json").read_text())
     if config["ab_sha256"] != sources():
         raise RuntimeError("this script changed after sealing")
-    sys.path.insert(0, "/case")
     pack.copy_binaries(config)
     pack.check_files(config, root)
     output = Path(tempfile.mkdtemp(prefix=f"{part}-", dir="/logs"))
+    owner = output.parent.stat()
+    os.chown(output, owner.st_uid, owner.st_gid)  # The container is root.
     deadline = time.monotonic() + 60 * CAP - 60
     pair = PARTS.index(part)
     visits = {
@@ -253,7 +280,7 @@ def report(root):
                 continue
             mean, low, high, count = value
             print(f"  {cell:9} {metric:16} {mean:+5.1f}% [{low:+.1f}, {high:+.1f}], {count} pairs")
-    print("  The counts contain production's traffic of 2026-12-21, News among it.")
+    print("  No request is in the traffic or the collections behind the counts file.")
 
 
 def execute(root, config, until):

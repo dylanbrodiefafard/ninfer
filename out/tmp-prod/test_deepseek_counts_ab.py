@@ -1,3 +1,5 @@
+import json
+
 import deepseek_counts_ab as ab
 import pytest
 from test_deepseek_pack_gate import config
@@ -31,6 +33,12 @@ def test_the_arms_differ_only_in_the_counts(monkeypatch):
     assert arms["counts"] == served
     assert "ab:/packs/placement-counts.txt" in served
     assert arms["compiled"] == [*config()["argv"]["new"], "--last", "1"]
+
+
+def test_news_requests_lose_their_answer_schema(tmp_path):
+    rows = [{"id": f"bias:{n}", "request": {"messages": [n], "response_format": {}}} for n in "ab"]
+    (tmp_path / "bias.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    assert ab.news_request("bias:b", tmp_path) == {"messages": ["b"]}
 
 
 def rows(c, ms, count):
