@@ -22,11 +22,10 @@
   feeder     RTX 5090: every Engram row that a prefill or a decode round uploads, read ahead or not,
              and failed reads, on a small synthetic table
   ahead      all cards: prompts of 1,001 to 20,001 tokens with and without the Engram read-ahead,
-             ABBA, and once more with two disk reads that take 40 s: state and logits must be
+             ABBA, and once more with three disk reads that take 40 s: state and logits must be
              identical; prints the prefill times
-  replay     all cards: the Engine's replay-prefill tests: a short prompt that interrupts a long
-             prefill, cancelled prefills, turn checkpoints, system prompts, constrained output and
-             continued chats
+  replay     all cards: the Engine's tests of interrupted prefills: a short prompt that interrupts a
+             long prefill, and cancelled prefills
   tiers      all cards: the Engine's tests of continuations restored from RAM and from the SSD
   full       all cards: the prompts of `ahead` in full prefill mode, once per build: state and logits
              must be identical
@@ -83,7 +82,8 @@ DISK_TESTS = {
 }
 SANITIZERS = ("memcheck", "racecheck")
 ENGINE_TEST = "tests/ninfer_deepseek_v4_1_flash_engine_real_test"
-REPLAY_TESTS = {"interrupted": ("--prefill",), "engine": ()}
+# The Engine's other replay test runs in deepseek_pack_gate.py's `correct`.
+REPLAY_TESTS = {"interrupted": ("--prefill",)}
 TIER_TESTS = {"kv-tiers": ("--kv-tiers",)}
 FEEDER_TEST = "tests/ninfer_deepseek_v4_1_flash_engram_feeder_test"
 PARITY = "src/targets/deepseek_v4_1_flash/ninfer_deepseek_v4_1_flash_parity"
@@ -99,10 +99,15 @@ AHEAD_PROMPTS = {
 AHEAD_WARM_UP = "warm-1001"
 # Decode rounds after each prefill whose logits are compared.
 AHEAD_LOGITS = 8
-# A fifth run holds the first row read of each Engram layer for longer than an R9700 waits for a
-# request (kExpertPrefillWaitNs, 30 s). The library is slow_engram_read.c.
+# A fifth run holds three row reads for longer than an R9700 waits for a request
+# (kExpertPrefillWaitNs, 30 s): the first of each Engram layer, in the warm-up prompt, and the first
+# of the chunk that first-14001 reads ahead during its own first one. The library is
+# slow_engram_read.c.
 SLOW_READ = "bench-base/slow_engram_read.so"
 SLOW_READ_SECONDS = 40
+# warm-1001 and short-3001 are one chunk each, so this is the second chunk of first-14001.
+SLOW_READ_CHUNK = 3
+SLOW_READS = (("module 0", 0), ("module 1", 0), ("module 0", SLOW_READ_CHUNK))
 KERNEL_BENCH = "bench/ninfer_iq_clamped_experts_helper_bench"
 # The runs of the kernel test: the options and the R9700s, by index.
 KERNEL_TESTS = (
@@ -582,15 +587,23 @@ def ahead(directory, limit, config, _visits):
         parity_run(directory / f"visit-{index}-{arm}", limit, config, arm, mode, prompts)
         for index, arm in enumerate(codec.ARM_ORDER)
     ]
-    slow = {"LD_PRELOAD": str(BUILD / SLOW_READ), "SLOW_READ_SECONDS": str(SLOW_READ_SECONDS)}
+    slow = {
+        "LD_PRELOAD": str(BUILD / SLOW_READ),
+        "SLOW_READ_SECONDS": str(SLOW_READ_SECONDS),
+        "SLOW_READ_CHUNK": str(SLOW_READ_CHUNK),
+    }
     runs.append(parity_run(directory / "slow", limit, config, "slow", mode, prompts, **slow))
-    if runs[-1]["console"].count("held the first row read of Engram module") != 2:
-        raise RuntimeError("the two disk reads were not held")
+    if any(
+        f"held a row read of Engram {module} in chunk {chunk} " not in runs[-1]["console"]
+        for module, chunk in SLOW_READS
+    ):
+        raise RuntimeError("the three disk reads were not held")
     require_same_state(runs, prompts)
-    held = runs.pop()["summary"]["panels"][0]["prefill_seconds"]
-    if held < 2 * SLOW_READ_SECONDS:
-        raise RuntimeError(f"the prefill with two held reads took only {held:.1f} s")
-    print(f"two reads of {SLOW_READ_SECONDS} s: the prefill took {held:.1f} s and passed")
+    slowed = {panel["panel"]: panel["prefill_seconds"] for panel in runs.pop()["summary"]["panels"]}
+    warm, long = slowed[AHEAD_WARM_UP], slowed["first-14001"]
+    if warm < 2 * SLOW_READ_SECONDS or long < SLOW_READ_SECONDS:
+        raise RuntimeError(f"the held reads delayed no prefill: {warm:.1f} s and {long:.1f} s")
+    print(f"reads of {SLOW_READ_SECONDS} s: prefills of {warm:.1f} s and {long:.1f} s passed")
     panels = [{panel["panel"]: panel for panel in run["summary"]["panels"]} for run in runs]
     # Without the read-ahead the gathers add to the forwards' time; with it most of them do not.
     for run, arm in zip(panels, codec.ARM_ORDER, strict=True):
