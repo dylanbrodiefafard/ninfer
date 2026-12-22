@@ -110,7 +110,7 @@ def container(part):
 
 def backstop_minutes(part, visits):
     """The caps of all steps of the part, and two minutes for the container and its copies."""
-    # The three digests of each build count as one step, its four timed runs as another.
+    # The digests of each build count as one step, its four timed runs as another.
     kernels = sum(len(cards) for _, cards in KERNEL_TESTS) + 2
     steps = {
         "op": len(OP_TESTS),
@@ -235,13 +235,21 @@ def compare_kernels(directory, limit):
     widths = (1, 2, 3, 4, 5, 6, 7, 8, 13, 16, 17, 48, 96, 129)
     routed = ("--digest", "--mode", "routed", "--owned", 50, *tokens(*widths))
     outputs = len(KERNEL_FORMATS) * len(widths)
-    # Calls whose experts have one, two and three codecs, 22 for each number of tokens.
-    spare = ["vq4b6/iq1_m", "mxb3/mxb3", "vq4b6/iq2_xxs"]
+    # Calls whose experts have one, two and three codecs, 22 for each number of tokens. Together the
+    # lists have every codec but VQ4B7 beside another one.
+    several_codecs = {
+        "spare": ["vq4b6/iq1_m", "mxb3/mxb3", "vq4b6/iq2_xxs"],
+        "downs": ["vq4b6/iq1_m", "mxfp4/mxfp4", "iq2_xxs/iq2_xxs"],
+        "small": ["vq4b6/vq4b6", "mxb3/mxb3", "iq2_xs/iq2_xs"],
+    }
     several = ("--digest", "--format-cost", *tokens(3, 5, 8, 13, 96))
     for name, count, calls, options in (
         ("digest-homogeneous", outputs, pairs, routed),
         ("digest-mixed", outputs, pairs, (*routed, "--mixed")),
-        ("digest-several-codecs", 22 * 5, spare, several),
+        *(
+            (f"digest-several-{name}", 22 * 5, calls, several)
+            for name, calls in several_codecs.items()
+        ),
     ):
         old, new = (
             bench(directory / f"{name}-{arm}", limit, arm, calls, *options)
@@ -341,8 +349,19 @@ def worker(part, visits):
     config = json.loads(Path("/plan.json").read_text())
     directory = Path(tempfile.mkdtemp(prefix=f"{part}-", dir="/ab"))
     directory.chmod(0o755)
+    print(f"server: SHA-256 {gate.digest(BUILD / gate.SERVER)}", flush=True)
     PARTS[part](directory, LIMITS[part], config, visits)
     print(f"{part}: passed, {ROOT / directory.name}", flush=True)
+
+
+def check_source():
+    """Require that the build comes from this worktree's sources; `out` does not reach a program."""
+    build = gate.run("docker", "exec", gate.BUILDER, "cat", str(BUILD / "source-revision")).strip()
+    git = ("git", "-C", str(Path(__file__).resolve().parents[2]))
+    changed = gate.run(*git, "diff", "--name-only", build, "--", ".", ":!out").split()
+    if changed:
+        raise RuntimeError(f"{BUILD} is commit {build}, but these files differ: {changed}")
+    print(f"build: commit {build}", flush=True)
 
 
 def launch(argv, part):
@@ -380,6 +399,7 @@ def main():
     if args.dry_run:
         print(json.dumps(argv, indent=1))
         return 0
+    check_source()
     ROOT.mkdir(mode=0o700, exist_ok=True)
     with codec.timed_run("served" if args.part == "speed" else args.part):
         # The wait for another run's mark can be long.
