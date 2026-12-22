@@ -2045,6 +2045,11 @@ private:
             // Only the first sample leaves the cycle; its settlement clears the exclusion.
             suppress_token(execution, *continuation.excluded_token);
         }
+        if (cutting) {
+            // Sampling is keyed by seed and position, and the continuation samples again at
+            // positions where the loop was drawn.
+            ++execution.sampling.seed;
+        }
         auto base               = instance_.program->plan_request_base(*spliced, execution);
         bool isolate_tool_retry = false;
         std::optional<Plan> lane_plan;
@@ -2275,6 +2280,8 @@ private:
         request->previous_decode_seconds += previous.decode_seconds;
         add_speculative(request->previous_speculative, speculative);
         if (cutting) {
+            // A later cut or plan must not return to the random numbers used so far.
+            request->options.execution.sampling.seed = execution.sampling.seed;
             commit_loop_cut(request, std::move(continuation), std::move(*spliced),
                             std::move(session), base.summary());
         } else {
@@ -2887,8 +2894,10 @@ private:
     }
 
     [[nodiscard]] static bool has_settled_decode(const Request& request) noexcept {
-        // A pre-close retry pauses decode without retiring the active Program lane.
-        return request.decode_ready || request.retry_before_forced_close;
+        // A pre-close retry or a queued loop cut pauses decode without retiring the active
+        // Program lane.
+        return request.decode_ready || request.retry_before_forced_close ||
+               request.loop_cut.has_value();
     }
 
     void cancel_lane(std::uint32_t lane) {
