@@ -81,6 +81,9 @@ RUNS = gate.CHECKOUT / "out/tmp-prod/deepseek-pack-gate"
 PACKS = gate.CHECKOUT / "models/deepseek-1214-packs"
 NAME = "ninfer-deepseek-pack-gate"
 PINS = ("auto", "none")
+# The server's default --expert-helper-margin, MiB. pack.py marks a pack that needs a smaller one.
+DEFAULT_MARGIN = 512
+MARGIN_BUILDS = ("deepseek-1214-c4-v9",)
 BINARIES = (gate.SERVER, gate.ENGINE_TEST, codec.P5)
 PRIVATE = Path("/home/battlefront/ai/deepseek-1214-calib/private")
 CONTEXTS = PRIVATE / "multictx-20261219T2350Z"
@@ -248,12 +251,18 @@ def verified_pack(path, pins):
     return verified["sha256"], receipt["list_sha256"], receipt["inventory"]
 
 
-def settings(argv, artifact, split, pins):
-    """The served command for one pack. Only the artifact, the split and the pins differ."""
+def settings(argv, artifact, split, pins, margin=DEFAULT_MARGIN):
+    """The served command for one pack. Only the artifact, the split, the pins and the margin differ."""
     argv = [str(BUILD / gate.SERVER), artifact, *argv[2:]]
     argv[argv.index("--max-context") + 1] = str(cand.MAX_CONTEXT)
     argv += ["--expert-pair-split", split]
-    return argv if pins == "auto" else [*argv, "--expert-primary-pins", pins]
+    if pins != "auto":
+        argv += ["--expert-primary-pins", pins]
+    return argv + margin_option(margin)
+
+
+def margin_option(margin):
+    return [] if margin == DEFAULT_MARGIN else ["--expert-helper-margin", str(margin)]
 
 
 def pinned_codecs(pins):
@@ -322,6 +331,11 @@ def seal(pack, split, pins, baseline_split, allow_rollback=False):
     if "vq4b6_planes" not in receipt:
         raise RuntimeError("an older checkout assembled this pack: assemble and verify it again")
     print(f"{pack}: VQ4B6 planes {receipt['vq4b6_planes']}")
+    margin = receipt.get("helper_margin_mib", DEFAULT_MARGIN)
+    if margin != DEFAULT_MARGIN and BUILD.name not in MARGIN_BUILDS:
+        raise RuntimeError(
+            f"{pack} needs --expert-helper-margin {margin}, which {BUILD.name} lacks"
+        )
     if "vq4b6" in pinned and any(
         "vq4b6" in record["new"] for layer in layers for record in layer["records"].values()
     ):
@@ -344,6 +358,7 @@ def seal(pack, split, pins, baseline_split, allow_rollback=False):
         "inventory": inventory,
         "expert_pair_split": split,
         "expert_primary_pins": pins,
+        "helper_margin_mib": margin,
         "pinned_codecs": pinned,
         "baseline_split": baseline_split,
         "source_revision": revision,
@@ -357,7 +372,7 @@ def seal(pack, split, pins, baseline_split, allow_rollback=False):
         "max_context": cand.MAX_CONTEXT,
         "argv": {
             "03u4n": settings(argv, BASELINE, baseline_split, "auto"),
-            "new": settings(argv, CANDIDATE, split, pins),
+            "new": settings(argv, CANDIDATE, split, pins, margin),
         },
         "files": {
             name: {
@@ -556,6 +571,7 @@ def run_p5(directory, config, placement, *extra):
         *("--prefill-mode", "replay", "--kv-capacity", codec.KV_TOKENS, "--lanes", P5_LANES),
         *("--prompt", cand.P5_PROMPT, "--steps", cand.P5_STEPS, "--speed-rounds", 0),
         *("--expert-primary-pins", config["expert_primary_pins"], "--out", report),
+        *margin_option(config["helper_margin_mib"]),
         *extra,
         *(f"/panels/p{lane:02}.json" for lane in range(P5_LANES)),
     ]
@@ -677,6 +693,8 @@ def engine(*options):
             "NINFER_DEEPSEEK_V4_1_FLASH_PAIR_SPLIT": config["expert_pair_split"],
             "NINFER_DEEPSEEK_V4_1_FLASH_PRIMARY_PINS": config["expert_primary_pins"],
         }
+        if config["helper_margin_mib"] != DEFAULT_MARGIN:
+            env["NINFER_DEEPSEEK_V4_1_FLASH_HELPER_MARGIN"] = str(config["helper_margin_mib"])
         argv = [*codec.LINES, str(gate.VERIFIED / Path(gate.ENGINE_TEST).name), *options]
         log = directory / "engine.log"
         with gate.workload(argv, log, env=env) as test:
@@ -695,6 +713,9 @@ def available_gib():
 def startup(directory, config, _root):
     value = gate.c16_gate(directory, directory, arm_config(config, "new"), far_deadline())
     console = (directory / "c16-adaptive/server.log").read_text()
+    margin = f"deepseek helper margin bytes={config['helper_margin_mib'] << 20}\n"
+    if margin not in console:
+        raise RuntimeError(f"the server did not start with {margin.strip()}")
     receipt = json.loads((directory / "c16-adaptive.json").read_text())
     return value | {
         "placement": codec.placement(console),
@@ -1389,7 +1410,8 @@ def coding_stop(value):
 
 def report(root, config):
     lines = [
-        f"{config['pack']}: {config['expert_pair_split']} split, pins {config['expert_primary_pins']}"
+        f"{config['pack']}: {config['expert_pair_split']} split, pins {config['expert_primary_pins']}",
+        f"helper margin {config['helper_margin_mib']} MiB",
     ]
     for part in PARTS:
         done = (root / f"{part}.json").is_file()
@@ -1454,7 +1476,7 @@ def finish(root, config, without=(), reason=None):
     if "coding" in values:
         clearly_worse = coding_stop(json.loads(values["coding"].read_text()))
     keys = ("pack", "expert_list_sha256", "inventory", "expert_pair_split", "expert_primary_pins",
-            "source_revision", "release_sha256", "artifact_sha256", "engram_sha256", "image",
+            "helper_margin_mib", "source_revision", "release_sha256", "artifact_sha256", "engram_sha256", "image",
             "max_context")  # fmt: skip
     startup_value = json.loads(values["startup"].read_text())["steps"]["c16"]
     atomic_json(

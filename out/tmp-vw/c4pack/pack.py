@@ -387,6 +387,11 @@ def vq4b6_counts(selection, inputs):
 INVENTORIES = {"separate": p.SEPARATE, "shared": p.SHARED_CORE}
 
 
+# Routed bytes that a pack may have, by the server's --expert-helper-margin in MiB per R9700.
+DEFAULT_MARGIN_MIB = 512
+BUDGETS = {DEFAULT_MARGIN_MIB: 82_385_141_760, 128: 83_200_000_000}
+
+
 def unchanged(path, identity):
     path = Path(path)
     return path.is_file() and file_identity(path.stat()) == identity
@@ -402,8 +407,12 @@ class Campaign:
         if not args.allow_weak_protected:
             td.require_protected(self.selection, json.loads(args.protected.read_bytes()))
         self.bytes = sum(map(td.routed_bytes, self.selection))
-        if self.bytes > args.budget:
-            raise ValueError(f"the list needs {self.bytes:,} bytes, the budget is {args.budget:,}")
+        self.budget = BUDGETS[args.expert_helper_margin]
+        if self.bytes > self.budget:
+            raise ValueError(
+                f"the list needs {self.bytes:,} bytes; the limit is {self.budget:,} with"
+                f" --expert-helper-margin {args.expert_helper_margin}"
+            )
         self.pinned = td.require_startable(
             self.selection, pinned_codecs(args.pins), args.primary_bytes
         )
@@ -431,7 +440,7 @@ class Campaign:
         widths = [len(layer) for layer in self.selection]
         print(
             f"{sum(widths)} experts, {min(widths)}-{max(widths)} a layer, {self.bytes:,} bytes,"
-            f" {self.args.budget - self.bytes:,} below the budget,"
+            f" {self.budget - self.bytes:,} below the budget,"
             f" {self.pinned:,} of the 5090's {self.args.primary_bytes:,} pinned"
             f" (--pins {self.args.pins}),"
             f" {sum(map(len, self.stored))} to encode; {dict(pairs.most_common())}",
@@ -779,6 +788,7 @@ def assemble(campaign):
             "base": {"path": str(args.base), "stat": file_identity(args.base.stat())},
             "durable_bytes": campaign.bytes,
             "primary_pins": args.pins,
+            "helper_margin_mib": args.expert_helper_margin,
             "vq4b6_planes": counts,
             "layers": [{"layer": i, "records": r} for i, r in enumerate(records)],
         },
@@ -847,6 +857,8 @@ def verify(campaign):
     campaign.summary()
     receipt = json.loads((args.work / "receipt.json").read_text())
     keep = json.loads((args.work / "keep.json").read_text())["kept_experts"]
+    if receipt["helper_margin_mib"] != args.expert_helper_margin:
+        raise ValueError("assemble ran with another --expert-helper-margin")
     if receipt["list_sha256"] != campaign.list_sha256:
         raise ValueError("the pack was built from another expert list")
     start = time.monotonic()
@@ -977,7 +989,14 @@ def main():
     )
     parser.add_argument("--protected", type=Path, required=True, help="03u4n's native.json")
     parser.add_argument("--allow-weak-protected", action="store_true")
-    parser.add_argument("--budget", type=int, default=82_385_141_760, help="routed bytes")
+    parser.add_argument(
+        "--expert-helper-margin",
+        type=int,
+        choices=tuple(BUDGETS),
+        default=DEFAULT_MARGIN_MIB,
+        help="the server's option, MiB: a smaller margin allows a larger pack, which then starts only"
+        " with it; receipt.json records it",
+    )
     parser.add_argument(
         "--pins",
         choices=("auto", "none"),

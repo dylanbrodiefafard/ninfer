@@ -64,7 +64,11 @@ def test_verify_reads_every_plane_and_publishes_its_result(tmp_path, monkeypatch
         )  # fmt: skip
     keep = {"kept_experts": {str(i): list(layer) for i, layer in enumerate(selection)}}
     (tmp_path / "keep.json").write_text(json.dumps(keep))
-    receipt = {"list_sha256": "x", "layers": [{"records": layer} for layer in digests]}
+    receipt = {
+        "list_sha256": "x",
+        "helper_margin_mib": 512,
+        "layers": [{"records": layer} for layer in digests],
+    }
     (tmp_path / "receipt.json").write_text(json.dumps(receipt))
 
     # The decoder and the checkpoint are replaced; the stored bytes are read and compared.
@@ -87,10 +91,14 @@ def test_verify_reads_every_plane_and_publishes_its_result(tmp_path, monkeypatch
         pack, "bounded", lambda _pool, _run, jobs, *_: ((i, plane(j)) for i, j in enumerate(jobs))
     )
     campaign = SimpleNamespace(
-        args=SimpleNamespace(work=tmp_path, base=base, layers=None, threads=1),
+        args=SimpleNamespace(work=tmp_path, base=base, layers=None, threads=1, expert_helper_margin=512),
         artifact=artifact, selection=selection, inventory=marker, pace=pace, host=None, list_sha256="x",
         stored=td.stored_records(selection, [core] * 2, marker), summary=lambda: None,
     )  # fmt: skip
+    campaign.args.expert_helper_margin = 128
+    with pytest.raises(ValueError, match="another --expert-helper-margin"):
+        pack.verify(campaign)
+    campaign.args.expert_helper_margin = 512
     pack.verify(campaign)
     verified = json.loads((tmp_path / "verified.json").read_text())
     assert verified["sha256"] == pack.sha256(artifact)

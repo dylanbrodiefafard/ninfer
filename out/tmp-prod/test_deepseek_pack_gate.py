@@ -29,6 +29,8 @@ def config():
             "03u4n": pack.settings(SERVED, pack.BASELINE, "ranked", "auto"),
             "new": pack.settings(SERVED, pack.CANDIDATE, "layer-balanced", "none"),
         },
+        "expert_primary_pins": "none",
+        "helper_margin_mib": 512,
     }
 
 
@@ -38,6 +40,43 @@ def test_the_arms_differ_only_in_pack_split_and_pins():
     assert old[-2:] == ["--expert-pair-split", "ranked"]
     assert new[-4:] == ["--expert-pair-split", "layer-balanced", "--expert-primary-pins", "none"]
     assert pack.option(new, "--max-context") == "409600"
+
+
+def test_a_marked_pack_runs_with_its_margin_everywhere(tmp_path, monkeypatch):
+    base = pack.settings(SERVED, pack.CANDIDATE, "layer-balanced", "auto")
+    marked = pack.settings(SERVED, pack.CANDIDATE, "layer-balanced", "auto", 128)
+    assert marked == [*base, "--expert-helper-margin", "128"]
+    launched = []
+
+    @contextlib.contextmanager
+    def workload(argv, _log, env=None):
+        launched.append((argv, env))
+        yield SimpleNamespace(wait=lambda: 0)
+
+    monkeypatch.setattr(pack.gate, "workload", workload)
+    monkeypatch.setattr(pack.codec, "placement", lambda _: {})
+    (tmp_path / "report.json").write_text("{}")
+    (tmp_path / "p5.log").write_text("")
+    (tmp_path / "c16-adaptive").mkdir()
+    (tmp_path / "c16-adaptive.json").write_text('{"startup_s": 1}')
+    monkeypatch.setattr(pack.gate, "c16_gate", lambda *_: {})
+    split = {"expert_pair_split": "layer-balanced"}
+    for margin in (512, 128):
+        launched.clear()
+        plan = config() | split | {"helper_margin_mib": margin}
+        pack.run_p5(tmp_path, plan, "ranked")
+        pack.engine("--x")(tmp_path, plan, None)
+        given = [
+            pack.option(launched[0][0], "--expert-helper-margin", "512"),
+            launched[1][1].get("NINFER_DEEPSEEK_V4_1_FLASH_HELPER_MARGIN", "512"),
+        ]
+        assert given == [str(margin)] * 2
+        log = tmp_path / "c16-adaptive/server.log"
+        log.write_text(f"deepseek helper margin bytes={margin << 20}\n")
+        pack.startup(tmp_path, plan, None)
+        log.write_text("deepseek helper margin bytes=1\n")
+        with pytest.raises(RuntimeError, match="did not start with"):
+            pack.startup(tmp_path, plan, None)
 
 
 @pytest.mark.parametrize("part", pack.PACK_PARTS)
