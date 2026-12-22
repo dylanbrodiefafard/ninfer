@@ -36,9 +36,10 @@ second=$!
 wait "$second"
 "${python[@]}" arms.py final "$out/b7.json" "${common[@]}" --stay-near "${B7:-$out/b.json}" \
     --total 82200000000 --codecs vq4b6 vq4b7 iq2_xxs iq2_xs mxb3 > "$out/b7.log" 2>&1
+"${python[@]}" arms.py common "$out/b.json" "$out/common.json" --also "$out/b7.json"
 wait "$first"
 tail -n 12 "$out/a.log" "$out/b.log" "$out/b7.log"
 "${python[@]}" arms.py cover "$A" --also "$out/a.json" "$B" "$out/b.json" "$out/b7.json" --routes "${collections[@]}" \
     --control 0 --turn 0.3 --cost cost-measured.json | tee "$out/cover.txt"
 wait "$merge"; cat "$out/importance.log"
-(cd "$out" && sha256sum importance.gguf a.json b.json b7.json)
+(cd "$out" && sha256sum importance.gguf a.json b.json b7.json common.json)

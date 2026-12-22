@@ -40,6 +40,7 @@ usage: arms.py report  [--routes DIR]...           tables; numbers only
                                                    experts and its removals; needs no encoded experts
        arms.py downgrades FINAL.json OUT.json --also DIR
        arms.py vq4 DIR OUT.json
+       arms.py common FIRST.json OUT.json --also SECOND.json
                                                    03u4n with only the worse codecs of a list, encoded in DIR
                                                    by encode_worse.py
        arms.py fallback OUT.json [--routes DIR]... the first two mixes without removing any of cal1's experts
@@ -1354,6 +1355,21 @@ def changed_planes(pack, before, after):
     return int(((new >= 0) & (new != old)).sum()), int((new >= 0).sum())
 
 
+def common_planes(pack, first, second):
+    """The planes that two lists store in the same codec, {"LAYER:EXPERT": [gate and up, down]} with null for a
+    plane that differs, so that they can be encoded before the choice between the lists."""
+    one, two = layout(pack, first), layout(pack, second)
+    same = (one == two) & (one >= 0) & (one != CODECS.index("mxfp4"))
+    planes = {
+        f"{x}:{e}": [CODECS[one[p, x, e]] if same[p, x, e] else None for p in (0, 1)]
+        for x, e in np.argwhere(same.any(0)).tolist()
+    }
+    print(f"{int(same.sum())} planes are the same in both lists; the first needs",
+          f"{int(((one >= 0) & ~same).sum())} others and the second {int(((two >= 0) & ~same).sum())},",
+          "MXFP4 planes among them")  # fmt: skip
+    return planes
+
+
 def compare(shares, first, second):
     """What differs between two outputs of `final`, and what each costs every workload."""
     plans = [read_json(p) for p in (first, second)]
@@ -1458,6 +1474,7 @@ def main():
             "raises",
             "downgrades",
             "vq4",
+            "common",
             "fallback",
             "planes",
             "demote",
@@ -1506,7 +1523,9 @@ def main():
     args = parser.parse_args()
     if (args.out is None) != (args.command == "report"):
         parser.error("every command except report writes one arms file")
-    if (args.other is None) != (args.command not in ("compare", "listed", "downgrades", "vq4")):
+    if (args.other is None) != (
+        args.command not in ("compare", "listed", "downgrades", "vq4", "common")
+    ):
         parser.error("only compare, listed and downgrades take two files")
     if args.as_list:
         saved = read_json(args.as_list)["inputs"]
@@ -1543,6 +1562,10 @@ def main():
     if args.command == "demote":
         donor = donor_entry(args.donor[0]) if args.donor else None
         args.out.write_text(json.dumps(demotions(pack, donor)))
+        return
+    if args.command == "common":
+        planes = common_planes(pack, read_json(args.out), read_json(args.also[0]))
+        args.other.write_text(json.dumps(planes))
         return
     if args.command == "vq4":
         args.other.write_text(json.dumps(vq4_arms(pack, args.out, v4_shares())))

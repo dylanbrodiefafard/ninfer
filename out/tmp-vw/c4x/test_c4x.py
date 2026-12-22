@@ -296,6 +296,8 @@ class Reencode(unittest.TestCase):
         before = {"mxfp4": [], "codecs": {"0:1": ["iq1_m", "mxb3"], "0:2": ["iq2_xs", "iq2_xs"]}}
         after = {"mxfp4": [], "codecs": {"0:1": ["iq1_m", "iq2_xs"], "0:3": ["mxb3", "mxb3"]}}
         self.assertEqual(arms.changed_planes(pack, before, after), (3, 4))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(arms.common_planes(pack, before, after), {"0:1": ["iq1_m", None]})
 
     def test_whole_layers_only(self):
         pack = arms.Pack()
