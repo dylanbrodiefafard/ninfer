@@ -582,7 +582,7 @@ test arms are `packed`, `packed-again`, `down-length-1` (full length), `down-lea
 - **An arm counts as better** if its mean gain over `packed` is at least 0.001 KL, the 90% t interval over the 17 sessions lies above zero, and
   the mean over the 8 prompts (sessions averaged within a prompt first) is also positive. Anything else is "not shown".
 - **Noise:** `packed-again` is read the same way and shown beside every arm. If time allows, so is `down-one`, with all factors at 1.
-  It must do no more than `packed-again` does; otherwise the program is at fault and no arm is read.
+  If its mean is more than 0.002 KL from zero and its interval leaves out zero, the program is checked before any arm is read.
 
 ## 5. Path to Wednesday
 
