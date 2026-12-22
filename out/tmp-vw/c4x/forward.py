@@ -33,6 +33,7 @@ import c3fwd
 import gguf
 import numpy as np
 import torch
+import vq4
 from tools.reference.deepseek_v4_1_flash.measure_forward import EXPERTS
 from tools.reference.deepseek_v4_1_flash.measure_stats import Importance
 
@@ -188,12 +189,14 @@ class Donors:
 
     A donor directory has one GGUF per layer, its experts in the order of an ID list. An arm names a
     donor as NAME (the whole record), NAME:gate_up or NAME:down, or as GATE_UP+DOWN with a NAME for each. Two names need no directory:
-    `source` is the checkpoint's own MXFP4 record, `mxb3` its 3-bit encoding by BookCodec.
+    An entry without `ids` is a directory of vq4.py's files. `source` is the checkpoint's own MXFP4 record, `mxb3` its 3-bit encoding by BookCodec.
     """
 
     def __init__(self, entries, arms):
         self.dirs = {name: Path(e["dir"]) for name, e in entries.items()}
-        self.ids = {name: json.loads(Path(e["ids"]).read_text()) for name, e in entries.items()}
+        self.ids = {
+            n: json.loads(Path(e["ids"]).read_text()) for n, e in entries.items() if "ids" in e
+        }
         used = {v for spec in arms.values() for v in spec.get("donor", {}).values()}
         self.variants = sorted(used)
         for variant in self.variants:
@@ -225,13 +228,21 @@ class Donors:
 
     def layer(self, layer, wanted, device):
         """{key: {projection: (rows, info)}}. Without `info` the rows are weights. The
-        value of a donor without a directory is its name."""
+        value of a donor without a directory is its name, that of a VQ4B6 plane a vq4.Plane."""
         found, readers, decoded = {}, {}, 0
         for expert, variant in wanted:
             record = found[donor_key(expert, variant)] = {}
             for name, keep in parts(self.variants[variant]):
                 if name in ("source", "mxb3"):
                     record.update(dict.fromkeys(keep, name))
+                    continue
+                if name not in self.ids:
+                    planes = vq4.read(self.dirs[name], layer, expert, device)
+                    if missing := set(keep) - planes.keys():
+                        raise ValueError(
+                            f"{name} expert {layer}:{expert}: no plane {sorted(missing)}"
+                        )
+                    record.update({p: planes[p] for p in keep})
                     continue
                 if name not in readers:
                     path = self.dirs[name] / f"layer-{layer:02d}.gguf"
@@ -391,6 +402,8 @@ def install(arms, donors, collector):
                         plane = self.book_plane(projection, slots[row : row + 1])
                     elif planes[projection] == "source":
                         plane = self.experts(projection, slots[row : row + 1], False)[0]
+                    elif isinstance(planes[projection], vq4.Plane):
+                        plane = planes[projection].weights()
                     else:
                         plane, info = planes[projection]
                         if info is not None:

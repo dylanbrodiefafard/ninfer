@@ -47,6 +47,7 @@ def unit(args):
     digest.update(args.arms.encode())
     programs = [
         HERE / "forward.py",
+        HERE / "vq4.py",
         NEWS / "c3fwd.py",
         NEWS / "c3panel.py",
     ]

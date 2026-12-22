@@ -1,0 +1,40 @@
+#!/bin/bash
+# Pool the importance and build lists A and B from the finished collections (CPU only, idle priority).
+#
+# usage: build_final.sh OUT [FINAL_ARGS...]
+#   COLLECTIONS   the collections to use, default all three: main, News and turn starts
+#   A, B          the lists whose planes the new ones keep, default lists/a and lists/b
+# FINAL_ARGS go to both lists and can replace a default, such as --drop-error, --gate-factor, --cost or --turn.
+# Fails before any work when a planned row is missing.
+set -euo pipefail
+umask 077
+D=$(dirname -- "$(realpath -- "$0")")
+out=$(realpath -m -- "${1:?name an output folder}"); shift
+# shellcheck source=/dev/null
+source "$D/../news-score/c3env.sh"
+cd "$D"
+root=${C4X_ROOT:-/home/battlefront/ai/deepseek-1214-calib/private/c4x-20261221}
+read -ra collections <<< "${COLLECTIONS:-$root/collection $root/news/collection $root/starts/collection}"
+A=${A:-lists/a.json} B=${B:-lists/b.json}
+export CUDA_VISIBLE_DEVICES='' PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1
+python=(chrt --idle 0 "$C3_CUDA_PY")
+"${python[@]}" -c 'import sys, pathlib, arms
+whole = arms.complete([pathlib.Path(p) for p in sys.argv[1:]])
+print("complete:", *sorted(whole))
+sys.exit(f"incomplete: {missing}" if (missing := sorted(arms.WEIGHTS.keys() - whole)) else 0)' "${collections[@]}"
+mkdir -p "$out"
+common=(--routes "${collections[@]}" --drop-error 1.6 --turn 0.3 --control 0 --speed-loss 0.043
+    --worse-limit 0.10 --stay 0.1 --errors '{"vq4b6": 0.115}' --cost cost-measured.json "$@")
+"${python[@]}" merge.py --collection "${collections[@]}" --out "$out/importance.gguf" > "$out/importance.log" 2>&1 &
+merge=$!
+"${python[@]}" arms.py final "$out/a.json" "${common[@]}" --stay-near "$A" > "$out/a.log" 2>&1 &
+first=$!
+"${python[@]}" arms.py final "$out/b.json" "${common[@]}" --stay-near "$B" --total 82200000000 \
+    --codecs vq4b6 iq2_xxs iq2_xs mxb3 > "$out/b.log" 2>&1 &
+second=$!
+wait "$first"; wait "$second"
+tail -n 12 "$out/a.log" "$out/b.log"
+"${python[@]}" arms.py cover "$A" --also "$out/a.json" "$B" "$out/b.json" --routes "${collections[@]}" \
+    --control 0 --turn 0.3 --errors '{"vq4b6": 0.115}' --cost cost-measured.json | tee "$out/cover.txt"
+wait "$merge"; cat "$out/importance.log"
+(cd "$out" && sha256sum importance.gguf a.json b.json)

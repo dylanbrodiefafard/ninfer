@@ -18,6 +18,7 @@ import merge
 import numpy as np
 import readout
 import torch
+import vq4
 from tools.reference.deepseek_v4_1_flash.measure_math import ExpertDecode
 
 from tools.reference.deepseek_v4_1_flash import codecs
@@ -257,6 +258,45 @@ class Reencode(unittest.TestCase):
                          [(1, "IQ1_M"), (1, "IQ1_M"), (2, "IQ2_XS")])  # fmt: skip
         self.assertEqual(found[forward.donor_key(8, 1)], {0: "source", 1: "source", 2: "mxb3"})
 
+    def test_a_vq4b6_donor_keeps_the_planes_that_it_lacks(self):
+        rng, books = np.random.default_rng(3), vq4.encoder().BOOKS
+        segments = {"gate": (2304, 20), "up": (2304, 20), "down": (5120, 9)}
+        data = {m: rng.integers(0, 256, (*n, 57), np.uint8) for m, n in segments.items()}
+        with tempfile.TemporaryDirectory() as name:
+            np.savez(Path(name) / vq4.name(0, 7), **data, books=books)
+            np.savez(Path(name) / vq4.name(0, 8), down=data["down"], books=books)
+            arm = {"donor": {"0:7": "vq", "0:8": "vq:down"}}
+            donors = forward.Donors({"vq": {"dir": name}}, {"a": arm})
+            wanted = [(e, donors.variants.index(v)) for e, v in ((7, "vq"), (8, "vq:down"))]
+            found = donors.layer(0, wanted, torch.device("cpu"))
+            both, down = (found[forward.donor_key(*key)] for key in wanted)
+            bad = forward.Donors({"vq": {"dir": name}}, {"a": {"donor": {"0:8": "vq"}}})
+            with self.assertRaises(ValueError):
+                bad.layer(0, [(8, 0)], torch.device("cpu"))
+        self.assertEqual((sorted(both), sorted(down)), ([0, 1, 2], [2]))
+        row, column = 11, 2 * 256 + 3 * 32 + 5 * 4 + 2  # A weight that a twin complements.
+        segment = data["up"][row, 2].tolist()
+        code = int.from_bytes(segment[9 + 18 : 9 + 24], "little") >> 30 & 63
+        descriptor = segment[4]
+        value = int(books[descriptor & 31, code & 31, 2])
+        if (code >> 5) ^ (descriptor >> 5 & 1):
+            value = -1 - value
+        expected = (
+            value
+            * (5 + (descriptor >> 6))
+            * (1 + segment[0] % 8 / 8)
+            * 2.0 ** (segment[0] // 8 - 32)
+        )
+        plane = both[1]
+        self.assertEqual(float(vq4.decode(plane.segments, plane.books)[row, column]), expected)
+        self.assertEqual(tuple(both[2].weights().shape), (5120, 2304))
+
+    def test_an_earlier_list_changes_only_for_a_gain(self):
+        pack = arms.Pack()
+        before = {"mxfp4": [], "codecs": {"0:1": ["iq1_m", "mxb3"], "0:2": ["iq2_xs", "iq2_xs"]}}
+        after = {"mxfp4": [], "codecs": {"0:1": ["iq1_m", "iq2_xs"], "0:3": ["mxb3", "mxb3"]}}
+        self.assertEqual(arms.changed_planes(pack, before, after), (3, 4))
+
     def test_whole_layers_only(self):
         pack = arms.Pack()
         shares = arms.v4_shares()
@@ -346,12 +386,14 @@ class Inputs(unittest.TestCase):
     def collection(self, root, reply_rows):
         """A collection of one sweep, with one planned task of coding and the given rows of it done."""
         kinds, planned = ("reasoning", "context"), {"reasoning": 2000, "context": 100}
-        (root / "panel").mkdir()
-        plan = {f"code/{k}/{h}": planned[k] for k in kinds for h in "AB"} | {"ignored": 5}
-        (root / "panel/summary.json").write_text(json.dumps({"corpus": plan}))
+        (root / "panel/corpus").mkdir(parents=True)
+        classes = [f"code/{k}/{h}" for k in kinds for h in "AB"]
+        labels = [np.full(planned[k], i) for i, k in enumerate(k for k in kinds for _ in "AB")]
+        np.concatenate([*labels, [255] * 5]).astype(np.uint8).tofile(root / "panel/corpus/labels")
+        plan = {"classes": classes, "sessions": [{"labels": "labels"}]}
+        (root / "panel/corpus/manifest.json").write_text(json.dumps(plan))
         sweep = root / "collection/sweep-00"
         sweep.mkdir(parents=True)
-        classes = [f"code/{k}/{h}" for k in kinds for h in "AB"]
         counts = np.zeros((4, 384), np.int64)
         counts[:, :6] = [[reply_rows], [reply_rows], [100], [100]]
         for layer in range(40):

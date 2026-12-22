@@ -39,6 +39,7 @@ usage: arms.py report  [--routes DIR]...           tables; numbers only
        arms.py raises  OUT.json --also LIST...     for each output of `final` an arm with only its 3-bit
                                                    experts and its removals; needs no encoded experts
        arms.py downgrades FINAL.json OUT.json --also DIR
+       arms.py vq4 DIR OUT.json
                                                    03u4n with only the worse codecs of a list, encoded in DIR
                                                    by encode_worse.py
        arms.py fallback OUT.json [--routes DIR]... the first two mixes without removing any of cal1's experts
@@ -64,6 +65,9 @@ collection is complete; `final` and `ladder` stop when a weighted one lacks rout
 `--no-worse A-B` (default 38-39) are the layers where no expert may get a worse codec than in 03u4n, and `--worse-limit X`
 limits the coding router share on such experts in all layers.
 
+`--stay-near LIST` keeps an earlier list's codecs and removals unless another choice is better by the part `--stay`, so that
+few planes need encoding again. `--total BYTES` sets the size of all experts.
+
 `cover` and `ladder` also show the modelled decode speed against 03u4n. `--speed-loss 0.05` makes `final` and
 `ladder` lose at most 5% of it, and `--cost FILE` replaces entries of the cost model.
 
@@ -80,6 +84,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 import numpy as np
+import vq4
 
 PRIVATE = Path("/home/battlefront/ai/deepseek-1214-calib/private")
 PACK = Path(
@@ -126,8 +131,8 @@ TABLE_BYTES = {"vq4b6": 4096}  # Stored once in every plane.
 PRICES = (0.45, 0.6, 0.8, 1.0, 1.15, 1.25, 1.6, 2.0, 3.0)
 # The pack's placement model of a decode or verification round, in microseconds. `--cost FILE` replaces any of
 # these entries. The R9700 times of iq2_xs, mxb3 and mxfp4 were measured on 2026-12-21; its iq1_m and iq2_xxs, and
-# those of the 5090, are scaled from a prototype by their ratio to iq2_xs. vq4b6 is not timed on any card; it is
-# given iq1_m's time for a byte.
+# those of the 5090, are scaled from a prototype by their ratio to iq2_xs, and vq4b6 has iq1_m's time for a byte.
+# cost-measured.json holds the R9700 times measured on 2026-12-21 at 4 and 12 routed columns (mean of both).
 COST = {
     # One read of an expert, [gate and up, down].
     "primary": {
@@ -189,8 +194,10 @@ def extents(codecs):
 
 
 class Pack:
-    def __init__(self, codecs=USED):
-        self.codecs = codecs  # For new lists.
+    def __init__(self, codecs=USED, total=None, before=None, stay=0.0):
+        # For new lists: the codecs they may use, the bytes of all experts if not 03u4n's, and an earlier list whose
+        # codecs and removals they keep unless another choice is better by the part `stay`.
+        self.codecs, self.total, self.before, self.stay = codecs, total, before, stay
         keep = read_json(PACK / "step1/keep.json")["kept_experts"]
         self.kept = mask(keep[str(i)] for i in range(LAYERS))
         self.native = mask(read_json(PACK / "step1/native.json"))
@@ -360,8 +367,12 @@ def complete(directories):
     """
     found, planned = Counter(), Counter()
     for root in {sweep.parent for sweep in sweeps(directories)}:
-        plan = read_json(root.parent / "panel/summary.json")["corpus"]
-        planned.update({name: rows for name, rows in plan.items() if "/" in name})
+        corpus = root.parent / "panel/corpus"
+        manifest = read_json(corpus / "manifest.json")
+        for session in manifest["sessions"]:
+            labels = np.bincount(np.fromfile(corpus / session["labels"], np.uint8))
+            # A label past the classes marks a row that is not counted.
+            planned.update(dict(zip(manifest["classes"], labels.tolist(), strict=False)))
     for sweep in sweeps(directories):
         saved = np.load(sweep / f"layer-{DECODER:02d}.npz")
         for name, counts in zip(saved["classes"].tolist(), saved["counts"], strict=True):
@@ -724,7 +735,15 @@ def allocate(pack, shares, weights, drop_error, gate_factor, core, reads, time_p
         fixed[record] = True
     budget = float((pack.bytes[:, None] * (pack.kept & ~pack.native)).sum())
     budget += float(NATIVE_BYTES) * int((pack.native & ~fixed).sum()) + SPARE_BYTES
+    if pack.total:
+        budget = pack.total - float(NATIVE_BYTES) * int(fixed.sum())
     codecs = [c for c in ERROR if c in pack.codecs]
+    dearer, leaving = 1.0, 1.0  # What a change against the earlier list makes a choice cost.
+    if pack.before:
+        old = layout(pack, pack.before)
+        same = old[..., None] == np.array([CODECS.index(c) for c in codecs])
+        dearer = np.where(same, 1, 1 + pack.stay)
+        leaving = np.where(old[0] >= 0, 1 + pack.stay, 1)
     error = np.array([ERROR[c] for c in codecs])
     size = extents(codecs)
     # Codecs that the rule for cal1's experts forbids, by plane pair.
@@ -779,9 +798,11 @@ def allocate(pack, shares, weights, drop_error, gate_factor, core, reads, time_p
         for plane, factor in enumerate((2 * gate_factor, 1)):
             damage = error + charge * lower[plane]
             options = share[..., None] * factor * damage + price * size[plane]
-            options = options + time_price * clock[plane]
+            options = (options + time_price * clock[plane]) * (
+                dearer if pack.before is None else dearer[plane]
+            )
             planes_cost.append(np.where(barred[plane], np.inf, options))
-        gone = share * drop_error * (2 * gate_factor + 1) + moved
+        gone = (share * drop_error * (2 * gate_factor + 1) + moved) * leaving
         totals = []
         for members in sets:
             cost = sum(options[..., members].min(-1) for options in planes_cost)
@@ -1276,6 +1297,45 @@ def downgrades(pack, plan, folder, shares):
     return {"donors": donors, "null": False, "arms": {"worse": {"donor": donor}}}
 
 
+def most_used(pack, shares, codec):
+    """(layer, expert) of 03u4n's experts with a plane in `codec`, by coding router share, the most used first."""
+    share = np.nanmean(shares["code"], axis=0)
+    codes = layout(pack, {})
+    held = np.argwhere((codes == CODECS.index(codec)).any(0))
+    return sorted(map(tuple, held.tolist()), key=lambda at: -share[at])
+
+
+def vq4_arms(pack, folder, shares):
+    """Test arms: 03u4n with the IQ1_M planes that encode_vq4.py has encoded in VQ4B6: all of them, only those of
+    gate and up, and only those of down."""
+    share, arms = np.nanmean(shares["code"], axis=0), {"vq4": {}, "vq4-gate_up": {}, "vq4-down": {}}
+    size = extents(CODECS)
+    part, count, grown = 0.0, 0, dict.fromkeys(arms, 0)
+    for layer, expert in most_used(pack, shares, "iq1_m"):
+        if not (folder / vq4.name(layer, expert)).exists():
+            continue
+        part, count = part + share[layer, expert], count + 1
+        record, wanted = f"{layer}:{expert}", []
+        for at, plane in enumerate(("gate_up", "down")):
+            if pack.pairs[layer][at] == "iq1_m":
+                wanted.append(plane)
+                arms[f"vq4-{plane}"][record] = f"vq4b6:{plane}"
+                more = size[at, CODECS.index("vq4b6")] - size[at, CODECS.index("iq1_m")]
+                grown[f"vq4-{plane}"] += int(more)
+                grown["vq4"] += int(more)
+        arms["vq4"][record] = "vq4b6" if len(wanted) == 2 else f"vq4b6:{wanted[0]}"
+    print(f"{count} experts with {part / LAYERS:.1%} of the coding router share;",
+          ", ".join(f"{a}: {len(d)} experts, {grown[a] / 1e6:.0f} MB larger" for a, d in arms.items()))  # fmt: skip
+    entry = {"vq4b6": {"dir": str(folder.resolve())}}
+    return {"donors": entry, "null": False, "arms": {a: {"donor": d} for a, d in arms.items()}}
+
+
+def changed_planes(pack, before, after):
+    """Planes that `after` keeps and that `before` does not hold in the same codec, so that need encoding."""
+    old, new = layout(pack, before), layout(pack, after)
+    return int(((new >= 0) & (new != old)).sum()), int((new >= 0).sum())
+
+
 def compare(shares, first, second):
     """What differs between two outputs of `final`, and what each costs every workload."""
     plans = [read_json(p) for p in (first, second)]
@@ -1379,6 +1439,7 @@ def main():
             "listed",
             "raises",
             "downgrades",
+            "vq4",
             "fallback",
             "planes",
             "demote",
@@ -1416,13 +1477,18 @@ def main():
     )
     parser.add_argument("--no-worse", type=layer_range, default=range(38, 40), help="layers, A-B")
     parser.add_argument("--worse-limit", type=float, help="at most this part of the coding share")
+    parser.add_argument(
+        "--total", type=int, help="bytes of all experts; default 03u4n's and its spare"
+    )
+    parser.add_argument("--stay-near", type=Path, help="an earlier list, to change few codecs")
+    parser.add_argument("--stay", type=float, default=0.1, help="how much better a change must be")
     parser.add_argument("--as", dest="as_list", type=Path, help="a list whose saved inputs to use")
     parser.add_argument("--band", type=layer_range)
     parser.add_argument("--donor", action="append", default=[])
     args = parser.parse_args()
     if (args.out is None) != (args.command == "report"):
         parser.error("every command except report writes one arms file")
-    if (args.other is None) != (args.command not in ("compare", "listed", "downgrades")):
+    if (args.other is None) != (args.command not in ("compare", "listed", "downgrades", "vq4")):
         parser.error("only compare, listed and downgrades take two files")
     if args.as_list:
         saved = read_json(args.as_list)["inputs"]
@@ -1443,7 +1509,9 @@ def main():
     COST.update(args.cost)
     if "mxb3" not in args.codecs:
         parser.error("the protected experts need mxb3")
-    pack = Pack(args.codecs)
+    pack = Pack(
+        args.codecs, args.total, read_json(args.stay_near) if args.stay_near else None, args.stay
+    )
     if args.command == "listed":
         args.other.write_text(json.dumps(listed(pack, read_json(args.out), args.donor)))
         return
@@ -1457,6 +1525,9 @@ def main():
     if args.command == "demote":
         donor = donor_entry(args.donor[0]) if args.donor else None
         args.out.write_text(json.dumps(demotions(pack, donor)))
+        return
+    if args.command == "vq4":
+        args.other.write_text(json.dumps(vq4_arms(pack, args.out, v4_shares())))
         return
     if args.command == "downgrades":
         spec = downgrades(pack, read_json(args.out), args.also[0], v4_shares())
@@ -1506,10 +1577,17 @@ def main():
             "without": args.without,
             "routes": [str(x.resolve()) for x in sweeps(args.routes)],
             "codecs": list(args.codecs),
+            "total": args.total,
+            "stay_near": str(args.stay_near.resolve()) if args.stay_near else None,
+            "stay": args.stay,
             "errors": ERROR,
             "cost": COST,
         }
         args.out.write_text(list_text(plan))
+        if pack.before:
+            print(
+                "  to encode anew: {} of {} planes".format(*changed_planes(pack, pack.before, plan))
+            )
         return
     if args.command == "plane-factor":
         plane_factor(pack, shares, [read_json(x) for x in (args.out, *args.also)], args.results)

@@ -46,7 +46,9 @@ def main():
     args = parser.parse_args()
     base = arms.read_json(args.base)
     inputs = SimpleNamespace(**base["inputs"])
-    pack = BookPack(inputs.codecs)
+    before = arms.read_json(inputs.stay_near) if inputs.stay_near else None
+    settings = inputs.codecs, inputs.total, before, inputs.stay
+    pack = BookPack(*settings)
     arms.ERROR.update(inputs.errors)
     arms.COST.update(inputs.cost)
     routes = [Path(x) for x in inputs.routes]
@@ -61,7 +63,7 @@ def main():
                 inputs.speed_loss, inputs.no_worse, inputs.worse_limit,
             )  # fmt: skip
 
-    again = json.loads(arms.list_text(choose(arms.Pack(inputs.codecs))))
+    again = json.loads(arms.list_text(choose(arms.Pack(*settings))))
     if (again["codecs"], again["mxfp4"]) != (base["codecs"], base["mxfp4"]):
         raise ValueError("the saved inputs do not reproduce the first list")
     BookPack.keep = frozenset(tuple(map(int, r.split(":"))) for r in args.keep)
