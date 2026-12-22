@@ -58,6 +58,7 @@ def test_verify_reads_every_plane_and_publishes_its_result(tmp_path, monkeypatch
             yield data
 
     artifact = tmp_path / "superset.ninfer"
+    monkeypatch.setattr(pack, "PAUSE_FILES", ())  # A real pause must not hold the test.
     pace = pack.Pace(pack.Host(1e6, 0))
     with Artifact.open(base) as source:
         td.assemble(
@@ -285,3 +286,23 @@ def test_workers_begin_one_after_another_and_do_not_outlast_the_jobs(monkeypatch
         first, second = begun.get(), begun.get()
         assert second - first > 0.8
     assert time.monotonic() - start < 2.5
+
+
+def fail_while_workers_wait(host):
+    args = SimpleNamespace(threads=4, worker_interval=60.0, importance=None, iq_encoder=None)
+    with ExitStack() as stack:
+        pool = pack.worker_pool(stack, host, args, None, None)
+        pool.submit(abs, -3).result()
+        raise SystemExit(7)
+
+
+def test_an_error_ends_the_packer_while_workers_wait_for_their_turn(monkeypatch):
+    monkeypatch.setattr(pack, "DirectSource", lambda *_: None)
+    monkeypatch.setattr(pack, "Ggml", lambda: None)
+    host = SimpleNamespace(close=lambda: None, signal_workers=pack.Host.signal_workers)
+    packer = mp.get_context("fork").Process(target=fail_while_workers_wait, args=(host,))
+    packer.start()
+    packer.join(15)
+    ended = packer.exitcode
+    packer.kill()
+    assert ended == 7

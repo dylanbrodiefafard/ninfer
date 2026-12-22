@@ -294,8 +294,11 @@ def start_worker(turns, seconds, closing, audit, snapshot, shards, importance, p
     with turns:
         turn = turns.value
         turns.value += 1
-    if closing.wait(turn * seconds):
-        return  # The jobs ran out before this worker's turn.
+    begin = time.monotonic() + turn * seconds
+    while time.monotonic() < begin:
+        if closing.value:
+            return  # The jobs ran out before this worker's turn.
+        time.sleep(0.2)
     worker = SimpleNamespace(
         source=DirectSource(audit, snapshot, shards),
         importance=Importance(importance) if importance else None,
@@ -588,7 +591,9 @@ def bounded(pool, function, jobs, limit):
 
 def worker_pool(stack, host, args, snapshot, shards):
     fork = mp.get_context("fork")
-    closing = fork.Event()
+    closing = fork.RawValue(
+        "b", 0
+    )  # Setting an Event would wait for workers that abandon() killed.
     pool = ProcessPoolExecutor(
         args.threads,
         mp_context=fork,
@@ -600,7 +605,7 @@ def worker_pool(stack, host, args, snapshot, shards):
     )
 
     def shut_down(*_):
-        closing.set()
+        closing.value = 1
         pool.shutdown(cancel_futures=True)
 
     stack.push(shut_down)
