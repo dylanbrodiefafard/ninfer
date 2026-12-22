@@ -151,7 +151,7 @@ class Host:
         if self.limits is not None:
             try:
                 self.read_limits()
-            except (OSError, ValueError) as error:
+            except (OSError, TypeError, ValueError) as error:
                 print(f"keeping the last limits: {error}", flush=True)
         reason = self.trouble()
         if (reason is None) != (self.reason is None):
@@ -183,9 +183,10 @@ class Host:
         self.thread.start()
 
     def close(self):
-        """End the thread and let the workers run, so that they can end."""
+        """End the thread and any pause. May be repeated."""
         self.closed.set()
         self.thread.join()
+        self.free.set()
         self.signal_workers(signal.SIGCONT)
 
     def wait(self):
@@ -474,7 +475,14 @@ def worker_pool(stack, host, args, snapshot, shards):
         initargs=(SOURCE, snapshot, shards, args.importance, args.iq_encoder),
     )
     stack.push(lambda *_: pool.shutdown(cancel_futures=True))
-    stack.push(lambda *_: host.close())  # First: a stopped worker would never end.
+
+    def abandon(kind, *_):
+        """After an error or a signal, also during a pause: the layers under way are lost in any case."""
+        if kind is not None:
+            host.close()
+            host.signal_workers(signal.SIGKILL)
+
+    stack.push(abandon)
     return pool
 
 
@@ -925,8 +933,11 @@ def main():
     os.umask(0o077)
     args.work.mkdir(mode=0o700, parents=True, exist_ok=True)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    campaign = Campaign(args, host)
-    {"encode": encode_layers, "assemble": assemble, "verify": verify}[args.command](campaign)
+    try:
+        campaign = Campaign(args, host)
+        {"encode": encode_layers, "assemble": assemble, "verify": verify}[args.command](campaign)
+    finally:
+        host.close()
 
 
 if __name__ == "__main__":

@@ -175,8 +175,9 @@ def test_limits_follow_the_clock(tmp_path, monkeypatch):
     limits.write_text('[["2026-01-01 00:00", 150, 30], ["2026-01-02 00:00", 100, 40]]')
     host.look()
     assert (host.megabytes, host.reason) == (100, "35 GiB available")
-    limits.write_text("[")  # Half written: the last limits stay.
-    host.look()
+    for broken in ("[", "null", '[["2026-01-01 00:00", null, 30]]'):  # The last limits stay.
+        limits.write_text(broken)
+        host.look()
     assert host.megabytes == 100 and not host.free.is_set()
 
 
