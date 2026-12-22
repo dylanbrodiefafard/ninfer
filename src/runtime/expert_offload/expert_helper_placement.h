@@ -22,6 +22,25 @@ struct ExpertBankBudget {
     std::size_t reserve_bytes = 0;
 };
 
+// A mixed IQ helper frees its provisional graphs and captures the final ones after placement has
+// spent the measured free VRAM. The final graphs request no more memory, but the driver may still
+// hold freed pages when the bank is allocated, so the reserve of such a helper includes this many
+// bytes for that difference.
+inline constexpr std::size_t kGraphRebuildReserveBytes = std::size_t{16} << 20;
+
+// Whether the bank still fits after the rebuild. `free_before` and `free_after` are the free VRAM
+// with the provisional and the final graphs; `pending_bytes` is the part of the reserve not yet
+// allocated, which includes kGraphRebuildReserveBytes. A shortfall may use only that allowance.
+[[nodiscard]] constexpr bool graph_rebuild_fits(std::size_t free_before, std::size_t free_after,
+                                                std::size_t pending_bytes, std::size_t bank_bytes) {
+    const std::size_t shortfall = free_before > free_after ? free_before - free_after : 0;
+    if (shortfall > kGraphRebuildReserveBytes || pending_bytes < kGraphRebuildReserveBytes) {
+        return false;
+    }
+    const std::size_t remaining = pending_bytes - shortfall;
+    return remaining <= free_after && bank_bytes <= free_after - remaining;
+}
+
 // The cold helper's bank in a two-helper placement: every record of the complement of P that the
 // hot bank leaves out. Per-layer figures follow the hot bank's layer_bytes/layer_counts.
 struct ExpertColdBank {

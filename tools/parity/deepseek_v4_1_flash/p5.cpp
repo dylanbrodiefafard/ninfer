@@ -39,6 +39,7 @@
 #include "runtime/expert_offload/expert_movement.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 #    include "runtime/expert_offload/expert_helper_set.h"
+#    include "resident_records.h"
 #    include "stocked_copy_replay.h"
 #endif
 #include "targets/deepseek_v4_1_flash/impl/load/model.h"
@@ -117,6 +118,8 @@ constexpr std::string_view kUsage =
                        Requires --speed-rounds 0.
   --frontier-output FILE  exact FP32 prefill-frontier rows for each lane.
   --check-prefill-append  compare a short fresh prefill with an equivalent split append.
+  --resident-only         read every resident expert record back from its cards, compare its bytes
+                          and codec tag with the artifact, and run nothing else.
   --prefill-only          run only the direct frontiers and split-append comparison.
   --speed-only            skip numerical checks and measure decode, verify and prefill.
   --logit-output FILE  exact FP32 bytes of decode and verify logits, in run/round/column order
@@ -145,6 +148,7 @@ struct Options {
     std::string expert_profile;
     std::string expert_primary_pins;
     bool check_stocked_copies        = false;
+    bool resident_only               = false;
     std::int32_t lanes               = kBaselineLanes;
     std::int32_t prompt              = 1100;
     std::int32_t steps               = 32;
@@ -207,6 +211,8 @@ Options parse(int argc, char** argv) {
             o.content_identity = true;
         } else if (a == "--check-stocked-copies") {
             o.check_stocked_copies = true;
+        } else if (a == "--resident-only") {
+            o.resident_only = true;
         } else if (a == "--lanes") {
             o.lanes = std::stoi(take());
         } else if (a == "--prompt") {
@@ -314,6 +320,12 @@ Options parse(int argc, char** argv) {
          o.mirror_dispatch != ds::MirrorDispatch::UseCopies || o.speed_rounds != 0)) {
         throw std::invalid_argument("the stocked-copy check needs static ranked mirrors, copy "
                                     "dispatch, and no speed cells");
+    }
+    if (o.resident_only &&
+        (!use_pair || o.adaptive || o.flex_mirrors || o.exchange_test || o.check_stocked_copies ||
+         o.prefill_only || o.speed_only || o.speed_rounds != 0 || !o.logit_output.empty())) {
+        throw std::invalid_argument(
+            "resident-only needs a static helper pair, no other check and --speed-rounds 0");
     }
     if (o.prefill_only &&
         (!o.check_prefill_append || o.frontier_output.empty() || o.speed_rounds != 0 ||
@@ -855,15 +867,14 @@ bool check_frontier(ds::Program& program, const std::vector<Stream>& streams, co
                 program.copy_route_ids(kPrompt, ids);
                 for (std::size_t l = 0; l < rows.size(); ++l) {
                     const auto& layer = files.active[l];
-                    std::array<std::set<std::int32_t>, sides.size()> codecs;
+                    std::array<std::set<ninfer::ops::IqExpertCodecPair>, sides.size()> codecs;
                     for (const auto id : std::span(ids).subspan(l * stride, stride)) {
                         if (id < 0) { continue; }
                         const auto expert = static_cast<std::size_t>(id);
                         const auto side   = plan.tiers.at(layer.active_offset + expert);
                         for (std::size_t bank = 0; bank < sides.size(); ++bank) {
                             if (side == sides[bank]) {
-                                codecs[bank].insert(
-                                    ninfer::ops::iq_expert_codec_tag(rows[l].at(expert).codecs));
+                                codecs[bank].insert(rows[l].at(expert).codecs);
                             }
                         }
                     }
@@ -1232,8 +1243,9 @@ std::vector<std::int32_t> source_ids(const ds::ExpertRecordFiles& files) {
 
 int run(const Options& o) {
 #ifndef NINFER_ENABLE_HIP_EXPERT_HELPER
-    if (o.adaptive || o.check_stocked_copies) {
-        throw std::invalid_argument("P5 adaptive residency and stocked-copy checks require HIP");
+    if (o.adaptive || o.check_stocked_copies || o.resident_only) {
+        throw std::invalid_argument(
+            "P5 adaptive residency, stocked-copy and resident checks require HIP");
     }
 #endif
     static_cast<void>(
@@ -1328,6 +1340,22 @@ int run(const Options& o) {
     }
     bool packet_ok = true;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (o.resident_only) {
+        const auto checked =
+            ninfer::parity::check_resident_records(program, reader, model.expert_records());
+        constexpr std::array sides{"primary", "hot", "cold"};
+        for (std::size_t side = 0; side < sides.size(); ++side) {
+            summary["resident_records"][sides[side]] = {{"records", checked.at(side).records},
+                                                        {"bytes", checked.at(side).bytes}};
+        }
+        summary["ok"] = true;
+        std::ofstream output;
+        output.exceptions(std::ios::badbit | std::ios::failbit);
+        output.open(o.out);
+        output << summary.dump(1) << '\n';
+        output.close();
+        return 0;
+    }
     if (o.check_stocked_copies) {
         packet_ok =
             check_stocked_copies(program, o, streams, reader, model.expert_records(), summary) == 0;

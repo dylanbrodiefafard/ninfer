@@ -137,7 +137,7 @@ std::size_t record_parts(const ExpertOffloadModel& model) {
 // upload checksums of the largest possible bank (every part of every record), plus 32 MiB of
 // headroom for allocator rounding and what no startup step exercises. The upload source (the
 // record pass's read slots, which ExpertHelperSet registers before place() measures) and the
-// mirror staging are pinned host memory.
+// mirror staging are pinned host memory. A mixed IQ helper adds kGraphRebuildReserveBytes.
 // The first service rounds report any further device use (Impl::report_service_memory).
 constexpr std::size_t kHelperHeadroomBytes = std::size_t{32} << 20;
 // The bank is one allocation of at most the device's total VRAM less this many bytes. On the R9700
@@ -613,8 +613,9 @@ struct ExpertHelper::Impl {
             if (!iq.row_pairs.empty()) {
                 std::vector<std::int32_t> tags;
                 tags.reserve(iq.row_pairs.size());
+                const auto slots = iq.codec_slots();
                 for (const auto pair : iq.row_pairs) {
-                    tags.push_back(ops::iq_expert_codec_tag(pair));
+                    tags.push_back(ops::iq_expert_codec_tag(pair, slots));
                 }
                 iq_row_codecs.emplace(tags.size() * sizeof(tags[0]));
                 std::vector<std::int32_t> readback(tags.size());
@@ -644,7 +645,8 @@ struct ExpertHelper::Impl {
             prefill_response_stream, iq_row_codecs.has_value());
         prepared_requested_bytes = execution_bytes();
         prepared_bytes           = measured_use_bytes(prepared_requested_bytes, "graph setup");
-        memory.reserve_bytes     = prepared_bytes + upload_device_bytes + kHelperHeadroomBytes;
+        memory.reserve_bytes     = prepared_bytes + upload_device_bytes + kHelperHeadroomBytes +
+                                   (iq_row_codecs ? kGraphRebuildReserveBytes : 0);
         if (residency == ExpertResidencyMode::Adaptive) { probe_registration(); }
         bank_limit_bytes = initial.total_bytes > kBankUnallocatableBytes
                                ? (initial.total_bytes - kBankUnallocatableBytes) / 256 * 256
@@ -662,21 +664,23 @@ struct ExpertHelper::Impl {
                                                      const std::vector<bool>* durable) const {
         if (!table) { throw std::logic_error("IQ schedule requires an address table"); }
         const auto* addresses = static_cast<const std::uint64_t*>(table->data());
+        const auto slots      = iq.codec_slots();
         std::vector<IqHelperBank> layers(iq.layers.size());
         for (std::size_t layer = 0; layer < layers.size(); ++layer) {
             const auto begin = iq.begin(layer);
             const auto width = iq.width(layer);
             const auto phase = [&](const std::vector<bool>* eligible) {
-                IqHelperBank::Schedule schedule{.codecs = iq.layers[layer]};
+                IqHelperBank::Schedule schedule{.codecs = iq.layers[layer], .slots = slots};
                 if (!iq_row_codecs) { return schedule; }
                 const auto* tags = static_cast<const std::int32_t*>(iq_row_codecs->data()) + begin;
                 if (eligible == nullptr) {
                     schedule.row_codecs = tags;
                     // An even share per codec already saturates the eight slots per row block.
                     for (std::size_t c = 0; c < ops::kIqExpertCodecCount; ++c) {
-                        if (ops::kIqExpertCodecs[c].helper) {
+                        if (ops::kIqExpertCodecs[c].helper &&
+                            slots.find(static_cast<ops::IqExpertCodec>(c)) < ops::kIqPackCodecs) {
                             schedule.gate_up[c] =
-                                static_cast<std::int32_t>(width / ops::kIqExpertCodecCount);
+                                static_cast<std::int32_t>(width / ops::kIqPackCodecs);
                         }
                     }
                     schedule.down = schedule.gate_up;
@@ -721,10 +725,19 @@ struct ExpertHelper::Impl {
             prefill_response_stream);
         const auto exact_free = device.info().free_bytes;
         const auto pending    = memory.reserve_bytes - prepared_bytes;
-        if (exact_free < envelope_free || pending > exact_free ||
-            bank_bytes > exact_free - pending) {
+        std::fprintf(stderr,
+                     "expert-helper graph rebuild pci=%s free-before=%zu free-after=%zu "
+                     "allowance=%zu bank=%zu pending=%zu\n",
+                     initial.pci.c_str(), envelope_free, exact_free, kGraphRebuildReserveBytes,
+                     bank_bytes, pending);
+        if (!graph_rebuild_fits(envelope_free, exact_free, pending, bank_bytes)) {
             throw HipError("expert helper " + initial.pci +
-                           ": exact mixed graphs or bank exceed the measured envelope");
+                           ": the bank does not fit after the mixed graph rebuild (free " +
+                           std::to_string(envelope_free) + " -> " + std::to_string(exact_free) +
+                           " bytes, allowed shortfall " +
+                           std::to_string(kGraphRebuildReserveBytes) + ", bank " +
+                           std::to_string(bank_bytes) + ", pending reserve " +
+                           std::to_string(pending) + ")");
         }
         prepared_requested_bytes = execution_bytes();
         sampled_free_bytes       = exact_free;

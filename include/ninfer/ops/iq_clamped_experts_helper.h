@@ -70,9 +70,11 @@ struct IqHelperExpertBank {
     IqExpertCodecPair codecs;
     std::int32_t width = kIqExpertsPerLayer;
 
-    // Mixed only. Immutable I32 [width] tags (iq_expert_codec_tag), and the launch bounds
-    // including all records eligible for this phase, not just this packet's routes.
+    // Mixed only. Immutable I32 [width] tags (iq_expert_codec_tag) made with `slots`, and the
+    // launch bounds by codec, including all records eligible for this phase, not just this
+    // packet's routes.
     const std::int32_t* row_codecs = nullptr;
+    IqCodecSlots slots             = {};
     IqCodecCounts gate_up_eligible{};
     IqCodecCounts down_eligible{};
 };

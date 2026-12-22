@@ -17,9 +17,11 @@
 //   conformance  against the same oracle evaluating the A8 profile in FP64 (h quantized by the
 //                same rule, r_q): ||y - r_q|| <= (u + delta) ||r_q|| and, per element,
 //                |y_k - r_q,k| <= u |r_q,k| + delta max_k |r_q,k|, where u = 2^-8 is the BF16
-//                output rounding and delta = 2e-3 a margin (not derived) over the Op's FP32 sums
-//                and rare rounding-boundary flips (a code one step off where the FP32 h lies within
-//                its FP32 error of a midpoint), each worth about 6e-4 of ||y||.
+//                output rounding and delta = 2e-3 a margin (not derived) over the Op's FP32 sums.
+//                Where h / scale lies within kTieWindow of a midpoint, FP32 and FP64 may round to
+//                different codes, both correct. One step there is worth w |D| scale in a row, which
+//                for a large weight exceeds these limits, so r_q takes at each such tie whichever
+//                of the two codes fits y better over all 5120 rows (resolve_ties).
 // plus exact checks: rows of tokens without an active entry are +0, rows at or past N are not
 // written, a repeated call is bit-identical, a token's row is bit-identical whatever the other
 // tokens of the call (solo calls against prefill calls), the token count is clamped to
@@ -39,6 +41,7 @@
 #include "ops/r9700/iq_clamped_experts_mailbox.h"
 #include "ops/r9700/mxb3_lane.h"
 #include "ops/r9700/mxfp4_lane.h"
+#include "ops/r9700/vq4b6_lane.h"
 
 #include <hip/hip_runtime.h>
 
@@ -52,6 +55,7 @@
 #include <exception>
 #include <filesystem>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -82,6 +86,10 @@ constexpr int kThreads  = 8; // oracle threads
 constexpr double kUnitRoundoff = 0x1p-8; // BF16 round to nearest even, relative
 constexpr double kDelta        = 2.0e-3;
 constexpr double kSemantic     = 2.0e-2;
+// The distance of h / scale from a rounding midpoint, in codes, below which the Op's FP32 h may
+// round the other way: above the largest FP32 deviation of h / scale measured in a CPU model of the
+// Op's arithmetic over the --mxfp4 pairs (5.5e-4).
+constexpr double kTieWindow = 0x1p-10;
 
 // An extent above the last item cap of 8 (max_tokens 96), whose calls take Wb items.
 constexpr int kWideTokens = 128;
@@ -411,10 +419,18 @@ std::vector<std::uint16_t> run(const Bank& bank, DeviceCall& dev, const Call& ca
 // --- Oracle
 // ---------------------------------------------------------------------------------------
 
-// r and r_q of the checked tokens, [checked][5120].
+// One A8 code at a rounding tie: what the other admissible code adds to r_q of checked token
+// `token`.
+struct Tie {
+    std::size_t token;
+    std::vector<double> delta; // [5120]
+};
+
+// r and r_q of the checked tokens, [checked][5120], and the ties of r_q.
 struct Reference {
     std::vector<double> r;
     std::vector<double> rq;
+    std::vector<Tie> ties;
 };
 
 double dot(const float* w, const double* x, int k) {
@@ -441,6 +457,42 @@ void quantize_a8(const std::vector<double>& h, std::vector<double>& hq) {
     }
 }
 
+// The indices of h whose A8 code is at a tie, with the change of hq that the other code makes.
+std::vector<std::pair<int, double>> find_ties(const std::vector<double>& h) {
+    std::vector<std::pair<int, double>> ties;
+    for (std::size_t g = 0; g < h.size(); g += 32) {
+        double amax = 0.0;
+        for (std::size_t i = g; i < g + 32; ++i) { amax = std::max(amax, std::fabs(h[i])); }
+        const double scale = amax / 127.0;
+        for (std::size_t i = g; i < g + 32 && scale > 0.0; ++i) {
+            const double q    = h[i] / scale;
+            const double low  = std::floor(q);
+            const double code = std::nearbyint(q);
+            if (std::fabs(q - low - 0.5) < kTieWindow) {
+                ties.emplace_back(static_cast<int>(i), (2.0 * low + 1.0 - 2.0 * code) * scale);
+            }
+        }
+    }
+    return ties;
+}
+
+// Moves r_q of checked token i to the other code at every tie where that lowers ||y - r_q||. Each
+// tie is one decision for all 5120 rows, so an error that is not a one-step code change stays.
+void resolve_ties(Reference& ref, std::size_t i, const std::uint16_t* y) {
+    double* const rq = ref.rq.data() + i * kHidden;
+    for (const Tie& tie : ref.ties) {
+        if (tie.token != i) { continue; }
+        double fit  = 0.0;
+        double size = 0.0;
+        for (std::size_t k = 0; k < tie.delta.size(); ++k) {
+            fit += (bf16_value(y[k]) - rq[k]) * tie.delta[k];
+            size += tie.delta[k] * tie.delta[k];
+        }
+        if (2.0 * fit <= size) { continue; }
+        for (std::size_t k = 0; k < tie.delta.size(); ++k) { rq[k] += tie.delta[k]; }
+    }
+}
+
 Reference oracle(const Bank& bank, const Call& call, const std::vector<int>& checked) {
     const std::size_t c = checked.size();
     // Work units: (checked token index, slot) pairs grouped by distinct record.
@@ -454,7 +506,8 @@ Reference oracle(const Bank& bank, const Call& call, const std::vector<int>& che
         }
     }
     std::vector<Reference> partial(kThreads, Reference{std::vector<double>(c * kHidden, 0.0),
-                                                       std::vector<double>(c * kHidden, 0.0)});
+                                                       std::vector<double>(c * kHidden, 0.0),
+                                                       {}});
     std::vector<std::thread> workers;
     for (int w = 0; w < kThreads; ++w) {
         workers.emplace_back([&, w] {
@@ -482,6 +535,19 @@ Reference oracle(const Bank& bank, const Call& call, const std::vector<int>& che
                     quantize_a8(h, hq);
                     hs[u]  = h;
                     hqs[u] = hq;
+                    const double weight =
+                        call.weights[t * kRoutes + static_cast<std::size_t>(units[u].second)];
+                    for (const auto& [k, change] : find_ties(h)) {
+                        Tie tie{static_cast<std::size_t>(units[u].first),
+                                std::vector<double>(kHidden)};
+                        for (std::size_t row = 0; row < tie.delta.size(); ++row) {
+                            tie.delta[row] =
+                                weight * change *
+                                static_cast<double>(
+                                    bank.down[d][row * kInter + static_cast<std::size_t>(k)]);
+                        }
+                        partial[w].ties.push_back(std::move(tie));
+                    }
                 }
                 for (int row = 0; row < kHidden; ++row) {
                     const float* dr = bank.down[d].data() + static_cast<std::size_t>(row) * kInter;
@@ -497,8 +563,9 @@ Reference oracle(const Bank& bank, const Call& call, const std::vector<int>& che
         });
     }
     for (auto& w : workers) { w.join(); }
-    Reference ref{std::vector<double>(c * kHidden, 0.0), std::vector<double>(c * kHidden, 0.0)};
-    for (const Reference& p : partial) {
+    Reference ref{std::vector<double>(c * kHidden, 0.0), std::vector<double>(c * kHidden, 0.0), {}};
+    for (Reference& p : partial) {
+        std::ranges::move(p.ties, std::back_inserter(ref.ties));
         for (std::size_t i = 0; i < ref.r.size(); ++i) {
             ref.r[i] += p.r[i];
             ref.rq[i] += p.rq[i];
@@ -534,10 +601,11 @@ bool token_active(const Call& call, int t) {
 
 void check_numeric(const Bank& bank, const Call& call, const std::vector<std::uint16_t>& y,
                    const std::vector<int>& checked, Verdict& v) {
-    const Reference ref = oracle(bank, call, checked);
+    Reference ref = oracle(bank, call, checked);
     for (std::size_t i = 0; i < checked.size(); ++i) {
         const auto t = static_cast<std::size_t>(checked[i]);
         if (!token_active(call, checked[i])) { continue; }
+        resolve_ties(ref, i, y.data() + t * kHidden);
         double err2 = 0, conform2 = 0, eq2 = 0, r2 = 0, rq2 = 0, rq_max = 0;
         for (int k = 0; k < kHidden; ++k) {
             const double got = bf16_value(y[t * kHidden + k]);
@@ -955,7 +1023,7 @@ void run_artifact_layer(const artifact::Reader& reader, int layer, Totals& total
 }
 
 // Pairs of the codecs with gfx1201 kernels. The routed first six use every codec in both
-// projections, most with a different codec in the other.
+// projections, each with a different codec in the other.
 constexpr auto kMixedPairs = [] {
     std::array<IqExpertCodec, ops::kIqExpertCodecCount> codecs{};
     std::size_t count = 0;
@@ -964,7 +1032,7 @@ constexpr auto kMixedPairs = [] {
     }
     std::array<IqExpertCodecPair, kDistinct> pairs{};
     for (std::size_t d = 0; d < pairs.size(); ++d) {
-        pairs[d] = {codecs[d % count], codecs[(d + d / count) % count]};
+        pairs[d] = {codecs[d % count], codecs[(d + 1) % count]};
     }
     return pairs;
 }();
@@ -974,6 +1042,7 @@ constexpr auto i2 = IqExpertCodec::Iq2Xxs;
 constexpr auto i3 = IqExpertCodec::Iq2Xs;
 constexpr auto m4 = IqExpertCodec::Mxfp4;
 constexpr auto b3 = IqExpertCodec::Mxb3;
+constexpr auto v4 = IqExpertCodec::Vq4b6;
 
 // MXFP4 in either plane beside every GGUF codec in the other.
 constexpr std::array<IqExpertCodecPair, kDistinct> kMxfp4MixedPairs{{
@@ -1000,11 +1069,23 @@ constexpr std::array<IqExpertCodecPair, kDistinct> kMxb3MixedPairs{{
     {i2, i2},
 }};
 
+// VQ4B6 in either plane beside another codec in the other, as for MXB3.
+constexpr std::array<IqExpertCodecPair, kDistinct> kVq4b6MixedPairs{{
+    {v4, i3},
+    {i3, v4},
+    {m4, v4},
+    {v4, b3},
+    {v4, v4},
+    {i1, v4},
+    {v4, i1},
+    {i2, i2},
+}};
+
 // --- Lane decode ---------------------------------------------------------------------------
 
-// What the Op's Column<Mxfp4> or Column<Mxb3> holds of one chunk: weight[ib][s][0..1] are the
-// lane's int8 weights of group 2 s + kh, bytes in the order 0, 2, 4, 6, 1, 3, 5, 7, and scale[ib]
-// their scale in the row.
+// What the Op's Column of a register-decoded codec holds of one chunk: weight[ib][s][0..1] are the
+// lane's int8 weights of group 2 s + kh, bytes in the order 0, 2, 4, 6, 1, 3, 5, 7 (VQ4B6: in
+// natural order), and scale[ib] their scale in the row.
 struct LaneDecode {
     std::uint32_t weight[8][2][2];
     float scale[8];
@@ -1073,9 +1154,55 @@ __global__ void decode_mxb3_lanes(const std::uint8_t* chunks, LaneDecode* out) {
     }
 }
 
+// The books of the VQ4B6 lane check: random words, the same on both sides.
+__host__ __device__ std::uint32_t check_book_word(std::uint32_t i) {
+    std::uint32_t z = (i + 1) * 0x9E3779B9U;
+    z               = (z ^ (z >> 16)) * 0x85EBCA6BU;
+    return z ^ (z >> 13);
+}
+
+// One wave per chunk.
+__global__ void decode_vq4b6_lanes(const std::uint8_t* chunks, LaneDecode* out) {
+    namespace vq4b6 = ops::iq::vq4b6;
+    __shared__ std::uint32_t table[vq4b6::kTableWords];
+    const int lane = static_cast<int>(threadIdx.x);
+    for (int i = lane; i < vq4b6::kBookWords; i += 32) {
+        vq4b6::store_entry(table, i, check_book_word(static_cast<std::uint32_t>(i)));
+    }
+    __syncthreads();
+    const int g       = lane & 7;
+    const int r       = (lane >> 3) & 1;
+    const int kh      = lane >> 4;
+    const auto* chunk = chunks + static_cast<std::size_t>(blockIdx.x) * ops::iq::Vq4b6Chunk::kBytes;
+    const auto* low =
+        reinterpret_cast<const std::uint32_t*>(chunk + vq4b6::code_low_offset(g, r, kh));
+    const auto* high =
+        reinterpret_cast<const std::uint32_t*>(chunk + vq4b6::code_high_offset(g, r, kh));
+    const auto* descriptors =
+        reinterpret_cast<const std::uint32_t*>(chunk + vq4b6::descriptor_offset(g, r));
+    vq4b6::Raw raw;
+    for (int i = 0; i < 2; ++i) {
+        raw.code[0][i]     = low[i];
+        raw.code[1][i]     = low[2 + i];
+        raw.code[2][i]     = high[i];
+        raw.descriptors[i] = descriptors[i];
+    }
+    raw.bases       = *reinterpret_cast<const std::uint16_t*>(chunk + vq4b6::base_offset(g));
+    const auto rows = vq4b6::exchange(raw, r);
+    auto& result    = out[32 * static_cast<std::size_t>(blockIdx.x) + lane];
+    for (int ib = 0; ib < 8; ++ib) {
+        const auto book = vq4b6::book_offset(rows.descriptors, ib);
+        for (int i = 0; i < 4; ++i) {
+            result.weight[ib][i / 2][i % 2] =
+                table[vq4b6::entry_offset(rows.code[i / 2], 2 * ib + i % 2, book) / 4];
+        }
+        result.scale[ib] = static_cast<float>(vq4b6::level(rows.descriptors, ib)) * rows.d8;
+    }
+}
+
 // Every weight of random chunks with scale words over the codec's whole admitted range (MXFP4:
-// eight per segment in [0, 252]; MXB3: one base word in [8, 252]), decoded by the gfx1201
-// instructions the Op uses, against the format's reference: exact.
+// eight per segment in [0, 252]; MXB3: one base word in [8, 252]; VQ4B6: any base byte), decoded by
+// the gfx1201 instructions the Op uses, against the format's reference: exact.
 void check_lanes(Totals& totals, IqExpertCodec codec,
                  void (*kernel)(const std::uint8_t*, LaneDecode*)) {
     constexpr int kChunks = 256;
@@ -1087,8 +1214,10 @@ void check_lanes(Totals& totals, IqExpertCodec codec,
     const auto chunk_bytes = static_cast<std::size_t>(ops::iq_expert_chunk_bytes(codec));
     std::vector<std::uint8_t> chunks(kChunks * chunk_bytes);
     std::vector<double> weights(std::size_t{kChunks} * kRows * kK);
-    std::uniform_int_distribution<int> any_scale(codec == b3 ? 8 : 0, 252);
-    const int scale_words = codec == b3 ? 1 : 8;
+    std::uniform_int_distribution<int> any_scale(codec == b3 ? 8 : 0, codec == v4 ? 255 : 252);
+    const int scale_words = codec == m4 ? 8 : 1;
+    std::array<std::uint32_t, ops::iq::vq4b6::kBookWords> books{};
+    for (std::uint32_t i = 0; i < books.size(); ++i) { books[i] = check_book_word(i); }
     for (int q = 0; q < kChunks; ++q) {
         const std::uint8_t* rows[kRows];
         for (int row = 0; row < kRows; ++row) {
@@ -1097,9 +1226,10 @@ void check_lanes(Totals& totals, IqExpertCodec codec,
             for (int i = 0; i < scale_words; ++i) {
                 segment[i] = static_cast<std::uint8_t>(any_scale(rng));
             }
-            rows[row] = segment;
-            test::iq_record::dequantize_block(
-                codec, segment, weights.data() + (static_cast<std::size_t>(q) * kRows + row) * kK);
+            rows[row]       = segment;
+            double* decoded = weights.data() + (static_cast<std::size_t>(q) * kRows + row) * kK;
+            test::iq_record::dequantize_block(codec, segment, decoded,
+                                              reinterpret_cast<const std::uint8_t*>(books.data()));
         }
         test::iq_record::pack_chunk(codec, rows,
                                     chunks.data() + static_cast<std::size_t>(q) * chunk_bytes);
@@ -1123,7 +1253,8 @@ void check_lanes(Totals& totals, IqExpertCodec codec,
         const auto ib        = i / 16 % 8;
         const auto s         = i / 8 % 2;
         const auto byte      = i % 8;
-        const auto k         = 32 * ib + 8 * (2 * s + lane / 16) + 2 * (byte % 4) + byte / 4;
+        const auto in_group  = codec == v4 ? byte : 2 * (byte % 4) + byte / 4;
+        const auto k         = 32 * ib + 8 * (2 * s + lane / 16) + in_group;
         const auto word      = lanes[wave_lane].weight[ib][s][byte / 4];
         const auto code =
             static_cast<std::int8_t>(static_cast<std::uint8_t>(word >> (8 * (byte % 4))));
@@ -1210,6 +1341,22 @@ void check_mixed_staged(Totals& totals, const MappedFlag& flag,
                 check_numeric(bank, call, control, sample_tokens(extent, 3), switched);
                 report(totals, "homogeneous after mixed E=" + std::to_string(width), switched);
             }
+        }
+        if (width < kExperts) { continue; }
+        // Random routes over the whole bank: a bucket has more items than the launch has slots, so
+        // its workgroups pass from one record to the next, at one column per item and at more.
+        std::array<bool, kExperts> owned{};
+        owned.fill(true);
+        for (const int extent : {4, 8, 48}) {
+            Call call;
+            call.tokens = extent;
+            fill_activations(call, rng);
+            fill_random_routes(call, rng, owned);
+            const auto y = run(bank, dev, call, extent, &flag);
+            Verdict v;
+            check_rows(call, y, extent, v);
+            check_numeric(bank, call, y, sample_tokens(extent, 8), v);
+            report(totals, "mixed routed T=" + std::to_string(extent), v);
         }
     }
 }
@@ -1452,23 +1599,29 @@ int main(int argc, char** argv) {
             }
             check_mixed_staged(totals, flag, kMxfp4MixedPairs);
             check_compact_mailbox(totals, ops::IqExpertSchedule::Mixed, kMxfp4MixedPairs);
-        } else if (argc > 1 && std::string_view(argv[1]) == "--mxb3") {
-            // MXB3 in one or both planes, homogeneous and in mixed packets with other codecs;
-            // a second argument runs one part.
+        } else if (argc > 1 && (std::string_view(argv[1]) == "--mxb3" ||
+                                std::string_view(argv[1]) == "--vq4b6")) {
+            // MXB3 or VQ4B6 in one or both planes, homogeneous and in mixed packets with other
+            // codecs; a second argument runs one part. Every VQ4B6 plane has its own books.
+            const bool vq4b6            = std::string_view(argv[1]) == "--vq4b6";
+            const auto codec            = vq4b6 ? v4 : b3;
+            const auto& mixed_pairs     = vq4b6 ? kVq4b6MixedPairs : kMxb3MixedPairs;
             const std::string_view part = argc > 2 ? argv[2] : "all";
             if (part != "all" && part != "lanes" && part != "pairs" && part != "mixed") {
-                throw std::invalid_argument("--mxb3 [lanes|pairs|mixed]");
+                throw std::invalid_argument("--mxb3|--vq4b6 [lanes|pairs|mixed]");
             }
-            if (part == "all" || part == "lanes") { check_lanes(totals, b3, &decode_mxb3_lanes); }
+            if (part == "all" || part == "lanes") {
+                check_lanes(totals, codec, vq4b6 ? &decode_vq4b6_lanes : &decode_mxb3_lanes);
+            }
             if (part == "all" || part == "mixed") {
-                check_mixed_staged(totals, flag, kMxb3MixedPairs);
-                check_compact_mailbox(totals, ops::IqExpertSchedule::Mixed, kMxb3MixedPairs);
+                check_mixed_staged(totals, flag, mixed_pairs);
+                check_compact_mailbox(totals, ops::IqExpertSchedule::Mixed, mixed_pairs);
             }
             if (part == "all" || part == "pairs") {
                 std::uint64_t seed = 20261222;
                 for (const IqExpertCodecPair& pair :
-                     {IqExpertCodecPair{b3, b3}, IqExpertCodecPair{b3, i3},
-                      IqExpertCodecPair{i1, b3}}) {
+                     {IqExpertCodecPair{codec, codec}, IqExpertCodecPair{codec, i3},
+                      IqExpertCodecPair{i1, codec}}) {
                     run_pair(pair, seed++, totals, &flag);
                 }
             }
@@ -1478,6 +1631,8 @@ int main(int argc, char** argv) {
             for (const int layer : {0, 7, 11, 10, 17, 23, 38, 39}) {
                 run_artifact_layer(reader, layer, totals, &flag);
             }
+        } else if (argc > 1) {
+            throw std::invalid_argument(std::string("unknown argument ") + argv[1]);
         } else {
             check_compact_mailbox(totals);
             std::uint64_t seed = 20261129;

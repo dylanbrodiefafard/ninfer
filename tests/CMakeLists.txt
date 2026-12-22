@@ -804,6 +804,8 @@ ninfer_add_test(ninfer_mxfp4_lane_test SOURCES ops/test_mxfp4_lane.cpp)
 set_property(TEST ninfer_mxfp4_lane_test APPEND PROPERTY LABELS cpu)
 ninfer_add_test(ninfer_mxb3_lane_test SOURCES ops/test_mxb3_lane.cpp)
 set_property(TEST ninfer_mxb3_lane_test APPEND PROPERTY LABELS cpu)
+ninfer_add_test(ninfer_vq4b6_lane_test SOURCES ops/test_vq4b6_lane.cpp)
+set_property(TEST ninfer_vq4b6_lane_test APPEND PROPERTY LABELS cpu)
 ninfer_add_op_test(ninfer_iq_expert_partition_test
   SOURCES ops/test_iq_expert_partition.cpp
   LIBRARIES ninfer_ops)
@@ -1224,6 +1226,10 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   add_test(NAME ninfer_iq_clamped_experts_helper_mxb3_test
     COMMAND $<TARGET_FILE:ninfer_iq_clamped_experts_helper_test> --mxb3)
   set_tests_properties(ninfer_iq_clamped_experts_helper_mxb3_test PROPERTIES
+    LABELS "kernel;hip" TIMEOUT 900 SKIP_RETURN_CODE 77)
+  add_test(NAME ninfer_iq_clamped_experts_helper_vq4b6_test
+    COMMAND $<TARGET_FILE:ninfer_iq_clamped_experts_helper_test> --vq4b6)
+  set_tests_properties(ninfer_iq_clamped_experts_helper_vq4b6_test PROPERTIES
     LABELS "kernel;hip" TIMEOUT 900 SKIP_RETURN_CODE 77)
   # The same criteria over eight records of one layer per codec pair of the real artifact
   # (NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS), which must repack to their stored bytes.

@@ -15,15 +15,21 @@ than 2 GB and for 30 GB of host memory. Stopping the script at any point also en
 container, and the lock is released only after that. RTX 5090 kernel tests may run beside it. It times
 kernels, so the caller sets `out/tmp-prod/TIMED-RUN` once the first log, `results-codec-branch/mxb3.log`,
 appears. `CARD`, `BUILD` and `RESULTS` override the card UUID, the build directory and the output
-directory.
+directory. `ONLY=mxfp4` repeats only that codec's correctness step.
+
+`PLAN=vq4b6` runs VQ4B6 instead, in an estimated six minutes: its lane decode, mixed packets and codec pairs,
+the mixed packets of all six codecs, then the uniform and routed speed of VQ4B6, IQ1_M and IQ2_XXS
+against IQ2_XS and MXB3, and 4,096-column prefill. A correctness step that passed with the same test
+binary is skipped when the run is repeated. It has its own
+build and results directories.
 
 1. **Correctness** (`mxb3.log`, `mxfp4.log`, `iq.log`): for MXB3 and MXFP4, every weight and scale
    decoded on the card, exact against the format; the Op against the FP64 oracle at 1 to 4,096 columns;
    mixed packets at every narrow width, staged and through the mailbox. For IQ, the eight codec pairs
    of the GGUF. A failure is reported at the end and does not stop the other steps.
 2. **Speed** (`uniform-*.log`, `routed-*.log`, `summary.txt`): both formats against IQ2_XS in forward
-   and reverse order. The summary's time per byte is `helper_service` in
-   `include/ninfer/ops/iq_expert_record.h`.
+   and reverse order. The summary's time per byte is the R9700 value of `kCodecService` in
+   `src/targets/deepseek_v4_1_flash/impl/runtime/expert_placement.cpp`.
 3. **If time remains:** mixed packets of all five codecs (`mixed.log`), the launch cost of the mixed
    schedule and of an unrouted codec (`launch-cost.log`), and 4,096-column prefill (`prefill.log`).
 

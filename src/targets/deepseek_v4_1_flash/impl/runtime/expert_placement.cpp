@@ -402,12 +402,36 @@ struct BankPrefix {
     std::int32_t certain = 0;
 };
 
+// Seconds per encoded byte of a codec's planes over those of IQ2_XS, on the 5090 and on an R9700.
+// The model's read rates are IQ2_XS's.
+struct CodecService {
+    double primary = 1.0;
+    double helper  = 1.0;
+};
+
+// In IqExpertCodec order. The 5090 values of MXFP4 and MXB3 are from the time per expert at one
+// token (IQ2_XS 9.5 us, MXFP4 14.2, MXB3 11.6); at eight tokens they are about a tenth lower.
+// IQ1_M, IQ2_XXS and VQ4B6 were not timed there.
+//
+// The R9700 values are the mean at 4 and 12 tokens of routed calls with 40 owned experts per layer
+// (2026-12-21): IQ1_M 1.02 and 1.00, IQ2_XXS 1.01 and 1.08, MXFP4 0.80 and 0.81, MXB3 0.83 and
+// 0.83, VQ4B6 0.89 and 0.94. One value serves both planes, so a lone MXFP4 down plane, 0.74 alone,
+// is charged about 8% too much.
+constexpr std::array<CodecService, ops::kIqExpertCodecCount> kCodecService{{
+    {1.0, 1.01},  // IQ1_M
+    {1.0, 1.05},  // IQ2_XXS
+    {1.0, 1.0},   // IQ2_XS
+    {0.81, 0.80}, // MXFP4
+    {0.86, 0.83}, // MXB3
+    {1.0, 0.92},  // VQ4B6
+}};
+
 // The bytes `side` (0 Primary, 1 Hot, 2 Cold) would read at its rate in the time it serves one
 // record: the encoded planes, each scaled by its codec's service factor on that GPU.
 double service_bytes(ops::IqExpertCodecPair pair, std::size_t side) {
     const auto factor = [side](ops::IqExpertCodec codec) {
-        const auto& traits = ops::iq_codec_traits(codec);
-        return side == 0 ? traits.primary_service : traits.helper_service;
+        const auto& service = kCodecService.at(static_cast<std::size_t>(codec));
+        return side == 0 ? service.primary : service.helper;
     };
     return static_cast<double>(ops::iq_gate_up_plane_bytes(pair.gate_up)) * factor(pair.gate_up) +
            static_cast<double>(ops::iq_down_plane_bytes(pair.down)) * factor(pair.down);
@@ -1222,14 +1246,19 @@ ExpertPlacementPlan make_expert_placement_plan(const PairExpertPlacement& pair) 
 
 namespace {
 
-// Whether a plane has a codec that no layer uses by default (MXFP4 and MXB3).
+// Whether a plane has a codec of more bits than any layer's default (MXFP4 and MXB3). A pack raises
+// a few records of a layer to such a codec, so each helper that owns one launches an extra
+// projection for it. A smaller codec replaces a default one in most records of a layer instead.
 bool has_added_codec(ops::IqExpertCodecPair pair) {
     constexpr auto kAdded = [] {
-        ops::IqCodecSet added{};
-        added.fill(true);
+        std::int64_t largest = 0;
         for (const auto layer_pair : kExpertClassPairs) {
-            added[static_cast<std::size_t>(layer_pair.gate_up)] = false;
-            added[static_cast<std::size_t>(layer_pair.down)]    = false;
+            largest = std::max({largest, ops::iq_codec_traits(layer_pair.gate_up).block_bytes,
+                                ops::iq_codec_traits(layer_pair.down).block_bytes});
+        }
+        ops::IqCodecSet added{};
+        for (std::size_t c = 0; c < added.size(); ++c) {
+            added[c] = ops::kIqExpertCodecs[c].block_bytes > largest;
         }
         return added;
     }();
@@ -1289,9 +1318,14 @@ ExpertPlacementPlan plan_released_layers(const ExpertRecordFiles& files,
             ++row;
         }
     }
-    if (native_bytes > budgets[0] || iq.hits.size() < 2) {
+    if (iq.hits.size() < 2) {
+        throw std::invalid_argument("expert placement: no records for the helpers");
+    }
+    if (native_bytes > budgets[0]) {
         throw std::invalid_argument(
-            "expert placement: primary cannot fund its primary-only records");
+            "expert placement: the records that may not leave the primary (--expert-primary-pins, "
+            "or codecs the helpers may not own) need " +
+            std::to_string(native_bytes) + " of its " + std::to_string(budgets[0]) + " bytes");
     }
     auto remaining = budgets;
     remaining[0] -= native_bytes;
@@ -1953,6 +1987,7 @@ MixedDispatch plan_mixed_dispatch(const ExpertRecordFiles& files, const ExpertPl
     const std::array read_rates{model.primary_read_bytes_per_second,
                                 model.hot.read_bytes_per_second, model.cold.read_bytes_per_second};
     MixedDispatch dispatch;
+    dispatch.slots = files.codec_slots();
     dispatch.tags.resize(ExpertPlacement::kMixedMetadataRows);
     dispatch.service_ns.resize(3 * ExpertPlacement::kMixedMetadataRows);
     for (std::size_t layer = 0; layer < dispatch.layers.size(); ++layer) {
@@ -1965,7 +2000,7 @@ MixedDispatch plan_mixed_dispatch(const ExpertRecordFiles& files, const ExpertPl
         for (std::size_t row = 0; row < records_on_layer.size(); ++row) {
             const auto slot = static_cast<std::size_t>(files.active[layer].active_offset) + row;
             const auto pair = records_on_layer[row].codecs;
-            dispatch.tags[base + row] = ops::iq_expert_codec_tag(pair);
+            dispatch.tags[base + row] = ops::iq_expert_codec_tag(pair, dispatch.slots);
             for (std::size_t side = 0; side < read_rates.size(); ++side) {
                 dispatch.service_ns[3 * (base + row) + side] =
                     mixed_ns(service_bytes(pair, side) / read_rates[side], true);
@@ -2510,6 +2545,7 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
             if (entry.mixed) {
                 table.row_codecs       = Tensor(static_cast<std::int32_t*>(row_codecs_.p) + base,
                                                 DType::I32, {table.records.ne[0]});
+                table.slots            = dispatch.slots;
                 table.gate_up_eligible = entry.gate_up;
                 table.down_eligible    = entry.down;
                 table.native           = {};

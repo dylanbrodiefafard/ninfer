@@ -140,6 +140,9 @@ void iq_clamped_experts(const I8G32Activation& x, const Tensor& expert_ids,
         };
         require(count(experts.gate_up_eligible) == count(experts.down_eligible),
                 "gate/up and down must cover the same eligible rows");
+        require(experts.slots.cover(experts.gate_up_eligible) &&
+                    experts.slots.cover(experts.down_eligible),
+                "an eligible codec has no slot");
         require(!overlaps(y, experts.row_codecs), "y must be disjoint from the row codec table");
     } else {
         for (const IqExpertCodec codec : {experts.codecs.gate_up, experts.codecs.down}) {
@@ -206,6 +209,7 @@ void iq_clamped_experts(const I8G32Activation& x, const Tensor& expert_ids,
     operands.tokens           = tokens;
     operands.width            = width;
     operands.row_codecs       = static_cast<const std::int32_t*>(experts.row_codecs.data);
+    operands.slots            = experts.slots;
     operands.gate_up_eligible = experts.gate_up_eligible;
     operands.down_eligible    = experts.down_eligible;
     detail::iq_clamped_experts_launch(operands, scratch, stream);

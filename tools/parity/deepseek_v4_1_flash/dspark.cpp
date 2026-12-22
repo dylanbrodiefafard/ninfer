@@ -634,7 +634,7 @@ nlohmann::json ranked_packets(const eo::ExpertHelper& bank, ds::ExpertTier owner
     for (std::uint32_t layer = 0; layer < ds::kLayers; ++layer) {
         const auto& active = files.active[layer];
         const auto ids     = bank.joined_a8_packet(layer).ids;
-        std::optional<std::int32_t> first_tag;
+        std::optional<ninfer::ops::IqExpertCodecPair> first_pair;
         bool heterogeneous = false;
         for (const auto id : ids) {
             if (id == -1) { continue; }
@@ -644,12 +644,11 @@ nlohmann::json ranked_packets(const eo::ExpertHelper& bank, ds::ExpertTier owner
             const auto record =
                 static_cast<std::size_t>(active.active_offset) + static_cast<std::size_t>(id);
             if (files.mixed_layers) {
-                const auto tag =
-                    ninfer::ops::iq_expert_codec_tag(files.mixed_layers->at(layer).at(id).codecs);
-                if (first_tag) {
-                    heterogeneous |= *first_tag != tag;
+                const auto pair = files.mixed_layers->at(layer).at(id).codecs;
+                if (first_pair) {
+                    heterogeneous |= *first_pair != pair;
                 } else {
-                    first_tag = tag;
+                    first_pair = pair;
                 }
             }
             if (plan.tiers.at(record) == owner) { continue; }

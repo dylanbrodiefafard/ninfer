@@ -32,6 +32,7 @@ struct IqHelperBank {
     struct Schedule {
         ops::IqExpertCodecPair codecs;
         const std::int32_t* row_codecs = nullptr;
+        ops::IqCodecSlots slots{}; // of row_codecs
         ops::IqCodecCounts gate_up{}, down{};
     };
 

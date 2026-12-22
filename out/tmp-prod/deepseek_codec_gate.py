@@ -1,18 +1,42 @@
 #!/usr/bin/env python3
-"""Qualify per-plane expert codecs on every card, for one deepseek-1214-codec build.
+"""Qualify per-plane expert codecs on every card, for one deepseek-1214-codec-vq4 build.
 
-Three parts, each under only the GPU locks it needs, so the first two can run side by side:
-  primary  RTX 5090: every codec pair family against the CPU oracle, and racecheck
-  helper   both R9700s: the codecs with gfx1201 kernels against the CPU oracle
-  pair     all three: the synthetic mixed pack end to end, then the production pack against the
-           base build (same placement, decode speed)
+Five parts, each under only the GPU locks it needs, so the first three can run beside work on the
+other cards:
+  primary    RTX 5090: every codec pair family against the CPU oracle
+  racecheck  RTX 5090: the mixed kernels under compute-sanitizer
+  helper     both R9700s: the codecs with gfx1201 kernels against the CPU oracle
+  program    all three: every resident expert record against the pack, whole-model logits against a
+             reference, and replayed packets
+  served     all three: the synthetic mixed pack in the server, then the production pack against the
+             base build (same placement, decode speed)
+
+A step ends early only when its output has been silent for its stall time, or at a backstop of about
+three times its estimate. A failed step does not stop the later ones. Running a part again repeats
+only the steps that have not passed, and does nothing when the part has passed. The TIMED-RUN mark
+exists while `served` runs; a mark that a killed run of this script left is replaced.
+
+MXFP4 and VQ4B6 may own R9700 memory only once their correctness tests have passed there, so --seal,
+and with it every GPU part, is refused until both have passed on an R9700 in one build that has the
+R9700 kernels of the build under test.
 
 --seal runs on the CPU and hashes the build and packs once; the GPU parts then only compare file
-stamps. A finished step is not repeated when a part is rerun.
+stamps.
+
+Logit criteria of `program`, fixed before any run:
+  - Production pack, base build against this build: the files must be identical. Both builds must
+    print the same placement, so every record runs the same arithmetic on the same card.
+  - Synthetic pack, `pinned` against `swapped`: `pinned` keeps every record with an MXFP4, MXB3
+    or VQ4B6 plane on the 5090; `swapped` moves every record that `pinned` has on the 5090 to an R9700. An
+    R9700 rounds its partial sum to BF16 and adds in another order, so the logits cannot be identical.
+    Over all rows the mean KL must be at most 0.025 and the top-1 agreement at least 0.95: P5's
+    envelope for two routes of one model (kRouteFloorKl, kRouteFloorTop1). Neither run has mirrors, so
+    the owner computes each record.
 """
 
 import argparse
 import fcntl
+import filecmp
 import json
 import math
 import os
@@ -20,8 +44,10 @@ import re
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 import deepseek_balance_gate as balance
@@ -29,34 +55,98 @@ import deepseek_main_gate as gate
 from deepseek_main_gate import Cell
 from engram_ab_worker import atomic_json
 
-ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-codec-gate"
-WORKTREE = gate.CHECKOUT / "out/worktrees/deepseek-1214-codec"
-MIXED = WORKTREE / "out/tmp-codec/full/mixed.ninfer"
+ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-codec-vq4-gate"
+WORKTREES = gate.CHECKOUT / "out/worktrees"
+WORKTREE = WORKTREES / "deepseek-1214-codec-vq4"
+# mixcodec_synthetic.py wrote it; the runs do not stream weights from this disk.
+MIXED = Path("/home/battlefront/ai/deepseek-1214-codec-vq4/full/mixed.ninfer")
+RECEIPT = MIXED.with_name("receipt.json")
+# An interpreter with NumPy, for the logit comparison on the host.
+NUMPY_PYTHON = gate.CHECKOUT / "out/tmp-1214/pipeline/.venv/bin/python"
+TIMED_RUN = gate.CHECKOUT / "out/tmp-prod/TIMED-RUN"
 PANELS = gate.CHECKOUT / "out/sol/deepseek-v41/s7b/panels"
-BUILDS = {"base": Path("/build/deepseek-1214-balance"), "codec": Path("/build/deepseek-1214-codec")}
+BUILDS = {
+    "base": Path("/build/deepseek-1214-balance"),
+    "codec": Path("/build/deepseek-1214-codec-vq4"),
+}
 CUDA_TEST = "tests/ninfer_iq_clamped_experts_test"
 HIP_TEST = "tests/ninfer_iq_clamped_experts_helper_test"
 P5 = "src/targets/deepseek_v4_1_flash/ninfer_deepseek_v4_1_flash_p5"
 BINARIES = {
-    "base": (gate.SERVER,),
+    "base": (gate.SERVER, P5),
     "codec": (gate.SERVER, CUDA_TEST, HIP_TEST, P5),
 }
 # The Op tests and compute-sanitizer need the toolchain image; the pair part runs in production's.
 TOOL_IMAGE = "local/ninfer-builder:dual-gpu"
 HELPER_UUIDS = ("GPU-61cf1f37e8b26ed6", "GPU-c2146e1b61370523")
 RENDER_NODES = ("/dev/dri/renderD128", "/dev/dri/renderD129")
-# Estimated and maximum minutes once the part holds its locks.
-PARTS = {"primary": (4, 7), "helper": (4, 7), "pair": (15, 18)}
+
+
+@dataclass(frozen=True)
+class Limit:
+    """Minutes: the estimate, the longest silence of the output, and the backstop."""
+
+    estimate: float
+    stall: float
+    cap: float
+
+
+# The separate R9700 build whose correctness runs qualify these codecs. Both need a pass of one test
+# binary with all six codecs, because they share the grouping kernels of mixed packets:
+#   PLAN=vq4b6 BUILD=R9700_BUILD RESULTS=R9700_RESULTS out/tmp-mxfp4-hip/run.sh
+#   ONLY=mxfp4 BUILD=R9700_BUILD RESULTS=R9700_RESULTS out/tmp-mxfp4-hip/run.sh
+R9700_CODECS = ("mxfp4", "vq4b6")
+R9700_BUILD = Path("/build/deepseek-1214-vq4-hip-g4")
+R9700_BUILDER = "ninfer-builder-dual-gpu"
+R9700_RESULTS = WORKTREES / "deepseek-1214-vq4-hip/out/tmp-mxfp4-hip/results-vq4b6-g4"
+# The Op tests print a line per case; P5 is silent while it loads 93 GB and replays packets.
+ORACLE = Limit(2, 3, 6)
+PROGRAM = Limit(3, 6, 10)
+# Reads about 81 GB back from the cards without printing, and has not been timed.
+RESIDENT = Limit(3, 15, 20)
+VISIT = Limit(2.5, 3, 8)
+STEPS = {
+    "primary": {"cuda-oracle": ORACLE, "cuda-vq4b6": ORACLE},
+    # No run of this test has been timed, and compute-sanitizer may hold its output to the end.
+    "racecheck": {"cuda-racecheck": Limit(10, 60, 60)},
+    "helper": {"hip-mixed-0": ORACLE, "hip-mixed-1": ORACLE, "hip-homogeneous": ORACLE},
+    "program": dict.fromkeys(("resident-pinned", "resident-swapped"), RESIDENT)
+    | dict.fromkeys(
+        ("uniform-base", "uniform-codec", "mixed-pinned", "mixed-swapped", "replay"), PROGRAM
+    ),
+    "served": {"served-mixed": Limit(3, 3, 9)} | {f"visit-{index}": VISIT for index in range(4)},
+}
+PARTS = tuple(STEPS)
+VERIFY_MINUTES = 1
 # Indices into gate.LOCKS: the 5090 queue and the R9700s.
-PART_LOCKS = {"primary": (0,), "helper": (1,), "pair": (0, 1)}
+PART_LOCKS = {
+    "primary": (0,),
+    "racecheck": (0,),
+    "helper": (1,),
+    "program": (0, 1),
+    "served": (0, 1),
+}
 LANES = 12
+VOCAB = 129280
 KV_TOKENS = "2970000"
 FIXED_DRAFT = "2"
 ARM_ORDER = ("base", "codec", "codec", "base")
 SPEED_CELLS = (Cell("code", 1, 1, 288, 128), Cell("code", 8, 1, 288, 128))
 # ABBA over two visits per arm only screens for a large loss.
 LARGEST_LOSS_PCT = 5
-CODEC_LINE = re.compile(r"^deepseek decomp codec .*$", re.MULTILINE)
+LARGEST_MEAN_KL = 0.025
+SMALLEST_TOP1 = 0.95
+CODEC_LINE = re.compile(
+    r"^deepseek decomp codec (\S+) records=\d+/\d+B primary=(\d+) hot=(\d+) cold=(\d+)$",
+    re.MULTILINE,
+)
+# The codecs no layer uses by default.
+ADDED_CODECS = ("mxfp4", "mxb3", "vq4b6")
+# block_bytes and table_bytes of kIqExpertCodecs. A gate|up plane has 5,760 chunks of 16 blocks, a
+# down plane 2,880, and each ends with the codec's table.
+BLOCK_BYTES = {"iq1_m": 56, "iq2_xxs": 66, "iq2_xs": 74, "mxfp4": 136, "mxb3": 105, "vq4b6": 57}
+TABLE_BYTES = {"vq4b6": 4096}
+PLANE_BLOCKS = (16 * 5760, 16 * 2880)
 ENTRY = """
 for lock in /locks/*; do
   case $lock in */0) exec 8<$lock; flock -n -E 75 8;; */1) exec 9<$lock; flock -n -E 75 9;; esac
@@ -75,23 +165,68 @@ def gate_sources():
     }
 
 
+def minutes(part):
+    """The estimate and the backstop of a part once it holds its locks."""
+    limits = STEPS[part].values()
+    return tuple(
+        VERIFY_MINUTES * scale + sum(times)
+        for scale, times in (
+            (1, [limit.estimate for limit in limits]),
+            (3, [limit.cap for limit in limits]),
+        )
+    )
+
+
 def stamp(path):
     """Identify an unchanged file: a rewrite in place changes its modification time."""
     value = Path(path).stat()
     return [value.st_size, value.st_mtime_ns, value.st_ino]
 
 
+def qualified(codec, results, test_sha):
+    """Require a passing R9700 correctness log of the codec by the test with this SHA-256."""
+    log, receipt = results / f"{codec}-rerun.log", results / f"{codec}-rerun.sha256"
+    if not log.is_file() or not receipt.is_file():
+        raise RuntimeError(f"{codec} is not qualified on the R9700: no passing {log}")
+    if receipt.read_text().strip() != test_sha:
+        raise RuntimeError(f"{log} is of another R9700 test binary")
+    return {"cases": op_cases(log.read_text()), "test_sha256": test_sha}
+
+
+def r9700_qualification():
+    """The codecs' R9700 results, valid only while the build under test has the same kernels."""
+    test = gate.run("docker", "exec", R9700_BUILDER, "sha256sum", str(R9700_BUILD / HIP_TEST))
+    value = {codec: qualified(codec, R9700_RESULTS, test.split()[0]) for codec in R9700_CODECS}
+    script = "out/tmp-prod/uniform_kernels.py"
+    digests = [
+        gate.run(
+            "docker", "exec", builder, "python3", path, "--r9700-digest", str(build), timeout=120
+        )
+        for builder, path, build in (
+            (R9700_BUILDER, f"/src/{WORKTREE.relative_to(gate.CHECKOUT)}/{script}", R9700_BUILD),
+            (gate.BUILDER, str(BUILDS["codec"] / "source" / script), BUILDS["codec"]),
+        )
+    ]
+    if digests[0] != digests[1]:
+        raise RuntimeError("the qualified R9700 kernels differ from this build's")
+    return value | {"kernels_sha256": digests[0]}
+
+
 def seal():
+    qualification = r9700_qualification()
     checks = json.loads(gate.MANIFEST.read_text())
     argv = checks["server_argv"]
     if checks["pack"] != gate.PACK or argv[1] != checks["artifact_path"]:
         raise RuntimeError("unexpected production manifest")
-    head = gate.run("git", "-C", WORKTREE, "rev-parse", "HEAD")
     revision = gate.run(
         "docker", "exec", gate.BUILDER, "cat", str(BUILDS["codec"] / "source-revision")
     )
-    if revision != head or gate.run("git", "-C", WORKTREE, "status", "--porcelain", "-uno"):
-        raise RuntimeError("the build is not of the worktree's committed head")
+    # Scripts under out/ are not compiled; gate_sha256 pins this gate's own.
+    changed = gate.run(
+        *("git", "-C", WORKTREE, "diff", "--name-only", revision, "HEAD", "--", ".", ":!out")
+    )
+    if changed or gate.run("git", "-C", WORKTREE, "status", "--porcelain", "-uno"):
+        raise RuntimeError("the build is not of the worktree's committed sources")
     binaries = {}
     for arm, paths in BINARIES.items():
         hashes = gate.run(
@@ -115,14 +250,16 @@ def seal():
         "artifact": gate.CHECKOUT / argv[1][1:],
         "engram": Path("/home/battlefront" + checks["engram_path"]),
         "mixed": MIXED,
+        "receipt": RECEIPT,
     }
     hashes = {name: gate.digest(path) for name, path in files.items()}
     for name in ("artifact", "engram"):
         if hashes[name] != checks[f"{name}_sha256"]:
             raise RuntimeError(f"the {name} differs from production's")
     return {
-        "version": 1,
+        "version": 3,
         "source_revision": revision,
+        "r9700": qualification,
         "binaries": binaries,
         "image": checks["image_id"],
         "argv": argv,
@@ -135,19 +272,23 @@ def seal():
     }
 
 
+def container(part):
+    return f"ninfer-deepseek-codec-{part}"
+
+
 def launch_argv(config, part):
     def bind(host, inside, mode=",readonly"):
         return ["--mount", f"type=bind,src={host},dst={inside}{mode}"]
 
     argv = [
-        *("docker", "run", "--rm", "--init", "--name", f"ninfer-deepseek-codec-{part}"),
+        *("docker", "run", "--rm", "--init", "--name", container(part)),
         *("--network", "none", "--pull=never", "--entrypoint", "/bin/sh", "--cap-add", "SYS_NICE"),
         *("--ulimit", "core=0:0", "--ulimit", "memlock=-1:-1", "--ulimit", "nice=30:30"),
         *("--tmpfs", f"{gate.VERIFIED}:rw,exec,nosuid,mode=0700,size=1g"),
     ]
-    if part != "helper":
+    if 0 in PART_LOCKS[part]:
         argv += ["--device", f"nvidia.com/gpu={gate.GPU}", "-e", f"CUDA_VISIBLE_DEVICES={gate.GPU}"]
-    if part != "primary":
+    if 1 in PART_LOCKS[part]:
         argv += ["--group-add", "993", "--device", "/dev/kfd"]
         for node in RENDER_NODES:
             argv += ["--device", node]
@@ -158,15 +299,17 @@ def launch_argv(config, part):
     for lock in PART_LOCKS[part]:
         argv += bind(gate.LOCKS[lock], f"/locks/{lock}")
     argv += [*bind(Path(__file__).resolve().parent, "/gate"), *bind(ROOT, "/ab", "")]
-    if part == "pair":
+    whole_model = len(PART_LOCKS[part]) == 2
+    if whole_model:
         argv += [
             *bind(config["files"]["artifact"]["path"], config["argv"][1]),
             *bind(config["files"]["engram"]["path"], config["engram"]),
             *bind(config["files"]["mixed"]["path"], "/mixed.ninfer"),
+            *bind(config["files"]["receipt"]["path"], "/receipt.json"),
             *bind(PANELS, "/panels"),
         ]
-    image = config["image"] if part == "pair" else TOOL_IMAGE
-    return [*argv, image, "-ec", ENTRY, "sh", str(60 * PARTS[part][1]), f"--only={part}"]
+    image = config["image"] if whole_model else TOOL_IMAGE
+    return [*argv, image, "-ec", ENTRY, "sh", str(round(60 * minutes(part)[1])), f"--only={part}"]
 
 
 def locks_free(part):
@@ -183,6 +326,54 @@ def locks_free(part):
     return True
 
 
+def left_by_dead_run(mark):
+    """Whether an earlier run of this script wrote the mark and has ended without removing it."""
+    owner, _, pid = mark.partition(" ")
+    return owner == Path(__file__).name and pid.isdigit() and not Path(f"/proc/{pid}").exists()
+
+
+@contextmanager
+def timed_run(part):
+    """Mark a timed run for `served`; wait while another owner's mark exists."""
+    if part != "served":
+        yield
+        return
+    waiting = False
+    while True:
+        try:
+            with TIMED_RUN.open("x") as stream:
+                stream.write(f"{Path(__file__).name} {os.getpid()}")
+            break
+        except FileExistsError:
+            try:
+                stale = left_by_dead_run(TIMED_RUN.read_text())
+            except FileNotFoundError:
+                continue
+            if stale:
+                TIMED_RUN.unlink(missing_ok=True)
+                continue
+            if not waiting:
+                print(f"waiting: another run holds {TIMED_RUN}", flush=True)
+            waiting = True
+            time.sleep(5)
+    try:
+        yield
+    finally:
+        TIMED_RUN.unlink(missing_ok=True)
+
+
+def launch(config, part):
+    """Run the part's container; on any interruption stop it before returning."""
+    try:
+        return subprocess.run(launch_argv(config, part), check=False).returncode
+    except BaseException:
+        # Killing the docker client leaves the container running.
+        subprocess.run(
+            ["docker", "stop", "--time", "60", container(part)], check=False, capture_output=True
+        )
+        raise
+
+
 def execute(part):
     receipt = ROOT / f"{part}.json"
     config = json.loads((ROOT / "plan.json").read_text())
@@ -194,12 +385,19 @@ def execute(part):
             if not locks_free(part):
                 time.sleep(5)
                 continue
-            code = subprocess.run(launch_argv(config, part), check=False).returncode
+            with timed_run(part):
+                # The wait for another run's mark can be long.
+                gate.check_production()
+                gate.check_memory()
+                code = launch(config, part)
             if code == 75:
                 time.sleep(5)
             elif code != 0 or not receipt.is_file():
                 raise RuntimeError(f"{part} stopped ({code}); see {ROOT}. Rerun to resume")
-    print(receipt)
+    print(f"{part} passed: {receipt}")
+    if part == "program":
+        # On the host: this needs NumPy and no GPU, so the locks are free again.
+        subprocess.run([NUMPY_PYTHON, "-B", Path(__file__).resolve(), "--compare"], check=True)
 
 
 def verify_inputs(config, part):
@@ -212,36 +410,112 @@ def verify_inputs(config, part):
             copy.chmod(0o555)
             if gate.digest(copy) != expected:
                 raise RuntimeError(f"SHA-256 mismatch: {source}")
-    if part == "pair":
+    if len(PART_LOCKS[part]) == 2:
         inside = {
             "artifact": config["argv"][1],
             "engram": config["engram"],
             "mixed": "/mixed.ninfer",
+            "receipt": "/receipt.json",
         }
         for name, path in inside.items():
             if stamp(path) != config["files"][name]["stamp"]:
                 raise RuntimeError(f"the {name} file changed after sealing")
 
 
-def step(root, name, action):
-    """Run a step once and keep its result for a resumed part."""
-    receipt = root / f"step-{name}.json"
-    if not receipt.is_file():
+class Steps:
+    """Runs a part's steps, each once: a passed step keeps its result for a repeated command."""
+
+    def __init__(self, part, root, output):
+        self.limits, self.root, self.output = STEPS[part], root, output
+        self.failures = []
+
+    def run(self, name, action, *needs):
+        """Return action(directory, limit), or None when it or a step it needs has failed."""
+        receipt = self.root / f"step-{name}.json"
+        if receipt.is_file():
+            return json.loads(receipt.read_text())["result"]
+        if any(need is None for need in needs):
+            self.failures.append(f"{name}: not run, an earlier step failed")
+            return None
         started = time.monotonic()
-        value = action()
-        atomic_json(receipt, {"seconds": round(time.monotonic() - started, 1), "result": value})
-        print(f"{name}: {time.monotonic() - started:.0f} s", flush=True)
-    return json.loads(receipt.read_text())
+        directory = self.output / name
+        directory.mkdir()
+        try:
+            value = action(directory, self.limits[name])
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            LookupError,
+            subprocess.SubprocessError,
+        ) as error:
+            self.failures.append(f"{name}: {error}")
+            print(f"FAILED {self.failures[-1]}", flush=True)
+            return None
+        seconds = round(time.monotonic() - started, 1)
+        atomic_json(receipt, {"seconds": seconds, "result": value})
+        print(f"{name}: passed in {seconds:.0f} s", flush=True)
+        return value
+
+    def finish(self):
+        if self.failures:
+            raise RuntimeError("; ".join(self.failures))
 
 
-def command(output, name, argv, deadline, **env):
+def written_bytes(directory):
+    return sum(path.stat().st_size for path in directory.rglob("*") if path.is_file())
+
+
+@contextmanager
+def limited(argv, directory, limit, env, poll_seconds=2.0):
+    """Run a workload; end it when nothing in `directory` grows for the stall time, or at the cap."""
     gate.check_memory()
-    log = output / f"{name}.log"
-    print(f"{name}: {log}", flush=True)
-    with gate.workload([str(item) for item in argv], log, env=os.environ | env) as process:
-        code = process.wait(timeout=gate.remaining(deadline))
+    done, stopped = threading.Event(), []
+    log = directory / "console.log"
+    print(f"{directory.name}: {log}", flush=True)
+
+    def watch(process):
+        started = changed = time.monotonic()
+        size = 0
+        while not done.wait(poll_seconds):
+            now, current = time.monotonic(), written_bytes(directory)
+            if current != size:
+                size, changed = current, now
+            if now - changed > 60 * limit.stall:
+                stopped.append(f"no output for {limit.stall} min")
+            elif now - started > 60 * limit.cap:
+                stopped.append(f"over the backstop of {limit.cap} min")
+            else:
+                continue
+            for code in (signal.SIGTERM, signal.SIGKILL):
+                if process.poll() is None:
+                    os.killpg(process.pid, code)
+                if done.wait(15):
+                    break
+            return
+
+    with gate.workload([str(item) for item in argv], log, env=env) as process:
+        watcher = threading.Thread(target=watch, args=(process,), daemon=True)
+        watcher.start()
+        try:
+            yield process
+        except Exception as error:
+            if stopped:
+                raise RuntimeError(f"stopped, {stopped[0]}: {log}") from error
+            raise
+        finally:
+            done.set()
+            watcher.join()
+    if stopped:
+        raise RuntimeError(f"stopped, {stopped[0]}: {log}")
+
+
+def command(argv, directory, limit, **env):
+    with limited(argv, directory, limit, os.environ | env) as process:
+        code = process.wait()
+    log = directory / "console.log"
     if code != 0:
-        raise RuntimeError(f"{name} failed ({code}): {log}")
+        raise RuntimeError(f"exit code {code}: {log}")
     return log.read_text()
 
 
@@ -253,76 +527,264 @@ def op_cases(console):
     return int(counts[1])
 
 
-def primary_part(root, output, _config, deadline):
+# The Op tests print through stdio, which buffers a file by the page.
+LINES = ("stdbuf", "-oL")
+
+
+def primary_part(steps, _config):
     test = gate.VERIFIED / f"codec-{Path(CUDA_TEST).name}"
 
-    def racecheck():
-        argv = ["compute-sanitizer", "--tool", "racecheck", "--error-exitcode", "1"]
-        return op_cases(command(output, "racecheck", [*argv, test, "--mixed-sanitizer"], deadline))
+    def oracle(name, option):
+        return steps.run(name, lambda *a: op_cases(command([*LINES, test, option], *a)))
 
     return {
-        "oracle": step(
-            root,
-            "cuda-oracle",
-            lambda: op_cases(command(output, "cuda", [test, "--mixed"], deadline)),
-        ),
-        "racecheck": step(root, "cuda-racecheck", racecheck),
+        "mixed": oracle("cuda-oracle", "--mixed"),
+        "homogeneous": oracle("cuda-vq4b6", "--vq4b6"),
     }
 
 
-def helper_part(root, output, _config, deadline):
+def racecheck_part(steps, _config):
+    test = gate.VERIFIED / f"codec-{Path(CUDA_TEST).name}"
+    argv = [*LINES, "compute-sanitizer", "--tool", "racecheck", "--error-exitcode", "1", test]
+    return steps.run(
+        "cuda-racecheck", lambda *a: op_cases(command([*argv, "--mixed-sanitizer"], *a))
+    )
+
+
+def helper_part(steps, _config):
     test = gate.VERIFIED / f"codec-{Path(HIP_TEST).name}"
 
-    def oracle(card, *options):
-        name = f"hip-{card}{''.join(options)}"
-        return op_cases(
-            command(output, name, [test, *options], deadline, HIP_VISIBLE_DEVICES=str(card))
+    def oracle(name, card, *options):
+        argv = [*LINES, test, *options]
+        return steps.run(
+            name, lambda *a: op_cases(command(argv, *a, HIP_VISIBLE_DEVICES=str(card)))
         )
 
     return {
-        "mixed": [
-            step(root, f"hip-mixed-{card}", lambda c=card: oracle(c, "--mixed")) for card in (0, 1)
-        ],
-        "homogeneous": step(root, "hip-homogeneous", lambda: oracle(0)),
+        "mixed": [oracle(f"hip-mixed-{card}", card, "--mixed") for card in (0, 1)],
+        "homogeneous": oracle("hip-homogeneous", 0),
     }
 
 
-def program_run(output, config, pins, deadline):
-    """Run the P5 numerical checks and replay every copied packet from fresh artifact records."""
-    name = f"p5-pins-{pins}"
-    report = output / f"{name}.json"
-    console = command(
-        output,
-        name,
-        [
-            gate.VERIFIED / f"codec-{Path(P5).name}",
-            *("--weights", "/mixed.ninfer", "--engram-tier", config["engram"]),
-            *("--expert-profile", "decomp", "--expert-primary-pins", pins),
-            *("--pair-placement", "layer-balanced", "--check-stocked-copies"),
-            *("--expert-helper-pci", gate.HELPERS[0], "--expert-helper-pci", gate.HELPERS[1]),
-            *("--prefill-mode", "replay", "--kv-capacity", KV_TOKENS, "--lanes", LANES),
-            *("--prompt", 256, "--steps", 8, "--speed-rounds", 0, "--out", report),
-            *(f"/panels/p{lane:02}.json" for lane in range(LANES)),
-        ],
-        deadline,
+def program_run(directory, limit, config, arm, artifact, split, *extra):
+    """Run P5's numerical checks on one pack; return the placement it printed."""
+    report = directory / "report.json"
+    argv = [
+        gate.VERIFIED / f"{arm}-{Path(P5).name}",
+        *("--weights", artifact, "--engram-tier", config["engram"]),
+        *("--expert-profile", "decomp", "--pair-placement", split),
+        *("--expert-helper-pci", gate.HELPERS[0], "--expert-helper-pci", gate.HELPERS[1]),
+        *("--prefill-mode", "replay", "--kv-capacity", KV_TOKENS, "--lanes", LANES),
+        *("--prompt", 256, "--steps", 8, "--speed-rounds", 0, "--out", report),
+        *extra,
+        *(f"/panels/p{lane:02}.json" for lane in range(LANES)),
+    ]
+    values = placement(command(argv, directory, limit))
+    mixed = json.loads(report.read_text()).get("mixed_inventory", False)
+    if mixed != (artifact == "/mixed.ninfer"):
+        raise RuntimeError("the pack was bound with the wrong kind of inventory")
+    return values
+
+
+def added_codec_records(values):
+    """Records with a plane of each added codec on the 5090, the hot and the cold R9700."""
+    return {
+        codec: [
+            sum(counts[side] for pair, *counts in values["codecs"] if codec in pair)
+            for side in range(3)
+        ]
+        for codec in ADDED_CODECS
+    }
+
+
+def require_added_codecs(values, on_primary, on_helpers):
+    """Require records of every added codec on (True) or off (False) the 5090 and each R9700."""
+    records = added_codec_records(values)
+    for codec, counts in records.items():
+        expected = (on_primary, on_helpers, on_helpers)
+        if any(
+            want is not None and (count > 0) != want
+            for count, want in zip(counts, expected, strict=True)
+        ):
+            raise RuntimeError(f"{codec} records on 5090/hot/cold are {counts}")
+    return records
+
+
+def added_codec_pins(receipt):
+    """The --expert-primary-pins list of every record with a plane of an added codec."""
+    return "".join(
+        f"{index}:{source}\n"
+        for index, layer in enumerate(receipt["layers"])
+        for source, record in layer["records"].items()
+        if any(codec in record["new"] for codec in ADDED_CODECS)
     )
-    if json.loads(report.read_text())["mixed_inventory"] is not True:
-        raise RuntimeError("the synthetic pack was not loaded as a typed inventory")
-    return {"placement": placement(console), "report": report.name}
+
+
+def swapped_map(assignment, receipt, usable):
+    """Give every record of the 5090 to an R9700, and the 5090 enough of theirs to make room."""
+    owners, sources = assignment["owners"], assignment["source_ids"]
+    sizes, row = [], 0
+    for layer in receipt["layers"]:
+        for source in sources[row : row + len(layer["records"])]:
+            codecs = layer["records"][str(source)]["new"]
+            sizes.append(
+                sum(
+                    n * BLOCK_BYTES[c] + TABLE_BYTES.get(c, 0)
+                    for n, c in zip(PLANE_BLOCKS, codecs, strict=True)
+                )
+            )
+        row += len(layer["records"])
+    if row != len(owners):
+        raise RuntimeError("the receipt and the placement map list different records")
+    swapped, used = list(owners), [0, 0, 0]
+    for index, owner in enumerate(owners):
+        if owner == 0:
+            # Alternate the cards within each layer.
+            swapped[index] = 1 + index % 2
+        used[swapped[index]] += sizes[index]
+    # A stride coprime with the record count spreads the freed records over the layers.
+    stride = next(n for n in range(997, 2000) if math.gcd(n, len(owners)) == 1)
+    for index in (step * stride % len(owners) for step in range(len(owners))):
+        side = owners[index]
+        if side != 0 and used[side] > usable[side]:
+            swapped[index] = 0
+            used[side] -= sizes[index]
+            used[0] += sizes[index]
+    if any(bytes_ > limit for bytes_, limit in zip(used, usable, strict=True)):
+        raise RuntimeError(f"the swapped placement needs {used} of {usable} bytes")
+    return {"source_ids": sources, "owners": swapped, "mirrors": [[], []]}
+
+
+def program_part(steps, config):
+    logits = "logits.bin"
+
+    def result(directory, values):
+        path = (directory / logits).relative_to(steps.root)
+        return {"placement": values, "logits": str(path)}
+
+    def uniform(arm):
+        def run(directory, limit):
+            extra = ("--logit-output", directory / logits)
+            pack = config["argv"][1]
+            values = program_run(directory, limit, config, arm, pack, "layer-balanced", *extra)
+            return result(directory, values)
+
+        return steps.run(f"uniform-{arm}", run)
+
+    def mixed(directory, limit, name, *extra):
+        """Run the mixed pack without mirrors, with the added codecs on the 5090 or swapped."""
+        swapped = name == "swapped"
+        if swapped:
+            pins = "none"
+            extra += ("--expert-map-in", steps.root / pinned["swapped"])
+        else:
+            pins = directory / "pins.txt"
+            pins.write_text(added_codec_pins(json.loads(Path("/receipt.json").read_text())))
+        extra += ("--expert-primary-pins", pins)
+        values = program_run(
+            directory, limit, config, "codec", "/mixed.ninfer", "interleaved", *extra
+        )
+        require_added_codecs(values, on_primary=not swapped, on_helpers=swapped)
+        return values
+
+    def resident(directory, limit, name, *extra):
+        values = mixed(directory, limit, name, "--resident-only", *extra)
+        report = json.loads((directory / "report.json").read_text())
+        return {"placement": values, "resident_records": report["resident_records"]}
+
+    def resident_pinned(directory, limit):
+        path, swapped = directory / "map.json", directory / "swapped.json"
+        value = resident(directory, limit, "pinned", "--expert-map-out", path)
+        # A later start may measure slightly less free memory.
+        usable = [size - (64 << 20) for size in value["placement"]["usable_bytes"]]
+        source, receipt = (json.loads(p.read_text()) for p in (path, Path("/receipt.json")))
+        swapped.write_text(json.dumps(swapped_map(source, receipt, usable)))
+        return value | {"swapped": str(swapped.relative_to(steps.root))}
+
+    def mixed_logits(name):
+        def run(directory, limit):
+            extra = ("--logit-output", directory / logits)
+            return result(directory, mixed(directory, limit, name, *extra))
+
+        return run
+
+    def replay(directory, limit):
+        # Replays every packet that used a copy from fresh artifact records, on both R9700s.
+        extra = ("--expert-primary-pins", "none", "--check-stocked-copies")
+        values = program_run(
+            directory, limit, config, "codec", "/mixed.ninfer", "layer-balanced", *extra
+        )
+        mirrors = values["durable_and_mirror_bytes"][3:]
+        if min(mirrors) == 0:
+            raise RuntimeError(f"an R9700 has no copies: {mirrors} bytes on hot and cold")
+        return values
+
+    pinned = steps.run("resident-pinned", resident_pinned)
+    runs = {"resident-pinned": pinned}
+    runs["resident-swapped"] = steps.run(
+        "resident-swapped", lambda *a: resident(*a, "swapped"), pinned
+    )
+    runs |= {f"uniform-{arm}": uniform(arm) for arm in BUILDS}
+    runs["mixed-pinned"] = steps.run("mixed-pinned", mixed_logits("pinned"))
+    runs["mixed-swapped"] = steps.run("mixed-swapped", mixed_logits("swapped"), pinned)
+    runs["replay"] = steps.run("replay", replay)
+    return runs
+
+
+def logit_distance(reference, other, vocab, rows_at_once=32):
+    """Mean and largest KL and the top-1 agreement of two files of FP32 logit rows."""
+    import numpy as np  # Only the host interpreter has it.
+
+    a, b = (
+        np.memmap(path, dtype="<f4", mode="r").reshape(-1, vocab) for path in (reference, other)
+    )
+    if a.shape != b.shape:
+        raise RuntimeError(f"logit rows differ: {a.shape} and {b.shape}")
+    divergence, agree = [], 0
+    for first in range(0, len(a), rows_at_once):
+        x, y = (np.asarray(z[first : first + rows_at_once], dtype=np.float64) for z in (a, b))
+        if not (np.isfinite(x).all() and np.isfinite(y).all()):
+            raise RuntimeError("a logit is not finite")
+        agree += int((x.argmax(1) == y.argmax(1)).sum())
+        x, y = (z - np.logaddexp.reduce(z, axis=1, keepdims=True) for z in (x, y))
+        divergence += (np.exp(x) * (x - y)).sum(1).tolist()
+    return {
+        "rows": len(a),
+        "kl_mean": sum(divergence) / len(a),
+        "kl_max": max(divergence),
+        "top1": agree / len(a),
+    }
+
+
+def compare_logits(root):
+    """Apply the module's logit criteria to the finished program part."""
+    runs = json.loads((root / "program.json").read_text())["result"]
+    uniform = [runs[f"uniform-{arm}"] for arm in BUILDS]
+    require_same_placement([run["placement"] for run in uniform])
+    identical = filecmp.cmp(*(root / run["logits"] for run in uniform), shallow=False)
+    distance = logit_distance(
+        *(root / runs[name]["logits"] for name in ("mixed-pinned", "mixed-swapped")), VOCAB
+    )
+    passed = (
+        identical and distance["kl_mean"] <= LARGEST_MEAN_KL and distance["top1"] >= SMALLEST_TOP1
+    )
+    value = {"passed": passed, "uniform_identical": identical, "pinned_swapped": distance}
+    atomic_json(root / "program-logits.json", value)
+    print(json.dumps(value, indent=2))
+    if not passed:
+        raise RuntimeError("the logits miss a criterion")
 
 
 def placement(console):
     values = balance.owner_map(console)
-    values["codecs"] = CODEC_LINE.findall(console)
+    values["codecs"] = [[pair, *map(int, counts)] for pair, *counts in CODEC_LINE.findall(console)]
     return values
 
 
 @contextmanager
-def server(output, binary, config, deadline, artifact=None, extra=()):
-    """Start one build at a fixed draft; yield its telemetry log, offset and placement."""
-    gate.check_memory()
-    output.mkdir()
-    log = output / "speculation.jsonl"
+def server(directory, limit, binary, config, artifact=None, extra=()):
+    """Start one build at a fixed draft; yield its telemetry log, offset, placement and deadline."""
+    log = directory / "speculation.jsonl"
     argv = [str(binary), *config["argv"][1:], *extra]
     if artifact is not None:
         argv[1] = artifact
@@ -331,41 +793,42 @@ def server(output, binary, config, deadline, artifact=None, extra=()):
     for key, value in {
         "--host": "127.0.0.1",
         "--speculation-log": str(log),
-        "--expert-route-profile": str(output / "routes.json"),
-        "--request-log-jsonl": str(output / "requests.jsonl"),
+        "--expert-route-profile": str(directory / "routes.json"),
+        "--request-log-jsonl": str(directory / "requests.jsonl"),
     }.items():
         argv[argv.index(key) + 1] = value
     env = {k: v for k, v in os.environ.items() if not k.startswith("NINFER_DEEPSEEK_")}
-    console = output / "server.log"
-    print(f"Starting {binary.name}: {output}", flush=True)
-    limit = min(deadline, time.monotonic() + 5 * 60)
-    with gate.workload(["nice", "-n", "-10", *argv], console, env=env) as process:
-        gate.ready(process, limit)
-        offset, _ = gate.records(log, 0, 1, min(deadline, time.monotonic() + 10))
-        yield log, offset, placement(console.read_text())
+    deadline = time.monotonic() + 60 * limit.cap
+    with limited(["nice", "-n", "-10", *argv], directory, limit, env) as process:
+        gate.ready(process, deadline)
+        offset, _ = gate.records(log, 0, 1, deadline)
+        yield log, offset, placement((directory / "console.log").read_text()), deadline
         if process.poll() is not None:
             raise RuntimeError(f"the server exited during its visit: {process.returncode}")
 
 
-def served_mixed(output, config, deadline):
+def served_mixed(directory, limit, config):
     binary = gate.VERIFIED / "codec-ninfer-serve"
-    extra = ("--expert-pair-split", "layer-balanced", "--expert-primary-pins", "none")
-    with server(output / "mixed", binary, config, deadline, "/mixed.ninfer", extra) as (
+    # The ranked split puts every added codec on both R9700s; layer-balanced uses one card per layer
+    # and releases few layers of this pack.
+    extra = ("--expert-pair-split", "ranked", "--expert-primary-pins", "none")
+    with server(directory, limit, binary, config, "/mixed.ninfer", extra) as (
         log,
         ready,
         owners,
+        deadline,
     ):
         offset = ready
+        records = require_added_codecs(owners, on_primary=None, on_helpers=True)
         for panel in ("code", "prose"):
-            limit = min(deadline, time.monotonic() + 60)
-            results = gate.wave(panel, 4, 256, "codec-mixed", limit)
-            offset, _ = gate.records(log, offset, len(results), limit)
-    return {"placement": owners}
+            results = gate.wave(panel, 4, 256, "codec-mixed", deadline)
+            offset, _ = gate.records(log, offset, len(results), deadline)
+    return {"placement": owners, "added_codec_records": records}
 
 
-def speed_visit(output, config, arm, visit, deadline):
+def speed_visit(directory, limit, config, arm):
     binary = gate.VERIFIED / f"{arm}-ninfer-serve"
-    with server(output / f"visit-{visit}-{arm}", binary, config, deadline) as (log, ready, owners):
+    with server(directory, limit, binary, config) as (log, ready, owners, deadline):
         offset, cells = ready, {}
         for cell in SPEED_CELLS:
             # Both builds log settlement times, which this function calls the main format.
@@ -373,10 +836,22 @@ def speed_visit(output, config, arm, visit, deadline):
     return {"arm": arm, "placement": owners, "cells": cells}
 
 
+def require_same_placement(placements):
+    """Require one placement of the production pack by both builds."""
+    if len({json.dumps(values["digests"]) for values in placements}) == 1:
+        return
+    usable = [values["usable_bytes"] for values in placements]
+    cause = (
+        "the usable bytes differ too, which alone can change the plan"
+        if len({json.dumps(values) for values in usable}) != 1
+        else "with equal usable bytes, so the planner or the inventory changed"
+    )
+    raise RuntimeError(f"the builds place the production pack differently, {cause}: {usable}")
+
+
 def compare(visits):
     """Require one placement in both builds and no large loss in the full-width round time."""
-    if len({json.dumps(visit["placement"]["digests"]) for visit in visits}) != 1:
-        raise RuntimeError("the production pack is placed differently from the base build")
+    require_same_placement([visit["placement"] for visit in visits])
     result = {}
     for cell in SPEED_CELLS:
         times = {arm: [] for arm in BUILDS}
@@ -391,21 +866,14 @@ def compare(visits):
     return result
 
 
-def pair_part(root, output, config, deadline):
-    programs = {
-        pins: step(root, f"program-{pins}", lambda p=pins: program_run(output, config, p, deadline))
-        for pins in ("none", "auto")
-    }
-    mixed = step(root, "served-mixed", lambda: served_mixed(output, config, deadline))
+def served_part(steps, config):
+    mixed = steps.run("served-mixed", lambda *a: served_mixed(*a, config))
     visits = [
-        step(
-            root,
-            f"visit-{index}",
-            lambda i=index, a=arm: speed_visit(output, config, a, i, deadline),
-        )["result"]
+        steps.run(f"visit-{index}", lambda *a, arm=arm: speed_visit(*a, config, arm))
         for index, arm in enumerate(ARM_ORDER)
     ]
-    return {"programs": programs, "served": mixed, "uniform": compare(visits)}
+    steps.finish()
+    return {"served": mixed, "uniform": compare(visits)}
 
 
 def worker(part, root=Path("/ab")):
@@ -420,9 +888,17 @@ def worker(part, root=Path("/ab")):
     verify_inputs(config, part)
     output = Path(tempfile.mkdtemp(prefix=f"{part}-", dir=root))
     output.chmod(0o755)
-    run = {"primary": primary_part, "helper": helper_part, "pair": pair_part}[part]
-    deadline = started + 60 * PARTS[part][1] - 30
-    atomic_json(root / f"{part}.json", {"status": "measured"} | run(root, output, config, deadline))
+    run = {
+        "primary": primary_part,
+        "racecheck": racecheck_part,
+        "helper": helper_part,
+        "program": program_part,
+        "served": served_part,
+    }[part]
+    steps = Steps(part, root, output)
+    result = run(steps, config)
+    steps.finish()
+    atomic_json(root / f"{part}.json", {"status": "measured", "result": result})
     print(f"{part} finished in {(time.monotonic() - started) / 60:.1f} min", flush=True)
 
 
@@ -437,16 +913,22 @@ def main():
     )
     mode.add_argument("--execute", action="store_true", help="run --only's part on the GPUs")
     mode.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    mode.add_argument(
+        "--compare",
+        action="store_true",
+        help="CPU only: judge the logits of a finished program part",
+    )
     parser.add_argument("--only", choices=PARTS)
     args = parser.parse_args()
     if (args.execute or args.worker) and args.only is None:
         parser.error("--only is required")
+
+    def stop(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, stop)
     if args.worker:
-
-        def stop(signum, _frame):
-            raise SystemExit(128 + signum)
-
-        signal.signal(signal.SIGTERM, stop)
         worker(args.only)
         return
     os.umask(0o077)
@@ -459,6 +941,8 @@ def main():
                 raise RuntimeError("another plan is sealed here; archive it first")
             atomic_json(path, config)
             print(path)
+        elif args.compare:
+            compare_logits(ROOT)
         elif args.execute:
             execute(args.only)
         else:
@@ -466,8 +950,9 @@ def main():
             parts = [args.only] if args.only else list(PARTS)
             report = {
                 part: {
-                    "estimate_min": PARTS[part][0],
-                    "cap_min": PARTS[part][1],
+                    "estimate_min": minutes(part)[0],
+                    "backstop_min": minutes(part)[1],
+                    "steps": {name: vars(limit) for name, limit in STEPS[part].items()},
                     "locks": [str(gate.LOCKS[lock]) for lock in PART_LOCKS[part]],
                     "docker": launch_argv(config, part),
                 }

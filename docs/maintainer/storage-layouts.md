@@ -514,7 +514,9 @@ of sub-block `ib`, in three words:
 ```
 
 An sm_120a lane loads its 16 and 8 bytes of code words, its quad's 16 descriptor bytes and its quad's
-base bytes. The chunk holds exactly its 16 segments' bytes.
+base bytes. A gfx1201 lane loads one source lane's 16 and 8 bytes of code words, its own row's 8
+descriptor bytes and the quad's base bytes, and trades the other row's words with the lane of that
+row (`src/ops/r9700/vq4b6_lane.h`). The chunk holds exactly its 16 segments' bytes.
 
 After its last chunk every `VQ4B6_BOOK32` plane stores its book table, 4096 bytes: byte
 `128 b + 4 i + j` is the int8 weight `j` of entry `i` of book `b`. The planes of a routed-expert record
