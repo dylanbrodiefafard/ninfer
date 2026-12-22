@@ -175,16 +175,17 @@ int main() {
          .damaged_records     = 2,
          .transient_reads     = 1,
          .rechecked_parts     = 17}};
-    auto& engram                   = inputs.stats.engram.emplace();
-    engram.resident_rows           = 20;
-    engram.cached_rows             = 10;
-    engram.disk_rows               = 3;
-    engram.disk_read_bytes         = 8192;
-    engram.disk_read_batch.bins[8] = 1;
-    engram.disk_read_batch.bins[9] = 1;
-    engram.disk_read_batch.sum_ns  = 3'000'000;
-    engram.round_gather.bins[9]    = 1;
-    engram.round_gather.sum_ns     = 2'000'000;
+    auto& engram                    = inputs.stats.engram.emplace();
+    engram.resident_rows            = 20;
+    engram.cached_rows              = 10;
+    engram.disk_rows                = 3;
+    engram.disk_read_bytes          = 8192;
+    engram.disk_read_batch.bins[8]  = 1;
+    engram.disk_read_batch.bins[9]  = 1;
+    engram.disk_read_batch.bins[18] = 1; // over 5 s, up to 10 s
+    engram.disk_read_batch.sum_ns   = 7'003'000'000;
+    engram.round_gather.bins[9]     = 1;
+    engram.round_gather.sum_ns      = 2'000'000;
     failures += check(!contains(text, "ninfer_engram_") &&
                           !contains(metrics.snapshot(inputs).prometheus_text(),
                                     "ninfer_expert_helper_decode_host_join_phase_seconds"),
@@ -212,9 +213,12 @@ int main() {
             contains(deepseek, "ninfer_engram_disk_read_bytes_total 8192\n") &&
             contains(deepseek, "ninfer_engram_disk_read_batch_seconds_bucket{le=\"0.001\"} 1\n") &&
             contains(deepseek, "ninfer_engram_disk_read_batch_seconds_bucket{le=\"0.0025\"} 2\n") &&
-            contains(deepseek, "ninfer_engram_disk_read_batch_seconds_bucket{le=\"+Inf\"} 2\n") &&
-            contains(deepseek, "ninfer_engram_disk_read_batch_seconds_sum 0.003\n") &&
-            contains(deepseek, "ninfer_engram_disk_read_batch_seconds_count 2\n") &&
+            contains(deepseek, "ninfer_engram_disk_read_batch_seconds_bucket{le=\"5\"} 2\n") &&
+            contains(deepseek, "ninfer_engram_disk_read_batch_seconds_bucket{le=\"10\"} 3\n") &&
+            contains(deepseek, "ninfer_engram_disk_read_batch_seconds_bucket{le=\"60\"} 3\n") &&
+            contains(deepseek, "ninfer_engram_disk_read_batch_seconds_bucket{le=\"+Inf\"} 3\n") &&
+            contains(deepseek, "ninfer_engram_disk_read_batch_seconds_sum 7.003\n") &&
+            contains(deepseek, "ninfer_engram_disk_read_batch_seconds_count 3\n") &&
             contains(deepseek, "ninfer_engram_decode_gather_seconds_count 1\n") &&
             contains(deepseek, "ninfer_expert_helper_decode_host_join_phase_seconds_sum 0.004\n"),
         "Engram counters or stall histograms lost their Prometheus format");
