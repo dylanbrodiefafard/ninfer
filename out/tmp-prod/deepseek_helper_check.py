@@ -170,19 +170,28 @@ ADOPTED_PROGRAMS = {
     "disk": tuple(DISK_TESTS),
     "kernels": (codec.HIP_TEST, KERNEL_BENCH, "bench-base/today"),
 }
-# The objects that the changes to the server since the earlier build alter: host code that knows its
-# options and errors, and the parity programs. None holds a kernel.
+# The objects that differ between the earlier build and this one, each with the change behind it. All
+# are host code: no object with a kernel (.nv_fatbin or .hip_fatbin) differs.
 ENGINE = "src/CMakeFiles/ninfer_engine.dir"
 DEEPSEEK = "src/targets/deepseek_v4_1_flash/CMakeFiles/ninfer_deepseek_v4_1_flash"
 FLASH_NEXT = "src/targets/qwen3_8_flash_next/CMakeFiles/ninfer_qwen3_8_flash_next"
 CHANGED_OBJECTS = (
+    # The recheck between decode rounds (concurrent_executor.h), the counts file in EngineOptions.
     f"{ENGINE}/runtime/engine/engine.cpp.o",
+    # Takes the counts file for DeepSeek and refuses it for every other target.
     f"{ENGINE}/targets/registry.cpp.o",
-    *(
-        f"{ENGINE}/targets/{target}/impl/{name}.cpp.o"
-        for target in ("deepseek_v4_1_flash", "qwen3_8_flash_next")
-        for name in ("package", "engine/engine_program")
-    ),
+    f"{ENGINE}/targets/qwen3_8_flash_next/impl/package.cpp.o",
+    # Passes the counts file on.
+    f"{ENGINE}/targets/deepseek_v4_1_flash/impl/package.cpp.o",
+    # Ends a prompt's first prefill part at its last message, passes the recheck on.
+    f"{ENGINE}/targets/deepseek_v4_1_flash/impl/engine/engine_program.cpp.o",
+    # Includes the changed ninfer/types.h; its own source is unchanged.
+    f"{ENGINE}/targets/qwen3_8_flash_next/impl/engine/engine_program.cpp.o",
+    # Finds the end of the last message in a prompt.
+    f"{ENGINE}/targets/deepseek_v4_1_flash/impl/frontend/frontend.cpp.o",
+    f"{DEEPSEEK}_frontend.dir/impl/frontend/tokenizer.cpp.o",
+    # The counts option, and a start that fails when the warmup stopped the Engine
+    # (generation_service); the others include the changed headers.
     *(
         f"src/CMakeFiles/ninfer_serve.dir/serve/{name}.cpp.o"
         for name in (
@@ -195,11 +204,23 @@ CHANGED_OBJECTS = (
             "translate",
         )
     ),
+    # Reads and checks the counts file and places the experts by it.
     f"{DEEPSEEK}.dir/impl/load/model.cpp.o",
+    # Reads the Engram rows of the next prefill chunk ahead.
+    f"{DEEPSEEK}.dir/impl/runtime/engram_feeder.cpp.o",
+    # Waits on the host for those rows before it launches the layer that needs them; the pending
+    # pairs always go to the live image. The launched kernels are the same.
+    f"{DEEPSEEK}.dir/impl/runtime/forward.cpp.o",
+    # Splits a prefill at the last message and hands the next chunk to the feeder.
+    f"{DEEPSEEK}.dir/impl/runtime/program.cpp.o",
+    # No longer keeps views of the checkpoint's and the staged pending pairs.
+    f"{DEEPSEEK}.dir/impl/runtime/state.cpp.o",
+    # The parity programs: p5 takes a counts file, the others include the changed headers.
     *(
         f"{DEEPSEEK}_{name}.dir/__/__/__/tools/parity/deepseek_v4_1_flash/{name}.cpp.o"
         for name in ("dspark", "p5", "parity")
     ),
+    f"{DEEPSEEK}_p5.dir/__/__/__/tools/parity/deepseek_v4_1_flash/resident_records.cpp.o",
     f"{FLASH_NEXT}_parity.dir/__/__/__/tools/parity/qwen3_8_flash_next/parity.cpp.o",
 )
 ENTRY = codec.ENTRY.replace("deepseek_codec_gate.py --worker", Path(__file__).name)
