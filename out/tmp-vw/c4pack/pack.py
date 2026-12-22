@@ -497,9 +497,9 @@ def verify(campaign):
             if ids != list(chosen) or keep[str(layer)] != ids:
                 raise ValueError(f"layer {layer}: the pack's experts differ from the list")
             for part in ("gate", "bias"):
-                stored = artifact.payload(p.layer_prefix(layer) + "router/decomp/" + part)
+                stored = bytes(artifact.payload(p.layer_prefix(layer) + "router/decomp/" + part))
                 stride = p.router_stride(len(ids))
-                if bytes(stored) != router_payload(source, layer, ids, part, stride).tobytes():
+                if stored != router_payload(source, layer, ids, part, stride).tobytes():
                     raise ValueError(
                         f"layer {layer}: router {part} rows differ from the checkpoint"
                     )
