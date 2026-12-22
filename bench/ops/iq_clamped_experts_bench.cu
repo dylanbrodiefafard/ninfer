@@ -7,15 +7,22 @@
 //   ./build/bench/ninfer_iq_clamped_experts_bench --prefill 4096 --pairs iq2_xs/iq2_xs
 //   ./build/bench/ninfer_iq_clamped_experts_bench --mixed --pairs mxb3/mxb3,mxfp4/mxfp4
 //
-// --mixed launches through the per-record codec schedule that marked packs use, the only one that
-// takes MXFP4 records for the target's routing.
+//   ./build/bench/ninfer_iq_clamped_experts_bench --mixed --pairs iq1_m/iq1_m+vq4b6/vq4b6
+//   ./build/bench/ninfer_iq_clamped_experts_bench --draft --per-expert 1,5
 //
-// Decode (--per-expert, default 1,2,3,6): six experts at exactly T columns each (every token
-// routes to the same six), the per-expert widths of decode and verification rounds. A layer reads
-// six distinct records; a CUDA graph chains --chain calls (default 16) over distinct records of a
-// pool larger than the L2, and the time per call is the graph time over the chain. The rate
-// counts the six records' bytes (activations and outputs are below 0.1% of them) against the
-// 1792 GB/s DRAM peak.
+// --mixed launches through the per-record codec schedule that marked packs use, the only one that
+// takes MXFP4 records for the target's routing. There an item of --pairs may join several pairs
+// with '+': expert e then has pair e mod their number, so a decode call launches several codecs.
+//
+// --draft times the draft model's calls instead: MXFP4 records, 64 experts and three routes per
+// token.
+//
+// Decode (--per-expert, default 1,2,3,6): six experts (three with --draft) at exactly T columns
+// each (every token routes to the same ones), the per-expert widths of decode and verification
+// rounds. A layer reads six distinct records; a CUDA graph chains --chain calls (default 16) over
+// distinct records of a pool larger than the L2, and the time per call is the graph time over the
+// chain. The rate counts the six records' bytes (activations and outputs are below 0.1% of them)
+// against the 1792 GB/s DRAM peak.
 //
 // Prefill (--prefill T): T columns with router-like routes (six distinct experts per column with
 // Zipf-like popularity over all 192), one call per sample on a table of 192 distinct records. The
@@ -41,6 +48,7 @@
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -50,6 +58,7 @@ using namespace ninfer;
 using namespace ninfer::bench;
 using ops::IqExpertCodec;
 using ops::IqExpertCodecPair;
+using ops::IqExpertRouting;
 
 namespace {
 
@@ -63,11 +72,12 @@ constexpr int kWarmup         = 5;
 constexpr int kRepeat         = 30;
 
 struct Options {
-    std::vector<IqExpertCodecPair> pairs;
+    std::vector<std::vector<IqExpertCodecPair>> pairs; // the codec pairs of each measured table
     std::vector<int> per_expert = {1, 2, 3, 6};
     int prefill                 = 0;
     int chain                   = 16;
     bool mixed                  = false;
+    bool draft                  = false;
 };
 
 IqExpertCodec parse_codec(std::string_view name) {
@@ -99,6 +109,30 @@ const char* codec_name(IqExpertCodec codec) {
         return "MXFP4";
     }
     return "?";
+}
+
+// "gate_up/down" of one pair, or of several joined by '+'.
+std::vector<IqExpertCodecPair> parse_pairs(const std::string& item) {
+    std::vector<IqExpertCodecPair> pairs;
+    std::size_t pos = 0;
+    while (pos <= item.size()) {
+        const std::size_t plus  = std::min(item.find('+', pos), item.size());
+        const std::string pair  = item.substr(pos, plus - pos);
+        const std::size_t slash = pair.find('/');
+        if (slash == std::string::npos) { throw std::invalid_argument("--pairs: gate_up/down"); }
+        pairs.push_back({parse_codec(pair.substr(0, slash)), parse_codec(pair.substr(slash + 1))});
+        pos = plus + 1;
+    }
+    return pairs;
+}
+
+std::string pairs_name(std::span<const IqExpertCodecPair> pairs) {
+    std::string name;
+    for (const IqExpertCodecPair& pair : pairs) {
+        name += (name.empty() ? "" : "+") + std::string(codec_name(pair.gate_up)) + "/" +
+                codec_name(pair.down);
+    }
+    return name;
 }
 
 std::vector<int> parse_list(const std::string& text) {
@@ -133,6 +167,9 @@ Options parse(int argc, char** argv) {
             opt.chain = std::stoi(next());
         } else if (arg == "--mixed") {
             opt.mixed = true;
+        } else if (arg == "--draft") {
+            opt.draft = true;
+            pairs     = "mxfp4/mxfp4";
         } else {
             throw std::invalid_argument("unknown option " + arg);
         }
@@ -140,16 +177,18 @@ Options parse(int argc, char** argv) {
     std::size_t pos = 0;
     while (pos <= pairs.size()) {
         const std::size_t comma = pairs.find(',', pos);
-        const std::string item  = pairs.substr(pos, comma - pos);
-        const std::size_t slash = item.find('/');
-        if (slash == std::string::npos) { throw std::invalid_argument("--pairs: gate_up/down"); }
-        opt.pairs.push_back(
-            {parse_codec(item.substr(0, slash)), parse_codec(item.substr(slash + 1))});
+        opt.pairs.push_back(parse_pairs(pairs.substr(pos, comma - pos)));
+        if (opt.pairs.back().size() > 1 && (!opt.mixed || opt.prefill > 0)) {
+            throw std::invalid_argument("--pairs: several codecs need --mixed and no --prefill");
+        }
         if (comma == std::string::npos) { break; }
         pos = comma + 1;
     }
     if (opt.chain < 1 || opt.prefill < 0 || opt.prefill > ops::kIqExpertsMaxTokens) {
         throw std::invalid_argument("--chain >= 1, --prefill in [0, 4096]");
+    }
+    if (opt.draft && (opt.mixed || opt.prefill > 0)) {
+        throw std::invalid_argument("--draft excludes --mixed and --prefill");
     }
     return opt;
 }
@@ -160,24 +199,34 @@ std::size_t record_stride(IqExpertCodecPair pair) {
            ops::kIqRecordAlignment;
 }
 
-// The record tables of one codec pair in either launch schedule.
+// The record tables of one routing in either launch schedule; expert e has codec pair
+// pairs[e mod pairs.size()].
 class ExpertTables {
 public:
-    ExpertTables(IqExpertCodecPair pair, bool mixed)
-        : pair_(pair), mixed_(mixed), slots_(ops::iq_codec_slots(std::array{pair})),
-          tags_(kExperts * sizeof(std::int32_t)) {
-        const std::vector<std::int32_t> tags(kExperts, ops::iq_expert_codec_tag(pair, slots_));
+    ExpertTables(std::span<const IqExpertCodecPair> pairs, bool mixed, IqExpertRouting routing)
+        : pair_(pairs.front()), mixed_(mixed), routing_(routing),
+          slots_(ops::iq_codec_slots(pairs)),
+          tags_(static_cast<std::size_t>(experts()) * sizeof(std::int32_t)) {
+        std::vector<std::int32_t> tags(static_cast<std::size_t>(experts()));
+        for (std::size_t e = 0; e < tags.size(); ++e) {
+            const IqExpertCodecPair pair = pairs[e % pairs.size()];
+            tags[e]                      = ops::iq_expert_codec_tag(pair, slots_);
+            ++gate_up_.at(static_cast<std::size_t>(pair.gate_up));
+            ++down_.at(static_cast<std::size_t>(pair.down));
+        }
         tags_.copy_from_host(tags.data(), tags_.bytes);
     }
 
-    // The table whose record addresses are the kExperts words at `records`.
+    [[nodiscard]] int experts() const { return ops::iq_routing_experts(routing_); }
+
+    // The table whose record addresses are the experts() words at `records`.
     [[nodiscard]] ops::IqExpertTable at(std::uint64_t* records) const {
-        ops::IqExpertTable table{Tensor(records, DType::I64, {kExperts}), pair_};
+        ops::IqExpertTable table{Tensor(records, DType::I64, {experts()}), pair_, routing_};
         if (mixed_) {
-            table.row_codecs = Tensor(tags_.p, DType::I32, {kExperts});
-            table.slots      = slots_;
-            table.gate_up_eligible.at(static_cast<std::size_t>(pair_.gate_up)) = kExperts;
-            table.down_eligible.at(static_cast<std::size_t>(pair_.down))       = kExperts;
+            table.row_codecs       = Tensor(tags_.p, DType::I32, {experts()});
+            table.slots            = slots_;
+            table.gate_up_eligible = gate_up_;
+            table.down_eligible    = down_;
         }
         return table;
     }
@@ -189,7 +238,10 @@ public:
 private:
     IqExpertCodecPair pair_;
     bool mixed_;
+    IqExpertRouting routing_;
     ops::IqCodecSlots slots_;
+    ops::IqCodecCounts gate_up_{};
+    ops::IqCodecCounts down_{};
     DeviceBuffer tags_;
 };
 
@@ -223,52 +275,60 @@ void fill_random(DeviceBuffer& buffer) {
     buffer.copy_from_host(bytes.data(), bytes.size());
 }
 
-void run_decode(IqExpertCodecPair pair, const Options& opt, cudaStream_t stream) {
-    const std::size_t stride = record_stride(pair);
-    // Enough distinct records that the chain's layers never share one: six per layer.
-    const int pool = std::max(64, kRoutes * opt.chain);
+void run_decode(std::span<const IqExpertCodecPair> pairs, const Options& opt, cudaStream_t stream) {
+    const IqExpertRouting routing = opt.draft ? IqExpertRouting::Dspark : IqExpertRouting::Target;
+    const int routes              = ops::iq_routing_routes(routing);
+    const ExpertTables experts(pairs, opt.mixed, routing);
+    std::size_t stride = 0;
+    for (const IqExpertCodecPair& pair : pairs) { stride = std::max(stride, record_stride(pair)); }
+    // Enough distinct records that the chain's layers never share one.
+    const int pool = std::max(64, routes * opt.chain);
     DeviceBuffer records(stride * static_cast<std::size_t>(pool));
     fill_random(records);
-    // Table l maps expert e to pool slot (6 l + e) mod pool: the six routed experts 0..5 of layer
-    // l are six distinct slots.
-    std::vector<std::uint64_t> tables(static_cast<std::size_t>(opt.chain) * kExperts);
+    // Table l maps expert e to pool slot (routes l + e) mod pool: the routed experts 0 .. routes -
+    // 1 of layer l are distinct slots.
+    const int width = experts.experts();
+    std::vector<std::uint64_t> tables(static_cast<std::size_t>(opt.chain) * width);
     for (int l = 0; l < opt.chain; ++l) {
-        for (int e = 0; e < kExperts; ++e) {
-            tables[static_cast<std::size_t>(l) * kExperts + e] =
+        for (int e = 0; e < width; ++e) {
+            tables[static_cast<std::size_t>(l) * width + e] =
                 reinterpret_cast<std::uint64_t>(records.p) +
-                stride * static_cast<std::size_t>((kRoutes * l + e) % pool);
+                stride * static_cast<std::size_t>((routes * l + e) % pool);
         }
     }
     DeviceBuffer table(tables.size() * sizeof(std::uint64_t));
     table.copy_from_host(tables.data(), table.bytes);
     const int max_t = *std::max_element(opt.per_expert.begin(), opt.per_expert.end());
     Activation x(max_t);
-    std::vector<std::int32_t> ids(static_cast<std::size_t>(max_t) * kRoutes);
+    std::vector<std::int32_t> ids(static_cast<std::size_t>(max_t) * routes);
     std::vector<float> weights(ids.size(), 0.25F);
     for (std::size_t i = 0; i < ids.size(); ++i) {
-        ids[i] = static_cast<std::int32_t>(i % kRoutes);
+        ids[i] = static_cast<std::int32_t>(i % static_cast<std::size_t>(routes));
     }
     DeviceBuffer d_ids(ids.size() * 4);
     DeviceBuffer d_weights(weights.size() * 4);
     DeviceBuffer y(static_cast<std::size_t>(max_t) * kHidden * 4);
     d_ids.copy_from_host(ids.data(), d_ids.bytes);
     d_weights.copy_from_host(weights.data(), d_weights.bytes);
-    const ExpertTables experts(pair, opt.mixed);
-    WorkspaceArena workspace(ops::iq_clamped_experts_workspace_capacity_bytes(
-        ops::IqExpertRouting::Target, max_t, experts.schedule()));
-    const double bytes = static_cast<double>(ops::iq_expert_record_bytes(pair)) * kRoutes;
-    double t1_us       = 0.0;
+    WorkspaceArena workspace(
+        ops::iq_clamped_experts_workspace_capacity_bytes(routing, max_t, experts.schedule()));
+    double bytes = 0.0;
+    for (int e = 0; e < routes; ++e) {
+        bytes += static_cast<double>(
+            ops::iq_expert_record_bytes(pairs[static_cast<std::size_t>(e) % pairs.size()]));
+    }
+    double t1_us = 0.0;
     for (const int t : opt.per_expert) {
         const ops::I8G32Activation xt = ops::i8g32_activation_columns(x.view, 0, t);
-        const Tensor ids_t(d_ids.p, DType::I32, {kRoutes, t});
-        const Tensor weights_t(d_weights.p, DType::FP32, {kRoutes, t});
+        const Tensor ids_t(d_ids.p, DType::I32, {routes, t});
+        const Tensor weights_t(d_weights.p, DType::FP32, {routes, t});
         Tensor y_t(y.p, DType::FP32, {kHidden, t});
         TimedGraph graph;
         graph.capture(stream, [&](cudaStream_t s) {
             for (int l = 0; l < opt.chain; ++l) {
                 ops::iq_clamped_experts(xt, ids_t, weights_t,
                                         experts.at(static_cast<std::uint64_t*>(table.p) +
-                                                   static_cast<std::size_t>(l) * kExperts),
+                                                   static_cast<std::size_t>(l) * width),
                                         nullptr, y_t, workspace, s);
             }
         });
@@ -276,9 +336,8 @@ void run_decode(IqExpertCodecPair pair, const Options& opt, cudaStream_t stream)
         const double us   = timing.median_us / opt.chain;
         if (t == 1) { t1_us = us; }
         const double gbs = bytes / (us * 1e3);
-        std::printf("  %s/%s per-expert T=%-3d %8.2f us  %7.1f GB/s  %5.1f%% of %.0f%s\n",
-                    codec_name(pair.gate_up), codec_name(pair.down), t, us, gbs,
-                    100.0 * gbs / kDramGBs, kDramGBs,
+        std::printf("  %s per-expert T=%-3d %8.2f us  %7.1f GB/s  %5.1f%% of %.0f%s\n",
+                    pairs_name(pairs).c_str(), t, us, gbs, 100.0 * gbs / kDramGBs, kDramGBs,
                     t1_us > 0.0 && t != 1
                         ? ("  (" + std::to_string(us / t1_us).substr(0, 4) + "x T=1)").c_str()
                         : "");
@@ -321,7 +380,7 @@ void run_prefill(IqExpertCodecPair pair, int tokens, bool mixed, cudaStream_t st
     DeviceBuffer y(static_cast<std::size_t>(tokens) * kHidden * 4);
     d_ids.copy_from_host(ids.data(), d_ids.bytes);
     d_weights.copy_from_host(weights.data(), d_weights.bytes);
-    const ExpertTables tables(pair, mixed);
+    const ExpertTables tables(std::array{pair}, mixed, IqExpertRouting::Target);
     WorkspaceArena workspace(ops::iq_clamped_experts_workspace_capacity_bytes(
         ops::IqExpertRouting::Target, tokens, tables.schedule()));
     const ops::IqExpertTable experts = tables.at(static_cast<std::uint64_t*>(table.p));
@@ -361,9 +420,9 @@ int main(int argc, char** argv) {
         cudaStream_t stream = nullptr;
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         print_device_caps("iq_clamped_experts");
-        for (const IqExpertCodecPair& pair : opt.pairs) {
-            if (!opt.per_expert.empty()) { run_decode(pair, opt, stream); }
-            if (opt.prefill > 0) { run_prefill(pair, opt.prefill, opt.mixed, stream); }
+        for (const std::vector<IqExpertCodecPair>& pairs : opt.pairs) {
+            if (!opt.per_expert.empty()) { run_decode(pairs, opt, stream); }
+            if (opt.prefill > 0) { run_prefill(pairs.front(), opt.prefill, opt.mixed, stream); }
         }
         CUDA_CHECK(cudaStreamDestroy(stream));
         return 0;
