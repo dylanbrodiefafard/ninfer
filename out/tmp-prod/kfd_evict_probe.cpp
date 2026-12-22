@@ -248,9 +248,10 @@ int run(const std::string& backing, const std::string& pins, const std::string& 
     for (const auto& r : areas) { rocr_bytes += r.iov_len; }
     // Near 0 when ROCr keeps its memory in driver buffers.
     std::printf("ROCR ranges=%zu MiB=%zu\n", areas.size(), rocr_bytes >> 20);
-    const auto target = reclaim == "buffer" ? to_pin
-                        : reclaim == "rocr" ? areas
-                                            : std::vector<iovec>{};
+    auto target = reclaim == "buffer" ? to_pin : reclaim == "rocr" ? areas : std::vector<iovec>{};
+    if (reclaim == "rocr") { // unpinned, so it really swaps: one page is enough for a pause
+        for (auto& r : target) { r.iov_len = std::min(r.iov_len, std::size_t{1} << 20); }
+    }
     if (reclaim != "none" && target.empty()) { std::puts("NOTE nothing to reclaim"); }
     if (pins == "none") { to_pin.clear(); }
     if (pins == "all") { to_pin.insert(to_pin.end(), areas.begin(), areas.end()); }
