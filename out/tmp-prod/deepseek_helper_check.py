@@ -16,6 +16,7 @@
 
 Each part takes only the GPU locks it needs, without waiting for them, and ends early only when its
 output stops for the stall time or at about three times its estimate. `speed` holds TIMED-RUN.
+Running `op`, `sanitizer` or `disk` again skips the steps that passed with the same test binary.
 """
 
 import argparse
@@ -115,28 +116,46 @@ def launch_argv(config, part, visits):
     return [*argv, image, "-ec", ENTRY, "sh", str(round(cap)), part, f"--visits={visits}"]
 
 
+def receipt(name, binary, argv):
+    """Where a step's pass is recorded, and what it is valid for."""
+    values = {"sha256": gate.digest(binary), "argv": [str(word) for word in argv]}
+    return Path("/ab") / f"step-{name}.json", values
+
+
+def run_step(directory, limit, name, binary, argv, **env):
+    """Run one step of a 5090 part unless it has passed with this binary and command."""
+    path, values = receipt(name, binary, argv)
+    if path.is_file():
+        earlier = json.loads(path.read_text())
+        if {key: earlier[key] for key in values} == values:
+            print(f"{name}: passed before, {earlier['run']}", flush=True)
+            return
+    step = directory / name
+    step.mkdir()
+    codec.command([*codec.LINES, *argv], step, limit, **env)
+    codec.atomic_json(path, values | {"run": str(step)})
+    print(f"{name}: passed", flush=True)
+
+
 def op(directory, limit, _config, _visits):
     for name in OP_TESTS:
-        step = directory / Path(name).name
-        step.mkdir()
-        codec.command([*codec.LINES, BUILD / name], step, limit)
+        run_step(directory, limit, Path(name).name, BUILD / name, [BUILD / name])
 
 
 def sanitizer(directory, limit, _config, _visits):
     for tool in SANITIZERS:
-        step = directory / tool
-        step.mkdir()
-        argv = [*codec.LINES, "compute-sanitizer", "--tool", tool, "--error-exitcode", "1"]
-        codec.command([*argv, BUILD / PAIR_TEST, "--sanitizer"], step, limit)
+        argv = ["compute-sanitizer", "--tool", tool, "--error-exitcode", "1"]
+        test = BUILD / PAIR_TEST
+        run_step(directory, limit, tool, test, [*argv, test, "--sanitizer"])
 
 
 def disk(directory, limit, _config, _visits):
     for name, options in DISK_TESTS.items():
-        step = directory / Path(name).name
-        temporary = step / "tmp"
-        temporary.mkdir(parents=True)
-        argv = [*codec.LINES, BUILD / name, *options]
-        codec.command(argv, step, limit, TMPDIR=str(temporary))
+        argv = [BUILD / name, *options]
+        # On the results' disk, but outside the run's directory: the tier test takes a scratch path
+        # of at most 63 characters, its own 22 included.
+        with tempfile.TemporaryDirectory(prefix="t-", dir="/ab") as temporary:
+            run_step(directory, limit, Path(name).name, BUILD / name, argv, TMPDIR=temporary)
 
 
 def model_test(mode):
