@@ -418,6 +418,10 @@ public:
             disk->fingerprint        = std::move(fingerprint);
             disk->text_pool          = &program.kv_pool();
             disk->logical_page_bytes = paged_kv_logical_page_bytes(program.kv_pool());
+            // While other lanes decode, each round uploads at most one window of pages, so the
+            // window and not the disk limits a restore. A page is small here: take the widest.
+            disk->restore_io_threads   = 16;
+            disk->restore_window_slots = 64;
         }
         tiers = std::make_unique<tier::HostTiers>(options.kv_ram_capacity_bytes,
                                                   options.kv_ram_system_prompts, std::move(disk));
