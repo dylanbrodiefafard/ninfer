@@ -5,12 +5,14 @@ Early stop for way B of `plans/deepseek-1214-speed-after-b.md` (branch `deepseek
     /ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-1214-overlap-probe/out/tmp-overlap-probe/run.sh
 
 - All three cards, one at a time. About 11 minutes, at most 17 after the locks are granted. It takes both GPU locks itself, 5090 first.
+- It creates `out/tmp-prod/TIMED-RUN` in the main checkout after taking the locks and renames it to `TIMED-RUN.done-overlap` at the end. Do not create that file for
+  it: the script waits up to 60 s for another run's file to go, then gives up.
 - Needs 30 GB of available RAM, no server on any card, and no heavy CPU work beside it. Its own host memory is under 1 GB.
 - Results: `out/tmp-overlap-probe/results/`, verdict in `report.txt`. The folder must not exist before the run.
 
 **Rule, fixed before the run** (`report.py`): the score is prefill speed kept + decode speed kept. A stream mode passes on a card with a mean score
 of at least 1.05 and a mean decode call at most 3 times as long, at 5 columns (1 request) and at 13 columns (4 requests), and only if neither side blocks the
-other. The two R9700s need one common mode that passes, the 5090 one. Otherwise way B stops.
+other. The two R9700s need one common mode that passes, the 5090 one. Way B stops if complete results show that either has none. Missing results give no verdict.
 
 ## What runs
 
@@ -24,9 +26,12 @@ other. The two R9700s need one common mode that passes, the 5090 one. Otherwise 
 
 ## What the score does and does not say
 
-- The other cards are not slowed by the overlap, so the score is an upper bound. That suits a stop rule: a pass is not a promise.
+- The other cards are not slowed by the overlap, so the score is an upper bound for a server that already has way A. A pass is not a promise.
 - Left out of the 5090's round: drafting, sampling, Engram and embedding uploads, expert copies. Left out of prefill: the Engram gathering between chunks, in which
-  no card works. Decode could use it too, but way A removes most of it.
+  no card works. Decode could use that time, so for a server without way A the score is too low (560 of 3,832 s of prefill on 12-21).
+- Between two decode rounds the R9700s get no request for 3.72 ms at 1 request and 4.55 ms at 4, as in the server: medians of the Nsight trace of `03u4n` from 12-21
+  (`profiles/nsys/deepseek-1214-prod/max-1214-protected-03u4n/1211732c70b5b740214b`, read by a8c8734c0ae101ed1). It has drafting, sampling and the Engram upload in it.
+- On the 5090 drafting and sampling are missing work, which can only raise its score. Its idle time before the Engram upload, 0.7 and 1.3 ms, comes from the same trace.
 - Column routes are drawn independently, so a call reads slightly more different experts than in real text.
 
 ## Priorities and queues, from the documentation and source
@@ -48,5 +53,6 @@ other. The two R9700s need one common mode that passes, the 5090 one. Otherwise 
 2. `timeout` in the container ends it 10 s after that limit, and with SIGKILL 5 s later.
 3. The script stops waiting for docker 20 s after that. It keeps both locks until no probe program is left.
 
-Checked without a GPU: all shapes and arguments of both programs, the wire handling, the shared-queue case, a stall, the time limit and a signal, against stand-in CUDA and HIP
-libraries that answer like a card. Not checked: speed, and anything the real drivers do.
+Checked without a GPU, against stand-in CUDA and HIP libraries that answer like a card: all shapes and arguments of both programs, the wire handling and the
+shared-queue case; a stall, the time limit and a signal on the R9700 program. The script ran against a stand-in docker: a normal run, a failed step, a docker error at
+the end, another run's TIMED-RUN file and a signal. Not checked: speed, and anything the real drivers do.

@@ -5,7 +5,8 @@ Fixed before the run. Score of a run together = prefill chunks/s over those alon
 over those alone; taking turns gives 1. Call ratio = mean time of a decode call together over alone.
 A stream mode (normal or high decode priority) passes on a card if, at 5 and at 13 columns, the mean
 score is at least 1.05, the call ratio at most 3, and neither side blocks the other. The R9700s need
-one mode that passes on both cards, the 5090 one that passes on it. Way B stops unless both have one.
+one mode that passes on both cards, the 5090 one that passes on it. Way B stops if complete results
+show that either has none; missing results give no verdict.
 """
 
 import re
@@ -36,13 +37,13 @@ def mean(rows: list, key: str) -> float:
     return statistics.fmean(row[key] for row in rows)
 
 
-def card_modes(folder: Path, card: str) -> set:
+def card_modes(folder: Path, card: str) -> set | None:
     runs, independent, complete = read(folder / f"{card}.log")
-    print(f"\n{card}{'' if complete else ': INCOMPLETE, does not count as a pass'}")
+    print(f"\n{card}{'' if complete else ': INCOMPLETE'}")
     for (mode, waiting), ok in independent.items():
         if not ok:
             print(f"  {mode}: the other side stands still while {waiting} waits (shared queue)")
-    passed = set(MODES) if complete else set()
+    passed = set(MODES)
     for mode in MODES:
         if not all(independent.get((mode, w), False) for w in ("prefill", "decode")):
             passed.discard(mode)
@@ -78,19 +79,27 @@ def card_modes(folder: Path, card: str) -> set:
     alone = [r for t in WIDTHS for r in runs.get(("prefill-alone", t), [])]
     if alone:
         print(f"  alone, prefill: {1000 / mean(alone, 'prefill_per_s'):.0f} ms per chunk")
-    return passed
+    return passed if complete else None
 
 
 def main() -> None:
     folder = Path(sys.argv[1])
-    r9700 = card_modes(folder, "hot") & card_modes(folder, "cold")
-    primary = card_modes(folder, "5090")
+    modes = {card: card_modes(folder, card) for card in ("hot", "cold", "5090")}
+    missing = [card for card, passed in modes.items() if passed is None]
+    # An incomplete card may still pass in any mode.
+    hot, cold, primary = (set(MODES) if m is None else m for m in modes.values())
+    r9700 = hot & cold
     print("\nExpected alone (plan, calculated): R9700 calls 7.1 ms at 1 request, 14.3 at 4;")
     print("5090 outside the experts 6.5 and 9.7 ms, with drafting, which this probe leaves out;")
     print("a 4,096-token prefill step about 1,060 ms including its Engram gathering and tail.")
-    print(f"\nModes that pass: R9700s {sorted(r9700)}, 5090 {sorted(primary)}")
-    go = bool(r9700) and bool(primary)
-    print("VERDICT: " + ("CONTINUE with way B" if go else "STOP way B"))
+    for card, passed in modes.items():
+        print(f"{card}: {'incomplete' if passed is None else sorted(passed) or 'no mode passes'}")
+    if not r9700 or not primary:
+        print("VERDICT: STOP way B")
+    elif missing:
+        print(f"NO VERDICT: {', '.join(missing)} incomplete")
+    else:
+        print("VERDICT: CONTINUE with way B")
 
 
 if __name__ == "__main__":

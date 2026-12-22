@@ -5,8 +5,9 @@
 // priority.
 //
 // Not in the round: drafting, sampling, Engram and embedding uploads; the graph's side branches run
-// in line, and records run where they are owned (no copies). The host waits kRoundGapUs between
-// two rounds, the idle time before the Engram upload.
+// in line, records run where they are owned (no copies), and features, partial checks, round
+// stamps and layer 20's compression at a chunk's end are missing. The host waits kRoundGapUs
+// between two rounds, the idle time before the Engram upload.
 //
 // A host thread per lane is the two R9700s: it answers each request after the time that card
 // needs. A "call" is the 5090's own work between the last response of a layer and the next
@@ -46,7 +47,8 @@ using namespace ninfer;
 using namespace ninfer::bench::overlap;
 namespace ds = ninfer::targets::deepseek_v4_1_flash;
 
-constexpr double kRoundGapUs        = 600.0;
+// Per entry of kDecodeColumns, from the served trace of RUN.md.
+constexpr std::array<double, kDecodeColumns.size()> kRoundGapUs{700.0, 1300.0};
 constexpr std::int32_t kContext     = 32768; // decode requests' positions end here
 constexpr std::int32_t kChunkStart  = 16384; // the prefill chunk's first position
 constexpr std::int32_t kDecodeLanes = 4;
@@ -55,8 +57,10 @@ constexpr std::int32_t kStateLanes  = kDecodeLanes + 1;
 constexpr std::int32_t kSwaRowBytes = 528;
 // Distinct dense weights; layer l reads set l mod kWeightSets. Four sets are about 440 MB, more
 // than the L2, so every projection reads its weights from DRAM as in the server.
-constexpr std::int32_t kWeightSets    = 4;
-constexpr std::uint32_t kPrefillLead  = kEncoderLayers; // layers queued ahead, as the server's step
+constexpr std::int32_t kWeightSets = 4;
+// Layers queued ahead. The server queues a whole chunk, which is near the number of pending
+// commands at which a CUDA launch blocks its thread; four keep the card fed without that.
+constexpr std::uint32_t kPrefillLead  = 4;
 constexpr std::uint64_t kPrefillRound = 1;
 constexpr std::uint16_t kSmallF16     = 0x1000; // 2^-11, the scale of every dense weight
 
@@ -425,7 +429,13 @@ public:
         }
         ops::mhc_coefficients(b_.residual, w.mhc_fn, m_.mhc_scale, m_.mhc_base, b_.a_pre, b_.a_post,
                               b_.a_comb, b_.mhc_workspace, s);
-        ops::linear_pair(b_.attention_input_i8, w.q_a, w.kv, b_.q_a, b_.kv, s);
+        // The served prologues: a captured decode round reads the weights early, but not for the
+        // pair of the layers whose features the drafter takes.
+        const auto prologue = staging == nullptr ? ops::I8G32WeightPrologue::ImmutableWeights
+                                                 : ops::I8G32WeightPrologue::Ordered;
+        ops::linear_pair(b_.attention_input_i8, w.q_a, w.kv, b_.q_a, b_.kv, s,
+                         l >= ds::kDsparkFirstFeature ? ops::I8G32WeightPrologue::Ordered
+                                                      : prologue);
         const auto rope   = ds::tail_rope(l);
         const bool index  = ds::is_index_layer(l);
         Tensor* bf16_rank = index ? &b_.query_rank : nullptr;
@@ -439,7 +449,7 @@ public:
                                s);
         }
         Tensor query = b_.query.view({ds::kQueryDim, b_.t});
-        ops::linear(b_.query_rank_i8, w.q_b, query, s);
+        ops::linear(b_.query_rank_i8, w.q_b, query, s, prologue);
         if (staging != nullptr) {
             ops::swa_kv_stage(b_.kv, m_.kv_norm, b_.positions, rope, *staging, s);
         }
@@ -471,13 +481,13 @@ public:
     }
 
     // The shared expert and the 5090's own experts.
-    void experts(std::int32_t l, cudaStream_t s) const {
+    void experts(std::int32_t l, ops::I8G32WeightPrologue prologue, cudaStream_t s) const {
         const auto layer = static_cast<std::size_t>(l);
         const auto& w    = m_.sets.at(static_cast<std::size_t>(l % kWeightSets));
         ops::linear_pair(b_.ffn_input_i8, w.shared_gate, w.shared_up, b_.shared_gate, b_.shared_up,
                          s);
         ops::clamped_swiglu_i8g32(b_.shared_gate, b_.shared_up, b_.shared_hidden_i8, s);
-        ops::linear(b_.shared_hidden_i8, w.shared_down, b_.shared, s);
+        ops::linear(b_.shared_hidden_i8, w.shared_down, b_.shared, s, prologue);
         DeviceArena workspace(b_.expert_workspace);
         ops::iq_clamped_experts(b_.ffn_input_i8, b_.route_ids, b_.route_weights,
                                 m_.experts.at(layer), &m_.local.at(layer), b_.routed, workspace, s);
@@ -569,7 +579,7 @@ double answer_both(const Service& service, std::size_t layer,
 class DecodeLane {
 public:
     DecodeLane(Model& model, const Workload& workload, std::size_t width, cudaStream_t capture)
-        : columns_(kDecodeColumns.at(width)),
+        : columns_(kDecodeColumns.at(width)), round_gap_us_(kRoundGapUs.at(width)),
           buffers_(model, columns_, positions(width), lanes(width), workload.decode.at(width),
                    kLayers) {
         for (std::size_t b = 0; b < banks_.size(); ++b) {
@@ -607,7 +617,7 @@ public:
                                                  buffers_.route_weights, dispatch, mailbox,
                                                  wire_layer, s);
                 }
-                program.experts(l, s);
+                program.experts(l, ops::I8G32WeightPrologue::ImmutableWeights, s);
                 ops::iq_pair_mailbox_acquire_join(mailbox, wire_layer, buffers_.routed, s);
                 program.finish(l, {}, s);
             }
@@ -653,7 +663,7 @@ public:
                 log.done_us.push_back(answered);
             }
             CUDA_CHECK(cudaStreamSynchronize(stream));
-            wait_until(now_us() + kRoundGapUs);
+            wait_until(now_us() + round_gap_us_);
         }
         return log;
     }
@@ -687,6 +697,7 @@ private:
     static std::vector<std::int32_t> lanes(std::size_t width) { return columns_of(width).second; }
 
     std::int32_t columns_;
+    double round_gap_us_;
     Memory memory_;
     Buffers buffers_;
     std::array<Bank, 2> banks_;
@@ -717,6 +728,9 @@ public:
         }
     }
 
+    // The longest time the host took to queue one layer in any run so far.
+    [[nodiscard]] double longest_submit_us() const { return longest_submit_us_; }
+
     Log run(std::uint32_t chunks, const Service& service, const Gate& gate) {
         const std::uint32_t first = next_;
         const std::uint32_t end   = first + chunks * kEncoderLayers;
@@ -727,7 +741,9 @@ public:
                     while (r >= served.load(std::memory_order_acquire) + kPrefillLead) {
                         _mm_pause();
                     }
+                    const double start = now_us();
                     submit(r);
+                    longest_submit_us_ = std::max(longest_submit_us_, now_us() - start);
                 }
             } catch (const std::exception& error) { Aborts::fail(error.what()); }
         });
@@ -793,7 +809,7 @@ private:
                                                 bank.scales.data, bank.ids.data, bank.weights.data,
                                                 s);
         }
-        program_.experts(layer, s);
+        program_.experts(layer, ops::I8G32WeightPrologue::Ordered, s);
         for (auto& bank : banks_) {
             expert_mailbox_cuda_prefill_acquire(bank.device, shape, bank.remote.data, s);
             if (&bank == &banks_[0]) {
@@ -813,7 +829,8 @@ private:
     ops::SwaStaging staging_;
     std::array<Bank, 2> banks_;
     CudaStream stream_;
-    std::uint32_t next_ = 0;
+    std::uint32_t next_       = 0;
+    double longest_submit_us_ = 0.0; // written by the submitter, read when it has ended
 };
 
 class PrimaryProbe final : public CardProbe {
@@ -823,6 +840,8 @@ public:
             decode_[w] = std::make_unique<DecodeLane>(model_, workload, w, normal_.get());
         }
     }
+
+    [[nodiscard]] double longest_submit_us() const { return prefill_.longest_submit_us(); }
 
     void set_service(std::array<Service, kDecodeColumns.size()> decode, Service prefill) {
         decode_service_  = std::move(decode);
@@ -927,6 +946,7 @@ int run(int argc, char** argv) {
                        service(std::to_string(kDecodeColumns[1]), kLayers)},
                       service("_prefill", kEncoderLayers));
     measure(probe, options.chunks, options.repeats);
+    std::printf("longest queueing of one prefill layer: %.0f us\n", probe.longest_submit_us());
     std::puts("DONE");
     return 0;
 }

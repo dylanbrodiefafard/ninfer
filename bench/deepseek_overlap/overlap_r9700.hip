@@ -32,6 +32,11 @@ constexpr auto kHidden = static_cast<std::size_t>(ops::kIqExpertHidden);
 // Requests queued ahead of the one being served: a chunk, as the server queues it.
 constexpr std::uint32_t kPrefillLead = kEncoderLayers;
 constexpr std::uint64_t kPrefillRound = 1;
+// The time between the last response of a round and the first request of the next, per entry of
+// kDecodeColumns: medians of a served trace at one and four requests (RUN.md). It contains the end
+// of the round, drafting, sampling, the Engram upload and layer 0's attention. The 5090's probe
+// runs only a part of that, so its own time for this gap is not used.
+constexpr std::array<double, kDecodeColumns.size()> kRoundPauseUs{3720.0, 4550.0};
 
 void hip_check(hipError_t status, const char* what) {
     if (status != hipSuccess) {
@@ -486,8 +491,12 @@ int run(int argc, char** argv) {
                        timing.get(other + "service" + name, layers),
                        timing.get("primary_dense" + name, layers)};
     };
-    probe.set_partners({partner(std::to_string(kDecodeColumns[0]), kLayers),
-                        partner(std::to_string(kDecodeColumns[1]), kLayers)},
+    std::array<Partner, kDecodeColumns.size()> rounds;
+    for (std::size_t w = 0; w < rounds.size(); ++w) {
+        rounds[w] = partner(std::to_string(kDecodeColumns.at(w)), kLayers);
+        rounds[w].dense.back() = kRoundPauseUs.at(w);
+    }
+    probe.set_partners(std::move(rounds),
                        partner("_prefill", kEncoderLayers));
     measure(probe, options.chunks, options.repeats);
     std::puts("DONE");

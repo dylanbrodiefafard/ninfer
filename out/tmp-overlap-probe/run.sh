@@ -20,6 +20,9 @@ if [[ ${1:-} != --locked ]]; then
 fi
 
 deadline=$((SECONDS + 960))
+# Other agents start no build and no heavy CPU or disk work while this file exists.
+mark=$repo/out/tmp-prod/TIMED-RUN
+marked=0
 
 uuid=$(nvidia-smi --query-gpu=uuid,name --format=csv,noheader | awk -F', ' '/5090/ {print $1}')
 [[ $uuid == GPU-* && $uuid != *$'\n'* ]] || { echo "no single RTX 5090: $uuid" >&2; exit 1; }
@@ -27,6 +30,10 @@ uuid=$(nvidia-smi --query-gpu=uuid,name --format=csv,noheader | awk -F', ' '/509
 # The lock serializes; the previous holder's processes may still be ending.
 blocked() {
   local pci used available
+  if [[ -e $mark ]]; then
+    echo "$mark exists: another timed run"
+    return 0
+  fi
   if [[ -n $(nvidia-smi --id="$uuid" --query-compute-apps=pid --format=csv,noheader) ]]; then
     echo "a program uses the RTX 5090"
     return 0
@@ -61,7 +68,12 @@ done
 mkdir "$results"
 
 # shellcheck disable=SC2329 # called by finish
-running() { docker exec "$container" pgrep -f "$build/bench/overlap_" >/dev/null; }
+# Only pgrep's status 1 means that none is left; a docker error does not.
+running() {
+  local status=0
+  docker exec "$container" pgrep -f "$build/bench/overlap_" >/dev/null || status=$?
+  ((status != 1))
+}
 
 # Both locks stay held until no probe program is left, even one that SIGKILL cannot end.
 # shellcheck disable=SC2329 # called by the exit trap
@@ -75,14 +87,18 @@ finish() {
     docker exec "$container" pkill -KILL -f "$build/bench/overlap_" || true
     sleep 2
     while running; do
-      echo "a probe program does not end; still holding the GPU locks" >&2
+      echo "a probe program does not end, or docker does not answer; still holding the GPU locks" >&2
       sleep 30
     done
   fi
+  if ((marked)); then mv "$mark" "$mark.done-overlap"; fi
   exit "$status"
 }
 trap finish EXIT
 trap 'exit 130' INT TERM HUP
+
+(set -o noclobber && echo "overlap probe, pid $$" >"$mark") || { echo "$mark exists" >&2; exit 1; }
+marked=1
 
 links() {
   nvidia-smi --id="$uuid" --query-gpu=pcie.link.gen.current,pcie.link.width.current,clocks.sm,temperature.gpu \
