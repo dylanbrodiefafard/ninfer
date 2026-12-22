@@ -451,6 +451,21 @@ def host(tmp_path, monkeypatch):
     return state
 
 
+def test_replies_of_another_build_are_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(pack, "PRIVATE", tmp_path)
+    plan = dict.fromkeys(pack.REPLY_SOURCE, "x") | {"pack": "b"}
+    pack.claim_replies(plan)
+    pack.claim_replies(plan | {"max_context": 1})  # The same source: a repeated command goes on.
+    for key in ("release_sha256", "artifact_sha256"):
+        with pytest.raises(RuntimeError, match="another build or pack"):
+            pack.claim_replies(plan | {key: "y"})
+    pack.claim_replies(plan | {"pack": "a", "release_sha256": "y"})
+    # Replies without a record are of unknown origin.
+    (tmp_path / "pack-gate/c/turns").mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="another build or pack"):
+        pack.claim_replies(plan | {"pack": "c"})
+
+
 def test_a_part_waits_for_the_cards_before_it_needs_memory(tmp_path, monkeypatch):
     # Another run holds the cards and the memory: before the part starts, and again after the wait for a build.
     busy, started = [2], []
