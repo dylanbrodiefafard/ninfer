@@ -13,6 +13,9 @@ usage: arms.py report  [--routes DIR]...           tables; numbers only
                                                    the keep list with a codec for each plane
        arms.py compare A.json B.json [--routes DIR]...
                                                    two outputs of `final`: what changes, and the cost
+       arms.py price   ARMS.json --results DIR...  --drop-error for `final`, from the scores of the mix
+       arms.py reencode OUT.json --donor NAME=DIR  03u4n with the same experts and codecs, encoded anew,
+                                                   alone and under the mixes
        arms.py planes  OUT.json [--routes DIR]...  the bytes of the smallest mix on one plane pair
        arms.py mix     OUT.json [--routes DIR]...  how many experts at 3 bits: each arm raises more of
                                                    the most used ones and drops the least used to pay
@@ -25,6 +28,8 @@ usage: arms.py report  [--routes DIR]...           tables; numbers only
                                                    per donor, beside the same records at source.
                                                    DIR holds layer-LL.gguf files and ids.json, the
                                                    expert IDs of each layer in file order
+
+--errors '{"iq1_m": 0.11, ...}' replaces the codec errors in every command, for a better encoder.
 """
 
 import argparse
@@ -436,6 +441,78 @@ def final(pack, shares, weights, drop_error, gate_factor):
             "drop_error": drop_error, "gate_factor": gate_factor}  # fmt: skip
 
 
+def arm_costs(pack, halves, spec):
+    """Usage-weighted weight error and missed share of `packed` and of every mix, for one workload."""
+    share, out = np.nanmean(halves, axis=0), {}
+    for arm, changes in {"packed": {}, **spec["arms"]}.items():
+        donors = changes.get("donor", {})
+        if arm != "packed" and set(donors.values()) - {"mxb3"}:
+            continue
+        kept = pack.kept.copy()
+        error = np.where(pack.native, 0, pack.error[:, None] / 3)
+        for record in changes.get("drop", ()):
+            kept[tuple(map(int, record.split(":")))] = False
+        for record in donors:
+            error[tuple(map(int, record.split(":")))] = ERROR["mxb3"]
+        out[arm] = (
+            float(np.nanmean((share * kept * error).sum(1))),
+            float(np.nanmean((share * ~kept).sum(1))),
+        )
+    return out
+
+
+def removal_price(costs, kl):
+    """Fit KL = level + a * weight error + b * missed share; returns b / a and the residuals."""
+    names_ = [a for a in costs if a in kl]
+    x = np.array([[*costs[a], 1] for a in names_])
+    y = np.array([kl[a] for a in names_])
+    if len(names_) < 4 or np.linalg.matrix_rank(x) < 3:
+        raise ValueError("the price needs `packed` and three mixes")
+    (error, missed, _), *_ = np.linalg.lstsq(x, y, rcond=None)
+    fitted = x @ np.linalg.lstsq(x, y, rcond=None)[0]
+    return missed / error, dict(zip(names_, (y - fitted).tolist(), strict=True)), (error, missed)
+
+
+def price(pack, shares, spec, results):
+    import readout  # It imports this module.
+
+    rows, _ = readout.load(results)
+    for workload in ("code", "dec"):
+        if workload not in rows:
+            continue
+        cells = [r for group in rows[workload].values() for r in group]
+        costs = arm_costs(pack, shares[workload], spec)
+        kl = {a: float(np.mean([r[a]["kl_full"] for r in cells])) for a in costs if a in cells[0]}
+        ratio, residual, (error, missed) = removal_price(costs, kl)
+        print(f"{workload}: --drop-error {ratio:.2f}; KL per unit of weight error {error:.3f},",
+              f"per point missed {missed / 100:.4f}; residuals",
+              {a: round(v, 4) for a, v in residual.items()})  # fmt: skip
+
+
+def reencode(pack, shares, weights, entry):
+    """Every compressed record that the donor directory covers, in whole layers."""
+    name, donor = donor_entry(entry)
+    have = mask(read_json(donor["ids"]))
+    compressed = pack.kept & ~pack.native
+    covered = have.any(1)
+    if (compressed & ~have)[covered].any():
+        raise ValueError(f"{name}: a layer lacks some of the pack's compressed records")
+    if not covered.any():
+        raise ValueError(f"{name}: no layer is encoded")
+    print(f"{int(covered.sum())} layers re-encoded: {np.flatnonzero(covered).tolist()}")
+    fresh = compressed & covered[:, None]
+    arms = {"reencoded": {"donor": dict.fromkeys(names(fresh), name)}}
+    for count in MIX[:2]:
+        raised, lowered, dropped = mix(pack, shares, weights, count)
+        low_bit = fresh & ~raised & ~dropped
+        arms[f"book-{count}-reencoded"] = {
+            "donor": dict.fromkeys(names(low_bit), name)
+            | dict.fromkeys(names(raised | lowered), "mxb3"),
+            "drop": names(dropped),
+        }
+    return {"donors": {name: donor}, "weights": weights, "arms": arms}
+
+
 def compare(shares, first, second):
     """What differs between two outputs of `final`, and what each costs every workload."""
     plans = [read_json(p) for p in (first, second)]
@@ -514,6 +591,8 @@ def main():
             "mix",
             "final",
             "compare",
+            "price",
+            "reencode",
             "planes",
             "demote",
             "swap",
@@ -525,6 +604,8 @@ def main():
     parser.add_argument("other", type=Path, nargs="?")
     parser.add_argument("--routes", type=Path, nargs="+", default=[])
     parser.add_argument("--weights", type=json.loads, default=WEIGHTS)
+    parser.add_argument("--errors", type=json.loads, default={})
+    parser.add_argument("--results", type=Path, nargs="+", default=[])
     parser.add_argument("--drop-error", type=float)
     parser.add_argument("--gate-factor", type=float, default=1.0)
     parser.add_argument("--band", type=layer_range)
@@ -540,6 +621,9 @@ def main():
         # c3fwd's own arms: the pack with every kept record of one layer at source precision.
         args.out.write_text(json.dumps({"arms": {}, "builtin": [f"iql{i}" for i in args.band]}))
         return
+    if args.errors.keys() - ERROR.keys():
+        parser.error(f"--errors knows only {list(ERROR)}")
+    ERROR.update(args.errors)
     pack = Pack()
     if args.command == "encode":
         args.out.write_text(json.dumps(band_arms(pack, args.band, args.donor)))
@@ -561,6 +645,13 @@ def main():
         known = {k: v for k, v in args.weights.items() if k in shares}
         plan = final(pack, shares, known, args.drop_error, args.gate_factor)
         args.out.write_text(json.dumps(plan))
+        return
+    if args.command == "price":
+        price(pack, shares, read_json(args.out), args.results)
+        return
+    if args.command == "reencode":
+        known = {k: v for k, v in args.weights.items() if k in shares}
+        args.out.write_text(json.dumps(reencode(pack, shares, known, args.donor[0])))
         return
     if args.command in ("mix", "planes"):
         # A workload without routes has no say in the choice of experts, only in the verdict.

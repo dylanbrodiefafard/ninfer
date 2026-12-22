@@ -156,6 +156,44 @@ class Collect(unittest.TestCase):
             self.assertEqual(json.loads(json.dumps(saved["workloads"].tolist())), ["w"])
 
 
+class Price(unittest.TestCase):
+    def test_recovers_the_price_of_a_removal(self):
+        pack = arms.Pack()
+        shares = arms.v4_shares()
+        spec = {"arms": {
+            f"book-{n}": {"donor": dict.fromkeys(arms.names(r | low), "mxb3"), "drop": arms.names(d)}
+            for n in (1000, 2000, 4000)
+            for r, low, d in [arms.mix(pack, shares, {"code": 1.0}, n)]
+        }}  # fmt: skip
+        costs = arms.arm_costs(pack, shares["code"], spec)
+        kl = {a: 0.4 * e + 0.32 * m for a, (e, m) in costs.items()}
+        self.assertAlmostEqual(arms.removal_price(costs, kl)[0], 0.8, places=6)
+
+
+class Reencode(unittest.TestCase):
+    def test_whole_layers_only(self):
+        pack = arms.Pack()
+        shares = arms.v4_shares()
+        ids = [[] for _ in range(40)]
+        compressed = pack.kept & ~pack.native
+        ids[5] = np.flatnonzero(compressed[5]).tolist()
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name) / "ids.json"
+            path.write_text(json.dumps(ids))
+            with contextlib.redirect_stdout(io.StringIO()):
+                spec = arms.reencode(pack, shares, {"code": 1.0}, f"new={name}")
+            self.assertEqual(set(spec["arms"]["reencoded"]["donor"]), {f"5:{e}" for e in ids[5]})
+            mixed = spec["arms"]["book-1000-reencoded"]
+            self.assertFalse(set(mixed["donor"]) & set(mixed["drop"]))
+            self.assertEqual(set(mixed["donor"].values()), {"new", "mxb3"})
+            forward.Donors(spec["donors"], spec["arms"])
+            path.write_text(
+                json.dumps([[], *[[] for _ in range(4)], ids[5][1:], *[[] for _ in range(34)]])
+            )
+            with self.assertRaises(ValueError):
+                arms.reencode(pack, shares, {"code": 1.0}, f"new={name}")
+
+
 class Merge(unittest.TestCase):
     def test_workloads_and_control_get_their_weight(self):
         def cell(expert, routes, square):
@@ -269,6 +307,10 @@ class Verdict(unittest.TestCase):
         mean, sample = readout.draws(noisy, "dec", lambda r: r["x"])
         self.assertEqual(mean, 0.5)
         self.assertGreater(sample.std(), 0.1)  # Eight blocks, not 256 independent rows.
+
+    def test_a_noisy_small_arm_does_not_hide_a_clear_one(self):
+        books = {"book-0": (0.045, 0.9, 0.03), "book-2000": (0.030, 0.4, 0)}
+        self.assertEqual(self.run_rule(BASE | books), "verdict (complete): book-2000")
 
     def test_missing_news_is_provisional(self):
         line = self.run_rule(BASE | {"book-1000": (0.03, 0.5, 0)}, missing=("news",))

@@ -13,16 +13,16 @@ With --verdict it also applies the rule fixed before any score was read:
      cases with the same condition on the interval.
      Coding is a hard limit without the 0.002: an arm fails if it is worse on average and the interval
      lies above zero, whatever its weighted score. Without coding scores no arm can pass.
-  2. Among the arms that pass, the lowest weighted mean KL wins. If a 3-bit arm with fewer 3-bit
-     experts is within 0.002 nats of it, or their paired 95% interval contains zero, that arm wins.
-  3. That arm replaces `packed` only if it is clearly better: the paired 95% interval must lie on the
-     better side of zero for the weighted KL or for prose at turn starts. Otherwise `packed` stays.
+  2. A passing arm stays in only if it is clearly better than `packed`: the paired 95% interval must lie
+     on the better side of zero for the weighted KL or for prose at turn starts.
+  3. Of those, the lowest weighted mean KL wins. If a 3-bit arm with fewer 3-bit experts is within 0.002
+     nats of it, or their paired 95% interval contains zero, that arm wins. If none is left, `packed` stays.
 
 Intervals resample groups. With fewer than four groups they resample blocks of 32 consecutive rows, which
 covers the chosen texts only and says nothing about other texts: those workloads are named. Without all
 weighted workloads the verdict is provisional, on the weights of those present.
 
-The verdict judges the arms named book-N and, for the final pack, `final`. The coding loss is split
+The verdict judges the arms named book-N, `reencoded` and, for the final pack, `final`. The coding loss is split
 where a removals-only arm (drop-N) exists: what it loses comes from removed experts, the rest from codecs.
 
 usage: readout.py [--verdict] [--weights JSON] RESULT_DIR...    (each is runs/NAME-SEAL/result)
@@ -39,6 +39,7 @@ from arms import WEIGHTS
 KL_MARGIN = 0.002  # Nats.
 TURN_MARGIN = 0.1  # Log-probability.
 MIN_GROUPS = 4
+NAMED = ("reencoded", "final")  # Judged beside the book arms.
 BLOCK = 32  # Rows.
 
 
@@ -101,7 +102,7 @@ def verdict(rows, arms, weights):
     everywhere = set.intersection(
         *(set(r) for groups in rows.values() for g in groups.values() for r in g)
     )
-    named = [a for a in arms if a.startswith("book-") or a == "final"]
+    named = [a for a in arms if a.startswith("book-") or a in NAMED]
     if partial := [a for a in named if a not in everywhere]:
         print("  not judged, because some parts did not score them:", " ".join(partial))
     books = [a for a in named if a in everywhere]  # By rising number of 3-bit experts.
@@ -165,7 +166,16 @@ def verdict(rows, arms, weights):
             print(f"  coding KL, {label:24s} {mean:+.4f} [{low:+.4f}, {high:+.4f}]")
     if few:
         print("  intervals over blocks of rows, few texts:", " ".join(few))
-    better = [a for a in passed if scored[a] < scored["packed"]]
+    better = []
+    for arm in passed:
+        _, gain = weighted(lambda r, a=arm: r["packed"]["kl_full"] - r[a]["kl_full"])
+        clear = ["weighted KL"] if above_zero(gain) else []
+        if "start" in rows:
+            _, gain = draws(rows, "start", lambda r, a=arm: prose(r["packed"]) - prose(r[a]))
+            clear += ["prose"] if above_zero(gain) else []
+        print(f"  {arm} is clearly better than packed on:", ", ".join(clear) or "nothing")
+        if clear:
+            better.append(arm)
     choice = "packed"
     if better:
         best = min(better, key=scored.get)
@@ -174,14 +184,6 @@ def verdict(rows, arms, weights):
             if scored[arm] <= scored[best] + KL_MARGIN or not above_zero(gap):
                 choice = arm
                 break
-    if choice != "packed":
-        _, gain = weighted(lambda r: r["packed"]["kl_full"] - r[choice]["kl_full"])
-        clear = ["weighted KL"] if above_zero(gain) else []
-        if "start" in rows:
-            _, gain = draws(rows, "start", lambda r: prose(r["packed"]) - prose(r[choice]))
-            clear += ["prose"] if above_zero(gain) else []
-        print(f"  {choice} is clearly better than packed on:", ", ".join(clear) or "nothing")
-        choice = choice if clear else "packed"
     state = f"provisional, without {' '.join(absent)}" if absent else "complete"
     print(f"verdict ({state}): {choice}")
 
