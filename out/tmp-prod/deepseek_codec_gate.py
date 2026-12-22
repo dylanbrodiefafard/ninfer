@@ -6,7 +6,8 @@ other cards:
   primary    RTX 5090: every codec pair family against the CPU oracle
   racecheck  RTX 5090: the mixed kernels under compute-sanitizer
   helper     both R9700s: the codecs with gfx1201 kernels against the CPU oracle
-  program    all three: whole-model logits against a reference, and replayed packets
+  program    all three: every resident expert record against the pack, whole-model logits against a
+             reference, and replayed packets
   served     all three: the synthetic mixed pack in the server, then the production pack against the
              base build (same placement, decode speed)
 
@@ -21,11 +22,12 @@ stamps.
 Logit criteria of `program`, fixed before any run:
   - Production pack, base build against this build: the files must be identical. Both builds must
     print the same placement, so every record runs the same arithmetic on the same card.
-  - Synthetic pack, `auto` against `swapped`: `auto` keeps every MXFP4 and MXB3 record on the 5090;
-    `swapped` moves every record that `auto` has on the 5090 to an R9700. An R9700 rounds its partial
-    sum to BF16 and adds in another order, so the logits cannot be identical. Over all rows the mean KL
-    must be at most 0.025 and the top-1 agreement at least 0.95: P5's envelope for two routes of one
-    model (kRouteFloorKl, kRouteFloorTop1). Neither run has mirrors, so the owner computes each record.
+  - Synthetic pack, `pinned` against `swapped`: `pinned` keeps every record with an MXFP4 or MXB3
+    plane on the 5090; `swapped` moves every record that `pinned` has on the 5090 to an R9700. An
+    R9700 rounds its partial sum to BF16 and adds in another order, so the logits cannot be identical.
+    Over all rows the mean KL must be at most 0.025 and the top-1 agreement at least 0.95: P5's
+    envelope for two routes of one model (kRouteFloorKl, kRouteFloorTop1). Neither run has mirrors, so
+    the owner computes each record.
 """
 
 import argparse
@@ -86,11 +88,15 @@ PROGRAM = Limit(3, 6, 10)
 VISIT = Limit(2.5, 3, 8)
 STEPS = {
     "primary": {"cuda-oracle": ORACLE},
-    # compute-sanitizer prints little, and no run of this test has been timed.
-    "racecheck": {"cuda-racecheck": Limit(10, 15, 30)},
+    # No run of this test has been timed, and compute-sanitizer may hold its output to the end.
+    "racecheck": {"cuda-racecheck": Limit(10, 60, 60)},
     "helper": {"hip-mixed-0": ORACLE, "hip-mixed-1": ORACLE, "hip-homogeneous": ORACLE},
     "program": dict.fromkeys(
-        ("uniform-base", "uniform-codec", "mixed-auto", "mixed-swapped", "replay"), PROGRAM
+        (
+            *("resident-pinned", "resident-swapped", "uniform-base", "uniform-codec"),
+            *("mixed-pinned", "mixed-swapped", "replay"),
+        ),
+        PROGRAM,
     ),
     "served": {"served-mixed": Limit(3, 3, 9)} | {f"visit-{index}": VISIT for index in range(4)},
 }
@@ -118,7 +124,7 @@ CODEC_LINE = re.compile(
     r"^deepseek decomp codec (\S+) records=\d+/\d+B primary=(\d+) hot=(\d+) cold=(\d+)$",
     re.MULTILINE,
 )
-# The codecs whose R9700 kernels await qualification.
+# The codecs no layer uses by default.
 ADDED_CODECS = ("mxfp4", "mxb3")
 # block_bytes of kIqExpertCodecs. A gate|up plane has 5,760 chunks of 16 blocks, a down plane 2,880.
 BLOCK_BYTES = {"iq1_m": 56, "iq2_xxs": 66, "iq2_xs": 74, "mxfp4": 136, "mxb3": 105}
@@ -331,6 +337,9 @@ def execute(part):
                 time.sleep(5)
                 continue
             with timed_run(part):
+                # The wait for another run's mark can be long.
+                gate.check_production()
+                gate.check_memory()
                 code = launch(config, part)
             if code == 75:
                 time.sleep(5)
@@ -545,6 +554,16 @@ def require_added_codecs(values, on_primary, on_helpers):
     return records
 
 
+def added_codec_pins(receipt):
+    """The --expert-primary-pins list of every record with an MXFP4 or MXB3 plane."""
+    return "".join(
+        f"{index}:{source}\n"
+        for index, layer in enumerate(receipt["layers"])
+        for source, record in layer["records"].items()
+        if any(codec in record["new"] for codec in ADDED_CODECS)
+    )
+
+
 def swapped_map(assignment, receipt, usable):
     """Give every record of the 5090 to an R9700, and the 5090 enough of theirs to make room."""
     owners, sources = assignment["owners"], assignment["source_ids"]
@@ -591,40 +610,62 @@ def program_part(steps, config):
 
         return steps.run(f"uniform-{arm}", run)
 
-    def auto(directory, limit):
-        extra = ("--logit-output", directory / logits, "--expert-map-out", directory / "map.json")
+    def mixed(directory, limit, name, *extra):
+        """Run the mixed pack without mirrors, with the added codecs on the 5090 or swapped."""
+        swapped = name == "swapped"
+        if swapped:
+            pins = "none"
+            extra += ("--expert-map-in", steps.root / pinned["swapped"])
+        else:
+            pins = directory / "pins.txt"
+            pins.write_text(added_codec_pins(json.loads(Path("/receipt.json").read_text())))
+        extra += ("--expert-primary-pins", pins)
         values = program_run(
             directory, limit, config, "codec", "/mixed.ninfer", "interleaved", *extra
         )
-        require_added_codecs(values, on_primary=True, on_helpers=False)
-        return result(directory, values) | {
-            "map": str((directory / "map.json").relative_to(steps.root))
-        }
+        require_added_codecs(values, on_primary=not swapped, on_helpers=swapped)
+        return values
 
-    def swapped(directory, limit):
-        source = json.loads((steps.root / before["map"]).read_text())
-        receipt = json.loads(Path("/receipt.json").read_text())
-        target = swapped_map(source, receipt, before["placement"]["usable_bytes"])
-        path = directory / "map.json"
-        path.write_text(json.dumps(target))
-        extra = ("--logit-output", directory / logits, "--expert-map-in", path)
-        extra += ("--expert-primary-pins", "none")
-        values = program_run(
-            directory, limit, config, "codec", "/mixed.ninfer", "interleaved", *extra
-        )
-        require_added_codecs(values, on_primary=False, on_helpers=True)
-        return result(directory, values)
+    def resident(directory, limit, name, *extra):
+        values = mixed(directory, limit, name, "--resident-only", *extra)
+        report = json.loads((directory / "report.json").read_text())
+        return {"placement": values, "resident_records": report["resident_records"]}
+
+    def resident_pinned(directory, limit):
+        path, swapped = directory / "map.json", directory / "swapped.json"
+        value = resident(directory, limit, "pinned", "--expert-map-out", path)
+        # A later start may measure slightly less free memory.
+        usable = [size - (64 << 20) for size in value["placement"]["usable_bytes"]]
+        source, receipt = (json.loads(p.read_text()) for p in (path, Path("/receipt.json")))
+        swapped.write_text(json.dumps(swapped_map(source, receipt, usable)))
+        return value | {"swapped": str(swapped.relative_to(steps.root))}
+
+    def mixed_logits(name):
+        def run(directory, limit):
+            extra = ("--logit-output", directory / logits)
+            return result(directory, mixed(directory, limit, name, *extra))
+
+        return run
 
     def replay(directory, limit):
-        # Replays every packet that used a copy from fresh artifact records.
+        # Replays every packet that used a copy from fresh artifact records, on both R9700s.
         extra = ("--expert-primary-pins", "none", "--check-stocked-copies")
-        return program_run(
-            directory, limit, config, "codec", "/mixed.ninfer", "ranked-mirrors", *extra
+        values = program_run(
+            directory, limit, config, "codec", "/mixed.ninfer", "layer-balanced", *extra
         )
+        mirrors = values["durable_and_mirror_bytes"][3:]
+        if min(mirrors) == 0:
+            raise RuntimeError(f"an R9700 has no copies: {mirrors} bytes on hot and cold")
+        return values
 
-    runs = {f"uniform-{arm}": uniform(arm) for arm in BUILDS}
-    before = runs["mixed-auto"] = steps.run("mixed-auto", auto)
-    runs["mixed-swapped"] = steps.run("mixed-swapped", swapped, before)
+    pinned = steps.run("resident-pinned", resident_pinned)
+    runs = {"resident-pinned": pinned}
+    runs["resident-swapped"] = steps.run(
+        "resident-swapped", lambda *a: resident(*a, "swapped"), pinned
+    )
+    runs |= {f"uniform-{arm}": uniform(arm) for arm in BUILDS}
+    runs["mixed-pinned"] = steps.run("mixed-pinned", mixed_logits("pinned"))
+    runs["mixed-swapped"] = steps.run("mixed-swapped", mixed_logits("swapped"), pinned)
     runs["replay"] = steps.run("replay", replay)
     return runs
 
@@ -658,16 +699,15 @@ def compare_logits(root):
     """Apply the module's logit criteria to the finished program part."""
     runs = json.loads((root / "program.json").read_text())["result"]
     uniform = [runs[f"uniform-{arm}"] for arm in BUILDS]
-    if uniform[0]["placement"]["digests"] != uniform[1]["placement"]["digests"]:
-        raise RuntimeError("the builds placed the production pack differently")
+    require_same_placement([run["placement"] for run in uniform])
     identical = filecmp.cmp(*(root / run["logits"] for run in uniform), shallow=False)
     distance = logit_distance(
-        *(root / runs[name]["logits"] for name in ("mixed-auto", "mixed-swapped")), VOCAB
+        *(root / runs[name]["logits"] for name in ("mixed-pinned", "mixed-swapped")), VOCAB
     )
     passed = (
         identical and distance["kl_mean"] <= LARGEST_MEAN_KL and distance["top1"] >= SMALLEST_TOP1
     )
-    value = {"passed": passed, "uniform_identical": identical, "auto_swapped": distance}
+    value = {"passed": passed, "uniform_identical": identical, "pinned_swapped": distance}
     atomic_json(root / "program-logits.json", value)
     print(json.dumps(value, indent=2))
     if not passed:
@@ -735,10 +775,22 @@ def speed_visit(directory, limit, config, arm):
     return {"arm": arm, "placement": owners, "cells": cells}
 
 
+def require_same_placement(placements):
+    """Require one placement of the production pack by both builds."""
+    if len({json.dumps(values["digests"]) for values in placements}) == 1:
+        return
+    usable = [values["usable_bytes"] for values in placements]
+    cause = (
+        "the usable bytes differ too, which alone can change the plan"
+        if len({json.dumps(values) for values in usable}) != 1
+        else "with equal usable bytes, so the planner or the inventory changed"
+    )
+    raise RuntimeError(f"the builds place the production pack differently, {cause}: {usable}")
+
+
 def compare(visits):
     """Require one placement in both builds and no large loss in the full-width round time."""
-    if len({json.dumps(visit["placement"]["digests"]) for visit in visits}) != 1:
-        raise RuntimeError("the production pack is placed differently from the base build")
+    require_same_placement([visit["placement"] for visit in visits])
     result = {}
     for cell in SPEED_CELLS:
         times = {arm: [] for arm in BUILDS}

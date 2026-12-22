@@ -27,7 +27,11 @@ CONFIG = {
 
 def visit(arm, ms, digests=("a", "b", "c")):
     cells = {cell.name: {"round_forward_ms": ms} for cell in codec.SPEED_CELLS}
-    return {"arm": arm, "placement": {"digests": list(digests)}, "cells": cells}
+    return {
+        "arm": arm,
+        "placement": {"digests": list(digests), "usable_bytes": [1, 2, 3]},
+        "cells": cells,
+    }
 
 
 class CodecGateTest(unittest.TestCase):
@@ -53,7 +57,11 @@ class CodecGateTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "slower than the base"):
             codec.compare([visit(arm, 11 if arm == "codec" else 10) for arm in order])
         moved = [visit(arm, 10, ("x" if arm == "codec" else "a", "b", "c")) for arm in order]
-        with self.assertRaisesRegex(RuntimeError, "placed differently"):
+        with self.assertRaisesRegex(RuntimeError, "with equal usable bytes"):
+            codec.compare(moved)
+        for index, item in enumerate(moved):
+            item["placement"]["usable_bytes"] = [index]
+        with self.assertRaisesRegex(RuntimeError, "the usable bytes differ too"):
             codec.compare(moved)
 
     def test_steps_run_once_and_a_failure_keeps_the_others(self):
@@ -64,10 +72,12 @@ class CodecGateTest(unittest.TestCase):
                 output = root / f"attempt-{attempt}"
                 output.mkdir()
                 steps = codec.Steps("program", root, output)
-                self.assertIsNone(steps.run("mixed-auto", bad))
+                self.assertIsNone(steps.run("mixed-pinned", bad))
                 self.assertIsNone(steps.run("mixed-swapped", good, None))
                 self.assertEqual(steps.run("replay", good), 7)
-                with self.assertRaisesRegex(RuntimeError, "mixed-auto: no; mixed-swapped: not run"):
+                with self.assertRaisesRegex(
+                    RuntimeError, "mixed-pinned: no; mixed-swapped: not run"
+                ):
                     steps.finish()
             good.assert_called_once()
             self.assertEqual(bad.call_count, 2)
@@ -100,6 +110,11 @@ class CodecGateTest(unittest.TestCase):
         self.assertEqual(codec.added_codec_records(values), {"mxfp4": [1, 1, 1], "mxb3": [1, 2, 0]})
         with self.assertRaisesRegex(RuntimeError, "mxb3"):
             codec.require_added_codecs(values, on_primary=None, on_helpers=True)
+
+    def test_pins_list_the_added_codec_records(self):
+        records = {"3": {"new": ["mxb3", "iq1_m"]}, "7": {"new": ["iq1_m", "iq1_m"]}}
+        layers = [{"records": records}, {"records": {"5": {"new": ["iq2_xs", "mxfp4"]}}}]
+        self.assertEqual(codec.added_codec_pins({"layers": layers}), "0:3\n1:5\n")
 
     def test_swapped_map_moves_every_primary_record(self):
         layers = [

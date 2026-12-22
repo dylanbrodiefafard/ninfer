@@ -196,11 +196,13 @@ struct PairExpertPlacementModel {
     Helper cold{0.45e12, 6.5e9, 30e-6};             // chipset Gen4 x4
     std::array<HelperPlacementModel::Round, 4> rounds = HelperPlacementModel{}.rounds;
     double prefill_columns_per_decode_round           = 2.0; // upper bound before decode cap
-    // Provisional incremental costs per device launch, pending fixed-route graph replay. A gfx1201
-    // kernel boundary measured 2.2 to 2.7 us, paid whether or not the round routes to the kernel.
+    // Incremental cost per device launch, paid whether or not the round routes to the kernel. On
+    // the R9700 an eligible but unrouted codec, two launches, added 4.6 us to a call of 4 tokens
+    // and 5.1 us to one of 8 (2026-12-21). The 5090 value is provisional.
     std::array<double, 3> mixed_projection_launch_seconds{1e-6, 2.5e-6, 2.5e-6};
-    // The mixed helper launches a merge and, only for decode/verify, a completion publisher.
-    std::array<double, 2> mixed_helper_epilogue_launch_seconds{2.5e-6, 2.5e-6};
+    // The mixed helper launches a merge and, only for decode/verify, a completion publisher; the
+    // pair added 3.2 us at 4 tokens and 3.9 us at 8 over the homogeneous schedule.
+    std::array<double, 2> mixed_helper_epilogue_launch_seconds{1.8e-6, 1.8e-6};
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     // Use the independently resolved, qualified PCIe paths, with provisional effective payload
