@@ -969,9 +969,15 @@ of their own, `reply_pack`, with weight 0. Two questions decide whether that may
 If they count, they do so inside the 0.025 that is already fixed, as ordinary reply rows. **Unclear means weight 0:** any point missed, or a collection that is incomplete. No list is built or compared before the
 result is written down here.
 
-**Rule for the recent private coding chats.** Their replies, also written by `03u4n`, already count in Wednesday's lists as reply rows of `work`, weight 0.10. Those lists stay. For the next pack, only the favour decides: if the upper end
-of its interval over their six units is above +0.7 points, `work` counts as context only. Their shift is shown beside that of the context, but does not decide. A new topic is the reason to have these sessions, so it must
-not remove them.
+**Rule for the recent private coding chats.** Their replies, also written by `03u4n`, already count in Wednesday's lists as reply rows of `work`, weight 0.10. Those lists stay. For the next pack, only the favour over
+their six units decides (changed at 12:30, before any count):
+
+- **Mean at most +0.7 points:** the replies keep counting.
+- **Mean above +0.7, and the lower end of the interval above zero:** `work` counts as context only.
+- **Mean above +0.7, but the interval reaches zero:** open. The replies keep counting until the cleaner test below has decided.
+
+These replies count today, so noise must not remove them. With a spread of 1 point between units and no real favour, a limit on the upper end of the interval would have removed them in 68% of cases (the reviewer's simulation).
+Their shift is shown beside that of the context, but does not decide. A new topic is the reason to have these sessions.
 
 - **Not fully blind:** Wednesday's lists already used these replies, and it is known that `03u4n` misses 4.87% on these sessions, against 4.34% on coding.
 - **Why 0.7:** the comparison hides part of a favour, because `03u4n`'s experts were chosen on these same sessions of the full model. A list of the same size, chosen on one half of coding, misses 1.27 points more on the other
@@ -986,7 +992,7 @@ not remove them.
 | Counted replies | 1 | 4 | 5 |
 | Thinking tokens per reply | 2 | 42 | 94 |
 
-- **Fixed inputs:** `reply_source.py` at `51b371106` (SHA-256 `6d5140abad1050ba...`), which prints pass or fail for every point and stops on an incomplete collection. Manifests: comparison `49f3fa87fa380f5c...`, review `740294f0c03f324e...`. Hash over the
+- **Fixed inputs:** `reply_source.py` at `7d448607e` (SHA-256 `c26f71c553c97bea...`), which prints the outcome of every point and stops on an incomplete collection. Manifests: comparison `49f3fa87fa380f5c...`, review `740294f0c03f324e...`. Hash over the
   hashes of all files (`sha256sum manifest.json *.u32 *.u8 | sha256sum`): `80a3462156730195...` and `f2d6d1ddb5070211...`.
 - **Other limits:** the review is a single one. Units share some text, so the intervals are a little too narrow. Expert use says nothing about whether a reply is good.
 
