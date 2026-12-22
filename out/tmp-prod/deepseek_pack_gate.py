@@ -279,9 +279,11 @@ def verified_pack(path, pins):
 
 
 def settings(argv, artifact, split, pins, margin=DEFAULT_MARGIN):
-    """The served command for one pack. Only the artifact, the split, the pins and the margin differ."""
+    """The served command for one pack. Only the artifact, the split, the pins and the margin differ.
+    The context limit and the system-prompt entries are start-deepseek-1214.sh's, not the served ones."""
     argv = [str(BUILD / gate.SERVER), artifact, *argv[2:]]
     argv[argv.index("--max-context") + 1] = str(cand.MAX_CONTEXT)
+    argv[argv.index("--kv-ram-system-prompts") + 1] = "48"
     argv += ["--expert-pair-split", split]
     if pins != "auto":
         argv += ["--expert-primary-pins", pins]
