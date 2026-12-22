@@ -1,9 +1,11 @@
 #!/bin/bash
-# Pool the importance and build lists A, B and B with VQ4B7 (b7) from the finished collections (CPU only, idle priority).
+# Pool the importance and build lists A, B, B with VQ4B7 (b7) and the same with more weight on
+# turn control (b7t) from the finished collections (CPU only, idle priority).
 #
 # usage: build_final.sh OUT [FINAL_ARGS...]
 #   COLLECTIONS   the collections to use, default all three: main, News and turn starts
 #   A, B, B7      the lists whose planes the new ones keep, default lists/a, lists/b and the new B
+#   TURN          that weight, default 0.5; it must give b7t the 3-bit share of B on turn control
 #   STAY          how much better a change of a plane must be, default 0.1; 0 while nothing is encoded yet
 # FINAL_ARGS go to all lists and can replace a default, such as --drop-error, --gate-factor, --cost or --turn.
 # Fails before any work when a planned row is missing.
@@ -34,12 +36,16 @@ first=$!
     --codecs vq4b6 iq2_xxs iq2_xs mxb3 > "$out/b.log" 2>&1 &
 second=$!
 wait "$second"
-"${python[@]}" arms.py final "$out/b7.json" "${common[@]}" --stay-near "${B7:-$out/b.json}" \
-    --total 82200000000 --codecs vq4b6 vq4b7 iq2_xxs iq2_xs mxb3 > "$out/b7.log" 2>&1
+with_b7=(--total 82200000000 --codecs vq4b6 vq4b7 iq2_xxs iq2_xs mxb3 --stay-near "${B7:-$out/b.json}")
+"${python[@]}" arms.py final "$out/b7.json" "${common[@]}" "${with_b7[@]}" > "$out/b7.log" 2>&1 &
+third=$!
+"${python[@]}" arms.py final "$out/b7t.json" "${common[@]}" "${with_b7[@]}" --turn "${TURN:-0.5}" > "$out/b7t.log" 2>&1
+wait "$third"
 "${python[@]}" arms.py common "$out/b.json" "$out/common.json" --also "$out/b7.json"
+"${python[@]}" arms.py common "$out/b.json" "$out/common-b7t.json" --also "$out/b7t.json"
 wait "$first"
-tail -n 12 "$out/a.log" "$out/b.log" "$out/b7.log"
-"${python[@]}" arms.py cover "$A" --also "$out/a.json" "$B" "$out/b.json" "$out/b7.json" --routes "${collections[@]}" \
+tail -n 12 "$out/a.log" "$out/b.log" "$out/b7.log" "$out/b7t.log"
+"${python[@]}" arms.py cover "$A" --also "$out/a.json" "$B" "$out/b.json" "$out/b7.json" "$out/b7t.json" --routes "${collections[@]}" \
     --control 0 --turn 0.3 --cost cost-measured.json | tee "$out/cover.txt"
 wait "$merge"; cat "$out/importance.log"
-(cd "$out" && sha256sum importance.gguf a.json b.json b7.json common.json)
+(cd "$out" && sha256sum importance.gguf a.json b.json b7.json b7t.json common.json common-b7t.json)
