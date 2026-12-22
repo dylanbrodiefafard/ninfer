@@ -177,21 +177,23 @@ DEEPSEEK = "src/targets/deepseek_v4_1_flash/CMakeFiles/ninfer_deepseek_v4_1_flas
 FLASH_NEXT = "src/targets/qwen3_8_flash_next/CMakeFiles/ninfer_qwen3_8_flash_next"
 CHANGED_OBJECTS = (
     # The recheck between decode rounds and how a fault ends the Engine (concurrent_executor.h), the
-    # counts file in EngineOptions.
+    # counts file and the prefill step in EngineOptions.
     f"{ENGINE}/runtime/engine/engine.cpp.o",
-    # Takes the counts file for DeepSeek and refuses it for every other target.
+    # Take the counts file and the prefill step for DeepSeek and refuse them for every other target.
     f"{ENGINE}/targets/registry.cpp.o",
     f"{ENGINE}/targets/qwen3_8_flash_next/impl/package.cpp.o",
-    # Passes the counts file on.
+    # Passes the counts file on and checks the prefill step.
     f"{ENGINE}/targets/deepseek_v4_1_flash/impl/package.cpp.o",
-    # Ends a prompt's first prefill part at its last message, passes the recheck on.
+    # Ends a prompt's first prefill part at its last message, counts and delays prefill steps by
+    # their size, passes the recheck on.
     f"{ENGINE}/targets/deepseek_v4_1_flash/impl/engine/engine_program.cpp.o",
-    # Includes the changed ninfer/types.h; its own source is unchanged.
+    # Include the changed ninfer/types.h or program.h; their own sources are unchanged.
     f"{ENGINE}/targets/qwen3_8_flash_next/impl/engine/engine_program.cpp.o",
+    f"{ENGINE}/targets/deepseek_v4_1_flash/impl/engine/continuation_image.cpp.o",
     # Finds the end of the last message in a prompt.
     f"{ENGINE}/targets/deepseek_v4_1_flash/impl/frontend/frontend.cpp.o",
     f"{DEEPSEEK}_frontend.dir/impl/frontend/tokenizer.cpp.o",
-    # The counts option, and a start that fails when the warmup stopped the Engine
+    # The counts and prefill-step options, and a start that fails when the warmup stopped the Engine
     # (generation_service); the others include the changed headers.
     *(
         f"src/CMakeFiles/ninfer_serve.dir/serve/{name}.cpp.o"
@@ -212,7 +214,7 @@ CHANGED_OBJECTS = (
     # Waits on the host for those rows before it launches the layer that needs them, and commits a
     # prefill's pending pairs once, no longer again for a checkpoint. No launch is new.
     f"{DEEPSEEK}.dir/impl/runtime/forward.cpp.o",
-    # Splits a prefill at the last message and hands the next chunk to the feeder.
+    # Limits a step to the prefill step, splits a prefill at the last message and hands the next chunk to the feeder.
     f"{DEEPSEEK}.dir/impl/runtime/program.cpp.o",
     # No longer keeps views of the checkpoint's and the staged pending pairs.
     f"{DEEPSEEK}.dir/impl/runtime/state.cpp.o",
