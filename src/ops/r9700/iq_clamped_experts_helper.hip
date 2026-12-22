@@ -148,6 +148,10 @@ enum class InputStorage { Staged, Mapped };
         if (count(args.bank.gate_up_eligible) != count(args.bank.down_eligible)) {
             reject("mixed projections must cover the same eligible rows");
         }
+        if (!args.bank.slots.cover(args.bank.gate_up_eligible) ||
+            !args.bank.slots.cover(args.bank.down_eligible)) {
+            reject("an eligible codec has no slot");
+        }
     } else if (!valid_codec(args.bank.codecs.gate_up) || !valid_codec(args.bank.codecs.down)) {
         reject("invalid codec");
     }
@@ -230,11 +234,13 @@ void launch_projections(Params params, const IqHelperExpertBank& bank, hipStream
     if (bank.row_codecs != nullptr) {
         const auto project = [&](const auto& eligible, int projection, auto kernel, int rows,
                                  int threads) {
-            for (int c = 0; c < kIqBuckets; ++c) {
-                if (eligible[c] == 0) { continue; }
-                const auto slots = std::min(kItemSlots, max_items(params.max_tokens, eligible[c]));
-                params.bucket    = c + projection * kIqBuckets;
-                check(hipLaunchKernel(kernel(static_cast<IqExpertCodec>(c), params.item_tokens),
+            for (int bucket = 0; bucket < kIqBuckets; ++bucket) {
+                const auto codec   = bank.slots.codecs[bucket];
+                const auto records = eligible[static_cast<std::size_t>(codec)];
+                if (records == 0) { continue; }
+                const auto slots = std::min(kItemSlots, max_items(params.max_tokens, records));
+                params.bucket    = bucket + projection * kIqBuckets;
+                check(hipLaunchKernel(kernel(codec, params.item_tokens),
                                       dim3(rows, slots), dim3(threads), kernel_args, 0, stream),
                       "mixed projection launch");
             }

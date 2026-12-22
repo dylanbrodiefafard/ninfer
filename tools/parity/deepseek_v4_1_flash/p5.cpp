@@ -867,15 +867,14 @@ bool check_frontier(ds::Program& program, const std::vector<Stream>& streams, co
                 program.copy_route_ids(kPrompt, ids);
                 for (std::size_t l = 0; l < rows.size(); ++l) {
                     const auto& layer = files.active[l];
-                    std::array<std::set<std::int32_t>, sides.size()> codecs;
+                    std::array<std::set<ninfer::ops::IqExpertCodecPair>, sides.size()> codecs;
                     for (const auto id : std::span(ids).subspan(l * stride, stride)) {
                         if (id < 0) { continue; }
                         const auto expert = static_cast<std::size_t>(id);
                         const auto side   = plan.tiers.at(layer.active_offset + expert);
                         for (std::size_t bank = 0; bank < sides.size(); ++bank) {
                             if (side == sides[bank]) {
-                                codecs[bank].insert(
-                                    ninfer::ops::iq_expert_codec_tag(rows[l].at(expert).codecs));
+                                codecs[bank].insert(rows[l].at(expert).codecs);
                             }
                         }
                     }

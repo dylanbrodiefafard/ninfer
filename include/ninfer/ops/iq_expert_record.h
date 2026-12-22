@@ -43,9 +43,12 @@
 
 #include <algorithm>
 #include <array>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <span>
+#include <stdexcept>
 #include <string_view>
 
 namespace ninfer::ops {
@@ -136,7 +139,7 @@ struct IqExpertCodecPair {
     IqExpertCodec gate_up = IqExpertCodec::Iq1M;
     IqExpertCodec down    = IqExpertCodec::Iq1M;
 
-    [[nodiscard]] bool operator==(const IqExpertCodecPair&) const = default;
+    [[nodiscard]] constexpr auto operator<=>(const IqExpertCodecPair&) const = default;
 };
 
 /** A set of codecs, by IqExpertCodec. */
@@ -156,11 +159,6 @@ inline constexpr IqCodecSet kIqHelperCodecs = [] {
 }
 
 enum class IqExpertSchedule : std::uint8_t { Homogeneous, Mixed };
-
-// Immutable row metadata for mixed dispatch; the encoded bytes remain in the typed planes.
-[[nodiscard]] constexpr std::int32_t iq_expert_codec_tag(IqExpertCodecPair pair) {
-    return static_cast<std::int32_t>(pair.gate_up) | (static_cast<std::int32_t>(pair.down) << 8);
-}
 
 inline constexpr std::int32_t kIqTileRows    = 16;
 inline constexpr std::int32_t kIqSuperK      = 256;
@@ -189,6 +187,96 @@ inline constexpr std::int64_t kIqRecordAlignment = 256;
 [[nodiscard]] constexpr std::int64_t iq_expert_record_bytes(IqExpertCodecPair pair) {
     return iq_gate_up_plane_bytes(pair.gate_up) + iq_down_plane_bytes(pair.down);
 }
+
+/**
+ * The most codecs one pack's records may use. The mixed schedule counts jobs per codec slot in one
+ * 64-bit word, and its kernels know slots only.
+ */
+inline constexpr std::size_t kIqPackCodecs = 6;
+
+/**
+ * The codec of each slot, all distinct. A codec below kIqPackCodecs has the slot of its own value
+ * unless a pack's codec above that range takes the slot of one the pack does not use.
+ */
+struct IqCodecSlots {
+    std::array<IqExpertCodec, kIqPackCodecs> codecs = [] {
+        std::array<IqExpertCodec, kIqPackCodecs> first{};
+        for (std::size_t slot = 0; slot < first.size(); ++slot) {
+            first[slot] = static_cast<IqExpertCodec>(slot);
+        }
+        return first;
+    }();
+
+    /** The codec's slot, or kIqPackCodecs without one. */
+    [[nodiscard]] constexpr std::size_t find(IqExpertCodec codec) const {
+        std::size_t slot = 0;
+        while (slot < codecs.size() && codecs[slot] != codec) { ++slot; }
+        return slot;
+    }
+
+    /** Whether every codec that `counts` names has a slot. */
+    [[nodiscard]] constexpr bool cover(const IqCodecCounts& counts) const {
+        for (std::size_t c = 0; c < counts.size(); ++c) {
+            if (counts[c] != 0 && find(static_cast<IqExpertCodec>(c)) == codecs.size()) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+/** Slots for the codecs a pack uses; std::invalid_argument for more than kIqPackCodecs. */
+[[nodiscard]] constexpr IqCodecSlots iq_codec_slots(const IqCodecSet& used) {
+    IqCodecSlots slots;
+    std::size_t free = 0;
+    for (std::size_t c = kIqPackCodecs; c < used.size(); ++c) {
+        if (!used[c]) { continue; }
+        while (free < kIqPackCodecs && used[free]) { ++free; }
+        if (free == kIqPackCodecs) {
+            throw std::invalid_argument("a pack may use at most six expert codecs");
+        }
+        slots.codecs[free++] = static_cast<IqExpertCodec>(c);
+    }
+    return slots;
+}
+
+/** Slots for the codecs of a pack's records. */
+[[nodiscard]] constexpr IqCodecSlots iq_codec_slots(std::span<const IqExpertCodecPair> records) {
+    IqCodecSet used{};
+    for (const auto pair : records) {
+        used[static_cast<std::size_t>(pair.gate_up)] = true;
+        used[static_cast<std::size_t>(pair.down)]    = true;
+    }
+    return iq_codec_slots(used);
+}
+
+/**
+ * Immutable row metadata of the mixed schedule: the gate|up slot in bits [0, 8), the down slot in
+ * [8, 16) and the down plane's offset in the record, in units of kIqRecordAlignment, in [16, 32).
+ * std::invalid_argument for a codec without a slot.
+ */
+[[nodiscard]] constexpr std::int32_t iq_expert_codec_tag(IqExpertCodecPair pair,
+                                                         const IqCodecSlots& slots) {
+    const auto gate_up = slots.find(pair.gate_up);
+    const auto down    = slots.find(pair.down);
+    if (gate_up == kIqPackCodecs || down == kIqPackCodecs) {
+        throw std::invalid_argument("expert codec without a slot");
+    }
+    const auto offset =
+        static_cast<std::uint32_t>(iq_gate_up_plane_bytes(pair.gate_up) / kIqRecordAlignment);
+    return static_cast<std::int32_t>(static_cast<std::uint32_t>(gate_up) |
+                                     (static_cast<std::uint32_t>(down) << 8) | (offset << 16));
+}
+
+static_assert([] {
+    for (std::size_t c = 0; c < kIqExpertCodecCount; ++c) {
+        const auto bytes = iq_gate_up_plane_bytes(static_cast<IqExpertCodec>(c));
+        if (bytes % kIqRecordAlignment != 0 || bytes / kIqRecordAlignment > 0xFFFF) {
+            return false;
+        }
+    }
+    return true;
+}());
 
 /** The largest record a helper bank can hold. */
 inline constexpr std::int64_t kIqMaxHelperRecordBytes = [] {

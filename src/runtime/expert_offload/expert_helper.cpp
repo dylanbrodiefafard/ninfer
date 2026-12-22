@@ -613,8 +613,9 @@ struct ExpertHelper::Impl {
             if (!iq.row_pairs.empty()) {
                 std::vector<std::int32_t> tags;
                 tags.reserve(iq.row_pairs.size());
+                const auto slots = iq.codec_slots();
                 for (const auto pair : iq.row_pairs) {
-                    tags.push_back(ops::iq_expert_codec_tag(pair));
+                    tags.push_back(ops::iq_expert_codec_tag(pair, slots));
                 }
                 iq_row_codecs.emplace(tags.size() * sizeof(tags[0]));
                 std::vector<std::int32_t> readback(tags.size());
@@ -663,21 +664,23 @@ struct ExpertHelper::Impl {
                                                      const std::vector<bool>* durable) const {
         if (!table) { throw std::logic_error("IQ schedule requires an address table"); }
         const auto* addresses = static_cast<const std::uint64_t*>(table->data());
+        const auto slots      = iq.codec_slots();
         std::vector<IqHelperBank> layers(iq.layers.size());
         for (std::size_t layer = 0; layer < layers.size(); ++layer) {
             const auto begin = iq.begin(layer);
             const auto width = iq.width(layer);
             const auto phase = [&](const std::vector<bool>* eligible) {
-                IqHelperBank::Schedule schedule{.codecs = iq.layers[layer]};
+                IqHelperBank::Schedule schedule{.codecs = iq.layers[layer], .slots = slots};
                 if (!iq_row_codecs) { return schedule; }
                 const auto* tags = static_cast<const std::int32_t*>(iq_row_codecs->data()) + begin;
                 if (eligible == nullptr) {
                     schedule.row_codecs = tags;
                     // An even share per codec already saturates the eight slots per row block.
                     for (std::size_t c = 0; c < ops::kIqExpertCodecCount; ++c) {
-                        if (ops::kIqExpertCodecs[c].helper) {
+                        if (ops::kIqExpertCodecs[c].helper &&
+                            slots.find(static_cast<ops::IqExpertCodec>(c)) < ops::kIqPackCodecs) {
                             schedule.gate_up[c] =
-                                static_cast<std::int32_t>(width / ops::kIqExpertCodecCount);
+                                static_cast<std::int32_t>(width / ops::kIqPackCodecs);
                         }
                     }
                     schedule.down = schedule.gate_up;

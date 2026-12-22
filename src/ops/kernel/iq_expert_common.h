@@ -79,47 +79,36 @@ static_assert(Iq2XxsChunk::kBytes == iq_expert_chunk_bytes(IqExpertCodec::Iq2Xxs
 static_assert(Iq2XsChunk::kBytes == iq_expert_chunk_bytes(IqExpertCodec::Iq2Xs));
 static_assert(Iq1MChunk::kBytes == iq_expert_chunk_bytes(IqExpertCodec::Iq1M));
 
-// The codec index of projection `projection` (0 gate|up, 1 down) in an iq_expert_codec_tag.
-NINFER_IQ_HD int tag_codec(std::int32_t tag, int projection) {
+// The codec slot of projection `projection` (0 gate|up, 1 down) in an iq_expert_codec_tag.
+NINFER_IQ_HD int tag_slot(std::int32_t tag, int projection) {
     return (tag >> (8 * projection)) & 0xff;
 }
 
-// Gate|up plane bytes of the first `Codecs` codecs, the down plane's offset in a record. Device
-// code indexes a local constexpr copy.
-template <std::size_t Codecs>
-struct GateUpPlanes {
-    int bytes[Codecs];
-};
+// The down plane's byte offset in the record of an iq_expert_codec_tag.
+NINFER_IQ_HD std::int64_t tag_down_offset(std::int32_t tag) {
+    return static_cast<std::int64_t>(static_cast<std::uint32_t>(tag) >> 16) * kIqRecordAlignment;
+}
 
-template <std::size_t Codecs>
-inline constexpr auto kGateUpPlanes = [] {
-    GateUpPlanes<Codecs> planes{};
-    for (std::size_t c = 0; c < Codecs; ++c) {
-        planes.bytes[c] = static_cast<int>(iq_gate_up_plane_bytes(static_cast<IqExpertCodec>(c)));
-    }
-    return planes;
-}();
-
-// One count per codec in a 64-bit word, so that a prefix scan sums every codec's jobs at once. The
-// caller's total job count stays below 2^kBits, so no field carries into the next.
-template <std::size_t Codecs>
+// One count per codec slot in a 64-bit word, so that a prefix scan sums every slot's jobs at once.
+// The caller's total job count stays below 2^kBits, so no field carries into the next.
+template <std::size_t Slots>
 struct PackedCodecCounts {
     using Word = unsigned long long;
     static constexpr int kBits =
-        64 / static_cast<int>(Codecs) < 16 ? 64 / static_cast<int>(Codecs) : 16;
+        64 / static_cast<int>(Slots) < 16 ? 64 / static_cast<int>(Slots) : 16;
 
-    static NINFER_IQ_HD Word field(int count, int codec) {
-        return static_cast<Word>(count) << (kBits * codec);
+    static NINFER_IQ_HD Word field(int count, int slot) {
+        return static_cast<Word>(count) << (kBits * slot);
     }
 
-    static NINFER_IQ_HD int count(Word packed, int codec) {
-        return static_cast<int>((packed >> (kBits * codec)) & ((Word{1} << kBits) - 1));
+    static NINFER_IQ_HD int count(Word packed, int slot) {
+        return static_cast<int>((packed >> (kBits * slot)) & ((Word{1} << kBits) - 1));
     }
 
-    // The counts of every earlier codec.
-    static NINFER_IQ_HD int before(Word packed, int codec) {
+    // The counts of every earlier slot.
+    static NINFER_IQ_HD int before(Word packed, int slot) {
         int sum = 0;
-        for (int c = 0; c < codec; ++c) { sum += count(packed, c); }
+        for (int s = 0; s < slot; ++s) { sum += count(packed, s); }
         return sum;
     }
 };

@@ -1963,6 +1963,7 @@ MixedDispatch plan_mixed_dispatch(const ExpertRecordFiles& files, const ExpertPl
     const std::array read_rates{model.primary_read_bytes_per_second,
                                 model.hot.read_bytes_per_second, model.cold.read_bytes_per_second};
     MixedDispatch dispatch;
+    dispatch.slots = files.codec_slots();
     dispatch.tags.resize(ExpertPlacement::kMixedMetadataRows);
     dispatch.service_ns.resize(3 * ExpertPlacement::kMixedMetadataRows);
     for (std::size_t layer = 0; layer < dispatch.layers.size(); ++layer) {
@@ -1975,7 +1976,7 @@ MixedDispatch plan_mixed_dispatch(const ExpertRecordFiles& files, const ExpertPl
         for (std::size_t row = 0; row < records_on_layer.size(); ++row) {
             const auto slot = static_cast<std::size_t>(files.active[layer].active_offset) + row;
             const auto pair = records_on_layer[row].codecs;
-            dispatch.tags[base + row] = ops::iq_expert_codec_tag(pair);
+            dispatch.tags[base + row] = ops::iq_expert_codec_tag(pair, dispatch.slots);
             for (std::size_t side = 0; side < read_rates.size(); ++side) {
                 dispatch.service_ns[3 * (base + row) + side] =
                     mixed_ns(service_bytes(pair, side) / read_rates[side], true);
@@ -2520,6 +2521,7 @@ ExpertPlacement::ExpertPlacement(const ExpertRecordFiles& files,
             if (entry.mixed) {
                 table.row_codecs       = Tensor(static_cast<std::int32_t*>(row_codecs_.p) + base,
                                                 DType::I32, {table.records.ne[0]});
+                table.slots            = dispatch.slots;
                 table.gate_up_eligible = entry.gate_up;
                 table.down_eligible    = entry.down;
                 table.native           = {};

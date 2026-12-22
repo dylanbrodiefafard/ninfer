@@ -388,10 +388,7 @@ __device__ __forceinline__ void store_contribution(const IqKernelParams& p, int 
 
 template <bool Mixed>
 __device__ __forceinline__ std::int64_t down_offset(const IqKernelParams& p, int expert) {
-    if constexpr (Mixed) {
-        constexpr auto planes = iq::kGateUpPlanes<kIqExpertCodecCount>;
-        return planes.bytes[iq::tag_codec(p.row_codecs[expert], 0)];
-    }
+    if constexpr (Mixed) { return iq::tag_down_offset(p.row_codecs[expert]); }
     return p.down_offset;
 }
 
