@@ -17,6 +17,8 @@
   failed     all cards: NaN scales on the cold card in a round that also loses the hot card's join
   recheck    all cards: one clean pass over both banks with its times, idle power of the R9700s
              with and without rechecks, two tolerated wrong reads, then one damaged record
+  load       all cards: the time that a recheck adds to the round after it, without drafts, at one
+             request and at four
   speed      all cards: decode round time against deepseek-1214-c4-v9k, ABBA server visits
 
 Each part takes only the GPU locks it needs, without waiting for them, and ends early only when its
@@ -46,7 +48,7 @@ import deepseek_codec_gate as codec
 import deepseek_main_gate as gate
 from deepseek_codec_gate import Limit
 
-BUILD = Path("/build/deepseek-1214-next-typed")
+BUILD = Path("/build/deepseek-1214-recheck-load")
 # The build before the last change to the server, and its results. --adopt takes over its passes.
 EARLIER_BUILD = Path("/build/deepseek-1214-next")
 EARLIER_ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-next"
@@ -54,7 +56,7 @@ BASE = Path("/build/deepseek-1214-c4-v9k")
 # The benchmark with the kernels of 2c2f36006, which deepseek-1214-c4-v9k has.
 BASE_BENCH = BUILD / "bench-base/today"
 BASE_BENCH_SHA256 = "979276bcada3111496daae915084f62fe8d7ee6a3761348b016c5e4932215fbc"
-ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-next-typed"
+ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-recheck-load"
 # Any sealed plan of the production pack: it holds the server's arguments, image and file paths.
 PLAN = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-c4-v7-gate/plan.json"
 HELPER_TEST = "tests/ninfer_deepseek_v4_1_flash_helper_real_test"
@@ -100,7 +102,9 @@ LIMITS = {
     "decode": Limit(5, 6, 15),
     "failed": Limit(3, 6, 10),
     "engine": Limit(3, 6, 10),
-    "recheck": Limit(7, 6, 21),
+    "recheck": Limit(4, 6, 21),
+    # 2,564 rounds and a whole pass of both banks for each of three calls; prints after each.
+    "load": Limit(5, 6, 15),
     "speed": Limit(2.5, 3, 8),
 }
 PRIMARY_ONLY = ("op", "sanitizer", "disk")
@@ -110,6 +114,7 @@ MODES = {
     "failed": "--failed-round-fault",
     "engine": "--engine-partial-fault",
     "recheck": "--record-recheck",
+    "load": "--recheck-load",
 }
 # The programs of the parts that --adopt accepts. The others run on every build.
 ADOPTED_PROGRAMS = {
