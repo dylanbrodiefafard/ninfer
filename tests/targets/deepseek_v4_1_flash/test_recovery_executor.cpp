@@ -841,11 +841,6 @@ public:
 
     void reset_memory_peaks() const noexcept {}
 
-    [[nodiscard]] ninfer::ScoreResult score(const ds::PreparedPrompt&, const ScriptPlan&,
-                                            rt::TransientRegion, ninfer::ScoreOptions = {}) {
-        absent("scoring");
-    }
-
 private:
     static constexpr std::uint32_t kVerifyWidth = 4;
     static constexpr std::size_t kLanes         = 4;
