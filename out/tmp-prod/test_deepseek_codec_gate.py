@@ -39,6 +39,7 @@ class CodecGateTest(unittest.TestCase):
         argv = {part: codec.launch_argv(CONFIG, part) for part in codec.PARTS}
         expected = {
             "primary": (True, False),
+            "pairs": (True, False),
             "racecheck": (True, False),
             "helper": (False, True),
             "program": (True, True),
@@ -49,7 +50,7 @@ class CodecGateTest(unittest.TestCase):
             text = " ".join(argv[part])
             self.assertEqual((gate.GPU in text, "/dev/kfd" in text), (nvidia, amd))
             self.assertEqual([str(lock) in text for lock in gate.LOCKS], [nvidia, amd])
-        self.assertEqual(len({value[value.index("--name") + 1] for value in argv.values()}), 6)
+        self.assertEqual(len({value[value.index("--name") + 1] for value in argv.values()}), 7)
 
     def test_the_plan_pins_every_script_that_the_gate_imports(self):
         here = Path(codec.__file__).resolve().parent

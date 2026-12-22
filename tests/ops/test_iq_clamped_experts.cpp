@@ -49,6 +49,7 @@
 // The suffix -sanitizer selects the subset for compute-sanitizer. With the suffix -records and a
 // FILE, FILE holds eight records of real experts with that codec in both planes
 // (tools/parity/deepseek_v4_1_flash/book_records.py), checked as --real checks an artifact's.
+// With --vq4b6-downs, mixed launches of VQ4B6 gate|up planes beside IQ1_M, IQ2_XXS and VQ4B6 downs.
 // With --sanitizer, one call per kernel route and codec in each projection, with a short check,
 // both per-16 job-width mappings, local-expert bitsets on the decode and wide routes, padded
 // calls with expert 0's record unavailable, mapped host records and a hot expert split over jobs.
@@ -966,6 +967,19 @@ constexpr MixedPairs kVq4b7MixedPairs{{
     {IqExpertCodec::Iq1M, IqExpertCodec::Vq4b7},
 }};
 
+// Records whose gate|up is VQ4B6 beside a down of IQ1_M, IQ2_XXS or VQ4B6, as in a pack that keeps
+// low-bit downs. The routed six launch one gate|up bucket and three down buckets.
+constexpr MixedPairs kVq4b6DownPairs{{
+    {IqExpertCodec::Vq4b6, IqExpertCodec::Iq1M},
+    {IqExpertCodec::Vq4b6, IqExpertCodec::Iq2Xxs},
+    {IqExpertCodec::Vq4b6, IqExpertCodec::Vq4b6},
+    {IqExpertCodec::Vq4b6, IqExpertCodec::Iq2Xxs},
+    {IqExpertCodec::Vq4b6, IqExpertCodec::Iq1M},
+    {IqExpertCodec::Vq4b6, IqExpertCodec::Iq1M},
+    {IqExpertCodec::Mxb3, IqExpertCodec::Mxb3},
+    {IqExpertCodec::Iq2Xs, IqExpertCodec::Iq2Xs},
+}};
+
 void run_projection_buckets(Totals& totals, bool sanitizer, const MixedPairs& pairs,
                             const std::string& label,
                             const std::vector<int>& widths = {ops::kIqCodeExpertsPerLayer,
@@ -1422,6 +1436,9 @@ int main(int argc, char** argv) {
             run_projection_buckets(totals, false, kMxb3.mixed, "MXB3", {14, 129, 191});
             run_projection_buckets(totals, false, kVq4b6.mixed, "VQ4B6", {14, 129, 191});
             run_projection_buckets(totals, false, kVq4b7.mixed, "VQ4B7", {14, 129, 191});
+        } else if (mode == "--vq4b6-downs") {
+            run_projection_buckets(totals, false, kVq4b6DownPairs, "VQ4B6 low-bit downs",
+                                   {129, ops::kIqCodeExpertsPerLayer, ops::kIqExpertsPerLayer});
         } else if (mode.starts_with("--mxb3") || mode.starts_with("--vq4b")) {
             const BookCodec& book = mode.starts_with("--mxb3")    ? kMxb3
                                     : mode.starts_with("--vq4b6") ? kVq4b6

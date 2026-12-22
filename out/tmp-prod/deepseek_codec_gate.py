@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Qualify per-plane expert codecs on every card, for one deepseek-1214-c4-v9k build.
 
-Six parts, each under only the GPU locks it needs, so the first three can run beside work on the
+Seven parts, each under only the GPU locks it needs, so the first three can run beside work on the
 other cards:
   primary    RTX 5090: every codec pair family against the CPU oracle
   racecheck  RTX 5090: the mixed kernels under compute-sanitizer
+  pairs      RTX 5090: VQ4B6 gate|up beside IQ1_M and IQ2_XXS downs against the CPU oracle
   helper     both R9700s: the codecs with gfx1201 kernels against the CPU oracle
   program    all three: every resident expert record against the pack, whole-model logits against a
              reference, and replayed packets
@@ -134,9 +135,14 @@ STEPS = {
         "cuda-uniform": Limit(5, 5, 30),
         "cuda-narrow": Limit(3, 3, 10),
     },
+    "pairs": {"cuda-vq4b6-downs": ORACLE},
     "racecheck": dict.fromkeys((*RACECHECK_KERNELS, RACECHECK_REST), RACECHECK),
     "helper": dict.fromkeys(
-        ("hip-mixed-0", "hip-mixed-1", "hip-homogeneous", "hip-vq4b7-1"), ORACLE
+        (
+            *("hip-mixed-0", "hip-mixed-1", "hip-homogeneous", "hip-vq4b7-1"),
+            *("hip-vq4b6-downs-0", "hip-vq4b6-downs-1"),
+        ),
+        ORACLE,
     ),
     "program": dict.fromkeys(("resident-pinned", "resident-swapped"), RESIDENT)
     | dict.fromkeys(
@@ -150,6 +156,7 @@ VERIFY_MINUTES = 1
 # Indices into gate.LOCKS: the 5090 queue and the R9700s.
 PART_LOCKS = {
     "primary": (0,),
+    "pairs": (0,),
     "racecheck": (0,),
     "helper": (1,),
     "program": (0, 1),
@@ -232,10 +239,15 @@ SCRIPTS = (
 SEALED_BEFORE = ("deepseek-1214-c4-v9", "deepseek-1214-c4-v7")
 
 
-# The build whose passed parts --adopt may take over, these parts, and the only sources that differ.
+# The build whose passed parts --adopt may take over, these parts, and the only sources that may differ:
+# the R9700 kernels, which must, and the Op tests, which have the cases of `pairs` here.
 ADOPTED_BUILD = "deepseek-1214-c4-v9"
 ADOPTED_PARTS = ("primary", "racecheck", "margin")
 R9700_KERNELS = "src/ops/r9700/iq_clamped_experts_helper_kernels.cuh"
+OP_TESTS = (
+    "tests/ops/r9700/test_iq_clamped_experts_helper.hip",
+    "tests/ops/test_iq_clamped_experts.cpp",
+)
 
 
 def gate_sources():
@@ -374,8 +386,8 @@ def adopt(part):
     changed = gate.run(
         *("git", "-C", WORKTREE, "diff", "--name-only", *revisions, "--", ".", ":!out")
     )
-    if changed.split() != [R9700_KERNELS]:
-        raise RuntimeError(f"the two builds differ in more than the R9700 kernels: {changed}")
+    if set(changed.split()) - set(OP_TESTS) != {R9700_KERNELS}:
+        raise RuntimeError(f"the two builds do not differ in just the R9700 kernels: {changed}")
     for name, plan in ((ADOPTED_BUILD, theirs), (BUILDS["codec"].name, ours)):
         path = str(Path("/build") / name / CUDA_TEST)
         now = gate.run("docker", "exec", gate.BUILDER, "sha256sum", path).split()[0]
@@ -689,6 +701,14 @@ def primary_part(steps, _config):
     }
 
 
+def pairs_part(steps, _config):
+    test = gate.VERIFIED / f"codec-{Path(CUDA_TEST).name}"
+    argv = [*LINES, test, "--vq4b6-downs"]
+    return {
+        "vq4b6_downs": steps.run("cuda-vq4b6-downs", lambda *a: op_cases(command(argv, *a))),
+    }
+
+
 def racecheck_filters():
     """compute-sanitizer's kernel filter of each racecheck step."""
     selected = {name: f"kernel_substring={part}" for name, part in RACECHECK_KERNELS.items()}
@@ -726,6 +746,9 @@ def helper_part(steps, _config):
         "homogeneous": oracle("hip-homogeneous", 0),
         # Card 0 ran this test for R9700_RESULTS.
         "vq4b7": oracle("hip-vq4b7-1", 1, "--vq4b7"),
+        "vq4b6_downs": [
+            oracle(f"hip-vq4b6-downs-{card}", card, "--vq4b6-downs") for card in (0, 1)
+        ],
     }
 
 
@@ -1147,6 +1170,7 @@ def worker(part, root=Path("/ab")):
     output.chmod(0o755)
     run = {
         "primary": primary_part,
+        "pairs": pairs_part,
         "racecheck": racecheck_part,
         "helper": helper_part,
         "program": program_part,

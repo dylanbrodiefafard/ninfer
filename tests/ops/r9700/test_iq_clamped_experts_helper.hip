@@ -1089,6 +1089,18 @@ constexpr std::array<IqExpertCodecPair, kDistinct> kVq4b6MixedPairs{{
     {i2, i2},
 }};
 
+// VQ4B6 gate|up beside downs of IQ1_M, IQ2_XXS and VQ4B6, as in a pack that keeps low-bit downs.
+constexpr std::array<IqExpertCodecPair, kDistinct> kVq4b6DownPairs{{
+    {v4, i1},
+    {v4, i2},
+    {v4, v4},
+    {v4, i2},
+    {v4, i1},
+    {v4, i1},
+    {b3, b3},
+    {i3, i3},
+}};
+
 // VQ4B7 beside the five other codecs of a pack that has it in place of IQ2_XXS.
 constexpr std::array<IqExpertCodecPair, kDistinct> kVq4b7MixedPairs{{
     {v7, i3},
@@ -1630,6 +1642,9 @@ int main(int argc, char** argv) {
             }
             check_compact_mailbox(totals, ops::IqExpertSchedule::Mixed, kMxb3MixedPairs,
                                   {129, 191});
+        } else if (argc > 1 && std::string_view(argv[1]) == "--vq4b6-downs") {
+            check_mixed_staged(totals, flag, kVq4b6DownPairs, {129, 224, 320});
+            check_compact_mailbox(totals, ops::IqExpertSchedule::Mixed, kVq4b6DownPairs);
         } else if (argc > 1 && std::string_view(argv[1]) == "--mxfp4") {
             // MXFP4 in one or both planes, homogeneous and in mixed packets with the GGUF codecs.
             check_lanes(totals, m4, &decode_mxfp4_lanes);
