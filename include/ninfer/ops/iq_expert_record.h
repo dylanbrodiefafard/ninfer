@@ -19,7 +19,7 @@
 //                  8 m + rho and rho >= 8 is up row 8 m + rho - 8, so one tile yields eight
 //                  complete intermediate rows.
 //   down plane     320 tiles, KB = 9 (K = 2304). Local row rho of tile m is down row 16 m + rho.
-//   chunk          the 16 rows' segments bit for bit (16 x 56, 66, 74 or 136 bytes) in lane
+//   chunk          the 16 rows' segments bit for bit (sixteen block_bytes) in lane
 //                  streams: quad lane L = 4 g + t owns local rows g (r = 0) and g + 8 (r = 1) and,
 //                  in every 32-K sub-block ib, the eight-weight group t; entry e = 2 ib + r names
 //                  the lane's (row, sub-block) pair. Every stream starts 16-byte aligned, so a
@@ -34,7 +34,10 @@
 // dequantization, ggml-quants.c dequantize_row_*); MXFP4_E2M1 weights are 2^(s - 128) times the
 // integer 2 e2m1 in {0, +-1, +-2, +-3, +-4, +-6, +-8, +-12}, s the sub-block's UE8M0 word, which
 // a record holds only in the admitted range [0, 252] (the converter rejects others; the Op does
-// not check). Each scale is exact in FP32, and every weight code is exact in int8.
+// not check); MXB3_BOOK64 weights are 2^(B - 134) (8 >> o) times an int8 book entry of magnitude at
+// most 96, B the row segment's base word in [8, 252] (rejected and unchecked likewise) and o the
+// sub-block's exponent offset in [0, 3]. Each scale is exact in FP32, and every weight code is
+// exact in int8.
 
 #include <algorithm>
 #include <array>
@@ -75,7 +78,7 @@ enum class IqExpertRouting : std::uint8_t { Target, Dspark };
  * Storage codec of one record plane. Values index kIqExpertCodecs and never leave the process: an
  * artifact names codecs by numeric format and slug.
  */
-enum class IqExpertCodec : std::uint8_t { Iq1M, Iq2Xxs, Iq2Xs, Mxfp4 };
+enum class IqExpertCodec : std::uint8_t { Iq1M, Iq2Xxs, Iq2Xs, Mxfp4, Mxb3 };
 
 /**
  * What the loader, the placement and the Ops need to know of a codec apart from its lane decode.
@@ -97,10 +100,8 @@ struct IqExpertCodecTraits {
 
 /** In IqExpertCodec order. */
 inline constexpr IqExpertCodecTraits kIqExpertCodecs[]{
-    {"iq1_m", 56, true, 1.0, 1.0},
-    {"iq2_xxs", 66, true, 1.0, 1.0},
-    {"iq2_xs", 74, true, 1.0, 1.0},
-    {"mxfp4", 136, true, 1.0, 1.0},
+    {"iq1_m", 56, true, 1.0, 1.0},  {"iq2_xxs", 66, true, 1.0, 1.0}, {"iq2_xs", 74, true, 1.0, 1.0},
+    {"mxfp4", 136, true, 1.0, 1.0}, {"mxb3", 105, false, 1.0, 1.0},
 };
 inline constexpr std::size_t kIqExpertCodecCount = std::size(kIqExpertCodecs);
 static_assert(kIqExpertCodecs[static_cast<std::size_t>(IqExpertCodec::Mxfp4)].slug == "mxfp4");

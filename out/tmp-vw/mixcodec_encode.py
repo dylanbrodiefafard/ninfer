@@ -29,6 +29,7 @@ from mixcodec_pack import approval_digest, candidate_changes, code_donor, select
 from mixcodec_qual import file_identity, load, require, sha, write
 from mixcodec_source import AuditedSource, check_source, snapshot_source
 
+from tools.artifact.mxb3 import BOOKS
 from tools.convert.deepseek_v4_1_flash import mixed_decomp as mix
 from tools.convert.deepseek_v4_1_flash import profiles as p
 from tools.convert.deepseek_v4_1_flash.pack_1214 import LLAMA, PIN
@@ -38,6 +39,7 @@ from tools.convert.deepseek_v4_1_flash.pack_1214_delta import (
     MAX_RECIPE,
     audited_row_count,
     encode_iq_planes,
+    encode_mxb3_planes,
     native_plane,
     require_cal1_quantizer,
     router_payload,
@@ -219,6 +221,10 @@ def encode_llama(layer, part, codec, ids, folder):
     )
 
 
+def encode_mxb3(layer, part, _codec, ids, _folder):
+    return encode_mxb3_planes(worker.source, worker.reader, layer, worker.keep[layer], ids, part)
+
+
 class PlaneEncoder(NamedTuple):
     """How a codec's planes are made: `encode(layer, part, codec, ids, folder)` yields one encoded
     plane per ID in a worker. `kind` names the producer in a plane's donor record. A calibrated
@@ -240,6 +246,12 @@ ENCODERS = {
         for slug, codec in p.CODECS.items()
         if codec.llama_type is not None
     },
+    "mxb3": PlaneEncoder(
+        "source-mxb3",
+        True,
+        f"mxb3-{MAX_RECIPE}+{MAX_PRIOR_ROWS}:{hashlib.sha256(repr(BOOKS).encode()).hexdigest()}",
+        encode_mxb3,
+    ),
 }
 require(ENCODERS.keys() == p.CODECS.keys(), "every plane codec needs an encoder")
 

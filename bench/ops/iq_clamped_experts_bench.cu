@@ -5,6 +5,10 @@
 //   ./build/bench/ninfer_iq_clamped_experts_bench
 //   ./build/bench/ninfer_iq_clamped_experts_bench --pairs iq1_m/iq1_m --per-expert 1,2,3,6
 //   ./build/bench/ninfer_iq_clamped_experts_bench --prefill 4096 --pairs iq2_xs/iq2_xs
+//   ./build/bench/ninfer_iq_clamped_experts_bench --mixed --pairs mxb3/mxb3,mxfp4/mxfp4
+//
+// --mixed launches through the per-record codec schedule that marked packs use, the only one that
+// takes MXFP4 records for the target's routing.
 //
 // Decode (--per-expert, default 1,2,3,6): six experts at exactly T columns each (every token
 // routes to the same six), the per-expert widths of decode and verification rounds. A layer reads
@@ -20,7 +24,7 @@
 // step, eight columns per step) at the probed 123.4e9 steps/s (profiles/kdev/mma_issue.json), and
 // the same with the two half-K steps per-16-scale codecs take.
 //
-// Record contents are random bytes: the timing does not depend on code values.
+// Record contents are random bytes: the timing does not depend on code or scale values.
 
 #include "ninfer/ops/i8g32_activation.h"
 #include "ninfer/ops/iq_clamped_experts.h"
@@ -63,12 +67,15 @@ struct Options {
     std::vector<int> per_expert = {1, 2, 3, 6};
     int prefill                 = 0;
     int chain                   = 16;
+    bool mixed                  = false;
 };
 
 IqExpertCodec parse_codec(std::string_view name) {
     if (name == "iq1_m") { return IqExpertCodec::Iq1M; }
     if (name == "iq2_xxs") { return IqExpertCodec::Iq2Xxs; }
     if (name == "iq2_xs") { return IqExpertCodec::Iq2Xs; }
+    if (name == "mxb3") { return IqExpertCodec::Mxb3; }
+    if (name == "mxfp4") { return IqExpertCodec::Mxfp4; }
     throw std::invalid_argument("unknown codec " + std::string(name));
 }
 
@@ -80,6 +87,8 @@ const char* codec_name(IqExpertCodec codec) {
         return "IQ2_XXS";
     case IqExpertCodec::Iq2Xs:
         return "IQ2_XS";
+    case IqExpertCodec::Mxb3:
+        return "MXB3";
     case IqExpertCodec::Mxfp4:
         return "MXFP4";
     }
@@ -116,6 +125,8 @@ Options parse(int argc, char** argv) {
             opt.per_expert = {};
         } else if (arg == "--chain") {
             opt.chain = std::stoi(next());
+        } else if (arg == "--mixed") {
+            opt.mixed = true;
         } else {
             throw std::invalid_argument("unknown option " + arg);
         }
@@ -142,6 +153,36 @@ std::size_t record_stride(IqExpertCodecPair pair) {
     return (bytes + ops::kIqRecordAlignment - 1) / ops::kIqRecordAlignment *
            ops::kIqRecordAlignment;
 }
+
+// The record tables of one codec pair in either launch schedule.
+class ExpertTables {
+public:
+    ExpertTables(IqExpertCodecPair pair, bool mixed)
+        : pair_(pair), mixed_(mixed), tags_(kExperts * sizeof(std::int32_t)) {
+        const std::vector<std::int32_t> tags(kExperts, ops::iq_expert_codec_tag(pair));
+        tags_.copy_from_host(tags.data(), tags_.bytes);
+    }
+
+    // The table whose record addresses are the kExperts words at `records`.
+    [[nodiscard]] ops::IqExpertTable at(std::uint64_t* records) const {
+        ops::IqExpertTable table{Tensor(records, DType::I64, {kExperts}), pair_};
+        if (mixed_) {
+            table.row_codecs = Tensor(tags_.p, DType::I32, {kExperts});
+            table.gate_up_eligible.at(static_cast<std::size_t>(pair_.gate_up)) = kExperts;
+            table.down_eligible.at(static_cast<std::size_t>(pair_.down))       = kExperts;
+        }
+        return table;
+    }
+
+    [[nodiscard]] ops::IqExpertSchedule schedule() const {
+        return mixed_ ? ops::IqExpertSchedule::Mixed : ops::IqExpertSchedule::Homogeneous;
+    }
+
+private:
+    IqExpertCodecPair pair_;
+    bool mixed_;
+    DeviceBuffer tags_;
+};
 
 // The activation of `tokens` columns with random codes and unit scales.
 struct Activation {
@@ -203,8 +244,9 @@ void run_decode(IqExpertCodecPair pair, const Options& opt, cudaStream_t stream)
     DeviceBuffer y(static_cast<std::size_t>(max_t) * kHidden * 4);
     d_ids.copy_from_host(ids.data(), d_ids.bytes);
     d_weights.copy_from_host(weights.data(), d_weights.bytes);
-    WorkspaceArena workspace(
-        ops::iq_clamped_experts_workspace_capacity_bytes(ops::IqExpertRouting::Target, max_t));
+    const ExpertTables experts(pair, opt.mixed);
+    WorkspaceArena workspace(ops::iq_clamped_experts_workspace_capacity_bytes(
+        ops::IqExpertRouting::Target, max_t, experts.schedule()));
     const double bytes = static_cast<double>(ops::iq_expert_record_bytes(pair)) * kRoutes;
     double t1_us       = 0.0;
     for (const int t : opt.per_expert) {
@@ -215,11 +257,10 @@ void run_decode(IqExpertCodecPair pair, const Options& opt, cudaStream_t stream)
         TimedGraph graph;
         graph.capture(stream, [&](cudaStream_t s) {
             for (int l = 0; l < opt.chain; ++l) {
-                const ops::IqExpertTable experts{Tensor(static_cast<std::uint64_t*>(table.p) +
-                                                            static_cast<std::size_t>(l) * kExperts,
-                                                        DType::I64, {kExperts}),
-                                                 pair};
-                ops::iq_clamped_experts(xt, ids_t, weights_t, experts, nullptr, y_t, workspace, s);
+                ops::iq_clamped_experts(xt, ids_t, weights_t,
+                                        experts.at(static_cast<std::uint64_t*>(table.p) +
+                                                   static_cast<std::size_t>(l) * kExperts),
+                                        nullptr, y_t, workspace, s);
             }
         });
         ColdTiming timing = measure_graph(graph, stream, kWarmup, kRepeat);
@@ -235,7 +276,7 @@ void run_decode(IqExpertCodecPair pair, const Options& opt, cudaStream_t stream)
     }
 }
 
-void run_prefill(IqExpertCodecPair pair, int tokens, cudaStream_t stream) {
+void run_prefill(IqExpertCodecPair pair, int tokens, bool mixed, cudaStream_t stream) {
     const std::size_t stride = record_stride(pair);
     DeviceBuffer records(stride * kExperts);
     fill_random(records);
@@ -271,9 +312,10 @@ void run_prefill(IqExpertCodecPair pair, int tokens, cudaStream_t stream) {
     DeviceBuffer y(static_cast<std::size_t>(tokens) * kHidden * 4);
     d_ids.copy_from_host(ids.data(), d_ids.bytes);
     d_weights.copy_from_host(weights.data(), d_weights.bytes);
-    WorkspaceArena workspace(
-        ops::iq_clamped_experts_workspace_capacity_bytes(ops::IqExpertRouting::Target, tokens));
-    const ops::IqExpertTable experts{Tensor(table.p, DType::I64, {kExperts}), pair};
+    const ExpertTables tables(pair, mixed);
+    WorkspaceArena workspace(ops::iq_clamped_experts_workspace_capacity_bytes(
+        ops::IqExpertRouting::Target, tokens, tables.schedule()));
+    const ops::IqExpertTable experts = tables.at(static_cast<std::uint64_t*>(table.p));
     const Tensor ids_t(d_ids.p, DType::I32, {kRoutes, tokens});
     const Tensor weights_t(d_weights.p, DType::FP32, {kRoutes, tokens});
     Tensor y_t(y.p, DType::FP32, {kHidden, tokens});
@@ -289,7 +331,9 @@ void run_prefill(IqExpertCodecPair pair, int tokens, cudaStream_t stream) {
     const double steps_gate_up = assignments / 8.0 * (2.0 * kInter / 16.0) * (kHidden / 32.0);
     const double steps_down    = assignments / 8.0 * (kHidden / 16.0) * (kInter / 32.0);
     const double floor_us      = (steps_gate_up + steps_down) / kS8MmaPerSec * 1e6;
-    const auto halves = [](IqExpertCodec c) { return c == IqExpertCodec::Iq2Xxs ? 1.0 : 2.0; };
+    const auto halves          = [](IqExpertCodec c) {
+        return c == IqExpertCodec::Iq1M || c == IqExpertCodec::Iq2Xs ? 2.0 : 1.0;
+    };
     const double codec_floor_us =
         (steps_gate_up * halves(pair.gate_up) + steps_down * halves(pair.down)) / kS8MmaPerSec *
         1e6;
@@ -310,7 +354,7 @@ int main(int argc, char** argv) {
         print_device_caps("iq_clamped_experts");
         for (const IqExpertCodecPair& pair : opt.pairs) {
             if (!opt.per_expert.empty()) { run_decode(pair, opt, stream); }
-            if (opt.prefill > 0) { run_prefill(pair, opt.prefill, stream); }
+            if (opt.prefill > 0) { run_prefill(pair, opt.prefill, opt.mixed, stream); }
         }
         CUDA_CHECK(cudaStreamDestroy(stream));
         return 0;

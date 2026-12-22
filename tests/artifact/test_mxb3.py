@@ -13,8 +13,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from tools.artifact.geometry import MXB3_SEGMENT_BYTES as SEGMENT_BYTES
 from tools.artifact.ggml_layouts import encode_iq_lane_tiles_plane
-from tools.artifact.mxb3 import BOOKS, SEGMENT_BYTES, pack_segments
+from tools.artifact.mxb3 import BOOKS, pack_segments
 from tools.convert.deepseek_v4_1_flash.mxb3_encode import encode
 from tools.reference.deepseek_v4_1_flash.ninfer_decode import decode_mxb3_book64_plane
 

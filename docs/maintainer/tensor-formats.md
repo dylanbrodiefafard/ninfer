@@ -531,8 +531,9 @@ normal binary32 factor per row segment.
 
 The producer (`tools/convert/deepseek_v4_1_flash/mxb3_encode.py`) encodes only from source MXFP4
 codes. `B` is the largest exponent word of the segment's nonzero sub-blocks (8 if there is none), and
-`o` the distance of the sub-block's word below it, at most 3; a sub-block farther below is encoded at
-`o = 3`, and one of zeros uses `o = 3`. The producer then takes the book with the least sum of
+`o` the distance of the sub-block's word below it, at most 3. A sub-block farther below (about one
+segment in 200,000 of the target's routed experts has one) keeps `o = 3`: its values are compared with
+the entries at that coarser scale, so they lose precision but stay in range. One of zeros uses `o = 3`. The producer then takes the book with the least sum of
 importance times squared error over the sub-block, the lower book on a tie, and the nearest entry of
 each weight, the lower one on a tie. Importances are first scaled to integers of at most 24 bits per
 sub-block, which makes the choice exact. The decode oracle is the formula above
@@ -1052,7 +1053,8 @@ checkpoint, one record plane at a time (gate and up together, or down):
   GGUF formats fit new scales; this one keeps the source's exponents and only merges its 15 values
   into eight.
 - **Books.** Weighted k-means over the source values of 177 experts from all 40 layers (one optimal
-  eight-level quantizer per book), rounded to 1/16.
+  eight-level quantizer per book), rounded to 1/16. The drafter's experts were not examined; they keep
+  `MXFP4_E2M1`.
 - **Representation and oracle.** Section 3.8.
 - **Layout.** `iq-lane-tiles-v1` (`storage-layouts.md` Section 8.7).
 - **Kernels.** The existing int8 expert kernels: book entries are the int8 weight codes, and the
