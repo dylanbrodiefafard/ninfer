@@ -53,6 +53,22 @@ int main() {
         parse({"ninfer-serve", "model.ninfer", "--expert-profile", "decomp"}).expert_profile ==
             "decomp",
         "server did not forward the decomp startup selector");
+    {
+        const std::vector<std::string> args{"ninfer-serve", "model.ninfer", "--expert-pair-split"};
+        const auto split = [&](const char* value) {
+            auto full = args;
+            full.emplace_back(value);
+            return parse(std::move(full)).expert_pair_split;
+        };
+        bool rejected = false;
+        try {
+            static_cast<void>(split("even"));
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(!parse({"ninfer-serve", "model.ninfer"}).expert_pair_split && rejected &&
+                              split("ranked") == ninfer::ExpertPairSplit::Ranked &&
+                              split("layer-balanced") == ninfer::ExpertPairSplit::LayerBalanced,
+                          "server did not parse the helper-pair record split");
+    }
     failures += check(parse({"ninfer-serve", "model.ninfer", "--expert-helper-pci", "ABCD:EF:1F.7"})
                               .expert_helper_pcis == std::vector<std::string>{"abcd:ef:1f.7"},
                       "server did not normalize the complete helper PCI address");

@@ -333,6 +333,119 @@ void check_interleaved_pair(const Inventory& inventory) {
     check_pair_ownership(mirrors, inventory);
 }
 
+// The modelled busy seconds of one helper in one layer for a round of `columns`, evaluated from the
+// records it holds.
+double helper_busy_seconds(const ds::PairExpertPlacementModel::Helper& helper,
+                           const std::vector<double>& column_probability, std::uint64_t bytes,
+                           double columns) {
+    double reads = 0.0, miss = 1.0;
+    for (const double q : column_probability) {
+        reads += 1.0 - std::pow(1.0 - q, columns);
+        miss *= 1.0 - q;
+    }
+    return reads * static_cast<double>(bytes) / helper.read_bytes_per_second +
+           (1.0 - std::pow(miss, columns)) * helper.exchange_seconds +
+           columns * (1.0 - miss) * ds::kIqHelperColumnWireBytes / helper.link_bytes_per_second;
+}
+
+void check_layer_balanced_pair(const Inventory& inventory) {
+    using Mode = ds::ExpertPairPlacementMode;
+    using Tier = ds::PairExpertTier;
+    // The production links: Gen4 x8 primary and Hot, Gen4 x4 Cold.
+    ds::PairExpertPlacementModel model;
+    model.primary_link_bytes_per_second = 13e9;
+    model.hot.link_bytes_per_second     = 13e9;
+    // 0.2 GB of joint helper space beyond the durable records, close to the 1214 pack's margin.
+    const auto total = std::accumulate(inventory.begin(), inventory.end(), std::uint64_t{0},
+                                       [](auto sum, auto b) { return sum + b * ds::kExperts; });
+    const std::uint64_t primary = 17'600'000'000;
+    const std::uint64_t helper  = (total - primary + 200'000'000) / 2;
+    const std::array<std::uint64_t, 3> budgets{primary, helper, helper};
+    const auto ranked =
+        ds::plan_iq_helper_pair(ds::kExpertRouteCounts, budgets, model, Mode::RankedMirrors);
+    const auto plan =
+        ds::plan_iq_helper_pair(ds::kExpertRouteCounts, budgets, model, Mode::LayerBalanced);
+    check_pair_ownership(plan, inventory);
+    const auto ranks = weighted_hits({});
+    std::vector<std::size_t> sorted(kRecords);
+    std::iota(sorted.begin(), sorted.end(), std::size_t{0});
+    std::ranges::stable_sort(sorted, [&](auto a, auto b) { return ranks[a] > ranks[b]; });
+    const auto probability = [](std::size_t r) {
+        const auto layer   = std::span(ds::kExpertRouteCounts)
+                                 .subspan(r / ds::kExperts * ds::kExperts, ds::kExperts);
+        const auto lookups = std::accumulate(layer.begin(), layer.end(), std::uint64_t{0});
+        return std::min(1.0, ds::kRoutes * static_cast<double>(ds::kExpertRouteCounts[r]) /
+                                 static_cast<double>(lookups));
+    };
+    const std::array helpers{model.hot, model.cold};
+    const auto weighted_seconds = [&](std::size_t bank, const std::vector<double>& held,
+                                      std::uint64_t bytes) {
+        double seconds = 0.0;
+        for (const auto& round : model.rounds) {
+            seconds +=
+                round.weight * helper_busy_seconds(helpers[bank], held, bytes, round.columns);
+        }
+        return seconds;
+    };
+    std::array<std::array<std::vector<double>, 2>, ds::kLayers> held;
+    std::array<std::uint64_t, 3> used{};
+    for (const auto r : sorted) {
+        const auto layer = r / ds::kExperts;
+        const auto bytes = inventory[layer];
+        const auto side  = static_cast<std::size_t>(plan.tiers[r]);
+        require((side == 0) == (ranked.tiers[r] == Tier::Primary),
+                "the layer split must keep the ranked primary set");
+        if (side != 0) {
+            std::array<double, 2> seconds{};
+            for (std::size_t bank = 0; bank < seconds.size(); ++bank) {
+                auto with_record = held[layer][bank];
+                with_record.push_back(probability(r));
+                seconds[bank] = weighted_seconds(bank, with_record, bytes);
+            }
+            const auto bank       = side - 1;
+            constexpr double kTie = 1.0 + 1e-9;
+            require(seconds[bank] <= seconds[1 - bank] * kTie ||
+                        bytes > budgets[2 - bank] - used[2 - bank],
+                    "a remote record must join the less busy fitting helper of its layer");
+            held[layer][bank].push_back(probability(r));
+        }
+        used[side] += bytes;
+        require(used[side] <= budgets[side], "the layer split exceeded a byte budget");
+    }
+    require(used == plan.bytes, "layer split byte totals differ");
+    for (std::size_t bank = 0; bank < plan.mirrors.size(); ++bank) {
+        require(plan.bytes[bank + 1] + plan.mirror_bytes[bank] <= budgets[bank + 1],
+                "copies exceed the space the durable records leave");
+    }
+    // Both helpers serve every layer, and the slower one finishes sooner at drafting widths.
+    for (const double columns : {4.0, 12.0, 16.0, 36.0}) {
+        std::array<double, 2> slower{};
+        for (std::size_t layer = 0; layer < inventory.size(); ++layer) {
+            for (std::size_t map = 0; map < slower.size(); ++map) {
+                const auto& tiers = map == 0 ? ranked.tiers : plan.tiers;
+                double seconds    = 0.0;
+                for (std::size_t bank = 0; bank < helpers.size(); ++bank) {
+                    std::vector<double> records;
+                    for (std::size_t e = 0; e < ds::kExperts; ++e) {
+                        const auto r = layer * ds::kExperts + e;
+                        if (static_cast<std::size_t>(tiers[r]) == bank + 1) {
+                            records.push_back(probability(r));
+                        }
+                    }
+                    require(map == 0 || !records.empty(), "a layer leaves one helper idle");
+                    seconds = std::max(seconds, helper_busy_seconds(helpers[bank], records,
+                                                                    inventory[layer], columns));
+                }
+                slower[map] += seconds;
+            }
+        }
+        require(slower[1] < slower[0], "the layer split must shorten the slower helper's work");
+        std::printf(
+            "    T=%-2.0f slower helper, 40 layers: ranked %.2f ms, layer-balanced %.2f ms\n",
+            columns, slower[0] * 1e3, slower[1] * 1e3);
+    }
+}
+
 void check_ranked_mirrors(const Inventory& inventory) {
     using Mode = ds::ExpertPairPlacementMode;
     // Replay on the production pair left 17,624,217,600 primary bytes at 2.99M
@@ -619,6 +732,19 @@ void check_profile_directory(bool wide) {
         }
         const auto distributed = ds::plan_decomp_placement(files, counts, budgets, {});
         ds::require_profile_capacity(distributed, budgets, profile, files.hot_mirror_min_bytes);
+        const auto balanced = ds::plan_decomp_placement(files, counts, budgets, {},
+                                                        ds::ExpertPairPlacementMode::LayerBalanced);
+        ds::require_profile_capacity(balanced, budgets, profile, files.hot_mirror_min_bytes);
+        static_cast<void>(ds::expert_ownership(balanced, 2, &files));
+        std::size_t moved = 0;
+        for (std::size_t r = 0; r < balanced.tiers.size(); ++r) {
+            require((balanced.tiers[r] == ds::ExpertTier::Device) ==
+                        (distributed.tiers[r] == ds::ExpertTier::Device),
+                    "the layer split keeps the wide inventory's primary set");
+            moved += static_cast<std::size_t>(balanced.tiers[r] != distributed.tiers[r]);
+        }
+        require(moved != 0 && balanced.helper_bytes + files.hot_mirror_min_bytes <= budgets[1],
+                "the layer split must differ and reserve the Hot mirror floor");
         const auto distribution = ds::expert_ownership(distributed, 2, &files);
         const auto native_row   = static_cast<std::size_t>(native.router_row);
         require(distributed.tiers[native_row] == ds::ExpertTier::Device &&
@@ -703,6 +829,7 @@ int main() {
         check_ranked_mirrors(inventory);
         check_pairs(inventory);
         check_interleaved_pair(inventory);
+        check_layer_balanced_pair(inventory);
         check_sparse_pair_ownership(inventory);
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
         check_link_rates();

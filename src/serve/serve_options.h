@@ -72,6 +72,7 @@ struct ServeOptions {
     ExpertResidencyOptions expert_residency;
     bool expert_flex_mirrors = false;
     std::string expert_profile;
+    std::optional<ExpertPairSplit> expert_pair_split;
     std::optional<QsaSelectBudget> qsa_select_budget;
     std::optional<ExpertPrefillActivation> expert_prefill_activation;
     std::optional<PrefillMode> prefill_mode;

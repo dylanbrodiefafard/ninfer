@@ -313,6 +313,18 @@ struct DeepSeekExpertPairBudget {
     std::uint64_t cold_bytes;
 };
 
+// deepseek-v4.1-flash with two static expert helpers only: how startup divides the records outside
+// the RTX 5090. Ranked keeps contiguous bands of the global hit ranking, so a layer can leave one
+// helper without records; LayerBalanced divides every layer by the helpers' expected busy times.
+enum class ExpertPairSplit : std::uint8_t { Ranked, LayerBalanced };
+
+// Parses `--expert-pair-split`: ranked or layer-balanced.
+[[nodiscard]] inline ExpertPairSplit parse_expert_pair_split_flag(std::string_view raw) {
+    if (raw == "ranked") { return ExpertPairSplit::Ranked; }
+    if (raw == "layer-balanced") { return ExpertPairSplit::LayerBalanced; }
+    throw std::invalid_argument("--expert-pair-split must be ranked or layer-balanced");
+}
+
 struct EngineOptions {
     std::filesystem::path artifact_path;
     int device                         = 0;
@@ -395,6 +407,9 @@ struct EngineOptions {
     // of helper-owned records. KV reclaims the copies on reservation.
     bool expert_flex_mirrors = false;
     std::string expert_profile; // DeepSeek 1214 superset: empty selects the artifact default.
+    // DeepSeek with two static helpers only; unset selects ExpertPairSplit::Ranked. Other targets
+    // and layouts reject a value.
+    std::optional<ExpertPairSplit> expert_pair_split;
     // Flash-Next with an expert helper, and DeepSeek: static or adaptive expert residency.
     ExpertResidencyOptions expert_residency;
     // qwen3.8-flash-next only; unset selects 512 blocks. Other targets reject a value.

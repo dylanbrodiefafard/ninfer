@@ -146,7 +146,8 @@ std::string serve_usage_text(const char* argv0) {
            "[--expert-prefill-activation a8|a16] [--prefill-mode full|replay] "
            "[--expert-route-profile PATH] [--speculation-log PATH] "
            "[--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION]... "
-           "[--expert-helper-roles auto|ordered] [--expert-flex-mirrors] "
+           "[--expert-helper-roles auto|ordered] [--expert-pair-split ranked|layer-balanced] "
+           "[--expert-flex-mirrors] "
            "[--expert-profile cal1|code|decomp] [--expert-residency static|adaptive] "
            "[--expert-residency-half-life LOOKUPS] "
            "[--expert-residency-hysteresis RATIO] [--expert-residency-gen5-rate N] "
@@ -206,6 +207,9 @@ std::string serve_usage_text(const char* argv0) {
            "       the PCIe paths; ordered makes the first address hot). Flash-Next refuses\n"
            "       two-helper execution; DeepSeek checks its link classes before allocating\n"
            "       device state and runs the unqualified pair.\n"
+           "       --expert-pair-split layer-balanced divides every layer's helper records\n"
+           "       between DeepSeek's two static helpers by expected busy time; ranked (default)\n"
+           "       keeps contiguous hit-ranked bands.\n"
            "       --expert-residency adaptive moves expert records while serving; static\n"
            "       (default) keeps the startup placement. Adaptive requires the HIP-enabled\n"
            "       build. Flash-Next requires --expert-helper-pci; DeepSeek exchanges host\n"
@@ -437,6 +441,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 options.expert_profile != "decomp") {
                 throw std::invalid_argument("--expert-profile must be cal1, code or decomp");
             }
+        } else if (arg == "--expert-pair-split") {
+            options.expert_pair_split =
+                parse_expert_pair_split_flag(require_value("--expert-pair-split"));
         } else if (arg == "--expert-flex-mirrors") {
             options.expert_flex_mirrors = true;
         } else if (is_expert_residency_flag(arg)) {

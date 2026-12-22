@@ -329,6 +329,15 @@ void validate_pair_model(const PairExpertPlacementModel& model) {
 // A layer-local prefix in global rank order. Certain hits are separate so a range's log
 // probability never subtracts infinities. Every byte count within one layer has the same stride.
 struct BankPrefix {
+    void add(const std::array<double, kRounds>& hits, double column_probability) {
+        for (std::size_t r = 0; r < kRounds; ++r) { reads[r] += hits[r]; }
+        if (column_probability >= 1.0) {
+            ++certain;
+        } else {
+            log_miss += std::log1p(-column_probability);
+        }
+    }
+
     std::array<double, kRounds> reads{};
     double log_miss      = 0.0;
     std::int32_t certain = 0;
@@ -364,13 +373,7 @@ struct RankedExperts {
             const auto& model        = layers[layer];
             bytes[i + 1]             = bytes[i] + model.record_bytes;
             BankPrefix next          = model.prefixes[previous];
-            for (std::size_t r = 0; r < kRounds; ++r) { next.reads[r] += hits.hits[record][r]; }
-            const double q = hits.column_probability[record];
-            if (q >= 1.0) {
-                ++next.certain;
-            } else {
-                next.log_miss += std::log1p(-q);
-            }
+            next.add(hits.hits[record], hits.column_probability[record]);
             layers[layer].prefixes[previous + 1] = next;
         }
     }
@@ -455,19 +458,38 @@ public:
                     read_seconds_per_byte_[0] +
                 columns * (hot_per_column + cold_per_column) * wire_seconds_per_column_[0];
             const double hot_seconds =
-                bytes * (b.reads[r] - a.reads[r]) * read_seconds_per_byte_[1] +
-                hot.reaches(columns) * exchange_seconds_[0] +
-                columns * hot_per_column * wire_seconds_per_column_[1];
-            const double cold_seconds =
-                bytes * (c.reads[r] - b.reads[r]) * read_seconds_per_byte_[2] +
-                cold.reaches(columns) * exchange_seconds_[1] +
-                columns * cold_per_column * wire_seconds_per_column_[2];
+                helper_seconds(1, bytes * (b.reads[r] - a.reads[r]), hot, hot_per_column, columns);
+            const double cold_seconds = helper_seconds(2, bytes * (c.reads[r] - b.reads[r]), cold,
+                                                       cold_per_column, columns);
             time.decode += rounds_[r].weight * std::max({primary, hot_seconds, cold_seconds});
         }
         return time;
     }
 
+    // The decode-share-weighted busy time of helper `side` (1 Hot, 2 Cold) in one layer whose
+    // `owned` records it holds.
+    [[nodiscard]] double bank_seconds(std::size_t side, std::uint64_t record_bytes,
+                                      const BankPrefix& owned) const {
+        const BankCoverage coverage({}, owned);
+        const double per_column = coverage.reaches(1.0);
+        double seconds          = 0.0;
+        for (std::size_t r = 0; r < kRounds; ++r) {
+            seconds += rounds_[r].weight *
+                       helper_seconds(side, static_cast<double>(record_bytes) * owned.reads[r],
+                                      coverage, per_column, rounds_[r].columns);
+        }
+        return seconds;
+    }
+
 private:
+    [[nodiscard]] double helper_seconds(std::size_t side, double read_bytes,
+                                        const BankCoverage& coverage, double per_column,
+                                        double columns) const {
+        return read_bytes * read_seconds_per_byte_[side] +
+               coverage.reaches(columns) * exchange_seconds_[side - 1] +
+               columns * per_column * wire_seconds_per_column_[side];
+    }
+
     [[nodiscard]] double prefill_seconds(double bytes, std::int32_t width, std::int32_t hot,
                                          std::int32_t cold) const {
         // Current DMA sends full-width packets on participating layers. Model one read of the
@@ -653,9 +675,13 @@ PairExpertPlacement plan_ranked_pair(const HitModel& hits, const LayerWidths& wi
                                 : fastest;
     const bool interleave = mode == ExpertPairPlacementMode::Interleaved ||
                             mode == ExpertPairPlacementMode::SymmetricMirrors;
+    const bool balance    = mode == ExpertPairPlacementMode::LayerBalanced;
     const auto first_cold =
-        interleave ? LayerCuts{}
-                   : greedy_cold_pair(inventory, cost, band, durable_budgets, prefill_weight);
+        interleave || balance
+            ? LayerCuts{}
+            : greedy_cold_pair(inventory, cost, band, durable_budgets, prefill_weight);
+    // The remote records of each layer already given to Hot and Cold.
+    std::array<std::array<BankPrefix, kMaxExpertHelpers>, kLayers> dealt{};
     PairExpertPlacement plan{.tiers = std::vector(hits.hits.size(), PairExpertTier::Primary)};
     for (std::size_t i = 0; i < inventory.order.size(); ++i) {
         const std::size_t record = inventory.order[i];
@@ -663,14 +689,24 @@ PairExpertPlacement plan_ranked_pair(const HitModel& hits, const LayerWidths& wi
         const auto bytes         = inventory.layers[layer].record_bytes;
         auto tier                = PairExpertTier::Primary;
         if (i >= band.first_remote && i < band.end_remote) {
-            if (interleave) {
-                std::size_t bank = plan.bytes[1] <= plan.bytes[2] ? 1 : 2;
-                if (bytes > budgets[bank] - plan.bytes[bank]) { bank = 3 - bank; }
-                if (bytes > budgets[bank] - plan.bytes[bank]) {
+            if (interleave || balance) {
+                const auto with_record = [&](std::size_t side) {
+                    BankPrefix owned = dealt[layer][side - 1];
+                    owned.add(hits.hits[record], hits.column_probability[record]);
+                    return owned;
+                };
+                const bool hot_first = balance ? cost.bank_seconds(1, bytes, with_record(1)) <=
+                                                     cost.bank_seconds(2, bytes, with_record(2))
+                                               : plan.bytes[1] <= plan.bytes[2];
+                std::size_t bank     = hot_first ? 1 : 2;
+                const auto fits = [&] { return bytes <= durable_budgets[bank] - plan.bytes[bank]; };
+                if (!fits()) { bank = 3 - bank; }
+                if (!fits()) {
                     throw std::invalid_argument(
-                        "expert pair placement: interleaved banks do not fit");
+                        "expert pair placement: the divided helper records do not fit");
                 }
-                tier = static_cast<PairExpertTier>(bank);
+                dealt[layer][bank - 1] = with_record(bank);
+                tier                   = static_cast<PairExpertTier>(bank);
             } else {
                 tier = inventory.before[i][layer] < first_cold[layer] ? PairExpertTier::Hot
                                                                       : PairExpertTier::Cold;
@@ -682,8 +718,7 @@ PairExpertPlacement plan_ranked_pair(const HitModel& hits, const LayerWidths& wi
     if (plan.bytes[1] == 0 || plan.bytes[2] == 0) {
         throw std::invalid_argument("expert pair placement: both banks require durable records");
     }
-    if (mode == ExpertPairPlacementMode::SymmetricMirrors ||
-        mode == ExpertPairPlacementMode::RankedMirrors) {
+    if (mode == ExpertPairPlacementMode::SymmetricMirrors || stocks_ranked_mirrors(mode)) {
         const auto bytes_of = [&](std::size_t record) {
             return inventory.layers[inventory.layer_of[record]].record_bytes;
         };
@@ -1035,6 +1070,42 @@ private:
     runtime::expert_offload::ExpertHelperSet* helpers_;
 };
 
+const char* pair_map_name(ExpertPairPlacementMode mode) {
+    constexpr std::array names{"ranked", "interleaved", "symmetric-mirrors",
+                               "served-ranked-mirrors", "layer-balanced"};
+    return names.at(static_cast<std::size_t>(mode));
+}
+
+// One line per layer with the durable records and bytes of each GPU, then the layers a helper
+// leaves to its peer.
+void report_decomp_layers(const ExpertPlacementPlan& plan, const ExpertRecordFiles& files,
+                          ExpertPairPlacementMode mode) {
+    std::array<std::size_t, kMaxExpertHelpers> empty_layers{};
+    std::size_t record = 0;
+    for (std::size_t layer = 0; layer < files.active.size(); ++layer) {
+        std::array<std::size_t, 1 + kMaxExpertHelpers> records{};
+        std::array<std::uint64_t, 1 + kMaxExpertHelpers> bytes{};
+        for (const auto& ref : files.active[layer].records) {
+            const auto bank = helper_bank(plan.tiers[record++]);
+            const auto side = bank ? 1 + *bank : 0;
+            ++records[side];
+            bytes[side] += ref.native_slot >= 0 ? kNativeRecordBytes
+                                                : record_bytes(static_cast<std::int32_t>(layer));
+        }
+        for (std::size_t bank = 0; bank < empty_layers.size(); ++bank) {
+            empty_layers[bank] += static_cast<std::size_t>(records[1 + bank] == 0);
+        }
+        std::fprintf(
+            stderr,
+            "deepseek expert owner layer=%zu primary=%zu/%lluB hot=%zu/%lluB cold=%zu/%lluB\n",
+            layer, records[0], static_cast<unsigned long long>(bytes[0]), records[1],
+            static_cast<unsigned long long>(bytes[1]), records[2],
+            static_cast<unsigned long long>(bytes[2]));
+    }
+    std::fprintf(stderr, "deepseek decomp owner map=%s layers without records hot=%zu cold=%zu\n",
+                 pair_map_name(mode), empty_layers[0], empty_layers[1]);
+}
+
 void report_pair_maps(const ExpertPlacementPlan& plan) {
     constexpr std::uint64_t basis = 0xcbf29ce484222325ULL;
     constexpr std::uint64_t prime = 0x100000001b3ULL;
@@ -1094,6 +1165,7 @@ ExpertPlacementPlan plan_pair_startup(const ExpertHelperStartup& startup,
                      static_cast<unsigned long long>(plan.cold_helper_bytes),
                      static_cast<unsigned long long>(plan.mirror_bytes[0]),
                      static_cast<unsigned long long>(plan.mirror_bytes[1]));
+        report_decomp_layers(plan, files, startup.mode);
         std::size_t native_records = 0;
         std::size_t wide_layers    = 0;
         for (const auto& layer : files.active) {
@@ -1108,9 +1180,6 @@ ExpertPlacementPlan plan_pair_startup(const ExpertHelperStartup& startup,
         return plan;
     }
     const auto pair = plan_iq_helper_pair(counts, budgets, startup.pair_model, startup.mode);
-    constexpr std::array map_ids{"ranked", "interleaved", "symmetric-mirrors",
-                                 "served-ranked-mirrors"};
-    const auto* map_id = map_ids.at(static_cast<std::size_t>(startup.mode));
     std::array<std::size_t, 3> records{};
     for (std::int32_t layer = 0; layer < kLayers; ++layer) {
         std::array<std::size_t, 3> layer_records{};
@@ -1136,7 +1205,8 @@ ExpertPlacementPlan plan_pair_startup(const ExpertHelperStartup& startup,
     std::fprintf(stderr,
                  "deepseek expert owner map=%s primary=%zu/%lluB hot=%zu/%lluB cold=%zu/%lluB "
                  "core_digest=%016llx\n",
-                 map_id, records[0], static_cast<unsigned long long>(pair.bytes[0]), records[1],
+                 pair_map_name(startup.mode), records[0],
+                 static_cast<unsigned long long>(pair.bytes[0]), records[1],
                  static_cast<unsigned long long>(pair.bytes[1]), records[2],
                  static_cast<unsigned long long>(pair.bytes[2]),
                  static_cast<unsigned long long>(core_digest));

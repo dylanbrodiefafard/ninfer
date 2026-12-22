@@ -166,7 +166,14 @@ enum class ExpertPairPlacementMode : std::uint8_t {
     Interleaved,
     SymmetricMirrors,
     RankedMirrors,
+    LayerBalanced,
 };
+
+// Whether the mode fills the helpers' remaining space with copies ranked by relieved service.
+[[nodiscard]] constexpr bool stocks_ranked_mirrors(ExpertPairPlacementMode mode) noexcept {
+    return mode == ExpertPairPlacementMode::RankedMirrors ||
+           mode == ExpertPairPlacementMode::LayerBalanced;
+}
 
 struct PairExpertPlacement {
     std::vector<PairExpertTier> tiers;    // [40, 192], layer-major
@@ -210,6 +217,11 @@ struct PairExpertPlacementModel {
  * order to the less occupied fitting bank (ties to Hot). SymmetricMirrors seeds peer-only
  * copies for movement. RankedMirrors keeps the link-aware durable assignment for prefill
  * and packs copies of nonlocal records by their expected source service per encoded byte.
+ * LayerBalanced also keeps the seed's primary set and packs the same kind of copies, but gives
+ * each remote record, in rank order, to the fitting bank with the lower resulting expected busy
+ * time in the record's layer (reads, reached exchanges and wire at each helper's rates; ties to
+ * Hot). It fits whenever the banks' budgets exceed the remote records' bytes by at least the
+ * largest record.
  * Throws std::invalid_argument for an invalid model/count shape or infeasible placement.
  */
 [[nodiscard]] PairExpertPlacement
