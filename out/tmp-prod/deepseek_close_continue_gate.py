@@ -52,14 +52,16 @@ SCHEMA = {
     "required": ["path"],
     "additionalProperties": False,
 }
+# Two sentences, because the close is forced only after a token that ends in ".", "!" or "?". The
+# usual token between the last sentence and a call also holds the line breaks, so it does not match.
 WORK = {
     "read": (
-        "The build of src/parser.c fails. Say in one short sentence what you will do first, then "
-        "call read_file on that file."
+        "The build of src/parser.c fails. Say in two short sentences what you will do first and "
+        "why, then call read_file on that file."
     ),
     "config": (
-        "Find out which port the service in config/server.toml uses. Say in one short sentence "
-        "what you will do, then use your tool."
+        "Find out which port the service in config/server.toml uses. Say in two short sentences "
+        "what you will do and why, then use your tool."
     ),
 }
 # Tasks that the tool result already answers.
@@ -311,8 +313,8 @@ def problem(case, reply, log):
     if not reply["scores_match_text"]:
         return "Chat logprobs do not match the published text"
     if case.hides and not log["closes"]:
-        # A direct call leaves no sentence to close after; missing_evidence() covers it.
-        return None if reply["calls"] and not reply["text"] else "no close was forced"
+        # No token matched, so the reply shows nothing about the rule; missing_evidence() covers it.
+        return None
     if not case.hides and log["stop_cause"] != "content_close":
         return "the forced close did not end the turn"
     ended_at_close = not case.hides or log["closes"][-1]["kind"] == "close_dropped"
@@ -332,6 +334,8 @@ def missing_evidence(results):
             if name.startswith(f"work-{protocol}")
         )
     ]
+    if not any(result["outcome"] for name, result in results.items() if name.startswith("done-")):
+        missing.append("no close was forced in a finished task")
     if not any(result.get("next_cached") for result in results.values()):
         missing.append("no next turn checked the prefix cache")
     return missing

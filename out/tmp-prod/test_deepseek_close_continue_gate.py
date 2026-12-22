@@ -216,6 +216,16 @@ class CloseContinueGateTest(unittest.TestCase):
         self.assertTrue(task["went_on_to_call"])
         self.assertEqual(task["calls"], [{"tool": CALL[0], "arguments": CALL[1]}])
 
+    def test_a_reply_without_a_forced_close_is_not_exercised(self):
+        unforced = {"outcome": None, "stop": "tool_calls"}
+        result, failed = FakeServer(work=unforced, done=unforced | {"stop": "eos"}).run(
+            "close", close.close_part
+        )
+        self.assertEqual(failed, [])
+        self.assertEqual(len([m for m in result["not_exercised"] if "no call followed" in m]), 3)
+        self.assertIn("no close was forced in a finished task", result["not_exercised"])
+        self.assertEqual(result["finished_tasks"]["done-chat-port"]["outcome"], "no close")
+
     def test_a_repeated_run_draws_with_another_seed(self):
         case = next(case for case in close.CASES if case.protocol == "chat")
         first, second = (case.request(attempt=attempt)[1] for attempt in (0, 1))
