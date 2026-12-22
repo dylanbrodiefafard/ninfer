@@ -56,7 +56,7 @@ def _library() -> SimpleNamespace:
     )
     library.encode.argtypes = [ctypes.c_int, *[pointer] * 4, *[int64] * 2, ctypes.c_int, pointer]
     library.input_moment.argtypes = [*[pointer] * 2, *[int64] * 2, pointer]
-    library.down_moment.argtypes = [pointer, int64, *[pointer] * 2, *[int64] * 2, pointer]
+    library.down_moment.argtypes = [*[pointer] * 2, int64, *[pointer] * 2, *[int64] * 2, pointer]
     library.factor.argtypes = [pointer, int64, ctypes.c_double, pointer]
     for function in vars(library).values():
         function.restype = ctypes.c_int
@@ -81,13 +81,16 @@ def _bf16_rows(rows: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(rows)
 
 
+def _row_weights(row_weight: np.ndarray, count: int) -> np.ndarray:
+    if row_weight.dtype != np.float32 or row_weight.shape != (count,) or (row_weight < 0).any():
+        raise ValueError("one nonnegative FP32 weight per row is required")
+    return np.ascontiguousarray(row_weight)
+
+
 def input_moment(rows: np.ndarray, row_weight: np.ndarray) -> np.ndarray:
     """Lower triangle `[K, K]` of the weighted sum of x^T x over BF16 rows x."""
-    rows = _bf16_rows(rows)
-    if row_weight.dtype != np.float32 or row_weight.shape != (len(rows),) or (row_weight < 0).any():
-        raise ValueError("one nonnegative FP32 weight per row is required")
+    rows, row_weight = _bf16_rows(rows), _row_weights(row_weight, len(rows))
     moment = np.zeros((rows.shape[1], rows.shape[1]))
-    row_weight = np.ascontiguousarray(row_weight)
     if _library().input_moment(
         rows.ctypes.data, row_weight.ctypes.data, *rows.shape, moment.ctypes.data
     ):
@@ -95,16 +98,19 @@ def input_moment(rows: np.ndarray, row_weight: np.ndarray) -> np.ndarray:
     return moment
 
 
-def down_moment(rows: np.ndarray, gate: np.ndarray, up: np.ndarray) -> np.ndarray:
-    """Lower triangle `[M, M]` of the sum of h^T h over the expert's down inputs h = swiglu(gate x,
-    up x), for BF16 rows x and FP32 `gate` and `up` `[M, K]`."""
-    rows = _bf16_rows(rows)
+def down_moment(
+    rows: np.ndarray, row_weight: np.ndarray, gate: np.ndarray, up: np.ndarray
+) -> np.ndarray:
+    """Lower triangle `[M, M]` of the weighted sum of h^T h over the expert's down inputs
+    h = swiglu(gate x, up x), for BF16 rows x and FP32 `gate` and `up` `[M, K]`."""
+    rows, row_weight = _bf16_rows(rows), _row_weights(row_weight, len(rows))
     if gate.shape != up.shape or gate.shape[1] != rows.shape[1] or gate.shape[0] % 64:
         raise ValueError("gate and up must be [M, K] with M divisible by 64")
     gate, up = (np.ascontiguousarray(m, dtype=np.float32) for m in (gate, up))
     moment = np.zeros((len(gate), len(gate)))
     if _library().down_moment(
         rows.ctypes.data,
+        row_weight.ctypes.data,
         len(rows),
         gate.ctypes.data,
         up.ctypes.data,

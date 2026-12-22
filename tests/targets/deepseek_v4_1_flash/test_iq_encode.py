@@ -1,7 +1,6 @@
 """The error-feedback encoder's blocks, read back by the independent decoders of the formats."""
 
 import itertools
-import json
 
 import numpy as np
 import pytest
@@ -147,10 +146,23 @@ def test_down_moment_uses_the_expert_activation():
     x = from_bf16(rows).astype(np.float64)
     g = np.minimum(x @ gate.T, 10)
     hidden = g / (1 + np.exp(-g)) * np.clip(x @ up.T, -10, 10)
-    want = np.tril(hidden.T @ hidden)
-    np.testing.assert_allclose(
-        iq_encode.down_moment(rows, gate, up), want, atol=1e-5 * np.abs(want).max()
-    )
+    weight = rng.uniform(size=100).astype(np.float32)
+    want = np.tril((hidden * weight[:, None]).T @ hidden)
+    got = iq_encode.down_moment(rows, weight, gate, up)
+    np.testing.assert_allclose(got, want, atol=1e-5 * np.abs(want).max())
+
+
+def test_row_weights_follow_shares_and_kinds():
+    workloads = np.array(["a"] * 10 + ["b"] * 5 + [""] * 3)
+    kinds = np.array(["context"] * 4 + ["text"] * 14)
+    early = expert_inputs.row_weights(workloads, kinds, {"a": 3.0, "b": 1.0}, 0)
+    late = expert_inputs.row_weights(workloads, kinds, {"a": 3.0, "b": 1.0}, 39)
+    for weight in (early, late):
+        assert not weight[15:].any()
+        assert weight[weight > 0].mean() == pytest.approx(1)
+    assert early[4:10].sum() / early[:4].sum() == pytest.approx(4)
+    assert not late[:4].any()
+    assert late[4:10].sum() / late[10:15].sum() == pytest.approx(3)
 
 
 def test_statistics_exclude_sessions_and_group_rows_by_expert(tmp_path, monkeypatch):
@@ -162,7 +174,6 @@ def test_statistics_exclude_sessions_and_group_rows_by_expert(tmp_path, monkeypa
     pairs = sorted((int(e), t) for t in range(60) for e in rng.choice(384, 6, replace=False))
     capture = tmp_path / "capture"
     capture.mkdir()
-    (capture / "sessions.json").write_text(json.dumps([["a", 20], ["b", 25], ["a", 15]]))
     np.savez(
         capture / "L00.npz",
         x=rows,
@@ -174,7 +185,7 @@ def test_statistics_exclude_sessions_and_group_rows_by_expert(tmp_path, monkeypa
     output.mkdir()
     digests = expert_inputs.build_layer(capture, output, 0, weight)
     assert set(digests) == {
-        f"layer-00/{name}.npy" for name in ("gate_up", "inputs", "offsets", "order")
+        f"layer-00/{name}.npy" for name in ("gate_up", "inputs", "offsets", "order", "weight")
     }
     layer = expert_inputs.LayerInputs(output, 0)
     kept = np.r_[0:20, 45:60]

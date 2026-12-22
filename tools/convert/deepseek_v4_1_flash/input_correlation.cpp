@@ -48,6 +48,14 @@ void widen(const std::uint16_t* words, std::int64_t count, float* values) {
     }
 }
 
+// Scale each row by the square root of its weight, so that its square enters with the weight.
+void weigh(float* rows, const float* weight, std::int64_t count, std::int64_t columns) {
+    for (std::int64_t r = 0; r < count; ++r) {
+        const float scale = std::sqrt(weight[r]);
+        for (std::int64_t k = 0; k < columns; ++k) rows[r * columns + k] *= scale;
+    }
+}
+
 // moment += rows^T rows on and below the diagonal, for `count` <= kRowBlock rows of `columns`.
 void accumulate(const float* rows, std::int64_t count, std::int64_t columns, double* moment) {
     constexpr std::int64_t kTile = 4; // Output rows computed together.
@@ -141,22 +149,20 @@ extern "C" int ninfer_input_moment(const std::uint16_t* x, const float* row_weig
         for (std::int64_t begin = 0; begin < count; begin += kRowBlock) {
             const std::int64_t size = std::min(kRowBlock, count - begin);
             widen(x + begin * columns, size * columns, rows.data());
-            for (std::int64_t r = 0; r < size; ++r) {
-                const float scale = std::sqrt(row_weight[begin + r]);
-                for (std::int64_t k = 0; k < columns; ++k) rows[r * columns + k] *= scale;
-            }
+            weigh(rows.data(), row_weight + begin, size, columns);
             accumulate(rows.data(), size, columns, moment);
         }
     } catch (const std::bad_alloc&) { return 1; }
     return 0;
 }
 
-// Add h^T h to the lower triangle of `moment` [outputs][outputs] for the down-projection inputs
-// h = swiglu(gate x, up x) of `count` BF16 rows x. `outputs` is a multiple of 16 and `columns` of
+// Add weight * h^T h to the lower triangle of `moment` [outputs][outputs] for the down-projection
+// inputs h = swiglu(gate x, up x) of `count` BF16 rows x. `outputs` is a multiple of 16 and
+// `columns` of
 // 64. Returns 0, or 1 without memory.
-extern "C" int ninfer_down_moment(const std::uint16_t* x, std::int64_t count, const float* gate,
-                                  const float* up, std::int64_t outputs, std::int64_t columns,
-                                  double* moment) {
+extern "C" int ninfer_down_moment(const std::uint16_t* x, const float* row_weight,
+                                  std::int64_t count, const float* gate, const float* up,
+                                  std::int64_t outputs, std::int64_t columns, double* moment) {
     try {
         const auto size = static_cast<std::size_t>(kRowBlock * outputs);
         std::vector<float> wide(static_cast<std::size_t>(kRowBlock * columns));
@@ -172,6 +178,7 @@ extern "C" int ninfer_down_moment(const std::uint16_t* x, std::int64_t count, co
                 g[i]              = value / (1 + std::exp(-value)) *
                                     std::clamp(u[i], -kActivationLimit, kActivationLimit);
             }
+            weigh(g.data(), row_weight + begin, rows, outputs);
             accumulate(g.data(), rows, outputs, moment);
         }
     } catch (const std::bad_alloc&) { return 1; }
