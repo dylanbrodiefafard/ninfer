@@ -77,11 +77,18 @@ void check(bool condition, const std::string& message) {
     }
 }
 
+Tokens concat(std::initializer_list<Tokens> parts) {
+    Tokens out;
+    for (const Tokens& part : parts) { out.insert(out.end(), part.begin(), part.end()); }
+    return out;
+}
+
 struct ScriptPlan {
     rt::RequestPlanSummary fields;
     bool reuse       = false;
     bool cache_write = true;
     Tokens suppressed;
+    std::uint64_t seed = 0;
 
     [[nodiscard]] const rt::RequestPlanSummary& summary() const noexcept { return fields; }
 };
@@ -94,7 +101,9 @@ struct ScriptPlan {
  * Lanes that publish attempt k's scripted tokens (the k-th prefill's first sampled token, then
  * one per decode round except at a scheduled verification). It retains the prompt and every
  * published token but the last, with a turn checkpoint at the last prompt's final position minus
- * one; a prompt extending the frontier or the checkpoint continues the lane there.
+ * one; a prompt extending the frontier or the checkpoint continues the lane there. Sampling is
+ * keyed by seed and position: a prompt that ends inside an earlier attempt of the same seed draws
+ * the rest of that attempt again instead of its own script.
  */
 class ScriptProgram {
 public:
@@ -120,6 +129,8 @@ public:
     std::uint32_t resolved_prefill_samples   = 0;
     std::latch* rejected_retry_gate          = nullptr;
     std::atomic<bool> settling_rejected_retry{false};
+    // Holds `rejected_retry_gate` at this settled script/cursor instead of at a rejected retry.
+    std::optional<std::pair<std::size_t, std::size_t>> settlement_gate_at;
     // At this script/cursor, sample up to four tokens per row.
     std::optional<std::pair<std::size_t, std::size_t>> verification;
     bool peer_settled_with_aborted_row = false;
@@ -127,6 +138,7 @@ public:
     // Every prefilled prompt, its reused prefix length and its output allowance.
     std::vector<Tokens> prefilled;
     std::vector<Tokens> prefill_suppressed;
+    std::vector<std::uint64_t> prefill_seeds;
     bool scored           = false;
     bool scored_reasoning = false;
     bool allow_reuse      = true;
@@ -198,6 +210,7 @@ public:
         const auto suppressed =
             std::span(options.suppressed_token_ids).first(options.suppressed_token_count);
         plan.suppressed.assign(suppressed.begin(), suppressed.end());
+        plan.seed = options.sampling.seed;
         return plan;
     }
 
@@ -355,6 +368,19 @@ public:
         state.prompt.assign(prompt.token_ids().begin(), prompt.token_ids().end());
         state.script = prefilled.size();
         if (state.script == 1 && retry_prefill_gate) { retry_prefill_gate->wait(); }
+        for (std::size_t earlier = 0; earlier < prefilled.size(); ++earlier) {
+            if (prefill_seeds[earlier] != plan.seed ||
+                state.prompt.size() <= prefilled[earlier].size()) {
+                continue;
+            }
+            const auto drawn = concat({prefilled[earlier], attempts[earlier]});
+            if (drawn.size() > state.prompt.size() &&
+                std::equal(state.prompt.begin(), state.prompt.end(), drawn.begin())) {
+                attempts[state.script].assign(
+                    drawn.begin() + static_cast<std::ptrdiff_t>(state.prompt.size()), drawn.end());
+            }
+        }
+        prefill_seeds.push_back(plan.seed);
         prefilled.push_back(state.prompt);
         reused.push_back(reuse);
         prefill_output_tokens.push_back(plan.fields.effective_output_tokens);
@@ -497,8 +523,11 @@ public:
             }
         }
         for (std::size_t row = 0; row < lanes.size(); ++row) {
-            if (rejected_retry_gate && states_[lanes[row]].script == 1 && accepted[row] == 0 &&
-                !terminal[row]) {
+            const auto& state = states_[lanes[row]];
+            const bool gated  = settlement_gate_at
+                                    ? settlement_gate_at == std::pair{state.script, state.cursor}
+                                    : state.script == 1 && accepted[row] == 0;
+            if (rejected_retry_gate && gated && !terminal[row]) {
                 settling_rejected_retry.store(true, std::memory_order_release);
                 rejected_retry_gate->wait();
             }
@@ -862,12 +891,6 @@ ninfer::ChatMessage text_message(ninfer::ChatRole role, std::string text) {
     return message;
 }
 
-Tokens concat(std::initializer_list<Tokens> parts) {
-    Tokens out;
-    for (const Tokens& part : parts) { out.insert(out.end(), part.begin(), part.end()); }
-    return out;
-}
-
 struct Outcome {
     ninfer::GenerationResult result;
     std::string error;
@@ -960,6 +983,10 @@ Outcome run(const ds::Frontend& frontend, ScriptProgram& program, const ninfer::
         return requested;
     });
 
+    // A cancelled first turn must not cancel its follow-up.
+    const ninfer::CancellationView timed_out(
+        [&] { return std::chrono::steady_clock::now() >= deadline; });
+
     RecoverySink sink(outcome, program.first_reasoning_gate);
 
     const auto submit = [&](const ninfer::PromptInput& chat, ninfer::OutputSink* output) {
@@ -968,7 +995,7 @@ Outcome run(const ds::Frontend& frontend, ScriptProgram& program, const ninfer::
         return executor
             .submit(std::move(prompt), summary, 0.0, request,
                     output ? delivery : ninfer::OutputDelivery::TerminalOnly)
-            .wait(output, cancel);
+            .wait(output, output ? cancel : timed_out);
     };
     try {
         outcome.result                     = submit(input, &sink);
@@ -3195,6 +3222,22 @@ void reasoning_loop_cuts(const ds::Frontend& frontend, const fi::Tokenizer& toke
                   outcome.result.finish_reason == ninfer::FinishReason::Cancelled &&
                   outcome.result.content.empty() && outcome.events.back().cause == "cancelled",
               "cancellation wins over a continuation's prefill: " + outcome.error);
+    }
+    {
+        // The cancellation arrives while the round that proves the loop settles, so the next
+        // boundary finds the cut still queued.
+        ScriptProgram program;
+        program.attempts           = {concat({thought, repeat(word, 400)}), answer};
+        program.settlement_gate_at = {0, thought.size() + 129};
+        const auto outcome = run(frontend, program, input, rt::ReasoningLimitAction::Close, {},
+                                 &input, {}, 20000, CancelRetry::Settlement);
+        check(outcome.error.empty() &&
+                  outcome.result.finish_reason == ninfer::FinishReason::Cancelled &&
+                  outcome.result.generated_token_ids.size() == thought.size() + 129 &&
+                  loop_events(outcome).empty() && program.prefilled.size() == 2 &&
+                  program.reused[1] == program.prefilled[0].size() - 1,
+              "cancelling a queued cut keeps the conversation's checkpoint for the next turn: " +
+                  outcome.error);
     }
 }
 

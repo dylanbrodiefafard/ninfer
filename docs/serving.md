@@ -861,6 +861,9 @@ counting is not a loop, and a cut neither uses one of the replacements above nor
   then runs untouched. A second loop therefore also runs until the model or the output limit ends
   it.
 
+Each cut advances the request's sampling seed by one, so the continuation does not repeat the random
+draws of the loop; a request with a fixed seed stays reproducible. At temperature 0 a redrawn tool
+block repeats itself.
 The cut prompt resumes at the turn checkpoint and prefills only the kept tokens. Dropped tokens are
 refunded to the output and thinking allowances; kept tokens stay charged. The
 loop runs on, and the earlier rules still apply, if the continuation cannot be funded, if prefix
