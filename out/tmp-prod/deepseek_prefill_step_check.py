@@ -49,7 +49,8 @@ PAUSE_SECONDS = 0.25
 RESAMPLES = 2000
 # Fewer whole cycles in a visit give no usable rate.
 MINIMUM_CYCLES = 3
-# A total this close to production's, or with an overlapping interval, is undecided.
+# A total this close to production's, with an overlapping interval, or with visits that do not both
+# lie on the same side of both production visits, is undecided.
 UNDECIDED_POINTS = 3
 DECODED = "ninfer_engine_committed_decode_tokens_total"
 
@@ -243,12 +244,17 @@ def summarize(cells):
                 "reply_restarts": sum(c["restarts"] for c in visits),
             }
             today = next(other for other in rows if other["replies"] == replies)
-            if row is not today and "problem" not in today:
-                low, high = row["total_pct_interval"]
-                today_low, today_high = today["total_pct_interval"]
-                row["undecided"] = abs(
-                    row["total_pct"] - today["total_pct"]
-                ) < UNDECIDED_POINTS or (low <= today_high and today_low <= high)
+            if row is today:
+                continue
+            if "problem" in today:
+                row["mark"] = "no comparison"
+                continue
+            apart = all(
+                min(row[key]) > max(today[key]) or max(row[key]) < min(today[key])
+                for key in ("total_pct_interval", "total_pct_visits")
+            )
+            if not apart or abs(row["total_pct"] - today["total_pct"]) < UNDECIDED_POINTS:
+                row["mark"] = "undecided"
     return rows
 
 
@@ -257,12 +263,16 @@ def span(values, unit):
     return f"{low} {unit}" if low == high else f"{low} to {high} {unit}"
 
 
+def pause(seconds):
+    return f"{seconds} s" if seconds else f"under {PAUSE_SECONDS} s"
+
+
 def table(rows):
     """The rows side by side for each number of replies, then one sentence per setting."""
     lines = [
         (
             "| Replies | Step, rounds | Total (95%) | Each reply, tokens/s (alone) | "
-            "Longest / average pause | First token, median |"
+            "Longest pause seen, average | First token, median |"
         ),
         "|---:|---|---|---:|---:|---:|",
     ]
@@ -272,13 +282,27 @@ def table(rows):
             lines.append(f"{start}{row['problem']} | | | |")
             continue
         low, high = row["total_pct_interval"]
-        mark = ", undecided" if row.get("undecided") else ""
+        mark = f", {row['mark']}" if "mark" in row else ""
         lines.append(
             f"{start}{row['total_pct']}% ({low} to {high}){mark} | "
             f"{row['each_reply']} ({row['each_reply_alone']}) | "
-            f"{row['pause_longest']} / {row['pause_average']} s | {row['first_token_median']} s |"
+            f"{pause(row['pause_longest'])}, {pause(row['pause_average'])} | "
+            f"{row['first_token_median']} s |"
         )
-    lines += ["", '"Undecided": no clear difference from the production setting, listed first.', ""]
+    lines += [
+        "",
+        (
+            '"Undecided": the total is not clearly different from the production setting, listed '
+            'first. Pauses and speeds can still differ. "No comparison": production had too few '
+            "prompts."
+        ),
+        "",
+        (
+            f"Measured with prompts of about {PROMPT_TOKENS:,} tokens, one after another; several "
+            "at once wait longer. The ranges run over the numbers of running answers."
+        ),
+        "",
+    ]
     for step, rounds in SETTINGS:
         good = [
             row
@@ -287,11 +311,16 @@ def table(rows):
         ]
         if not good:
             continue
+        answers = ", ".join(str(row["replies"]) for row in good)
+        longest = [row["pause_longest"] for row in good]
+        seen = span(longest, "s") if min(longest) else f"{pause(0)} to {pause(max(longest))}"
+        if not max(longest):
+            seen = pause(0)
         lines.append(
-            f"- {step}, {rounds}: while others' long prompts are read, a running answer stops for "
-            f"at most {span([row['pause_longest'] for row in good], 's')} at a time and writes "
-            f"{span([row['each_reply'] for row in good], 'tokens/s')}; a new long prompt gets its "
-            f"first word after {span([row['first_token_median'] for row in good], 's')}."
+            f"- {step}, {rounds}: with {answers} running answers, the longest pause seen in an "
+            f"answer was {seen}, and each answer wrote "
+            f"{span([row['each_reply'] for row in good], 'tokens/s')}. A new prompt typically "
+            f"started its reply after {span([row['first_token_median'] for row in good], 's')}."
         )
     return "\n".join(lines)
 
