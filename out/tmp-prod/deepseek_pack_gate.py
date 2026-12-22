@@ -315,7 +315,9 @@ def seal(pack, split, pins, baseline_split):
     if hashes[0] != server:
         raise RuntimeError("the build's server is not the one it published")
     pinned = pinned_codecs(pins)
-    layers = json.loads(path.with_name("receipt.json").read_text())["layers"]
+    receipt = json.loads(path.with_name("receipt.json").read_text())
+    layers = receipt["layers"]
+    print(f"{pack}: VQ4B6 planes {receipt['vq4b6_planes']}")
     if "vq4b6" in pinned and any(
         "vq4b6" in record["new"] for layer in layers for record in layer["records"].values()
     ):

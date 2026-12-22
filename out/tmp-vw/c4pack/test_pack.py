@@ -244,3 +244,21 @@ def test_feedback_reaches_gate_and_up_of_the_records_that_are_not_plain(tmp_path
     finally:
         vq4_plane.FACTORS.clear()
         vq4_plane.PLAIN.clear()
+
+
+def test_vq4b6_planes_are_counted_by_their_encoding():
+    selection = [{3: ("vq4b6", "vq4b6"), 7: ("vq4b6", "mxb3")}, {3: ("mxb3", "vq4b6")}]
+    fed = {"vq4b6": {"factors": {}, "plain": ["0:7"]}}
+    assert pack.vq4b6_counts(selection, fed) == {
+        "gate_up_feedback": 1, "gate_up_plain": 1, "down": 2,
+    }  # fmt: skip
+    assert pack.vq4b6_counts(selection, {"vq4b6": {}})["gate_up_plain"] == 2
+    assert not any(pack.vq4b6_counts([{3: ("mxb3", "iq1_m")}], {}).values())
+
+
+def test_records_with_a_block_without_importance_are_named():
+    columns = pack.np.ones((2, 1024), pack.np.float32)
+    columns[1, 256:512] = 0
+    importance = SimpleNamespace(columns=lambda *record: columns[record[-1] % 2])
+    stored = [{2: ("vq4b6", "mxb3"), 3: ("vq4b6", "mxb3"), 5: ("mxb3", "vq4b6")}]
+    assert pack.blank_records(importance, stored) == ["0:3"]

@@ -354,6 +354,35 @@ def vq4_identity():
     return {path.name: sha256(path) for path in files}
 
 
+def vq4b6_counts(selection, inputs):
+    """How a pack's VQ4B6 planes were encoded. Error feedback is for gate and up only, and `inputs` names
+    its factors and the records that stay plain."""
+    made = inputs.get("vq4b6", {})
+    plain = set(made.get("plain", ())) if "factors" in made else None
+    counts = {"gate_up_feedback": 0, "gate_up_plain": 0, "down": 0}
+    for layer, chosen in enumerate(selection):
+        for expert, (gate_up, down) in chosen.items():
+            if gate_up == "vq4b6":
+                fed = plain is not None and f"{layer}:{expert}" not in plain
+                counts["gate_up_feedback" if fed else "gate_up_plain"] += 1
+            counts["down"] += down == "vq4b6"
+    return counts
+
+
+def blank_records(importance, stored):
+    """The VQ4B6 gate|up records with a segment of 256 columns that have no importance at all."""
+    return [
+        f"{layer}:{expert}"
+        for layer, chosen in enumerate(stored)
+        for expert, pair in chosen.items()
+        if pair[0] == "vq4b6"
+        and not all(
+            importance.columns(layer, matrix, expert).reshape(-1, 256).any(1).all()
+            for matrix in PROJECTIONS["gate_up"]
+        )
+    ]
+
+
 INVENTORIES = {"separate": p.SEPARATE, "shared": p.SHARED_CORE}
 
 
@@ -505,6 +534,8 @@ def encode_layers(campaign):
         "checkpoint": sha256(AUDIT),
     }
     if "vq4b6" in campaign.codecs:
+        if (args.vq4b6_factors is None) != args.vq4b6_no_feedback:
+            raise ValueError("VQ4B6 needs either --vq4b6-factors or --vq4b6-no-feedback")
         inputs["vq4b6"] = vq4_identity()
         if args.vq4b6_factors is not None:
             chosen = range(td.LAYERS) if args.layers is None else args.layers
@@ -518,6 +549,13 @@ def encode_layers(campaign):
         raise OSError(f"{campaign.stage}: {need:,} free bytes are needed")
     print(f"{len(layers) - len(todo)} layers are finished, {len(todo)} to encode", flush=True)
     importance = Importance(args.importance)
+    if "vq4b6" in campaign.codecs and args.vq4b6_factors is not None:
+        blank = set(blank_records(importance, campaign.stored)) - set(inputs["vq4b6"]["plain"])
+        if blank:
+            raise ValueError(
+                "feedback cannot encode records with 256 columns without importance; add them to"
+                f" --vq4b6-plain: {json.dumps(sorted(blank))}"
+            )
     start = time.monotonic()
     with ExitStack() as stack:
         snapshot, shards, metadata = open_source(stack, args)
@@ -640,6 +678,13 @@ def assemble(campaign):
     args = campaign.args
     campaign.summary()
     receipts = stage_receipts(campaign)
+    counts = vq4b6_counts(campaign.selection, receipts[0]["inputs"])
+    if any(counts.values()):
+        print(f"VQ4B6 planes: {counts}", flush=True)
+        if not counts["gate_up_feedback"] and not args.vq4b6_no_feedback:
+            raise ValueError(
+                "no VQ4B6 plane has error feedback; pass --vq4b6-no-feedback if intended"
+            )
     if campaign.artifact.exists():
         raise FileExistsError(f"{campaign.artifact}: move it away to assemble again")
     need = args.base.stat().st_size + campaign.bytes + DISK_SPARE_BYTES
@@ -691,6 +736,7 @@ def assemble(campaign):
             "base": {"path": str(args.base), "stat": file_identity(args.base.stat())},
             "durable_bytes": campaign.bytes,
             "primary_pins": args.pins,
+            "vq4b6_planes": counts,
             "layers": [{"layer": i, "records": r} for i, r in enumerate(records)],
         },
     )
@@ -944,6 +990,11 @@ def main():
         type=Path,
         metavar="JSON",
         help='with --vq4b6-factors: a list of "layer:expert" records that get no feedback',
+    )
+    parser.add_argument(
+        "--vq4b6-no-feedback",
+        action="store_true",
+        help="allow a pack whose VQ4B6 planes have no error feedback",
     )
     parser.add_argument("--iq-encoder", type=Path, help="replacement 1-2-bit encoder")
     args = parser.parse_args()
