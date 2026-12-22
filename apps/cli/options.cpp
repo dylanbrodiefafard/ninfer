@@ -211,7 +211,7 @@ std::string usage_text(const char* argv0) {
            "contiguous hit-ranked bands.\n"
            "--expert-primary-pins auto|none|FILE keeps DeepSeek decomp records on the\n"
            "5090; FILE lists layer:source lines, and auto (default) pins every record with an\n"
-           "MXFP4 or MXB3 plane.\n"
+           "MXFP4 plane.\n"
            "--expert-residency adaptive moves expert records while serving; static (default)\n"
            "keeps the startup placement. Adaptive requires the HIP-enabled build. Flash-Next\n"
            "requires --expert-helper-pci; DeepSeek exchanges host records with either card and\n"

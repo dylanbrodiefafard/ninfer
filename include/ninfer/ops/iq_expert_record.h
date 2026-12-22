@@ -106,12 +106,18 @@ struct IqExpertCodecTraits {
 /**
  * In IqExpertCodec order. The MXFP4 and MXB3 primary factors are their measured 5090 time per
  * expert at one token (IQ2_XS 9.5 us, MXFP4 14.2, MXB3 11.6) over their bytes, relative to IQ2_XS;
- * at eight tokens they are about a tenth lower. The helper factors are unmeasured.
+ * at eight tokens they are about a tenth lower.
+ *
+ * Their helper factors are the R9700 Op's time per record byte over IQ2_XS's in routed calls with
+ * 40 owned experts per layer (2026-12-21, two legs within 3.1%): MXB3   0.830 at 4 tokens, 0.828 at
+ * 12 MXFP4  0.796 at 4 tokens, 0.809 at 12; alone in gate|up 0.801 and 0.817, in down 0.738 and
+ * 0.746 One factor serves both planes, so a lone MXFP4 down plane is charged about 8% too much.
+ * IQ1_M and IQ2_XXS were not timed against IQ2_XS.
  */
 inline constexpr IqExpertCodecTraits kIqExpertCodecs[]{
     {"iq1_m", 56, true, true, 1.0, 1.0},   {"iq2_xxs", 66, true, true, 1.0, 1.0},
-    {"iq2_xs", 74, true, true, 1.0, 1.0},  {"mxfp4", 136, true, false, 0.81, 1.0},
-    {"mxb3", 105, true, false, 0.86, 1.0},
+    {"iq2_xs", 74, true, true, 1.0, 1.0},  {"mxfp4", 136, true, false, 0.81, 0.80},
+    {"mxb3", 105, true, true, 0.86, 0.83},
 };
 inline constexpr std::size_t kIqExpertCodecCount = std::size(kIqExpertCodecs);
 static_assert(kIqExpertCodecs[static_cast<std::size_t>(IqExpertCodec::Mxfp4)].slug == "mxfp4");

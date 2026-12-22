@@ -19,11 +19,11 @@ encode(layer, source, projection, codec, weight, importance) -> uint8 [rows, K /
 """
 
 import argparse
-import ctypes
 import hashlib
 import json
 import multiprocessing as mp
 import os
+import re
 import shutil
 import signal
 import sys
@@ -31,27 +31,25 @@ import time
 from collections import Counter, defaultdict
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from contextlib import ExitStack
-from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 
-import gguf
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import plane_encoder
 from mixcodec_qual import file_identity
 from mixcodec_qual import write as publish_json
 from mixcodec_source import AuditedSource, check_source, snapshot_source
+from plane_encoder import GGML, PROJECTIONS, Ggml, Importance, encode, load_plugin, source_values
 
 from tools.artifact.container import Artifact
-from tools.artifact.ggml_layouts import encode_iq_lane_tiles_plane, mxfp4_e2m1_segments
 from tools.artifact.mxb3 import BOOKS
 from tools.convert.deepseek_v4_1_flash import mxb3_encode
 from tools.convert.deepseek_v4_1_flash import profiles as p
 from tools.convert.deepseek_v4_1_flash import typed_decomp as td
-from tools.convert.deepseek_v4_1_flash.convert import check_block_scales, gate_up_lane_plane
-from tools.convert.deepseek_v4_1_flash.pack_1214 import LLAMA, PIN
+from tools.convert.deepseek_v4_1_flash.pack_1214 import PIN
 from tools.convert.deepseek_v4_1_flash.pack_1214_delta import (
     MAX_PRIOR_ROWS,
     router_payload,
@@ -65,21 +63,15 @@ AUDIT = Path(
     "/home/battlefront/ai/deepseek-1214-calib/private/corrected-calib-1214-v4/audit"
     "/calibration.receipt.json"
 )
-GGML = LLAMA / "build-cpu/bin/libggml-base.so.1"
-PROJECTIONS = {"gate_up": ("w1", "w3"), "down": ("w2",)}
-IMPORTANCE = {"w1": "ffn_gate_exps", "w3": "ffn_up_exps", "w2": "ffn_down_exps"}
 # Layers 20-39 first: the older importance fits what serving runs there least.
 LAYER_ORDER = (*range(20, 40), *range(20))
 MIN_ROWS = 32  # Observed rows below which a record's importance is mostly the layer mean.
 RAM_FLOOR_GIB = 30
-# The RTX 5090's expert bytes at the 1214 pack's production settings, and the codecs that each
-# --expert-primary-pins value of the server keeps there.
-PRIMARY_BYTES = 17_592_673_884
-PINS = {"auto": ("mxb3", "mxfp4"), "none": ()}
+PRIMARY_BYTES = 17_592_673_884  # The 5090's expert bytes at the 1214 pack's production settings.
+CODEC_TABLE = ROOT / "include/ninfer/ops/iq_expert_record.h"
 DISK_SPARE_BYTES = 50 * 10**9
 MAX_PLANE_ERROR = 0.6  # Relative squared error; another expert's plane gives about 2.
 TIMED_RUN = Path("/ssdpool2nvme/local_llm/ninfer-dylan/out/tmp-prod/TIMED-RUN")
-E2M1 = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6], np.float32)
 
 
 def sha256(path):
@@ -103,84 +95,6 @@ def available_gib():
     raise RuntimeError("/proc/meminfo has no MemAvailable")
 
 
-def source_values(codes, scales):
-    """The checkpoint's weights, exact in FP32."""
-    words = np.empty((len(codes), 2 * codes.shape[1]), np.uint8)
-    words[:, ::2], words[:, 1::2] = codes & 15, codes >> 4
-    return np.ldexp(E2M1[words], np.repeat(scales.astype(np.int32) - 127, 32, axis=1))
-
-
-class Ggml:
-    """The pinned llama.cpp row quantizer, called for one matrix at a time."""
-
-    def __init__(self):
-        self.library = ctypes.CDLL(str(GGML))
-        pointer, size = ctypes.c_void_p, ctypes.c_int64
-        self.library.ggml_quantize_chunk.restype = ctypes.c_size_t
-        self.library.ggml_quantize_chunk.argtypes = [
-            ctypes.c_int, pointer, pointer, size, size, size, pointer,
-        ]  # fmt: skip
-        self.ready = set()
-
-    def encode(self, codec, weight, importance):
-        kind = gguf.GGMLQuantizationType[p.CODECS[codec].llama_type]
-        if kind not in self.ready:
-            self.library.ggml_quantize_init(int(kind))
-            self.ready.add(kind)
-        rows, k = weight.shape
-        out = np.empty((rows, k // 256, gguf.GGML_QUANT_SIZES[kind][1]), np.uint8)
-        weight = np.ascontiguousarray(weight, np.float32)
-        importance = np.ascontiguousarray(importance, np.float32)
-        written = self.library.ggml_quantize_chunk(
-            int(kind), weight.ctypes.data, out.ctypes.data, 0, rows, k, importance.ctypes.data
-        )
-        if written != out.size:
-            raise ValueError(f"{codec}: ggml wrote {written} bytes, expected {out.size}")
-        return out
-
-
-class Importance:
-    """merge.py's file: weighted sums and counts for all 384 experts, plus plain row counts."""
-
-    def __init__(self, path):
-        self.tensors = {t.name: t.data for t in gguf.GGUFReader(path).tensors}
-
-    @cache  # noqa: B019 - The object lives as long as its worker.
-    def layer(self, layer, matrix):
-        name = f"blk.{layer}.{IMPORTANCE[matrix]}.weight"
-        sums, counts, rows = (
-            self.tensors[f"{name}.{part}"] for part in ("in_sum2", "counts", "rows")
-        )
-        k = p.INTERMEDIATE if matrix == "w2" else p.HIDDEN
-        if sums.shape != (384, k) or counts.shape != (384,) or rows.shape != (384,):
-            raise ValueError(f"{name}: importance must cover all 384 experts")
-        if (
-            not (np.isfinite(sums).all() and np.isfinite(counts).all())
-            or min(sums.min(), counts.min(), rows.min()) < 0
-        ):
-            raise ValueError(f"{name}: invalid importance")
-        mean = sums.sum(0, dtype=np.float64) / counts.sum(dtype=np.float64)
-        if not mean.any():
-            raise ValueError(f"{name}: the layer has no importance")
-        return sums, counts, rows, mean
-
-    def columns(self, layer, matrix, source):
-        """The record's mean squared inputs with the layer mean added as 128 rows."""
-        sums, counts, _, mean = self.layer(layer, matrix)
-        total = (sums[source] + MAX_PRIOR_ROWS * mean).astype(np.float32)
-        return total / np.float32(counts[source] + MAX_PRIOR_ROWS)
-
-    def rows(self, layer, source):
-        return int(self.layer(layer, "w1")[2][source])
-
-
-def load_plugin(path):
-    """The optional encoder: a trusted file of this project, named on the command line."""
-    space = {"__name__": "iq_encoder_plugin", "__file__": str(path)}
-    exec(compile(path.read_text(), str(path), "exec"), space)
-    return SimpleNamespace(identity=space["IDENTITY"], encode=space["encode"])
-
-
 def start_worker(audit, snapshot, shards, importance, plugin):
     global worker  # noqa: PLW0603 - The pool initializer owns this per-process state.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -195,34 +109,7 @@ def start_worker(audit, snapshot, shards, importance, plugin):
 def encode_plane(job):
     layer, source, part, codec, path, offset = job
     begin = time.monotonic()
-    segments = []
-    for matrix in PROJECTIONS[part]:
-        codes, scales = source_mxfp4_words(worker.source, layer, source, matrix)
-        if codec == "mxfp4":
-            segments.append(mxfp4_e2m1_segments(codes, scales))
-            continue
-        importance = worker.importance.columns(layer, matrix, source)
-        if codec == "mxb3":
-            segments.append(mxb3_encode.encode(codes, scales, importance))
-            continue
-        weight = source_values(codes, scales)
-        if worker.plugin:
-            blocks = worker.plugin.encode(layer, source, matrix, codec, weight, importance)
-        else:
-            blocks = worker.ggml.encode(codec, weight, importance)
-        check_block_scales(
-            blocks.reshape(-1, blocks.shape[-1]),
-            p.CODECS[codec].llama_type,
-            f"{layer}:{source}:{matrix}",
-        )
-        segments.append(blocks)
-    name = p.CODECS[codec].format
-    plane = (
-        gate_up_lane_plane(*segments, name)
-        if part == "gate_up"
-        else encode_iq_lane_tiles_plane(*segments, name)
-    )
-    data = plane.tobytes()
+    data = encode(worker, layer, source, part, codec)
     if len(data) != td.plane_bytes(codec, part):
         raise ValueError(f"{layer}:{source}:{part}:{codec}: wrong plane size")
     with open(path, "r+b", buffering=0) as stream:
@@ -242,8 +129,20 @@ def layer_planes(selection):
     return planes, offset
 
 
+def pinned_codecs(pins):
+    """The codecs that the server keeps on the 5090 with --expert-primary-pins ``pins``: for auto,
+    those whose helper_default is false in kIqExpertCodecs."""
+    if pins == "none":
+        return ()
+    table = CODEC_TABLE.read_text().split("kIqExpertCodecs[]{", 1)[1].split("};", 1)[0]
+    rows = re.findall(r'\{"(\w+)", \d+, (?:true|false), (true|false),', table)
+    if [slug for slug, _ in rows] != list(p.CODECS):
+        raise ValueError(f"{CODEC_TABLE}: the codec table does not list {list(p.CODECS)}")
+    return tuple(slug for slug, default in rows if default == "false")
+
+
 def encoder_identity(plugin):
-    files = [Path(__file__), Path(mxb3_encode.__file__)]
+    files = [Path(plane_encoder.__file__), Path(mxb3_encode.__file__)]
     files += [ROOT / "tools/artifact" / name for name in ("mxb3.py", "ggml_layouts.py")]
     return {
         "code": {path.name: sha256(path) for path in files},
@@ -269,7 +168,9 @@ class Campaign:
         self.bytes = sum(map(td.routed_bytes, self.selection))
         if self.bytes > args.budget:
             raise ValueError(f"the list needs {self.bytes:,} bytes, the budget is {args.budget:,}")
-        self.pinned = td.require_startable(self.selection, PINS[args.pins], args.primary_bytes)
+        self.pinned = td.require_startable(
+            self.selection, pinned_codecs(args.pins), args.primary_bytes
+        )
         self.inventory = INVENTORIES[args.inventory]
         with Artifact.open(args.base) as base:
             core = p.core_keep(base)
@@ -344,7 +245,7 @@ def worker_pool(stack, args, snapshot, shards):
     return pool
 
 
-def encode(campaign):
+def encode_layers(campaign):
     args = campaign.args
     campaign.summary()
     campaign.stage.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -685,9 +586,10 @@ def main():
     parser.add_argument("--budget", type=int, default=82_385_141_760, help="routed bytes")
     parser.add_argument(
         "--pins",
-        choices=tuple(PINS),
+        choices=("auto", "none"),
         default="auto",
-        help="the server's --expert-primary-pins: auto keeps MXB3 and MXFP4 records on the 5090",
+        help="the server's --expert-primary-pins; auto keeps the codecs on the 5090 whose R9700"
+        " kernels are not qualified",
     )
     parser.add_argument("--primary-bytes", type=int, default=PRIMARY_BYTES)
     parser.add_argument("--threads", type=int, choices=range(1, 17), default=16)
@@ -700,7 +602,7 @@ def main():
     args.work.mkdir(mode=0o700, parents=True, exist_ok=True)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     campaign = Campaign(args)
-    {"encode": encode, "assemble": assemble, "verify": verify}[args.command](campaign)
+    {"encode": encode_layers, "assemble": assemble, "verify": verify}[args.command](campaign)
 
 
 if __name__ == "__main__":
