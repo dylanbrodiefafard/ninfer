@@ -240,6 +240,18 @@ void launch_projections(Params params, const IqHelperExpertBank& bank, hipStream
     // hipLaunchKernel returns this launch's status, not an earlier error still latched in the
     // runtime's last-error state.
     void* kernel_args[] = {&params};
+    // Sums the contributions of a mixed call per token and signals its completion.
+    const auto join = [&] {
+        check(hipLaunchKernel(reinterpret_cast<const void*>(&mixed_merge_kernel),
+                              dim3(kHidden / kMixedMergeRows, params.max_tokens),
+                              dim3(kMixedMergeThreads), kernel_args, 0, stream),
+              "mixed merge launch");
+        if (params.signal_flag != nullptr) {
+            check(hipLaunchKernel(reinterpret_cast<const void*>(&mixed_publish_kernel), dim3(1),
+                                  dim3(1), kernel_args, 0, stream),
+                  "mixed completion launch");
+        }
+    };
     if (bank.row_codecs != nullptr && combined_call(bank, params.item_tokens)) {
         const auto slots = static_cast<unsigned>(combined_slots(params.max_tokens));
         check(hipLaunchKernel(iq_combined_kernel(false, params.item_tokens),
@@ -250,6 +262,7 @@ void launch_projections(Params params, const IqHelperExpertBank& bank, hipStream
                               dim3(kDownRowBlocks, slots), dim3(DownShape::kThreads), kernel_args,
                               0, stream),
               "combined down launch");
+        join();
         return;
     }
     if (bank.row_codecs != nullptr) {
@@ -270,15 +283,7 @@ void launch_projections(Params params, const IqHelperExpertBank& bank, hipStream
                 GateUpShape::kThreads);
         project(bank.down_eligible, 1, iq_mixed_down_kernel, kDownRowBlocks,
                 DownShape::kThreads);
-        check(hipLaunchKernel(reinterpret_cast<const void*>(&mixed_merge_kernel),
-                              dim3(kHidden / kMixedMergeRows, params.max_tokens),
-                              dim3(kMixedMergeThreads), kernel_args, 0, stream),
-              "mixed merge launch");
-        if (params.signal_flag != nullptr) {
-            check(hipLaunchKernel(reinterpret_cast<const void*>(&mixed_publish_kernel), dim3(1),
-                                  dim3(1), kernel_args, 0, stream),
-                  "mixed completion launch");
-        }
+        join();
         return;
     }
     const auto slots = static_cast<unsigned>(std::min(kItemSlots, max_items(params.max_tokens)));

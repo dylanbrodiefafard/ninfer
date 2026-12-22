@@ -9,8 +9,8 @@
 // live in another's. A codec's list is the one the separate mixed launches read.
 //
 // Local memory holds the layout of the workgroup's own codec, in an allocation of the largest one.
-// The down kernel joins contributions and publishes the completion signal as the homogeneous down
-// kernel does. Slots without an item skip the projection, but write zero rows and count themselves.
+// Slots without an item return at once. The merge and publish kernels of the mixed schedule follow in
+// stream order.
 
 #include "ninfer/ops/iq_expert_record.h"
 #include "ops/r9700/iq_clamped_experts_helper_kernels.cuh"
@@ -147,14 +147,6 @@ __device__ __forceinline__ void down_part(DownLds<Codec<CodecId>, Cap>& lds, con
         pending = kPlaneBooks<C>;
         lds_barrier(); // the item's LDS reads precede the next item's writes
     }
-    // The joins follow all of the part's projections, so that no item waits for one.
-    const int tid = static_cast<int>(threadIdx.x);
-    for (int i = part.first; i < part.items; i += part.step) {
-        const Item item = load_item(list + i);
-        if (tid < item.tokens) { lds.entry[tid] = p.order[item.first + tid]; }
-        down_merge(lds, p, item.tokens, row_block);
-        lds_barrier(); // the join's LDS reads precede the next one's writes
-    }
 }
 
 template <int Cap>
@@ -177,7 +169,6 @@ __global__ void __launch_bounds__(DownShape::kThreads) __attribute__((
     amdgpu_waves_per_eu(fewest_down_waves<Cap>(Buckets{}), fewest_down_waves<Cap>(Buckets{}))))
     combined_down_kernel(const Params p) {
     __shared__ alignas(16) std::byte storage[largest_lds<DownLds, Cap>(Buckets{})];
-    __shared__ int s_last;
     const int row_block = static_cast<int>(blockIdx.x);
     const Part part     = part_of(p, 1, static_cast<int>(blockIdx.y));
     with_codec(
@@ -187,11 +178,6 @@ __global__ void __launch_bounds__(DownShape::kThreads) __attribute__((
                                     row_block, part);
         },
         Buckets{});
-    const int tid = static_cast<int>(threadIdx.x);
-    write_zero_rows(p, tid, row_block);
-    // The counts of a mixed call start kMixedOffset words into the workspace's control block, whose
-    // word kFinishedCount counts finished down workgroups in either schedule.
-    finish_down(p, tid, p.control - kMixedOffset + kFinishedCount, s_last);
 }
 
 template <int Cap>
