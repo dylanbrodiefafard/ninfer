@@ -50,6 +50,23 @@ class CodecGateTest(unittest.TestCase):
             self.assertEqual([str(lock) in text for lock in gate.LOCKS], [nvidia, amd])
         self.assertEqual(len({value[value.index("--name") + 1] for value in argv.values()}), 5)
 
+    def test_racecheck_steps_check_every_kernel_once(self):
+        filters = codec.racecheck_filters()
+        self.assertEqual(filters.keys(), codec.STEPS["racecheck"].keys())
+        kernels = ("iq_gate_up_decode", "iq_gate_up_wide", "iq_down_decode", "iq_down_wide", "join")
+
+        def checked(options, kernel):
+            flags = options[::2]
+            hits = [option.removeprefix("kernel_substring=") in kernel for option in options[1::2]]
+            self.assertEqual(len(set(flags)), 1)
+            return any(hits) if flags[0] == "--kernel-name" else not any(hits)
+
+        for kernel in kernels:
+            steps = [
+                name for name in filters if checked(filters[name], f"_ZN3ops{kernel}_kernelIE")
+            ]
+            self.assertEqual(len(steps), 1, kernel)
+
     def test_uniform_pack_must_keep_its_placement_and_speed(self):
         order = codec.ARM_ORDER
         change = codec.compare([visit(arm, 10.1 if arm == "codec" else 10) for arm in order])
