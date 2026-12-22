@@ -356,6 +356,24 @@ about -2 if turn-control rows decide, about +1 to +2 if all rows do. **The `star
 (about 35 minutes on the R9700 pair). Its arms hold the 3-bit experts and removals of `speed-0`, `speed-5` and `draft-turn`.
 No speed list should replace `draft-turn` before that.
 
+**How `raises` is read, written on 2026-12-21 at 23:10, before any of its scores was read.** The measure is the mean prose log-odds of
+`raise-speed-5` over the four `start` rows, and the paired difference from `raise-draft-turn` on the same rows. `start2` is read the
+same way, and then all eight rows together; the eight decide.
+
+| | If turn-control rows decide | If all rows of a workload decide |
+|---|---:|---:|
+| Predicted `raise-speed-5` | -2.3 to -2.8 | +1.0 to +1.5 |
+| Predicted `raise-draft-turn` | -1.1 to -1.3 | +0.7 to +1.1 |
+| Predicted difference | about -1.3 | about +0.4 |
+
+- **Turn-control rows decide** if `raise-speed-5` is at or below -1.5 and below `raise-draft-turn`. Then the `speed-5` recipe goes forward.
+- **All rows decide** if `raise-speed-5` is at or above 0. Then a list with more experts at 3 bits goes forward: the `draft-turn` recipe,
+  rebuilt with every workload, at the speed loss that needs.
+- **Anything else is open:** a value between -1.5 and 0, or one at or below -1.5 that is not below `raise-draft-turn`. Then the middle goes
+  forward: the `speed-5` recipe with the speed limit raised to 8%, which is the best mix of both under either reading. It is not taken as
+  proof of either.
+- The result says nothing about the worse codecs, which these arms leave out, and `coding` stays the hard limit in every case.
+
 ## 5. Path to Wednesday
 
 | When | Where | Step | Time |
