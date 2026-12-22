@@ -737,6 +737,15 @@ test arms are `packed`, `packed-again`, `down-length-1` (full length), `down-lea
 - **Noise:** `packed-again` is read the same way and shown beside every arm. If time allows, so is `down-one`, with all factors at 1.
   If its mean is more than 0.002 KL from zero and its interval leaves out zero, the program is checked before any arm is read.
 
+**Ready for Tuesday night (07:40, before any score).** The factors cover 1,717 experts (SHA-256 `3dfb7bdf...` of `factors.json`, private); 18 of them have too
+few rows and keep 1. The program is `80909765a`, reviewed with GO. Run it in its own worktree, `deepseek-1214-down-scale`:
+
+    C4X_ROOT=.../c4x-20261221 ARMS=down-scale ./run.sh --5090 coding             # first coding panel, 60 to 80 min
+    C4X_ROOT=.../c4x-20261221/down-scale ARMS=down-scale ./run.sh coding         # 12 recent sessions, R9700s, 40 to 55 min
+
+- **Overlap with the fit:** none of the scored rows of the 12 sessions, 0006, 0012, 0020 and 0026 is in it; 0027 shares 4 of 128 rows. Some prompts share
+  text with fit sessions, mostly text that many sessions have. 0006 shares 14% of its prompt with only two, so the result is also shown without 0006.
+
 ## 5. Path to Wednesday
 
 | When | Where | Step | Time |
