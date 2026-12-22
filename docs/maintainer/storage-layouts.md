@@ -490,9 +490,11 @@ With sub-block `ib = 4 q + s` (`q` in {0, 1}, `s` in `[0,4)`):
 
 The eight codes of a lane's group in sub-blocks `s < 3` are the nibbles of one word with bit 3
 masked off; those of sub-block 3 are the three words' top nibble bits, `((u0 >> 3) & 0x11111111) |
-((u1 >> 2) & 0x22222222) | ((u2 >> 1) & 0x44444444)`. Row `r`'s words are apart from the other row's,
-so a gfx1201 lane keeps six of each source lane's twelve words. A lane loads 16 bytes at `16 L` of
-each code stream, its quad's 16 descriptor bytes, and its quad's base words. The chunk holds exactly
+((u1 >> 2) & 0x22222222) | ((u2 >> 1) & 0x44444444)`. An sm_120a lane loads 16 bytes at
+`16 L` of each code stream, its quad's 16 descriptor bytes and its quad's base words. A gfx1201 lane
+loads one source lane's 16 bytes per stream, its own row's 8 descriptor bytes and the quad's base
+words, and trades the other row's words with the lane of that row (`src/ops/r9700/mxb3_lane.h`).
+The chunk holds exactly
 its 16 segments' bytes.
 
 ## 9. `raw-bytes-v1`
