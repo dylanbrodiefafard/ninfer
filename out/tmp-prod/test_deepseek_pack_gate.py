@@ -48,6 +48,32 @@ def test_the_arms_differ_only_in_pack_split_and_pins():
     assert pack.option(new, "--max-context") == "409600"
 
 
+def test_the_server_parts_run_with_the_memory_limits_of_the_start_script(tmp_path, monkeypatch):
+    script = (HERE / "start-deepseek-1214.sh").read_text()
+    assert f"memory_limit=({' '.join(pack.MEMORY_LIMIT)})\n" in script
+    assert "--memory" not in pack.launch_argv(config(), tmp_path, "correct")
+    argv = pack.launch_argv(config(), tmp_path, "startup")
+    at = argv.index("--memory")
+    assert tuple(argv[at : at + 4]) == pack.MEMORY_LIMIT and at < argv.index(config()["image"])
+
+    monkeypatch.setattr(pack.MemoryWatch, "GROUP", tmp_path)
+    monkeypatch.setattr(pack.gate, "run", lambda *_: "290\n")
+    (tmp_path / "memory.stat").write_text(
+        f"anon {24 << 30}\nshmem {1 << 30}\nkernel 0\nfile {40 << 30}\n"
+    )
+    (tmp_path / "memory.events").write_text("max 7\noom_kill 0\n")
+    (tmp_path / "memory.swap.peak").write_text("0\n")
+    with pack.MemoryWatch("startup") as watch:
+        pass
+    assert watch.result() == {"peak_gib": 25.0, "gpu_free_mib": 290, "swap_peak_bytes": 0}
+    with pack.MemoryWatch("speed") as timed:
+        pass
+    assert timed.result()["gpu_free_mib"] is None
+    (tmp_path / "memory.swap.peak").write_text("4096\n")
+    with pytest.raises(RuntimeError, match="swapped 4096"):
+        watch.result()
+
+
 def test_a_marked_pack_needs_the_margin_part_of_the_codec_gate(tmp_path, monkeypatch):
     monkeypatch.setattr(pack, "CODEC_ROOT", tmp_path)
     monkeypatch.setattr(pack.codec, "ROOT", tmp_path)

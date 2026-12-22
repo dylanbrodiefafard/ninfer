@@ -188,6 +188,10 @@ EARLIER_SAME = ("artifact_sha256", "expert_list_sha256", "inventory", "expert_pa
 EARLIER_IGNORED = ("--kv-ram-capacity", "--kv-ram-system-prompts")
 # MiB; pinned, so it also takes about 2 MiB of the 5090 per GiB.
 KV_RAM_MIB = "16384"
+# The container limits of start-deepseek-1214.sh: with equal values the kernel may not swap. `correct` also
+# runs programs that read the whole pack back, which a server never does.
+MEMORY_LIMIT = ("--memory", "64g", "--memory-swap", "64g")
+LIMITED_PARTS = tuple(part for part in STEPS if part != "correct")
 PORTED_SCRIPTS = ("deepseek_pack_gate.py", "deepseek_codec_gate.py", "deepseek_main_lineage.py",
                   "start-deepseek-1214.sh")  # fmt: skip
 # The parts of a plan that decide the replies.
@@ -668,6 +672,8 @@ def launch_argv(config, root, part):
         extra += bind(private_root(config), "/replies", "")
         extra += bind(CONTEXTS, "/contexts")
         extra += [*bind(CASE, "/case"), *bind(HOLDOUT, "/holdout")]
+    if part in LIMITED_PARTS:
+        extra += MEMORY_LIMIT
     at = argv.index(config["image"])
     return argv[:at] + extra + argv[at:]
 
@@ -1096,6 +1102,62 @@ KINDS = {
 }
 
 
+class MemoryWatch:
+    """The container's memory and the 5090's free memory while a step runs.
+
+    `peak_bytes` leaves out page cache, which the kernel drops at the limit before it ends a process.
+    nvidia-smi is not called beside a timed part.
+    """
+
+    GROUP = Path("/sys/fs/cgroup")
+
+    def __init__(self, part):
+        self.watch_gpu = part not in TIMED
+        self.peak_bytes, self.gpu_free_mib = 0, None
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.run)
+
+    def counters(self, name):
+        lines = (self.GROUP / name).read_text().splitlines()
+        return {key: int(value) for key, value in (line.split() for line in lines)}
+
+    def sample(self):
+        stat = self.counters("memory.stat")
+        used = stat["anon"] + stat["shmem"] + stat["kernel"]
+        self.peak_bytes = max(self.peak_bytes, used)
+        if self.watch_gpu:
+            argv = ("nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits")
+            free = int(gate.run(*argv).split()[0])
+            self.gpu_free_mib = min(free, self.gpu_free_mib or free)
+
+    def run(self):
+        while not self.stop.wait(2):
+            self.sample()
+
+    def __enter__(self):
+        self.sample()
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self.stop.set()
+        self.thread.join()
+
+    def result(self):
+        """Raise if any of the container was swapped out or ended for its memory."""
+        swapped = int((self.GROUP / "memory.swap.peak").read_text())
+        killed = self.counters("memory.events")["oom_kill"]
+        value = {
+            "peak_gib": round(self.peak_bytes / (1 << 30), 2),
+            "gpu_free_mib": self.gpu_free_mib,
+            "swap_peak_bytes": swapped,
+        }
+        print(f"container memory: {value}", flush=True)
+        if swapped or killed:
+            raise RuntimeError(f"swapped {swapped} bytes, {killed} processes ended for memory")
+        return value
+
+
 def settle():
     """Wait for the processes of a stopped step; they would share the GPUs with the next one."""
     for _ in range(60):
@@ -1127,11 +1189,15 @@ def worker(part, root=Path("/ab")):
     def child(directory, limit):
         """Run a step in its own process, so that a silent one can be ended as a whole."""
         argv = [sys.executable, "-B", __file__, "--step", directory.name, str(directory)]
+        watch = MemoryWatch(part)
         try:
-            codec.command([*argv, "--pack", config["pack"]], directory, limit)
+            with watch:
+                codec.command([*argv, "--pack", config["pack"]], directory, limit)
         finally:
             settle()
         value = json.loads((directory / "result.json").read_text())
+        if part in LIMITED_PARTS:
+            value |= {"memory": watch.result()}
         return value | {"directory": str(directory.relative_to(root))}
 
     for name in STEPS[part]:

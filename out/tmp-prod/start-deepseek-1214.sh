@@ -292,6 +292,7 @@ kv_ram_mib=6144
 [[ $build_subpath != deepseek-1214-release-next ]] || kv_ram_mib=16384
 # Equal limits forbid the kernel to swap any of the server out, such as the unpinned Engram rows. The
 # server needs about 25 GB of the 64; page cache counts too, but the kernel reclaims it at the limit.
+# deepseek_pack_gate.py runs its server parts with the same limits.
 memory_limit=()
 [[ $build_subpath != deepseek-1214-release-next ]] || memory_limit=(--memory 64g --memory-swap 64g)
 
