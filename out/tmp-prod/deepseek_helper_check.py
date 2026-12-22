@@ -22,7 +22,7 @@
   speed      all cards: decode round time against deepseek-1214-c4-v9k, ABBA server visits
 
 Each part takes only the GPU locks it needs, without waiting for them, and ends early only when its
-output stops for the stall time or at about three times its estimate. `speed` holds TIMED-RUN.
+output stops for the stall time or at about three times its estimate. `speed` and `load` hold TIMED-RUN.
 Running `op`, `sanitizer`, `disk` or `kernels` again skips the steps that passed with the same test
 binary.
 
@@ -568,7 +568,7 @@ def main():
         adopt(args.part)
         return 0
     ROOT.mkdir(mode=0o700, exist_ok=True)
-    with codec.timed_run("served" if args.part == "speed" else args.part):
+    with codec.timed_run("served" if args.part in ("speed", "load") else args.part):
         # The wait for another run's mark can be long.
         if args.part not in PRIMARY_ONLY:
             gate.check_production()

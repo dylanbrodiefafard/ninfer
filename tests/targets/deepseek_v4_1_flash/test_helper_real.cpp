@@ -1103,13 +1103,18 @@ void measure_recheck_load(ds::Program& program, std::uint32_t lanes, std::int32_
         run_round(); // Waits for the part that the last step left queued.
     };
     for (int round = 0; round < kWarmup; ++round) { static_cast<void>(timed_round(false)); }
-    const auto before = program.expert_helper_faults();
     double plain = 0.0, sum = 0.0, squares = 0.0;
     for (int block = 0; block < kBlocks; ++block) {
         skip_parts();
         const double first  = timed_round(false);
+        const auto untimed  = program.expert_helper_faults();
         const double second = timed_round(true);
         const double third  = timed_round(true);
+        const auto timed    = program.expert_helper_faults();
+        for (std::size_t card = 0; card < timed.size(); ++card) {
+            require(timed[card].rechecked_parts == untimed[card].rechecked_parts + 2,
+                    "a timed step found the part before it unfinished");
+        }
         const double fourth = timed_round(false);
         const double added  = (second + third - first - fourth) / 2.0;
         plain += (first + fourth) / 2.0;
