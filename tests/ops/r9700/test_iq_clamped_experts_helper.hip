@@ -1194,7 +1194,8 @@ __global__ void decode_vq4b6_lanes(const std::uint8_t* chunks, LaneDecode* out) 
         const auto book = vq4b6::book_offset(rows.descriptors, ib);
         for (int i = 0; i < 4; ++i) {
             result.weight[ib][i / 2][i % 2] =
-                table[vq4b6::entry_offset(rows.code[i / 2], 2 * ib + i % 2, book) / 4];
+                table[vq4b6::entry_offset(rows.code[i / 2], 2 * ib + i % 2, book) / 4] ^
+                vq4b6::twin_mask(rows.descriptors, ib);
         }
         result.scale[ib] = static_cast<float>(vq4b6::level(rows.descriptors, ib)) * rows.d8;
     }

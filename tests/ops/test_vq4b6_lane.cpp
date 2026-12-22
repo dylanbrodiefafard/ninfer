@@ -82,7 +82,7 @@ void check_codes(const Books& books, const Table& table) {
                 require(
                     read_table(table, lane_decode::entry_offset(
                                           words, n, lane_decode::book_offset(descriptors, ib))) ==
-                        (code >= 32 ? ~entry : entry),
+                        ((code >= 32 ? ~entry : entry) ^ lane_decode::twin_mask(descriptors, ib)),
                     "book " + std::to_string(book) + " code " + std::to_string(code) +
                         " at position " + std::to_string(n));
                 require(lane_decode::level(descriptors, ib) == 5 + static_cast<int>(gain), "level");
@@ -191,7 +191,8 @@ void check_chunks(const Books& books, const Table& table) {
                         const int s = i / 8;
                         const auto word =
                             read_table(table, lane_decode::entry_offset(lane.code[s],
-                                                                        2 * ib + i % 8 / 4, book));
+                                                                        2 * ib + i % 8 / 4, book)) ^
+                            lane_decode::twin_mask(lane.descriptors, ib);
                         const int k     = 8 * (2 * s + kh) + i % 8;
                         const int value = signed_byte(word, i % 4);
                         require(static_cast<double>(static_cast<float>(value * level) *

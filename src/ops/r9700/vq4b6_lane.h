@@ -14,11 +14,11 @@
 // --- Codes ------------------------------------------------------------------------------------
 //
 // A row's three code words hold sixteen 6-bit codes, n = 2 ib + h for weights 4 h .. 4 h + 3 of the
-// lane's group in sub-block ib. Bit 5 of a code complements the selected book entry, and the twin
-// bit of the sub-block's descriptor complements its weights 2 and 3. The staged table holds every
-// entry in all four forms, indexed by the twin bit, the book and the whole code, the first two
-// being the low six descriptor bits as stored: decoding four weights is one shift, one masked
-// insert and one 4-byte read. The table takes 16 KiB for the 4 KiB of books.
+// lane's group in sub-block ib. Bit 5 of a code complements the selected book entry, so a staged
+// table that lists a book's 32 entries and then their complements is indexed by the whole code:
+// decoding four weights is one shift, one masked insert, one 4-byte read and one XOR with the mask
+// of the sub-block's twin bit, which complements weights 2 and 3. The table takes 8 KiB for the
+// 4 KiB of books.
 
 #include "ops/kernel/iq_expert_common.h"
 
@@ -30,7 +30,7 @@ inline constexpr int kCodeWords   = 3;
 inline constexpr int kBooks       = 32;
 inline constexpr int kBookEntries = 32;
 inline constexpr int kBookWords   = kBooks * kBookEntries;
-inline constexpr int kTableWords  = 4 * kBookWords;
+inline constexpr int kTableWords  = 2 * kBookWords;
 
 /** One lane's loads. */
 struct Raw {
@@ -82,22 +82,24 @@ __device__ __forceinline__ Rows exchange(const Raw& raw, int r) {
 }
 #endif
 
-/** Stores the four forms of word `word` (below kBookWords) of the books. */
+/** Stores word `word` (below kBookWords) of the books and its complement. */
 NINFER_IQ_HD void store_entry(std::uint32_t* table, int word, std::uint32_t entry) {
-    const int plain                = word / kBookEntries * (2 * kBookEntries) + word % kBookEntries;
-    const int twin                 = plain + kTableWords / 2;
-    const std::uint32_t twin_entry = entry ^ 0xFFFF0000U;
-    table[plain]                   = entry;
-    table[plain + kBookEntries]    = ~entry;
-    table[twin]                    = twin_entry;
-    table[twin + kBookEntries]     = ~twin_entry;
+    const int plain             = word / kBookEntries * (2 * kBookEntries) + word % kBookEntries;
+    table[plain]                = entry;
+    table[plain + kBookEntries] = ~entry;
 }
 
-/** The byte offset in the table of sub-block ib's book in the form its twin bit selects. */
+/** The byte offset in the table of sub-block ib's book. */
 NINFER_IQ_HD std::uint32_t book_offset(const std::uint32_t (&descriptors)[2], int ib) {
     const std::uint32_t word = descriptors[ib >> 2];
     const int byte           = ib & 3;
-    return (byte == 0 ? word << 8 : word >> (8 * byte - 8)) & 0x3F00U;
+    return (byte == 0 ? word << 8 : word >> (8 * byte - 8)) & 0x1F00U;
+}
+
+/** The complement mask of sub-block ib's twin bit: weights 2 and 3 of every code. */
+NINFER_IQ_HD std::uint32_t twin_mask(const std::uint32_t (&descriptors)[2], int ib) {
+    const std::uint32_t top = descriptors[ib >> 2] << (26 - 8 * (ib & 3));
+    return static_cast<std::uint32_t>(static_cast<std::int32_t>(top) >> 31) << 16;
 }
 
 /** The byte offset in the table of code n of a group: `book` is its sub-block's book_offset. */

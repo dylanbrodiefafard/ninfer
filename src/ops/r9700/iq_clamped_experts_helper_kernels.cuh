@@ -366,7 +366,7 @@ __device__ __forceinline__ void hold_loads() {
 // (4 bytes per entry, the Simt-only kernels of max_tokens = 1, bound by DRAM: half the LDS and
 // staging, and one 4-byte LDS read per group): byte b holds 8 (g + 1) of weight b in bits 3..4 and
 // (g + 1) of weight b + 4 in bits 0..1. MXB3's table is its 64 books unchanged (512 bytes), read
-// once per sub-block. VQ4B6's is its 32 books in four forms (16 KiB, ops/r9700/vq4b6_lane.h),
+// once per sub-block. VQ4B6's is its 32 books in two forms (8 KiB, ops/r9700/vq4b6_lane.h),
 // read once per four weights.
 
 template <std::size_t N>
@@ -577,7 +577,7 @@ struct TableStage<C, Threads, Wide> {
 };
 
 // VQ4B6: load(books) reads an item's own book words, each once, and store() writes the
-// four forms of each.
+// two forms of each.
 template <int Threads, bool Wide>
 struct TableStage<Codec<IqExpertCodec::Vq4b6>, Threads, Wide> {
     using C                     = Codec<IqExpertCodec::Vq4b6>;
@@ -992,12 +992,14 @@ struct Column<IqExpertCodec::Vq4b6> {
                                   std::uint32_t (&w)[2][2]) {
         const auto* table        = reinterpret_cast<const std::uint8_t*>(tables.grid);
         const std::uint32_t book = iq::vq4b6::book_offset(rows.descriptors, ib);
+        const std::uint32_t twin = iq::vq4b6::twin_mask(rows.descriptors, ib);
 #pragma unroll
         for (int s = 0; s < 2; ++s) {
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 w[s][h] = *reinterpret_cast<const std::uint32_t*>(
-                    table + iq::vq4b6::entry_offset(rows.code[s], 2 * ib + h, book));
+                              table + iq::vq4b6::entry_offset(rows.code[s], 2 * ib + h, book)) ^
+                          twin;
             }
         }
     }
