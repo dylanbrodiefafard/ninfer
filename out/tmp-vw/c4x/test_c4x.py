@@ -4,10 +4,12 @@ sourcing ../news-score/c3env.sh; the donor test reads one layer of the pack's IQ
 import contextlib
 import io
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import arms
 import forward
@@ -168,6 +170,17 @@ class Price(unittest.TestCase):
         costs = arms.arm_costs(pack, shares["code"], spec)
         kl = {a: 0.4 * e + 0.32 * m for a, (e, m) in costs.items()}
         self.assertAlmostEqual(arms.removal_price(costs, kl)[0], 0.8, places=6)
+        rng = np.random.default_rng(1)
+        rows = {"code": {
+            str(g): [{a: {"kl_full": v + rng.normal(0, 0.004)} for a, v in kl.items()} for _ in range(9)]
+            for g in range(5)
+        }}  # fmt: skip
+        out = io.StringIO()
+        scores = mock.patch.object(readout, "load", return_value=(rows, []))
+        with scores, contextlib.redirect_stdout(out):
+            arms.price(pack, shares, spec, [])
+        low, high = map(float, re.search(r"range (\S+) to (\S+) over", out.getvalue()).groups())
+        self.assertLess(low, high)
 
 
 class Reencode(unittest.TestCase):

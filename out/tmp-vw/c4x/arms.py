@@ -484,11 +484,27 @@ def price(pack, shares, spec, results):
     for workload in ("code", "dec"):
         if workload not in rows:
             continue
-        cells = [r for group in rows[workload].values() for r in group]
+        groups = list(rows[workload].values())
+        if len(groups) < readout.MIN_GROUPS:
+            size = readout.BLOCK
+            groups = [g[at : at + size] for g in groups for at in range(0, len(g), size)]
         costs = arm_costs(pack, shares[workload], spec)
-        kl = {a: float(np.mean([r[a]["kl_full"] for r in cells])) for a in costs if a in cells[0]}
-        ratio, residual, (error, missed) = removal_price(costs, kl)
-        print(f"{workload}: --drop-error {ratio:.2f}; KL per unit of weight error {error:.3f},",
+        costs = {a: c for a, c in costs.items() if a in groups[0][0]}
+        sums = np.array([[sum(r[a]["kl_full"] for r in g) for a in costs] for g in groups])
+        size = np.array([len(g) for g in groups])
+
+        def fit(picked, sums=sums, size=size, costs=costs):
+            kl = sums[picked].sum(0) / size[picked].sum()
+            return removal_price(costs, dict(zip(costs, kl.tolist(), strict=True)))
+
+        ratio, residual, (error, missed) = fit(np.arange(len(groups)))
+        draws = np.random.default_rng(0).integers(len(groups), size=(2000, len(groups)))
+        slopes = np.array([fit(d)[2] for d in draws])
+        # A draw without a gain from precision puts no upper limit on the price of a removal.
+        ratios = np.where(slopes[:, 0] > 0, slopes[:, 1] / np.abs(slopes[:, 0]), np.inf)
+        low, high = np.percentile(ratios, [5, 95], method="nearest")
+        print(f"{workload}: --drop-error {ratio:.2f}, 90% range {low:.2f} to {high:.2f}",
+              f"over {len(groups)} groups or blocks; KL per unit of weight error {error:.3f},",
               f"per point missed {missed / 100:.4f}; residuals",
               {a: round(v, 4) for a, v in residual.items()})  # fmt: skip
 

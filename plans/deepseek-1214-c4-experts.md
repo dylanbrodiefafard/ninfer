@@ -84,8 +84,8 @@ price of 0.0045 nats a point, the extra removals cost coding about:
 | `book-4000` | 5.9 points | 0.027 nats |
 
 The price comes from smaller changes than these, and two archived swaps of core experts cost more than it
-predicts. What the codecs give back is not known yet. For turn starts, `drop-2000` measures the removal part
-directly. For coding the split comes from a fit over `03u4n` and the three mixes (`arms.py price`).
+predicts. What the codecs give back is not known yet. In the parts `start` and `coding`, `drop-2000` against
+`03u4n` measures the removal part, and `book-2000` against `drop-2000` the codec part.
 
 ## 3. Tonight: collection (RTX 5090)
 
@@ -152,7 +152,7 @@ turns are scored. News topics that are partly about the known-wrong story are le
 ## 4. Tonight: how much precision (R9700 pair)
 
     # worktree deepseek-1214-c4-fast, out/tmp-vw/c4x; `start` runs with all nine arms
-    ARMS=dose ./run.sh --until '2026-12-22 05:00' coding
+    ARMS=dosedrop ./run.sh --until '2026-12-22 05:00' coding      # dose plus drop-2000
     C4X_ROOT=…/offdec2/part-1 ARMS=dose ./run.sh --until '2026-12-22 05:00' offdec       # then part-2
     ARMS=dose ./run.sh --until '2026-12-22 05:00' turns start2
     ARMS=dose ./run.sh --5090 --until '2026-12-22 05:00' news
@@ -160,7 +160,7 @@ turns are scored. News topics that are partly about the known-wrong story are le
 | Part, in this order | Rows it scores | Expected |
 |---|---|---:|
 | `start`, nine arms | four first turns of thinking-off decompiling | about 75 min |
-| `coding` | five coding sessions | about 55 min |
+| `coding`, with `drop-2000` | five coding sessions | about 60 min |
 | `offdec2`, two parts | eight thinking-off decompiling functions, 1,024 rows | about 68 and 66 min |
 | `turns` | two decompiling sessions; eight turn-control contexts | about 71 min |
 | `start2` | four more first turns | about 53 min |
@@ -209,7 +209,8 @@ not raised. Both argue for the smaller of two close numbers.
 
 **From the test to the pack.** The result fixes one number, how harmful a removal is compared with weight
 error (`arms.py price`), and that number drives `arms.py final`. New codec errors go in with `--errors`, so a
-better encoder changes the list without a new test. The three packs in section 1 are its output for 1.25, 0.8
+better encoder changes the list without a new test. The fitted price is rough, so it comes with a 90% range;
+build the list at both ends too and prefer what all three have in common. The three packs in section 1 are its output for 1.25, 0.8
 and 0.45.
 
 **What tonight's router statistics can change:** which experts are raised, lowered, removed or brought
