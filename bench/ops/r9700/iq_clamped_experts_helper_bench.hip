@@ -113,6 +113,20 @@ __global__ void bound_record_scales(std::uint8_t* records, std::size_t stride, s
     for (int i = 0; i < 4; ++i) { d[i] = (d[i] & 0x83FF83FF83FF83FFULL) | 0x2400240024002400ULL; }
 }
 
+// The same for MXFP4: each chunk ends in 128 UE8M0 words, set to 2^-6 .. 2^-3 (121 .. 124), which
+// also keeps out the words above 252 the format does not admit.
+__global__ void bound_mxfp4_scales(std::uint8_t* records, std::size_t stride, std::size_t plane,
+                                   std::size_t chunks) {
+    const std::size_t idx = blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
+    if (idx >= chunks * kIqExpertsPerLayer) { return; }
+    const auto addr = idx / chunks * stride + plane + idx % chunks * iq::Mxfp4Chunk::kBytes +
+                      iq::Mxfp4Chunk::kScaleOffset;
+    auto* const s = reinterpret_cast<std::uint64_t*>(records + addr);
+    for (int i = 0; i < 16; ++i) {
+        s[i] = (s[i] & 0x0303030303030303ULL) + 0x7979797979797979ULL;
+    }
+}
+
 std::size_t scale_offset(IqExpertCodec codec) {
     switch (codec) {
     case IqExpertCodec::Iq1M:
@@ -128,9 +142,9 @@ std::size_t scale_offset(IqExpertCodec codec) {
 }
 
 IqExpertCodec parse_codec(const std::string& name) {
-    if (name == "iq1_m") { return IqExpertCodec::Iq1M; }
-    if (name == "iq2_xxs") { return IqExpertCodec::Iq2Xxs; }
-    if (name == "iq2_xs") { return IqExpertCodec::Iq2Xs; }
+    for (std::size_t c = 0; c < kIqExpertCodecCount; ++c) {
+        if (name == kIqExpertCodecs[c].slug) { return static_cast<IqExpertCodec>(c); }
+    }
     throw std::invalid_argument("unknown codec " + name);
 }
 
@@ -485,8 +499,9 @@ int main_impl(int argc, char** argv) {
     hip_check(hipEventCreate(&start), "hipEventCreate");
     hip_check(hipEventCreate(&stop), "hipEventCreate");
 
-    std::mt19937_64 rng(20261129);
     for (const IqExpertCodecPair& pair : pairs) {
+        // Reseeded, so that every pair times the same routes and activations.
+        std::mt19937_64 rng(20261129);
         const auto record_bytes = static_cast<std::size_t>(iq_expert_record_bytes(pair));
         const std::size_t stride =
             (record_bytes + kIqRecordAlignment - 1) / kIqRecordAlignment * kIqRecordAlignment;
@@ -498,6 +513,12 @@ int main_impl(int argc, char** argv) {
             constexpr auto kThreads = 256U;
             const auto blocks =
                 static_cast<unsigned>((chunks * kIqExpertsPerLayer + kThreads - 1) / kThreads);
+            if (codec == IqExpertCodec::Mxfp4) {
+                bound_mxfp4_scales<<<blocks, kThreads, 0, stream>>>(records.as<std::uint8_t>(),
+                                                                    stride, plane, chunks);
+                hip_check(hipGetLastError(), "bound MXFP4 scales");
+                return;
+            }
             bound_record_scales<<<blocks, kThreads, 0, stream>>>(
                 records.as<std::uint8_t>(), stride, plane, chunks,
                 static_cast<std::size_t>(iq_expert_chunk_bytes(codec)), scale_offset(codec));

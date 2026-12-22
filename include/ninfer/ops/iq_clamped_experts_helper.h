@@ -180,7 +180,10 @@ private:
  * IQ2_XS and IQ1_M, each 16-K half by its own level, the two products added in int32); each
  * sub-block integer times x's FP32 group scale is accumulated in FP32 per super-block, which is
  * then scaled by the row's d / 8 and accumulated over a fixed super-block range (gate|up: two
- * ranges of 10, down: three of 3), and the range sums are added in range order. SiLU, the clamps
+ * ranges of 10, down: three of 3), and the range sums are added in range order. An MXFP4 plane has
+ * one power-of-two scale per row and sub-block and no row scale: each sub-block integer is
+ * multiplied by the FP32 product of that scale and x's group scale and accumulated over the range
+ * directly. SiLU, the clamps
  * and the product are FP32. The product h is quantized per (token, route, 32 intermediate rows) to
  * int8 with scale amax / 127 and codes rint(h / scale) (round to nearest even), and the down
  * projection takes those codes and scales the same way. That quantization dominates the error
