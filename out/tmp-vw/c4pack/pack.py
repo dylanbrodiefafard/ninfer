@@ -415,9 +415,9 @@ class Campaign:
 
     def shared_planes(self, layer, inputs):
         """{(source, part, codec): (file, offset, digest)} of the --share packs' planes of one layer.
-        They must come from the same importance, checkpoint and encoders, and VQ4B6 planes also from
-        the same VQ4B6 encoder and books. A layer that a pack has not finished gives none. assemble
-        compares each plane with its SHA-256."""
+        They must come from the same importance, checkpoint and encoders, and for a pack with VQ4B6 its
+        planes also from the same VQ4B6 encoder, books, factors and plain records. A layer that a pack
+        has not finished gives none. assemble compares each plane with its SHA-256."""
         found = {}
         for work in self.args.share:
             path = work / f"planes/layer-{layer:02d}.json"
@@ -432,6 +432,15 @@ class Campaign:
                 or file_identity(data.stat()) != receipt["data"]
             ):
                 raise ValueError(f"{path}: other importance or encoder, or its planes changed")
+            if (
+                "vq4b6" in inputs
+                and not same_vq4
+                and any(q[2] == "vq4b6" for q in receipt["planes"])
+            ):
+                raise ValueError(
+                    f"{path}: its VQ4B6 planes have another encoder, factors or plain records; encode"
+                    " with the same --vq4b6 options from the same checkout, or do not share this folder"
+                )
             for source, part, codec, *place in receipt["planes"]:
                 if codec != "vq4b6" or same_vq4:
                     found.setdefault((source, part, codec), tuple(place))

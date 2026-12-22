@@ -201,8 +201,11 @@ def test_a_changed_vq4b6_encoder_keeps_the_other_planes(tmp_path):
     }
     (work / "planes/layer-00.json").write_text(json.dumps(receipt))
     campaign = SimpleNamespace(args=SimpleNamespace(share=[work]))
-    found = pack.Campaign.shared_planes(campaign, 0, {"encoder": 1, "vq4b6": "new"})
+    # A pack without VQ4B6 takes the others; one with VQ4B6 must not encode it again unnoticed.
+    found = pack.Campaign.shared_planes(campaign, 0, {"encoder": 1})
     assert found == {(3, "gate_up", "mxb3"): ("f", 9, "e")}
+    with pytest.raises(ValueError, match="another encoder, factors"):
+        pack.Campaign.shared_planes(campaign, 0, {"encoder": 1, "vq4b6": "new"})
     assert len(pack.Campaign.shared_planes(campaign, 0, receipt["inputs"])) == 2
     with pytest.raises(ValueError, match="other importance or encoder"):
         pack.Campaign.shared_planes(campaign, 0, {"encoder": 2})
