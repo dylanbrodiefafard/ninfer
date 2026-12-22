@@ -69,6 +69,9 @@ AUDIT = Path(
 )
 # Layers 20-39 first: the older importance fits what serving runs there least.
 LAYER_ORDER = (*range(20, 40), *range(20))
+# Of the matrix's mean. Error feedback divides by the root of a column's importance, and a whole segment near
+# zero gets targets that the format cannot hold.
+LEAST_IMPORTANCE = 1e-6
 OLDER_SAMPLES = 4  # Planes of each codec and part that --share-older encodes again.
 MIN_ROWS = 32  # Observed rows below which a record's importance is mostly the layer mean.
 RAM_FLOOR_GIB = 30
@@ -391,15 +394,18 @@ def vq4_counts(selection, inputs, codec="vq4b6"):
 
 
 def blank_records(importance, stored):
-    """The VQ4 gate|up records with a segment of 256 columns that have no importance at all."""
+    """The VQ4 gate|up records with a segment of 256 columns that have almost no importance."""
+
+    def blank(columns):
+        return (columns.reshape(-1, 256).max(1) < LEAST_IMPORTANCE * columns.mean()).any()
+
     return [
         f"{layer}:{expert}"
         for layer, chosen in enumerate(stored)
         for expert, pair in chosen.items()
         if pair[0] in vq4_plane.BOOKS
-        and not all(
-            importance.columns(layer, matrix, expert).reshape(-1, 256).any(1).all()
-            for matrix in PROJECTIONS["gate_up"]
+        and any(
+            blank(importance.columns(layer, matrix, expert)) for matrix in PROJECTIONS["gate_up"]
         )
     ]
 
@@ -622,7 +628,9 @@ def encode_layers(campaign):
             # prove_older() also encodes records of the layers that --layers leaves out.
             every = args.layers is None or args.share_older
             chosen = range(td.LAYERS) if every else args.layers
-            feedback = vq4_plane.use_factors(args.vq4b6_factors, args.vq4b6_plain, chosen)
+            feedback = vq4_plane.use_factors(
+                args.vq4b6_factors, args.vq4b6_plain, chosen, campaign.pace.sha256
+            )
         for codec in used:
             inputs[codec] = vq4_identity(codec) | feedback
             # Compiled once, before the workers fork.
@@ -643,7 +651,7 @@ def encode_layers(campaign):
         blank = set(blank_records(importance, campaign.stored)) - set(feedback["plain"])
         if blank:
             raise ValueError(
-                "feedback cannot encode records with 256 columns without importance; add them to"
+                "feedback cannot encode records with 256 columns of almost no importance; add them to"
                 f" --vq4b6-plain: {json.dumps(sorted(blank))}"
             )
     start = time.monotonic()

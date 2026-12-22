@@ -288,22 +288,22 @@ def test_feedback_reaches_gate_and_up_of_the_records_that_are_not_plain(tmp_path
         rows.append(f"{pack.sha256(path)}  {path.name}\n")
     (tmp_path / "SHA256SUMS").write_text("".join(rows))
     plain = tmp_path / "plain.json"
-    plain.write_text('["1:7"]')
+    plain.write_text('["01:7"]')
 
     def factor(*record, codec="vq4b6"):
         return vq4_plane.segments(None, *record, codec, None, None)
 
     try:
         assert factor(1, 3, "w1") is None  # Off by default.
-        inputs = vq4_plane.use_factors(tmp_path, plain, [0, 1])
+        inputs = vq4_plane.use_factors(tmp_path, plain, [0, 1], pack.sha256)
         assert str(tmp_path) not in json.dumps(inputs) and inputs["plain"] == ["1:7"]
         assert [factor(0, 7, "w1"), factor(1, 3, "w3")] == [1, 2]
         assert factor(1, 3, "w2") is None and factor(1, 7, "w1") is None
         assert factor(1, 3, "w1", codec="vq4b7") == 2 and factor(1, 7, "w1", codec="vq4b7") is None
-        assert vq4_plane.use_factors(tmp_path, None, [0]) != inputs
+        assert vq4_plane.use_factors(tmp_path, None, [0], pack.sha256) != inputs
         path.write_bytes(b"changed")
         with pytest.raises(ValueError, match="layer 1 differs"):
-            vq4_plane.use_factors(tmp_path, None, [1])
+            vq4_plane.use_factors(tmp_path, None, [1], pack.sha256)
     finally:
         vq4_plane.FACTORS.clear()
         vq4_plane.PLAIN.clear()
@@ -325,9 +325,9 @@ def test_vq4b6_planes_are_counted_by_their_encoding():
     }  # fmt: skip
 
 
-def test_records_with_a_block_without_importance_are_named():
+def test_records_with_a_block_of_almost_no_importance_are_named():
     columns = pack.np.ones((2, 1024), pack.np.float32)
-    columns[1, 256:512] = 0
+    columns[1, 256:512] = 1e-8
     importance = SimpleNamespace(columns=lambda *record: columns[record[-1] % 2])
     stored = [{2: ("vq4b6", "mxb3"), 3: ("vq4b6", "mxb3"), 5: ("mxb3", "vq4b6")}]
     assert pack.blank_records(importance, stored) == ["0:3"]

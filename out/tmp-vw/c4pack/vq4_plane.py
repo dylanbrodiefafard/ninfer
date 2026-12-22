@@ -4,7 +4,6 @@ the other codecs: a change here encodes only the planes of these two formats aga
 With use_factors() the gate and up matrices get the error feedback of `vq4_encode.encode`; down never does.
 """
 
-import hashlib
 import json
 
 import numpy as np
@@ -20,8 +19,9 @@ BOOKS = {"vq4b6": vq4b6.BOOKS, "vq4b7": vq4b7.BOOKS}  # Stored at the end of eac
 FACTORS, PLAIN = {}, set()
 
 
-def use_factors(directory, plain, layers):
-    """Turn on the feedback for ``layers`` with DIRECTORY/Lnn.npy, checked against its SHA256SUMS.
+def use_factors(directory, plain, layers, sha256):
+    """Turn on the feedback for ``layers`` with DIRECTORY/Lnn.npy, checked against its SHA256SUMS
+    by ``sha256(path)``.
     ``plain`` is None or a JSON list of "layer:expert". Returns what decides the bytes: checksums and
     records only, because the receipts must not name the private files."""
     rows = [line.split() for line in (directory / "SHA256SUMS").read_text().splitlines()]
@@ -34,12 +34,13 @@ def use_factors(directory, plain, layers):
         checksums[str(layer)] = known[name]
         if layer not in layers:
             continue
-        with (directory / name).open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() != known[name]:
-                raise ValueError(f"the factor of layer {layer} differs from its checksum")
+        if sha256(directory / name) != known[name]:
+            raise ValueError(f"the factor of layer {layer} differs from its checksum")
         FACTORS[layer] = np.load(directory / name, mmap_mode="r")
-    records = sorted(json.loads(plain.read_text())) if plain else []
-    PLAIN.update(tuple(map(int, record.split(":"))) for record in records)
+    for record in json.loads(plain.read_text()) if plain else ():
+        layer, expert = map(int, record.split(":"))
+        PLAIN.add((layer, expert))
+    records = sorted(f"{layer}:{expert}" for layer, expert in PLAIN)
     return {"factors": checksums, "plain": records}
 
 
