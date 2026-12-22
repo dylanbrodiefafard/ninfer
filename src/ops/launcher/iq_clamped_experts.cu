@@ -86,12 +86,12 @@ void launch_down(const IqKernelParams& params, std::int32_t token_tile, std::int
                       kSmem, stream, params);
     } else if (token_tile == 4) {
         launch<Mixed>(iq_kernel::iq_down_decode_kernel<Codec, 4, Mixed>,
-                      dim3(iq_kernel::kDecodeDownGroups, jobs), iq_kernel::kDecodeDownThreads, 0,
-                      stream, params);
+                      dim3(iq_kernel::kDecodeDownGroups, jobs),
+                      iq_kernel::decode_down_threads<Codec>(), 0, stream, params);
     } else {
         launch<Mixed>(iq_kernel::iq_down_decode_kernel<Codec, 8, Mixed>,
-                      dim3(iq_kernel::kDecodeDownGroups, jobs), iq_kernel::kDecodeDownThreads, 0,
-                      stream, params);
+                      dim3(iq_kernel::kDecodeDownGroups, jobs),
+                      iq_kernel::decode_down_threads<Codec>(), 0, stream, params);
     }
 }
 

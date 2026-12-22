@@ -43,11 +43,13 @@
 // into registers, one super-block of register prefetch ahead (the first chunk is requested before
 // the grid-staging barrier); a super-block's activation codes and scales are read from global
 // memory before its decode (an expert's columns are a few KB, L1-resident). Register budgets keep
-// three gate|up and two down CTAs per SM, for the memory parallelism the T = 1 rate needs.
+// three CTAs of 256 threads per SM, for the memory parallelism the T = 1 rate needs: six records'
+// 432 gate|up and 480 down CTAs are then all resident at once on 170 SMs, so no CTA starts its
+// table staging and first weight load only after another has finished.
 //   gate|up: grid (72, jobs), 256 threads: 4 tiles (32 intermediate rows) x K split 2 (ten
 //            super-blocks per warp); warp w takes tile w % 4 over super-blocks of half w / 4.
-//   down:    grid (80, jobs), 384 threads: 4 tiles (64 output rows) x K split 3 (three
-//            super-blocks per warp).
+//   down:    grid (80, jobs), 256 threads: 4 tiles (64 output rows) x K split 2 (four or five
+//            super-blocks per warp); for the large_chunk codecs 384 threads, K split 3 (three).
 // A lane reads 80 bytes of an MXFP4 chunk and 66 of an MXB3_BOOK64 chunk against 28 to 37 for the
 // IQ codecs and 42 for VQ4B6_BOOK32, so a prefetched pair takes 34 to 40 registers: these two keep
 // two gate|up and one down CTA per SM (large_chunk). MXB3_BOOK64 then has 34 KB gate|up and 25 KB
@@ -120,9 +122,7 @@ inline constexpr unsigned kFull    = 0xFFFFFFFFU;
 // Decode route geometry.
 inline constexpr int kDecodeTiles         = 4;
 inline constexpr int kDecodeGateUpSplit   = 2;
-inline constexpr int kDecodeDownSplit     = 3;
 inline constexpr int kDecodeGateUpThreads = 32 * kDecodeTiles * kDecodeGateUpSplit;
-inline constexpr int kDecodeDownThreads   = 32 * kDecodeTiles * kDecodeDownSplit;
 inline constexpr int kDecodeGateUpGroups  = kIqGateUpTiles / kDecodeTiles; // 72
 inline constexpr int kDecodeDownGroups    = kIqDownTiles / kDecodeTiles;   // 80
 
@@ -159,7 +159,7 @@ __host__ __device__ constexpr bool large_chunk() {
 }
 
 // Decode-route CTAs per SM the launch bounds promise: register budgets for the memory parallelism
-// the T = 1 rate needs (gate|up 256 and down 384 threads per CTA).
+// the T = 1 rate needs.
 template <class Codec>
 __host__ __device__ constexpr int decode_gate_up_blocks() {
     return large_chunk<Codec>() ? 2 : 3;
@@ -167,7 +167,18 @@ __host__ __device__ constexpr int decode_gate_up_blocks() {
 
 template <class Codec>
 __host__ __device__ constexpr int decode_down_blocks() {
-    return large_chunk<Codec>() ? 1 : 2;
+    return large_chunk<Codec>() ? 1 : 3;
+}
+
+// Warps that split a down tile's K range in the decode route.
+template <class Codec>
+__host__ __device__ constexpr int decode_down_split() {
+    return large_chunk<Codec>() ? 3 : 2;
+}
+
+template <class Codec>
+__host__ __device__ constexpr int decode_down_threads() {
+    return 32 * kDecodeTiles * decode_down_split<Codec>();
 }
 
 template <class Codec>
@@ -496,15 +507,16 @@ __global__ void __launch_bounds__(kDecodeGateUpThreads, decode_gate_up_blocks<Co
 }
 
 template <class Codec, int TMax, bool Mixed = false>
-__global__ void __launch_bounds__(kDecodeDownThreads, decode_down_blocks<Codec>())
+__global__ void __launch_bounds__(decode_down_threads<Codec>(), decode_down_blocks<Codec>())
     iq_down_decode_kernel(const __grid_constant__ IqKernelParams p) {
-    const int job_index = static_cast<int>(blockIdx.y);
+    constexpr int kSplit = decode_down_split<Codec>();
+    const int job_index  = static_cast<int>(blockIdx.y);
     // In legacy the gate|up kernel launched this grid only after each of its CTAs had waited for
     // the grouping, so the job table and the records are complete; h is not until the wait below.
     if constexpr (!Mixed) { pdl::trigger_dependents(); }
     if (job_index >= job_count<Mixed>(p)) { return; }
     __shared__ __align__(16) typename Codec::GridWord grid[iq_mma::iq_grid_array_words<Codec>()];
-    __shared__ float partial[kDecodeDownSplit][kDecodeTiles][kIqTileRows * 8];
+    __shared__ float partial[kSplit][kDecodeTiles][kIqTileRows * 8];
     __shared__ int cols[8];
     __shared__ int assignment[8];
     __shared__ float weight[8];
@@ -514,8 +526,8 @@ __global__ void __launch_bounds__(kDecodeDownThreads, decode_down_blocks<Codec>(
     const int local  = warp % kDecodeTiles;
     const int ks     = warp / kDecodeTiles;
     const int tile   = static_cast<int>(blockIdx.x) * kDecodeTiles + local;
-    const int kb0    = ks * kIqDownKb / kDecodeDownSplit;
-    const int kb1    = (ks + 1) * kIqDownKb / kDecodeDownSplit;
+    const int kb0    = ks * kIqDownKb / kSplit;
+    const int kb1    = (ks + 1) * kIqDownKb / kSplit;
     const std::uint8_t* chunks =
         record_of(p, job.expert) + down_offset<Mixed>(p, job.expert) +
         (static_cast<std::int64_t>(tile) * kIqDownKb + kb0) * Codec::kChunkBytes;
@@ -542,12 +554,13 @@ __global__ void __launch_bounds__(kDecodeDownThreads, decode_down_blocks<Codec>(
     __syncthreads();
 
     constexpr int kRows = kDecodeTiles * kIqTileRows;
-    for (int i = static_cast<int>(threadIdx.x); i < kRows * job.count; i += kDecodeDownThreads) {
+    for (int i = static_cast<int>(threadIdx.x); i < kRows * job.count;
+         i += decode_down_threads<Codec>()) {
         const int row = i % kRows;
         const int n   = i / kRows;
         float sum     = 0.0F;
 #pragma unroll
-        for (int s = 0; s < kDecodeDownSplit; ++s) {
+        for (int s = 0; s < kSplit; ++s) {
             sum += partial[s][row / kIqTileRows][(row % kIqTileRows) * 8 + n];
         }
         store_contribution(p, assignment[n], kRows * static_cast<int>(blockIdx.x) + row,
