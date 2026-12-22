@@ -126,7 +126,11 @@ def choose(cards: list[Cells]) -> tuple[str, bool] | None:
 
 
 def print_meaning(cards: dict[str, Cells], modes: dict[str, str]) -> None:
-    """What a running reply gets beside a prefill: the delays of both kinds of card added."""
+    """What a running reply gets beside a prefill: the delays of both kinds of card added.
+
+    Delays on different cards can overlap, which makes the sum too slow; each card was measured
+    with undisturbed answers of the others, which makes it too fast.
+    """
     print("\nA running answer beside a prefill, estimated for the settings", modes)
     for t in WIDTHS:
         requests, total, per_round = SERVED[t]
@@ -138,6 +142,12 @@ def print_meaning(cards: dict[str, Cells], modes: dict[str, str]) -> None:
             worst_ms += max(LAYERS * (c.call_p95_us - c.call_us) / 1e3 for c in cells)
             chunk += max(c.chunk_ms[1] / c.chunk_ms[0] - 1 for c in cells)
         today_ms = STEP_MS + STEP_ROUNDS * served_ms
+        combined = served_ms / round_ms + 1 / chunk
+        if combined < 1:
+            print(
+                f"  WARNING, {requests} req: with both kinds of card the estimate is below 1, less"
+                " total work than taking turns"
+            )
         print(
             f"  {requests} request{'s' if requests > 1 else ''}, tokens/s per answer:"
             f" {1e3 * per_round / round_ms:.0f} beside the prefill,"
@@ -148,8 +158,8 @@ def print_meaning(cards: dict[str, Cells], modes: dict[str, str]) -> None:
             f"    pause between tokens: {round_ms:.0f} ms on average; longest not measured, about"
             f" {max(worst_ms, round_ms + TAIL_MS):.0f} ms if all {LAYERS} layers are as slow as"
             f" their slowest 5%; today {STEP_MS:.0f} ms\n"
-            f"    both kinds of card together: score about {served_ms / round_ms + 1 / chunk:.2f}"
-            " (for information, not part of the rule)"
+            f"    both kinds of card together: score about {combined:.2f}"
+            " (rough estimate, not a bound and not part of the rule)"
         )
 
 
