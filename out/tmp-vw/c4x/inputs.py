@@ -57,7 +57,7 @@ SERVED_EFFORT = 50  # The server's default when a request names no effort.
 NATIVE_MODEL = 5  # The v4 evidence sidecar's code for native DeepSeek text.
 WORK = PRIVATE / "pi-sessions-20261221"
 BODIES = Path(__file__).resolve().parents[1] / "news-score/off_bodies.mjs"
-NEWS_FIT_ROWS, NEWS_TEST_ROWS = 540_000, 40_000
+NEWS_FIT_ROWS, NEWS_TEST_ROWS, NEWS_CASE_ROWS = 540_000, 48_000, 12_000
 NEWS_LEAST = 3  # Calls of every News kind before the daily weights decide.
 WORK_ROWS, CHAT_SESSION_ROWS = 160_000, 16_000
 BIAS_SET = Path("/ssdpool2nvme/local_llm/news_article_summarizer_9000/evals/bias/set_v1.jsonl")
@@ -113,8 +113,9 @@ class Panel:
         np.asarray(ids, "<u4").tofile(path)
         return str(path)
 
-    def replay(self, workload, name, prompt, replies=(), key=None):
-        """A served request: replay prefill, then each native reply as decode."""
+    def replay(self, workload, name, prompt, replies=(), key=None, budget=None):
+        """A served request: replay prefill, then each native reply as decode. Reasoning past the
+        app's token `budget` runs as context but is not scored: the server never writes it."""
         name = f"{workload}-{name}"
         groups = {
             "name": name,
@@ -123,6 +124,7 @@ class Panel:
             "prompt": self.save(name, prompt),
             "prompt_length": len(prompt),
             "replay": True,
+            "thinking_budget": budget,
             "probes": [],
             "continuations": [],
         }
@@ -134,7 +136,13 @@ class Panel:
                     "name": f"{name}-r{i}",
                     "path": self.save(f"{name}-r{i}", ids),
                     "length": len(ids),
-                    "probes": probes_at(range(len(prompt), len(ids) - 1), ids),
+                    "probes": probes_at(
+                        sorted(
+                            set(range(len(prompt), len(ids) - 1))
+                            - set(overlong(ids, len(prompt), budget))
+                        ),
+                        ids,
+                    ),
                 }
             )
         self.groups.append(groups)
@@ -221,7 +229,11 @@ class Corpus:
                         reply = reply_rows(ids)
                     else:
                         reply[size - 1 : -1] = True
-                    self.add(workload, ids, row_kinds(ids, reply), g["cluster"])
+                    kinds = row_kinds(ids, reply)
+                    late = np.zeros(len(ids), bool)
+                    late[overlong(ids, size, g.get("thinking_budget"))] = True
+                    kinds[late & (kinds == "reasoning")] = "overlong"
+                    self.add(workload, ids, kinds, g["cluster"])
 
     def write(self):
         (self.out / "manifest.json").write_text(
@@ -233,6 +245,16 @@ class Corpus:
             for code, count in zip(*np.unique(labels, return_counts=True), strict=True):
                 rows["ignored" if code == self.IGNORED else self.classes[code]] += int(count)
         return dict(rows)
+
+
+def overlong(ids, start, budget):
+    """The rows that predict reasoning past the first `budget` tokens of a reply at `start`."""
+    if budget is None:
+        return []
+    ids = np.asarray(ids)
+    ends = np.flatnonzero(ids[start:] == THINK_END)
+    end = start + int(ends[0]) if len(ends) else len(ids)
+    return list(range(min(start + budget, end) - 1, end - 1))
 
 
 def reply_rows(ids):
@@ -445,6 +467,12 @@ def reply_ids(encoder, messages, thinking, prompt, content, reasoning=""):
 def add_news(encoder, fit, test):
     """Three calls of every kind first, then rows in proportion to each kind's daily rows."""
     skipped, rows, holdout = Counter(), Counter(), NewsHoldout()
+    # The known-wrong story is scored on its own; its workload has no part in the verdict.
+    panels = {
+        "train": ("news", fit, NEWS_FIT_ROWS),
+        "holdout": ("news", test, NEWS_TEST_ROWS),
+        "holdout-watercannon": ("newswater", test, NEWS_CASE_ROWS),
+    }
     plan = [json.loads(x) for x in (NEWS_SET / "plan.jsonl").read_text().split("\n") if x]
     saved = {}
     for path in (NEWS_SET / "calls").glob("*.json"):
@@ -456,12 +484,18 @@ def add_news(encoder, fit, test):
         if call is None:
             skipped["not collected"] += 1
             continue
-        if reason := holdout.reason(row["meta"], call["request"]["messages"]):
-            skipped[reason] += 1
+        if row["split"] not in panels:
+            skipped[row["split"]] += 1
             continue
+        reason = holdout.reason(row["meta"], call["request"]["messages"])
+        if reason and row["split"] != "holdout-watercannon":
+            raise ValueError(f"{row['id']}: {reason} outside its holdout")
         reply = call["response"]
         if reply["error"] or reply["finish_reason"] != "stop":
             skipped["error or cut reply"] += 1
+            continue
+        if not (call["flags"]["valid_json"] and call["flags"]["matches_schema"]):
+            skipped["reply is not valid JSON of its schema"] += 1
             continue
         messages, thinking, prompt = news_ids(encoder, call["request"])
         if len(prompt) != reply["usage"]["prompt_tokens"]:
@@ -470,11 +504,9 @@ def add_news(encoder, fit, test):
         answer = reply_ids(
             encoder, messages, thinking, prompt, reply["content"], reply["reasoning"] or ""
         )
-        queues[row["split"], row["label"]].append((row, prompt, answer))
-    for split, panel, budget in (
-        ("train", fit, NEWS_FIT_ROWS),
-        ("holdout", test, NEWS_TEST_ROWS),
-    ):
+        limit = call["flags"]["app_thinking_budget"] if thinking else None
+        queues[row["split"], row["label"]].append((row, prompt, answer, limit))
+    for split, (workload, panel, budget) in panels.items():
         used, sent = 0, Counter()
         while kinds := [k for (s, k), q in queues.items() if s == split and sent[k] < len(q)]:
             # The kind that is furthest behind its daily number of calls.
@@ -485,7 +517,7 @@ def add_news(encoder, fit, test):
                     sent[k] / queues[split, k][0][0]["daily_weight"],
                 ),
             )
-            row, prompt, answer = queues[split, kind][sent[kind]]
+            row, prompt, answer, limit = queues[split, kind][sent[kind]]
             sent[kind] += 1
             if used + len(prompt) + len(answer) > budget:
                 skipped[f"{split}: over the row budget"] += 1
@@ -493,7 +525,12 @@ def add_news(encoder, fit, test):
             used += len(prompt) + len(answer)
             rows[f"{split}/{kind}"] += 1
             panel.replay(
-                "news", row["id"].replace(":", "-"), prompt, [answer], " ".join(row["stories"])
+                workload,
+                row["id"].replace(":", "-"),
+                prompt,
+                [answer],
+                " ".join(row["stories"]),
+                limit,
             )
     return dict(skipped) | {"calls used": dict(rows)}
 

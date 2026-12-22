@@ -48,7 +48,7 @@ MIN_REPLY_ROWS = 1000  # Below this, a workload has no usable reply rows for the
 # weight: the owner does not work that way. News requests that the app sends that way are `news`.
 WEIGHTS = {"code": 0.50, "dec": 0.15, "offdec": 0.10, "news": 0.25}
 REPLY_KINDS = ("control", "reasoning", "text", "tool_call")
-KINDS = (*REPLY_KINDS, "context", "first", "tail")
+KINDS = (*REPLY_KINDS, "context", "first", "tail")  # `overlong` News reasoning is left out.
 RESTORE = (31, 189)
 BOOK_BYTES = 14_515_200  # One expert in MXB3_BOOK64.
 # Importance-weighted squared error relative to the source, by codec (held-out planes, 2026-12-21).

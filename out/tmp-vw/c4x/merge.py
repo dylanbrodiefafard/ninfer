@@ -8,6 +8,7 @@ Each workload gets its weight from arms.WEIGHTS, whatever its number of rows. In
                  enough to raise turn-control columns, not to stand alone
   first          left out: one row's activations would outweigh all others. The experts that carry
                  them stay at source precision
+  overlong       left out: News reasoning past the app's thinking budget, which the server cuts off
 
 The file has the names and layout of the llama.cpp importance format, with all 384 experts in ID
 order: `in_sum2` [384, columns] and `counts` [384], both in weighted rows that sum to the number of
@@ -35,7 +36,7 @@ PARTS = {
 
 
 def kind_weight(kind, layer):
-    if kind in ("first", "control") or (kind == "context" and layer >= DECODER):
+    if kind in ("first", "control", "overlong") or (kind == "context" and layer >= DECODER):
         return 0
     return REPLY_WEIGHT if kind in REPLY_KINDS else 1
 

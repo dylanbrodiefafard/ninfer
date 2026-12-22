@@ -9,7 +9,7 @@
 #   coding   coding sessions with thinking
 #   off      other tool use with thinking off: a guardrail, not part of the verdict
 #   turns    decompiling with thinking, and turn-control decisions
-#   news     held-out News stories (after collect_all.sh --build-news)
+#   news     held-out News stories, and the known-wrong story on its own (after collect_all.sh --build-news)
 # Every unit scores all arms of ARMS (C4X_ROOT/ARMS.json, default: mix) on its rows.
 # Runs on the R9700 pair unless --5090. gpu.sh takes the lock of the cards, refuses while
 # production is up, and checks idleness and host memory.
@@ -49,7 +49,7 @@ for unit in "$@"; do
         coding) groups=code- ;;
         off) groups=off- ;;
         turns) groups=dec-,turn- ;;
-        news) groups=news- manifest=$root/news/panel/test/manifest.json ;;
+        news) groups=news-,newswater- manifest=$root/news/panel/test/manifest.json ;;
         *) echo "unknown unit $unit" >&2; exit 2 ;;
     esac
     name=$arms_name-$unit
