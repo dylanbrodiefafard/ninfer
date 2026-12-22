@@ -114,8 +114,8 @@ KINDS = (
 RESTORE = (31, 189)
 BOOK_BYTES = 14_515_200  # One expert in MXB3_BOOK64.
 # Importance-weighted squared error relative to the source, by codec (held-out planes, 2026-12-21).
-# vq4b6 has 0.70 of iq1_m's weight error by its own study, on other planes; its output error was 0.65 of iq1_m's.
-ERROR = {"iq1_m": 0.182, "vq4b6": 0.127, "iq2_xxs": 0.110, "iq2_xs": 0.082, "mxb3": 0.0124}
+# vq4b6 has 0.60-0.62 of iq1_m's output error on the first experts measured with its final books; 0.115 is 0.63.
+ERROR = {"iq1_m": 0.182, "vq4b6": 0.115, "iq2_xxs": 0.110, "iq2_xs": 0.082, "mxb3": 0.0124}
 USED = ("iq1_m", "iq2_xxs", "iq2_xs", "mxb3")  # What a list may use without --codecs.
 SEGMENT = {
     "iq1_m": 56,
@@ -1310,7 +1310,7 @@ def vq4_arms(pack, folder, shares):
     gate and up, and only those of down."""
     share, arms = np.nanmean(shares["code"], axis=0), {"vq4": {}, "vq4-gate_up": {}, "vq4-down": {}}
     size = extents(CODECS)
-    part, count, grown = 0.0, 0, dict.fromkeys(arms, 0)
+    part, count, grown, better = 0.0, 0, dict.fromkeys(arms, 0), dict.fromkeys(arms, 0.0)
     for layer, expert in most_used(pack, shares, "iq1_m"):
         if not (folder / vq4.name(layer, expert)).exists():
             continue
@@ -1323,9 +1323,15 @@ def vq4_arms(pack, folder, shares):
                 more = size[at, CODECS.index("vq4b6")] - size[at, CODECS.index("iq1_m")]
                 grown[f"vq4-{plane}"] += int(more)
                 grown["vq4"] += int(more)
+                gain = (
+                    share[layer, expert] * (ERROR["iq1_m"] - ERROR["vq4b6"]) * (2 - at) / 3 / LAYERS
+                )
+                better[f"vq4-{plane}"] += gain
+                better["vq4"] += gain
         arms["vq4"][record] = "vq4b6" if len(wanted) == 2 else f"vq4b6:{wanted[0]}"
     print(f"{count} experts with {part / LAYERS:.1%} of the coding router share;",
-          ", ".join(f"{a}: {len(d)} experts, {grown[a] / 1e6:.0f} MB larger" for a, d in arms.items()))  # fmt: skip
+          ", ".join(f"{a}: {len(d)} experts, {grown[a] / 1e6:.0f} MB larger, weight error -{better[a]:.4f}"
+                    for a, d in arms.items()))  # fmt: skip
     entry = {"vq4b6": {"dir": str(folder.resolve())}}
     return {"donors": entry, "null": False, "arms": {a: {"donor": d} for a, d in arms.items()}}
 

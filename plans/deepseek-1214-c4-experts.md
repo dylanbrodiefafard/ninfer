@@ -405,6 +405,38 @@ experts as `book-1000`. The lists assume that an error in any plane harms alike 
   error plus 1.6 x missed share by at least 2% at the measured factor, and still misses at most 4.33% on coding.
 - **Only coding decides.** Turn starts are shown beside it.
 
+## 4c. The test of VQ4B6, and what the coding part showed
+
+**The coding part (640 rows of 5 sessions, 2026-12-21).** KL to the full model on coding:
+
+| Arm | Weight error | Missed | KL |
+|---|---:|---:|---:|
+| `03u4n` | 0.135 | 4.3% | 0.0568 |
+| `book-1000` | 0.077 | 4.8% | 0.0430 |
+| `book-2000` | 0.055 | 6.1% | 0.0411 |
+| `book-4000` | 0.027 | 10.2% | 0.0445 |
+| `drop-2000` | 0.132 | 6.1% | 0.0598 |
+
+`arms.py price` gives 1.02 with a 90% range of 0.42 to 1.40. The linear model fits all five arms within 0.0006: KL
+rises by 0.247 for each unit of weight error and by 0.0025 for each point missed. Five sessions are few, so the range is
+probably too narrow. A price of 1.4 would be allowed by the rule in section 4. It changes the predicted KL on coding by
+less than 0.0005, so the lists stay at 1.6.
+
+**The arms** (`encode_vq4.py`, then `arms.py vq4`): `03u4n` with the IQ1_M planes of its most used experts in VQ4B6, all
+of them (`vq4`), only those of gate and up, and only those of down. They show the format's effect on the model's
+output. They run weights in full arithmetic, so they do not show the effect of the kernels' 8-bit activations.
+
+**How the result is read, fixed before the scores.** The model predicts that KL on coding falls by 0.247 times the drop in
+weight error, which `arms.py vq4` prints. The gain is the KL of `packed` minus that of `vq4` on the same coding rows, with a
+90% range over sessions.
+
+- **Confirmed:** the gain is at least half of the prediction, and its range is above zero. B stays as it is.
+- **Refuted:** the gain is zero or negative. B is not recommended; A is.
+- **Open:** anything else. B may stay a candidate, and the page for the owner says that its gain is calculated only.
+- `start` is a guard: if `vq4` opens with prose more readily than `packed` on most of the four rows, the result is at most
+  open.
+- The two single arms only say whether one of the planes falls short. They change no list by themselves.
+
 ## 5. Path to Wednesday
 
 | When | Where | Step | Time |
