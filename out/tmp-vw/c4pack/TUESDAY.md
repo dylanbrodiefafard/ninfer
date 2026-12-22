@@ -226,7 +226,18 @@ $P/out/tmp-prod/start-deepseek-1214.sh --pack max-1214-c4b --execute --build dee
 ```
 
 The same commands with `max-1214-c4a` start the backup. The script reads the pack, server, split and pins from
-the gate's receipt. The way back to 03u4n is one command, printed by `--help`.
+the gate's receipt.
+
+**The way back to 03u4n** (ranked split; its dry run passed on 2026-12-22 at 01:11):
+
+```bash
+$P/out/tmp-prod/start-deepseek-1214.sh --pack max-1214-protected-03u4n --execute --build deepseek-main-next \
+    --allow-rollback --accept-gate-status --yes
+```
+
+Do not use the command that `--help` prints: it names no build and so means `deepseek-main-cand1222`, which has no
+completed gate. 03u4n does not start on `deepseek-1214-c4-v7`, because no gate writes a receipt for it there. After a
+start on `deepseek-1214-c4-v7`, every older build needs `--allow-rollback`.
 
 ## The servers
 
