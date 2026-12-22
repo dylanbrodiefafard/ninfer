@@ -1,5 +1,8 @@
 import json
 import subprocess
+import sys
+import time
+from datetime import datetime
 from pathlib import Path
 
 import deepseek_pack_gate as pack
@@ -101,7 +104,9 @@ def start(checkout, receipt):
 
 
 def test_start_needs_a_complete_receipt_for_this_pack(tmp_path):
-    (tmp_path / "correct.json").write_text("{}")
+    for part in pack.REQUIRED:
+        (tmp_path / f"{part}.json").write_text("{}")
+    digests = {part: pack.gate.digest(tmp_path / f"{part}.json") for part in pack.REQUIRED}
     receipt = {
         "status": "complete",
         "pack": "c4",
@@ -114,7 +119,7 @@ def test_start_needs_a_complete_receipt_for_this_pack(tmp_path):
         "expert_pair_split": "layer-balanced",
         "expert_primary_pins": "none",
         "coding_clearly_worse": False,
-        "parts": {"correct": pack.gate.digest(tmp_path / "correct.json")},
+        "parts": digests,
     }
     result = start(tmp_path, receipt)
     assert result.returncode == 0, result.stderr
@@ -135,7 +140,94 @@ def test_start_needs_a_complete_receipt_for_this_pack(tmp_path):
         {"max_context": 262144},
         {"engram_sha256": "f" * 64},
         {"parts": {}},
-        {"parts": {"correct": "0" * 64}},
-        {"parts": {"speed": "0" * 64}},
+        {"parts": digests | {"correct": "0" * 64}},
+        {"parts": {part: digests[part] for part in digests if part != "speed"}},
     ):
         assert start(tmp_path, receipt | change).returncode != 0, change
+    # A named measured part may be missing for a reason, with --accept-gate-status; a blocking one never.
+    for part in pack.REQUIRED:
+        excused = {
+            "parts": {name: digests[name] for name in digests if name != part},
+            "missing_parts": [part],
+        }
+        assert start(tmp_path, receipt | excused).returncode != 0, part
+        result = start(tmp_path, receipt | excused | {"missing_reason": "no time"})
+        assert (result.returncode != 0) == (part in pack.BLOCKING), part
+        if result.returncode == 0:
+            assert result.stdout.splitlines()[5] == "true"
+
+
+def test_finish_leaves_out_only_named_measured_parts(tmp_path, monkeypatch):
+    published = {}
+    monkeypatch.setattr(
+        pack, "atomic_json", lambda path, value: published.update({path.name: value})
+    )
+    sealed = config() | {
+        "expert_pair_split": "layer-balanced",
+        "expert_primary_pins": "auto",
+        "source_revision": "d" * 40,
+        "release_sha256": "b" * 64,
+        "artifact_sha256": "a" * 64,
+        "engram_sha256": "e" * 64,
+        "expert_list_sha256": "f" * 64,
+        "inventory": "separate",
+        "max_context": 409600,
+    }
+    for part in pack.REQUIRED:
+        if part not in ("coding", "starts"):
+            (tmp_path / f"{part}.json").write_text("{}")
+    startup = {"steps": {"c16": {"placement_digest": "0"}}}
+    (tmp_path / "startup.json").write_text(json.dumps(startup))
+    pack.finish(tmp_path, sealed)
+    pack.finish(tmp_path, sealed, ["coding"], "no time")
+    assert not published
+    for without, reason in ((["coding", "starts"], None), (["server", "coding", "starts"], "x")):
+        with pytest.raises(RuntimeError):
+            pack.finish(tmp_path, sealed, without, reason)
+    pack.finish(tmp_path, sealed, ["coding", "starts"], "no time")
+    receipt = published["complete.json"]
+    assert receipt["missing_parts"] == ["coding", "starts"]
+    assert receipt["missing_reason"] == "no time" and receipt["coding_clearly_worse"] is None
+
+
+def test_until_never_starts_a_part_that_would_end_later(tmp_path, capsys):
+    now = datetime(2026, 12, 23, 7, 0).astimezone()
+    limit = now.timestamp() + 60 * pack.minutes("speed")[0]
+    assert pack.fits(tmp_path, "speed", limit, now)
+    assert not pack.fits(tmp_path, "speed", limit - 60, now)
+    assert "speed: would end about 07:39" in capsys.readouterr().out
+    # Finished steps are not run again.
+    (tmp_path / "step-pair-0.json").write_text("{}")
+    assert pack.fits(tmp_path, "speed", limit - 60, now)
+
+
+def test_stopping_the_runner_ends_the_scoring_workers(tmp_path):
+    lock, ready = tmp_path / "gpu.lock", tmp_path / "ready"
+    # The worker is a grandchild that holds the lock, as under c4x/run.sh.
+    inner = f"touch {ready}; sleep 60 & wait"
+    script = f"flock {lock} bash -c '{inner}' & wait"
+    code = (
+        "import signal, sys\nimport deepseek_pack_gate as pack\n"
+        "signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))\n"
+        "pack.run_group(['bash', '-c', sys.argv[1]])\n"
+    )
+    with subprocess.Popen([sys.executable, "-B", "-c", code, script], cwd=HERE) as runner:
+        deadline = time.monotonic() + 20
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert subprocess.run(["flock", "-n", lock, "true"], check=False).returncode == 1
+        runner.terminate()
+        assert runner.wait(timeout=20) == 143
+    assert subprocess.run(["flock", "-n", lock, "true"], check=False).returncode == 0
+
+
+def test_swapped_placement_keeps_the_pinned_records():
+    names = ["mxfp4", "iq1_m", "iq2_xxs", "mxb3", "iq1_m", "iq1_m"]
+    records = {str(i): {"new": [name, name]} for i, name in enumerate(names)}
+    owners = [0, 0, 1, 2, 1, 2]
+    assignment = {"source_ids": list(range(6)), "owners": owners}
+    target = pack.swapped_map(
+        assignment, {"layers": [{"records": records}]}, [1 << 26] * 3, ["mxfp4"]
+    )
+    assert target["source_ids"] == assignment["source_ids"]
+    assert target["owners"][0] == 0 and target["owners"][1] != 0

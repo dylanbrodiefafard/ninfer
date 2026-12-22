@@ -22,6 +22,8 @@ A dry run can preview a pending main gate or an occupied proxy without changing 
 A pack qualified by deepseek_pack_gate.py starts with --build deepseek-1214-c4-server. Its receipt
 out/tmp-prod/deepseek-pack-gate/<pack>/complete.json supplies every pin, the pair split and
 --expert-primary-pins, all as tested; without it, or with another pack or server, nothing starts.
+A receipt that leaves out a measured part, or whose coding score is clearly worse or unknown, also needs
+--accept-gate-status; the reason goes into the manifest.
 Back to 03u4n on its previous build, after stopping the container:
      out/tmp-prod/start-deepseek-1214.sh --pack max-1214-protected-03u4n --execute \
        --allow-rollback --accept-gate-status --yes
@@ -312,6 +314,13 @@ wrong += [
     if not re.fullmatch(pattern, str(receipt.get(key)))
 ]
 parts = Path(path).parent
+blocking = {"correct", "startup", "longctx", "server"}
+measured = {"speed", "coding", "turns", "leaks", "replies", "starts"}
+present, missing = set(receipt.get("parts") or {}), set(receipt.get("missing_parts") or [])
+if not blocking <= present or present | missing != blocking | measured or present & missing:
+    wrong.append("the list of parts")
+if missing and not receipt.get("missing_reason"):
+    wrong.append("missing_reason")
 wrong += [
     f"part {name}"
     for name, digest in (receipt.get("parts") or {"": None}).items()
@@ -320,8 +329,12 @@ wrong += [
 ]
 if wrong:
     sys.exit(f"Pack gate receipt {path} does not match: {', '.join(wrong)}")
-decision = {"pack_gate": path, "coding_clearly_worse": receipt.get("coding_clearly_worse")}
-flagged = receipt.get("coding_clearly_worse") is not False
+decision = {"pack_gate": path, "coding_clearly_worse": receipt.get("coding_clearly_worse"),
+            "missing_parts": sorted(missing), "missing_reason": receipt.get("missing_reason")}
+flagged = bool(missing) or receipt.get("coding_clearly_worse") is not False
+if missing:
+    print(f"The gate receipt leaves out: {', '.join(sorted(missing))}"
+          f" ({receipt['missing_reason']})", file=sys.stderr)
 print(receipt["release_sha256"], receipt["image"], receipt["artifact_sha256"], path,
       hashlib.sha256(raw).hexdigest(), "true" if flagged else "false", json.dumps(decision),
       receipt["source_revision"], receipt["expert_pair_split"], receipt["expert_primary_pins"],

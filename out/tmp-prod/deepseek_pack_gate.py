@@ -12,17 +12,22 @@ Both packs run on the same build in the same session. Parts, in running order:
   longctx  a needle test near the 409,600-token limit
   server   loop recovery, short loops and forced closes of this build
   starts   reference scoring of first turns with thinking off, and of turn control
+  speed-2 to speed-4  two more restart pairs each: about +/-3% with all, instead of +/-6%
 
 `correct`, `startup`, `longctx` and `server` must pass. The others are measured: --report shows them
 beside 03u4n with 95% intervals, and the owner decides. Coding clearly worse than 03u4n is reported as
-STOP. The receipt complete.json needs every part, and start-deepseek-1214.sh starts the pack only from
-it, with the split and pins that ran here.
+STOP. start-deepseek-1214.sh starts the pack only from the receipt complete.json, with the split and pins
+that ran here. The receipt needs every part but speed-2 to speed-4. When the owner decides to start without a
+measured part, --finish --without PART --reason TEXT names it in the receipt.
 
 Steps end early only when their output is silent for the stall time, or at a backstop of about three
-times the estimate. A repeated command skips finished steps. No part starts while production is up.
+times the estimate. A repeated command skips finished steps. No part starts while production is up, and
+with --until none that is estimated to end later; a part that has started is never cut off for it. The
+parts that can block the pack run first, and the extra speed pairs last.
 
 usage: deepseek_pack_gate.py --pack ID [--split S] [--pins P] --seal          CPU, hashes the build
-       deepseek_pack_gate.py --pack ID --dry-run | --execute [--only PART]... | --report
+       deepseek_pack_gate.py --pack ID --dry-run | --execute [--only PART]... [--until HH:MM]
+       deepseek_pack_gate.py --pack ID --report | --finish [--without PART]... [--reason TEXT]
 The water-cannon story is a test only: never fit a pack to it.
 """
 
@@ -40,6 +45,7 @@ import tempfile
 import time
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import deepseek_balance_gate as balance
@@ -74,8 +80,10 @@ ARMS = ("03u4n", "new")
 BASELINE = "/packs/03u4n.ninfer"
 CANDIDATE = "/packs/new.ninfer"
 P5_LANES = codec.LANES
-# Enough for a clear slowdown at C1 and C4: deepseek-main-next's six pairs gave about +/-4%.
+# deepseek-main-next's six pairs gave about +/-4% at C4: four give about +/-6%, ten about +/-3%.
 SPEED_PAIRS = 4
+EXTRA_SPEED = {"speed-2": (4, 5), "speed-3": (6, 7), "speed-4": (8, 9)}
+SPEED_PAIR_MINUTES = 9.5
 SEEDS_PER_BLOCK = 5
 TURN_BLOCKS = 2
 # ctxa is the request of the 4b leak screen; the panels are its recorded loops.
@@ -94,10 +102,12 @@ def in_order(name, limit):
     return {f"{name}-{index}-{arm}": limit for index, arm in enumerate(order)}
 
 
+SPEED_PAIR = Limit(SPEED_PAIR_MINUTES, 4, 30)
 # Minutes. Silence is long only where a program prints nothing: P5 while it loads, Engine tests, and
 # the scoring runs, which watch their own log.
 STEPS = {
     "correct": {
+        "resident": Limit(3, 6, 10),
         "p5-served": Limit(3, 6, 10),
         "p5-swapped": Limit(3, 6, 10),
         "logits": Limit(2, 6, 8),
@@ -105,28 +115,36 @@ STEPS = {
         "engine-profile": Limit(6, 8, 18),
     },
     "startup": {"c16": Limit(9, 4, 27)},
-    "speed": {f"pair-{pair}": Limit(balance.PAIR_MINUTES, 4, 24) for pair in range(SPEED_PAIRS)},
-    "turns": in_order("turns", Limit(16, 5, 48)),
-    "leaks": in_order("leaks", Limit(10, 5, 30)),
-    "replies": {f"replies-{arm}": Limit(13, 5, 40) for arm in ARMS},
+    "speed": {f"pair-{pair}": SPEED_PAIR for pair in range(SPEED_PAIRS)},
+    # A reply prints only when it is complete; the longest silence so far was 219 s.
+    "turns": in_order("turns", Limit(16, 12, 48)),
+    "leaks": in_order("leaks", Limit(10, 12, 30)),
+    "replies": {f"replies-{arm}": Limit(13, 12, 40) for arm in ARMS},
     "longctx": {"longctx": Limit(6, 5, 18)},
     "server": {
-        "recovery": Limit(6, 5, 18),
+        "recovery": Limit(6, 8, 18),
         "loops": Limit(5, 5, 15),
         "close": Limit(4, 5, 12),
     },
-}
+} | {part: {f"pair-{pair}": SPEED_PAIR for pair in pairs} for part, pairs in EXTRA_SPEED.items()}
 # Reference scoring runs on the host through c4x/run.sh, which has its own container, locks, stall
 # watch and resume. Minutes for two arms at the rate of 2026-12-21.
 SCORING = {"coding": (("coding",), 40), "starts": (("start", "turns"), 80)}
-PARTS = ("correct", "startup", "speed", "coding", "turns", "leaks", "replies", "longctx", "server",
-         "starts")  # fmt: skip
+REQUIRED = ("correct", "startup", "speed", "longctx", "server", "coding", "leaks", "turns", "replies",
+            "starts")  # fmt: skip
+PARTS = (*REQUIRED, *EXTRA_SPEED)
+BLOCKING = ("correct", "startup", "longctx", "server")
 VERIFY_MINUTES = (1, 5)
 PACK_PARTS = tuple(part for part in PARTS if part in STEPS)
 
 # These modules read their settings from their own globals.
 codec.STEPS = STEPS
 balance.BUILD, balance.NAME = BUILD, NAME
+balance.CELLS = [*balance.CELLS, gate.Cell("code", 12, 1, 288, 128)]
+balance.WIDTHS = (*balance.WIDTHS, 12)
+balance.LOWER_BOUND_PCT = balance.LOWER_BOUND_PCT | {12: 0}
+# Two-sided 95% Student t quantiles by degrees of freedom.
+gate.T95 |= {3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262}
 balance.ENTRY = gate.ENTRY.replace("deepseek_main_gate.py", Path(__file__).name)
 
 
@@ -185,6 +203,21 @@ def settings(argv, artifact, split, pins):
     return argv if pins == "auto" else [*argv, "--expert-primary-pins", pins]
 
 
+def pinned_codecs(pins):
+    """The codecs whose records these pins keep on the 5090, from the codec table of the build."""
+    if pins == "none":
+        return []
+    header = BUILD / "source/include/ninfer/ops/iq_expert_record.h"
+    table = gate.run("docker", "exec", gate.BUILDER, "cat", str(header))
+    rows = re.findall(r'\{"(\w+)", \d+, (?:true|false), (true|false),', table)
+    codecs = dict(rows)
+    if set(codecs) != set(codec.BLOCK_BYTES):
+        raise RuntimeError(f"unexpected codec table in {header}")
+    if codecs["mxb3"] != "true":
+        raise RuntimeError("this build keeps MXB3 on the 5090 by default; build a newer revision")
+    return [slug for slug, default in rows if default == "false"]
+
+
 def seal(pack, split, pins, baseline_split):
     checks = json.loads(gate.MANIFEST.read_text())
     argv = checks["server_argv"]
@@ -194,6 +227,9 @@ def seal(pack, split, pins, baseline_split):
         raise RuntimeError("the production command already sets the split or the pins")
     path = pack_file(pack)
     digest, expert_list, inventory = verified_pack(path, pins)
+    if inventory == "shared" and pins != "auto":
+        # The Engine tests load this pack's cal1 profile too, which accepts no pins.
+        raise RuntimeError("a pack with cal1's planes needs --pins auto")
     revision, server = gate.run(
         "docker", "exec", gate.BUILDER, "cat", str(BUILD / "source-revision")
     ).split()
@@ -216,6 +252,7 @@ def seal(pack, split, pins, baseline_split):
         "inventory": inventory,
         "expert_pair_split": split,
         "expert_primary_pins": pins,
+        "pinned_codecs": pinned_codecs(pins),
         "baseline_split": baseline_split,
         "source_revision": revision,
         "release_sha256": server,
@@ -319,9 +356,9 @@ def option(argv, name, default=None):
     return argv[argv.index(name) + 1] if name in argv else default
 
 
-def p5(directory, config, placement, *extra):
-    """P5's own checks on the new pack: graph against eager, sampling, and its logits to a file."""
-    report, logits = directory / "report.json", directory / "logits.bin"
+def run_p5(directory, config, placement, *extra):
+    """Run P5 on the new pack; return its exit code, report and placement."""
+    report = directory / "report.json"
     argv = [
         gate.VERIFIED / Path(codec.P5).name,
         *("--weights", CANDIDATE, "--engram-tier", config["engram"], "--expert-profile", "decomp"),
@@ -329,26 +366,43 @@ def p5(directory, config, placement, *extra):
         *("--pair-placement", placement),
         *("--prefill-mode", "replay", "--kv-capacity", codec.KV_TOKENS, "--lanes", P5_LANES),
         *("--prompt", cand.P5_PROMPT, "--steps", cand.P5_STEPS, "--speed-rounds", 0),
-        *("--logit-output", logits, "--expert-map-out", directory / "map.json", "--out", report),
+        *("--expert-primary-pins", config["expert_primary_pins"], "--out", report),
         *extra,
         *(f"/panels/p{lane:02}.json" for lane in range(P5_LANES)),
     ]
     log = directory / "p5.log"
     with gate.workload([str(item) for item in argv], log) as process:
-        # P5 returns 2 when batching alone exceeds its route floor, which this pack may do.
-        if process.wait() not in (0, 2):
-            raise RuntimeError(f"P5 failed ({process.returncode}): {log}")
-    summary = json.loads(report.read_text())
+        code = process.wait()
+    # P5 returns 2 when batching alone exceeds its route floor, which this pack may do.
+    if code not in (0, 2):
+        raise RuntimeError(f"P5 failed ({code}): {log}")
+    return code, json.loads(report.read_text()), codec.placement(log.read_text())
+
+
+def resident(directory, config, _root):
+    """Read every expert record back from the card that holds it and compare it with the pack."""
+    placement = cand.P5_SPLITS[config["expert_pair_split"]]
+    code, summary, placed = run_p5(directory, config, placement, "--resident-only")
+    if code != 0:
+        raise RuntimeError(f"the resident check returned {code}")
+    return {"placement": placed, "resident_records": summary["resident_records"]}
+
+
+def p5(directory, config, placement, *extra):
+    """P5's own checks on the new pack: graph against eager, sampling, and its logits to a file."""
+    extra += ("--logit-output", directory / "logits.bin")
+    extra += ("--expert-map-out", directory / "map.json")
+    _, summary, placed = run_p5(directory, config, placement, *extra)
     if problem := cand.p5_problem(summary):
-        raise RuntimeError(f"P5: {problem}; see {log}")
+        raise RuntimeError(f"P5: {problem}; see {directory}")
     if summary.get("mixed_inventory") is not True:
         raise RuntimeError("the pack was not loaded as a typed inventory")
-    return {"placement": codec.placement(log.read_text()), "summary": summary}
+    return {"placement": placed, "summary": summary}
 
 
 def p5_served(directory, config, _root):
     placement = cand.P5_SPLITS[config["expert_pair_split"]]
-    return p5(directory, config, placement, "--expert-primary-pins", config["expert_primary_pins"])
+    return p5(directory, config, placement)
 
 
 def finished(root, name):
@@ -357,18 +411,49 @@ def finished(root, name):
     return root / value["directory"], value
 
 
+def swapped_map(assignment, receipt, usable, pinned):
+    """codec.swapped_map() for all but the pinned records, which stay on the 5090."""
+    kept, stays, row = [], [], 0
+    layers = []
+    for layer in receipt["layers"]:
+        records = layer["records"]
+        layers.append({"records": {}})
+        for source in assignment["source_ids"][row : row + len(records)]:
+            codecs = records[str(source)]["new"]
+            stays.append(not set(pinned).isdisjoint(codecs))
+            if stays[-1]:
+                sizes = zip(codec.PLANE_BLOCKS, codecs, strict=True)
+                kept.append(sum(blocks * codec.BLOCK_BYTES[name] for blocks, name in sizes))
+            else:
+                layers[-1]["records"][str(source)] = records[str(source)]
+        row += len(records)
+    if row != len(assignment["owners"]):
+        raise RuntimeError("the receipt and the placement map list different records")
+    moving = {
+        name: [value for value, stay in zip(assignment[name], stays, strict=True) if not stay]
+        for name in ("source_ids", "owners")
+    }
+    moved = codec.swapped_map(moving, {"layers": layers}, [usable[0] - sum(kept), *usable[1:]])
+    owners = iter(moved["owners"])
+    return moved | {
+        "source_ids": assignment["source_ids"],
+        "owners": [0 if stay else next(owners) for stay in stays],
+    }
+
+
 def p5_swapped(directory, config, root):
-    """The same tokens with every record of the 5090 on an R9700, and as many the other way."""
+    """The same tokens with every record that may leave the 5090 on an R9700, and as many the other
+    way."""
     source, served = finished(root, "p5-served")
     receipt = json.loads(Path("/receipt.json").read_text())
-    target = codec.swapped_map(
-        json.loads((source / "map.json").read_text()), receipt, served["placement"]["usable_bytes"]
-    )
+    # A later start may measure slightly less free memory; the pack leaves little room for more.
+    usable = [size - (16 << 20) for size in served["placement"]["usable_bytes"]]
+    assignment = json.loads((source / "map.json").read_text())
+    target = swapped_map(assignment, receipt, usable, config["pinned_codecs"])
     path = directory / "swapped.json"
     path.write_text(json.dumps(target))
     # As the codec gate: `interleaved` plans no copies, and the map fixes every owner.
-    extra = ("--expert-primary-pins", "none", "--expert-map-in", path)
-    return p5(directory, config, "interleaved", *extra)
+    return p5(directory, config, "interleaved", "--expert-map-in", path)
 
 
 def logits_part(_directory, _config, root):
@@ -561,6 +646,7 @@ def recovery(directory, config, root):
 
 
 RUN = {
+    "resident": resident,
     "p5-served": p5_served,
     "p5-swapped": p5_swapped,
     "logits": logits_part,
@@ -660,7 +746,12 @@ def score_replies(config):
                 stream = path.read_bytes().splitlines(keepends=True)
                 try:
                     row = common.parse_local(stream, tools[key], vocab)
-                    row["stop_cause"] = common.stop_cause(stream, completions, seen)
+                    # A stream error has no complete stream to join with the server's record.
+                    row["stop_cause"] = (
+                        None
+                        if row["finish"] == "error"
+                        else common.stop_cause(stream, completions, seen)
+                    )
                 except common.RowError as error:
                     row = {"invalid": error.reason}
                 rows.append(row | {"context": key, "seed": int(seed), "label": labels[key]})
@@ -741,7 +832,7 @@ def reply_table(rows):
 def speed_table(root):
     pairs = [
         json.loads((root / f"step-pair-{pair}.json").read_text())["result"]
-        for pair in range(SPEED_PAIRS)
+        for pair in range(SPEED_PAIRS + sum(map(len, EXTRA_SPEED.values())))
         if (root / f"step-pair-{pair}.json").is_file()
     ]
     if len(pairs) < SPEED_PAIRS:
@@ -749,7 +840,7 @@ def speed_table(root):
     # balance.ab_report() compares its second split with its first.
     named = [dict(zip(balance.SPLITS, (p["03u4n"], p["new"]), strict=True)) for p in pairs]
     report = balance.ab_report(named)
-    lines = ["\nspeed, new against 03u4n [95% over restart pairs]"]
+    lines = [f"\nspeed, new against 03u4n [95% over {len(pairs)} restart pairs]"]
     for width, entry in report["widths"].items():
         value = entry["full_width_tok_s"]
         rates = [
@@ -809,12 +900,41 @@ def c3_python(argv, **options):
     )
 
 
+def run_group(argv, **options):
+    """Run a command in its own session, and end all of it if this process is stopped: a scoring
+    worker left behind would keep the lock of the R9700s."""
+    with subprocess.Popen(argv, start_new_session=True, **options) as process:
+        try:
+            code = process.wait()
+        except BaseException:
+            for number, seconds in ((signal.SIGTERM, 45), (signal.SIGKILL, 10)):
+                try:
+                    os.killpg(process.pid, number)
+                except ProcessLookupError:
+                    break
+                deadline = time.monotonic() + seconds
+                while time.monotonic() < deadline and group_alive(process):
+                    time.sleep(0.2)
+            raise
+    if code != 0:
+        raise RuntimeError(f"{argv[0]} stopped ({code})")
+
+
+def group_alive(process):
+    process.poll()  # Reap the leader, so that only live members keep the group.
+    try:
+        os.killpg(process.pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
 def score(root, config, part):
     name = f"pack-{config['pack']}"
     work = Path(config["files"]["new"]["path"]).parent
     c3_python(["../c4pack/score_arms.py", str(work), str(SCORES / f"{name}.json")])
     env = os.environ | {"ARMS": name, "C4X_ROOT": str(SCORES)}
-    subprocess.run(scoring_argv(config, part), cwd=C4 / "c4x", env=env, check=True)
+    run_group(scoring_argv(config, part), cwd=C4 / "c4x", env=env)
     text = c3_python(scoring_argv(config, part, readout=True), stdout=subprocess.PIPE).stdout
     atomic_json(root / f"{part}.json", {"status": "measured", "readout": text})
 
@@ -860,20 +980,29 @@ def report(root, config):
             subprocess.run([*measure, "--ref", str(HOLDOUT)], check=True)
 
 
-def finish(root, config):
-    """Publish the receipt that start-deepseek-1214.sh needs, once every part exists."""
-    values = {part: root / f"{part}.json" for part in PARTS}
-    if missing := [part for part, path in values.items() if not path.is_file()]:
-        print(f"No receipt yet; unfinished: {', '.join(missing)}")
+def finish(root, config, without=(), reason=None):
+    """Publish the receipt that start-deepseek-1214.sh needs, once every part exists or is excused."""
+    values = {part: root / f"{part}.json" for part in REQUIRED}
+    missing = [part for part, path in values.items() if not path.is_file()]
+    if refused := [part for part in without if part in BLOCKING or part not in missing]:
+        raise RuntimeError(f"cannot leave out {', '.join(refused)}: blocking, or finished")
+    if unexcused := [part for part in missing if part not in without]:
+        print(f"No receipt yet; unfinished: {', '.join(unexcused)}")
         return
+    if missing and not (reason and reason.strip()):
+        raise RuntimeError("leaving out a part needs --reason")
+    values = {part: path for part, path in values.items() if part not in missing}
+    clearly_worse = None
+    if "coding" in values:
+        clearly_worse = coding_stop(json.loads(values["coding"].read_text())["readout"])
     keys = ("pack", "expert_list_sha256", "inventory", "expert_pair_split", "expert_primary_pins",
             "source_revision", "release_sha256", "artifact_sha256", "engram_sha256", "image",
             "max_context")  # fmt: skip
     startup_value = json.loads(values["startup"].read_text())["steps"]["c16"]
     atomic_json(
         root / "complete.json",
-        {"status": "complete", "coding_clearly_worse": coding_stop(
-            json.loads(values["coding"].read_text())["readout"])}
+        {"status": "complete", "coding_clearly_worse": clearly_worse,
+         "missing_parts": missing, "missing_reason": reason if missing else None}
         | {key: config[key] for key in keys}
         | {
             "placement_digest": startup_value["placement_digest"],
@@ -883,10 +1012,33 @@ def finish(root, config):
     print(root / "complete.json")
 
 
-def execute(root, config, parts):
+def minutes_left(root, part):
+    """The estimate of a part, less its finished steps."""
+    done = sum(
+        limit.estimate
+        for name, limit in STEPS.get(part, {}).items()
+        if (root / f"step-{name}.json").is_file()
+    )
+    return minutes(part)[0] - done
+
+
+def clock(minutes_ahead, now=None):
+    return (now or datetime.now().astimezone()) + timedelta(minutes=minutes_ahead)
+
+
+def fits(root, part, until, now=None):
+    """Announce when a part would end; whether that is before --until (seconds since the epoch)."""
+    end = clock(minutes_left(root, part), now)
+    late = until is not None and end.timestamp() > until
+    print(f"{part}: would end about {end:%H:%M}{', after --until: not started' if late else ''}",
+          flush=True)  # fmt: skip
+    return not late
+
+
+def execute(root, config, parts, until=None):
     if config["gate_sha256"] != gate_sources() or config["case_sha256"] != case_sources():
         raise RuntimeError("the gate scripts changed after sealing")
-    cand.ROOT, cand.NAME, cand.TIMED = root, NAME, ("speed",)
+    cand.ROOT, cand.NAME, cand.TIMED = root, NAME, ("speed", *EXTRA_SPEED)
     os.umask(0o077)
     with (root / "campaign.lock").open("a") as campaign:
         fcntl.flock(campaign, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -902,7 +1054,7 @@ def execute(root, config, parts):
                 print(f"{part}: done")
                 continue
             try:
-                run_part(root, config, part)
+                run_part(root, config, part, until)
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                 print(f"FAILED {part}: {error}", flush=True)
                 failed.append(part)
@@ -913,34 +1065,55 @@ def execute(root, config, parts):
         raise RuntimeError(f"failed: {', '.join(failed)}. Repeat the command to resume")
 
 
-def run_part(root, config, part):
-    if part in SCORING:
-        gate.check_production()
-        score(root, config, part)
-        return
+def run_part(root, config, part, until):
+    """Run one part to its end, unless it no longer fits before --until once the cards are free."""
     while not (root / f"{part}.json").is_file():
+        if not fits(root, part, until):
+            return
         gate.check_production()
         gate.check_memory()
         if not gate.locks_free():
-            time.sleep(5)
+            await_locks()
             continue
-        with cand.timed_run([part]), subprocess.Popen(launch_argv(config, root, part)) as client:
-            try:
-                code = client.wait()
-            except BaseException:
-                subprocess.run(["docker", "stop", "--time", "40", NAME], check=False)
-                raise
+        if part in SCORING:
+            score(root, config, part)
+            return
+        with cand.timed_run([part]):
+            # The wait for a build can be long.
+            gate.check_production()
+            gate.check_memory()
+            if not fits(root, part, until):
+                return
+            with subprocess.Popen(launch_argv(config, root, part)) as client:
+                try:
+                    code = client.wait()
+                except BaseException:
+                    subprocess.run(["docker", "stop", "--time", "40", NAME], check=False)
+                    raise
         if code == 75:
             time.sleep(5)
         elif code != 0 or not (root / f"{part}.json").is_file():
             raise RuntimeError(f"stopped ({code}); see {root}")
 
 
+def await_locks():
+    print("waiting for the locks of the cards", flush=True)
+    while not gate.locks_free():
+        gate.check_production()
+        time.sleep(5)
+
+
 def preview(root, config, parts):
+    ends, ahead = {}, 0
+    for part in parts:
+        if not (root / f"{part}.json").is_file():
+            ahead += minutes_left(root, part)
+            ends[part] = f"{clock(ahead):%H:%M}"
     show = {
         part: dict(zip(("estimate_min", "backstop_min"), minutes(part), strict=True))
         | {
             "done": (root / f"{part}.json").is_file(),
+            "ends_if_started_now": ends.get(part),
             "steps": {name: vars(limit) for name, limit in STEPS.get(part, {}).items()},
             "command": scoring_argv(config, part)
             if part in SCORING
@@ -948,8 +1121,7 @@ def preview(root, config, parts):
         }
         for part in parts
     }
-    total = sum(value["estimate_min"] for value in show.values() if not value["done"])
-    print(json.dumps({"plan": config, "parts": show, "estimate_min_left": total}, indent=2))
+    print(json.dumps({"plan": config, "parts": show, "estimate_min_left": ahead}, indent=2))
 
 
 def main():
@@ -961,11 +1133,12 @@ def main():
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--execute", action="store_true")
     mode.add_argument("--report", action="store_true")
+    mode.add_argument("--finish", action="store_true", help="CPU: publish the start receipt")
     mode.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--step", nargs=2, help=argparse.SUPPRESS)
     parser.add_argument("--pack", metavar="ID")
     parser.add_argument("--split", choices=balance.SPLITS, default="layer-balanced")
-    parser.add_argument("--pins", choices=PINS, default="none")
+    parser.add_argument("--pins", choices=PINS, default="auto")
     parser.add_argument(
         "--baseline-split",
         choices=balance.SPLITS,
@@ -973,12 +1146,18 @@ def main():
         help="the split that production uses with 03u4n",
     )
     parser.add_argument("--only", action="append", choices=PARTS)
+    parser.add_argument("--until", metavar="HH:MM", help="start no part estimated to end later")
+    parser.add_argument(
+        "--without", action="append", default=[], metavar="PART", help="measured part to leave out"
+    )
+    parser.add_argument("--reason", help="why the owner starts without it")
     args = parser.parse_args()
 
     def stop(signum, _frame):
         raise SystemExit(128 + signum)
 
-    signal.signal(signal.SIGTERM, stop)
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, stop)
     if args.step:
         child_main(args.step[0], Path(args.step[1]))
         return
@@ -1004,8 +1183,10 @@ def main():
             preview(root, config, parts)
         elif args.report:
             report(root, config)
+        elif args.finish:
+            finish(root, config, args.without, args.reason)
         else:
-            execute(root, config, parts)
+            execute(root, config, parts, cand.parse_until(args.until) if args.until else None)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"DeepSeek pack gate: {error}\n")
 
