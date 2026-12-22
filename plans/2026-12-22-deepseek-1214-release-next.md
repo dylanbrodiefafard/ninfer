@@ -31,11 +31,14 @@ Base: `deepseek-1214-next-fault-type` at 15d97fecb. Each part is one merge commi
 
 | Part | How |
 |---|---|
-| `--prefill-step` | not merged yet |
-| Engram read-ahead | `git revert -m 1` of its merge; no conflicts |
-| Recheck under load | `git revert -m 1`; only the build names in `deepseek_helper_check.py` conflict |
-| Placement counts | revert the clang-tidy fix, then `git revert -m 1`; only build names conflict |
-| Message checkpoint | start again at the recheck merge and merge the read-ahead; only build names conflict |
+| Placement counts | start without a counts file; the server then uses the compiled counts as today |
+| `--prefill-step` | not merged yet; without the option the steps stay at 16,384 tokens |
+| Engram read-ahead | `git revert -m 1` of its merge |
+| Recheck under load | `git revert -m 1` of its merge |
+| Message checkpoint | start again at the recheck merge, merge the read-ahead, then add the later commits |
+
+Tried on 0b5056491: server code and tests did not conflict in any of these, only
+`deepseek_helper_check.py`. After a revert the server is another one, so everything below runs again.
 
 ## 2. Qualification on the GPUs
 
