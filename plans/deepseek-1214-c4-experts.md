@@ -817,8 +817,20 @@ inside `03u4n`. Later runs showed that one run moves by about as much. In every 
 - **Noise:** `iq1m-again` is read like `vq`. If its mean on coding is at least as far from zero as that of `vq`, "better" and "worse" count as open.
 - **Repeats** count with the mean of all complete runs, as in 4i.
 
-**The size is not equal.** VQ4B6 needs 332,516,352 bytes more for these planes, and the first pack leaves only about 100 MB free. A pack with VQ4B6 downs would have
-to give up about 30 of its 9,543 experts. The test leaves that out. It is worth well under 0.001 KL by the fit of the dose test.
+**The size is not equal.** VQ4B6 needs 332,516,352 bytes more for these planes, and the first pack leaves only about 100 MB free. The test leaves that out. There are two
+ways to pay for it (calculated, 08:50):
+
+| | Experts | Coding missed | Recent private chats missed | News missed | 25 unseen sessions |
+|---|---:|---:|---:|---:|---:|
+| First pack | 9,543 | 4.08% | 4.70% | 9.91% | 4.09% |
+| VQ4B6 downs, 29 experts dropped, no space left | 9,514 | +0.06 | +0.06 | +0.10 | +0.05 |
+| VQ4B6 downs, 42 experts dropped, size of the first pack | 9,501 | +0.08 | +0.08 | +0.15 | +0.06 |
+| VQ4B6 also in place of IQ2_XXS downs, the list of 01:50 with 1 GB more | 9,574 | -0.06 | -0.05 | -0.12 | -0.05 |
+
+- **Dropping experts** costs at most 0.0002 KL on coding by the fit of 0.0025 for each point, about 4% of the limit for "equal". The experts are those with the least harm for each byte by the lists' own
+  objective.
+- **No expert has to go.** A VQ4B6 down is 410,624 bytes smaller than an IQ2_XXS down, at an error of .115 against .110. Changing 810 of the 1,521 IQ2_XXS downs,
+  four of the layers that use them, pays for all of it. This test does not cover that change.
 
 **Second step, if there is time:** both versions with their downs corrected to full length, each with factors fitted to its own planes. It compares four arms in
 one run with the program of 4h, and gets its own rule before its scores.
