@@ -27,7 +27,9 @@ given as a command of its own at any moment, says that they have stopped: the ti
 next. --play-on takes it back, or says that people play again; with --play-from since when. If nobody says
 anything, the timed parts run from --speed-latest on. --report decides on the quiet pairs alone and shows
 the others apart. The evening also runs the codec gate of this build (seal it first: deepseek_codec_gate.py
---build deepseek-1214-next-typed --seal); without its pass there is no receipt.
+--build deepseek-1214-next-typed --seal); without its pass there is no receipt. The codec gate sealed in
+the worktree deepseek-1214-next-fault-type runs only from there: finish all its parts, `margin` too, before
+an evening from another worktree.
 
 What a finished campaign of the same pack on deepseek-1214-c4-v9k measured is taken over where it holds for
 this build too, if both campaigns have the same files, settings and helper scripts. `coding` and `starts`
@@ -179,7 +181,8 @@ REPLY_PARTS = ("leaks", "turns", "replies")
 EARLIER_SAME = ("artifact_sha256", "expert_list_sha256", "inventory", "expert_pair_split",
                 "expert_primary_pins", "helper_margin_mib", "baseline_split", "engram_sha256", "image",
                 "max_context", "contexts_sha256", "case_sha256")  # fmt: skip
-PORTED_SCRIPTS = ("deepseek_pack_gate.py", "deepseek_codec_gate.py", "deepseek_main_lineage.py")
+PORTED_SCRIPTS = ("deepseek_pack_gate.py", "deepseek_codec_gate.py", "deepseek_main_lineage.py",
+                  "start-deepseek-1214.sh")  # fmt: skip
 # The parts of a plan that decide the replies.
 REPLY_SOURCE = ("release_sha256", "artifact_sha256", "argv", "contexts_sha256", "case_sha256")
 BLOCKING = ("correct", "startup", "longctx", "server")
@@ -502,11 +505,12 @@ def take_earlier(root, config, part):
             raise RuntimeError(
                 f"run the codec gate's part program first: it decides whether {part} can be taken over"
             )
-        # The marker comes first: reply_source() then finds the replies.
-        atomic_json(root / f"earlier-{part}.json", {"from_build": EARLIER_BUILD})
     done = other / f"{part}.json"
     origin = {"from_build": EARLIER_BUILD, "from_sha256": gate.digest(done)}
-    atomic_json(root / f"{part}.json", json.loads(done.read_text()) | origin)
+    value = json.loads(done.read_text())
+    # This campaign cannot vouch for the bytes of the backup that those runs scored too.
+    value.pop("backup", None)
+    atomic_json(root / f"{part}.json", value | origin)
     print(f"{part}: took over the finished work on {EARLIER_BUILD}", flush=True)
 
 
@@ -539,10 +543,16 @@ def arm_pack(root, config, part, arm):
     return config["shared"] if arm == "03u4n" and marker.is_file() else config["pack"]
 
 
+def taken_over(root, part):
+    """Whether the part's result is the earlier build's."""
+    path = root / f"{part}.json"
+    return path.is_file() and "from_build" in json.loads(path.read_text())
+
+
 def reply_source(root, config, part, arm):
     """Where the campaign that drew this arm's replies keeps its results and its private replies."""
     runs, private = RUNS, REPLIES
-    if (root / f"earlier-{part}.json").is_file():
+    if taken_over(root, part):
         runs, private = EARLIER_RUNS, EARLIER_REPLIES
         root = runs / config["pack"]
         config = json.loads((root / "plan.json").read_text())
@@ -1525,7 +1535,7 @@ def report(root, config):
             sides = [(root, config), (other, json.loads((other / "plan.json").read_text()))]
             # Always the first pack minus its backup.
             lines += compare_packs(*(sides if "shared" in config else sides[::-1]))
-    if (root / "water").is_dir() or (root / "earlier-replies.json").is_file():
+    if (root / "water").is_dir() or taken_over(root, "replies"):
         lines += water_table(root, config)
     print("\n".join(lines))
     for arm in ARMS:

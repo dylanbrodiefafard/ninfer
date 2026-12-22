@@ -357,9 +357,12 @@ def test_a_campaign_on_the_earlier_build_is_taken_over_where_it_holds(tmp_path, 
     monkeypatch.setattr(pack.codec, "results_root", lambda _: earlier_codec)
     argv = config()["argv"]
     plan = dict.fromkeys(pack.EARLIER_SAME, "x") | {"pack": "a", "argv": argv}
-    plan["gate_sha256"] = {"deepseek_pack_gate.py": "new", "deepseek_main_gate.py": "same"}
+    plan["gate_sha256"] = pack.gate_sources()
     other = plan | {"argv": {arm: ["/build/old", *words[1:]] for arm, words in argv.items()}}
-    other["gate_sha256"] = plan["gate_sha256"] | {"deepseek_pack_gate.py": "old"}
+    # The scripts of the earlier build's gate that name a build.
+    ported = dict.fromkeys(pack.PORTED_SCRIPTS, "old")
+    assert ported.keys() <= plan["gate_sha256"].keys()
+    other["gate_sha256"] = plan["gate_sha256"] | ported
     root, done = runs / "a", earlier / "a"
     for path in (root, done, codec_root, earlier_codec):
         path.mkdir(parents=True)
@@ -375,7 +378,7 @@ def test_a_campaign_on_the_earlier_build_is_taken_over_where_it_holds(tmp_path, 
 
     assert take(*pack.PARTS) == []  # No campaign on the earlier build.
     for part in pack.PARTS:
-        (done / f"{part}.json").write_text('{"status": "pass", "arm": "final"}')
+        (done / f"{part}.json").write_text('{"status": "pass", "arm": "final", "backup": "b"}')
     for changed in (
         {"image": "y"},
         {"argv": argv | {"new": [*argv["new"], "--more"]}},
@@ -389,14 +392,16 @@ def test_a_campaign_on_the_earlier_build_is_taken_over_where_it_holds(tmp_path, 
     assert take(*pack.PARTS) == scores
     value = json.loads((root / "coding.json").read_text())
     assert value["arm"] == "final" and value["from_build"] == pack.EARLIER_BUILD
+    assert "backup" not in value
     passed(earlier_codec)
     with pytest.raises(RuntimeError, match="program first"):
         take("turns")
     passed(codec_root)
     (root / f"step-{next(iter(pack.STEPS['leaks']))}.json").write_text("{}")  # Already begun here.
-    taken = {f"{prefix}{part}.json" for part in ("turns", "replies") for prefix in ("", "earlier-")}
-    assert set(take(*pack.PARTS)) - set(scores) == taken | {
-        f"step-{next(iter(pack.STEPS['leaks']))}.json"
+    assert set(take(*pack.PARTS)) - set(scores) == {
+        "turns.json",
+        "replies.json",
+        f"step-{next(iter(pack.STEPS['leaks']))}.json",
     }
     # The replies stay where they were drawn, 03u4n's perhaps in the campaign of the first pack.
     assert pack.arm_replies(root, plan, "turns", "new") == tmp_path / "earlier-replies/a/turns/new"
