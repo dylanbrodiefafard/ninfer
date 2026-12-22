@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Qualify the deepseek-main-cand1222 build and decide its expert pair split.
 
-Runs the parts of deepseek_main_gate.py, deepseek_short_loops_gate.py and deepseek_balance_gate.py
-on one build, with one set of pins, receipts and one container name:
+Runs the parts of deepseek_main_gate.py, deepseek_short_loops_gate.py, deepseek_close_continue_gate.py
+and deepseek_balance_gate.py on one build, with one set of pins, receipts and one container name:
 
   parity    P5 logits of the ranked split against the layer-balanced split
   timing    which GPU is late in each layer, once with each split
@@ -10,10 +10,12 @@ on one build, with one set of pins, receipts and one container name:
   engine    sampler regression, then the replay and profile/SSD Engine tests
   recovery  recorded answer loops, normal turns and two synthetic loops
   loops     forced short loops and controls
+  close     closes forced after one sentence: unfinished and finished tasks, and controls
   c16       graph residency at 16 lanes
   longctx   a needle test near the context limit, with short requests beside its prefill
+  private   optional: recorded prompts that production ended on a close, drawn again
 
-The last five run with the selected split, so they need `parity` and `ab`, or `--keep-ranked`.
+All parts after `ab` run with the selected split, so they need `parity` and `ab`, or `--keep-ranked`.
 """
 
 import argparse
@@ -38,6 +40,7 @@ from itertools import pairwise
 from pathlib import Path
 
 import deepseek_balance_gate as balance
+import deepseek_close_continue_gate as close
 import deepseek_main_gate as gate
 import deepseek_short_loops_gate as loops
 from deepseek_main_lineage import LEGACY_SHA
@@ -64,15 +67,22 @@ PARTS = {
     "engine": (16, 22),
     "recovery": (8, 10),
     "loops": (7, 10),
+    "close": (6, 10),
     "c16": (9, 13),
     "longctx": (8, 12),
+    "private": (11, 15),
 }
+# Runs only when named, and completion does not need it.
+OPTIONAL_PARTS = ("private",)
+DEFAULT_PARTS = tuple(part for part in PARTS if part not in OPTIONAL_PARTS)
 SPLIT_PARTS = ("parity", "timing", "ab")
 # The receipts that select the split. `timing` only explains the result.
 DECIDING_PARTS = ("parity", "ab")
 TIMED = ("timing", "ab")
 # The later parts that record the placement of their servers.
-LATER_DIGESTS = ("recovery", "loops", "c16", "longctx")
+LATER_DIGESTS = ("recovery", "loops", "close", "c16", "longctx")
+# The model decides whether a call follows a forced close. Without one, the part draws once more.
+CLOSE_ATTEMPTS = 2
 RANKED, BALANCED = balance.SPLITS
 # Builders and other heavy CPU work wait while this file exists.
 TIMED_RUN = gate.CHECKOUT / "out/tmp-prod/TIMED-RUN"
@@ -126,7 +136,8 @@ gate.T95[BASE_PAIRS + EXTRA_PAIRS - 1] = 2.262
 
 def gate_sources():
     here = Path(__file__).resolve().parent
-    names = {Path(__file__).name, Path(loops.__file__).name, *balance.gate_sources()}
+    modules = {Path(module.__file__).name for module in (loops, close)}
+    names = {Path(__file__).name, *modules, *balance.gate_sources()}
     return {name: gate.digest(here / name) for name in sorted(names)}
 
 
@@ -169,6 +180,7 @@ def plan():
         "release_sha256": server_sha,
         "binaries": PINS,
         "recovery_cases_sha256": gate.digest(gate.RECOVERY / gate.RECOVERY_CASES),
+        "close_cases_sha256": gate.digest(close.CASES_DIR / close.PRIVATE_CASES),
         "artifact_sha256": checks["artifact_sha256"],
         "engram_sha256": checks["engram_sha256"],
         "image": image,
@@ -192,6 +204,12 @@ def launch_argv(config, parts, stop_at=None):
         argv.append(f"--stop-at={stop_at:.0f}")
     argv[cap] = str(seconds)
     private = ["--mount", f"type=bind,src={gate.RECOVERY},dst={gate.PRIVATE}"]
+    if "private" in parts:
+        for mount in (
+            f"src={close.CASES_DIR},dst=/private-cases,readonly",
+            f"src={close.RUNS_DIR},dst=/private-runs",
+        ):
+            private += ["--mount", f"type=bind,{mount}"]
     at = argv.index(config["image"])
     return argv[:at] + private + argv[at:]
 
@@ -299,13 +317,13 @@ def main_next_drift(pairs):
 
 def finish(root, config):
     """Combine the parts once every one that the selected split needs exists."""
-    if [part for part in unfinished(root, PARTS) if part != "timing"]:
+    if [part for part in unfinished(root, DEFAULT_PARTS) if part != "timing"]:
         return
     split = selected_split(root)
     kept = (root / "keep-ranked.json").is_file()
     values = {
         part: json.loads((part_root(root, part) / f"{part}.json").read_text())
-        for part in PARTS
+        for part in DEFAULT_PARTS
         if not (kept and part in SPLIT_PARTS)
         and (part != "timing" or (root / "timing.json").is_file())
     }
@@ -449,6 +467,8 @@ def host(dry_run, parts, stop_at):
         print(json.dumps(report, indent=2))
         return
     with campaign(config):
+        if "private" in parts:
+            close.RUNS_DIR.mkdir(exist_ok=True)
         while todo := unfinished(ROOT, parts):
             require_order(ROOT, todo)
             require_time(ROOT, todo[0], stop_at)
@@ -644,7 +664,7 @@ def wants_extra_pairs(report):
 
 def extra_pairs_fit(stop_at):
     """Whether the extra pairs and then every part that needs the split fit before the stop time."""
-    later = sum(PARTS[part][1] for part in PARTS if part not in SPLIT_PARTS)
+    later = sum(PARTS[part][1] for part in DEFAULT_PARTS if part not in SPLIT_PARTS)
     return stop_at is None or stop_at - time.time() >= 60 * (EXTRA_MIN[1] + later)
 
 
@@ -709,6 +729,50 @@ def loops_part(_root, output, config, deadline):
         "cases": results,
         "loop_events": log,
     }
+
+
+def close_part(_root, output, config, deadline):
+    """Force closes until each protocol released a call; what the model chose never fails the part."""
+    results, missing = [], None
+    for attempt in range(CLOSE_ATTEMPTS):
+        # A repetition starts another server and takes about a minute and a half.
+        if attempt and gate.remaining(deadline) < 3 * 60:
+            break
+        directory = output / f"close-{attempt}"
+        result, failed = close.close_part(directory, config, deadline, attempt)
+        atomic_json(directory / "results.json", result | {"problems": failed})
+        if failed:
+            raise RuntimeError(f"forced-close check failed ({'; '.join(failed)}); see {directory}")
+        results.append(result | {"placement_digest": snapshot_digest(directory)})
+        now = set(result["not_exercised"])
+        missing = now if missing is None else missing & now
+        if not missing:
+            break
+    digests = {result["placement_digest"] for result in results}
+    if len(digests) != 1:
+        raise RuntimeError(f"the placement changed between servers: {sorted(digests)}")
+    if missing:
+        print(f"NOT EXERCISED in {len(results)} runs: {'; '.join(sorted(missing))}", flush=True)
+    return {
+        "status": "pass",
+        "placement_digest": digests.pop(),
+        "not_exercised": sorted(missing),
+        "runs": results,
+    }
+
+
+def private_part(_root, output, config, deadline):
+    """Draw the recorded prompts. Replies and logs stay private; the receipt holds only counts."""
+    if gate.digest(Path("/private-cases", close.PRIVATE_CASES)) != config["close_cases_sha256"]:
+        raise RuntimeError("the recorded close cases changed")
+    previous = os.umask(0o077)
+    try:
+        result, failed = close.private_part(output, config, deadline, False)
+    finally:
+        os.umask(previous)
+    if failed:
+        raise RuntimeError(f"recorded prompts broke the close rule ({'; '.join(failed)})")
+    return {"status": "pass", **result}
 
 
 def log_lines(tag, count):
@@ -892,8 +956,10 @@ RUN = {
     "engine": engine_part,
     "recovery": gate.recovery_gate,
     "loops": loops_part,
+    "close": close_part,
     "c16": gate.c16_gate,
     "longctx": longctx_part,
+    "private": private_part,
 }
 
 
@@ -968,7 +1034,7 @@ def main():
         "--only",
         action="append",
         choices=PARTS,
-        help="run or resume one part as its own step (repeatable; default: every part)",
+        help="run or resume one part as its own step (repeatable; default: all but private)",
     )
     parser.add_argument(
         "--until",
@@ -977,7 +1043,7 @@ def main():
     )
     parser.add_argument("--stop-at", type=float, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    parts = [part for part in PARTS if args.only is None or part in args.only]
+    parts = [part for part in PARTS if part in (args.only or DEFAULT_PARTS)]
 
     def stop(signum, _frame):
         raise SystemExit(128 + signum)

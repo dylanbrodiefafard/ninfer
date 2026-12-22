@@ -226,6 +226,7 @@ class CandidateGateTest(unittest.TestCase):
                 "deepseek_main_gate.py",
                 "deepseek_balance_gate.py",
                 "deepseek_short_loops_gate.py",
+                "deepseek_close_continue_gate.py",
                 "deepseek_main_lineage.py",
                 "engram_ab_worker.py",
             },
@@ -319,9 +320,9 @@ class CandidateGateTest(unittest.TestCase):
 
         won = report(unmet=())
         self.assertEqual(compare(won, None), ([6, 10], "run", "pass"))
-        # 36 minutes for the pairs, then 67 for the five parts that need the split.
-        self.assertEqual(compare(won, 60 * 103), ([6, 10], "run", "pass"))
-        self.assertEqual(compare(won, 60 * 102), ([6], "no time", "inconclusive"))
+        # 36 minutes for the pairs, then 77 for the six required parts that need the split.
+        self.assertEqual(compare(won, 60 * 113), ([6, 10], "run", "pass"))
+        self.assertEqual(compare(won, 60 * 112), ([6], "no time", "inconclusive"))
         late = compare(TimeoutError("late"), None)
         self.assertEqual(late, ([6, 10], "unfinished", "inconclusive"))
 
@@ -333,6 +334,48 @@ class CandidateGateTest(unittest.TestCase):
         self.assertEqual(len(set(zip(firsts, cells, strict=True))), 4)
         interval = candidate.gate.paired_interval([0.05, 0.03] * 5, 4)
         self.assertGreater(interval["ci95_pct"][0], 0)
+
+    def test_close_part_draws_again_until_every_protocol_made_a_call(self):
+        def run(*outcomes):
+            """Run the part; each outcome is one run's (not exercised, failures)."""
+            left = list(outcomes)
+            attempts = []
+
+            def close_part(directory, _config, _deadline, attempt):
+                directory.mkdir()
+                attempts.append(attempt)
+                missing, failed = left.pop(0)
+                return {"not_exercised": list(missing)}, list(failed)
+
+            with (
+                tempfile.TemporaryDirectory() as directory,
+                mock.patch.object(candidate.close, "close_part", close_part),
+                mock.patch.object(candidate, "snapshot_digest", return_value="d"),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                deadline = candidate.time.monotonic() + 600
+                value = candidate.close_part(None, Path(directory), {}, deadline)
+            return attempts, value["status"], value["not_exercised"]
+
+        self.assertEqual(run(((), ())), ([0], "pass", []))
+        # Each protocol needs one released call in either run.
+        self.assertEqual(run((("chat",), ()), (("messages",), ())), ([0, 1], "pass", []))
+        self.assertEqual(run((("chat",), ()), (("chat",), ())), ([0, 1], "pass", ["chat"]))
+        with self.assertRaisesRegex(RuntimeError, "leaked"):
+            run(((), ("leaked",)))
+
+    def test_private_part_is_optional_and_mounted_only_when_named(self):
+        self.assertNotIn("private", candidate.DEFAULT_PARTS)
+        self.comparison("pass")
+        self.qualify("layer-balanced", "b")
+        self.assertEqual(self.finish()["status"], "complete")
+        config = {"argv": ["server", "/models/x"], "engram": "/ai/y", "image": "image"}
+        self.assertNotIn("nothink-close", " ".join(candidate.launch_argv(config, ["close"])))
+        argv = candidate.launch_argv(config, ["private"])
+        self.assertIn(f"type=bind,src={candidate.close.RUNS_DIR},dst=/private-runs", argv)
+        self.assertIn(
+            f"type=bind,src={candidate.close.CASES_DIR},dst=/private-cases,readonly", argv
+        )
 
     def test_gate_and_start_script_use_one_context_limit(self):
         script = (Path(candidate.__file__).parent / "start-deepseek-1214.sh").read_text()

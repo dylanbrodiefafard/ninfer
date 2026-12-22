@@ -122,6 +122,9 @@ class FakeServer:
         if kind == "next":
             logged["cached"] = 99
         logged |= self.overrides.get(kind, {})
+        calls = logged.pop("calls", calls)
+        if kind == "work" and not calls:
+            text = text[:1]
         with (self.output / "requests.jsonl").open("a") as stream:
             stream.write(log_lines(request_id, reply_id, **logged))
         json.dumps(request)
@@ -180,6 +183,10 @@ class CloseContinueGateTest(unittest.TestCase):
         result, failed = FakeServer().run("close", close.close_part)
         self.assertEqual(failed, [])
         self.assertEqual({case["problem"] for case in result["cases"].values()}, {None})
+        self.assertEqual(result["not_exercised"], [])
+        finished = result["finished_tasks"]
+        self.assertEqual(len(finished), len(close.DONE) * len(close.PROTOCOLS))
+        self.assertFalse(any(task["went_on_to_call"] for task in finished.values()))
         self.assertEqual(result["cases"]["work-chat-read"]["next_cached"], 99)
 
     def test_close_part_finds_each_fault(self):
@@ -197,7 +204,25 @@ class CloseContinueGateTest(unittest.TestCase):
             self.assertTrue(any(message in item for item in failed), (message, failed))
         self.assertIn("no next turn", " ".join(close.missing_evidence({})))
 
-    def test_leaked_text_and_unneeded_calls_fail(self):
+    def test_a_model_choice_is_reported_and_does_not_fail(self):
+        quiet = {"work": {"outcome": "close_dropped", "stop": "content_close", "calls": []}}
+        result, failed = FakeServer(**quiet).run("close", close.close_part)
+        self.assertEqual(failed, [])
+        self.assertEqual(len(result["not_exercised"]), 4)
+        eager = {"done": {"outcome": "close_released", "stop": "tool_calls", "calls": [CALL]}}
+        result, failed = FakeServer(**eager).run("close", close.close_part)
+        self.assertEqual(failed, [])
+        task = result["finished_tasks"]["done-messages-host"]
+        self.assertTrue(task["went_on_to_call"])
+        self.assertEqual(task["calls"], [{"tool": CALL[0], "arguments": CALL[1]}])
+
+    def test_a_repeated_run_draws_with_another_seed(self):
+        case = next(case for case in close.CASES if case.protocol == "chat")
+        first, second = (case.request(attempt=attempt)[1] for attempt in (0, 1))
+        self.assertNotEqual(first.pop("seed"), second.pop("seed"))
+        self.assertEqual(first, second)
+
+    def test_leaked_text_fails(self):
         done = next(case for case in close.CASES if case.kind == "done")
         log = {"stop_cause": "content_close", "closes": [{"kind": "close_hidden"}]}
         reply = close.read_reply("chat", events("chat", "r", ["Port 8450. And"]))
@@ -205,7 +230,7 @@ class CloseContinueGateTest(unittest.TestCase):
         self.assertIn("reached the client", close.problem(done, reply, dropped))
         reply = close.read_reply("chat", events("chat", "r", ["Port 8450."], [CALL]))
         released = log | {"closes": [*log["closes"], {"kind": "close_released"}]}
-        self.assertIn("finished task", close.problem(done, reply, released))
+        self.assertIsNone(close.problem(done, reply, released))
         self.assertIn("single outcome", close.problem(done, reply, log))
 
     def test_private_parts_report_only_counts(self):

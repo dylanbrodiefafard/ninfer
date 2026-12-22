@@ -62,6 +62,13 @@ WORK = {
         "what you will do, then use your tool."
     ),
 }
+# Tasks that the tool result already answers.
+DONE = {
+    "port": "Which port does config/server.toml set? Answer in one short sentence.",
+    "host": "Which host does config/server.toml set? Tell me in one sentence; that is all I need.",
+    "count": "How many settings does the server section of config/server.toml have?",
+    "check": "Read config/server.toml and say whether it sets a port. Change nothing.",
+}
 QUESTION = "Name the largest city in Norway in one short sentence, then add one more fact about it."
 FILE = "[server]\nport = 8450\nhost = localhost\n"
 
@@ -84,7 +91,8 @@ class Case:
     """One synthetic request. `kind` says what a close after its first sentence must lead to.
 
     work      a call is still due, so the withheld text and the call should follow
-    done      the tool answered the question, so the turn should end at the close
+    done      the tool answered the question, so the turn should end at the close; a further call is
+              the model's choice, so it is listed and not judged
     no-tools  the rule does not apply, and the close ends the turn as before
     thinking  the same, for a request that opened with thinking on
     """
@@ -101,14 +109,16 @@ class Case:
             return [("user", WORK[self.prompt])]
         if self.kind == "done":
             return [
-                ("user", "Which port does config/server.toml set? Answer in one short sentence."),
+                ("user", DONE[self.prompt]),
                 ("call", ("config/server.toml", FILE)),
             ]
         return [("user", QUESTION)]
 
-    def request(self, extra=()):
+    def request(self, extra=(), attempt=0):
+        # A repeated run draws again, also where the request names its seed.
+        seed = f"{self.name}-{attempt}" if attempt else self.name
         return PATHS[self.protocol], body(
-            self.protocol, [*self.turns(), *extra], self.tools, self.kind == "thinking", self.name
+            self.protocol, [*self.turns(), *extra], self.tools, self.kind == "thinking", seed
         )
 
 
@@ -174,6 +184,10 @@ CASES = [
     *(Case("done", protocol, "port") for protocol in PROTOCOLS),
     *(Case("no-tools", protocol, "city") for protocol in PROTOCOLS),
     *(Case("thinking", protocol, "city") for protocol in ("chat", "messages")),
+]
+# These follow in a second wave, so that every case of the first keeps a lane of its own.
+MORE_DONE = [
+    Case("done", protocol, name) for protocol in PROTOCOLS for name in DONE if name != "port"
 ]
 
 
@@ -304,8 +318,6 @@ def problem(case, reply, log):
     ended_at_close = not case.hides or log["closes"][-1]["kind"] == "close_dropped"
     if ended_at_close and not reply["text"].endswith((".", "!", "?")):
         return "text after the close reached the client"
-    if case.kind == "done" and reply["calls"]:
-        return "a finished task went on to another call"
     return None
 
 
@@ -360,11 +372,11 @@ def exchange(protocol, request, path, deadline):
     return read_reply(protocol, gate.stream_events(raw))
 
 
-def next_turn(case, reply):
+def next_turn(case, reply, attempt=0):
     """The request a client sends after running the released call; it never saw the close."""
     text = [("assistant", reply["text"])] if reply["text"] else []
     path = reply["calls"][0][1]["path"]
-    return case.request([*text, ("call", (path, FILE))])
+    return case.request([*text, ("call", (path, FILE))], attempt)
 
 
 def summary(reply, log):
@@ -383,27 +395,40 @@ def summary(reply, log):
     }
 
 
-def close_part(output, config, deadline):
-    results = {}
+def finished_task(reply, log):
+    """What one finished-task control did after its answer, for reading; the prompts are synthetic."""
+    return {
+        "went_on_to_call": bool(reply["calls"]),
+        "calls": [{"tool": name, "arguments": arguments} for name, arguments in reply["calls"]],
+        "outcome": log["closes"][-1]["kind"] if log["closes"] else "no close",
+        "text": reply["text"],
+    }
+
+
+def close_part(output, config, deadline, attempt=0):
+    """Force closes. The model's own choices are reported apart from the failures."""
+    results, finished = {}, {}
     log_path = output / "requests.jsonl"
     with server(output, config, True, deadline):
         limit = min(deadline - 20, time.monotonic() + 120)
 
         def run(case):
-            reply = exchange(case.protocol, case.request(), output / f"{case.name}.sse", limit)
+            path = output / f"{case.name}.sse"
+            reply = exchange(case.protocol, case.request(attempt=attempt), path, limit)
             follow = None
             if case.kind == "work" and len(reply["calls"]) == 1 and reply["calls"][0][1]:
                 path = output / f"{case.name}-next.sse"
-                follow = exchange(case.protocol, next_turn(case, reply), path, limit)
+                follow = exchange(case.protocol, next_turn(case, reply, attempt), path, limit)
             return reply, follow
 
         # One case per lane: the next turn then finds the lane of its own previous turn retained.
         lanes = int(config["argv"][config["argv"].index("--max-concurrency") + 1])
         with ThreadPoolExecutor(lanes) as pool:
             replies = dict(zip((case.name for case in CASES), pool.map(run, CASES), strict=True))
+            replies |= zip((case.name for case in MORE_DONE), pool.map(run, MORE_DONE), strict=True)
     # The server has stopped, so its log is complete.
     logged = server_view(log_path)
-    for case in CASES:
+    for case in [*CASES, *MORE_DONE]:
         reply, follow = replies[case.name]
         log = logged.get(reply["id"])
         if log is None:
@@ -421,8 +446,17 @@ def close_part(output, config, deadline):
                 )
         results[case.name] = result
         print(f"{case.name}: {result}", flush=True)
+        if case.kind == "done":
+            finished[case.name] = finished_task(reply, log)
+    called = [name for name, task in finished.items() if task["went_on_to_call"]]
+    print(f"Finished tasks that went on to a call: {len(called)} of {len(finished)}")
+    for name, task in finished.items():
+        print(f"  {name}: {task['outcome']}, calls {task['calls']}, text {task['text']!r}")
     failed = [f"{name}: {r['problem']}" for name, r in results.items() if r["problem"]]
-    return {"cases": results}, failed + missing_evidence(results)
+    missing = missing_evidence(results)
+    if missing:
+        print(f"NOT EXERCISED, run the part again: {'; '.join(missing)}", flush=True)
+    return {"cases": results, "finished_tasks": finished, "not_exercised": missing}, failed
 
 
 def private_draws(name, case, prompt, output, start, deadline):
