@@ -16,6 +16,9 @@ if [[ ${PLAN:-} == vq4b6 ]]; then
 elif [[ ${PLAN:-} == vq4b7 ]]; then
   branch=deepseek-1214-vq4b7-hip
   default_results=$repo/out/worktrees/deepseek-1214-vq4b7-hip/out/tmp-mxfp4-hip/results-vq4b7
+elif [[ ${PLAN:-} == compare ]]; then
+  branch=deepseek-1214-hip-decode
+  default_results=$repo/out/worktrees/$branch/out/tmp-mxfp4-hip/results-compare
 elif [[ -n ${PLAN:-} ]]; then
   echo "unknown PLAN=$PLAN" >&2
   exit 2
@@ -24,9 +27,16 @@ build=${BUILD:-/build/$branch}
 card=${CARD:-GPU-61cf1f37e8b26ed6}
 results=${RESULTS:-$default_results}
 
+# PLAN=compare: the build(s) NEW against OLD, each the path of a benchmark program in the container.
+old=${OLD:-$build/compare/old}
+read -ra new <<<"${NEW:-$build/compare/new}"
+
 if [[ ${1:-} != --locked ]]; then
-  for program in tests/ninfer_iq_clamped_experts_helper_test bench/ninfer_iq_clamped_experts_helper_bench; do
-    docker exec "$container" test -x "$build/$program" || { echo "missing $build/$program" >&2; exit 1; }
+  programs=("$build/tests/ninfer_iq_clamped_experts_helper_test"
+    "$build/bench/ninfer_iq_clamped_experts_helper_bench")
+  if [[ ${PLAN:-} == compare ]]; then programs=("$old" "${new[@]}"); fi
+  for program in "${programs[@]}"; do
+    docker exec "$container" test -x "$program" || { echo "missing $program" >&2; exit 1; }
   done
   exec flock --exclusive "$lock" "$0" --locked
 fi
@@ -92,6 +102,50 @@ step() {
 
 # A failed correctness step does not cost the other codecs their results; the script fails at the end.
 failed=()
+# Bit-for-bit first: a digest of every output for all formats, both schedules and every kernel width.
+# Then the times of each build in turns, forwards and backwards, under the mixed schedule with 20% of
+# the experts owned, about what a card of the server sees: 5 tokens are a round of one request, 13 of
+# four. SUITE=1 also runs the new build's correctness suite.
+if [[ ${PLAN:-} == compare ]]; then
+  codecs=
+  for codec in vq4b6 iq1_m iq2_xxs iq2_xs mxb3 mxfp4 vq4b7; do codecs+=,$codec/$codec; done
+  codecs=${codecs#,}
+  widths=()
+  for t in 1 2 3 4 5 6 7 8 12 13 16 17 48 96 129; do widths+=(--tokens "$t"); done
+  for schedule in "" --mixed; do
+    for owned in 20 60; do
+      name=digest${schedule/--/-}-$owned
+      for program in "$old" "${new[@]}"; do
+        # shellcheck disable=SC2086 # an empty schedule is no argument
+        step 120 "$name-${program##*/}.log" "$program" --digest $schedule --mode routed \
+          --owned "$owned" --pairs "$codecs" "${widths[@]}"
+        if ! cmp "$results/$name-${old##*/}.log" "$results/$name-${program##*/}.log"; then
+          failed+=("$name-${program##*/}")
+        fi
+      done
+    done
+  done
+  if [[ -n ${SUITE:-} ]]; then
+    for codec in vq4b6 vq4b7 mxb3 mxfp4 mixed; do
+      step 240 "suite-$codec.log" "$build/tests/ninfer_iq_clamped_experts_helper_test" "--$codec" ||
+        failed+=("suite-$codec")
+    done
+  fi
+  timed=(--mixed --mode routed --owned 20 --tokens 1 --tokens 5 --tokens 13 --tokens 48)
+  for ((i = 0; i <= ${#new[@]}; i++)); do order[i]=$i; done
+  programs=("$old" "${new[@]}")
+  for round in a b c d; do
+    for i in "${order[@]}"; do
+      step 90 "time-$round-${programs[i]##*/}.log" "${programs[i]}" --pairs "$codecs" "${timed[@]}"
+    done
+    mapfile -t order < <(printf '%s\n' "${order[@]}" | tac)
+    [[ -n ${ROUNDS:-} && $round == "$ROUNDS" ]] && break
+  done
+  python3 -I "$(dirname "$0")/compare.py" "$results" "${programs[@]##*/}" | tee "$results/summary.txt"
+  (( ${#failed[@]} == 0 )) || { echo "FAILED: ${failed[*]}" >&2; exit 1; }
+  echo "PASSED: outputs equal bit for bit; times in $results/summary.txt"
+  exit 0
+fi
 test=$build/tests/ninfer_iq_clamped_experts_helper_test
 # ONLY=mxfp4 or ONLY=mxb3 repeats that codec's correctness alone and keeps every other result.
 if [[ -n ${ONLY:-} ]]; then
