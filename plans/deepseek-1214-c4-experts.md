@@ -1,0 +1,369 @@
+# DeepSeek 1214 candidate 4: which experts to keep, and at what precision
+
+Status: 2026-12-21, evening. Target: production from Wednesday 2026-12-23, about 09:00. Baseline: the
+production pack `03u4n`. Nothing is encoded yet. The precision test (section 4) started at 21:18; no score
+has been read. It extends
+the [record-selection draft](deepseek-1214-c4-selection.md) (branch `deepseek-1214-c4sel`).
+
+## 1. Answer
+
+1. **Precision is the bigger lever.** Expert quantization causes most of the known damage. Swapping
+   experts at today's precision lowers the missed router share by at most about one point.
+2. **Use four codecs, chosen by use.** The most used experts go to the new 3-bit format, the middle to
+   the two larger 2-bit codecs, and the least used are removed or stay at the smallest one. At today's
+   pack size, this halves the usage-weighted weight error **without missing more experts**:
+
+   | Pack, 82.38 GB of routed experts | Kept | At 3 bits | Missed, coding / decompiling | Weight error |
+   |---|---:|---:|---:|---:|
+   | `03u4n` today | 9,358 | 0 (227 MXFP4) | 4.3% / 4.5% | about 0.13 |
+   | Cautious removal | 8,575 | 1,369 (56 MXFP4) | 4.7% / 4.7% | 0.062 |
+   | Middle | 7,850 | 2,020 | 6.3% / 6.4% | 0.045 |
+   | Precision first | 6,727 | 3,427 | 9.7% / 9.7% | 0.025 |
+
+   These are **calculations** from the v4 routes and measured codec errors, not behaviour. How many
+   experts to give up for precision is the open question, and tonight's mix test answers it.
+3. **Keep 56 experts at MXFP4:** the 52 with massive activations and the four measured decision experts.
+   The other 171 go to 3 bits and no lower, 127 of them for turn control. Router share understates them, so
+   the allocation may not trade them away.
+4. **Default for Wednesday: the middle row,** 7,850 experts with 2,020 at 3 bits, encoded with today's encoder and
+   tonight's importance data. Its size rests on an assumed removal price of 0.8, which tonight's test replaces.
+   Do not count on a better 1–2-bit encoder: on an unseen reply session, error feedback was only about 5% better,
+   with lower output gain. The large early gains came from prompt text. **Option only:** if tonight's reply-rich
+   capture shows about 37% lower errors after all, the same price gives 8,659 experts with 1,206 at 3 bits.
+
+   **What the removals cost.** Experts are chosen on evidence, whether or not `cal1` kept them; the default removes
+   1,198 of its 7,680. At the archived price of 0.0045 nats a point, before any gain from better codecs:
+
+   | Workload | Missed today | Missed by the default | Expected cost of the removals |
+   |---|---:|---:|---:|
+   | Coding | 4.3% | 6.3% | 0.009 nats |
+   | Decompiling, thinking on | 4.5% | 6.4% | 0.009 nats |
+   | Decompiling, thinking off; News | not known | not known | after tonight's collection |
+
+   Tonight's coding part measures this directly with `drop-2000`, which removes as much.
+
+   **Technical fallback** if the packer's new inventory version is not ready: `lists/draft-b1.json` keeps all of
+   `cal1`'s experts, which today's format requires. It has 8,531 experts with 1,403 at 3 bits, misses 6.2% / 6.3%, and
+   has a weight error of 0.058 / 0.057 instead of 0.045. In today's format, `cal1`'s experts that stay in the
+   layer's default codecs keep their old bytes, without the new importance.
+
+5. **Coding is a hard limit.** No list may be clearly worse than `03u4n` on coding, whatever its other gains.
+6. **Fallback:** if the new codecs do not qualify on Tuesday evening, Wednesday runs `03u4n`.
+
+"Missed" is the share of the full model's router weight that falls on removed experts, on rows that
+serving runs. "Weight error" is the squared error relative to the source, weighted by importance and
+router share.
+
+## 2. Why precision comes first
+
+- **Turn starts with thinking off.** Chance of visible prose instead of a tool call: full model 0.15,
+  pruned only 0.13, pruned and quantized 0.88 (+6.0 log-odds, worse on 8 of 8 functions).
+- **Turn-control decisions.** An earlier split gave about 87% to the codecs of kept experts and 13% to
+  pruning.
+- **A News summary that blames the wrong party.** About 60% quantization and 40% pruning, one story.
+- **Pruning alone is cheap.** Archived tests that added experts moved KL by about 0.0045 nats for each
+  point of missed share.
+
+Which layers matter most for turn starts is **unknown**: the band test was stopped at layer 11 to free the
+cards. The allocation treats all layers alike. If the precision test leaves turn starts unsolved, rerun it.
+
+| Codec | Bytes per expert | Weight error |
+|---|---:|---:|
+| IQ1_M | 7.7 MB | 0.182 |
+| IQ2_XXS | 9.1 MB | 0.110 |
+| IQ2_XS | 10.2 MB | 0.082 |
+| MXB3_BOOK64 (3 bits) | 14.5 MB | 0.012 |
+| MXFP4 (source) | 18.8 MB | 0 |
+
+Errors are from held-out expert planes, measured in the 3-bit work. By error saved per byte, IQ1_M to
+IQ2_XXS is the best step, IQ2_XXS to IQ2_XS next, then the step to 3 bits. The step from 3 bits to
+MXFP4 saves about a sixth as much per byte as the step to 3 bits, so only proven experts get it.
+
+**Per plane:** gate and up hold two thirds of the bytes and, in this model, two thirds of the error, so
+both parts get the same codec. The plane test (section 4) checks that. If it finds one part more
+sensitive, `arms.py final --gate-factor` shifts the bytes.
+
+**Free correction:** `03u4n` dropped expert 31:189 to save 8.7 MB. It carries 12–15% of layer 31's
+router weight in decompilation reasoning. The new allocation decides from use, over all 384 experts.
+
+**Where a coding loss would come from.** Codecs can only improve here: no expert gets a worse one, except the 171
+that go from MXFP4 to 3 bits and, in the final list, some of the least used. Removal is the risk. At the archived
+price of 0.0045 nats a point, the extra removals cost coding about:
+
+| Arm | Extra missed share, coding | Expected loss from removal |
+|---|---:|---:|
+| `book-1000` | 0.5 points | 0.002 nats |
+| `book-2000` | 1.8 points | 0.008 nats |
+| `book-3000` | 3.7 points | 0.016 nats |
+| `book-4000` | 5.9 points | 0.027 nats |
+
+The price comes from smaller changes than these, and two archived swaps of core experts cost more than it
+predicts. What the codecs give back is not known yet. In the parts `start` and `coding`, `drop-2000` against
+`03u4n` measures the removal part, and `book-2000` against `drop-2000` the codec part.
+
+**Which numbers rest mostly on prompt rows**
+
+- **The v4 importance: 89%.** It counts 984,894 rows equally in every layer, and 876,285 of them are prompt rows.
+  Serving never runs most of those in layers 20–39. The codec errors above, all weighted errors in this plan and
+  the 3-bit encoding in tonight's test use this importance. Rankings between experts are less exposed, because
+  the shares are weighted properly (next point). The 3-bit error is fairly robust: 0.015 without any importance,
+  against 0.012. The same check on reply rows is missing for the 1–2-bit codecs.
+- **The missed shares: no.** In layers 0–19 a reply row counts four times; in layers 20–39 only reply rows count.
+- **The turn-start and turn-control findings: no.** They were scored on the decision rows themselves.
+- **Tonight's precision test: no** for its scores, which are KL on reply rows and turn starts. Yes for its 3-bit
+  records, as said above. New importance can therefore only change how well a list is encoded, and a bad
+  effect of the old data would show in the scores.
+
+After the collection, compute each codec's error again with reply rows only, for some experts per format, and
+pass the result to `arms.py final --errors`. If the ratios between codecs move, the list moves too.
+
+## 3. Tonight: collection (RTX 5090)
+
+Router statistics and importance of the **original** model for all 384 experts in each layer.
+
+    cd out/tmp-vw/c4x
+    ./collect.sh --until '2026-12-22 08:55'                                      # main, 9 sweeps
+    C4X_ROOT=/home/battlefront/ai/deepseek-1214-calib/private/c4x-20261221/news \
+        ./collect.sh --until '2026-12-22 08:55'                                  # News, 2 sweeps
+    C4X_ROOT=/home/battlefront/ai/deepseek-1214-calib/private/c4x-20261221/offdec2/fit \
+        ./collect.sh --until '2026-12-22 08:55'                                  # decompiling, 1 sweep
+
+- **Time:** 2.31 million rows, about 2–3 h; News, 0.54 million rows, about 30–40 min;
+  more thinking-off decompiling, 0.18 million rows, about 15 min. Scaled from the last
+  collection (1.8 million rows in 89 min).
+- **Resume:** each sweep is saved on its own. A stop loses at most one, about 20 min.
+- **Memory:** 41.5 GiB available at the start, about 30 of it used.
+- **State:** all three sets are built; the second and third wait for their review. The worker passed a two-layer CPU run and a resume. It has not run on a GPU,
+  so watch its first layers.
+
+Rows by kind:
+
+| Workload | Prompt | Last 128 of a prompt | Control | Reasoning | Text | Tool call |
+|---|---:|---:|---:|---:|---:|---:|
+| Coding, thinking on | 705,432 | 30,747 | 2,306 | 70,823 | 1,725 | 22,078 |
+| Decompiling, thinking on | 132,841 | 5,190 | 400 | 6,878 | 62 | 4,608 |
+| Tool use, thinking off | 156,019 | 35,374 | 2,902 | – | 34,329 | 56,320 |
+| Decompiling, thinking off | 55,633 | 2,622 | 202 | – | 586 | 3,223 |
+| The same, seven more functions | 156,439 | 8,986 | 613 | – | 520 | 15,619 |
+| recent private turns | 144,330 | 4,699 | 317 | 4,988 | 11 | 5,645 |
+| News, 188 requests | 313,264 | 23,876 | 1,174 | 86,327 | 42,791 | – |
+
+News has another 72,257 rows of reasoning past the app's thinking budget. The server cuts replies off there, so
+those rows are a kind of their own with weight 0. A further 821,059 rows of text from other models run as context and are not counted. `control` rows read
+or predict a turn or thinking mark, or open a tool call. The first row of a sequence is kept apart.
+
+**Thinking-off decompiling needed more data.** Its three tasks share a 13,700-token brief, so the 62,269 rows hold
+about 35,000 different ones, and only 4,011 are reply rows. The third set adds seven functions from the hosted
+full model and 16,752 reply rows. No new hosted requests are needed.
+
+**Other tool use with thinking off has weight 0**, in the choice of experts and in importance: the owner does not
+work that way. Its rows stay a guardrail for reading results. They are not used as a fallback, because
+every expert also gets the layer mean and the other workloads.
+
+**recent private turns: weight 0.** `03u4n` wrote the replies, so they carry the errors this pack should
+remove. Their prompts and tool results add 149,000 rows of current private coding text, but the coding set already
+has 736,000. Use them as a cross-check: an expert that they use heavily and the coding set does not
+deserves a look.
+
+**Never fitted:** the known-wrong News story and everything that shares its topic or text, the bias
+reference titles and stories, the hosted holdout tasks, the News holdout stories, and the functions whose
+turns are scored. News topics that are partly about the known-wrong story are left out too.
+
+**How the rows are pooled for importance** (`merge.py`):
+
+- Every workload gets its weight from section 6, whatever its row count.
+- Layers 0–19 use all rows, with reply rows counted four times. Layers 20–39 use replies and the last 128
+  prompt rows, because serving runs nothing else there.
+- What that gives, over the four weighted workloads:
+
+  | Layers | Prompt | Last 128 of a prompt | Reply | Control |
+  |---|---:|---:|---:|---:|
+  | 0–19 | 58% | 3% | 34% | 5% |
+  | 20–39 | 0% | 8% | 87% | 5% |
+
+  For coding alone, layers 0–19 are 60% prompt and 32% reply. Reply rows are 96,932 for coding, 11,948 for
+  decompiling with thinking, 20,763 without, and 130,292 for News.
+- `control` gets **5%** of each workload. That is a proposal: about 6,000 rows can raise the columns that
+  turn control needs, but are too few to stand alone. It covers turn starts, think-close, end of turn and the
+  opening of a tool call. Turn starts have no weight of their own.
+- The **choice of experts** has no such boost yet: control rows count like other reply rows, under about 1% of a
+  workload in layers 0–19 and 1–4% in layers 20–39. Turn-control experts are therefore checked against the
+  12-18 list by hand before the list is final: any of them that falls below 3 bits needs a reason.
+- The turn-control sums of 12-18 are not added: they come from the same rows. Their expert list is a
+  cross-check only.
+
+## 4. Tonight: how much precision (R9700 pair)
+
+    # worktree deepseek-1214-c4-fast, out/tmp-vw/c4x; `start` runs with all nine arms
+    ARMS=dosedrop ./run.sh --until '2026-12-22 05:00' coding      # dose plus drop-2000
+    C4X_ROOT=…/offdec2/part-1 ARMS=dose ./run.sh --until '2026-12-22 05:00' offdec       # then part-2
+    ARMS=dose ./run.sh --until '2026-12-22 05:00' turns start2
+    ARMS=dose ./run.sh --5090 --until '2026-12-22 05:00' news
+
+| Part, in this order | Rows it scores | Expected |
+|---|---|---:|
+| `start`, nine arms | four first turns of thinking-off decompiling | about 75 min |
+| `coding`, with `drop-2000` | five coding sessions | about 60 min |
+| `offdec2`, two parts | eight thinking-off decompiling functions, 1,024 rows | about 68 and 66 min |
+| `turns` | two decompiling sessions; eight turn-control contexts | about 71 min |
+| `start2` | four more first turns | about 53 min |
+| `news`, on the 5090 | 19 held-out requests; eight about the known-wrong story, reported apart | 48 min by estimate; the arms have not run there |
+
+Expected times on the pair are the launcher's estimates times 1.7, from the first three layers of `start`.
+
+`ARMS=dose` holds `book-1000`, `book-2000` and `book-4000`, and the verdict covers those three. The far end stays in
+because it fixes the price of a removal; 3,000 can be interpolated. One function of `offdec2` shares half of
+its reply text with the new fit, so that part is also read without it.
+No separate conclusion is possible for the News kinds: each has one or two
+held-out requests. The exact known-wrong request gets a served check on Tuesday.
+
+`book-1000` to `book-4000` have the size of `03u4n`; `book-0` is 0.73 GB smaller:
+
+| Arm | At 3 bits | Removed | Missed, coding | Weight error, coding |
+|---|---:|---:|---:|---:|
+| `book-0` | 171, all from MXFP4 | 0 | 4.3% | 0.135 |
+| `book-1000` | 1,171 | 601 | 4.8% | 0.077 |
+| `book-2000` | 2,171 | 1,310 | 6.2% | 0.055 |
+| `book-3000` | 3,171 | 2,018 | 8.0% | 0.040 |
+| `book-4000` | 4,171 | 2,723 | 10.2% | 0.027 |
+| `drop-2000` | 0 | 1,310 | 6.2% | the price of the removals alone |
+
+The other compressed experts keep today's bytes. The 3-bit records use the format's own encoder choices
+and the v4 importance. Experts are chosen from v4 calibration routes only. The eight turn-control
+contexts are part of that calibration set, so they are a guardrail and not held-out evidence.
+
+**These arms also remove `cal1`'s experts:** 545, 1,004, 1,402 and 1,848 in the four mixes, and 1,004 in `drop-2000`.
+Today's server could not load such packs. For the fallback, `book-1000-core` and `book-2000-core` raise the same
+experts and remove only others (`arms.py fallback`).
+
+**Decision rule, fixed before any score was read** (`readout.py --verdict`):
+
+1. An arm fails if a weighted workload's KL is worse than `03u4n` by more than 0.002 nats on average **and** the
+   paired 95% interval is above zero. The same double condition applies to more prose at turn starts and to
+   think-close or end-of-turn distances that grow by more than 0.1. **Coding has no 0.002 allowance:** worse on
+   average with the interval above zero is a failure.
+2. Of the rest, only arms that are clearly better than `03u4n` stay: a paired 95% interval must be clear of zero in
+   their favour, in weighted KL or in prose at turn starts. If none is left, `03u4n` stays.
+3. Among those, the lowest weighted KL wins. An arm with fewer 3-bit experts wins if it is within 0.002 nats
+   or if the paired interval contains zero.
+4. Without scores for every weighted workload, turn starts and turn control, the result is provisional.
+
+With fewer than four texts the interval comes from blocks of 32 rows. It then says nothing about other texts.
+
+**How to read it.** The drop lists never saw News or thinking-off decompiling, so arms with many removals may look
+worse there than a list that knows them. New importance helps the experts that are not raised, which
+argues for the smaller of two close numbers.
+
+**From the test to the pack.** The result fixes one number, how harmful a removal is compared with weight
+error (`arms.py price`), and that number drives `arms.py final`. New codec errors go in with `--errors`, so a
+better encoder changes the list without a new test. The fitted price is rough, so it comes with a 90% range;
+build the list at both ends too and prefer what all three have in common. The three packs in section 1 are its output for 1.25, 0.8
+and 0.45.
+
+**What tonight's router statistics can change:** which experts are raised, lowered, removed or brought
+back, most of all for News and thinking off, which the current choice has never seen. If those workloads
+spread over more experts, the best number of 3-bit experts moves down. They do not change the codec
+errors or the scores of the arms.
+
+**`03u4n` re-encoded waits** for the reply-rich capture. If the better encoder holds there, score it before the
+remaining parts: the same experts and codecs, encoded anew, with nothing dropped. It needs one GGUF per finished layer with all compressed experts of
+`03u4n` in that layer, and a list of their IDs. Unfinished layers stay as today. The arms are `full`, `packed` and
+`reencoded`; `start` and `coding` take 24 min each by the launcher's estimate, about 40 min each at tonight's rate.
+
+    # DIR holds the encoded layers; R is the private c4x folder. First from deepseek-1214-c4-experts:
+    source ../news-score/c3env.sh
+    $C3_CUDA_PY arms.py reencode $R/reencoded.json --donor new=DIR
+    # then from deepseek-1214-c4-fast:
+    ARMS=reencoded ./run.sh --until '2026-12-22 05:00' start coding
+
+**The list for the better encoder** (8,659 experts, 1,206 at 3 bits) depends on the same result. `arms.py listed` turns an output of
+`arms.py final` into one arm. Its low-bit codecs differ by expert from today's, so it needs its own encoding: about
+7,400 experts, one directory for each 1–2-bit codec. That fits Tuesday, not tonight.
+
+**Speed of the reference, for later.** The cards are only 40–65% busy. From reading the code, not from a profile:
+every arm decodes its own experts again for every tile, one expert at a time, waiting for the card each time,
+and all states pass through host memory. Decode once for all arms and in batches.
+
+## 5. Path to Wednesday
+
+| When | Where | Step | Time |
+|---|---|---|---|
+| Mon 21:18 – Tue about 05:00 | R9700 pair | Precision test | until the production gate; what is left waits |
+| Mon about 22:00 – Tue 05:00 | 5090 | Three collections, then the News part of the test | about 4 h, then 1.5 h |
+| Tue 05:00 – 08:55 | all | Tonight's production gate | |
+| Tue 05:00 – 07:00 | CPU | Verdict; `merge.py`; `arms.py final`; review of the list | about 1 h |
+| Tue 07:00 – 14:00 | CPU, beside production | Encode all records, build, check bytes | see below |
+| Tue 17:30 – Wed about 05:00 | all | Gates | about 10–12 h; 8–10 h with the short score |
+| Wed until 08:55 | | One retry, or the return to `03u4n` | 4–6 h |
+
+**Encoding.** A new importance file means a full re-encode.
+
+| Records | Thread time each | Total | At 16 threads | At 8 |
+|---|---:|---:|---:|---:|
+| 1,270–3,400 at 3 bits | about 1.5 s | 0.5–1.4 h | minutes | minutes |
+| 3,300–7,300 at 1–2 bits | 15–20 s | 14–41 h | 1–2.5 h | 2–5 h |
+
+Add about 12 min for the container and an hour for checks. The 3-bit figure is one timed synthetic plane;
+the 2-bit figure is the existing encoder. **The plan uses the existing encoder.** Only if the better one
+holds on replies does it replace it, at an estimated 3.5–5 h with 16 threads. Encode in this order, so that a stop
+leaves something usable:
+
+1. The 3-bit records, in minutes.
+2. Low-bit records in whole layers, decoder layers 20–39 first: there the old importance data fits serving least.
+
+A pack may mix both encoders, because the formats do not change. Keep 30 GiB available, and stop if production slows down.
+
+**Gates on Tuesday evening**, in this order:
+
+| Gate | Time | If it does not fit | Risk of the cut |
+|---|---:|---|---|
+| Kernels of the mixed and 3-bit codecs on both card types | 102–175 min; do the 5090 part tonight if it is ready | Never cut | Wrong output |
+| Pack correctness (step 3) | about 57 min | Never cut | A broken pack in production |
+| Leaks, broken calls and loops (4b), then judging | about 30 min plus judging | Fewer contexts | Rare loops stay unseen |
+| Turn starts, thinking off, and the known-wrong story, served | about 30 min (estimate) | Turn starts only | News errors found by users |
+| Speed at 1–12 requests | about 45 min | 1, 4 and 8 only | Slow at high load; balance may need a second fit |
+| **Score the final list** against `03u4n` on tonight's panels, with the hard limit on coding | about 4–5 h on the pair, at tonight's rate | `coding`, `start` and `turns` only, about 2.5 h | A weaker workload is seen by users first |
+
+The last gate replaces the usual KL comparison (4a, 2–4 h): it answers the same question on rows that nothing
+was fitted to. It uses the same rule, with the hard limit on coding. The final list is a new pack that no test tonight covers, so do not skip it. All gates in a row
+take about 10–12 h with judging. That is too tight for one retry, so start scoring first on the R9700s wherever the
+other gates leave them free, or use the short version.
+
+The kernel gate is the critical one. If the 3-bit kernels are not reviewed by Tuesday 17:30, build with the
+2-bit codecs only, or stay on `03u4n`.
+
+**Still to do**
+
+- The packer must accept `arms.py final` output (a codec per plane) and `merge.py` importance. Its present
+  checks expect whole row counts and one codec per layer. Owners: the codec and 3-bit branches.
+- Placement over the three cards. The plan assumes today's split of bytes, and that 3-bit experts may sit
+  on any card.
+- The middle tier (IQ2_XXS and IQ2_XS by expert) is not part of tonight's test. Only the Tuesday score covers it.
+- Scoring the final pack needs the reference to read the new codecs from the pack file.
+
+## 6. Weights and guardrails
+
+**Proposed weights.** The owner approves them together with the expert list on Tuesday:
+
+| Workload | Weight | What the usage shows |
+|---|---:|---|
+| Coding, thinking on | 60% | Work alone wrote 35% of the output tokens on 2026-12-21 |
+| News: bias scoring and summaries | 15% | 539 calls on a normal day, few tokens. Raised because mistakes are visible |
+| Decompiling, thinking on | 15% | Part of the 44% from other thinking-on tools |
+| Decompiling, thinking off | 10% | Quick first attempts; thinking-off tools wrote 11% of output tokens |
+
+**News at 15% or 25%.** The difference between the two lists cannot be computed before News has router
+statistics. After the collection, `arms.py final` for both weights and `arms.py compare` show which experts
+change and what each list misses for coding and News. It takes minutes on the CPU.
+
+General chat and other thinking-off tool use have no weight. Within News, request kinds follow their calls per day after
+three of every kind.
+
+**Guardrails against `03u4n`:** turn control, leaks, broken calls and loops no worse beyond noise; turn
+starts better; the 56 MXFP4 experts unchanged; first-token peaks within the existing gate; the bias
+reference set as a final test that nothing was fitted to.
+
+## 7. Decisions for the owner
+
+1. The weights in section 6, on Tuesday, with the expert list for News at 15% and at 25%.
+2. If Tuesday evening runs out of time, is the shortened score of the final list enough?
