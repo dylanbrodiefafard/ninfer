@@ -15,6 +15,7 @@
 #include "ops/mxb3_record_reference.h"
 #include "ops/vq4b6_record_reference.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -88,8 +89,10 @@ inline std::uint16_t iq1m_d(const std::uint8_t* block) {
                                       ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000));
 }
 
-// The 256 weights of one GGUF super-block (ggml-quants.c; every value is exact in double).
-inline void dequantize_block(IqExpertCodec codec, const std::uint8_t* b, double* y) {
+// The 256 weights of one GGUF super-block (ggml-quants.c; every value is exact in double) or other
+// row segment. `table` is the decode table of a codec whose planes hold one.
+inline void dequantize_block(IqExpertCodec codec, const std::uint8_t* b, double* y,
+                             const std::uint8_t* table = nullptr) {
     switch (codec) {
     case IqExpertCodec::Iq2Xxs: {
         // block_iq2_xxs: d, qs[32] (u16); per sub-block aux0 (4 grid indices), aux1 (4 x 7 sign
@@ -155,7 +158,7 @@ inline void dequantize_block(IqExpertCodec codec, const std::uint8_t* b, double*
         mxb3_dequantize_segment(b, y);
         return;
     case IqExpertCodec::Vq4b6:
-        vq4b6_dequantize_segment(b, y);
+        vq4b6_dequantize_segment(b, table, y);
         return;
     case IqExpertCodec::Mxfp4: {
         // OCP MX: weight 32 ib + k is E2M1(code) * 2^(scale[ib] - 127); code of weight j in the
@@ -229,11 +232,13 @@ inline void random_block(IqExpertCodec codec, std::mt19937_64& rng, std::uint8_t
 }
 
 // One GGUF matrix: rows x kb super-blocks, row-major.
+// gate and up are one plane, so they hold the same table.
 struct Matrix {
     IqExpertCodec codec = IqExpertCodec::Iq1M;
     int rows            = 0;
     int kb              = 0;
     std::vector<std::uint8_t> blocks;
+    std::vector<std::uint8_t> table; // Its plane's decode table; empty for most codecs.
 
     [[nodiscard]] const std::uint8_t* block(int row, int k_block) const {
         return blocks.data() + (static_cast<std::size_t>(row) * kb + k_block) *
@@ -245,7 +250,10 @@ struct Matrix {
 
 inline Matrix random_matrix(IqExpertCodec codec, int rows, int kb, std::mt19937_64& rng) {
     Matrix m{codec, rows, kb,
-             std::vector<std::uint8_t>(static_cast<std::size_t>(rows) * kb * block_bytes(codec))};
+             std::vector<std::uint8_t>(static_cast<std::size_t>(rows) * kb * block_bytes(codec)),
+             std::vector<std::uint8_t>(
+                 static_cast<std::size_t>(ops::iq_codec_traits(codec).table_bytes))};
+    if (codec == IqExpertCodec::Vq4b6) { vq4b6_random_table(rng, m.table.data()); }
     for (int row = 0; row < rows; ++row) {
         for (int q = 0; q < kb; ++q) {
             random_block(codec, rng,
@@ -262,7 +270,7 @@ inline std::vector<float> dequantize(const Matrix& m) {
     double block[kSuperK];
     for (int row = 0; row < m.rows; ++row) {
         for (int q = 0; q < m.kb; ++q) {
-            dequantize_block(m.codec, m.block(row, q), block);
+            dequantize_block(m.codec, m.block(row, q), block, m.table.data());
             float* out = w.data() + static_cast<std::size_t>(row) * m.k() +
                          static_cast<std::size_t>(q) * kSuperK;
             for (int i = 0; i < kSuperK; ++i) {
@@ -425,9 +433,11 @@ struct Expert {
 };
 
 inline Expert random_expert(ops::IqExpertCodecPair pair, std::mt19937_64& rng) {
-    return {random_matrix(pair.gate_up, ops::kIqExpertIntermediate, ops::kIqGateUpKb, rng),
-            random_matrix(pair.gate_up, ops::kIqExpertIntermediate, ops::kIqGateUpKb, rng),
-            random_matrix(pair.down, ops::kIqExpertHidden, ops::kIqDownKb, rng)};
+    Expert expert{random_matrix(pair.gate_up, ops::kIqExpertIntermediate, ops::kIqGateUpKb, rng),
+                  random_matrix(pair.gate_up, ops::kIqExpertIntermediate, ops::kIqGateUpKb, rng),
+                  random_matrix(pair.down, ops::kIqExpertHidden, ops::kIqDownKb, rng)};
+    expert.up.table = expert.gate.table;
+    return expert;
 }
 
 // The record bytes of an expert (ninfer/ops/iq_expert_record.h).
@@ -450,6 +460,9 @@ inline std::vector<std::uint8_t> pack_record(const Expert& expert) {
         }
     }
     std::uint8_t* down = record.data() + ops::iq_gate_up_plane_bytes(pair.gate_up);
+    std::ranges::copy(expert.gate.table, down - expert.gate.table.size());
+    std::ranges::copy(expert.down.table,
+                      record.data() + (record.size() - expert.down.table.size()));
     for (int m = 0; m < ops::kIqDownTiles; ++m) {
         for (int q = 0; q < ops::kIqDownKb; ++q) {
             const std::uint8_t* rows[kTileRows];
@@ -530,15 +543,24 @@ inline void unpack_chunk(IqExpertCodec codec, const std::uint8_t* chunk, std::ui
 // The GGUF matrices of a stored record of codec pair `pair`.
 inline Expert unpack_record(ops::IqExpertCodecPair pair, const std::uint8_t* record) {
     Expert expert{
-        Matrix{pair.gate_up, ops::kIqExpertIntermediate, ops::kIqGateUpKb,
+        Matrix{pair.gate_up,
+               ops::kIqExpertIntermediate,
+               ops::kIqGateUpKb,
                std::vector<std::uint8_t>(static_cast<std::size_t>(ops::kIqExpertIntermediate) *
-                                         ops::kIqGateUpKb * block_bytes(pair.gate_up))},
-        Matrix{pair.gate_up, ops::kIqExpertIntermediate, ops::kIqGateUpKb,
+                                         ops::kIqGateUpKb * block_bytes(pair.gate_up)),
+               {}},
+        Matrix{pair.gate_up,
+               ops::kIqExpertIntermediate,
+               ops::kIqGateUpKb,
                std::vector<std::uint8_t>(static_cast<std::size_t>(ops::kIqExpertIntermediate) *
-                                         ops::kIqGateUpKb * block_bytes(pair.gate_up))},
-        Matrix{pair.down, ops::kIqExpertHidden, ops::kIqDownKb,
+                                         ops::kIqGateUpKb * block_bytes(pair.gate_up)),
+               {}},
+        Matrix{pair.down,
+               ops::kIqExpertHidden,
+               ops::kIqDownKb,
                std::vector<std::uint8_t>(static_cast<std::size_t>(ops::kIqExpertHidden) *
-                                         ops::kIqDownKb * block_bytes(pair.down))}};
+                                         ops::kIqDownKb * block_bytes(pair.down)),
+               {}}};
     const auto unpack_plane = [](IqExpertCodec codec, const std::uint8_t* plane, int tiles, int kb,
                                  const auto& destination) {
         const auto chunk_bytes = static_cast<std::size_t>(ops::iq_expert_chunk_bytes(codec));
@@ -567,6 +589,14 @@ inline Expert unpack_record(ops::IqExpertCodecPair pair, const std::uint8_t* rec
                  ops::kIqDownKb, [&](int m, int rho, int q) {
                      return mutable_block(expert.down, kTileRows * m + rho, q);
                  });
+    // A plane ends with its table.
+    const auto table = [record](std::int64_t plane_end, IqExpertCodec codec) {
+        const std::uint8_t* end = record + plane_end;
+        return std::vector<std::uint8_t>(end - ops::iq_codec_traits(codec).table_bytes, end);
+    };
+    expert.gate.table = table(ops::iq_gate_up_plane_bytes(pair.gate_up), pair.gate_up);
+    expert.up.table   = expert.gate.table;
+    expert.down.table = table(ops::iq_expert_record_bytes(pair), pair.down);
     return expert;
 }
 

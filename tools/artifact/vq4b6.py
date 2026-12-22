@@ -1,9 +1,8 @@
-"""The `VQ4B6_BOOK32` numeric format (`docs/maintainer/tensor-formats.md` Section 3.9).
+"""The producer's books for `VQ4B6_BOOK32` (`docs/maintainer/tensor-formats.md` Section 3.9).
 
-`BOOKS` is normative: `BOOKS[b, i, j]` is weight j of entry i of book b, an int8. A code is an entry
-`i` (bits 0..4) and a complement bit (bit 5), which replaces each value v by -1 - v. The kernels'
-copy is `kVq4b6Books` in `src/ops/kernel/iq_grids.h`; `tests/artifact/test_vq4b6.py` checks that both
-are equal.
+Every plane stores its own table, `BOOKS.tobytes()` when this module's books encoded it: `BOOKS[b, i, j]`
+is weight j of entry i of book b, an int8. A code is an entry `i` (bits 0..4) and a complement bit
+(bit 5), which replaces each value v by -1 - v.
 """
 
 from __future__ import annotations

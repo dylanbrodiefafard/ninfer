@@ -63,8 +63,9 @@ struct Mxb3Chunk {
 };
 
 // VQ4B6_BOOK32: two code streams, then the descriptors and the base bytes. A code selects four int8
-// entries of the sub-block's book; the level of a sub-block is 7 + gain and the row factor
-// vq4_row_scale(base), so that entry * level * row factor is the exact weight.
+// entries of the sub-block's book in the table that ends the plane; the level of a sub-block is 7 +
+// gain and the row factor vq4_row_scale(base), so that entry * level * row factor is the exact
+// weight.
 struct Vq4b6Chunk {
     static constexpr int kBytes            = 912;
     static constexpr int kCodeHighOffset   = 512;
@@ -83,19 +84,20 @@ NINFER_IQ_HD int tag_codec(std::int32_t tag, int projection) {
     return (tag >> (8 * projection)) & 0xff;
 }
 
-// Chunk bytes of the first `Codecs` codecs. Device code indexes a local constexpr copy.
+// Gate|up plane bytes of the first `Codecs` codecs, the down plane's offset in a record. Device
+// code indexes a local constexpr copy.
 template <std::size_t Codecs>
-struct CodecChunks {
+struct GateUpPlanes {
     int bytes[Codecs];
 };
 
 template <std::size_t Codecs>
-inline constexpr auto kCodecChunks = [] {
-    CodecChunks<Codecs> chunks{};
+inline constexpr auto kGateUpPlanes = [] {
+    GateUpPlanes<Codecs> planes{};
     for (std::size_t c = 0; c < Codecs; ++c) {
-        chunks.bytes[c] = static_cast<int>(iq_expert_chunk_bytes(static_cast<IqExpertCodec>(c)));
+        planes.bytes[c] = static_cast<int>(iq_gate_up_plane_bytes(static_cast<IqExpertCodec>(c)));
     }
-    return chunks;
+    return planes;
 }();
 
 // One count per codec in a 64-bit word, so that a prefix scan sums every codec's jobs at once. The
