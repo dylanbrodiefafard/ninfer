@@ -265,12 +265,16 @@ class Core(unittest.TestCase):
         pack, shares = arms.Pack(), arms.v4_shares()
         core = set(arms.names(pack.core))
         self.assertEqual(pack.core.sum(1).tolist(), [192] * 40)
-        for rule in ("kept", "default", "frozen"):
+        for rule in ("free", "kept", "default", "frozen"):
             with contextlib.redirect_stdout(io.StringIO()):
                 plan = arms.final(pack, shares, {"code": 1.0}, 0.8, 1.0, rule)
-            self.assertLessEqual(core, set(plan["codecs"]) | set(plan["mxfp4"]))
+            if rule != "free":
+                self.assertLessEqual(core, set(plan["codecs"]) | set(plan["mxfp4"]))
+            protected = set(arms.names(pack.native)) - set(plan["mxfp4"])
+            self.assertEqual({tuple(plan["codecs"][r]) for r in protected}, {("mxb3", "mxb3")})
+            self.assertEqual(len(protected), 171)
             changed = [pair for r, pair in plan["codecs"].items()
-                       if r in core and tuple(pair) != pack.pairs[int(r.split(":")[0])]]  # fmt: skip
+                       if r in core - protected and tuple(pair) != pack.pairs[int(r.split(":")[0])]]  # fmt: skip
             if rule == "default":
                 self.assertTrue(all("mxb3" in pair for pair in changed))
             self.assertEqual(bool(changed), rule != "frozen")

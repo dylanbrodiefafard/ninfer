@@ -16,33 +16,34 @@ the [record-selection draft](deepseek-1214-c4-selection.md) (branch `deepseek-12
    | Pack, 82.38 GB of routed experts | Kept | At 3 bits | Missed, coding / decompiling | Weight error |
    |---|---:|---:|---:|---:|
    | `03u4n` today | 9,358 | 0 (227 MXFP4) | 4.3% / 4.5% | about 0.13 |
-   | Cautious removal | 8,630 | 1,272 (56 MXFP4) | 4.5% / 4.5% | 0.061 |
-   | Middle | 7,886 | 1,948 | 6.1% / 6.2% | 0.045 |
-   | Precision first | 6,732 | 3,419 | 9.5% / 9.5% | 0.025 |
+   | Cautious removal | 8,575 | 1,369 (56 MXFP4) | 4.7% / 4.7% | 0.062 |
+   | Middle | 7,850 | 2,020 | 6.3% / 6.4% | 0.045 |
+   | Precision first | 6,727 | 3,427 | 9.7% / 9.7% | 0.025 |
 
    These are **calculations** from the v4 routes and measured codec errors, not behaviour. How many
    experts to give up for precision is the open question, and tonight's mix test answers it.
 3. **Keep 56 experts at MXFP4:** the 52 with massive activations and the four measured decision experts.
-   The other 171 go to 3 bits.
-4. **Default for Wednesday: the middle row,** 7,886 experts with 1,948 at 3 bits, encoded with today's encoder and
+   The other 171 go to 3 bits and no lower, 127 of them for turn control. Router share understates them, so
+   the allocation may not trade them away.
+4. **Default for Wednesday: the middle row,** 7,850 experts with 2,020 at 3 bits, encoded with today's encoder and
    tonight's importance data. Its size rests on an assumed removal price of 0.8, which tonight's test replaces.
    Do not count on a better 1–2-bit encoder: on an unseen reply session, error feedback was only about 5% better,
    with lower output gain. The large early gains came from prompt text. **Option only:** if tonight's reply-rich
-   capture shows about 37% lower errors after all, the same price gives 8,716 experts with 1,108 at 3 bits.
+   capture shows about 37% lower errors after all, the same price gives 8,659 experts with 1,206 at 3 bits.
 
-   **If experts that `cal1` keeps cannot be removed.** The default removes 1,150 of its 7,680 experts (192 a layer),
+   **If experts that `cal1` keeps cannot be removed.** The default removes 1,198 of its 7,680 experts (192 a layer),
    which today's pack format and loader do not allow. The fallback keeps all of them, at the same total size and
    removal price:
 
    | List | Kept | At 3 bits, whole expert | Missed, coding / decompiling | Weight error, coding / decompiling |
    |---|---:|---:|---:|---:|
-   | Default: free choice | 7,886 | 1,948 | 6.1% / 6.2% | 0.045 / 0.045 |
-   | B1: all kept, any codec | 8,523 | 1,365 | 6.0% / 6.1% | 0.056 / 0.056 |
-   | B2: all kept, `cal1`'s codec and bytes or 3 bits | 8,342 | 1,560 | 6.6% / 6.8% | 0.059 / 0.058 |
-   | All kept and none changed | 9,477 | 83 | 3.6% / 3.7% | 0.134 / 0.129 |
+   | Default: free choice | 7,850 | 2,020 | 6.3% / 6.4% | 0.045 / 0.045 |
+   | B1: all kept, any codec | 8,531 | 1,403 | 6.2% / 6.3% | 0.058 / 0.057 |
+   | B2: all kept, `cal1`'s codec and bytes or 3 bits | 8,362 | 1,559 | 6.8% / 7.0% | 0.062 / 0.061 |
+   | All kept, none raised but the 171 | 9,378 | 245 | 3.9% / 4.0% | 0.133 / 0.128 |
 
-   B2 also has 305 experts with only one part at 3 bits. Almost all experts worth raising are `cal1`'s own (1,893 of
-   1,948 in the default), so a fallback that cannot raise them gains almost nothing in precision.
+   B2 also has 266 experts with only one part at 3 bits. B2 fits today's format; the default needs the packer's new
+   inventory version. Almost all experts worth raising are `cal1`'s own (1,828 of 2,020 in the default), so a fallback that cannot raise them gains almost nothing in precision.
 
 5. **Coding is a hard limit.** No list may be clearly worse than `03u4n` on coding, whatever its other gains.
 6. **Fallback:** if the new codecs do not qualify on Tuesday evening, Wednesday runs `03u4n`.
@@ -273,9 +274,9 @@ remaining parts: the same experts and codecs, encoded anew, with nothing dropped
     # then from deepseek-1214-c4-fast:
     ARMS=reencoded ./run.sh --until '2026-12-22 05:00' start coding
 
-**The list for the better encoder** (8,716 experts, 1,108 at 3 bits) depends on the same result. `arms.py listed` turns an output of
+**The list for the better encoder** (8,659 experts, 1,206 at 3 bits) depends on the same result. `arms.py listed` turns an output of
 `arms.py final` into one arm. Its low-bit codecs differ by expert from today's, so it needs its own encoding: about
-7,550 experts, one directory for each 1–2-bit codec. That fits Tuesday, not tonight.
+7,400 experts, one directory for each 1–2-bit codec. That fits Tuesday, not tonight.
 
 **Speed of the reference, for later.** The cards are only 40–65% busy. From reading the code, not from a profile:
 every arm decodes its own experts again for every tile, one expert at a time, waiting for the card each time,

@@ -446,6 +446,11 @@ def final(pack, shares, weights, drop_error, gate_factor, core="free"):
                 allowed = {codec, "mxb3"} if core == "default" else {codec}
                 barred[plane, layer, pack.core[layer]] = [c not in allowed for c in codecs]
 
+    # The other records that 03u4n keeps at source precision protect turn control and rare extremes.
+    # Router share understates them, so they stay, at 3 bits and no lower.
+    protected = pack.native & ~fixed
+    barred[:, protected] = [c != "mxb3" for c in codecs]
+
     def choose(price):
         cost, spent, picks = 0, 0, []
         for plane, (factor, planes) in enumerate(((2 * gate_factor, 2), (1, 1))):
@@ -460,6 +465,7 @@ def final(pack, shares, weights, drop_error, gate_factor, core="free"):
             keep[record] = True
         if core != "free":
             keep |= pack.core & ~fixed
+        keep |= protected
         return keep, picks, float((spent * keep).sum())
 
     low, high = 0.0, 1.0
