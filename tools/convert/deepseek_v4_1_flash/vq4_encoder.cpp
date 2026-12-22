@@ -53,9 +53,10 @@ constexpr int kSegmentBytes         = 1 + kSubBlocks + kSubBlocks * kCodeBits;
 constexpr int kGroups               = kSubBlocks * kSubBlockGroups;
 constexpr int kGroupWeights         = 4;
 constexpr int kCodes                = 1 << kCodeBits;
-constexpr int kBooks                = 4096 / kCodes; // The stored ones, then their twins.
+constexpr int kStoredBooks          = 2048 / kCodes;
+constexpr int kBooks                = 64; // The stored ones, then their twins by the twin bits.
 constexpr int kGains                = 256 / kBooks;
-constexpr int kMinLevel             = kCodeBits == 6 ? 5 : 7;
+constexpr int kMinLevel             = 5;
 constexpr int kLanes                = 16;
 constexpr int kBookVectors          = kBooks / kLanes;
 constexpr int kBases                = 256;
@@ -101,7 +102,7 @@ float row_scale(int base) {
 }
 
 struct Problem {
-    const std::int8_t* books; // [kBooks / 2][kCodes / 2][4]
+    const std::int8_t* books; // [kStoredBooks][kCodes / 2][4]
     const float* rows;        // [row_count][columns]
     const float* importance;  // [columns]
     std::int64_t row_count;
@@ -113,14 +114,16 @@ struct Problem {
 struct Codebook {
     explicit Codebook(const std::int8_t* books) {
         for (int book = 0; book < kBooks; ++book) {
-            const bool twin = book >= kBooks / 2;
+            const int twin = book / kStoredBooks; // Bit 0: weights 2 and 3, bit 1: 1 and 3.
             for (int code = 0; code < kCodes; ++code) {
                 const std::int8_t* entry =
                     books +
-                    (book % (kBooks / 2) * (kCodes / 2) + code % (kCodes / 2)) * kGroupWeights;
+                    (book % kStoredBooks * (kCodes / 2) + code % (kCodes / 2)) * kGroupWeights;
                 for (int j = 0; j < kGroupWeights; ++j) {
-                    const bool complement = (code >= kCodes / 2) != (twin && j >= 2);
-                    const int value       = complement ? -1 - entry[j] : entry[j];
+                    const bool complement =
+                        ((code >= kCodes / 2) + (twin & 1) * (j / 2) + (twin >> 1) * (j % 2)) % 2 !=
+                        0;
+                    const int value = complement ? -1 - entry[j] : entry[j];
                     values[j][code][book / kLanes][book % kLanes] = static_cast<float>(value);
                     codes[j][book][code / kLanes][code % kLanes]  = static_cast<float>(value);
                     squares[j][book][code / kLanes][code % kLanes] =

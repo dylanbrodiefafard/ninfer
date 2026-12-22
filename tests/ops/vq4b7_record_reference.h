@@ -29,12 +29,12 @@ inline unsigned vq4b7_code(const std::uint8_t* segment, int ib, int m) {
 // Weight j (j < 4) of a code times its descriptor's level, before the row factor; byte
 // 256 b + 4 i + j of the table is the int8 weight j of entry i of book b.
 inline int vq4b7_product(const std::uint8_t* table, unsigned descriptor, unsigned code, int j) {
-    const int byte  = table[256 * (descriptor % 16) + 4 * (code % 64) + static_cast<unsigned>(j)];
-    int value       = byte < 128 ? byte : byte - 256;
-    const bool twin = (descriptor & 16U) != 0;
+    const int byte = table[256 * (descriptor % 16) + 4 * (code % 64) + static_cast<unsigned>(j)];
+    int value      = byte < 128 ? byte : byte - 256;
     if (code >= 64) { value = -1 - value; }
-    if (twin && j >= 2) { value = -1 - value; }
-    return value * static_cast<int>(7 + descriptor / 32);
+    if ((descriptor & 16U) != 0 && j >= 2) { value = -1 - value; }
+    if ((descriptor & 32U) != 0 && j % 2 == 1) { value = -1 - value; }
+    return value * static_cast<int>(5 + descriptor / 64);
 }
 
 // The 256 weights of one segment under a plane's book table, exact in double.

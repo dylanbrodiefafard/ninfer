@@ -74,7 +74,8 @@ struct Vq4b6Chunk {
 };
 
 // VQ4B7_BOOK16: a row's sixteen 7-bit codes are one 112-bit stream, stored as three words and a
-// halfword; then the descriptors and the base bytes. As for VQ4B6_BOOK32, but a level is 7 + gain.
+// halfword; then the descriptors and the base bytes. Levels and row factors as for
+// VQ4B6_BOOK32.
 struct Vq4b7Chunk {
     static constexpr int kBytes            = 1040;
     static constexpr int kCodeHighOffset   = 512;

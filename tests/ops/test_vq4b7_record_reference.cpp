@@ -27,7 +27,7 @@ using namespace ninfer::test::iq_record;
 using Chunk = ninfer::ops::iq::Vq4b7Chunk;
 
 constexpr std::uint64_t kChunkDigest = 0x0e6fe5a1ccf4d063ULL;
-constexpr std::uint64_t kValueDigest = 0xdeb2aad588ca72bfULL;
+constexpr std::uint64_t kValueDigest = 0x14f796f4d7b03866ULL;
 
 std::uint64_t fnv1a(std::span<const std::uint8_t> bytes) {
     std::uint64_t hash = 0xcbf29ce484222325ULL;
