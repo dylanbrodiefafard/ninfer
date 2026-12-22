@@ -122,10 +122,13 @@ build_reader=ninfer-builder-dylan
 port=8002
 build_volume=ninfer-dylan-varwidth-build
 build_subpath=${build_choice:-deepseek-main-cand1222}
-# Only a build whose gate ran at the larger limit may serve it.
+# The served context limit, and the one that the build's gate must have run with. They differ only
+# for deepseek-main-next: its gate ran at 262144, and the owner accepted the larger limit for it on
+# 2026-12-21, because its server code already served 1M-token prompts on 2026-12-17.
 case $build_subpath in
-  deepseek-main-cand1222) max_context=409600 ;;
-  *) max_context=262144 ;;
+  deepseek-main-cand1222) max_context=409600 gate_context=409600 ;;
+  deepseek-main-next) max_context=409600 gate_context=262144 ;;
+  *) max_context=262144 gate_context=262144 ;;
 esac
 pack_gate_build=/build/deepseek-1214-max-c2
 build="/build/$build_subpath"
@@ -484,7 +487,7 @@ if [[ $mode == --dry-run || $build != "$pack_gate_build" ]]; then
     else
       jq -e --arg revision "$source_revision" --arg server "$server_sha" \
         --arg old "$legacy_server_sha" --arg pack "$artifact_sha" --arg engram "$engram_sha" \
-        --arg image "$pinned_image" --arg context "$max_context" \
+        --arg image "$pinned_image" --arg context "$gate_context" \
         '.status == "complete" and .source_revision == $revision and .release_sha256 == $server
          and .production_sha256 == $old and .artifact_sha256 == $pack and .engram_sha256 == $engram
          and .image == $image and .argv[(.argv | index("--max-context")) + 1] == $context' "$release_gate" >/dev/null || fail 'no matching completed main release gate'
@@ -496,6 +499,8 @@ if [[ $mode == --dry-run || $build != "$pack_gate_build" ]]; then
         *) fail "unknown expert pair split in the gate receipt: $split" ;;
       esac
       printf 'Expert pair split: %s\n' "$split"
+      [[ $max_context == "$gate_context" ]] ||
+        printf 'Context limit: serving %s; the gate ran at %s (accepted by the owner).\n' "$max_context" "$gate_context"
     fi
   fi
   printf 'Server SHA-256: %s\n' "$server_sha"

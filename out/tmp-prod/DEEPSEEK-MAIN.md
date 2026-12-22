@@ -136,8 +136,11 @@ Run the parts in this order, each as its own `--only` step. Repeat a command to 
   Both waits together last at most 25 minutes. The file moves into the receipts at the end, also after a
   failure or a stop signal; only a killed (`SIGKILL`) gate process leaves it behind.
 - **`timing` is optional.** Without its receipt the split and `complete.json` do not change.
-- **Context limit.** This build serves `--max-context 409600`; every other build keeps 262,144. All parts
-  that start a server use the new limit, and the start script refuses a receipt with another one.
+- **Context limit.** This build serves `--max-context 409600`. All parts that start a server use that
+  limit, and the start script refuses a receipt with another one. The fallback `deepseek-main-next` also
+  serves 409,600 by the owner's decision of 2026-12-21, although its gate ran at 262,144: its server code
+  already served 1M-token prompts on 2026-12-17. The start script still requires that build's receipt to
+  show 262,144. Older builds keep 262,144.
   `longctx` sends about 390,000 tokens of synthetic records with three needles, short requests during its
   prefill, a prompt of about 411,000 tokens that must be refused with `context_length_exceeded`, and a
   next turn that must reuse the whole prompt. It fails on wrong answers, a wrong error or lost cache.

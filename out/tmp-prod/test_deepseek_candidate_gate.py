@@ -336,8 +336,13 @@ class CandidateGateTest(unittest.TestCase):
 
     def test_gate_and_start_script_use_one_context_limit(self):
         script = (Path(candidate.__file__).parent / "start-deepseek-1214.sh").read_text()
-        self.assertIn(f"deepseek-main-cand1222) max_context={candidate.MAX_CONTEXT} ;;", script)
-        self.assertIn("*) max_context=262144 ;;", script)
+        limit = candidate.MAX_CONTEXT
+        self.assertIn(
+            f"deepseek-main-cand1222) max_context={limit} gate_context={limit} ;;", script
+        )
+        # The fallback's receipt keeps the limit that its gate ran with.
+        self.assertIn(f"deepseek-main-next) max_context={limit} gate_context=262144 ;;", script)
+        self.assertIn("*) max_context=262144 gate_context=262144 ;;", script)
         self.assertEqual(script.count("--max-context "), 1)
 
     def test_long_prompt_holds_each_needle_once_in_its_place(self):
