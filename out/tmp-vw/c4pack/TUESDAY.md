@@ -143,6 +143,26 @@ A takes over from B's campaign what does not depend on A, and only finished work
   is no receipt, and `--without` cannot excuse it. The race check comes from tonight's codec gate of the six-codec
   server: `--seal` needs its plan and its `racecheck.json`.
 
+**The water-cannon request (promised to the owner)** is part of `replies`, untimed, and needs no command of its own. Its
+arm `think-schema` sends the recorded News request to A, to B and to 03u4n, 24 draws each, with only the model name
+changed and a fixed seed per draw. Two more arms send it without the schema and with thinking off. The request stays in
+`out/sol/quality-cases/news-attribution-20261221.json`; `--seal` pins its checksum. `--report` counts for each pack how
+often the reply credits the protesters. Read the replies labelled unclear. To run only this part early:
+
+```bash
+$G --pack max-1214-c4b --execute --only replies     # and max-1214-c4a
+```
+
+**Leftover scoring runs** (`planes`, `native56`, `raises` on start2, the downgrade arm; 30 to 40 minutes each on the
+R9700s, untimed) have no part in the evening command, but there is room for them. Start them by hand, one at a time:
+
+- when the command prints `only timed parts are left: waiting for --play-over` (about 02:40 until play ends or 04:30). It
+  holds no card while it waits. If play ends meanwhile, the timed parts wait for the running score;
+- after the command has ended (about 05:15, or 07:05 if nobody reports the end of play). Start the last one by 08:00.
+
+Together that is about 3.5 hours if nothing overruns or is repeated, enough for all four. Do not queue one earlier: it would
+take the cards between two parts and could push the speed pairs past 19:00. Repeats of failed parts come first.
+
 The runner records the host's busy CPUs for every leg. `--report` shows them and names legs far above the median. The
 speed intervals and the comparison of B with A use the quiet pairs alone; the pairs under play stand apart.
 
@@ -172,8 +192,8 @@ When to give up on B so that A still gets its receipt by 08:50, with 1.5 hours t
   this server. If A fails too, the server is at fault: archive
   `out/tmp-prod/deepseek-pack-gate/max-1214-c4a`, and seal A again on `deepseek-1214-c4-server`.
 
-If time runs short, drop in this order: the extra speed pairs, the `turns` unit of `starts`, `replies`, the second
-block of `turns`. Never drop A's blocking parts. Dropping a part needs `--finish --without`, see below; a part
+If time runs short, drop in this order: the extra speed pairs, `starts`, `turns`, `replies`. `replies` goes last because it
+holds the promised water-cannon check and takes only 27 minutes. Never drop A's blocking parts. Dropping a part needs `--finish --without`, see below; a part
 cannot be cut to one block or unit, so `turns` and `starts` go as a whole.
 
 `--report` compares B with A directly: replies by the same context and seed, speed as each pack beside its own
@@ -191,8 +211,8 @@ The parts of one pack alone:
 | 5 | `server` | 16 | all | never |
 | 6 | `coding` | 40 | R9700s | with a reason |
 | 7 | `leaks` | 41 | all | with a reason |
-| 8 | `turns` | 65 | all | with a reason |
-| 9 | `replies` | 27 | all | with a reason, second |
+| 8 | `turns` | 65 | all | with a reason, second |
+| 9 | `replies` | 27 | all | with a reason, last |
 | 10 | `starts` | 80 | R9700s | with a reason, first |
 | 11 | `speed-2`, `speed-3`, `speed-4` (2 pairs each) | 20 each | all | only by time |
 
