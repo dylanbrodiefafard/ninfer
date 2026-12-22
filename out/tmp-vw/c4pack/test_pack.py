@@ -249,4 +249,6 @@ def test_vq4b6_planes_are_counted_by_their_encoding():
         "gate_up_feedback": 1, "gate_up_plain": 1, "down": 2,
     }  # fmt: skip
     assert pack.vq4b6_counts(selection, {"vq4b6": {}})["gate_up_plain"] == 2
+    assert pack.has_feedback("0:3", fed) and not pack.has_feedback("0:7", fed)
+    assert not pack.has_feedback("0:3", {"vq4b6": {}}) and not pack.has_feedback("0:3", {})
     assert not any(pack.vq4b6_counts([{3: ("mxb3", "iq1_m")}], {}).values())

@@ -365,16 +365,20 @@ def without_code(inputs):
     return common | {"encoder": encoder}
 
 
-def vq4b6_counts(selection, inputs):
-    """How a pack's VQ4B6 planes were encoded. Error feedback is for gate and up only, and `inputs` names
-    its factors and the records that stay plain."""
+def has_feedback(record, inputs):
+    """Whether the gate|up VQ4B6 plane of the record "layer:expert" was encoded with error feedback.
+    ``inputs`` names the factors and the records that stay plain; down planes never have feedback."""
     made = inputs.get("vq4b6", {})
-    plain = set(made.get("plain", ())) if "factors" in made else None
+    return "factors" in made and record not in made["plain"]
+
+
+def vq4b6_counts(selection, inputs):
+    """How a pack's VQ4B6 planes were encoded."""
     counts = {"gate_up_feedback": 0, "gate_up_plain": 0, "down": 0}
     for layer, chosen in enumerate(selection):
         for expert, (gate_up, down) in chosen.items():
             if gate_up == "vq4b6":
-                fed = plain is not None and f"{layer}:{expert}" not in plain
+                fed = has_feedback(f"{layer}:{expert}", inputs)
                 counts["gate_up_feedback" if fed else "gate_up_plain"] += 1
             counts["down"] += down == "vq4b6"
     return counts
@@ -761,8 +765,11 @@ def assemble(campaign):
     for layer, receipt in enumerate(receipts):
         for expert, pair in campaign.selection[layer].items():
             records[layer][str(expert)]["new"] = list(pair)
-        for expert, part, *_, digest in receipt["planes"]:
-            records[layer][str(expert)][part] = {"sha256": digest}
+        for expert, part, codec, *_, digest in receipt["planes"]:
+            plane = records[layer][str(expert)][part] = {"sha256": digest}
+            if codec == "vq4b6":
+                fed = part == "gate_up" and has_feedback(f"{layer}:{expert}", receipt["inputs"])
+                plane["feedback"] = fed
     write(
         args.work / "receipt.json",
         {
