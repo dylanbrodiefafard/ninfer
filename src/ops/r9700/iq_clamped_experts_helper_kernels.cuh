@@ -1571,7 +1571,7 @@ __device__ __forceinline__ Item load_item(Constant<Item> item) {
 
 // Device workspace for max_tokens M (offsets from the base, 256-byte aligned):
 //   control        U32 [4]: item count, finished down workgroups
-//   active         U32 [M]: active entries per token
+//   active         U32 [M]: active entries per token, for homogeneous calls only
 //   merge          U32 [M][80]: completed contributions per (token, down row block)
 //   items          Item [6 M]
 //   order          I32 [6 M]: entry index e = 6 t + j by sorted position
@@ -1652,7 +1652,7 @@ constexpr int kMixedCounts  = 2 * kIqBuckets;
 constexpr int kMixedSlots   = 2 * kMixedCounts;
 constexpr int kMixedControl = 3 * kMixedCounts;
 // They start here in the control block, clear of kFinishedCount: a workspace can alternate
-// schedules, and the combined down launch counts its workgroups there too.
+// schedules, and a homogeneous call needs that count to start at zero.
 constexpr int kMixedOffset = 4;
 static_assert(kMixedOffset > kFinishedCount);
 static_assert((kMixedOffset + kMixedControl) * sizeof(std::uint32_t) <= 256);
@@ -1717,9 +1717,9 @@ __device__ __forceinline__ bool entry_active(std::int32_t expert, std::int32_t w
 
 constexpr int kGroupThreads = 1024;
 
-// One workgroup counts entries per expert and token. Wave 0 scans the expert counts and item
-// counts (lane l owns ten consecutive experts at 320 capacity). Both the 256-thread
-// fused import and the standalone workgroup stride over the expert arrays; Split48 DMA
+// One workgroup counts entries per expert and, for homogeneous calls, per token. Wave 0 scans the
+// expert counts and item counts (lane l owns ten consecutive experts at 320 capacity). Both the
+// 256-thread fused import and the standalone workgroup stride over the expert arrays; Split48 DMA
 // and compact Mapped calls use the same grouping without narrowing the I32 wire IDs.
 // Threads write item descriptors in a workgroup-strided loop over the experts. Each active entry
 // takes a position within its expert's range from an LDS cursor, so the order within an expert is
@@ -1745,13 +1745,15 @@ __device__ __forceinline__ void group_items(const Params& p, int n, const float*
         const std::int32_t expert = p.experts[e];
         if (entry_active(expert, p.width)) { atomicAdd(&s_count[expert], 1); }
     }
-    for (int t = tid; t < n; t += Threads) {
-        std::uint32_t active = 0;
+    if constexpr (!Mixed) {
+        for (int t = tid; t < n; t += Threads) {
+            std::uint32_t active = 0;
 #pragma unroll
-        for (int j = 0; j < kRoutes; ++j) {
-            active += entry_active(p.experts[kRoutes * t + j], p.width) ? 1U : 0U;
+            for (int j = 0; j < kRoutes; ++j) {
+                active += entry_active(p.experts[kRoutes * t + j], p.width) ? 1U : 0U;
+            }
+            p.active[t] = active;
         }
-        p.active[t] = active;
     }
     __syncthreads();
     if (tid < kWave) {

@@ -191,8 +191,13 @@ ExpertSource random_experts(IqExpertCodecPair pair, std::uint64_t seed) {
     };
 }
 
+// The codec slots of a mixed bank of kExperts records: slots that differ from the codecs' values, whose
+// calls launch each codec on its own, or the packer's, which the combined kernels serve.
+enum class WideSlots : std::uint8_t { Rotated, Canonical };
+
 Bank make_bank(IqExpertCodecPair pair, std::uint64_t seed, const ExpertSource& source,
-               int width = kExperts, std::span<const IqExpertCodecPair> mixed = {}) {
+               int width = kExperts, std::span<const IqExpertCodecPair> mixed = {},
+               WideSlots wide = WideSlots::Rotated) {
     Bank bank;
     bank.pair = pair;
     bank.gate.resize(kDistinct);
@@ -251,8 +256,7 @@ Bank make_bank(IqExpertCodecPair pair, std::uint64_t seed, const ExpertSource& s
     bank.table->upload(table.data(), table_bytes);
     bank.metadata = {.records = bank.table->as<std::uint64_t>(), .codecs = pair, .width = width};
     if (!mixed.empty()) {
-        // The widest banks use slots that differ from the codecs' values.
-        const auto slots    = width == ops::kIqExpertsPerLayer
+        const auto slots    = width == ops::kIqExpertsPerLayer && wide == WideSlots::Rotated
                                   ? test::iq_record::rotated_slots(mixed)
                                   : ops::iq_codec_slots(mixed);
         bank.metadata.slots = slots;
@@ -1345,12 +1349,13 @@ void run_projection_timing() {
 
 void check_mixed_staged(Totals& totals, const MappedFlag& flag,
                         std::span<const IqExpertCodecPair, kDistinct> pairs,
-                        std::initializer_list<int> widths = {224, 320}) {
+                        std::initializer_list<int> widths = {224, 320},
+                        WideSlots wide                    = WideSlots::Rotated) {
     constexpr auto cap = ops::kIqHelperMaxTokens;
     DeviceCall dev(cap, ops::IqExpertSchedule::Mixed);
     for (const int width : widths) {
         const auto seed = static_cast<std::uint64_t>(width);
-        auto bank       = make_bank(pairs.front(), seed, {}, width, pairs);
+        auto bank       = make_bank(pairs.front(), seed, {}, width, pairs, wide);
         std::mt19937_64 rng(seed);
         // Extents 1 to 8 each select their own kernels (item caps 1 to 8).
         for (const int extent : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 47, 48, 49, 96, 97, 4096}) {
@@ -1587,7 +1592,8 @@ void check_damaged(Totals& totals) {
 void check_compact_mailbox(Totals& totals,
                            ops::IqExpertSchedule schedule = ops::IqExpertSchedule::Homogeneous,
                            std::span<const IqExpertCodecPair, kDistinct> pairs = kMixedPairs,
-                           std::initializer_list<int> mixed_widths = {224, 320}) {
+                           std::initializer_list<int> mixed_widths = {224, 320},
+                           WideSlots wide = WideSlots::Rotated) {
     constexpr int kCapacity = static_cast<int>(kExpertMailboxDmaTokens);
 
     struct Packet {
@@ -1642,7 +1648,8 @@ void check_compact_mailbox(Totals& totals,
         const auto seed     = static_cast<std::uint64_t>(width);
         const Bank bank     = make_bank(kPair, seed, random_experts(kPair, seed), width,
                                         mixed ? std::span<const IqExpertCodecPair>{pairs}
-                                              : std::span<const IqExpertCodecPair>{});
+                                              : std::span<const IqExpertCodecPair>{},
+                                        wide);
         const auto& records = bank.metadata;
 
         struct Cell {
@@ -1661,7 +1668,15 @@ void check_compact_mailbox(Totals& totals,
             Cell{ExpertImportRoute::Mapped, kCapacity - 1, kCapacity - 1},
             Cell{ExpertImportRoute::Mapped, kCapacity, kCapacity},
         };
-        const auto selected = std::span{cells}.first(width == 320 ? cells.size() : 4);
+        // Rounds of one or a few requests, whose items have their own caps.
+        constexpr std::array narrow_cells{
+            Cell{ExpertImportRoute::Split48, 1, 1}, Cell{ExpertImportRoute::Split48, 5, 3},
+            Cell{ExpertImportRoute::Split48, 5, 5}, Cell{ExpertImportRoute::Split48, 8, 8},
+            Cell{ExpertImportRoute::Mapped, 1, 1},  Cell{ExpertImportRoute::Mapped, 5, 3},
+            Cell{ExpertImportRoute::Mapped, 5, 5},  Cell{ExpertImportRoute::Mapped, 8, 8},
+        };
+        std::vector<Cell> selected(cells.begin(), width == 320 ? cells.end() : cells.begin() + 4);
+        if (mixed) { selected.insert(selected.end(), narrow_cells.begin(), narrow_cells.end()); }
         for (const auto& [route, extent, tokens] : selected) {
             view.import_route = route;
             view.import_flags = route == ExpertImportRoute::Mapped
@@ -1809,7 +1824,10 @@ int main(int argc, char** argv) {
         Totals totals;
         if (argc > 1 && std::string_view(argv[1]) == "--mixed") {
             check_mixed_staged(totals, flag, kMixedPairs);
+            check_mixed_staged(totals, flag, kMixedPairs, {kExperts}, WideSlots::Canonical);
             check_compact_mailbox(totals, ops::IqExpertSchedule::Mixed);
+            check_compact_mailbox(totals, ops::IqExpertSchedule::Mixed, kMixedPairs, {kExperts},
+                                  WideSlots::Canonical);
         } else if (argc > 1 && std::string_view(argv[1]) == "--damaged") {
             check_damaged(totals);
         } else if (argc > 1 && std::string_view(argv[1]) == "--narrow") {
