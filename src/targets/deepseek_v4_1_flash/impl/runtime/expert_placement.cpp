@@ -424,7 +424,12 @@ constexpr std::array<CodecService, ops::kIqExpertCodecCount> kCodecService{{
     {0.81, 0.80}, // MXFP4
     {0.86, 0.83}, // MXB3
     {1.0, 0.92},  // VQ4B6
+    {1.0, 1.05},  // VQ4B7, not measured: IQ2_XXS's
 }};
+// A codec without values here would be free.
+static_assert(std::ranges::all_of(kCodecService, [](const CodecService& service) {
+    return service.primary > 0.0 && service.helper > 0.0;
+}));
 
 // The bytes `side` (0 Primary, 1 Hot, 2 Cold) would read at its rate in the time it serves one
 // record: the encoded planes, each scaled by its codec's service factor on that GPU.

@@ -24,6 +24,7 @@
 #include <cstring>
 #include <random>
 #include <stdexcept>
+#include <span>
 #include <vector>
 
 namespace ninfer::test::iq_record {
@@ -614,6 +615,16 @@ inline Expert unpack_record(ops::IqExpertCodecPair pair, const std::uint8_t* rec
     expert.up.table   = expert.gate.table;
     expert.down.table = table(ops::iq_expert_record_bytes(pair), pair.down);
     return expert;
+}
+
+/**
+ * Slots for a mixed bank of `pairs` in which no codec has the slot of its own value, so that a
+ * kernel that takes a slot for a codec, or for a codec's plane size, reads the wrong bytes.
+ */
+inline ops::IqCodecSlots rotated_slots(std::span<const ops::IqExpertCodecPair> pairs) {
+    auto slots = ops::iq_codec_slots(pairs);
+    std::ranges::rotate(slots.codecs, slots.codecs.begin() + 1);
+    return slots;
 }
 
 } // namespace ninfer::test::iq_record

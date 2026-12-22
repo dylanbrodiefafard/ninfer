@@ -165,6 +165,7 @@ struct Bank {
     std::vector<int> map;
     std::vector<std::uint32_t> native;
     std::vector<IqExpertCodecPair> row_pairs;       // mixed only
+    ops::IqCodecSlots slots;                        // of row_pairs
     std::vector<std::vector<float>> gate, up, down; // [kDistinct] row-major decoded matrices
     std::unique_ptr<DeviceBuffer> records;
     std::unique_ptr<MappedHostBuffer> host_records;
@@ -255,6 +256,10 @@ Bank make_bank(IqExpertCodecPair pair, IqExpertRouting routing, std::uint64_t se
         std::iota(ids.end() - kDistinct, ids.end(), 0);
         bank.row_pairs.reserve(ids.size());
         for (const auto id : ids) { bank.row_pairs.push_back(mixed[id]); }
+        // The widest banks use slots that differ from the codecs' values.
+        bank.slots = expert_count == ops::kIqExpertsPerLayer
+                         ? test::iq_record::rotated_slots(bank.row_pairs)
+                         : ops::iq_codec_slots(bank.row_pairs);
     } else if (native_records != 0) {
         ids.back() = 0;
         bank.native.resize(ops::kIqExpertMaskWords);
@@ -452,11 +457,12 @@ std::vector<float> run(const Bank& bank, const Call& call, const DeviceBuffer* r
     const auto schedule =
         bank.row_pairs.empty() ? ops::IqExpertSchedule::Homogeneous : ops::IqExpertSchedule::Mixed;
     if (schedule == ops::IqExpertSchedule::Mixed) {
+        table.slots = bank.slots;
         std::vector<std::int32_t> tags;
         tags.reserve(bank.row_pairs.size());
         for (int row = 0; row < expert_count; ++row) {
             const auto pair = bank.row_pairs[row];
-            tags.push_back(ops::iq_expert_codec_tag(pair));
+            tags.push_back(ops::iq_expert_codec_tag(pair, table.slots));
             if (call.computed(row)) {
                 ++table.gate_up_eligible.at(static_cast<std::size_t>(pair.gate_up));
                 ++table.down_eligible.at(static_cast<std::size_t>(pair.down));

@@ -243,12 +243,16 @@ Bank make_bank(IqExpertCodecPair pair, std::uint64_t seed, const ExpertSource& s
     bank.table->upload(table.data(), table_bytes);
     bank.metadata = {.records = bank.table->as<std::uint64_t>(), .codecs = pair, .width = width};
     if (!mixed.empty()) {
-        bank.metadata.slots = ops::iq_codec_slots(mixed);
+        // The widest banks use slots that differ from the codecs' values.
+        const auto slots    = width == ops::kIqExpertsPerLayer
+                                  ? test::iq_record::rotated_slots(mixed)
+                                  : ops::iq_codec_slots(mixed);
+        bank.metadata.slots = slots;
         std::vector<std::int32_t> tags;
         tags.reserve(ids.size());
         for (const auto id : ids) {
             const auto codecs = mixed[id];
-            tags.push_back(ops::iq_expert_codec_tag(codecs, bank.metadata.slots));
+            tags.push_back(ops::iq_expert_codec_tag(codecs, slots));
             ++bank.metadata.gate_up_eligible.at(static_cast<std::size_t>(codecs.gate_up));
             ++bank.metadata.down_eligible.at(static_cast<std::size_t>(codecs.down));
         }
@@ -1025,12 +1029,12 @@ void run_artifact_layer(const artifact::Reader& reader, int layer, Totals& total
     }
 }
 
-// Pairs of the first six codecs, the most of one pack. The routed first six use every codec in both
-// projections, each with a different codec in the other.
+// Pairs of the first codecs with gfx1201 kernels, as many as a pack may use. The routed first six
+// use every one of them in both projections, each with a different codec in the other.
 constexpr auto kMixedPairs = [] {
-    std::array<IqExpertCodec, ops::kIqExpertCodecCount> codecs{};
+    std::array<IqExpertCodec, ops::kIqPackCodecs> codecs{};
     std::size_t count = 0;
-    for (std::size_t c = 0; c < ops::kIqPackCodecs; ++c) {
+    for (std::size_t c = 0; c < ops::kIqExpertCodecCount && count < codecs.size(); ++c) {
         if (ops::kIqHelperCodecs[c]) { codecs[count++] = static_cast<IqExpertCodec>(c); }
     }
     std::array<IqExpertCodecPair, kDistinct> pairs{};

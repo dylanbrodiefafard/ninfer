@@ -48,6 +48,21 @@ struct ExpertRecordFiles {
     // always have one; an unmarked pack gets one when its MXFP4 records may leave the primary.
     std::optional<std::array<std::vector<ExpertRecordFile>, kLayers>> mixed_layers;
 
+    // The slots of a typed inventory's codecs in the mixed schedule. Throws std::invalid_argument
+    // for more than ops::kIqPackCodecs codecs.
+    [[nodiscard]] ops::IqCodecSlots codec_slots() const {
+        ops::IqCodecSet used{};
+        if (mixed_layers) {
+            for (const auto& layer : *mixed_layers) {
+                for (const auto& file : layer) {
+                    used.at(static_cast<std::size_t>(file.codecs.gate_up)) = true;
+                    used.at(static_cast<std::size_t>(file.codecs.down))    = true;
+                }
+            }
+        }
+        return ops::iq_codec_slots(used);
+    }
+
     // Resolve a layer in compact router order. Legacy extra planes omit native overlays.
     [[nodiscard]] std::vector<ExpertRecordFile> layer_records(std::size_t layer) const;
 
@@ -104,7 +119,8 @@ struct ExpertInventory {
  *   none           no record
  *   a file         one `layer:source` per line; blank lines and lines starting with # are skipped
  * Every value but auto needs the decomp profile. Throws artifact::ArtifactError as LoadedModel
- * does and std::invalid_argument for an unusable pin list.
+ * does and std::invalid_argument for an unusable pin list or a pack with more codecs than the
+ * mixed schedule has slots.
  */
 [[nodiscard]] ExpertInventory bind_expert_inventory(const artifact::Reader& reader,
                                                     std::string_view profile      = {},
