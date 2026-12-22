@@ -26,9 +26,10 @@ def row_scale(base: int) -> Fraction:
 
 
 def code_values(book: int, code: int, books: np.ndarray = BOOKS) -> list[int]:
-    """The four values of a code; ``book`` holds bits 0..4 of the descriptor, book and twin."""
+    """The four values of a code; ``book`` holds bits 0..5 of the descriptor, book and twins."""
     entry = books[book % 16, code % 64].tolist()
-    flip = [code >= 64] * 2 + [(code >= 64) != (book >= 16)] * 2
+    masks = (code >= 64) * 0b1111 ^ (book >> 4 & 1) * 0b1100 ^ (book >> 5) * 0b1010
+    flip = [masks >> j & 1 for j in range(4)]
     return [-1 - v if f else v for v, f in zip(entry, flip, strict=True)]
 
 
@@ -40,13 +41,13 @@ def segment_fields(segment: bytes):
         ]
         for ib in range(8)
     ]
-    return segment[0], [d % 32 for d in segment[1:9]], [d >> 5 for d in segment[1:9]], codes
+    return segment[0], [d % 64 for d in segment[1:9]], [d >> 6 for d in segment[1:9]], codes
 
 
 def segment_values(segment: bytes, table: np.ndarray = BOOKS) -> list[Fraction]:
     base, books, gains, codes = segment_fields(segment)
     return [
-        v * (7 + gains[ib]) * row_scale(base)
+        v * (5 + gains[ib]) * row_scale(base)
         for ib in range(8)
         for code in codes[ib]
         for v in code_values(books[ib], code, table)
@@ -55,7 +56,7 @@ def segment_values(segment: bytes, table: np.ndarray = BOOKS) -> list[Fraction]:
 
 def test_books_are_distinct():
     assert BOOKS.shape == (16, 64, 4) and BOOKS.dtype == np.int8
-    for book in range(32):
+    for book in range(64):
         codes = {tuple(code_values(book, code)) for code in range(128)}
         assert len(codes) == 128
 
@@ -84,7 +85,7 @@ def test_encoder_takes_the_best_code_and_descriptor():
     rows = source_rows(rng, 2, 256)
     importance = rng.random(256).astype(np.float32) + 0.01
     weight = np.maximum(importance / importance.sum(dtype=np.float64) * 256, 1e-9)
-    values = np.array([[code_values(b, c) for c in range(128)] for b in range(32)], np.float64)
+    values = np.array([[code_values(b, c) for c in range(128)] for b in range(64)], np.float64)
     for row, segment in zip(
         rows.astype(np.float64), encode(rows, importance, threads=1), strict=True
     ):
@@ -93,7 +94,7 @@ def test_encoder_takes_the_best_code_and_descriptor():
         for ib in range(8):
             x = row[32 * ib : 32 * ib + 32].reshape(8, 1, 1, 1, 4)
             w = weight[32 * ib : 32 * ib + 32].reshape(8, 1, 1, 1, 4)
-            level = np.arange(7, 15).reshape(8, 1, 1, 1)
+            level = np.arange(5, 9).reshape(4, 1, 1, 1)
             error = (w * (values * level * scale - x) ** 2).sum(-1)  # [m, gain, book, code]
             total = error.min(-1).sum(0)
             assert total[gains[ib], books[ib]] <= total.min() * (1 + 1e-5)

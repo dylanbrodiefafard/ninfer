@@ -225,9 +225,10 @@ def decode_vq4b7_book16_plane(plane: np.ndarray, rows: int, k: int) -> np.ndarra
     512 + 8 L + 4 r for u = 2, its last 16 the u16 at 768 + 4 L + 2 r. Bits 7 n .. + 6 are code
     n = 2 ib + h, the weights 8 t + 4 h .. + 3 of sub-block ib. Byte 896 + 16 g + 8 r + ib is the
     descriptor of sub-block ib and byte 1024 + 2 g + r the base byte B;
-    w = V[code] * (7 + (descriptor >> 5)) * (1 + (B % 8) / 8) * 2^(B // 8 - 32), V the four entries
+    w = V[code] * (5 + (descriptor >> 6)) * (1 + (B % 8) / 8) * 2^(B // 8 - 32), V the four entries
     code % 64 of book descriptor % 16 in the int8 table [16, 64, 4] that ends the plane, or -1 - V when
-    bit 6 of the code is set; bit 4 of the descriptor does the same to the last two of the four."""
+    bit 6 of the code is set; bit 4 of the descriptor does the same to the last two of the four and bit 5
+    to the second and fourth, each on top of the others."""
     tiles, k_blocks = rows // TILE_ROWS, k // 256
     chunks, table = np.split(np.ascontiguousarray(plane).reshape(-1), [-VQ4_TABLE_BYTES])
     c = chunks.reshape(tiles, k_blocks, CHUNK_BYTES["VQ4B7_BOOK16"])
@@ -244,9 +245,10 @@ def decode_vq4b7_book16_plane(plane: np.ndarray, rows: int, k: int) -> np.ndarra
     books = table.view(np.int8).reshape(16, 64, 4).astype(np.int64)
     entry = books[descriptor & 15, codes & 63]  # [..., t, h, 4]
     twin = (descriptor >> 4 & 1)[..., None] * np.array([0, 0, 1, 1])
+    twin = twin ^ (descriptor >> 5 & 1)[..., None] * np.array([0, 1, 0, 1])
     value = np.where((codes >> 6)[..., None] ^ twin == 1, -1 - entry, entry)
     scale = np.ldexp(1.0 + (base % 8) / 8.0, base // 8 - 32)[..., None, None, None, None]
-    weights = value * (7 + (descriptor >> 5))[..., None] * scale
+    weights = value * (5 + (descriptor >> 6))[..., None] * scale
     return _assemble(weights.reshape(*codes.shape[:-1], 8), tiles, k_blocks)
 
 
