@@ -219,10 +219,15 @@ def identity(directory, sweep, labels, layers):
 
 
 def available_gib():
-    for line in Path("/proc/meminfo").read_text().splitlines():
-        if line.startswith("MemAvailable:"):
-            return int(line.split()[1]) / 2**20
-    raise RuntimeError("no MemAvailable")
+    """Free host memory plus what this process holds: the caches and buffers kept between sweeps
+    are part of the need. File pages are left out, because MemAvailable already counts them."""
+    kib = {}
+    for name in ("/proc/meminfo", "/proc/self/status"):
+        for line in Path(name).read_text().splitlines():
+            key, _, value = line.partition(":")
+            if key in ("MemAvailable", "RssAnon", "RssShmem"):
+                kib[key] = int(value.split()[0])
+    return (kib["MemAvailable"] + kib["RssAnon"] + kib["RssShmem"]) / 2**20
 
 
 def main():

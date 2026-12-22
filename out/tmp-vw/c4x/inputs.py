@@ -28,6 +28,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import runpy
 import subprocess
 from collections import Counter, defaultdict
@@ -58,8 +59,10 @@ WORK = PRIVATE / "pi-sessions-20261221"
 BODIES = Path(__file__).resolve().parents[1] / "news-score/off_bodies.mjs"
 NEWS_FIT_ROWS, NEWS_TEST_ROWS = 540_000, 24_000
 WORK_ROWS, CHAT_SESSION_ROWS = 160_000, 16_000
+BIAS_SET = Path("/ssdpool2nvme/local_llm/news_article_summarizer_9000/evals/bias/set_v1.jsonl")
 EOS = 1
-ASSISTANT = 128804
+ASSISTANT, THINK, THINK_END, DSML = 128804, 128821, 128822, 128825
+TAIL = 128  # Prompt rows that the served decoder layers still run before a reply.
 CONTEXT_COHORTS = {"chat_context", "valcraft_context"}  # v4 sessions without a native reply.
 PROBES = 128  # Scored rows per group.
 CODE = (6, 12, 20, 26, 27)
@@ -184,21 +187,21 @@ class Corpus:
             self.classes.append(name)
         return self.classes.index(name)
 
-    def add(self, workload, ids, labels, key=""):
-        """`labels` holds class codes already, or marks the rows that predict a reply. `key` puts
+    def add(self, workload, ids, kinds, key="", half=None, session=None):
+        """`kinds` names the kind of each row; None leaves the row out of every class. `key` puts
         all sequences of one task or story into the same half."""
         stem = f"{len(self.sessions):04d}"
-        if labels.dtype == bool:
+        if half is None:
             half = "AB"[fraction("half " + key) < 0.5]
-            reply, context = (
-                self.code(f"{workload}/{kind}/{half}") for kind in ("reply", "context")
-            )
-            labels = np.where(labels, reply, context)
+        kinds = np.asarray(kinds, dtype=object)
+        labels = np.full(len(ids), self.IGNORED, np.uint8)
+        for kind in sorted(set(kinds) - {None}):
+            labels[kinds == kind] = self.code(f"{workload}/{kind}/{half}")
         np.asarray(ids, "<u4").tofile(self.out / f"{stem}.u32")
-        labels.astype(np.uint8).tofile(self.out / f"{stem}.labels.u8")
+        labels.tofile(self.out / f"{stem}.labels.u8")
         self.sessions.append(
             {"tokens": f"{stem}.u32", "labels": f"{stem}.labels.u8", "length": len(ids),
-             "workload": workload}
+             "workload": session or workload}
         )  # fmt: skip
 
     def panel(self, panel, order):
@@ -217,7 +220,7 @@ class Corpus:
                         reply = reply_rows(ids)
                     else:
                         reply[size - 1 : -1] = True
-                    self.add(workload, ids, reply, g["cluster"])
+                    self.add(workload, ids, row_kinds(ids, reply), g["cluster"])
 
     def write(self):
         (self.out / "manifest.json").write_text(
@@ -241,6 +244,55 @@ def reply_rows(ids):
         if token == EOS:
             out[i] = False
     out[-1] = False  # Its target is outside the sequence.
+    return out
+
+
+def row_kinds(ids, reply):
+    """The kind of each row: a reply row by the part its target is in, any other row `context`."""
+    ids = np.asarray(ids)
+    kinds, part = np.full(len(ids), "context", dtype=object), "text"
+    for i, token in enumerate(ids.tolist()):
+        if token == ASSISTANT:
+            part = "reasoning"
+        elif token == THINK_END:
+            part = "text"
+        elif token == DSML and part == "text":
+            part = "tool_call"
+        if reply[i]:
+            kinds[i] = part
+    return split_kinds(ids, kinds)
+
+
+def split_kinds(ids, kinds):
+    """Take the decisive rows out of the bulk kinds. Uncounted rows (None) stay uncounted.
+
+    first    the first row of the sequence, whose activations are far larger than any other's
+    control  rows that read or predict a turn or thinking mark, and the three rows that open a
+             call block: they predict the line break, `<` and the first DSML token
+    tail     context rows among the last 128 before an assistant mark
+    `ids` may hold one token more than `kinds`: the target of the last row.
+    """
+    ids, size = np.asarray(ids), len(kinds)
+    marks = np.isin(ids, (ASSISTANT, THINK, THINK_END, EOS))
+    control = np.zeros(len(ids), bool)
+    control |= marks
+    control[:-1] |= marks[1:]
+    tail, called = np.zeros(len(ids), bool), True
+    for i, token in enumerate(ids.tolist()):
+        if token == ASSISTANT:
+            tail[max(0, i - TAIL) : i] = True
+            called = False
+        elif token == EOS:
+            called = True  # A DSML token outside an assistant turn opens no call.
+        elif token == DSML and not called:
+            control[max(0, i - 3) : i] = True
+            called = True
+    out = np.array(kinds, dtype=object)
+    counted = np.array([k is not None for k in out])
+    out[tail[:size] & (out == "context")] = "tail"
+    out[control[:size] & counted] = "control"
+    if counted[0]:
+        out[0] = "first"
     return out
 
 
@@ -305,7 +357,7 @@ def add_work(encoder, corpus):
         if rows + len(ids) > WORK_ROWS or not reply.any():
             continue
         rows += len(ids)
-        corpus.add("work", ids, reply, name)
+        corpus.add("work", ids, row_kinds(ids, reply), name)
     return skipped
 
 
@@ -313,21 +365,63 @@ def add_v4_fit(corpus):
     """The audited v4 fit with its own row classes; sessions without a native reply come last."""
     fit = calibration_input(V4_FIT)
     rows = json.loads(V4_FIT.read_text())["sessions"]
-    table = np.full(256, Corpus.IGNORED, np.uint8)
-    for label in np.unique(fit.labels).tolist():
-        half, group = divmod(label, len(FULL_GROUPS))
-        if label == REPLAY_ONLY or FULL_GROUPS[group] == "excluded_foreign":
-            continue
-        domain, role = FULL_GROUPS[group].split("/")
-        workload = {"work": "code", "decomp": "dec"}[domain]
-        kind = "context" if role == "context" else "reply"
-        table[label] = corpus.code(f"{workload}/{kind}/{'AB'[half]}")
     order = sorted(range(len(rows)), key=lambda i: rows[i]["cohort"] in CONTEXT_COHORTS)
     for i in order:
         session = fit.sessions[i]
-        ids = np.fromfile(session.path, "<u4")[: session.length]
+        ids = np.fromfile(session.path, "<u4")[: session.length + 1]
+        kinds = np.full(session.length, None, dtype=object)
+        owners = set()
         span = fit.labels[session.offset : session.offset + session.length]
-        corpus.add(rows[i]["cohort"], ids, table[span])
+        for label in np.unique(span).tolist():
+            half, group = divmod(label, len(FULL_GROUPS))
+            if label == REPLAY_ONLY or FULL_GROUPS[group] == "excluded_foreign":
+                continue
+            domain, role = FULL_GROUPS[group].split("/")
+            kinds[span == label] = role
+            owners.add((domain, "AB"[half]))
+        if len(owners) != 1:
+            raise ValueError("a v4 session needs exactly one domain and half")
+        domain, half = owners.pop()
+        workload = {"work": "code", "decomp": "dec"}[domain]
+        kinds = split_kinds(ids, kinds)
+        corpus.add(workload, ids[:-1], kinds, half=half, session=rows[i]["cohort"])
+
+
+def squash(text):
+    return re.sub(r"\W+", " ", text).casefold().strip()
+
+
+def shingles(text, size=8):
+    words = squash(text).split()
+    return {" ".join(words[i : i + size]) for i in range(len(words) - size + 1)}
+
+
+class NewsHoldout:
+    """The known-wrong story, by topic or by shared text, and the bias reference articles."""
+
+    def __init__(self):
+        self.case = json.loads((NEWS / "known_wrong.json").read_text())["request"]["messages"]
+        self.story = shingles(self.case[-1]["content"])
+        calls = [
+            json.loads(x)
+            for path in sorted((NEWS / "requests").glob("*.jsonl"))
+            for x in path.read_text().split("\n")
+            if x
+        ]
+        self.topics = {
+            c["meta"].get("topic") for c in calls if c["request"]["messages"] == self.case
+        } - {None}
+        if not self.topics:
+            raise ValueError("the known-wrong request is not in the sample")
+        titles = [squash(json.loads(x)["title"]) for x in BIAS_SET.read_text().split("\n") if x]
+        self.titles = [t for t in titles if len(t) >= 20 or (len(t) >= 8 and not t.isascii())]
+
+    def reason(self, meta, messages):
+        text = "\n".join(m["content"] for m in messages if m["role"] == "user")
+        if meta.get("topic") in self.topics or self.story & shingles(text):
+            return "known-wrong story"
+        plain = squash(text)
+        return "bias reference article" if any(t in plain for t in self.titles) else None
 
 
 def news_ids(encoder, request):
@@ -349,7 +443,7 @@ def reply_ids(encoder, messages, thinking, prompt, content, reasoning=""):
 
 def add_news(encoder, fit, test):
     """Calls in the set's send order: a few of every kind first, then by daily weight."""
-    skipped, rows = Counter(), Counter()
+    skipped, rows, holdout = Counter(), Counter(), NewsHoldout()
     plan = [json.loads(x) for x in (NEWS_SET / "plan.jsonl").read_text().split("\n") if x]
     saved = {}
     for path in (NEWS_SET / "calls").glob("*.json"):
@@ -362,6 +456,9 @@ def add_news(encoder, fit, test):
         ]
         if call is None:
             skipped["not collected"] += 1
+            continue
+        if reason := holdout.reason(row["meta"], call["request"]["messages"]):
+            skipped[reason] += 1
             continue
         reply = call["response"]
         if reply["error"] or reply["finish_reason"] != "stop":
@@ -472,7 +569,9 @@ def add_offdec(fit, test):
 
 def add_start(test):
     groups = [
-        g for g in json.loads(OFF_PANEL.read_text())["groups"] if g["name"].startswith(START_TEST)
+        g
+        for g in json.loads(OFF_PANEL.read_text())["groups"]
+        if g["name"].startswith(START_TEST) and not g["name"].endswith(OFFDEC_FIT)
     ]
     for g in groups[:START]:
         prompt = np.fromfile(g["prompt"], "<u4")[: g["prompt_length"]].tolist()
