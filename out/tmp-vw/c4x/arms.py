@@ -44,8 +44,9 @@ NATIVE_BYTES, XS_BYTES = 18_800_640, 10_229_760
 SPARE_BYTES = 4_792_320  # What 03u4n leaves of the previous pack's routed bytes.
 MAX_WIDTH = 320
 MIN_REPLY_ROWS = 1000  # Below this, a workload has no usable reply rows for the decoder layers.
-# Proposed, for the owner to approve. `off` stands for thinking-off tool use outside decompilation.
-WEIGHTS = {"code": 0.45, "dec": 0.15, "offdec": 0.10, "off": 0.05, "news": 0.25}
+# Proposed, for the owner to approve. Tool use with thinking off outside decompiling (`off`) has no
+# weight: the owner does not work that way. News requests that the app sends that way are `news`.
+WEIGHTS = {"code": 0.50, "dec": 0.15, "offdec": 0.10, "news": 0.25}
 REPLY_KINDS = ("control", "reasoning", "text", "tool_call")
 KINDS = (*REPLY_KINDS, "context", "first", "tail")
 RESTORE = (31, 189)

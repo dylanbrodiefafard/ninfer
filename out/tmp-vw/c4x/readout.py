@@ -35,7 +35,8 @@ def load(directories):
             for key, scores in saved["head"].items():
                 group = saved["panel_probes"]
                 name = next(g for g, probes in group.items() if key in probes)
-                rows[name.split("-")[0]][name].append(scores)
+                workload = name.split("-")[0].replace("served", "start")
+                rows[workload][name].append(scores)
     return rows, arms
 
 

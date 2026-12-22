@@ -3,9 +3,11 @@
 # skipped when its inputs are unchanged, so an interrupted queue restarts at the unit it lost.
 #
 # usage: run.sh [--check] [--5090] [--until TIME] UNIT...
-#   start    first turns with thinking off: does the turn open with prose?
+#   start    first turns of decompiling with thinking off: does the turn open with prose?
+#   start2   four more of them, from the panel that localised the failure
 #   offdec   thinking-off decompiling turns, and the known-wrong News story
-#   replies  thinking-off tool use, and coding
+#   coding   coding sessions with thinking
+#   off      other tool use with thinking off: a guardrail, not part of the verdict
 #   turns    decompiling with thinking, and turn-control decisions
 #   news     held-out News stories (after collect_all.sh --build-news)
 # Every unit scores all arms of ARMS (C4X_ROOT/ARMS.json, default: mix) on its rows.
@@ -28,7 +30,7 @@ while [[ ${1:-} == --* ]]; do
     esac
     shift
 done
-(($#)) || { sed -n '5,14p' "$0"; exit 2; }
+(($#)) || { sed -n '5,17p' "$0"; exit 2; }
 export NEWS_DRIVER=$D/forward.py PYTHONDONTWRITEBYTECODE=1
 runs=$root/runs
 mkdir -p "$runs"
@@ -40,7 +42,12 @@ for unit in "$@"; do
     case $unit in
         start) groups=start- ;;
         offdec) groups=offdec-,newscase- ;;
-        replies) groups=off-,code- ;;
+        start2)
+            manifest=$root/../fl-thinking-off-20261221/panel-served/manifest.json
+            groups=served-b-fn_00453E3C,served-a-fn_00120B48,served-a-fn_001CD2A8,served-a-fn_002F0C7C
+            ;;
+        coding) groups=code- ;;
+        off) groups=off- ;;
         turns) groups=dec-,turn- ;;
         news) groups=news- manifest=$root/news/panel/test/manifest.json ;;
         *) echo "unknown unit $unit" >&2; exit 2 ;;
