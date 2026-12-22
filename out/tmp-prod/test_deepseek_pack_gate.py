@@ -96,7 +96,7 @@ def test_difference_interval():
     assert pack.difference(0, 0, 1, 2) is None
 
 
-def start(checkout, receipt):
+def start(checkout, receipt, build="deepseek-1214-c4-v9"):
     """Run only the receipt reader of the start script."""
     text = (HERE / "start-deepseek-1214.sh").read_text()
     begin = text.index("read_pack_receipt() {")
@@ -105,7 +105,7 @@ def start(checkout, receipt):
     path.write_text(json.dumps(receipt))
     script = (
         f'set -euo pipefail\nfail() {{ echo "$*" >&2; exit 1; }}\npack_receipt={path} pack=c4\n'
-        f"engram_sha={'e' * 64} max_context=409600\n{reader}\nread_pack_receipt\n"
+        f"engram_sha={'e' * 64} max_context=409600 build_subpath={build}\n{reader}\nread_pack_receipt\n"
     )
     return subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
 
@@ -132,7 +132,13 @@ def test_start_needs_a_complete_receipt_for_this_pack(tmp_path):
     assert result.returncode == 0, result.stderr
     lines = result.stdout.splitlines()
     assert lines[:3] == ["b" * 64, "sha256:" + "c" * 64, "a" * 64]
-    assert lines[5] == "false" and lines[7:] == ["d" * 40, "layer-balanced", "none"]
+    assert lines[5] == "false" and lines[7:] == ["d" * 40, "layer-balanced", "none", "512"]
+    # Only c4-v9 has the smaller margin that a marked pack needs.
+    marked = receipt | {"helper_margin_mib": 128}
+    assert start(tmp_path, marked).stdout.splitlines()[10] == "128"
+    assert start(tmp_path, marked, "deepseek-1214-c4-v8").returncode != 0
+    assert start(tmp_path, receipt, "deepseek-1214-c4-v8").returncode == 0
+    assert start(tmp_path, receipt | {"helper_margin_mib": 64}).returncode != 0
     # An unknown or bad coding result needs the owner's --accept-gate-status.
     for value in (True, None):
         assert (

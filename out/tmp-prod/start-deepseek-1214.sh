@@ -20,8 +20,8 @@ lineage exception after printing the missing commits; it does not waive build or
 A dry run can preview a pending main gate or an occupied proxy without changing either.
 
 A pack qualified by deepseek_pack_gate.py starts with the build it was tested on, --build deepseek-1214-c4-v9, deepseek-1214-c4-v8, deepseek-1214-c4-v7 or deepseek-1214-c4-server. Its receipt
-out/tmp-prod/deepseek-pack-gate/<pack>/complete.json supplies every pin, the pair split and
---expert-primary-pins, all as tested; without it, or with another pack or server, nothing starts.
+out/tmp-prod/deepseek-pack-gate/<pack>/complete.json supplies every pin, the pair split,
+--expert-primary-pins and, for a pack that needs it, --expert-helper-margin (c4-v9 only), all as tested; without it, or with another pack or server, nothing starts.
 A receipt that leaves out a measured part, or whose coding score is clearly worse or unknown, also needs
 --accept-gate-status; the reason goes into the manifest.
 Back to 03u4n on its previous build, after stopping the container:
@@ -284,19 +284,20 @@ artifact="/models/$pack_dir/superset.ninfer"
 artifact_host="$checkout$artifact"
 run="$checkout/out/worktrees/deepseek-1214-max-c2/out/tmp-vw/runs/max-$pack"
 primary_pins=()
+helper_margin=()
 
 # A pack of deepseek_pack_gate.py: one receipt pins the pack, server, image, split and pins together.
 pack_receipt="$checkout/out/tmp-prod/deepseek-pack-gate/$pack/complete.json"
 read_pack_receipt() {
   [[ -f $pack_receipt ]] || fail "no complete pack gate receipt: $pack_receipt"
-  python3.11 - "$pack_receipt" "$pack" "$engram_sha" "$max_context" <<'PY'
+  python3.11 - "$pack_receipt" "$pack" "$engram_sha" "$max_context" "$build_subpath" <<'PY'
 import hashlib
 import json
 import re
 import sys
 from pathlib import Path
 
-path, pack, engram, context = sys.argv[1:]
+path, pack, engram, context, build = sys.argv[1:]
 raw = Path(path).read_bytes()
 receipt = json.loads(raw)
 expected = {"status": "complete", "pack": pack, "engram_sha256": engram, "max_context": int(context)}
@@ -313,6 +314,9 @@ wrong += [
     }.items()
     if not re.fullmatch(pattern, str(receipt.get(key)))
 ]
+margin = receipt.get("helper_margin_mib", 512)  # Older gates have no other margin.
+if margin not in (128, 512) or margin != 512 and build != "deepseek-1214-c4-v9":
+    wrong.append(f"helper_margin_mib {margin} on {build}")
 parts = Path(path).parent
 blocking = {"correct", "startup", "longctx", "server"}
 measured = {"speed", "coding", "turns", "leaks", "replies", "starts"}
@@ -338,11 +342,11 @@ if missing:
 print(receipt["release_sha256"], receipt["image"], receipt["artifact_sha256"], path,
       hashlib.sha256(raw).hexdigest(), "true" if flagged else "false", json.dumps(decision),
       receipt["source_revision"], receipt["expert_pair_split"], receipt["expert_primary_pins"],
-      sep="\n")
+      margin, sep="\n")
 PY
 }
 
-if [[ $build_subpath == deepseek-1214-c4-@(v8|v7|vq4|server) ]]; then
+if [[ $build_subpath == deepseek-1214-c4-@(v9|v8|v7|vq4|server) ]]; then
   bindings=$(read_pack_receipt) || fail 'the pack gate receipt does not admit this start'
   if [[ ! -f $artifact_host ]]; then
     artifact="/models/deepseek-1214-packs/$pack/superset.ninfer"
@@ -557,12 +561,13 @@ if [[ $mode == --dry-run || $build != "$pack_gate_build" ]]; then
     server_sha=${actual%% *}
     [[ $server_sha == "$revision_server_sha" ]] || fail 'main server SHA-256 differs from its build identity'
   fi
-  if [[ $build_subpath == deepseek-1214-c4-@(v8|v7|vq4|server) ]]; then
+  if [[ $build_subpath == deepseek-1214-c4-@(v9|v8|v7|vq4|server) ]]; then
     [[ $server_sha == "${pins[0]}" && $source_revision == "${pins[7]}" ]] ||
       fail 'the pack gate ran another server than this build'
     pair_split=(--expert-pair-split "${pins[8]}")
     [[ ${pins[9]} == auto ]] || primary_pins=(--expert-primary-pins "${pins[9]}")
-    printf 'Pack gate receipt: %s\nExpert pair split: %s\nPrimary pins: %s\n' "$pack_receipt" "${pins[8]}" "${pins[9]}"
+    [[ ${pins[10]} == 512 ]] || helper_margin=(--expert-helper-margin "${pins[10]}")
+    printf 'Pack gate receipt: %s\nExpert pair split: %s\nPrimary pins: %s\nHelper margin: %s MiB\n' "$pack_receipt" "${pins[8]}" "${pins[9]}" "${pins[10]}"
   elif [[ $build != "$pack_gate_build" ]]; then
     release_gate="$checkout/out/tmp-prod/$build_subpath-gate/complete.json"
     if [[ ! -f $release_gate && $mode == --dry-run ]]; then
@@ -617,7 +622,7 @@ server_argv=(
   "$server" "$artifact" --expert-profile decomp
   --ngram-table "$engram" --ngram-ram-capacity 4096
   --expert-helper-pci 0000:03:00.0 --expert-helper-pci 0000:16:00.0 --expert-residency static
-  "${pair_split[@]}" "${primary_pins[@]}"
+  "${pair_split[@]}" "${primary_pins[@]}" "${helper_margin[@]}"
   --spec dspark --adaptive-draft --prefill-mode replay
   --expert-route-profile "/src/$telemetry/deepseek-expert-route-profile.json"
   --speculation-log "/src/$telemetry/deepseek-speculation.jsonl"
