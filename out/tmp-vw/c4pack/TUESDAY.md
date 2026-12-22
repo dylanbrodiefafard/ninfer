@@ -16,6 +16,8 @@ without B+ in the `deepseek-1214-c4-packb` checkout. `--seal` of B+ needs no opt
 gate's part `margin`, which the evening command does not run and without which it does not start. Every receipt of this
 build needs `racecheck` and `pairs` as well (VQ4B6 beside IQ1_M and IQ2_XXS downs). `racecheck` and `margin` can come
 from `deepseek-1214-c4-v9`, once passed there: `deepseek_codec_gate.py --build deepseek-1214-c4-v9k --adopt --only margin`.
+The older gates do not ask for `pairs`. Before a pack with such downs starts on `deepseek-1214-c4-v9`, check `pairs.json` of
+`deepseek-1214-c4-v9k` (the 5090 kernels are the same); on the R9700s only the pack's own part `correct` covers them there.
 
 A has today's formats and MXB3. B has the same recipe with VQ4B6 in place of IQ1_M, and its own list, because
 a VQ4B6 record is 146,432 bytes larger. A is the complete backup and goes first wherever both need the same
