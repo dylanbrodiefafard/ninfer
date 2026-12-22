@@ -386,6 +386,38 @@ class Inputs(unittest.TestCase):
         self.assertFalse(arms.worse(pack, plan)[:, 30:].any())
         self.assertTrue(arms.worse(pack, plan)[:, :30].any())
 
+    def test_the_plane_factor_is_recovered(self):
+        pack, shares, weights = arms.Pack(), arms.v4_shares(), {"code": 1.0}
+        specs = [arms.mixes(pack, shares, weights), arms.planes(pack, shares, weights)]
+        costs = arms.plane_costs(
+            pack, shares["code"], {k: v for s in specs for k, v in s["arms"].items()}
+        )
+        for true, wanted in ((1.0, 1.0), (1.4, 1.4)):
+            rng, folders = np.random.default_rng(1), []
+            with tempfile.TemporaryDirectory() as name:
+                noise = rng.normal(0, 0.004, (6, 20))
+                for at, spec in enumerate(specs):
+                    keys = [[f"g{g}|{i}" for i in range(20)] for g in range(6)]
+                    head = {}
+                    for g, group in enumerate(keys):
+                        for i, key in enumerate(group):
+                            head[key] = {
+                                a: {"kl_full": 0.01 + true * costs[a][0] + costs[a][1] + costs[a][2] + noise[g, i]
+                                    + rng.normal(0, 1e-4) * (a != "packed")}
+                                for a in ("packed", *spec["arms"])
+                            }  # fmt: skip
+                    folders.append(Path(name) / str(at))
+                    folders[-1].mkdir()
+                    panel = {f"code-{g}": group for g, group in enumerate(keys)}
+                    saved = {"arms": ["packed", *spec["arms"]], "head": head, "panel_probes": panel}
+                    (folders[-1] / "scores.json").write_text(json.dumps(saved))
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    arms.plane_factor(pack, shares, specs, folders)
+            self.assertAlmostEqual(float(out.getvalue().split("rule:")[1]), wanted, delta=0.05)
+        self.assertEqual(arms.plane_rule(1.4, 0.9, 2.0, 1.5, 0.1), 1.0)
+        self.assertEqual(arms.plane_rule(1.4, 1.1, 2.0, 0.9, 0.1), 1.0)
+        self.assertEqual(arms.plane_rule(3.0, 1.1, 5.0, 2.0, 0.1), 2.0)
+
     def test_an_arm_of_worse_codecs_uses_the_finished_layers(self):
         pack = arms.Pack()
         # Layer 10 has iq2_xxs in both, layer 17 iq2_xs and iq1_m.

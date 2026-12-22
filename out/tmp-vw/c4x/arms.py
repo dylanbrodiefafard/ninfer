@@ -27,6 +27,9 @@ usage: arms.py report  [--routes DIR]...           tables; numbers only
        arms.py compare A.json B.json [--routes DIR]...
                                                    two outputs of `final`: what changes, and the cost
        arms.py price   ARMS.json --results DIR...  --drop-error for `final`, from the scores of the mix
+       arms.py plane-factor PLANES.json --also ARMS.json --results DIR...
+                                                   --gate-factor for `final`, from the coding scores of the plane
+                                                   test and of the mix
        arms.py reencode OUT.json --donor NAME=DIR [--mixes]
                                                    03u4n with the same experts and codecs, encoded anew;
                                                    with --mixes also under two of the mixes
@@ -882,7 +885,7 @@ def precision(pack, changes):
     return level
 
 
-def cover(pack, files, directories, shares, reads):
+def cover(pack, files, directories, shares, reads, gate_factor=1.0):
     whole = all_shares(directories, 0)
     mass = turn_mass(directories)
     groups = {}
@@ -943,7 +946,8 @@ def cover(pack, files, directories, shares, reads):
         if changes and "codecs" not in changes:
             continue
         codes = layout(pack, changes)
-        damage = np.where(codes[0] < 0, 0, (2 * error[codes[0]] + error[codes[1]]) / 3)
+        damage = 2 * gate_factor * error[codes[0]] + error[codes[1]]
+        damage = np.where(codes[0] < 0, 0, damage / (2 * gate_factor + 1))
         lower, share = worse_share(pack, changes, shares["code"])
         cells = [
             f"{np.nanmean((np.nanmean(v, axis=0) * damage).sum(1)):7.4f}" for v in whole.values()
@@ -1077,6 +1081,89 @@ def price(pack, shares, spec, results):
               f"over {len(groups)} groups or blocks; KL per unit of weight error {error:.3f},",
               f"per point missed {missed / 100:.4f}; residuals",
               {a: round(v, 4) for a, v in residual.items()})  # fmt: skip
+
+
+def plane_costs(pack, halves, arms):
+    """[error of gate and up, error of down, missed] of `packed` and of every arm, as `allocate` adds them up at
+    a gate factor of 1: usage-weighted, two thirds and one third of the weight error."""
+    share, out = np.nanmean(halves, axis=0), {}
+    for arm, changes in {"packed": {}, **arms}.items():
+        kept, error = pack.kept.copy(), np.zeros((2, LAYERS, N))
+        for layer, pair in pack.pairs.items():
+            error[:, layer] = [[ERROR[c]] for c in pair]
+        error[:, pack.native] = 0
+        for record in changes.get("drop", ()):
+            kept[tuple(map(int, record.split(":")))] = False
+        for record, donor in changes.get("donor", {}).items():
+            codec, _, part = donor.partition(":")
+            if codec != "mxb3":
+                raise ValueError(f"{arm}: the plane factor needs arms with 3-bit donors only")
+            for plane, name in enumerate(("gate_up", "down")):
+                if part in ("", name):
+                    error[(plane, *map(int, record.split(":")))] = ERROR["mxb3"]
+        gate, down = (float((share * kept * e).sum(1).mean()) for e in error)
+        out[arm] = 2 / 3 * gate, down / 3, float((share * ~kept).sum(1).mean())
+    return out
+
+
+def plane_factor(pack, shares, specs, results):
+    """How much more an error in gate and up harms coding than the weight error says, relative to down.
+
+    Fits KL = level + g * error of gate and up + d * error of down + m * missed over all arms that were scored on
+    the same coding rows; the factor is g / d. The three arms with the same removals give a second estimate
+    that needs no price for a removal.
+    """
+    import readout  # It imports this module.
+
+    merged = {}
+    for directory in results:
+        rows, _ = readout.load([directory])
+        for name, scores in rows["code"].items():
+            old = merged.setdefault(name, [{} for _ in scores])
+            for known, new in zip(old, scores, strict=True):
+                if known and abs(known["packed"]["kl_full"] - new["packed"]["kl_full"]) > 1e-3:
+                    raise ValueError(f"{name}: the runs do not score the same rows")
+                known.update(new)
+    groups = list(merged.values())
+    costs = plane_costs(
+        pack, shares["code"], {k: v for spec in specs for k, v in spec["arms"].items()}
+    )
+    names_ = [a for a in costs if all(a in r for g in groups for r in g)]
+    near = [a for a in names_ if a in ("book-1000", "gate_up-1500", "down-3000")]
+    if len(names_) < 5 or len(near) < 3:
+        raise ValueError("the factor needs `planes` and the price arms on the same coding rows")
+    sums = np.array([[sum(r[a]["kl_full"] for r in g) for a in names_] for g in groups])
+    size = np.array([len(g) for g in groups])
+    full = np.array([[*costs[a], 1] for a in names_])
+    local = np.array([[*costs[a][:2], 1] for a in near])
+
+    def fit(picked):
+        kl = sums[picked].sum(0) / size[picked].sum()
+        every = np.linalg.lstsq(full, kl, rcond=None)[0]
+        three = np.linalg.solve(local, kl[[names_.index(a) for a in near]])
+        return every, three, kl - full @ every
+
+    (g, d, m, _), three, residual = fit(np.arange(len(groups)))
+    draws = np.random.default_rng(0).integers(len(groups), size=(2000, len(groups)))
+    slopes = np.array([fit(x)[0][:2] for x in draws])
+    # A draw in which better down planes do not help puts no upper limit on the factor.
+    ratios = np.where(slopes[:, 1] > 0, slopes[:, 0] / np.abs(slopes[:, 1]), np.inf)
+    low, high = np.percentile(ratios, [5, 95], method="nearest")
+    factor, second = g / d, three[0] / three[1]
+    print(f"KL per unit of error: gate and up {g:.3f}, down {d:.3f}; a point missed {m / 100:.4f};",
+          f"{len(groups)} coding groups")  # fmt: skip
+    print(
+        f"factor {factor:.2f}, 90% range {low:.2f} to {high:.2f}; from the three plane arms alone {second:.2f}"
+    )
+    print("residuals", {a: round(float(r), 4) for a, r in zip(names_, residual, strict=True)})
+    print("rule:", plane_rule(factor, low, high, second, min(g, d, *three[:2])))
+
+
+def plane_rule(factor, low, high, second, least):
+    """The --gate-factor to use, by the rule that the plan fixed before the scores were read."""
+    if least <= 0 or low <= 1 <= high or (second > 1) != (factor > 1):
+        return 1.0
+    return round(float(np.clip(factor, 0.5, 2)), 2)
 
 
 def reencode(pack, shares, weights, entry, mixes):
@@ -1287,6 +1374,7 @@ def main():
             "cover",
             "compare",
             "price",
+            "plane-factor",
             "reencode",
             "listed",
             "raises",
@@ -1385,7 +1473,8 @@ def main():
         args.weights = args.weights | {"turn": args.turn}
     reads = traffic(args.weights, args.routes)
     if args.command == "cover":
-        cover(pack, [args.out, *args.also], args.routes, v4_shares(), reads)
+        cover(pack, [args.out, *args.also], args.routes, v4_shares(), reads,
+              args.gate_factor)  # fmt: skip
         return
     if args.command == "report":
         report(pack, shares, args.weights)
@@ -1421,6 +1510,9 @@ def main():
             "cost": COST,
         }
         args.out.write_text(list_text(plan))
+        return
+    if args.command == "plane-factor":
+        plane_factor(pack, shares, [read_json(x) for x in (args.out, *args.also)], args.results)
         return
     if args.command == "price":
         price(pack, shares, read_json(args.out), args.results)

@@ -390,6 +390,21 @@ same way, and then all eight rows together; the eight decide.
   proof of either.
 - The result says nothing about the worse codecs, which these arms leave out, and `coding` stays the hard limit in every case.
 
+## 4b. The plane test, and what it may change
+
+Written on 2026-12-21 before the test had run. The two arms `gate_up-1500` and `down-3000` spend the same bytes and remove the same
+experts as `book-1000`. The lists assume that an error in any plane harms alike (a gate factor of 1).
+
+- **Equal scores do not mean equal sensitivity.** At a factor of 1, `gate_up-1500` should be the better arm by 0.009 of weight error,
+  because the most used experts come first. Equal KL would mean a factor of about 0.79.
+- **Estimate:** `arms.py plane-factor` fits coding KL on the error of gate and up, the error of down and the missed share, over all arms scored on the
+  coding rows. A second estimate uses only the two plane arms and `book-1000`.
+- **Rule.** The factor changes from 1 only if its 90% range leaves out 1, the second estimate is on the same side of 1, and better
+  planes help in both estimates. Then the lists use the measured factor, but at least 0.5 and at most 2.
+- **Then A and B are rebuilt** with `--gate-factor` and otherwise the same inputs. A rebuilt list replaces the old one only if it lowers coding
+  error plus 1.6 x missed share by at least 2% at the measured factor, and still misses at most 4.33% on coding.
+- **Only coding decides.** Turn starts are shown beside it.
+
 ## 5. Path to Wednesday
 
 | When | Where | Step | Time |
