@@ -11,6 +11,8 @@ half values and leaves on the larger one, so a swap must hold in both halves.
 usage: arms.py report  [--routes DIR]...           tables; numbers only
        arms.py final   OUT.json --drop-error X [--gate-factor G] [--routes DIR]...
                                                    the keep list with a codec for each plane
+       arms.py compare A.json B.json [--routes DIR]...
+                                                   two outputs of `final`: what changes, and the cost
        arms.py planes  OUT.json [--routes DIR]...  the bytes of the smallest mix on one plane pair
        arms.py mix     OUT.json [--routes DIR]...  how many experts at 3 bits: each arm raises more of
                                                    the most used ones and drops the least used to pay
@@ -46,7 +48,7 @@ MAX_WIDTH = 320
 MIN_REPLY_ROWS = 1000  # Below this, a workload has no usable reply rows for the decoder layers.
 # Proposed, for the owner to approve. Tool use with thinking off outside decompiling (`off`) has no
 # weight: the owner does not work that way. News requests that the app sends that way are `news`.
-WEIGHTS = {"code": 0.50, "dec": 0.15, "offdec": 0.10, "news": 0.25}
+WEIGHTS = {"code": 0.60, "dec": 0.15, "offdec": 0.10, "news": 0.15}
 REPLY_KINDS = ("control", "reasoning", "text", "tool_call")
 KINDS = (*REPLY_KINDS, "context", "first", "tail")  # `overlong` News reasoning is left out.
 RESTORE = (31, 189)
@@ -434,6 +436,35 @@ def final(pack, shares, weights, drop_error, gate_factor):
             "drop_error": drop_error, "gate_factor": gate_factor}  # fmt: skip
 
 
+def compare(shares, first, second):
+    """What differs between two outputs of `final`, and what each costs every workload."""
+    plans = [read_json(p) for p in (first, second)]
+    codecs = [p["codecs"] | {r: ["mxfp4", "mxfp4"] for r in p["mxfp4"]} for p in plans]
+    one, two = codecs
+    print(f"A = {first}\nB = {second}")
+    print(f"kept: A {len(one)}, B {len(two)}; only in A {len(one.keys() - two.keys())},",
+          f"only in B {len(two.keys() - one.keys())}")  # fmt: skip
+    changed = Counter(
+        f"{'+'.join(one[r])} -> {'+'.join(two[r])}"
+        for r in one.keys() & two.keys()
+        if one[r] != two[r]
+    )
+    print(f"kept in both with another codec: {sum(changed.values())}", dict(changed.most_common()))
+    for name in shares:
+        share, cells = np.nanmean(shares[name], axis=0), []
+        for table in codecs:
+            kept, damage = np.zeros((LAYERS, N), bool), np.zeros((LAYERS, N))
+            for record, (gate, down) in table.items():
+                at = tuple(map(int, record.split(":")))
+                kept[at] = True
+                damage[at] = (2 * ERROR.get(gate, 0) + ERROR.get(down, 0)) / 3
+            cells.append(
+                (np.nanmean((share * ~kept).sum(1)) * 100, np.nanmean((share * damage).sum(1)))
+            )
+        print(f"  {name:7s}", "   ".join(f"{label}: missed {m:5.2f}%, weight error {e:.4f}"
+                                         for label, (m, e) in zip("AB", cells, strict=True)))  # fmt: skip
+
+
 def swaps(pack, shares, weights):
     lists = levers(pack, shares, weights)
     demoted = demotions(pack)
@@ -478,9 +509,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "command",
-        choices=("report", "mix", "final", "planes", "demote", "swap", "layers", "encode"),
+        choices=(
+            "report",
+            "mix",
+            "final",
+            "compare",
+            "planes",
+            "demote",
+            "swap",
+            "layers",
+            "encode",
+        ),
     )
     parser.add_argument("out", type=Path, nargs="?")
+    parser.add_argument("other", type=Path, nargs="?")
     parser.add_argument("--routes", type=Path, nargs="+", default=[])
     parser.add_argument("--weights", type=json.loads, default=WEIGHTS)
     parser.add_argument("--drop-error", type=float)
@@ -490,6 +532,8 @@ def main():
     args = parser.parse_args()
     if (args.out is None) != (args.command == "report"):
         parser.error("every command except report writes one arms file")
+    if (args.other is None) != (args.command != "compare"):
+        parser.error("only compare takes two files")
     if (args.band is None) != (args.command not in ("layers", "encode")):
         parser.error("--band belongs to layers and encode")
     if args.command == "layers":
@@ -507,6 +551,9 @@ def main():
     shares = v4_shares() | new_shares(args.routes)
     if args.command == "report":
         report(pack, shares, args.weights)
+        return
+    if args.command == "compare":
+        compare(shares, args.out, args.other)
         return
     if args.command == "final":
         if args.drop_error is None:

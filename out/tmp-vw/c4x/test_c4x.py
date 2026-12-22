@@ -219,10 +219,33 @@ class Verdict(unittest.TestCase):
             ((0.040, 0.5, 0.02), (0.030, 0.4, 0), "book-1000"),  # The interval contains zero.
             ((0.040, 0.5, 0), (0.030, 0.95, 0), "book-1000"),  # More prose at turn starts.
             ((0.060, 0.5, 0), (0.070, 0.4, 0), "packed"),
+            ((0.049, 0.9, 0.02), (0.060, 0.9, 0), "packed"),  # Lower, but not clearly.
         ):
             with self.subTest(expected=expected, one=one, two=two):
                 line = self.run_rule(BASE | {"book-1000": one, "book-2000": two})
                 self.assertEqual(line, f"verdict (complete): {expected}")
+
+    def test_coding_is_a_hard_limit(self):
+        weights = {"code": 0.1, "news": 0.9}
+        arms_ = BASE | {"book-1000": (0.03, 0.5, 0)}
+        rows = {
+            w: {str(g): [{a: {"kl_full": v[0], "target": float(np.log1p(-v[1])), "tc": 0, "eos": 0}
+                          for a, v in arms_.items()}] for g in range(5)}
+            for w in ("news", "start", "turn")
+        }  # fmt: skip
+        rows["code"] = {
+            str(g): [
+                {
+                    "full": {"kl_full": 0},
+                    "packed": {"kl_full": 0.05},
+                    "book-1000": {"kl_full": 0.051},
+                }
+            ]
+            for g in range(5)
+        }
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            readout.verdict(rows, list(arms_), weights)
+        self.assertEqual(out.getvalue().splitlines()[-1], "verdict (complete): packed")
 
     def test_few_groups_resample_blocks(self):
         noisy = {"dec": {"a": [{"x": (i // 32) % 2} for i in range(256)]}}

@@ -478,8 +478,18 @@ def add_news(encoder, fit, test):
     for path in (NEWS_SET / "calls").glob("*.json"):
         call = json.loads(path.read_text())
         saved[call["id"]] = call
+    # Calls that mention the known-wrong story are held out one by one. The rest of their topic is
+    # too, unless the call that links them is a digest of several stories.
+    linked = {
+        row["stories"][0]
+        for row in plan
+        if row["split"] == "holdout-watercannon" and len(row["stories"]) == 1
+    }
     queues = defaultdict(list)
     for row in plan:
+        if row["split"] == "train" and linked & set(row["stories"]):
+            skipped["same story as the known-wrong case"] += 1
+            continue
         call = saved.get(row["id"])
         if call is None:
             skipped["not collected"] += 1

@@ -11,15 +11,21 @@ With --verdict it also applies the rule fixed before any score was read:
      average and the 95% interval of the difference lies above zero. It fails on turn starts if prose
      is more likely than in `packed`, and on turn control if a distance grows by more than 0.1, in both
      cases with the same condition on the interval.
+     Coding is a hard limit without the 0.002: an arm fails if it is worse on average and the interval
+     lies above zero, whatever its weighted score. Without coding scores no arm can pass.
   2. Among the arms that pass, the lowest weighted mean KL wins. If a 3-bit arm with fewer 3-bit
      experts is within 0.002 nats of it, or their paired 95% interval contains zero, that arm wins.
-  3. `packed` wins only if no 3-bit arm passes with a lower weighted KL.
+  3. That arm replaces `packed` only if it is clearly better: the paired 95% interval must lie on the
+     better side of zero for the weighted KL or for prose at turn starts. Otherwise `packed` stays.
 
 Intervals resample groups. With fewer than four groups they resample blocks of 32 consecutive rows, which
 covers the chosen texts only and says nothing about other texts: those workloads are named. Without all
 weighted workloads the verdict is provisional, on the weights of those present.
 
-usage: readout.py [--verdict ARMS.json] RESULT_DIR...    (each is runs/NAME-SEAL/result)
+The verdict judges the arms named book-N and, for the final pack, `final`. The coding loss is split
+where a removals-only arm (drop-N) exists: what it loses comes from removed experts, the rest from codecs.
+
+usage: readout.py [--verdict] [--weights JSON] RESULT_DIR...    (each is runs/NAME-SEAL/result)
 """
 
 import argparse
@@ -28,6 +34,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
+from arms import WEIGHTS
 
 KL_MARGIN = 0.002  # Nats.
 TURN_MARGIN = 0.1  # Log-probability.
@@ -90,9 +97,14 @@ def above_zero(sample):
 
 
 def verdict(rows, arms, weights):
-    books = [a for a in arms if a.startswith("book-")]  # By rising number of 3-bit experts.
+    books = [
+        a for a in arms if a.startswith("book-") or a == "final"
+    ]  # By rising number of 3-bit experts.
     present = {w: x for w, x in weights.items() if w in rows}
     absent = sorted({*weights, "start", "turn"} - set(rows))
+    if "code" not in rows:
+        print("verdict: none without coding scores")
+        return
     few = sorted(w for w in {*present, "start", "turn"} & set(rows) if len(rows[w]) < MIN_GROUPS)
     if not present:
         raise SystemExit("no weighted workload has scores")
@@ -107,7 +119,7 @@ def verdict(rows, arms, weights):
         )
 
     def failures(arm):
-        tests = [(w, w, KL_MARGIN, lambda r: r[arm]["kl_full"] - r["packed"]["kl_full"])
+        tests = [(w, w, 0 if w == "code" else KL_MARGIN, lambda r: r[arm]["kl_full"] - r["packed"]["kl_full"])
                  for w in present]  # fmt: skip
         if "start" in rows:
             tests.append(("prose", "start", 0, lambda r: prose(r[arm]) - prose(r["packed"])))
@@ -132,6 +144,20 @@ def verdict(rows, arms, weights):
         )
         if arm != "packed" and not failed:
             passed.append(arm)
+    for arm in (a for a in arms if a.startswith("drop-")):
+        book = arm.replace("drop", "book")
+        if book not in arms:
+            continue
+        for label, worse, than in (
+            (f"{book} - packed", book, "packed"),
+            ("  from removed experts", arm, "packed"),
+            ("  from codecs", book, arm),
+        ):
+            mean, sample = draws(
+                rows, "code", lambda r, a=worse, b=than: r[a]["kl_full"] - r[b]["kl_full"]
+            )
+            low, high = np.percentile(sample, [2.5, 97.5])
+            print(f"  coding KL, {label:24s} {mean:+.4f} [{low:+.4f}, {high:+.4f}]")
     if few:
         print("  intervals over blocks of rows, few texts:", " ".join(few))
     better = [a for a in passed if scored[a] < scored["packed"]]
@@ -143,13 +169,22 @@ def verdict(rows, arms, weights):
             if scored[arm] <= scored[best] + KL_MARGIN or not above_zero(gap):
                 choice = arm
                 break
+    if choice != "packed":
+        _, gain = weighted(lambda r: r["packed"]["kl_full"] - r[choice]["kl_full"])
+        clear = ["weighted KL"] if above_zero(gain) else []
+        if "start" in rows:
+            _, gain = draws(rows, "start", lambda r: prose(r["packed"]) - prose(r[choice]))
+            clear += ["prose"] if above_zero(gain) else []
+        print(f"  {choice} is clearly better than packed on:", ", ".join(clear) or "nothing")
+        choice = choice if clear else "packed"
     state = f"provisional, without {' '.join(absent)}" if absent else "complete"
     print(f"verdict ({state}): {choice}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--verdict", type=Path)
+    parser.add_argument("--verdict", action="store_true")
+    parser.add_argument("--weights", type=json.loads, default=WEIGHTS)
     parser.add_argument("results", type=Path, nargs="+")
     args = parser.parse_args()
     rows, arms = load(args.results)
@@ -175,7 +210,7 @@ def main():
                 line("prose log-odds", clusters, lambda r, a=arm: prose(r[a]))
                 line("minus full", clusters, lambda r, a=arm: prose(r[a]) - prose(r["full"]))
     if args.verdict:
-        verdict(rows, arms, json.loads(args.verdict.read_text())["weights"])
+        verdict(rows, arms, args.weights)
 
 
 if __name__ == "__main__":
