@@ -31,7 +31,7 @@ from pathlib import Path
 import deepseek_codec_gate as codec
 import deepseek_main_gate as gate
 
-ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-anon-mailbox"
+ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-queue-pause-check"
 BUILD = Path("/build/deepseek-1214-anon-mailbox")
 MAILBOX_TEST = BUILD / "tests/ninfer_expert_mailbox_test"
 SOURCE = Path(__file__).with_name("kfd_evict_probe.cpp")
