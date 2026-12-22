@@ -104,14 +104,14 @@ class CodecGateTest(unittest.TestCase):
 
     def test_added_codecs_must_be_on_the_required_cards(self):
         line = "deepseek decomp codec {} records=3/30B primary=1 hot={} cold={}\n"
-        console = line.format("mxfp4-iq2_xs", 1, 1) + line.format("iq1_m-vq4b7", 2, 0)
+        console = line.format("mxfp4-iq2_xs", 1, 1) + line.format("vq4b6-vq4b7", 2, 0)
         with mock.patch.object(codec.balance, "owner_map", return_value={}):
             values = codec.placement(console)
         self.assertEqual(
             codec.added_codec_records(values),
-            {"mxfp4": [1, 1, 1], "vq4b6": [0, 0, 0], "vq4b7": [1, 2, 0]},
+            {"mxfp4": [1, 1, 1], "vq4b6": [1, 2, 0], "vq4b7": [1, 2, 0]},
         )
-        with self.assertRaisesRegex(RuntimeError, "vq4b7"):
+        with self.assertRaisesRegex(RuntimeError, "vq4b6"):
             codec.require_added_codecs(values, on_primary=None, on_helpers=True)
 
     def test_pins_list_the_added_codec_records(self):
