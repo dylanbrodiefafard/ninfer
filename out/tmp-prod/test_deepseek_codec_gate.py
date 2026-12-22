@@ -43,7 +43,6 @@ class CodecGateTest(unittest.TestCase):
             "primary": (True, False),
             "pairs": (True, False),
             "racecheck": (True, False),
-            "helper": (False, True),
             "program": (True, True),
             "served": (True, True),
             "margin": (True, True),
@@ -52,7 +51,7 @@ class CodecGateTest(unittest.TestCase):
             text = " ".join(argv[part])
             self.assertEqual((gate.GPU in text, "/dev/kfd" in text), (nvidia, amd))
             self.assertEqual([str(lock) in text for lock in gate.LOCKS], [nvidia, amd])
-        self.assertEqual(len({value[value.index("--name") + 1] for value in argv.values()}), 7)
+        self.assertEqual(len({value[value.index("--name") + 1] for value in argv.values()}), 6)
 
     def test_the_plan_pins_every_script_that_the_gate_imports(self):
         here = Path(codec.__file__).resolve().parent
@@ -82,26 +81,28 @@ class CodecGateTest(unittest.TestCase):
                 self.assertEqual(codec.known_digest(pack), gate.digest(pack))
 
     def test_adopt_refuses_any_other_difference(self):
+        base = codec.BUILDS["base"].name
         plan = {key: key for key in ("files", "argv", "image", "engram")} | {
             "source_revision": "r",
             "binaries": {"codec": {codec.CUDA_TEST: "sha"}},
         }
 
-        def attempt(part="racecheck", changed=codec.R9700_KERNELS, sha="sha", digests="aa", **own):
+        def attempt(part="racecheck", changed="", sha="sha", digests="aa", receipt=None, **own):
             def run(*argv, **_):
                 if argv[0] == "git":
                     return changed
                 if "sha256sum" in argv:
                     return f"{sha}  test"
-                return digests[0] if argv[-1].endswith(codec.ADOPTED_BUILD) else digests[1]
+                return digests[0] if argv[-1].endswith(base) else digests[1]
 
             with tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
-                source, target = root / codec.ADOPTED_BUILD, root / "own"
+                source, target = root / base, root / "own"
                 source.mkdir()
                 target.mkdir()
                 (source / "plan.json").write_text(json.dumps(plan))
-                (source / "racecheck.json").write_text('{"status": "measured", "result": 1}')
+                value = {"status": "measured", "result": 1} | (receipt or {})
+                (source / "racecheck.json").write_text(json.dumps(value))
                 (target / "plan.json").write_text(json.dumps(plan | own))
                 with (
                     mock.patch.object(codec, "results_root", lambda build: root / build),
@@ -113,11 +114,15 @@ class CodecGateTest(unittest.TestCase):
 
         value = attempt()
         self.assertEqual((value["status"], value["result"]), ("measured", 1))
-        self.assertEqual(value["adopted_from"]["build"], codec.ADOPTED_BUILD)
+        self.assertEqual(value["adopted_from"]["build"], base)
+        earlier = {"build": "earlier", "receipt_sha256": "x"}
+        value = attempt(receipt={"adopted_from": earlier})
+        self.assertEqual(value["adopted_from"]["adopted_from"], earlier)
         for case in (
             {"part": "program"},
-            {"changed": codec.R9700_KERNELS + "\nsrc/core/device.cpp"},
-            {"changed": ""},
+            {"part": "margin"},
+            {"changed": "tests/ops/test_iq_clamped_experts.cpp"},
+            {"receipt": {"status": "failed"}},
             {"sha": "other"},
             {"digests": "ab"},
             {"argv": "other"},
@@ -436,6 +441,7 @@ root = Path(sys.argv[1])
 codec.ROOT, codec.TIMED_RUN = root, root / "TIMED-RUN"
 codec.gate.check_production = codec.gate.check_memory = lambda: None
 codec.locks_free = lambda part: True
+codec.require_kernels = lambda config: None
 codec.launch_argv = lambda config, part: ["docker", "run"]
 sys.argv = ["gate", "--execute", "--only", "served"]
 codec.main()
@@ -470,21 +476,31 @@ codec.main()
             with self.assertRaises(RuntimeError):
                 codec.op_cases(text)
 
-    def test_an_r9700_codec_needs_a_passing_log_of_the_same_test(self):
+    def test_the_r9700_parts_need_a_pass_of_the_same_kernels(self):
+        config = {"binaries": {"codec": {codec.HIP_TEST: "a"}}}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            with self.assertRaisesRegex(RuntimeError, "not qualified"):
-                codec.qualified("mxfp4", root, "a")
-            (root / "mxfp4-rerun.log").write_text("173 cases, 0 failed\n")
-            with self.assertRaisesRegex(RuntimeError, "not qualified"):
-                codec.qualified("mxfp4", root, "a")
-            (root / "mxfp4-rerun.sha256").write_text("a\n")
-            self.assertEqual(codec.qualified("mxfp4", root, "a")["cases"], 173)
-            with self.assertRaisesRegex(RuntimeError, "another R9700 test"):
-                codec.qualified("mxfp4", root, "b")
-            (root / "mxfp4-rerun.log").write_text("173 cases, 2 failed\n")
-            with self.assertRaisesRegex(RuntimeError, "passing cases"):
-                codec.qualified("mxfp4", root, "a")
+            receipt = root / "kernels.json"
+            (root / "plan.json").write_text(json.dumps(config))
+            started = mock.Mock(side_effect=InterruptedError)
+            with (
+                mock.patch.object(codec, "KERNELS_RECEIPT", receipt),
+                mock.patch.object(codec, "ROOT", root),
+                mock.patch.object(gate, "check_production", started),
+            ):
+                for part in ("program", "served", "margin"):
+                    with self.assertRaisesRegex(RuntimeError, "kernels first"):
+                        codec.execute(part)
+                receipt.write_text('{"sha256": "b"}')
+                with self.assertRaisesRegex(RuntimeError, "another R9700 test"):
+                    codec.execute("program")
+                started.assert_not_called()
+                receipt.write_text('{"sha256": "a"}')
+                with self.assertRaises(InterruptedError):
+                    codec.execute("program")
+                receipt.unlink()
+                with self.assertRaises(InterruptedError):
+                    codec.execute("primary")
 
     def test_a_changed_pack_stops_the_pair_part(self):
         with tempfile.TemporaryDirectory() as directory:

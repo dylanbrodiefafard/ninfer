@@ -180,7 +180,7 @@ EVENING = (
     *((False, part) for part in ("speed-3", "speed-4")),
     *((True, part) for part in EXTRA_SPEED),
     *((False, part) for part in ("startup", "longctx", "server")),
-    *(("codec", part) for part in ("primary", "helper", "program")),
+    *(("codec", part) for part in ("primary", "program")),
     *((True, part) for part in ("correct", "startup", "longctx", "server")),
     *((False, part) for part in ("coding", "leaks", "replies", "turns", "starts")),
     *((True, part) for part in ("coding", "leaks", "replies", "turns", "starts")),

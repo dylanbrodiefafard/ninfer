@@ -211,6 +211,10 @@ def kernels(directory, limit, _config, _visits):
                 directory, limit, f"{mode}-{card}", test, [test, *options], codec.op_cases, **env
             )
     compare_kernels(directory, limit)
+    # deepseek_codec_gate.py starts no part on the R9700s without this receipt.
+    codec.atomic_json(
+        Path("/ab/kernels.json"), {"sha256": gate.digest(test), "run": str(directory)}
+    )
 
 
 def bench(directory, limit, arm, pairs, *options):

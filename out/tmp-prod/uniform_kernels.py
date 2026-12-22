@@ -1,24 +1,20 @@
 #!/usr/bin/env python3
-"""Check that uniform packs run the base build's kernel instructions (CPU only, about a minute).
+"""Check that a build has the base build's kernels except the expected changes (CPU only, a minute).
 
     uniform_kernels.py BASE_BUILD NEW_BUILD
-    uniform_kernels.py --r9700-digest BUILD
     uniform_kernels.py --5090-digest BUILD
 
-Runs where both build trees and the GPU toolchains are visible. The kernels of a uniform pack are the
-ones the base build has. On the 5090 each must have a twin with identical instructions, or a
-counterpart that adds at most a few and is then listed. On the R9700 its counterpart (template
-argument `Mixed` false) may differ only by a few scheduling instructions: the larger kernel-argument
-struct reorders some scalar loads.
+Runs where both build trees and the GPU toolchains are visible. It compares the kernels of the expert, the
+partition and the mailbox units on the 5090 and those of every R9700 expert unit. A 5090 kernel must
+have a twin with identical instructions. An R9700 kernel must have the same number of every
+instruction, since the addresses of tables move. Kernels that only the new build has are listed.
 
-The 5090's changed decode kernels are counted but not judged: their activation loads advance by a stride, which
-changes registers and spills in all of them. The Op tests of the new build and whole-model logits
-against the base build cover them. The same holds for the R9700's changed projection kernels of IQ1_M,
-IQ2_XXS, IQ2_XS and MXB3, which group their table reads; every other R9700 kernel is judged.
+EXPECTED_5090 and EXPECTED_R9700 name the kernels that this build changes: the check of the R9700s'
+partial results where the 5090 adds them, the NaN-safe rounding of those results, and the grouping of
+mixed calls for one launch. The Op tests cover them.
 
-The second form prints one SHA-256 of the instructions, with operands, of every R9700 expert kernel,
-so that test results of one build can be tied to another. The third does so for the 5090's kernels that
-the first form reads; it leaves out their names, which contain a hash of the build.
+The second form prints one SHA-256 of the instructions of the 5090's expert kernels, without their
+names, which contain a hash of the build.
 """
 
 import collections
@@ -32,25 +28,17 @@ from pathlib import Path
 
 ROCM = Path("/opt/rocm/core-10.0/lib/llvm/bin")
 CUDA = Path("/usr/local/cuda/bin")
+EXPERTS = "src/CMakeFiles/ninfer_ops.dir/ops/launcher/iq_clamped_experts.cu.o"
 CUDA_OBJECTS = (
-    "src/CMakeFiles/ninfer_ops.dir/ops/launcher/iq_clamped_experts.cu.o",
+    EXPERTS,
     "src/CMakeFiles/ninfer_ops.dir/ops/launcher/iq_expert_partition.cu.o",
     "src/CMakeFiles/ninfer_core.dir/core/expert_mailbox.cu.o",
 )
 HIP_OBJECTS = "src/CMakeFiles/ninfer_hip_ops.dir/ops/r9700"
-# The homogeneous, the mixed, the VQ4B6 and the VQ4B7 kernels.
-HIP_OBJECT_COUNT = 4
-HIP_OBJECT = f"{HIP_OBJECTS}/iq_clamped_experts_helper.hip.o"
-# The base has 64 gfx1201 kernels here, the largest of about 7,500 instructions.
-MAX_LENGTH_CHANGE = 6
-# decode_warp_tile's kernels.
-REWRITTEN = re.compile("iq_(gate_up|down)_decode_kernel")
-# The R9700 projection kernels of IQ1_M, IQ2_XXS, IQ2_XS and MXB3, by their IqExpertCodec values.
-HIP_REWRITTEN = re.compile(r"(gate_up|down)_kernel<\(ninfer::ops::IqExpertCodec\)[0124],")
-# The partition and mailbox kernels take a larger argument struct on the 5090 as well.
-MAX_CUDA_GROWTH = 4
-# Instructions that carry a kernel's work: weight and activation access, products and sums.
-WORK = re.compile(r"^(global_|scratch_|buffer_|v_dot|v_wmma|v_perm|ds_store|ds_load_b(64|96|128))")
+EXPECTED_5090 = re.compile(r"(?<=\d)(pair_mailbox_acquire_join|join_kernel)(?=E)")
+EXPECTED_R9700 = re.compile(
+    r"(^|::)(down_kernel<.*|mixed_merge_kernel|group_kernel<true>|import_group_kernel<.*, true>)$"
+)
 
 
 def output(*argv, text=None):
@@ -105,103 +93,62 @@ def hip_kernels(path):
     }
 
 
-def cuda_operations(code):
-    """Opcode counts without predicates, modifiers and the padding after the last branch."""
-    words = (line.split() for line in code)
-    names = (w[1] if w[0].startswith("@") else w[0] for w in words)
-    counts = collections.Counter(name.split(".")[0].rstrip(";") for name in names)
-    del counts["NOP"]
-    return counts
-
-
 def check_cuda(base, new):
-    failures, total, identical, rewritten = [], 0, 0, 0
+    failures, expected, total = [], [], 0
     for path in CUDA_OBJECTS:
         old, now = cuda_kernels(base / path), cuda_kernels(new / path)
-        if not old or not now:
-            failures.append(f"5090 {path}: no kernels found")
-            continue
+        if not old or len(old) != len(now):
+            failures.append(f"5090 {path}: {len(old)} and {len(now)} kernels")
         twins = {tuple(code) for code in now.values()}
-        counts = [cuda_operations(code) for code in now.values()]
         for name, code in old.items():
             total += 1
-            if tuple(code) in twins:
-                identical += 1
-                continue
-            before = cuda_operations(code)
-            if REWRITTEN.search(name):
-                rewritten += 1
-                continue
-            nearest = min(counts, key=lambda c: ((c - before) + (before - c)).total())
-            growth = nearest - before
-            label = re.sub(r".*_cu_[0-9a-f]{8}", "", name)[:70]
-            if growth.total() > MAX_CUDA_GROWTH:
-                failures.append(
-                    f"5090 {label}: {before.total()} instructions, added {dict(growth)}"
-                )
-            else:
-                print(f"  5090 {label}: {before.total()} -> {nearest.total()} instructions")
-    print(
-        f"5090: {identical} of {total} base kernels have an identical twin; {rewritten} decode "
-        "kernels are rewritten and need the Op tests"
-    )
+            if tuple(code) not in twins:
+                found = EXPECTED_5090.search(name)
+                (expected if found else failures).append(f"5090 {found[0] if found else name}")
+    print(f"5090: {total - len(failures) - len(expected)} of {total} kernels identical")
+    print("5090: changed as expected:", ", ".join(expected) or "none")
     return failures
 
 
 def check_hip(base, new):
-    old, new = hip_kernels(base / HIP_OBJECT), hip_kernels(new / HIP_OBJECT)
-    failures, same, rewritten = [], 0, 0
+    old, now = (
+        {
+            f"{path.name.split('.')[0]}: {name}": code
+            for path in sorted((build / HIP_OBJECTS).glob("iq_clamped_experts_helper*.hip.o"))
+            for name, code in hip_kernels(path).items()
+        }
+        for build in (base, new)
+    )
+    failures, expected = [], 0
     for name, code in old.items():
-        uniform = f"{name[:-1]}, false>" if name.endswith(">") else f"{name}<false>"
-        other = new.get(uniform, new.get(name))
-        if other is None:
+        if name not in now:
             failures.append(f"R9700 {name}: missing")
             continue
-        if HIP_REWRITTEN.search(name):
-            rewritten += 1
-            continue
-        a, b = (collections.Counter(line.split()[0] for line in c) for c in (code, other))
-        work = {
-            op: b[op] - a[op] for op in a.keys() | b.keys() if a[op] != b[op] and WORK.match(op)
-        }
-        same += a == b
-        if work or abs(len(other) - len(code)) > MAX_LENGTH_CHANGE:
-            failures.append(f"R9700 {name}: {len(code)} -> {len(other)} instructions, work {work}")
-    print(
-        f"R9700: {len(old) - len(failures) - rewritten} of {len(old)} base kernels match, {same} "
-        f"exactly; {rewritten} projection kernels are rewritten and need the Op tests"
-    )
+        a, b = (collections.Counter(line.split()[0] for line in c) for c in (code, now[name]))
+        if a != b:
+            if EXPECTED_R9700.search(name.split(": ", 1)[1]):
+                expected += 1
+            else:
+                failures.append(f"R9700 {name}: {len(code)} -> {len(now[name])} instructions")
     if not old:
         failures.append("no R9700 kernels found")
+    print(f"R9700: {len(old) - len(failures) - expected} of {len(old)} kernels equal")
+    print(
+        f"R9700: {expected} changed as expected; {len(now.keys() - old.keys())} only in the new build"
+    )
     return failures
 
 
-def r9700_digest(build):
-    objects = sorted((build / HIP_OBJECTS).glob("iq_clamped_experts_helper*.hip.o"))
-    if len(objects) != HIP_OBJECT_COUNT:
-        raise SystemExit(f"{build} has {len(objects)} R9700 expert objects, not {HIP_OBJECT_COUNT}")
-    kernels = [
-        "\n".join([name, *code]) for path in objects for name, code in hip_kernels(path).items()
-    ]
-    return hashlib.sha256("\0".join(sorted(kernels)).encode()).hexdigest()
-
-
 def cuda_digest(build):
-    kernels = []
-    for path in CUDA_OBJECTS:
-        found = cuda_kernels(build / path)
-        if not found:
-            raise SystemExit(f"5090 {build / path}: no kernels found")
-        kernels += ["\n".join([path, *code]) for code in found.values()]
+    kernels = ["\n".join(code) for code in cuda_kernels(build / EXPERTS).values()]
+    if not kernels:
+        raise SystemExit(f"5090 {build / EXPERTS}: no kernels found")
     return hashlib.sha256("\0".join(sorted(kernels)).encode()).hexdigest()
 
 
 def main():
     if sys.argv[1] == "--5090-digest":
         print(cuda_digest(Path(sys.argv[2])))
-        return 0
-    if sys.argv[1] == "--r9700-digest":
-        print(r9700_digest(Path(sys.argv[2])))
         return 0
     base, new = map(Path, sys.argv[1:3])
     failures = check_cuda(base, new) + check_hip(base, new)

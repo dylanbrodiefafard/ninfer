@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Qualify per-plane expert codecs on every card, for one deepseek-1214-c4-v9k build.
+"""Qualify a deepseek-1214-next build on every card against deepseek-1214-c4-v9k.
 
-Seven parts, each under only the GPU locks it needs, so the first three can run beside work on the
-other cards:
+Six parts, each under only the GPU locks it needs, so the first three can run beside work on the other
+cards:
   primary    RTX 5090: every codec pair family against the CPU oracle
   racecheck  RTX 5090: the mixed kernels under compute-sanitizer
   pairs      RTX 5090: VQ4B6 gate|up beside IQ1_M and IQ2_XXS downs against the CPU oracle
-  helper     both R9700s: the codecs with gfx1201 kernels against the CPU oracle
   program    all three: every resident expert record against the pack, whole-model logits against a
              reference, and replayed packets
   served     all three: the synthetic mixed pack in the server, then the production pack against the
@@ -19,12 +18,11 @@ three times its estimate. A failed step does not stop the later ones. Running a 
 only the steps that have not passed, and does nothing when the part has passed. The TIMED-RUN mark
 exists while `served` runs; a mark that a killed run of this script left is replaced.
 
-The codecs may own R9700 memory only once their correctness tests have passed there, so
---seal, and with it every GPU part, is refused until all have passed on an R9700 in one build that
-has the R9700 kernels of the build under test.
+The last three run the R9700 kernels, so they are refused until `deepseek_helper_check.py kernels` has
+passed for this build. It tests every codec against the CPU oracle on both cards.
 
---adopt takes over a passed part of deepseek-1214-c4-v9 that the changed R9700 kernels cannot affect, after
-comparing the two plans, the sources and every 5090 expert kernel.
+--adopt takes over one of the first three parts from the base build, whose 5090 expert kernels this build
+has, after comparing the two plans, the sources and those kernels.
 
 --seal runs on the CPU and hashes the build. It takes a pack's hash from an earlier build's sealed plan
 if the file still has the stamp recorded there, and hashes it otherwise; the GPU parts then only compare
@@ -72,9 +70,9 @@ import deepseek_main_gate as gate
 from deepseek_main_gate import Cell
 from engram_ab_worker import atomic_json
 
-ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-c4-v9k-gate"
+ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-next-gate"
 WORKTREES = gate.CHECKOUT / "out/worktrees"
-WORKTREE = WORKTREES / "deepseek-1214-c4-v9k"
+WORKTREE = WORKTREES / "deepseek-1214-next"
 # mixcodec_synthetic.py of deepseek-1214-codec-vq4 wrote it, without VQ4B7: a pack holds at most six
 # codecs. The Op tests cover VQ4B7. The runs do not stream weights from this disk.
 MIXED = Path("/home/battlefront/ai/deepseek-1214-codec-vq4/full/mixed.ninfer")
@@ -85,12 +83,12 @@ NUMPY_PYTHON = gate.CHECKOUT / "out/tmp-1214/pipeline/.venv/bin/python"
 TIMED_RUN = gate.CHECKOUT / "out/tmp-prod/TIMED-RUN"
 PANELS = gate.CHECKOUT / "out/sol/deepseek-v41/s7b/panels"
 BUILDS = {
-    "base": Path("/build/deepseek-1214-balance"),
-    "codec": Path("/build/deepseek-1214-c4-v9k"),
+    "base": Path("/build/deepseek-1214-c4-v9k"),
+    "codec": Path("/build/deepseek-1214-next"),
 }
 # The builds under test and their worktrees; each has its own plan and receipts.
 CODEC_BUILDS = {
-    "deepseek-1214-c4-v9k": "deepseek-1214-c4-v9k",
+    "deepseek-1214-next": "deepseek-1214-next",
 }
 CUDA_TEST = "tests/ninfer_iq_clamped_experts_test"
 HIP_TEST = "tests/ninfer_iq_clamped_experts_helper_test"
@@ -114,12 +112,8 @@ class Limit:
     cap: float
 
 
-# The separate R9700 build whose correctness runs qualify the kernels: every family of cases of one test
-# binary, because the table reads of IQ1_M, IQ2 and MXB3 changed and all share the grouping kernels of
-# mixed packets.
-R9700_CODECS = ("iq", "mxb3", "mixed", "mxfp4", "vq4b6", "vq4b7")
-R9700_BUILD = Path("/build/deepseek-1214-hip-decode")
-R9700_RESULTS = WORKTREES / "deepseek-1214-hip-decode/out/tmp-mxfp4-hip/results-suite"
+# Written by deepseek_helper_check.py when the R9700 kernels of this build have passed on both cards.
+KERNELS_RECEIPT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-next/kernels.json"
 # The Op tests print a line per case; P5 is silent while it loads 93 GB and replays packets.
 ORACLE = Limit(2, 3, 6)
 PROGRAM = Limit(3, 6, 10)
@@ -146,13 +140,6 @@ STEPS = {
     },
     "pairs": {"cuda-vq4b6-downs": ORACLE},
     "racecheck": dict.fromkeys((*RACECHECK_KERNELS, RACECHECK_REST), RACECHECK),
-    "helper": dict.fromkeys(
-        (
-            *("hip-mixed-0", "hip-mixed-1", "hip-homogeneous", "hip-vq4b7-1"),
-            *("hip-vq4b6-downs-0", "hip-vq4b6-downs-1"),
-        ),
-        ORACLE,
-    ),
     "program": dict.fromkeys(("resident-pinned", "resident-swapped"), RESIDENT)
     | dict.fromkeys(
         (
@@ -171,7 +158,6 @@ PART_LOCKS = {
     "primary": (0,),
     "pairs": (0,),
     "racecheck": (0,),
-    "helper": (1,),
     "program": (0, 1),
     "served": (0, 1),
     "margin": (0, 1),
@@ -256,17 +242,17 @@ SCRIPTS = (
     "engram_ab_worker.py",
 )
 # Builds whose sealed plans may already hold the hashes of the packs.
-SEALED_BEFORE = ("deepseek-1214-c4-v9", "deepseek-1214-c4-v7")
+SEALED_BEFORE = ("deepseek-1214-c4-v9k", "deepseek-1214-c4-v9")
 
-
-# The build whose passed parts --adopt may take over, these parts, and the only sources that may differ:
-# the R9700 kernels, which must, and the Op tests, which have the cases of `pairs` here.
-ADOPTED_BUILD = "deepseek-1214-c4-v9"
-ADOPTED_PARTS = ("primary", "racecheck", "margin")
-R9700_KERNELS = "src/ops/r9700/iq_clamped_experts_helper_kernels.cuh"
-OP_TESTS = (
-    "tests/ops/r9700/test_iq_clamped_experts_helper.hip",
+# The parts that --adopt may take over from the base build, and the sources of the Op and its test,
+# which must be unchanged beside the compiled kernels.
+ADOPTED_PARTS = ("primary", "racecheck", "pairs")
+OP_SOURCES = (
+    "include/ninfer/ops/iq_clamped_experts.h",
+    "include/ninfer/ops/iq_expert_record.h",
+    "src/ops/launcher/iq_clamped_experts.cu",
     "tests/ops/test_iq_clamped_experts.cpp",
+    "tests/ops/iq_expert_record_reference.h",
 )
 
 
@@ -306,32 +292,18 @@ def stamp(path):
     return [value.st_size, value.st_mtime_ns, value.st_ino]
 
 
-def qualified(codec, results, test_sha):
-    """Require a passing R9700 correctness log of the codec by the test with this SHA-256."""
-    log, receipt = results / f"{codec}-rerun.log", results / f"{codec}-rerun.sha256"
-    if not log.is_file() or not receipt.is_file():
-        raise RuntimeError(f"{codec} is not qualified on the R9700: no passing {log}")
-    if receipt.read_text().strip() != test_sha:
-        raise RuntimeError(f"{log} is of another R9700 test binary")
-    return {"cases": op_cases(log.read_text()), "test_sha256": test_sha}
+def require_kernels(config):
+    """Require a pass of deepseek_helper_check.py's `kernels` with this plan's R9700 test.
 
-
-def r9700_qualification():
-    """The codecs' R9700 results, valid only while the build under test has the same kernels."""
-    test = gate.run("docker", "exec", gate.BUILDER, "sha256sum", str(R9700_BUILD / HIP_TEST))
-    value = {codec: qualified(codec, R9700_RESULTS, test.split()[0]) for codec in R9700_CODECS}
-    script = str(BUILDS["codec"] / "source/out/tmp-prod/uniform_kernels.py")
-    in_builder = ("docker", "exec", gate.BUILDER, "python3", script, "--r9700-digest")
-    digests = [
-        gate.run(*in_builder, str(build), timeout=120) for build in (R9700_BUILD, BUILDS["codec"])
-    ]
-    if digests[0] != digests[1]:
-        raise RuntimeError("the qualified R9700 kernels differ from this build's")
-    return value | {"kernels_sha256": digests[0]}
+    The test and the server of one build link the same kernels.
+    """
+    if not KERNELS_RECEIPT.is_file():
+        raise RuntimeError(f"run deepseek_helper_check.py kernels first: no {KERNELS_RECEIPT}")
+    if json.loads(KERNELS_RECEIPT.read_text())["sha256"] != config["binaries"]["codec"][HIP_TEST]:
+        raise RuntimeError(f"{KERNELS_RECEIPT} is of another R9700 test")
 
 
 def seal():
-    qualification = r9700_qualification()
     checks = json.loads(gate.MANIFEST.read_text())
     argv = checks["server_argv"]
     if checks["pack"] != gate.PACK or argv[1] != checks["artifact_path"]:
@@ -353,9 +325,7 @@ def seal():
             *(str(BUILDS[arm] / path) for path in paths),
         ).split()[::2]
         binaries[arm] = dict(zip(paths, hashes, strict=True))
-    # Today's packs must run the base build's kernels, except the 5090's decode kernels: their loads
-    # were reordered, so `primary` tests them and `program` compares whole-model logits. The check
-    # prints what changed.
+    # Every kernel but the ones that this build is to change must have the base build's instructions.
     subprocess.run(
         [
             *("docker", "exec", gate.BUILDER, "python3"),
@@ -365,8 +335,9 @@ def seal():
         check=True,
         timeout=300,
     )
-    if binaries["base"][gate.SERVER] != balance.SERVER_SHA:
-        raise RuntimeError("the base build is not the pinned balance build")
+    qualified = json.loads((results_root(BUILDS["base"].name) / "plan.json").read_text())
+    if any(qualified["binaries"]["codec"][path] != sha for path, sha in binaries["base"].items()):
+        raise RuntimeError("the base build is not the one that passed its own gate")
     files = {
         "artifact": gate.CHECKOUT / argv[1][1:],
         "engram": Path("/home/battlefront" + checks["engram_path"]),
@@ -378,9 +349,8 @@ def seal():
         if hashes[name] != checks[f"{name}_sha256"]:
             raise RuntimeError(f"the {name} differs from production's")
     return {
-        "version": 3,
+        "version": 4,
         "source_revision": revision,
-        "r9700": qualification,
         "binaries": binaries,
         "image": checks["image_id"],
         "argv": argv,
@@ -394,35 +364,34 @@ def seal():
 
 
 def adopt(part):
-    """Take over the other build's receipt of a part that tests nothing in which the builds differ."""
+    """Take over the base build's receipt of a part that runs only kernels both builds have."""
     if part not in ADOPTED_PARTS:
-        raise RuntimeError(f"{part} runs the changed R9700 kernels: run it on this build")
-    source = results_root(ADOPTED_BUILD)
+        raise RuntimeError(f"{part} runs changed kernels: run it on this build")
+    base = BUILDS["base"]
+    source = results_root(base.name)
     theirs, ours = (json.loads((root / "plan.json").read_text()) for root in (source, ROOT))
     for key in ("files", "argv", "image", "engram"):
         if theirs[key] != ours[key]:
             raise RuntimeError(f"the two plans differ in {key}")
     revisions = (theirs["source_revision"], ours["source_revision"])
-    changed = gate.run(
-        *("git", "-C", WORKTREE, "diff", "--name-only", *revisions, "--", ".", ":!out")
-    )
-    if set(changed.split()) - set(OP_TESTS) != {R9700_KERNELS}:
-        raise RuntimeError(f"the two builds do not differ in just the R9700 kernels: {changed}")
-    for name, plan in ((ADOPTED_BUILD, theirs), (BUILDS["codec"].name, ours)):
-        path = str(Path("/build") / name / CUDA_TEST)
+    changed = gate.run("git", "-C", WORKTREE, "diff", "--name-only", *revisions, "--", *OP_SOURCES)
+    if changed:
+        raise RuntimeError(f"the 5090's expert Op or its test changed: {changed}")
+    for build, plan in ((base, theirs), (BUILDS["codec"], ours)):
+        path = str(build / CUDA_TEST)
         now = gate.run("docker", "exec", gate.BUILDER, "sha256sum", path).split()[0]
         if now != plan["binaries"]["codec"][CUDA_TEST]:
             raise RuntimeError(f"{path} changed after sealing")
     script = str(BUILDS["codec"] / "source/out/tmp-prod/uniform_kernels.py")
     digests = {
         gate.run(
-            *("docker", "exec", gate.BUILDER, "python3", script, "--5090-digest", f"/build/{name}"),
+            *("docker", "exec", gate.BUILDER, "python3", script, "--5090-digest", str(build)),
             timeout=300,
         )
-        for name in (ADOPTED_BUILD, BUILDS["codec"].name)
+        for build in BUILDS.values()
     }
     if len(digests) != 1:
-        raise RuntimeError("the two builds have different 5090 kernels")
+        raise RuntimeError("the two builds have different 5090 expert kernels")
     target = ROOT / f"{part}.json"
     if target.exists():
         raise RuntimeError(f"{target} exists already")
@@ -430,9 +399,12 @@ def adopt(part):
     value = json.loads(receipt.read_text())
     if value["status"] != "measured":
         raise RuntimeError(f"{receipt} is not a passed part")
-    origin = {"build": ADOPTED_BUILD, "receipt_sha256": gate.digest(receipt)}
+    # The base build may itself have taken the part over.
+    origin = {"build": base.name, "receipt_sha256": gate.digest(receipt)}
+    if "adopted_from" in value:
+        origin["adopted_from"] = value["adopted_from"]
     atomic_json(target, value | {"adopted_from": origin})
-    print(f"{part}: taken over from {ADOPTED_BUILD}: {target}")
+    print(f"{part}: taken over from {base.name}: {target}")
 
 
 def container(part):
@@ -456,8 +428,7 @@ def launch_argv(config, part):
         for node in RENDER_NODES:
             argv += ["--device", node]
         argv += ["-e", f"ROCR_VISIBLE_DEVICES={','.join(HELPER_UUIDS)}"]
-        # Without it HIP takes CUDA_VISIBLE_DEVICES as its own filter and finds no R9700. The steps of
-        # `helper` replace it to select one card.
+        # Without it HIP takes CUDA_VISIBLE_DEVICES as its own filter and finds no R9700.
         argv += ["-e", "HIP_VISIBLE_DEVICES=0,1"]
     for build in BUILDS.values():
         volume = f"type=volume,src={gate.VOLUME},dst={build},volume-subpath={build.name}"
@@ -552,6 +523,8 @@ def launch(config, part):
 def execute(part):
     receipt = ROOT / f"{part}.json"
     config = json.loads((ROOT / "plan.json").read_text())
+    if 1 in PART_LOCKS[part]:
+        require_kernels(config)
     with (ROOT / f"{part}.lock").open("a") as campaign:
         fcntl.flock(campaign, fcntl.LOCK_EX | fcntl.LOCK_NB)
         while not receipt.is_file():
@@ -753,26 +726,6 @@ def racecheck_part(steps, _config):
         return steps.run(name, lambda *a: op_cases(command(argv, *a)))
 
     return {name: check(name, options) for name, options in racecheck_filters().items()}
-
-
-def helper_part(steps, _config):
-    test = gate.VERIFIED / f"codec-{Path(HIP_TEST).name}"
-
-    def oracle(name, card, *options):
-        argv = [*LINES, test, *options]
-        return steps.run(
-            name, lambda *a: op_cases(command(argv, *a, HIP_VISIBLE_DEVICES=str(card)))
-        )
-
-    return {
-        "mixed": [oracle(f"hip-mixed-{card}", card, "--mixed") for card in (0, 1)],
-        "homogeneous": oracle("hip-homogeneous", 0),
-        # Card 0 ran this test for R9700_RESULTS.
-        "vq4b7": oracle("hip-vq4b7-1", 1, "--vq4b7"),
-        "vq4b6_downs": [
-            oracle(f"hip-vq4b6-downs-{card}", card, "--vq4b6-downs") for card in (0, 1)
-        ],
-    }
 
 
 def program_run(directory, limit, config, arm, artifact, split, *extra):
@@ -1313,7 +1266,6 @@ def worker(part, root=Path("/ab")):
         "primary": primary_part,
         "pairs": pairs_part,
         "racecheck": racecheck_part,
-        "helper": helper_part,
         "program": program_part,
         "served": served_part,
         "margin": margin_part,
@@ -1342,7 +1294,7 @@ def main():
         help="CPU only: judge the logits of a finished program part",
     )
     mode.add_argument(
-        "--adopt", action="store_true", help=f"CPU only: take over --only's part of {ADOPTED_BUILD}"
+        "--adopt", action="store_true", help="CPU only: take over --only's part of the base build"
     )
     parser.add_argument("--only", choices=PARTS)
     parser.add_argument("--build", choices=tuple(CODEC_BUILDS), default=BUILDS["codec"].name)
