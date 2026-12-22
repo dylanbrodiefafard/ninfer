@@ -7,9 +7,9 @@ set -euo pipefail
 repo=/ssdpool2nvme/local_llm/ninfer-dylan
 lock=/ssdpool2nvme/local_llm/.ninfer-coordination/gpu.lock
 container=ninfer-builder-dual-gpu
-build=${BUILD:-/build/deepseek-1214-r9700-codecs}
+build=${BUILD:-/build/deepseek-1214-codec-r9700}
 card=${CARD:-GPU-61cf1f37e8b26ed6}
-results=${RESULTS:-$repo/out/worktrees/deepseek-1214-r9700-codecs/out/tmp-mxfp4-hip/results-codecs}
+results=${RESULTS:-$repo/out/worktrees/deepseek-1214-codec/out/tmp-mxfp4-hip/results-codec-branch}
 
 if [[ ${1:-} != --locked ]]; then
   for program in tests/ninfer_iq_clamped_experts_helper_test bench/ninfer_iq_clamped_experts_helper_bench; do
