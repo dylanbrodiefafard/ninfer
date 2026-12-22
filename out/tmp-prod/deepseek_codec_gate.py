@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Qualify per-plane expert codecs on every card, for one deepseek-1214-c4-v9 build.
 
-Five parts, each under only the GPU locks it needs, so the first three can run beside work on the
+Six parts, each under only the GPU locks it needs, so the first three can run beside work on the
 other cards:
   primary    RTX 5090: every codec pair family against the CPU oracle
   racecheck  RTX 5090: the mixed kernels under compute-sanitizer
@@ -10,6 +10,8 @@ other cards:
              reference, and replayed packets
   served     all three: the synthetic mixed pack in the server, then the production pack against the
              base build (same placement, decode speed)
+  margin     all three: the server with --expert-helper-margin 128 and full R9700s, started three
+             times and then under full load beside a prompt near the context limit
 
 A step ends early only when its output has been silent for its stall time, or at a backstop of about
 three times its estimate. A failed step does not stop the later ones. Running a part again repeats
@@ -20,8 +22,9 @@ MXFP4, VQ4B6 and VQ4B7 may own R9700 memory only once their correctness tests ha
 --seal, and with it every GPU part, is refused until all have passed on an R9700 in one build that
 has the R9700 kernels of the build under test.
 
---seal runs on the CPU and hashes the build and packs once; the GPU parts then only compare file
-stamps.
+--seal runs on the CPU and hashes the build. It takes a pack's hash from an earlier build's sealed plan
+if the file still has the stamp recorded there, and hashes it otherwise; the GPU parts then only compare
+file stamps.
 
 Logit criteria of `program`, fixed before any run:
   - Production pack, base build against this build: the files must be identical. Both builds must
@@ -46,11 +49,13 @@ import subprocess
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 import deepseek_balance_gate as balance
+import deepseek_candidate_gate as cand
 import deepseek_main_gate as gate
 from deepseek_main_gate import Cell
 from engram_ab_worker import atomic_json
@@ -136,6 +141,7 @@ STEPS = {
         ("uniform-base", "uniform-codec", "mixed-pinned", "mixed-swapped", "replay"), PROGRAM
     ),
     "served": {"served-mixed": Limit(3, 3, 9)} | {f"visit-{index}": VISIT for index in range(4)},
+    "margin": {"margin-start-0": VISIT, "margin-start-1": VISIT, "margin-load": Limit(6, 4, 20)},
 }
 PARTS = tuple(STEPS)
 VERIFY_MINUTES = 1
@@ -146,11 +152,22 @@ PART_LOCKS = {
     "helper": (1,),
     "program": (0, 1),
     "served": (0, 1),
+    "margin": (0, 1),
 }
 LANES = 12
 VOCAB = 129280
 KV_TOKENS = "2970000"
 FIXED_DRAFT = "2"
+WIDEST_DRAFT = "5"
+# MiB of each R9700's record budget that `margin` leaves unallocated, and the largest part of the rest
+# that may stay empty because no record copy fits.
+HELPER_MARGIN_MIB = 128
+LARGEST_UNFILLED_BYTES = 16 << 20
+SERVICE_LINE = re.compile(
+    r"^expert-helper service-vram round=(\w+) tokens=(\d+) free=(\d+) "
+    r"growth-since-upload=(-?\d+) headroom=(\d+)",
+    re.MULTILINE,
+)
 ARM_ORDER = ("base", "codec", "codec", "base")
 SPEED_CELLS = (Cell("code", 1, 1, 288, 128), Cell("code", 8, 1, 288, 128))
 # ABBA over two visits per arm only screens for a large loss.
@@ -198,11 +215,37 @@ def select_build(build):
     BUILDS["codec"] = Path("/build") / build
 
 
+# This gate and every script it imports, directly or not.
+SCRIPTS = (
+    "deepseek_balance_gate.py",
+    "deepseek_candidate_gate.py",
+    "deepseek_close_continue_gate.py",
+    "deepseek_codec_gate.py",
+    "deepseek_main_gate.py",
+    "deepseek_main_lineage.py",
+    "deepseek_short_loops_gate.py",
+    "engram_ab_worker.py",
+)
+# Builds whose sealed plans may already hold the hashes of the packs.
+SEALED_BEFORE = ("deepseek-1214-c4-v8", "deepseek-1214-c4-v7")
+
+
 def gate_sources():
     here = Path(__file__).resolve().parent
-    return balance.gate_sources() | {
-        name: gate.digest(here / name) for name in (Path(__file__).name, "deepseek_balance_gate.py")
-    }
+    return {name: gate.digest(here / name) for name in SCRIPTS}
+
+
+def known_digest(path):
+    """The SHA-256 of a large file: an earlier sealed plan's while its stamp is unchanged."""
+    for build in SEALED_BEFORE:
+        plan = results_root(build) / "plan.json"
+        if not plan.is_file():
+            continue
+        for value in json.loads(plan.read_text())["files"].values():
+            if value["path"] == str(path) and value["stamp"] == stamp(path):
+                print(f"{path}: hashed for {build}", flush=True)
+                return value["sha256"]
+    return gate.digest(path)
 
 
 def minutes(part):
@@ -295,7 +338,7 @@ def seal():
         "mixed": MIXED,
         "receipt": RECEIPT,
     }
-    hashes = {name: gate.digest(path) for name, path in files.items()}
+    hashes = {name: known_digest(path) for name, path in files.items()}
     for name in ("artifact", "engram"):
         if hashes[name] != checks[f"{name}_sha256"]:
             raise RuntimeError(f"the {name} differs from production's")
@@ -866,14 +909,18 @@ def placement(console):
 
 
 @contextmanager
-def server(directory, limit, binary, config, artifact=None, extra=()):
+def server(
+    directory, limit, binary, config, artifact=None, extra=(), draft=FIXED_DRAFT, context=None
+):
     """Start one build at a fixed draft; yield its telemetry log, offset, placement and deadline."""
     log = directory / "speculation.jsonl"
     argv = [str(binary), *config["argv"][1:], *extra]
     if artifact is not None:
         argv[1] = artifact
     argv.remove("--adaptive-draft")
-    argv += ["--draft-tokens", FIXED_DRAFT]
+    argv += ["--draft-tokens", draft]
+    if context is not None:
+        argv[argv.index("--max-context") + 1] = str(context)
     for key, value in {
         "--host": "127.0.0.1",
         "--speculation-log": str(log),
@@ -962,6 +1009,85 @@ def served_part(steps, config):
     return {"served": mixed, "uniform": compare(visits)}
 
 
+def require_full_helpers(console, owners):
+    """Require the lowered margin and both R9700s filled up to it; return their unfilled bytes."""
+    margin = re.search(r"^deepseek helper margin bytes=(\d+)$", console, re.MULTILINE)
+    if margin is None or int(margin[1]) != HELPER_MARGIN_MIB << 20:
+        raise RuntimeError("the server did not report the lowered helper margin")
+    _, *usable = owners["usable_bytes"]
+    _, hot, cold, *mirrors = owners["durable_and_mirror_bytes"]
+    unfilled = [
+        size - durable - mirror
+        for size, durable, mirror in zip(usable, (hot, cold), mirrors, strict=True)
+    ]
+    if not all(0 <= size <= LARGEST_UNFILLED_BYTES for size in unfilled):
+        raise RuntimeError(f"an R9700 is not full: {unfilled} bytes are free")
+    return unfilled
+
+
+def service_memory(console):
+    """The R9700s' lowest free memory in service; fail if they took more than their reserve."""
+    lines = [tuple(map(int, row[1:])) for row in SERVICE_LINE.findall(console)]
+    if not lines:
+        raise RuntimeError("the server did not report the R9700s' memory in service")
+    if any(growth > headroom for _, _, growth, headroom in lines):
+        raise RuntimeError("an R9700 took more memory in service than its reserve holds")
+    return {
+        "lowest_free_bytes": min(free for _, free, _, _ in lines),
+        "largest_growth_bytes": max(growth for _, _, growth, _ in lines),
+        "widest_round_tokens": max(tokens for tokens, *_ in lines),
+    }
+
+
+def full_load(deadline):
+    """Fill 12 and 16 lanes, then read a prompt near the context limit while 15 lanes decode."""
+    for lanes in (12, 16):
+        gate.wave("prose", lanes, 384, f"margin-{lanes}", deadline)
+    small = cand.count_tokens(cand.long_messages("margin", 2000), deadline)
+    per_line = (cand.count_tokens(cand.long_messages("margin", 12000), deadline) - small) / 10000
+    lines = 2000 + round((cand.LONG_TOKENS - small) / per_line)
+    with ThreadPoolExecutor(1) as pool:
+        beside = pool.submit(gate.wave, "prose", 15, 2048, "margin-beside", deadline)
+        long = cand.chat(cand.long_messages("margin", lines), 120, deadline)
+        beside.result()
+    if long["status"] != 200 or long["prompt_tokens"] < cand.LONG_RANGE[0]:
+        raise RuntimeError(f"the long prompt did not run at its length: {long}")
+    missing = [phrase for _, phrase, _ in cand.NEEDLES if phrase not in long["text"]]
+    if missing:
+        raise RuntimeError(f"the answer to the long prompt lacks {missing}")
+    return {key: long[key] for key in ("prompt_tokens", "ttft_s")}
+
+
+def margin_step(directory, limit, config, load):
+    """Start the synthetic pack, whose record copies fill both R9700s, and run one wave or all."""
+    extra = (
+        *("--expert-pair-split", "layer-balanced", "--expert-primary-pins", "none"),
+        *("--expert-helper-margin", str(HELPER_MARGIN_MIB)),
+    )
+    console = directory / "console.log"
+    with server(
+        *(directory, limit, gate.VERIFIED / "codec-ninfer-serve", config, "/mixed.ninfer", extra),
+        draft=WIDEST_DRAFT,
+        context=cand.MAX_CONTEXT,
+    ) as (_, _, owners, deadline):
+        unfilled = require_full_helpers(console.read_text(), owners)
+        gate.wave("code", 4, 128, "margin", deadline)
+        long = full_load(deadline) if load else None
+    value = {"placement": owners, "unfilled_bytes": unfilled, "long_prompt": long}
+    return value | service_memory(console.read_text())
+
+
+def margin_part(steps, config):
+    return {
+        name: steps.run(name, lambda *a, load=load: margin_step(*a, config, load))
+        for name, load in (
+            ("margin-start-0", False),
+            ("margin-start-1", False),
+            ("margin-load", True),
+        )
+    }
+
+
 def worker(part, root=Path("/ab")):
     started = time.monotonic()
     os.umask(0o022)
@@ -980,6 +1106,7 @@ def worker(part, root=Path("/ab")):
         "helper": helper_part,
         "program": program_part,
         "served": served_part,
+        "margin": margin_part,
     }[part]
     steps = Steps(part, root, output)
     result = run(steps, config)

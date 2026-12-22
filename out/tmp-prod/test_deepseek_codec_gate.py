@@ -43,12 +43,72 @@ class CodecGateTest(unittest.TestCase):
             "helper": (False, True),
             "program": (True, True),
             "served": (True, True),
+            "margin": (True, True),
         }
         for part, (nvidia, amd) in expected.items():
             text = " ".join(argv[part])
             self.assertEqual((gate.GPU in text, "/dev/kfd" in text), (nvidia, amd))
             self.assertEqual([str(lock) in text for lock in gate.LOCKS], [nvidia, amd])
-        self.assertEqual(len({value[value.index("--name") + 1] for value in argv.values()}), 5)
+        self.assertEqual(len({value[value.index("--name") + 1] for value in argv.values()}), 6)
+
+    def test_the_plan_pins_every_script_that_the_gate_imports(self):
+        here = Path(codec.__file__).resolve().parent
+        code = (
+            "import sys; from pathlib import Path; import deepseek_codec_gate\n"
+            "for m in list(sys.modules.values()):\n"
+            "    p = Path(getattr(m, '__file__', None) or '/')\n"
+            f"    if p.parent == Path({str(here)!r}): print(p.name)"
+        )
+        imported = subprocess.run(
+            [sys.executable, "-B", "-c", code], cwd=here, check=True, capture_output=True, text=True
+        )
+        self.assertEqual(sorted(imported.stdout.split()), sorted(codec.SCRIPTS))
+
+    def test_seal_takes_a_known_hash_only_for_an_unchanged_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            pack = root / "pack"
+            pack.write_text("a")
+            plan = root / codec.SEALED_BEFORE[-1] / "plan.json"
+            plan.parent.mkdir()
+            known = {"path": str(pack), "sha256": "known", "stamp": codec.stamp(pack)}
+            plan.write_text(json.dumps({"files": {"mixed": known}}))
+            with mock.patch.object(codec, "results_root", lambda build: root / build):
+                self.assertEqual(codec.known_digest(pack), "known")
+                pack.write_text("ab")
+                self.assertEqual(codec.known_digest(pack), gate.digest(pack))
+
+    def test_margin_needs_the_option_and_full_helpers(self):
+        line = f"deepseek helper margin bytes={128 << 20}\n"
+        owners = {
+            "usable_bytes": [9, 100 << 20, 90 << 20],
+            "durable_and_mirror_bytes": [9, 60 << 20, 80 << 20, 30 << 20, 10 << 20],
+        }
+        self.assertEqual(codec.require_full_helpers(line, owners), [10 << 20, 0])
+        for console in ("", f"deepseek helper margin bytes={512 << 20}\n"):
+            with self.assertRaises(RuntimeError):
+                codec.require_full_helpers(console, owners)
+        owners["durable_and_mirror_bytes"][3] = 0
+        with self.assertRaises(RuntimeError):
+            codec.require_full_helpers(line, owners)
+
+    def test_service_memory_fails_beyond_the_reserve(self):
+        row = (
+            "expert-helper service-vram round=decode tokens={} free={} growth-since-upload={} "
+            "headroom=33554432\n"
+        )
+        console = row.format(12, 170_000_000, -4096) + row.format(96, 168_000_000, 2_097_152)
+        self.assertEqual(
+            codec.service_memory(console),
+            {
+                "lowest_free_bytes": 168_000_000,
+                "largest_growth_bytes": 2_097_152,
+                "widest_round_tokens": 96,
+            },
+        )
+        for bad in ("", row.format(96, 1, 33_554_433)):
+            with self.assertRaises(RuntimeError):
+                codec.service_memory(bad)
 
     def test_racecheck_steps_check_every_kernel_once(self):
         filters = codec.racecheck_filters()

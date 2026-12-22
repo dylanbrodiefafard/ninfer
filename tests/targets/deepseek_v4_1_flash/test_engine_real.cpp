@@ -106,6 +106,7 @@
 // Adding NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI runs the ordered pair on a qualification build.
 // NINFER_DEEPSEEK_V4_1_FLASH_PAIR_SPLIT=layer-balanced (or ranked) sets the pair's record split,
 // and NINFER_DEEPSEEK_V4_1_FLASH_PRIMARY_PINS=auto|none the decomp records that stay on the 5090.
+// NINFER_DEEPSEEK_V4_1_FLASH_HELPER_MARGIN sets the pair's --expert-helper-margin in MiB.
 
 #include "ninfer/engine.h"
 #include "targets/deepseek_v4_1_flash/impl/load/expert_inventory.h"
@@ -267,6 +268,10 @@ ninfer::EngineOptions engine_options(const char* artifact, const char* engram,
     if (const char* pins = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_PRIMARY_PINS");
         pins != nullptr && *pins != '\0') {
         options.expert_primary_pins = pins;
+    }
+    if (const char* margin = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_HELPER_MARGIN");
+        margin != nullptr && *margin != '\0') {
+        options.expert_helper_margin_mib = ninfer::parse_expert_helper_margin_flag(margin);
     }
     if (const char* adaptive = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_ADAPTIVE");
         adaptive != nullptr && std::string_view(adaptive) == "1") {
@@ -1572,8 +1577,13 @@ void expert_profile_tiers(const char* artifact, const char* engram, ninfer::Pref
             "expert profile test requires a static ordered pair");
     // Live VRAM can change after the first Engine loads kernels. Pin all three planner inputs
     // so owner and mirror selection cannot change the BF16 partials being compared on restart.
+    // A lowered helper margin adds its difference from the default to both helper budgets.
+    const auto margin_mib =
+        options.expert_helper_margin_mib.value_or(ninfer::kDefaultExpertHelperMarginMib);
+    const std::uint64_t helper_bytes =
+        32'600'000'000 + (std::uint64_t{ninfer::kDefaultExpertHelperMarginMib - margin_mib} << 20);
     options.deepseek_expert_pair_budget = ninfer::DeepSeekExpertPairBudget{
-        .primary_bytes = 17'700'000'000, .hot_bytes = 32'600'000'000, .cold_bytes = 32'600'000'000};
+        .primary_bytes = 17'700'000'000, .hot_bytes = helper_bytes, .cold_bytes = helper_bytes};
     options.kv_capacity              = ninfer::KvCapacityPolicy::explicit_capacity(2'970'048);
     options.speculative.backend      = ninfer::SpeculativeBackend::DSpark;
     options.speculative.draft_tokens = 3;
