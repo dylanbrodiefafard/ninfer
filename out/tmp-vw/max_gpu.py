@@ -245,9 +245,12 @@ def timing_probe(engram):
                 print("No pair timing samples; see the server log.", file=report)
 
 
-def planner_symbol(server):
+def planner_symbol(server, *, pass_fds=()):
     with sp.Popen(
-        ["nm", "--defined-only", "--extern-only", server], stdout=sp.PIPE, text=True
+        ["nm", "--defined-only", "--extern-only", server],
+        stdout=sp.PIPE,
+        text=True,
+        pass_fds=pass_fds,
     ) as symbols:
         matches = [
             name
@@ -317,24 +320,26 @@ def check_rounds(path, outputs):
         for row in records
         if row["type"] == "round" and row["k"] > 0 and row["extent"] > 0
     }
-    gpu.need({row["id"] for row in client} <= verified, "both requests must verify live DSpark")
+    live = {row["id"] for row in client}
+    gpu.need(live <= verified, "both requests must verify live DSpark")
+    return sorted(live)
 
 
-def identity(engram, prod_kv, cal1_kv, *, source_bf16):
-    vocab = served.vocabulary(PROD)
-    gpu.need(vocab == served.vocabulary(gpu.SUPER), "artifact vocabularies differ")
+def identity(engram, prod_kv, cal1_kv, *, cal1_weights, modes=("full", "replay")):
+    """Compare native PROD with explicit cal1 on a preflight-proven same-content superset."""
+    prod = Path(PROD).resolve(strict=True)
+    cal1 = Path(cal1_weights).resolve(strict=True)
+    gpu.need(not cal1.samefile(prod), "explicit cal1 needs a profiled superset, not native PROD")
+    vocab = served.vocabulary(prod)
+    gpu.need(vocab == served.vocabulary(cal1), "artifact vocabularies differ")
     ids = served.ids_by_bytes(vocab)
-    # An artifact-wide embedding replacement changes cal1 too. Hold the Q5_K artifact fixed
-    # across binaries for the production-identity check; the other gates exercise the BF16 pack.
-    cal1_weights, cal1_profile = (
-        (PROD, []) if source_bf16 else (gpu.SUPER, ["--expert-profile", "cal1"])
-    )
-    for mode in ("full", "replay"):
+    for mode in modes:
         reference_maps = reference_outputs = None
-        for arm, bin_dir, weights, kv, profile in (
-            ("prod", gpu.INCUMBENT, PROD, prod_kv, []),
-            ("cal1", gpu.BUILD, cal1_weights, cal1_kv, cal1_profile),
+        for arm, bin_dir, weights, kv in (
+            ("prod", gpu.INCUMBENT, prod, prod_kv),
+            ("cal1", gpu.BUILD, cal1, cal1_kv),
         ):
+            profile = ["--expert-profile", "cal1"] if arm == "cal1" else []
             tag = f"{mode}-{arm}"
             spec = gpu.WORK / f"{tag}.spec.jsonl"
             argv = [
@@ -389,10 +394,21 @@ def identity(engram, prod_kv, cal1_kv, *, source_bf16):
                 if reference_outputs is not None:
                     gpu.need(output == reference_outputs, f"{mode}: token IDs or logprobs differ")
                 reference_maps, reference_outputs = packed, output
-            check_rounds(spec, json.loads(output))
+            verified = check_rounds(spec, json.loads(output))
+            leak.write_seal(
+                gpu.WORK / f"{tag}.identity.json",
+                dict(
+                    artifact=str(weights),
+                    profile="cal1" if profile else "native",
+                    executable=str(argv[0].resolve(strict=True)),
+                    prefill_mode=mode,
+                    kv_capacity=kv,
+                    live_verify_request_ids=verified,
+                ),
+            )
 
 
-def numeric(engram, prod_kv, cal1_kv, source_bf16):
+def numeric(engram, prod_kv, cal1_kv, source_bf16, cal1_weights):
     env = os.environ | {
         f"NINFER_DEEPSEEK_V4_1_FLASH_{key}": value
         for key, value in (
@@ -435,7 +451,7 @@ def numeric(engram, prod_kv, cal1_kv, source_bf16):
         ("--dspark-logprobs",),
     ):
         gpu.run(gpu.test(gpu.ENGINE), *args, env=env)
-    identity(engram, prod_kv, cal1_kv, source_bf16=source_bf16)
+    identity(engram, prod_kv, cal1_kv, cal1_weights=cal1_weights)
     panels = []
     for lane in range(12):
         path = gpu.WORK / f"lane{lane}.json"
@@ -819,6 +835,10 @@ def leak_block(args):
 
 def qualify_numerics(args, frozen):
     gpu.note()
+    gpu.need(
+        not args.source_bf16_embedding or args.cal1_identity_weights is not None,
+        "source BF16 requires --cal1-identity-weights with the production Q5_K cal1 content",
+    )
     path = Path(gpu.SUPER)
     executable = dict(
         image_id=args.image_id, build_dir=str(gpu.BUILD), server_sha256=server_sha256()
@@ -829,7 +849,13 @@ def qualify_numerics(args, frozen):
     )
     artifact = artifact_identity(path)
     sentinel(args.engram, frozen)
-    numeric(args.engram, args.prod_kv, args.cal1_kv, args.source_bf16_embedding)
+    numeric(
+        args.engram,
+        args.prod_kv,
+        args.cal1_kv,
+        args.source_bf16_embedding,
+        args.cal1_identity_weights or gpu.SUPER,
+    )
     gpu.need(file_stamp(path) == artifact["snapshot"], "artifact changed during numerics")
     gpu.need(server_sha256() == executable["server_sha256"], "server changed during numerics")
     leak.write_seal(gpu.WORK / "tested-inputs.json", dict(artifact=artifact, executable=executable))
@@ -849,6 +875,7 @@ def main():
     parser.add_argument("--repeats", type=int, default=4)
     parser.add_argument("--prod-kv", type=int, default=KV)
     parser.add_argument("--cal1-kv", type=int, default=KV)
+    parser.add_argument("--cal1-identity-weights", type=Path)
     parser.add_argument("--port", type=int, default=gpu.PORT)
     parser.add_argument("--block", type=int, choices=range(len(leak.BLOCKS)))
     parser.add_argument("--image-id")

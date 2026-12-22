@@ -18,6 +18,27 @@ inline constexpr std::int32_t kCodeRouterStride  = ops::kIqCodeExpertsPerLayer;
 inline constexpr std::int32_t kWideRouterStride  = ops::kIqExpertsPerLayer;
 inline constexpr std::string_view kDecompMirrorFloor =
     "text/routed_experts/decomp_hot_mirror_min_bytes";
+inline constexpr std::string_view kDecompCodecInventoryVersion =
+    "text/routed_experts/decomp_codec_inventory_version";
+
+struct ExpertCodecBucket {
+    std::string_view path;
+    ops::IqExpertCodecPair codecs;
+};
+
+using ops::IqExpertCodec;
+inline constexpr std::array kDecompCodecBuckets{
+    ExpertCodecBucket{"iq1_m-iq1_m", {IqExpertCodec::Iq1M, IqExpertCodec::Iq1M}},
+    ExpertCodecBucket{"iq1_m-iq2_xxs", {IqExpertCodec::Iq1M, IqExpertCodec::Iq2Xxs}},
+    ExpertCodecBucket{"iq1_m-iq2_xs", {IqExpertCodec::Iq1M, IqExpertCodec::Iq2Xs}},
+    ExpertCodecBucket{"iq2_xxs-iq1_m", {IqExpertCodec::Iq2Xxs, IqExpertCodec::Iq1M}},
+    ExpertCodecBucket{"iq2_xxs-iq2_xxs", {IqExpertCodec::Iq2Xxs, IqExpertCodec::Iq2Xxs}},
+    ExpertCodecBucket{"iq2_xxs-iq2_xs", {IqExpertCodec::Iq2Xxs, IqExpertCodec::Iq2Xs}},
+    ExpertCodecBucket{"iq2_xs-iq1_m", {IqExpertCodec::Iq2Xs, IqExpertCodec::Iq1M}},
+    ExpertCodecBucket{"iq2_xs-iq2_xxs", {IqExpertCodec::Iq2Xs, IqExpertCodec::Iq2Xxs}},
+    ExpertCodecBucket{"iq2_xs-iq2_xs", {IqExpertCodec::Iq2Xs, IqExpertCodec::Iq2Xs}},
+    ExpertCodecBucket{"mxfp4-mxfp4", {IqExpertCodec::Mxfp4, IqExpertCodec::Mxfp4}},
+};
 
 // Cal1 is the shared packed core. Expanded profiles own their router and the extras
 // encoded with their own calibration; their slot numbers are local to that inventory.

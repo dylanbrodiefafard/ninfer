@@ -618,18 +618,19 @@ void check_helper_plan(std::uint64_t device_budget, std::uint64_t helper_budget)
     }
 }
 
+bool rejects(const auto& fn) {
+    try {
+        fn();
+    } catch (const std::invalid_argument&) { return true; }
+    return false;
+}
+
 void check_profile_directory(bool wide) {
     ds::ExpertRecordFiles files;
     ds::ExpertPlacementPlan plan;
     std::int32_t first        = 0;
     std::size_t extra_offset  = 0;
     std::uint64_t extra_bytes = 0;
-    const auto rejects        = [](const auto& fn) {
-        try {
-            fn();
-        } catch (const std::invalid_argument&) { return true; }
-        return false;
-    };
     for (std::size_t layer = 0; layer < files.active.size(); ++layer) {
         constexpr std::array widths{320, 192, 257, 276, 287, 309, 224, 225, 256};
         const auto width  = wide ? widths[layer % widths.size()] : ds::kCodeWidths[layer];
@@ -795,6 +796,127 @@ void check_profile_directory(bool wide) {
     }
 }
 
+void check_mixed_placement() {
+    using ninfer::ops::IqExpertCodec;
+    constexpr std::uint64_t gate_iq1 = 5'160'960, down_iq1 = 2'580'480;
+    constexpr std::uint64_t down_iq2xs  = 3'409'920;
+    constexpr std::uint64_t gate_native = 12'533'760, down_native = 6'266'880;
+    constexpr auto native_bytes     = gate_native + down_native;
+    constexpr std::int32_t width    = 320;
+    constexpr std::size_t alternate = width - 2;
+    ds::ExpertRecordFiles files;
+    files.profile = "decomp";
+    files.mixed_layers.emplace();
+    auto& active         = files.active.front();
+    active.router_stride = width;
+    auto& records        = files.mixed_layers->front();
+    std::vector<std::uint64_t> counts(width, 100);
+    std::vector<std::uint64_t> sizes(width, gate_iq1 + down_iq1);
+    sizes[alternate]  = gate_iq1 + down_iq2xs;
+    sizes.back()      = native_bytes;
+    counts[alternate] = 10'000;
+    for (std::int32_t row = 0; row < width; ++row) {
+        active.records.push_back({row, row, row});
+        if (row == width - 1) {
+            records.push_back(
+                {{0, gate_native}, {0, down_native}, {IqExpertCodec::Mxfp4, IqExpertCodec::Mxfp4}});
+        } else if (row == static_cast<std::int32_t>(alternate)) {
+            records.push_back(
+                {{0, gate_iq1}, {0, down_iq2xs}, {IqExpertCodec::Iq1M, IqExpertCodec::Iq2Xs}});
+        } else {
+            records.push_back(
+                {{0, gate_iq1}, {0, down_iq1}, {IqExpertCodec::Iq1M, IqExpertCodec::Iq1M}});
+        }
+    }
+    for (auto& layer : std::span(files.active).subspan(1)) { layer.active_offset = width; }
+    const auto iq_bytes        = std::accumulate(sizes.begin(), sizes.end() - 1, std::uint64_t{0});
+    files.hot_mirror_min_bytes = 2 * sizes[alternate];
+    const auto bank            = iq_bytes - 3 * sizes[alternate];
+    const std::array budgets{native_bytes, bank + files.hot_mirror_min_bytes, bank};
+    ds::PairExpertPlacementModel model;
+    model.mixed_projection_launch_seconds.fill(0);
+    model.mixed_helper_epilogue_launch_seconds.fill(0);
+    const auto uncharged = ds::plan_decomp_placement(files, counts, budgets, model);
+    require(uncharged.mirrors[0][alternate] || uncharged.mirrors[1][alternate],
+            "a hot mixed record should be eligible when the destination's new class is free");
+    model.mixed_helper_epilogue_launch_seconds.fill(0.5e-3);
+    const auto plan = ds::plan_decomp_placement(files, counts, budgets, model);
+    require(!plan.mirrors[0][alternate] && !plan.mirrors[1][alternate],
+            "a mirror cannot open a class whose fixed cost exceeds its expected relief");
+    ds::require_profile_capacity(plan, budgets, files.profile, files.hot_mirror_min_bytes);
+    const auto owner = ds::expert_ownership(plan, 2, &files);
+    std::array<std::uint64_t, 3> durable{}, packed{};
+    std::array<std::uint64_t, 2> mirrors{};
+    for (std::size_t row = 0; row < sizes.size(); ++row) {
+        const auto tier = plan.tiers[row];
+        const auto side = tier == ds::ExpertTier::Device   ? 0
+                          : tier == ds::ExpertTier::Helper ? 1
+                                                           : 2;
+        require(tier != ds::ExpertTier::Host && (side == 0) == (row == sizes.size() - 1),
+                "mixed placement must pin native records and cannot spill to host");
+        require(owner.offsets[row] == packed.at(side),
+                "typed record bytes must set durable offsets");
+        durable.at(side) += sizes[row];
+        packed.at(side) += sizes[row];
+        for (std::size_t dst = 0; dst < mirrors.size(); ++dst) {
+            if (plan.mirrors[dst][row]) {
+                require(dst + 1 != static_cast<std::size_t>(side) && row != sizes.size() - 1,
+                        "a mixed mirror must be a remote IQ copy");
+                mirrors[dst] += sizes[row];
+                packed[dst + 1] += sizes[row];
+            }
+        }
+    }
+    require(durable == std::array{plan.device_bytes, plan.helper_bytes, plan.cold_helper_bytes} &&
+                mirrors == plan.mirror_bytes,
+            "mixed placement's exact durable and copied bytes must reconcile");
+    auto short_primary = budgets;
+    --short_primary[0];
+    require(rejects([&] {
+                static_cast<void>(ds::plan_decomp_placement(files, counts, short_primary, model));
+            }),
+            "moving a native record to a helper cannot fund the primary");
+}
+
+void check_legacy_replay_file_ranges() {
+    using ninfer::ops::IqExpertCodec;
+    constexpr std::uint64_t gate_bytes  = 5'160'960;
+    constexpr std::uint64_t down_bytes  = 3'409'920;
+    constexpr std::uint64_t native_gate = 12'533'760;
+    constexpr std::uint64_t native_down = 6'266'880;
+    constexpr std::uint64_t core_gate   = 1UL << 30U;
+    constexpr std::uint64_t core_down   = 2UL << 30U;
+    constexpr std::uint64_t extra_gate  = 3UL << 30U;
+    constexpr std::uint64_t extra_down  = 4UL << 30U;
+    constexpr std::uint64_t mxfp4_gate  = 5UL << 30U;
+    constexpr std::uint64_t mxfp4_down  = 6UL << 30U;
+    constexpr ninfer::ops::IqExpertCodecPair iq{IqExpertCodec::Iq1M, IqExpertCodec::Iq2Xs};
+    constexpr ninfer::ops::IqExpertCodecPair mx{IqExpertCodec::Mxfp4, IqExpertCodec::Mxfp4};
+    ds::ExpertRecordFiles files;
+    files.layers.front() = {
+        {core_gate, gate_bytes * ds::kExperts}, {core_down, down_bytes * ds::kExperts}, iq};
+    files.extra_layers.front()   = {{extra_gate, 2 * gate_bytes}, {extra_down, 2 * down_bytes}, iq};
+    files.native_layers.front()  = {{mxfp4_gate, native_gate}, {mxfp4_down, native_down}, mx};
+    files.active.front().records = {
+        {12, ds::kExperts, 0},
+        {13, ds::kExperts + 1, 1, 0},
+        {14, 66, 2},
+        {15, ds::kExperts + 2, 3},
+    };
+    const auto slices = files.layer_records(0);
+    require(slices.at(0).gate_up.offset == extra_gate && slices.at(0).down.offset == extra_down,
+            "legacy replay must address the first IQ extra");
+    require(slices.at(1).gate_up.offset == mxfp4_gate && slices.at(1).down.offset == mxfp4_down &&
+                slices.at(1).gate_up.bytes == native_gate && slices.at(1).down.bytes == native_down,
+            "legacy replay must select exact native bytes");
+    require(slices.at(2).gate_up.offset == core_gate + 66 * gate_bytes &&
+                slices.at(2).down.offset == core_down + 66 * down_bytes,
+            "legacy replay must follow the original core slot");
+    require(slices.at(3).gate_up.offset == extra_gate + gate_bytes &&
+                slices.at(3).down.offset == extra_down + down_bytes,
+            "legacy IQ extra offsets must skip native overrides");
+}
+
 } // namespace
 
 int main() {
@@ -806,6 +928,8 @@ int main() {
                 "cal1 and its native incumbent use the assistant-generated prior");
         check_profile_directory(false);
         check_profile_directory(true);
+        check_mixed_placement();
+        check_legacy_replay_file_ranges();
         // The bring-up plan: no helper records.
         const ds::ExpertPlacementPlan bringup =
             ds::plan_expert_placement(ds::kExpertRouteCounts, 10'000'000'000ULL);

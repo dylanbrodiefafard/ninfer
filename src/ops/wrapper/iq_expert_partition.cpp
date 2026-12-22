@@ -55,7 +55,18 @@ std::size_t activation_span_bytes(const Tensor& plane, const char* op) {
 constexpr std::int32_t kGroups = kIqExpertHidden / detail::kI8G32GroupRows;
 static_assert(kIqExpertHidden == kExpertActivationBytes);
 
+Tensor mixed_record_costs(const IqPairRoundCost& cost) {
+    return {const_cast<std::uint32_t*>(cost.mixed_record_ns), DType::I32, {3, kIqExpertsPerLayer}};
+}
+
 void validate_pair_cost(const IqPairRoundCost& cost, const char* op) {
+    if (cost.mixed_record_ns != nullptr) {
+        require(aligned(cost.mixed_record_ns) && cost.host_extra_record_ns == 0 &&
+                    cost.primary.column_ns > 0 && cost.hot.column_ns > 0 && cost.cold.column_ns > 0,
+                op,
+                "mixed cost requires aligned per-record service, positive link cost and no tail");
+        return;
+    }
     for (const auto& side : {cost.primary, cost.hot, cost.cold}) {
         require(side.column_ns > 0 && side.column_ns <= kIqPairMaxColumnNs && side.record_ns > 0 &&
                     side.record_ns <= kIqPairMaxServiceNs && side.fixed_ns <= kIqPairMaxServiceNs,
@@ -111,6 +122,10 @@ void iq_pair_round_partition(const Tensor& expert_ids, const Tensor& eligibility
     require(!overlaps(partition, expert_ids) && !overlaps(partition, eligibility), kOp,
             "the output must be disjoint from both inputs");
     validate_pair_cost(cost, kOp);
+    if (cost.mixed_record_ns != nullptr) {
+        require(!overlaps(partition, mixed_record_costs(cost)), kOp,
+                "partition output must be disjoint from mixed record service");
+    }
     detail::iq_pair_round_partition_launch(static_cast<const std::int32_t*>(expert_ids.data),
                                            static_cast<const std::uint32_t*>(eligibility.data),
                                            cost, static_cast<std::uint32_t*>(partition.data),
@@ -193,6 +208,16 @@ void publish_pair(const I8G32Activation& x, const Tensor& expert_ids, const Tens
         require(is_tensor(mirrors->primary, DType::I32, kIqExpertMaskWords, 1), kOp,
                 "primary must be aligned contiguous I32 [10]");
         validate_pair_cost(mirrors->cost, kOp);
+        if (mirrors->cost.mixed_record_ns != nullptr) {
+            const auto reads = mixed_record_costs(mirrors->cost);
+            check_dispatch_input(reads);
+            require(!overlaps(mirrors->primary, reads), kOp,
+                    "primary output must be disjoint from mixed record service");
+            for (const auto& panel : scratch) {
+                require(!overlaps(panel, reads), kOp,
+                        "bank maps and counts must be disjoint from mixed record service");
+            }
+        }
         check_inputs(mirrors->primary);
         check_dispatch_input(mirrors->eligibility);
         require(!overlaps(mirrors->primary, mirrors->eligibility), kOp,

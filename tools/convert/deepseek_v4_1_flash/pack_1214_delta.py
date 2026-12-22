@@ -27,12 +27,13 @@ from tools.reference.deepseek_v4_1_flash.extras_audit_1214 import (
 from .append_dspark import inventory as dspark_inventory
 from .convert import check_block_scales, gate_up_lane_plane
 from .inventory import EXPERTS, HIDDEN, INTERMEDIATE, VOCAB
-from .pack_1214 import LLAMA, PIN, Q, Source, convert_layer, layer_spec, write
+from .pack_1214 import LLAMA, PIN, PROJ, Q, Source, convert_layer, layer_spec, write
 from .profiles import (
     CODE,
     CONTIGUOUS,
     DECOMP,
     DECOMP_MIRROR_FLOOR,
+    PLANE_FORMAT,
     PROFILES,
     closed_base_specs,
     core_keep,
@@ -52,6 +53,8 @@ from .source_copy import VerifiedSource
 EMBEDDING_NAME = "text/token_embedding"
 SOURCE_EMBEDDING = "embed.weight"
 BF16_EMBEDDING = TensorSpec(EMBEDDING_NAME, (VOCAB, HIDDEN), "BF16", CONTIGUOUS)
+MAX_PRIOR_ROWS = 128
+PLANE_PROJECTIONS = {"gate_up": ("gate", "up"), "down": ("down",)}
 
 
 def source_embedding_descriptor(source):
@@ -111,7 +114,7 @@ def routed_importance(tensors, name, columns, keep, extras, *, prior_rows=0, uno
 
     `keep` is the collecting campaign's ordered keep. With `unobserved`, a requested record the
     collection never routed receives zero observations, so its importance is the layer prior
-    alone; this is reserved for diagnostic controls and requires the prior.
+    alone. The caller must explicitly opt in to this recipe for unobserved records.
     """
     sums, counts = (tensors[name + suffix] for suffix in (".in_sum2", ".counts"))
     if (
@@ -157,7 +160,10 @@ def routed_importance(tensors, name, columns, keep, extras, *, prior_rows=0, uno
     return square, n
 
 
-def select_imatrix(reader, layer, keep, extras, path, recipe, *, unobserved=False):
+def select_imatrix(
+    reader, layer, keep, extras, path, recipe, *, unobserved=False, projections=tuple(PROJ)
+):
+    """Stage collector rows for the requested projections without renormalizing their sums."""
     tensors = {t.name: t for t in reader.tensors}
     writer = gguf.GGUFWriter(path=None, arch="imatrix")
     writer.add_array("imatrix.datasets", [recipe])
@@ -165,27 +171,29 @@ def select_imatrix(reader, layer, keep, extras, path, recipe, *, unobserved=Fals
     counted_rows = reader.fields["imatrix.chunk_size"].contents()
     writer.add_uint32("imatrix.chunk_size", counted_rows)
     support = None
-    for name, (_, dims) in layer_spec(layer, len(extras), False).items():
-        if name.endswith("_exps.weight"):
+    spec = layer_spec(layer, len(extras), False)
+    for projection in PROJ:
+        name = f"blk.{layer}.ffn_{projection}_exps.weight"
+        full_counts = tensors[name + ".counts"].data
+        if (
+            not np.isfinite(full_counts).all()
+            or (full_counts < 0).any()
+            or np.any(full_counts != np.floor(full_counts))
+            or full_counts.sum(dtype=np.float64) != 6 * counted_rows
+            or (support is not None and not np.array_equal(full_counts, support))
+        ):
+            raise ValueError(f"{name}: support does not match the audited six-route population")
+        support = full_counts
+        if projection in projections:
             square, counts = routed_importance(
                 tensors,
                 name,
-                dims[0],
+                spec[name][1][0],
                 keep,
                 extras,
-                prior_rows=128 if recipe == MAX_RECIPE else 0,
+                prior_rows=MAX_PRIOR_ROWS if recipe == MAX_RECIPE else 0,
                 unobserved=unobserved,
             )
-            full_counts = tensors[name + ".counts"].data
-            if (
-                not np.isfinite(full_counts).all()
-                or (full_counts < 0).any()
-                or np.any(full_counts != np.floor(full_counts))
-                or full_counts.sum(dtype=np.float64) != 6 * counted_rows
-                or (support is not None and not np.array_equal(full_counts, support))
-            ):
-                raise ValueError(f"{name}: support does not match the audited six-route population")
-            support = full_counts
             writer.add_tensor(name + ".in_sum2", square if len(extras) > 1 else square[0])
             writer.add_tensor(name + ".counts", counts)
     write(writer, path)
@@ -209,11 +217,11 @@ def router_payload(source, layer, keep, part, stride):
     return out
 
 
-def layer_payloads(path, layer, count, gate_up_spec, down_spec):
-    tensors = {t.name: t for t in gguf.GGUFReader(path).tensors}
+def iq_plane_payloads(tensors, layer, count, part, fmt):
+    """Yield one lane-tile plane per slot from quantized GGUF blocks, without requantizing."""
 
-    def blocks(part, slot, rows, cols, fmt):
-        t = tensors[f"blk.{layer}.ffn_{part}_exps.weight"]
+    def blocks(projection, slot, rows, cols):
+        t = tensors[f"blk.{layer}.ffn_{projection}_exps.weight"]
         q = Q[fmt.removeprefix("GGML_")]
         shape = tuple(int(n) for n in t.shape)
         if t.tensor_type != q or shape not in ((cols, rows, count), (cols, rows, count, 1)):
@@ -222,21 +230,57 @@ def layer_payloads(path, layer, count, gate_up_spec, down_spec):
         check_block_scales(out.reshape(-1, out.shape[-1]), q.name, t.name)
         return out
 
-    def gate_up():
-        fmt = gate_up_spec.format
-        for slot in range(count):
-            g = blocks("gate", slot, INTERMEDIATE, HIDDEN, fmt)
-            u = blocks("up", slot, INTERMEDIATE, HIDDEN, fmt)
+    for slot in range(count):
+        if part == "gate_up":
+            g = blocks("gate", slot, INTERMEDIATE, HIDDEN)
+            u = blocks("up", slot, INTERMEDIATE, HIDDEN)
             yield memoryview(gate_up_lane_plane(g, u, fmt))
-
-    def down():
-        fmt = down_spec.format
-        for slot in range(count):
+        elif part == "down":
             yield memoryview(
-                encode_iq_lane_tiles_plane(blocks("down", slot, HIDDEN, INTERMEDIATE, fmt), fmt)
+                encode_iq_lane_tiles_plane(blocks("down", slot, HIDDEN, INTERMEDIATE), fmt)
             )
+        else:
+            raise ValueError(f"invalid routed plane: {part}")
 
-    return gate_up(), down()
+
+def layer_payloads(path, layer, count, gate_up_spec, down_spec):
+    tensors = {t.name: t for t in gguf.GGUFReader(path).tensors}
+    return (
+        iq_plane_payloads(tensors, layer, count, "gate_up", gate_up_spec.format),
+        iq_plane_payloads(tensors, layer, count, "down", down_spec.format),
+    )
+
+
+def encode_iq_planes(args, source, reader, layer, keep, ids, part, codec, work, metadata):
+    """Yield only one selected IQ plane per ID, using the sealed max-profile recipe.
+
+    The caller owns the scratch directory (one batch per directory) and shared metadata file.
+    An ID outside the collecting keep has zero observed rows and gets the pooled layer prior.
+    """
+    projections = PLANE_PROJECTIONS[part]
+    importance = work / "importance.gguf"
+    select_imatrix(
+        reader, layer, keep, ids, importance, MAX_RECIPE, unobserved=True, projections=projections
+    )
+    try:
+        path = convert_layer(
+            args,
+            source,
+            layer,
+            ids,
+            work,
+            False,
+            metadata,
+            imatrix=importance,
+            routed_only=True,
+            routed_codec=codec.upper(),
+            projections=projections,
+        )
+    except subprocess.CalledProcessError as error:
+        log = (work / f"layer-{layer:02d}.quant.log").read_text()
+        raise ValueError(f"cal1 CPU quantizer failed for {layer}:{part}:{codec}: {log}") from error
+    tensors = {t.name: t for t in gguf.GGUFReader(path).tensors}
+    yield from iq_plane_payloads(tensors, layer, len(ids), part, PLANE_FORMAT[codec])
 
 
 def source_mxfp4(source, layer, expert, matrix):
@@ -253,19 +297,24 @@ def source_mxfp4(source, layer, expert, matrix):
     return mxfp4_e2m1_segments(*arrays)
 
 
+def native_plane(source, layer, expert, part):
+    """Return source E2M1/UE8M0 bytes in lane tiles; only bit positions change."""
+    if part == "gate_up":
+        gate, up = (source_mxfp4(source, layer, expert, p) for p in ("w1", "w3"))
+        plane = gate_up_lane_plane(gate, up, "MXFP4_E2M1")
+    elif part == "down":
+        plane = encode_iq_lane_tiles_plane(source_mxfp4(source, layer, expert, "w2"), "MXFP4_E2M1")
+    else:
+        raise ValueError(f"invalid routed plane: {part}")
+    return memoryview(plane)
+
+
 def native_payloads(source, layer, ids):
-    def gate_up():
-        for e in ids:
-            gate, up = (source_mxfp4(source, layer, e, p) for p in ("w1", "w3"))
-            yield memoryview(gate_up_lane_plane(gate, up, "MXFP4_E2M1"))
+    def planes(part):
+        for expert in ids:
+            yield native_plane(source, layer, expert, part)
 
-    def down():
-        for e in ids:
-            yield memoryview(
-                encode_iq_lane_tiles_plane(source_mxfp4(source, layer, e, "w2"), "MXFP4_E2M1")
-            )
-
-    return gate_up(), down()
+    return planes("gate_up"), planes("down")
 
 
 def base_specs(artifact):
@@ -342,11 +391,7 @@ def sealed_importance(args, keep, profile, work):
         or reader.fields["imatrix.chunk_size"].contents() != counted_rows
     ):
         raise ValueError("imatrix metadata does not describe the audited collection")
-    if (
-        subprocess.check_output(["git", "-C", LLAMA, "rev-parse", "HEAD"], text=True).strip() != PIN
-        or args.quantizer.resolve() != (LLAMA / "build-cpu/bin/llama-quantize").resolve()
-    ):
-        raise ValueError(f"profile extras require the cal1 CPU quantizer at {PIN}")
+    require_cal1_quantizer(args.quantizer)
     return reader, collected, recipe, overlay
 
 
@@ -377,6 +422,14 @@ def pack(args):
         if args.payload_source_receipt:
             native.close()  # Every copy file must still be the hashed instance.
         os.link(output, args.out)  # Atomic create-only publication, on the same filesystem.
+
+
+def require_cal1_quantizer(quantizer):
+    if (
+        subprocess.check_output(["git", "-C", LLAMA, "rev-parse", "HEAD"], text=True).strip() != PIN
+        or quantizer.resolve() != (LLAMA / "build-cpu/bin/llama-quantize").resolve()
+    ):
+        raise ValueError(f"profile extras require the cal1 CPU quantizer at {PIN}")
 
 
 def weighted_importance(directory, sealed, sealed_rows, work):

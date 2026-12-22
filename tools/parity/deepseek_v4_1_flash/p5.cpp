@@ -35,6 +35,7 @@
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "core/expert_helper_pci.h"
+#include "ninfer/ops/iq_clamped_experts.h"
 #include "runtime/expert_offload/expert_movement.h"
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 #    include "runtime/expert_offload/expert_helper_set.h"
@@ -48,6 +49,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -56,12 +58,14 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -103,10 +107,17 @@ constexpr std::string_view kUsage =
   --expert-residency adaptive  move records while serving (default static)
   --half-life LOOKUPS, --hysteresis RATIO  the adaptive policy's (default the identity's)
   --exchange-test  scripted exchanges and their byte and logit checks only (adaptive)
-  --check-stocked-copies  audit joined decode packets of a static ranked-mirror pair.
+  --check-stocked-copies  audit full decode and verify packets of a static ranked-mirror pair.
+  --expert-map-in PATH    pin a decomp diagnostic run to this exact served row assignment.
+  --expert-map-out PATH   write the exact startup owner and stock map for matching a control.
+  --content-identity      include the selected continuation content identity in the report.
                        Replay every column that used a copy from fresh artifact records and
                        require identical BF16 partials and at least one Primary-to-helper route.
                        Requires --speed-rounds 0.
+  --frontier-output FILE  exact FP32 prefill-frontier rows for each lane.
+  --check-prefill-append  compare a short fresh prefill with an equivalent split append.
+  --prefill-only          run only the direct frontiers and split-append comparison.
+  --speed-only            skip numerical checks and measure decode, verify and prefill.
   --logit-output FILE  exact FP32 bytes of decode and verify logits, in run/round/column order
                      for cross-build comparisons; requires --speed-rounds 0 and static residency
 )";
@@ -124,7 +135,12 @@ struct Options {
     fs::path weights;
     fs::path tier;
     fs::path out;
-    fs::path logit_output;
+    fs::path logit_output, frontier_output;
+    bool check_prefill_append = false;
+    bool prefill_only         = false;
+    bool speed_only           = false;
+    fs::path map_in, map_out;
+    bool content_identity = false;
     std::string expert_profile;
     bool check_stocked_copies        = false;
     std::int32_t lanes               = kBaselineLanes;
@@ -168,6 +184,23 @@ Options parse(int argc, char** argv) {
             if (o.logit_output.empty()) {
                 throw std::invalid_argument("--logit-output needs a nonempty path");
             }
+        } else if (a == "--frontier-output") {
+            o.frontier_output = take();
+            if (o.frontier_output.empty()) {
+                throw std::invalid_argument("--frontier-output needs a nonempty path");
+            }
+        } else if (a == "--check-prefill-append") {
+            o.check_prefill_append = true;
+        } else if (a == "--prefill-only") {
+            o.prefill_only = true;
+        } else if (a == "--speed-only") {
+            o.speed_only = true;
+        } else if (a == "--expert-map-in") {
+            o.map_in = take();
+        } else if (a == "--expert-map-out") {
+            o.map_out = take();
+        } else if (a == "--content-identity") {
+            o.content_identity = true;
         } else if (a == "--check-stocked-copies") {
             o.check_stocked_copies = true;
         } else if (a == "--lanes") {
@@ -260,12 +293,35 @@ Options parse(int argc, char** argv) {
         ((!startup_mirrors && !o.flex_mirrors) || o.adaptive || o.live_flex_speed)) {
         throw std::invalid_argument("the P5 mirror dispatch controls need held, static copies");
     }
+    if ((!o.map_in.empty() || !o.map_out.empty()) && (!use_pair || o.adaptive || o.flex_mirrors)) {
+        throw std::invalid_argument("P5 expert maps require a static helper pair");
+    }
+    if (!o.map_in.empty() && o.expert_profile != "decomp") {
+        throw std::invalid_argument("P5 pinned assignment requires explicit decomp");
+    }
+    const std::array outputs{o.out, o.logit_output, o.frontier_output, o.map_out};
+    for (auto out = outputs.begin(); out != outputs.end(); ++out) {
+        if (!out->empty() && std::find(out + 1, outputs.end(), *out) != outputs.end()) {
+            throw std::invalid_argument("P5 outputs require distinct paths");
+        }
+    }
     if (o.check_stocked_copies &&
         (!ds::stocks_ranked_mirrors(o.pair_placement) || o.adaptive || o.flex_mirrors ||
-         o.mirror_dispatch != ds::MirrorDispatch::UseCopies || o.speed_rounds != 0 ||
-         !o.logit_output.empty())) {
+         o.mirror_dispatch != ds::MirrorDispatch::UseCopies || o.speed_rounds != 0)) {
         throw std::invalid_argument("the stocked-copy check needs static ranked mirrors, copy "
-                                    "dispatch, and no speed or logit dump");
+                                    "dispatch, and no speed cells");
+    }
+    if (o.prefill_only &&
+        (!o.check_prefill_append || o.frontier_output.empty() || o.speed_rounds != 0 ||
+         o.check_stocked_copies || o.exchange_test || !o.logit_output.empty() || o.adaptive)) {
+        throw std::invalid_argument("prefill-only needs a static split-append and frontier panel");
+    }
+    if (o.speed_only &&
+        (o.speed_rounds < 2 || o.speed_input != SpeedInput::TeacherForced || o.adaptive ||
+         o.exchange_test || o.flex_pressure || o.check_prefill_append ||
+         !o.frontier_output.empty() || !o.logit_output.empty() || o.lanes != 16 || !use_pair)) {
+        throw std::invalid_argument(
+            "speed-only needs static 16-lane teacher-forced timing with a helper pair");
     }
     if (o.kv_capacity &&
         (*o.kv_capacity < 4096 || *o.kv_capacity > std::int64_t{o.lanes} * ds::kMaxContext ||
@@ -463,44 +519,29 @@ namespace ops = ninfer::ops;
 int check_stocked_copies(ds::Program& program, const Options& o, const std::vector<Stream>& streams,
                          const ninfer::artifact::Reader& reader, const ds::ExpertRecordFiles& files,
                          nlohmann::json& summary) {
-    std::vector<ds::Lane> lanes;
-    lanes.reserve(streams.size());
-    for (const auto& stream : streams) { lanes.push_back(open_and_prefill(program, stream, 0)); }
-    std::vector<std::int32_t> tokens(lanes.size());
-    std::vector<ds::SampledToken> next(lanes.size());
-    const auto layer_stride = lanes.size() * ds::kRoutes;
-    std::vector<std::int32_t> ids(layer_stride * ds::kLayers);
-    const auto& plan    = program.experts().plan();
-    const auto& helpers = *program.expert_helpers();
+    constexpr std::int32_t kVerifyWidth = 4;
+    const auto& plan                    = program.experts().plan();
+    const auto& helpers                 = *program.expert_helpers();
     const std::array banks{&helpers.hot(), &helpers.helper(eo::ExpertHelperRole::Cold)};
     constexpr std::array kBankOwners{ds::ExpertTier::Helper, ds::ExpertTier::ColdHelper};
-    const auto largest = std::ranges::max(files.layers, {}, [](const ds::ExpertLayerFiles& layer) {
-        return ops::iq_expert_record_bytes(layer.codecs);
-    });
-    const auto scratch_bytes =
-        static_cast<std::size_t>(ops::iq_expert_record_bytes(largest.codecs));
-    using Replay = ninfer::parity::StockedCopyReplay;
-    std::array<std::vector<Replay::RecordOffsets>, ds::kLayers> file_offsets;
-    for (std::size_t layer = 0; layer < file_offsets.size(); ++layer) {
-        const auto codecs = files.layers[layer].codecs;
-        for (const auto& ref : files.active[layer].records) {
-            const bool extra   = ref.physical_slot >= ds::kExperts;
-            const auto slot    = static_cast<std::uint64_t>(extra ? ref.physical_slot - ds::kExperts
-                                                                  : ref.physical_slot);
-            const auto& planes = extra ? files.extra_layers[layer] : files.layers[layer];
-            file_offsets[layer].push_back(
-                {planes.gate_up.offset + slot * ops::iq_gate_up_plane_bytes(codecs.gate_up),
-                 planes.down.offset + slot * ops::iq_down_plane_bytes(codecs.down)});
-        }
+    const bool mixed = files.mixed_layers.has_value();
+    using Replay     = ninfer::parity::StockedCopyReplay;
+    std::array<std::vector<ds::ExpertRecordFile>, ds::kLayers> file_records;
+    for (std::size_t layer = 0; layer < file_records.size(); ++layer) {
+        file_records[layer] = files.layer_records(layer);
     }
     std::array<std::unique_ptr<Replay>, banks.size()> replay;
-    std::array<std::size_t, banks.size()> primary_routes{}, audited_columns{};
-    for (std::int32_t step = 0; step < o.steps; ++step) {
-        for (std::size_t i = 0; i < lanes.size(); ++i) {
-            tokens[i] = streams[i].inputs[static_cast<std::size_t>(step)];
-        }
-        program.decode(lanes, tokens, next);
-        program.copy_route_ids(o.lanes, ids);
+
+    struct Evidence {
+        std::array<std::size_t, ninfer::kMaxExpertHelpers> packets{}, mixed_packets{},
+            copy_routes{};
+        std::array<std::uint64_t, 3> read_bytes_by_side{};
+    };
+
+    const auto audit = [&](std::int32_t columns, Evidence& evidence) {
+        const auto layer_stride = static_cast<std::size_t>(columns) * ds::kRoutes;
+        std::vector<std::int32_t> ids(layer_stride * ds::kLayers);
+        program.copy_route_ids(columns, ids);
         for (std::uint32_t layer = 0; layer < ds::kLayers; ++layer) {
             const auto& layer_view = files.active[layer];
             const auto first       = static_cast<std::size_t>(layer_view.active_offset);
@@ -524,20 +565,37 @@ int check_stocked_copies(ds::Program& program, const Options& o, const std::vect
                     selected[expert] = kBankOwners[bank];
                 }
             }
+            // Charge distinct encoded reads, not job counts or one layer-default stride.
+            std::bitset<ops::kIqExpertsPerLayer> read;
+            for (const auto id : std::span(ids).subspan(layer * layer_stride, layer_stride)) {
+                if (id == ops::kInactiveExpertRoute) { continue; }
+                if (id < 0 || id >= width) {
+                    throw std::runtime_error("invalid router ID in audit");
+                }
+                const auto row = static_cast<std::size_t>(id);
+                if (read.test(row)) { continue; }
+                read.set(row);
+                const auto side = selected[row] == kBankOwners[0]   ? 1U
+                                  : selected[row] == kBankOwners[1] ? 2U
+                                                                    : 0U;
+                evidence.read_bytes_by_side[side] +=
+                    file_records[layer][row].gate_up.bytes + file_records[layer][row].down.bytes;
+            }
             // Reconstruct each compact ID plane from the full router output and the witnessed
             // assignment. The scan also rejects an expert present in both banks' packets.
             for (std::size_t bank = 0; bank < banks.size(); ++bank) {
                 const auto& packet  = packets[bank];
                 std::size_t compact = 0;
-                for (std::size_t col = 0; col < lanes.size(); ++col) {
+                bool copied         = false;
+                for (std::size_t col = 0; col < static_cast<std::size_t>(columns); ++col) {
                     const auto router = std::span(ids).subspan(
                         layer * layer_stride + col * ds::kRoutes, ds::kRoutes);
                     std::array<std::int32_t, ds::kRoutes> want;
                     want.fill(-1);
                     bool active = false;
-                    bool copied = false;
                     for (std::size_t route = 0; route < router.size(); ++route) {
                         const auto id = router[route];
+                        if (id == ops::kInactiveExpertRoute) { continue; }
                         if (id < 0 || id >= width) {
                             throw std::runtime_error("invalid expert ID in router output");
                         }
@@ -546,7 +604,8 @@ int check_stocked_copies(ds::Program& program, const Options& o, const std::vect
                         want[route] = id;
                         active      = true;
                         copied |= selected[expert] != durable[expert];
-                        primary_routes[bank] += durable[expert] == ds::ExpertTier::Device;
+                        evidence.copy_routes[bank] +=
+                            static_cast<std::size_t>(selected[expert] != durable[expert]);
                     }
                     if (!active) { continue; }
                     const auto offset = compact * ds::kRoutes;
@@ -554,40 +613,70 @@ int check_stocked_copies(ds::Program& program, const Options& o, const std::vect
                         !std::ranges::equal(want, packet.ids.subspan(offset, ds::kRoutes))) {
                         throw std::runtime_error("stocked-copy packet differs from router columns");
                     }
-                    if (copied) {
-                        if (!replay[bank]) {
-                            replay[bank] =
-                                std::make_unique<Replay>(banks[bank]->pci(), scratch_bytes);
-                        }
-                        if (!replay[bank]->matches(reader, files.layers[layer].codecs,
-                                                   file_offsets[layer], packet, compact)) {
-                            throw std::runtime_error(
-                                "stocked-copy BF16 partial mismatch: step " + std::to_string(step) +
-                                ", bank " + std::to_string(bank) + ", layer " +
-                                std::to_string(layer) + ", column " + std::to_string(col));
-                        }
-                        ++audited_columns[bank];
-                    }
                     ++compact;
                 }
-                if (compact * ds::kRoutes != packet.ids.size()) {
-                    throw std::runtime_error("stocked-copy packet has extra compact columns");
+                if (compact * ds::kRoutes != packet.ids.size() ||
+                    packet.extent != static_cast<std::uint32_t>(columns)) {
+                    throw std::runtime_error("stocked-copy packet geometry differs from the round");
+                }
+                if (copied) {
+                    if (!replay[bank]) {
+                        replay[bank] = std::make_unique<Replay>(
+                            *banks[bank], o.lanes * kVerifyWidth, plan.tiers.size(),
+                            mixed ? ops::IqExpertSchedule::Mixed
+                                  : ops::IqExpertSchedule::Homogeneous);
+                    }
+                    ++evidence.packets[bank];
+                    evidence.mixed_packets[bank] += static_cast<std::size_t>(
+                        replay[bank]->audit(reader, layer, first, file_records[layer], packet));
                 }
             }
         }
-    }
-    for (const auto lane : lanes) { program.close_lane(lane); }
-    const bool ok                  = primary_routes[0] + primary_routes[1] != 0;
-    summary["primary_copy_routes"] = primary_routes;
-    summary["exact_copy_columns"]  = audited_columns;
-    summary["ok"]                  = ok;
-    std::ofstream file;
-    file.exceptions(std::ios::badbit | std::ios::failbit);
-    file.open(o.out);
-    file << summary.dump(1) << '\n';
-    file.close();
-    std::cout << summary.dump(1) << '\n';
-    return ok ? 0 : 1;
+    };
+    const auto run = [&](std::int32_t width) {
+        Evidence evidence;
+        std::vector<ds::Lane> lanes;
+        lanes.reserve(streams.size());
+        for (const auto& stream : streams) {
+            lanes.push_back(open_and_prefill(program, stream, 0));
+        }
+        std::vector<std::int32_t> tokens(lanes.size() * static_cast<std::size_t>(width));
+        std::vector<ds::SampledToken> next(lanes.size());
+        const std::vector<std::int32_t> accepted(lanes.size(), width);
+        for (std::int32_t step = 0; step + width <= o.steps; step += width) {
+            for (std::size_t lane = 0; lane < lanes.size(); ++lane) {
+                for (std::int32_t col = 0; col < width; ++col) {
+                    tokens[lane * width + col] =
+                        streams[lane]
+                            .inputs[static_cast<std::size_t>(step) + static_cast<std::size_t>(col)];
+                }
+            }
+            if (width == 1) {
+                program.decode(lanes, tokens, next);
+            } else {
+                program.verify(lanes, tokens, width);
+                program.commit_verify(accepted);
+            }
+            audit(o.lanes * width, evidence);
+        }
+        for (const auto lane : lanes) { program.close_lane(lane); }
+        return evidence;
+    };
+    const auto decode  = run(1);
+    const auto verify  = run(kVerifyWidth);
+    const auto qualify = [&](const char* phase, const Evidence& evidence) {
+        summary[phase] = {{"copy_routes_by_bank", evidence.copy_routes},
+                          {"exact_packets_by_bank", evidence.packets},
+                          {"mixed_copy_packets_by_bank", evidence.mixed_packets},
+                          {"distinct_read_bytes_by_side", evidence.read_bytes_by_side}};
+        if (mixed) {
+            return std::ranges::all_of(evidence.mixed_packets, [](auto n) { return n != 0; });
+        }
+        return std::ranges::any_of(evidence.packets, [](auto n) { return n != 0; });
+    };
+    const bool decode_ok = qualify("copy_decode", decode);
+    const bool verify_ok = qualify("copy_verify", verify);
+    return decode_ok && verify_ok ? 0 : 1;
 }
 #endif
 
@@ -664,7 +753,7 @@ Distance compare_verified(const Run& ref, std::span<const std::int32_t> ids, con
 }
 
 double speed(ds::Program& program, const std::vector<Stream>& streams, std::int32_t batch,
-             std::int32_t rounds, bool live_flex_speed) {
+             std::int32_t rounds, bool live_flex_speed, const std::function<void()>& observe = {}) {
     ds::LaneSampling sampling;
     sampling.temperature = 1.5F;
     sampling.p_less      = true;
@@ -710,8 +799,213 @@ double speed(ds::Program& program, const std::vector<Stream>& streams, std::int3
     for (std::int32_t r = 1; r < rounds; ++r) { decode(r); }
     const double seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    if (observe) { observe(); }
     for (const ds::Lane lane : lanes) { program.close_lane(lane); }
     return static_cast<double>(batch) * (rounds - 1) / seconds;
+}
+
+// Sampled prefill leaves its actual head row in the Program, before any decode consumes it.
+bool check_frontier(ds::Program& program, const std::vector<Stream>& streams, const Options& o,
+                    const ds::ExpertRecordFiles& files, nlohmann::json& summary) {
+    if (o.frontier_output.empty() && !o.check_prefill_append) { return true; }
+    LogitOutput output(o.frontier_output);
+    Logits row(ds::kVocab);
+    if (!o.frontier_output.empty()) {
+        for (const auto& stream : streams) {
+            const auto lane = open_and_prefill(program, stream, 0);
+            program.copy_logits(1, row);
+            output.write(row);
+            program.close_lane(lane);
+        }
+    }
+    output.finish();
+    if (!o.check_prefill_append) { return true; }
+    // Stay inside the replay window so fresh prefill and split append execute the same model
+    // recurrence. Bounded replay of a longer single append is not the split-append oracle.
+    constexpr std::size_t kPrompt   = 128;
+    constexpr std::size_t kBoundary = 64;
+    Logits reference(ds::kVocab);
+    Distance distance;
+    std::array<std::size_t, 2> mixed_helper_layers{};
+    for (const auto& stream : streams) {
+        if (stream.prompt.size() < kPrompt) { throw std::invalid_argument("short append panel"); }
+        const auto tokens = std::span(stream.prompt).first(kPrompt);
+        const auto replay = [&](bool split, Logits& logits) {
+            const auto lane = program.open_lane(kPrompt, ds::LaneSampling{});
+            if (!lane) { throw std::runtime_error("no lane free for frontier comparison"); }
+            if (split) {
+                const auto prefix =
+                    program.prefill_step(*lane, tokens.first(kBoundary), ds::TurnCheckpoint::Skip);
+                if (!prefix.complete) { throw std::logic_error("incomplete append prefix"); }
+            }
+            const auto step = program.prefill_step(*lane, tokens.subspan(split ? kBoundary : 0),
+                                                   ds::TurnCheckpoint::Skip);
+            if (!step.complete) { throw std::logic_error("incomplete short frontier"); }
+            program.copy_logits(1, logits);
+            if (o.prefill_only && !split && files.mixed_layers) {
+                const auto& rows = *files.mixed_layers;
+                const auto& plan = program.experts().plan();
+                constexpr std::array sides{ds::ExpertTier::Helper, ds::ExpertTier::ColdHelper};
+                constexpr std::size_t stride = kPrompt * ds::kRoutes;
+                std::vector<std::int32_t> ids(ds::kLayers * stride);
+                program.copy_route_ids(kPrompt, ids);
+                for (std::size_t l = 0; l < rows.size(); ++l) {
+                    const auto& layer = files.active[l];
+                    std::array<std::set<std::int32_t>, sides.size()> codecs;
+                    for (const auto id : std::span(ids).subspan(l * stride, stride)) {
+                        if (id < 0) { continue; }
+                        const auto expert = static_cast<std::size_t>(id);
+                        const auto side   = plan.tiers.at(layer.active_offset + expert);
+                        for (std::size_t bank = 0; bank < sides.size(); ++bank) {
+                            if (side == sides[bank]) {
+                                codecs[bank].insert(
+                                    ninfer::ops::iq_expert_codec_tag(rows[l].at(expert).codecs));
+                            }
+                        }
+                    }
+                    for (std::size_t bank = 0; bank < sides.size(); ++bank) {
+                        mixed_helper_layers[bank] +=
+                            static_cast<std::size_t>(codecs[bank].size() > 1);
+                    }
+                }
+            }
+            program.close_lane(*lane);
+        };
+        replay(false, reference);
+        replay(true, row);
+        distance.add(reference, row);
+    }
+    summary["split_append_frontier"] = distance.json();
+    if (o.prefill_only) {
+        summary["mixed_full_prefill_layers_by_bank"] = mixed_helper_layers;
+        if (std::ranges::none_of(mixed_helper_layers, [](auto count) { return count > 0; })) {
+            return false;
+        }
+    }
+    return distance.within_route_floor();
+}
+
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+// Observe one settled round outside the clock. Payload bytes are a distinct-record service
+// estimate, not measured bus traffic. Class counts sum the projection buckets across layers.
+nlohmann::json observe_speed_round(ds::Program& program, const ds::ExpertRecordFiles& files,
+                                   std::int32_t columns) {
+    constexpr std::array sides{ds::ExpertTier::Device, ds::ExpertTier::Helper,
+                               ds::ExpertTier::ColdHelper};
+    const auto& plan    = program.experts().plan();
+    const auto* helpers = program.expert_helpers();
+    const auto stride   = static_cast<std::size_t>(columns) * ds::kRoutes;
+    std::vector<std::int32_t> ids(ds::kLayers * stride);
+    program.copy_route_ids(columns, ids);
+    std::array<std::uint64_t, sides.size()> bytes{}, planned{}, active{};
+    std::array<std::size_t, 2> compact_columns{};
+    for (std::uint32_t l = 0; l < files.active.size(); ++l) {
+        const auto offset  = static_cast<std::size_t>(files.active[l].active_offset);
+        const auto records = files.layer_records(l);
+        std::array<ds::ExpertTier, ninfer::ops::kIqExpertsPerLayer> selected;
+        std::ranges::copy_n(plan.tiers.begin() + offset, records.size(), selected.begin());
+        if (helpers != nullptr) {
+            const std::array packets{
+                helpers->hot().joined_a8_packet(l),
+                helpers->helper(eo::ExpertHelperRole::Cold).joined_a8_packet(l)};
+            for (std::size_t bank = 0; bank < packets.size(); ++bank) {
+                compact_columns[bank] += packets[bank].ids.size() / ds::kRoutes;
+                for (const auto id : packets[bank].ids) {
+                    if (id >= 0) { selected.at(static_cast<std::size_t>(id)) = sides[bank + 1]; }
+                }
+            }
+        }
+        std::bitset<ninfer::ops::kIqExpertsPerLayer> routed;
+        for (const auto id : std::span(ids).subspan(l * stride, stride)) {
+            if (id >= 0) { routed.set(static_cast<std::size_t>(id)); }
+        }
+        for (std::size_t side = 0; side < sides.size(); ++side) {
+            std::set<ninfer::ops::IqExpertCodec> planned_gate, planned_down, active_gate,
+                active_down;
+            for (std::size_t row = 0; row < records.size(); ++row) {
+                const auto& record = records[row];
+                if (plan.tiers[offset + row] == sides[side] ||
+                    (side != 0 && plan.mirrors[side - 1][offset + row])) {
+                    planned_gate.insert(record.codecs.gate_up);
+                    planned_down.insert(record.codecs.down);
+                }
+                if (routed.test(row) && selected[row] == sides[side]) {
+                    active_gate.insert(record.codecs.gate_up);
+                    active_down.insert(record.codecs.down);
+                    bytes[side] += record.gate_up.bytes + record.down.bytes;
+                }
+            }
+            planned[side] += planned_gate.size() + planned_down.size();
+            active[side] += active_gate.size() + active_down.size();
+        }
+    }
+    return {{"columns", columns},
+            {"estimated_distinct_encoded_bytes_by_side", bytes},
+            {"planned_projection_classes_by_side", planned},
+            {"active_projection_classes_by_side", active},
+            {"summed_compact_columns_by_bank", compact_columns}};
+}
+#endif
+
+void run_speed_only(ds::Program& program, const std::vector<Stream>& streams, const Options& o,
+                    const ds::ExpertRecordFiles& files, nlohmann::json& report) {
+    using Clock = std::chrono::steady_clock;
+    for (const auto batch : {1, 4, 8, 12, 16}) {
+        const double rate = speed(program, streams, batch, o.speed_rounds, o.live_flex_speed, [&] {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+            report["untimed_decode_routes"][std::to_string(batch)] =
+                observe_speed_round(program, files, batch);
+#else
+            static_cast<void>(files);
+#endif
+        });
+        report["teacher_forced"][std::to_string(batch)] = {{"tokens_per_second", rate},
+                                                           {"ms_per_round", 1000.0 * batch / rate},
+                                                           {"warmup_rounds", 1},
+                                                           {"timed_rounds", o.speed_rounds - 1}};
+    }
+    const auto prefill = [&] {
+        const auto lane = open_and_prefill(program, streams.front(), 0);
+        program.close_lane(lane);
+    };
+    prefill();
+    const auto start = Clock::now();
+    prefill();
+    report["prefill"] = {
+        {"tokens", streams.front().prompt.size()},
+        {"milliseconds", std::chrono::duration<double, std::milli>(Clock::now() - start).count()}};
+    constexpr std::int32_t kWidth = 4;
+    for (const std::int32_t batch : {11, 12, 13}) {
+        std::vector<ds::Lane> lanes;
+        std::vector<std::int32_t> tokens;
+        const auto rounds = o.speed_rounds / kWidth;
+        if (rounds < 2) { throw std::invalid_argument("too few verify rounds"); }
+        for (std::int32_t i = 0; i < batch; ++i) {
+            const auto& stream = streams[static_cast<std::size_t>(i)];
+            lanes.push_back(open_and_prefill(program, stream, o.speed_rounds));
+        }
+        const std::vector accepted(lanes.size(), kWidth);
+        const auto round = [&](std::int32_t r) {
+            tokens.clear();
+            for (std::size_t i = 0; i < lanes.size(); ++i) {
+                const auto first = streams[i].speed_inputs.begin() + r * kWidth;
+                tokens.insert(tokens.end(), first, first + kWidth);
+            }
+            program.verify(lanes, tokens, kWidth);
+            program.commit_verify(accepted);
+        };
+        round(0);
+        const auto begin = Clock::now();
+        for (std::int32_t r = 1; r < rounds; ++r) { round(r); }
+        const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+        report["untimed_verify_routes"][std::to_string(batch * kWidth)] =
+            observe_speed_round(program, files, batch * kWidth);
+#endif
+        for (const auto lane : lanes) { program.close_lane(lane); }
+        report["verify"][std::to_string(batch * kWidth)] = {{"timed_rounds", rounds - 1},
+                                                            {"ms_per_round", ms / (rounds - 1)}};
+    }
 }
 
 // Runs `cells` with movement held (no move commits), after the in-flight work has settled, so
@@ -924,6 +1218,14 @@ void check_weight_prologue_edges(const ds::Program& program, std::int32_t column
               << " dense programmatic edges verified\n";
 }
 
+std::vector<std::int32_t> source_ids(const ds::ExpertRecordFiles& files) {
+    std::vector<std::int32_t> ids;
+    for (const auto& layer : files.active) {
+        for (const auto& record : layer.records) { ids.push_back(record.source_id); }
+    }
+    return ids;
+}
+
 int run(const Options& o) {
 #ifndef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (o.adaptive || o.check_stocked_copies) {
@@ -968,9 +1270,51 @@ int run(const Options& o) {
             options.expert_movement.epoch_exchanges = 0;
         }
     }
+    if (!o.map_in.empty()) {
+        std::ifstream input(o.map_in);
+        const auto map = nlohmann::json::parse(input);
+        if (map.at("source_ids").get<std::vector<std::int32_t>>() !=
+            source_ids(model.expert_records())) {
+            throw std::invalid_argument("P5 pinned map names another selected inventory");
+        }
+        auto& assignment = options.qualification_assignment.emplace();
+        for (const auto owner : map.at("owners").get<std::vector<int>>()) {
+            if (owner < 0 || owner > 2) {
+                throw std::invalid_argument("invalid P5 pinned expert side");
+            }
+            assignment.owners.push_back(static_cast<ds::PairExpertTier>(owner));
+        }
+        assignment.mirrors = map.at("mirrors").get<decltype(assignment.mirrors)>();
+    }
     ds::Program program(model, options, device);
+    if (!o.map_out.empty()) {
+        const auto& plan = program.experts().plan();
+        std::vector<int> owners;
+        owners.reserve(plan.tiers.size());
+        for (const auto tier : plan.tiers) {
+            if (tier == ds::ExpertTier::Host) {
+                throw std::logic_error("P5 decomp cannot have a host owner");
+            }
+            owners.push_back(tier == ds::ExpertTier::Device   ? 0
+                             : tier == ds::ExpertTier::Helper ? 1
+                                                              : 2);
+        }
+        const nlohmann::json map{{"source_ids", source_ids(model.expert_records())},
+                                 {"owners", owners},
+                                 {"mirrors", plan.mirrors}};
+        std::ofstream output;
+        output.exceptions(std::ios::badbit | std::ios::failbit);
+        output.open(o.map_out);
+        output << map.dump() << '\n';
+        output.close();
+    }
     nlohmann::json summary;
-    summary["expert_profile"]        = model.expert_records().profile;
+    summary["kv_capacity_pages"] = options.kv_capacity_pages;
+    summary["expert_profile"]    = model.expert_records().profile;
+    summary["mixed_inventory"]   = model.expert_records().mixed_layers.has_value();
+    if (o.content_identity) {
+        summary["content_identity"] = model.continuation_content_identity(reader, options.dspark);
+    }
     const ds::Program::Memory memory = program.memory();
     summary["experts"]               = {{"device_bytes", memory.expert_device_bytes},
                                         {"helper_bytes", memory.expert_helper_bytes},
@@ -978,11 +1322,28 @@ int run(const Options& o) {
     if (o.helper_pcis.size() == 2) {
         summary["experts"]["mirror_bytes_by_bank"] = program.experts().plan().mirror_bytes;
     }
+    bool packet_ok = true;
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (o.check_stocked_copies) {
-        return check_stocked_copies(program, o, streams, reader, model.expert_records(), summary);
+        packet_ok =
+            check_stocked_copies(program, o, streams, reader, model.expert_records(), summary) == 0;
     }
 #endif
+    if (o.speed_only || o.prefill_only) {
+        bool ok = true;
+        if (o.speed_only) {
+            run_speed_only(program, streams, o, model.expert_records(), summary);
+        } else {
+            ok = check_frontier(program, streams, o, model.expert_records(), summary);
+        }
+        summary["ok"] = ok;
+        std::ofstream output;
+        output.exceptions(std::ios::badbit | std::ios::failbit);
+        output.open(o.out);
+        output << summary.dump(1) << '\n';
+        output.close();
+        return ok ? 0 : 2;
+    }
     for (const auto columns : {1, 12}) { check_weight_prologue_edges(program, columns); }
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (o.exchange_test) {
@@ -994,7 +1355,7 @@ int run(const Options& o) {
     }
 #endif
     Check check{.logits = LogitOutput(o.logit_output)};
-    bool ok                    = true;
+    bool ok = packet_ok && check_frontier(program, streams, o, model.expert_records(), summary);
     std::size_t seeded_mirrors = 0;
     if (o.flex_mirrors) {
         seeded_mirrors                               = program.verify_primary_flex();

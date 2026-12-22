@@ -12,11 +12,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <initializer_list>
+#include <iterator>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -32,6 +36,72 @@ namespace ninfer::runtime::expert_offload {
 namespace {
 std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
+bool prefill_work_header(const ExpertWireHeader& header, std::uint64_t ticket,
+                         const ExpertPrefillShape& shape) {
+    return header.sequence == ticket && header.status == ExpertWireStatus::Work &&
+           header.version == kExpertWireVersion && header.layer == shape.layer &&
+           header.tokens == shape.tokens && header.compact_tokens == shape.tokens;
+}
+
+// One capture entry per ticket in a span. Keep the snapshot separate from the reusable wire
+// slots; only the CUDA acquire writes it, and the host consumes it after the existing join.
+struct PrefillTraceRing {
+    using Headers = ExpertPrefillCapture::Headers;
+
+    std::vector<PrefillDmaTrace>& sink;
+    std::vector<PrefillDmaTrace> packets;
+    std::size_t ids_per_packet;
+    PinnedHostBuffer storage;
+    std::byte* device_alias = nullptr;
+    std::size_t submitted   = 0;
+
+    PrefillTraceRing(std::vector<PrefillDmaTrace>& output, const ExpertPrefillView& view)
+        : sink(output), packets(view.geometry.layers),
+          ids_per_packet(std::size_t{view.capacity} * view.geometry.routes),
+          storage(packets.size() * (sizeof(Headers) + ids_per_packet * sizeof(std::int32_t)),
+                  alignof(Headers)) {
+        void* alias       = nullptr;
+        const auto status = cudaHostGetDevicePointer(&alias, storage.data(), 0);
+        if (status != cudaSuccess) {
+            throw HipError(std::string("expert prefill trace CUDA alias: ") +
+                           cudaGetErrorString(status));
+        }
+        device_alias    = static_cast<std::byte*>(alias);
+        const auto host = entry(static_cast<std::byte*>(storage.data()), 0);
+        std::uninitialized_value_construct_n(host.headers, packets.size());
+        std::uninitialized_default_construct_n(host.ids, packets.size() * ids_per_packet);
+    }
+
+    [[nodiscard]] ExpertPrefillCapture entry(std::byte* base, std::size_t request) const noexcept {
+        return {.headers = reinterpret_cast<Headers*>(base + request * sizeof(Headers)),
+                .ids     = reinterpret_cast<std::int32_t*>(base + packets.size() * sizeof(Headers) +
+                                                           request * ids_per_packet *
+                                                               sizeof(std::int32_t))};
+    }
+
+    void append_settled(std::uint32_t requests, std::uint32_t routes) {
+        if (submitted != requests) { throw std::logic_error("incomplete expert prefill trace"); }
+        for (std::size_t i = 0; i < submitted; ++i) {
+            auto& packet        = packets[i];
+            const auto snapshot = entry(static_cast<std::byte*>(storage.data()), i);
+            const auto ticket   = expert_prefill_ticket(packet.round, packet.shape.request);
+            if (!prefill_work_header(snapshot.headers->request, ticket, packet.shape) ||
+                !prefill_work_header(snapshot.headers->response, ticket, packet.shape)) {
+                throw HipError("expert prefill trace did not capture the expected Work ticket");
+            }
+            const std::span<const std::int32_t> ids(snapshot.ids,
+                                                    std::size_t{packet.shape.tokens} * routes);
+            auto& records = packet.executed_records;
+            std::ranges::copy_if(ids, std::back_inserter(records),
+                                 [](std::int32_t id) { return id >= 0; });
+            std::ranges::sort(records);
+            const auto duplicates = std::ranges::unique(records);
+            records.erase(duplicates.begin(), duplicates.end());
+            sink.push_back(std::move(packet));
+        }
+    }
+};
+
 // A helper banks records of every layer of its family: the view must describe all of them.
 void check_model(const ExpertOffloadModel& model) {
     if (const auto* moe = std::get_if<MoeExpertRecords>(&model.records)) {
@@ -44,7 +114,8 @@ void check_model(const ExpertOffloadModel& model) {
     const auto& iq    = std::get<IqExpertRecords>(model.records);
     const auto layers = iq.layers.size();
     if (layers == 0 || layers > kExpertMailboxMaxLayers ||
-        (!iq.ends.empty() && iq.ends.size() != layers)) {
+        (!iq.ends.empty() && iq.ends.size() != layers) ||
+        (!iq.row_pairs.empty() && iq.row_pairs.size() != expert_record_count(model))) {
         throw std::invalid_argument(
             "expert helper needs 1 to 48 IQ expert layers with matching prefixes");
     }
@@ -227,7 +298,7 @@ struct ExpertHelper::Impl {
     // The family's panel shapes and mailbox geometry, record count and upload parts per record.
     PanelShape shape;
     std::size_t record_count, parts;
-    std::optional<HipBuffer> records, table, scales;
+    std::optional<HipBuffer> records, table, scales, iq_row_codecs;
     const std::int32_t lanes, round_width;
     DeviceArena cuda_storage;
     // Reverse destruction: graphs, mailbox registration/backing, then device banks/panels.
@@ -270,6 +341,7 @@ struct ExpertHelper::Impl {
     std::unique_ptr<ExpertHelperExecution> execution;
     // Requests the active prefill round declared; its watchdog completes on the last of them.
     std::uint32_t prefill_requests = 0;
+    std::unique_ptr<PrefillTraceRing> prefill_trace;
 
     // Position of each helper-owned record in the bank: its ordinal in layer-major order, its
     // byte offset and its upload parts; ordinal -1 for every record the helper does not own.
@@ -538,28 +610,121 @@ struct ExpertHelper::Impl {
             banks = std::move(layers);
         } else {
             const auto& iq = std::get<IqExpertRecords>(model.records);
-            std::vector<IqHelperBank> layers(iq.layers.size());
-            for (std::size_t l = 0; l < layers.size(); ++l) {
-                layers[l] = {.records = entries + iq.begin(l),
-                             .codecs  = iq.layers[l],
-                             .width   = static_cast<std::int32_t>(iq.width(l))};
+            if (!iq.row_pairs.empty()) {
+                std::vector<std::int32_t> tags;
+                tags.reserve(iq.row_pairs.size());
+                for (const auto pair : iq.row_pairs) {
+                    tags.push_back(ops::iq_expert_codec_tag(pair));
+                }
+                iq_row_codecs.emplace(tags.size() * sizeof(tags[0]));
+                std::vector<std::int32_t> readback(tags.size());
+                try {
+                    hip_copy_to_device(iq_row_codecs->data(), tags.data(), iq_row_codecs->size(),
+                                       stream);
+                    hip_copy_to_host(readback.data(), iq_row_codecs->data(), iq_row_codecs->size(),
+                                     stream);
+                    stream.synchronize();
+                } catch (...) {
+                    try {
+                        stream.synchronize();
+                    } catch (...) { std::terminate(); }
+                    throw;
+                }
+                if (readback != tags) {
+                    throw HipError("expert helper IQ row metadata upload mismatch");
+                }
             }
-            banks = std::move(layers);
+            banks = iq_banks(iq, nullptr, nullptr);
         }
         execution = std::make_unique<ExpertHelperExecution>(
             mailbox.hip_view(ExpertDecodeRing::Primary),
             split ? std::optional<ExpertMailboxView>(mailbox.hip_view(ExpertDecodeRing::Split))
                   : std::nullopt,
             mailbox.hip_prefill_view(), banks, lanes, round_width, pipeline, stream,
-            prefill_response_stream);
-        prepared_requested_bytes =
-            execution->device_bytes() + table->size() + (scales ? scales->size() : 0);
-        prepared_bytes       = measured_use_bytes(prepared_requested_bytes, "graph setup");
-        memory.reserve_bytes = prepared_bytes + upload_device_bytes + kHelperHeadroomBytes;
+            prefill_response_stream, iq_row_codecs.has_value());
+        prepared_requested_bytes = execution_bytes();
+        prepared_bytes           = measured_use_bytes(prepared_requested_bytes, "graph setup");
+        memory.reserve_bytes     = prepared_bytes + upload_device_bytes + kHelperHeadroomBytes;
         if (residency == ExpertResidencyMode::Adaptive) { probe_registration(); }
         bank_limit_bytes = initial.total_bytes > kBankUnallocatableBytes
                                ? (initial.total_bytes - kBankUnallocatableBytes) / 256 * 256
                                : 0;
+    }
+
+    [[nodiscard]] std::size_t execution_bytes() const {
+        if (!table) { throw std::logic_error("expert helper reserve requires an address table"); }
+        return execution->device_bytes() + table->size() + (scales ? scales->size() : 0) +
+               (iq_row_codecs ? iq_row_codecs->size() : 0);
+    }
+
+    [[nodiscard]] std::vector<IqHelperBank> iq_banks(const IqExpertRecords& iq,
+                                                     const std::vector<bool>* stocked,
+                                                     const std::vector<bool>* durable) const {
+        if (!table) { throw std::logic_error("IQ schedule requires an address table"); }
+        const auto* addresses = static_cast<const std::uint64_t*>(table->data());
+        std::vector<IqHelperBank> layers(iq.layers.size());
+        for (std::size_t layer = 0; layer < layers.size(); ++layer) {
+            const auto begin = iq.begin(layer);
+            const auto width = iq.width(layer);
+            const auto phase = [&](const std::vector<bool>* eligible) {
+                IqHelperBank::Schedule schedule{.codecs = iq.layers[layer]};
+                if (!iq_row_codecs) { return schedule; }
+                const auto* tags = static_cast<const std::int32_t*>(iq_row_codecs->data()) + begin;
+                if (eligible == nullptr) {
+                    schedule.row_codecs = tags;
+                    // Eight slots per row block saturate well before a third of a layer.
+                    schedule.gate_up.fill(static_cast<std::int32_t>(width / 3));
+                    schedule.down = schedule.gate_up;
+                    return schedule;
+                }
+                bool heterogeneous = false, first = true;
+                for (std::size_t row = begin; row < begin + width; ++row) {
+                    if (!eligible->at(row)) { continue; }
+                    const auto pair = iq.pair_for(row);
+                    if (pair.gate_up == ops::IqExpertCodec::Mxfp4 ||
+                        pair.down == ops::IqExpertCodec::Mxfp4) {
+                        throw std::logic_error(
+                            "expert helper: a native record was assigned to an IQ bank");
+                    }
+                    heterogeneous |= !first && (schedule.codecs.gate_up != pair.gate_up ||
+                                                schedule.codecs.down != pair.down);
+                    if (first) {
+                        schedule.codecs = pair;
+                        first           = false;
+                    }
+                    ++schedule.gate_up.at(static_cast<std::size_t>(pair.gate_up));
+                    ++schedule.down.at(static_cast<std::size_t>(pair.down));
+                }
+                if (heterogeneous) { schedule.row_codecs = tags; }
+                return schedule;
+            };
+            layers[layer] = {.records = addresses + begin,
+                             .width   = static_cast<std::int32_t>(width),
+                             .decode  = phase(stocked),
+                             .prefill = phase(durable)};
+        }
+        return layers;
+    }
+
+    // Replace the provisional maximum graphs before committing record VRAM. Retain their
+    // measured envelope rather than spending any savings from smaller exact graphs.
+    void finalize_mixed_execution(const IqExpertRecords& iq, const std::vector<bool>& stocked,
+                                  const std::vector<bool>& durable, std::size_t bank_bytes) {
+        const auto envelope_free = device.info().free_bytes;
+        execution.reset();
+        execution = std::make_unique<ExpertHelperExecution>(
+            mailbox.hip_view(ExpertDecodeRing::Primary), std::nullopt, mailbox.hip_prefill_view(),
+            iq_banks(iq, &stocked, &durable), lanes, round_width, pipeline, stream,
+            prefill_response_stream);
+        const auto exact_free = device.info().free_bytes;
+        const auto pending    = memory.reserve_bytes - prepared_bytes;
+        if (exact_free < envelope_free || pending > exact_free ||
+            bank_bytes > exact_free - pending) {
+            throw HipError("expert helper " + initial.pci +
+                           ": exact mixed graphs or bank exceed the measured envelope");
+        }
+        prepared_requested_bytes = execution_bytes();
+        sampled_free_bytes       = exact_free;
     }
 
     // Measures the helper VRAM that registering kRegistrationProbeBytes of CUDA-pinned host
@@ -647,7 +812,8 @@ struct ExpertHelper::Impl {
     void place(const ExpertOffloadModel& model, const std::vector<bool>& owned,
                std::size_t primary_flex_slots, std::size_t registration_reserve,
                std::span<std::byte> upload_source, std::size_t upload_fences,
-               std::span<std::byte> iq_readback_staging, std::size_t iq_spare_bytes) {
+               std::span<std::byte> iq_readback_staging, std::size_t iq_spare_bytes,
+               const std::vector<bool>* iq_durable) {
         if (records) { throw std::logic_error("expert helper placement is already set"); }
         constexpr std::size_t kWarmupBytes = 4096;
         if ((!iq_readback_staging.empty() &&
@@ -674,6 +840,14 @@ struct ExpertHelper::Impl {
         const auto max_t           = ExpertHelper::round_capacity(lanes, round_width);
         const auto prefill_tokens  = cuda.prefill_tokens;
         registration_reserve_bytes = registration_reserve;
+        if (iq_row_codecs) {
+            if (iq_durable == nullptr || iq_durable->size() != record_count) {
+                throw std::invalid_argument(
+                    "mixed IQ bank needs the durable prefill mask before capture");
+            }
+            finalize_mixed_execution(std::get<IqExpertRecords>(model.records), owned, *iq_durable,
+                                     bank_bytes);
+        }
         try {
             records.emplace(bank_bytes + iq_spare_bytes);
         } catch (const HipError& error) {
@@ -685,9 +859,9 @@ struct ExpertHelper::Impl {
         HipBuffer& bank               = records.value();
         const HipBuffer& table_buffer = table.value();
 
-        // The record table: MoE entries carry the record's codec in the low bits of its 256-byte
-        // aligned address (address | codec), IQ entries the address alone (the layer's codec pair
-        // is the Op's argument).
+        // MoE encodes the codec in the low bits of each 256-byte aligned address. IQ entries
+        // contain only addresses: the phase's Op schedule supplies a homogeneous codec pair or
+        // a separate per-row codec table.
         std::vector<std::uint64_t> addresses(record_count, 0);
         bank_slots.resize(addresses.size());
         entry_tags.assign(addresses.size(), 0);
@@ -886,10 +1060,11 @@ void ExpertHelper::add_foreign_use(std::size_t bytes) noexcept { impl_->foreign_
 void ExpertHelper::place(const ExpertOffloadModel& model, const std::vector<bool>& owned,
                          std::size_t primary_flex_slots, std::size_t registration_reserve_bytes,
                          std::span<std::byte> upload_source, std::size_t upload_fences,
-                         std::span<std::byte> iq_readback_staging, std::size_t iq_spare_bytes) {
+                         std::span<std::byte> iq_readback_staging, std::size_t iq_spare_bytes,
+                         const std::vector<bool>* iq_durable) {
     check_model(model);
     impl_->place(model, owned, primary_flex_slots, registration_reserve_bytes, upload_source,
-                 upload_fences, iq_readback_staging, iq_spare_bytes);
+                 upload_fences, iq_readback_staging, iq_spare_bytes, iq_durable);
 }
 
 ExpertHelper::~ExpertHelper() {
@@ -1287,6 +1462,10 @@ void ExpertHelper::finish_round() {
         impl_->mailbox.finish();
         // The stream is already joined; retire the execution's pending event for the next round.
         impl_->execution->join();
+        if (impl_->prefill_trace && impl_->prefill_requests != 0) {
+            impl_->prefill_trace->append_settled(impl_->prefill_requests,
+                                                 impl_->shape.geometry.routes);
+        }
         impl_->prefill_requests = 0;
         impl_->report_service_memory();
     } catch (...) {
@@ -1317,12 +1496,41 @@ JoinedA8Packet ExpertHelper::joined_a8_packet(std::uint32_t layer) const {
     }
     const auto hidden = geometry.result_bytes / sizeof(ExpertDecodeResult);
     return {
+        .extent  = impl_->round_tokens,
         .codes   = {static_cast<const std::int8_t*>(slot.activations), compact * hidden},
         .scales  = {static_cast<const float*>(expert_slot_scales(slot.activations, view.capacity)),
                     compact * (geometry.scale_bytes / sizeof(float))},
         .ids     = {static_cast<const std::int32_t*>(slot.ids), compact * geometry.routes},
         .weights = {static_cast<const float*>(slot.weights), compact * geometry.routes},
         .partial = {static_cast<const ExpertDecodeResult*>(slot.partial), compact * hidden}};
+}
+
+const IqHelperBank& ExpertHelper::iq_decode_bank(std::uint32_t layer) const {
+    impl_->require_records();
+    check_failure();
+    return impl_->execution->iq_decode_bank(layer);
+}
+
+void ExpertHelper::read_iq_record(std::size_t record, std::span<std::byte> pinned_output) const {
+    impl_->require_records();
+    check_failure();
+    const auto& slot = impl_->bank_slots.at(record);
+    if (impl_->shape.moe || slot.ordinal < 0 ||
+        pinned_output.size() != slot.parts.offsets[slot.parts.parts]) {
+        throw std::invalid_argument(
+            "expert helper diagnostic: readback must name one exact resident IQ record");
+    }
+    impl_->device.bind();
+    const auto* table     = static_cast<const std::uint64_t*>(impl_->table->data());
+    std::uint64_t address = 0;
+    hip_copy_to_host(&address, table + record, sizeof(address), impl_->stream);
+    impl_->stream.synchronize();
+    const auto* resident = static_cast<const std::byte*>(impl_->records->data()) + slot.offset;
+    if (address != reinterpret_cast<std::uintptr_t>(resident)) {
+        throw HipError("expert helper diagnostic: resident IQ address mismatch");
+    }
+    hip_copy_to_host(pinned_output.data(), resident, pinned_output.size(), impl_->stream);
+    impl_->stream.synchronize();
 }
 
 RoundSides ExpertHelper::round_sides(RoundShape shape, const ExpertCudaRoundTimes& cuda,
@@ -1374,6 +1582,12 @@ RoundSides ExpertHelper::round_sides(RoundShape shape, const ExpertCudaRoundTime
 
 std::uint64_t ExpertHelper::begin_prefill_round(std::uint32_t requests) {
     impl_->require_records();
+    if (auto* trace = impl_->prefill_trace.get()) {
+        if (requests > trace->packets.size()) {
+            throw std::invalid_argument("expert prefill round exceeds the trace ring");
+        }
+        trace->submitted = 0;
+    }
     impl_->device.bind();
     const auto sequence = impl_->mailbox.begin_prefill(requests, impl_->cuda_queue, impl_->stream,
                                                        impl_->prefill_response_stream);
@@ -1392,7 +1606,55 @@ void ExpertHelper::submit_prefill(const ExpertPrefillShape& shape, const void* a
                                         scales, ids, weights, impl_->cuda_queue);
     // The helper's kernels may start waiting only for work already enqueued ahead of them on the
     // CUDA stream, so the round can never wait on a publication the host has yet to enqueue.
-    impl_->execution->launch_prefill(shape);
+    if (auto* trace = impl_->prefill_trace.get()) {
+        if (shape.request != trace->submitted) {
+            throw std::logic_error("expert prefill trace requires ordered submissions");
+        }
+        const auto round = impl_->mailbox.host_prefill_view().control->sequence;
+        impl_->execution->launch_prefill(shape, round, &trace->packets[shape.request]);
+        ++trace->submitted;
+    } else {
+        impl_->execution->launch_prefill(shape);
+    }
+}
+
+void ExpertHelper::trace_prefill(std::vector<PrefillDmaTrace>& sink) {
+    impl_->prefill_trace =
+        std::make_unique<PrefillTraceRing>(sink, impl_->mailbox.host_prefill_view());
+}
+
+const PrefillDmaTrace& ExpertHelper::latest_prefill_submission() const {
+    const auto* trace = impl_->prefill_trace.get();
+    if (trace == nullptr || trace->submitted == 0 || impl_->prefill_requests == 0) {
+        throw std::logic_error("no traced submission in the active prefill round");
+    }
+    return trace->packets[trace->submitted - 1];
+}
+
+bool ExpertHelper::mixed_prefill(std::uint32_t layer) const {
+    return impl_->execution->mixed_prefill(layer);
+}
+
+std::span<const std::int32_t> ExpertHelper::witness_prefill_work(const PrefillDmaTrace& packet) {
+    const auto view = impl_->mailbox.host_prefill_view();
+    if (packet.round != view.control->sequence || packet.shape.request >= impl_->prefill_requests ||
+        packet.slot != packet.shape.request % kExpertPrefillRing) {
+        throw std::logic_error("expert prefill witness is not in the active round");
+    }
+    impl_->device.bind();
+    impl_->prefill_response_stream.synchronize();
+    check_failure();
+    const auto& slot  = view.slots[packet.slot];
+    const auto ticket = expert_prefill_ticket(packet.round, packet.shape.request);
+    const auto work   = [&](ExpertWireHeader& header) {
+        return std::atomic_ref(header.sequence).load(std::memory_order_acquire) == ticket &&
+               prefill_work_header(header, ticket, packet.shape);
+    };
+    if (!work(*slot.request) || !work(*slot.response)) {
+        throw HipError("expert prefill witness did not publish the expected Work ticket");
+    }
+    return {static_cast<const std::int32_t*>(slot.ids),
+            std::size_t{packet.shape.tokens} * view.geometry.routes};
 }
 
 void ExpertHelper::collect_prefill(const ExpertPrefillShape& shape, void* result,
@@ -1400,8 +1662,11 @@ void ExpertHelper::collect_prefill(const ExpertPrefillShape& shape, void* result
     if (shape.request >= impl_->prefill_requests) {
         throw std::logic_error("expert helper prefill request exceeds the round's declared count");
     }
-    expert_mailbox_cuda_prefill_acquire(impl_->mailbox.cuda_prefill_view(), shape, result,
-                                        impl_->cuda_queue, wait_ns);
+    const auto* trace = impl_->prefill_trace.get();
+    expert_mailbox_cuda_prefill_acquire(
+        impl_->mailbox.cuda_prefill_view(), shape, result, impl_->cuda_queue, wait_ns,
+        trace == nullptr ? ExpertPrefillCapture{}
+                         : trace->entry(trace->device_alias, shape.request));
 }
 
 void ExpertHelper::seal_prefill_round() {

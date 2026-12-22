@@ -1,87 +1,120 @@
 #include "stocked_copy_replay.h"
 
 #include "ninfer/ops/iq_clamped_experts_helper.h"
+#include "runtime/expert_offload/expert_helper_device.h"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
+#include <optional>
 #include <span>
+#include <stdexcept>
+#include <string>
 
 namespace ninfer::parity {
+namespace {
 
-struct StockedCopyReplay::Row {
-    alignas(16) std::array<std::int8_t, ops::kIqExpertHidden> codes;
-    alignas(16) std::array<float, ops::kIqActivationGroups> scales;
-    std::array<std::int32_t, ops::kIqExpertRoutesPerToken> ids;
-    std::array<float, ops::kIqExpertRoutesPerToken> weights;
-    std::array<std::uint64_t, ops::kIqExpertsPerLayer> table;
-    std::int32_t count = 1;
-};
+constexpr std::size_t kRoutes   = ops::kIqExpertRoutesPerToken;
+constexpr std::size_t kHidden   = ops::kIqExpertHidden;
+constexpr std::size_t kGroups   = ops::kIqActivationGroups;
+constexpr auto kLargestIqRecord = static_cast<std::size_t>(
+    ops::iq_expert_record_bytes({ops::IqExpertCodec::Iq2Xs, ops::IqExpertCodec::Iq2Xs}));
 
-StockedCopyReplay::StockedCopyReplay(std::string_view pci, std::size_t record_bytes)
-    : device_(pci), host_(ops::kIqExpertRoutesPerToken * record_bytes),
-      records_(ops::kIqExpertRoutesPerToken * record_bytes), input_(sizeof(Row)),
-      output_(ops::kIqExpertHidden * sizeof(ExpertDecodeResult)),
-      workspace_(std::make_unique<ops::IqClampedExpertsHelperWorkspace>(1)) {}
+} // namespace
+
+StockedCopyReplay::StockedCopyReplay(const runtime::expert_offload::ExpertHelper& helper,
+                                     std::int32_t capacity, std::size_t records,
+                                     ops::IqExpertSchedule schedule)
+    : helper_(helper), capacity_(capacity), read_(records), resident_([&] {
+          helper.bind_device();
+          return kLargestIqRecord;
+      }()),
+      expected_(kLargestIqRecord), count_(sizeof(std::int32_t)),
+      codes_(static_cast<std::size_t>(capacity) * kHidden),
+      scales_(static_cast<std::size_t>(capacity) * kGroups * sizeof(float)),
+      ids_(static_cast<std::size_t>(capacity) * kRoutes * sizeof(std::int32_t)),
+      weights_(static_cast<std::size_t>(capacity) * kRoutes * sizeof(float)),
+      output_(static_cast<std::size_t>(capacity) * kHidden * sizeof(ExpertDecodeResult)),
+      workspace_(std::make_unique<ops::IqClampedExpertsHelperWorkspace>(capacity, schedule)) {}
 
 StockedCopyReplay::~StockedCopyReplay() = default;
 
-bool StockedCopyReplay::matches(const artifact::Reader& reader, ops::IqExpertCodecPair codecs,
-                                std::span<const RecordOffsets> records,
-                                const runtime::expert_offload::JoinedA8Packet& packet,
-                                std::size_t row) {
-    device_.bind();
-    constexpr std::size_t kRoutes = ops::kIqExpertRoutesPerToken;
-    constexpr std::size_t kHidden = ops::kIqExpertHidden;
-    constexpr std::size_t kGroups = ops::kIqActivationGroups;
-    const auto gate_up_bytes =
-        static_cast<std::size_t>(ops::iq_gate_up_plane_bytes(codecs.gate_up));
-    const auto down_bytes = static_cast<std::size_t>(ops::iq_down_plane_bytes(codecs.down));
-    const auto bytes      = gate_up_bytes + down_bytes;
-    const auto ids        = packet.ids.subspan(row * kRoutes, kRoutes);
-    auto* const source    = static_cast<std::byte*>(host_.data());
-    auto* const dest      = static_cast<std::byte*>(records_.data());
-    Row operands{};
-    std::ranges::copy(ids, operands.ids.begin());
-    std::ranges::copy(packet.weights.subspan(row * kRoutes, kRoutes), operands.weights.begin());
-    std::ranges::copy(packet.codes.subspan(row * kHidden, kHidden), operands.codes.begin());
-    std::ranges::copy(packet.scales.subspan(row * kGroups, kGroups), operands.scales.begin());
-    std::size_t loaded = 0;
-    for (const auto id : ids) {
-        if (id == -1) { continue; }
-        const auto expert = static_cast<std::size_t>(id);
-        if (operands.table[expert] != 0) { continue; }
-        const auto& offsets = records[expert];
-        const auto record   = std::span(source + loaded, bytes);
-        static_cast<void>(reader.read_bytes(offsets.gate_up, record.first(gate_up_bytes)));
-        static_cast<void>(reader.read_bytes(offsets.down, record.subspan(gate_up_bytes)));
-        operands.table[expert] = reinterpret_cast<std::uintptr_t>(dest + loaded);
-        loaded += bytes;
+bool StockedCopyReplay::audit(
+    const artifact::Reader& reader, std::uint32_t layer, std::size_t active_offset,
+    std::span<const targets::deepseek_v4_1_flash::ExpertRecordFile> records,
+    const runtime::expert_offload::JoinedA8Packet& packet) {
+    helper_.bind_device();
+    const auto& bank = helper_.iq_decode_bank(layer);
+    const auto rows  = packet.ids.size() / kRoutes;
+    if (packet.extent > static_cast<std::uint32_t>(capacity_) || rows == 0 ||
+        rows > packet.extent || records.size() != static_cast<std::size_t>(bank.width)) {
+        throw std::logic_error("invalid stocked-copy packet geometry");
     }
-    const auto* const input = static_cast<const std::byte*>(input_.data());
-    auto* const output      = static_cast<ExpertDecodeResult*>(output_.data());
-    std::array<ExpertDecodeResult, kHidden> partial;
+    bool mixed_rows = false;
+    std::optional<std::int32_t> pair;
+    for (const auto id : packet.ids) {
+        if (id == ops::kIqHelperInactiveExpert) { continue; }
+        if (id < 0 || id >= bank.width) {
+            throw std::logic_error("invalid stocked-copy expert ID");
+        }
+        const auto row     = static_cast<std::size_t>(id);
+        const auto& record = records[row];
+        const auto tag     = ops::iq_expert_codec_tag(record.codecs);
+        mixed_rows |= pair && *pair != tag;
+        pair             = tag;
+        const auto index = active_offset + row;
+        if (read_.at(index)) { continue; }
+        const auto gate = static_cast<std::size_t>(record.gate_up.bytes);
+        const auto down = static_cast<std::size_t>(record.down.bytes);
+        if (gate + down > expected_.size()) { throw std::logic_error("non-IQ helper record"); }
+        const auto expected = std::span(expected_).first(gate + down);
+        static_cast<void>(reader.read_bytes(record.gate_up.offset, expected.first(gate)));
+        static_cast<void>(reader.read_bytes(record.down.offset, expected.subspan(gate)));
+        const std::span resident(static_cast<std::byte*>(resident_.data()), expected.size());
+        helper_.read_iq_record(index, resident);
+        if (!std::ranges::equal(resident, expected)) {
+            throw std::runtime_error("stocked-copy payload mismatch at active row " +
+                                     std::to_string(index));
+        }
+        read_[index] = true;
+    }
+    const auto count = static_cast<std::int32_t>(rows);
+    std::vector<ExpertDecodeResult> replayed(packet.partial.size());
     try {
-        hip_copy_to_device(dest, source, loaded, stream_);
-        hip_copy_to_device(input_.data(), &operands, sizeof(Row), stream_);
-        ops::iq_clamped_experts_helper(
-            {.tokens     = reinterpret_cast<const std::int32_t*>(input + offsetof(Row, count)),
-             .max_tokens = 1,
-             .x          = {reinterpret_cast<const std::int8_t*>(input + offsetof(Row, codes)),
-                            reinterpret_cast<const float*>(input + offsetof(Row, scales))},
-             .routes     = {reinterpret_cast<const std::int32_t*>(input + offsetof(Row, ids)),
-                            reinterpret_cast<const float*>(input + offsetof(Row, weights))},
-             .bank = {reinterpret_cast<const std::uint64_t*>(input + offsetof(Row, table)), codecs,
-                      static_cast<std::int32_t>(records.size())},
-             .y    = output},
-            *workspace_, static_cast<hipStream_t>(stream_.get()));
-        hip_copy_to_host(partial.data(), output, sizeof(partial), stream_);
+        hip_copy_to_device(count_.data(), &count, sizeof(count), stream_);
+        hip_copy_to_device(codes_.data(), packet.codes.data(), packet.codes.size_bytes(), stream_);
+        hip_copy_to_device(scales_.data(), packet.scales.data(), packet.scales.size_bytes(),
+                           stream_);
+        hip_copy_to_device(ids_.data(), packet.ids.data(), packet.ids.size_bytes(), stream_);
+        hip_copy_to_device(weights_.data(), packet.weights.data(), packet.weights.size_bytes(),
+                           stream_);
+        const auto& schedule = bank.decode;
+        ops::iq_clamped_experts_helper({.tokens = static_cast<const std::int32_t*>(count_.data()),
+                                        .max_tokens = static_cast<std::int32_t>(packet.extent),
+                                        .x      = {static_cast<const std::int8_t*>(codes_.data()),
+                                                   static_cast<const float*>(scales_.data())},
+                                        .routes = {static_cast<const std::int32_t*>(ids_.data()),
+                                                   static_cast<const float*>(weights_.data())},
+                                        .bank   = {.records          = bank.records,
+                                                   .codecs           = schedule.codecs,
+                                                   .width            = bank.width,
+                                                   .row_codecs       = schedule.row_codecs,
+                                                   .gate_up_eligible = schedule.gate_up,
+                                                   .down_eligible    = schedule.down},
+                                        .y      = static_cast<ExpertDecodeResult*>(output_.data())},
+                                       *workspace_, static_cast<hipStream_t>(stream_.get()));
+        hip_copy_to_host(replayed.data(), output_.data(), packet.partial.size_bytes(), stream_);
     } catch (...) {
         stream_.synchronize();
         throw;
     }
     stream_.synchronize();
-    return std::ranges::equal(partial, packet.partial.subspan(row * kHidden, kHidden));
+    if (!std::ranges::equal(replayed, packet.partial)) {
+        throw std::runtime_error("stocked-copy BF16 packet mismatch at layer " +
+                                 std::to_string(layer));
+    }
+    return mixed_rows && bank.decode.row_codecs != nullptr;
 }
 
 } // namespace ninfer::parity

@@ -74,12 +74,13 @@ class LayerExport(deepseek41.DeepseekV41Model):
 
     model_arch = gguf.MODEL_ARCH.DEEPSEEK41
 
-    def __init__(self, source, layer, keep, path, roots, *, routed_only=False):
+    def __init__(self, source, layer, keep, path, roots, *, routed_only, projections):
         self.source = source
         self.layer = layer
         self.keep = keep
         self.roots = roots
         self.routed_only = routed_only
+        self.projections = projections
         super().__init__(source.directory, gguf.LlamaFileType.MOSTLY_BF16, path)
         if self.block_count != LAYERS or self.hparams["n_routed_experts"] != 384:
             raise ValueError("unexpected source geometry")
@@ -101,7 +102,7 @@ class LayerExport(deepseek41.DeepseekV41Model):
         pairs.extend(
             (f"{prefix}ffn.experts.{j}.{p}.{s}", f"{prefix}ffn.experts.{e}.{p}.{s}")
             for j, e in enumerate(self.keep)
-            for p in PROJ.values()
+            for p in (PROJ[projection] for projection in self.projections)
             for s in ("weight", "scale")
         )
 
@@ -119,12 +120,9 @@ class LayerExport(deepseek41.DeepseekV41Model):
         return {alias: loader(alias, original) for alias, original in pairs}
 
     def generate_extra_tensors(self):
-        for proj, key in (
-            ("w1", gguf.MODEL_TENSOR.FFN_GATE_EXP),
-            ("w2", gguf.MODEL_TENSOR.FFN_DOWN_EXP),
-            ("w3", gguf.MODEL_TENSOR.FFN_UP_EXP),
-        ):
-            self._write_mxfp4_experts(self.layer, proj, key, n_expert=len(self.keep))
+        for projection in self.projections:
+            key = gguf.MODEL_TENSOR[f"FFN_{projection.upper()}_EXP"]
+            self._write_mxfp4_experts(self.layer, PROJ[projection], key, n_expert=len(self.keep))
         return ()
 
     def tensor_force_quant(self, _name, new_name, _bid, _n_dims):
@@ -251,6 +249,8 @@ def spot(source, layer, keep, shard, packed_path):
             np.testing.assert_array_equal(got, original)
     for projection, source_name in PROJ.items():
         name = f"blk.{layer}.ffn_{projection}_exps.weight"
+        if name not in packed:
+            continue
         tensor = next(t for t in shard.tensors if t.name == name)
         cols, rows, count = tensor.ne
         qt = Q[tensor.type_name]
@@ -287,11 +287,12 @@ def spot(source, layer, keep, shard, packed_path):
             raise ValueError(f"{name}: sampled IQ rows do not track selected source rows")
 
 
-def verify_delta_staging(source, layer, keep, path):
+def verify_delta_staging(source, layer, keep, path, projections):
     """Invert the MXFP4 input bytes for every extra, independently of upstream repacking."""
     reader = gguf.GGUFReader(path)
     tensors = {t.name: t for t in reader.tensors}
-    for name, projection in PROJ.items():
+    for name in projections:
+        projection = PROJ[name]
         tensor = tensors[f"blk.{layer}.ffn_{name}_exps.weight"]
         for slot, expert in enumerate(keep):
             blocks = tensor.data[slot].reshape(tensor.data.shape[1], -1, 17)
@@ -319,19 +320,18 @@ def convert_layer(
     imatrix,
     routed_only=False,
     routed_codec=None,
+    projections=tuple(PROJ),
 ):
+    """Quantize one layer, or just the requested routed projections with explicit importance."""
     final = folder / f"layer-{layer:02d}.gguf"
     spec = layer_spec(layer, len(keep), roots)
     if routed_only:
         if imatrix is None or roots:
             raise ValueError("routed-only packing requires explicit importance and no dense roots")
-        spec = {
-            name: (routed_codec or codec, dims)
-            for name, (codec, dims) in spec.items()
-            if name.endswith("_exps.weight")
-        }
-    elif routed_codec is not None:
-        raise ValueError("expert codec overrides require a routed-only comparison")
+        names = {f"blk.{layer}.ffn_{projection}_exps.weight" for projection in projections}
+        spec = {name: (routed_codec or spec[name][0], spec[name][1]) for name in sorted(names)}
+    elif routed_codec is not None or projections != tuple(PROJ):
+        raise ValueError("projection or codec overrides require routed-only packing")
     if final.exists():
         require_inventory(final, spec)
         return final
@@ -339,7 +339,9 @@ def convert_layer(
         work = Path(staging)
         inter, quantized = work / "pruned.gguf", work / "quantized.gguf"
         start = time.monotonic()
-        model = LayerExport(source, layer, keep, inter, roots, routed_only=routed_only)
+        model = LayerExport(
+            source, layer, keep, inter, roots, routed_only=routed_only, projections=projections
+        )
         model.prepare_tensors()
         writer = model.gguf_writer
         if not metadata_path.exists():
@@ -361,7 +363,7 @@ def convert_layer(
         write(writer, inter)
         del model, writer
         if routed_only:
-            verify_delta_staging(source, layer, keep, inter)
+            verify_delta_staging(source, layer, keep, inter, projections)
         stage(f"layer {layer} HF->GGUF", start, inter)
         if imatrix is None:
             imatrix = work / "uniform.gguf"

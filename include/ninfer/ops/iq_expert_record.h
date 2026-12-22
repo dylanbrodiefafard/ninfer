@@ -75,6 +75,13 @@ struct IqExpertCodecPair {
     IqExpertCodec down    = IqExpertCodec::Iq1M;
 };
 
+enum class IqExpertSchedule : std::uint8_t { Homogeneous, Mixed };
+
+// Immutable row metadata for mixed dispatch; the encoded bytes remain in the typed planes.
+[[nodiscard]] constexpr std::int32_t iq_expert_codec_tag(IqExpertCodecPair pair) {
+    return static_cast<std::int32_t>(pair.gate_up) | (static_cast<std::int32_t>(pair.down) << 8);
+}
+
 inline constexpr std::int32_t kIqTileRows    = 16;
 inline constexpr std::int32_t kIqSuperK      = 256;
 inline constexpr std::int32_t kIqGateUpTiles = 2 * kIqExpertIntermediate / kIqTileRows; // 288

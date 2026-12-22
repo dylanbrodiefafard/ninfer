@@ -2,14 +2,14 @@
 
 #include "artifact/reader.h"
 #include "core/hip_device.h"
-#include "ninfer/ops/iq_expert_record.h"
 #include "runtime/expert_offload/expert_helper.h"
+#include "targets/deepseek_v4_1_flash/impl/load/expert_record_file.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
-#include <string_view>
+#include <vector>
 
 namespace ninfer::ops {
 class IqClampedExpertsHelperWorkspace;
@@ -17,36 +17,31 @@ class IqClampedExpertsHelperWorkspace;
 
 namespace ninfer::parity {
 
-// Replays one joined A8 column on the same helper with fresh artifact data. Scratch holds at
-// most six records. The result is exact at the BF16 boundary: the qualified standalone Op is
-// independent of compact occupancy and does not use the service bank, importer, or mapped reply.
+// On a settled static helper, check exact file-plane bytes against the real bank entry once
+// per record and replay the complete compact packet at its original launch extent. The replay
+// borrows the immutable address and scheduling tables; it never mutates the service bank.
 class StockedCopyReplay {
 public:
-    StockedCopyReplay(std::string_view pci, std::size_t record_bytes);
+    StockedCopyReplay(const runtime::expert_offload::ExpertHelper& helper, std::int32_t capacity,
+                      std::size_t records, ops::IqExpertSchedule schedule);
     ~StockedCopyReplay();
 
     StockedCopyReplay(const StockedCopyReplay&)            = delete;
     StockedCopyReplay& operator=(const StockedCopyReplay&) = delete;
 
-    struct RecordOffsets {
-        std::uint64_t gate_up, down;
-    };
-
-    // The caller validates packet IDs against the compact layer's local-to-file mapping.
-    // Both it and the packet are borrowed until the replay stream settles. I/O and HIP failures
-    // propagate.
-    [[nodiscard]] bool matches(const artifact::Reader& reader, ops::IqExpertCodecPair codecs,
-                               std::span<const RecordOffsets> records,
-                               const runtime::expert_offload::JoinedA8Packet& packet,
-                               std::size_t row);
+    // Returns whether more than one pair contributed. A byte or BF16 mismatch throws.
+    [[nodiscard]] bool
+    audit(const artifact::Reader& reader, std::uint32_t layer, std::size_t active_offset,
+          std::span<const targets::deepseek_v4_1_flash::ExpertRecordFile> records,
+          const runtime::expert_offload::JoinedA8Packet& packet);
 
 private:
-    struct Row;
-    HipDevice device_;
-    HipPinnedBuffer host_;
-    HipBuffer records_;
-    HipBuffer input_;
-    HipBuffer output_;
+    const runtime::expert_offload::ExpertHelper& helper_;
+    std::int32_t capacity_;
+    std::vector<bool> read_;
+    HipPinnedBuffer resident_;
+    std::vector<std::byte> expected_;
+    HipBuffer count_, codes_, scales_, ids_, weights_, output_;
     std::unique_ptr<ops::IqClampedExpertsHelperWorkspace> workspace_;
     HipStream stream_;
 };

@@ -19,6 +19,10 @@ struct IqHelperDecodeStaging {
     std::uint64_t* publication;
 };
 
+// Check the compiled mixed importer's static LDS plus the largest served dynamic scale tile
+// against the current gfx1201 device limit. Used during startup, before reserving the banks.
+void validate_iq_mixed_import(ExpertImportRoute route, std::uint32_t max_tokens);
+
 // Acquire one mapped IQ decode/verification packet (tokens < kExpertMailboxDmaTokens), group its
 // routes, then run the ordinary gate/up and down kernels. The partial and response word are
 // written through this slot's HIP aliases. The view, bank, staging and workspace must remain

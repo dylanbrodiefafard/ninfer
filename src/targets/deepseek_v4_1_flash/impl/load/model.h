@@ -7,6 +7,7 @@
 
 #include "targets/deepseek_v4_1_flash/impl/engram/hash.h"
 #include "targets/deepseek_v4_1_flash/impl/load/expert_inventory.h"
+#include "targets/deepseek_v4_1_flash/impl/load/expert_record_file.h"
 #include "targets/deepseek_v4_1_flash/impl/model_view.h"
 
 #include "artifact/materializer.h"
@@ -32,6 +33,9 @@ struct ExpertLayerFiles {
     artifact::FileRange gate_up;
     artifact::FileRange down;
     ops::IqExpertCodecPair codecs;
+
+    // Return the exact two slices for a physical tensor slot, or throw on an invalid slot.
+    [[nodiscard]] ExpertRecordFile record(std::size_t slot) const;
 };
 
 struct ExpertRecordFiles {
@@ -40,6 +44,18 @@ struct ExpertRecordFiles {
     std::array<ExpertLayerFiles, kLayers> extra_layers;
     std::array<ExpertLayerFiles, kLayers> native_layers;
     std::array<LayerExperts, kLayers> active;
+    // Marked decomp binds each router row directly to its selected pair and file ranges.
+    std::optional<std::array<std::vector<ExpertRecordFile>, kLayers>> mixed_layers;
+
+    // Resolve a layer in compact router order. Legacy extra planes omit native overlays.
+    [[nodiscard]] std::vector<ExpertRecordFile> layer_records(std::size_t layer) const;
+
+    [[nodiscard]] bool native_record(std::size_t layer, std::size_t row) const {
+        return mixed_layers
+                   ? mixed_layers->at(layer).at(row).codecs.gate_up == ops::IqExpertCodec::Mxfp4
+                   : active.at(layer).records.at(row).native_slot >= 0;
+    }
+
     std::string_view profile           = "native";
     std::uint64_t hot_mirror_min_bytes = 0;
 

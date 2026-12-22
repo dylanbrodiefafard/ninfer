@@ -237,7 +237,7 @@ __device__ inline void publish_prefill_request(ExpertPrefillView view, std::uint
 // queued copies race on payload bytes nothing licenses. Without that exit, a helper that stopped
 // answering would cost one full deadline per queued request instead of one per round. The
 // relaxed polls become the ticket's acquire through the system fence after the match.
-__device__ inline void acquire_prefill_response(ExpertPrefillView view, std::uint32_t entry,
+__device__ inline bool acquire_prefill_response(ExpertPrefillView view, std::uint32_t entry,
                                                 std::uint32_t layer, std::uint32_t tokens,
                                                 std::uint64_t ticket) {
     const std::uint64_t start    = now_ns();
@@ -250,11 +250,11 @@ __device__ inline void acquire_prefill_response(ExpertPrefillView view, std::uin
         if (stop) {
             // A no-op beside a fatal record; after a host abort it names the stopped layer.
             fail(view, layer, ExpertWireError::Cancelled);
-            return;
+            return false;
         }
         if (now_ns() - start >= kExpertPrefillWaitNs) {
             fail(view, layer, ExpertWireError::Deadline);
-            return;
+            return false;
         }
         __nanosleep(256);
     }
@@ -266,6 +266,9 @@ __device__ inline void acquire_prefill_response(ExpertPrefillView view, std::uin
         fail(view, layer, ExpertWireError::Cancelled);
     } else if (!matches || status != ExpertWireStatus::Work) {
         fail(view, layer, ExpertWireError::Protocol);
+    } else {
+        return true;
     }
+    return false;
 }
 } // namespace ninfer::expert_wire_cuda

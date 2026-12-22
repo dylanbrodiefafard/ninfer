@@ -215,6 +215,18 @@ exact turn-control rows contribute four times to both sums and counts. The packe
 sealed population, ordered IDs, and shared gate/up/down support. For IQ extras it pools each
 layer's activation-square mean and adds 128 pseudo-observations of that mean to each record's
 sums and count. Unobserved records use that mean rather than fictional samples or a code imatrix.
+The experimental marked decomp object set is specified in
+[`plans/deepseek-1214-mixcodec.md`](../../plans/deepseek-1214-mixcodec.md). Its marker,
+`text/routed_experts/decomp_codec_inventory_version`, is contiguous-le I32 `[1]` with value
+1. It replaces the legacy decomp expert planes with typed pair buckets, not the logical
+router directory or the cal1/code contents. Marked decomp uses the same two-static-helper,
+no-tail admission contract, with per-record byte accounting and per-projection codec schedules.
+The primary and each helper reduce their routed contributions once; the helper returns one
+BF16 partial per compact column. The marker and the selected typed planes are part of the
+marked decomp SSD identity. Cal1 and code validate the extension but exclude it from their
+identities and execution paths. Mixed device qualification remains pending; see the
+[qualification commands](../../plans/deepseek-1214-mixcodec-qual.md).
+
 The code and decomp encodings are independent. A profile may be appended to a canonical cal1
 artifact or one already containing the other profile.
 

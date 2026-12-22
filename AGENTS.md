@@ -152,7 +152,12 @@ code extras and a data-selected decomp inventory. `--expert-profile cal1|code|de
 at startup, defaulting to `code` if present or `cal1` on a decomp-only superset. Both expanded
 profiles require two static helpers, no flex mirrors and no host tail. Code admits extras on
 Hot before its mirrors. Decomp places the IQ core and extras jointly across the three cards and
-reserves the artifact's minimum Hot mirror headroom at the requested KV capacity. Optional
+reserves the artifact's minimum Hot mirror headroom at the requested KV capacity. Marked decomp
+binds a codec pair per active record. It charges exact encoded bytes and fixed projection
+launches for ownership and mirrors, and selects a homogeneous or projection-bucket schedule
+per device, layer and phase. Each mixed schedule merges once in original route order. Legacy
+profiles keep their execution and continuation identities; marked decomp is GPU-unqualified.
+Optional
 per-record source MXFP4 replacements are primary-only and are never mirrored; the primary
 reserves their exact bytes before placing the IQ records. Code uses true widths 193–201 in a 224-row router bucket; decomp also
 uses that bucket where it fits and the 320-row bucket otherwise. Cal1 keeps its 192 packed rows. SSD namespaces

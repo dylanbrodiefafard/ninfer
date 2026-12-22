@@ -5,6 +5,7 @@
 
 #include <hip/hip_runtime_api.h> // hipStream_t
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -69,6 +70,12 @@ struct IqHelperExpertBank {
     const std::uint64_t* records = nullptr;
     IqExpertCodecPair codecs;
     std::int32_t width = kIqExpertsPerLayer;
+
+    // Mixed only. Immutable I32 [width] tags (iq_expert_codec_tag), and the launch bounds
+    // including all records eligible for this phase, not just this packet's routes.
+    const std::int32_t* row_codecs = nullptr;
+    std::array<std::int32_t, 3> gate_up_eligible{};
+    std::array<std::int32_t, 3> down_eligible{};
 };
 
 /**
@@ -104,25 +111,26 @@ struct IqClampedExpertsHelperArgs {
 /**
  * Device workspace of iq_clamped_experts_helper for every call with max_tokens <= this
  * max_tokens: the route grouping, the A8 down-projection input and the FP32 per-route
- * contributions; device_bytes(max_tokens) bytes, about 136 KiB per token (542 MiB at 4096; the
- * contributions are 120 KiB per token of it). The workspace must not overlap any call operand
- * (unchecked). Allocated on the device current at construction, with its counters zeroed; every
- * completed call leaves them zero again. Calls sharing a workspace must be ordered (one stream, or
- * explicit dependencies): it serves one call at a time. A call that does not complete (an aborted
- * launch or graph, a device fault) may leave the counters in an arbitrary state, and a later call
- * would then merge or signal wrongly: after any failed round, the owner calls reset() before the
- * next call.
+ * contributions. Storage is device_bytes(max_tokens, schedule) bytes, of which 120 KiB per token
+ * holds contributions. It is allocated on the device current at construction and must not overlap
+ * any call operand (unchecked). A completed homogeneous call leaves its counters zero. Mixed
+ * grouping overwrites the counts and bases for each Work packet; mapped Skip clears them. Calls
+ * sharing a workspace must be ordered on one stream or by explicit dependencies. After an
+ * incomplete call, the owner must reset() before reuse because the counters may be inconsistent.
  */
 class IqClampedExpertsHelperWorkspace {
 public:
     /** Allocates and zeroes the workspace; max_tokens in [1, kIqHelperMaxTokens]. */
-    explicit IqClampedExpertsHelperWorkspace(std::int32_t max_tokens);
+    explicit IqClampedExpertsHelperWorkspace(
+        std::int32_t max_tokens, IqExpertSchedule schedule = IqExpertSchedule::Homogeneous);
 
     /**
      * Device bytes a workspace for max_tokens allocates; throws std::invalid_argument outside
      * [1, kIqHelperMaxTokens].
      */
-    [[nodiscard]] static std::size_t device_bytes(std::int32_t max_tokens);
+    [[nodiscard]] static std::size_t
+    device_bytes(std::int32_t max_tokens,
+                 IqExpertSchedule schedule = IqExpertSchedule::Homogeneous);
     ~IqClampedExpertsHelperWorkspace();
 
     IqClampedExpertsHelperWorkspace(const IqClampedExpertsHelperWorkspace&)            = delete;
@@ -131,6 +139,8 @@ public:
     [[nodiscard]] std::int32_t max_tokens() const noexcept { return max_tokens_; }
 
     [[nodiscard]] int device() const noexcept { return device_; }
+
+    [[nodiscard]] IqExpertSchedule schedule() const noexcept { return schedule_; }
 
     [[nodiscard]] std::byte* base() const noexcept { return base_; }
 
@@ -146,6 +156,7 @@ private:
     std::byte* base_         = nullptr;
     std::int32_t max_tokens_ = 0;
     int device_              = 0;
+    IqExpertSchedule schedule_;
 };
 
 /**

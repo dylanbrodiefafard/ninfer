@@ -523,6 +523,8 @@ ExpertMailboxView ExpertMailbox::hip_view(ExpertDecodeRing ring) const {
     return impl_->hip[ring_index(ring, impl_->split_capacity)];
 }
 
+ExpertPrefillView ExpertMailbox::host_prefill_view() const noexcept { return impl_->host_prefill; }
+
 ExpertPrefillView ExpertMailbox::cuda_prefill_view() const noexcept { return impl_->cuda_prefill; }
 
 ExpertPrefillView ExpertMailbox::hip_prefill_view() const noexcept { return impl_->hip_prefill; }

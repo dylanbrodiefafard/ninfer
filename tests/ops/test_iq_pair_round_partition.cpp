@@ -47,11 +47,13 @@ void require(bool condition, const char* what) {
 
 struct Usage {
     std::array<std::uint32_t, 3> distinct{};
+    std::array<std::uint64_t, 3> read_ns{};
     std::array<std::uint32_t, 3> reached{};
     std::uint32_t mapped = 0;
 };
 
-Usage usage(std::span<const Column> routes, const Owners& serving, const Copies& copies) {
+Usage usage(std::span<const Column> routes, const Owners& serving, const Copies& copies,
+            const ops::IqPairRoundCost& cost) {
     Usage out;
     std::array<bool, kExperts> seen{};
     for (const auto& column : routes) {
@@ -62,6 +64,9 @@ Usage usage(std::span<const Column> routes, const Owners& serving, const Copies&
             const auto side = static_cast<std::size_t>(serving[e]);
             if (!seen[e]) {
                 ++out.distinct[side];
+                if (cost.mixed_record_ns != nullptr) {
+                    out.read_ns[side] += cost.mixed_record_ns[3 * e + side];
+                }
                 if (copies.mapped[e]) { ++out.mapped; }
             }
             sides[side] = true;
@@ -79,6 +84,18 @@ Usage usage(std::span<const Column> routes, const Owners& serving, const Copies&
 Owners oracle(std::span<const Column> routes, const Owners& durable, const Copies& mirror,
               const ops::IqPairRoundCost& cost) {
     const auto score = [&](const Usage& u) {
+        if (cost.mixed_record_ns != nullptr) {
+            const auto primary =
+                u.read_ns[0] + cost.primary.fixed_ns + cost.launch_ns[0] +
+                std::uint64_t{cost.primary.column_ns} * (u.reached[1] + u.reached[2]);
+            const auto hot  = u.read_ns[1] + cost.launch_ns[1] +
+                              std::uint64_t{cost.hot.column_ns} * u.reached[1] +
+                              (u.reached[1] != 0 ? cost.hot.fixed_ns : 0);
+            const auto cold = u.read_ns[2] + cost.launch_ns[2] +
+                              std::uint64_t{cost.cold.column_ns} * u.reached[2] +
+                              (u.reached[2] != 0 ? cost.cold.fixed_ns : 0);
+            return std::max({primary, hot, cold});
+        }
         const auto time = [&](std::size_t s, const ops::IqPairRoundCost::Side& price) {
             return std::uint64_t{price.record_ns} * u.distinct[s] +
                    std::uint64_t{price.column_ns} * u.reached[s] +
@@ -90,7 +107,7 @@ Owners oracle(std::span<const Column> routes, const Owners& durable, const Copie
                              std::uint64_t{cost.host_extra_record_ns} * u.mapped,
                          time(1, cost.hot), time(2, cost.cold)});
     };
-    const auto base = usage(routes, durable, mirror);
+    const auto base = usage(routes, durable, mirror, cost);
     auto best_ns    = score(base);
     auto best       = durable;
     const std::array rates{0U, cost.hot.column_ns, cost.cold.column_ns};
@@ -99,7 +116,7 @@ Owners oracle(std::span<const Column> routes, const Owners& durable, const Copie
         std::array<std::size_t, 2>{1, 0}, std::array<std::size_t, 2>{2, 0},
         std::array<std::size_t, 2>{0, 1}, std::array<std::size_t, 2>{0, 2}};
     for (const auto& [src, dst] : directions) {
-        std::vector<std::pair<int, std::size_t>> ranked;
+        std::vector<std::pair<std::int64_t, std::size_t>> ranked;
         for (std::size_t e = 0; e < durable.size(); ++e) {
             if (durable[e] != static_cast<int>(src) ||
                 !mirror.has(e, static_cast<int>(src), static_cast<int>(dst))) {
@@ -107,20 +124,17 @@ Owners oracle(std::span<const Column> routes, const Owners& durable, const Copie
             }
             auto moved       = durable;
             moved[e]         = static_cast<int>(dst);
-            const auto trial = usage(routes, moved, mirror);
+            const auto trial = usage(routes, moved, mirror, cost);
             if (trial.distinct[src] == base.distinct[src]) { continue; }
-            const int delta =
-                (dst == 0
-                     ? 0
-                     : static_cast<int>((trial.reached[dst] - base.reached[dst]) * rates[dst])) -
-                static_cast<int>((base.reached[src] - trial.reached[src]) * rates[src]);
+            const auto delta = (std::int64_t{trial.reached[dst]} - base.reached[dst]) * rates[dst] -
+                               (std::int64_t{base.reached[src]} - trial.reached[src]) * rates[src];
             ranked.emplace_back(delta, e);
         }
         std::ranges::sort(ranked);
         auto serving = durable;
         for (const auto& entry : ranked) {
             serving[entry.second] = static_cast<int>(dst);
-            const auto ns         = score(usage(routes, serving, mirror));
+            const auto ns         = score(usage(routes, serving, mirror, cost));
             if (ns < best_ns) {
                 best_ns = ns;
                 best    = serving;
@@ -149,6 +163,7 @@ Eligibility pack(const Owners& durable, const Copies& mirror) {
     return out;
 }
 
+template <bool Mixed>
 Partition run_host(std::span<const Column> routes, const Eligibility& eligibility,
                    const ops::IqPairRoundCost& cost) {
     impl::Round round{};
@@ -174,22 +189,24 @@ Partition run_host(std::span<const Column> routes, const Eligibility& eligibilit
         if (std::ranges::all_of(columns, [](auto word) { return word == 0; })) { continue; }
         const int side = impl::owner(eligibility.data(), e);
         ++round.active[side];
+        if constexpr (Mixed) { round.mixed_reads[side] += cost.mixed_record_ns[3 * e + side]; }
         if (impl::contains(eligibility.data() +
                                static_cast<std::ptrdiff_t>(ops::kIqPairHostOwnerPlane) * kStride,
                            e)) {
             ++round.mapped;
         }
         for (const bool second : {false, true}) {
-            const auto key = impl::candidate(round, eligibility.data(), cost, e, side, second);
-            if (key != impl::kUnusedKey) { keys.push_back(key); }
+            const auto key =
+                impl::candidate<Mixed>(round, eligibility.data(), cost, e, side, second);
+            if (key != impl::kSentinel<Mixed>) { keys.push_back(key); }
         }
     }
     std::ranges::sort(keys);
     std::array<std::uint8_t, ops::kIqPartitionMaxTokens> remaining{};
-    const auto best = impl::choose(round, keys.data(), static_cast<int>(keys.size()), cost,
-                                   remaining.data(), static_cast<int>(routes.size()));
+    const auto best = impl::choose<Mixed>(round, keys.data(), static_cast<int>(keys.size()), cost,
+                                          remaining.data(), static_cast<int>(routes.size()));
     Partition partition{};
-    impl::write_partition(eligibility.data(), keys.data(), best, partition.data());
+    impl::write_partition<Mixed>(eligibility.data(), keys.data(), best, partition.data());
     return partition;
 }
 
@@ -243,12 +260,55 @@ Partition run_device(std::span<const Column> routes, const Eligibility& eligibil
     const ninfer::Tensor elig_tensor(eligible.p, ninfer::DType::I32,
                                      {kStride, ops::kIqPairEligibilityPlanes});
     ninfer::Tensor out_tensor(output.p, ninfer::DType::I32, {kStride, ops::kIqPairPartitionPlanes});
-    ops::iq_pair_round_partition(ids_tensor, elig_tensor, cost, out_tensor, nullptr);
+    ninfer::DeviceBuffer reads;
+    auto device_cost = cost;
+    if (cost.mixed_record_ns != nullptr) {
+        constexpr auto bytes = 3 * kExperts * sizeof(std::uint32_t);
+        reads                = ninfer::DeviceBuffer(bytes);
+        reads.copy_from_host(cost.mixed_record_ns, bytes);
+        device_cost.mixed_record_ns = static_cast<const std::uint32_t*>(reads.p);
+    }
+    ops::iq_pair_round_partition(ids_tensor, elig_tensor, device_cost, out_tensor, nullptr);
     CUDA_CHECK(cudaMemcpy(result.data(), output.p, sizeof(result), cudaMemcpyDeviceToHost));
     return result;
 }
 
-void check(bool cpu) {
+template <class Run>
+void check_mixed(const Run& run) {
+    // These two same-column mirrors share their wire rank. Moving both removes Cold's
+    // last packet. Increasing one distinct read at Hot makes the shorter prefix win.
+    std::array<std::uint32_t, 3 * kExperts> reads{};
+    reads[3 * 1 + 1] = 2'000'000'000U;
+    reads[3 * 2 + 1] = 1;
+    reads[3 * 1 + 2] = 3'000'000'000U;
+    reads[3 * 2 + 2] = 2'000'000'000U;
+    const ops::IqPairRoundCost mixed{
+        .primary         = {0, 1, 0},
+        .hot             = {0, 1, 0},
+        .cold            = {0, 1, 1'000'000},
+        .mixed_record_ns = reads.data(),
+        .launch_ns       = {0, 2000, 3000},
+    };
+    Copies copies{};
+    copies.peer[1] = copies.peer[2] = true;
+    const std::array<Column, 1> mixed_column{{{2, 1, 1, 2, 0, 0}}};
+    const Owners cold_only{0, 2, 2};
+    auto wanted = cold_only;
+    wanted[1] = wanted[2] = 1;
+    require(run(mixed_column, cold_only, copies, mixed) == wanted,
+            "mixed prefix must remove the last occupied column when both records pay");
+    reads[3 * 2 + 1] = 3'000'000'000U;
+    wanted[2]        = 2;
+    require(run(mixed_column, cold_only, copies, mixed) == wanted,
+            "distinct record sizes must change the winner without overflowing U32");
+
+    std::array<Column, ops::kIqPartitionMaxTokens> wide{};
+    wide.fill(mixed_column.front());
+    require(run(wide, cold_only, copies, mixed) == wanted,
+            "mixed wide prefix must preserve the winner across duplicate columns");
+}
+
+void check(bool cpu, bool sanitizer) {
     std::mt19937 rng(412);
     std::array<std::array<bool, 3>, 3> coverage{};
     bool kept_durable = false;
@@ -256,8 +316,10 @@ void check(bool cpu) {
                             const Copies& mirror, const ops::IqPairRoundCost& cost) {
         const auto expected    = oracle(routes, durable, mirror, cost);
         const auto eligibility = pack(durable, mirror);
-        const auto partition =
-            cpu ? run_host(routes, eligibility, cost) : run_device(routes, eligibility, cost);
+        const auto partition   = !cpu ? run_device(routes, eligibility, cost)
+                                 : cost.mixed_record_ns != nullptr
+                                     ? run_host<true>(routes, eligibility, cost)
+                                     : run_host<false>(routes, eligibility, cost);
         check_consumers(routes, partition, expected, durable, mirror);
         bool moved = false;
         for (std::size_t e = 0; e < durable.size(); ++e) {
@@ -269,6 +331,8 @@ void check(bool cpu) {
         kept_durable |= !moved;
         return expected;
     };
+    check_mixed(run);
+    if (sanitizer) { return; }
     // Identical helper costs: either direction can remove one packet column. A second
     // H1->H2 move leaves the same score, so the one-record H1->H2 prefix must win.
     constexpr ops::IqPairRoundCost::Side equal_helper{1000, 600, 200};
@@ -396,9 +460,11 @@ void check(bool cpu) {
 
 int main(int argc, char** argv) {
     try {
-        const bool cpu = argc == 2 && std::string_view(argv[1]) == "--cpu";
-        require(argc == 1 || cpu, "usage: ninfer_iq_pair_round_partition_test [--cpu]");
-        check(cpu);
+        const bool cpu       = argc == 2 && std::string_view(argv[1]) == "--cpu";
+        const bool sanitizer = argc == 2 && std::string_view(argv[1]) == "--sanitizer";
+        require(argc == 1 || cpu || sanitizer,
+                "usage: ninfer_iq_pair_round_partition_test [--cpu | --sanitizer]");
+        check(cpu, sanitizer);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "IQ pair round partition: %s\n", error.what());
         return 1;
