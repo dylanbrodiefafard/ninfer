@@ -31,19 +31,21 @@ the [record-selection draft](deepseek-1214-c4-selection.md) (branch `deepseek-12
    with lower output gain. The large early gains came from prompt text. **Option only:** if tonight's reply-rich
    capture shows about 37% lower errors after all, the same price gives 8,659 experts with 1,206 at 3 bits.
 
-   **If experts that `cal1` keeps cannot be removed.** The default removes 1,198 of its 7,680 experts (192 a layer),
-   which today's pack format and loader do not allow. The fallback keeps all of them, at the same total size and
-   removal price:
+   **What the removals cost.** Experts are chosen on evidence, whether or not `cal1` kept them; the default removes
+   1,198 of its 7,680. At the archived price of 0.0045 nats a point, before any gain from better codecs:
 
-   | List | Kept | At 3 bits, whole expert | Missed, coding / decompiling | Weight error, coding / decompiling |
-   |---|---:|---:|---:|---:|
-   | Default: free choice | 7,850 | 2,020 | 6.3% / 6.4% | 0.045 / 0.045 |
-   | B1: all kept, any codec | 8,531 | 1,403 | 6.2% / 6.3% | 0.058 / 0.057 |
-   | B2: all kept, `cal1`'s codec and bytes or 3 bits | 8,362 | 1,559 | 6.8% / 7.0% | 0.062 / 0.061 |
-   | All kept, none raised but the 171 | 9,378 | 245 | 3.9% / 4.0% | 0.133 / 0.128 |
+   | Workload | Missed today | Missed by the default | Expected cost of the removals |
+   |---|---:|---:|---:|
+   | Coding | 4.3% | 6.3% | 0.009 nats |
+   | Decompiling, thinking on | 4.5% | 6.4% | 0.009 nats |
+   | Decompiling, thinking off; News | not known | not known | after tonight's collection |
 
-   B2 also has 266 experts with only one part at 3 bits. B2 fits today's format; the default needs the packer's new
-   inventory version. Almost all experts worth raising are `cal1`'s own (1,828 of 2,020 in the default), so a fallback that cannot raise them gains almost nothing in precision.
+   Tonight's coding part measures this directly with `drop-2000`, which removes as much.
+
+   **Technical fallback** if the packer's new inventory version is not ready: `lists/draft-b1.json` keeps all of
+   `cal1`'s experts, which today's format requires. It has 8,531 experts with 1,403 at 3 bits, misses 6.2% / 6.3%, and
+   has a weight error of 0.058 / 0.057 instead of 0.045. In today's format, `cal1`'s experts that stay in the
+   layer's default codecs keep their old bytes, without the new importance.
 
 5. **Coding is a hard limit.** No list may be clearly worse than `03u4n` on coding, whatever its other gains.
 6. **Fallback:** if the new codecs do not qualify on Tuesday evening, Wednesday runs `03u4n`.
@@ -364,6 +366,4 @@ reference set as a final test that nothing was fitted to.
 ## 7. Decisions for the owner
 
 1. The weights in section 6, on Tuesday, with the expert list for News at 15% and at 25%.
-2. May experts that `cal1` also keeps be removed? The allocation needs it: it removes 1,100–2,700
-   experts. Earlier policy forbade it.
-3. If Tuesday evening runs out of time, is the shortened score of the final list enough?
+2. If Tuesday evening runs out of time, is the shortened score of the final list enough?
