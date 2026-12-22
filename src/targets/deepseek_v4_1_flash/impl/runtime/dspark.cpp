@@ -314,7 +314,8 @@ void Dspark::draft(std::int32_t rows, std::int32_t hops, const ops::SamplingConf
         DeviceArena expert_workspace(w.expert_workspace);
         ops::iq_clamped_experts(ffn_input_i8, ids, weights, experts_.dspark_table(s), nullptr,
                                 routed, expert_workspace, stream);
-        const ops::MhcWritePartials partials{.shared = shared, .remote = {}, .remote_map = {}};
+        const ops::MhcWritePartials partials{
+            .shared = shared, .remote = {}, .remote_map = {}, .remote_check = {}};
 
         // The FFN write, fused with the next stage's attention read or, after the last stage,
         // the head read with the drafter's norm.

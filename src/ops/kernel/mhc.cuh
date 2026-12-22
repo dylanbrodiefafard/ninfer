@@ -10,6 +10,7 @@
 #include "ops/common/cluster.cuh"
 #include "ops/common/i8g32_quantize.cuh"
 #include "ops/common/warp.cuh"
+#include "ops/kernel/partial_check.cuh"
 
 #include <cuda_bf16.h>
 
@@ -249,6 +250,7 @@ struct MhcMixArgs {
     const __nv_bfloat16* remote;
     const std::int32_t* remote_map;
     std::int32_t remote_columns;
+    PartialCheck remote_check;
     // Engram: kv [25600, T] (four keys then the value), gate weight [4, 5120].
     const float* kv;
     const float* gate_weight;
@@ -320,7 +322,8 @@ __device__ __forceinline__ void store8(float* p, const float (&v)[8]) {
 // of threads holds one 32-row I8G32 group of the read (i8g32_quantize_quad's layout). Engram
 // first reduces its twelve per-copy sums (cluster barrier 1), updates the residual and writes it;
 // Write forms and writes the new residual; WritePartials first sums each dimension's FP32 local
-// partials and the widened BF16 remote partial if the column has one. The read reduces the mean
+// partials and the widened BF16 remote partial if the column has one, whose values the optional
+// check classifies. The read reduces the mean
 // of squares of its mix
 // (cluster barrier 2) and writes BF16 and/or I8G32. A final cluster barrier keeps every CTA's
 // partials alive until all remote reads are done. Shared memory: warp scratch [5][12], partials
@@ -396,6 +399,9 @@ __global__ void __launch_bounds__(kMhcMixThreads) mhc_mix_kernel(MhcMixArgs a) {
                         f[2 * i] = __fadd_rn(f[2 * i], __uint_as_float(pairs[i] << 16U));
                         f[2 * i + 1] =
                             __fadd_rn(f[2 * i + 1], __uint_as_float(pairs[i] & 0xFFFF0000U));
+                    }
+                    if (detail::partial_suspect(a.remote_check, bits)) {
+                        detail::count_partial_faults(a.remote_check, bits);
                     }
                 }
             }

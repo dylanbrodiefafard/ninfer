@@ -46,6 +46,12 @@ inline constexpr std::int32_t kExperts      = ops::kIqCoreExpertsPerLayer;
 inline constexpr std::int32_t kRoutes       = ops::kIqExpertRoutesPerToken;
 inline constexpr std::int32_t kIntermediate = ops::kIqExpertIntermediate;
 inline constexpr float kRouteScale          = 1.5F;
+// Magnitude limit of a helper's partial, 2^30 as BF16 bits (ops::PartialCheck). Each clamped SwiGLU
+// value is at most 100, so with a layer's route weights summing to kRouteScale a partial is at most
+// kRouteScale * 100 * kIntermediate = 345,600 times the largest down-projection weight: only a
+// weight above 3,100 could reach the limit. A flipped top exponent bit of a value in [2^-97, 1)
+// exceeds it.
+inline constexpr std::uint16_t kPartialMagnitudeLimit = (127 + 30) << 7;
 
 // Engram: injected before the mixer read of layers 1 and 14; projection [25600, 6144] (four
 // per-copy keys and one value of 5120).

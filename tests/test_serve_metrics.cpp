@@ -167,6 +167,14 @@ int main() {
                           !contains(second, "ninfer_kv_window_extensions_total 36\n"),
                       "window-extension absolute counter accumulated across scrapes");
 
+    inputs.stats.expert_helper_faults = {
+        {.card = "0000:03:00.0", .nonfinite_rounds = 0, .out_of_range_rounds = 0},
+        {.card                = "0000:16:00.0",
+         .nonfinite_rounds    = 1,
+         .out_of_range_rounds = 0,
+         .damaged_records     = 2,
+         .transient_reads     = 1,
+         .rechecked_parts     = 17}};
     auto& engram                   = inputs.stats.engram.emplace();
     engram.resident_rows           = 20;
     engram.cached_rows             = 10;
@@ -210,7 +218,22 @@ int main() {
             contains(deepseek, "ninfer_engram_decode_gather_seconds_count 1\n") &&
             contains(deepseek, "ninfer_expert_helper_decode_host_join_phase_seconds_sum 0.004\n"),
         "Engram counters or stall histograms lost their Prometheus format");
+    failures += check(
+        contains(deepseek, "ninfer_expert_helper_data_faults_total{card=\"0000:03:00.0\","
+                           "kind=\"nonfinite\"} 0\n") &&
+            contains(deepseek, "ninfer_expert_helper_data_faults_total{card=\"0000:16:00.0\","
+                               "kind=\"nonfinite\"} 1\n") &&
+            contains(deepseek, "ninfer_expert_helper_data_faults_total{card=\"0000:16:00.0\","
+                               "kind=\"out_of_range\"} 0\n") &&
+            contains(deepseek, "ninfer_expert_helper_data_faults_total{card=\"0000:16:00.0\","
+                               "kind=\"resident_record\"} 2\n") &&
+            contains(deepseek, "ninfer_expert_helper_data_faults_total{card=\"0000:16:00.0\","
+                               "kind=\"transient_read\"} 1\n") &&
+            contains(deepseek,
+                     "ninfer_expert_helper_rechecked_parts_total{card=\"0000:16:00.0\"} 17\n"),
+        "helper data faults lost their card or kind");
     inputs.stats.engram.reset();
+    inputs.stats.expert_helper_faults.clear();
 
     std::set<std::string> rendered;
     std::string::size_type cursor = 0;

@@ -7,6 +7,7 @@
 #include "ops/kernel/iq_pair_round_partition.h"
 #include "ops/kernel/iq_rank_routes.cuh"
 #include "ops/kernel/moe_partition.cuh"
+#include "ops/kernel/partial_check.cuh"
 
 #include <cub/block/block_radix_sort.cuh>
 
@@ -406,7 +407,8 @@ __global__ void __launch_bounds__(kActivationThreads)
 }
 
 // iq_expert_join: grid (5120 / (8 x 128), T), block 128; thread i of block (b, t) owns hidden rows
-// [8 (128 b + i), +8) of token t: one 16-byte BF16 load and two FP32 float4 read-modify-writes.
+// [8 (128 b + i), +8) of token t: one 16-byte BF16 load and two FP32 float4 read-modify-writes. The
+// loaded values are also classified by the optional check.
 constexpr int kJoinThreads = 128;
 constexpr int kJoinBlocks  = kIqExpertHidden / (8 * kJoinThreads);
 static_assert(kJoinBlocks * 8 * kJoinThreads == kIqExpertHidden);
@@ -430,7 +432,8 @@ __device__ inline void add_partial(uint4 bits, float4& lo, float4& hi) {
 
 __global__ void __launch_bounds__(kJoinThreads)
     join_kernel(const std::uint16_t* __restrict__ remote, int columns,
-                const std::int32_t* __restrict__ compact_map, float* __restrict__ y) {
+                const std::int32_t* __restrict__ compact_map, float* __restrict__ y,
+                PartialCheck check) {
     const int token = static_cast<int>(blockIdx.y);
     const int c =
         compact_map == nullptr ? token : max(-1, min(__ldg(compact_map + token), columns - 1));
@@ -446,6 +449,7 @@ __global__ void __launch_bounds__(kJoinThreads)
     add_partial(bits, lo, hi);
     out[0] = lo;
     out[1] = hi;
+    if (partial_suspect(check, bits)) { count_partial_faults(check, bits); }
 }
 
 constexpr int kPairJoinThreads  = 256;
@@ -455,6 +459,7 @@ constexpr int kUnitsPerPairLane = (kResponseUnits + kPairJoinThreads - 1) / kPai
 struct PairResponse {
     PairMailboxSlot slot;
     const uint4* partial;
+    PartialCheck check;
 };
 
 // On each bank the leader of CTA 0 is the only bounded poller and failure writer, even if that
@@ -493,7 +498,8 @@ __device__ void stage_response(const PairResponse& response, std::uint32_t layer
 // across its hidden dimension. H1's response is acquired and staged in registers before H2's
 // wait starts on that CTA. Shared rows carry both leaders' acquire decisions. The barrier
 // between banks preserves the ordered wait attribution on CTA 0, including on SKIP or failure.
-// Absent responses do not even touch y. Dimensions (T <= 128) bound all offsets below 2^31.
+// Absent responses do not even touch y. The staged values are classified by each bank's optional
+// check, after the sums are stored. Dimensions (T <= 128) bound all offsets below 2^31.
 __global__ void __launch_bounds__(kPairJoinThreads)
     pair_mailbox_acquire_join(PairResponse hot, PairResponse cold, std::uint32_t layer, float* y) {
     __shared__ int hot_row, cold_row;
@@ -502,17 +508,35 @@ __global__ void __launch_bounds__(kPairJoinThreads)
     __syncthreads();
     stage_response(cold, layer, cold_row, cold_bits);
     if (hot_row < 0 && cold_row < 0) { return; }
-    auto* out = reinterpret_cast<float4*>(y + blockIdx.x * kIqExpertHidden);
+    auto* out    = reinterpret_cast<float4*>(y + blockIdx.x * kIqExpertHidden);
+    bool suspect = false;
 #pragma unroll
     for (int i = 0; i < kUnitsPerPairLane; ++i) {
         const int unit = static_cast<int>(threadIdx.x) + i * kPairJoinThreads;
         if (unit < kResponseUnits) {
             float4 lo = out[2 * unit];
             float4 hi = out[2 * unit + 1];
-            if (hot_row >= 0) { add_partial(hot_bits[i], lo, hi); }
-            if (cold_row >= 0) { add_partial(cold_bits[i], lo, hi); }
+            if (hot_row >= 0) {
+                add_partial(hot_bits[i], lo, hi);
+                suspect |= partial_suspect(hot.check, hot_bits[i]);
+            }
+            if (cold_row >= 0) {
+                add_partial(cold_bits[i], lo, hi);
+                suspect |= partial_suspect(cold.check, cold_bits[i]);
+            }
             out[2 * unit]     = lo;
             out[2 * unit + 1] = hi;
+        }
+    }
+    if (!suspect) { return; }
+#pragma unroll 1
+    for (int i = 0; i < kUnitsPerPairLane; ++i) {
+        if (static_cast<int>(threadIdx.x) + i * kPairJoinThreads >= kResponseUnits) { break; }
+        if (hot_row >= 0 && partial_suspect(hot.check, hot_bits[i])) {
+            count_partial_faults(hot.check, hot_bits[i]);
+        }
+        if (cold_row >= 0 && partial_suspect(cold.check, cold_bits[i])) {
+            count_partial_faults(cold.check, cold_bits[i]);
         }
     }
 }
@@ -601,10 +625,13 @@ void iq_pair_mailbox_publish_launch(const I8G32Activation& x, const std::int32_t
 }
 
 void iq_pair_mailbox_acquire_join_launch(const IqPairMailbox& banks, std::uint32_t layer, float* y,
-                                         std::int32_t tokens, cudaStream_t stream) {
+                                         std::int32_t tokens,
+                                         const std::array<PartialCheck, 2>& checks,
+                                         cudaStream_t stream) {
     const auto response = [&](std::size_t bank) {
         return PairResponse{pair_slot(banks[bank], layer),
-                            static_cast<const uint4*>(banks[bank].view.slots[layer].partial)};
+                            static_cast<const uint4*>(banks[bank].view.slots[layer].partial),
+                            checks[bank]};
     };
     pair_mailbox_acquire_join<<<static_cast<unsigned>(tokens), kPairJoinThreads, 0, stream>>>(
         response(0), response(1), layer, y);
@@ -685,9 +712,9 @@ void iq_expert_route_counts_launch(const std::int32_t* expert_ids, std::int64_t 
 
 void iq_expert_join_launch(const std::uint16_t* remote, std::int32_t columns,
                            const std::int32_t* compact_map, float* y, std::int32_t tokens,
-                           cudaStream_t stream) {
+                           const PartialCheck& check, cudaStream_t stream) {
     join_kernel<<<dim3(kJoinBlocks, static_cast<unsigned>(tokens)), kJoinThreads, 0, stream>>>(
-        remote, columns, compact_map, y);
+        remote, columns, compact_map, y, check);
     CUDA_CHECK(cudaGetLastError());
 }
 

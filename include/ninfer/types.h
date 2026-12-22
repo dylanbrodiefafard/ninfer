@@ -765,6 +765,9 @@ enum class RequestErrorKind : std::uint8_t {
     Unavailable,
     RecoveryExhausted,
     ToolGrammarMismatch,
+    // An expert helper returned damaged data while the request was active. The Engine is
+    // unavailable from then on.
+    ExpertHelperFault,
 };
 
 struct PromptSummary {
@@ -1291,6 +1294,19 @@ struct EngramStats {
     std::optional<StallHistogramSnapshot> round_helper_join;
 };
 
+// What validation found on one expert helper card: rounds with damaged partial results, and
+// resident records that failed their upload checksum: damaged when a second read fails too, a
+// transient read when it matches.
+struct ExpertHelperFaultStats {
+    std::string card; // PCI address
+    std::uint64_t nonfinite_rounds    = 0;
+    std::uint64_t out_of_range_rounds = 0;
+    std::uint64_t damaged_records     = 0;
+    std::uint64_t transient_reads     = 0;
+    // Record parts rechecked while idle; a record has two.
+    std::uint64_t rechecked_parts = 0;
+};
+
 struct RuntimeStats {
     // Actual prompt tokens evaluated by prefill; resident prefix hits are excluded.
     std::uint64_t computed_prefill_tokens = 0;
@@ -1366,6 +1382,8 @@ struct RuntimeStats {
     std::uint64_t kv_cache_fallbacks = 0;
     // DeepSeek's observations are sampled directly on the observer thread.
     std::optional<EngramStats> engram;
+    // One entry per expert helper card whose partial results are validated, hot first.
+    std::vector<ExpertHelperFaultStats> expert_helper_faults;
 };
 
 enum class ScoreSchedule : std::uint8_t {

@@ -6543,6 +6543,83 @@ int test_claim_returns_during_in_flight_idle_extend(ninfer::DeviceContext& ctx,
     return 0;
 }
 
+// abandon_spills drops a write-behind spill wherever it stands: requested, writing pages, syncing
+// its objects, or after its commit renamed meta.bin. Nothing of it is published, in memory or
+// after a reopen, while an entry saved before stays, and no later request starts a spill.
+int test_abandoned_spills_publish_nothing(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
+    using Window = ninfer::runtime::kv_tiers::DiskUnlockedIo;
+    const std::vector<ninfer::TokenId> saved(64, 4);
+    const std::vector<ninfer::TokenId> unsaved(128, 5);
+    // A query borrows its prompt and hash chain, so both live until the lookup returns.
+    const auto serves = [](ninfer::runtime::kv_tiers::KVDiskCache& disk,
+                           const std::vector<ninfer::TokenId>& tokens) {
+        const auto prompt = text_prompt(tokens);
+        const auto chain  = q36::detail::prefix_hash_chain(prompt);
+        return disk.plan_match(q36::detail::prefix_query(prompt, chain)).has_value();
+    };
+    for (const std::optional<Window> window :
+         {std::optional<Window>{}, std::optional{Window::PayloadWrite},
+          std::optional{Window::CommitSync}, std::optional{Window::CommitMetaRenamed}}) {
+        TmpDir dir(!window                          ? "abandon-queued"
+                   : window == Window::PayloadWrite ? "abandon-write"
+                   : window == Window::CommitSync   ? "abandon-sync"
+                                                    : "abandon-renamed");
+        ninfer::runtime::kv_tiers::KVRamCache ram(64ULL << 20);
+        auto alloc = pool.reserve(4);
+        alloc.materialize_pages(3, ctx.stream);
+        const auto cfg = disk_config(dir.path, ram, pool, nullptr, ninfer::SpeculativeBackend::None,
+                                     64ULL << 20, 4096);
+        const char* error = nullptr;
+        {
+            ninfer::runtime::kv_tiers::KVDiskCache disk(cfg);
+            const auto first = capture_tokens(ram, pool, alloc, ctx, saved);
+            disk.note_ram_resident(first, 0);
+            const bool persisted = disk.emergency_spill_ram(first);
+            const auto second    = capture_tokens(ram, pool, alloc, ctx, unsaved);
+            disk.note_ram_resident(second, 0);
+            if (!persisted) {
+                error = "abandoned-spill fixture could not save its first entry";
+            } else if (window) {
+                UnlockedIoHold hold(disk, *window);
+                disk.request_idle_spill();
+                if (!hold.entered()) { error = "the write-behind spill never reached its window"; }
+                std::atomic<bool> returned{false};
+                std::jthread abandon([&] {
+                    disk.abandon_spills();
+                    returned.store(true);
+                });
+                // The held I/O still reads the RAM entry, so the call has to wait for it.
+                if (error == nullptr &&
+                    wait_pred([&] { return returned.load(); }, std::chrono::milliseconds(100))) {
+                    error = "abandon_spills returned during the spill's I/O";
+                }
+                hold.release();
+            } else {
+                disk.abandon_spills();
+            }
+            disk.request_idle_spill();
+            disk.wait_idle_and_fsync();
+            if (error == nullptr && disk.ram_is_durable(second)) {
+                error = "an abandoned spill was published";
+            }
+            if (error == nullptr && (!disk.ram_is_durable(first) || !serves(disk, saved))) {
+                error = "abandon_spills dropped an entry saved before";
+            }
+        }
+        if (error == nullptr) {
+            ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
+            if (serves(reopened, unsaved)) {
+                error = "a reopened cache serves an abandoned spill";
+            } else if (!serves(reopened, saved)) {
+                error = "a reopened cache lost the entry saved before";
+            }
+        }
+        alloc.release();
+        if (error != nullptr) { return fail(error); }
+    }
+    return 0;
+}
+
 int test_cancel_after_meta_rename_keeps_parent(ninfer::DeviceContext& ctx,
                                                ninfer::PagedKVPool& pool) {
     TmpDir dir("rename-cancel");
@@ -18793,6 +18870,10 @@ int main(int argc, char** argv) {
                test_restore_setup_ready_tracks_window_reads(ctx, paged_pool);
     }
     if (argc == 3 && std::string_view(argv[1]) == "--case" &&
+        std::string_view(argv[2]) == "abandon") {
+        return test_abandoned_spills_publish_nothing(ctx, paged_pool);
+    }
+    if (argc == 3 && std::string_view(argv[1]) == "--case" &&
         std::string_view(argv[2]) == "spill-queue") {
         return test_spill_queue_failure_preserves_other_ram_pin(ctx, paged_pool);
     }
@@ -18890,6 +18971,7 @@ int main(int argc, char** argv) {
     failures += test_claimed_generation_not_extended(ctx, paged_pool);
     failures += test_claimed_parent_branch_clones_partial_page(ctx, paged_pool);
     failures += test_claim_returns_during_in_flight_idle_extend(ctx, paged_pool);
+    failures += test_abandoned_spills_publish_nothing(ctx, paged_pool);
     failures += test_cancel_after_meta_rename_keeps_parent(ctx, paged_pool);
     failures += test_claim_missing_after_fifo_evict(ctx, paged_pool);
     failures += test_stale_plan_claim_rejects_extended_generation(ctx, paged_pool);

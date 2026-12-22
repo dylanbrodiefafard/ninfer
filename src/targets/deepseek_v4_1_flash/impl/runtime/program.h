@@ -270,6 +270,10 @@ enum class TurnCheckpoint : std::uint8_t { Capture, KeepExisting, Skip };
  * must outlive the Program. Calls come from one thread; every call returns with its device work
  * complete, except adaptive residency's record copies, which run on their own stream across calls.
  *
+ * Every helper partial is validated where the primary joins it. A non-finite or implausibly large
+ * value makes the call that ran the round throw runtime::ExpertHelperDataFault before it returns
+ * a token or advances a lane's position, and every later round throws it again.
+ *
  * With adaptive residency, decode and verification forwards count their routed-set lookups on the
  * device, and the boundary after every decode round, committed verification and prefill step
  * services the movement executor (runtime::expert_offload::ExpertMovement): it polls copies,
@@ -280,6 +284,10 @@ enum class TurnCheckpoint : std::uint8_t { Capture, KeepExisting, Skip };
  */
 class Program {
 public:
+    // One step rechecks one part of about 6,000 on each card, so a whole pass over the banks takes
+    // about 25 idle minutes, and a request that arrives during a step waits for one checksum
+    // kernel.
+    static constexpr std::chrono::milliseconds kRecheckInterval{250};
     // Prompt tokens one prefill_step appends at most: the unit at which the Engine may run other
     // lanes' decode rounds between two steps of a long prompt.
     static constexpr std::int32_t kSuperChunkTokens = 16384;
@@ -569,6 +577,13 @@ public:
     // The Engram tier file's content identity (EngramFeeder::content_identity).
     [[nodiscard]] EngramStats engram_stats() const noexcept;
 
+    // Each expert helper's rounds with damaged partials, hot first; empty without helpers. Callable
+    // from any thread.
+    [[nodiscard]] std::vector<ExpertHelperFaultStats> expert_helper_faults() const;
+    // Whether damaged helper data poisoned execution. The state of the faulted round is damaged,
+    // and nothing distinguishes a card's earlier finite but wrong results from good ones.
+    [[nodiscard]] bool helper_data_faulted() const noexcept;
+
     [[nodiscard]] const std::string& engram_identity() const noexcept {
         return feeder_->content_identity();
     }
@@ -654,6 +669,12 @@ public:
     // Poll at a settled idle boundary. True while queued copies or exchanges need more polls.
     // Throws on a failed move; the Engine poisons execution rather than retrying it.
     [[nodiscard]] bool poll_idle_expert_movement();
+
+    // At a settled idle boundary: takes one step of the helpers' resident recheck
+    // (ExpertHelperSet::recheck_records) when kRecheckInterval has passed since the last, and
+    // returns the time until the next; nullopt when no helper bank can be rechecked. A damaged
+    // record throws runtime::ExpertHelperDataFault and poisons execution.
+    [[nodiscard]] std::optional<std::chrono::milliseconds> recheck_idle_experts();
 
     [[nodiscard]] bool has_primary_flex() const noexcept {
         return experts_->primary_mirrors() != nullptr;
@@ -867,6 +888,7 @@ private:
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     std::unique_ptr<runtime::expert_offload::ExpertHelperSet> helpers_;
     StallHistogram helper_joins_;
+    std::chrono::steady_clock::time_point next_recheck_;
     // Drained before teardown can release the shared staging or the destination KV pool.
     std::unique_ptr<PrimaryFlexCopy> flex_copy_;
     std::unique_ptr<PairExpertCopy> pair_copy_;

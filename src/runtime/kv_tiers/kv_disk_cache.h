@@ -322,6 +322,12 @@ public:
     // Engine idleness, independent of opportunistic write-behind during decoding.
     void set_cache_idle(bool idle);
     void cancel_idle_spill();
+    // Shutdown when no unsaved state may reach the disk: drops every queued, preparing or
+    // installed spill, direct device spills included, and starts none afterwards. Waits for I/O
+    // and a commit already in progress; a commit that renamed its metadata is rolled back, unless
+    // the disk itself fails during the commit's sync or the rollback, when the entry stays
+    // published. No blocking spill may be active on another thread. Call once.
+    void abandon_spills();
     // The caller rolls this RAM entry back: its idle or reclaim spill is cancelled without
     // waiting (a worker still encoding or writing it stops at its next cancellation point)
     // and its note is forgotten. A RAM claim never cancels or waits for a spill: the spill

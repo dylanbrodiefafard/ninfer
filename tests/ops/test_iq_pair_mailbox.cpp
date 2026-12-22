@@ -7,6 +7,7 @@
 #include "core/expert_mailbox.h"
 #include "ninfer/ops/iq_clamped_experts.h"
 #include "ninfer/ops/iq_expert_partition.h"
+#include "ninfer/ops/partial_check.h"
 #include "ninfer/ops/sqrt_softplus_route.h"
 
 #include <algorithm>
@@ -52,6 +53,10 @@ enum class Copy { None, ToPrimary, ToHot, ToCold };
 enum class Fault { None, HotInvalidCrossAbort, ColdInvalid, HotSealed };
 enum class Publish { Separate, Pair, RankedPair };
 enum class Pricing { Layer, Record };
+// Damaged puts non-finite and implausible values into both banks' responses.
+enum class Response { Clean, Damaged };
+
+constexpr std::uint16_t kPartialLimit = (127 + 30) << 7; // 2^30
 
 void require(bool ok, const char* what) {
     if (!ok) { throw std::runtime_error(what); }
@@ -211,6 +216,22 @@ std::uint16_t partial(int bank, int compact, int hidden, bool includes_primary) 
                                       (static_cast<unsigned>(compact * 5 + hidden) % 256) +
                                       (bank == 0 ? 0 : 0x8000U));
 }
+
+struct DamagedValue {
+    int bank, hidden;
+    std::uint16_t bits;
+};
+
+// In the last compact row of a bank, spread over the first and last lanes and vector units.
+constexpr std::array kDamage{
+    DamagedValue{0, 0, 0x7fc0},               // NaN
+    DamagedValue{0, kHidden - 1, 0xff80},     // -infinity
+    DamagedValue{1, 7, 0x7f80},               // +infinity
+    DamagedValue{1, 2 * 8 * 256, 0x7f81},     // signalling NaN pattern, third unit of lane 0
+    DamagedValue{1, 2048, kPartialLimit + 1}, // smallest implausible magnitude
+    DamagedValue{1, 2049, 0xff7f},            // largest finite magnitude, negative
+    DamagedValue{1, 2050, kPartialLimit}};    // largest plausible magnitude
+constexpr std::array<ops::PartialFaultCounts, 2> kDamageCounts{{{2, 0}, {2, 2}}};
 
 float widened(std::uint16_t bits) { return std::bit_cast<float>(std::uint32_t{bits} << 16U); }
 
@@ -419,7 +440,7 @@ struct MockBank {
         times.fill();
     }
 
-    void respond(const Packet& expected, int role, bool invalid) const {
+    void respond(const Packet& expected, int role, bool invalid, Response response) const {
         const auto& control = host->control;
         for (std::uint32_t row = 0; row < expected.count && !invalid; ++row) {
             const std::span published_ids(host->ids.data() + std::size_t{row} * kRoutes, kRoutes);
@@ -428,6 +449,12 @@ struct MockBank {
             for (int h = 0; h < kHidden; ++h) {
                 host->partial[std::size_t{row} * kHidden + h] =
                     partial(role, static_cast<int>(row), h, includes_primary);
+            }
+        }
+        if (response == Response::Damaged) {
+            for (const auto& [bank, hidden, bits] : kDamage) {
+                if (bank != role) { continue; }
+                host->partial[std::size_t{expected.count - 1} * kHidden + hidden] = bits;
             }
         }
         const auto word = invalid
@@ -489,7 +516,8 @@ void check_bank(const MockBank& bank, const Packet& packet, ExpertWireError fail
 
 void check_device(const DeviceContext& device, const Input& in,
                   const std::array<Packet, 2>& packets, Publish publish, Fault fault,
-                  const RouterInput* router = nullptr, Pricing pricing = Pricing::Layer) {
+                  const RouterInput* router = nullptr, Pricing pricing = Pricing::Layer,
+                  Response response = Response::Clean) {
     DeviceArena arena(std::size_t{8} << 20);
     auto x                 = ops::allocate_i8g32_activation(arena, kHidden, in.group_stride);
     auto ids               = arena.alloc(DType::I32, {kRoutes, in.tokens});
@@ -627,16 +655,26 @@ void check_device(const DeviceContext& device, const Input& in,
             },
             "ranked pair publish accepted a Cold map overlapping the Hot route IDs");
     }
+    DeviceBuffer fault_counts(kDamageCounts.size() * sizeof(ops::PartialFaultCounts));
+    const PinnedHostBuffer raised(sizeof(std::uint32_t));
+    auto& raised_word = *static_cast<std::uint32_t*>(raised.data());
+    const auto check  = [&](std::size_t bank) {
+        return ops::PartialCheck{.counts =
+                                     static_cast<ops::PartialFaultCounts*>(fault_counts.p) + bank,
+                                 .raised          = &raised_word,
+                                 .magnitude_limit = kPartialLimit};
+    };
+    const std::array checks{check(0), check(1)};
     DecodeGraphDefinition definition;
     DecodeGraphExecutable graph;
     definition.capture(stream, [&] {
         if (publish == Publish::RankedPair) {
             ops::iq_pair_route_publish(x, logits, bias, kRouteScale, ids, weights, dispatch, views,
                                        kLayer, stream, router->width);
-            ops::iq_pair_mailbox_acquire_join(views, kLayer, y, stream);
+            ops::iq_pair_mailbox_acquire_join(views, kLayer, y, stream, checks);
         } else if (publish == Publish::Pair) {
             ops::iq_pair_mailbox_publish(x, ids, weights, dispatch, views, kLayer, stream);
-            ops::iq_pair_mailbox_acquire_join(views, kLayer, y, stream);
+            ops::iq_pair_mailbox_acquire_join(views, kLayer, y, stream, checks);
         } else {
             if (router != nullptr) {
                 ops::sqrt_softplus_route(logits, bias, kRouteScale, ids, weights, stream, {},
@@ -657,7 +695,8 @@ void check_device(const DeviceContext& device, const Input& in,
                 const auto& m = mock[bank];
                 expert_mailbox_cuda_acquire(m.view, kLayer, views[bank].count, m.remote.data,
                                             stream);
-                ops::iq_expert_join(m.remote, &m.map, y, stream);
+                ops::iq_expert_join(m.remote, &m.map, y, stream,
+                                    checks[static_cast<std::size_t>(bank)]);
             }
         }
     });
@@ -674,6 +713,8 @@ void check_device(const DeviceContext& device, const Input& in,
             mock[bank].start(sequence + bank, in.tokens, bank == 0 && hot_failed);
         }
         upload(y, in.local);
+        fault_counts.fill();
+        raised_word = 0;
         if (router != nullptr) {
             CUDA_CHECK(cudaMemset(ids.data, 0xff, ids.bytes()));
             CUDA_CHECK(cudaMemset(weights.data, 0xff, weights.bytes()));
@@ -695,8 +736,10 @@ void check_device(const DeviceContext& device, const Input& in,
                     "CUDA did not publish the current request word");
             }
             // Cold is published first, but cannot outrank Hot's acquire or FP32 add.
-            if (!cross_abort) { mock[1].respond(packets[1], 1, fault == Fault::ColdInvalid); }
-            if (!hot_failed) { mock[0].respond(packets[0], 0, cross_abort); }
+            if (!cross_abort) {
+                mock[1].respond(packets[1], 1, fault == Fault::ColdInvalid, response);
+            }
+            if (!hot_failed) { mock[0].respond(packets[0], 0, cross_abort, response); }
             if (cross_abort) {
                 auto& failure = mock[0].host->cuda_failure.code;
                 await(
@@ -747,11 +790,33 @@ void check_device(const DeviceContext& device, const Input& in,
                     "selected route weight bits");
         }
         if (publish != Publish::Separate || fault == Fault::None) {
-            const auto want = expected_output(in, packets, fault);
+            auto want = expected_output(in, packets, fault);
             std::vector<float> actual(want.size());
             CUDA_CHECK(cudaMemcpy(actual.data(), y.data, y.bytes(), cudaMemcpyDeviceToHost));
+            if (response == Response::Damaged) {
+                // The damaged sums are not licensed; every other element must be unaffected.
+                for (const auto& [bank, hidden, bits] : kDamage) {
+                    const auto& map = packets[bank].map;
+                    const auto row =
+                        std::ranges::find(map, static_cast<std::int32_t>(packets[bank].count) - 1);
+                    const auto at = static_cast<std::size_t>(row - map.begin()) * kHidden + hidden;
+                    want[at]      = actual[at];
+                }
+            }
             require(std::memcmp(actual.data(), want.data(), y.bytes()) == 0, "CUDA FP32 join bits");
         }
+        // A failed bank's payload is never read, so it is never classified either.
+        std::array<ops::PartialFaultCounts, 2> found{};
+        fault_counts.copy_to_host(found.data(), sizeof(found));
+        const bool damaged = response == Response::Damaged;
+        for (std::size_t bank = 0; bank < found.size(); ++bank) {
+            const auto want = damaged ? kDamageCounts[bank] : ops::PartialFaultCounts{};
+            // The separate path joins the zeros of its unlicensed panel on a fault.
+            require(found[bank].nonfinite == want.nonfinite &&
+                        found[bank].out_of_range == want.out_of_range,
+                    "partial check counts");
+        }
+        require(raised_word == (damaged ? 1U : 0U), "partial check host word");
         std::array<ExpertCudaPacketTimes, 2> stamps{};
         for (int bank = 0; bank < 2; ++bank) {
             ExpertCudaRoundTimes times{};
@@ -780,6 +845,22 @@ void check_mixed(const DeviceContext& device) {
     const std::array packets{expected_packet(wide, 0), expected_packet(wide, 1)};
     for (const auto path : {Publish::Pair, Publish::Separate}) {
         check_device(device, wide, packets, path, Fault::None, nullptr, Pricing::Record);
+    }
+}
+
+void check_damaged(const DeviceContext& device) {
+    for (const int tokens : {1, ops::kIqPairRouteMaxTokens}) {
+        Input narrow(tokens, Routes::Both, Copy::None);
+        const auto router = rank_fixture(narrow, 192);
+        const std::array ranked{expected_packet(narrow, 0), expected_packet(narrow, 1)};
+        check_device(device, narrow, ranked, Publish::RankedPair, Fault::None, &router,
+                     Pricing::Layer, Response::Damaged);
+    }
+    const Input wide(128, Routes::Mixed, Copy::None);
+    const std::array packets{expected_packet(wide, 0), expected_packet(wide, 1)};
+    for (const auto path : {Publish::Pair, Publish::Separate}) {
+        check_device(device, wide, packets, path, Fault::None, nullptr, Pricing::Layer,
+                     Response::Damaged);
     }
 }
 
@@ -885,6 +966,7 @@ void run(bool cpu) {
         check(&device);
         check_narrow(&device);
         check_mixed(device);
+        check_damaged(device);
     }
 }
 } // namespace
@@ -902,6 +984,7 @@ int main(int argc, char** argv) {
         } else if (sanitizer) {
             const DeviceContext device;
             check_mixed(device);
+            check_damaged(device);
         } else {
             run(cpu);
         }

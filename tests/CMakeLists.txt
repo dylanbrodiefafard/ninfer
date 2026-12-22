@@ -1041,6 +1041,11 @@ add_test(NAME ninfer_expert_mailbox_word_test
   COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_word_test>)
 set_tests_properties(ninfer_expert_mailbox_word_test PROPERTIES LABELS cpu)
 
+ninfer_add_test(ninfer_expert_partial_fault_test
+  SOURCES test_expert_partial_fault.cpp
+  LIBRARIES ninfer_expert_offload)
+set_tests_properties(ninfer_expert_partial_fault_test PROPERTIES LABELS cpu)
+
 # The helper set's host-side ordering, against mock mailboxes with no device runtimes.
 add_executable(ninfer_expert_helper_round_coordination_test test_expert_helper_round_coordination.cpp)
 target_include_directories(ninfer_expert_helper_round_coordination_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -1090,7 +1095,8 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
     ${PROJECT_SOURCE_DIR}/src/targets/qwen3_8_flash_next/export)
   target_link_libraries(ninfer_deepseek_v4_1_flash_helper_real_test PRIVATE
     ninfer_engine ninfer_deepseek_v4_1_flash)
-  foreach(mode IN ITEMS engine-fault pair-replay-fault program-fault residency-fault residency-schedule)
+  foreach(mode IN ITEMS engine-fault pair-replay-fault program-fault program-partial-fault
+      failed-round-fault engine-partial-fault record-recheck residency-fault residency-schedule)
     string(REPLACE "-" "_" test_mode "${mode}")
     add_test(NAME ninfer_deepseek_v4_1_flash_helper_${test_mode}_real_test
       COMMAND ${NINFER_TEST_LAUNCHER}

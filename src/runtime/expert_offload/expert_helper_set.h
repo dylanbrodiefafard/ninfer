@@ -7,9 +7,12 @@
 #include "runtime/expert_offload/expert_residency.h"
 #include "runtime/expert_offload/expert_side_table.h"
 #include "runtime/expert_offload/helper_round_split.h"
+#include "runtime/expert_offload/partial_fault.h"
+#include "runtime/contract/types.h"
 #include "targets/expert_helper_roles.h"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +21,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ninfer {
@@ -57,6 +61,9 @@ struct ExpertHelperSetOptions {
     HelperPipeline pipeline      = HelperPipeline::Enabled;
     const ExpertSideTable& sides;
     ExpertResidencyMode residency = ExpertResidencyMode::Static;
+    // Present when the caller's joins take partial_check: the largest plausible magnitude of a
+    // partial (ops::PartialCheck::magnitude_limit).
+    std::optional<std::uint16_t> partial_magnitude_limit{};
 };
 
 /**
@@ -230,7 +237,9 @@ public:
     // Exception and teardown path: cancels every helper's active round, then drains them in role
     // order (ExpertHelper::cancel_and_drain); a helper whose drain leaves it poisoned aborts the
     // rounds of the helpers after it before their drains, as finish_round does. Benign
-    // cancellation leaves every helper reusable. Never throws.
+    // cancellation leaves every helper reusable. If a join of the round found damaged values, the
+    // set is then poisoned as finish_round would have (data_faulted), beside whatever failure led
+    // here. Never throws.
     //
     // Current HIP device. Cancelling and aborting a round only store to the mailbox's mapped
     // lines and make no HIP call; each drain's joins bind the device of the stream they join, so
@@ -240,9 +249,44 @@ public:
     // device (Flash-Next: Program::verify_expert_residency).
     void cancel_and_drain() noexcept;
     // The first poisoned helper's failure in role order (ExpertHelper::check_failure); with two
-    // helpers the HipError names the helper's role and address. There is no fallback: a poisoned
-    // helper fails every later round of the set.
+    // helpers the HipError names the helper's role and address. A set poisoned by damaged partials
+    // throws its ExpertHelperDataFault. There is no fallback: a poisoned helper fails every later
+    // round of the set.
     void check_failure() const;
+
+    // Validation of the partials (requires partial_magnitude_limit, std::logic_error otherwise).
+    // The caller passes partial_check(role, layer) to the Op that joins that helper's partial of
+    // the layer. finish_round and run_prefill_round then read one host word after they joined the
+    // round. If a join found a non-finite or implausibly large value they log each card, layer
+    // and round sequence to stderr, count the round (data_faults), poison the set for good and
+    // throw ExpertHelperDataFault: no output of the round is licensed. A round that fails for
+    // another reason propagates that failure and is examined all the same: run_prefill_round does
+    // it itself, a decode round's caller by cancel_and_drain. A join adds only published partials
+    // or, after a failed acquire, staging that is zero or was examined before, so a finding is
+    // real.
+    [[nodiscard]] ops::PartialCheck partial_check(ExpertHelperRole role, std::uint32_t layer) const;
+
+    // Qualification only, at a settled boundary after the injected damage has been undone: forgets
+    // the data fault and the findings behind it, so that one process can test several faults. The
+    // counters of data_faults stay.
+    void forget_data_fault();
+
+    // Whether damaged helper data poisoned the set.
+    [[nodiscard]] bool data_faulted() const noexcept { return data_fault_.has_value(); }
+
+    // One step of the resident recheck, at an idle boundary: for every helper with a bank_check it
+    // takes the outcome of the part its last step queued and queues the next, without waiting. A
+    // part that no longer matches its upload checksum is read once more from memory, which waits
+    // for a few dozen checksum kernels. If the bytes are wrong again it is handled as a damaged
+    // partial is: logged with card, layer and record, counted, and poisoning the set through an
+    // ExpertHelperDataFault. If they are intact the read is logged and counted as transient, and
+    // the card's kMaxTransientReads-th such read poisons the set too. Returns whether any helper
+    // has a bank to recheck.
+    bool recheck_records();
+
+    // Per helper in role order: its address, the rounds in which its partial was damaged at the
+    // first damaged layer, and the outcome of the resident rechecks. Callable from any thread.
+    [[nodiscard]] std::vector<ExpertHelperFaultStats> data_faults() const;
     // Qualification only, once per injection, for the helper of `role` (std::logic_error for Cold
     // in a one-helper set): the next decode or prefill start (Start) or the
     // next launch (Launch) throws HipError in place of that call; the next finish_round's join of
@@ -281,6 +325,15 @@ private:
     // distinct one (HipError if it grew).
     template <class Step>
     void attributed(std::size_t owner, Step&& step);
+    // Before a round of `phase` ("decode" or "prefill") starts: throws an earlier data fault.
+    void begin_partials(std::string_view phase);
+    // After a round joined without error: throws if a join found damaged values.
+    void require_valid_partials();
+    // After every helper of a failed round has drained: poisons the set if a join found damaged
+    // values. Terminates if memory for the diagnosis runs out, since the fault must not be lost.
+    void examine_failed_round() noexcept;
+    // Poisons the set with the monitor's findings, counting and logging them.
+    void record_partial_faults(bool primary_joined);
     // Every helper's device, by role index (one device twice in SharedDeviceTest).
     [[nodiscard]] std::array<const HipDevice*, kMaxExpertHelpers> devices() const noexcept;
     // Every helper's alias nonce of `registration`.
@@ -314,6 +367,27 @@ private:
     std::array<std::optional<RoundFault>, kMaxExpertHelpers> faults_{};
     std::function<void(ExpertHelperRole, std::uint32_t)> prefill_submit_probe_;
     [[nodiscard]] bool join_checked(std::size_t role) noexcept;
+
+    // Null without partial validation. The primary's joins write to it, so it outlives the
+    // helpers' last drain and is retained with them.
+    std::unique_ptr<PartialFaultMonitor> partials_;
+    // The active round's phase, and its mailbox sequence by role index; zero for a helper outside
+    // it.
+    std::string_view round_phase_;
+    std::array<std::uint64_t, kMaxExpertHelpers> round_sequences_{};
+    std::optional<ExpertHelperDataFault> data_fault_;
+    // The first record index of every layer, for naming a damaged record (IQ family).
+    std::vector<std::size_t> layer_begins_;
+
+    struct DataFaultCounters {
+        std::atomic<std::uint64_t> nonfinite_rounds{0};
+        std::atomic<std::uint64_t> out_of_range_rounds{0};
+        std::atomic<std::uint64_t> damaged_records{0};
+        std::atomic<std::uint64_t> transient_reads{0};
+        std::atomic<std::uint64_t> rechecked_parts{0};
+    };
+
+    std::array<DataFaultCounters, kMaxExpertHelpers> data_fault_counters_;
 
     std::array<std::unique_ptr<ExpertHelper>, kMaxExpertHelpers> helpers_;
 };

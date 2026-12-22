@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/expert_mailbox.h"
+#include "runtime/expert_offload/expert_bank_check.h"
 #include "runtime/expert_offload/expert_helper_placement.h"
 #include "runtime/expert_offload/expert_directory.h"
 #include "runtime/expert_offload/expert_side_table.h"
@@ -262,6 +263,10 @@ public:
     // Qualification only: the checksum of `code`'s bank record of `bytes` bytes as a helper kernel
     // reads it on the execution stream after its queued work (launch_bank_record_checksum).
     [[nodiscard]] std::uint64_t bank_record_checksum(std::int32_t code, std::size_t bytes) const;
+    // The recheck of this bank's records against their upload checksums; null for a bank whose
+    // contents move (adaptive residency), for the MoE family, before finish_upload, and for an
+    // empty bank. The caller binds the device first (bind_device).
+    [[nodiscard]] ExpertBankCheck* bank_check() noexcept;
     // Charges `bytes` of helper VRAM, the measured cost on this device of one RAM-pool chunk's
     // registration (ExpertHelperSet::register_ram_pool), to the registration reserve place()
     // took. HipError when the charges so far exceed that reserve plus the allocator headroom.
@@ -390,6 +395,18 @@ public:
     // boundary. The caller owns the pinned output and retains the helper until replay joins.
     [[nodiscard]] const IqHelperBank& iq_decode_bank(std::uint32_t layer) const;
     void read_iq_record(std::size_t record, std::span<std::byte> pinned_output) const;
+    // Qualification only: whether damage_iq_record accepts `record`, a resident one whose down
+    // plane has an FP16 scale per row (IQ1_M, IQ2_XXS, IQ2_XS). The other codecs' scales are powers
+    // of two or integer levels, which hold no NaN.
+    [[nodiscard]] bool damageable_iq_record(std::size_t record) const;
+    // Qualification only: overwrites the down plane of a damageable record with `pattern` and
+    // returns its previous bytes. Every down weight is then the FP16 value `pattern`: 0xFFFF a NaN
+    // of ones, 0x7E00 the default NaN (0x7FC00000 in FP32), 0x7C00 infinity. (Damage in a gate|up
+    // plane is mostly hidden: its products are quantized to int8.) Joins the execution
+    // stream. std::invalid_argument for any other record.
+    std::vector<std::byte> damage_iq_record(std::size_t record, std::uint16_t pattern);
+    // Undoes damage_iq_record.
+    void restore_iq_record(std::size_t record, std::span<const std::byte> down);
     // Both cards' timing of the last decode round finish_round joined, of `shape` (its rows,
     // packed columns per row and split, as begun): the 5090's stamps `cuda` (which its CUDA
     // mailbox views wrote), demand `tail` and event span replay_ms, with the mailbox's HIP stamps,
@@ -447,6 +464,8 @@ public:
     // failure or a failed runtime join). False while a round is active; mirror and bank-copy
     // failures, which check_failure also reports, do not count.
     [[nodiscard]] bool round_poisoned() const noexcept;
+    // Whether the last round's streams, the primary's included, were joined.
+    [[nodiscard]] bool drained() const noexcept;
     // Host abort: joins both runtimes and retires execution tracking. Benign cancellation
     // leaves reusable idle storage; real failures remain visible through check_failure().
     void cancel_and_drain() noexcept;

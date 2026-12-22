@@ -132,6 +132,12 @@ ApiError request_error_to_api_error(const ninfer::RequestError& exception) {
         error.type   = "server_error";
         error.code   = "generation_recovery_exhausted";
         break;
+    case ninfer::RequestErrorKind::ExpertHelperFault:
+        error.param.clear();
+        error.status = 500;
+        error.type   = "server_error";
+        error.code   = "expert_helper_fault";
+        break;
     }
     return error;
 }

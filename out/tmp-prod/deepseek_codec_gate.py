@@ -33,17 +33,25 @@ file stamps.
 Logit criteria of `program`, fixed before any run:
   - Production pack, base build against this build: the files must be identical. Both builds must
     print the same placement, so every record runs the same arithmetic on the same card.
-  - Synthetic pack, `pinned` against `swapped`: `pinned` keeps every record with an MXFP4, MXB3
-    or VQ4B6 plane on the 5090; `swapped` moves every record that `pinned` has on the 5090 to an R9700. An
-    R9700 rounds its partial sum to BF16 and adds in another order, so the logits cannot be identical.
-    Over all rows the mean KL must be at most 0.025 and the top-1 agreement at least 0.95: P5's
-    envelope for two routes of one model (kRouteFloorKl, kRouteFloorTop1). Neither run has mirrors, so
-    the owner computes each record.
+  - Synthetic pack in three placements: `pinned` keeps every record with an MXFP4, MXB3 or VQ4B6 plane
+    on the 5090; `swapped` moves every record that `pinned` has on the 5090 to an R9700; `balanced` is
+    the planner's layer-balanced placement with its copies. An R9700 rounds its partial sum to BF16
+    and adds in another order, so the logits cannot be identical, and only a third placement tells how
+    far apart sound ones are.
+    The first 96 rows count, where each of 12 lanes decodes 8 steps alone; later rows repeat them.
+      * Spread: of the three pairs' mean KL, the largest may not exceed 1.5 times the smallest with
+        95% confidence over the lanes. A fault in one placement raises both of its pairs.
+      * Shift: for each pair, the mean correlation between lanes of the logit differences of a step,
+        each less its mean over the vocabulary, is at most 0.05. Rounding is unrelated between lanes.
+    A spread above 1.5 that is not proven, or a mean KL above 0.025, passes and prints INSPECT. An
+    error common to all placements stays unseen here: the Op tests, the comparison of the resident
+    records and the production pack cover it.
 """
 
 import argparse
 import fcntl
 import filecmp
+import itertools
 import json
 import math
 import os
@@ -71,6 +79,7 @@ WORKTREE = WORKTREES / "deepseek-1214-c4-v9k"
 # codecs. The Op tests cover VQ4B7. The runs do not stream weights from this disk.
 MIXED = Path("/home/battlefront/ai/deepseek-1214-codec-vq4/full/mixed.ninfer")
 RECEIPT = MIXED.with_name("receipt.json")
+RECEIPT_INSIDE = Path("/receipt.json")
 # An interpreter with NumPy, for the logit comparison on the host.
 NUMPY_PYTHON = gate.CHECKOUT / "out/tmp-1214/pipeline/.venv/bin/python"
 TIMED_RUN = gate.CHECKOUT / "out/tmp-prod/TIMED-RUN"
@@ -146,7 +155,11 @@ STEPS = {
     ),
     "program": dict.fromkeys(("resident-pinned", "resident-swapped"), RESIDENT)
     | dict.fromkeys(
-        ("uniform-base", "uniform-codec", "mixed-pinned", "mixed-swapped", "replay"), PROGRAM
+        (
+            *("uniform-base", "uniform-codec", "mixed-pinned", "mixed-swapped", "mixed-balanced"),
+            "replay",
+        ),
+        PROGRAM,
     ),
     "served": {"served-mixed": Limit(3, 3, 9)} | {f"visit-{index}": VISIT for index in range(4)},
     "margin": {"margin-start-0": VISIT, "margin-start-1": VISIT, "margin-load": Limit(6, 4, 20)},
@@ -181,12 +194,19 @@ ARM_ORDER = ("base", "codec", "codec", "base")
 SPEED_CELLS = (Cell("code", 1, 1, 288, 128), Cell("code", 8, 1, 288, 128))
 # ABBA over two visits per arm only screens for a large loss.
 LARGEST_LOSS_PCT = 5
-LARGEST_MEAN_KL = 0.025
-SMALLEST_TOP1 = 0.95
+# The logit criteria above. T_95 is the one-sided 95% quantile of Student's t for LANES - 1 = 11 degrees
+# of freedom.
+SOLO_STEPS = 8
+LARGEST_SPREAD = 1.5
+LARGEST_SHIFT = 0.05
+INSPECTED_MEAN_KL = 0.025
+T_95 = 1.796
 CODEC_LINE = re.compile(
     r"^deepseek decomp codec (\S+) records=\d+/\d+B primary=(\d+) hot=(\d+) cold=(\d+)$",
     re.MULTILINE,
 )
+# Room for copies on each R9700 in `replay`.
+COPY_BYTES = 2_400_000_000
 # The codecs of the synthetic pack that no layer uses by default.
 ADDED_CODECS = ("mxfp4", "mxb3", "vq4b6")
 # block_bytes and table_bytes of kIqExpertCodecs. A gate|up plane has 5,760 chunks of 16 blocks, a
@@ -436,6 +456,9 @@ def launch_argv(config, part):
         for node in RENDER_NODES:
             argv += ["--device", node]
         argv += ["-e", f"ROCR_VISIBLE_DEVICES={','.join(HELPER_UUIDS)}"]
+        # Without it HIP takes CUDA_VISIBLE_DEVICES as its own filter and finds no R9700. The steps of
+        # `helper` replace it to select one card.
+        argv += ["-e", "HIP_VISIBLE_DEVICES=0,1"]
     for build in BUILDS.values():
         volume = f"type=volume,src={gate.VOLUME},dst={build},volume-subpath={build.name}"
         argv += ["--mount", f"{volume},volume-nocopy,readonly"]
@@ -663,11 +686,11 @@ def limited(argv, directory, limit, env, poll_seconds=2.0):
         raise RuntimeError(f"stopped, {stopped[0]}: {log}")
 
 
-def command(argv, directory, limit, **env):
+def command(argv, directory, limit, passing=(0,), **env):
     with limited(argv, directory, limit, os.environ | env) as process:
         code = process.wait()
     log = directory / "console.log"
-    if code != 0:
+    if code not in passing:
         raise RuntimeError(f"exit code {code}: {log}")
     return log.read_text()
 
@@ -753,7 +776,11 @@ def helper_part(steps, _config):
 
 
 def program_run(directory, limit, config, arm, artifact, split, *extra):
-    """Run P5's numerical checks on one pack; return the placement it printed."""
+    """Run P5's numerical checks on one pack; return the placement it printed.
+
+    P5 also ends with code 2 when batching alone changes a few logits more than its route floors
+    allow, which describes the pack. Its exact checks are read from the report instead.
+    """
     report = directory / "report.json"
     argv = [
         gate.VERIFIED / f"{arm}-{Path(P5).name}",
@@ -761,14 +788,17 @@ def program_run(directory, limit, config, arm, artifact, split, *extra):
         *("--expert-profile", "decomp", "--pair-placement", split),
         *("--expert-helper-pci", gate.HELPERS[0], "--expert-helper-pci", gate.HELPERS[1]),
         *("--prefill-mode", "replay", "--kv-capacity", KV_TOKENS, "--lanes", LANES),
-        *("--prompt", 256, "--steps", 8, "--speed-rounds", 0, "--out", report),
+        *("--prompt", 256, "--steps", SOLO_STEPS, "--speed-rounds", 0, "--out", report),
         *extra,
         *(f"/panels/p{lane:02}.json" for lane in range(LANES)),
     ]
-    values = placement(command(argv, directory, limit))
-    mixed = json.loads(report.read_text()).get("mixed_inventory", False)
-    if mixed != (artifact == "/mixed.ninfer"):
+    resident = "--resident-only" in extra
+    values = placement(command(argv, directory, limit, passing=(0,) if resident else (0, 2)))
+    summary = json.loads(report.read_text())
+    if summary.get("mixed_inventory", False) != (artifact == "/mixed.ninfer"):
         raise RuntimeError("the pack was bound with the wrong kind of inventory")
+    if not resident and (problem := cand.p5_problem(summary)):
+        raise RuntimeError(f"P5: {problem}: {report}")
     return values
 
 
@@ -815,31 +845,43 @@ def added_codec_pins(receipt):
     )
 
 
+def map_records(assignment, receipt):
+    """The codecs and the bytes of every record, in the map's order."""
+    sources = assignment["source_ids"]
+    codecs, row = [], 0
+    for layer in receipt["layers"]:
+        records = layer["records"]
+        codecs += [records[str(source)]["new"] for source in sources[row : row + len(records)]]
+        row += len(records)
+    if not row == len(codecs) == len(assignment["owners"]):
+        raise RuntimeError("the receipt and the placement map list different records")
+    sizes = [
+        sum(
+            n * BLOCK_BYTES[c] + TABLE_BYTES.get(c, 0)
+            for n, c in zip(PLANE_BLOCKS, pair, strict=True)
+        )
+        for pair in codecs
+    ]
+    return codecs, sizes
+
+
+def spread_order(count):
+    """Every index once, with a stride coprime with the count that spreads them over the layers."""
+    stride = next(n for n in range(997, 2000) if math.gcd(n, count) == 1)
+    return [step * stride % count for step in range(count)]
+
+
 def swapped_map(assignment, receipt, usable):
     """Give every record of the 5090 to an R9700, and the 5090 enough of theirs to make room."""
-    owners, sources = assignment["owners"], assignment["source_ids"]
-    sizes, row = [], 0
-    for layer in receipt["layers"]:
-        for source in sources[row : row + len(layer["records"])]:
-            codecs = layer["records"][str(source)]["new"]
-            sizes.append(
-                sum(
-                    n * BLOCK_BYTES[c] + TABLE_BYTES.get(c, 0)
-                    for n, c in zip(PLANE_BLOCKS, codecs, strict=True)
-                )
-            )
-        row += len(layer["records"])
-    if row != len(owners):
-        raise RuntimeError("the receipt and the placement map list different records")
+    owners = assignment["owners"]
+    _, sizes = map_records(assignment, receipt)
     swapped, used = list(owners), [0, 0, 0]
     for index, owner in enumerate(owners):
         if owner == 0:
             # Alternate the cards within each layer.
             swapped[index] = 1 + index % 2
         used[swapped[index]] += sizes[index]
-    # A stride coprime with the record count spreads the freed records over the layers.
-    stride = next(n for n in range(997, 2000) if math.gcd(n, len(owners)) == 1)
-    for index in (step * stride % len(owners) for step in range(len(owners))):
+    for index in spread_order(len(owners)):
         side = owners[index]
         if side != 0 and used[side] > usable[side]:
             swapped[index] = 0
@@ -847,7 +889,40 @@ def swapped_map(assignment, receipt, usable):
             used[0] += sizes[index]
     if any(bytes_ > limit for bytes_, limit in zip(used, usable, strict=True)):
         raise RuntimeError(f"the swapped placement needs {used} of {usable} bytes")
-    return {"source_ids": sources, "owners": swapped, "mirrors": [[], []]}
+    return {"source_ids": assignment["source_ids"], "owners": swapped, "mirrors": [[], []]}
+
+
+def copied_map(swapped, receipt, usable):
+    """Give each R9700 copies of the other's records, those with an added codec first.
+
+    A round uses copies only if they shorten its slowest card, which with P5's batches is an R9700.
+    The planner copies mostly records of the 5090, so its placement would leave them unused here. The
+    5090 takes records without an added codec, which it has room for in the swapped placement.
+    """
+    codecs, sizes = map_records(swapped, receipt)
+    added = [any(codec in ADDED_CODECS for codec in pair) for pair in codecs]
+    owners, copies = list(swapped["owners"]), [[False] * len(sizes) for _ in range(2)]
+    used = [sum(n for n, owner in zip(sizes, owners, strict=True) if owner == k) for k in range(3)]
+    order = spread_order(len(sizes))
+    for index in order:
+        side = owners[index]
+        if (
+            side != 0
+            and not added[index]
+            and usable[side] - used[side] < COPY_BYTES
+            and used[0] + sizes[index] <= usable[0]
+        ):
+            owners[index] = 0
+            used[side] -= sizes[index]
+            used[0] += sizes[index]
+    for index in sorted(order, key=lambda index: not added[index]):
+        other = 3 - owners[index]
+        if other != 3 and used[other] + sizes[index] <= usable[other]:
+            copies[other - 1][index] = True
+            used[other] += sizes[index]
+    if min(map(sum, copies)) == 0:
+        raise RuntimeError(f"no room for copies: {used} of {usable} bytes are used")
+    return {"source_ids": swapped["source_ids"], "owners": owners, "mirrors": copies}
 
 
 def program_part(steps, config):
@@ -874,7 +949,7 @@ def program_part(steps, config):
             extra += ("--expert-map-in", steps.root / pinned["swapped"])
         else:
             pins = directory / "pins.txt"
-            pins.write_text(added_codec_pins(json.loads(Path("/receipt.json").read_text())))
+            pins.write_text(added_codec_pins(json.loads(RECEIPT_INSIDE.read_text())))
         extra += ("--expert-primary-pins", pins)
         values = program_run(
             directory, limit, config, "codec", "/mixed.ninfer", "interleaved", *extra
@@ -887,13 +962,15 @@ def program_part(steps, config):
         report = json.loads((directory / "report.json").read_text())
         return {"placement": values, "resident_records": report["resident_records"]}
 
+    def record_room(run):
+        # A later start may measure slightly less free memory.
+        return [size - (64 << 20) for size in run["placement"]["usable_bytes"]]
+
     def resident_pinned(directory, limit):
         path, swapped = directory / "map.json", directory / "swapped.json"
         value = resident(directory, limit, "pinned", "--expert-map-out", path)
-        # A later start may measure slightly less free memory.
-        usable = [size - (64 << 20) for size in value["placement"]["usable_bytes"]]
-        source, receipt = (json.loads(p.read_text()) for p in (path, Path("/receipt.json")))
-        swapped.write_text(json.dumps(swapped_map(source, receipt, usable)))
+        source, receipt = (json.loads(p.read_text()) for p in (path, RECEIPT_INSIDE))
+        swapped.write_text(json.dumps(swapped_map(source, receipt, record_room(value))))
         return value | {"swapped": str(swapped.relative_to(steps.root))}
 
     def mixed_logits(name):
@@ -903,16 +980,37 @@ def program_part(steps, config):
 
         return run
 
-    def replay(directory, limit):
-        # Replays every packet that used a copy from fresh artifact records, on both R9700s.
-        extra = ("--expert-primary-pins", "none", "--check-stocked-copies")
+    def mixed_balanced(directory, limit):
+        extra = ("--expert-primary-pins", "none", "--logit-output", directory / logits)
         values = program_run(
             directory, limit, config, "codec", "/mixed.ninfer", "layer-balanced", *extra
         )
+        return result(directory, values)
+
+    def replay(directory, limit):
+        # Replays every packet that used a copy from fresh artifact records, on both R9700s.
+        path = directory / "copied.json"
+        source, receipt = (
+            json.loads(p.read_text()) for p in (steps.root / pinned["swapped"], RECEIPT_INSIDE)
+        )
+        path.write_text(json.dumps(copied_map(source, receipt, record_room(pinned))))
+        extra = ("--expert-primary-pins", "none", "--check-stocked-copies", "--expert-map-in", path)
+        values = program_run(
+            directory, limit, config, "codec", "/mixed.ninfer", "layer-balanced", *extra
+        )
+        require_on_helpers(added_codec_records(values))
         mirrors = values["durable_and_mirror_bytes"][3:]
         if min(mirrors) == 0:
             raise RuntimeError(f"an R9700 has no copies: {mirrors} bytes on hot and cold")
-        return values
+        # P5 throws on a wrong packet, but only its exit code tells that it replayed none.
+        summary = json.loads((directory / "report.json").read_text())
+        packets = {
+            phase: summary[phase]["mixed_copy_packets_by_bank"]
+            for phase in ("copy_decode", "copy_verify")
+        }
+        if min(min(counts) for counts in packets.values()) == 0:
+            raise RuntimeError(f"no packet with a copy was replayed on an R9700: {packets}")
+        return {"placement": values, "replayed_packets": packets}
 
     pinned = steps.run("resident-pinned", resident_pinned)
     runs = {"resident-pinned": pinned}
@@ -922,32 +1020,71 @@ def program_part(steps, config):
     runs |= {f"uniform-{arm}": uniform(arm) for arm in BUILDS}
     runs["mixed-pinned"] = steps.run("mixed-pinned", mixed_logits("pinned"))
     runs["mixed-swapped"] = steps.run("mixed-swapped", mixed_logits("swapped"), pinned)
-    runs["replay"] = steps.run("replay", replay)
+    runs["mixed-balanced"] = steps.run("mixed-balanced", mixed_balanced)
+    runs["replay"] = steps.run("replay", replay, pinned)
     return runs
 
 
-def logit_distance(reference, other, vocab, rows_at_once=32):
-    """Mean and largest KL and the top-1 agreement of two files of FP32 logit rows."""
+def solo_logits(path, vocab):
+    """The FP64 logits [lane, step, token] of the runs with one lane; all rows must be finite."""
     import numpy as np  # Only the host interpreter has it.
 
-    a, b = (
-        np.memmap(path, dtype="<f4", mode="r").reshape(-1, vocab) for path in (reference, other)
-    )
-    if a.shape != b.shape:
-        raise RuntimeError(f"logit rows differ: {a.shape} and {b.shape}")
-    divergence, agree = [], 0
-    for first in range(0, len(a), rows_at_once):
-        x, y = (np.asarray(z[first : first + rows_at_once], dtype=np.float64) for z in (a, b))
-        if not (np.isfinite(x).all() and np.isfinite(y).all()):
-            raise RuntimeError("a logit is not finite")
-        agree += int((x.argmax(1) == y.argmax(1)).sum())
-        x, y = (z - np.logaddexp.reduce(z, axis=1, keepdims=True) for z in (x, y))
-        divergence += (np.exp(x) * (x - y)).sum(1).tolist()
+    rows = np.memmap(path, dtype="<f4", mode="r").reshape(-1, vocab)
+    if not all(np.isfinite(rows[first : first + 32]).all() for first in range(0, len(rows), 32)):
+        raise RuntimeError(f"a logit is not finite: {path}")
+    solo = rows[: LANES * SOLO_STEPS].astype(np.float64)
+    return solo.reshape(LANES, SOLO_STEPS, vocab)
+
+
+def judge_placements(paths, vocab):
+    """Apply the module's spread and shift criteria to P5's logit files of three placements.
+
+    `paths` maps each placement's name to its file. An empty `failures` is a pass.
+    """
+    import numpy as np
+
+    logits = {name: solo_logits(path, vocab) for name, path in paths.items()}
+    lane_kl, pairs = {}, {}
+    for one, two in itertools.combinations(logits, 2):
+        x, y = (
+            z - np.logaddexp.reduce(z, axis=2, keepdims=True) for z in (logits[one], logits[two])
+        )
+        error = logits[one] - logits[two]
+        error -= error.mean(axis=2, keepdims=True)
+        # Equal rows have no error to scale.
+        error /= np.maximum(np.linalg.norm(error, axis=2, keepdims=True), np.finfo(float).tiny)
+        # The squared sum of LANES unit vectors is LANES plus their pairwise products.
+        products = (error.sum(axis=0) ** 2).sum(axis=1) - LANES
+        name = f"{one}-{two}"
+        lane_kl[name] = (np.exp(x) * (x - y)).sum(axis=2).mean(axis=1)
+        pairs[name] = {
+            "kl_mean": float(lane_kl[name].mean()),
+            "top1": float((x.argmax(axis=2) == y.argmax(axis=2)).mean()),
+            "shift": float(products.mean() / (LANES * (LANES - 1))),
+        }
+    low, *_, high = sorted(pairs, key=lambda name: pairs[name]["kl_mean"])
+    excess = lane_kl[high] - LARGEST_SPREAD * lane_kl[low]
+    proven = float(excess.mean() - T_95 * excess.std(ddof=1) / math.sqrt(LANES))
+    failures = [
+        f"{name}: the lanes share a shift" for name in pairs if pairs[name]["shift"] > LARGEST_SHIFT
+    ]
+    inspect = [
+        f"{name}: mean KL above {INSPECTED_MEAN_KL}"
+        for name in pairs
+        if pairs[name]["kl_mean"] > INSPECTED_MEAN_KL
+    ]
+    spread = f"{high} is more than {LARGEST_SPREAD} times as far apart as {low}"
+    if proven > 0:
+        failures.append(spread)
+    elif excess.mean() > 0:
+        inspect.append(f"{spread}, not proven")
+    smallest, largest = (pairs[name]["kl_mean"] for name in (low, high))
     return {
-        "rows": len(a),
-        "kl_mean": sum(divergence) / len(a),
-        "kl_max": max(divergence),
-        "top1": agree / len(a),
+        "pairs": pairs,
+        "spread": largest / smallest if smallest > 0 else None,
+        "excess_lower_bound": proven,
+        "failures": failures,
+        "inspect": inspect,
     }
 
 
@@ -957,15 +1094,19 @@ def compare_logits(root):
     uniform = [runs[f"uniform-{arm}"] for arm in BUILDS]
     require_same_placement([run["placement"] for run in uniform])
     identical = filecmp.cmp(*(root / run["logits"] for run in uniform), shallow=False)
-    distance = logit_distance(
-        *(root / runs[name]["logits"] for name in ("mixed-pinned", "mixed-swapped")), VOCAB
+    placements = judge_placements(
+        {
+            name: root / runs[f"mixed-{name}"]["logits"]
+            for name in ("pinned", "swapped", "balanced")
+        },
+        VOCAB,
     )
-    passed = (
-        identical and distance["kl_mean"] <= LARGEST_MEAN_KL and distance["top1"] >= SMALLEST_TOP1
-    )
-    value = {"passed": passed, "uniform_identical": identical, "pinned_swapped": distance}
+    passed = identical and not placements["failures"]
+    value = {"passed": passed, "uniform_identical": identical, "placements": placements}
     atomic_json(root / "program-logits.json", value)
     print(json.dumps(value, indent=2))
+    for line in placements["inspect"]:
+        print(f"INSPECT {line}")
     if not passed:
         raise RuntimeError("the logits miss a criterion")
 

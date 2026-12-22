@@ -1159,6 +1159,10 @@ std::optional<std::chrono::milliseconds> EngineProgram::poll_idle_expert_movemen
     return std::chrono::milliseconds(1);
 }
 
+std::optional<std::chrono::milliseconds> EngineProgram::recheck_idle_experts() {
+    return impl_->program.recheck_idle_experts();
+}
+
 RequestBasePlan
 EngineProgram::plan_request_base(const PreparedPrompt& prompt,
                                  const runtime::ResolvedExecutionOptions& options) const {
@@ -1936,6 +1940,10 @@ qwen3_6::detail::KvGpuSnapshot EngineProgram::kv_gpu_snapshot() const noexcept {
 void EngineProgram::synchronize_all() { impl_->device.synchronize_all(); }
 
 EngramStats EngineProgram::engram_stats() const noexcept { return impl_->program.engram_stats(); }
+
+std::vector<ExpertHelperFaultStats> EngineProgram::expert_helper_faults() const {
+    return impl_->program.expert_helper_faults();
+}
 
 SpeculativeStats EngineProgram::speculative_stats_lane(std::uint32_t lane) const noexcept {
     if (lane >= kMaxLanes) { return {}; }

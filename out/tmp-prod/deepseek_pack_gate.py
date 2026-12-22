@@ -2,7 +2,8 @@
 """Qualify one new 1214 expert pack against 03u4n, on one build of deepseek-1214-c4-v9k.
 
 Both packs run on the same build in the same session. Parts, in running order:
-  correct  whole-model logits with every record moved to another card, then the Engine tests
+  correct  whole-model logits in three placements, one with every record moved to another card, then
+           the Engine tests
   startup  16 lanes with each draft setting: start-up, memory, graph residency
   speed    restart pairs of the two packs at C1, C4, C6 and C8, and long prompts
   coding   reference scoring of recorded coding turns, every plane read from the pack
@@ -62,7 +63,7 @@ import tempfile
 import threading
 import time
 from collections import Counter
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from itertools import pairwise
@@ -137,7 +138,7 @@ STEPS = {
         "resident": Limit(5, 15, 20),
         "p5-served": Limit(3, 6, 10),
         "p5-swapped": Limit(3, 6, 10),
-        "logits": Limit(2, 6, 8),
+        "p5-third": Limit(3, 6, 10),
         "engine-replay": Limit(7, 8, 21),
         "engine-profile": Limit(6, 8, 18),
     },
@@ -166,6 +167,9 @@ REPLY_SOURCE = ("release_sha256", "artifact_sha256", "argv", "contexts_sha256", 
 BLOCKING = ("correct", "startup", "longctx", "server")
 VERIFY_MINUTES = (1, 5)
 TIMED = ("speed", *EXTRA_SPEED)
+# What the container leaves of `correct`, and its P5 runs whose logits judge() compares.
+CORRECT_RUNS = "correct-runs.json"
+P5_RUNS = ("p5-served", "p5-swapped", "p5-third")
 # Both packs of an evening: (whether it is the backup, part). The first entry that may run is next, so the
 # timed parts stand before everything that can wait for them. None runs before its pack's `correct`.
 EVENING = (
@@ -666,21 +670,14 @@ def p5_swapped(directory, config, root):
     return p5(directory, config, "interleaved", "--expert-map-in", path)
 
 
-def logits_part(_directory, _config, root):
-    """Two placements of one pack must give the same distribution, within what batching changes."""
-    places = [finished(root, name) for name in ("p5-served", "p5-swapped")]
-    paths = tuple(place / "logits.bin" for place, _ in places)
-    accepted = cand.p5_rows()
-    if any(path.stat().st_size != 4 * cand.P5_VOCAB * len(accepted) for path in paths):
-        raise RuntimeError("P5 wrote an unexpected number of logit rows")
-    jobs = [(paths, row) for row, used in enumerate(accepted) if used]
-    with ProcessPoolExecutor(8) as pool:
-        distances = list(pool.map(cand.row_distance, jobs, chunksize=8))
-    verdict = cand.parity_verdict(distances, {cand.RANKED: places[0][1]["summary"]})
-    print(json.dumps(verdict, indent=1), flush=True)
-    if not verdict["ok"]:
-        raise RuntimeError("the pack's logits depend on which card holds an expert")
-    return verdict
+def p5_third(directory, config, _root):
+    """The same tokens under the split that the pack is not served with: the yardstick of judge()."""
+    (placement,) = (
+        placement
+        for split, placement in cand.P5_SPLITS.items()
+        if split != config["expert_pair_split"]
+    )
+    return p5(directory, config, placement)
 
 
 def engine(*options):
@@ -926,7 +923,7 @@ RUN = {
     "resident": resident,
     "p5-served": p5_served,
     "p5-swapped": p5_swapped,
-    "logits": logits_part,
+    "p5-third": p5_third,
     "engine-replay": engine("--prefill-mode", "replay"),
     "engine-profile": engine("--expert-profiles", "--prefill-mode", "replay"),
     "c16": startup,
@@ -935,7 +932,7 @@ RUN = {
     "loops": server_step(cand.loops_part),
     "close": server_step(cand.close_part),
 }
-NEEDS = {"p5-swapped": ("p5-served",), "logits": ("p5-served", "p5-swapped")}
+NEEDS = {"p5-swapped": ("p5-served",)}
 KINDS = {
     "pair": speed_pair,
     "turns": replies("turns"),
@@ -985,7 +982,9 @@ def worker(part, root=Path("/ab")):
     for name in STEPS[part]:
         results[name] = steps.run(name, child, *(results[need] for need in NEEDS.get(name, ())))
     steps.finish()
-    atomic_json(root / f"{part}.json", {"status": "pass", "steps": results})
+    # judge() publishes `correct` from the host once the logits have passed too.
+    name = CORRECT_RUNS if part == "correct" else f"{part}.json"
+    atomic_json(root / name, {"status": "pass", "steps": results})
     print(f"{part} finished in {(time.monotonic() - started) / 60:.1f} min", flush=True)
 
 
@@ -1269,8 +1268,11 @@ def codec_gate_missing(config):
     missing += ["margin"] if lacks_margin_part(config) else []
     if missing:
         return f"unfinished: {', '.join(missing)}"
-    if not (codec.ROOT / "racecheck.json").is_file():
-        return f"unfinished: racecheck, in {codec.ROOT}"
+    # The parts of the 5090's kernels that the evening does not run.
+    if missing := [
+        part for part in ("racecheck", "pairs") if not (codec.ROOT / f"{part}.json").is_file()
+    ]:
+        return f"unfinished: {', '.join(missing)}, in {codec.ROOT}"
     return None
 
 
@@ -1768,9 +1770,28 @@ def evening(sides, until, play_from, latest, go_on=False):
     end_with(failures)
 
 
+def judge(root):
+    """Publish `correct` if P5's logits do not depend on which card holds an expert. The rule is the codec
+    gate's; it reads the rows that every lane and step has once. This runs with codec.NUMPY_PYTHON."""
+    value = json.loads((root / CORRECT_RUNS).read_text())
+    places = {name: finished(root, name)[0] / "logits.bin" for name in P5_RUNS}
+    rows = len(cand.p5_rows())
+    if any(path.stat().st_size != 4 * codec.VOCAB * rows for path in places.values()):
+        raise RuntimeError("P5 wrote an unexpected number of logit rows")
+    verdict = codec.judge_placements(places, codec.VOCAB)
+    print(json.dumps(verdict, indent=1), flush=True)
+    atomic_json(root / "correct-logits.json", verdict)
+    if verdict["failures"]:
+        raise RuntimeError(
+            f"the pack's logits depend on which card holds an expert: {verdict['failures']}"
+        )
+    atomic_json(root / "correct.json", value | {"logits": verdict})
+
+
 def run_part(root, config, part, until, may_start):
     """Run one part to its end, unless it no longer fits before --until once the cards are free."""
-    while not (root / f"{part}.json").is_file():
+    runs = root / (CORRECT_RUNS if part == "correct" else f"{part}.json")
+    while not runs.is_file():
         may_start()
         if not fits(root, config, part, until):
             return
@@ -1799,8 +1820,15 @@ def run_part(root, config, part, until, may_start):
                     raise
         if code == 75:
             time.sleep(5)
-        elif code != 0 or not (root / f"{part}.json").is_file():
+        elif code != 0 or not runs.is_file():
             raise RuntimeError(f"stopped ({code}); see {root}")
+    if part == "correct" and not (root / "correct.json").is_file():
+        # It needs NumPy, which the container lacks, and no GPU.
+        argv = [codec.NUMPY_PYTHON, "-B", Path(__file__).resolve(), "--judge", "--pack", root.name]
+        if subprocess.run(argv, check=False).returncode:
+            raise RuntimeError(
+                f"the comparison of the logits failed; see {root}/correct-logits.json"
+            )
 
 
 def await_locks():
@@ -1843,6 +1871,7 @@ def main():
     mode.add_argument("--finish", action="store_true", help="CPU: publish the start receipt")
     mode.add_argument("--play-over", action="store_true", help="people stopped playing just now")
     mode.add_argument("--play-on", action="store_true", help="they play again, or still")
+    mode.add_argument("--judge", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--step", nargs=2, help=argparse.SUPPRESS)
     parser.add_argument("--pack", metavar="ID")
@@ -1917,6 +1946,9 @@ def main():
                 path.parent.mkdir(parents=True, exist_ok=True)
                 atomic_json(path, config)
                 print(path)
+            return
+        if args.judge:
+            judge(root)
             return
         config = json.loads((root / "plan.json").read_text())
         if args.dry_run:

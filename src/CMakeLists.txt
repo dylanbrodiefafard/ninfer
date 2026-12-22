@@ -389,6 +389,7 @@ add_library(ninfer_expert_offload STATIC
   runtime/expert_offload/expert_route_profile.cpp
   runtime/expert_offload/expert_side_table.cpp
   runtime/expert_offload/moe_residency_entries.cpp
+  runtime/expert_offload/partial_fault.cpp
   runtime/expert_offload/round_timing.cpp)
 ninfer_internal_includes(ninfer_expert_offload)
 target_link_libraries(ninfer_expert_offload PUBLIC ninfer_core ninfer_ops)
@@ -397,6 +398,7 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   ninfer_hip_target(ninfer_expert_offload_hip)
   target_link_libraries(ninfer_expert_offload_hip PRIVATE ninfer_hip_core ninfer_hip_ops)
   target_sources(ninfer_expert_offload PRIVATE
+    runtime/expert_offload/expert_bank_check.cpp
     runtime/expert_offload/expert_helper.cpp
     runtime/expert_offload/expert_helper_placement.cpp
     runtime/expert_offload/expert_helper_set.cpp

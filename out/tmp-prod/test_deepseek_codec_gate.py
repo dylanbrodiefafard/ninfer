@@ -1,5 +1,6 @@
 """CPU contract checks for the per-plane codec gate."""
 
+import itertools
 import json
 import os
 import signal
@@ -11,6 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import deepseek_balance_gate as balance
 import deepseek_codec_gate as codec
 import deepseek_main_gate as gate
 
@@ -122,6 +124,65 @@ class CodecGateTest(unittest.TestCase):
         ):
             with self.subTest(case), self.assertRaises(RuntimeError):
                 attempt(**case)
+
+    def test_the_container_gives_the_server_what_the_balance_gate_does(self):
+        def options(argv):
+            flags = ("--device", "-e", "--group-add", "--cap-add", "--ulimit", "--network")
+            return {(flag, value) for flag, value in itertools.pairwise(argv) if flag in flags}
+
+        reference = options(balance.launch_argv(CONFIG, ["engine"]))
+        for part in ("program", "served", "margin"):
+            self.assertEqual(options(codec.launch_argv(CONFIG, part)), reference)
+
+    def test_a_step_replaces_the_containers_environment(self):
+        argv = [sys.executable, "-c", "import os; print(os.environ['HIP_VISIBLE_DEVICES'])"]
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(gate, "FDS", ()),
+            mock.patch.object(gate, "check_memory"),
+            mock.patch.dict(os.environ, HIP_VISIBLE_DEVICES="0,1"),
+        ):
+            for own, seen in (({}, "0,1"), ({"HIP_VISIBLE_DEVICES": "1"}, "1")):
+                console = codec.command(argv, Path(directory), codec.ORACLE, **own)
+                self.assertEqual(console.strip(), seen)
+
+    def test_program_judges_the_exact_checks_and_not_the_batching_floors(self):
+        exact = {"b1": {"identical": 16, "rows": 16}}
+        sound = {
+            "eager": exact,
+            "verify_eager": exact,
+            "expert_profile": "decomp",
+            "sampling_mismatches": 0,
+            "mixed_inventory": True,
+            "ok": False,
+        }
+
+        def attempt(code, *extra, **changes):
+            def finish(_argv, directory, _limit, passing=(0,)):
+                (directory / "report.json").write_text(json.dumps(sound | changes))
+                if code not in passing:
+                    raise RuntimeError(f"exit code {code}")
+                return "console"
+
+            with (
+                tempfile.TemporaryDirectory() as folder,
+                mock.patch.object(codec, "command", finish),
+                mock.patch.object(codec, "placement", lambda console: console),
+            ):
+                pack = "/mixed.ninfer"
+                return codec.program_run(Path(folder), None, CONFIG, "codec", pack, "x", *extra)
+
+        self.assertEqual((attempt(0), attempt(2)), ("console", "console"))
+        self.assertEqual(attempt(0, "--resident-only"), "console")
+        for code, extra, changes in (
+            (1, (), {}),
+            (2, ("--resident-only",), {}),
+            (2, (), {"sampling_mismatches": 1}),
+            (0, (), {"eager": {"b1": {"identical": 15, "rows": 16}}}),
+            (0, (), {"mixed_inventory": False}),
+        ):
+            with self.subTest(code=code, changes=changes), self.assertRaises(RuntimeError):
+                attempt(code, *extra, **changes)
 
     def test_margin_needs_the_option_and_full_helpers(self):
         line = f"deepseek helper margin bytes={128 << 20}\n"
@@ -265,24 +326,81 @@ class CodecGateTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "swapped placement needs"):
             codec.swapped_map(assignment, {"layers": layers}, [10 * size, 98 * size, 98 * size])
 
-    def test_logit_distance(self):
+    def test_copied_map_gives_each_r9700_copies_of_the_other(self):
+        plain, added = ["iq2_xs", "iq2_xs"], ["vq4b6", "iq2_xs"]
+        layers = [
+            {
+                "records": {
+                    str(source): {"new": plain if source % 10 else added} for source in range(60)
+                }
+            }
+            for _ in range(4)
+        ]
+        size = 16 * (5760 * 74 + 2880 * 74)
+        owners = [row % 3 for row in range(240)]
+        swapped = {"source_ids": list(range(60)) * 4, "owners": owners, "mirrors": [[], []]}
+        with mock.patch.object(codec, "COPY_BYTES", 20 * size):
+            target = codec.copied_map(
+                swapped, {"layers": layers}, [130 * size, 82 * size, 82 * size]
+            )
+            with self.assertRaisesRegex(RuntimeError, "no room for copies"):
+                codec.copied_map(swapped, {"layers": layers}, [79 * size] * 3)
+        rows = [row for row in range(240) if row % 10 == 0]
+        new = target["owners"]
+        _, sizes = codec.map_records(target, {"layers": layers})
+        for bank, copies in enumerate(target["mirrors"], start=1):
+            copied = {row for row, copy in enumerate(copies) if copy}
+            self.assertEqual({new[row] for row in copied}, {3 - bank})
+            self.assertLessEqual({row for row in rows if new[row] == 3 - bank}, copied)
+            self.assertGreaterEqual(len(copied), 20)
+            held = copied | {row for row in range(240) if new[row] == bank}
+            self.assertLessEqual(sum(sizes[row] for row in held), 82 * size)
+        self.assertEqual([new[row] for row in rows], [owners[row] for row in rows])
+
+    def test_judge_placements(self):
         try:
             import numpy as np
         except ImportError:
             self.skipTest("NumPy is not installed")
-        with tempfile.TemporaryDirectory() as directory:
-            one, two = Path(directory) / "one", Path(directory) / "two"
-            rows = np.random.default_rng(1).normal(size=(70, 11)).astype("<f4")
-            rows.tofile(one)
-            (rows + 3).astype("<f4").tofile(two)
-            same = codec.logit_distance(one, two, 11)
-            self.assertEqual((same["rows"], same["top1"]), (70, 1.0))
-            self.assertLess(abs(same["kl_max"]), 1e-6)
-            rows[:7] = -rows[:7]
-            rows.tofile(two)
-            other = codec.logit_distance(one, two, 11)
-            self.assertGreater(other["kl_mean"], 0.01)
-            self.assertAlmostEqual(other["top1"], 0.9)
+        random = np.random.default_rng(1)
+        vocab, rows = 4096, codec.LANES * codec.SOLO_STEPS
+        model = random.normal(size=(rows, vocab))
+        noise = {name: 0.1 * random.normal(size=model.shape) for name in ("a", "b", "c")}
+        # Later rows are not judged, but must be finite.
+        later = random.normal(size=(5, vocab))
+
+        def judge(later=later, **changed):
+            with tempfile.TemporaryDirectory() as directory:
+                paths = {name: Path(directory) / name for name in noise}
+                for name, path in paths.items():
+                    solo = model + changed.get(name, noise[name])
+                    np.concatenate((solo, later)).astype("<f4").tofile(path)
+                return codec.judge_placements(paths, vocab)
+
+        sound = judge()
+        self.assertEqual((sound["failures"], sound["inspect"]), ([], []))
+        # The KL of a small logit error is half its variance.
+        self.assertAlmostEqual(sound["pairs"]["a-b"]["kl_mean"], 0.01, delta=0.001)
+        self.assertLess(abs(sound["pairs"]["a-b"]["shift"]), 0.01)
+
+        self.assertRegex(judge(c=2 * noise["c"])["failures"][0], "times as far apart as a-b")
+        # One lane alone proves no spread.
+        one_lane = noise["c"].copy()
+        one_lane[: codec.SOLO_STEPS] *= 5
+        unproven = judge(c=one_lane)
+        self.assertEqual(unproven["failures"], [])
+        self.assertIn("not proven", unproven["inspect"][-1])
+
+        shifted = judge(c=noise["c"] + 0.05 * random.normal(size=vocab))
+        self.assertEqual(
+            shifted["failures"], [f"{pair}: the lanes share a shift" for pair in ("a-c", "b-c")]
+        )
+        far = judge(**{name: 2 * value for name, value in noise.items()})
+        self.assertEqual((far["failures"], len(far["inspect"])), ([], 3))
+        self.assertEqual(judge(**dict.fromkeys(noise, 0))["failures"], [])
+        for bad in ({"later": later * np.nan}, {"b": noise["b"] + np.inf}):
+            with self.assertRaisesRegex(RuntimeError, "not finite"):
+                judge(**bad)
 
     def test_timed_run_mark_covers_only_the_served_part(self):
         with tempfile.TemporaryDirectory() as directory:

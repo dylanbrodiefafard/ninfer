@@ -3,6 +3,7 @@
 #include "ninfer/ops/mhc.h"
 
 #include "ops/common/i8g32_activation_check.h"
+#include "ops/common/partial_check.h"
 #include "ops/launcher/mhc.h"
 
 #include <cstdint>
@@ -173,7 +174,7 @@ void mhc_write(const Tensor& f, const Tensor& x_in, const Tensor& post, const Te
         require_read_disjoint(*then, {&x_in, &x_out, &f, &post, &comb}, kOp);
     }
     if (partials != nullptr) {
-        const auto& [shared, remote, map] = *partials;
+        const auto& [shared, remote, map, check] = *partials;
         require_dense(shared, DType::FP32, kMhcWidth, t, 1, kOp, "shared partial");
         if (remote.data != nullptr) {
             const std::int32_t c = remote.ne[1];
@@ -186,6 +187,10 @@ void mhc_write(const Tensor& f, const Tensor& x_in, const Tensor& post, const Te
             if (remote.data == nullptr) { fail(kOp, "a map needs a remote partial"); }
             require_dense(map, DType::I32, t, 1, 1, kOp, "remote map");
         }
+        if (check.counts != nullptr && remote.data == nullptr) {
+            fail(kOp, "a check needs a remote partial");
+        }
+        if (!detail::partial_check_valid(check)) { fail(kOp, "invalid remote check"); }
         for (const Tensor* input : {&shared, &remote, &map}) {
             if (overlap(*input, x_out)) { fail(kOp, "x_out overlaps a partial input"); }
         }

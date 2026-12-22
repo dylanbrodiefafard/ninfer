@@ -216,6 +216,7 @@ constexpr const char* kApiErrorCodes[] = {
     "service_unavailable",
     "generation_recovery_exhausted",
     "tool_grammar_mismatch",
+    "expert_helper_fault",
     "client_disconnected",
     "context_length_exceeded",
     "context_checkpoint_unavailable",
@@ -1048,6 +1049,32 @@ std::string render_text(const MetricsSnapshotData& data) {
     w.histogram("ninfer_recovery_attempts", "Recovery attempts on terminal requests.",
                 series.recovery_attempts);
 
+    if (!stats.expert_helper_faults.empty()) {
+        w.family("ninfer_expert_helper_data_faults_total",
+                 "Rounds in which an expert helper card returned damaged partial results, and "
+                 "resident records that failed their checksum. The first one makes the Engine "
+                 "unavailable, except for transient_read (the second read matched): the third of "
+                 "those on one card does.",
+                 "counter");
+        for (const auto& helper : stats.expert_helper_faults) {
+            w.sample(label_text({{"card", helper.card}, {"kind", "nonfinite"}}),
+                     helper.nonfinite_rounds);
+            w.sample(label_text({{"card", helper.card}, {"kind", "out_of_range"}}),
+                     helper.out_of_range_rounds);
+            w.sample(label_text({{"card", helper.card}, {"kind", "resident_record"}}),
+                     helper.damaged_records);
+            w.sample(label_text({{"card", helper.card}, {"kind", "transient_read"}}),
+                     helper.transient_reads);
+        }
+        w.family("ninfer_expert_helper_rechecked_parts_total",
+                 "Resident expert record parts rechecked against their checksum while idle; a "
+                 "record has two.",
+                 "counter");
+        for (const auto& helper : stats.expert_helper_faults) {
+            w.sample(label_text({{"card", helper.card}}), helper.rechecked_parts);
+        }
+    }
+
     if (stats.engram) {
         const auto& engram = *stats.engram;
         w.family("ninfer_engram_row_lookups_total", "Engram row lookups by outcome.", "counter");
@@ -1289,6 +1316,17 @@ Json render_json(const MetricsSnapshotData& data) {
           {"max_records", startup.response_max_records},
           {"max_bytes", startup.response_max_bytes}}},
     };
+    if (!stats.expert_helper_faults.empty()) {
+        Json& faults = result["expert_helper_data_faults"] = Json::array();
+        for (const auto& helper : stats.expert_helper_faults) {
+            faults.push_back({{"card", helper.card},
+                              {"nonfinite", helper.nonfinite_rounds},
+                              {"out_of_range", helper.out_of_range_rounds},
+                              {"resident_record", helper.damaged_records},
+                              {"transient_read", helper.transient_reads},
+                              {"rechecked_parts", helper.rechecked_parts}});
+        }
+    }
     if (stats.engram) {
         const auto& engram       = *stats.engram;
         const auto stall_summary = [](const StallHistogramSnapshot& sample) {

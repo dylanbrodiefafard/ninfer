@@ -203,7 +203,14 @@ every sub-chunk through the DMA ring. The primary retains everything else and al
 state. Each helper returns its FP32 partial rounded to BF16. On the pair, DMA prefill adds Hot
 to the local routed sum before Shared and Cold after Shared; decode and verification add Hot then
 Cold to the local routed sum before Shared. A single helper's partial joins after Shared. The
-primary performs these additions in FP32. Request state has
+primary performs these additions in FP32. Each addition also checks the partial's values: a
+non-finite one, or a magnitude above 2^30, poisons execution at the end of that round like any other
+helper failure, before anything is published. Finite wrong values pass; VQ4B6 and VQ4B7 records
+cannot produce others. The requests in progress end with `expert_helper_fault`,
+and shutdown then saves no state held only in VRAM or RAM. With static residency an idle Engine
+also rechecks the helpers' resident records against their upload checksums, one part of one record
+per card every 250 ms; a mismatch that a second read from memory confirms poisons execution in the
+same way, and so does a card's third unconfirmed one. Request state has
 model-defined formats in per-lane slots and a paged pool sized by `--kv-capacity` (at most
 3,000,000 shared tokens; `auto` reserves `max_concurrency × ceil(max_context / 64)` pages and
 rejects totals above 46,875 pages); `--kv-dtype` accepts only its default `nvfp4`, which selects

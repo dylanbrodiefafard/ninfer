@@ -60,6 +60,18 @@ void run_secondary_cleanup(Step&& step) noexcept {
     } catch (...) {}
 }
 
+// The error an Engine failure publishes to its requests: a helper data fault becomes the typed
+// request error that serving maps, every other failure stays as thrown.
+[[nodiscard]] inline std::exception_ptr
+published_engine_failure(const std::exception_ptr& error) noexcept {
+    try {
+        std::rethrow_exception(error);
+    } catch (const ExpertHelperDataFault& fault) {
+        return std::make_exception_ptr(
+            RequestError(RequestErrorKind::ExpertHelperFault, fault.what()));
+    } catch (...) { return error; }
+}
+
 } // namespace detail
 
 template <class Instance>
@@ -421,6 +433,9 @@ public:
         assign_kv_ram_stats(out, instance_.program->kv_ram_snapshot());
         if constexpr (requires { instance_.program->engram_stats(); }) {
             out.engram = instance_.program->engram_stats();
+        }
+        if constexpr (requires { instance_.program->expert_helper_faults(); }) {
+            out.expert_helper_faults = instance_.program->expert_helper_faults();
         }
         return out;
     }
@@ -5679,7 +5694,7 @@ private:
             detail::run_secondary_cleanup(
                 [&] { instance_.program->shutdown_kv_tiers(load_progress_); });
         }
-        fail_all(error);
+        fail_all(detail::published_engine_failure(error));
     }
 
     void fail_all(const std::exception_ptr& error) noexcept {
@@ -5731,6 +5746,35 @@ private:
             }
         }
         for (const auto& request : pending) { publish_failure(request); }
+    }
+
+    // Waits, holding `lock` on the queue mutex, until `wake` or the maintenance deadline. Until
+    // then a Program with resident expert records to recheck does so in small steps. They run here
+    // and not as a maintenance deadline, which would end the disk tier's idle period each time.
+    // The step releases `lock`, since submit() must never queue behind it.
+    template <class Wake>
+    void wait_idle(std::unique_lock<std::mutex>& lock, const Wake& wake,
+                   const std::optional<Clock::time_point>& deadline) {
+        if constexpr (requires { instance_.program->recheck_idle_experts(); }) {
+            while (!wake()) {
+                lock.unlock();
+                std::optional<std::chrono::milliseconds> interval;
+                {
+                    std::scoped_lock execution_lock(execution_mutex_);
+                    interval = instance_.program->recheck_idle_experts();
+                }
+                lock.lock();
+                if (!interval) { break; }
+                const auto next = Clock::now() + *interval;
+                if (deadline && *deadline <= next) { break; }
+                if (queue_cv_.wait_until(lock, next, wake)) { return; }
+            }
+        }
+        if (deadline) {
+            queue_cv_.wait_until(lock, *deadline, wake);
+        } else {
+            queue_cv_.wait(lock, wake);
+        }
     }
 
     void worker_loop() noexcept {
@@ -5838,10 +5882,12 @@ private:
                         return stopping_ || !pending_.empty() ||
                                control_dirty_.load(std::memory_order_acquire);
                     };
-                    if (maintenance_deadline) {
-                        queue_cv_.wait_until(lock, *maintenance_deadline, wake);
-                    } else {
-                        queue_cv_.wait(lock, wake);
+                    try {
+                        wait_idle(lock, wake, maintenance_deadline);
+                    } catch (...) {
+                        // Thrown by an idle recheck, which runs without the queue lock.
+                        fail_executor(std::current_exception());
+                        return;
                     }
                     // A deadline is a control boundary even when ingress stays empty.
                     if (maintenance_deadline && Clock::now() >= *maintenance_deadline &&

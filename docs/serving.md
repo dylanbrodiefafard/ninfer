@@ -1652,6 +1652,28 @@ without exceeding the pool or the protected head's shadow budget),
 `prologue`, and `lane_rebuild`. A tool-free escalation that exhausts its output or context limit
 emits `tool_loop_escalation`. The JSONL `recovery` event records the symbolic cause when supplied,
 otherwise the raw exhaustion detail.
+`ninfer_expert_helper_data_faults_total{card,kind}` counts the rounds in which an expert helper card
+(its PCI address) returned damaged partial results: `kind="nonfinite"` for infinities or NaNs,
+`kind="out_of_range"` for finite values no correct computation can reach. DeepSeek-V4.1-Flash
+validates every partial where the RTX 5090 adds it. The first damaged round stops the engine: every
+request in progress fails with `expert_helper_fault` (`server_error`, HTTP 500, or an error event
+on a started stream), one stderr line names each card, its first damaged layer, the round sequence
+and the counts, `/health` answers 503, and state held only in VRAM or RAM is discarded instead of
+saved to the SSD tier. Restart the server to continue; startup uploads and checks every record again.
+State still being written to the SSD tier is dropped too. A round that fails for another reason is
+examined in the same way, so damaged results in it also prevent saving; its requests then report
+that other failure.
+This check finds only damage that makes a result infinite, NaN or implausibly large. Most damage
+gives wrong but finite results, above all any damage in a VQ4B6 or VQ4B7 record, whose scales are
+finite for every stored byte, and nearly any in gate or up weights, whose products are quantized to
+8 bits. Only the recheck below finds it, and that runs only with static residency.
+The series is present only with expert helpers, and any value above zero deserves an alert.
+`kind="resident_record"` counts expert records in a card's memory that no longer match the checksum
+their upload verified. While the engine is idle it rechecks one of the two parts of one record on
+each card every 250 ms (static residency only), about 25 minutes for a whole pass. A part that fails
+is read again from memory. If it fails again, the engine stops in the same way. If it matches,
+`kind="transient_read"` counts the wrong read and the engine continues; the third one on a card stops
+it. `ninfer_expert_helper_rechecked_parts_total{card}` shows the progress.
 `ninfer_generation_media_requests_total` counts every generation attempt whose prompt had media,
 whatever its result.
 

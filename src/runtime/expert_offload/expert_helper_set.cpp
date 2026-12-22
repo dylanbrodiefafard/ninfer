@@ -88,6 +88,11 @@ ExpertHelperSet::ExpertHelperSet(const ExpertOffloadModel& model,
                 cuda_stream);
         });
     }
+    if (options.partial_magnitude_limit) {
+        partials_ = std::make_unique<PartialFaultMonitor>(
+            count_, helpers_[kHot]->cuda_view().rounds[0].mailbox.geometry.layers,
+            *options.partial_magnitude_limit);
+    }
     if (count_ == kMaxExpertHelpers) { std::fprintf(stderr, "%s\n", description_.c_str()); }
 }
 
@@ -114,6 +119,7 @@ ExpertHelperSet::~ExpertHelperSet() {
     [[maybe_unused]] HipSharedHostRegistration* const upload = upload_registration_.release();
     [[maybe_unused]] auto* const readback_registration       = iq_readback_registration_.release();
     [[maybe_unused]] auto* const readback                    = iq_readback_.release();
+    [[maybe_unused]] auto* const partials                    = partials_.release();
     if (retain_backing_) { retain_backing_(); }
     std::fprintf(stderr,
                  "expert helper set retaining %zu helpers, %zu RAM-pool registrations and their "
@@ -410,10 +416,11 @@ void ExpertHelperSet::qualify_aliases(const HipSharedHostRegistration& registrat
 
 void ExpertHelperSet::begin_round(std::int32_t rows, std::int32_t width, HelperRoundSplit split,
                                   ColdLaunch cold) {
+    begin_partials("decode");
     const auto helpers = std::span(helpers_).first(count_);
     helper_round::start_all(helpers, [&](std::size_t index) {
         check_start_fault(index);
-        static_cast<void>(helpers_[index]->start_round(rows, width, split));
+        round_sequences_[index] = helpers_[index]->start_round(rows, width, split);
     });
     helper_round::launch(helpers, kHot, helper_round::LaunchBoundary::BeforePrimary,
                          [&] { launch_checked(kHot); });
@@ -441,20 +448,27 @@ void ExpertHelperSet::run_prefill_round(std::span<const std::uint32_t> requests,
                                     "per helper");
     }
     check_failure();
+    begin_partials("prefill");
     std::array<ExpertHelper*, kMaxExpertHelpers> participants{};
     for (std::size_t i = 0; i < count_; ++i) { participants[i] = helpers_[i].get(); }
-    helper_round::prefill(
-        std::span(participants).first(count_), requests,
-        [&](std::size_t role) {
-            check_start_fault(role);
-            static_cast<void>(helpers_[role]->begin_prefill_round(requests[role]));
-        },
-        enqueue, [](ExpertHelper& helper) { helper.seal_prefill_round(); },
-        [&](auto active, auto roles) {
-            helper_round::finish(
-                active, [&](std::size_t index) noexcept { return join_checked(roles[index]); });
-            if (count_ == kMaxExpertHelpers) { hot().bind_device(); }
-        });
+    try {
+        helper_round::prefill(
+            std::span(participants).first(count_), requests,
+            [&](std::size_t role) {
+                check_start_fault(role);
+                round_sequences_[role] = helpers_[role]->begin_prefill_round(requests[role]);
+            },
+            enqueue, [](ExpertHelper& helper) { helper.seal_prefill_round(); },
+            [&](auto active, auto roles) {
+                helper_round::finish(
+                    active, [&](std::size_t index) noexcept { return join_checked(roles[index]); });
+                if (count_ == kMaxExpertHelpers) { hot().bind_device(); }
+                require_valid_partials();
+            });
+    } catch (...) {
+        examine_failed_round();
+        throw;
+    }
 }
 
 void ExpertHelperSet::finish_round(std::chrono::nanoseconds* join_phase_elapsed) {
@@ -468,6 +482,123 @@ void ExpertHelperSet::finish_round(std::chrono::nanoseconds* join_phase_elapsed)
         return joined;
     });
     if (count_ == kMaxExpertHelpers) { hot().bind_device(); }
+    require_valid_partials();
+}
+
+ops::PartialCheck ExpertHelperSet::partial_check(ExpertHelperRole role, std::uint32_t layer) const {
+    if (!partials_) { throw std::logic_error("expert helper set validates no partials"); }
+    return partials_->check(role == ExpertHelperRole::Hot ? kHot : kCold, layer);
+}
+
+void ExpertHelperSet::begin_partials(std::string_view phase) {
+    if (data_fault_) { throw ExpertHelperDataFault(*data_fault_); }
+    round_phase_ = phase;
+    round_sequences_.fill(0);
+}
+
+void ExpertHelperSet::require_valid_partials() {
+    if (!partials_ || !partials_->raised()) { return; }
+    record_partial_faults(true);
+    check_failure(); // Throws the fault just recorded.
+}
+
+void ExpertHelperSet::forget_data_fault() {
+    if (partials_) { partials_->clear(); }
+    data_fault_.reset();
+}
+
+void ExpertHelperSet::examine_failed_round() noexcept {
+    if (data_fault_ || !partials_ || !partials_->raised()) { return; }
+    // Without every drain the primary's stream may still wait, and a counter copy would too.
+    record_partial_faults(std::ranges::all_of(
+        std::span(helpers_).first(count_), [](const auto& helper) { return helper->drained(); }));
+}
+
+void ExpertHelperSet::record_partial_faults(bool primary_joined) {
+    // Poison before the counters are read: a failed read must not license the round either.
+    data_fault_.emplace("expert helper data fault in a " + std::string(round_phase_) +
+                        " round; its counters could not be read");
+    std::optional<PartialFaultReport> report;
+    if (primary_joined) {
+        try {
+            report = partials_->report();
+        } catch (const std::exception& error) {
+            data_fault_.emplace(std::string(data_fault_->what()) + ": " + error.what());
+        }
+    }
+    if (report) {
+        for (std::size_t index = 0; index < count_; ++index) {
+            const PartialFaultReport::Card& card = report->cards[index];
+            if (!card.origin) { continue; }
+            DataFaultCounters& counters = data_fault_counters_[index];
+            if (card.at_origin.nonfinite != 0) { counters.nonfinite_rounds.fetch_add(1); }
+            if (card.at_origin.out_of_range != 0) { counters.out_of_range_rounds.fetch_add(1); }
+        }
+        data_fault_.emplace(partial_fault_message(*report, {.phase = round_phase_,
+                                                            .pcis  = {pcis_[kHot], pcis_[kCold]},
+                                                            .sequences = round_sequences_}));
+    }
+    std::fprintf(stderr, "%s; execution is poisoned\n", data_fault_->what());
+}
+
+bool ExpertHelperSet::recheck_records() {
+    check_failure();
+    bool any = false;
+    for (std::size_t index = 0; index < count_; ++index) {
+        ExpertBankCheck* const bank = helpers_[index]->bank_check();
+        if (bank == nullptr) { continue; }
+        any = true;
+        helpers_[index]->bind_device();
+        const auto outcome = bank->step();
+        if (!outcome) { continue; }
+        DataFaultCounters& counters = data_fault_counters_[index];
+        counters.rechecked_parts.fetch_add(1);
+        if (outcome->matches) { continue; }
+        const ExpertBankPart& part = *outcome->part;
+        const auto layer           = std::ranges::upper_bound(layer_begins_, part.record) - 1;
+        const std::string where    = "expert helper data fault in resident memory: card " +
+                                     pcis_[index] + (index == kHot ? " (hot)" : " (cold)") +
+                                     " layer=" + std::to_string(layer - layer_begins_.begin()) +
+                                     " record=" + std::to_string(part.record - *layer) +
+                                     " part=" + std::to_string(part.part) +
+                                     " failed its upload checksum";
+        // Poison before the second read, which may fail.
+        data_fault_.emplace(where);
+        const auto verdict =
+            recheck_verdict(bank->matches_in_memory(part), counters.transient_reads.load());
+        if (verdict == RecheckVerdict::Damaged) {
+            counters.damaged_records.fetch_add(1);
+            data_fault_.emplace(where +
+                                "; a second read fails too, so the stored bytes are damaged");
+        } else {
+            const std::uint64_t reads = counters.transient_reads.fetch_add(1) + 1;
+            data_fault_.emplace(where +
+                                "; a second read from memory matches, so the first was wrong (" +
+                                std::to_string(reads) + " of at most " +
+                                std::to_string(kMaxTransientReads - 1) + " tolerated)");
+        }
+        const bool poisoned = verdict != RecheckVerdict::Continue;
+        std::fprintf(stderr, "%s; execution %s\n", data_fault_->what(),
+                     poisoned ? "is poisoned" : "continues");
+        if (poisoned) { throw ExpertHelperDataFault(*data_fault_); }
+        data_fault_.reset();
+    }
+    if (any) { hot().bind_device(); }
+    return any;
+}
+
+std::vector<ExpertHelperFaultStats> ExpertHelperSet::data_faults() const {
+    std::vector<ExpertHelperFaultStats> stats;
+    for (std::size_t index = 0; partials_ && index < count_; ++index) {
+        const DataFaultCounters& counters = data_fault_counters_[index];
+        stats.push_back({.card                = pcis_[index],
+                         .nonfinite_rounds    = counters.nonfinite_rounds.load(),
+                         .out_of_range_rounds = counters.out_of_range_rounds.load(),
+                         .damaged_records     = counters.damaged_records.load(),
+                         .transient_reads     = counters.transient_reads.load(),
+                         .rechecked_parts     = counters.rechecked_parts.load()});
+    }
+    return stats;
 }
 
 bool ExpertHelperSet::join_checked(std::size_t role) noexcept {
@@ -480,9 +611,11 @@ bool ExpertHelperSet::join_checked(std::size_t role) noexcept {
 
 void ExpertHelperSet::cancel_and_drain() noexcept {
     helper_round::cancel_and_drain(std::span(helpers_).first(count_));
+    examine_failed_round();
 }
 
 void ExpertHelperSet::check_failure() const {
+    if (data_fault_) { throw ExpertHelperDataFault(*data_fault_); }
     for (std::size_t index = 0; index < count_; ++index) {
         if (count_ == 1) {
             helpers_[index]->check_failure();

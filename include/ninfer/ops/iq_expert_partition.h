@@ -5,6 +5,7 @@
 #include "ninfer/ops/expert_route.h"
 #include "ninfer/ops/i8g32_activation.h"
 #include "ninfer/ops/iq_expert_record.h"
+#include "ninfer/ops/partial_check.h"
 
 #include <cuda_runtime.h> // cudaStream_t
 
@@ -145,8 +146,10 @@ void iq_pair_route_publish(const I8G32Activation& x, const Tensor& logits, const
 // rounds in FP32, Hot then Cold; absent columns are not added. Uses the maps/counts from the
 // publication for this layer. Failure drains without reading that bank's payload; no partial
 // output is licensed on failure. Host errors and buffer lifetimes follow publication.
+// checks[b] classifies the values added from bank b (partial_check.h).
 void iq_pair_mailbox_acquire_join(const IqPairMailbox& banks, std::uint32_t layer, Tensor& y,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream,
+                                  const std::array<PartialCheck, 2>& checks = {});
 
 /**
  * Op: iq_expert_partition
@@ -251,10 +254,10 @@ void iq_expert_prefill_activation(const I8G32Activation& x, Tensor& codes, Tenso
  * acquire landed (rows past the compact count are not read, since no map entry names them), and
  * prefill passes that helper's column_map from iq_expert_prefill_routes. Asynchronous on `stream`,
  * graph-capturable, no workspace; invalid arguments throw std::invalid_argument before any work is
- * queued.
+ * queued. `check` classifies the values added (partial_check.h).
  */
-void iq_expert_join(const Tensor& remote, const Tensor* compact_map, Tensor& y,
-                    cudaStream_t stream);
+void iq_expert_join(const Tensor& remote, const Tensor* compact_map, Tensor& y, cudaStream_t stream,
+                    const PartialCheck& check = {});
 
 /**
  * Op: iq_expert_route_counts
