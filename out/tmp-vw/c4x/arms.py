@@ -115,11 +115,20 @@ RESTORE = (31, 189)
 BOOK_BYTES = 14_515_200  # One expert in MXB3_BOOK64.
 # Importance-weighted squared error relative to the source, by codec (held-out planes, 2026-12-21).
 # vq4b6 has 0.60-0.62 of iq1_m's output error on the first experts measured with its final books; 0.115 is 0.63.
-ERROR = {"iq1_m": 0.182, "vq4b6": 0.115, "iq2_xxs": 0.110, "iq2_xs": 0.082, "mxb3": 0.0124}
+# vq4b7 has 0.97-0.99 of iq2_xs's output error on the same first experts.
+ERROR = {
+    "iq1_m": 0.182,
+    "vq4b6": 0.115,
+    "iq2_xxs": 0.110,
+    "iq2_xs": 0.082,
+    "vq4b7": 0.080,
+    "mxb3": 0.0124,
+}
 USED = ("iq1_m", "iq2_xxs", "iq2_xs", "mxb3")  # What a list may use without --codecs.
 SEGMENT = {
     "iq1_m": 56,
     "vq4b6": 57,
+    "vq4b7": 65,
     "iq2_xxs": 66,
     "iq2_xs": 74,
     "mxb3": 105,
@@ -127,17 +136,19 @@ SEGMENT = {
 }  # Bytes per 256 weights.
 CODECS = list(SEGMENT)
 PLANE_SEGMENTS = 2304 * 5120 // 256
-TABLE_BYTES = {"vq4b6": 4096}  # Stored once in every plane.
+TABLE_BYTES = {"vq4b6": 4096, "vq4b7": 4096}  # Stored once in every plane.
 PRICES = (0.45, 0.6, 0.8, 1.0, 1.15, 1.25, 1.6, 2.0, 3.0)
 # The pack's placement model of a decode or verification round, in microseconds. `--cost FILE` replaces any of
 # these entries. The R9700 times of iq2_xs, mxb3 and mxfp4 were measured on 2026-12-21; its iq1_m and iq2_xxs, and
-# those of the 5090, are scaled from a prototype by their ratio to iq2_xs, and vq4b6 has iq1_m's time for a byte.
+# those of the 5090, are scaled from a prototype by their ratio to iq2_xs, and vq4b6 and vq4b7
+# have iq1_m's time for a byte.
 # cost-measured.json holds the R9700 times measured on 2026-12-21 at 4 and 12 routed columns (mean of both).
 COST = {
     # One read of an expert, [gate and up, down].
     "primary": {
         "iq1_m": [4.608, 2.797],
         "vq4b6": [4.690, 2.847],
+        "vq4b7": [5.348, 3.247],
         "iq2_xxs": [5.958, 3.664],
         "iq2_xs": [5.918, 3.567],
         "mxb3": [7.709, 3.854],
@@ -146,6 +157,7 @@ COST = {
     "helper": {
         "iq1_m": [9.597, 6.168],
         "vq4b6": [9.768, 6.278],
+        "vq4b7": [11.139, 7.159],
         "iq2_xxs": [14.602, 7.993],
         "iq2_xs": [14.802, 8.098],
         "mxb3": [17.467, 8.733],

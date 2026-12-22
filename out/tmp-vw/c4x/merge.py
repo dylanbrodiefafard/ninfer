@@ -22,6 +22,7 @@ import argparse
 import json
 import os
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import gguf
@@ -101,14 +102,20 @@ def main():
     parser.add_argument("--collection", type=Path, nargs="+", required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--weights", type=json.loads, default=WEIGHTS)
+    parser.add_argument("--threads", type=int, default=4, help="layers at once, up to 2 GB each")
     args = parser.parse_args()
     os.umask(0o077)
     writer = gguf.GGUFWriter(path=None, arch="imatrix")
     writer.add_array("imatrix.datasets", ["deepseek-1214-c4-balanced"])
     writer.add_uint32("imatrix.chunk_count", 1)
     scarce = 0
-    for layer in range(LAYERS):
-        values, rows = pool(read_layer(args.collection, layer), layer, args.weights)
+
+    def pooled(layer):
+        return pool(read_layer(args.collection, layer), layer, args.weights)
+
+    with ThreadPoolExecutor(args.threads) as threads:
+        layers = list(threads.map(pooled, range(LAYERS)))
+    for layer, (values, rows) in enumerate(layers):
         scarce += int((rows < 32).sum())
         for part, names in PARTS.items():
             for name in names:
