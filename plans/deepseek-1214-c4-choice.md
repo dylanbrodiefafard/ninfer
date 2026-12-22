@@ -57,7 +57,7 @@ pack was chosen with all coding tasks, though not with recent private chats.
 
 | What | Status | Result |
 |---|---|---|
-| B's new format in the first, larger part of an expert | measured on 954 experts | No measurable loss on coding, and no proven gain. |
+| B's new format in the first, larger part of an expert | measured on 954 experts | No measurable loss on coding, and no proven gain. **Slightly worse on News** (one run, 9 stories). B should make up for that by covering News far better, but that is not tested yet. |
 | The new format in the second, smaller part | measured | Probably slightly worse on coding and News, so B doesn't use it there. |
 | More experts at 3 bits | measured | Closer to the full model on coding. |
 | Turn starts with thinking off | measured, only 4 cases | With many experts at 3 bits the model mostly calls a tool, as the full model does. Today's pack leans to prose. |

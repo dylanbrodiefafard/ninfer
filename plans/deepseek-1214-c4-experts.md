@@ -645,6 +645,19 @@ The second run alone gives `vq4f-gate_up` +0.0027 (-0.0143 to +0.0197) over the 
 new arm is worse in 1 of 3 prompts and 4 of 8 sessions. Against `vq4f` it gains +0.0015 (-0.0055 to +0.0086) over the 8 sessions. The reading
 for the owner stays "no measurable loss, no proven gain".
 
+**Result on News (05:56, one run, 9 stories, 1,152 rows): slightly worse than `packed`.** No rule for News was fixed for this test. All values are finite.
+
+| Arm | Gain over `packed`, mean of 9 stories | Worse in |
+|---|---:|---:|
+| `packed-again` (noise) | +0.0056 (-0.0032 to +0.0143) | 2 of 9 |
+| `vq4f-gate_up` | -0.0064 (-0.0107 to -0.0020) | 7 of 9 |
+| `vq4f` | -0.0012 (-0.0196 to +0.0171) | 4 of 9 |
+
+- The loss is 2.7% of the KL of `packed` (0.237). It is about as large as the noise of `packed-again`, but consistent over the stories.
+- Against `vq4f`: -0.0052 (-0.0221 to +0.0118). `vq4f` itself gave +0.0059 in its first run and -0.0012 in this one.
+- The arm keeps `03u4n`'s experts. It shows what the format costs News, not what B's better coverage of News (10% missed against 27%) brings.
+  Only the real list has both.
+
 **2. The real list** `bm-plus-1gb-downs` with its encoded planes, against `packed`, on both coding panels and the 9 News stories.
 
 - **Units** as in 4g: the 5 sessions of the first panel and the 3 prompts of the second, with a 90% t interval.
