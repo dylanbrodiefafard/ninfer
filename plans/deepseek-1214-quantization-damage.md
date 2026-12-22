@@ -1119,7 +1119,7 @@ Everything here is **measured KL on the stated rows** unless marked calculated.
 
 - The down arm is negative in all three tests, so the rule fixed before the new rows (plan 4g) removed VQ4B6 downs. `vq4f` is the first arm clearly better than 03u4n on coding.
 - **A repeat moved the `vq4f` gain.** On the R9700s the repeat gave −0.0023 where the second panel gave +0.0057; the mean of both runs was reported as
-  +0.0056 [+0.0004, +0.0109] (queue note 04:54; the figures are not reconciled with the two runs). A single run cannot settle differences below about 0.005.
+  +0.0056 [+0.0004, +0.0109] (queue note 04:54). The +0.0056 is the 8-unit mean: first panel plus both runs of the second panel, not the second panel alone. A single run cannot settle differences below about 0.005.
 - **The encoder does not explain the down loss.** In layers 14, 20 and 36 (148 experts, about 2,450 coding rows each) the whole-expert output error is lower in all 148
   experts (19–23% lower with 03u4n's gate/up); errors of a token's experts add up as expected (ratio 1.000–1.005). Local output error
   does not predict KL across planes. VQ4B6 keeps length closer to the source (0.970, 0.983 with feedback; IQ1_M shortens outputs by 3–4%).
@@ -1231,6 +1231,40 @@ in base code and in production and v9k. Healthy data is unaffected; a damaged me
 The fix `9256d7d41` has kernel and test review GO (new `kernels` part, R9700s, about 15 min) and ships with the first server after Wednesday. The 5090 check cannot see damage in VQ4B6 or VQ4B7 records at all (their scales are always finite and small); only the background recheck finds it, and `docs/serving.md` is to be corrected.
 This sharpens the 2026-12-22 note above that a NaN becomes zeros at the next quantizer: the loss can happen already in the helper's rounding.
 
+## Real-list scoring of bm +1 GB spare-2 (2026-12-22 06:14 to 08:28)
+
+Reference program (not the assembled pack), planes as encoded and converted by `real_list.py` (`edbab5533`, review GO), gain in KL to full over 03u4n's own codecs. Rules 4i and their later
+additions (`a1511c641`, 06:21) were written before any of these scores.
+
+| Test | Result | Interval | Limits |
+|---|---|---|---|
+| News, 9 stories, 1,152 rows, one run (R9700s) | KL 0.240 → 0.119, gain +0.121 | [+0.041, +0.201]; 8 of 9 stories better, the other −0.014 | Noise (packed-again) −0.0008 [−0.0100, +0.0084]; 0 non-finite. A repeat was dropped after the score was seen (gain far above noise). The format alone had cost 0.006 in the gate-only arm |
+| Coding, first panel, 640 rows, 5 sessions, one run first (5090), then repeat | +0.0216 and +0.0229 | [+0.0051, +0.0381] for the first run | 5/5 better. Without sessions 0020 and 0026: +0.0296 [+0.0015, +0.0576] |
+| Coding, second panel, 8 sessions = 3 prompts, two runs (R9700s, 5090) | +0.0247 and +0.0234, mean +0.0241; the R9700 run alone [−0.0005, +0.0500] with 7 of 8 sessions better | | A first read of 3 prompts had packed-again (same pack) at −0.0029 [−0.0054, −0.0003], so 3-prompt intervals are not trusted |
+| **Coding, final, 8 units, all 13 sessions** | **+0.0229**; KL 0.063 → 0.044 (−30%) | [+0.0130, +0.0329]; 8/8 units better; without 0020/0026 +0.0276 [+0.0168, +0.0385], 6/6 | Packed-again noise −0.0017 [−0.0035, +0.0001]; 0 non-finite |
+| Coding on text not used to choose the packs, 505 of the first panel's 640 rows, 5 sessions | +0.0231 | [+0.0044, +0.0418]; 5/5, both runs | Made after seeing the scores, so supporting only |
+| Turn starts, decompiling with thinking off, first token of first turns | KL 2.90 → 0.02; log-odds prose difference −6.06 | [−7.38, −4.75]; 8/8 prompts | See below |
+
+- **Limits stated by the page review:** 8 of the 13 coding sessions are in the text used to *choose* the packs (the other 5 alone give the same gain); 13/13 holds only for the two-run mean; the turn-start prompts share most of their text with that selection (4 of 8 helped
+  to choose the recipe). The comparison measures closeness to the full model, not correctness; early turns only; `A final-2` and `b-downs` are not scored; the assembled pack is untested. The News test is **one run** and has the least support; the
+  News cause is not shown.
+- **Turn starts** (first token, decompiling, thinking off): probability that the turn opens with a tool call: full 82–96%, 03u4n 0.1–28%, B 86–98%. The likeliest first token equals the full model's in 8 of 8 prompts for B and 0 of 8 for 03u4n. The 4 prompts never scored before (`start2`): −5.35 [−6.86, −3.83], 4/4. Only the first token, one kind of task, one project.
+  The original rule (8 prompts, whole 90% interval) is met.
+- **Reading across the three tests.** The first read after the gate-only arm (no proven gain on coding, slightly worse on News) had reversed on the real list: the real list differs by its News coverage and turn-control precision, which that arm left out.
+- **Fits.** All four lists fit every needed placement (list-only, full precision): `bm +1 GB` 114.8 MB spare (also with 16 MiB less per card), `b-downs` 311.7, `bm-downs` 311.6, A 124.8 at margin 512; swapped starts 8/8; 8,311 gate/up planes with feedback in the real pack.
+
+## Candidate 4 checks of tonight's later hours (2026-12-22 06:31 to 09:08)
+
+**Encoder.**
+- **VQ4B7 with feedback** (`130e495c2`; 32 experts in layers 5, 14, 30, 38; whole-expert output error, not answers): coding 0.856 [0.817, 0.873], News 0.874 [0.824, 0.902], worst 0.917 and 0.939. Usable for the next pack.
+- **VQ4B6 downs** have no encoder error and less output error than IQ1_M in all 207 experts checked; their model-level loss (−0.0035 over 8 units) is within run noise by this reading, but the first run alone is not proof. Calculated, not scored: dropping them costs about 29 experts, +0.06 points of missed coding share (about 0.0002 KL); using VQ4B6 for about 810 of 1,521 IQ2_XXS downs would remove all drops (coding −0.06, News −0.12 points, error 0.115 against 0.110) and is not covered by any test. Retest design: plan 4j.
+- **Length factors** (1,717 experts, `factors.json`; idle CPU, about 3 h faster than forecast): 03u4n outputs average length 0.920 (0.883–0.961 by layer), VQ4B6 0.966 (172 experts), with feedback 0.983 (62 experts); the factor for length 1 averages 1.088, the least-error factor 0.810; on 4 held-out coding sessions the factor for length 1 gave 1.014 (slightly too much). Scored arms: Tuesday night (rule 4h).
+- Calculated effect of the retest: 6,627 downs carry 44% of coding use, like last night's 1,592, so the effect is not expected to be larger (+0.0025).
+
+**Next server (`deepseek-1214-next`, then `-next-fault-type` `c68ce2c1c`).** Measured on 2026-12-22 morning: passed `op`, `disk`, `sanitizer` (5090); `kernels`, `decode`, `failed`, `recheck` (R9700s; numbers in the ledger). `engine` failed: the test injected the fault, no card was faulty. The server returned the
+raw exception to the client in a prefill round instead of a typed `ExpertHelperFault`. Fix reviewed; receipts for the changed server repeat tonight. The disk-test failure of 04:47 had been a test bug (see above). Measured IQ call times against the base: IQ1_M +4.6 / +6.5 / +2.1% at 1 / 5 / 13 tokens, IQ2_XXS +5.8% at 5, IQ2_XS +4.0% at 5,
+VQ4B6, MXB3 and MXFP4 even; the cause is the combined launch. It is already in the calculated B +1.4/+0.9% and A +2.4/+1.3% (1 / 4 requests), but the cause is not known. The recheck of stored records found damaged bytes and read errors on both R9700s in 5.2 s idle with no measurable power.
+
 ## Corrections (2026-12-22)
 
 - **Encoder gains of 0.43–0.46** are withdrawn (above).
@@ -1264,7 +1298,8 @@ This sharpens the 2026-12-22 note above that a NaN becomes zeros at the next qua
 - Thinking-off prose by layer band (stopped at layer 11 of 40, no output); News test A; hosted holdout replay on 03u4n and cal1.
 - Dose test: News, thinking-off decompiling and turn control are not scored; the experts with a worse codec and the 56 MXFP4 experts at 3 bits are not tested.
 - Moving 3-bit bytes from down to gate/up (factor about 2.4) is for the next pack; the `planes` coding rows repeat the dose results (packed 0.0583 against 0.0568).
-- Real list `bm +1 GB` (spare-2): scoring on all cards and its pack's assembly are running at 2026-12-22 06:28; no result recorded. The gate-only arm showed no proven gain on coding and a small loss on News (one run, no News rule fixed beforehand).
+- Real list `bm +1 GB` (spare-2): scored (see below). Still untested: the assembled pack, `b-downs` and `A final-2` as scored lists, and the real list's News in a second run.
+- Retest of VQ4B6 downs inside B (plan 4j), and the length-corrected downs, for the pack after Wednesday.
 - Repeat the first-panel result of the coding arms with the `vq4f` planes on the real list; one run cannot settle differences below about 0.005.
 - Error feedback: VQ4B7 with feedback (one expert, next pack); the length fit and `down_scale` arms.
 - The non-finite value on 16:00.0: cause unknown. Checksums of the stored state in every scoring run (integrity checks `92fa072d4`, from Tuesday night).

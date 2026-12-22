@@ -279,6 +279,7 @@ Gate design lessons:
   different cards, and a null arm differed by 0.006 from its twin. A repeat of one candidate moved its gain from +0.0057 to −0.0023. Single runs
   cannot settle differences below about 0.005 KL here. Exact repeats of batched runs match on a small share of rows, which is normal. On short
   first-token probes a repeat moved the packed arm by more than 2 nats, so such probes show direction, not rank.
+- **Do not trust an interval over three prompts.** A control arm (the same pack scored again) once showed −0.0029 [−0.0054, −0.0003] on three prompts. A single run that lands within the noise (here ±0.005) needs a repeat, and the mean of both decides; one run alone calls a difference better or worse wrongly in roughly half the cases at realistic noise. A check made on rows after seeing the scores (for example, the rows not used to choose the lists) is supporting only.
 - **Count units, not rows.** Sessions that share a prompt are one unit; eight sessions built from three prompts have three units. Average by unit,
   report row means beside it, and call a result "not shown" when the two disagree in sign.
 - **Set the rule for the unclear case and for a tie before the run,** including the value a mean must reach (a result of +0.00099 against a threshold of
@@ -287,6 +288,8 @@ Gate design lessons:
 - **Lower expert output error is not a better model.** A format change cut whole-expert output error in every tested expert (19–23%), yet the same planes lowered
   the coding and News scores in three separate tests. Local error and output length decide whether an encoder is correct; only the whole-model score decides whether
   a plane is worth its bytes. Gate/up and down planes can differ in sensitivity by a factor of about 2.4 per byte, so test them separately.
+- **Approval covers the description.** If a pack differs from what the owner approved (codecs, size, speed, turn control), it is not approved; ask. Assemble nothing on the strength of an earlier general approval.
+- **Check a start with a real request.** A fault during warm-up can leave a server up but unavailable, so a health endpoint is not enough.
 - **Test the test before the product.** A failing integrity or damage check was a use-after-free in the test itself. A check that cannot see damage (for example, scales that are always finite)
   must say so in its documentation, and a conversion step can hide a fault by itself: one NaN pattern rounded to zero.
 - **A finite check is not an integrity check.** Most flipped bits give finite wrong values, and clamps and quantizers can turn a NaN into

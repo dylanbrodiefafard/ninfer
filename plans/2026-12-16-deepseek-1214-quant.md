@@ -8,7 +8,7 @@ Ledger location (since 2026-12-21): this decision log, the
 [damage record](deepseek-1214-quantization-damage.md) and the
 [generic guide](../docs/maintainer/quantization-damage.md) live on the `deepseek-main` line, the one
 main DeepSeek branch. Updates are made on a ledger branch (now `deepseek-1214-ledgers`) and merge there. The copies on
-`deepseek-1214-max-c2` are frozen. **Last sweep: queue entries up to and including 2026-12-22 06:28.** The next
+`deepseek-1214-max-c2` are frozen. **Last sweep: queue entries up to and including 2026-12-22 09:08.** The next
 sweep starts after that.
 
 ## Inputs
@@ -991,3 +991,49 @@ measured call times unless a row says otherwise; no pack with 3-bit or VQ4 exper
 - New, next pack: gate/up sensitivity factor, output-length fit, `native56`, `raises` on `start2`, the downgrade arm, repeat of the first coding panel on the real list; the swapped-pair test is still in no run order.
 - Gate fix: count each lane/step once, use a third split as yardstick, top-1 on real text and lane correlation in the candidate gate's parity step.
 - Still without a recorded end: all items under "Older items" at 01:54.
+
+### Decisions (2026-12-22 06:28 to 09:08)
+
+Conventions as above. Measurements:
+[damage record](deepseek-1214-quantization-damage.md#real-list-scoring-of-bm-1-gb-spare-2-2026-12-22-0614-to-0828).
+
+| Time | Decision | Reason | By | Status |
+|---|---|---|---|---|
+| 06:33 | **Correction:** the 05:51 entry "owner approval fulfilled" for assembling `bm +1 GB` was wrong. The 01:50 approval holds only if the list matches its description (B then: speed −2.9/+0.8%, coding weight error 0.060, turn control 66/72%, VQ4B6 downs). Spare-2 `bm +1 GB` differs (IQ downs, 0.072, 63/67%, −3.4/+1.0%, +1 GB), and at 01:54 such a difference had been recorded as "wait". Assembly was stopped (processes frozen, not ended, partial output kept) | Coordinating agent's mistake | Coord. | Done. Assembly and `A final-2` (also different from its description) asked of the owner |
+| 06:47 | News repeat of the real list dropped, decided after seeing the result | Gain far above noise | Coord. | Stands; the 5090 repeated the coding panels instead |
+| 06:52, 07:14 | Next server `deepseek-1214-next` (merge of `r9700-next` and the helper check; `b922c2692`, codec gate sealed `fe31cd1b6`, server `84320ede…`) | Brings Tuesday night's tests forward | Coord. | Superseded 08:47 by the typed-error build below. Pack gate not ported to it: new packs keep v9k's gate |
+| 06:31 | For VQ4B6/VQ4B7 records only the idle recheck protects; the 5090's check cannot see their damage | Scales are always finite | Coord. | Stands |
+| 06:52, 08:49 | A recheck under load every 250 ms (about 0.3%, at most 0.5%) is for after Wednesday, as a separate commit | Full idle pass over both R9700s took 5.2 s | Coord. | Open |
+| 07:07 | The ValCraft test hub may start while at least 45 GB stay free; it went off at 07:33 | Memory | Coord. | Done |
+| 08:19–08:24 | The owner's page is rewritten after a review (`77050d70f`, final `9c895f403`): 8 of the 13 coding sessions are in the text used to choose the packs; turn starts share most text; speed row added; ask for b-downs and A as fallbacks too. Fallbacks: memory fails → b-downs; VQ4B6 fails → A; MXB3 fails → 03u4n | Review findings | Coord. | Stands |
+| 08:28 | **Owner (about 08:29): B first tonight; build `bm +1 GB`, `b-downs` and `A final-2` as they now are; 3–4% less speed is fine; optimize speed "later this week".** Assembly resumed | The owner answered the 06:33 question | User | Stands |
+| 08:37, 08:40 | Seal plan: `bm +1 GB` first, `b-downs` as backup, one seal after `b-downs` is verified (about 11:05) with `--split layer-balanced`; the switch to A (if VQ4B6 fails) is prepared and rehearsed; all three assemblies about 2.8 h, finished about 12:00 | | Coord. | Stands; verification of `bm +1 GB` running since 09:02:57. `bm +1 GB` was assembled at 08:36 (94.6 GB including the dense model) |
+| 08:38 | Switch to A: A sealed alone in the afternoon, evening command stopped, latest 01:45 | VQ4B6 failure case | Coord. | Prepared |
+| 08:38 | After every start, send a real request; do not trust `/health` alone. A fault during warm-up is only logged and leaves the server up but unavailable | Found in the review of the error-type fix | Coord. | Stands |
+| 08:38, 08:42, 08:46, 08:47 | **Retest of VQ4B6 downs inside B** (the owner questioned dropping them): B against B with VQ4B6 instead of IQ1_M downs, for the pack after Wednesday; Wednesday's lists unchanged. Rule 4j fixed 08:41 before any score; **changed 08:46**: if the first run lies within ±0.005, the coding panels are repeated and the mean of both decides (a single run alone calls better or worse wrongly in 46–69% of cases with realistic noise). Final 08:47: the format is decided only when `start2` and `start` are in; News has a stronger veto (the new downs carry 54% of use against 22% last night) | A single run is not enough at this size | User (question), coord. (design) | Open; encode after the pack job (start by 14:00, done about 16:15, convert by 17:00). Cost +332.5 MB, about 30 experts fewer |
+| 09:03 | **Production start is 09:30 on Wednesday**, with useful GPU work until 09:12 and the start at 09:15; "about 09:00" in older notes is wrong | Owner: "production is 09:30" | User | Stands. Today's production ran from 09:00 |
+| 09:03 | News reports 09:30, 12:45, 17:45 (done about 17:50), Topics about 14:00; a stop at 17:30 would break the 17:45 report, so the recommended stop is about 17:55 | News schedule | Coord. | The owner decides; the evening plan fits 17:55 (correctness done 18:14–18:26, four main speed pairs by 18:21) |
+| 09:07, 09:08 | ValCraft may run one moderate task and a first review on `deepseek-local` after asking its own user. The pi compaction test is run now, with a thorough test by an Opus agent (done by 16:30; fixes local, no push before review) | | User | Stands. The 09:45 cron was deleted |
+
+**Mistake, for the record.** The assembly of `bm +1 GB` was started at 05:51 on an approval that did not cover it; it ran until 06:35 and was frozen, not restarted. No other pack was affected.
+**Production started early.** Production was started at 08:58 on the strength of older "about 09:00" notes; the owner's time is 09:30 (09:03). Today's start is harmless (the 09:30 News report was served), but Wednesday's start follows 09:30.
+
+### State at 2026-12-22 09:08
+
+| Build or branch | Contents | Status |
+|---|---|---|
+| `deepseek-main-cand1222-loop` `a465e9784` (server `2b158878…`, source `3b485b92c`) | Candidate with the shorter 5090 loop, 03u4n, ranked split, context 409,600 | **In production since 09:00** (started 08:58). Checks passed: local key via the gateway (thinking off and on, stream, tools), the News key (schema and default), the local key refused on the other route, drafting at C1 (283 tok/s) and C4 (110–117 tok/s each, 900-token code prompts), 0 recovery events. The private client is shut off and was not checked |
+| `deepseek-1214-c4-v9k` `126fb0336` | Pack server | Wednesday's server for the packs; v9 fallback |
+| `deepseek-1214-next-fault-type` `c68ce2c1c`, `/build/deepseek-1214-next-typed`, server `df9e321f…` | Next server: one launch, NaN fix, helper check, typed fault | **For later** (Tuesday night, then after Wednesday). See below |
+
+- **Packs.** All planes of all four lists are encoded (`bm +1 GB` 19,086; `b-downs` 18,972; `bm-downs` 18,874; `A final-2` 19,064). A list-only fit check at full precision: all four fit every needed placement (`bm +1 GB` 114.8 MB spare, also with 16 MiB less per card; `b-downs` 311.7; `bm-downs` 311.6; A 124.8 at margin 512), swapped starts 8/8. `bm +1 GB` is assembled and unverified.
+- **Next server.** Passed on the 5090: op, disk, sanitizer (memcheck and racecheck). On both R9700s: `kernels` (all formats, one launch, NaN rounding, damaged data), `decode` (every damaged round found, undamaged repeat exact; copies between the R9700s not covered), `failed` (fault recorded beside helper failure, teardown clean), `recheck` (full pass in 5.2 s, 7,608 and 7,672 parts intact, longest 1.3 ms, damaged stored bytes found, decode refused). `engine` **failed** at 08:32: a prefill round noticed the fault injected by the test and the request received the raw exception instead of `ExpertHelperFault` (wrong error type to the client; round refused, engine stopped, nothing on the SSD, from source and empty files). The fix `c68ce2c1c` has review GO; the build was resealed 08:47, so this morning's receipts for the changed server do not count and the parts repeat tonight. Quick unit tests: 177 of 178 not failed; `ninfer_gqa_attention_test` is slow (FP64 reference on one core, 11–16 min), not hung; it runs once tonight.
+- **IQ call times.** On the next server IQ calls are slower against the base: IQ1_M +4.6 / +6.5 / +2.1% at 1 / 5 / 13 tokens, IQ2_XXS +5.8% at 5, IQ2_XS +4.0% at 5 (spread 0.5–1.9%); VQ4B6, MXB3 and MXFP4 even. The loss comes from the combined launch and is already in the calculated whole-model values (B +1.4/+0.9%, A +2.4/+1.3%); the cause is not known; a `causes` part (`512ed4a01`) runs tonight. `kernels` does not gate on speed.
+- **Open at the cut-off:** verification of `bm +1 GB`, the assemblies of `b-downs` and A, the pi compaction test, the clang-tidy run on the changed lines of the next server.
+
+### Deferred and open items: changes since 06:28
+
+- New for the pack after Wednesday: VQ4B6-downs retest (plan 4j); length-corrected B downs (fit about 4 h idle CPU for 1,700 experts, not started, waits for the down-scale scoring); `native56` and `raises start2` still open; VQ4B7 with feedback is usable (checked on output error only); 73-byte format has no deadline.
+- Tuesday night, after the evening tests of B: next server (typed fault build), engine, decode, failed, recheck, `causes`, codec gate `program`, `served`, `margin`, speed; the gqa test; down-scale scoring with the integrity checks (`80909765a`, rule 4h; report also without `code-0006`).
+- Later: the quality tool's `score()` returns an untyped error; Flash-Next's R9700 kernels still have the old NaN rounding; a recheck under load. The ValCraft in-game check (10:15 or later) needs 57 GB available.
+- Keep until the VQ4B6-downs test is read: `real-list/planes` (98 GB), the packer folders `common`, `a`, `plus-today`, `plus-first`, `plus-gate`, `plus-iq`, and the checkout `deepseek-1214-c4-encode-vq4`.
