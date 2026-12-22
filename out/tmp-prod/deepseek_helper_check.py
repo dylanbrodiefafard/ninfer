@@ -102,6 +102,8 @@ def launch_argv(config, part, visits):
         for node in codec.RENDER_NODES:
             argv += ["--device", node]
         argv += ["-e", f"ROCR_VISIBLE_DEVICES={','.join(codec.HELPER_UUIDS)}"]
+        # Without it HIP takes CUDA_VISIBLE_DEVICES as its own filter and finds no R9700.
+        argv += ["-e", "HIP_VISIBLE_DEVICES=0,1"]
         argv += bind(config["files"]["artifact"]["path"], config["argv"][1])
         argv += bind(config["files"]["engram"]["path"], config["engram"])
     for build in (BUILD, BASE):
