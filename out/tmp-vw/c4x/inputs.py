@@ -9,9 +9,8 @@ layer, because their prompt contains earlier native replies that serving decoded
 and the last prompt row of a replay group are always such rows.
 
 Workloads
-  news     rebuilt News app requests, split by story; the known-wrong story and every request that
-           contains a bias reference title or the known-wrong story's text are left out. Replies are
-           read from --news-replies (one JSON object per line: id, reasoning, content), when given.
+  news     News app requests with the hosted full model's replies, by that set's own story split;
+           built on its own with --news, because the replies arrive later than the rest
   newscase the known-wrong request with replies from the hosted full model (held-out only)
   off      hosted thinking-off calls, by the set's own train and holdout tasks
   offdec   hosted thinking-off decompilation tries, three for fit and two held out
@@ -21,15 +20,14 @@ Workloads
   turn     turn-control decision rows of the ATTR/c3 calibration contexts (held-out guardrail)
 
 Everything written here holds private text and stays under the private directory.
-usage: inputs.py OUT_DIR [--news-replies FILE]
+usage: inputs.py OUT_DIR          every workload but News
+       inputs.py OUT_DIR --news   News only, from the calls saved so far
 """
 
 import argparse
-import csv
 import hashlib
 import json
 import os
-import re
 import runpy
 import subprocess
 from collections import Counter, defaultdict
@@ -47,23 +45,22 @@ from tools.reference.deepseek_v4_1_flash.measure_native_routing import (
 PRIVATE = Path("/home/battlefront/ai/deepseek-1214-calib/private")
 VENDOR = PRIVATE.parent / "tools/vendor/1214"
 NEWS = PRIVATE / "news-sample-20261221"
+NEWS_SET = PRIVATE / "hosted-news-set-20261221"
 OFF = PRIVATE / "hosted-off-set-20261221"
 OFF_PANEL = PRIVATE / "fl-thinking-off-20261221/panel-served/manifest.json"
 V4 = PRIVATE / "corrected-calib-1214-v4/evaluation"
 V4_FIT = PRIVATE / "corrected-calib-1214-v4/calibration/manifest.json"
 TURN_PANEL = PRIVATE / "c3-tests-20261219-173141/panel/manifest.json"
-BIAS_SET = Path("/ssdpool2nvme/local_llm/news_article_summarizer_9000/evals/bias/set_v1.jsonl")
 CASES = Path("/ssdpool2nvme/local_llm/ninfer-dylan/out/sol/quality-cases")
 SERVED_EFFORT = 50  # The server's default when a request names no effort.
 NATIVE_MODEL = 5  # The v4 evidence sidecar's code for native DeepSeek text.
 WORK = PRIVATE / "pi-sessions-20261221"
 BODIES = Path(__file__).resolve().parents[1] / "news-score/off_bodies.mjs"
-NEWS_FIT_ROWS, NEWS_TEST_ROWS = 300_000, 24_000
+NEWS_FIT_ROWS, NEWS_TEST_ROWS = 540_000, 24_000
 WORK_ROWS, CHAT_SESSION_ROWS = 160_000, 16_000
 EOS = 1
 ASSISTANT = 128804
 CONTEXT_COHORTS = {"chat_context", "valcraft_context"}  # v4 sessions without a native reply.
-MIN_CALLS = 3  # Rare request kinds still get this many calls.
 PROBES = 128  # Scored rows per group.
 CODE = (6, 12, 20, 26, 27)
 DEC = (42, 50)
@@ -219,8 +216,7 @@ class Corpus:
                     elif workload == "offdec":
                         reply = reply_rows(ids)
                     else:
-                        # Only a News call with a reply ends in full-model text.
-                        reply[size - 1 : -1] = len(ids) > size
+                        reply[size - 1 : -1] = True
                     self.add(workload, ids, reply, g["cluster"])
 
     def write(self):
@@ -334,61 +330,11 @@ def add_v4_fit(corpus):
         corpus.add(rows[i]["cohort"], ids, table[span])
 
 
-def squash(text):
-    return re.sub(r"\W+", " ", text).casefold().strip()
-
-
-def shingles(text, size=8):
-    words = squash(text).split()
-    return {" ".join(words[i : i + size]) for i in range(len(words) - size + 1)}
-
-
-def news_weights():
-    """Calls per day by kind: two normal days plus two backfilled ones, so divide by four."""
-    weights = {}
-    with (NEWS / "daily_counts.csv").open() as stream:
-        for row in csv.DictReader(stream):
-            if row["kind"] == "ok":
-                weights[row["label"]] = (int(row["2026-12-18"]) + int(row["2026-12-20"])) / 4
-    return weights
-
-
-def news_requests():
-    case = json.loads((NEWS / "known_wrong.json").read_text())["request"]["messages"]
-    story = shingles(case[-1]["content"])
-    titles = [squash(json.loads(x)["title"]) for x in BIAS_SET.read_text().split("\n") if x]
-    titles = [t for t in titles if len(t) >= 20 or (len(t) >= 8 and not t.isascii())]
-    calls = [
-        json.loads(x)
-        for path in sorted((NEWS / "requests").glob("*.jsonl"))
-        for x in path.read_text().split("\n")
-        if x
-    ]
-    blocked = {c["meta"].get("topic") for c in calls if c["request"]["messages"] == case} - {None}
-    kept, dropped = [], Counter()
-    for call in calls:
-        text = "\n".join(m["content"] for m in call["request"]["messages"] if m["role"] == "user")
-        plain = squash(text)
-        if call["meta"].get("topic") in blocked or story & shingles(text):
-            dropped["known-wrong story"] += 1
-        elif any(t in plain for t in titles):
-            dropped["bias reference article"] += 1
-        else:
-            kept.append(call)
-    if not blocked:
-        raise ValueError("the known-wrong request is not in the sample")
-    return kept, dict(dropped)
-
-
 def news_ids(encoder, request):
     messages = [dict(m) for m in request["messages"]]
-    if messages[0]["role"] != "system":
-        messages.insert(0, {"role": "system", "content": ""})
     messages[0]["response_format"] = request["response_format"]["json_schema"]["schema"]
-    kwargs = request.get("chat_template_kwargs") or {}
-    thinking = kwargs.get("enable_thinking", True)
-    prompt = encoder.ids(messages, thinking)
-    return messages, thinking, prompt
+    thinking = request["reasoning_effort"] != "none"
+    return messages, thinking, encoder.ids(messages, thinking)
 
 
 def reply_ids(encoder, messages, thinking, prompt, content, reasoning=""):
@@ -401,51 +347,46 @@ def reply_ids(encoder, messages, thinking, prompt, content, reasoning=""):
     return whole[len(prompt) :]
 
 
-def add_news(encoder, fit, test, replies):
-    """Rows follow daily tokens per kind; stories, not calls, are split between the panels."""
-    calls, dropped = news_requests()
-    weights, kinds = news_weights(), defaultdict(list)
-    for call in calls:
-        topic = call["meta"].get("topic")
-        user = call["request"]["messages"][-1]["content"]
-        story = topic or squash(user)[:200]
-        rendered = news_ids(encoder, call["request"])
-        kinds[call["label"]].append((fraction(story), story, call, rendered))
-    daily = {k: weights.get(k, 0) * np.mean([len(r[2]) for *_, r in v]) for k, v in kinds.items()}
-    total, counts = sum(daily.values()), Counter()
-    for kind, entries in sorted(kinds.items()):
-        entries.sort(key=lambda e: (e[0], e[2]["id"]))
-        for panel, budget, chosen in (
-            (test, NEWS_TEST_ROWS, [e for e in entries if e[0] < 0.25]),
-            (fit, NEWS_FIT_ROWS, [e for e in entries if e[0] >= 0.25]),
-        ):
-            rows, least = 0, MIN_CALLS if panel is fit else 1
-            for i, (_, story, call, (messages, thinking, prompt)) in enumerate(chosen):
-                if i >= least and rows >= budget * daily[kind] / total:
-                    break
-                saved = replies.get(call["id"])
-                if panel is test and not saved:
-                    counts["held out, waiting for a", False] += 1
-                    rows += len(prompt)
-                    continue
-                found = (
-                    [reply_ids(encoder, messages, thinking, prompt, saved["content"],
-                               saved.get("reasoning") or "")]
-                    if saved
-                    else []
-                )  # fmt: skip
-                name = call["id"].replace(":", "-")
-                panel.replay(
-                    "news", name, prompt, found, hashlib.sha256(story.encode()).hexdigest()
-                )
-                rows += len(prompt)
-                counts["fit" if panel is fit else "test", bool(found)] += 1
-    return dropped, {f"{a} {'with' if b else 'without'} reply": n for (a, b), n in counts.items()}
+def add_news(encoder, fit, test):
+    """Calls in the set's send order: a few of every kind first, then by daily weight."""
+    skipped, rows = Counter(), Counter()
+    plan = [json.loads(x) for x in (NEWS_SET / "plan.jsonl").read_text().split("\n") if x]
+    saved = {}
+    for path in (NEWS_SET / "calls").glob("*.json"):
+        call = json.loads(path.read_text())
+        saved[call["id"]] = call
+    for row in plan:
+        call = saved.get(row["id"])
+        panel, budget = {"train": (fit, NEWS_FIT_ROWS), "holdout": (test, NEWS_TEST_ROWS)}[
+            row["split"]
+        ]
+        if call is None:
+            skipped["not collected"] += 1
+            continue
+        reply = call["response"]
+        if reply["error"] or reply["finish_reason"] != "stop":
+            skipped["error or cut reply"] += 1
+            continue
+        messages, thinking, prompt = news_ids(encoder, call["request"])
+        if len(prompt) != reply["usage"]["prompt_tokens"]:
+            skipped["prompt count differs from the API"] += 1
+            continue
+        answer = reply_ids(
+            encoder, messages, thinking, prompt, reply["content"], reply["reasoning"] or ""
+        )
+        if rows[row["split"]] + len(prompt) + len(answer) > budget:
+            skipped["over the row budget"] += 1
+            continue
+        rows[row["split"]] += len(prompt) + len(answer)
+        panel.replay(
+            "news", row["id"].replace(":", "-"), prompt, [answer], " ".join(row["stories"])
+        )
+    return dict(skipped)
 
 
 def add_news_case(encoder, test):
     request = json.loads((NEWS / "known_wrong.json").read_text())["request"]
-    request = dict(request, chat_template_kwargs={"enable_thinking": False})
+    request = dict(request, reasoning_effort="none")
     messages, thinking, prompt = news_ids(encoder, request)
     replies = []
     for path in sorted((CASES / "hosted-news-nothink-20261221").glob("*.json"))[:8]:
@@ -566,36 +507,29 @@ def add_turn(test):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("out", type=Path)
-    parser.add_argument("--news-replies", type=Path)
+    parser.add_argument("--news", action="store_true")
     args = parser.parse_args()
     os.umask(0o077)
     out = args.out.resolve()
     if not out.is_relative_to(PRIVATE.resolve()):
         parser.error(f"the panel must stay under {PRIVATE}")
-    replies = {}
-    if args.news_replies:
-        for line in filter(None, args.news_replies.read_text().split("\n")):
-            saved = json.loads(line)
-            replies[saved["id"]] = saved
-    panels = []
-    for name in ("fit", "test"):
+    for name in ("fit", "test", "corpus"):
         (out / name).mkdir(parents=True)
-        panels.append(Panel(out / name))
-    fit, test = panels
-    encoder = Encoder()
-    summary = dict(zip(("news_left_out", "news_calls"), add_news(encoder, fit, test, replies),
-                       strict=True))  # fmt: skip
-    add_news_case(encoder, test)
-    summary["off_skipped"] = add_off(encoder, fit, test)
-    add_offdec(fit, test)
-    add_start(test)
-    add_v4(test)
-    add_turn(test)
-    (out / "corpus").mkdir()
-    corpus = Corpus(out / "corpus")
-    corpus.panel(fit, ("off", "offdec", "news"))
-    summary["work_left_out"] = add_work(encoder, corpus)
-    add_v4_fit(corpus)
+    fit, test, corpus = Panel(out / "fit"), Panel(out / "test"), Corpus(out / "corpus")
+    encoder, summary = Encoder(), {}
+    if args.news:
+        summary["news_skipped"] = add_news(encoder, fit, test)
+        corpus.panel(fit, ("news",))
+    else:
+        add_news_case(encoder, test)
+        summary["off_skipped"] = add_off(encoder, fit, test)
+        add_offdec(fit, test)
+        add_start(test)
+        add_v4(test)
+        add_turn(test)
+        corpus.panel(fit, ("off", "offdec"))
+        summary["work_left_out"] = add_work(encoder, corpus)
+        add_v4_fit(corpus)
     summary |= {"fit": fit.write(), "test": test.write(), "corpus": corpus.write()}
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
     print(json.dumps(summary, indent=1))
