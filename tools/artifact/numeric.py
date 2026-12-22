@@ -69,8 +69,9 @@ class GgmlBlockFormat:
 
 @dataclass(frozen=True, slots=True)
 class MicroscalingFormat:
-    """An OCP microscaling block format (``tensor-formats.md`` Section 3.7): one UE8M0 scale per
-    ``group_size`` K-consecutive weights, each weight a ``code_bits``-bit element code."""
+    """A format whose scale is one power of two per ``group_size`` K-consecutive weights, each
+    weight a ``code_bits``-bit code: an OCP element (``tensor-formats.md`` Section 3.7) or an index
+    into one of the format's fixed books (Section 3.8)."""
 
     name: str
     code_bits: int
@@ -105,6 +106,7 @@ GGML_IQ2_XXS = GgmlBlockFormat("GGML_IQ2_XXS", 66, 256)
 GGML_IQ2_XS = GgmlBlockFormat("GGML_IQ2_XS", 74, 256)
 GGML_Q5_K = GgmlBlockFormat("GGML_Q5_K", 176, 256)
 MXFP4_E2M1 = MicroscalingFormat("MXFP4_E2M1", 4, 32)
+MXB3_BOOK64 = MicroscalingFormat("MXB3_BOOK64", 3, 32)
 
 
 DIRECT_FORMATS = MappingProxyType({item.name: item for item in (BF16, FP32, I32)})
@@ -117,7 +119,7 @@ EXPERT_CODE_FORMATS = MappingProxyType({item.name: item for item in (F3G32_E4M3F
 GGML_BLOCK_FORMATS = MappingProxyType(
     {item.name: item for item in (GGML_IQ1_M, GGML_IQ2_XXS, GGML_IQ2_XS, GGML_Q5_K)}
 )
-MICROSCALING_FORMATS = MappingProxyType({MXFP4_E2M1.name: MXFP4_E2M1})
+MICROSCALING_FORMATS = MappingProxyType({item.name: item for item in (MXFP4_E2M1, MXB3_BOOK64)})
 NUMERIC_FORMATS = MappingProxyType(
     {
         **DIRECT_FORMATS,
@@ -215,6 +217,7 @@ __all__ = [
     "GGML_Q5_K",
     "I32",
     "MICROSCALING_FORMATS",
+    "MXB3_BOOK64",
     "MXFP4_E2M1",
     "NUMERIC_FORMATS",
     "NVFP4",

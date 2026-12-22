@@ -18,7 +18,7 @@ The storage registry contains exactly these identities:
 | `row-scale-v1` | tensor layout | `FP8_E4M3FN_ROW_BF16S` | positive rank 2 `[N,K]` | 256 bytes |
 | `moe-expert-tiles-v1` | tensor layout | `F3G32_E4M3FN`, `E2M1G16_E4M3FN` | rank 3 `[E,H,I]`, `H % 128 == 0`, `I % 128 == 0` | 256 bytes |
 | `ggml-block-rows-v1` | tensor layout | `GGML_Q5_K` | rank 2 `[N,K]` or 3 `[G,N,K]`, `K % 256 == 0` | 256 bytes |
-| `iq-lane-tiles-v1` | tensor layout | `GGML_IQ1_M`, `GGML_IQ2_XXS`, `GGML_IQ2_XS`, `MXFP4_E2M1` | rank 3 `[E,N,K]`, `N % 16 == 0`, `K % 256 == 0` | 256 bytes |
+| `iq-lane-tiles-v1` | tensor layout | `GGML_IQ1_M`, `GGML_IQ2_XXS`, `GGML_IQ2_XS`, `MXFP4_E2M1`, `MXB3_BOOK64` | rank 3 `[E,N,K]`, `N % 16 == 0`, `K % 256 == 0` | 256 bytes |
 
 These are closed identities, not templates. A format/layout combination not present in the table is
 unsupported. In particular, a direct format cannot use a quantized layout, grouped
@@ -381,13 +381,13 @@ attention output does. Layout decoding returns each block's fields exactly.
 ### 8.1 Geometry
 
 The logical shape `[E,N,K]` is `E` matrices of `N` rows by `K` in one GGUF IQ format with block
-size `B` (56, 66 or 74 bytes per 256 weights), or in `MXFP4_E2M1` with its 136-byte row segment
-(`tensor-formats.md` Section 3.7) as the block. Matrix `e` is plane `e`; a plane is `N/16` tiles
+size `B` (56, 66 or 74 bytes per 256 weights), or in `MXFP4_E2M1` or `MXB3_BOOK64` with its 136-
+or 105-byte row segment (`tensor-formats.md` Sections 3.7 and 3.8) as the block. Matrix `e` is plane `e`; a plane is `N/16` tiles
 by `K/256` chunks, and chunk `(m, q)` holds the 16 blocks of rows `16 m + rho`
 (`rho` in `[0,16)`) for super-block `q`:
 
 ```text
-chunk_bytes   = 16 * B                      (896, 1056, 1184 or 2176)
+chunk_bytes   = 16 * B                      (896, 1056, 1184, 2176 or 1680)
 plane_bytes   = (N / 16) * (K / 256) * chunk_bytes
 chunk (m, q)  at e * plane_bytes + (m * K / 256 + q) * chunk_bytes
 payload_bytes = E * plane_bytes
@@ -400,7 +400,7 @@ Lane `L = 4 g + t` (`L` in `[0,32)`, one 32-lane warp or wave) owns local rows `
 `g + 8` (`r = 1`) and, in every sub-block `ib` (K offsets `32 ib .. 32 ib + 31` of the chunk), the
 eight-weight group `t` (K offsets `32 ib + 8 t .. 32 ib + 8 t + 7`). Entry `e = 2 ib + r` names the
 lane's (row, sub-block) pair. All fields below are copies of the block fields of
-`tensor-formats.md` Sections 3.6 and 3.7 for row `g + 8 r`; multi-byte stream words are
+`tensor-formats.md` Sections 3.6 to 3.8 for row `g + 8 r`; multi-byte stream words are
 little-endian.
 
 This ownership is chosen for exact int8 matrix instructions, whose K step sums in int32 and must
@@ -476,6 +476,25 @@ A lane's four code words of entries `4 j .. 4 j + 3` form one 16-byte load at `5
 quad `g`'s sixteen scale bytes one 16-byte load at `2048 + 16 g`. The chunk holds exactly its 16
 segments' bytes.
 
+### 8.7 `MXB3_BOOK64` chunk (1680 bytes)
+
+With sub-block `ib = 4 q + s` (`q` in {0, 1}, `s` in `[0,4)`):
+
+```text
+[0, 1536)     u32 at 512 u + 16 L + 4 (2 q + r), u in [0,3)
+                bits 4 j .. 4 j + 2   the code of weight 8 t + j of sub-block 4 q + u, row g + 8 r
+                bit 4 j + 3           bit u of the code of weight 8 t + j of sub-block 4 q + 3
+[1536, 1664)  byte 1536 + 16 g + 8 r + ib   descriptor of sub-block ib of row g + 8 r
+[1664, 1680)  byte 1664 + 2 g + r           base word of row g + 8 r
+```
+
+The eight codes of a lane's group in sub-blocks `s < 3` are the nibbles of one word with bit 3
+masked off; those of sub-block 3 are the three words' top nibble bits, `((u0 >> 3) & 0x11111111) |
+((u1 >> 2) & 0x22222222) | ((u2 >> 1) & 0x44444444)`. Row `r`'s words are apart from the other row's,
+so a gfx1201 lane keeps six of each source lane's twelve words. A lane loads 16 bytes at `16 L` of
+each code stream, its quad's 16 descriptor bytes, and its quad's base words. The chunk holds exactly
+its 16 segments' bytes.
+
 ## 9. `raw-bytes-v1`
 
 `raw-bytes-v1` is a required-resource encoding, not a tensor layout. Its enclosing object payload is
@@ -504,8 +523,8 @@ Layout decoding yields only persistent logical words:
 - `row-scale-v1` yields signed E4M3FN code words and exact BF16 row multipliers.
 - `moe-expert-tiles-v1` yields each expert's natural-order gate, up, and down code and E4M3FN
   scale words.
-- `ggml-block-rows-v1` and `iq-lane-tiles-v1` yield the GGUF block fields of every row and
-  super-block exactly.
+- `ggml-block-rows-v1` and `iq-lane-tiles-v1` yield the GGUF block (or microscaling segment) fields of
+  every row and super-block exactly.
 
 Dequantized values follow the reconstruction rule in `tensor-formats.md`. This document does
 not select a quantization encoder, output dtype, accumulation dtype, kernel, runtime device layout,

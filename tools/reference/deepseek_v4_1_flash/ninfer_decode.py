@@ -1,14 +1,16 @@
 """Exact value decoders for the stored tensors of a `deepseek-v4.1-flash/gsq-rco-coder` artifact.
 
 Written from `docs/maintainer/storage-layouts.md` (Sections 3, 7 and 8) and the format formulas
-of `docs/maintainer/tensor-formats.md` (Sections 3.6, 3.7 and 6.2), not from the converter or the
+of `docs/maintainer/tensor-formats.md` (Sections 3.6 to 3.8 and 6.2), not from the converter or the
 layout codec: each decoder reads the stored fields where the layout places them and evaluates the
 normative weight formula. They return float32 values, exact for every format here (IQ values in
 FP64 before the exact cast, Q5_K through `codecs.decode_q5_k` on the unchanged GGUF blocks,
-MXFP4_E2M1 as an E2M1 value times a power of two).
+MXFP4_E2M1 as an E2M1 value and MXB3_BOOK64 as a book entry times a power of two).
 """
 
 import numpy as np
+
+from tools.artifact.mxb3 import BOOKS
 
 from .codecs import _IQ1S, _IQ2XS, _IQ2XXS, _KSIGNS, decode_q5_k
 
@@ -19,6 +21,7 @@ CHUNK_BYTES = {
     "GGML_IQ2_XS": 1184,
     "GGML_IQ1_M": 896,
     "MXFP4_E2M1": 2176,
+    "MXB3_BOOK64": 1680,
 }
 _E2M1 = np.array(
     [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]
@@ -148,11 +151,41 @@ def decode_mxfp4_e2m1_plane(plane: np.ndarray, rows: int, k: int) -> np.ndarray:
     return _assemble(values * power[..., None, None], tiles, k_blocks)
 
 
+def decode_mxb3_book64_plane(plane: np.ndarray, rows: int, k: int) -> np.ndarray:
+    """`iq-lane-tiles-v1` MXB3_BOOK64 (storage-layouts.md Section 8.7): the u32 at
+    512 s + 16 L + 4 (2 q + r) holds in nibble j the code of weight j of lane L = 4 g + t, row
+    g + 8 r, sub-block 4 q + s (bits 0..2) and bit s of the code of sub-block 4 q + 3 (bit 3);
+    byte 1536 + 16 g + 8 r + ib is the descriptor of sub-block ib and byte 1664 + 2 g + r the base
+    word of row g + 8 r; w = BOOKS[descriptor & 63][code] * 2^(base - (descriptor >> 6) - 131)."""
+    tiles, k_blocks = rows // TILE_ROWS, k // 256
+    c = np.ascontiguousarray(plane).reshape(tiles, k_blocks, CHUNK_BYTES["MXB3_BOOK64"])
+    words = c[..., 0:1536].copy().view("<u4").reshape(tiles, k_blocks, 3, 8, 4, 2, 2)
+    nibbles = (words[..., None] >> (4 * np.arange(8, dtype=np.uint32))) & 0xF
+    codes = np.empty((tiles, k_blocks, 2, 8, 8, 4, 8), dtype=np.int64)  # [..., r, g, ib, t, j]
+    for q in range(2):
+        for r in range(2):
+            stream = nibbles[:, :, :, :, :, q, r]  # [..., s, g, t, j]
+            for s in range(3):
+                codes[:, :, r, :, 4 * q + s] = stream[:, :, s] & 7
+            top = stream >> 3
+            codes[:, :, r, :, 4 * q + 3] = top[:, :, 0] | top[:, :, 1] << 1 | top[:, :, 2] << 2
+    descriptor = c[..., 1536:1664].reshape(tiles, k_blocks, 8, 2, 8).transpose(0, 1, 3, 2, 4)
+    descriptor = descriptor.astype(np.int64)  # [..., r, g, ib]
+    base = c[..., 1664:1680].reshape(tiles, k_blocks, 8, 2).transpose(0, 1, 3, 2).astype(np.int64)
+    if (base < 8).any() or (base > 252).any():
+        raise ValueError("MXB3_BOOK64 payload holds a base word outside [8, 252]")
+    book = np.array(BOOKS, dtype=np.float64)[descriptor & 63]  # [..., r, g, ib, 8]
+    values = np.take_along_axis(book[..., None, :], codes, axis=-1)
+    power = np.ldexp(1.0, base[..., None] - (descriptor >> 6) - 131)
+    return _assemble(values * power[..., None, None], tiles, k_blocks)
+
+
 PLANE_DECODERS = {
     "GGML_IQ2_XXS": decode_iq2_xxs_plane,
     "GGML_IQ2_XS": decode_iq2_xs_plane,
     "GGML_IQ1_M": decode_iq1_m_plane,
     "MXFP4_E2M1": decode_mxfp4_e2m1_plane,
+    "MXB3_BOOK64": decode_mxb3_book64_plane,
 }
 
 

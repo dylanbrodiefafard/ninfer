@@ -60,6 +60,13 @@ DeepSeek-V4.1-Flash DSpark drafter (Section 3.7, admission record Section 11.4):
 |---|---|---:|---|
 | `MXFP4_E2M1` | E2M1, 4 bits/weight | 32 | one UE8M0 power of two per group |
 
+`MXB3_BOOK64` is the project's 3-bit encoding of such an MXFP4 matrix, for routed experts of the
+target that do not keep their source codes (Section 3.8, admission record Section 11.5):
+
+| Canonical name | Code | K group | Block scale |
+|---|---|---:|---|
+| `MXB3_BOOK64` | 3-bit index into one of 64 fixed eight-entry books | 32 | one power of two and one book per group |
+
 This is a closed registry, not a template from which arbitrary scalar types, bit widths, and group
 sizes may be constructed. In particular, `FP16`, `I64`, `Q4G32_F16S`, `Q6G128_F16S`, and
 `W8G64_F16S` do not become valid merely because their components look familiar. The use of a
@@ -500,6 +507,38 @@ formula above (`tools/reference/deepseek_v4_1_flash/verify_dspark.py` from the c
 `ninfer_decode.py` from the stored layout); integer-activation (A8) execution is a private
 implementation profile.
 
+### 3.8 Book-coded microscaling: `MXB3_BOOK64`
+
+`MXB3_BOOK64` represents a matrix `[N,K]` (`K % 256 == 0`) as row segments of 256 weights: segment
+`q` of row `n` holds weights `256 q .. 256 q + 255` in eight 32-weight sub-blocks `ib`, as 105
+bytes:
+
+```text
+byte 0                 B, the base exponent word, in [8, 252]
+byte 1 + ib            sub-block descriptor: book b in bits 0..5, exponent offset o in bits 6..7
+bytes 9 + 12 ib .. +11 the 3-bit codes: the code c of weight 32 ib + k in bits 3 k .. 3 k + 2 of
+                       this little-endian 96-bit field
+w = book[b][c] * 2^(B - o - 131)
+```
+
+The 64 books are fixed and normative: `tools/artifact/mxb3.py::BOOKS`. Their entries are int8
+integers of magnitude at most 96 in units of 1/16, so an entry is a multiple of the E2M1 unit of the
+source (`96 / 16 = 6`), and `B - o` is the UE8M0 exponent word the sub-block has in the source. Every
+bit pattern of the descriptors and codes is valid; a base word outside `[8, 252]` is not. Every value
+is an integer of at most seven significant bits times a power of two in `2^-126 .. 2^121`, exact in
+binary32. The scale also factors as `2^(3 - o) * 2^(B - 134)`: an integer level in {1, 2, 4, 8} and a
+normal binary32 factor per row segment.
+
+The producer (`tools/convert/deepseek_v4_1_flash/mxb3_encode.py`) encodes only from source MXFP4
+codes. `B` is the largest exponent word of the segment's nonzero sub-blocks (8 if there is none), and
+`o` the distance of the sub-block's word below it, at most 3; a sub-block farther below is encoded at
+`o = 3`, and one of zeros uses `o = 3`. The producer then takes the book with the least sum of
+importance times squared error over the sub-block, the lower book on a tie, and the nearest entry of
+each weight, the lower one on a tie. Importances are first scaled to integers of at most 24 bits per
+sub-block, which makes the choice exact. The decode oracle is the formula above
+(`tools/reference/deepseek_v4_1_flash/ninfer_decode.py`); integer-activation (A8) execution is a
+private implementation profile.
+
 ## 4. Grouped signed-integer tensor model
 
 ### 4.1 Shape and group axis
@@ -882,14 +921,16 @@ The registry contains no implicit or reserved support for:
 - asymmetric or affine quantization with zero points, other than the per-32 min term of
   `GGML_Q5_K` (Section 3.6);
 - per-channel schemes disguised as an arbitrary group size;
-- codebook formats such as NF4, other than the three IQ lattice grids of Section 3.6;
+- codebook formats such as NF4, other than the three IQ lattice grids of Section 3.6 and the 64
+  books of `MXB3_BOOK64` (Section 3.8);
 - other GGUF K-quant, I-quant, or legacy types, and GGUF block structures as aliases of another
   scheme; the four `GGML_` formats are exact codecs with their own names;
 - GPTQ or AWQ serialization dialects as scheme aliases;
 - any other persistent FP8, FP4, microscaling, or shared-exponent format; `NVFP4` registers only
   the exact E2M1/E4M3FN/divisor contract in Section 3.3, the row-scaled FP8 identity
   registers only the E4M3FN/BF16-multiplier contract in Section 3.4, and `MXFP4_E2M1` only the
-  E2M1/UE8M0-per-32 contract in Section 3.7 (no MXFP6, MXFP8 or MXINT8);
+  E2M1/UE8M0-per-32 contract in Section 3.7 (no MXFP6, MXFP8 or MXINT8), and `MXB3_BOOK64` only
+  Section 3.8;
 - activation, KV-cache, or recurrent-state quantization.
 
 These are exclusions, not judgments that the methods are poor. They have materially different
@@ -998,6 +1039,27 @@ NInfer product owns.
 - **Cost.** One layout codec, one kernel decode and these definitions; the format retires with
   the drafter.
 
+### 11.5 Admission record: `MXB3_BOOK64` (2026-12-21)
+
+`MXB3_BOOK64` is admitted for the routed experts of `deepseek-v4.1-flash` builds from the 1214
+checkpoint, one record plane at a time (gate and up together, or down):
+
+- **Need.** The checkpoint stores experts as MXFP4 (136 bytes per 256 weights). The step below it was
+  `GGML_IQ2_XS` (74 bytes), and expert precision is the largest source of the build's decision error.
+- **Quality basis.** Importance-weighted squared error relative to the source, over 135 matrices of 45
+  experts that did not train the books: 0.0124 at 105 bytes, against 0.0816 for `GGML_IQ2_XS`,
+  0.0298 for GGUF IQ3_XXS (98 bytes) and 0.0190 for IQ3_S (110 bytes) with the same importances. The
+  GGUF formats fit new scales; this one keeps the source's exponents and only merges its 15 values
+  into eight.
+- **Books.** Weighted k-means over the source values of 177 experts from all 40 layers (one optimal
+  eight-level quantizer per book), rounded to 1/16.
+- **Representation and oracle.** Section 3.8.
+- **Layout.** `iq-lane-tiles-v1` (`storage-layouts.md` Section 8.7).
+- **Kernels.** The existing int8 expert kernels: book entries are the int8 weight codes, and the
+  exponent offset is an integer level per 32 weights.
+- **Cost.** One table, one encoder, one layout codec and one kernel decode per device; the format
+  retires with its target.
+
 ## 12. Required conformance evidence
 
 Implementation of this document is protected at the representation boundary, not by tests that scan
@@ -1038,8 +1100,8 @@ to the container and layout contracts. This numeric-format decision does not lea
 questions open:
 
 - persistent quantized weights use the four grouped signed-integer identities,
-  `NVFP4`, `FP8_E4M3FN_ROW_BF16S`, the two routed-expert FP4 formats, or the four GGUF block
-  formats; no spelling constructs another scheme;
+  `NVFP4`, `FP8_E4M3FN_ROW_BF16S`, the two routed-expert FP4 formats, the four GGUF block
+  formats, `MXFP4_E2M1`, or `MXB3_BOOK64`; no spelling constructs another scheme;
 - direct persistent tensors use only `BF16`, `FP32`, and `I32`, with the exact logical words in
   Section 3.1;
 - quantization groups run along the final logical dimension and never cross a leading coordinate;

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from math import prod
 from types import MappingProxyType
 
+from . import mxb3
 from .numeric import (
     GGML_BLOCK_FORMATS,
     MICROSCALING_FORMATS,
@@ -27,10 +28,16 @@ K_ALIGNMENT = 128
 
 SUPER_K = 256
 TILE_ROWS = 16
-IQ_TILE_FORMATS = frozenset(("GGML_IQ1_M", "GGML_IQ2_XXS", "GGML_IQ2_XS", "MXFP4_E2M1"))
+IQ_TILE_FORMATS = frozenset(
+    ("GGML_IQ1_M", "GGML_IQ2_XXS", "GGML_IQ2_XS", "MXFP4_E2M1", "MXB3_BOOK64")
+)
 BLOCK_ROW_FORMATS = frozenset(("GGML_Q5_K",))
 # Bytes of one MXFP4_E2M1 row segment (Section 8.6): eight UE8M0 scales, then 128 code bytes.
 MXFP4_SEGMENT_BYTES = 136
+_MICROSCALING_SEGMENT_BYTES = {
+    "MXFP4_E2M1": MXFP4_SEGMENT_BYTES,
+    "MXB3_BOOK64": mxb3.SEGMENT_BYTES,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -362,7 +369,7 @@ def _tile_format(format: str | GgmlBlockFormat | MicroscalingFormat) -> tuple[st
     if isinstance(spec, MicroscalingFormat):
         if spec.name not in IQ_TILE_FORMATS or MICROSCALING_FORMATS[spec.name] != spec:
             raise ValueError(f"iq-lane-tiles-v1 requires one of {sorted(IQ_TILE_FORMATS)}")
-        return spec.name, MXFP4_SEGMENT_BYTES
+        return spec.name, _MICROSCALING_SEGMENT_BYTES[spec.name]
     spec = _ggml_format(spec, IQ_TILE_FORMATS, "iq-lane-tiles-v1")
     return spec.name, spec.block_bytes
 
@@ -452,7 +459,9 @@ def encoded_size(
         return expert_tiles_geometry(numeric_spec, shape).payload_bytes
     if layout_spec is IQ_LANE_TILES_V1:
         if not isinstance(numeric_spec, GgmlBlockFormat | MicroscalingFormat):
-            raise ValueError("iq-lane-tiles-v1 requires a GGML IQ format or MXFP4_E2M1")
+            raise ValueError(
+                "iq-lane-tiles-v1 requires a GGML IQ format, MXFP4_E2M1 or MXB3_BOOK64"
+            )
         return iq_lane_tiles_geometry(numeric_spec, shape).payload_bytes
     if layout_spec is GGML_BLOCK_ROWS_V1:
         if not isinstance(numeric_spec, GgmlBlockFormat):
