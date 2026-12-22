@@ -134,6 +134,90 @@ def test_encoder_input_contract():
         encode(rows[:, :128], ones[:128], threads=1)
 
 
+def correlated_inputs(rng, columns):
+    """The correlation R of inputs that share a few directions, and the factor argument for it."""
+    mix = rng.standard_normal((columns, 24)) + 0.5
+    moment = mix @ mix.T / 24 + np.eye(columns)
+    root = np.sqrt(np.diagonal(moment))
+    correlation = moment / np.outer(root, root)
+    lower = np.linalg.cholesky(correlation)
+    pivots = np.diagonal(lower).copy()
+    factor = lower / pivots
+    np.fill_diagonal(factor, pivots**2)
+    return correlation, factor.astype(np.float32)
+
+
+def test_error_feedback_takes_the_best_descriptor_for_its_target():
+    """Replays the segments in FP64: the target and weights follow from R, L and the later errors."""
+    rng = np.random.default_rng(4)
+    rows = source_rows(rng, 3, 768)
+    rows[1, 256:512] = 0
+    importance = rng.random(768).astype(np.float32) + 0.01
+    _, factor = correlated_inputs(rng, 768)
+    pivots = np.diagonal(factor).astype(np.float64)
+    lower = np.tril(factor.astype(np.float64), -1) + np.eye(768)
+    weight = importance / importance.sum(dtype=np.float64) * 768
+    root = np.sqrt(weight)
+    values = np.array([[code_values(b, c) for c in range(64)] for b in range(64)], np.float64)
+    encoded = encode(rows, importance, threads=2, factor=factor)
+    assert np.array_equal(encoded, encode(rows, importance, threads=1, factor=factor))
+    for row, segments in zip(rows.astype(np.float64), encoded, strict=True):
+        error = np.zeros(768)
+        for index in (2, 1, 0):
+            own = slice(256 * index, 256 * index + 256)
+            block = lower[own, own]
+            pull = lower[own.stop :, own].T @ error[own.stop :]
+            target = row[own] - np.linalg.solve(block.T, pull) / root[own]
+            search = weight[own] * (block**2 @ pivots[own])
+            _, books, gains, codes = segment_fields(segments[index].tobytes())
+            scale = np.sqrt((search * target**2).sum() / search.sum()) * SCALE_PER_RMS
+            for ib in range(8):
+                x = target[32 * ib : 32 * ib + 32].reshape(8, 1, 1, 1, 4)
+                w = search[32 * ib : 32 * ib + 32].reshape(8, 1, 1, 1, 4)
+                level = np.arange(5, 9).reshape(4, 1, 1, 1)
+                cost = (w * (values * level * scale - x) ** 2).sum(-1)  # [m, gain, book, code]
+                total = cost.min(-1).sum(0)
+                assert total[gains[ib], books[ib]] <= total.min() * (1 + 1e-4)
+                chosen = cost[np.arange(8), gains[ib], books[ib], codes[ib]]
+                best = cost[:, gains[ib], books[ib]].min(-1)
+                assert (chosen <= best + 1e-4 * total.min()).all()
+            stored = np.array([float(v) for v in segment_values(segments[index].tobytes())])
+            error[own] = root[own] * (stored - row[own])
+
+
+def test_error_feedback_lowers_the_output_error_and_keeps_each_rows_length():
+    rng = np.random.default_rng(5)
+    rows = source_rows(rng, 16, 1024)
+    importance = (rng.random(1024) ** 4).astype(np.float32)
+    correlation, factor = correlated_inputs(rng, 1024)
+    root = np.sqrt(importance.astype(np.float64))
+    losses = []
+    for given in (None, factor):
+        segments = encode(rows, importance, threads=2, factor=given)
+        decoded = np.array(
+            [[float(v) for s in row for v in segment_values(s.tobytes())] for row in segments]
+        )
+        # The last of only four bases per row leaves its rounding error in the length.
+        overlap = (importance * decoded * rows).sum(1)
+        assert np.allclose(overlap, (importance * rows.astype(np.float64) ** 2).sum(1), rtol=0.03)
+        error = (decoded - rows) * root
+        losses.append(np.einsum("ij,jk,ik->", error, correlation, error))
+    assert losses[1] < 0.8 * losses[0]
+
+
+def test_error_feedback_without_correlation_keeps_the_codes():
+    rng = np.random.default_rng(6)
+    rows = source_rows(rng, 8, 1024)
+    importance = rng.random(1024).astype(np.float32) + 0.01
+    plain = encode(rows, importance, threads=2)
+    unlinked = encode(rows, importance, threads=2, factor=np.eye(1024, dtype=np.float32))
+    assert np.array_equal(plain[..., 1:], unlinked[..., 1:])
+    with pytest.raises(ValueError, match="FP32"):
+        encode(rows, importance, threads=1, factor=np.eye(512, dtype=np.float32))
+    with pytest.raises(ValueError, match="positive diagonal"):
+        encode(rows, importance, threads=1, factor=np.zeros((1024, 1024), np.float32))
+
+
 def fnv1a(data: bytes) -> int:
     value = 0xCBF29CE484222325
     for byte in data:

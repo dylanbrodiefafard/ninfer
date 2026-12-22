@@ -497,6 +497,9 @@ def encode_layers(campaign):
     }
     if "vq4b6" in campaign.codecs:
         inputs["vq4b6"] = vq4_identity()
+        if args.vq4b6_factors is not None:
+            chosen = range(td.LAYERS) if args.layers is None else args.layers
+            inputs["vq4b6"] |= vq4_plane.use_factors(args.vq4b6_factors, args.vq4b6_plain, chosen)
         # Compiled once, before the workers fork.
         vq4_encode.encode(np.zeros((1, 256), np.float32), np.ones(256, np.float32), threads=1)
     layers = [layer for layer in LAYER_ORDER if args.layers is None or layer in args.layers]
@@ -921,6 +924,18 @@ def main():
         choices=tuple(p.CODECS),
         help="leave the planes in this codec out, as with --common-with; may be repeated",
     )
+    parser.add_argument(
+        "--vq4b6-factors",
+        type=Path,
+        metavar="DIR",
+        help="private Lnn.npy factors with SHA256SUMS: error feedback for VQ4B6 gate and up planes",
+    )
+    parser.add_argument(
+        "--vq4b6-plain",
+        type=Path,
+        metavar="JSON",
+        help='with --vq4b6-factors: a list of "layer:expert" records that get no feedback',
+    )
     parser.add_argument("--iq-encoder", type=Path, help="replacement 1-2-bit encoder")
     args = parser.parse_args()
     # Production and GPU runs come first: this process and its workers use only idle CPU time.
@@ -928,6 +943,8 @@ def main():
     host = Host(args.max_mbps, args.ram_floor, args.limits)
     host.watch()
     os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
+    if args.vq4b6_plain and not args.vq4b6_factors:
+        parser.error("--vq4b6-plain needs --vq4b6-factors")
     if (args.common_with or args.without) and args.command != "encode":
         parser.error("--common-with and --without belong to encode")
     os.umask(0o077)

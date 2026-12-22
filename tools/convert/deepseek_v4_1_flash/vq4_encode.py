@@ -26,10 +26,16 @@ ENCODER_VERSION = 1
 _FLAGS = ("-std=c++20", "-O3", "-march=native", "-mprefer-vector-width=512", "-ffp-contract=off")
 
 
-def recipe() -> str:
-    """Names everything here that determines the encoded bytes, for a cache of encoded planes."""
+def recipe(factor: np.ndarray | None = None) -> str:
+    """Names everything here that determines the encoded bytes, for a cache of encoded planes.
+
+    ``factor`` is the argument of `encode`.
+    """
     books = hashlib.sha256(BOOKS.tobytes()).hexdigest()
-    return f"encoder-{ENCODER_VERSION}:scale-{SCALE_PER_RMS!r}:books-{books}"
+    name = f"encoder-{ENCODER_VERSION}:scale-{SCALE_PER_RMS!r}:books-{books}"
+    if factor is None:
+        return name
+    return f"{name}:feedback-{hashlib.sha256(np.ascontiguousarray(factor)).hexdigest()}"
 
 
 @cache
@@ -47,6 +53,7 @@ def _library() -> ctypes.CDLL:
         ctypes.c_float,
         pointer,
         pointer,
+        pointer,
         int64,
         int64,
         ctypes.c_int,
@@ -55,10 +62,16 @@ def _library() -> ctypes.CDLL:
     return loaded
 
 
-def encode(rows: np.ndarray, importance: np.ndarray, *, threads: int) -> np.ndarray:
+def encode(
+    rows: np.ndarray, importance: np.ndarray, *, threads: int, factor: np.ndarray | None = None
+) -> np.ndarray:
     """The row segments ``[N, K / 256, 57]`` of FP32 ``rows`` ``[N, K]``.
 
     ``importance`` ``[K]`` is the mean square of each input column, up to a common factor.
+
+    With ``factor`` the encoder feeds the error of each segment back into the ones it encodes after
+    it. The factor is FP32 ``[K, K]`` and holds, for the correlation R = L D L^T of the input columns,
+    the unit lower triangular L with D on its diagonal; what is above the diagonal is not read.
     """
     if rows.dtype != np.float32 or importance.dtype != np.float32 or rows.ndim != 2:
         raise TypeError("rows must be an FP32 matrix and importance FP32")
@@ -69,6 +82,12 @@ def encode(rows: np.ndarray, importance: np.ndarray, *, threads: int) -> np.ndar
         raise ValueError("source weights must be finite")
     if not np.isfinite(importance).all() or (importance < 0).any():
         raise ValueError("importance must be finite and nonnegative")
+    if factor is not None:
+        if factor.dtype != np.float32 or factor.shape != (columns, columns):
+            raise ValueError("the factor must be FP32 [K, K]")
+        if not np.isfinite(factor).all() or (np.diagonal(factor) <= 0).any():
+            raise ValueError("the factor must be finite with a positive diagonal")
+        factor = np.ascontiguousarray(factor)
     books = np.ascontiguousarray(BOOKS)
     rows, importance = np.ascontiguousarray(rows), np.ascontiguousarray(importance)
     segments = np.empty((count, columns // SEGMENT_WEIGHTS, VQ4B6_SEGMENT_BYTES), dtype=np.uint8)
@@ -77,6 +96,7 @@ def encode(rows: np.ndarray, importance: np.ndarray, *, threads: int) -> np.ndar
         SCALE_PER_RMS,
         rows.ctypes.data,
         importance.ctypes.data,
+        None if factor is None else factor.ctypes.data,
         count,
         columns,
         threads,

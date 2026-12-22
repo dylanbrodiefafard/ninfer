@@ -206,3 +206,38 @@ def test_a_changed_vq4b6_encoder_keeps_the_other_planes(tmp_path):
     assert len(pack.Campaign.shared_planes(campaign, 0, receipt["inputs"])) == 2
     with pytest.raises(ValueError, match="other importance or encoder"):
         pack.Campaign.shared_planes(campaign, 0, {"encoder": 2})
+
+
+def test_feedback_reaches_gate_and_up_of_the_records_that_are_not_plain(tmp_path, monkeypatch):
+    vq4_plane = pack.vq4_plane
+    monkeypatch.setattr(vq4_plane.td, "LAYERS", 2)
+    monkeypatch.setattr(
+        vq4_plane.vq4_encode,
+        "encode",
+        lambda *_, factor, **_options: None if factor is None else factor[0, 0],
+    )
+    rows = []
+    for layer in range(2):
+        path = tmp_path / f"L{layer:02d}.npy"
+        pack.np.save(path, pack.np.full((4, 4), layer + 1, pack.np.float32))
+        rows.append(f"{pack.sha256(path)}  {path.name}\n")
+    (tmp_path / "SHA256SUMS").write_text("".join(rows))
+    plain = tmp_path / "plain.json"
+    plain.write_text('["1:7"]')
+
+    def factor(*record):
+        return vq4_plane.segments(None, *record, None, None)
+
+    try:
+        assert factor(1, 3, "w1") is None  # Off by default.
+        inputs = vq4_plane.use_factors(tmp_path, plain, [0, 1])
+        assert str(tmp_path) not in json.dumps(inputs) and inputs["plain"] == ["1:7"]
+        assert [factor(0, 7, "w1"), factor(1, 3, "w3")] == [1, 2]
+        assert factor(1, 3, "w2") is None and factor(1, 7, "w1") is None
+        assert vq4_plane.use_factors(tmp_path, None, [0]) != inputs
+        path.write_bytes(b"changed")
+        with pytest.raises(ValueError, match="layer 1 differs"):
+            vq4_plane.use_factors(tmp_path, None, [1])
+    finally:
+        vq4_plane.FACTORS.clear()
+        vq4_plane.PLAIN.clear()

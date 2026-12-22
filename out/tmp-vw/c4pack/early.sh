@@ -4,6 +4,8 @@
 # usage: early.sh today|vq4b6 A.json B.json [B2.json]     with IMPORTANCE set as for run.sh
 # `today` encodes the planes in today's codecs and MXB3, `vq4b6` after it the VQ4B6 planes. The second may
 # run from another checkout with a changed VQ4B6 encoder: it still uses the planes of the first.
+# `vq4b6` needs FACTORS, the private folder of the error feedback, and takes PLAIN, a JSON list of the
+# "layer:expert" records without feedback. Both are part of the reuse key; the final packs need the same.
 # B2 is B's list with VQ4B7, while that format is undecided. This checkout cannot encode VQ4B7 planes and
 # leaves them out; the planes of B that would become VQ4B7 come last.
 # It pauses while TIMED-RUN or ENCODE-PAUSE exists in the main checkout's out/tmp-prod, and follows the rates
@@ -36,8 +38,10 @@ today)
     ;;
 vq4b6)
     share+=(--share "$EARLY/common" --share "$EARLY/a" --share "$EARLY/b-today")
-    if [[ -n $b2 ]]; then encode "$b" b-sure "${sure[@]}"; fi
-    encode "$b" b
+    feedback=(--vq4b6-factors "${FACTORS:?folder of the VQ4B6 factors}")
+    if [[ -n ${PLAIN:-} ]]; then feedback+=(--vq4b6-plain "$PLAIN"); fi
+    if [[ -n $b2 ]]; then encode "$b" b-sure "${sure[@]}" "${feedback[@]}"; fi
+    encode "$b" b "${feedback[@]}"
     ;;
 *)
     echo "unknown phase $phase" >&2
