@@ -158,6 +158,9 @@ ConstructedTarget construct_registered(const EngineOptions& options, DeviceConte
     if (!options.expert_profile.empty()) {
         throw std::invalid_argument("--expert-profile is a DeepSeek 1214 superset option");
     }
+    if (!options.expert_primary_pins.empty()) {
+        throw std::invalid_argument("--expert-primary-pins is a DeepSeek-V4.1-Flash option");
+    }
     if (options.expert_pair_split) {
         throw std::invalid_argument("--expert-pair-split is a DeepSeek-V4.1-Flash option");
     }
@@ -318,7 +321,7 @@ ConstructedTarget construct_deepseek(const EngineOptions& options, DeviceContext
     auto progress                             = artifact_progress(options.load_progress);
     auto model                                = timed_startup_phase("dense-weights", [&] {
         return DeepSeekV4_1Flash::load(reader, device, progress.callback ? &progress : nullptr,
-                                       options.expert_profile);
+                                       options.expert_profile, options.expert_primary_pins);
     });
     const std::size_t available_after_weights = current_free_device_bytes();
     auto instance = std::make_unique<DeepSeekV4_1FlashInstance>(std::move(model), options, device);

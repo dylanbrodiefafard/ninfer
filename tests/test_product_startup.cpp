@@ -96,6 +96,11 @@ void check_deepseek_capacity() {
     options.expert_pair_split = ExpertPairSplit::LayerBalanced;
     rejects(options, "--expert-pair-split needs two static helpers");
     options.expert_pair_split.reset();
+    options.expert_primary_pins = "none";
+    rejects(options, "--expert-primary-pins needs two static helpers");
+    options.expert_primary_pins = "auto";
+    DeepSeek::validate_options(options);
+    options.expert_primary_pins.clear();
     options.expert_helper_pcis = {"0000:13:00.0"};
     rejects(options, "--prefill-mode replay with one --expert-helper-pci");
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER

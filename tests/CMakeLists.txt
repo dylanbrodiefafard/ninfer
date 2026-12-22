@@ -363,6 +363,13 @@ ninfer_add_test(ninfer_deepseek_v4_1_flash_expert_placement_test
   SOURCES targets/deepseek_v4_1_flash/test_expert_placement.cpp
   LIBRARIES ninfer_deepseek_v4_1_flash ninfer_artifact)
 set_tests_properties(ninfer_deepseek_v4_1_flash_expert_placement_test PROPERTIES LABELS cpu)
+# The decomp load and placement path on a real artifact
+# (NINFER_DEEPSEEK_V4_1_FLASH_DECOMP_WEIGHTS), without a GPU.
+ninfer_add_test(ninfer_deepseek_v4_1_flash_expert_load_real_test
+  SOURCES targets/deepseek_v4_1_flash/test_expert_load_real.cpp
+  LIBRARIES ninfer_deepseek_v4_1_flash ninfer_artifact OpenSSL::Crypto)
+set_tests_properties(ninfer_deepseek_v4_1_flash_expert_load_real_test PROPERTIES
+  LABELS cpu SKIP_RETURN_CODE 77)
 
 ninfer_add_test(ninfer_deepseek_v4_1_flash_flex_mirrors_test
   SOURCES targets/deepseek_v4_1_flash/test_flex_mirrors.cpp

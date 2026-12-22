@@ -105,6 +105,12 @@ void Package::validate_options(const EngineOptions& options,
         throw std::invalid_argument("deepseek-v4.1-flash/gsq-rco-coder: --expert-pair-split "
                                     "needs two static helpers");
     }
+    if (!options.expert_primary_pins.empty() && options.expert_primary_pins != "auto" &&
+        (options.expert_helper_pcis.size() != kMaxExpertHelpers ||
+         options.expert_residency.mode != ExpertResidency::Static || options.expert_flex_mirrors)) {
+        throw std::invalid_argument("deepseek-v4.1-flash/gsq-rco-coder: --expert-primary-pins "
+                                    "needs two static helpers without flex mirrors");
+    }
     // The DeepSeek policies do not use Flash-Next's round-wide criticality gate.
     reject(options.expert_residency.criticality_gate.has_value(), "--expert-residency-gate");
     if (options.expert_helper_pcis.size() == kMaxExpertHelpers) {
@@ -169,8 +175,10 @@ void Package::validate_options(const EngineOptions& options,
 
 std::unique_ptr<LoadedModel> Package::load(const artifact::Reader& reader, DeviceContext& device,
                                            artifact::LoadProgress* progress,
-                                           std::string_view expert_profile) {
-    return std::make_unique<LoadedModel>(reader, device, progress, expert_profile);
+                                           std::string_view expert_profile,
+                                           std::string_view expert_primary_pins) {
+    return std::make_unique<LoadedModel>(reader, device, progress, expert_profile,
+                                         expert_primary_pins);
 }
 
 Package::Frontend Package::make_frontend(const LoadedModel& model) {

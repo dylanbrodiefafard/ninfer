@@ -463,8 +463,11 @@ namespace {
 
 // Applies --expert-primary-pins (bind_expert_inventory) to the bound decomp inventory.
 void apply_primary_pins(ExpertRecordFiles& experts, std::string_view pins) {
-    if (pins.empty() || pins == "auto") { return; }
+    // MXFP4 stays on the 5090 by default until its gfx1201 kernels are qualified on the GPU.
+    const bool automatic = pins.empty() || pins == "auto";
+    if (automatic) { pins = "mxfp4"; }
     if (experts.profile != "decomp") {
+        if (automatic) { return; }
         throw std::invalid_argument("--expert-primary-pins requires the decomp expert profile");
     }
     const bool marked = experts.mixed_layers.has_value();

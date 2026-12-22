@@ -25,7 +25,8 @@ Gate and up share a codec; down can differ. Budget the *difference from the repl
 (or the full record for a restore), not half a native promotion: IQ1_M/IQ1_M → IQ2_XS/IQ2_XS
 adds 2,488,320 bytes versus 11,059,200 for a native promotion. That is a payload comparison,
 not a promise about admission in 96 GB: per-card reserves, KV, mirrors and load balance decide
-what fits. Native MXFP4 remains primary-only and unmirrored. IQ records can go on any card.
+what fits. A record goes on any card whose Op reads both its codecs; MXFP4 needs gfx1201 kernels to
+leave the 5090.
 
 ## Object set and binding
 
@@ -42,8 +43,8 @@ within a bucket.
 Under each `text/layers/<layer>/routed_experts/decomp_extra/codec/<gate_up>-<down>/`, use
 `source_ids` (`[n]` contiguous-le I32, sorted and unique), `gate_up` (`[n,4608,5120]`) and `down`
 (`[n,5120,2304]`). Use fixed lowercase slugs `iq1_m`, `iq2_xxs`, `iq2_xs`, `mxfp4`; the lane-tile
-tensors have the exact corresponding numeric formats. Allow the nine IQ pairs and the one
-MXFP4/MXFP4 pair. Omit empty buckets. Every extra occurs in exactly one bucket (even with the
+tensors have the exact corresponding numeric formats. Allow every pair of codecs. Omit empty
+buckets. Every extra occurs in exactly one bucket (even with the
 layer-default pair); a core row with no bucket uses the inherited cal1 planes, and a core row
 in a bucket replaces both inherited planes. A core entry with its inherited pair is redundant
 and invalid; restoring that pair means selecting the inherited bytes. A pair with only one

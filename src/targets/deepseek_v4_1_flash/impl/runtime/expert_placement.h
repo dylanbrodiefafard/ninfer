@@ -196,10 +196,11 @@ struct PairExpertPlacementModel {
     Helper cold{0.45e12, 6.5e9, 30e-6};             // chipset Gen4 x4
     std::array<HelperPlacementModel::Round, 4> rounds = HelperPlacementModel{}.rounds;
     double prefill_columns_per_decode_round           = 2.0; // upper bound before decode cap
-    // Provisional incremental costs per device launch, pending fixed-route graph replay.
-    std::array<double, 3> mixed_projection_launch_seconds{1e-6, 1e-6, 1e-6};
+    // Provisional incremental costs per device launch, pending fixed-route graph replay. A gfx1201
+    // kernel boundary measured 2.2 to 2.7 us, paid whether or not the round routes to the kernel.
+    std::array<double, 3> mixed_projection_launch_seconds{1e-6, 2.5e-6, 2.5e-6};
     // The mixed helper launches a merge and, only for decode/verify, a completion publisher.
-    std::array<double, 2> mixed_helper_epilogue_launch_seconds{1e-6, 1e-6};
+    std::array<double, 2> mixed_helper_epilogue_launch_seconds{2.5e-6, 2.5e-6};
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     // Use the independently resolved, qualified PCIe paths, with provisional effective payload
@@ -296,6 +297,11 @@ struct PrefillSchedule {
 // every record by both planes' codecs on each GPU and by the launches its codecs open there, and a
 // final pass applies each layer's best move or exchange: between the helpers only for
 // LayerBalanced, which keeps the primary's records.
+//
+// A helper pays the launches of an MXFP4 plane in every round once it holds one in a layer, which
+// costs more than a rarely routed record or two save. When MXFP4 records may leave the primary, the
+// plan therefore releases them in the few layers with the most idle MXFP4 bytes, as many layers as
+// make the modelled decode round shortest.
 [[nodiscard]] ExpertPlacementPlan
 plan_decomp_placement(const ExpertRecordFiles& files, std::span<const std::uint64_t> counts,
                       const std::array<std::uint64_t, 3>& budgets,

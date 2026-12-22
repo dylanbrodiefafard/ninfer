@@ -407,6 +407,10 @@ struct EngineOptions {
     // of helper-owned records. KV reclaims the copies on reservation.
     bool expert_flex_mirrors = false;
     std::string expert_profile; // DeepSeek 1214 superset: empty selects the artifact default.
+    // DeepSeek decomp with two static helpers only: the records the 5090 must own, as auto, none,
+    // mxfp4 or the path of a layer:source list. Empty is auto, which pins every record with an
+    // MXFP4 plane. Other targets reject a value.
+    std::string expert_primary_pins;
     // DeepSeek with two static helpers only; unset selects ExpertPairSplit::Ranked. Other targets
     // and layouts reject a value.
     std::optional<ExpertPairSplit> expert_pair_split;

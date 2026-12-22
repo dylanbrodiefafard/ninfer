@@ -56,6 +56,10 @@ int main() {
         parse({"ninfer", "model.ninfer", "--prompt", "hi", "--expert-pair-split", "layer-balanced"})
                 .expert_pair_split == ninfer::ExpertPairSplit::LayerBalanced,
         "CLI did not forward the helper-pair record split");
+    failures += check(
+        parse({"ninfer", "model.ninfer", "--prompt", "hi", "--expert-primary-pins", "pins.txt"})
+                .expert_primary_pins == "pins.txt",
+        "CLI did not forward the primary's pinned records");
     {
         const auto two = parse({"ninfer", "model.ninfer", "--prompt", "hi", "--expert-helper-pci",
                                 "0000:13:00.0", "--expert-helper-pci", "0000:2A:00.0",

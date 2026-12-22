@@ -97,6 +97,7 @@ constexpr std::string_view kUsage =
   --prefill-mode full|replay  run prompt steps in the selected mode (default full)
   --expert-helper-pci ADDRESS  select an R9700 by PCI address
   --expert-profile NAME        select cal1, code or decomp on the 1214 superset
+  --expert-primary-pins auto|none|mxfp4|FILE  the decomp records the 5090 must own (default auto)
   --pair-placement MODE        band (default), interleaved, symmetric-mirrors, ranked-mirrors,
                                or layer-balanced
   --expert-flex-mirrors        seed primary KV-backed mirrors of helper records
@@ -142,6 +143,7 @@ struct Options {
     fs::path map_in, map_out;
     bool content_identity = false;
     std::string expert_profile;
+    std::string expert_primary_pins;
     bool check_stocked_copies        = false;
     std::int32_t lanes               = kBaselineLanes;
     std::int32_t prompt              = 1100;
@@ -177,6 +179,8 @@ Options parse(int argc, char** argv) {
             o.tier = take();
         } else if (a == "--expert-profile") {
             o.expert_profile = take();
+        } else if (a == "--expert-primary-pins") {
+            o.expert_primary_pins = take();
         } else if (a == "--out") {
             o.out = take();
         } else if (a == "--logit-output") {
@@ -1237,7 +1241,7 @@ int run(const Options& o) {
     const std::vector<Stream> streams = read_streams(o);
     ninfer::DeviceContext device(0);
     const ninfer::artifact::Reader reader(o.weights);
-    const ds::LoadedModel model(reader, device, nullptr, o.expert_profile);
+    const ds::LoadedModel model(reader, device, nullptr, o.expert_profile, o.expert_primary_pins);
     // Without --kv-capacity, 4,096 tokens per lane (flex: 196,608 tokens, three extents).
     const auto capacity =
         o.kv_capacity.value_or(o.flex_mirrors ? 196608 : std::int64_t{o.lanes} * 4096);

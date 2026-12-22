@@ -1220,11 +1220,27 @@ ExpertPlacementPlan make_expert_placement_plan(const PairExpertPlacement& pair) 
     return pair_plan(pair, kCoreWidths);
 }
 
-ExpertPlacementPlan plan_decomp_placement(const ExpertRecordFiles& files,
-                                          std::span<const std::uint64_t> counts,
-                                          const std::array<std::uint64_t, 3>& budgets,
-                                          const PairExpertPlacementModel& model,
-                                          ExpertPairPlacementMode mode) {
+namespace {
+
+bool has_mxfp4_plane(ops::IqExpertCodecPair pair) {
+    return pair.gate_up == ops::IqExpertCodec::Mxfp4 || pair.down == ops::IqExpertCodec::Mxfp4;
+}
+
+// Whether each layer's MXFP4 records may leave the primary, where ExpertRecordFiles allows it.
+using ReleasedLayers = std::array<bool, kLayers>;
+
+// Plans one choice of released layers (plan_decomp_placement).
+ExpertPlacementPlan plan_released_layers(const ExpertRecordFiles& files,
+                                         std::span<const std::uint64_t> counts,
+                                         const std::array<std::uint64_t, 3>& budgets,
+                                         const PairExpertPlacementModel& model,
+                                         ExpertPairPlacementMode mode,
+                                         const ReleasedLayers& released) {
+    const auto primary_only = [&](std::size_t layer, std::size_t expert) {
+        return files.primary_only(layer, expert) ||
+               (files.mixed_layers && !released[layer] &&
+                has_mxfp4_plane(files.mixed_layers->at(layer).at(expert).codecs));
+    };
     LayerWidths widths{}, iq_widths{};
     for (std::size_t layer = 0; layer < widths.size(); ++layer) {
         widths[layer] = files.active[layer].records.size();
@@ -1241,7 +1257,7 @@ ExpertPlacementPlan plan_decomp_placement(const ExpertRecordFiles& files,
     std::size_t row            = 0;
     for (std::size_t layer = 0; layer < widths.size(); ++layer) {
         for (std::size_t expert = 0; expert < widths[layer]; ++expert) {
-            if (!files.primary_only(layer, expert)) {
+            if (!primary_only(layer, expert)) {
                 if (files.mixed_layers) {
                     mixed.push_back(
                         mixed_service(files.mixed_layers->at(layer).at(expert), full, row));
@@ -1277,7 +1293,7 @@ ExpertPlacementPlan plan_decomp_placement(const ExpertRecordFiles& files,
     std::size_t slot = 0;
     for (std::size_t layer = 0; layer < widths.size(); ++layer) {
         for (std::size_t expert = 0; expert < widths[layer]; ++expert) {
-            const bool native = files.primary_only(layer, expert);
+            const bool native = primary_only(layer, expert);
             active.tiers.push_back(native ? PairExpertTier::Primary : pair.tiers[slot]);
             for (std::size_t bank = 0; bank < active.mirrors.size(); ++bank) {
                 if (!pair.mirrors[bank].empty()) {
@@ -1288,6 +1304,70 @@ ExpertPlacementPlan plan_decomp_placement(const ExpertRecordFiles& files,
         }
     }
     return pair_plan(active, widths);
+}
+
+} // namespace
+
+ExpertPlacementPlan plan_decomp_placement(const ExpertRecordFiles& files,
+                                          std::span<const std::uint64_t> counts,
+                                          const std::array<std::uint64_t, 3>& budgets,
+                                          const PairExpertPlacementModel& model,
+                                          ExpertPairPlacementMode mode) {
+    // The MXFP4 bytes each layer could move to a helper, weighted by how seldom a column reads
+    // them.
+    std::array<double, kLayers> idle_bytes{};
+    if (files.mixed_layers) {
+        LayerWidths widths{};
+        for (std::size_t layer = 0; layer < widths.size(); ++layer) {
+            widths[layer] = files.active[layer].records.size();
+        }
+        if (std::accumulate(widths.begin(), widths.end(), std::size_t{0}) != counts.size()) {
+            throw std::invalid_argument(
+                "expert placement: decomp counts must cover all active rows");
+        }
+        const auto hits = hit_model(counts, model.rounds, widths);
+        std::size_t row = 0;
+        for (std::size_t layer = 0; layer < widths.size(); ++layer) {
+            for (std::size_t expert = 0; expert < widths[layer]; ++expert, ++row) {
+                const auto& file = files.mixed_layers->at(layer).at(expert);
+                if (has_mxfp4_plane(file.codecs) && !files.primary_only(layer, expert)) {
+                    idle_bytes[layer] += static_cast<double>(file.gate_up.bytes + file.down.bytes) *
+                                         std::exp(-hits.weighted[row]);
+                }
+            }
+        }
+    }
+    std::vector<std::size_t> layers;
+    for (std::size_t layer = 0; layer < idle_bytes.size(); ++layer) {
+        if (idle_bytes[layer] > 0.0) { layers.push_back(layer); }
+    }
+    if (layers.empty()) {
+        return plan_released_layers(files, counts, budgets, model, mode, ReleasedLayers{});
+    }
+    std::ranges::stable_sort(
+        layers, [&](std::size_t a, std::size_t b) { return idle_bytes[a] > idle_bytes[b]; });
+    std::optional<ExpertPlacementPlan> best;
+    double best_seconds = 0.0;
+    std::string unfunded;
+    ReleasedLayers released{};
+    for (std::size_t count = 0;;) {
+        // A choice that leaves too many bytes on the primary has no plan; a later one may.
+        try {
+            auto plan = plan_released_layers(files, counts, budgets, model, mode, released);
+            const double seconds =
+                model_decomp_placement(files, plan, counts, model).decode_seconds;
+            if (!best || seconds < best_seconds) {
+                best         = std::move(plan);
+                best_seconds = seconds;
+            }
+        } catch (const std::invalid_argument& error) { unfunded = error.what(); }
+        if (count == layers.size()) { break; }
+        // Steps of a quarter keep the search near a dozen plans.
+        const auto next = std::min(layers.size(), count + 1 + count / 4);
+        for (; count < next; ++count) { released[layers[count]] = true; }
+    }
+    if (!best) { throw std::invalid_argument(unfunded); }
+    return std::move(*best);
 }
 
 PairPlacementTimes model_decomp_placement(const ExpertRecordFiles& files,

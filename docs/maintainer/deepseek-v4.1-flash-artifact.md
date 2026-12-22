@@ -186,8 +186,8 @@ extra ID order. Router rows list unique source IDs in ascending order and includ
 only the six unbiased sqrt-softplus scores are normalized. DSpark is unchanged. Inactive
 records stay on disk. Both expanded profiles require two static helpers without flex mirrors.
 Code puts extras on Hot before stocking mirrors. Decomp prices the ragged IQ inventory across
-all three banks and allocates optional static helper mirrors last. Source MXFP4 replacements are
-primary-only and never mirrored; the 5090 computes separate IQ and native job groups into the
+all three banks and allocates optional static helper mirrors last. Source MXFP4 replacements
+are primary-only and never mirrored unless `--expert-primary-pins none` or a pin list releases them; the 5090 computes separate IQ and native job groups into the
 same per-route contribution slots and merges in router order. The required decomp policy
 tensor `text/routed_experts/decomp_hot_mirror_min_bytes` (`I32 [2]`, one nonnegative little-endian
 signed 64-bit value) sets the minimum post-durable Hot budget for mirrors. This is a space floor,
@@ -219,7 +219,10 @@ The experimental marked decomp object set is specified in
 [`plans/deepseek-1214-mixcodec.md`](../../plans/deepseek-1214-mixcodec.md). Its marker,
 `text/routed_experts/decomp_codec_inventory_version`, is contiguous-le I32 `[1]` with value
 1. It replaces the legacy decomp expert planes with typed pair buckets, not the logical
-router directory or the cal1/code contents. Marked decomp uses the same two-static-helper,
+router directory or the cal1/code contents. Any two codecs may share a record, gate and up in one
+and down in the other, and any card may own or copy a record when its kernels read both codecs
+(`helper` in `kIqExpertCodecs`, `include/ninfer/ops/iq_expert_record.h`); `--expert-primary-pins`
+keeps records on the 5090. Marked decomp uses the same two-static-helper,
 no-tail admission contract, with per-record byte accounting and per-projection codec schedules.
 The primary and each helper reduce their routed contributions once; the helper returns one
 BF16 partial per compact column. The marker and the selected typed planes are part of the

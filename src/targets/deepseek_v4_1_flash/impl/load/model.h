@@ -99,8 +99,8 @@ struct ExpertInventory {
 /**
  * Binds the whole artifact as LoadedModel does and returns the selected expert inventory, without
  * a device. `primary_pins` (--expert-primary-pins) names the decomp records the 5090 must own:
- *   empty or auto  MXFP4 records of an unmarked pack, none of a marked one
- *   none, mxfp4    no record, or every record with an MXFP4 plane
+ *   mxfp4          every record with an MXFP4 plane; empty and auto mean the same
+ *   none           no record
  *   a file         one `layer:source` per line; blank lines and lines starting with # are skipped
  * Every value but auto needs the decomp profile. Throws artifact::ArtifactError as LoadedModel
  * does and std::invalid_argument for an unusable pin list.

@@ -53,6 +53,9 @@ int main() {
         parse({"ninfer-serve", "model.ninfer", "--expert-profile", "decomp"}).expert_profile ==
             "decomp",
         "server did not forward the decomp startup selector");
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--expert-primary-pins", "none"})
+                              .expert_primary_pins == "none",
+                      "server did not forward the primary's pinned records");
     {
         const std::vector<std::string> args{"ninfer-serve", "model.ninfer", "--expert-pair-split"};
         const auto split = [&](const char* value) {
