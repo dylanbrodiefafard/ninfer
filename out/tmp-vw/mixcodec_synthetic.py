@@ -39,8 +39,9 @@ COPY_BYTES = 8 << 20
 ENCODER_THREADS = 4
 
 
-def choose(native, core, default):
-    """Cycle through the pair families of one layer's MXFP4 records, in source ID order."""
+def choose(native, core, default, turn):
+    """Cycle through the pair families of one layer's MXFP4 records, in source ID order, from
+    family `turn` on."""
     gate, down = default
     anywhere = (
         (CONTROL, CONTROL),
@@ -70,7 +71,6 @@ def choose(native, core, default):
         (gate, "vq4b6"),
     )
     changes = {}
-    turn = 0
     for source in native:
         inherited = source in core
         # A record outside the core has no plane in the layer codec to reuse.
@@ -87,7 +87,8 @@ def pair_map(base):
     changes = {}
     for layer, ids in enumerate(core):
         native = p.native_ids(base, layer, p.DECOMP)
-        for source, choice in choose(native, ids, p.default_pair(layer)).items():
+        # A layer has fewer such records than there are families, so each layer starts elsewhere.
+        for source, choice in choose(native, ids, p.default_pair(layer), 5 * layer).items():
             changes[layer, source] = choice
     return changes
 
