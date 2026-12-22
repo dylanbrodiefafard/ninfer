@@ -122,4 +122,12 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   add_executable(ninfer_expert_helper_link_probe ${PROJECT_SOURCE_DIR}/tools/expert_helper_link_probe.hip)
   ninfer_hip_target(ninfer_expert_helper_link_probe)
   target_link_libraries(ninfer_expert_helper_link_probe PRIVATE ninfer_hip_core)
+
+  # Decode rounds beside a prefill chunk on one card (out/tmp-overlap-probe/RUN.md).
+  add_executable(ninfer_deepseek_overlap_r9700 deepseek_overlap/overlap_r9700.hip)
+  ninfer_hip_target(ninfer_deepseek_overlap_r9700)
+  target_include_directories(ninfer_deepseek_overlap_r9700 PRIVATE ${PROJECT_SOURCE_DIR})
+  target_link_libraries(ninfer_deepseek_overlap_r9700 PRIVATE ninfer_hip_ops)
+  ninfer_add_op_bench(ninfer_deepseek_overlap_5090 SOURCES deepseek_overlap/overlap_5090.cu)
+  target_include_directories(ninfer_deepseek_overlap_5090 PRIVATE ${PROJECT_SOURCE_DIR})
 endif()

@@ -41,9 +41,15 @@ private:
     std::string pci_;
 };
 
+// Scheduling priority of a HipStream. High takes the device's highest priority. The HIP runtime
+// honours it only when the process sets DEBUG_HIP_IGNORE_STREAM_PRIORITY=0; the streams of each
+// priority then have hardware queues of their own.
+enum class HipStreamPriority : std::uint8_t { Normal, High };
+
 class HipStream {
 public:
     HipStream();
+    explicit HipStream(HipStreamPriority priority);
     ~HipStream();
     HipStream(const HipStream&)            = delete;
     HipStream& operator=(const HipStream&) = delete;

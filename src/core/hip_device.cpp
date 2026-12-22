@@ -81,9 +81,19 @@ HipDeviceInfo HipDevice::info() const {
     return result;
 }
 
-HipStream::HipStream() : device_(current_device()) {
+HipStream::HipStream() : HipStream(HipStreamPriority::Normal) {}
+
+HipStream::HipStream(HipStreamPriority priority) : device_(current_device()) {
     hipStream_t stream = nullptr;
-    check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create stream");
+    if (priority == HipStreamPriority::Normal) {
+        check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create stream");
+    } else {
+        int lowest  = 0;
+        int highest = 0;
+        check(hipDeviceGetStreamPriorityRange(&lowest, &highest), "stream priority range");
+        check(hipStreamCreateWithPriority(&stream, hipStreamNonBlocking, highest),
+              "create high-priority stream");
+    }
     stream_ = stream;
 }
 
