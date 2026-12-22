@@ -51,7 +51,7 @@ bool StockedCopyReplay::audit(
         throw std::logic_error("invalid stocked-copy packet geometry");
     }
     bool mixed_rows = false;
-    std::optional<std::int32_t> pair;
+    std::optional<ops::IqExpertCodecPair> pair;
     for (const auto id : packet.ids) {
         if (id == ops::kIqHelperInactiveExpert) { continue; }
         if (id < 0 || id >= bank.width) {
@@ -59,9 +59,8 @@ bool StockedCopyReplay::audit(
         }
         const auto row     = static_cast<std::size_t>(id);
         const auto& record = records[row];
-        const auto tag     = ops::iq_expert_codec_tag(record.codecs);
-        mixed_rows |= pair && *pair != tag;
-        pair             = tag;
+        mixed_rows |= pair && *pair != record.codecs;
+        pair             = record.codecs;
         const auto index = active_offset + row;
         if (read_.at(index)) { continue; }
         const auto gate = static_cast<std::size_t>(record.gate_up.bytes);
@@ -99,6 +98,7 @@ bool StockedCopyReplay::audit(
                                                    .codecs           = schedule.codecs,
                                                    .width            = bank.width,
                                                    .row_codecs       = schedule.row_codecs,
+                                                   .slots            = schedule.slots,
                                                    .gate_up_eligible = schedule.gate_up,
                                                    .down_eligible    = schedule.down},
                                         .y      = static_cast<ExpertDecodeResult*>(output_.data())},

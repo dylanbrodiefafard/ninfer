@@ -364,6 +364,7 @@ struct MixedDispatch {
         ops::IqPairRoundCost cost{};
     };
 
+    ops::IqCodecSlots slots; // of tags
     std::vector<std::int32_t> tags;
     std::vector<std::uint32_t> service_ns;
     std::array<Layer, kLayers> layers{};

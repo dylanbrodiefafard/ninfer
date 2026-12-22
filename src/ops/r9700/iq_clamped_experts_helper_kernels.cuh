@@ -1593,9 +1593,9 @@ struct Params {
     std::int32_t bucket;
 };
 
-// Two lists of one bucket per codec. A mixed call uses stream-ordered projection and merge,
+// Two lists of one bucket per codec slot. A mixed call uses stream-ordered projection and merge,
 // so these controls do not need the legacy completion counter.
-constexpr int kIqBuckets    = static_cast<int>(kIqExpertCodecCount);
+constexpr int kIqBuckets    = static_cast<int>(kIqPackCodecs);
 constexpr int kMixedCounts  = 2 * kIqBuckets;
 constexpr int kMixedControl = 2 * kMixedCounts;
 // A mixed-capable workspace can alternate schedules. Preserve the legacy completion counter
@@ -1659,7 +1659,7 @@ __device__ __forceinline__ void group_items(const Params& p, int n, const float*
         constexpr int kPerLane = kExperts / kWave;
         static_assert(kExperts % kWave == 0);
         // One packed item total per codec takes one wave scan per projection.
-        using Counts = iq::PackedCodecCounts<kIqExpertCodecCount>;
+        using Counts = iq::PackedCodecCounts<kIqPackCodecs>;
         using Packed = typename Counts::Word;
         static_assert(kMostItems < (1 << Counts::kBits));
         int entries_sum = 0;
@@ -1673,8 +1673,8 @@ __device__ __forceinline__ void group_items(const Params& p, int n, const float*
             entries_sum += count;
             if constexpr (Mixed) {
                 const int pair = expert < p.width ? p.row_codecs[expert] : 0;
-                gate_sum += Counts::field(items, iq::tag_codec(pair, 0));
-                down_sum += Counts::field(items, iq::tag_codec(pair, 1));
+                gate_sum += Counts::field(items, iq::tag_slot(pair, 0));
+                down_sum += Counts::field(items, iq::tag_slot(pair, 1));
             } else {
                 items_sum += items;
             }
@@ -1716,7 +1716,7 @@ __device__ __forceinline__ void group_items(const Params& p, int n, const float*
             entry_base += count;
             if constexpr (Mixed) {
                 const int pair = expert < p.width ? p.row_codecs[expert] : 0;
-                const int gate = iq::tag_codec(pair, 0), down = iq::tag_codec(pair, 1);
+                const int gate = iq::tag_slot(pair, 0), down = iq::tag_slot(pair, 1);
                 s_item_base[expert] =
                     Counts::before(gate_total, gate) + Counts::count(gate_prefix, gate);
                 s_down_base[expert] =
@@ -1751,10 +1751,7 @@ __device__ __forceinline__ void group_items(const Params& p, int n, const float*
         int first         = s_base[expert];
         const auto record = p.records[expert];
         auto down_plane   = record;
-        if constexpr (Mixed) {
-            constexpr auto planes = iq::kGateUpPlanes<kIqExpertCodecCount>;
-            down_plane += planes.bytes[iq::tag_codec(p.row_codecs[expert], 0)];
-        }
+        if constexpr (Mixed) { down_plane += iq::tag_down_offset(p.row_codecs[expert]); }
         for (int k = 0; k < items; ++k) {
             const int size                   = count / items + (k < count % items ? 1 : 0);
             p.items[s_item_base[expert] + k] = Item{record, first, size};

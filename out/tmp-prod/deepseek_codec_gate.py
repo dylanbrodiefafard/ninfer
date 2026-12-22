@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify per-plane expert codecs on every card, for one deepseek-1214-codec build.
+"""Qualify per-plane expert codecs on every card, for one deepseek-1214-codec-vq4 build.
 
 Five parts, each under only the GPU locks it needs, so the first three can run beside work on the
 other cards:
@@ -16,8 +16,9 @@ three times its estimate. A failed step does not stop the later ones. Running a 
 only the steps that have not passed, and does nothing when the part has passed. The TIMED-RUN mark
 exists while `served` runs; a mark that a killed run of this script left is replaced.
 
-MXFP4 may leave the 5090 by default, so --seal, and with it every GPU part, is refused until its
-correctness test has passed on an R9700 with the same kernels.
+MXFP4 and VQ4B6 may own R9700 memory only once their correctness tests have passed there, so --seal,
+and with it every GPU part, is refused until both have passed on an R9700 in one build that has the
+R9700 kernels of the build under test.
 
 --seal runs on the CPU and hashes the build and packs once; the GPU parts then only compare file
 stamps.
@@ -25,8 +26,8 @@ stamps.
 Logit criteria of `program`, fixed before any run:
   - Production pack, base build against this build: the files must be identical. Both builds must
     print the same placement, so every record runs the same arithmetic on the same card.
-  - Synthetic pack, `pinned` against `swapped`: `pinned` keeps every record with an MXFP4 or MXB3
-    plane on the 5090; `swapped` moves every record that `pinned` has on the 5090 to an R9700. An
+  - Synthetic pack, `pinned` against `swapped`: `pinned` keeps every record with an MXFP4, MXB3
+    or VQ4B6 plane on the 5090; `swapped` moves every record that `pinned` has on the 5090 to an R9700. An
     R9700 rounds its partial sum to BF16 and adds in another order, so the logits cannot be identical.
     Over all rows the mean KL must be at most 0.025 and the top-1 agreement at least 0.95: P5's
     envelope for two routes of one model (kRouteFloorKl, kRouteFloorTop1). Neither run has mirrors, so
@@ -54,19 +55,20 @@ import deepseek_main_gate as gate
 from deepseek_main_gate import Cell
 from engram_ab_worker import atomic_json
 
-ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-codec-gate"
-WORKTREE = gate.CHECKOUT / "out/worktrees/deepseek-1214-codec"
-MIXED = WORKTREE / "out/tmp-codec/full/mixed.ninfer"
+ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-codec-vq4-gate"
+WORKTREES = gate.CHECKOUT / "out/worktrees"
+WORKTREE = WORKTREES / "deepseek-1214-codec-vq4"
+# mixcodec_synthetic.py wrote it; the runs do not stream weights from this disk.
+MIXED = Path("/home/battlefront/ai/deepseek-1214-codec-vq4/full/mixed.ninfer")
 RECEIPT = MIXED.with_name("receipt.json")
 # An interpreter with NumPy, for the logit comparison on the host.
 NUMPY_PYTHON = gate.CHECKOUT / "out/tmp-1214/pipeline/.venv/bin/python"
 TIMED_RUN = gate.CHECKOUT / "out/tmp-prod/TIMED-RUN"
-# The separate R9700 build whose correctness test qualifies MXFP4 (out/tmp-mxfp4-hip/run.sh).
-R9700_BUILD = Path("/build/deepseek-1214-codec-r9700")
-R9700_BUILDER = "ninfer-builder-dual-gpu"
-R9700_RESULTS = WORKTREE / "out/tmp-mxfp4-hip/results-codec-branch"
 PANELS = gate.CHECKOUT / "out/sol/deepseek-v41/s7b/panels"
-BUILDS = {"base": Path("/build/deepseek-1214-balance"), "codec": Path("/build/deepseek-1214-codec")}
+BUILDS = {
+    "base": Path("/build/deepseek-1214-balance"),
+    "codec": Path("/build/deepseek-1214-codec-vq4"),
+}
 CUDA_TEST = "tests/ninfer_iq_clamped_experts_test"
 HIP_TEST = "tests/ninfer_iq_clamped_experts_helper_test"
 P5 = "src/targets/deepseek_v4_1_flash/ninfer_deepseek_v4_1_flash_p5"
@@ -89,6 +91,14 @@ class Limit:
     cap: float
 
 
+# The separate R9700 build whose correctness runs qualify these codecs. Both need a pass of one test
+# binary with all six codecs, because they share the grouping kernels of mixed packets:
+#   PLAN=vq4b6 BUILD=R9700_BUILD RESULTS=R9700_RESULTS out/tmp-mxfp4-hip/run.sh
+#   ONLY=mxfp4 BUILD=R9700_BUILD RESULTS=R9700_RESULTS out/tmp-mxfp4-hip/run.sh
+R9700_CODECS = ("mxfp4", "vq4b6")
+R9700_BUILD = Path("/build/deepseek-1214-vq4-hip-g4")
+R9700_BUILDER = "ninfer-builder-dual-gpu"
+R9700_RESULTS = WORKTREES / "deepseek-1214-vq4-hip/out/tmp-mxfp4-hip/results-vq4b6-g4"
 # The Op tests print a line per case; P5 is silent while it loads 93 GB and replays packets.
 ORACLE = Limit(2, 3, 6)
 PROGRAM = Limit(3, 6, 10)
@@ -96,7 +106,7 @@ PROGRAM = Limit(3, 6, 10)
 RESIDENT = Limit(3, 15, 20)
 VISIT = Limit(2.5, 3, 8)
 STEPS = {
-    "primary": {"cuda-oracle": ORACLE},
+    "primary": {"cuda-oracle": ORACLE, "cuda-vq4b6": ORACLE},
     # No run of this test has been timed, and compute-sanitizer may hold its output to the end.
     "racecheck": {"cuda-racecheck": Limit(10, 60, 60)},
     "helper": {"hip-mixed-0": ORACLE, "hip-mixed-1": ORACLE, "hip-homogeneous": ORACLE},
@@ -131,9 +141,11 @@ CODEC_LINE = re.compile(
     re.MULTILINE,
 )
 # The codecs no layer uses by default.
-ADDED_CODECS = ("mxfp4", "mxb3")
-# block_bytes of kIqExpertCodecs. A gate|up plane has 5,760 chunks of 16 blocks, a down plane 2,880.
-BLOCK_BYTES = {"iq1_m": 56, "iq2_xxs": 66, "iq2_xs": 74, "mxfp4": 136, "mxb3": 105}
+ADDED_CODECS = ("mxfp4", "mxb3", "vq4b6")
+# block_bytes and table_bytes of kIqExpertCodecs. A gate|up plane has 5,760 chunks of 16 blocks, a
+# down plane 2,880, and each ends with the codec's table.
+BLOCK_BYTES = {"iq1_m": 56, "iq2_xxs": 66, "iq2_xs": 74, "mxfp4": 136, "mxb3": 105, "vq4b6": 57}
+TABLE_BYTES = {"vq4b6": 4096}
 PLANE_BLOCKS = (16 * 5760, 16 * 2880)
 ENTRY = """
 for lock in /locks/*; do
@@ -171,20 +183,20 @@ def stamp(path):
     return [value.st_size, value.st_mtime_ns, value.st_ino]
 
 
-def mxfp4_qualified(results, test_sha):
-    """Require a passing MXFP4 correctness log of the R9700 test with this SHA-256."""
-    log, receipt = results / "mxfp4-rerun.log", results / "mxfp4-rerun.sha256"
+def qualified(codec, results, test_sha):
+    """Require a passing R9700 correctness log of the codec by the test with this SHA-256."""
+    log, receipt = results / f"{codec}-rerun.log", results / f"{codec}-rerun.sha256"
     if not log.is_file() or not receipt.is_file():
-        raise RuntimeError(f"MXFP4 is not qualified on the R9700: no passing {log}")
+        raise RuntimeError(f"{codec} is not qualified on the R9700: no passing {log}")
     if receipt.read_text().strip() != test_sha:
         raise RuntimeError(f"{log} is of another R9700 test binary")
     return {"cases": op_cases(log.read_text()), "test_sha256": test_sha}
 
 
 def r9700_qualification():
-    """MXFP4's R9700 result, valid only while the build under test has the same kernels."""
+    """The codecs' R9700 results, valid only while the build under test has the same kernels."""
     test = gate.run("docker", "exec", R9700_BUILDER, "sha256sum", str(R9700_BUILD / HIP_TEST))
-    value = mxfp4_qualified(R9700_RESULTS, test.split()[0])
+    value = {codec: qualified(codec, R9700_RESULTS, test.split()[0]) for codec in R9700_CODECS}
     script = "out/tmp-prod/uniform_kernels.py"
     digests = [
         gate.run(
@@ -245,9 +257,9 @@ def seal():
         if hashes[name] != checks[f"{name}_sha256"]:
             raise RuntimeError(f"the {name} differs from production's")
     return {
-        "version": 2,
+        "version": 3,
         "source_revision": revision,
-        "mxfp4_r9700": qualification,
+        "r9700": qualification,
         "binaries": binaries,
         "image": checks["image_id"],
         "argv": argv,
@@ -521,7 +533,14 @@ LINES = ("stdbuf", "-oL")
 
 def primary_part(steps, _config):
     test = gate.VERIFIED / f"codec-{Path(CUDA_TEST).name}"
-    return steps.run("cuda-oracle", lambda *a: op_cases(command([*LINES, test, "--mixed"], *a)))
+
+    def oracle(name, option):
+        return steps.run(name, lambda *a: op_cases(command([*LINES, test, option], *a)))
+
+    return {
+        "mixed": oracle("cuda-oracle", "--mixed"),
+        "homogeneous": oracle("cuda-vq4b6", "--vq4b6"),
+    }
 
 
 def racecheck_part(steps, _config):
@@ -568,7 +587,7 @@ def program_run(directory, limit, config, arm, artifact, split, *extra):
 
 
 def added_codec_records(values):
-    """Records with an MXFP4 or MXB3 plane on the 5090, the hot and the cold R9700, per codec."""
+    """Records with a plane of each added codec on the 5090, the hot and the cold R9700."""
     return {
         codec: [
             sum(counts[side] for pair, *counts in values["codecs"] if codec in pair)
@@ -579,7 +598,7 @@ def added_codec_records(values):
 
 
 def require_added_codecs(values, on_primary, on_helpers):
-    """Require records of both codecs on (True) or off (False) the 5090 and each R9700."""
+    """Require records of every added codec on (True) or off (False) the 5090 and each R9700."""
     records = added_codec_records(values)
     for codec, counts in records.items():
         expected = (on_primary, on_helpers, on_helpers)
@@ -592,7 +611,7 @@ def require_added_codecs(values, on_primary, on_helpers):
 
 
 def added_codec_pins(receipt):
-    """The --expert-primary-pins list of every record with an MXFP4 or MXB3 plane."""
+    """The --expert-primary-pins list of every record with a plane of an added codec."""
     return "".join(
         f"{index}:{source}\n"
         for index, layer in enumerate(receipt["layers"])
@@ -608,7 +627,12 @@ def swapped_map(assignment, receipt, usable):
     for layer in receipt["layers"]:
         for source in sources[row : row + len(layer["records"])]:
             codecs = layer["records"][str(source)]["new"]
-            sizes.append(sum(n * BLOCK_BYTES[c] for n, c in zip(PLANE_BLOCKS, codecs, strict=True)))
+            sizes.append(
+                sum(
+                    n * BLOCK_BYTES[c] + TABLE_BYTES.get(c, 0)
+                    for n, c in zip(PLANE_BLOCKS, codecs, strict=True)
+                )
+            )
         row += len(layer["records"])
     if row != len(owners):
         raise RuntimeError("the receipt and the placement map list different records")
@@ -785,7 +809,7 @@ def server(directory, limit, binary, config, artifact=None, extra=()):
 
 def served_mixed(directory, limit, config):
     binary = gate.VERIFIED / "codec-ninfer-serve"
-    # The ranked split puts both added codecs on both R9700s; layer-balanced uses one card per layer
+    # The ranked split puts every added codec on both R9700s; layer-balanced uses one card per layer
     # and releases few layers of this pack.
     extra = ("--expert-pair-split", "ranked", "--expert-primary-pins", "none")
     with server(directory, limit, binary, config, "/mixed.ninfer", extra) as (

@@ -7,6 +7,7 @@ use. It reads the represented source values, never another lossy codec's.
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import subprocess
 import tempfile
 from functools import cache
@@ -17,9 +18,18 @@ import numpy as np
 from tools.artifact.geometry import VQ4B6_SEGMENT_BYTES
 from tools.artifact.vq4b6 import BOOKS, SCALE_PER_RMS, SEGMENT_WEIGHTS
 
+# Raise it with every change of the search or the rounding that changes encoded bytes.
+ENCODER_VERSION = 1
+
 # Without contraction every operation is a correctly rounded IEEE one, so the encoded bytes do not
 # depend on the host's instruction set.
 _FLAGS = ("-std=c++20", "-O3", "-march=native", "-mprefer-vector-width=512", "-ffp-contract=off")
+
+
+def recipe() -> str:
+    """Names everything here that determines the encoded bytes, for a cache of encoded planes."""
+    books = hashlib.sha256(BOOKS.tobytes()).hexdigest()
+    return f"encoder-{ENCODER_VERSION}:scale-{SCALE_PER_RMS!r}:books-{books}"
 
 
 @cache

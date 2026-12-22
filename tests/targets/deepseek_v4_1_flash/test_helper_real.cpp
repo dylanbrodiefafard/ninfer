@@ -218,15 +218,14 @@ void require_dma_trace(const DmaTrace& trace, const ds::ExpertRecordFiles& recor
                     }
                 }
                 const auto& rows = layers.at(shape.layer);
-                std::optional<std::int32_t> first_pair;
+                std::optional<ninfer::ops::IqExpertCodecPair> first_pair;
                 std::ostringstream receipt;
                 receipt << "joined=1 records=";
                 const char* separator = "";
                 for (const auto id : packet.executed_records) {
                     const auto codecs = rows.at(static_cast<std::size_t>(id)).codecs;
-                    const auto tag    = ninfer::ops::iq_expert_codec_tag(codecs);
-                    if (!first_pair) { first_pair = tag; }
-                    mixed_work |= packet.mixed && tag != *first_pair;
+                    if (!first_pair) { first_pair = codecs; }
+                    mixed_work |= packet.mixed && codecs != *first_pair;
                     receipt << separator << id << ':' << static_cast<unsigned>(codecs.gate_up)
                             << '/' << static_cast<unsigned>(codecs.down);
                     separator = ",";

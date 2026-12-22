@@ -58,6 +58,8 @@ struct IqExpertRecords {
         return row_pairs.empty() ? layers.at(layer_of(record)) : row_pairs.at(record);
     }
 
+    [[nodiscard]] ops::IqCodecSlots codec_slots() const { return ops::iq_codec_slots(row_pairs); }
+
     [[nodiscard]] std::size_t begin(std::size_t layer) const noexcept {
         return ends.empty() ? layer * ops::kIqCoreExpertsPerLayer
                : layer == 0 ? 0

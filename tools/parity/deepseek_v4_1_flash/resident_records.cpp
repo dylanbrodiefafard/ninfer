@@ -36,18 +36,19 @@ std::vector<T> cuda_values(const Tensor& tensor, std::size_t count) {
 
 // The codec tag of each row's record as the 5090's schedule of this layer decodes it: per row in a
 // mixed layer; otherwise one pair, with whole MXFP4 records in the rows of the native mask.
-std::vector<std::int32_t> primary_tags(const ops::IqExpertTable& table, std::size_t width) {
+std::vector<std::int32_t> primary_tags(const ops::IqExpertTable& table, std::size_t width,
+                                       const ops::IqCodecSlots& slots) {
     if (table.row_codecs.data != nullptr) {
         return cuda_values<std::int32_t>(table.row_codecs, width);
     }
-    std::vector<std::int32_t> tags(width, ops::iq_expert_codec_tag(table.codecs));
+    std::vector<std::int32_t> tags(width, ops::iq_expert_codec_tag(table.codecs, slots));
     if (table.native.data != nullptr) {
         constexpr ops::IqExpertCodecPair kNative{ops::IqExpertCodec::Mxfp4,
                                                  ops::IqExpertCodec::Mxfp4};
         const auto mask = cuda_values<std::uint32_t>(table.native, ops::kIqExpertMaskWords);
         for (std::size_t row = 0; row < width; ++row) {
             if (((mask.at(row / 32) >> (row % 32)) & 1U) != 0) {
-                tags[row] = ops::iq_expert_codec_tag(kNative);
+                tags[row] = ops::iq_expert_codec_tag(kNative, slots);
             }
         }
     }
@@ -56,7 +57,8 @@ std::vector<std::int32_t> primary_tags(const ops::IqExpertTable& table, std::siz
 
 std::vector<std::int32_t> helper_tags(const eo::IqHelperBank::Schedule& schedule, std::size_t width,
                                       const HipStream& stream) {
-    std::vector<std::int32_t> tags(width, ops::iq_expert_codec_tag(schedule.codecs));
+    std::vector<std::int32_t> tags(width,
+                                   ops::iq_expert_codec_tag(schedule.codecs, schedule.slots));
     if (schedule.row_codecs != nullptr) {
         hip_copy_to_host(tags.data(), schedule.row_codecs, width * sizeof(tags[0]), stream);
         stream.synchronize();
@@ -75,6 +77,7 @@ std::array<ResidentRecordCounts, 3> check_resident_records(ds::Program& program,
     const auto& plan = program.experts().plan();
     constexpr std::array kOwners{ds::ExpertTier::Device, ds::ExpertTier::Helper,
                                  ds::ExpertTier::ColdHelper};
+    const auto slots    = files.codec_slots();
     std::size_t largest = 0;
     for (std::size_t layer = 0; layer < files.active.size(); ++layer) {
         for (const auto& file : files.layer_records(layer)) {
@@ -107,7 +110,7 @@ std::array<ResidentRecordCounts, 3> check_resident_records(ds::Program& program,
         };
 
         std::array<Tags, kSides> tags;
-        tags[0].decode = primary_tags(table, records.size());
+        tags[0].decode = primary_tags(table, records.size(), slots);
         for (std::size_t bank = 0; bank < banks.size(); ++bank) {
             banks[bank]->bind_device();
             const auto& view = banks[bank]->iq_decode_bank(static_cast<std::uint32_t>(layer));
@@ -121,7 +124,7 @@ std::array<ResidentRecordCounts, 3> check_resident_records(ds::Program& program,
             const auto& file = records[row];
             const auto gate  = static_cast<std::size_t>(file.gate_up.bytes);
             const auto bytes = gate + static_cast<std::size_t>(file.down.bytes);
-            const auto tag   = ops::iq_expert_codec_tag(file.codecs);
+            const auto tag   = ops::iq_expert_codec_tag(file.codecs, slots);
             const auto want  = std::span(expected).first(bytes);
             static_cast<void>(reader.read_bytes(file.gate_up.offset, want.first(gate)));
             static_cast<void>(reader.read_bytes(file.down.offset, want.subspan(gate)));

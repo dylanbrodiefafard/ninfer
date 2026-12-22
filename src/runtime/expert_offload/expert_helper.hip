@@ -168,6 +168,7 @@ struct ExpertHelperExecution::Impl {
                 .codecs           = phase.codecs,
                 .width            = bank.width,
                 .row_codecs       = phase.row_codecs,
+                .slots            = phase.slots,
                 .gate_up_eligible = phase.gate_up,
                 .down_eligible    = phase.down};
     }

@@ -48,10 +48,11 @@ struct IqExpertTable {
     IqExpertRouting routing = IqExpertRouting::Target;
     Tensor native           = {};
 
-    // Mixed Target only. One I32 per row: gate/up codec in bits [0,8), down in [8,16).
-    // The immutable launch bounds count all eligible records, including selectable copies,
-    // independently for the two projections. The local mask may only narrow that set.
-    Tensor row_codecs = {};
+    // Mixed Target only. One iq_expert_codec_tag per row, made with `slots`.
+    // The immutable launch bounds count all eligible records by codec, including selectable
+    // copies, independently for the two projections. The local mask may only narrow that set.
+    Tensor row_codecs  = {};
+    IqCodecSlots slots = {};
     IqCodecCounts gate_up_eligible{};
     IqCodecCounts down_eligible{};
 };

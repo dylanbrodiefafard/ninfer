@@ -4,7 +4,7 @@ Usage: python3 summarize.py RESULTS_DIR [--homogeneous]
 
 For every mode and extent, the chained time per call of each codec pair (mean of the two legs, and
 their spread), its record rate, and the seconds per encoded byte of MXB3 and MXFP4 records over
-those of IQ2_XS, which is what `helper_service` in ninfer/ops/iq_expert_record.h holds. The MXFP4
+those of IQ2_XS, which is what `kCodecService` in expert_placement.cpp holds. The MXFP4
 plane ratios replace one plane at a time: the added time of an MXFP4 plane is charged to its bytes.
 
 --homogeneous prints the record rate, the time per call and the time per byte over IQ2_XS of every

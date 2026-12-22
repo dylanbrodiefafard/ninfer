@@ -123,9 +123,9 @@ void with_codec(IqExpertCodec codec, Body&& body) {
 }
 
 // The grouping CTA supplies one sorted range per expert. Thread e emits that range's jobs
-// into both lists, scanning one packed job count per codec. The scans share one warp-prefix scratch
-// region and barrier before each reuse; sorted positions and intermediate activations are not
-// duplicated.
+// into both lists, scanning one packed job count per codec slot. The scans share one warp-prefix
+// scratch region and barrier before each reuse; sorted positions and intermediate activations are
+// not duplicated.
 inline constexpr std::int32_t kMaxTargetJobs = [] {
     std::int32_t jobs = 0;
     for (std::int32_t tokens = 1; tokens <= kIqExpertsMaxTokens; ++tokens) {
@@ -141,18 +141,18 @@ struct EmitProjectionJobs {
 
     __device__ void operator()(int expert, int width, int assignments, int jobs, int sorted_base,
                                int tile, MoeJob* gate_up_jobs) const {
-        using Counts = iq::PackedCodecCounts<kIqExpertCodecCount>;
+        using Counts = iq::PackedCodecCounts<kIqPackCodecs>;
         using Packed = typename Counts::Word;
         static_assert(kMaxTargetJobs < (1 << Counts::kBits));
         __shared__ Packed scratch[TargetGrouping::kWarps + 1];
         const auto pair = expert < width ? codecs[expert] : 0;
         for (int projection = 0; projection < 2; ++projection) {
-            const int bucket       = iq::tag_codec(pair, projection);
+            const int bucket       = iq::tag_slot(pair, projection);
             const auto packed_jobs = Counts::field(jobs, bucket);
             Packed total           = 0;
             const auto offset =
                 moe_block_exclusive_sum<TargetGrouping::kWarps>(packed_jobs, scratch, total);
-            if (expert < static_cast<int>(kIqExpertCodecCount)) {
+            if (expert < static_cast<int>(kIqPackCodecs)) {
                 projections[projection].base[expert]  = Counts::before(total, expert);
                 projections[projection].count[expert] = Counts::count(total, expert);
             }
@@ -178,12 +178,14 @@ void launch_mixed(const IqExpertsOperands& operands, const IqExpertsWorkspace& w
     const auto assignments    = operands.tokens * G::kSlots;
     const auto launch_buckets = [&](const auto& eligible, const IqProjectionJobs& schedule,
                                     const auto& project) {
-        for (std::size_t bucket = 0; bucket < eligible.size(); ++bucket) {
-            if (eligible[bucket] == 0) { continue; }
-            const auto jobs = std::min(assignments, assignments / token_tile + eligible[bucket]);
+        for (std::size_t bucket = 0; bucket < operands.slots.codecs.size(); ++bucket) {
+            const auto codec = operands.slots.codecs[bucket];
+            const auto rows  = eligible[static_cast<std::size_t>(codec)];
+            if (rows == 0) { continue; }
+            const auto jobs     = std::min(assignments, assignments / token_tile + rows);
             params.bucket_count = schedule.count + bucket;
             params.bucket_base  = schedule.base + bucket;
-            with_codec<G, true>(static_cast<IqExpertCodec>(bucket),
+            with_codec<G, true>(codec,
                                 [&]<class Codec>() { project.template operator()<Codec>(jobs); });
         }
     };
