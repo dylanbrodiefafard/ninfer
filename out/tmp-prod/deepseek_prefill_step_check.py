@@ -8,12 +8,18 @@
 
 The sweep's table gives, for each setting and number of replies:
   total    the work done per second as a share of full speed: reply tokens over the rate of the same
-           replies without prompts, plus prompt tokens over the rate of prompts without replies,
-           both measured on production's setting. Its 95% interval resamples whole prompt cycles
-           and does not cover differences between servers, which the two visits show
+           number of replies without prompts (all visits, where the setting has no effect), plus
+           prompt tokens over the rate of prompts without replies (production's setting). Its 95%
+           interval resamples whole prompt cycles and the reply rates. It does not cover
+           differences between servers, which the two visits show, nor that replies are measured
+           alone at their start and beside prompts later in their text, where drafts may be
+           accepted at another rate. So differences of a few points decide nothing
   pauses   times of at least 0.25 s in which a reply gets no text; the wait of a new reply, which
            replaces one that ended, counts too
   prompts  how many completed, and the median and longest time to their first token
+
+`total` says how much work gets done, not who gets it: read it together with the replies' tokens per
+second, their longest pause and the prompts' median time to the first token.
 
 Without --execute this prints the container command. `sweep` holds the TIMED-RUN mark.
 """
@@ -25,6 +31,7 @@ import statistics
 import sys
 import threading
 import time
+from itertools import pairwise
 from pathlib import Path
 from typing import NamedTuple
 
@@ -40,6 +47,10 @@ WINDOW_SECONDS = 60
 PROMPT_TOKENS = 14_000
 PAUSE_SECONDS = 0.25
 RESAMPLES = 2000
+# Fewer whole cycles in a visit give no usable rate.
+MINIMUM_CYCLES = 3
+# A total this close to production's, or with an overlapping interval, is undecided.
+UNDECIDED_POINTS = 3
 DECODED = "ninfer_engine_committed_decode_tokens_total"
 
 base.ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-prefill-step"
@@ -122,12 +133,17 @@ class Load:
                 self.errors.append(repr(error))
                 self.started.release()
 
-    def cycles(self):
-        # The first prompt met no other prompt; its end starts the first whole cycle.
+    def cycles(self, end):
+        """The whole cycles until `end`, when the replies stop."""
+        # The first prompt met no other prompt; its first token starts the first whole cycle.
+        prompts = self.completed(end)
         return [
             Cycle(after[0] - before[0], after[1] - before[1], after[2])
-            for before, after in zip(self.prompts, self.prompts[1:], strict=False)
+            for before, after in pairwise(prompts)
         ]
+
+    def completed(self, end):
+        return [prompt for prompt in self.prompts if prompt[0] <= end]
 
 
 def cell(replies, tag):
@@ -154,15 +170,12 @@ def cell(replies, tag):
         thread.join(timeout=120)
     if load.errors:
         raise RuntimeError(load.errors[0])
-    cycles = load.cycles()
-    if len(cycles) < 3:
-        raise RuntimeError(f"only {len(cycles)} prompt cycles with {replies} replies")
     return {
         "replies": replies,
         "alone": alone,
-        "cycles": cycles,
+        "cycles": load.cycles(end),
         "pauses": [s for at, s in load.gaps if begin <= at <= end and s >= PAUSE_SECONDS],
-        "first_tokens": [seconds for _, _, _, seconds in load.prompts],
+        "first_tokens": [seconds for _, _, _, seconds in load.completed(end)],
         "restarts": load.restarts,
     }
 
@@ -183,14 +196,19 @@ def total_share(cycles, reply_speed, prompt_speed):
 def summarize(cells):
     """One row per setting and number of replies, over both visits."""
     production = [cell for cell in cells if cell["setting"] == SETTINGS[0]]
-    prompt_speed = rates([c for cell in production if not cell["replies"] for c in cell["cycles"]])[
-        1
-    ]
+    prompts_only = [c for cell in production if not cell["replies"] for c in cell["cycles"]]
+    prompt_speed = rates(prompts_only)[1]
     rows = []
     for replies in REPLIES:
-        reply_speed = statistics.mean(c["alone"] for c in production if c["replies"] == replies)
+        alone = [c["alone"] for c in cells if c["replies"] == replies]
+        reply_speed = statistics.mean(alone)
         for setting in SETTINGS:
             visits = [c for c in cells if (c["setting"], c["replies"]) == (setting, replies)]
+            row = {"replies": replies, "prefill_step": setting[0], "rounds": setting[1]}
+            rows.append(row)
+            if len(visits) < 2 or min(len(c["cycles"]) for c in visits) < MINIMUM_CYCLES:
+                row["problem"] = "too few prompts"
+                continue
             shares = [total_share(c["cycles"], reply_speed, prompt_speed) for c in visits]
             draw = random.Random(1)
             resampled = sorted(
@@ -200,7 +218,7 @@ def summarize(cells):
                         for c in visits
                         for cycle in draw.choices(c["cycles"], k=len(c["cycles"]))
                     ],
-                    reply_speed,
+                    statistics.mean(draw.choices(alone, k=len(alone))),
                     prompt_speed,
                 )
                 for _ in range(RESAMPLES)
@@ -210,25 +228,72 @@ def summarize(cells):
             waits = [seconds for c in visits for seconds in c["first_tokens"]]
             replied, prefilled = rates(cycles)
             interval = [resampled[int(share * RESAMPLES)] for share in (0.025, 0.975)]
-            rows.append(
-                {
-                    "replies": replies,
-                    "prefill_step": setting[0],
-                    "rounds": setting[1],
-                    "total_pct": round(100 * total_share(cycles, reply_speed, prompt_speed), 1),
-                    "total_pct_interval": [round(100 * value, 1) for value in interval],
-                    "total_pct_visits": [round(100 * value, 1) for value in shares],
-                    "pause_average": round(statistics.mean(pauses), 2) if pauses else 0,
-                    "pause_longest": round(max(pauses, default=0), 2),
-                    "reply_tokens_per_second": round(replied, 1),
-                    "prompt_tokens_per_second": round(prefilled),
-                    "prompts": len(waits),
-                    "first_token_median": round(statistics.median(waits), 2),
-                    "first_token_longest": round(max(waits), 2),
-                    "reply_restarts": sum(c["restarts"] for c in visits),
-                }
-            )
+            row |= {
+                "total_pct": round(100 * total_share(cycles, reply_speed, prompt_speed), 1),
+                "total_pct_interval": [round(100 * value, 1) for value in interval],
+                "total_pct_visits": [round(100 * value, 1) for value in shares],
+                "pause_average": round(statistics.mean(pauses), 2) if pauses else 0,
+                "pause_longest": round(max(pauses, default=0), 2),
+                "each_reply": round(replied / replies, 1),
+                "each_reply_alone": round(reply_speed / replies, 1),
+                "prompt_tokens_per_second": round(prefilled),
+                "prompts": len(waits),
+                "first_token_median": round(statistics.median(waits), 2),
+                "first_token_longest": round(max(waits), 2),
+                "reply_restarts": sum(c["restarts"] for c in visits),
+            }
+            today = next(other for other in rows if other["replies"] == replies)
+            if row is not today and "problem" not in today:
+                low, high = row["total_pct_interval"]
+                today_low, today_high = today["total_pct_interval"]
+                row["undecided"] = abs(
+                    row["total_pct"] - today["total_pct"]
+                ) < UNDECIDED_POINTS or (low <= today_high and today_low <= high)
     return rows
+
+
+def span(values, unit):
+    low, high = min(values), max(values)
+    return f"{low} {unit}" if low == high else f"{low} to {high} {unit}"
+
+
+def table(rows):
+    """The rows side by side for each number of replies, then one sentence per setting."""
+    lines = [
+        (
+            "| Replies | Step, rounds | Total (95%) | Each reply, tokens/s (alone) | "
+            "Longest / average pause | First token, median |"
+        ),
+        "|---:|---|---|---:|---:|---:|",
+    ]
+    for row in rows:
+        start = f"| {row['replies']} | {row['prefill_step']}, {row['rounds']} | "
+        if "problem" in row:
+            lines.append(f"{start}{row['problem']} | | | |")
+            continue
+        low, high = row["total_pct_interval"]
+        mark = ", undecided" if row.get("undecided") else ""
+        lines.append(
+            f"{start}{row['total_pct']}% ({low} to {high}){mark} | "
+            f"{row['each_reply']} ({row['each_reply_alone']}) | "
+            f"{row['pause_longest']} / {row['pause_average']} s | {row['first_token_median']} s |"
+        )
+    lines += ["", '"Undecided": no clear difference from the production setting, listed first.', ""]
+    for step, rounds in SETTINGS:
+        good = [
+            row
+            for row in rows
+            if (row["prefill_step"], row["rounds"]) == (step, rounds) and "problem" not in row
+        ]
+        if not good:
+            continue
+        lines.append(
+            f"- {step}, {rounds}: while others' long prompts are read, a running answer stops for "
+            f"at most {span([row['pause_longest'] for row in good], 's')} at a time and writes "
+            f"{span([row['each_reply'] for row in good], 'tokens/s')}; a new long prompt gets its "
+            f"first word after {span([row['first_token_median'] for row in good], 's')}."
+        )
+    return "\n".join(lines)
 
 
 def sweep(output):
@@ -249,9 +314,14 @@ def sweep(output):
             # Every finished server's data stays, whatever happens to a later one.
             (output / "cells.json").write_text(json.dumps(cells) + "\n")
     rows = summarize(cells)
-    for row in rows:
-        print(json.dumps(row), flush=True)
-    return rows, []
+    (output / "table.md").write_text(table(rows) + "\n")
+    print(table(rows), flush=True)
+    problems = [
+        f"{row['prefill_step']}, {row['rounds']} with {row['replies']} replies: {row['problem']}"
+        for row in rows
+        if "problem" in row
+    ]
+    return rows, problems
 
 
 base.SERVED = {"sweep": sweep}
