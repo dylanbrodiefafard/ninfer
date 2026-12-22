@@ -9,7 +9,8 @@ for all but the last 128 prompt rows. "Missed" is the share that falls on remove
 the others. It is for lists that must protect turn starts; its rows come from collect.py.
 
 Every share is measured on two halves with no common task. An expert enters on the smaller of its two
-half values and leaves on the larger one, so a swap must hold in both halves.
+half values and leaves on the larger one, so a swap must hold in both halves. That holds for `swap` and
+`mix`; `final` takes the mean of the halves.
 
 usage: arms.py report  [--routes DIR]...           tables; numbers only
        arms.py final   OUT.json --drop-error X [--gate-factor G] [--core RULE] [--routes DIR]...
@@ -34,6 +35,9 @@ usage: arms.py report  [--routes DIR]...           tables; numbers only
                                                    directory of encoded experts for each 1-2-bit codec
        arms.py raises  OUT.json --also LIST...     for each output of `final` an arm with only its 3-bit
                                                    experts and its removals; needs no encoded experts
+       arms.py downgrades FINAL.json OUT.json --also DIR
+                                                   03u4n with only the worse codecs of a list, encoded in DIR
+                                                   by encode_worse.py
        arms.py fallback OUT.json [--routes DIR]... the first two mixes without removing any of cal1's experts
        arms.py planes  OUT.json [--routes DIR]...  the bytes of the smallest mix on one plane pair
        arms.py mix     OUT.json [--routes DIR]...  how many experts at 3 bits: each arm raises more of
@@ -51,6 +55,11 @@ usage: arms.py report  [--routes DIR]...           tables; numbers only
 A list (the output of `final`) is JSON. `mxfp4` holds the experts kept at source precision and `codecs` all
 other kept experts, as "LAYER:EXPERT" in the checkpoint's own numbering: [codec of gate and up, codec of
 down], each iq1_m, iq2_xxs, iq2_xs or mxb3. An expert in neither is removed. The two sets are disjoint.
+
+A list saves its inputs, so `final OUT.json --as LIST.json` makes it again. A workload has a say only once its
+collection is complete; `final` and `ladder` stop when a weighted one lacks routes, unless --without names it.
+`--no-worse A-B` (default 38-39) are the layers where no expert may get a worse codec than in 03u4n, and `--worse-limit X`
+limits the coding router share on such experts in all layers.
 
 `cover` and `ladder` also show the modelled decode speed against 03u4n. `--speed-loss 0.05` makes `final` and
 `ladder` lose at most 5% of it, and `--cost FILE` replaces entries of the cost model.
@@ -97,9 +106,12 @@ KINDS = (
 RESTORE = (31, 189)
 BOOK_BYTES = 14_515_200  # One expert in MXB3_BOOK64.
 # Importance-weighted squared error relative to the source, by codec (held-out planes, 2026-12-21).
-ERROR = {"iq1_m": 0.182, "iq2_xxs": 0.110, "iq2_xs": 0.082, "mxb3": 0.0124}
+# vq4b6 has 0.70 of iq1_m's weight error by its own study, on other planes; its output error was 0.65 of iq1_m's.
+ERROR = {"iq1_m": 0.182, "vq4b6": 0.127, "iq2_xxs": 0.110, "iq2_xs": 0.082, "mxb3": 0.0124}
+USED = ("iq1_m", "iq2_xxs", "iq2_xs", "mxb3")  # What a list may use without --codecs.
 SEGMENT = {
     "iq1_m": 56,
+    "vq4b6": 57,
     "iq2_xxs": 66,
     "iq2_xs": 74,
     "mxb3": 105,
@@ -107,14 +119,17 @@ SEGMENT = {
 }  # Bytes per 256 weights.
 CODECS = list(SEGMENT)
 PLANE_SEGMENTS = 2304 * 5120 // 256
+TABLE_BYTES = {"vq4b6": 4096}  # Stored once in every plane.
 PRICES = (0.45, 0.6, 0.8, 1.0, 1.15, 1.25, 1.6, 2.0, 3.0)
 # The pack's placement model of a decode or verification round, in microseconds. `--cost FILE` replaces any of
 # these entries. The R9700 times of iq2_xs, mxb3 and mxfp4 were measured on 2026-12-21; its iq1_m and iq2_xxs, and
-# those of the 5090, are scaled from a prototype by their ratio to iq2_xs.
+# those of the 5090, are scaled from a prototype by their ratio to iq2_xs. vq4b6 is not timed on any card; it is
+# given iq1_m's time for a byte.
 COST = {
     # One read of an expert, [gate and up, down].
     "primary": {
         "iq1_m": [4.608, 2.797],
+        "vq4b6": [4.690, 2.847],
         "iq2_xxs": [5.958, 3.664],
         "iq2_xs": [5.918, 3.567],
         "mxb3": [7.709, 3.854],
@@ -122,6 +137,7 @@ COST = {
     },
     "helper": {
         "iq1_m": [9.597, 6.168],
+        "vq4b6": [9.768, 6.278],
         "iq2_xxs": [14.602, 7.993],
         "iq2_xs": [14.802, 8.098],
         "mxb3": [17.467, 8.733],
@@ -162,8 +178,16 @@ def served(context, reply):
     return x / np.where(total > 0, total, np.nan)
 
 
+def extents(codecs):
+    """Bytes of the [gate and up, down] plane of one expert in each codec."""
+    return np.array(
+        [[n * PLANE_SEGMENTS * SEGMENT[c] + TABLE_BYTES.get(c, 0) for c in codecs] for n in (2, 1)]
+    )
+
+
 class Pack:
-    def __init__(self):
+    def __init__(self, codecs=USED):
+        self.codecs = codecs  # For new lists.
         keep = read_json(PACK / "step1/keep.json")["kept_experts"]
         self.kept = mask(keep[str(i)] for i in range(LAYERS))
         self.native = mask(read_json(PACK / "step1/native.json"))
@@ -224,6 +248,7 @@ def v4_shares():
 
 def traffic(weights, directories=()):
     """Router share on the reply rows that decode rounds run, over the weighted workloads."""
+    whole = complete(directories)
     split = read_json(V4 / "full/summary.json")["split_routing_mass"]
     replies = {
         name: sum(
@@ -233,12 +258,12 @@ def traffic(weights, directories=()):
         )
         for name, domain in (("code", "work"), ("dec", "decomp"))
     }
-    for sweep in (s for d in directories for s in sorted(d.glob("sweep-*"))):
+    for sweep in sweeps(directories):
         for layer in range(LAYERS):
             saved = np.load(sweep / f"layer-{layer:02d}.npz")
             for name, values in zip(saved["classes"].tolist(), saved["mass"], strict=True):
                 workload, kind, _ = name.split("/")
-                if kind in REPLY_KINDS and workload not in ("code", "dec"):
+                if kind in REPLY_KINDS and workload not in ("code", "dec") and workload in whole:
                     replies.setdefault(workload, np.zeros((LAYERS, N)))[layer] += values
     parts = {n: x for n, x in replies.items() if n in weights and x.sum(1).all()}
     share = sum(weights[n] * x / x.sum(1, keepdims=True) for n, x in parts.items())
@@ -278,8 +303,8 @@ def round_times(pack, changes, share):
     share = share / share.sum(1, keepdims=True)
     cost = np.array([[COST[gpu][c] for c in CODECS] for gpu in ("primary", "helper")])
     read = cost[:, codecs[0], 0] + cost[:, codecs[1], 1]
-    size = np.array([SEGMENT[c] for c in CODECS])
-    size = np.where(kept, PLANE_SEGMENTS * (2 * size[codecs[0]] + size[codecs[1]]), 0)
+    size = extents(CODECS)
+    size = np.where(kept, size[0, codecs[0]] + size[1, codecs[1]], 0)
     mean = sum(hits(share, int(c)) / whole for c, whole in COST["rounds"].items())
     density = np.where(kept, mean * read[1] / np.maximum(size, 1), -1)
     density[np.isin(codecs[0], [CODECS.index(c) for c in COST["pinned"]])] = np.inf
@@ -314,14 +339,39 @@ def speed(pack, changes, share):
     ]
 
 
+def sweeps(directories):
+    """The finished sweeps of the collections; an entry may also name one sweep."""
+    for directory in directories:
+        yield from (
+            [directory]
+            if directory.name.startswith("sweep-")
+            else sorted(directory.glob("sweep-*"))
+        )
+
+
+def complete(directories):
+    """The collected workloads of which every planned row is there.
+
+    A sweep holds whole tasks, so an unfinished collection has a few of a workload's tasks. That is too
+    little to replace the v4 routes with, or to give the workload a say.
+    """
+    found, planned = Counter(), Counter()
+    for root in {sweep.parent for sweep in sweeps(directories)}:
+        plan = read_json(root.parent / "panel/summary.json")["corpus"]
+        planned.update({name: rows for name, rows in plan.items() if "/" in name})
+    for sweep in sweeps(directories):
+        saved = np.load(sweep / f"layer-{DECODER:02d}.npz")
+        for name, counts in zip(saved["classes"].tolist(), saved["counts"], strict=True):
+            found[name] += int(counts.sum()) // 6
+    short = {name.split("/")[0] for name, rows in planned.items() if found[name] != rows}
+    return {name.split("/")[0] for name in planned} - short
+
+
 def all_shares(directories, boost):
-    """The v4 workloads and the collected ones. A collection replaces a v4 workload only once both of its
-    halves have enough reply rows, so an unfinished one does not blur it."""
-    shares = v4_shares()
-    for name, halves in new_shares(directories, boost).items():
-        if name not in shares or np.isfinite(halves).all():
-            shares[name] = halves
-    return shares
+    """The v4 workloads and the completely collected ones, which replace a v4 workload of the same name."""
+    whole = complete(directories)
+    new = new_shares(directories, boost)
+    return v4_shares() | {name: halves for name, halves in new.items() if name in whole}
 
 
 def control_parts(control, start):
@@ -336,7 +386,7 @@ def new_shares(directories, boost=CONTROL_SHARE):
     gets `boost` of a layer; without a boost its rows count like other reply rows."""
     mass = defaultdict(lambda: np.zeros((LAYERS, N)))
     rows = Counter()
-    for sweep in (s for d in directories for s in sorted(d.glob("sweep-*"))):
+    for sweep in sweeps(directories):
         for layer in range(LAYERS):
             saved = np.load(sweep / f"layer-{layer:02d}.npz")
             for name, values, counts in zip(
@@ -595,16 +645,63 @@ def within_speed(pack, limit, share, build):
     return build(high)
 
 
-def final(pack, shares, weights, drop_error, gate_factor, core="free", reads=None, limit=None):
-    """`allocate`, losing at most `limit` of 03u4n's modelled decode speed if one is given."""
+def worse(pack, changes):
+    """The planes [gate and up, down] that a list stores in a codec with more error than 03u4n does. The 171
+    experts that go from source precision to 3 bits are not among them."""
+    error = np.array([ERROR.get(c, 0) for c in CODECS])
+    now, new = layout(pack, {}), layout(pack, changes)
+    return (now >= 0) & (new >= 0) & (error[new] > error[now]) & ~pack.native
 
-    def build(time_price):
-        return allocate(pack, shares, weights, drop_error, gate_factor, core, reads, time_price)
 
-    return build(0.0) if limit is None else within_speed(pack, limit, reads, build)
+def worse_share(pack, changes, share):
+    """Router share on experts that a list stores with more weight error than 03u4n does."""
+    error = np.array([ERROR.get(c, 0) for c in CODECS])
+    mean = [
+        2 * error[codes[0]] + error[codes[1]] for codes in (layout(pack, {}), layout(pack, changes))
+    ]
+    both = pack.kept & (layout(pack, changes)[0] >= 0) & ~pack.native
+    lower = both & (mean[1] > mean[0])
+    return lower, float((np.nanmean(share, axis=0) * lower).sum(1).mean())
 
 
-def allocate(pack, shares, weights, drop_error, gate_factor, core, reads, time_price):
+def final(pack, shares, weights, drop_error, gate_factor, core="free", reads=None, limit=None,
+          no_worse=(), worse_limit=None):  # fmt: skip
+    """`allocate`, losing at most `limit` of 03u4n's modelled decode speed if one is given.
+
+    No plane in the layers `no_worse` gets a worse codec than 03u4n's. With `worse_limit`, neither does more than that
+    part of the coding router share in all layers together; a rising charge on such planes gets there.
+    """
+
+    def within(charge):
+        def build(time_price):
+            return allocate(pack, shares, weights, drop_error, gate_factor, core, reads, time_price,
+                            no_worse, charge)  # fmt: skip
+
+        return build(0.0) if limit is None else within_speed(pack, limit, reads, build)
+
+    if worse_limit is None:
+        return within(0.0)
+
+    def fits(charge):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return worse_share(pack, within(charge), shares["code"])[1] <= worse_limit
+
+    if fits(0.0):
+        return within(0.0)
+    low, high = 0.0, 0.02
+    while not fits(high):
+        low, high = high, 2 * high
+        if high > 10:
+            raise ValueError("the limit on worse codecs cannot be met")
+    for _ in range(6):
+        middle = (low + high) / 2
+        low, high = (low, middle) if fits(middle) else (middle, high)
+    print(f"  charge for a worse codec {high:.4f}")
+    return within(high)
+
+
+def allocate(pack, shares, weights, drop_error, gate_factor, core, reads, time_price,
+             no_worse=(), charge=0.0):  # fmt: skip
     """Choose removal or a codec per plane for all 384 experts at the pack's byte total.
 
     Damage is an expert's share times its weight error, twice for gate and up; a removed expert
@@ -614,7 +711,8 @@ def allocate(pack, shares, weights, drop_error, gate_factor, core, reads, time_p
 
     `time_price` also charges for the time of a decode round, `reads` being the router share on its rows: the
     read of each plane, the 5090 bytes of the experts it holds, and the launches of every codec that a
-    layer uses. The traffic of a removed expert is charged as reads of iq2_xs on the 5090.
+    layer uses. The traffic of a removed expert is charged as reads of iq2_xs on the 5090. `charge` is weight error
+    added to a plane whose codec is worse than 03u4n's.
     """
     share = combine(shares, weights, lambda a, b: (a + b) / 2)
     kinds = pack.classes()
@@ -623,9 +721,9 @@ def allocate(pack, shares, weights, drop_error, gate_factor, core, reads, time_p
         fixed[record] = True
     budget = float((pack.bytes[:, None] * (pack.kept & ~pack.native)).sum())
     budget += float(NATIVE_BYTES) * int((pack.native & ~fixed).sum()) + SPARE_BYTES
-    codecs = list(ERROR)
+    codecs = [c for c in ERROR if c in pack.codecs]
     error = np.array([ERROR[c] for c in codecs])
-    size = np.array([SEGMENT[c] for c in codecs]) * PLANE_SEGMENTS
+    size = extents(codecs)
     # Codecs that the rule for cal1's experts forbids, by plane pair.
     barred = np.zeros((2, LAYERS, N, len(codecs)), bool)
     if core in ("default", "frozen"):
@@ -633,6 +731,13 @@ def allocate(pack, shares, weights, drop_error, gate_factor, core, reads, time_p
             for plane, codec in enumerate(pair):
                 allowed = {codec, "mxb3"} if core == "default" else {codec}
                 barred[plane, layer, pack.core[layer]] = [c not in allowed for c in codecs]
+
+    today = layout(pack, {})
+    held = pack.kept & ~pack.native
+    now = np.where(held, np.array([ERROR.get(c, 0) for c in CODECS])[today], np.inf)
+    lower = error > now[..., None]  # [plane, layer, expert, codec]
+    for layer in no_worse:
+        barred[:, layer] |= lower[:, layer]
 
     # The other records that 03u4n keeps at source precision protect turn control and rare extremes.
     # Router share understates them, so they stay, at 3 bits and no lower.
@@ -650,9 +755,9 @@ def allocate(pack, shares, weights, drop_error, gate_factor, core, reads, time_p
         xs = codecs.index("iq2_xs")
         order = np.sort(busy, axis=None)[::-1]
         last = order[int(COST["primary_bytes"] / (3 * PLANE_SEGMENTS * SEGMENT["iq2_xs"]))]
-        byte = last * (cost["helper"] - cost["primary"])[:, xs].sum() / (3 * size[xs])
-        for plane, planes in enumerate((2, 1)):
-            held = busy[..., None] * cost["primary"][plane] + byte * planes * size
+        byte = last * (cost["helper"] - cost["primary"])[:, xs].sum() / size[:, xs].sum()
+        for plane in (0, 1):
+            held = busy[..., None] * cost["primary"][plane] + byte * size[plane]
             clock[plane] = np.where(
                 (busy >= last)[..., None], held, busy[..., None] * cost["helper"][plane]
             )
@@ -662,14 +767,15 @@ def allocate(pack, shares, weights, drop_error, gate_factor, core, reads, time_p
     # Codec sets that a layer may use; mxb3 always, for the protected records.
     sets = [
         [codecs.index(c) for c in (*low, "mxb3")]
-        for n in (3, 2, 1, 0)
+        for n in reversed(range(len(codecs)))
         for low in itertools.combinations([c for c in codecs if c != "mxb3"], n)
     ]
 
     def choose(price):
         planes_cost = []
-        for plane, (factor, planes) in enumerate(((2 * gate_factor, 2), (1, 1))):
-            options = share[..., None] * factor * error + price * planes * size
+        for plane, factor in enumerate((2 * gate_factor, 1)):
+            damage = error + charge * lower[plane]
+            options = share[..., None] * factor * damage + price * size[plane]
             options = options + time_price * clock[plane]
             planes_cost.append(np.where(barred[plane], np.inf, options))
         gone = share * drop_error * (2 * gate_factor + 1) + moved
@@ -683,11 +789,11 @@ def allocate(pack, shares, weights, drop_error, gate_factor, core, reads, time_p
         for layer, pick in enumerate(chosen):
             closed[layer, 0, sets[pick]] = False
         cost, spent, picks = 0, 0, []
-        for priced, planes in zip(planes_cost, (2, 1), strict=True):
+        for priced, planes in zip(planes_cost, size, strict=True):
             options = np.where(closed, np.inf, priced)
             picks.append(options.argmin(-1))
             cost = cost + options.min(-1)
-            spent = spent + planes * size[picks[-1]]
+            spent = spent + planes[picks[-1]]
         keep = (cost < gone) & ~fixed
         for record in LOOP_PROTECTED:
             keep[record] = True
@@ -695,11 +801,13 @@ def allocate(pack, shares, weights, drop_error, gate_factor, core, reads, time_p
         keep |= protected
         return keep, picks, float((spent * keep).sum())
 
-    low, high = 0.0, 1.0
-    for _ in range(100):
+    low, high = 0.0, 1e-6  # Damage for a byte; most experts are worth less than 1e-9.
+    for _ in range(45):
         middle = (low + high) / 2
         low, high = (middle, high) if choose(middle)[2] > budget else (low, middle)
     keep, picks, spent = choose(high)
+    if spent > budget:
+        raise ValueError("the kept experts do not fit the byte total")
     kept = keep | fixed
     if kept.sum(1).max() > MAX_WIDTH:
         raise ValueError("a layer is wider than the router allows")
@@ -727,6 +835,7 @@ def allocate(pack, shares, weights, drop_error, gate_factor, core, reads, time_p
         "drop_error": drop_error,
         "gate_factor": gate_factor,
         "core": core,
+        "no_worse": list(no_worse),
     }
 
 
@@ -734,7 +843,7 @@ def turn_mass(directories):
     """Router weight of thinking-off turn control by workload, kind and half; `turn start` rows are a
     kind of their own only where they were collected apart."""
     mass = defaultdict(lambda: np.zeros((LAYERS, N)))
-    for sweep in (s for d in directories for s in sorted(d.glob("sweep-*"))):
+    for sweep in sweeps(directories):
         for layer in range(LAYERS):
             saved = np.load(sweep / f"layer-{layer:02d}.npz")
             for name, values in zip(saved["classes"].tolist(), saved["mass"], strict=True):
@@ -823,6 +932,23 @@ def cover(pack, files, directories, shares, reads):
                 f"{name:20s} {times} ms",
                 " / ".join(f"{x:+6.1%}" for x in speed(pack, changes, reads)),
             )
+    print("\nweight error, removed experts not counted")
+    print(
+        f"{'':20s}",
+        "  ".join(f"{g:>7s}" for g in whole),
+        "  experts in a worse codec, coding share on them",
+    )
+    error = np.array([ERROR.get(c, 0) for c in CODECS])
+    for name, changes in lists.items():
+        if changes and "codecs" not in changes:
+            continue
+        codes = layout(pack, changes)
+        damage = np.where(codes[0] < 0, 0, (2 * error[codes[0]] + error[codes[1]]) / 3)
+        lower, share = worse_share(pack, changes, shares["code"])
+        cells = [
+            f"{np.nanmean((np.nanmean(v, axis=0) * damage).sum(1)):7.4f}" for v in whole.values()
+        ]
+        print(f"{name:20s}", "  ".join(cells), f"  {int(lower.sum()):5d} {share:6.1%}")
     print("\nmissed share of all served rows, layers 0-19 / 20-39 / all, in %")
     print(f"{'':20s}", "  ".join(f"{g:>18s}" for g in whole))
     for name, changes in lists.items():
@@ -832,7 +958,7 @@ def cover(pack, files, directories, shares, reads):
         print(f"{name:20s}", "  ".join(f"{c:>18s}" for c in cells))
 
 
-def ladder(pack, shares, weights, gate_factor, core, out, reads, limit=None):
+def ladder(pack, shares, weights, gate_factor, core, out, reads, limit=None, no_worse=()):
     """Lists for PRICES, and for each the coding damage and the price at which it equals 03u4n's.
 
     Damage is weight error + price * missed share. A list is better than 03u4n on coding, by this model,
@@ -852,7 +978,7 @@ def ladder(pack, shares, weights, gate_factor, core, out, reads, limit=None):
     show("03u4n", int(pack.kept.sum()), 0, 0, today, "")
     for price in PRICES:
         with contextlib.redirect_stdout(io.StringIO()):
-            plan = final(pack, shares, weights, price, gate_factor, core, reads, limit)
+            plan = final(pack, shares, weights, price, gate_factor, core, reads, limit, no_worse)
         (out / f"price-{price:.2f}.json").write_text(list_text(plan))
         kept, damage = np.zeros_like(pack.kept), np.zeros((LAYERS, N))
         for record in plan["mxfp4"]:
@@ -988,11 +1114,10 @@ def listed(pack, plan, entries):
         raise ValueError("the plan keeps an expert at MXFP4 that 03u4n does not")
     for record, (gate, down) in plan["codecs"].items():
         at = tuple(map(int, record.split(":")))
-        if gate != down:
-            raise ValueError(f"{record}: a test arm takes one codec for a whole expert")
-        if gate != "mxb3" and not (gate in have and have[gate][at]):
-            raise ValueError(f"{record}: no {gate} encoding")
-        kept[at], donor[record] = True, gate
+        for codec in {gate, down} - {"mxb3"}:
+            if not (codec in have and have[codec][at]):
+                raise ValueError(f"{record}: no {codec} encoding")
+        kept[at], donor[record] = True, gate if gate == down else f"{gate}+{down}"
     return {
         "donors": donors,
         "null": False,
@@ -1025,6 +1150,43 @@ def raises(pack, plans):
             "donor": donor,
         }
     return {"donors": {}, "null": False, "arms": arms}
+
+
+def worse_groups(pack, plan):
+    """{(gate and up codec, down codec): expert IDs by layer} of the planes that `plan` stores in a worse codec
+    than 03u4n; `keep` stands for a plane that is not worse."""
+    codes, planes, groups = layout(pack, plan), worse(pack, plan), {}
+    for layer, expert in np.argwhere(planes.any(0)).tolist():
+        pair = tuple(
+            CODECS[codes[p, layer, expert]] if planes[p, layer, expert] else "keep" for p in (0, 1)
+        )
+        groups.setdefault(pair, [[] for _ in range(LAYERS)])[layer].append(expert)
+    return groups
+
+
+def downgrades(pack, plan, folder, shares):
+    """Test arm: 03u4n with only the worse codecs of `plan`. Its other changes are left out.
+
+    `folder` is encode_worse.py's output. It may still lack layers; those stay as they are, and the arm says how
+    much of the coding router share it covers.
+    """
+    share, donors, donor = np.nanmean(shares["code"], axis=0), {}, {}
+    total, part, count = 0.0, 0.0, 0
+    for (gate, down), layers in worse_groups(pack, plan).items():
+        name = f"{gate}_{down}"
+        index = folder / name / "ids.json"
+        have = read_json(index) if index.exists() else [[] for _ in range(LAYERS)]
+        suffix = ":down" if gate == "keep" else ":gate_up" if down == "keep" else ""
+        for layer, ids in enumerate(layers):
+            total, count = total + share[layer, ids].sum(), count + len(ids)
+            if have[layer] == ids:
+                part += share[layer, ids].sum()
+                donor |= {f"{layer}:{e}": name + suffix for e in ids}
+        if any(have):
+            donors[name] = {"dir": str(folder / name), "ids": str(index)}
+    print(f"{len(donor)} of {count} experts with a worse plane, {part / LAYERS:.1%} of the coding",
+          f"router share of {total / LAYERS:.1%}")  # fmt: skip
+    return {"donors": donors, "null": False, "arms": {"worse": {"donor": donor}}}
 
 
 def compare(shares, first, second):
@@ -1128,6 +1290,7 @@ def main():
             "reencode",
             "listed",
             "raises",
+            "downgrades",
             "fallback",
             "planes",
             "demote",
@@ -1152,18 +1315,32 @@ def main():
     parser.add_argument("--core", choices=("free", "kept", "default", "frozen"), default="free")
     parser.add_argument("--mixes", action="store_true")
     parser.add_argument("--errors", type=json.loads, default={})
+    parser.add_argument(
+        "--codecs", nargs="+", choices=tuple(ERROR), default=USED, help="for final and ladder"
+    )
     parser.add_argument("--results", type=Path, nargs="+", default=[])
     parser.add_argument("--drop-error", type=float)
     parser.add_argument("--speed-loss", type=float, help="at most this part of decode speed")
     parser.add_argument("--cost", type=read_json, default={}, help="a file that replaces COST")
     parser.add_argument("--gate-factor", type=float, default=1.0)
+    parser.add_argument(
+        "--without", nargs="+", default=[], help="weighted workloads known to lack routes"
+    )
+    parser.add_argument("--no-worse", type=layer_range, default=range(38, 40), help="layers, A-B")
+    parser.add_argument("--worse-limit", type=float, help="at most this part of the coding share")
+    parser.add_argument("--as", dest="as_list", type=Path, help="a list whose saved inputs to use")
     parser.add_argument("--band", type=layer_range)
     parser.add_argument("--donor", action="append", default=[])
     args = parser.parse_args()
     if (args.out is None) != (args.command == "report"):
         parser.error("every command except report writes one arms file")
-    if (args.other is None) != (args.command not in ("compare", "listed")):
-        parser.error("only compare and listed take two files")
+    if (args.other is None) != (args.command not in ("compare", "listed", "downgrades")):
+        parser.error("only compare, listed and downgrades take two files")
+    if args.as_list:
+        saved = read_json(args.as_list)["inputs"]
+        for name, value in saved.items():
+            setattr(args, name, value)
+        args.routes = [Path(x) for x in args.routes]
     if (args.band is None) != (args.command not in ("layers", "encode")):
         parser.error("--band belongs to layers and encode")
     if args.command == "layers":
@@ -1176,7 +1353,9 @@ def main():
     if args.cost.keys() - COST.keys():
         parser.error(f"--cost knows only {list(COST)}")
     COST.update(args.cost)
-    pack = Pack()
+    if "mxb3" not in args.codecs:
+        parser.error("the protected experts need mxb3")
+    pack = Pack(args.codecs)
     if args.command == "listed":
         args.other.write_text(json.dumps(listed(pack, read_json(args.out), args.donor)))
         return
@@ -1191,8 +1370,17 @@ def main():
         donor = donor_entry(args.donor[0]) if args.donor else None
         args.out.write_text(json.dumps(demotions(pack, donor)))
         return
+    if args.command == "downgrades":
+        spec = downgrades(pack, read_json(args.out), args.also[0], v4_shares())
+        args.other.write_text(json.dumps(spec))
+        return
     shares = all_shares(args.routes, args.control)
+    absent = sorted(args.weights.keys() - shares.keys() - {"turn"})
+    if args.command in ("final", "ladder") and absent != sorted(args.without):
+        parser.error(f"without complete routes: {absent}; name exactly these with --without")
     if args.turn:
+        if missing := {"off", "offdec"} - shares.keys():
+            parser.error(f"turn control needs complete routes of {sorted(missing)}")
         shares["turn"] = turn_shares(args.routes)
         args.weights = args.weights | {"turn": args.turn}
     reads = traffic(args.weights, args.routes)
@@ -1207,17 +1395,31 @@ def main():
         return
     if args.command == "ladder":
         known = {k: v for k, v in args.weights.items() if k in shares}
-        if absent := sorted(args.weights.keys() - shares.keys()):
-            print("no routes yet, so without a say in these lists:", " ".join(absent))
         ladder(pack, shares, known, args.gate_factor, args.core, args.out,
-               reads, args.speed_loss)  # fmt: skip
+               reads, args.speed_loss, args.no_worse)  # fmt: skip
         return
     if args.command == "final":
         if args.drop_error is None:
             parser.error("final needs --drop-error")
         known = {k: v for k, v in args.weights.items() if k in shares}
         plan = final(pack, shares, known, args.drop_error, args.gate_factor, args.core,
-                     reads, args.speed_loss)  # fmt: skip
+                     reads, args.speed_loss, args.no_worse, args.worse_limit)  # fmt: skip
+        plan["inputs"] = {
+            "drop_error": args.drop_error,
+            "gate_factor": args.gate_factor,
+            "core": args.core,
+            "weights": {k: v for k, v in args.weights.items() if k != "turn"},
+            "turn": args.turn,
+            "control": args.control,
+            "speed_loss": args.speed_loss,
+            "no_worse": list(args.no_worse),
+            "worse_limit": args.worse_limit,
+            "without": args.without,
+            "routes": [str(x.resolve()) for x in sweeps(args.routes)],
+            "codecs": list(args.codecs),
+            "errors": ERROR,
+            "cost": COST,
+        }
         args.out.write_text(list_text(plan))
         return
     if args.command == "price":

@@ -48,8 +48,8 @@ class Ggml:
         for number, _ in TYPES.values():
             self.lib.ggml_quantize_init(number)
 
-    def encode(self, kind, weight, importance):
-        """The decoded result of encoding `weight` [rows, columns]."""
+    def blocks(self, kind, weight, importance):
+        """The encoded rows of `weight` [rows, columns]."""
         number, size = TYPES[kind]
         rows, columns = weight.shape
         weight = np.ascontiguousarray(weight, np.float32)
@@ -61,9 +61,15 @@ class Ggml:
         )  # fmt: skip
         if written != raw.size:
             raise ValueError(f"{kind}: ggml wrote {written} bytes, not {raw.size}")
+        return raw
+
+    def encode(self, kind, weight, importance):
+        """The decoded result of encoding `weight` [rows, columns]."""
+        rows, columns = weight.shape
+        raw = self.blocks(kind, weight, importance)
         decode = getattr(self.lib, f"dequantize_row_{kind.lower()}")
         decode.argtypes = [ctypes.c_void_p, self.floats, ctypes.c_int64]
-        out = np.empty_like(weight)
+        out = np.empty(weight.shape, np.float32)
         decode(raw.ctypes.data, out.ctypes.data_as(self.floats), rows * columns)
         return out
 

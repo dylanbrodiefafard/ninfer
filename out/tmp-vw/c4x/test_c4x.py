@@ -207,6 +207,56 @@ class Reencode(unittest.TestCase):
         self.assertEqual(kept, set(plan["codecs"]) | set(plan["mxfp4"]))
         self.assertEqual(set(arm["donor"]), set(plan["codecs"]))
 
+    def test_a_listed_pack_may_mix_codecs(self):
+        pack, plan = (
+            arms.Pack(),
+            {"mxfp4": [], "codecs": {"5:3": ["iq2_xs", "mxb3"], "5:4": ["iq1_m", "iq2_xs"]}},
+        )
+        with tempfile.TemporaryDirectory() as name:
+            entries = []
+            for codec, experts in {"iq1_m": [4], "iq2_xs": [3, 4]}.items():
+                (Path(name) / codec).mkdir()
+                ids = [experts if layer == 5 else [] for layer in range(40)]
+                (Path(name) / codec / "ids.json").write_text(json.dumps(ids))
+                entries.append(f"{codec}={name}/{codec}")
+            spec = arms.listed(pack, plan, entries)
+            donors = forward.Donors(spec["donors"], spec["arms"])
+        self.assertEqual(
+            spec["arms"]["final"]["donor"], {"5:3": "iq2_xs+mxb3", "5:4": "iq1_m+iq2_xs"}
+        )
+        self.assertEqual(donors.variants, ["iq1_m+iq2_xs", "iq2_xs+mxb3"])
+
+    def test_a_mixed_donor_takes_each_plane_from_its_own_encoding(self):
+        rows = {0: 2304, 1: 2304, 2: 5120}
+        with tempfile.TemporaryDirectory() as name:
+            entries = {}
+            for codec, value in {"IQ1_M": 1, "IQ2_XS": 2}.items():
+                path = Path(name) / codec
+                path.mkdir()
+                (path / "ids.json").write_text(json.dumps([[7]]))
+                writer, kind = (
+                    gguf.GGUFWriter(path / "layer-00.gguf", "test"),
+                    gguf.GGMLQuantizationType[codec],
+                )
+                for projection, part in enumerate(forward.EXPERTS):
+                    columns = 2304 if projection == 2 else 5120
+                    size = columns // 256 * gguf.GGML_QUANT_SIZES[kind][1]
+                    data = np.full((1, rows[projection], size), value, np.uint8)
+                    writer.add_tensor(f"blk.0.{part}", data, raw_dtype=kind)
+                writer.write_header_to_file()
+                writer.write_kv_data_to_file()
+                writer.write_tensors_to_file()
+                writer.close()
+                entries[codec] = {"dir": str(path), "ids": str(path / "ids.json")}
+            donors = forward.Donors(
+                entries, {"a": {"donor": {"0:7": "IQ1_M+IQ2_XS", "0:8": "source+mxb3"}}}
+            )
+            found = donors.layer(0, [(7, 0), (8, 1)], torch.device("cpu"))
+        planes = found[forward.donor_key(7, 0)]
+        self.assertEqual([(int(raw[0, 0]), info.type_name) for raw, info in planes.values()],
+                         [(1, "IQ1_M"), (1, "IQ1_M"), (2, "IQ2_XS")])  # fmt: skip
+        self.assertEqual(found[forward.donor_key(8, 1)], {0: "source", 1: "source", 2: "mxb3"})
+
     def test_whole_layers_only(self):
         pack = arms.Pack()
         shares = arms.v4_shares()
@@ -290,6 +340,87 @@ class Ladder(unittest.TestCase):
                 json.loads((Path(name) / f"price-{x}.json").read_text()) for x in ("0.80", "1.60")
             )
         self.assertLess(len(few["codecs"]), len(many["codecs"]))
+
+
+class Inputs(unittest.TestCase):
+    def collection(self, root, reply_rows):
+        """A collection of one sweep, with one planned task of coding and the given rows of it done."""
+        kinds, planned = ("reasoning", "context"), {"reasoning": 2000, "context": 100}
+        (root / "panel").mkdir()
+        plan = {f"code/{k}/{h}": planned[k] for k in kinds for h in "AB"} | {"ignored": 5}
+        (root / "panel/summary.json").write_text(json.dumps({"corpus": plan}))
+        sweep = root / "collection/sweep-00"
+        sweep.mkdir(parents=True)
+        classes = [f"code/{k}/{h}" for k in kinds for h in "AB"]
+        counts = np.zeros((4, 384), np.int64)
+        counts[:, :6] = [[reply_rows], [reply_rows], [100], [100]]
+        for layer in range(40):
+            np.savez(
+                sweep / f"layer-{layer:02d}.npz", classes=classes, mass=counts / 2, counts=counts
+            )
+        return root / "collection"
+
+    def test_only_a_complete_collection_replaces_the_v4_routes(self):
+        for rows, replaced in ((1999, False), (2000, True)):
+            with tempfile.TemporaryDirectory() as name:
+                shares = arms.all_shares([self.collection(Path(name), rows)], 0)
+            same = np.array_equal(shares["code"], arms.v4_shares()["code"])
+            self.assertEqual(same, not replaced)
+
+    def test_a_missing_workload_must_be_named_and_a_list_makes_itself_again(self):
+        def run(*words):
+            quiet = contextlib.redirect_stdout(io.StringIO())
+            with quiet, mock.patch("sys.argv", ["arms.py", *map(str, words)]):
+                arms.main()
+
+        with tempfile.TemporaryDirectory() as name:
+            first, again = Path(name) / "a.json", Path(name) / "b.json"
+            words = ["final", first, "--drop-error", 1.6, "--weights", '{"code": 0.6, "news": 0.15}',
+                     "--speed-loss", 0.08, "--no-worse", "30-39"]  # fmt: skip
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                run(*words)
+            run(*words, "--without", "news")
+            run("final", again, "--as", first)
+            self.assertEqual(first.read_text(), again.read_text())
+            pack, plan = arms.Pack(), json.loads(first.read_text())
+        self.assertFalse(arms.worse(pack, plan)[:, 30:].any())
+        self.assertTrue(arms.worse(pack, plan)[:, :30].any())
+
+    def test_an_arm_of_worse_codecs_uses_the_finished_layers(self):
+        pack = arms.Pack()
+        # Layer 10 has iq2_xxs in both, layer 17 iq2_xs and iq1_m.
+        experts = {
+            layer: np.flatnonzero(pack.kept[layer] & ~pack.native[layer])[:2].tolist()
+            for layer in (10, 17)
+        }
+        codecs = {r: list(pack.pairs[layer]) for layer in range(40) for r in
+                  (f"{layer}:{e}" for e in np.flatnonzero(pack.kept[layer] & ~pack.native[layer]))}  # fmt: skip
+        codecs |= {
+            f"{layer}:{e}": ["iq1_m", "iq1_m"] for layer, ids in experts.items() for e in ids
+        }
+        plan = {"mxfp4": [], "codecs": codecs}
+        groups = arms.worse_groups(pack, plan)
+        self.assertEqual(groups["iq1_m", "iq1_m"][10], experts[10])
+        self.assertEqual(groups["iq1_m", "keep"][17], experts[17])
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name) / "iq1_m_keep"
+            path.mkdir()
+            (path / "ids.json").write_text(json.dumps(groups["iq1_m", "keep"]))
+            with contextlib.redirect_stdout(io.StringIO()):
+                spec = arms.downgrades(pack, plan, Path(name), arms.v4_shares())
+            forward.Donors(spec["donors"], spec["arms"])
+        wanted = {f"17:{e}": "iq1_m_keep:gate_up" for e in experts[17]}
+        self.assertEqual(spec["arms"], {"worse": {"donor": wanted}})
+
+    def test_the_share_of_worse_codecs_is_limited(self):
+        pack, shares = arms.Pack(), arms.v4_shares()
+        with contextlib.redirect_stdout(io.StringIO()):
+            free, held = (
+                arms.final(pack, shares, {"code": 1.0}, 1.6, 1.0, worse_limit=x)
+                for x in (None, 0.05)
+            )
+        self.assertGreater(arms.worse_share(pack, free, shares["code"])[1], 0.05)
+        self.assertLessEqual(arms.worse_share(pack, held, shares["code"])[1], 0.05)
 
 
 class Cover(unittest.TestCase):

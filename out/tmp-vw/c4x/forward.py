@@ -56,6 +56,15 @@ def donor_key(expert, donor):
     return -(1 + expert + N * donor)
 
 
+def parts(variant):
+    """[(name, projections)] of a donor: NAME, NAME:gate_up, NAME:down, or GATE_UP+DOWN for two names."""
+    first, plus, second = variant.partition("+")
+    if plus:
+        return [(first, PLANES["gate_up"]), (second, PLANES["down"])]
+    name, _, planes = variant.partition(":")
+    return [(name, PLANES[planes])]
+
+
 PLANES = {"gate_up": (0, 1), "down": (2,), "": (0, 1, 2)}
 DEVICE_CODECS = {"IQ1_M", "IQ2_XXS", "IQ2_XS"}  # What the reference's device decoder reads.
 MAX_DECODED = 64  # Records of other codecs per layer, held decoded: 71 MB each.
@@ -178,7 +187,7 @@ class Donors:
     """Alternative encodings of single records.
 
     A donor directory has one GGUF per layer, its experts in the order of an ID list. An arm names a
-    donor as NAME (the whole record), NAME:gate_up or NAME:down. Two names need no directory:
+    donor as NAME (the whole record), NAME:gate_up or NAME:down, or as GATE_UP+DOWN with a NAME for each. Two names need no directory:
     `source` is the checkpoint's own MXFP4 record, `mxb3` its 3-bit encoding by BookCodec.
     """
 
@@ -188,9 +197,11 @@ class Donors:
         used = {v for spec in arms.values() for v in spec.get("donor", {}).values()}
         self.variants = sorted(used)
         for variant in self.variants:
-            name, _, planes = variant.partition(":")
-            if planes not in PLANES or (name not in ("source", "mxb3") and name not in self.dirs):
+            if ":" in variant and ("+" in variant or variant.partition(":")[2] not in PLANES):
                 raise ValueError(f"unknown donor {variant}")
+            for name, _ in parts(variant):
+                if name not in ("source", "mxb3") and name not in self.dirs:
+                    raise ValueError(f"unknown donor {variant}")
 
     def planes(self, tensors, name, layer, expert, device):
         ids = self.ids[name][layer]
@@ -217,19 +228,19 @@ class Donors:
         value of a donor without a directory is its name."""
         found, readers, decoded = {}, {}, 0
         for expert, variant in wanted:
-            name, _, part = self.variants[variant].partition(":")
-            keep = PLANES[part]
-            if name in ("source", "mxb3"):
-                found[donor_key(expert, variant)] = dict.fromkeys(keep, name)
-                continue
-            if name not in readers:
-                path = self.dirs[name] / f"layer-{layer:02d}.gguf"
-                readers[name] = {t.name: t for t in gguf.GGUFReader(path).tensors}
-            planes = self.planes(readers[name], name, layer, expert, device)
-            if missing := set(keep) - planes.keys():
-                raise ValueError(f"{name} layer {layer}: no plane {sorted(missing)}")
-            found[donor_key(expert, variant)] = {p: planes[p] for p in keep}
-            decoded += any(info is None for _, info in planes.values())
+            record = found[donor_key(expert, variant)] = {}
+            for name, keep in parts(self.variants[variant]):
+                if name in ("source", "mxb3"):
+                    record.update(dict.fromkeys(keep, name))
+                    continue
+                if name not in readers:
+                    path = self.dirs[name] / f"layer-{layer:02d}.gguf"
+                    readers[name] = {t.name: t for t in gguf.GGUFReader(path).tensors}
+                planes = self.planes(readers[name], name, layer, expert, device)
+                if missing := set(keep) - planes.keys():
+                    raise ValueError(f"{name} layer {layer}: no plane {sorted(missing)}")
+                record.update({p: planes[p] for p in keep})
+                decoded += any(planes[p][1] is None for p in keep)
         if decoded > MAX_DECODED:
             raise ValueError(f"layer {layer}: {decoded} donor records need decoding on the CPU")
         return found

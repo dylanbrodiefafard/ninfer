@@ -28,7 +28,7 @@ the [record-selection draft](deepseek-1214-c4-selection.md) (branch `deepseek-12
 4. **Section 4a now has the leading candidates,** which also protect turn starts and limit the loss of decode speed.
    The text below describes the earlier default, **the list for a removal price of 1.6,** 8,918 experts with 1,101 at 3 bits, encoded with
    today's encoder and tonight's importance data. It misses less of the coding router share than `03u4n` (4.1%
-   against 4.3%) and has about half the weight error (0.071 against 0.135), so coding makes no trade. A list that
+   against 4.3%) and has about half the weight error (0.071 against 0.135). On recent private turns it misses slightly more. A list that
    removes more, such as the middle row, needs proof from tonight's coding part (section 4).
    Do not count on a better 1–2-bit encoder: on an unseen reply session, error feedback was only about 5% better,
    with lower output gain. The large early gains came from prompt text. **Option only:** if tonight's reply-rich
@@ -83,8 +83,9 @@ sensitive, `arms.py final --gate-factor` shifts the bytes.
 **Free correction:** `03u4n` dropped expert 31:189 to save 8.7 MB. It carries 12–15% of layer 31's
 router weight in decompilation reasoning. The new allocation decides from use, over all 384 experts.
 
-**Where a coding loss would come from.** Codecs can only improve here: no expert gets a worse one, except the 171
-that go from MXFP4 to 3 bits and, in the final list, some of the least used. Removal is the risk. At the archived
+**Where a coding loss would come from.** In these test arms, codecs can only improve: no expert gets a worse one, except the 171
+that go from MXFP4 to 3 bits. **The lists are different:** they also give thousands of experts a worse codec (section 4a),
+which these arms do not test; the arm `worse` does. In the arms, removal is the risk. At the archived
 price of 0.0045 nats a point, the extra removals cost coding about:
 
 | Arm | Extra missed share, coding | Expected loss from removal |
@@ -325,27 +326,41 @@ and all states pass through host memory. Decode once for all arms and in batches
 ## 4a. Lists that protect turn starts and limit the speed loss
 
 All of this is calculation, except the measured codec times and the four scored turn starts. The router shares
-come from the v4 routes and the first two collection sweeps. The lists use weights of coding 0.60, decompiling
-0.15 and thinking-off decompiling 0.10, with turn control beside them at 0.4 (`speed-0`), 0.3 (`speed-3`, `speed-5`)
-or 0.15 (`speed-8`). Thinking-off decompiling has only about 4,000 reply rows so far.
+come from the v4 routes and the first two collection sweeps. **These lists are drafts: News has no routes yet**, so they were made
+with `--without news`, and thinking-off decompiling has only about 4,000 reply rows. The weights are coding 0.60, decompiling
+0.15 and thinking-off decompiling 0.10, with turn control beside them at 0.3 (0.2 in `kept-speed-5`). So coding is about half of what
+is weighed, not 60%.
 
-| List | Kept | Both planes at 3 bits | Coding missed / weight error | Thinking-off decompiling missed | Turn control at 3 bits or better / removed | Decode speed, 1 / 4 requests |
-|---|---:|---:|---:|---:|---:|---:|
-| `03u4n` | 9,358 | 0 (227 MXFP4) | 4.33% / 0.135 | 4.9% | 8% / 8% | 0 |
-| `speed-0` | 9,635 | 1,009 | 3.40% / 0.120 | 3.1% | 75% / 1.5% | -1.6% / +1.9% |
-| `speed-3` | 9,465 | 995 | 3.62% / 0.104 | 3.3% | 72% / 1.7% | -3.5% / -0.2% |
-| `speed-5` | 9,247 | 980 | 3.99% / 0.092 | 3.6% | 71% / 1.9% | -5.1% / -1.9% |
-| `speed-8` | 9,089 | 1,062 | 4.11% / 0.081 | 3.8% | 64% / 2.6% | -8.1% / -6.0% |
-| `fallback-turn` | 9,275 | 865 | 4.30% / 0.082 | 5.1% | 50% / 3.3% | -7.2% / -5.2% |
-| `draft-turn` | 8,926 | 1,121 | 4.25% / 0.073 | 5.8% | 59% / 3.1% | -10.0% / -8.6% |
+"recent private chats" is missed share / weight error on private turns of the last days, which no list used.
 
-- **Speed** is the packer's model with its balanced split, MXB3 allowed on the R9700s and MXFP4 on the 5090. With
-  the measured codec times in the placement as well, each list gains up to 2 points. If MXB3 had to stay on the 5090,
-  each would lose 3 to 7 more.
+| List | Kept | Both planes at 3 bits | Coding: missed / error | recent private chats: missed / error | Turn control at 3 bits or better / removed | Worse codec than today: experts, coding share | Decode speed, 1 / 4 requests |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `03u4n` | 9,358 | 0 (227 MXFP4) | 4.33% / 0.135 | 4.9% / 0.134 | 8% / 8% | 0 | 0 |
+| `speed-3` | 9,377 | 752 | 3.80% / 0.106 | 4.9% / 0.103 | 65% / 1.8% | 2,846, 15% | -3.1% / +0.1% |
+| **`speed-5` (A)** | 9,190 | 897 | 4.11% / 0.094 | 5.2% / 0.091 | 69% / 1.9% | 2,256, 10% | -4.9% / -2.2% |
+| `speed-8` | 9,121 | 901 | 4.22% / 0.084 | 5.4% / 0.083 | 65% / 2.0% | 2,349, 10% | -6.7% / -4.2% |
+| `draft-turn` | 8,926 | 1,121 | 4.25% / 0.073 | 5.6% / 0.073 | 59% / 3.1% | 2,808, 13% | -9.0% / -7.6% |
+| `kept-speed-3` | 9,571 | 612 | 3.99% / 0.110 | 4.5% / 0.108 | 58% / 1.9% | 3,291, 15% | -2.3% / +1.0% |
+| `kept-speed-5` | 9,427 | 726 | 4.18% / 0.094 | 4.7% / 0.094 | 55% / 2.3% | 3,410, 15% | -3.9% / -0.8% |
+| **`speed-5-vq4b6` (B)** | 9,131 | 1,163 | 4.20% / 0.070 | 5.3% / 0.069 | 74% / 2.0% | 1,778, 10% | -3.6% / -0.3%, assumed |
+
+- **Coding is not proven to miss less.** On recent private chats, `speed-5` and `draft-turn` miss slightly more than `03u4n` (5.2% and 5.6%
+  against 4.9%), and `speed-3` about the same. Their weight error there is clearly lower. `03u4n` wrote those replies, which favours it.
+- **Experts in a worse codec.** Without a rule, `speed-5` gives 3,802 experts, with 22% of the coding router share, a worse codec
+  than today. All of them go from an IQ2 codec to IQ1_M. Now no expert in layers 38-39 may, and the coding share on them is limited
+  (`--worse-limit`). At a 5% speed loss the limit is almost free: 22%, 15%, 10% and 5% give a coding error of 0.092, 0.093, 0.094 and 0.095
+  and miss 4.0%, 4.1%, 4.1% and 4.3%, at the same speed. At a 3% loss it costs more: 10% would lower turn control at 3 bits from 73%
+  to 60%, so `speed-3` has 15%.
+- **B uses the new 1-bit format, VQ4B6,** at IQ1_M's time for a byte and 0.70 of its weight error. The planner then uses no IQ1_M, replaces
+  nearly all IQ2_XXS too, and spends the gain on 266 more experts at 3 bits. Coding error falls by a quarter at the same speed. With
+  an error of 0.65 of IQ1_M's the list is the same within 1%; with 0.77 it keeps about 1,000 IQ2_XXS gate and up planes and its coding error is 0.074.
+- **Speed** is the packer's model with its balanced split and the codec branch's cost factors, MXB3 allowed on the R9700s and MXFP4 on the
+  5090. Differences under 2 points mean little. `speed-5-vq4b6` cannot start if MXB3 has to stay on the 5090.
 - **The limit costs coding precision, not coverage.** Turn control is concentrated: 600 experts, 15 a layer on average, carry 69%
   of its router weight. They are rare elsewhere, so raising them costs little time. Busy coding experts are what costs.
-- **Lowering the 56 MXFP4 experts to 3 bits brings under one point of speed.** Allowing them on the R9700s brings the
-  same without touching them. The 52 with massive activations stay as they are.
+- **The 56 MXFP4 experts at 3 bits:** about half a point of speed and 0.24 GB. Spent on other experts at the same speed limit, that lowers
+  the coding error of `speed-5` from 0.0936 to 0.0920 and changes no missed share. `ARMS=native56` tests it: the list as it is, the same with
+  the 56 in MXB3, and the list chosen anew with them in MXB3.
 - **One plane at 3 bits is no cheaper way in:** it brings half the gain for half the bytes and time.
 
 **What the turn-start scores say.** Four rows, so a lead only. The prose log-odds fall from +3.3 (`03u4n`) through +0.9,
@@ -353,7 +368,8 @@ or 0.15 (`speed-8`). Thinking-off decompiling has only about 4,000 reply rows so
 turn-control weight at 3 bits closely, but just as closely the share of all thinking-off rows, or of coding rows. The
 arms raise all of these together, so they cannot tell which one matters. For the speed lists the readings disagree:
 about -2 if turn-control rows decide, about +1 to +2 if all rows do. **The `start` unit with `ARMS=raises` separates them**
-(about 35 minutes on the R9700 pair). Its arms hold the 3-bit experts and removals of `speed-0`, `speed-5` and `draft-turn`.
+(about 35 minutes on the R9700 pair). Its arms hold the 3-bit experts and removals of `draft-turn` and of the first versions of `speed-0` and `speed-5` (commit
+8cbc75751), before the limit on worse codecs.
 No speed list should replace `draft-turn` before that.
 
 **How `raises` is read, written on 2026-12-21 at 23:10, before any of its scores was read.** The measure is the mean prose log-odds of
