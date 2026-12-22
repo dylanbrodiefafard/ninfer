@@ -633,6 +633,18 @@ understates the noise. Differences below about 0.005 on this panel are not relia
 with the mean of its two gains; prompts, sessions and the row-weighted mean are formed from that. The bars above stay as they are, and
 both runs are also shown alone. The first run's result was known when this was decided.
 
+**Result of both runs (05:55): supports B, by the rule, but it is no proof.** Gain over `packed`, 90% t intervals; no value is non-finite.
+
+| Arm | Mean of 3 prompts | Mean of 8 sessions | Row-weighted | Rows, first / second run |
+|---|---:|---:|---:|---:|
+| `packed-again` (noise) | +0.0005 (-0.0014 to +0.0023) | +0.0010 (-0.0013 to +0.0034) | +0.0010 | +0.0008 / +0.0013 |
+| `vq4f-gate_up` | +0.0019 (-0.0055 to +0.0092) | +0.0032 (-0.0036 to +0.0099) | +0.0032 | +0.0003 / +0.0060 |
+| `vq4f` | +0.0042 (-0.0065 to +0.0149) | +0.0017 (-0.0096 to +0.0129) | +0.0017 | -0.0023 / +0.0056 |
+
+The second run alone gives `vq4f-gate_up` +0.0027 (-0.0143 to +0.0197) over the prompts. Every interval of both runs together includes zero, and the
+new arm is worse in 1 of 3 prompts and 4 of 8 sessions. Against `vq4f` it gains +0.0015 (-0.0055 to +0.0086) over the 8 sessions. The reading
+for the owner stays "no measurable loss, no proven gain".
+
 **2. The real list** `bm-plus-1gb-downs` with its encoded planes, against `packed`, on both coding panels and the 9 News stories.
 
 - **Units** as in 4g: the 5 sessions of the first panel and the 3 prompts of the second, with a 90% t interval.
