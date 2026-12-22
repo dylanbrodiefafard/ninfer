@@ -54,7 +54,14 @@ PY
         encode "$b" b-first --common-with "$EARLY/without-feedback.json" "${feedback[@]}"
     else
         if [[ -d $EARLY/b-first ]]; then share+=(--share "$EARLY/b-first"); fi
-        if [[ ${FEEDBACK:-yes} == no ]]; then feedback=(--vq4b6-no-feedback); fi
+        case ${FEEDBACK:-yes} in
+        yes) ;;
+        no) feedback=(--vq4b6-no-feedback) ;;
+        *)
+            echo "FEEDBACK must be yes or no" >&2
+            exit 2
+            ;;
+        esac
         encode "$b" b "${feedback[@]}"
     fi
     ;;
