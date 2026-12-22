@@ -1,8 +1,10 @@
 """CPU tests of pack.py on a tiny artifact. Run from the repository root with PYTHONPATH as in run.sh."""
 
 import json
+import multiprocessing as mp
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -281,3 +283,26 @@ def test_records_with_a_block_without_importance_are_named():
     importance = SimpleNamespace(columns=lambda *record: columns[record[-1] % 2])
     stored = [{2: ("vq4b6", "mxb3"), 3: ("vq4b6", "mxb3"), 5: ("mxb3", "vq4b6")}]
     assert pack.blank_records(importance, stored) == ["0:3"]
+
+
+def test_a_forked_child_does_not_read_into_its_parents_buffer(tmp_path):
+    path = tmp_path / "data"
+    path.write_bytes(bytes(4096) + b"\1" * 4096)
+    pack.read_direct(path, 0, 4096)
+    with mp.get_context("fork").Pool(1) as pool:
+        assert pool.apply(pack.read_direct, (path, 4096, 4096)) == b"\1" * 4096
+    assert pack.direct_buffer.memory[:4096] == bytes(4096)
+
+
+def test_workers_begin_one_after_another_and_do_not_outlast_the_jobs(monkeypatch):
+    begun = mp.get_context("fork").Queue()
+    monkeypatch.setattr(pack, "DirectSource", lambda *_: begun.put(time.monotonic()))
+    monkeypatch.setattr(pack, "Ggml", lambda: None)
+    args = SimpleNamespace(threads=4, worker_interval=1.0, importance=None, iq_encoder=None)
+    start = time.monotonic()
+    with ExitStack() as stack:
+        pool = pack.worker_pool(stack, None, args, None, None)
+        assert pool.submit(abs, -3).result() == 3
+        first, second = begun.get(), begun.get()
+        assert second - first > 0.8
+    assert time.monotonic() - start < 2.5

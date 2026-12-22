@@ -19,6 +19,7 @@ encode(layer, source, projection, codec, weight, importance) -> uint8 [rows, K /
 """
 
 import argparse
+import ctypes
 import hashlib
 import json
 import mmap
@@ -70,6 +71,7 @@ AUDIT = Path(
 )
 # Layers 20-39 first: the older importance fits what serving runs there least.
 LAYER_ORDER = (*range(20, 40), *range(20))
+PR_SET_THP_DISABLE = 41  # linux/prctl.h
 MIN_ROWS = 32  # Observed rows below which a record's importance is mostly the layer mean.
 RAM_FLOOR_GIB = 30
 PRIMARY_BYTES = 17_592_673_884  # The 5090's expert bytes at the 1214 pack's production settings.
@@ -86,17 +88,42 @@ PAUSE_FILES = tuple(
 )
 
 
+def disable_huge_pages():
+    """For this process and its later children. Beside the R9700s, the kernel's search for huge pages
+    moves memory that the cards have mapped, and the driver stops their queues while it does."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "prctl(PR_SET_THP_DISABLE)")
+
+
+class AlignedBuffer:
+    """Page-aligned memory that a process keeps from read to read, because giving it back and
+    requesting it again for every plane keeps the kernel busy. A forked child takes its own."""
+
+    def __init__(self):
+        self.owner, self.memory = None, None
+
+    def at_least(self, size):
+        if self.owner != os.getpid() or len(self.memory) < size:
+            self.owner, self.memory = os.getpid(), mmap.mmap(-1, size)
+        return self.memory
+
+
+direct_buffer = AlignedBuffer()
+
+
 def read_direct(path, offset, size):
-    """Bytes of a file read past the page cache, which holds other programs' data."""
+    """Bytes of a file read past the page cache, which holds other programs' data. One thread only."""
     start = offset // mmap.PAGESIZE * mmap.PAGESIZE
     span = -(-(offset + size - start) // mmap.PAGESIZE) * mmap.PAGESIZE
     fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
     try:
-        with mmap.mmap(-1, span) as aligned:
-            count = os.preadv(fd, [aligned], start)
-            if count < offset - start + size:
-                raise OSError(f"{path}: short read at byte {offset}")
-            return aligned[offset - start : offset - start + size]
+        aligned = direct_buffer.at_least(span)
+        with memoryview(aligned) as whole, whole[:span] as target:
+            count = os.preadv(fd, [target], start)
+        if count < offset - start + size:
+            raise OSError(f"{path}: short read at byte {offset}")
+        return aligned[offset - start : offset - start + size]
     finally:
         os.close(fd)
 
@@ -260,9 +287,15 @@ class DirectSource(AuditedSource):
         return np.frombuffer(data, np.uint8).reshape(*tensor.shape, -1)
 
 
-def start_worker(audit, snapshot, shards, importance, plugin):
+def start_worker(turns, seconds, closing, audit, snapshot, shards, importance, plugin):
+    """Workers begin ``seconds`` apart, so that their memory does not grow all at once."""
     global worker  # noqa: PLW0603 - The pool initializer owns this per-process state.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    with turns:
+        turn = turns.value
+        turns.value += 1
+    if closing.wait(turn * seconds):
+        return  # The jobs ran out before this worker's turn.
     worker = SimpleNamespace(
         source=DirectSource(audit, snapshot, shards),
         importance=Importance(importance) if importance else None,
@@ -515,13 +548,23 @@ def bounded(pool, function, jobs, limit):
 
 
 def worker_pool(stack, host, args, snapshot, shards):
+    fork = mp.get_context("fork")
+    closing = fork.Event()
     pool = ProcessPoolExecutor(
         args.threads,
-        mp_context=mp.get_context("fork"),
+        mp_context=fork,
         initializer=start_worker,
-        initargs=(SOURCE, snapshot, shards, args.importance, args.iq_encoder),
+        initargs=(
+            *(fork.Value("i", 0), args.worker_interval, closing),
+            *(SOURCE, snapshot, shards, args.importance, args.iq_encoder),
+        ),
     )
-    stack.push(lambda *_: pool.shutdown(cancel_futures=True))
+
+    def shut_down(*_):
+        closing.set()
+        pool.shutdown(cancel_futures=True)
+
+    stack.push(shut_down)
 
     def abandon(kind, *_):
         """After an error or a signal, also during a pause: the layers under way are lost in any case."""
@@ -952,6 +995,9 @@ def main():
     )
     parser.add_argument("--primary-bytes", type=int, default=PRIMARY_BYTES)
     parser.add_argument("--threads", type=int, choices=range(1, 25), default=24)
+    parser.add_argument(
+        "--worker-interval", type=float, default=20, help="seconds between two workers' starts"
+    )
     parser.add_argument("--ram-floor", type=float, default=RAM_FLOOR_GIB, help="GiB to leave free")
     parser.add_argument(
         "--max-mbps", type=float, default=300, help="limit of the bulk disk traffic, MB/s"
@@ -1008,6 +1054,7 @@ def main():
     parser.add_argument("--iq-encoder", type=Path, help="replacement 1-2-bit encoder")
     args = parser.parse_args()
     # Production and GPU runs come first: this process and its workers use only idle CPU time.
+    disable_huge_pages()
     os.sched_setaffinity(0, CPUS[: max(args.threads, 16)])
     host = Host(args.max_mbps, args.ram_floor, args.limits)
     host.watch()
