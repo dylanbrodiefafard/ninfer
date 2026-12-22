@@ -736,7 +736,7 @@ of the real list is about 6 to 8 times as large.
 - `packed-again` on the second panel: -0.0017 (-0.0035 to +0.0001) over both runs.
 - The first panel never ran on the R9700s.
 - "All 13 sessions" holds for the mean of both runs. In the second panel's run on the R9700s, session 0077 was worse by 0.0019.
-- **Overlap with the fitted text** (checked at 08:35, after the scores were read, at the reviewer's request): the whole second panel is in it. So are
+- **Overlap with the fitted text** (checked at 08:22, after the scores were read, at the reviewer's request): the whole second panel is in it. So are
   135 of the 640 scored rows of the first panel, by stretches of 24 tokens. On the other 505 rows the gain is **+0.0231** (+0.0044 to +0.0418) over the 5
   sessions, worse in 0 of 5; the two runs alone give +0.0230 and +0.0232. The overlap therefore does not explain the gain.
 

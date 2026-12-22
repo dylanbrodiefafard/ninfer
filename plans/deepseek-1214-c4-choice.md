@@ -1,19 +1,19 @@
 # DeepSeek 1214 for Wednesday: which new pack?
 
-As of Tuesday, 2026-12-22, 08:30. Production starts on Wednesday, about 09:00.
+As of Tuesday, 2026-12-22, 08:25. Production starts on Wednesday, about 09:00.
 
 **I recommend pack B.** This morning its contents were clearly closer to the full model than today's pack in all three tests: coding, News, and how turns
 start with thinking off. With one request it is about 3 to 4% slower than today's pack on the same new server.
 
 ## What you decide
 
-1. **Which pack goes first?** I suggest B.
+1. **Which pack goes first?** I suggest B. Every new pack is about 3 to 4% slower with one request.
 2. **May B, smaller B and A be assembled as they are now?** All three differ from what you approved at 01:50. B's file is about two thirds assembled and
    stopped until you say yes.
-3. **Is 3 to 4% less speed with one request fine?** Every new pack costs about that much.
 
-**If something fails on Tuesday evening:** smaller B replaces B if B does not fit into memory. A replaces both if the new storage format fails, because A uses
-only known formats. If none of the three does well, today's pack stays.
+**If something fails on Tuesday evening:** smaller B replaces B if B does not fit into memory. A replaces both if B's new
+1-bit format fails, because A does not use it. **A is not free of new formats, though:** like B, it uses the new 3-bit format, which production has never run. If that one
+fails, or if none of the three does well, today's pack stays.
 
 | B | Told at 01:50 | Now |
 |---|---:|---:|
@@ -21,10 +21,10 @@ only known formats. If none of the three does well, today's pack stays.
 | Coding: missed | 4.0% | 4.1% |
 | Coding: storage error | .060 | .072 |
 | Turn control at 3 bits or better | 66 / 72% | 63 / 67% |
-| Second, smaller part of each expert | mostly in the new format | mostly in today's formats, the rest at 3 bits |
+| Second, smaller part of each expert | mostly in the new 1-bit format | mostly in today's formats, the rest at 3 bits |
 | Size of the experts | 82.2 GB | 83.2 GB |
 
-**Why it changed:** News was added to the choice of experts, the new format showed no gain in the second part, and the cards have room for 1 GB more. The speed
+**Why it changed:** News was added to the choice of experts, the new 1-bit format showed no gain in the second part, and the cards have room for 1 GB more. The speed
 figure changed because the costs were measured better, not because of the new contents.
 
 ## Tests of B's contents on the model (measured)
@@ -40,7 +40,7 @@ figure changed because the costs were measured better, not because of the new co
   for choosing show the same gain. In one of those 5, both packs are practically equal.
 - **Turn starts:** only how the turn begins is scored. All 8 cases are the same kind of decompiling task and share most of their text. 4 of
   them helped to choose B's recipe; the other 4 alone show the same.
-- **The new format alone** showed no measurable loss on coding and was slightly worse on News. B as a whole is still clearly better on News.
+- **The new 1-bit format alone** showed no measurable loss on coding and was slightly worse on News. B as a whole is still clearly better on News.
 - These tests ran in a reference program, not on the server. **The finished packs are untested.** Coding, turn starts, News and speed follow on
   Tuesday evening. Smaller B and A have not been tested on the model at all.
 
@@ -63,8 +63,8 @@ figure changed because the costs were measured better, not because of the new co
 - **Storage error:** by calculation, B stores the experts that coding uses about 1.6 to 1.9 times as precisely as today's pack.
 - **Turn control:** how the model starts and ends a turn with thinking off.
 - **Speed** compares pack with pack, on the same new server with the same more even split over the cards. It can be off by up to one point. Tuesday
-  evening measures this comparison. Against this morning's production, the new server's faster programs and the more even split speed up every pack
-  further. That is only calculated.
+  evening measures this comparison. Against this morning's production, B would be about 0.5% slower with one request and 2.7% faster with
+  four, thanks to the new server's faster programs. The more even split comes on top. Both are only calculated.
 
 ## Risks
 
