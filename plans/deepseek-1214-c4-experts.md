@@ -504,23 +504,38 @@ B `1b4f9eff…6213`, `bm` (B at turn weight 0.45) `094701b8…9678`, importance 
 - **Lists for more memory** are ready, both at turn weight 0.45: `lists/b-turn-0.45-plus-0.5gb.json` (82.70 GB, 4.13% coding missed,
   40 planes that neither B nor `bm` has) and `lists/b-turn-0.45-plus-1gb.json` (83.20 GB, 4.04%, 90 planes).
 
+## 4g. How the second coding panel is read (2026-12-22, 03:02, before any of its scores)
+
+The panel has 8 sessions with 3 different prompts (5, 2 and 1 sessions). The coordinator fixed this reading:
+
+- **Units:** the 5 sessions of the first panel and the 3 prompts of the second, 8 units of equal weight. Within a prompt the sessions
+  are averaged first. The mean has a 90% t interval over units. The old five and the new three are also shown separately, and
+  the row-weighted mean beside them.
+- **VQ4B6 downs are dropped if the mean gain of `vq4-down` over the 8 units is below zero,** unless News or an error that was found
+  explains it. If the unit mean and the row-weighted mean have different signs, the result is "not shown", and both are reported.
+- **Limits:** early turns only. `03u4n` wrote seven of the replies, which favours `packed`. These sessions are not unseen: today's lists
+  used seven of them.
+- The first panel is also shown without sessions 0020 and 0026, which overlap with the fitted text.
+
 ## 4f. Changes after the review, and the test on unseen sessions (2026-12-22)
 
 - **A** is `final-2` (`lists/a.json`, SHA-256 `32f1921e...`), built with a limit of 2.5% in the old speed model. The R9700s need time to
   start each format, which that model leaves out.
-- **Spare lists without VQ4B6 downs** are in `lists/spare/` (`spare.py`). They are used if the coding rows of all 13 sessions, pooled, score
-  VQ4B6 downs worse than `03u4n` on average.
+- **Spare lists without VQ4B6 downs** are in `lists/spare/` (`spare.py`). They are used if the coding test speaks against
+  VQ4B6 downs (4g).
 - **Missed shares of the lists come from rows used for choosing them.** Fitted on one half of the tasks and read on the other, B misses
   4.57% on coding, A 4.85%, `03u4n` 4.34%. That test favours `03u4n`, which was chosen on both halves.
 
 **The test on unseen sessions**, 25 recent coding sessions of the owner that no list used (first 10,400 tokens; stretches of 24
-tokens that also occur in the fitted text are not counted). The reading was fixed before the collection ran:
+tokens that also occur in the fitted text are not counted in the verdict; they have classes of their own, and
+`unseen.py --all` shows the share over all rows). The reading was fixed before the collection ran:
 
 - Missed share and weight error of `03u4n`, A, B, B with 1 GB more, and the spares of the last two, with a 90% t interval of the paired
   difference to `03u4n` over 8 groups of sessions (`unseen.py`).
 - **"Clearly worse on coding":** the whole interval of the difference in missed share lies above zero.
 - Beside it stands what the difference is worth in KL, 0.0025 for each point missed, and the part of the weight error, 0.247 for each
   unit. Both numbers come from the coding part of the dose test. For VQ4B6 downs the weight error is no safe guide.
+- The test can only show large losses: the interval is about 0.35 points to each side. It is reported with the result.
 - The v4 holdout is not measured here. It stays locked.
 
 ## 5. Path to Wednesday
