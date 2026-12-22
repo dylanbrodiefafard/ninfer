@@ -342,7 +342,7 @@ print(receipt["release_sha256"], receipt["image"], receipt["artifact_sha256"], p
 PY
 }
 
-if [[ $build_subpath == deepseek-1214-c4-@(vq4|server) ]]; then
+if [[ $build_subpath == deepseek-1214-c4-@(v7|vq4|server) ]]; then
   bindings=$(read_pack_receipt) || fail 'the pack gate receipt does not admit this start'
   if [[ ! -f $artifact_host ]]; then
     artifact="/models/deepseek-1214-packs/$pack/superset.ninfer"
@@ -557,7 +557,7 @@ if [[ $mode == --dry-run || $build != "$pack_gate_build" ]]; then
     server_sha=${actual%% *}
     [[ $server_sha == "$revision_server_sha" ]] || fail 'main server SHA-256 differs from its build identity'
   fi
-  if [[ $build_subpath == deepseek-1214-c4-@(vq4|server) ]]; then
+  if [[ $build_subpath == deepseek-1214-c4-@(v7|vq4|server) ]]; then
     [[ $server_sha == "${pins[0]}" && $source_revision == "${pins[7]}" ]] ||
       fail 'the pack gate ran another server than this build'
     pair_split=(--expert-pair-split "${pins[8]}")
