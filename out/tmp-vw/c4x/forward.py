@@ -54,9 +54,8 @@ class Arm(c3fwd.Arm):
 class Override:
     """How an arm serves one expert: another encoding, a factor on its down weights, or both."""
 
-    variant: (
-        int | None
-    )  # Index in `Donors.variants`; None keeps the planes that the arm has anyway.
+    # Index in `Donors.variants`; None keeps the planes that the arm has anyway.
+    variant: int | None
     down_scale: float | None = None
 
 
