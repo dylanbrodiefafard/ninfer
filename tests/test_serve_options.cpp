@@ -56,6 +56,9 @@ int main() {
     failures += check(parse({"ninfer-serve", "model.ninfer", "--expert-primary-pins", "none"})
                               .expert_primary_pins == "none",
                       "server did not forward the primary's pinned records");
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--expert-placement-counts", "c.txt"})
+                              .expert_placement_counts == "c.txt",
+                      "server did not forward the placement counts file");
     {
         const std::vector<std::string> args{"ninfer-serve", "model.ninfer", "--expert-pair-split"};
         const auto split = [&](const char* value) {

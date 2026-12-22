@@ -463,6 +463,7 @@ int main(int argc, char** argv) {
         engine_options.expert_pair_split         = cli.expert_pair_split;
         engine_options.expert_helper_margin_mib  = cli.expert_helper_margin_mib;
         engine_options.expert_primary_pins       = cli.expert_primary_pins;
+        engine_options.expert_placement_counts   = cli.expert_placement_counts;
         engine_options.qsa_select_budget         = cli.qsa_select_budget;
         engine_options.expert_prefill_activation = cli.expert_prefill_activation;
         engine_options.prefill_mode              = cli.prefill_mode;

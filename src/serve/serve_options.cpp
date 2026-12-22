@@ -148,7 +148,8 @@ std::string serve_usage_text(const char* argv0) {
            "[--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION]... "
            "[--expert-helper-roles auto|ordered] [--expert-pair-split ranked|layer-balanced] "
            "[--expert-helper-margin MIB] "
-           "[--expert-primary-pins auto|none|FILE] [--expert-flex-mirrors] "
+           "[--expert-primary-pins auto|none|FILE] [--expert-placement-counts FILE] "
+           "[--expert-flex-mirrors] "
            "[--expert-profile cal1|code|decomp] [--expert-residency static|adaptive] "
            "[--expert-residency-half-life LOOKUPS] "
            "[--expert-residency-hysteresis RATIO] [--expert-residency-gen5-rate N] "
@@ -216,6 +217,8 @@ std::string serve_usage_text(const char* argv0) {
            "       --expert-primary-pins auto|none|FILE keeps DeepSeek decomp records on\n"
            "       the 5090; FILE lists layer:source lines, and auto (default) pins the source\n"
            "       MXFP4 records of packs without per-record codecs.\n"
+           "       --expert-placement-counts FILE places DeepSeek decomp records by the file's\n"
+           "       layer:source count lines instead of the compiled route counts.\n"
            "       --expert-residency adaptive moves expert records while serving; static\n"
            "       (default) keeps the startup placement. Adaptive requires the HIP-enabled\n"
            "       build. Flash-Next requires --expert-helper-pci; DeepSeek exchanges host\n"
@@ -455,6 +458,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 parse_expert_helper_margin_flag(require_value("--expert-helper-margin"));
         } else if (arg == "--expert-primary-pins") {
             options.expert_primary_pins = require_value("--expert-primary-pins");
+        } else if (arg == "--expert-placement-counts") {
+            options.expert_placement_counts = require_value("--expert-placement-counts");
         } else if (arg == "--expert-flex-mirrors") {
             options.expert_flex_mirrors = true;
         } else if (is_expert_residency_flag(arg)) {

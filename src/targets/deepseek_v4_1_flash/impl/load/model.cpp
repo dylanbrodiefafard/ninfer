@@ -803,9 +803,10 @@ std::vector<ExpertRecordFile> ExpertRecordFiles::layer_records(std::size_t layer
 
 LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
                          artifact::LoadProgress* progress, std::string_view expert_profile,
-                         std::string_view expert_primary_pins)
-    : LoadedModel(reader, device, progress,
-                  bind_model(reader, expert_profile, expert_primary_pins)) {}
+                         std::string_view expert_primary_pins,
+                         std::string_view expert_placement_counts)
+    : LoadedModel(reader, device, progress, bind_model(reader, expert_profile, expert_primary_pins),
+                  expert_placement_counts) {}
 
 std::string LoadedModel::continuation_content_identity(const artifact::Reader& reader,
                                                        bool dspark) const {
@@ -841,9 +842,67 @@ std::string LoadedModel::continuation_content_identity(const artifact::Reader& r
     return reader.tensor_content_identity(selected);
 }
 
+std::vector<std::uint64_t> read_placement_counts(const ExpertRecordFiles& experts,
+                                                 std::string_view path) {
+    const auto fail = [](const std::string& what) -> void {
+        throw std::invalid_argument("--expert-placement-counts: " + what);
+    };
+    constexpr std::size_t source_width = kCheckpointExperts;
+    const std::string name(path);
+    std::ifstream file(name);
+    if (!file) { fail("cannot read " + name); }
+    std::vector<std::optional<std::uint64_t>> given(experts.active.size() * source_width);
+    std::string line;
+    while (std::getline(file, line)) {
+        if (line.empty() || line.front() == '#') { continue; }
+        std::size_t layer   = 0;
+        std::size_t source  = 0;
+        std::uint64_t count = 0;
+        const char* end     = line.data() + line.size();
+        // Each number must be followed by `separator`, or by the end of the line after the last.
+        const auto number = [end](const char* at, char separator, auto& value) -> const char* {
+            if (at == nullptr) { return nullptr; }
+            const auto [next, error] = std::from_chars(at, end, value);
+            if (error != std::errc{}) { return nullptr; }
+            if (separator == '\0') { return next == end ? next : nullptr; }
+            return next != end && *next == separator ? next + 1 : nullptr;
+        };
+        const char* at = number(line.data(), ':', layer);
+        at             = number(at, ' ', source);
+        at             = number(at, '\0', count);
+        if (at == nullptr || layer >= experts.active.size() || source >= source_width) {
+            fail("expected layer:source count, got " + line);
+        }
+        auto& slot = given[layer * source_width + source];
+        if (slot) { fail("a second count: " + line); }
+        slot = count;
+    }
+    if (file.bad()) { fail("failed reading " + name); }
+    std::vector<std::uint64_t> counts;
+    for (std::size_t layer = 0; layer < experts.active.size(); ++layer) {
+        for (const auto& record : experts.active[layer].records) {
+            const auto source = static_cast<std::size_t>(record.source_id);
+            const auto& count = given[layer * source_width + source];
+            if (!count) {
+                fail("no count for " + std::to_string(layer) + ":" + std::to_string(source));
+            }
+            counts.push_back(*count);
+        }
+    }
+    return counts;
+}
+
 namespace {
 
-std::vector<std::uint64_t> selected_route_prior(Checkpoint checkpoint, const BoundModel& bound) {
+std::vector<std::uint64_t> selected_route_prior(Checkpoint checkpoint, const BoundModel& bound,
+                                                std::string_view counts_file) {
+    if (!counts_file.empty()) {
+        if (bound.experts.profile != "decomp") {
+            throw std::invalid_argument(
+                "--expert-placement-counts requires the decomp expert profile");
+        }
+        return read_placement_counts(bound.experts, counts_file);
+    }
     if (bound.experts.profile != "decomp") {
         const auto counts =
             expert_route_prior(checkpoint, bound.expert_keep, bound.experts.profile);
@@ -866,16 +925,18 @@ std::vector<std::uint64_t> selected_route_prior(Checkpoint checkpoint, const Bou
 } // namespace
 
 ExpertInventory bind_expert_inventory(const artifact::Reader& reader, std::string_view profile,
-                                      std::string_view primary_pins) {
+                                      std::string_view primary_pins,
+                                      std::string_view placement_counts) {
     auto bound  = bind_model(reader, profile, primary_pins);
-    auto counts = selected_route_prior(artifact_checkpoint(reader), bound);
+    auto counts = selected_route_prior(artifact_checkpoint(reader), bound, placement_counts);
     return {.files = std::move(bound.experts), .counts = std::move(counts)};
 }
 
 LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
-                         artifact::LoadProgress* progress, BoundModel bound)
+                         artifact::LoadProgress* progress, BoundModel bound,
+                         std::string_view expert_placement_counts)
     : checkpoint_(artifact_checkpoint(reader)),
-      expert_counts_(selected_route_prior(checkpoint_, bound)),
+      expert_counts_(selected_route_prior(checkpoint_, bound, expert_placement_counts)),
       dense_(artifact::materialize(reader, bound.plan, device, progress)),
       engram_hash_(std::move(bound.token_map), bound.multipliers, bound.head_sizes,
                    bound.head_offsets),

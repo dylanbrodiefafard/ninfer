@@ -106,6 +106,7 @@
 // Adding NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI runs the ordered pair on a qualification build.
 // NINFER_DEEPSEEK_V4_1_FLASH_PAIR_SPLIT=layer-balanced (or ranked) sets the pair's record split,
 // and NINFER_DEEPSEEK_V4_1_FLASH_PRIMARY_PINS=auto|none the decomp records that stay on the 5090.
+// NINFER_DEEPSEEK_V4_1_FLASH_PLACEMENT_COUNTS is a --expert-placement-counts file.
 // NINFER_DEEPSEEK_V4_1_FLASH_HELPER_MARGIN sets the pair's --expert-helper-margin in MiB.
 
 #include "ninfer/engine.h"
@@ -268,6 +269,10 @@ ninfer::EngineOptions engine_options(const char* artifact, const char* engram,
     if (const char* pins = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_PRIMARY_PINS");
         pins != nullptr && *pins != '\0') {
         options.expert_primary_pins = pins;
+    }
+    if (const char* counts = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_PLACEMENT_COUNTS");
+        counts != nullptr && *counts != '\0') {
+        options.expert_placement_counts = counts;
     }
     if (const char* margin = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_HELPER_MARGIN");
         margin != nullptr && *margin != '\0') {

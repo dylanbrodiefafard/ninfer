@@ -1,6 +1,7 @@
 // Exact DeepSeek-V4.1-Flash expert placement on the compiled counts and real record inventory.
 // The optional artifact check reads its directory only, not any tensor payload.
 
+#include "targets/deepseek_v4_1_flash/impl/load/model.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/expert_placement.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/expert_route_prior.h"
 
@@ -13,6 +14,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <numeric>
 #include <span>
 #include <stdexcept>
@@ -1342,6 +1345,48 @@ void check_legacy_replay_file_ranges() {
             "legacy IQ extra offsets must skip native overrides");
 }
 
+// A counts file is read by source ID, whatever its order and the experts that the pack lacks.
+void check_placement_counts() {
+    const TypedInventory inventory;
+    const auto path  = std::filesystem::temp_directory_path() / "ninfer-placement-counts-test.txt";
+    const auto lines = [&](const std::string& skipped) {
+        std::string text = "# comment\n\n";
+        for (std::size_t layer = inventory.files.active.size(); layer-- > 0;) {
+            for (std::size_t source = 0; source < 384; ++source) {
+                const auto key = std::to_string(layer) + ":" + std::to_string(source);
+                if (key != skipped) {
+                    text += key + " " + std::to_string(1000 * layer + source) + "\n";
+                }
+            }
+        }
+        return text;
+    };
+    const auto read = [&](const std::string& text) {
+        std::ofstream(path) << text;
+        return ds::read_placement_counts(inventory.files, path.string());
+    };
+    const auto counts = read(lines(""));
+    require(counts.size() == inventory.counts.size(), "a counts file must cover every record");
+    for (std::size_t slot = 0; slot < counts.size(); ++slot) {
+        require(counts[slot] ==
+                    1000 * (slot / TypedInventory::kWidth) + slot % TypedInventory::kWidth,
+                "a count must belong to its layer and source ID");
+    }
+    require(read(lines("7:300")) == counts, "an expert outside the pack needs no count");
+    const auto rejects = [&](const std::string& text, const char* what) {
+        try {
+            static_cast<void>(read(text));
+        } catch (const std::invalid_argument&) { return; }
+        throw std::runtime_error(what);
+    };
+    rejects(lines("7:5"), "a record without a count must be rejected");
+    for (const char* line : {"7:5 1\n", "40:0 1\n", "0:384 1\n", "0:0\n", "0:0 1 \n", "0:0 -1\n",
+                             "0 0 1\n", "0:0 1x\n"}) {
+        rejects(lines("") + line, "a second, foreign or malformed count must be rejected");
+    }
+    std::filesystem::remove(path);
+}
+
 } // namespace
 
 int main() {
@@ -1358,6 +1403,7 @@ int main() {
         check_codecs_on_every_card();
         check_low_bit_codec_in_bulk();
         check_codec_slots();
+        check_placement_counts();
         check_typed_upload();
         check_legacy_replay_file_ranges();
         // The bring-up plan: no helper records.

@@ -161,6 +161,7 @@ std::string usage_text(const char* argv0) {
            "       [--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION]...\n"
            "       [--expert-helper-roles auto|ordered] [--expert-primary-pins "
            "auto|none|FILE]\n"
+           "       [--expert-placement-counts FILE]\n"
            "       [--expert-pair-split "
            "ranked|layer-balanced] [--expert-helper-margin MIB]\n"
            "       [--expert-flex-mirrors] [--expert-profile cal1|code|decomp]\n"
@@ -214,6 +215,8 @@ std::string usage_text(const char* argv0) {
            "--expert-primary-pins auto|none|FILE keeps DeepSeek decomp records on the\n"
            "5090; FILE lists layer:source lines, and auto (default) pins the source MXFP4\n"
            "records of packs without per-record codecs.\n"
+           "--expert-placement-counts FILE places DeepSeek decomp records by the file's\n"
+           "layer:source count lines instead of the compiled route counts.\n"
            "--expert-residency adaptive moves expert records while serving; static (default)\n"
            "keeps the startup placement. Adaptive requires the HIP-enabled build. Flash-Next\n"
            "requires --expert-helper-pci; DeepSeek exchanges host records with either card and\n"
@@ -359,6 +362,8 @@ Options parse_options(int argc, char** argv) {
             options.expert_helper_margin_mib = parse_expert_helper_margin_flag(value(arg));
         } else if (arg == "--expert-primary-pins") {
             options.expert_primary_pins = value(arg);
+        } else if (arg == "--expert-placement-counts") {
+            options.expert_placement_counts = value(arg);
         } else if (arg == "--expert-flex-mirrors") {
             options.expert_flex_mirrors = true;
         } else if (is_expert_residency_flag(arg)) {

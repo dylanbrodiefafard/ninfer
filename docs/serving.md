@@ -1268,6 +1268,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--expert-pair-split ranked\|layer-balanced` | DeepSeek-V4.1-Flash with two static helpers only: startup division of the helper-owned records between the two R9700s ([CLI](cli.md#common-options)) | `ranked` |
 | `--expert-helper-margin MIB` | DeepSeek-V4.1-Flash with two static helpers only: MiB of each R9700's record budget left unallocated, 64 to 512 ([CLI](cli.md#common-options)) | `512` |
 | `--expert-primary-pins auto\|none\|FILE` | DeepSeek-V4.1-Flash decomp with two static helpers only: the records the RTX 5090 must own ([CLI](cli.md#common-options)) | `auto` |
+| `--expert-placement-counts FILE` | DeepSeek-V4.1-Flash decomp only: the route counts that place the experts at startup ([CLI](cli.md#common-options)) | compiled counts |
 | `--expert-flex-mirrors` | Experimental DeepSeek primary mirrors in wholly unreserved KV extents with static helpers or the adaptive pair. KV admission reclaims the extents before mapping them; prefill uses durable records only ([CLI](cli.md#common-options)) | off |
 | `--expert-route-profile PATH` | Flash-Next and DeepSeek-V4.1-Flash: keep a history of cumulative decode/verify routed-set snapshots in a per-start directory beside `PATH` ([telemetry](#speculation-and-route-telemetry)) | unset |
 | `--speculation-log PATH` | Flash-Next DFlash2 or DeepSeek-V4.1-Flash DSpark: append numeric lane-round, batch-timing and request statistics as JSONL ([telemetry](#speculation-and-route-telemetry)) | unset |
