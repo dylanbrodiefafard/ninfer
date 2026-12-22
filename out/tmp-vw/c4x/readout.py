@@ -15,8 +15,9 @@ With --verdict it also applies the rule fixed before any score was read:
      experts is within 0.002 nats of it, or their paired 95% interval contains zero, that arm wins.
   3. `packed` wins only if no 3-bit arm passes with a lower weighted KL.
 
-Intervals resample groups. A workload with one group has none, and cannot fail an arm: it is named as
-such. Without all weighted workloads the verdict is provisional, on the weights of those present.
+Intervals resample groups. With fewer than four groups they resample blocks of 32 consecutive rows, which
+covers the chosen texts only and says nothing about other texts: those workloads are named. Without all
+weighted workloads the verdict is provisional, on the weights of those present.
 
 usage: readout.py [--verdict ARMS.json] RESULT_DIR...    (each is runs/NAME-SEAL/result)
 """
@@ -30,6 +31,8 @@ import numpy as np
 
 KL_MARGIN = 0.002  # Nats.
 TURN_MARGIN = 0.1  # Log-probability.
+MIN_GROUPS = 4
+BLOCK = 32  # Rows.
 
 
 def load(directories):
@@ -70,11 +73,12 @@ def line(label, clusters, value):
 
 
 def draws(rows, workload, value, count=4000):
-    """Mean of `value` over the rows of a workload, and its bootstrap over groups."""
-    sums = np.array([(sum(map(value, g)), len(g)) for g in rows[workload].values()], float)
+    """Mean of `value` over the rows of a workload, and its bootstrap over groups or blocks."""
+    units = list(rows[workload].values())
+    if len(units) < MIN_GROUPS:
+        units = [g[at : at + BLOCK] for g in units for at in range(0, len(g), BLOCK)]
+    sums = np.array([(sum(map(value, u)), len(u)) for u in units], float)
     mean = float(sums[:, 0].sum() / sums[:, 1].sum())
-    if len(sums) < 2:
-        return mean, None
     # The same groups are drawn for every arm, so differences between arms stay paired.
     seed = np.random.default_rng([len(sums), *workload.encode()])
     picked = sums[seed.integers(len(sums), size=(count, len(sums)))].sum(1)
@@ -82,14 +86,14 @@ def draws(rows, workload, value, count=4000):
 
 
 def above_zero(sample):
-    return sample is not None and np.percentile(sample, 2.5) > 0
+    return np.percentile(sample, 2.5) > 0
 
 
 def verdict(rows, arms, weights):
     books = [a for a in arms if a.startswith("book-")]  # By rising number of 3-bit experts.
     present = {w: x for w, x in weights.items() if w in rows}
     absent = sorted({*weights, "start", "turn"} - set(rows))
-    alone = sorted(w for w in {*present, "start", "turn"} & set(rows) if len(rows[w]) < 2)
+    few = sorted(w for w in {*present, "start", "turn"} & set(rows) if len(rows[w]) < MIN_GROUPS)
     if not present:
         raise SystemExit("no weighted workload has scores")
     total = sum(present.values())
@@ -99,7 +103,7 @@ def verdict(rows, arms, weights):
         parts = [(x / total, *draws(rows, w, value)) for w, x in present.items()]
         return (
             sum(x * mean for x, mean, _ in parts),
-            sum(x * (mean if sample is None else sample) for x, mean, sample in parts),
+            sum(x * sample for x, _, sample in parts),
         )
 
     def failures(arm):
@@ -128,15 +132,15 @@ def verdict(rows, arms, weights):
         )
         if arm != "packed" and not failed:
             passed.append(arm)
-    if alone:
-        print("  one group only, so no interval:", " ".join(alone))
+    if few:
+        print("  intervals over blocks of rows, few texts:", " ".join(few))
     better = [a for a in passed if scored[a] < scored["packed"]]
     choice = "packed"
     if better:
         best = min(better, key=scored.get)
         for arm in better:  # The first that ties with the best has the fewest 3-bit experts.
             _, gap = weighted(lambda r, a=arm: r[a]["kl_full"] - r[best]["kl_full"])
-            if scored[arm] <= scored[best] + KL_MARGIN or not above_zero(np.asarray(gap)):
+            if scored[arm] <= scored[best] + KL_MARGIN or not above_zero(gap):
                 choice = arm
                 break
     state = f"provisional, without {' '.join(absent)}" if absent else "complete"

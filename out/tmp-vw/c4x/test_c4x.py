@@ -194,17 +194,17 @@ BASE = {"full": (0, 0.1, 0), "packed": (0.05, 0.9, 0)}
 
 
 class Verdict(unittest.TestCase):
-    """Three groups a workload; `spread` moves an arm's KL up and down between them."""
+    """Five groups a workload; `spread` moves an arm's KL up and down between them."""
 
     def run_rule(self, scores, weights=None, missing=()):
         def row(arm, group):
             kl, visible, spread = scores[arm]
-            kl += spread * (group - 1)
+            kl += spread * (group - 2)
             return {"kl_full": kl, "target": float(np.log1p(-visible)), "tc": -1.0, "eos": -2.0}
 
         weights = weights or {"code": 0.7, "news": 0.3}
         rows = {
-            w: {str(g): [{a: row(a, g) for a in scores}] for g in range(3)}
+            w: {str(g): [{a: row(a, g) for a in scores}] for g in range(5)}
             for w in ("code", "news", "start", "turn")
             if w not in missing
         }
@@ -216,13 +216,19 @@ class Verdict(unittest.TestCase):
         for one, two, expected in (
             ((0.031, 0.5, 0), (0.030, 0.4, 0), "book-1000"),  # Within the margin.
             ((0.040, 0.5, 0), (0.030, 0.4, 0), "book-2000"),  # Clearly better.
-            ((0.040, 0.5, 0.03), (0.030, 0.4, 0), "book-1000"),  # The interval contains zero.
+            ((0.040, 0.5, 0.02), (0.030, 0.4, 0), "book-1000"),  # The interval contains zero.
             ((0.040, 0.5, 0), (0.030, 0.95, 0), "book-1000"),  # More prose at turn starts.
             ((0.060, 0.5, 0), (0.070, 0.4, 0), "packed"),
         ):
             with self.subTest(expected=expected, one=one, two=two):
                 line = self.run_rule(BASE | {"book-1000": one, "book-2000": two})
                 self.assertEqual(line, f"verdict (complete): {expected}")
+
+    def test_few_groups_resample_blocks(self):
+        noisy = {"dec": {"a": [{"x": (i // 32) % 2} for i in range(256)]}}
+        mean, sample = readout.draws(noisy, "dec", lambda r: r["x"])
+        self.assertEqual(mean, 0.5)
+        self.assertGreater(sample.std(), 0.1)  # Eight blocks, not 256 independent rows.
 
     def test_missing_news_is_provisional(self):
         line = self.run_rule(BASE | {"book-1000": (0.03, 0.5, 0)}, missing=("news",))
