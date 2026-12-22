@@ -357,12 +357,15 @@ def test_a_campaign_on_the_earlier_build_is_taken_over_where_it_holds(tmp_path, 
     }.items():
         monkeypatch.setattr(pack, name, value)
     monkeypatch.setattr(pack.codec, "results_root", lambda _: earlier_codec)
-    prompts = "--kv-ram-system-prompts"
-    argv = {arm: [*words, prompts, "48", "--last"] for arm, words in config()["argv"].items()}
+    argv = config()["argv"]
+    prompts = argv["new"].index("--kv-ram-system-prompts") + 1
     plan = dict.fromkeys(pack.EARLIER_SAME, "x") | {"pack": "a", "argv": argv}
     plan["gate_sha256"] = pack.gate_sources()
     other = plan | {
-        "argv": {arm: ["/build/old", *words[1:-2], "16", "--last"] for arm, words in argv.items()}
+        "argv": {
+            arm: ["/build/old", *words[1:prompts], "16", *words[prompts + 1 :]]
+            for arm, words in argv.items()
+        }
     }
     # The scripts of the earlier build's gate that name a build.
     ported = dict.fromkeys(pack.PORTED_SCRIPTS, "old")
