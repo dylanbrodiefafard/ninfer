@@ -5,7 +5,7 @@ a VQ4B6 record is 146,432 bytes larger. A is the complete backup and goes first 
 resource. 03u4n stays the way back.
 
 Everything here is resumable: repeat a stopped command. Paths are below the main checkout.
-`P` = `out/worktrees/deepseek-1214-c4-packb`; the server for 03u4n, A and B is `deepseek-1214-c4-vq4`.
+`P` = `out/worktrees/deepseek-1214-c4-packb`; the server for 03u4n, A and B is `deepseek-1214-c4-v7`.
 Without that server, A alone runs from `out/worktrees/deepseek-1214-c4-merge` on `deepseek-1214-c4-server`.
 
 ## 1. Build the packs (CPU, beside production)
@@ -18,22 +18,25 @@ M=/ssdpool2nvme/local_llm/ninfer-dylan/models/deepseek-1214-packs
 C=/ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-1214-c4-encode/out/tmp-vw/c4pack   # the frozen checkout
 L=/ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-1214-c4-experts/out/tmp-vw/c4x/lists
 # Before approval, as soon as the importance is final and VQ4B6 has passed on the 5090
-# (a third list, B with VQ4B7, goes last on the line while that format is undecided)
 cp $C/early-limits.json /home/battlefront/ai/deepseek-1214-packs-early/limits.json      # rates and memory by the clock
 $C/early.sh today $L/a.json $L/b.json      # 3-bit planes and today's codecs; runs through the gates
 # Phase 2 from the second frozen checkout, with error feedback. FACTORS and PLAIN are final before it starts:
 # a change encodes all VQ4B6 planes again.
 C2=/ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-1214-c4-encode-vq4/out/tmp-vw/c4pack
 export FACTORS=.../vq4-factors-d80 PLAIN=.../plain.json    # private; the pack holds checksums and records only
-$C2/early.sh vq4b6 $L/a.json $L/b.json
+$C2/early.sh vq4b6-first $L/a.json $L/b.json      # down planes and plain records, which never have feedback
+$C2/early.sh vq4b6 $L/a.json $L/b.json            # the rest; if the verdict on feedback is no: FEEDBACK=no $C2/early.sh ...
 touch /ssdpool2nvme/local_llm/ninfer-dylan/out/tmp-prod/ENCODE-PAUSE                    # stops it within seconds; delete it to go on
 # After approval: only what is still missing
 E=/home/battlefront/ai/deepseek-1214-packs-early
-S=(--pins none --threads 16 --max-mbps 150 --share $E/common --share $E/a --share $E/b-today --share $E/b)   # and b-sure, if there were two B lists
+S=(--pins none --threads 16 --max-mbps 150 --share $E/common --share $E/a --share $E/b-today --share $E/b-first --share $E/b)
 LIST=.../final-a.json $C/run.sh $M/max-1214-c4a encode "${S[@]}"
 LIST=.../final-b.json $C2/run.sh $M/max-1214-c4b encode "${S[@]}" --share $M/max-1214-c4a \
     --vq4b6-factors $FACTORS --vq4b6-plain $PLAIN      # the same as in phase 2, or the packer stops
 ```
+
+If the verdict on error feedback is no, B's encode takes `--vq4b6-no-feedback` in place of `--vq4b6-factors` and
+`--vq4b6-plain`, and B's `assemble` needs `--vq4b6-no-feedback` too: without it, it refuses a pack without feedback.
 
 (Run these lines with bash.) Do not move, clean or change the early folder before both packs are verified. Then
 `assemble` and `verify` for each pack with the same variables, from `$P` and without `--pins none`: the pins do
@@ -86,7 +89,7 @@ use `--max-mbps 200` for the second.
 
 ```bash
 G="$P/out/tmp-prod/deepseek_pack_gate.py"
-"$P/out/tmp-prod/deepseek_codec_gate.py" --build deepseek-1214-c4-vq4 --seal   # first: CPU, needs the finished build
+"$P/out/tmp-prod/deepseek_codec_gate.py" --build deepseek-1214-c4-v7 --seal    # only if tonight's gate of this build is not sealed
 $G --pack max-1214-c4b --backup max-1214-c4a --split layer-balanced --seal     # CPU, before 17:30; both plans
 # 17:30, one command for the whole night; repeat it after any stop
 $G --pack max-1214-c4b --backup max-1214-c4a --execute --until 08:50 --play-from 19:00
@@ -104,7 +107,8 @@ an earlier time counts. `--play-over` before 19:00 is undone when the command is
 
 **Watch `out/tmp-prod/evening-FAILED`** in the main checkout: every failed part adds a line at once. The command goes on
 after most failures and repeats them at its very end. If a part of the codec gate fails (about 20:00), it ends at once,
-because a fix of the build would void everything after it; repeat it with `--go-on` to run the rest all the same.
+because a fix of the build would void everything after it; read the reason first. After a passing
+one, such as too little free memory, repeat the command; `--go-on` runs the rest in spite of a real failure.
 
 A takes over from B's campaign what does not depend on A, and only finished work of the same build and settings:
 
@@ -221,16 +225,31 @@ Someone has to read the replies that `--report` counts as leaks, loops or broken
 ## 3. Start it (Wednesday)
 
 ```bash
-$P/out/tmp-prod/start-deepseek-1214.sh --pack max-1214-c4b --dry-run --build deepseek-1214-c4-vq4
-$P/out/tmp-prod/start-deepseek-1214.sh --pack max-1214-c4b --execute --build deepseek-1214-c4-vq4
+$P/out/tmp-prod/start-deepseek-1214.sh --pack max-1214-c4b --dry-run --build deepseek-1214-c4-v7
+$P/out/tmp-prod/start-deepseek-1214.sh --pack max-1214-c4b --execute --build deepseek-1214-c4-v7
 ```
 
 The same commands with `max-1214-c4a` start the backup. The script reads the pack, server, split and pins from
-the gate's receipt. The way back to 03u4n is one command, printed by `--help`.
+the gate's receipt.
+
+**The way back to 03u4n** (ranked split; its dry run passed on 2026-12-22 at 01:11):
+
+```bash
+$P/out/tmp-prod/start-deepseek-1214.sh --pack max-1214-protected-03u4n --execute --build deepseek-main-next \
+    --allow-rollback --accept-gate-status --yes
+```
+
+Do not use the command that `--help` prints: it names no build and so means `deepseek-main-cand1222`, which has no
+completed gate. 03u4n does not start on `deepseek-1214-c4-v7`, because no gate writes a receipt for it there. After a
+start on `deepseek-1214-c4-v7`, every older build needs `--allow-rollback`.
 
 ## The servers
 
-- `deepseek-1214-c4-vq4`: `deepseek-1214-c4-server` plus `deepseek-1214-codec-vq4`. It must load 03u4n, A and B.
+- `deepseek-1214-c4-v7`: `deepseek-1214-c4-vq4` plus `deepseek-1214-codec-v7`, whose slots make VQ4B6 about 10%
+  faster on the 5090. The parts of its codec gate that passed in the night before are not repeated in the evening.
+- `deepseek-1214-c4-vq4`, the fallback: `deepseek-1214-c4-server` plus `deepseek-1214-codec-vq4`. It must load 03u4n, A and B.
+  This checkout cannot qualify a pack on it, because both gates name `deepseek-1214-c4-v7`. Use the gates of a8d95c029
+  for it, or give up the plan sealed for `deepseek-1214-c4-v7` and change `BUILD` and `CODEC_BUILDS`.
 - `deepseek-1214-c4-server`: `deepseek-main-cand1222` (1d020f39f), `deepseek-1214-codec` and
   `deepseek-1214-c4-pack`.
 

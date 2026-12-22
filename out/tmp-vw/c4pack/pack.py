@@ -50,7 +50,6 @@ from plane_encoder import GGML, PROJECTIONS, Ggml, Importance, encode, load_plug
 
 from tools.artifact.container import Artifact
 from tools.artifact.mxb3 import BOOKS
-from tools.artifact.vq4b6 import BOOKS as VQ4B6_BOOKS
 from tools.convert.deepseek_v4_1_flash import mxb3_encode, vq4_encode
 from tools.convert.deepseek_v4_1_flash import profiles as p
 from tools.convert.deepseek_v4_1_flash import typed_decomp as td
@@ -70,6 +69,7 @@ AUDIT = Path(
 )
 # Layers 20-39 first: the older importance fits what serving runs there least.
 LAYER_ORDER = (*range(20, 40), *range(20))
+OLDER_SAMPLES = 4  # Planes of each codec and part that --share-older encodes again.
 MIN_ROWS = 32  # Observed rows below which a record's importance is mostly the layer mean.
 RAM_FLOOR_GIB = 30
 PRIMARY_BYTES = 17_592_673_884  # The 5090's expert bytes at the 1214 pack's production settings.
@@ -271,6 +271,10 @@ def start_worker(audit, snapshot, shards, importance, plugin):
     )
 
 
+def plane_digest(job):
+    return hashlib.sha256(encode(worker, *job)).hexdigest()
+
+
 def encode_plane(job):
     layer, source, part, codec, path, offset = job
     begin = time.process_time()
@@ -346,24 +350,35 @@ def encoder_identity(plugin):
     }
 
 
-def vq4_identity():
-    """What decides the bytes of the VQ4B6 planes only."""
+def vq4_identity(codec):
+    """What decides the bytes of the planes in one VQ4 codec only."""
     root = Path(vq4_encode.__file__).parent
-    files = [root / "vq4_encode.py", root / "vq4_encoder.cpp", ROOT / "tools/artifact/vq4b6.py"]
+    files = [root / "vq4_encode.py", root / "vq4_encoder.cpp", ROOT / f"tools/artifact/{codec}.py"]
     files.append(Path(vq4_plane.__file__))
     return {path.name: sha256(path) for path in files}
 
 
-def vq4b6_counts(selection, inputs):
-    """How a pack's VQ4B6 planes were encoded. Error feedback is for gate and up only, and `inputs` names
-    its factors and the records that stay plain."""
+def without_code(inputs):
+    """The inputs that no unchanged result can excuse: all but the hashes of the encoders' files."""
+    common = {key: value for key, value in inputs.items() if key not in vq4_plane.BOOKS}
+    encoder = {key: value for key, value in common["encoder"].items() if key != "code"}
+    return common | {"encoder": encoder}
+
+
+def has_feedback(record, inputs):
+    """Whether the gate|up VQ4B6 plane of the record "layer:expert" was encoded with error feedback.
+    ``inputs`` names the factors and the records that stay plain; down planes never have feedback."""
     made = inputs.get("vq4b6", {})
-    plain = set(made.get("plain", ())) if "factors" in made else None
+    return "factors" in made and record not in made["plain"]
+
+
+def vq4b6_counts(selection, inputs):
+    """How a pack's VQ4B6 planes were encoded."""
     counts = {"gate_up_feedback": 0, "gate_up_plain": 0, "down": 0}
     for layer, chosen in enumerate(selection):
         for expert, (gate_up, down) in chosen.items():
             if gate_up == "vq4b6":
-                fed = plain is not None and f"{layer}:{expert}" not in plain
+                fed = has_feedback(f"{layer}:{expert}", inputs)
                 counts["gate_up_feedback" if fed else "gate_up_plain"] += 1
             counts["down"] += down == "vq4b6"
     return counts
@@ -407,6 +422,7 @@ class Campaign:
             self.wanted = defaultdict(set)
             for layer, *plane in planes:
                 self.wanted[layer].add(tuple(plane))
+        self.proved = {}  # {WORK of --share-older: the codecs that prove_older() accepted}
         self.stage = args.work / "planes"
         self.artifact = args.work / "superset.ninfer"
 
@@ -430,27 +446,73 @@ class Campaign:
 
     def shared_planes(self, layer, inputs):
         """{(source, part, codec): (file, offset, digest)} of the --share packs' planes of one layer.
-        They must come from the same importance, checkpoint and encoders, and VQ4B6 planes also from
-        the same VQ4B6 encoder and books. A layer that a pack has not finished gives none. assemble
-        compares each plane with its SHA-256."""
+        They must come from the same importance, checkpoint and encoders, and VQ4 planes also from the
+        same VQ4 encoder and books. Of the --share-older packs only the codecs count that prove_older()
+        found unchanged. A layer that a pack has not finished gives none. assemble compares each plane with
+        its SHA-256."""
         found = {}
+        for work, codecs in self.proved.items():
+            for source, part, codec, *place in self.older_receipt(work, layer, inputs)["planes"]:
+                if codec in codecs:
+                    found.setdefault((source, part, codec), tuple(place))
         for work in self.args.share:
             path = work / f"planes/layer-{layer:02d}.json"
             if not path.is_file():
                 continue
             receipt = json.loads(path.read_text())
-            theirs = dict(receipt["inputs"])
-            same_vq4 = theirs.pop("vq4b6", None) == inputs.get("vq4b6")
+            theirs = receipt["inputs"]
+            changed = {codec for codec in vq4_plane.BOOKS if theirs.get(codec) != inputs.get(codec)}
             data = path.with_name(receipt["file"])
-            if (
-                theirs != {k: v for k, v in inputs.items() if k != "vq4b6"}
-                or file_identity(data.stat()) != receipt["data"]
-            ):
+            if {k: v for k, v in theirs.items() if k not in vq4_plane.BOOKS} != {
+                k: v for k, v in inputs.items() if k not in vq4_plane.BOOKS
+            } or file_identity(data.stat()) != receipt["data"]:
                 raise ValueError(f"{path}: other importance or encoder, or its planes changed")
             for source, part, codec, *place in receipt["planes"]:
-                if codec != "vq4b6" or same_vq4:
+                if codec not in changed:
                     found.setdefault((source, part, codec), tuple(place))
         return found
+
+    @staticmethod
+    def older_receipt(work, layer, inputs):
+        """The receipt of a pack that other encoder files made; no planes if the layer is unfinished."""
+        path = work / f"planes/layer-{layer:02d}.json"
+        if not path.is_file():
+            return {"planes": []}
+        receipt = json.loads(path.read_text())
+        if without_code(receipt["inputs"]) != without_code(inputs):
+            raise ValueError(f"{path}: other importance, checkpoint, ggml or MXB3 books")
+        files = {str(path.with_name(receipt["file"])): receipt["data"], **receipt["shared"]}
+        if not all(map(unchanged, files, files.values())):
+            raise ValueError(f"{path}: its planes changed")
+        return receipt
+
+    def prove_older(self, pool, inputs):
+        """Accept the codecs of the --share-older packs that this checkout still encodes to the same bytes.
+        A few planes of each codec and part, spread over the layers, are encoded again; one difference
+        rules the codec out."""
+        for work in self.args.share_older:
+            planes = defaultdict(list)
+            for layer in range(td.LAYERS):
+                for source, part, codec, *_, digest in self.older_receipt(work, layer, inputs)[
+                    "planes"
+                ]:
+                    planes[codec, part].append((digest, layer, source))
+            jobs, expected = [], []
+            for (codec, part), known in sorted(planes.items()):
+                for digest, layer, source in sorted(known)[:OLDER_SAMPLES]:  # In effect random.
+                    self.pace(td.plane_bytes("mxfp4", part))
+                    jobs.append((layer, source, part, codec))
+                    expected.append(digest)
+            same = {codec for codec, _ in planes}
+            for job, digest, found in zip(
+                jobs, expected, pool.map(plane_digest, jobs), strict=True
+            ):
+                if digest != found:
+                    same.discard(job[3])
+            changed = sorted({codec for codec, _ in planes} - same)
+            print(f"{work}: {len(jobs)} planes encoded again; unchanged {sorted(same)},"
+                  f" changed and not used {changed}", flush=True)  # fmt: skip
+            self.proved[work] = same
 
     def finished(self, layer, inputs):
         path = self.stage / f"layer-{layer:02d}.json"
@@ -510,15 +572,22 @@ def encode_layers(campaign):
         "encoder": encoder_identity(args.iq_encoder),
         "checkpoint": sha256(AUDIT),
     }
-    if "vq4b6" in campaign.codecs:
-        if not args.vq4b6_no_feedback:
-            raise ValueError(
-                "this checkout encodes VQ4B6 without error feedback: use the one for phase vq4b6"
-                " (TUESDAY.md), or pass --vq4b6-no-feedback"
+    if "vq4b6" in campaign.codecs and not args.vq4b6_no_feedback:
+        raise ValueError(
+            "this checkout encodes VQ4B6 without error feedback: use the one for phase vq4b6"
+            " (TUESDAY.md), or pass --vq4b6-no-feedback"
+        )
+    for codec in vq4_plane.BOOKS:
+        if codec in campaign.codecs:
+            inputs[codec] = vq4_identity(codec)
+        if codec in campaign.codecs or args.share_older:
+            # Compiled once, before the workers fork.
+            vq4_encode.encode(
+                np.zeros((1, 256), np.float32),
+                np.ones(256, np.float32),
+                p.CODECS[codec].format,
+                threads=1,
             )
-        inputs["vq4b6"] = vq4_identity()
-        # Compiled once, before the workers fork.
-        vq4_encode.encode(np.zeros((1, 256), np.float32), np.ones(256, np.float32), threads=1)
     layers = [layer for layer in LAYER_ORDER if args.layers is None or layer in args.layers]
     todo = [layer for layer in layers if campaign.finished(layer, inputs) is None]
     need = sum(td.routed_bytes(campaign.stored[layer]) for layer in todo) + DISK_SPARE_BYTES
@@ -530,6 +599,7 @@ def encode_layers(campaign):
     with ExitStack() as stack:
         snapshot, shards, metadata = open_source(stack, args)
         pool = worker_pool(stack, campaign.host, args, snapshot, shards)
+        campaign.prove_older(pool, inputs)
         jobs, owners, state = [], [], {}
         for layer in todo:
             data = (
@@ -695,8 +765,11 @@ def assemble(campaign):
     for layer, receipt in enumerate(receipts):
         for expert, pair in campaign.selection[layer].items():
             records[layer][str(expert)]["new"] = list(pair)
-        for expert, part, *_, digest in receipt["planes"]:
-            records[layer][str(expert)][part] = {"sha256": digest}
+        for expert, part, codec, *_, digest in receipt["planes"]:
+            plane = records[layer][str(expert)][part] = {"sha256": digest}
+            if codec == "vq4b6":
+                fed = part == "gate_up" and has_feedback(f"{layer}:{expert}", receipt["inputs"])
+                plane["feedback"] = fed
     write(
         args.work / "receipt.json",
         {
@@ -721,7 +794,8 @@ def verify_plane(job):
     data = read_direct(path, offset, size)
     if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
         raise ValueError(f"{layer}:{source}:{part}: stored bytes differ from the encoded plane")
-    if codec == "vq4b6" and data[-VQ4B6_BOOKS.nbytes :] != VQ4B6_BOOKS.tobytes():
+    books = vq4_plane.BOOKS.get(codec)
+    if books is not None and data[-books.nbytes :] != books.tobytes():
         raise ValueError(f"{layer}:{source}:{part}: the plane does not end with the known books")
     rows, k = (2 * p.INTERMEDIATE, p.HIDDEN) if part == "gate_up" else (p.HIDDEN, p.INTERMEDIATE)
     stored = PLANE_DECODERS[p.CODECS[codec].format](np.frombuffer(data, np.uint8), rows, k)
@@ -932,6 +1006,15 @@ def main():
         default=[],
         metavar="WORK",
         help="use the planes that this pack also has, in place: keep its files; may be repeated",
+    )
+    parser.add_argument(
+        "--share-older",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="WORK",
+        help="like --share, for a pack from other encoder files: a few planes of each codec are encoded"
+        " again, and only codecs with identical bytes are used",
     )
     parser.add_argument(
         "--common-with",
