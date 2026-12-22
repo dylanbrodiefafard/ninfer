@@ -32,6 +32,7 @@ import time
 from collections import Counter, defaultdict
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from contextlib import ExitStack
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -157,11 +158,21 @@ def available_gib():
     raise RuntimeError("/proc/meminfo has no MemAvailable")
 
 
+class DirectSource(AuditedSource):
+    """The checkpoint's tensors read past the page cache."""
+
+    def raw(self, name):
+        tensor = self.descriptor(name)
+        span = tensor.data_range
+        data = read_direct(span.filename, span.offset, span.size)
+        return np.frombuffer(data, np.uint8).reshape(*tensor.shape, -1)
+
+
 def start_worker(audit, snapshot, shards, importance, plugin):
     global worker  # noqa: PLW0603 - The pool initializer owns this per-process state.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     worker = SimpleNamespace(
-        source=AuditedSource(audit, snapshot, shards),
+        source=DirectSource(audit, snapshot, shards),
         importance=Importance(importance) if importance else None,
         ggml=Ggml(),
         plugin=load_plugin(plugin) if plugin else None,
@@ -169,15 +180,9 @@ def start_worker(audit, snapshot, shards, importance, plugin):
 
 
 def encode_plane(job):
-    layer, source, part, codec, path, offset, shared = job
+    layer, source, part, codec, path, offset = job
     begin = time.process_time()
-    if shared:
-        path_shared, offset_shared, digest = shared
-        data = read_direct(path_shared, offset_shared, td.plane_bytes(codec, part))
-        if hashlib.sha256(data).hexdigest() != digest:
-            raise ValueError(f"{layer}:{source}:{part}: the shared plane changed on disk")
-    else:
-        data = encode(worker, layer, source, part, codec)
+    data = encode(worker, layer, source, part, codec)
     if len(data) != td.plane_bytes(codec, part):
         raise ValueError(f"{layer}:{source}:{part}:{codec}: wrong plane size")
     with open(path, "r+b", buffering=0) as stream:
@@ -186,15 +191,19 @@ def encode_plane(job):
     return hashlib.sha256(data).hexdigest(), time.process_time() - begin
 
 
-def layer_planes(selection):
-    """``[(source, part, codec, offset)]`` in artifact order: bucket, then part, then source."""
-    planes, offset = [], 0
+def layer_planes(selection, data, shared):
+    """A layer's planes in artifact order (bucket, then part, then source), each a list [source,
+    part, codec, file, offset, SHA-256], and the bytes to encode. ``shared`` has the planes that
+    another pack's stage holds: they stay in its file. The others go to ``data`` without a digest."""
+    planes, size = [], 0
     for pair, ids in td.buckets(selection):
         for part, codec in zip(td.PARTS, pair, strict=True):
             for source in ids:
-                planes.append((source, part, codec, offset))
-                offset += td.plane_bytes(codec, part)
-    return planes, offset
+                place = shared.get((source, part, codec))
+                planes.append([source, part, codec, *(place or (str(data), size, None))])
+                if place is None:
+                    size += td.plane_bytes(codec, part)
+    return planes, size
 
 
 def pinned_codecs(pins):
@@ -277,7 +286,8 @@ class Campaign:
     def shared_planes(self, layer, inputs):
         """{(source, part, codec): (file, offset, digest)} of the --share packs' planes of one layer.
         They must come from the same importance, checkpoint and encoders, and VQ4B6 planes also from
-        the same VQ4B6 encoder and books. A layer that a pack has not finished gives none."""
+        the same VQ4B6 encoder and books. A layer that a pack has not finished gives none. assemble
+        compares each plane with its SHA-256."""
         found = {}
         for work in self.args.share:
             path = work / f"planes/layer-{layer:02d}.json"
@@ -292,9 +302,9 @@ class Campaign:
                 or file_identity(data.stat()) != receipt["data"]
             ):
                 raise ValueError(f"{path}: other importance or encoder, or its planes changed")
-            for source, part, codec, offset, digest in receipt["planes"]:
+            for source, part, codec, *place in receipt["planes"]:
                 if codec != "vq4b6" or same_vq4:
-                    found.setdefault((source, part, codec), (str(data), offset, digest))
+                    found.setdefault((source, part, codec), tuple(place))
         return found
 
     def finished(self, layer, inputs):
@@ -373,49 +383,27 @@ def encode_layers(campaign):
     with ExitStack() as stack:
         snapshot, shards, metadata = open_source(stack, args)
         pool = worker_pool(stack, args, snapshot, shards)
-        jobs, owners, state, copied = [], [], {}, 0
+        jobs, owners, state = [], [], {}
         for layer in todo:
-            planes, size = layer_planes(campaign.stored[layer])
             data = (
                 campaign.stage / f"layer-{layer:02d}.{campaign.layer_seal(layer, inputs)[:12]}.bin"
             )
-            state[layer] = SimpleNamespace(
-                planes=planes, size=size, data=data, left=len(planes), sha=[""] * len(planes)
+            planes, size = layer_planes(
+                campaign.stored[layer], data, campaign.shared_planes(layer, inputs)
             )
-            shared = campaign.shared_planes(layer, inputs)
-            for at, (source, part, codec, offset) in enumerate(planes):
-                donor = shared.get((source, part, codec))
-                copied += donor is not None
-                jobs.append((layer, source, part, codec, str(data), offset, donor))
-                owners.append((layer, at))
-        print(f"{len(jobs) - copied} planes to encode, {copied} shared", flush=True)
+            own = [plane for plane in planes if plane[-1] is None]
+            state[layer] = SimpleNamespace(planes=planes, size=size, data=data, left=len(own))
+            jobs += [(layer, *plane[:-1]) for plane in own]
+            owners += own
+        total = sum(len(plan.planes) for plan in state.values())
+        print(f"{len(jobs)} planes to encode, {total - len(jobs)} shared", flush=True)
 
-        def prepared():
-            opened = None
-            for job in jobs:
-                if job[0] != opened:
-                    opened = job[0]
-                    with state[opened].data.open("wb") as stream:
-                        stream.truncate(state[opened].size)
-                # The plane that is written, and its shared copy or its checkpoint record.
-                size = td.plane_bytes(job[3], job[2])
-                campaign.pace(size + (size if job[6] else td.plane_bytes("mxfp4", job[2])))
-                yield job
-
-        seconds, done_bytes, all_bytes = defaultdict(list), 0, sum(s.size for s in state.values())
-        for index, (digest, spent) in bounded(
-            pool, encode_plane, prepared(), 2 * args.threads, args.ram_floor
-        ):
-            layer, at = owners[index]
+        def publish(layer):
             plan = state[layer]
-            plan.sha[at] = digest
-            plan.left -= 1
-            kind = "shared" if jobs[index][6] else jobs[index][3]
-            seconds[kind, jobs[index][2]].append(spent)
-            if plan.left:
-                continue
+            plan.data.touch()
             with plan.data.open("rb") as stream:
                 os.fsync(stream.fileno())
+            drop_cached(plan.data, 0, plan.size)
             low = {
                 str(s): importance.rows(layer, s)
                 for s, pair in campaign.stored[layer].items()
@@ -429,12 +417,39 @@ def encode_layers(campaign):
                     "file": plan.data.name,
                     "data": file_identity(plan.data.stat()),
                     "under_32_rows": low,
-                    "planes": [
-                        [*plane, digest]
-                        for plane, digest in zip(plan.planes, plan.sha, strict=True)
-                    ],
+                    "planes": plan.planes,
                 },
             )
+
+        for layer, plan in state.items():
+            if plan.left == 0:
+                publish(layer)
+
+        def prepared():
+            opened = None
+            for job in jobs:
+                if args.until is not None and time.time() >= args.until:
+                    return  # The planes under way are finished; an unfinished layer starts again.
+                if job[0] != opened:
+                    opened = job[0]
+                    with state[opened].data.open("wb") as stream:
+                        stream.truncate(state[opened].size)
+                # The plane that is written and its checkpoint record.
+                campaign.pace(td.plane_bytes(job[3], job[2]) + td.plane_bytes("mxfp4", job[2]))
+                yield job
+
+        seconds, done_bytes, all_bytes = defaultdict(list), 0, sum(s.size for s in state.values())
+        for index, (digest, spent) in bounded(
+            pool, encode_plane, prepared(), 2 * args.threads, args.ram_floor
+        ):
+            layer, _, part, codec, *_ = jobs[index]
+            plan = state[layer]
+            owners[index][-1] = digest
+            plan.left -= 1
+            seconds[codec, part].append(spent)
+            if plan.left:
+                continue
+            publish(layer)
             done_bytes += plan.size
             elapsed, cpu = time.monotonic() - start, sum(map(sum, seconds.values()))
             print(
@@ -444,6 +459,9 @@ def encode_layers(campaign):
                 flush=True,
             )
         check_source(SOURCE, metadata | shards)
+    if missing := sum(plan.left > 0 for plan in state.values()):
+        print(f"stopped at --until: {missing} layers are unfinished; repeat the command to go on")
+        sys.exit(75)
     for (codec, part), values in sorted(seconds.items()):
         print(f"  {codec:8s} {part:8s} {len(values):5d} planes, {np.mean(values):6.2f} CPU s each")
     campaign.pace.report()
@@ -482,22 +500,15 @@ def assemble(campaign):
     need = args.base.stat().st_size + campaign.bytes + DISK_SPARE_BYTES
     if shutil.disk_usage(args.work).free < need:
         raise OSError(f"{args.work}: {need:,} free bytes are needed")
-    files = [np.memmap(campaign.stage / r["file"], np.uint8, "r") for r in receipts]
-    index = [
-        {
-            (source, part): (codec, offset, digest)
-            for source, part, codec, offset, digest in r["planes"]
-        }
-        for r in receipts
-    ]
+    index = [{(plane[0], plane[1]): plane[2:] for plane in r["planes"]} for r in receipts]
     start = time.monotonic()
 
     def planes(layer, pair, ids, part):
         wait_for_host(args.ram_floor)
         for source in ids:
-            codec, offset, digest = index[layer][source, part]
+            codec, path, offset, digest = index[layer][source, part]
             campaign.pace(2 * td.plane_bytes(codec, part))
-            data = files[layer][offset : offset + td.plane_bytes(codec, part)].tobytes()
+            data = read_direct(path, offset, td.plane_bytes(codec, part))
             if codec != pair[td.PARTS.index(part)] or hashlib.sha256(data).hexdigest() != digest:
                 raise ValueError(f"{layer}:{source}:{part}: the encoded plane changed on disk")
             yield data
@@ -525,7 +536,7 @@ def assemble(campaign):
     for layer, receipt in enumerate(receipts):
         for expert, pair in campaign.selection[layer].items():
             records[layer][str(expert)]["new"] = list(pair)
-        for expert, part, _, _, digest in receipt["planes"]:
+        for expert, part, *_, digest in receipt["planes"]:
             records[layer][str(expert)][part] = {"sha256": digest}
     write(
         args.work / "receipt.json",
@@ -699,6 +710,16 @@ def verify(campaign):
     campaign.pace.report()
 
 
+def next_time(text):
+    """The next HH:MM on the local clock, as seconds since the epoch."""
+    now = datetime.now().astimezone()
+    hour, minute = map(int, text.split(":"))
+    until = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    until += timedelta(days=until <= now)
+    print(f"no plane starts after {until:%A %Y-%m-%d %H:%M}", flush=True)
+    return until.timestamp()
+
+
 def layer_list(text):
     layers = [int(part) for part in text.split(",")]
     if not set(layers) <= set(range(td.LAYERS)):
@@ -732,6 +753,7 @@ def main():
         "--max-mbps", type=float, default=300, help="limit of the bulk disk traffic, MB/s"
     )
     parser.add_argument("--inventory", choices=tuple(INVENTORIES), default="separate")
+    parser.add_argument("--until", type=next_time, metavar="HH:MM", help="encode: stop then")
     parser.add_argument("--layers", type=layer_list, help="only these, for a rehearsal")
     parser.add_argument(
         "--share",
@@ -739,7 +761,7 @@ def main():
         action="append",
         default=[],
         metavar="WORK",
-        help="copy the planes that this pack also has; may be repeated",
+        help="use the planes that this pack also has, in place: keep its files; may be repeated",
     )
     parser.add_argument("--iq-encoder", type=Path, help="replacement 1-2-bit encoder")
     args = parser.parse_args()

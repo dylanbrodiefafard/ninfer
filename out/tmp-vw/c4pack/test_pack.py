@@ -100,3 +100,26 @@ def test_verify_reads_every_plane_and_publishes_its_result(tmp_path, monkeypatch
     (tmp_path / "receipt.json").write_text(json.dumps(receipt))
     with pytest.raises(AssertionError):
         pack.verify(campaign)
+
+
+def test_shared_planes_stay_in_the_file_of_the_pack_that_has_them(tmp_path):
+    selection = {3: ("mxb3", "vq4b6"), 7: ("mxb3", "mxb3")}
+    place = ("/early/layer-00.bin", 4096, "digest")
+    planes, size = pack.layer_planes(
+        selection, tmp_path / "own.bin", {(7, "gate_up", "mxb3"): place}
+    )
+    assert [7, "gate_up", "mxb3", *place] in planes and len(planes) == 4
+    own = [plane for plane in planes if plane[-1] is None]
+    ends = [plane[4] + td.plane_bytes(plane[2], plane[1]) for plane in own]
+    # The planes to encode fill the pack's own file without gaps.
+    assert sorted(plane[4] for plane in own) == [0, *sorted(ends)[:-1]] and max(ends) == size
+
+
+def test_direct_reads_return_any_range_and_refuse_a_short_one(tmp_path):
+    path = tmp_path / "data"
+    data = bytes(range(256)) * 50
+    path.write_bytes(data)
+    assert pack.read_direct(path, 4000, 5000) == data[4000:9000]
+    assert pack.read_direct(path, 0, len(data)) == data
+    with pytest.raises(OSError, match="short read"):
+        pack.read_direct(path, 12000, 5000)

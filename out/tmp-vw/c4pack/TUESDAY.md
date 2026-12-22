@@ -16,13 +16,17 @@ Inputs: the approved lists, and `merge.py`'s importance file of the finished col
 export IMPORTANCE=.../importance.gguf
 M=/ssdpool2nvme/local_llm/ninfer-dylan/models/deepseek-1214-packs
 F=out/worktrees/deepseek-1214-c4-encode/out/tmp-vw/c4pack/run.sh   # the frozen checkout
-# Before approval, as soon as the importance and the books are final: the likeliest lists
-LIST=.../likely-a.json $F $M/early-a encode --pins none --threads 16
-LIST=.../likely-b.json $F $M/early-b encode --pins none --threads 16 --share $M/early-a
+EARLY=/home/battlefront/ai/deepseek-1214-packs-early               # the root drive
+T="--pins none --threads 16 --max-mbps 150"
+# Before approval, as soon as the importance is final and VQ4B6 has passed on the 5090: the likeliest lists
+python3.11 $(dirname $F)/early_lists.py .../likely-a.json .../likely-b.json $EARLY/common.json
+LIST=$EARLY/common.json $F $EARLY/common encode $T --until 04:50 --allow-weak-protected
+LIST=.../likely-b.json $F $EARLY/b encode $T --until 04:50 --share $EARLY/common
+LIST=.../likely-a.json $F $EARLY/a encode $T --until 04:50 --share $EARLY/common --share $EARLY/b
 # After approval: only what is still missing
-S="--share $M/early-a --share $M/early-b"
-LIST=.../final-a.json $F $M/max-1214-c4a encode --pins none $S
-LIST=.../final-b.json $F $M/max-1214-c4b encode --pins none --share $M/max-1214-c4a $S
+S="--share $EARLY/common --share $EARLY/b --share $EARLY/a"
+LIST=.../final-a.json $F $M/max-1214-c4a encode $T $S
+LIST=.../final-b.json $F $M/max-1214-c4b encode $T $S --share $M/max-1214-c4a
 ```
 
 then `assemble` and `verify` for each pack with the same variables, from `$P` and without `--pins none`: the pins do
@@ -33,8 +37,14 @@ not change the planes, but the finished pack must fit the pins of the server.
   planes. Later merges and fixes go to `$P` only.
 - `--threads 16` keeps the workers on CPUs 8-15 and 24-31; use it whenever GPU runs need the other CPUs.
 
-- `--share` copies every plane that A has in the same codec, after checking its SHA-256. It refuses planes from
-  another importance file, checkpoint or encoder, and copies nothing from a layer that is not finished.
+- `--share` uses the planes that another pack's stage already has, in place, without copying them: keep those files
+  until the packs are assembled. `assemble` checks every plane's SHA-256. Planes from another importance file,
+  checkpoint or encoder are refused, and a layer that is not finished gives none.
+- **Limits:** 150 MB/s beside GPU runs and beside production, 300 MB/s between the production gate (about 08:15) and
+  the production start. Stop by 04:50 for the production gate; `--until` does it, and the same command goes on later.
+  A stop loses at most the layers under way.
+- The early planes go to the root drive, away from the checkpoint and the packs, so reading and writing do not
+  compete on one drive. The checkpoint and the packs are read past the page cache.
 - The packer refuses a list whose pinned records do not fit the 5090, one over 82,385,141,760 routed bytes, and
   one that weakens a protected record. While `helper_default` is off for VQ4B6, it refuses B.
 - `verify` checks that every VQ4B6 plane ends with the known books.
@@ -47,8 +57,9 @@ not change the planes, but the finished pack must fit the pins of the server.
 
 | Step | CPU | Disk traffic | Time by day |
 |---|---|---:|---|
-| A encode, from nothing | about 17 CPU hours | 250 GB | about 1 h |
-| B encode, about 7,100 VQ4B6 experts | about 24 CPU hours | 280 GB | about 1.4 h |
+| common planes, encode | about 1 CPU hour | 44 GB | minutes |
+| B, the rest | 15 to 24 CPU hours | 210 GB | about 1 h |
+| A, the rest | about 13 CPU hours | 206 GB | about 0.8 h |
 | assemble, each pack | small | 187 GB | 10 min at 300 MB/s |
 | verify, each pack | about 2.4 CPU hours | 366 GB | 20 min at 300 MB/s |
 
