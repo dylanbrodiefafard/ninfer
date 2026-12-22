@@ -18,13 +18,18 @@ M=/ssdpool2nvme/local_llm/ninfer-dylan/models/deepseek-1214-packs
 F=out/worktrees/deepseek-1214-c4-encode/out/tmp-vw/c4pack/run.sh   # the frozen checkout
 EARLY=/home/battlefront/ai/deepseek-1214-packs-early               # the root drive
 T="--pins none --threads 16 --max-mbps 150"
+L=out/worktrees/deepseek-1214-c4-experts/out/tmp-vw/c4x/lists       # the planner's newest a.json and b.json
 # Before approval, as soon as the importance is final and VQ4B6 has passed on the 5090: the likeliest lists
-python3.11 $(dirname $F)/early_lists.py .../likely-a.json .../likely-b.json $EARLY/common.json
-LIST=$EARLY/common.json $F $EARLY/common encode $T --until 04:50 --allow-weak-protected
-LIST=.../likely-b.json $F $EARLY/b encode $T --until 04:50 --share $EARLY/common
-LIST=.../likely-a.json $F $EARLY/a encode $T --until 04:50 --share $EARLY/common --share $EARLY/b
+python3.11 $(dirname $F)/early_lists.py $L/a.json $L/b.json $EARLY/common.json
+# 1. 3-bit planes that both packs have   2. B's other 3-bit and its VQ4B6 planes
+LIST=$EARLY/common.json $F $EARLY/common encode $T --until 04:50 --allow-weak-protected --codecs mxb3,mxfp4
+LIST=$L/b.json $F $EARLY/b-first encode $T --until 04:50 --codecs mxb3,mxfp4,vq4b6 --share $EARLY/common
+# 3. all of A   4. B's own 2-bit planes, last: VQ4B7 may replace them
+S="--share $EARLY/common --share $EARLY/b-first"
+LIST=$L/a.json $F $EARLY/a encode $T --until 04:50 $S
+LIST=$L/b.json $F $EARLY/b encode $T --until 04:50 $S --share $EARLY/a
 # After approval: only what is still missing
-S="--share $EARLY/common --share $EARLY/b --share $EARLY/a"
+S="$S --share $EARLY/a --share $EARLY/b"
 LIST=.../final-a.json $F $M/max-1214-c4a encode $T $S
 LIST=.../final-b.json $F $M/max-1214-c4b encode $T $S --share $M/max-1214-c4a
 ```

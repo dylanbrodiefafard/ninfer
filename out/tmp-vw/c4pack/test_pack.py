@@ -113,6 +113,8 @@ def test_shared_planes_stay_in_the_file_of_the_pack_that_has_them(tmp_path):
     ends = [plane[4] + td.plane_bytes(plane[2], plane[1]) for plane in own]
     # The planes to encode fill the pack's own file without gaps.
     assert sorted(plane[4] for plane in own) == [0, *sorted(ends)[:-1]] and max(ends) == size
+    planes, _ = pack.layer_planes(selection, tmp_path / "own.bin", {}, {"vq4b6"})
+    assert [plane[:3] for plane in planes] == [[3, "down", "vq4b6"]]
 
 
 def test_direct_reads_return_any_range_and_refuse_a_short_one(tmp_path):

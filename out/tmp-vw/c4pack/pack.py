@@ -191,14 +191,15 @@ def encode_plane(job):
     return hashlib.sha256(data).hexdigest(), time.process_time() - begin
 
 
-def layer_planes(selection, data, shared):
+def layer_planes(selection, data, shared, codecs=None):
     """A layer's planes in artifact order (bucket, then part, then source), each a list [source,
     part, codec, file, offset, SHA-256], and the bytes to encode. ``shared`` has the planes that
-    another pack's stage holds: they stay in its file. The others go to ``data`` without a digest."""
+    another pack's stage holds: they stay in its file. The others go to ``data`` without a digest.
+    ``codecs`` limits the planes to those codecs."""
     planes, size = [], 0
     for pair, ids in td.buckets(selection):
         for part, codec in zip(td.PARTS, pair, strict=True):
-            for source in ids:
+            for source in ids if codecs is None or codec in codecs else ():
                 place = shared.get((source, part, codec))
                 planes.append([source, part, codec, *(place or (str(data), size, None))])
                 if place is None:
@@ -281,7 +282,9 @@ class Campaign:
         )
 
     def layer_seal(self, layer, inputs):
-        return seal({"records": [[s, *pair] for s, pair in self.stored[layer].items()], **inputs})
+        records = [[s, *pair] for s, pair in self.stored[layer].items()]
+        only = {"codecs": sorted(self.args.codecs)} if self.args.codecs else {}
+        return seal({"records": records, **only, **inputs})
 
     def shared_planes(self, layer, inputs):
         """{(source, part, codec): (file, offset, digest)} of the --share packs' planes of one layer.
@@ -389,7 +392,10 @@ def encode_layers(campaign):
                 campaign.stage / f"layer-{layer:02d}.{campaign.layer_seal(layer, inputs)[:12]}.bin"
             )
             planes, size = layer_planes(
-                campaign.stored[layer], data, campaign.shared_planes(layer, inputs)
+                campaign.stored[layer],
+                data,
+                campaign.shared_planes(layer, inputs),
+                args.codecs,
             )
             own = [plane for plane in planes if plane[-1] is None]
             state[layer] = SimpleNamespace(planes=planes, size=size, data=data, left=len(own))
@@ -763,11 +769,19 @@ def main():
         metavar="WORK",
         help="use the planes that this pack also has, in place: keep its files; may be repeated",
     )
+    parser.add_argument(
+        "--codecs",
+        type=lambda text: frozenset(text.split(",")),
+        help="encode only the planes in these codecs, for other packs to --share; such a stage cannot"
+        " be assembled",
+    )
     parser.add_argument("--iq-encoder", type=Path, help="replacement 1-2-bit encoder")
     args = parser.parse_args()
     # Production and GPU runs come first: this process and its workers use only idle CPU time.
     os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
     os.sched_setaffinity(0, CPUS[: max(args.threads, 16)])
+    if args.codecs and (args.command != "encode" or not args.codecs <= p.CODECS.keys()):
+        parser.error("--codecs belongs to encode and names codecs of the pack")
     os.umask(0o077)
     args.work.mkdir(mode=0o700, parents=True, exist_ok=True)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
