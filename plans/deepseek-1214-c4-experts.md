@@ -521,8 +521,11 @@ The panel has 8 sessions with 3 different prompts (5, 2 and 1 sessions). The coo
 - **Units:** the 5 sessions of the first panel and the 3 prompts of the second, 8 units of equal weight. Within a prompt the sessions
   are averaged first. The mean has a 90% t interval over units. The old five and the new three are also shown separately, and
   the row-weighted mean beside them.
-- **VQ4B6 downs are dropped if the mean gain of `vq4-down` over the 8 units is below zero,** unless News or an error that was found
-  explains it. If the unit mean and the row-weighted mean have different signs, the result is "not shown", and both are reported.
+- **VQ4B6 downs stay only if** the mean gain of `vq4-down` over the 8 units is at least +0.001 KL and the row-weighted mean is not
+  negative (rule of 03:09, before any score of the panel; it replaces the one of 03:02, which drew the line at zero). Otherwise, also
+  if the two means have different signs, the spare list `bm-plus-1gb-downs` is used. By calculation it costs about 0.001 KL even
+  if VQ4B6 downs are as good as their weight error says.
+- **News or an error that was found** can explain a loss, but does not decide on its own.
 - **Limits:** early turns only. `03u4n` wrote seven of the replies, which favours `packed`. These sessions are not unseen: today's lists
   used seven of them.
 - The first panel is also shown without sessions 0020 and 0026, which overlap with the fitted text.
