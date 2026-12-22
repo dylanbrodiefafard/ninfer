@@ -114,7 +114,7 @@ def encode(worker, layer, source, part, codec):
             continue
         weight = source_values(codes, scales)
         if codec == "vq4b6":
-            segments.append(vq4_plane.segments(weight, importance))
+            segments.append(vq4_plane.segments(worker, layer, source, matrix, weight, importance))
             continue
         if worker.plugin:
             blocks = worker.plugin.encode(layer, source, matrix, codec, weight, importance)
