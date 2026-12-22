@@ -58,8 +58,17 @@ MIN_REPLY_ROWS = 1000  # Below this, a workload has no usable reply rows for the
 # Proposed, for the owner to approve. Tool use with thinking off outside decompiling (`off`) has no
 # weight: the owner does not work that way. News requests that the app sends that way are `news`.
 WEIGHTS = {"code": 0.60, "dec": 0.15, "offdec": 0.10, "news": 0.15}
+# The part of a workload that its turn control gets, in the choice of experts and in importance, and
+# the part of that for turn starts, where they are a kind of their own. Proposed.
+CONTROL_SHARE, START_PART = 0.05, 0.4
 REPLY_KINDS = ("control", "reasoning", "text", "tool_call")
-KINDS = (*REPLY_KINDS, "context", "first", "tail")  # `overlong` News reasoning is left out.
+KINDS = (
+    *REPLY_KINDS,
+    "context",
+    "first",
+    "tail",
+    "start",
+)  # `overlong` News reasoning is left out.
 RESTORE = (31, 189)
 BOOK_BYTES = 14_515_200  # One expert in MXB3_BOOK64.
 # Importance-weighted squared error relative to the source, by codec (held-out planes, 2026-12-21).
@@ -150,8 +159,16 @@ def v4_shares():
     }
 
 
-def new_shares(directories):
-    """Shares of the workloads that collect.py measured, one for each half of the tasks."""
+def control_parts(control, start):
+    """How the control share is split over what was measured; both arguments say whether it was."""
+    if control and start:
+        return 1 - START_PART, START_PART
+    return float(control), float(start and not control)
+
+
+def new_shares(directories, boost=CONTROL_SHARE):
+    """Shares of the workloads that collect.py measured, one for each half of the tasks. Turn control
+    gets `boost` of a layer; without a boost its rows count like other reply rows."""
     mass = defaultdict(lambda: np.zeros((LAYERS, N)))
     rows = Counter()
     for sweep in (s for d in directories for s in sorted(d.glob("sweep-*"))):
@@ -169,8 +186,15 @@ def new_shares(directories):
         for half in "AB":
             total = {k: mass.get(f"{workload}/{k}/{half}", 0) for k in KINDS}
             measured = {k: rows[f"{workload}/{k}/{half}"] for k in KINDS}
-            reply = sum(total[k] for k in REPLY_KINDS)
+            reply = sum(total[k] for k in REPLY_KINDS if not (boost and k == "control"))
             share = served(total["context"] + total["first"] + total["tail"], reply)
+            if boost:
+                measures = [np.zeros((LAYERS, N)) + total[k] for k in ("control", "start")]
+                parts = control_parts(*(bool(x.any()) for x in measures))
+                share *= 1 - boost * sum(parts)
+                for part, x in zip(parts, measures, strict=True):
+                    if part:
+                        share += boost * part * x / x.sum(1, keepdims=True)
             if sum(measured[k] for k in REPLY_KINDS) < MIN_REPLY_ROWS:
                 share[DECODER:] = np.nan
             halves.append(share)
@@ -653,6 +677,7 @@ def main():
     parser.add_argument("out", type=Path, nargs="?")
     parser.add_argument("other", type=Path, nargs="?")
     parser.add_argument("--routes", type=Path, nargs="+", default=[])
+    parser.add_argument("--control", type=float, default=CONTROL_SHARE)
     parser.add_argument("--weights", type=json.loads, default=WEIGHTS)
     parser.add_argument("--mixes", action="store_true")
     parser.add_argument("--errors", type=json.loads, default={})
@@ -686,7 +711,7 @@ def main():
         donor = donor_entry(args.donor[0]) if args.donor else None
         args.out.write_text(json.dumps(demotions(pack, donor)))
         return
-    shares = v4_shares() | new_shares(args.routes)
+    shares = v4_shares() | new_shares(args.routes, args.control)
     if args.command == "report":
         report(pack, shares, args.weights)
         return

@@ -4,8 +4,9 @@ Each workload gets its weight from arms.WEIGHTS, whatever its number of rows. In
 
   layers 0-19    every prompt and reply row runs in serving; reply rows count four times
   layers 20-39   only reply rows and the last 128 prompt rows (`tail`) run; `context` is left out
-  control        CONTROL_SHARE of the workload in both halves of the network. About 6,000 rows are
-                 enough to raise turn-control columns, not to stand alone
+  control        CONTROL_SHARE of the workload in both halves of the network, START_PART of it for
+  start          turn starts where they were collected apart. These rows are enough to raise the
+                 columns that turn control needs, not to stand alone
   first          left out: one row's activations would outweigh all others. The experts that carry
                  them stay at source precision
   overlong       left out: News reasoning past the app's thinking budget, which the server cuts off
@@ -25,9 +26,17 @@ from pathlib import Path
 
 import gguf
 import numpy as np
-from arms import DECODER, LAYERS, REPLY_KINDS, REPLY_WEIGHT, WEIGHTS, N
+from arms import (
+    CONTROL_SHARE,
+    DECODER,
+    LAYERS,
+    REPLY_KINDS,
+    REPLY_WEIGHT,
+    WEIGHTS,
+    N,
+    control_parts,
+)
 
-CONTROL_SHARE = 0.05
 MIN_WORKLOAD_ROWS = 1000  # Below this a workload has no say in a layer.
 PARTS = {
     "gate_up": ("ffn_gate_exps.weight", "ffn_up_exps.weight"),
@@ -36,18 +45,22 @@ PARTS = {
 
 
 def kind_weight(kind, layer):
-    if kind in ("first", "control", "overlong") or (kind == "context" and layer >= DECODER):
+    if kind in ("first", "control", "start", "overlong") or (
+        kind == "context" and layer >= DECODER
+    ):
         return 0
     return REPLY_WEIGHT if kind in REPLY_KINDS else 1
 
 
-def read_layer(directories, layer):
+def read_layer(directories, layer, halves="AB"):
     """(workload, kind) -> summed arrays, over sweeps and halves."""
     total = defaultdict(dict)
     for sweep in (s for d in directories for s in sorted(d.glob("sweep-*"))):
         saved = np.load(sweep / f"layer-{layer:02d}.npz")
         arrays = {part: saved[part] for part in ("counts", *PARTS)}
         for i, name in enumerate(saved["classes"].tolist()):
+            if name.split("/")[2] not in halves:
+                continue
             cell = total[tuple(name.split("/")[:2])]
             for part, values in arrays.items():
                 cell[part] = cell.get(part, 0) + values[i].astype(np.float64)
@@ -64,17 +77,18 @@ def pool(total, layer, weights):
         seen = sum(v["counts"] for k, v in kinds.items() if kind_weight(k, layer))
         if np.sum(seen) < 6 * MIN_WORKLOAD_ROWS:
             continue
-        control = kinds.get("control")
-        split = (
-            [(bulk, 1.0)]
-            if control is None
-            else [(bulk, 1 - CONTROL_SHARE), (control, CONTROL_SHARE)]
-        )
+        found = [kinds.get(k) for k in ("control", "start")]
+        found = [k if k is not None and k["counts"].any() else None for k in found]
+        parts_of = control_parts(*(k is not None for k in found))
+        split = [
+            (k, CONTROL_SHARE * x) for k, x in zip(found, parts_of, strict=True) if k is not None
+        ]
+        split.append((bulk, 1 - sum(x for _, x in split)))
         for source, fraction in split:
             scale = share * fraction / source["counts"].sum()
             for part in parts:
                 out[part] = out[part] + scale * source[part]
-        plain = plain + seen + (0 if control is None else control["counts"])
+        plain = plain + seen + sum(k["counts"] for k in found if k is not None)
         used += share
     if not used:
         raise ValueError(f"layer {layer}: no workload was observed")

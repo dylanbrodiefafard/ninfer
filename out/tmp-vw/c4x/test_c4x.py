@@ -252,8 +252,40 @@ class Merge(unittest.TestCase):
         # The mean square of an expert does not depend on its weight.
         np.testing.assert_allclose(values["down"][2, 0] / values["counts"][2], 10)
         self.assertEqual(rows.sum(), 81_060)
+        apart = total | {("code", "start"): cell(5, 6, 60)}
+        share = merge.pool(apart, 5, weights)[0]["counts"]
+        np.testing.assert_allclose((share / share.sum())[[2, 5]], [0.0225, 0.015])
         decoder, _ = merge.pool(total, 25, weights)
         self.assertEqual(decoder["counts"][0], 0)
+
+
+class Boost(unittest.TestCase):
+    def test_control_and_starts_get_their_share(self):
+        def collection(kind, expert, routes):
+            mass = np.zeros(384)
+            mass[expert] = routes
+            return f"code/{kind}/{{}}", mass
+
+        cells = [
+            collection("text", 1, 60_000),
+            collection("control", 2, 60),
+            collection("start", 3, 6),
+        ]
+        with tempfile.TemporaryDirectory() as name:
+            sweep = Path(name) / "sweep-00"
+            sweep.mkdir()
+            for layer in range(40):
+                np.savez(
+                    sweep / f"layer-{layer:02d}.npz",
+                    classes=[c.format(h) for h in "AB" for c, _ in cells],
+                    mass=[m for _ in "AB" for _, m in cells],
+                    counts=[m.astype(np.int64) for _ in "AB" for _, m in cells],
+                )
+            for share in arms.new_shares([Path(name)])["code"]:
+                np.testing.assert_allclose(share.sum(1), 1)
+                np.testing.assert_allclose(share[[5, 25]][:, [2, 3]], [[0.03, 0.02]] * 2)
+            for share in arms.new_shares([Path(name)], 0)["code"]:
+                self.assertLess(share[5, 2], 0.002)
 
 
 class Combine(unittest.TestCase):

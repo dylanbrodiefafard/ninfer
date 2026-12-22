@@ -24,6 +24,8 @@ usage: inputs.py OUT_DIR          every workload but News
        inputs.py OUT_DIR --news   News only, from the calls saved so far
        inputs.py OUT_DIR --offdec thinking-off decompiling only: hosted conversations about functions
                                   that no other fit text names, in OUT_DIR/{part-1,part-2,fit}
+       inputs.py OUT_DIR --starts turn starts as a kind of their own: the corpus of `--offdec`, and the
+                                  thinking-off sequences of the main corpus with only their starts counted
 """
 
 import argparse
@@ -88,6 +90,7 @@ OFFDEC_TAIL, OFFDEC_FIT_ROWS = 4_500, 28_000
 FL = Path("/ssdpool2nvme/game_ports/fantasy_life_3ds_decomp")
 TRIES = FL / "logs/trials/deepseek-local-ab/ninfer-off-tries.tsv"
 MAIN_CORPUS = PRIVATE / "c4x-20261221/panel/corpus"
+OFFDEC_CORPUS = PRIVATE / "c4x-20261221/offdec2/fit/panel/corpus"
 START_TEST = "served-b-"  # The `served-a-` prompts localised the failure; these did not.
 START = 4
 CALL_BREAK = 271  # "\n\n"
@@ -735,6 +738,34 @@ def build_offdec(encoder, out):
     return summary | {"fit functions": len(fit), "fit": corpus.write()}
 
 
+def turn_starts(ids):
+    """The assistant mark and the row after it that closes thinking: they choose the first token."""
+    ids = np.asarray(ids)
+    out = ids == ASSISTANT
+    out[1:] |= (ids[1:] == THINK_END) & out[:-1]
+    return out
+
+
+def build_starts(corpus):
+    """Both sources are finished corpora. The main one is collected already, so only its starts count
+    here; they also remain in its `control` kind."""
+    for directory, whole in ((OFFDEC_CORPUS, True), (MAIN_CORPUS, False)):
+        manifest = json.loads((directory / "manifest.json").read_text())
+        names = manifest["classes"] + [None] * (256 - len(manifest["classes"]))
+        order = {"offdec": 0, "off": 1}
+        chosen = [s for s in manifest["sessions"] if s["workload"] in order]
+        for session in sorted(chosen, key=lambda s: order[s["workload"]]):
+            ids = np.fromfile(directory / session["tokens"], "<u4")
+            old = [names[code] for code in np.fromfile(directory / session["labels"], np.uint8)]
+            (half,) = {name.split("/")[2] for name in old if name}
+            kinds = np.array([name and name.split("/")[1] for name in old], dtype=object)
+            counted = np.array([k is not None for k in kinds])
+            if not whole:
+                kinds[:] = None
+            kinds[turn_starts(ids) & counted] = "start"
+            corpus.add(session["workload"], ids, kinds, half=half)
+
+
 def add_start(test):
     groups = [
         g
@@ -777,11 +808,18 @@ def main():
     only = parser.add_mutually_exclusive_group()
     only.add_argument("--news", action="store_true")
     only.add_argument("--offdec", action="store_true")
+    only.add_argument("--starts", action="store_true")
     args = parser.parse_args()
     os.umask(0o077)
     out = args.out.resolve()
     if not out.is_relative_to(PRIVATE.resolve()):
         parser.error(f"the panel must stay under {PRIVATE}")
+    if args.starts:
+        (out / "corpus").mkdir(parents=True)
+        corpus = Corpus(out / "corpus")
+        build_starts(corpus)
+        print(json.dumps(corpus.write(), indent=1))
+        return
     if args.offdec:
         print(json.dumps(build_offdec(Encoder(), out), indent=1))
         return
