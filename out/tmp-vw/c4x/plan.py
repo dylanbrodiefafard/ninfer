@@ -52,6 +52,7 @@ def unit(args):
         HERE / "vq4.py",
         NEWS / "c3fwd.py",
         NEWS / "c3panel.py",
+        NEWS / "integrity.py",
     ]
     for path in [*programs, args.arms_file]:
         digest.update(path.read_bytes())

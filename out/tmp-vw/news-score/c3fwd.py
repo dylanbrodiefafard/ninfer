@@ -46,6 +46,7 @@ promoted variant); packed arms differ in the Engram projection and gate only.
 """
 
 import argparse
+import copy
 import json
 import sys
 import time
@@ -64,6 +65,14 @@ from c3panel import (
     stream_specs,
 )
 from index_capture import IndexCapture
+from integrity import (
+    Repeats,
+    Seals,
+    Store,
+    check_large_copies,
+    inspect,
+    log,
+)
 
 TMPVW = Path("/ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-1214-max-c2/out/tmp-vw")
 sys.path.insert(0, str(TMPVW))
@@ -272,8 +281,8 @@ class LazySource:
     """A layer's source MXFP4 expert projection, read per expert on first use. Each record is
     read once per layer; `get` returns the packed (data, scales) rows for native IDs `slots`."""
 
-    def __init__(self, source, layer, projection, device):
-        self.source, self.layer, self.device = source, layer, device
+    def __init__(self, source, layer, projection, device, seals):
+        self.source, self.layer, self.device, self.seals = source, layer, device, seals
         self.w = ("w1", "w3", "w2")[projection]
         self.cache = {}
 
@@ -284,6 +293,8 @@ class LazySource:
             self.cache[eid] = tuple(
                 self.source.raw(pre + key, self.device) for key in ("weight", "scale")
             )
+            for part in self.cache[eid]:
+                self.seals.add(f"source expert {eid} {self.w}", part)
         return (
             torch.stack([self.cache[e][0] for e in ids]),
             torch.stack([self.cache[e][1] for e in ids]),
@@ -300,12 +311,15 @@ class LW(LayerWeights):
         self.source, self.quant, self.layer, self.device = source, quant, layer, device
         self.decode = decode
         self.cache = {}
+        self.seals = Seals()
         native = list(range(SOURCE_EXPERTS))
         self.keep = torch.tensor(native, device=device, dtype=torch.long)
         self.base_ids = native
-        self.lazy = [LazySource(source, layer, p, device) for p in range(3)]
+        self.lazy = [LazySource(source, layer, p, device, self.seals) for p in range(3)]
         self.source_bank = None
         self.quant_bank = quant.experts(layer, device)
+        for p, (data, _) in enumerate(self.quant_bank or ()):
+            self.seals.add(f"packed experts {p}", data)
         self.keep_slots = native
         src_router = tuple(self.dense(name, False) for name in ROUTER)
         self.pruned_router = src_router
@@ -314,9 +328,20 @@ class LW(LayerWeights):
                 raise ValueError(f"layer {layer}: {suffix} differs from the source router")
         self.freqs = torch.as_tensor(ref.rope_freqs(ref.COMPRESS_RATIOS[layer]), device=device)
         self.native_bank = quant.native(layer, device)
+        if self.native_bank is not None:
+            for p, planes in enumerate(self.native_bank[1]):
+                for part in planes:
+                    self.seals.add(f"packed MXFP4 experts {p}", part)
         self.promoted_bank = dict.fromkeys(range(3))
         # Records served at source precision in the current moe_tile call (one arm group).
         self.added = torch.empty(0, dtype=torch.long, device=device)
+
+    def dense(self, suffix, quantized):
+        fresh = (suffix, quantized) not in self.cache
+        weight = super().dense(suffix, quantized)
+        if fresh:
+            self.seals.add(f"{'packed' if quantized else 'source'} {suffix}", weight)
+        return weight
 
     def experts(self, projection, slots, quantized):
         if quantized:
@@ -546,6 +571,8 @@ class Stream:
     keys: torch.Tensor = None
     swa: object = None  # end-of-stream window carry (prompt streams), for continuations
     probes: dict = field(default_factory=dict)  # absolute position -> probe key
+    store: Store = field(default_factory=Store)  # row sums of X, pre, selected and pool
+    seals: Seals = field(default_factory=Seals)  # of main and keys, from their source layer on
 
 
 def tokens(path):
@@ -735,6 +762,8 @@ def main():
         result["topk_width"] = ref.INDEX_TOPK
     global TAPS  # noqa: PLW0603 - run_group fills it for one --phase-check run
     TAPS = {} if args.phase_check else None
+    repeats = Repeats()
+    check_large_copies()
     with base.ReadFiles() as files, ExitStack() as stack, torch.inference_mode():
         source = base.Source(SOURCE, files)
         token_map, _ = build_compressed_token_map(SOURCE / "tokenizer.json")
@@ -772,6 +801,8 @@ def main():
                     pre[:, 0] = 1
                     st = Stream(s.path, s.lo, s.hi, X=X, pre=pre, probes=s.probes)
                     st.selected = torch.full((len(ids), ref.INDEX_TOPK), -1, dtype=torch.int32)
+                    for name in ("X", "pre", "selected"):
+                        st.store.seal(name, getattr(st, name))
                     state[(arm.name, g["name"], si)] = st
         if draws is not None and next(draws, None) is not None:
             raise ValueError("unconsumed null stream")
@@ -794,7 +825,9 @@ def main():
                             assert ids == list(range(SOURCE_EXPERTS)), "restore_pruned incomplete"
                     blocks[key] = ArmBlock(bank, cfg, ids, recorder)
             for g in groups:
-                run_group(L, g, arms, blocks, state, source, constants, pages, device, recorder)
+                run_group(
+                    L, g, arms, blocks, state, source, constants, pages, device, recorder, repeats
+                )
                 if args.layers - 1 == L:
                     result["completed_groups"].append(g["name"])
             if TAPS is not None and L >= DECODER - 1:
@@ -813,6 +846,7 @@ def main():
                     + " ".join(f"{k} {v:.1f}" for k, v in result["bos_peaks"][-1].items()),
                     flush=True,
                 )
+            bank.seals.verify(f"weights of layer {L}")
             del blocks, bank
             if device.type == "cuda":
                 torch.cuda.empty_cache()
@@ -843,18 +877,22 @@ def main():
     np.savez_compressed(args.out.with_suffix(".npz"), **arrays)
     if device.type == "cuda":
         result["max_memory_reserved"] = torch.cuda.max_memory_reserved(device)
+    result["integrity"] = {"repeated_tiles": repeats.tiles, "largest": repeats.largest}
     result["seconds"] = time.monotonic() - t_start
     args.out.write_text(json.dumps(result))
     print("done", result.get("max_memory_reserved"), round(result["seconds"]), flush=True)
 
 
-def run_group(L, g, arms, blocks, state, source, constants, pages, device, recorder):
+def run_group(L, g, arms, blocks, state, source, constants, pages, device, recorder, repeats):
     ratio = ref.COMPRESS_RATIOS[L]
     prompt = g["prompt_stream"]
     P = prompt.hi
     names = [g["name"]] * (1 + len(g["streams"]))
+    held = [state[(arm.name, g["name"], si)] for arm in arms for si in range(len(names))]
     # Per arm: KV-source buffers of the prompt (prompt-sized) persist in the prompt Stream.
     if ratio and L in ref.KV_SOURCES:
+        for st in held:
+            st.seals = Seals()
         for arm in arms:
             st = state[(arm.name, g["name"], 0)]
             st.main = torch.zeros((P // ratio, ref.HEAD_DIM), dtype=torch.bfloat16, device=device)
@@ -905,56 +943,28 @@ def run_group(L, g, arms, blocks, state, source, constants, pages, device, recor
             if L in ref.ENGRAM_LAYERS
             else None
         )
-        pending = {}
-        for arm in arms:
-            block = block_for(blocks, arm, si0, site)
-            parts = []
-            for wi, (si, a, b, fresh) in enumerate(tile):
-                st = state[(arm.name, names[si], si)]
-                pst = state[(arm.name, g["name"], 0)]
-                parts.append(window(L, g, block, st, pst, si, a, b, fresh, encoded, wi, device))
-            y = torch.cat([p[1] for p in parts])
-            routes = block.route(y, [(0, len(y), True)])
-            shared = {}
-            off = 0
-            for si, a, b, _ in tile:
-                st = state[(arm.name, names[si], si)]
-                for pos, key in st.probes.items():
-                    if a <= pos < b:
-                        shared[key] = (off + pos - a, routes.out[off + pos - a].clone())
-                off += b - a
-            pending[arm.name] = (parts, routes, shared)
-        # One moe_tile per distinct set of source-precision records, installed on the bank for
-        # that call only, so an upgrade of a kept record never reaches another arm.
-        by_added = {}
-        for a in arms:
-            by_added.setdefault(added_at(phase(a, si0, site), L), []).append(pending[a.name][1])
-        for added, routes in by_added.items():
-            with_added(blocks, added, lambda r=routes: moe_tile(r))
+
+        def compute(tile=tile, site=site, encoded=encoded):
+            return compute_tile(L, g, arms, blocks, state, tile, site, encoded, device)
+
+        pending, outputs = checked_tile(L, g, arms, blocks, state, tile, held, compute, repeats)
         for arm in arms:
             parts, routes, shared = pending[arm.name]
             block = block_for(blocks, arm, si0, site)
             for key, (row, sh) in shared.items():
                 recorder.output(block, key, "shared", sh)
                 recorder.output(block, key, "routed", routes.out[row] - sh)
-            off = 0
-            for (si, a, b, _), (h, _, before, post, mix) in zip(tile, parts, strict=True):
+            for (si, a, b, _), (_, _, before, _, _), output in zip(
+                tile, parts, outputs[arm.name], strict=True
+            ):
                 st = state[(arm.name, names[si], si)]
-                X = ref.hc_post(routes.out[off : off + b - a], h, post, mix).bfloat16()
-                if not bool(X.isfinite().all()):
-                    bad = ~X.isfinite().flatten(1).all(1)
-                    ffn = ~routes.out[off : off + b - a].isfinite().flatten(1).all(1)
-                    raise FloatingPointError(
-                        f"non-finite residual {arm.name} L{L}: {int(bad.sum())} of {b - a} rows, the first "
-                        f"{a + int(bad.int().argmax())} of stream {names[si]}; {int(ffn.sum())} of them "
-                        f"in the FFN output, {int((~h.isfinite()).flatten(1).any(1).sum())} in its input"
-                    )
-                st.X[a - st.lo : b - st.lo] = X.cpu()
-                st.pre[a - st.lo : b - st.lo] = before.cpu()
+                at = slice(a - st.lo, b - st.lo)
+                st.store.save("X", st.X, at, output.X, output.sums)
+                st.store.save("pre", st.pre, at, before)
+                repeats.record(arm.name, L, output.peaks)
                 for pos, key in st.probes.items():
                     if a <= pos < b:
-                        recorder.output(block, key, "residual", X[pos - a])
-                off += b - a
+                        recorder.output(block, key, "residual", output.X[pos - a])
             # Same-input FFN error: this arm's weights on full's FFN input at the probe rows.
             if arm.name != "full" and shared and "full" in pending:
                 local_ffn(
@@ -965,8 +975,114 @@ def run_group(L, g, arms, blocks, state, source, constants, pages, device, recor
         for arm in arms:
             if arm.pos0:
                 dst, srcs = state[(arm.name, g["name"], 0)], state[("full", g["name"], 0)]
-                dst.X[0] = srcs.X[0]
-                dst.pre[0] = srcs.pre[0]
+                for name in ("X", "pre"):
+                    getattr(dst, name)[0] = getattr(srcs, name)[0]
+                    dst.store.sums[name][0] = srcs.store.sums[name][0]
+    if ratio and L in ref.KV_SOURCES:
+        for st in held:
+            for name in ("main", "keys"):
+                if getattr(st, name) is not None:
+                    st.seals.add(f"compressed rows ({name}) of layer {L}", getattr(st, name))
+
+
+def compute_tile(L, g, arms, blocks, state, tile, site, encoded, device):
+    """One tile under every arm, from the stored rows: ({arm: (parts, routes, shared)}, {arm: [Output]})."""
+    si0 = tile[0][0]
+    pending = {}
+    for arm in arms:
+        block = block_for(blocks, arm, si0, site)
+        parts = []
+        for wi, (si, a, b, fresh) in enumerate(tile):
+            st = state[(arm.name, g["name"], si)]
+            pst = state[(arm.name, g["name"], 0)]
+            parts.append(window(L, g, block, st, pst, si, a, b, fresh, encoded, wi, device))
+        y = torch.cat([p[1] for p in parts])
+        routes = block.route(y, [(0, len(y), True)])
+        shared = {}
+        off = 0
+        for si, a, b, _ in tile:
+            st = state[(arm.name, g["name"], si)]
+            for pos, key in st.probes.items():
+                if a <= pos < b:
+                    shared[key] = (off + pos - a, routes.out[off + pos - a].clone())
+            off += b - a
+        pending[arm.name] = (parts, routes, shared)
+    # One moe_tile per distinct set of source-precision records, installed on the bank for
+    # that call only, so an upgrade of a kept record never reaches another arm.
+    by_added = {}
+    for a in arms:
+        by_added.setdefault(added_at(phase(a, si0, site), L), []).append(pending[a.name][1])
+    for added, routes in by_added.items():
+        with_added(blocks, added, lambda r=routes: moe_tile(r))
+    outputs = {}
+    for arm in arms:
+        parts, routes, _ = pending[arm.name]
+        off, outputs[arm.name] = 0, []
+        for (_, a, b, _), (h, _, before, post, mix) in zip(tile, parts, strict=True):
+            X = ref.hc_post(routes.out[off : off + b - a], h, post, mix).bfloat16()
+            outputs[arm.name].append(inspect(X, before, a, L))
+            off += b - a
+    return pending, outputs
+
+
+REPEAT = True  # A driver that keeps sums over the tiles cannot compute one twice.
+
+
+def checked_tile(L, g, arms, blocks, state, tile, held, compute, repeats):
+    """`compute`, once more if its output is damaged. The stored rows still are the layer's inputs then."""
+    prompts = [state[(arm.name, g["name"], 0)] for arm in arms]
+    carried = [copy.copy(st.swa) for st in prompts]
+    pending, outputs = compute()
+    damage = describe(arms, tile, pending, outputs)
+    if not damage:
+        return pending, outputs
+    where = f"layer {L} of {g['name']}"
+    log(f"calculation: {where}: {damage}")
+    next(iter(blocks.values())).bank.seals.verify(where)
+    for st in held:
+        st.seals.verify(where)
+    if not REPEAT:
+        raise FloatingPointError(f"damaged tile in {where}; this driver does not repeat one")
+    before = [output.sums for arm in arms for output in outputs[arm.name]]
+    # Attention replaces the tensors of this carry and does not write into them.
+    for st, swa in zip(prompts, carried, strict=True):
+        st.swa = swa
+    del pending, outputs
+    repeats.tiles += 1
+    pending, outputs = compute()
+    if damage := describe(arms, tile, pending, outputs):
+        after = [output.sums for arm in arms for output in outputs[arm.name]]
+        same = all(map(torch.equal, before, after))
+        cause = (
+            "the same bits again: the program or its inputs, not a chance error"
+            if same
+            else "other bits than before"
+        )
+        raise FloatingPointError(f"{where}: damaged twice, {cause}: {damage}")
+    log(f"calculation: {where}: the repetition from the same inputs is good; the run goes on")
+    return pending, outputs
+
+
+def describe(arms, tile, pending, outputs):
+    """Where the damaged rows of a tile are and where they came from; empty if there are none."""
+    found = []
+    for arm in arms:
+        parts, routes, _ = pending[arm.name]
+        off = 0
+        for (si, a, b, _), part, output in zip(tile, parts, outputs[arm.name], strict=True):
+            if bool(output.bad.any()):
+                rows = output.bad.nonzero().flatten()
+                attention, ffn = (
+                    int((~x.isfinite()).flatten(1).any(1).sum())
+                    for x in (part[0], routes.out[off : off + b - a])
+                )
+                found.append(
+                    f"{arm.name}: {len(rows)} of {b - a} rows of stream {si}, the first {a + int(rows[0])}, "
+                    f"largest {max(output.peaks):.3g}; not finite: {attention} after attention, "
+                    f"{ffn} in the FFN output"
+                )
+            off += b - a
+    return "; ".join(found)
 
 
 PROMPT = "prompt"
@@ -1044,12 +1160,15 @@ def window(L, g, block, st, pst, si, a, b, fresh, encoded, wi, device):
                 if st.keys is not None and L not in ref.KV_SOURCES:
                     keys[P // ratio :] = st.keys
     rows = slice(a - st.lo, b - st.lo)
-    X = st.X[rows].to(device)
-    pre = st.pre[rows].to(device)
+    if ratio and L not in ref.KV_SOURCES and fresh:
+        for stream in (pst, st) if st is not pst else (pst,):
+            stream.seals.verify(f"before layer {L}")
+    X = st.store.load("X", st.X, rows, device)
+    pre = st.store.load("pre", st.pre, rows, device)
     reads_selection = ratio and L not in ref.INDEX_SOURCES
     reads_candidates = L > ref.CANDIDATE_SOURCE and L in ref.INDEX_SOURCES
-    selected = st.selected[rows].to(device) if reads_selection else None
-    candidates = st.pool[rows].to(device) if reads_candidates else None
+    selected = st.store.load("selected", st.selected, rows, device) if reads_selection else None
+    candidates = st.store.load("pool", st.pool, rows, device) if reads_candidates else None
     block.base = True
     block.probe_rows = {pos - a: key for pos, key in st.probes.items() if a <= pos < b}
     e = base.decode_engram(encoded, wi, block, device) if encoded else None
@@ -1058,11 +1177,12 @@ def window(L, g, block, st, pst, si, a, b, fresh, encoded, wi, device):
     )
     block.probe_rows = None
     if L in ref.INDEX_SOURCES:
-        st.selected[rows] = sel.cpu()
+        st.store.save("selected", st.selected, rows, sel)
     if pool is not None:
         if st.pool is None:
             st.pool = torch.full((st.hi - st.lo, ref.CANDIDATE_BLOCKS), -1, dtype=torch.int32)
-        st.pool[rows] = pool.cpu()
+            st.store.seal("pool", st.pool)
+        st.store.save("pool", st.pool, rows, pool)
     if si != 0 and ratio and L in ref.KV_SOURCES:
         st.main = main[P // ratio :].clone()
         st.keys = keys[P // ratio :].clone() if keys is not None else None
@@ -1073,8 +1193,11 @@ def replay_source(block, st, device):
     """Layer 20's compressed rows and index keys over every prompt row (replay prefill)."""
     for a in range(0, st.hi, CHUNK):
         b = min(st.hi, a + CHUNK)
-        X = st.X[a:b].to(device).reshape(-1, ref.HC, ref.DIM).float()
-        x = norm(ref.hc_pre(X, st.pre[a:b].to(device)), block.w("attn_norm.weight"))
+        at = slice(a, b)
+        X = st.store.load("X", st.X, at, device).reshape(-1, ref.HC, ref.DIM).float()
+        x = norm(
+            ref.hc_pre(X, st.store.load("pre", st.pre, at, device)), block.w("attn_norm.weight")
+        )
         pos = torch.arange(a, b, device=device)
         m, k = block.compressed(x, pos)
         st.main[a // block.ratio : a // block.ratio + len(m)] = m
@@ -1115,6 +1238,14 @@ def head(groups, arms, state, source, quant, device, probe_meta, capture):
     wnorm = source.weight("norm.weight", device).float()
     qdense = quant.dense("output.weight", device, torch.bfloat16)
     qnorm = quant.dense("output_norm.weight", device)
+    seals = Seals()
+    for name, weight in (
+        ("head", dense),
+        ("norm", wnorm),
+        ("packed head", qdense),
+        ("packed norm", qnorm),
+    ):
+        seals.add(name, weight)
     out = {}
     for g in groups:
         for si, s in enumerate([g["prompt_stream"], *g["streams"]]):
@@ -1126,8 +1257,8 @@ def head(groups, arms, state, source, quant, device, probe_meta, capture):
             for arm in arms:
                 st = state[(arm.name, g["name"], si)]
                 rows = [p - st.lo for p in positions]
-                X = st.X[rows].to(device).reshape(-1, ref.HC, ref.DIM).float()
-                pre = st.pre[rows].to(device)
+                X = st.store.load("X", st.X, rows, device).reshape(-1, ref.HC, ref.DIM).float()
+                pre = st.store.load("pre", st.pre, rows, device)
                 hidden[arm.name] = ref.hc_pre(X, pre)
             laws = {}
             for arm in arms:
@@ -1168,6 +1299,7 @@ def head(groups, arms, state, source, quant, device, probe_meta, capture):
                         "kl_full": float((pf[i] * (full[i] - lp)).sum()),
                     }
                 out[key] = entry
+    seals.verify("output weights")
     return out
 
 
