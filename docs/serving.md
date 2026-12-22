@@ -834,8 +834,8 @@ follows. Rejected tool batches and their feedback re-render in the native DSML f
 A notice-only retry can keep its source prompt: without tools or preserved reasoning, the failed
 turn's header becomes the closed `<｜Assistant｜></think>` the encoder gives an assistant turn
 before the notice (a conversation ending with tool results keeps the reasoning-kept splice).
-A notice-only retry or first polling nudge normally resumes at the turn checkpoint (the prompt's
-last position minus one).
+A notice-only retry or first polling nudge normally resumes at the turn checkpoint (the end of
+the prompt's last message).
 If a cycle edit changes tokens before that checkpoint, the retry uses an older matching RAM or SSD
 image if available, or prefills cold. It runs on a disposable branch, keeping the original lane and
 its turn checkpoint for the client's unedited next turn when a spare lane and enough KV pages are
@@ -1860,11 +1860,19 @@ exact state of the tokens it appended: its prompt and every published token but 
 every published token when a cancellation lands after a round appended the last one. A request
 whose prompt extends those tokens by at least one token continues the lane and prefills only the
 extension (`cached_tokens` reports the reused length, `reuse_source` is `vram_resident`,
-`prefix_reuse_path` is `append_frontier`). The lane also keeps a turn checkpoint at its last
-prompt's final position minus one, so a prompt that shares only the previous prompt up to its
-last token resumes there (`restore_turn_checkpoint`) and prefills the rest: a thinking turn whose
-reasoning the template drops from history, a client that does not replay reasoning, a reply
-re-rendered with different tokens, or a regenerated reply. Any other prompt runs cold. `cache_write: false`
+`prefix_reuse_path` is `append_frontier`). The lane also keeps a turn checkpoint at the end of its
+last prompt's last message, before the generation header, so a prompt that shares only the previous
+prompt's messages resumes there (`restore_turn_checkpoint`) and prefills the rest: a client that
+drops a cancelled reply and sends another message, a thinking turn whose reasoning the template
+drops from history, a client that does not replay reasoning, a reply re-rendered with different
+tokens, or a regenerated reply. Two user messages in a row, or tool results and a user message,
+render as one turn with a blank line between them, which joins the punctuation or whitespace that
+ends the first message in one token; the checkpoint therefore lies before that punctuation, and a
+regenerated reply prefills about three tokens. For a token prompt the checkpoint lies before the
+last token. Every prompt that starts before its checkpoint position runs one more short forward for
+the tokens behind it, about 20 ms. Any other prompt runs cold, or from its system-prompt entry: one
+that edits the last message shares no checkpoint, nor does one that changes the thinking mode or
+effort of a chat, which changes the system prefix. `cache_write: false`
 forks the retained lane into another lane and leaves it unchanged, and the branch keeps no turn
 checkpoint of its own; where no fork can ever fit (a
 one-lane server, or an explicit pool smaller than the source plus the fork), such a turn runs cold
@@ -1919,14 +1927,16 @@ retained lane or a RAM/SSD entry and is cancelled during its prefill returns tha
 retention at the state it resumed (its frontier, or its turn checkpoint), so the next turn reuses
 it. A continuation at the frontier makes that state the lane's turn checkpoint when it starts, so
 after a revert, until the lane's next completed prompt, a request that shares only the tokens
-before the previous prompt's last position (a regenerated reply) cannot resume on that lane.
+before the previous prompt's reply (a regenerated reply, or another message in its place) cannot
+resume on that lane.
 
 With opt-in `--prefill-mode replay`, DeepSeek's trained-for 8B-active prefill uses decoder bounded
 replay ([CLI](cli.md#deepseek-v41-flash-bounded-replay-prefill)). Prefill steps, interruption points
 and admission are unchanged, except that an append whose last super-chunk would hold fewer than 128
 tokens ends its previous super-chunk early. The system-prefix frontier ends one append: the prefix
 completes its own replay there, so a stored system entry holds the same state as the cold prefill
-that later continues past it. Retained lanes, turn checkpoints and RAM/SSD entries hold the replayed
+that later continues past it. The turn checkpoint's position ends an append in the same way, and the
+few tokens behind it run the full forward. Retained lanes, turn checkpoints and RAM/SSD entries hold the replayed
 state, and a continuation of at least 128 tokens replays its own tail while a shorter one runs the
 full forward over the held decoder state; a cancelled continuation returns its lane to the state it
 resumed, as in full mode.

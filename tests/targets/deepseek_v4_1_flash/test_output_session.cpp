@@ -831,6 +831,122 @@ void system_prefix(const ds::Frontend& frontend) {
           "a system turn not followed by a user turn has no system prefix");
 }
 
+// The turn frontier: every prompt that continues the conversation at the end of its last message,
+// or changes only the generation header, shares the tokens before it, and it gives up no more
+// than the last word of the message.
+void turn_frontier(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {
+    const auto prepared = [&](std::vector<ninfer::ChatMessage> messages, bool thinking) {
+        ninfer::PromptInput input;
+        input.messages                = std::move(messages);
+        input.options.enable_thinking = thinking;
+        return frontend.prepare(std::move(input));
+    };
+    const auto shared = [](std::span<const ninfer::TokenId> a, std::span<const ninfer::TokenId> b) {
+        return static_cast<std::size_t>(std::ranges::mismatch(a, b).in1 - a.begin());
+    };
+    ninfer::ChatMessage call = text_message(ninfer::ChatRole::Assistant, "");
+    call.tool_calls.push_back(ninfer::ToolCall{.id = "c1", .name = "ls", .arguments_json = "{}"});
+    const std::vector<std::string> endings{"word",
+                                           "sentence.",
+                                           "What?!",
+                                           "a list:\n",
+                                           "code();\n}\n",
+                                           "trailing  ",
+                                           "`quoted`",
+                                           "1234567",
+                                           "x = 12",
+                                           "\xe4\xbd\xa0\xe5\xa5\xbd",
+                                           "\xe5\xa5\xbd\xe3\x80\x82",
+                                           "\xe2\x80\xa6",
+                                           "\xf0\x9f\x99\x82",
+                                           "{\"a\": [1, 2]}",
+                                           " ",
+                                           "",
+                                           "a\r\n",
+                                           "<\xef\xbd\x9cUser\xef\xbd\x9c>",
+                                           "f(x) ->",
+                                           "\xe3\x83\xbb",
+                                           std::string(200, '=') + "."};
+    const std::vector<std::string> followers{"Next.",  "\nindented", "\n\n\n",      " ",
+                                             "- item", "7",          "\xe5\xa5\xbd"};
+    for (const std::string& ending : endings) {
+        for (const bool tool : {false, true}) {
+            std::vector<ninfer::ChatMessage> turn{
+                text_message(ninfer::ChatRole::System, "Be brief."),
+                text_message(ninfer::ChatRole::User, "Look at this: " + ending)};
+            if (tool) {
+                turn.push_back(call);
+                ninfer::ChatMessage result = text_message(ninfer::ChatRole::Tool, ending);
+                result.tool_call_id        = "c1";
+                turn.push_back(std::move(result));
+            }
+            const ds::PreparedPrompt prompt = prepared(turn, false);
+            const auto ids                  = prompt.token_ids();
+            const std::size_t frontier      = prompt.turn_frontier();
+            const std::size_t message_end   = ids.size() - 2;
+            const std::string label =
+                "turn ending in '" + ending + "'" + (tool ? " as a tool result: " : ": ");
+            check(ids[message_end] == fi::kAssistantToken && frontier > 0 &&
+                      frontier <= message_end && ids.size() - frontier <= ds::kMaxTurnTail,
+                  label + "the frontier lies in the last message");
+            for (const std::string& follower : followers) {
+                auto next = turn;
+                next.push_back(text_message(ninfer::ChatRole::User, follower));
+                const ds::PreparedPrompt continued = prepared(std::move(next), false);
+                check(shared(ids, continued.token_ids()) >= frontier,
+                      label + "a prompt with the message '" + follower +
+                          "' behind it shares the tokens before the frontier");
+            }
+            // It gives up only the end of the message.
+            std::string dropped;
+            for (const ninfer::TokenId id : ids.subspan(frontier, message_end - frontier)) {
+                dropped += tokenizer.token_bytes(id);
+            }
+            check((tool ? std::string("</tool_result>") : "Look at this: " + ending)
+                      .ends_with(dropped),
+                  label + "the frontier gives up '" + dropped + "'");
+        }
+    }
+    const auto dropped_tokens = [&](const std::string& text) {
+        const ds::PreparedPrompt prompt =
+            prepared({text_message(ninfer::ChatRole::User, text)}, true);
+        return prompt.token_ids().size() - prompt.turn_frontier() - 2;
+    };
+    check(dropped_tokens("Reverse a list") == 0, "a message that ends in a letter is kept whole");
+    check(dropped_tokens("Reverse a list.") == 1, "a final full stop is given up");
+    ninfer::ChatMessage result = text_message(ninfer::ChatRole::Tool, "a.txt");
+    result.tool_call_id        = "c1";
+    const ds::PreparedPrompt listed =
+        prepared({text_message(ninfer::ChatRole::User, "List."), call, std::move(result)}, true);
+    check(listed.token_ids().size() - listed.turn_frontier() == 3,
+          "a tool result gives up the end of its closing tag");
+    // Punctuation too long for the tail leaves the message's own end.
+    std::string long_word;
+    for (int i = 0; i < 300; ++i) { long_word += i % 2 == 0 ? "\xe2\x99\x9e" : "\xe2\x82\xb4"; }
+    check(dropped_tokens(long_word) == 0, "a last word beyond the tail leaves the message's end");
+
+    const ds::PreparedPrompt thinking =
+        prepared({text_message(ninfer::ChatRole::User, "Hi.")}, true);
+    check(thinking.turn_frontier() < thinking.token_ids().size() - 2 &&
+              frontend.prepare_tokens({fi::kBosToken, 100, 101}).turn_frontier() == 2 &&
+              frontend.prepare_tokens({fi::kBosToken}).turn_frontier() == 0,
+          "a token prompt's turn frontier is its last position");
+
+    // A recovery notice joins the last message or replaces the header; both keep the frontier.
+    const auto input    = user_prompt("Fix the build.", true);
+    const auto original = frontend.prepare(input);
+    const auto recovery = original.generation_recovery_context();
+    const auto notice   = recovery->recovery_insert(
+        {}, 1, ninfer::runtime::GenerationRecoveryNotice::RepeatedReasoning);
+    const auto ids   = original.token_ids();
+    const auto retry = frontend.splice_recovery_prompt(Tokens(ids.begin(), ids.end()), input,
+                                                       notice, recovery, true);
+    check(retry && shared(ids, retry->token_ids()) >= original.turn_frontier() &&
+              retry->turn_frontier() > original.turn_frontier() &&
+              retry->token_ids().size() - retry->turn_frontier() <= ds::kMaxTurnTail,
+          "a retry extends the original turn frontier and has its own");
+}
+
 // Constrained output through Frontend::prepare: response formats, the grammar's reasoning and
 // document, DSML calls decoded against their schemas, and the requests the frontend rejects.
 void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {
@@ -1948,6 +2064,7 @@ int main() {
         frontend, *tokenizer,
         R"({"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1}},"required":["path"]}}})");
     system_prefix(frontend);
+    turn_frontier(frontend, *tokenizer);
     xhigh_effort(frontend);
     if (failures == 0) { std::cout << "PASS\n"; }
     return failures == 0 ? 0 : 1;

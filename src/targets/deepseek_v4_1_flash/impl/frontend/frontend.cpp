@@ -34,11 +34,16 @@ struct PreparedPromptData {
     bool recovery_splice = false;
     // PreparedPrompt::system_prompt_frontier.
     std::optional<std::uint32_t> system_prompt_frontier;
+    // PreparedPrompt::turn_frontier of a chat that ends with a generation header.
+    std::optional<std::uint32_t> message_frontier;
 };
 
 namespace {
 
 constexpr std::size_t kMaskWords = (kFrontendTokenDomain + 31) / 32;
+
+// The assistant token and the token that opens or closes its reasoning.
+constexpr std::size_t kGenerationHeaderTokens = 2;
 
 std::size_t channel_index(OutputChannel channel) noexcept {
     return channel == OutputChannel::Reasoning ? 0 : 1;
@@ -172,6 +177,29 @@ std::optional<std::uint32_t> system_prefix_frontier(std::span<const TokenId> tok
     return static_cast<std::uint32_t>(user - tokens.begin());
 }
 
+// Whether `prompt` ends with a generation header, and whether that header opened reasoning.
+std::optional<bool> open_generation_header(std::span<const TokenId> prompt) noexcept {
+    if (prompt.size() < kGenerationHeaderTokens ||
+        prompt[prompt.size() - kGenerationHeaderTokens] != fi::kAssistantToken) {
+        return std::nullopt;
+    }
+    if (prompt.back() == fi::kThinkOpenToken) { return true; }
+    if (prompt.back() == fi::kThinkCloseToken) { return false; }
+    return std::nullopt;
+}
+
+// PreparedPrompt::turn_frontier of a rendered chat, or nullopt without a generation header.
+std::optional<std::uint32_t> message_frontier(const fi::Tokenizer& tokenizer,
+                                              std::span<const TokenId> prompt) {
+    if (!open_generation_header(prompt)) { return std::nullopt; }
+    const auto message = prompt.first(prompt.size() - kGenerationHeaderTokens);
+    const auto tail =
+        message.last(std::min<std::size_t>(message.size(), kMaxTurnTail - kGenerationHeaderTokens));
+    // A longer last word leaves the message's own end, which still serves the same prompt again.
+    const std::size_t kept = tokenizer.tokens_before_line_break(tail).value_or(tail.size());
+    return static_cast<std::uint32_t>(message.size() - tail.size() + kept);
+}
+
 // Renders and tokenizes a chat input; returns the ids and the data an output session needs.
 PreparedPromptData encode_chat(const fi::Tokenizer& tokenizer, PromptInput input,
                                Checkpoint checkpoint) {
@@ -218,6 +246,7 @@ PreparedPromptData encode_chat(const fi::Tokenizer& tokenizer, PromptInput input
         !data.token_ids.empty() && data.token_ids.back() == fi::kThinkOpenToken;
     data.tools                  = std::move(options.tools);
     data.system_prompt_frontier = system_prefix_frontier(data.token_ids, system_prefix);
+    data.message_frontier       = message_frontier(tokenizer, data.token_ids);
     return data;
 }
 
@@ -227,16 +256,6 @@ std::size_t held_suffix(std::string_view text, std::string_view stop) {
         if (stop.starts_with(text.substr(text.size() - size))) { return size; }
     }
     return 0;
-}
-
-// Whether `prompt` ends with a generation header, and whether that header opened reasoning.
-std::optional<bool> open_generation_header(std::span<const TokenId> prompt) noexcept {
-    if (prompt.size() < 2 || prompt[prompt.size() - 2] != fi::kAssistantToken) {
-        return std::nullopt;
-    }
-    if (prompt.back() == fi::kThinkOpenToken) { return true; }
-    if (prompt.back() == fi::kThinkCloseToken) { return false; }
-    return std::nullopt;
 }
 
 // The tokens of a recovery suffix (fi::render_recovery_suffix) for the feedback `insert`: a
@@ -286,6 +305,12 @@ std::span<const TokenId> PreparedPrompt::token_ids() const noexcept {
 
 std::optional<std::uint32_t> PreparedPrompt::system_prompt_frontier() const noexcept {
     return data_ == nullptr ? std::nullopt : data_->system_prompt_frontier;
+}
+
+std::uint32_t PreparedPrompt::turn_frontier() const noexcept {
+    if (data_ == nullptr || data_->token_ids.empty()) { return 0; }
+    return data_->message_frontier.value_or(
+        static_cast<std::uint32_t>(data_->token_ids.size() - 1));
 }
 
 double PreparedPrompt::prepare_seconds() const noexcept {
@@ -1226,6 +1251,7 @@ std::optional<PreparedPrompt> Frontend::splice_recovery_prompt(
         data->token_ids              = std::move(prefix);
         data->token_ids.insert(data->token_ids.end(), suffix.begin(), suffix.end());
         static_cast<void>(checked_token_count(data->token_ids.size()));
+        data->message_frontier    = message_frontier(*tokenizer_, data->token_ids);
         data->starts_in_reasoning = enable_thinking;
         data->tools               = source.options.tool_jsons;
         data->grammar =

@@ -33,6 +33,10 @@ class TokenGrammarCompiler;
 
 inline constexpr std::size_t kFrontendTokenDomain = 129280;
 
+// The most prompt positions from a chat's turn frontier on (PreparedPrompt::turn_frontier). Below
+// one 128-token decoder window, so the Program appends them as a full forward.
+inline constexpr std::size_t kMaxTurnTail = 127;
+
 struct PreparedPromptData;
 class Frontend;
 
@@ -60,6 +64,14 @@ public:
     // their state for a later conversation (--kv-ram-system-prompts). nullopt otherwise,
     // including token prompts.
     [[nodiscard]] std::optional<std::uint32_t> system_prompt_frontier() const noexcept;
+    // The positions a later prompt of the same conversation shares with this one even when it
+    // drops the reply or never saw one, where the Engine takes the lane's turn checkpoint. For a
+    // chat that ends with a generation header this is the end of the last message, before the
+    // header, less the trailing punctuation or whitespace that would tokenize differently with
+    // another message behind it (both messages render as one user turn, "\n\n" apart). At most
+    // kMaxTurnTail positions follow it. Every other prompt gives its last position. 0 for an
+    // empty prompt or one of a single token.
+    [[nodiscard]] std::uint32_t turn_frontier() const noexcept;
     [[nodiscard]] double prepare_seconds() const noexcept;
     // The generation-recovery context of a text-only thinking chat (prepare) or of a splice of
     // one; nullptr otherwise.

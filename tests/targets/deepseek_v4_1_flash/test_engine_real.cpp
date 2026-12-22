@@ -496,19 +496,11 @@ void retention(ninfer::Engine& engine, bool same_placement) {
               << (same_placement ? "; continuation and fork equal to their references\n" : "\n");
 }
 
-// `regeneration_route` says whether the regenerated reply's one-token continuation at the
-// checkpoint runs the cold prompt's route for that position: under the full forward the cold
-// request's last sub-chunk is that one column; under decoder bounded replay the cold request
-// computes it in the 128-column decoder tail, a different route, so the regenerated reply is
-// reported, not required equal.
-enum class RegenerationRoute : std::uint8_t { Same, Different };
-
-void turn_checkpoint(ninfer::Engine& engine, bool same_placement,
-                     RegenerationRoute regeneration_route = RegenerationRoute::Same) {
-    // The prompt ends one token past a sub-chunk boundary, so its checkpoint (position P - 1)
-    // resumes exactly where the cold request's second sub-chunk starts. The regenerated reply
-    // reserves less than the retained frontier, and other lanes are idle: admission must still
-    // prefer the checkpoint.
+void turn_checkpoint(ninfer::Engine& engine, bool same_placement) {
+    // A token prompt's turn frontier is its last position, so this one lies at a sub-chunk
+    // boundary; the cold request splits its prefill there too, so both run the same forwards. The
+    // regenerated reply reserves less than the retained frontier, and other lanes are idle:
+    // admission must still prefer the checkpoint.
     constexpr std::uint32_t kBoundary = 4096;
     const Tokens prompt               = prompt_tokens(kBoundary + 1, 700);
     const Tokens shared(prompt.begin(), prompt.begin() + kBoundary);
@@ -546,7 +538,7 @@ void turn_checkpoint(ninfer::Engine& engine, bool same_placement,
     const ninfer::GenerationResult consumed =
         run(engine, consume_prompt, greedy(kShortOutputs), "diverged turn");
     require_checkpoint(consumed, "diverged turn");
-    if (same_placement && regeneration_route == RegenerationRoute::Same) {
+    if (same_placement) {
         require_equal(regenerated.generated_token_ids, regenerate_reference,
                       "regenerated reply against the cold prompt");
     } else {
@@ -566,10 +558,7 @@ void turn_checkpoint(ninfer::Engine& engine, bool same_placement,
                       "diverged turn against the cold prompt");
     }
     std::cout << "turn checkpoint: regenerated, forked and consumed at position " << kBoundary
-              << (!same_placement                                 ? "\n"
-                  : regeneration_route == RegenerationRoute::Same ? "; equal to the cold requests\n"
-                                                                  : "; the diverged turns equal to "
-                                                                    "the cold requests\n");
+              << (same_placement ? "; equal to the cold requests\n" : "\n");
 }
 
 void prefill_interruption(const char* artifact, const char* engram, ninfer::PrefillMode mode) {
@@ -791,6 +780,56 @@ ninfer::PromptInput user(std::string text, bool thinking) {
                                                           .text = std::move(text)}}});
     input.options.enable_thinking = thinking;
     return input;
+}
+
+// A chat client that cancels a reply and drops it: the next prompt holds the same messages and one
+// more. It resumes at the end of the last message, as does the same prompt sent again.
+void dropped_reply(ninfer::Engine& engine, bool same_placement) {
+    std::string text;
+    for (int line = 0; line < 150; ++line) {
+        text += "Step " + std::to_string(line) + " of the build log is fine.\n";
+    }
+    const ninfer::PromptInput asked = user(text + "Which step failed?", true);
+    ninfer::PromptInput followed    = asked;
+    // At least one decoder window long, so that a bounded replay of it equals the cold prompt's.
+    std::string follow_up;
+    for (int line = 0; line < 30; ++line) {
+        follow_up += "Look at step " + std::to_string(line) + " again. ";
+    }
+    followed.messages.push_back(user(follow_up, true).messages.front());
+    const auto prompt_size = engine.prepare(asked).summary().prompt_tokens;
+    const Tokens reference =
+        engine.generate(engine.prepare(followed), cold_greedy(kShortOutputs)).generated_token_ids;
+
+    const std::uint64_t decoded = engine.runtime_stats().committed_decode_tokens;
+    const ninfer::CancellationView cancel(
+        [&] { return engine.runtime_stats().committed_decode_tokens >= decoded + 8; });
+    const ninfer::GenerationResult cancelled =
+        engine.generate(engine.prepare(asked), greedy(1000), nullptr, cancel);
+    require(cancelled.finish_reason == ninfer::FinishReason::Cancelled,
+            "dropped reply: the request was not cancelled");
+    const auto require_resumed = [&](const ninfer::GenerationResult& result,
+                                     const std::string& label) {
+        // The header's two tokens and the question mark are prefilled again.
+        require(result.prefix_reuse_path == ninfer::PrefixReusePath::RestoreTurnCheckpoint &&
+                    result.reused_prompt_tokens == prompt_size - 3,
+                label + ": reused " + std::to_string(result.reused_prompt_tokens) + " of the " +
+                    std::to_string(prompt_size) + " tokens before the dropped reply");
+    };
+    ninfer::RequestOptions disposable = greedy(kShortOutputs);
+    disposable.execution.cache_write  = false;
+    const auto forked = engine.generate(engine.prepare(followed), std::move(disposable));
+    require_resumed(forked, "dropped reply, disposable");
+    const auto again = engine.generate(engine.prepare(asked), greedy(kShortOutputs));
+    require_resumed(again, "dropped reply, same prompt again");
+    const auto next = engine.generate(engine.prepare(followed), greedy(kShortOutputs));
+    require_resumed(next, "dropped reply, next message");
+    if (same_placement) {
+        require_equal(forked.generated_token_ids, reference, "dropped reply, disposable");
+        require_equal(next.generated_token_ids, reference, "dropped reply, next message");
+    }
+    std::cout << "dropped reply: the next message resumed at " << prompt_size - 3 << " of "
+              << prompt_size << (same_placement ? "; equal to the cold request\n" : "\n");
 }
 
 ninfer::RequestOptions p_less(std::uint32_t outputs, std::uint64_t seed) {
@@ -1888,7 +1927,8 @@ void run_replay(const char* artifact, const char* engram) {
         replay_super_chunk_tail(engine, stable_arithmetic(options));
         // Pair tier tests compare matched snapshots rather than different prefill shapes.
         const bool compare_cold = options.expert_helper_pcis.empty();
-        turn_checkpoint(engine, compare_cold, RegenerationRoute::Different);
+        turn_checkpoint(engine, compare_cold);
+        dropped_reply(engine, compare_cold);
         retention(engine, compare_cold);
         chat(engine);
         score(engine);
@@ -1969,6 +2009,7 @@ int main(int argc, char** argv) {
             cancellation(engine, stable_arithmetic(options));
             // Before retention fills the lanes: the checkpoint must win over idle lanes too.
             turn_checkpoint(engine, stable_arithmetic(options));
+            dropped_reply(engine, stable_arithmetic(options));
             retention(engine, stable_arithmetic(options));
             chat(engine);
             score(engine);
@@ -1983,6 +2024,7 @@ int main(int argc, char** argv) {
             cancellation(engine, stable_arithmetic(options));
             // Before retention fills the lanes: the checkpoint must win over idle lanes too.
             turn_checkpoint(engine, stable_arithmetic(options));
+            dropped_reply(engine, stable_arithmetic(options));
             retention(engine, stable_arithmetic(options));
             constrained(engine);
         }

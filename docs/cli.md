@@ -421,9 +421,10 @@ without `--adaptive-draft` keeps fixed K1–5, subject to the same row limits. T
 adaptive performance must be qualified on the native base and DSpark companion.
 A request that allows prefix reuse leaves its lane retained at the exact state of its prompt and
 output; a later prompt that extends exactly those tokens by at least one token prefills only the
-extension. The lane also keeps a turn checkpoint one token before its prompt's end, so a prompt
-that diverges at the previous prompt's last token (a re-rendered reply, dropped reasoning, a
-regenerated reply) prefills from there; one that diverges earlier runs cold. Draft-temperature
+extension. The lane also keeps a turn checkpoint at the end of its prompt's last message,
+before the generation header, so a prompt that keeps the messages but not the reply (another message
+after a cancelled reply, a re-rendered reply, dropped reasoning, a regenerated reply) prefills from
+there; one that diverges earlier runs cold. A token prompt's checkpoint lies before its last token. Draft-temperature
 calibration starts fresh on every request. A same-sampling-law append at the exact frontier carries
 one quarter of the preceding turn's hazard evidence; checkpoint and system-prefix reuse carry none.
 The RAM tier is opt-in: `--kv-ram-capacity N` (8192 MiB recommended, at most 16384) stores a
@@ -688,9 +689,8 @@ to the final super-chunk. An append to a sequence that already holds positions r
 decoder state. With `--kv-ram-system-prompts`, the system prefix completes its own replay at its
 frontier, so the stored entry is the state the cold prefill continues from. Recovery prefills
 use the same append rules, including that frontier if they start before it. Retained lanes, turn
-checkpoints and RAM/SSD entries hold the replayed state; a turn checkpoint resumes a regenerated
-reply through a one-token forward over the decoder tail's rows, equal to the cold prompt in exact
-arithmetic but not necessarily bit for bit. Expect about half the prefill work for prompts much longer than 128
+checkpoints and RAM/SSD entries hold the replayed state; the turn checkpoint's position ends an
+append, so a regenerated reply repeats the forward its cold prompt ran behind it. Expect about half the prefill work for prompts much longer than 128
 tokens; the gain is smaller at a few thousand tokens, where the 128-token decoder tail still reads
 the decoder's expert weights once.
 

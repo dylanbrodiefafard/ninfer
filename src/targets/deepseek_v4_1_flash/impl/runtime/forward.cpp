@@ -963,7 +963,7 @@ void Forward::helper_receive(std::size_t bank, std::int32_t layer, std::int32_t 
 #endif
 
 void Forward::commit(std::int32_t tokens, const Tensor& column_list, std::int32_t count,
-                     cudaStream_t stream, PendingDestination image) {
+                     cudaStream_t stream) {
     if (tokens < 1 || tokens > max_tokens_ || count < 1 || count > kMaxLanes) {
         throw std::invalid_argument(
             "DeepSeek forward: commit column count outside the round bounds");
@@ -973,14 +973,10 @@ void Forward::commit(std::int32_t tokens, const Tensor& column_list, std::int32_
     const Tensor positions = columns(buffers_.positions, 0, t);
     const Tensor lanes     = columns(buffers_.lanes, 0, t);
     for (std::int32_t source = 0; source < kPendingSources; ++source) {
-        const auto s    = static_cast<std::size_t>(source);
-        Tensor& pending = image == PendingDestination::Live ? state_.pending(source)
-                          : image == PendingDestination::Checkpoint
-                              ? state_.checkpoint_pending(source)
-                              : state_.staged_pending(source);
+        const auto s = static_cast<std::size_t>(source);
         ops::kv_compress_commit(columns(buffers_.compressor_kv.at(s), 1, t),
                                 columns(buffers_.compressor_score.at(s), 1, t), positions, lanes,
-                                list, pending, stream);
+                                list, state_.pending(source), stream);
     }
 }
 

@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -80,6 +81,15 @@ public:
     [[nodiscard]] std::vector<TokenId> encode_trusted(std::string_view text) const {
         return encode(text, {});
     }
+
+    // `ids` is the encoding of a text, or its last tokens. Returns how many of them stay the same
+    // when that text continues with a line break, as it does where another message joins the last
+    // one's turn ("\n\n"): the continuation can only change the last pre-tokenizer word, which
+    // absorbs the line break when it is punctuation, symbols or whitespace. nullopt when that word
+    // starts before `ids`. Text after an added token is a run of its own, so an added token always
+    // stays. Throws std::out_of_range for an id outside the vocabulary.
+    [[nodiscard]] std::optional<std::size_t>
+    tokens_before_line_break(std::span<const TokenId> ids) const;
 
     // The exact bytes of one token, added tokens included. Throws std::out_of_range outside the
     // vocabulary.

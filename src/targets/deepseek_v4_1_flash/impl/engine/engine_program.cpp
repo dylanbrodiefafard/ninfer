@@ -282,8 +282,12 @@ public:
         // may consume a retained lane (false: a disposable turn, which forks one).
         bool allow_reuse = false;
         bool cache_write = true;
-        // Whether the prompt's completing step takes the lane's turn checkpoint.
+        // Whether the prompt's completing step takes the lane's turn checkpoint, and the prompt's
+        // turn frontier (PreparedPrompt::turn_frontier), where it takes it. A prefill that starts
+        // before the frontier splits there whatever the setting, so `cache_write` does not change
+        // the computation.
         TurnCheckpoint turn_checkpoint = TurnCheckpoint::Capture;
+        std::uint32_t turn_frontier    = 0;
         runtime::BeginSummary begin;
         // Published output tokens of the request; every one but the last is appended.
         std::vector<TokenId> generated;
@@ -958,7 +962,8 @@ public:
     // splitting it, makes every later step start at F plus whole super-chunks, as the prefill of
     // a request restored from the system entry does, so both run the same sub-chunk and
     // super-chunk boundaries. With matched ownership a hit continues the same state as cold
-    // prefill. Under bounded replay the prefix completes its own replay at F.
+    // prefill. Under bounded replay the prefix completes its own replay at F. The prompt's turn
+    // frontier splits the append the same way, inside the completing step.
     [[nodiscard]] runtime::PrefillStepResult run_prefill_step(LaneRecord& entry) {
         if (entry.phase != Phase::Prefill || !entry.lane || entry.appended >= entry.prompt.size()) {
             throw std::logic_error("deepseek-v4.1-flash lane has no prompt left to prefill");
@@ -970,6 +975,10 @@ public:
             entry.system_frontier ? std::optional<std::int32_t>(
                                         static_cast<std::int32_t>(*entry.system_frontier - begin))
                                   : std::nullopt;
+        const std::optional<std::int32_t> turn_frontier =
+            entry.turn_frontier > begin ? std::optional<std::int32_t>(static_cast<std::int32_t>(
+                                              entry.turn_frontier - begin))
+                                        : std::nullopt;
         // Only the step that completes the prompt samples, under the session's first mask.
         const std::uint8_t row_masked[] = {static_cast<std::uint8_t>(masked(entry) ? 1 : 0)};
         prefill_rows.at(0)              = entry_lane(entry);
@@ -978,7 +987,7 @@ public:
         const PrefillStep step =
             program.prefill_step(*entry.lane, std::span<const TokenId>(entry.prompt).subspan(begin),
                                  entry.turn_checkpoint, row_masked[0] != 0 ? &masks : nullptr,
-                                 boundary, Program::PrefillCompletion::Revocable);
+                                 boundary, Program::PrefillCompletion::Revocable, turn_frontier);
         entry.appended += static_cast<std::size_t>(step.consumed);
         if (entry.system_frontier && entry.appended == *entry.system_frontier) {
             capture_system_prefix(entry);
@@ -1242,7 +1251,7 @@ RequestPlan EngineProgram::plan_request_for_lane(std::uint32_t lane, const Prepa
     const Impl::LaneRecord& entry = impl_->records.at(lane);
     if (entry.phase != Impl::Phase::Retained || !entry.lane) { return plan; }
     // Exact-prefix reuse at the retained frontier, or else at the lane's turn checkpoint (its
-    // last prompt's position P - 1). The windows hold no other frontier. The append must produce
+    // last prompt's turn frontier). The windows hold no other frontier. The append must produce
     // a new last position.
     const std::span<const TokenId> incoming = prompt.token_ids();
     const auto extends                      = [&](std::size_t frontier) {
@@ -1352,7 +1361,7 @@ bool EngineProgram::kv_fits_after_releasing(
 bool EngineProgram::retained_lane_extended_by(std::uint32_t lane,
                                               const RequestPlan& plan) const noexcept {
     // plan_request_for_lane plans a VRAM reuse only at the lane's retained frontier or its turn
-    // checkpoint (the last prompt's position P - 1), so a nonzero VRAM reuse of this lane always
+    // checkpoint (the last prompt's turn frontier), so a nonzero VRAM reuse of this lane always
     // extends its last prompt through the turn checkpoint.
     return has_retained_lane(lane) && plan.lane_ == lane &&
            plan.summary().reuse_source == PrefixReuseSource::VramResident &&
@@ -1486,6 +1495,7 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
                                     owned.summary().reuse_source == PrefixReuseSource::VramResident
                                 ? TurnCheckpoint::KeepExisting
                                 : TurnCheckpoint::Capture;
+    entry.turn_frontier   = owned_prompt.turn_frontier();
     entry.token_logprobs  = base.token_logprobs_;
     entry.allow_reuse     = base.retain_;
     entry.cache_write     = base.cache_write_;

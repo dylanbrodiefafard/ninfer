@@ -53,11 +53,6 @@ State::State(std::int32_t lanes, std::int32_t pages, std::int32_t max_pages_per_
     }
     for (std::int32_t s = 0; s < kPendingSources; ++s) {
         pending_.at(static_cast<std::size_t>(s)) = Tensor(slot, DType::FP32, {kKvDim, 2, lanes});
-        checkpoint_pending_.at(static_cast<std::size_t>(s)) =
-            Tensor(slot + kLaneSlotBytes * r, DType::FP32, {kKvDim, 2, lanes});
-        staged_pending_.at(static_cast<std::size_t>(s)) =
-            Tensor(slot + (2 * kLaneSlotBytes - kLayers * kRingBytes) * r, DType::FP32,
-                   {kKvDim, 2, lanes});
         slot += kPendingBytes * r;
     }
 

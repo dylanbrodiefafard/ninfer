@@ -334,6 +334,47 @@ void Tokenizer::append_plain(std::string_view text, text::ByteLevelBpe::Scratch&
         cjk);
 }
 
+std::optional<std::size_t> Tokenizer::tokens_before_line_break(std::span<const TokenId> ids) const {
+    // The last run between added tokens, with the end offset of each of its tokens.
+    std::size_t first = ids.size();
+    while (first != 0 && types_.at(static_cast<std::size_t>(ids[first - 1])) == TokenType::Normal) {
+        --first;
+    }
+    std::string text;
+    std::vector<std::size_t> ends;
+    for (const TokenId id : ids.subspan(first)) {
+        text.append(token_bytes(id));
+        ends.push_back(text.size());
+    }
+    // `ids` may start inside a codepoint.
+    std::size_t lead = 0;
+    while (lead < text.size() && (static_cast<unsigned char>(text[lead]) & 0xC0U) == 0x80U) {
+        ++lead;
+    }
+    std::vector<Char> chars;
+    for (const uni::CodepointSpan& cp :
+         uni::utf8_codepoints(std::string_view(text).substr(lead), "DeepSeek tokenizer input")) {
+        chars.push_back({lead + cp.offset, cp.value, classify(cp.value)});
+    }
+    // Words of letters, digits or CJK end at a line break. Any other word that can reach the end
+    // lies in the trailing characters of these classes, which start with a word of their own.
+    std::size_t begin = chars.size();
+    while (begin != 0 && has(chars[begin - 1], kPunctuation | kSymbol | kSpace) &&
+           !has(chars[begin - 1], kNumber | kCjk)) {
+        --begin;
+    }
+    if (begin == chars.size()) { return ids.size(); }
+    if (begin == 0 && first == 0) { return std::nullopt; }
+    std::size_t word = begin;
+    for (std::size_t i = begin; i < chars.size();) {
+        word                    = i;
+        const std::size_t after = match_word(chars, i, chars.size());
+        i                       = std::max(after, i + 1);
+    }
+    const auto before = std::ranges::upper_bound(ends, chars[word].offset);
+    return first + static_cast<std::size_t>(before - ends.begin());
+}
+
 std::string_view Tokenizer::token_bytes(TokenId token) const {
     if (token < 0 || static_cast<std::size_t>(token) >= kTokenDomain) {
         throw std::out_of_range("DeepSeek token id " + std::to_string(token) +
