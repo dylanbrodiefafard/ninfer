@@ -58,6 +58,7 @@ NATIVE_MODEL = 5  # The v4 evidence sidecar's code for native DeepSeek text.
 WORK = PRIVATE / "pi-sessions-20261221"
 BODIES = Path(__file__).resolve().parents[1] / "news-score/off_bodies.mjs"
 NEWS_FIT_ROWS, NEWS_TEST_ROWS = 540_000, 24_000
+NEWS_LEAST = 3  # Calls of every News kind before the daily weights decide.
 WORK_ROWS, CHAT_SESSION_ROWS = 160_000, 16_000
 BIAS_SET = Path("/ssdpool2nvme/local_llm/news_article_summarizer_9000/evals/bias/set_v1.jsonl")
 EOS = 1
@@ -442,18 +443,16 @@ def reply_ids(encoder, messages, thinking, prompt, content, reasoning=""):
 
 
 def add_news(encoder, fit, test):
-    """Calls in the set's send order: a few of every kind first, then by daily weight."""
+    """Three calls of every kind first, then rows in proportion to each kind's daily rows."""
     skipped, rows, holdout = Counter(), Counter(), NewsHoldout()
     plan = [json.loads(x) for x in (NEWS_SET / "plan.jsonl").read_text().split("\n") if x]
     saved = {}
     for path in (NEWS_SET / "calls").glob("*.json"):
         call = json.loads(path.read_text())
         saved[call["id"]] = call
+    queues = defaultdict(list)
     for row in plan:
         call = saved.get(row["id"])
-        panel, budget = {"train": (fit, NEWS_FIT_ROWS), "holdout": (test, NEWS_TEST_ROWS)}[
-            row["split"]
-        ]
         if call is None:
             skipped["not collected"] += 1
             continue
@@ -471,14 +470,32 @@ def add_news(encoder, fit, test):
         answer = reply_ids(
             encoder, messages, thinking, prompt, reply["content"], reply["reasoning"] or ""
         )
-        if rows[row["split"]] + len(prompt) + len(answer) > budget:
-            skipped["over the row budget"] += 1
-            continue
-        rows[row["split"]] += len(prompt) + len(answer)
-        panel.replay(
-            "news", row["id"].replace(":", "-"), prompt, [answer], " ".join(row["stories"])
-        )
-    return dict(skipped)
+        queues[row["split"], row["label"]].append((row, prompt, answer))
+    for split, panel, budget in (
+        ("train", fit, NEWS_FIT_ROWS),
+        ("holdout", test, NEWS_TEST_ROWS),
+    ):
+        used, sent = 0, Counter()
+        while kinds := [k for (s, k), q in queues.items() if s == split and sent[k] < len(q)]:
+            # The kind that is furthest behind its daily number of calls.
+            kind = min(
+                kinds,
+                key=lambda k: (
+                    sent[k] >= NEWS_LEAST,
+                    sent[k] / queues[split, k][0][0]["daily_weight"],
+                ),
+            )
+            row, prompt, answer = queues[split, kind][sent[kind]]
+            sent[kind] += 1
+            if used + len(prompt) + len(answer) > budget:
+                skipped[f"{split}: over the row budget"] += 1
+                continue
+            used += len(prompt) + len(answer)
+            rows[f"{split}/{kind}"] += 1
+            panel.replay(
+                "news", row["id"].replace(":", "-"), prompt, [answer], " ".join(row["stories"])
+            )
+    return dict(skipped) | {"calls used": dict(rows)}
 
 
 def add_news_case(encoder, test):
