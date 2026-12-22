@@ -281,8 +281,9 @@ class LazySource:
     """A layer's source MXFP4 expert projection, read per expert on first use. Each record is
     read once per layer; `get` returns the packed (data, scales) rows for native IDs `slots`."""
 
-    def __init__(self, source, layer, projection, device, seals):
-        self.source, self.layer, self.device, self.seals = source, layer, device, seals
+    def __init__(self, source, layer, projection, device, seals=None):
+        self.source, self.layer, self.device = source, layer, device
+        self.seals = Seals() if seals is None else seals
         self.w = ("w1", "w3", "w2")[projection]
         self.cache = {}
 
@@ -327,6 +328,7 @@ class LW(LayerWeights):
             if not torch.equal(self.dense(suffix, True), expected):
                 raise ValueError(f"layer {layer}: {suffix} differs from the source router")
         self.freqs = torch.as_tensor(ref.rope_freqs(ref.COMPRESS_RATIOS[layer]), device=device)
+        self.seals.add("rotary frequencies", self.freqs)
         self.native_bank = quant.native(layer, device)
         if self.native_bank is not None:
             for p, planes in enumerate(self.native_bank[1]):
@@ -377,6 +379,9 @@ class ArmBlock(Block):
         self.recorder = recorder
         self.probe_rows = None  # local row -> probe key for the current window
         super().__init__(bank, "promoted" if arm.experts_q else "full", source_ids=source_ids)
+        for part in (self.source_slots, *(self.source_router or ())):
+            if part is not None:
+                bank.seals.add(f"router of {arm.name}", part)
 
     def w(self, suffix):
         return self.bank.dense(suffix, self.arm.dense_q)
@@ -771,6 +776,10 @@ def main():
         artifact = stack.enter_context(Artifact.open(str(RUN / "step2/superset.ninfer")))
         quant = PackedWeights(artifact, source, keep_c2, DECOMP)
         decode = base.ExpertDecode(device)
+        tables = Seals()  # They serve every layer.
+        for name, table in vars(decode).items():
+            if isinstance(table, torch.Tensor):
+                tables.add(f"decode table {name}", table)
         if device.type == "cuda" or args.iq_check:
             result["expert_oracle"] = check_experts(quant, device, decode)
             print("expert oracle", result["expert_oracle"], flush=True)
@@ -847,6 +856,7 @@ def main():
                     flush=True,
                 )
             bank.seals.verify(f"weights of layer {L}")
+            tables.verify(f"layer {L}")
             del blocks, bank
             if device.type == "cuda":
                 torch.cuda.empty_cache()
@@ -947,6 +957,7 @@ def run_group(L, g, arms, blocks, state, source, constants, pages, device, recor
         def compute(tile=tile, site=site, encoded=encoded):
             return compute_tile(L, g, arms, blocks, state, tile, site, encoded, device)
 
+        pending = outputs = None  # Free the previous tile first.
         pending, outputs = checked_tile(L, g, arms, blocks, state, tile, held, compute, repeats)
         for arm in arms:
             parts, routes, shared = pending[arm.name]

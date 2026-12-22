@@ -22,8 +22,8 @@ import torch
 COPY_BYTES = 1 << 16
 
 # The largest residual after each layer: the first token's peak, over a source and two packed arms (layers 0-21,
-# c3-tests-20261219-173141/check-bos.json) and two sequences with known massive activations (layers 0-37,
-# c4x-20261221/massive/check.json). Layers 38 and 39 were not recorded and take the value of layer 36.
+# c3-tests-20261219-173141/check-bos.json) and two sequences with known massive activations (layers 0-38,
+# c4x-20261221/massive/check.json). Layer 39 was not recorded and takes the value of layer 38.
 LARGEST = (
     8.6, 60.5, 56, 53.5, 53.5, 66.5, 66.5, 66.5, 248, 248,
     1020, 1020, 1020, 1020, 1280, 10112, 10944, 11200, 11584, 11904,

@@ -173,6 +173,7 @@ def main():
         out.write_text(json.dumps(result))
 
     c3fwd.run_group = run_group
+    c3fwd.REPEAT = False  # `routed` already holds the tile's routes.
     c3fwd.head = lambda *_: None
     names = "full,full56"
     sys.argv[1:] = ["--device", "cpu", "--manifest", str(manifest), "--arms", names,
