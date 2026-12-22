@@ -748,6 +748,18 @@ the verdict comes from all 8 prompts.
 
 The difference in log-odds is -5.35 (-6.86 to -3.83), lower in 4 of 4.
 
+**Turn starts, all 8 prompts (08:17): clearly better.** `start` also ended with exit 0, and all values are finite.
+
+| | `full` | `packed` | Real list |
+|---|---:|---:|---:|
+| Log-odds of prose, mean of 8 | -2.22 | +3.52 | -2.54 |
+| Probability that the turn opens with a tool call | 82 to 96% | 0.1 to 28% | 86 to 98% |
+| Likeliest first token is the one of `full` | | 0 of 8 | 8 of 8 |
+| KL to `full` | | 2.90 | 0.02 |
+
+The difference in log-odds is **-6.06** (-7.38 to -4.75), lower in 8 of 8. `start2` alone, never scored before: -5.35, 4 of 4. `start` alone: -6.78, 4 of 4.
+Only the first token of a turn is scored, in one kind of task from one project.
+
 ## 4h. For the next pack: a factor on down weights (2026-12-22, 03:48, before any score)
 
 The outputs of `03u4n`'s experts seem too short, by about 11% in the first fits. A factor on each expert's down weights can correct that. The

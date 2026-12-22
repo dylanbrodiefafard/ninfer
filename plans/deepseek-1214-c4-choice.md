@@ -1,6 +1,6 @@
 # DeepSeek 1214 for Wednesday: which new pack?
 
-As of Tuesday, 2026-12-22, early morning. Production starts on Wednesday, about 09:00.
+As of Tuesday, 2026-12-22, 08:20. Production starts on Wednesday, about 09:00.
 
 **I recommend pack B.** It stores the experts that coding uses about twice as precisely as today's pack, covers News far better and gives turn
 control much more precision. With one request it is about 3 to 4% slower than today's pack on the same new server. How much of coding it covers is about the same as today.
@@ -10,7 +10,8 @@ control much more precision. With one request it is about 3 to 4% slower than to
 **B's real contents beat today's pack in the tests on the model** (Tuesday morning):
 - *Coding:* B is about 30% closer to the full model. All 13 sessions, with 8 different prompts, favour B. Each was tested twice.
 - *News:* B is about half as far from the full model as today's pack, on 9 stories, tested once.
-- *How turns start with thinking off:* 4 of 8 cases are in and point to B. *The rest about 08:30.*
+- *How turns start with thinking off:* in all 8 cases B most likely calls a tool, as the full model does. Today's pack most likely starts with prose in all 8.
+  All cases are first turns of the same kind of decompiling task.
 
 "Closer to the full model" means that B's word choices are more like those of the uncompressed model. It does not measure whether an answer is right. Smaller
 B and A were not tested this way.
@@ -65,11 +66,10 @@ pack was chosen with all coding tasks, though not with recent private chats.
 | B's new format in the first, larger part of an expert | measured on 954 experts | No measurable loss on coding, and no proven gain. **Slightly worse on News** (one run, 9 stories). B's better coverage of News more than makes up for it, see below. |
 | The new format in the second, smaller part | measured | Probably slightly worse on coding and News, so B doesn't use it there. |
 | More experts at 3 bits | measured | Closer to the full model on coding. |
-| Turn starts with thinking off | measured, only 4 cases | With many experts at 3 bits the model mostly calls a tool, as the full model does. Today's pack leans to prose. |
 | Memory for B's extra 1 GB | measured with a synthetic pack | It fits. Both R9700s were full to within 8 MB, during 16 requests at once and one prompt of 390,000 tokens. The lowest free memory was 186 MB and did not shrink. By calculation B leaves about 100 MB free of the space for experts. B's own check follows on Tuesday evening. |
 | B's real contents, News | measured, 9 stories, one run | Clearly closer to the full model: the distance falls from 0.24 to 0.12. Closer in 8 of 9 stories. |
 | B's real contents, coding | measured, 13 sessions with 8 prompts, each twice | Clearly closer to the full model, for all 8 prompts: the distance falls from 0.063 to 0.044. |
-| B's real contents, turn starts with thinking off | **open**, 4 of 8 cases measured | Points to B: in all 4 the model most likely calls a tool, as the full model does. Today's pack most likely starts with prose in all 4. *All 8 cases about 08:30.* |
+| B's real contents, turn starts with thinking off | measured, 8 cases | Clearly closer to the full model. The chance that the turn opens with a tool call is 86 to 98% with B, 82 to 96% with the full model and 0.1 to 28% with today's pack. |
 | B, smaller B and A as finished packs | **untested** | Tuesday evening: coding, turn starts, News and speed. |
 
 ## What changed since you were told
