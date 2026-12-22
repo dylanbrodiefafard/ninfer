@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # RTX 5090 qualification of the kernels of a book-coded expert format, `mxb3` or `vq4b6`: correctness,
-# then speed against MXFP4 and the GGUF format next to it in size (IQ2_XS or IQ1_M). Takes only the 5090 queue lock and holds it for at most about 15 minutes. Run it again to
+# then speed against MXFP4 and GGUF formats near it in size. Takes only the 5090 queue lock and holds it for at most about 15 minutes. Run it again to
 # resume: a step that passed with the same binary and records is skipped.
 #
 #   out/tmp-vw/book_5090_qual.sh CODEC BUILD_DIR RECORDS RESULTS_DIR
+#
+# BOOK_ALTERNATIVE=BUILD_DIR also times the format with the benchmark of a second build, in turns with the
+# first.
 #
 # BOOK_RACECHECK=1 runs racecheck instead of the other steps, for at most 30 minutes. It is too slow to
 # share their budget, and a step that is cut off restarts from zero.
@@ -17,8 +20,8 @@ set -euo pipefail
 }
 codec=$1
 case $codec in
-    mxb3) baseline=iq2_xs ;;
-    vq4b6) baseline=iq1_m ;;
+    mxb3) baselines=(iq2_xs) ;;
+    vq4b6) baselines=(iq1_m iq2_xxs iq2_xs) ;;
     *)
         echo "unknown codec: $codec" >&2
         exit 2
@@ -32,6 +35,7 @@ gpu=GPU-2c11f547-4542-3c8e-19b2-2ed0ce6fc810
 timed=/ssdpool2nvme/local_llm/ninfer-dylan/out/tmp-prod/TIMED-RUN
 image=local/ninfer-builder:dual-gpu
 racecheck=${BOOK_RACECHECK:-0}
+alternative=${BOOK_ALTERNATIVE:-}
 readonly BUDGET_SECONDS=$(((racecheck ? 30 : 15) * 60))
 
 available_gib() { awk '/MemAvailable/{print int($2 / 1048576)}' /proc/meminfo; }
@@ -72,7 +76,7 @@ step() {
     local step_name=$1 limit=$2
     shift 2
     local log=$results/$step_name.log mark=$results/$step_name.pass binary id
-    for binary in "$@"; do [[ $binary == "$build"/* ]] && break; done
+    for binary in "$@"; do [[ $binary == /build/* ]] && break; done
     id="$(sum_of "$binary") $records_sum $*"
     if [[ -f $mark && $(<"$mark") == "$id" ]]; then
         echo "SKIP $step_name (passed)"
@@ -112,8 +116,12 @@ decode=$build/tests/ninfer_iq_lane_decode_test
 experts=$build/tests/ninfer_iq_clamped_experts_test
 bench=$build/bench/ninfer_iq_clamped_experts_bench
 sanitizer=(compute-sanitizer --error-exitcode 1 --tool)
-pairs=$baseline/$baseline,$codec/$codec,mxfp4/mxfp4
-reverse=mxfp4/mxfp4,$codec/$codec,$baseline/$baseline
+pairs=
+reverse=
+for c in "${baselines[@]}" "$codec" mxfp4; do
+    pairs+=${pairs:+,}$c/$c
+    reverse=$c/$c${reverse:+,}$reverse
+done
 
 if ((racecheck)); then
     step racecheck 1800 "${sanitizer[@]}" racecheck "$experts" "--$codec-sanitizer"
@@ -123,11 +131,23 @@ fi
 step decode 120 "$decode"
 step records 400 "$experts" "--$codec-records" /records.bin
 step op 900 "$experts" "--$codec"
+step mixed 600 "$experts" --mixed
 # Expected 20 s each: every pair in both orders, through the launch schedule of marked packs.
-step speed-1 300 "$bench" --mixed --pairs "$pairs" --per-expert 1,2,3,4,6,8
-step speed-2 300 "$bench" --mixed --pairs "$reverse" --per-expert 1,2,3,4,6,8
-step prefill-1 300 "$bench" --mixed --pairs "$pairs" --prefill 4096
-step prefill-2 300 "$bench" --mixed --pairs "$reverse" --prefill 4096
+decode_widths=(--per-expert "1,2,3,4,6,8")
+prefill=(--prefill 4096)
+step speed-1 300 "$bench" --mixed --pairs "$pairs" "${decode_widths[@]}"
+step prefill-1 300 "$bench" --mixed --pairs "$pairs" "${prefill[@]}"
+if [[ -n $alternative ]]; then
+    other=$alternative/bench/ninfer_iq_clamped_experts_bench
+    own=$codec/$codec
+    for round in 1 2; do
+        step "speed-other-$round" 300 "$other" --mixed --pairs "$own" "${decode_widths[@]}"
+        step "speed-own-$round" 300 "$bench" --mixed --pairs "$own" "${decode_widths[@]}"
+    done
+    step prefill-other 300 "$other" --mixed --pairs "$own" "${prefill[@]}"
+fi
+step speed-2 300 "$bench" --mixed --pairs "$reverse" "${decode_widths[@]}"
+step prefill-2 300 "$bench" --mixed --pairs "$reverse" "${prefill[@]}"
 # Expected 120 s.
 step memcheck 900 "${sanitizer[@]}" memcheck "$experts" "--$codec-sanitizer"
 grep -hE "per-expert|prefill" "$results"/speed-*.log "$results"/prefill-*.log
