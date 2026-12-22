@@ -139,16 +139,8 @@ public:
         return pending_.at(static_cast<std::size_t>(source));
     }
 
-    // The checkpoint image's pending pairs of ratio-2 source s, FP32 [512, 2, lanes].
-    [[nodiscard]] Tensor& checkpoint_pending(std::int32_t source) {
-        return checkpoint_pending_.at(static_cast<std::size_t>(source));
-    }
-
-    // Provisional P−1 pending pairs, outside both continuation images, FP32 [512, 2, lanes].
-    [[nodiscard]] Tensor& staged_pending(std::int32_t source) {
-        return staged_pending_.at(static_cast<std::size_t>(source));
-    }
-
+    // Copies the live pending pairs of `lane` to a staging area outside both continuation images,
+    // and from there to the checkpoint image.
     void stage_pending(std::int32_t lane, cudaStream_t stream);
     void promote_pending(std::int32_t lane, cudaStream_t stream);
 
@@ -174,8 +166,6 @@ private:
     std::array<ops::SwaRing, kLayers> rings_{};
     std::array<ops::CompressedKvState, kKvSources> compressed_{};
     std::array<Tensor, kPendingSources> pending_{};
-    std::array<Tensor, kPendingSources> checkpoint_pending_{};
-    std::array<Tensor, kPendingSources> staged_pending_{};
     std::vector<PagedKVAllocation> allocations_;
     // A table row of unmapped entries, the source of unmap_entries' uploads.
     std::vector<std::int32_t> unmapped_row_;

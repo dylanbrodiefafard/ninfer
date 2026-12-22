@@ -16,7 +16,7 @@
 //     lacks the close, resumes at the turn checkpoint.
 //
 // Each retry prompt must equal Frontend::splice_recovery_prompt of the original prompt with the
-// cause's feedback, resume at the turn checkpoint (prompt tokens minus one), and the cycle exit
+// cause's feedback, resume at the turn checkpoint (the prompt's turn frontier), and the cycle exit
 // must be armed exactly while the request reasons. The script uses the real tokenizer, read
 // from NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS, and does not bind a device.
 
@@ -100,8 +100,8 @@ struct ScriptPlan {
 /**
  * Lanes that publish attempt k's scripted tokens (the k-th prefill's first sampled token, then
  * one per decode round except at a scheduled verification). It retains the prompt and every
- * published token but the last, with a turn checkpoint at the last prompt's final position minus
- * one; a prompt extending the frontier or the checkpoint continues the lane there. Sampling is
+ * published token but the last, with a turn checkpoint at the last prompt's turn frontier; a
+ * prompt extending the frontier or the checkpoint continues the lane there. Sampling is
  * keyed by seed and position: a prompt that ends inside an earlier attempt of the same seed draws
  * the rest of that attempt again instead of its own script.
  */
@@ -141,8 +141,9 @@ public:
     std::optional<std::pair<std::size_t, std::size_t>> verification;
     bool peer_settled_with_aborted_row = false;
 
-    // Every prefilled prompt, its reused prefix length and its output allowance.
+    // Every prefilled prompt, its turn frontier, its reused prefix length and its output allowance.
     std::vector<Tokens> prefilled;
+    std::vector<std::uint32_t> turn_frontiers;
     std::vector<Tokens> prefill_suppressed;
     std::vector<std::uint64_t> prefill_seeds;
     bool scored           = false;
@@ -391,6 +392,7 @@ public:
         }
         prefill_seeds.push_back(plan.seed);
         prefilled.push_back(state.prompt);
+        turn_frontiers.push_back(prompt.turn_frontier());
         reused.push_back(reuse);
         prefill_output_tokens.push_back(plan.fields.effective_output_tokens);
         prefill_cache_writes.push_back(plan.cache_write);
@@ -408,7 +410,7 @@ public:
         } else if (!prompt.recovery_splice() ||
                    plan.fields.disk_reuse_path != ninfer::PrefixReusePath::RestoreTurnCheckpoint ||
                    plan.fields.reuse_source != ninfer::PrefixReuseSource::VramResident) {
-            state.checkpoint = state.prompt.size() - 1;
+            state.checkpoint = prompt.turn_frontier();
         }
         state.generated.clear();
         state.suppressed = plan.suppressed;
@@ -1087,7 +1089,7 @@ void require_retry(const ScriptProgram& program, const Tokens& expected, const s
     if (program.prefilled.size() != 2) { return; }
     check(program.prefilled[1] == expected,
           label + ": the retry prompt is the original spliced with the feedback");
-    const auto expected_reuse = rewrote_history ? 0 : program.prefilled[0].size() - 1;
+    const auto expected_reuse = rewrote_history ? 0 : program.turn_frontiers[0];
     check(program.reused[1] == expected_reuse,
           label + ": the retry resumes only at a matching checkpoint (reused " +
               std::to_string(program.reused[1]) + " of " +
@@ -1248,7 +1250,7 @@ void recovery_source_capture(const ds::Frontend& frontend, const fi::Tokenizer& 
                 const auto restored =
                     continuation.wait(nullptr, ninfer::CancellationView(timed_out));
                 check(restored.content == "Result pending." && ram.restores == 1 &&
-                          program.reused.back() == program.prefilled.front().size() - 1,
+                          program.reused.back() == program.turn_frontiers.front(),
                       "a later turn must restore the cancelled source's exact RAM checkpoint");
                 continue;
             }
@@ -1587,7 +1589,7 @@ void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& toke
                           nudged.result.recovery.period == 1 && nudged.result.recovery.count == 3 &&
                           trigger_count(nudged, "tool_loop_nudge") == 1,
                       "a nudged request must publish an affirmed poll: " + nudged.error);
-                const auto checkpoint_reuse = nudge.prefilled.front().size() - 1;
+                const auto checkpoint_reuse = nudge.turn_frontiers.front();
                 check(nudge.reused.size() == 3 && nudge.reused[1] == checkpoint_reuse &&
                           nudge.reused[2] == checkpoint_reuse &&
                           nudge.prefill_lanes[0] == nudge.prefill_lanes[1],
@@ -1660,7 +1662,7 @@ void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& toke
         expected_retry(frontend, poll, poll.messages[1].tool_calls,
                        rt::GenerationRecoveryNotice::ToolLoopEscalation, false);
     const auto original   = frontend.prepare(poll);
-    const auto checkpoint = original.token_ids().first(original.token_ids().size() - 1);
+    const auto checkpoint = original.token_ids().first(original.turn_frontier());
     check(!std::ranges::equal(checkpoint, std::span(escalated_prompt).first(checkpoint.size())),
           "the edited escalation must invalidate the source checkpoint");
     const auto escalation_growth =
@@ -1704,7 +1706,7 @@ void duplicate_tool_call(const ds::Frontend& frontend, const fi::Tokenizer& toke
                   stats.forced_tokens.front().generated_token_index == thought_tokens,
               "terminal escalation after a forced close must preserve published reasoning and its "
               "ledger");
-        const auto checkpoint_reuse = pages == 2 ? escalation.prefilled.front().size() - 1 : 0;
+        const auto checkpoint_reuse = pages == 2 ? escalation.turn_frontiers.front() : 0;
         check(escalation.reused.size() == 4 && escalation.reused[1] != 0 &&
                   escalation.reused[2] == 0 && escalation.reused[3] == checkpoint_reuse &&
                   (escalation.prefill_lanes[0] != escalation.prefill_lanes[2]) == (pages == 2),
@@ -2770,13 +2772,13 @@ void disposable_notice_retry(const ds::Frontend& frontend, const Tokens& reasoni
                   program.prefilled[2] == expected &&
                   program.prefill_output_tokens[2] == growth.original_output,
               "a disposable notice retry must refund its first reasoning token");
-        check(program.prefill_lanes.size() == 4 && program.reused[1] == prompt_tokens - 1 &&
+        check(program.prefill_lanes.size() == 4 && program.reused[1] == program.turn_frontiers[0] &&
                   program.prefill_lanes[0] != program.prefill_lanes[1] &&
                   program.prefill_lanes[2] != program.prefill_lanes[0] &&
                   (program.prefill_lanes[2] != program.prefill_lanes[1]) == spare &&
                   program.reused[2] == (spare ? prompt_tokens : 0) &&
                   program.prefill_lanes[3] == program.prefill_lanes[0] &&
-                  next.reused_prompt_tokens == prompt_tokens - 1,
+                  next.reused_prompt_tokens == program.turn_frontiers[0],
               "the retry must fork the disposable frontier or rebuild its own lane without "
               "changing the ancestor");
     }
@@ -2936,7 +2938,7 @@ void retry_capture_pressure(const ds::Frontend& frontend, const ninfer::PromptIn
                   !ram.released_while_reading.load(),
               "a subsequent full-pool admission must not lose pages after retry settlement");
         if (check_checkpoint) {
-            check(admitted.reused_prompt_tokens == prompt_tokens - 1,
+            check(admitted.reused_prompt_tokens == frontend.prepare(input).turn_frontier(),
                   "cancelling a pre-close retry must retain its exact turn checkpoint");
         }
     }
@@ -3014,7 +3016,7 @@ void retry_respects_admission_frontier(const ds::Frontend& frontend,
     if (unedited_next) {
         const auto next =
             submit_paged(executor, frontend, *unedited_next, 64).wait(nullptr, cancel);
-        check(next.reused_prompt_tokens == frontend.prepare(input).summary().prompt_tokens - 1 &&
+        check(next.reused_prompt_tokens == frontend.prepare(input).turn_frontier() &&
                   next.content == "Result pending.",
               "a rejected edited retry must leave its untouched checkpoint reusable");
     }
@@ -3131,7 +3133,7 @@ void reasoning_loop_cuts(const ds::Frontend& frontend, const fi::Tokenizer& toke
                                       Tokens(program.attempts[0].begin(),
                                              program.attempts[0].begin() +
                                                  static_cast<std::ptrdiff_t>(kept))}) &&
-                          program.reused[1] == program.prefilled[0].size() - 1,
+                          program.reused[1] == program.turn_frontiers[0],
                       label +
                           ": the prompt keeps the reasoning before the loop and its checkpoint");
                 check(std::ranges::find(program.prefill_suppressed[1], program.attempts[0][kept]) !=
@@ -3287,7 +3289,7 @@ void reasoning_loop_cuts(const ds::Frontend& frontend, const fi::Tokenizer& toke
                   outcome.result.finish_reason == ninfer::FinishReason::Cancelled &&
                   outcome.result.generated_token_ids.size() == thought.size() + 129 &&
                   loop_events(outcome).empty() && program.prefilled.size() == 2 &&
-                  program.reused[1] == program.prefilled[0].size() - 1,
+                  program.reused[1] == program.turn_frontiers[0],
               "cancelling a queued cut keeps the conversation's checkpoint for the next turn: " +
                   outcome.error);
     }
@@ -3359,7 +3361,7 @@ void tool_argument_loops(const ds::Frontend& frontend, const fi::Tokenizer& toke
                                       Tokens(program.attempts[0].begin(),
                                              program.attempts[0].begin() +
                                                  static_cast<std::ptrdiff_t>(open))}) &&
-                          program.reused[1] == program.prefilled[0].size() - 1 &&
+                          program.reused[1] == program.turn_frontiers[0] &&
                           program.prefill_output_tokens[1] == 20000 - open &&
                           std::ranges::find_first_of(program.prefill_suppressed[1], unit) ==
                               program.prefill_suppressed[1].end(),
@@ -3528,8 +3530,7 @@ void hidden_content_closes(const ds::Frontend& frontend, const fi::Tokenizer& to
             check(followed.size() > shared.size() &&
                       std::equal(shared.begin(), shared.end(), followed.begin()) &&
                       followed[shared.size()] != fi::kThinkCloseToken &&
-                      program.reused ==
-                          std::vector{0U, static_cast<std::uint32_t>(prompt.size() - 1)},
+                      program.reused == std::vector{0U, program.turn_frontiers[0]},
                   label + " leaves the turn checkpoint for the next turn");
         }
     }

@@ -160,8 +160,11 @@ lists the mapping) with completion reservation and chunked execution off:
   that frontier. A plan whose prompt extends the retained tokens by at least
   `Program::minimum_held_append()` tokens reuses the lane (`VramResident`, `AppendAtFrontier`).
   The only earlier frontier is the turn checkpoint (`RestoreTurnCheckpoint`): the prefill step
-  that completes a prompt of P positions snapshots the fixed slot and DSpark rings as their state
-  at P - 1, and the append-only pool needs no page copy to rewind there. `cache_write: false` forks the lane
+  that completes a prompt ends an append at its turn frontier (`PreparedPrompt::turn_frontier`: the
+  end of the last message, less trailing punctuation or whitespace that another message behind it
+  would change; the last position of a token prompt), snapshots the fixed slot and DSpark rings
+  there, and appends the at most 127 tokens behind it as a full forward. The append-only pool needs
+  no page copy to rewind there. The split does not depend on `cache_write`. `cache_write: false` forks the lane
   (`Program::fork_lane`: slot, DSpark rings and page copies) into another free lane. A disposable
   turn's prefill, forked or cold, takes no turn checkpoint (`TurnCheckpoint::Skip`: disposable
   turns suppress future-reuse captures). Where no fork can ever fit (one lane, or a pool smaller than the

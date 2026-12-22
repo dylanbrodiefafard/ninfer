@@ -25,6 +25,7 @@
 #include "runtime/expert_offload/expert_directory.h"
 #include "runtime/expert_offload/expert_movement_policy.h"
 #include "targets/expert_helper_roles.h"
+#include <ninfer/targets/deepseek_v4_1_flash/frontend.h>
 
 #include <array>
 #include <chrono>
@@ -251,13 +252,13 @@ struct PrefillStep {
     PrefillPhaseTimings timings{};
 };
 
-/** Whether the prefill_step that completes a prompt takes the lane's turn checkpoint at the
- *  prompt's last position minus one (Capture), leaves the lane's existing checkpoint in place
- *  (KeepExisting; a lane without one captures), or takes none and leaves the lane's checkpoint
- *  unchanged (Skip). A generation-recovery splice that rewinds its lane to the turn checkpoint of
- *  the prompt it retries keeps it, since the client's next turn extends it and no later turn
- *  shares the splice's own last position. A disposable turn (cache_write false) suppresses
- *  future-reuse captures and skips it; so does a caller that never resumes a lane. */
+/** Whether a prefill_step that passes the prompt's turn frontier takes the lane's turn checkpoint
+ *  there (Capture), leaves the lane's existing checkpoint in place (KeepExisting; a lane without
+ *  one captures), or takes none and leaves the lane's checkpoint unchanged (Skip). A
+ * generation-recovery splice that rewinds its lane to the turn checkpoint of the prompt it retries
+ * keeps it, since the client's next turn extends it and no later turn shares the splice's own last
+ * position. A disposable turn (cache_write false) suppresses future-reuse captures and skips it; so
+ * does a caller that never resumes a lane. */
 enum class TurnCheckpoint : std::uint8_t { Capture, KeepExisting, Skip };
 
 /**
@@ -412,19 +413,17 @@ public:
 
     // ---- Turn checkpoint ------------------------------------------------------------------------
     //
-    // The prefill_step that completes a prompt of P positions under TurnCheckpoint::Capture also
-    // snapshots the lane's fixed slot and DSpark rings as their state at frontier P - 1 into the
-    // lane's checkpoint image (about 5.8 MB of device copies, 5.4 MB without DSpark), with the
-    // Engram history there. The pages need no copy: the pool is append-only, and rows at positions
-    // P - 1 and later stay invisible until a forward at those positions rewrites them. So a later
-    // request whose prompt shares only the first P - 1 tokens (a re-rendered generation opener, a
-    // turn whose reasoning was dropped, a regenerated reply) resumes there exactly. A prompt of one
-    // token takes none, a step given TurnCheckpoint::KeepExisting keeps an existing one (and
-    // captures when the lane has none), and one given Skip takes none. Under decoder bounded
-    // replay the encoder's last sub-chunk takes the pending pairs and the decoder tail's rings
-    // complete the snapshot, which then holds the tail's decoder rows [P - 128, P - 1] (a
-    // continuation reads at most rows [P - 128, P - 2]). The checkpoint lasts until the next
-    // completed prompt that captures, checkpoint_position or the lane's close.
+    // The prefill_step that completes a prompt with turn frontier F (PreparedPrompt::turn_frontier)
+    // ends an append there and, under TurnCheckpoint::Capture, snapshots the lane's fixed slot and
+    // DSpark rings at F into the lane's checkpoint image (about 5.8 MB of device copies, 5.4 MB
+    // without DSpark), with the Engram history there. The pages need no copy: the pool is
+    // append-only, and rows at positions F and later stay invisible until a forward at those
+    // positions rewrites them. So a later request whose prompt shares only the first F tokens (the
+    // conversation with another message in place of the reply, a re-rendered generation header, a
+    // turn whose reasoning was dropped, a regenerated reply) resumes there exactly, at the state a
+    // prefill that ends at F leaves. Without a turn frontier the lane keeps the checkpoint it has.
+    // The checkpoint lasts until the next completed prompt that captures, checkpoint_position or
+    // the lane's close.
 
     // The lane's turn checkpoint position, if any.
     [[nodiscard]] std::optional<std::int64_t> checkpoint(Lane lane) const;
@@ -498,15 +497,23 @@ public:
      * ending early at `boundary` when given (1..remaining.size(), the tokens before a state
      * boundary such as a system-prefix frontier, which a sequence of steps passes again until one
      * ends there). When that completes the prompt, samples the first output token, under `masks`
-     * (one row) when given, and takes, keeps or skips the turn checkpoint as `turn_checkpoint`
-     * says (KeepExisting captures when the lane has none). Throws std::invalid_argument for a
-     * closed lane, a boundary outside 1..remaining.size(), a token outside the vocabulary or an
-     * append beyond the reservation.
+     * (one row) when given.
+     *
+     * `turn_frontier`, when given (the tokens before the prompt's turn frontier, after any
+     * boundary and at most kMaxTurnTail before the end), ends an append there too. The step that
+     * reaches it takes, keeps or skips the turn checkpoint as `turn_checkpoint` says and then
+     * completes the prompt with a second append of the tokens behind it, in addition to its
+     * kSuperChunkTokens. A request that resumes at the checkpoint repeats that second append.
+     *
+     * Throws std::invalid_argument, before any append, for a closed lane, a boundary or turn
+     * frontier outside its range, a token outside the vocabulary or an append beyond the
+     * reservation.
      *
      * PrefillMode::Full leaves the lane's state exact at the end of every step.
      *
-     * PrefillMode::DecoderReplay runs a prompt append (the tokens up to the boundary or the
-     * prompt's end, which one sequence of steps appends to the lane) as decoder bounded replay
+     * PrefillMode::DecoderReplay runs a prompt append (the tokens up to the boundary, the turn
+     * frontier or the prompt's end, which one sequence of steps appends to the lane) as decoder
+     * bounded replay
      * ([TR] Section 3.2.2): the encoder (layers 0..19) and layer 20's compressed KV and index keys
      * over every token, the decoder (layers 20..39) only over the append's last 128 tokens, every
      * decoder window truncated at the first of them. A first append of at most 128 tokens runs
@@ -517,8 +524,8 @@ public:
      * replay of the lane's whole sequence would (decode then reads the tail's rings, as after
      * any prefill). A shorter append to a lane that holds positions runs the full forward as an
      * ordinary continuation of the lane's decoder rings, since the lane keeps no encoder output of
-     * the held positions a replay of it would read. A step that ends at the boundary completes the
-     * append's replay there without sampling, so the lane's state at the boundary is the complete
+     * the held positions a replay of it would read. An append that ends at the boundary or the turn
+     * frontier completes its replay there without sampling, so the lane's state is the complete
      * replayed state a later continuation (or a restored image of it) resumes. A step that leaves
      * a replayed append incomplete appends fewer than kSuperChunkTokens tokens when needed so that
      * the completing step holds the whole tail, and leaves the lane mid-replay: its decoder state
@@ -531,12 +538,13 @@ public:
     enum class PrefillCompletion { Accept, Revocable };
     [[nodiscard]] PrefillStep
     prefill_step(Lane lane, std::span<const std::int32_t> remaining, TurnCheckpoint turn_checkpoint,
-                 const RoundMasks* masks              = nullptr,
-                 std::optional<std::int32_t> boundary = std::nullopt,
-                 PrefillCompletion completion         = PrefillCompletion::Accept);
+                 const RoundMasks* masks                   = nullptr,
+                 std::optional<std::int32_t> boundary      = std::nullopt,
+                 PrefillCompletion completion              = PrefillCompletion::Accept,
+                 std::optional<std::int32_t> turn_frontier = std::nullopt);
 
     // Revocable completion must be accepted, rewound or closed before another forward of the
-    // lane. Acceptance promotes the provisional P−1 checkpoint without resolving the sample
+    // lane. Acceptance promotes the staged turn checkpoint without resolving the sample
     // and returns the deferred device settlement in seconds (zero without a replacement).
     double accept_prefill(Lane lane);
 
@@ -713,9 +721,9 @@ private:
         // next prefill_step may read the lane.
         bool replay_pending    = false;
         bool prefill_revocable = false;
-        // Set after preparing a replacement checkpoint. If there is no published checkpoint,
-        // its device image is already in place; otherwise only the pending pairs are staged.
-        std::optional<std::vector<std::int32_t>> staged_checkpoint_history;
+        // The turn checkpoint an unaccepted prompt took. If there is no published checkpoint, its
+        // device image is already in place; otherwise only the pending pairs are staged.
+        std::optional<ImageControl> staged_checkpoint;
     };
 
     struct GraphVersion {
@@ -818,35 +826,36 @@ private:
     // `positions` (device I32 over those columns; -1 skips a column). A no-op without DSpark.
     void project_features(std::int32_t tokens, const Tensor& positions);
     // Fills and uploads the inputs of a Stage forward of `tokens` at the lane's position (token
-    // ids, positions, lanes and Engram rows) and its commit columns: the last column (the frontier
-    // the sub-chunk leaves) and, for a turn-checkpoint capture, the column before it.
+    // ids, positions, lanes and Engram rows) and its commit column, the last one (the frontier the
+    // sub-chunk leaves).
     void stage_inputs(Lane lane, std::span<const std::int32_t> tokens);
-    // Turn-checkpoint capture of a prompt of P positions (P >= 2) whose last sub-chunk is
-    // `tokens` (see prefill_step). The pending pairs start as the live pairs; commit column
-    // t−2, if present, updates them to P−1. With no old checkpoint, enqueue the new image in
-    // the prefill step and publish it on acceptance. Otherwise stage the pending pairs and
-    // defer overwriting the old checkpoint until acceptance.
-    [[nodiscard]] std::vector<std::int32_t>
-    begin_turn_checkpoint(Lane lane, std::span<const std::int32_t> tokens);
-    void commit_checkpoint_column(Lane lane, std::int32_t tokens);
+    // Takes the lane's current state as the turn checkpoint that accept_prefill publishes (see
+    // prefill_step). With no old checkpoint this enqueues the whole image. Otherwise it stages the
+    // pending pairs and defers the rings, and so the old checkpoint's end, until acceptance.
+    void stage_turn_checkpoint(Lane lane);
     void copy_turn_checkpoint_rings(Lane lane);
+    // Whether an append with `end` tokens left runs as decoder bounded replay.
+    [[nodiscard]] bool replays(const LaneControl& l, std::size_t end) const noexcept;
+    // The tokens one step takes of an append with `end` tokens left. std::logic_error for a lane
+    // mid-replay without its whole decoder tail left.
+    [[nodiscard]] std::size_t append_step_tokens(const LaneControl& l, std::size_t end) const;
+    // Runs the append_step_tokens `tokens` of an append with `end` tokens left, sampling after
+    // the last one when `sample` is set.
+    void prefill_append(Lane lane, std::span<const std::int32_t> tokens, std::size_t end,
+                        SampledToken* sample, const RoundMasks* masks);
     // Samples the lane's next token from forward column `column` of the last Stage forward's head
     // input (the mask exchange's row 0 when `masks_ready` is set), into `out`.
     void sample_prefill(Lane lane, std::int32_t column, bool masked, cudaEvent_t masks_ready,
                         SampledToken& out);
     // One full-forward prefill of `tokens` (at most prefill_chunk) of one lane, its routes and
-    // all-position logits to the sinks; samples the next token when `sample` is set, and then
-    // takes the turn checkpoint when `turn_checkpoint` is Capture (prefill_step has already
-    // resolved KeepExisting).
+    // all-position logits to the sinks; samples the next token when `sample` is set.
     void prefill_forward(Lane lane, std::span<const std::int32_t> tokens, const Append& append,
-                         bool last_logits, SampledToken* sample, TurnCheckpoint turn_checkpoint,
-                         const RoundMasks* masks = nullptr);
+                         bool last_logits, SampledToken* sample, const RoundMasks* masks = nullptr);
     // Decoder bounded replay: the encoder forward of `tokens` (at most prefill_chunk) of one lane,
-    // keeping `keep` for the decoder tail and staging the pending pairs on Capture; and the
-    // decoder forward of the last 128 positions, which always projects DSpark features and
-    // samples the next token only when `sample` is set.
+    // keeping `keep` for the decoder tail; and the decoder forward of the last 128 positions, which
+    // always projects DSpark features and samples the next token only when `sample` is set.
     void replay_encoder_forward(Lane lane, std::span<const std::int32_t> tokens,
-                                const ReplayKeep& keep, TurnCheckpoint turn_checkpoint);
+                                const ReplayKeep& keep);
     void replay_decoder_forward(Lane lane, SampledToken* sample, const RoundMasks* masks);
     void advance(LaneControl& control, std::span<const std::int32_t> tokens);
     void emit_routes(std::int64_t first, std::int32_t t, const RouteSink& sink);

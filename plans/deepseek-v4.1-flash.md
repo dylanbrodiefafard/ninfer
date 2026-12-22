@@ -6215,6 +6215,22 @@ tested a checkpoint plan against the live frontier (it ran cold whenever another
 a rewound lane kept the dropped reply's pages, an unused checkpoint copy on forks, the rewind ran
 before the fallible re-reservation, and a one-token prompt recorded a checkpoint at 0.
 
+*Turn frontier (2026-12-22, replaces the P − 1 position).* Production showed that a client that
+cancels a reply and drops it (pi) reused only the 1,471 system tokens of a 9,380-token prompt: the
+prompt with another user message diverges at the assistant token, P − 2, one position before the
+checkpoint. The checkpoint therefore moves to the prompt's turn frontier F
+(`PreparedPrompt::turn_frontier`). Consecutive user messages and tool results merge into one user
+turn, "\n\n" apart, and the tokenizer joins those line breaks to final punctuation or whitespace,
+so F lies before the last word when that word can absorb them: `P − 3` after "." or a tool
+result's closing tag. A word that reaches more than 127 tokens before P leaves F at the message's
+end. The prefill ends an append at F and runs the rest as a full forward of at most 127 tokens,
+which replaces the P − 1 compressor commit and makes a regenerated reply repeat the original's
+forwards. Memory and entry formats are unchanged; each prompt pays one short forward (19 ms for six
+tokens in the server's request log). A second checkpoint, for example the previous turn's, would
+also serve an edited last message; it costs 5.8 MB of VRAM per lane and a third image in every RAM
+and SSD entry, and is not implemented. RAM and SSD entries stored before the change keep their
+P − 1 checkpoint and serve what they served.
+
 *S20 interaction (decided by the coordinator).* `minimum_held_append()` stays 1 in both prefill
 modes. In replay mode a held-lane append shorter than 128 tokens runs as a full-forward
 continuation: the held lane's decoder rings are valid (decode or the replayed tail wrote them),
@@ -6529,18 +6545,13 @@ the merge commit.
   `save_lane_image` refuse a lane mid-replay through the same check as the forwards. The Engine
   never reaches those refusals (it retains, forks and saves only lanes whose prompt completed); a
   cancelled continuation mid-replay reverts through `retain_at_checkpoint`.
-- Turn checkpoint under replay: the completing step's last encoder sub-chunk copies the pending
-  pairs and commits column t - 2 into the checkpoint image right after its forward (every ratio-2
-  compressor lies in the encoder); the rings and DSpark rings follow the decoder tail, which
-  writes exactly rows [P - 128, P - 1]. Full and replay paths share `stage_inputs` and the three
-  capture helpers; the capture drops the old checkpoint before overwriting its image.
-- A regenerated reply (one token at P - 1) resumes through a one-column forward, whereas the cold
-  replay computes that position in the 128-column decoder tail: equal in exact arithmetic, not
-  bitwise. The Engine replay suite reports it; continuations of at least 128 tokens are required
-  bitwise.
+- Turn checkpoint under replay: the append that ends at the turn frontier completes its replay
+  there, and the tokens behind it run a full forward over the tail's decoder rings. A regenerated
+  reply repeats that forward from the checkpoint, so it equals the cold prompt bitwise, as do
+  continuations of at least 128 tokens.
 - Tests: the Program replay test adds the Live refusals, a boundary case (rest equal to an append
   to the completed prefix and to a restore of its live image and compressed-KV pages), the replay
-  checkpoint (a 201-token continuation equal to the cold replay; regeneration KL <= 0.05 nats)
+  checkpoint (a 203-token continuation and a regeneration equal to the cold replay)
   and rewinds from mid-replay. The Engine `--prefill-mode replay` mode adds the turn-checkpoint and retention cases,
   the cancelled mid-replay revert and reuse (one-lane DSpark Engine) and the system-prompt entries
   under replay (three Engine starts). S20's tool-call gate max_tokens is 2048.

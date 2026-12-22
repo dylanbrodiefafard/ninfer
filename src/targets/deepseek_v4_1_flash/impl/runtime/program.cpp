@@ -631,16 +631,16 @@ std::optional<Lane> Program::open_lane(std::int64_t reserve_tokens, const LaneSa
     if (!reserve_pages(lane, reserve_tokens)) { return std::nullopt; }
     reset_token_counts(lane);
     CUDA_CHECK(cudaStreamSynchronize(device_.stream));
-    *it = LaneControl{.open                      = true,
-                      .position                  = 0,
-                      .reserved                  = reserve_tokens,
-                      .sampling                  = sampling,
-                      .history                   = {},
-                      .checkpoint                = std::nullopt,
-                      .checkpoint_history        = {},
-                      .replay_pending            = false,
-                      .prefill_revocable         = false,
-                      .staged_checkpoint_history = std::nullopt};
+    *it = LaneControl{.open               = true,
+                      .position           = 0,
+                      .reserved           = reserve_tokens,
+                      .sampling           = sampling,
+                      .history            = {},
+                      .checkpoint         = std::nullopt,
+                      .checkpoint_history = {},
+                      .replay_pending     = false,
+                      .prefill_revocable  = false,
+                      .staged_checkpoint  = std::nullopt};
     return lane;
 }
 
@@ -711,7 +711,7 @@ bool Program::reopen_lane(Lane lane, SlotImage image, std::int64_t reserve_token
         l.history           = l.checkpoint_history;
         l.replay_pending    = false;
         l.prefill_revocable = false;
-        l.staged_checkpoint_history.reset();
+        l.staged_checkpoint.reset();
     }
     // A rewind drops the pages of the abandoned positions beyond the new reservation.
     state_->trim(lane, reserve_tokens, s);
@@ -788,7 +788,7 @@ void Program::retain_at_checkpoint(Lane lane) {
     state_->copy_slot(SlotImage::Live, lane, SlotImage::Checkpoint, lane, SlotParts::All, s);
     if (dspark_) { dspark_->copy_rings(SlotImage::Live, lane, SlotImage::Checkpoint, lane, s); }
     l.prefill_revocable = false;
-    l.staged_checkpoint_history.reset();
+    l.staged_checkpoint.reset();
     // The checkpoint is a complete state, so a rewind ends any bounded replay in progress.
     l.position       = *l.checkpoint;
     l.history        = l.checkpoint_history;
@@ -836,7 +836,7 @@ void Program::load_lane_image(Lane lane, const void* host, const ImageControl& c
     if (dspark_) { dspark_->load_rings(SlotImage::Live, lane, in + State::lane_slot_bytes(), s); }
     CUDA_CHECK(cudaStreamSynchronize(s));
     l.prefill_revocable = false;
-    l.staged_checkpoint_history.reset();
+    l.staged_checkpoint.reset();
     // The image replaces the whole live state, ending any bounded replay in progress.
     l.position       = control.position;
     l.history        = control.history;
@@ -1284,8 +1284,7 @@ void Program::run_prefill_round(LayerSpan span, const std::function<void()>& for
 }
 
 void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, const Append& append,
-                              bool last_logits, SampledToken* sample,
-                              TurnCheckpoint turn_checkpoint, const RoundMasks* masks) {
+                              bool last_logits, SampledToken* sample, const RoundMasks* masks) {
     pause_prefill_copies();
     LaneControl& l        = lanes_[static_cast<std::size_t>(lane)];
     const auto t          = static_cast<std::int32_t>(tokens.size());
@@ -1293,15 +1292,8 @@ void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, c
     const std::int64_t p0 = l.position;
     const auto start      = static_cast<std::int32_t>(p0);
     const bool masked     = sample != nullptr && bind_masks(masks, 1);
-    // A sampling sub-chunk completes a prompt of P positions and, under TurnCheckpoint::Capture,
-    // takes the lane's turn checkpoint at P - 1. A one-token prompt has no earlier position to
-    // resume at.
-    const bool checkpoint =
-        sample != nullptr && turn_checkpoint == TurnCheckpoint::Capture && p0 + t >= 2;
     const RoundDrain drain(s, nullptr, masked ? mask_exchange_.get() : nullptr);
     stage_inputs(lane, tokens);
-    std::vector<std::int32_t> checkpoint_history;
-    if (checkpoint) { checkpoint_history = begin_turn_checkpoint(lane, tokens); }
     ForwardBuffers& b = forward_->buffers();
 
     using Clock        = std::chrono::steady_clock;
@@ -1317,11 +1309,6 @@ void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, c
         const std::int32_t first = Forward::feature_first(t);
         project_features(t, b.positions.slice(0, first, t - first));
     }
-    if (checkpoint) {
-        commit_checkpoint_column(lane, t);
-        if (!l.checkpoint) { copy_turn_checkpoint_rings(lane); }
-    }
-
     if (append.routes != nullptr) { emit_routes(p0, t, *append.routes); }
     if (append.logits != nullptr && (append.all_logits || last_logits)) {
         const std::int32_t first = append.all_logits ? 0 : t - 1;
@@ -1339,7 +1326,6 @@ void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, c
             std::chrono::duration<double>(Clock::now() - started).count();
     }
     advance(l, tokens);
-    if (checkpoint) { l.staged_checkpoint_history = std::move(checkpoint_history); }
 }
 
 void Program::stage_inputs(Lane lane, std::span<const std::int32_t> tokens) {
@@ -1354,53 +1340,34 @@ void Program::stage_inputs(Lane lane, std::span<const std::int32_t> tokens) {
     }
     const EngramFeeder::Segment segment{l.history, tokens};
     upload_columns(std::span(&segment, 1), t, WindowWrite::Stage);
-    // The commit column is the last one: the frontier the sub-chunk leaves. The second entry, the
-    // column before, is a turn checkpoint's compressor commit (commit_checkpoint_column).
+    // The commit column is the last one: the frontier the sub-chunk leaves.
     std::int32_t* commit = words + std::ptrdiff_t{kInputRows} * t;
     commit[0]            = t - 1;
-    commit[1]            = t - 2;
     CUDA_CHECK(cudaMemcpyAsync(forward_->buffers().commit_columns.data, commit,
-                               (t >= 2 ? 2 : 1) * sizeof(std::int32_t), cudaMemcpyHostToDevice,
-                               device_.stream));
+                               sizeof(std::int32_t), cudaMemcpyHostToDevice, device_.stream));
 }
 
-std::vector<std::int32_t> Program::begin_turn_checkpoint(Lane lane,
-                                                         std::span<const std::int32_t> tokens) {
-    // The checkpoint's pending pairs are those of P - 1. Before the sub-chunk they are the
-    // lane's, which a one-column sub-chunk keeps; a longer one commits its column t - 2
-    // (commit_checkpoint_column).
-    const LaneControl& l = lanes_[static_cast<std::size_t>(lane)];
+void Program::stage_turn_checkpoint(Lane lane) {
+    LaneControl& l = lanes_[static_cast<std::size_t>(lane)];
+    cudaStream_t s = device_.stream;
     if (l.checkpoint) {
-        state_->stage_pending(lane, device_.stream);
+        // The published image stays the rewind target until acceptance; only the pending pairs
+        // must be saved now, before the rest of the prompt updates them.
+        state_->stage_pending(lane, s);
     } else {
-        // The unused image can be prepared on the normal prefill stream before acceptance.
-        state_->copy_slot(SlotImage::Checkpoint, lane, SlotImage::Live, lane, SlotParts::Pending,
-                          device_.stream);
+        state_->copy_slot(SlotImage::Checkpoint, lane, SlotImage::Live, lane, SlotParts::All, s);
+        if (dspark_) { dspark_->copy_rings(SlotImage::Checkpoint, lane, SlotImage::Live, lane, s); }
     }
-    std::vector<std::int32_t> history = l.history;
-    history.insert(history.end(), tokens.begin(), tokens.end() - 1);
-    constexpr auto kHistory = static_cast<std::size_t>(kEngramMaxNgram - 1);
-    if (history.size() > kHistory) {
-        history.erase(history.begin(), history.end() - static_cast<std::ptrdiff_t>(kHistory));
-    }
-    return history;
-}
-
-void Program::commit_checkpoint_column(Lane lane, std::int32_t tokens) {
-    if (tokens < 2) { return; }
-    const auto destination = lanes_[static_cast<std::size_t>(lane)].checkpoint
-                                 ? Forward::PendingDestination::StagedCheckpoint
-                                 : Forward::PendingDestination::Checkpoint;
-    forward_->commit(tokens, forward_->buffers().commit_columns.slice(0, 1, 1), 1, device_.stream,
-                     destination);
+    l.staged_checkpoint = ImageControl{.position = l.position, .history = l.history};
 }
 
 void Program::copy_turn_checkpoint_rings(Lane lane) {
-    // The rings at P serve P - 1: a later append at P - 1 reads window rows [P - 128, P - 2], all
-    // still present (after a decoder bounded replay, the decoder rings hold exactly the tail's
-    // rows [P - 128, P - 1]), and rewrites slot P - 1 before any read of it; the DSpark rings hold
-    // the same rows. Compressed rows and index keys need nothing: the pool is append-only and rows
-    // at positions P - 1 and later stay invisible until rewritten.
+    // The rings at P serve the turn frontier F, since P - F < 128: a later append at F reads
+    // window rows [F - 128, F - 1], all among the 256 rows [P - 256, P - 1] the slots hold, and
+    // rewrites slots F .. P - 1 before any read of them; the DSpark rings hold the same rows.
+    // Compressed rows and index keys need nothing: the pool is append-only and rows at positions F
+    // and later stay invisible until rewritten.
+    static_assert(ops::kSwaRingSlots >= 2 * kReplayTokens && kMaxTurnTail < kReplayTokens);
     cudaStream_t s = device_.stream;
     state_->copy_slot(SlotImage::Checkpoint, lane, SlotImage::Live, lane, SlotParts::Rings, s);
     if (dspark_) { dspark_->copy_rings(SlotImage::Checkpoint, lane, SlotImage::Live, lane, s); }
@@ -1412,7 +1379,7 @@ double Program::accept_prefill(Lane lane) {
         throw std::logic_error("DeepSeek program: no prefill completion to accept");
     }
     double settlement_seconds = 0.0;
-    if (l.staged_checkpoint_history) {
+    if (l.staged_checkpoint) {
         if (l.checkpoint) {
             // The caller has checked cancellation; the old image is no longer a rewind target.
             using Clock        = std::chrono::steady_clock;
@@ -1424,9 +1391,9 @@ double Program::accept_prefill(Lane lane) {
             CUDA_CHECK(cudaStreamSynchronize(s));
             settlement_seconds = std::chrono::duration<double>(Clock::now() - started).count();
         }
-        l.checkpoint         = l.position - 1;
-        l.checkpoint_history = std::move(*l.staged_checkpoint_history);
-        l.staged_checkpoint_history.reset();
+        l.checkpoint         = l.staged_checkpoint->position;
+        l.checkpoint_history = std::move(l.staged_checkpoint->history);
+        l.staged_checkpoint.reset();
     }
     l.prefill_revocable = false;
     return settlement_seconds;
@@ -1447,26 +1414,19 @@ void Program::sample_prefill(Lane lane, std::int32_t column, bool masked, cudaEv
 }
 
 void Program::replay_encoder_forward(Lane lane, std::span<const std::int32_t> tokens,
-                                     const ReplayKeep& keep, TurnCheckpoint turn_checkpoint) {
+                                     const ReplayKeep& keep) {
     LaneControl& l   = lanes_[static_cast<std::size_t>(lane)];
     const auto t     = static_cast<std::int32_t>(tokens.size());
     cudaStream_t s   = device_.stream;
     const auto start = static_cast<std::int32_t>(l.position);
     const RoundDrain drain(s, nullptr);
     stage_inputs(lane, tokens);
-    // Every ratio-2 compressor lies in the encoder, so the encoder sub-chunk carries the
-    // checkpoint's pending pairs; its rings follow the decoder tail (prefill_step).
-    std::optional<std::vector<std::int32_t>> checkpoint_history;
-    if (turn_checkpoint == TurnCheckpoint::Capture) {
-        checkpoint_history = begin_turn_checkpoint(lane, tokens);
-    }
     ForwardBuffers& b  = forward_->buffers();
     using Clock        = std::chrono::steady_clock;
     const auto started = options_.measure_prefill_phases ? Clock::now() : Clock::time_point{};
     run_prefill_round(LayerSpan::Encoder, [&] {
         forward_->encoder_layers(t, lane, start, keep, s);
         forward_->commit(t, b.commit_columns, 1, s);
-        if (checkpoint_history) { commit_checkpoint_column(lane, t); }
     });
     CUDA_CHECK(cudaStreamSynchronize(s));
     if (options_.measure_prefill_phases) {
@@ -1474,7 +1434,6 @@ void Program::replay_encoder_forward(Lane lane, std::span<const std::int32_t> to
             std::chrono::duration<double>(Clock::now() - started).count();
     }
     advance(l, tokens);
-    if (checkpoint_history) { l.staged_checkpoint_history = std::move(checkpoint_history); }
 }
 
 void Program::replay_decoder_forward(Lane lane, SampledToken* sample, const RoundMasks* masks) {
@@ -1501,10 +1460,9 @@ void Program::replay_decoder_forward(Lane lane, SampledToken* sample, const Roun
                                  column_size, column_size, kInputRows, cudaMemcpyHostToDevice, s));
     cudaEvent_t masks_ready = masked ? mask_exchange_->enqueue(s, 1) : nullptr;
     run_prefill_round(LayerSpan::Decoder, [&] { forward_->decoder_layers(t, lane, start, s); });
-    // A system frontier is a complete continuation even though it has no sample.
+    // A system or turn frontier is a complete continuation even though it has no sample.
     project_features(
         t, b.positions.slice(0, Forward::feature_first(t), t - Forward::feature_first(t)));
-    if (l.staged_checkpoint_history && !l.checkpoint) { copy_turn_checkpoint_rings(lane); }
     if (sample != nullptr) { sample_prefill(lane, t - 1, masked, masks_ready, *sample); }
     CUDA_CHECK(cudaStreamSynchronize(s));
     if (options_.measure_prefill_phases) {
@@ -1516,7 +1474,8 @@ void Program::replay_decoder_forward(Lane lane, SampledToken* sample, const Roun
 PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remaining,
                                   TurnCheckpoint turn_checkpoint, const RoundMasks* masks,
                                   std::optional<std::int32_t> boundary,
-                                  PrefillCompletion completion) {
+                                  PrefillCompletion completion,
+                                  std::optional<std::int32_t> turn_frontier) {
     require_no_pending_verify();
     LaneControl& l = open_control(lane);
     if (l.prefill_revocable) {
@@ -1525,80 +1484,43 @@ PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remai
     if (remaining.empty()) {
         throw std::invalid_argument("DeepSeek program: prefill_step without prompt tokens");
     }
-    if (boundary && (*boundary < 1 || static_cast<std::size_t>(*boundary) > remaining.size())) {
+    const std::size_t prompt = remaining.size();
+    if (turn_frontier &&
+        (*turn_frontier < 1 || static_cast<std::size_t>(*turn_frontier) >= prompt ||
+         prompt - static_cast<std::size_t>(*turn_frontier) > kMaxTurnTail)) {
+        throw std::invalid_argument("DeepSeek program: a turn frontier lies 1..kMaxTurnTail "
+                                    "positions before the prompt's end");
+    }
+    if (boundary && (*boundary < 1 || static_cast<std::size_t>(*boundary) > prompt ||
+                     (turn_frontier && *boundary >= *turn_frontier))) {
         throw std::invalid_argument(
-            "DeepSeek program: a prefill boundary lies within the remaining prompt tokens");
+            "DeepSeek program: a prefill boundary lies within the remaining prompt tokens, before "
+            "their turn frontier");
     }
-    constexpr auto kTail       = static_cast<std::size_t>(kReplayTokens);
-    constexpr auto kSuperChunk = static_cast<std::size_t>(kSuperChunkTokens);
-    // The append this step belongs to ends at the boundary or at the prompt's end.
-    const std::size_t end = boundary ? static_cast<std::size_t>(*boundary) : remaining.size();
-    // Bounded replay takes a first append longer than one window (a shorter one sees no position
-    // before the tail, so its full forward is the replay) and an append of at least one window to
-    // a lane that already holds positions; the decoder tail is the append's last 128 tokens. A
-    // shorter append to a held lane runs the full forward as an ordinary continuation: the lane's
-    // decoder rings, written by its decode rounds or by the decoder tail of its last append, are
-    // valid for it, whereas replaying it would need the encoder outputs of held positions, which
-    // the lane does not keep. A lane mid-replay continues its append, whose earlier steps left at
-    // least the whole tail to the completing one.
-    const bool replay = options_.prefill_mode == PrefillMode::DecoderReplay &&
-                        (l.replay_pending || end > kTail || (l.position > 0 && end == kTail));
-    if (l.replay_pending && end < kTail) {
-        throw std::logic_error("DeepSeek program: the completing step of a bounded-replay append "
-                               "must hold its 128-token decoder tail");
-    }
-    std::size_t n = std::min(end, kSuperChunk);
-    if (replay && end > kSuperChunk && end - kSuperChunk < kTail) {
-        // Leave the whole decoder tail to the completing step.
-        n = end - kTail;
-    }
-    if (static_cast<std::int64_t>(n) > l.reserved - l.position) {
+    // The append this step belongs to ends at the boundary, the turn frontier or the prompt's end.
+    const std::size_t end      = boundary        ? static_cast<std::size_t>(*boundary)
+                                 : turn_frontier ? static_cast<std::size_t>(*turn_frontier)
+                                                 : prompt;
+    const std::size_t n        = append_step_tokens(l, end);
+    const bool at_turn         = turn_frontier && !boundary && n == end;
+    const std::size_t consumed = at_turn ? prompt : n;
+    if (static_cast<std::int64_t>(consumed) > l.reserved - l.position) {
         throw std::invalid_argument("DeepSeek program: the prompt exceeds the lane's reservation");
     }
-    validate_tokens(remaining.first(n));
-    const TurnCheckpoint completing =
-        turn_checkpoint == TurnCheckpoint::KeepExisting && !l.checkpoint ? TurnCheckpoint::Capture
-                                                                         : turn_checkpoint;
+    validate_tokens(remaining.first(consumed));
     if (options_.measure_prefill_phases) { prefill_timings_ = {}; }
     PrefillStep step;
-    step.consumed    = static_cast<std::int32_t>(n);
-    step.complete    = n == remaining.size();
-    const auto chunk = static_cast<std::size_t>(options_.prefill_chunk);
-    if (!replay) {
-        for (std::size_t first = 0; first < n; first += chunk) {
-            const std::size_t count = std::min(chunk, n - first);
-            const bool last         = first + count == n;
-            prefill_forward(lane, remaining.subspan(first, count), Append{}, false,
-                            last && step.complete ? &step.next : nullptr, completing, masks);
+    step.consumed = static_cast<std::int32_t>(consumed);
+    step.complete = consumed == prompt;
+    prefill_append(lane, remaining.first(n), end, n == prompt ? &step.next : nullptr, masks);
+    if (at_turn) {
+        if (turn_checkpoint == TurnCheckpoint::Capture ||
+            (turn_checkpoint == TurnCheckpoint::KeepExisting && !l.checkpoint)) {
+            stage_turn_checkpoint(lane);
         }
-    } else {
-        // The append completes with this step when it reaches the boundary or the prompt's end.
-        const bool append_complete = n == end;
-        // Step-relative first position of the decoder tail; n (nothing kept) when the step leaves
-        // the append incomplete, whose completing step then holds the whole tail.
-        const std::size_t tail = append_complete ? n - kTail : n;
-        // Pending until the decoder tail completes, so a failure part-way leaves no lane that a
-        // decode could read.
-        pause_prefill_copies();
-        l.replay_pending = true;
-        for (std::size_t first = 0; first < n; first += chunk) {
-            const std::size_t count = std::min(chunk, n - first);
-            ReplayKeep keep;
-            if (first + count > tail) {
-                const std::size_t from = std::max(tail, first);
-                keep = ReplayKeep{.column = static_cast<std::int32_t>(from - first),
-                                  .slot   = static_cast<std::int32_t>(from - tail),
-                                  .count  = static_cast<std::int32_t>(first + count - from)};
-            }
-            const bool last = first + count == n;
-            replay_encoder_forward(lane, remaining.subspan(first, count), keep,
-                                   last && step.complete ? completing : TurnCheckpoint::Skip);
-        }
-        if (append_complete) {
-            // A step that ends at the boundary completes the replay there without sampling.
-            replay_decoder_forward(lane, step.complete ? &step.next : nullptr, masks);
-            l.replay_pending = false;
-        }
+        // Fewer than 128 positions after held ones: one full forward, which a request resumed at
+        // the turn frontier repeats exactly.
+        prefill_append(lane, remaining.subspan(n), prompt - n, &step.next, masks);
     }
     if (step.complete) {
         l.prefill_revocable = true;
@@ -1607,6 +1529,75 @@ PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remai
     service_expert_movement(false);
     if (options_.measure_prefill_phases) { step.timings = prefill_timings_; }
     return step;
+}
+
+bool Program::replays(const LaneControl& l, std::size_t end) const noexcept {
+    // Bounded replay takes a first append longer than one window (a shorter one sees no position
+    // before the tail, so its full forward is the replay) and an append of at least one window to
+    // a lane that already holds positions; the decoder tail is the append's last 128 tokens. A
+    // shorter append to a held lane runs the full forward as an ordinary continuation: the lane's
+    // decoder rings, written by its decode rounds or by the decoder tail of its last append, are
+    // valid for it, whereas replaying it would need the encoder outputs of held positions, which
+    // the lane does not keep. A lane mid-replay continues its append, whose earlier steps left at
+    // least the whole tail to the completing one.
+    constexpr auto kTail = static_cast<std::size_t>(kReplayTokens);
+    return options_.prefill_mode == PrefillMode::DecoderReplay &&
+           (l.replay_pending || end > kTail || (l.position > 0 && end == kTail));
+}
+
+std::size_t Program::append_step_tokens(const LaneControl& l, std::size_t end) const {
+    constexpr auto kTail       = static_cast<std::size_t>(kReplayTokens);
+    constexpr auto kSuperChunk = static_cast<std::size_t>(kSuperChunkTokens);
+    if (l.replay_pending && end < kTail) {
+        throw std::logic_error("DeepSeek program: the completing step of a bounded-replay append "
+                               "must hold its 128-token decoder tail");
+    }
+    if (replays(l, end) && end > kSuperChunk && end - kSuperChunk < kTail) {
+        // Leave the whole decoder tail to the completing step.
+        return end - kTail;
+    }
+    return std::min(end, kSuperChunk);
+}
+
+void Program::prefill_append(Lane lane, std::span<const std::int32_t> tokens, std::size_t end,
+                             SampledToken* sample, const RoundMasks* masks) {
+    LaneControl& l       = lanes_[static_cast<std::size_t>(lane)];
+    constexpr auto kTail = static_cast<std::size_t>(kReplayTokens);
+    const std::size_t n  = tokens.size();
+    const auto chunk     = static_cast<std::size_t>(options_.prefill_chunk);
+    if (!replays(l, end)) {
+        for (std::size_t first = 0; first < n; first += chunk) {
+            const std::size_t count = std::min(chunk, n - first);
+            prefill_forward(lane, tokens.subspan(first, count), Append{}, false,
+                            first + count == n ? sample : nullptr, masks);
+        }
+        return;
+    }
+    // The append completes with this step when it reaches its end.
+    const bool append_complete = n == end;
+    // Step-relative first position of the decoder tail; n (nothing kept) when the step leaves the
+    // append incomplete, whose completing step then holds the whole tail.
+    const std::size_t tail = append_complete ? n - kTail : n;
+    // Pending until the decoder tail completes, so a failure part-way leaves no lane that a decode
+    // could read.
+    pause_prefill_copies();
+    l.replay_pending = true;
+    for (std::size_t first = 0; first < n; first += chunk) {
+        const std::size_t count = std::min(chunk, n - first);
+        ReplayKeep keep;
+        if (first + count > tail) {
+            const std::size_t from = std::max(tail, first);
+            keep = ReplayKeep{.column = static_cast<std::int32_t>(from - first),
+                              .slot   = static_cast<std::int32_t>(from - tail),
+                              .count  = static_cast<std::int32_t>(first + count - from)};
+        }
+        replay_encoder_forward(lane, tokens.subspan(first, count), keep);
+    }
+    if (append_complete) {
+        // An append that ends before the prompt's end completes its replay without sampling.
+        replay_decoder_forward(lane, sample, masks);
+        l.replay_pending = false;
+    }
 }
 
 void Program::decode(std::span<const Lane> lanes, std::span<const std::int32_t> tokens,
@@ -2195,7 +2186,7 @@ void Program::append(Lane lane, std::span<const std::int32_t> tokens, const Appe
         for (std::size_t first = 0; first < tokens.size(); first += chunk) {
             const std::size_t count = std::min(chunk, tokens.size() - first);
             prefill_forward(lane, tokens.subspan(first, count), append,
-                            first + count == tokens.size(), nullptr, TurnCheckpoint::Skip);
+                            first + count == tokens.size(), nullptr);
         }
         return;
     }

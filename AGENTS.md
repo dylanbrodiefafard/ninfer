@@ -229,8 +229,8 @@ serves one to sixteen requests under the same Engine scheduling and reserves out
 completion. A request that allows prefix reuse leaves its lane retained at the exact state of the
 tokens it appended (sliding-window rings, compressor pending pairs, its compressed-KV pages,
 Engram history, DSpark rings and frontier hazard evidence, committed tokens) for exact-prefix reuse at that
-frontier, or at a turn checkpoint (a slot and DSpark-ring snapshot at its last prompt's final
-position minus one; the append-only pool needs no page copy); disposable turns fork it into
+frontier, or at a turn checkpoint (a slot and DSpark-ring snapshot at the end of its last
+prompt's last message, or before a token prompt's last token; the append-only pool needs no page copy); disposable turns fork it into
 another lane and take no turn checkpoint of their own, and admission releases retained lanes,
 disposable first, then least recently used.
 Its opt-in RAM tier (`--kv-ram-capacity`, recommended 8 GiB, at most 16 GiB) stores a cache-writing

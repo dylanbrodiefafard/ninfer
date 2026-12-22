@@ -14,11 +14,11 @@
 //   - boundary: a prompt whose first step ends at a prefill boundary completes its replay there,
 //     so the rest equals the same tokens appended to a lane that completed the prefix as a prompt
 //     and to a lane restored from both the live image and the compressed-KV pages at the boundary;
-//   - turn checkpoint: a replayed prompt's checkpoint at P - 1 resumes a replayed continuation
-//     that equals the cold replay of the whole sequence bit for bit, and a one-token regeneration
-//     whose logits stay within route tolerance of the prompt's (a one-column forward against the
-//     128-column decoder tail); retain_at_checkpoint and a Checkpoint reopen of a lane mid-replay
-//     end its replay, so the lane then takes continuations of any length;
+//   - turn checkpoint: a replayed prompt's checkpoint at its turn frontier equals a prefill that
+//     ends there, and resumes a replayed continuation that equals the cold replay of the whole
+//     sequence and a regeneration that equals the prompt, all bit for bit; retain_at_checkpoint and
+//     a Checkpoint reopen of a lane mid-replay end its replay, so the lane then takes continuations
+//     of any length;
 //   - split tail: a prompt of 4,096 + 50 tokens keeps its decoder tail from two sub-chunks; it
 //     equals the same prompt in a Program of 2,000-column sub-chunks, which keeps it from one;
 //   - super-chunk sizing: a prompt of 16,384 + 50 tokens ends its first step 128 tokens early so
@@ -125,19 +125,65 @@ ds::Lane open(ds::Program& program) {
 }
 
 // Runs prefill steps until the prompt completes; returns the sampled token and the last
-// position's logits.
+// position's logits. A capture takes the turn checkpoint `turn_tail` tokens before the end.
 std::pair<ds::SampledToken, Logits>
 prefill(ds::Program& program, ds::Lane lane, std::span<const std::int32_t> prompt,
-        ds::TurnCheckpoint turn_checkpoint = ds::TurnCheckpoint::Skip) {
+        ds::TurnCheckpoint turn_checkpoint = ds::TurnCheckpoint::Skip, std::size_t turn_tail = 1) {
     std::size_t done = 0;
     ds::PrefillStep step;
     do {
-        step = program.prefill_step(lane, prompt.subspan(done), turn_checkpoint);
+        const std::span rest = prompt.subspan(done);
+        const auto frontier =
+            turn_checkpoint == ds::TurnCheckpoint::Skip
+                ? std::nullopt
+                : std::optional(static_cast<std::int32_t>(rest.size() - turn_tail));
+        step = program.prefill_step(lane, rest, turn_checkpoint, nullptr, std::nullopt,
+                                    ds::Program::PrefillCompletion::Accept, frontier);
         done += static_cast<std::size_t>(step.consumed);
     } while (!step.complete);
     Logits logits(static_cast<std::size_t>(ds::kVocab));
     program.copy_logits(1, logits);
     return {step.next, logits};
+}
+
+// The bytes of one image of the lane.
+std::vector<std::byte> lane_image(ds::Program& program, ds::Lane lane, ds::SlotImage image,
+                                  ninfer::DeviceContext& device) {
+    std::vector<std::byte> bytes(program.lane_image_bytes());
+    static_cast<void>(program.save_lane_image(lane, image, bytes.data(), device.stream));
+    CUDA_CHECK(cudaStreamSynchronize(device.stream));
+    return bytes;
+}
+
+// Whether `layers` consecutive rings from byte `offset` of two lane images at `position` hold the
+// same window, the rows of the last 128 positions.
+bool windows_equal(std::span<const std::byte> a, std::span<const std::byte> b, std::size_t position,
+                   std::size_t offset, std::size_t layers) {
+    constexpr std::size_t kRowBytes = ds::kKvDim + ds::kKvDim / 32;
+    constexpr std::size_t kSlots    = ninfer::ops::kSwaRingSlots;
+    for (std::size_t layer = 0; layer < layers; ++layer) {
+        for (auto p = position - ds::kReplayTokens; p < position; ++p) {
+            const auto row = offset + (layer * kSlots + p % kSlots) * kRowBytes;
+            if (!std::ranges::equal(a.subspan(row, kRowBytes), b.subspan(row, kRowBytes))) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Whether two lane images at `position` hold the same continuation: every ring's window and the
+// compressors' pending pairs.
+bool continuations_equal(const ds::Program& program, std::span<const std::byte> a,
+                         std::span<const std::byte> b, std::size_t position) {
+    constexpr auto kRingsBytes =
+        std::size_t{ds::kLayers} * ninfer::ops::kSwaRingSlots * (ds::kKvDim + ds::kKvDim / 32);
+    const auto pending_bytes = ds::State::lane_slot_bytes() - kRingsBytes;
+    return windows_equal(a, b, position, 0, ds::kLayers) &&
+           std::ranges::equal(a.subspan(kRingsBytes, pending_bytes),
+                              b.subspan(kRingsBytes, pending_bytes)) &&
+           (!program.dspark() ||
+            windows_equal(a, b, position, ds::State::lane_slot_bytes(), ds::kDsparkStages));
 }
 
 Logits decode_logits(ds::Program& program, ds::Lane lane, std::int32_t token,
@@ -627,11 +673,13 @@ void replay_program(const ds::LoadedModel& model, const char* engram, ninfer::De
 
     // Turn checkpoint under replay, and rewinds of a lane mid-replay.
     {
-        constexpr std::int64_t kPrompt = 600;
-        const Tokens prompt            = prompt_tokens(kPrompt, 1000U);
-        const Tokens long_append       = prompt_tokens(kLongSplit, 1001U);
-        const Tokens suffix            = prompt_tokens(200, 1002U);
-        Tokens continuation(prompt.end() - 1, prompt.end());
+        constexpr std::int64_t kPrompt     = 600;
+        constexpr std::int32_t kTurn       = 597;
+        constexpr std::ptrdiff_t kTurnTail = kPrompt - kTurn;
+        const Tokens prompt                = prompt_tokens(kPrompt, 1000U);
+        const Tokens long_append           = prompt_tokens(kLongSplit, 1001U);
+        const Tokens suffix                = prompt_tokens(200, 1002U);
+        Tokens continuation(prompt.end() - kTurnTail, prompt.end());
         continuation.insert(continuation.end(), suffix.begin(), suffix.end());
         Tokens whole = prompt;
         whole.insert(whole.end(), suffix.begin(), suffix.end());
@@ -639,12 +687,12 @@ void replay_program(const ds::LoadedModel& model, const char* engram, ninfer::De
         const ds::Lane lane = open(program);
         const auto completed =
             program.prefill_step(lane, prompt, ds::TurnCheckpoint::Capture, nullptr, std::nullopt,
-                                 ds::Program::PrefillCompletion::Revocable);
-        require(completed.complete && !program.checkpoint(lane),
+                                 ds::Program::PrefillCompletion::Revocable, kTurn);
+        require(completed.complete && completed.consumed == kPrompt && !program.checkpoint(lane),
                 "a cold prefill published its checkpoint before acceptance");
         program.accept_prefill(lane);
-        require(program.checkpoint(lane) == std::optional<std::int64_t>(kPrompt - 1),
-                "a replayed prompt did not take its turn checkpoint at P - 1");
+        require(program.checkpoint(lane) == std::optional<std::int64_t>(kTurn),
+                "a replayed prompt did not take its turn checkpoint at its turn frontier");
         Logits prompt_logits(static_cast<std::size_t>(ds::kVocab));
         program.copy_logits(1, prompt_logits);
         ds::SampledToken next;
@@ -657,7 +705,7 @@ void replay_program(const ds::LoadedModel& model, const char* engram, ninfer::De
 
         leave_mid_replay();
         program.retain_at_checkpoint(lane);
-        require(program.position(lane) == kPrompt - 1 &&
+        require(program.position(lane) == kTurn &&
                     program.reopen_lane(lane, ds::SlotImage::Live, kContext, ds::LaneSampling{}),
                 "a lane rewound from mid-replay did not resume at its checkpoint");
         const Logits resumed = prefill(program, lane, continuation).second;
@@ -673,14 +721,10 @@ void replay_program(const ds::LoadedModel& model, const char* engram, ninfer::De
         leave_mid_replay();
         require(program.reopen_lane(lane, ds::SlotImage::Checkpoint, kContext, ds::LaneSampling{}),
                 "a lane mid-replay did not reopen at its checkpoint");
-        const Logits regenerated = prefill(program, lane, std::span(prompt).last(1)).second;
+        const Logits regenerated = prefill(program, lane, std::span(prompt).last(kTurnTail)).second;
         program.close_lane(lane);
-        const double regeneration_kl = kl(prompt_logits, regenerated);
-        std::cout << "turn checkpoint: one-token regeneration KL(prompt || regenerated) "
-                  << regeneration_kl << " nats, bit-identical "
-                  << (bit_equal(regenerated, prompt_logits) ? "yes" : "no") << '\n';
-        require(regeneration_kl <= 0.05,
-                "a one-token regeneration at the turn checkpoint left the route tolerance");
+        require(bit_equal(regenerated, prompt_logits),
+                "a regeneration at the turn checkpoint differs from the prompt it repeats");
     }
 
     // Align the pair's encoder geometry at 4096 | 4096 + 50 in all three arms. The old full
@@ -695,25 +739,7 @@ void replay_program(const ds::LoadedModel& model, const char* engram, ninfer::De
         static_cast<void>(prefill(program, lanes[0], history));
         program.append(lanes[1], history, {.route = ds::Program::AppendRoute::Prefill});
         const auto image = [&](ds::Lane lane) {
-            std::vector<std::byte> bytes(program.lane_image_bytes());
-            static_cast<void>(
-                program.save_lane_image(lane, ds::SlotImage::Live, bytes.data(), device.stream));
-            CUDA_CHECK(cudaStreamSynchronize(device.stream));
-            return bytes;
-        };
-        const auto rings_equal = [](std::span<const std::byte> a, std::span<const std::byte> b,
-                                    std::size_t position, std::size_t offset, std::size_t layers) {
-            constexpr std::size_t kRowBytes = ds::kKvDim + ds::kKvDim / 32;
-            constexpr std::size_t kSlots    = ninfer::ops::kSwaRingSlots;
-            for (std::size_t layer = 0; layer < layers; ++layer) {
-                for (auto p = position - ds::kReplayTokens; p < position; ++p) {
-                    const auto row = offset + (layer * kSlots + p % kSlots) * kRowBytes;
-                    if (!std::ranges::equal(a.subspan(row, kRowBytes), b.subspan(row, kRowBytes))) {
-                        return false;
-                    }
-                }
-            }
-            return true;
+            return lane_image(program, lane, ds::SlotImage::Live, device);
         };
         constexpr std::size_t kDecoderOffset =
             ds::kDecoderFirstLayer * ninfer::ops::kSwaRingSlots * (ds::kKvDim + ds::kKvDim / 32);
@@ -721,12 +747,12 @@ void replay_program(const ds::LoadedModel& model, const char* engram, ninfer::De
         {
             const auto replay_history = image(lanes[0]);
             const auto full_history   = image(lanes[1]);
-            require(!rings_equal(replay_history, full_history, history.size(), kDecoderOffset,
-                                 kDecoderLayers),
+            require(!windows_equal(replay_history, full_history, history.size(), kDecoderOffset,
+                                   kDecoderLayers),
                     "same-truncation control did not start with different decoder histories");
             if (program.dspark()) {
-                require(!rings_equal(replay_history, full_history, history.size(),
-                                     ds::State::lane_slot_bytes(), ds::kDsparkStages),
+                require(!windows_equal(replay_history, full_history, history.size(),
+                                       ds::State::lane_slot_bytes(), ds::kDsparkStages),
                         "same-truncation control did not start with different DSpark histories");
             }
         }
@@ -745,11 +771,11 @@ void replay_program(const ds::LoadedModel& model, const char* engram, ninfer::De
         const auto cold = image(lanes[2]);
         for (std::size_t i = 0; i < 2; ++i) {
             const auto held = image(lanes[i]);
-            require(rings_equal(held, cold, whole.size(), kDecoderOffset, kDecoderLayers),
+            require(windows_equal(held, cold, whole.size(), kDecoderOffset, kDecoderLayers),
                     "live decoder rows differ at the same replay truncation");
             if (program.dspark()) {
-                require(rings_equal(held, cold, whole.size(), ds::State::lane_slot_bytes(),
-                                    ds::kDsparkStages),
+                require(windows_equal(held, cold, whole.size(), ds::State::lane_slot_bytes(),
+                                      ds::kDsparkStages),
                         "live DSpark rows differ at the same replay truncation");
             }
         }
@@ -787,54 +813,63 @@ void replay_program(const ds::LoadedModel& model, const char* engram, ninfer::De
         for (const ds::Lane lane : lanes) { program.close_lane(lane); }
     }
 
-    // A revocable completion with a one-column final encoder sub-chunk stages the new pending
-    // pairs without overwriting those at the resume frontier. Cancellation restores all slot
-    // state, including DSpark, and the next short append reads the original rings.
-    {
-        const auto lane = open(program);
-        const auto seed = prompt_tokens(601, 1003U);
-        static_cast<void>(prefill(program, lane, seed));
-        program.checkpoint_position(lane);
-        std::vector<std::byte> expected(program.lane_image_bytes()), restored(expected.size());
-        const auto control = program.save_lane_image(lane, ds::SlotImage::Checkpoint,
-                                                     expected.data(), device.stream);
-        CUDA_CHECK(cudaStreamSynchronize(device.stream));
-        const auto append = prompt_tokens(4097, 1004U);
-        const auto done =
-            program.prefill_step(lane, append, ds::TurnCheckpoint::Capture, nullptr, std::nullopt,
-                                 ds::Program::PrefillCompletion::Revocable);
-        require(done.complete && program.checkpoint(lane) == control.position,
-                "a revocable completion overwrote the resume checkpoint");
-        program.retain_at_checkpoint(lane);
-        const auto rewound =
-            program.save_lane_image(lane, ds::SlotImage::Live, restored.data(), device.stream);
-        CUDA_CHECK(cudaStreamSynchronize(device.stream));
-        require(expected == restored && control.history == rewound.history &&
-                    control.position == rewound.position,
-                "final cancellation failed to restore the complete resume image");
+    // A revocable completion on a lane that holds a checkpoint: cancellation restores the complete
+    // resume image, and acceptance replaces it with the state a prefill that ends at the turn
+    // frontier leaves, for every distance of the frontier from the prompt's end and on both sides
+    // of a sub-chunk boundary.
+    for (const std::int32_t turn_tail : {1, 3, 127}) {
+        for (const std::int32_t turn : {100, 600, 4096, 4097}) {
+            const std::string label = "turn frontier at " + std::to_string(turn) + ", " +
+                                      std::to_string(turn_tail) + " before the end: ";
+            const auto lane         = open(program);
+            static_cast<void>(prefill(program, lane, prompt_tokens(601, 1003U)));
+            program.checkpoint_position(lane);
+            const auto resumed = program.position(lane);
+            const auto before  = lane_image(program, lane, ds::SlotImage::Checkpoint, device);
+            const auto append  = prompt_tokens(turn + turn_tail, 1004U);
+            const auto done =
+                program.prefill_step(lane, append, ds::TurnCheckpoint::Capture, nullptr,
+                                     std::nullopt, ds::Program::PrefillCompletion::Revocable, turn);
+            require(done.complete && program.checkpoint(lane) == resumed,
+                    label + "a revocable completion overwrote the resume checkpoint");
+            program.retain_at_checkpoint(lane);
+            require(program.position(lane) == resumed &&
+                        before == lane_image(program, lane, ds::SlotImage::Live, device),
+                    label + "cancellation failed to restore the complete resume image");
+            const auto reopen = [&] {
+                require(program.reopen_lane(lane, ds::SlotImage::Checkpoint, kContext, {}),
+                        label + "could not reuse the resume checkpoint");
+            };
+            reopen();
+            static_cast<void>(prefill(program, lane, std::span(append).first(turn)));
+            const auto expected = lane_image(program, lane, ds::SlotImage::Live, device);
+            reopen();
+            static_cast<void>(prefill(program, lane, append, ds::TurnCheckpoint::Capture,
+                                      static_cast<std::size_t>(turn_tail)));
+            require(program.checkpoint(lane) == resumed + turn &&
+                        continuations_equal(
+                            program, expected,
+                            lane_image(program, lane, ds::SlotImage::Checkpoint, device),
+                            static_cast<std::size_t>(resumed + turn)),
+                    label + "the checkpoint differs from a prefill that ends there");
+            program.close_lane(lane);
+        }
+    }
 
-        // The encoder at P−1 must hold the same pending pairs as the completed checkpoint.
-        const auto reopen = [&] {
-            require(program.reopen_lane(lane, ds::SlotImage::Checkpoint, kContext, {}),
-                    "could not reuse the resume checkpoint");
-        };
-        reopen();
-        static_cast<void>(prefill(program, lane, std::span(append).first(4096)));
-        static_cast<void>(
-            program.save_lane_image(lane, ds::SlotImage::Live, expected.data(), device.stream));
-        CUDA_CHECK(cudaStreamSynchronize(device.stream));
-        reopen();
-        static_cast<void>(prefill(program, lane, append, ds::TurnCheckpoint::Capture));
-        const auto accepted = program.save_lane_image(lane, ds::SlotImage::Checkpoint,
-                                                      restored.data(), device.stream);
-        CUDA_CHECK(cudaStreamSynchronize(device.stream));
-        constexpr auto rings_bytes =
-            std::size_t{ds::kLayers} * ninfer::ops::kSwaRingSlots * (ds::kKvDim + ds::kKvDim / 32);
-        const auto pending_bytes = ds::State::lane_slot_bytes() - rings_bytes;
-        require(accepted.position == control.position + 4096 &&
-                    std::ranges::equal(std::span(expected).subspan(rings_bytes, pending_bytes),
-                                       std::span(restored).subspan(rings_bytes, pending_bytes)),
-                "a one-column last sub-chunk did not promote the P−1 compressor pairs");
+    // A turn frontier must leave 1 .. kMaxTurnTail tokens behind it.
+    {
+        const auto lane   = open(program);
+        const auto prompt = prompt_tokens(400, 1005U);
+        for (const std::int32_t turn : {0, 272, 400}) {
+            bool refused = false;
+            try {
+                static_cast<void>(program.prefill_step(
+                    lane, prompt, ds::TurnCheckpoint::Capture, nullptr, std::nullopt,
+                    ds::Program::PrefillCompletion::Accept, turn));
+            } catch (const std::invalid_argument&) { refused = true; }
+            require(refused && program.position(lane) == 0,
+                    "a turn frontier outside its range was not refused before any append");
+        }
         program.close_lane(lane);
     }
 
