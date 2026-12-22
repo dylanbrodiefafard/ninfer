@@ -95,18 +95,18 @@ struct IqExpertTable {
  * every GGUF-coded matrix of the target): each 32-K sub-block's products of the int8 weight codes
  * and the activation codes are summed exactly in int32 (IQ2_XS and IQ1_M, whose levels are per
  * 16 K, sum each half separately and combine the halves with their integer levels 2 s + 1 in
- * int32; IQ2_XXS multiplies its sum by its level), and that exact integer, scaled by the row's
- * d / 8 and the activation's group scale, is accumulated in FP32. SiLU, the clamps and
- * the product are FP32. The product h is quantized per (route entry, 32 intermediate rows) by the
- * I8G32 codec (scale amax / 127, codes rint(h / scale)), which dominates the error against the
- * oracle (about 1e-2 relative L2), and the down projection takes those codes the same way. MXFP4
- * (the DSpark records) sums each 32-K sub-block's code products exactly in int32 and scales that
- * integer by the sub-block's 2^(s - 128) and the activation's group scale, accumulating in FP32.
- * Each entry's contribution w_j E_{e_j}(x_t) is computed in FP32 and stored as FP32 for T <= 48
- * (decode and narrow verification rounds), else rounded once to BF16 (relative error 2^-9); a
- * token's contributions are summed in FP32 in slot order j = 0..K-1 and stored as FP32. No float
- * atomics: y is bit-identical for identical inputs and T, and a token's column depends only on its
- * own inputs at a given T.
+ * int32; IQ2_XXS and MXB3_BOOK64 multiply their sum by its level), and that exact integer, scaled
+ * by the row's d / 8 (MXB3_BOOK64: 2^(B - 134)) and the activation's group scale, is accumulated
+ * in FP32. SiLU, the clamps and the product are FP32. The product h is quantized per (route entry,
+ * 32 intermediate rows) by the I8G32 codec (scale amax / 127, codes rint(h / scale)), which
+ * dominates the error against the oracle (about 1e-2 relative L2), and the down projection takes
+ * those codes the same way. MXFP4 (the DSpark records) sums each 32-K sub-block's code products
+ * exactly in int32 and scales that integer by the sub-block's 2^(s - 128) and the activation's
+ * group scale, accumulating in FP32. Each entry's contribution w_j E_{e_j}(x_t) is computed in FP32
+ * and stored as FP32 for T <= 48 (decode and narrow verification rounds), else rounded once to BF16
+ * (relative error 2^-9); a token's contributions are summed in FP32 in slot order j = 0..K-1 and
+ * stored as FP32. No float atomics: y is bit-identical for identical inputs and T, and a token's
+ * column depends only on its own inputs at a given T.
  *
  * Effects: writes y and the workspace only. Records are immutable while enqueued work may read
  * them.

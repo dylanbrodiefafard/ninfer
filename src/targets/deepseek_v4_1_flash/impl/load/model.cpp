@@ -55,6 +55,8 @@ NumericFormat iq_format(ops::IqExpertCodec codec) {
         return NumericFormat::GGML_IQ2_XS;
     case ops::IqExpertCodec::Mxfp4:
         return NumericFormat::MXFP4_E2M1;
+    case ops::IqExpertCodec::Mxb3:
+        return NumericFormat::MXB3_BOOK64;
     }
     throw std::logic_error("unhandled IQ expert codec");
 }

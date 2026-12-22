@@ -113,16 +113,17 @@ __global__ void bound_record_scales(std::uint8_t* records, std::size_t stride, s
     for (int i = 0; i < 4; ++i) { d[i] = (d[i] & 0x83FF83FF83FF83FFULL) | 0x2400240024002400ULL; }
 }
 
-// The same for MXFP4: each chunk ends in 128 UE8M0 words, set to 2^-6 .. 2^-3 (121 .. 124), which
-// also keeps out the words above 252 the format does not admit.
-__global__ void bound_mxfp4_scales(std::uint8_t* records, std::size_t stride, std::size_t plane,
-                                   std::size_t chunks) {
+// The same for the codecs with power-of-two scales, whose chunks end in one-byte exponent words (128
+// UE8M0 scales of MXFP4, 16 base words of MXB3): `words` U64s of them, set to 121 .. 124, which also
+// keeps out the words the formats do not admit.
+__global__ void bound_exponent_words(std::uint8_t* records, std::size_t stride, std::size_t plane,
+                                     std::size_t chunks, std::size_t chunk_bytes,
+                                     std::size_t offset, int words) {
     const std::size_t idx = blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
     if (idx >= chunks * kIqExpertsPerLayer) { return; }
-    const auto addr = idx / chunks * stride + plane + idx % chunks * iq::Mxfp4Chunk::kBytes +
-                      iq::Mxfp4Chunk::kScaleOffset;
+    const auto addr = idx / chunks * stride + plane + idx % chunks * chunk_bytes + offset;
     auto* const s = reinterpret_cast<std::uint64_t*>(records + addr);
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < words; ++i) {
         s[i] = (s[i] & 0x0303030303030303ULL) + 0x7979797979797979ULL;
     }
 }
@@ -136,9 +137,11 @@ std::size_t scale_offset(IqExpertCodec codec) {
     case IqExpertCodec::Iq2Xs:
         return iq::Iq2XsChunk::kDOffset;
     case IqExpertCodec::Mxfp4:
-        break;
+        return iq::Mxfp4Chunk::kScaleOffset;
+    case IqExpertCodec::Mxb3:
+        return iq::Mxb3Chunk::kBaseOffset;
     }
-    throw std::invalid_argument("unsupported mailbox bench codec");
+    throw std::invalid_argument("unknown bench codec");
 }
 
 IqExpertCodec parse_codec(const std::string& name) {
@@ -154,6 +157,7 @@ const char* codec_name(IqExpertCodec codec) {
     case IqExpertCodec::Iq2Xxs: return "IQ2_XXS";
     case IqExpertCodec::Iq2Xs: return "IQ2_XS";
     case IqExpertCodec::Mxfp4: return "MXFP4";
+    case IqExpertCodec::Mxb3: return "MXB3";
     }
     return "?";
 }
@@ -513,10 +517,13 @@ int main_impl(int argc, char** argv) {
             constexpr auto kThreads = 256U;
             const auto blocks =
                 static_cast<unsigned>((chunks * kIqExpertsPerLayer + kThreads - 1) / kThreads);
-            if (codec == IqExpertCodec::Mxfp4) {
-                bound_mxfp4_scales<<<blocks, kThreads, 0, stream>>>(records.as<std::uint8_t>(),
-                                                                    stride, plane, chunks);
-                hip_check(hipGetLastError(), "bound MXFP4 scales");
+            if (codec == IqExpertCodec::Mxfp4 || codec == IqExpertCodec::Mxb3) {
+                const auto chunk_bytes = static_cast<std::size_t>(iq_expert_chunk_bytes(codec));
+                const auto offset      = scale_offset(codec);
+                bound_exponent_words<<<blocks, kThreads, 0, stream>>>(
+                    records.as<std::uint8_t>(), stride, plane, chunks, chunk_bytes, offset,
+                    static_cast<int>((chunk_bytes - offset) / sizeof(std::uint64_t)));
+                hip_check(hipGetLastError(), "bound exponent words");
                 return;
             }
             bound_record_scales<<<blocks, kThreads, 0, stream>>>(

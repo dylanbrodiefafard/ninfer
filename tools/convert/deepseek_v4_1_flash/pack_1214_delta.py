@@ -24,6 +24,7 @@ from tools.reference.deepseek_v4_1_flash.extras_audit_1214 import (
     RECIPE,
 )
 
+from . import mxb3_encode
 from .append_dspark import inventory as dspark_inventory
 from .convert import check_block_scales, gate_up_lane_plane
 from .inventory import EXPERTS, HIDDEN, INTERMEDIATE, VOCAB
@@ -160,30 +161,39 @@ def routed_importance(tensors, name, columns, keep, extras, *, prior_rows=0, uno
     return square, n
 
 
+def collected_tensors(reader, layer):
+    """The collector's tensors by name, after checking the layer's row counts: every projection
+    counts the same rows, six routes for each audited one."""
+    tensors = {t.name: t for t in reader.tensors}
+    counted_rows = reader.fields["imatrix.chunk_size"].contents()
+    support = None
+    for projection in PROJ:
+        name = f"blk.{layer}.ffn_{projection}_exps.weight"
+        counts = tensors[name + ".counts"].data
+        if (
+            not np.isfinite(counts).all()
+            or (counts < 0).any()
+            or np.any(counts != np.floor(counts))
+            or counts.sum(dtype=np.float64) != 6 * counted_rows
+            or (support is not None and not np.array_equal(counts, support))
+        ):
+            raise ValueError(f"{name}: support does not match the audited six-route population")
+        support = counts
+    return tensors
+
+
 def select_imatrix(
     reader, layer, keep, extras, path, recipe, *, unobserved=False, projections=tuple(PROJ)
 ):
     """Stage collector rows for the requested projections without renormalizing their sums."""
-    tensors = {t.name: t for t in reader.tensors}
+    tensors = collected_tensors(reader, layer)
     writer = gguf.GGUFWriter(path=None, arch="imatrix")
     writer.add_array("imatrix.datasets", [recipe])
     writer.add_uint32("imatrix.chunk_count", 1)
-    counted_rows = reader.fields["imatrix.chunk_size"].contents()
-    writer.add_uint32("imatrix.chunk_size", counted_rows)
-    support = None
+    writer.add_uint32("imatrix.chunk_size", reader.fields["imatrix.chunk_size"].contents())
     spec = layer_spec(layer, len(extras), False)
     for projection in PROJ:
         name = f"blk.{layer}.ffn_{projection}_exps.weight"
-        full_counts = tensors[name + ".counts"].data
-        if (
-            not np.isfinite(full_counts).all()
-            or (full_counts < 0).any()
-            or np.any(full_counts != np.floor(full_counts))
-            or full_counts.sum(dtype=np.float64) != 6 * counted_rows
-            or (support is not None and not np.array_equal(full_counts, support))
-        ):
-            raise ValueError(f"{name}: support does not match the audited six-route population")
-        support = full_counts
         if projection in projections:
             square, counts = routed_importance(
                 tensors,
@@ -283,8 +293,8 @@ def encode_iq_planes(args, source, reader, layer, keep, ids, part, codec, work, 
     yield from iq_plane_payloads(tensors, layer, len(ids), part, CODECS[codec].format)
 
 
-def source_mxfp4(source, layer, expert, matrix):
-    """Lossless layout change of the checkpoint E2M1 codes and E8M0 words."""
+def source_mxfp4_words(source, layer, expert, matrix):
+    """The checkpoint's E2M1 code bytes ``[N, K / 2]`` and E8M0 words ``[N, K / 32]``."""
     n, k = (HIDDEN, INTERMEDIATE) if matrix == "w2" else (INTERMEDIATE, HIDDEN)
     stem = f"layers.{layer}.ffn.experts.{expert}.{matrix}"
     arrays = []
@@ -294,7 +304,43 @@ def source_mxfp4(source, layer, expert, matrix):
         if descriptor.dtype != dtype or tuple(descriptor.shape) != (n, columns):
             raise ValueError(f"{name}: invalid native MXFP4 plane")
         arrays.append(source.raw(name).view(np.uint8).reshape(n, columns))
-    return mxfp4_e2m1_segments(*arrays)
+    return arrays
+
+
+def source_mxfp4(source, layer, expert, matrix):
+    """Lossless layout change of the checkpoint E2M1 codes and E8M0 words."""
+    return mxfp4_e2m1_segments(*source_mxfp4_words(source, layer, expert, matrix))
+
+
+def encode_mxb3_planes(source, reader, layer, keep, ids, part):
+    """Yield one MXB3_BOOK64 plane per ID from the checkpoint's MXFP4 words, with the importance rows
+    and prior of the sealed max-profile recipe (those of `encode_iq_planes`)."""
+    tensors = collected_tensors(reader, layer)
+    projections = PLANE_PROJECTIONS[part]
+    importance = {
+        projection: routed_importance(
+            tensors,
+            f"blk.{layer}.ffn_{projection}_exps.weight",
+            INTERMEDIATE if projection == "down" else HIDDEN,
+            keep,
+            ids,
+            prior_rows=MAX_PRIOR_ROWS,
+            unobserved=True,
+        )[0]
+        for projection in projections
+    }
+    for row, expert in enumerate(ids):
+        segments = [
+            mxb3_encode.encode(
+                *source_mxfp4_words(source, layer, expert, PROJ[projection]),
+                importance[projection][row],
+            )
+            for projection in projections
+        ]
+        if part == "gate_up":
+            yield memoryview(gate_up_lane_plane(*segments, "MXB3_BOOK64"))
+        else:
+            yield memoryview(encode_iq_lane_tiles_plane(*segments, "MXB3_BOOK64"))
 
 
 def native_plane(source, layer, expert, part):

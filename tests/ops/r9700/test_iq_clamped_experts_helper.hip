@@ -37,6 +37,7 @@
 #include "ops/iq_expert_graph_timing.h"
 #include "ops/iq_expert_record_reference.h"
 #include "ops/r9700/iq_clamped_experts_mailbox.h"
+#include "ops/r9700/mxb3_lane.h"
 #include "ops/r9700/mxfp4_lane.h"
 
 #include <hip/hip_runtime.h>
@@ -138,6 +139,8 @@ const char* codec_name(IqExpertCodec codec) {
         return "IQ2_XS";
     case IqExpertCodec::Mxfp4:
         return "MXFP4";
+    case IqExpertCodec::Mxb3:
+        return "MXB3";
     }
     return "?";
 }
@@ -968,6 +971,7 @@ constexpr auto i1 = IqExpertCodec::Iq1M;
 constexpr auto i2 = IqExpertCodec::Iq2Xxs;
 constexpr auto i3 = IqExpertCodec::Iq2Xs;
 constexpr auto m4 = IqExpertCodec::Mxfp4;
+constexpr auto b3 = IqExpertCodec::Mxb3;
 
 // MXFP4 in either plane beside every GGUF codec in the other.
 constexpr std::array<IqExpertCodecPair, kDistinct> kMxfp4MixedPairs{{
@@ -981,10 +985,24 @@ constexpr std::array<IqExpertCodecPair, kDistinct> kMxfp4MixedPairs{{
     {m4, i2},
 }};
 
-// --- MXFP4 lane decode ---------------------------------------------------------------------------
+// MXB3 in either plane beside another codec in the other. The calls route to the first six
+// records; the last two only widen the launch bounds, so they leave buckets without items.
+constexpr std::array<IqExpertCodecPair, kDistinct> kMxb3MixedPairs{{
+    {b3, i3},
+    {i3, b3},
+    {m4, b3},
+    {b3, m4},
+    {b3, b3},
+    {i1, b3},
+    {b3, i1},
+    {i2, i2},
+}};
 
-// What the Op's Column<Mxfp4> holds of one chunk: out[ib][s][0..1] are the lane's weights of group
-// 2 s + kh, bytes in the order 0, 2, 4, 6, 1, 3, 5, 7, and scale[ib] the row's scale.
+// --- Lane decode ---------------------------------------------------------------------------
+
+// What the Op's Column<Mxfp4> or Column<Mxb3> holds of one chunk: weight[ib][s][0..1] are the lane's
+// int8 weights of group 2 s + kh, bytes in the order 0, 2, 4, 6, 1, 3, 5, 7, and scale[ib] their
+// scale in the row.
 struct LaneDecode {
     std::uint32_t weight[8][2][2];
     float scale[8];
@@ -1016,41 +1034,86 @@ __global__ void decode_mxfp4_lanes(const std::uint8_t* chunks, LaneDecode* out) 
     }
 }
 
-// Every weight of random chunks with scales over the whole admitted range [0, 252], decoded by the
-// gfx1201 instructions the Op uses, against the OCP MX formula: exact.
-void check_mxfp4_lanes(Totals& totals) {
+// One wave per chunk.
+__global__ void decode_mxb3_lanes(const std::uint8_t* chunks, LaneDecode* out) {
+    namespace mxb3 = ops::iq::mxb3;
+    __shared__ mxb3::Book books[64];
+    const int lane = static_cast<int>(threadIdx.x);
+    for (int b = lane; b < 64; b += 32) {
+        const std::uint64_t entries = ops::iq::kMxb3Books[b];
+        books[b]                    = {static_cast<std::uint32_t>(entries),
+                                       static_cast<std::uint32_t>(entries >> 32)};
+    }
+    __syncthreads();
+    const int g       = lane & 7;
+    const int r       = (lane >> 3) & 1;
+    const auto* chunk = chunks + static_cast<std::size_t>(blockIdx.x) * ops::iq::Mxb3Chunk::kBytes;
+    mxb3::Raw raw;
+    for (int u = 0; u < mxb3::kCodeStreams; ++u) {
+        const auto* words =
+            reinterpret_cast<const std::uint32_t*>(chunk + mxb3::code_offset(g, r, lane >> 4, u));
+        for (int i = 0; i < 4; ++i) { raw.code[u][i] = words[i]; }
+    }
+    const auto* descriptors =
+        reinterpret_cast<const std::uint32_t*>(chunk + mxb3::descriptor_offset(g, r));
+    raw.descriptors[0] = descriptors[0];
+    raw.descriptors[1] = descriptors[1];
+    raw.bases = *reinterpret_cast<const std::uint16_t*>(chunk + mxb3::base_offset(g));
+    const auto rows = mxb3::exchange(raw, r);
+    auto& result    = out[32 * static_cast<std::size_t>(blockIdx.x) + lane];
+    for (int ib = 0; ib < 8; ++ib) {
+        const auto book = books[mxb3::book_index(rows.descriptors, ib)];
+        for (int s = 0; s < 2; ++s) {
+            mxb3::decode_word(book, mxb3::code_word(rows.code[s][ib >> 2], ib & 3),
+                              result.weight[ib][s][0], result.weight[ib][s][1]);
+        }
+        result.scale[ib] =
+            static_cast<float>(1 << mxb3::level_shift(rows.descriptors, ib)) * rows.d8;
+    }
+}
+
+// Every weight of random chunks with scale words over the codec's whole admitted range (MXFP4: eight
+// per segment in [0, 252]; MXB3: one base word in [8, 252]), decoded by the gfx1201 instructions the
+// Op uses, against the format's reference: exact.
+void check_lanes(Totals& totals, IqExpertCodec codec,
+                 void (*kernel)(const std::uint8_t*, LaneDecode*)) {
     constexpr int kChunks = 256;
     constexpr int kRows   = test::iq_record::kTileRows;
     constexpr int kK      = test::iq_record::kSuperK;
-    const auto block      = static_cast<std::size_t>(test::iq_record::block_bytes(m4));
+    const auto block      = static_cast<std::size_t>(test::iq_record::block_bytes(codec));
     std::mt19937_64 rng(1221);
     std::vector<std::uint8_t> blocks(kRows * block);
-    std::vector<std::uint8_t> chunks(std::size_t{kChunks} * ops::iq::Mxfp4Chunk::kBytes);
+    const auto chunk_bytes = static_cast<std::size_t>(ops::iq_expert_chunk_bytes(codec));
+    std::vector<std::uint8_t> chunks(kChunks * chunk_bytes);
     std::vector<double> weights(std::size_t{kChunks} * kRows * kK);
-    std::uniform_int_distribution<int> any_scale(0, 252);
+    std::uniform_int_distribution<int> any_scale(codec == b3 ? 8 : 0, 252);
+    const int scale_words = codec == b3 ? 1 : 8;
     for (int q = 0; q < kChunks; ++q) {
         const std::uint8_t* rows[kRows];
         for (int row = 0; row < kRows; ++row) {
             auto* segment = blocks.data() + static_cast<std::size_t>(row) * block;
-            test::iq_record::random_block(m4, rng, segment);
-            for (int ib = 0; ib < 8; ++ib) {
-                segment[ib] = static_cast<std::uint8_t>(any_scale(rng));
+            test::iq_record::random_block(codec, rng, segment);
+            for (int i = 0; i < scale_words; ++i) {
+                segment[i] = static_cast<std::uint8_t>(any_scale(rng));
             }
             rows[row] = segment;
             test::iq_record::dequantize_block(
-                m4, segment, weights.data() + (static_cast<std::size_t>(q) * kRows + row) * kK);
+                codec, segment, weights.data() + (static_cast<std::size_t>(q) * kRows + row) * kK);
         }
-        test::iq_record::pack_chunk(
-            m4, rows, chunks.data() + static_cast<std::size_t>(q) * ops::iq::Mxfp4Chunk::kBytes);
+        test::iq_record::pack_chunk(codec, rows,
+                                    chunks.data() + static_cast<std::size_t>(q) * chunk_bytes);
     }
     const DeviceBuffer device_chunks(chunks.size());
     device_chunks.upload(chunks.data(), chunks.size());
     std::vector<LaneDecode> lanes(std::size_t{kChunks} * 32);
     const DeviceBuffer device_lanes(lanes.size() * sizeof(LaneDecode));
-    decode_mxfp4_lanes<<<kChunks, 32>>>(device_chunks.as<std::uint8_t>(),
-                                        device_lanes.as<LaneDecode>());
-    hip_check(hipGetLastError(), "MXFP4 lane decode launch");
-    hip_check(hipDeviceSynchronize(), "MXFP4 lane decode");
+    const auto* input   = device_chunks.as<std::uint8_t>();
+    auto* output        = device_lanes.as<LaneDecode>();
+    void* kernel_args[] = {static_cast<void*>(&input), static_cast<void*>(&output)};
+    hip_check(hipLaunchKernel(reinterpret_cast<const void*>(kernel), dim3(kChunks), dim3(32),
+                              kernel_args, 0, nullptr),
+              "lane decode launch");
+    hip_check(hipDeviceSynchronize(), "lane decode");
     device_lanes.download(lanes.data(), lanes.size() * sizeof(LaneDecode));
     Verdict v;
     for (std::size_t i = 0; i < lanes.size() * 8 * 16; ++i) {
@@ -1069,7 +1132,7 @@ void check_mxfp4_lanes(Totals& totals) {
                         std::to_string(lane % 16) + " weight " + std::to_string(k));
         }
     }
-    report(totals, "MXFP4 lane decode, exact", v);
+    report(totals, std::string(codec_name(codec)) + " lane decode, exact", v);
 }
 
 void run_projection_timing() {
@@ -1376,7 +1439,7 @@ int main(int argc, char** argv) {
             check_compact_mailbox(totals, ops::IqExpertSchedule::Mixed);
         } else if (argc > 1 && std::string_view(argv[1]) == "--mxfp4") {
             // MXFP4 in one or both planes, homogeneous and in mixed packets with the GGUF codecs.
-            check_mxfp4_lanes(totals);
+            check_lanes(totals, m4, &decode_mxfp4_lanes);
             std::uint64_t seed = 20261221;
             for (const IqExpertCodecPair& pair :
                  {IqExpertCodecPair{m4, m4}, IqExpertCodecPair{m4, i3},
@@ -1385,6 +1448,26 @@ int main(int argc, char** argv) {
             }
             check_mixed_staged(totals, flag, kMxfp4MixedPairs);
             check_compact_mailbox(totals, ops::IqExpertSchedule::Mixed, kMxfp4MixedPairs);
+        } else if (argc > 1 && std::string_view(argv[1]) == "--mxb3") {
+            // MXB3 in one or both planes, homogeneous and in mixed packets with other codecs;
+            // a second argument runs one part.
+            const std::string_view part = argc > 2 ? argv[2] : "all";
+            if (part != "all" && part != "lanes" && part != "pairs" && part != "mixed") {
+                throw std::invalid_argument("--mxb3 [lanes|pairs|mixed]");
+            }
+            if (part == "all" || part == "lanes") { check_lanes(totals, b3, &decode_mxb3_lanes); }
+            if (part == "all" || part == "mixed") {
+                check_mixed_staged(totals, flag, kMxb3MixedPairs);
+                check_compact_mailbox(totals, ops::IqExpertSchedule::Mixed, kMxb3MixedPairs);
+            }
+            if (part == "all" || part == "pairs") {
+                std::uint64_t seed = 20261222;
+                for (const IqExpertCodecPair& pair :
+                     {IqExpertCodecPair{b3, b3}, IqExpertCodecPair{b3, i3},
+                      IqExpertCodecPair{i1, b3}}) {
+                    run_pair(pair, seed++, totals, &flag);
+                }
+            }
         } else if (real) {
             const artifact::Reader reader{std::filesystem::path(weights)};
             // One layer of each codec pair, in the order of pairs[].

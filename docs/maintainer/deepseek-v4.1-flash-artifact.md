@@ -89,6 +89,7 @@ pre-tokenizer `joyai-llm`, BOS 0, EOS 1, padding 1, no automatic BOS or EOS. The
 | Source type | Stored as | Transform |
 |---|---|---|
 | IQ1_M, IQ2_XXS, IQ2_XS routed experts | `GGML_IQ1_M`, `GGML_IQ2_XXS`, `GGML_IQ2_XS`, `iq-lane-tiles-v1` | gate and up fused by 8-row interleave; every bit field copied into lane streams |
+| MXFP4 routed experts of the source checkpoint, 3-bit | `MXB3_BOOK64`, `iq-lane-tiles-v1` | the source exponents kept, each 32-weight sub-block's values mapped to one of 64 fixed eight-entry books by the importance-weighted encoder (`mxb3_encode.py`); slug `mxb3` in either plane of a marked record |
 | Q5_K | `GGML_Q5_K`, `ggml-block-rows-v1` | the GGUF bytes unchanged |
 | Q8_0 (`attn_q_a`, `attn_kv`) | `W8G32_F16S`, `row-split-k128-v1` | each block's FP16 `d` and 32 int8 codes become one W8 group (canonicalized, `tensor-formats.md` Section 3.6) |
 | BF16, F32 | `BF16`, `FP32`, `contiguous-le-v1` | the GGUF words unchanged |

@@ -183,13 +183,14 @@ private:
  * ranges of 10, down: three of 3), and the range sums are added in range order. An MXFP4 plane has
  * one power-of-two scale per row and sub-block and no row scale: each sub-block integer is
  * multiplied by the FP32 product of that scale and x's group scale and accumulated over the range
- * directly. SiLU, the clamps
- * and the product are FP32. The product h is quantized per (token, route, 32 intermediate rows) to
- * int8 with scale amax / 127 and codes rint(h / scale) (round to nearest even), and the down
- * projection takes those codes and scales the same way. That quantization dominates the error
- * against the oracle (about 1e-2 relative L2); each route's contribution w_j E_{e_j}(x_t) is FP32,
- * a token's contributions are summed in FP32 in slot order j = 0..5 starting from +0, and the sum
- * is rounded once to BF16 (round to nearest even).
+ * directly. An MXB3 plane has
+ * one level 8 >> o per row and sub-block, o the sub-block's exponent offset, and the row factor
+ * 2^(B - 134) in the place of d / 8. SiLU, the clamps and the product are FP32. The product h is
+ * quantized per (token, route, 32 intermediate rows) to int8 with scale amax / 127 and codes rint(h
+ * / scale) (round to nearest even), and the down projection takes those codes and scales the same
+ * way. That quantization dominates the error against the oracle (about 1e-2 relative L2); each
+ * route's contribution w_j E_{e_j}(x_t) is FP32, a token's contributions are summed in FP32 in slot
+ * order j = 0..5 starting from +0, and the sum is rounded once to BF16 (round to nearest even).
  *
  * Every arithmetic step of a token is the same whatever the other tokens of the call, max_tokens
  * or the token's position: y[t,:] is bit-identical for identical x_t, route entries and records.

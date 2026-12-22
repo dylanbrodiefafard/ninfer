@@ -7,6 +7,10 @@
 // in {-1, 0, +1}. The ksigns_iq2xs entries are computed from their definition (bit 7 makes the
 // number of negative signs of a group even), not stored. Host and device code read these tables;
 // device code stages derived forms of them.
+//
+// kMxb3Books is the project's own table: the 64 books of MXB3_BOOK64 (tensor-formats.md Section
+// 3.8). Byte c of book b is the int8 entry of code c, in units of 1/16 of the sub-block's power of
+// two; entries ascend and their magnitudes are at most 96.
 
 #include <cstdint>
 
@@ -723,6 +727,25 @@ inline constexpr std::uint64_t kIq1sGrid[2048] = {
     0x010101010000ff00ULL, 0x01010101000000ffULL, 0x0101010100000001ULL, 0x0101010101ffffffULL,
     0x0101010101ffff01ULL, 0x0101010101ff01ffULL, 0x0101010101ff0101ULL, 0x0101010101000000ULL,
     0x010101010101ffffULL, 0x010101010101ff01ULL, 0x01010101010101ffULL, 0x0101010101010101ULL,
+};
+
+inline constexpr std::uint64_t kMxb3Books[64] = {
+    0x602107f2e1d0c0a0ULL, 0x3d1802f3e2d0c0a0ULL, 0x321803f4e2d0c0a0ULL, 0x402c10f8e2d0c0a0ULL,
+    0x391d09f4e3d0c0a0ULL, 0x60371900e6d0c0a0ULL, 0x341e0efee8d0c0a0ULL, 0x60371f0aedd0c0a0ULL,
+    0x40301d08f4e3c3a0ULL, 0x36201000f0e0c4a0ULL, 0x6040301800eac4a0ULL, 0x603b1900f0e0c5a0ULL,
+    0x6034200fffe8c5a0ULL, 0x60241000f0e0c6a0ULL, 0x60341400f0e0c7a0ULL, 0x40301f0fffedc7a0ULL,
+    0x603b1f0ff8e1c9a0ULL, 0x3c201000f0e0caa0ULL, 0x40301301f0e1cba0ULL, 0x60341e08f2e1cba0ULL,
+    0x6039201000eccba0ULL, 0x603b1500f0e0cca0ULL, 0x40301a03f3e2cca0ULL, 0x201308fcede0cda0ULL,
+    0x33201000f0e0cda0ULL, 0x60281000f0e0cda0ULL, 0x40301d0cfce7cda0ULL, 0x6040301800e7cda0ULL,
+    0x3e1d0cfcede0cfa0ULL, 0x311b0cfcf0e5cfa0ULL, 0x321b0900f8edcfa0ULL, 0x40301c0c00f5e3a0ULL,
+    0x60381400f0e0d0c0ULL, 0x60402c0ff7e2d0c0ULL, 0x603c1d08f3e3d0c0ULL, 0x40301b03f4e3d0c0ULL,
+    0x40301d0cf8e3d0c0ULL, 0x60341e0df9e3d0c0ULL, 0x3e1c0cfcf0e4d0c0ULL, 0x60321804f3e4d0c0ULL,
+    0x1c100800f4e4d0c0ULL, 0x301c0c00f4e4d0c0ULL, 0x40301504f4e4d0c0ULL, 0x31130800f5e5d0c0ULL,
+    0x6040301900e8d0c0ULL, 0x60401f100800f8c0ULL, 0x311c100800f5e3c1ULL, 0x6020160800f6e4c1ULL,
+    0x311b0b00f8f0e5c1ULL, 0x60201205f8f0e5c1ULL, 0x6040301804f4e3c3ULL, 0x603a201000f0e0c4ULL,
+    0x6033201000f0e0c9ULL, 0x6040301e0dfde8caULL, 0x603a201000f0e0cdULL, 0x6040301804f3e2ceULL,
+    0x60321c0c00f4e4cfULL, 0x40301c1004f4e4d0ULL, 0x3e1c0b00f8f0e5d0ULL, 0x3e20130800f5e8dfULL,
+    0x401b100800f8ede0ULL, 0x60311a0b00f8ede0ULL, 0x40301c0c00f8f0e4ULL, 0x604030120800f6e7ULL,
 };
 
 } // namespace ninfer::ops::iq
