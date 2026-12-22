@@ -1,8 +1,12 @@
 """CPU contract checks for the per-plane codec gate."""
 
 import json
+import os
+import signal
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -132,6 +136,68 @@ class CodecGateTest(unittest.TestCase):
             other = codec.logit_distance(one, two, 11)
             self.assertGreater(other["kl_mean"], 0.01)
             self.assertAlmostEqual(other["top1"], 0.9)
+
+    def test_timed_run_mark_covers_only_the_served_part(self):
+        with tempfile.TemporaryDirectory() as directory:
+            mark = Path(directory) / "TIMED-RUN"
+            with mock.patch.object(codec, "TIMED_RUN", mark):
+                with codec.timed_run("program"):
+                    self.assertFalse(mark.exists())
+                with self.assertRaises(RuntimeError), codec.timed_run("served"):
+                    self.assertTrue(mark.exists())
+                    raise RuntimeError
+                self.assertFalse(mark.exists())
+                ended = subprocess.Popen(["true"])
+                ended.wait()
+                mark.write_text(f"deepseek_codec_gate.py {ended.pid}")
+                with codec.timed_run("served"):
+                    self.assertEqual(mark.read_text().split()[1], str(os.getpid()))
+                self.assertFalse(mark.exists())
+                mark.write_text("another run")
+                with (
+                    mock.patch.object(codec.time, "sleep", side_effect=InterruptedError),
+                    self.assertRaises(InterruptedError),
+                    codec.timed_run("served"),
+                ):
+                    pass
+                self.assertEqual(mark.read_text(), "another run")
+
+    def test_a_stopped_run_stops_its_container_and_removes_the_mark(self):
+        script = """
+import sys
+from pathlib import Path
+import deepseek_codec_gate as codec
+root = Path(sys.argv[1])
+codec.ROOT, codec.TIMED_RUN = root, root / "TIMED-RUN"
+codec.gate.check_production = codec.gate.check_memory = lambda: None
+codec.locks_free = lambda part: True
+codec.launch_argv = lambda config, part: ["docker", "run"]
+sys.argv = ["gate", "--execute", "--only", "served"]
+codec.main()
+"""
+        docker = (
+            '#!/bin/sh\necho "$1" >> "$MARKS/calls"\nif [ "$1" = run ]; then exec sleep 60; fi\n'
+        )
+        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "plan.json").write_text("{}")
+                (root / "docker").write_text(docker)
+                (root / "docker").chmod(0o755)
+                env = os.environ | {
+                    "PATH": f"{root}:{os.environ['PATH']}",
+                    "MARKS": directory,
+                    "PYTHONPATH": str(Path(codec.__file__).parent),
+                }
+                child = subprocess.Popen([sys.executable, "-Bc", script, directory], env=env)
+                limit = time.monotonic() + 30
+                while not (root / "calls").exists() and time.monotonic() < limit:
+                    time.sleep(0.05)
+                self.assertTrue((root / "TIMED-RUN").exists())
+                child.send_signal(signum)
+                self.assertEqual(child.wait(timeout=30), 128 + signum)
+                self.assertFalse((root / "TIMED-RUN").exists())
+                self.assertEqual((root / "calls").read_text().split(), ["run", "stop"])
 
     def test_op_report_needs_passing_cases(self):
         self.assertEqual(codec.op_cases("  PASS x\n24 cases, 0 failed\n"), 24)

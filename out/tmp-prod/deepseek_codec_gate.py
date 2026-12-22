@@ -12,8 +12,8 @@ other cards:
 
 A step ends early only when its output has been silent for its stall time, or at a backstop of about
 three times its estimate. A failed step does not stop the later ones. Running a part again repeats
-only the steps that have not passed, and does nothing when the part has passed. The caller sets
-TIMED-RUN for `served`.
+only the steps that have not passed, and does nothing when the part has passed. The TIMED-RUN mark
+exists while `served` runs; a mark that a killed run of this script left is replaced.
 
 --seal runs on the CPU and hashes the build and packs once; the GPU parts then only compare file
 stamps.
@@ -55,6 +55,7 @@ MIXED = WORKTREE / "out/tmp-codec/full/mixed.ninfer"
 RECEIPT = MIXED.with_name("receipt.json")
 # An interpreter with NumPy, for the logit comparison on the host.
 NUMPY_PYTHON = gate.CHECKOUT / "out/tmp-1214/pipeline/.venv/bin/python"
+TIMED_RUN = gate.CHECKOUT / "out/tmp-prod/TIMED-RUN"
 PANELS = gate.CHECKOUT / "out/sol/deepseek-v41/s7b/panels"
 BUILDS = {"base": Path("/build/deepseek-1214-balance"), "codec": Path("/build/deepseek-1214-codec")}
 CUDA_TEST = "tests/ninfer_iq_clamped_experts_test"
@@ -216,12 +217,16 @@ def seal():
     }
 
 
+def container(part):
+    return f"ninfer-deepseek-codec-{part}"
+
+
 def launch_argv(config, part):
     def bind(host, inside, mode=",readonly"):
         return ["--mount", f"type=bind,src={host},dst={inside}{mode}"]
 
     argv = [
-        *("docker", "run", "--rm", "--init", "--name", f"ninfer-deepseek-codec-{part}"),
+        *("docker", "run", "--rm", "--init", "--name", container(part)),
         *("--network", "none", "--pull=never", "--entrypoint", "/bin/sh", "--cap-add", "SYS_NICE"),
         *("--ulimit", "core=0:0", "--ulimit", "memlock=-1:-1", "--ulimit", "nice=30:30"),
         *("--tmpfs", f"{gate.VERIFIED}:rw,exec,nosuid,mode=0700,size=1g"),
@@ -266,6 +271,54 @@ def locks_free(part):
     return True
 
 
+def left_by_dead_run(mark):
+    """Whether an earlier run of this script wrote the mark and has ended without removing it."""
+    owner, _, pid = mark.partition(" ")
+    return owner == Path(__file__).name and pid.isdigit() and not Path(f"/proc/{pid}").exists()
+
+
+@contextmanager
+def timed_run(part):
+    """Mark a timed run for `served`; wait while another owner's mark exists."""
+    if part != "served":
+        yield
+        return
+    waiting = False
+    while True:
+        try:
+            with TIMED_RUN.open("x") as stream:
+                stream.write(f"{Path(__file__).name} {os.getpid()}")
+            break
+        except FileExistsError:
+            try:
+                stale = left_by_dead_run(TIMED_RUN.read_text())
+            except FileNotFoundError:
+                continue
+            if stale:
+                TIMED_RUN.unlink(missing_ok=True)
+                continue
+            if not waiting:
+                print(f"waiting: another run holds {TIMED_RUN}", flush=True)
+            waiting = True
+            time.sleep(5)
+    try:
+        yield
+    finally:
+        TIMED_RUN.unlink(missing_ok=True)
+
+
+def launch(config, part):
+    """Run the part's container; on any interruption stop it before returning."""
+    try:
+        return subprocess.run(launch_argv(config, part), check=False).returncode
+    except BaseException:
+        # Killing the docker client leaves the container running.
+        subprocess.run(
+            ["docker", "stop", "--time", "60", container(part)], check=False, capture_output=True
+        )
+        raise
+
+
 def execute(part):
     receipt = ROOT / f"{part}.json"
     config = json.loads((ROOT / "plan.json").read_text())
@@ -277,7 +330,8 @@ def execute(part):
             if not locks_free(part):
                 time.sleep(5)
                 continue
-            code = subprocess.run(launch_argv(config, part), check=False).returncode
+            with timed_run(part):
+                code = launch(config, part)
             if code == 75:
                 time.sleep(5)
             elif code != 0 or not receipt.is_file():
@@ -755,12 +809,13 @@ def main():
     args = parser.parse_args()
     if (args.execute or args.worker) and args.only is None:
         parser.error("--only is required")
+
+    def stop(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, stop)
     if args.worker:
-
-        def stop(signum, _frame):
-            raise SystemExit(128 + signum)
-
-        signal.signal(signal.SIGTERM, stop)
         worker(args.only)
         return
     os.umask(0o077)
