@@ -60,8 +60,9 @@ void run_secondary_cleanup(Step&& step) noexcept {
     } catch (...) {}
 }
 
-// The error an Engine failure publishes to its requests: a helper data fault becomes the typed
-// request error that serving maps, every other failure stays as thrown.
+// The error a request publishes for a failure of the Engine, whether its own step or another
+// request's hit it: a helper data fault becomes the typed request error that serving maps, every
+// other failure stays as thrown.
 [[nodiscard]] inline std::exception_ptr
 published_engine_failure(const std::exception_ptr& error) noexcept {
     try {
@@ -1265,6 +1266,7 @@ private:
                                  is_request_local_error(error) ? "request_error" : "engine_error");
             });
         }
+        error = detail::published_engine_failure(error);
         detail::run_secondary_cleanup([&] {
             auto reasoning_limit          = request->output.reasoning_limit_stats();
             reasoning_limit.forced_tokens = request->forced_reasoning_tokens;
@@ -5694,7 +5696,7 @@ private:
             detail::run_secondary_cleanup(
                 [&] { instance_.program->shutdown_kv_tiers(load_progress_); });
         }
-        fail_all(detail::published_engine_failure(error));
+        fail_all(error);
     }
 
     void fail_all(const std::exception_ptr& error) noexcept {

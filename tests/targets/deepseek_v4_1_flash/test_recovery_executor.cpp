@@ -118,7 +118,8 @@ public:
     std::binary_semaphore* first_reasoning_gate = nullptr;
     // A row-local sampling failure after the specified number of committed tokens in its script.
     std::optional<std::pair<std::size_t, std::size_t>> sampling_failure;
-    // A decode round whose expert helper returned damaged data, at this script and cursor.
+    // A round whose expert helper returned damaged data, at this script and cursor; cursor 0 is the
+    // prefill.
     std::optional<std::pair<std::size_t, std::size_t>> helper_data_fault;
     std::atomic<std::uint32_t> tier_shutdowns{0};
     enum class CompletionFailure { None, Assembly, Retirement };
@@ -370,6 +371,9 @@ public:
         }
         state.prompt.assign(prompt.token_ids().begin(), prompt.token_ids().end());
         state.script = prefilled.size();
+        if (helper_data_fault == std::pair{state.script, std::size_t{0}}) {
+            throw rt::ExpertHelperDataFault("scripted damaged prefill partial");
+        }
         if (state.script == 1 && retry_prefill_gate) { retry_prefill_gate->wait(); }
         for (std::size_t earlier = 0; earlier < prefilled.size(); ++earlier) {
             if (prefill_seeds[earlier] != plan.seed ||
@@ -3739,14 +3743,15 @@ void cancel_completing_prefill(const ds::Frontend& frontend) {
           "cancelling a completing step must leave the old frontier reusable");
 }
 
-// Damaged helper data in a decode round fails every request of the Engine with the typed error,
-// not only one row, and the Engine stays unavailable.
-void helper_data_fault(const ds::Frontend& frontend) {
+// Damaged helper data in a decode round, or in the second request's prefill (`cursor` 0), fails
+// every request of the Engine with the typed error, the one whose step ran included, and the Engine
+// stays unavailable.
+void helper_data_fault(const ds::Frontend& frontend, std::size_t cursor) {
     ScriptProgram program;
     program.attempts.assign(2, Tokens{41, 42, 43, 44, fi::kEosToken});
     program.lane_count        = 2;
     program.kv_pages          = 64;
-    program.helper_data_fault = std::pair<std::size_t, std::size_t>{1, 2};
+    program.helper_data_fault = std::pair<std::size_t, std::size_t>{1, cursor};
     std::latch submitted(1);
     program.submissions = &submitted;
     ScriptLoaded loaded{frontend};
@@ -3862,7 +3867,8 @@ int main() {
     hidden_content_closes(frontend, *tokenizer);
     answer_cycle_recheck_probes(*tokenizer);
     cancel_completing_prefill(frontend);
-    helper_data_fault(frontend);
+    helper_data_fault(frontend, 2);
+    helper_data_fault(frontend, 0);
     idle_record_recheck(frontend);
     if (failures == 0) { std::cout << "PASS\n"; }
     return failures == 0 ? 0 : 1;
