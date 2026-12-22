@@ -110,7 +110,7 @@ worker() {
     fi
     # About three times the estimate; the log gains a line per layer.
     exec timeout --kill-after=30s "${NEWS_CAP_MIN}m" \
-        nice -n -5 "$python" -u "$D/run_news.py" "$@" --device cuda:0
+        nice -n -5 "$python" -u "${NEWS_DRIVER:-$D/run_news.py}" "$@" --device cuda:0
 }
 
 # A worker logs one line per layer. Stop one whose log has been silent for stall_min minutes.

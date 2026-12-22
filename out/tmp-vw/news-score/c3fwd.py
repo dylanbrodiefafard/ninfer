@@ -632,9 +632,11 @@ def main():
     assert "full" in names or not any(a.pos0 for a in arms), "pos0 needs full"
     slot, count = args.shard
     if count > 1 and (
-        args.bos_check or args.layers != ref.N_LAYERS or not {"full", "packed"}.issubset(names)
+        args.bos_check
+        or args.layers != ref.N_LAYERS
+        or (names != ["full"] and not {"full", "packed"}.issubset(names))
     ):
-        ap.error("shards require a complete forward with both full and packed")
+        ap.error("shards require a complete forward with full alone, or with full and packed")
     if len(set(names)) != len(names):
         ap.error("duplicate arm")
     if not args.bos_check and args.manifest is None:

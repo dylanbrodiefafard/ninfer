@@ -1,0 +1,458 @@
+"""Weigh the keep list by workload and write the test arms for forward.py (CPU only).
+
+A workload's share of a layer is the router weight that the full model gives each of the 384 experts
+on the rows that serving runs there. Layers 0-19 see prompt and reply rows (reply rows count four
+times, as in the v4 selection); layers 20-39 see reply rows only, because replay prefill skips them
+for all but the last 128 prompt rows. "Missed" is the share that falls on removed experts.
+
+Every share is measured on two halves with no common task. An expert enters on the smaller of its two
+half values and leaves on the larger one, so a swap must hold in both halves.
+
+usage: arms.py report  [--routes DIR]...           tables; numbers only
+       arms.py planes  OUT.json [--routes DIR]...  the bytes of the smallest mix on one plane pair
+       arms.py mix     OUT.json [--routes DIR]...  how many experts at 3 bits: each arm raises more of
+                                                   the most used ones and drops the least used to pay
+       arms.py demote  OUT.json [--donor NAME=DIR] groups of source-precision records in a lower
+                                                   codec, by plane (default: the pack's IQ2_XS copies)
+       arms.py swap    OUT.json --routes DIR...    keep-list swaps at the pack's byte total
+       arms.py layers  OUT.json --band A-B         one arm per layer: its kept records at source
+       arms.py encode  OUT.json --band A-B --donor NAME=DIR...
+                                                   the band's compressed records re-encoded, one arm
+                                                   per donor, beside the same records at source.
+                                                   DIR holds layer-LL.gguf files and ids.json, the
+                                                   expert IDs of each layer in file order
+"""
+
+import argparse
+import csv
+import json
+from collections import Counter, defaultdict
+from pathlib import Path
+
+import numpy as np
+
+PRIVATE = Path("/home/battlefront/ai/deepseek-1214-calib/private")
+PACK = Path(
+    "/ssdpool2nvme/local_llm/ninfer-dylan/models/deepseek-1214-packs/max-1214-protected-03u4n"
+)
+V4 = PRIVATE / "corrected-calib-1214-v4"
+LAYERS, N, DECODER = 40, 384, 20
+REPLY_WEIGHT = 4
+NATIVE_BYTES, XS_BYTES = 18_800_640, 10_229_760
+SPARE_BYTES = 4_792_320  # What 03u4n leaves of the previous pack's routed bytes.
+MAX_WIDTH = 320
+MIN_REPLY_ROWS = 1000  # Below this, a workload has no usable reply rows for the decoder layers.
+# Proposed, for the owner to approve. `off` stands for thinking-off tool use outside decompilation.
+WEIGHTS = {"code": 0.45, "dec": 0.15, "offdec": 0.10, "off": 0.05, "news": 0.25}
+REPLY_KINDS = ("control", "reasoning", "text", "tool_call")
+KINDS = (*REPLY_KINDS, "context", "first", "tail")
+RESTORE = (31, 189)
+BOOK_BYTES = 14_515_200  # One expert in MXB3_BOOK64.
+# Importance-weighted squared error relative to the source, by codec (held-out planes, 2026-12-21).
+ERROR = {"iq1_m": 0.182, "iq2_xxs": 0.110, "iq2_xs": 0.082, "mxb3": 0.0124}
+MIX = (1000, 2000, 3000, 4000)
+MEASURED = {(38, 215), (37, 16), (38, 319), (19, 130)}  # Gains measured on held-out decisions.
+CLIPPED = {(8, 237), (10, 102), (10, 278), (39, 182)}  # Peak weights that IQ2 clips.
+LOOP_PROTECTED = {(15, 77), (14, 98), (12, 132)}
+
+
+def read_json(path):
+    return json.loads(Path(path).read_text())
+
+
+def mask(lists):
+    out = np.zeros((LAYERS, N), bool)
+    for layer, ids in enumerate(lists):
+        out[layer, list(ids)] = True
+    return out
+
+
+def served(context, reply):
+    """Router share by layer on served rows; NaN rows where a workload has no evidence."""
+    x = REPLY_WEIGHT * reply + context
+    x[DECODER:] = reply[DECODER:]
+    total = x.sum(1, keepdims=True)
+    return x / np.where(total > 0, total, np.nan)
+
+
+class Pack:
+    def __init__(self):
+        keep = read_json(PACK / "step1/keep.json")["kept_experts"]
+        self.kept = mask(keep[str(i)] for i in range(LAYERS))
+        self.native = mask(read_json(PACK / "step1/native.json"))
+        self.protection = read_json(PACK / "step1/freeze.json")["protection"]
+        self.core = np.zeros_like(self.kept)
+        size, self.error = np.zeros(LAYERS), np.zeros(LAYERS)
+        with (PRIVATE / "c4sel/records.csv").open() as stream:
+            for row in csv.DictReader(stream):
+                layer, expert = int(row["layer"]), int(row["expert"])
+                self.core[layer, expert] = row["cal1_core"] == "True"
+                if self.kept[layer, expert] and not self.native[layer, expert]:
+                    size[layer] = float(row["w0_bytes"])
+                    first, down = json.loads(row["w0_pair"])
+                    self.error[layer] = 2 * ERROR[first] + ERROR[down]
+        if not size.all():
+            raise ValueError("a layer has no compressed record to price")
+        self.bytes = size  # One compressed record; every record of a layer has the same codecs.
+
+    def classes(self):
+        """Why each source-precision record is stored that way."""
+        groups = defaultdict(list)
+        p = self.protection
+        for layer, expert in map(tuple, np.argwhere(self.native).tolist()):
+            if expert in p["confirmed_super"][layer]:
+                kind = "super"
+            elif (layer, expert) in MEASURED:
+                kind = "measured"
+            elif (layer, expert) in CLIPPED:
+                kind = "clipped"
+            elif expert in p["selector_protected_extras"][layer]:
+                kind = "turn"
+            elif expert in p["fit_extremes"][layer] + p["diverse_extremes"][layer]:
+                kind = "extreme"
+            else:
+                kind = "bos"
+            groups[kind].append((layer, expert))
+        return groups
+
+
+def v4_shares():
+    split = read_json(V4 / "full/summary.json")["split_routing_mass"]
+
+    def mass(half, domain, role):
+        return np.array(split[f"{half}/{domain}/{role}"]["mass_by_source_expert"])
+
+    return {
+        name: [
+            served(
+                mass(h, domain, "context"),
+                sum(mass(h, domain, r) for r in ("reasoning", "text", "tool_call")),
+            )
+            for h in "AB"
+        ]
+        for name, domain in (("code", "work"), ("dec", "decomp"))
+    }
+
+
+def new_shares(directories):
+    """Shares of the workloads that collect.py measured, one for each half of the tasks."""
+    mass = defaultdict(lambda: np.zeros((LAYERS, N)))
+    rows = Counter()
+    for sweep in (s for d in directories for s in sorted(d.glob("sweep-*"))):
+        for layer in range(LAYERS):
+            saved = np.load(sweep / f"layer-{layer:02d}.npz")
+            for name, values, counts in zip(
+                saved["classes"].tolist(), saved["mass"], saved["counts"], strict=True
+            ):
+                mass[name][layer] += values
+                if layer == DECODER:
+                    rows[name] += int(counts.sum()) // 6
+    shares = {}
+    for workload in sorted({name.split("/")[0] for name in mass}):
+        halves = []
+        for half in "AB":
+            total = {k: mass.get(f"{workload}/{k}/{half}", 0) for k in KINDS}
+            measured = {k: rows[f"{workload}/{k}/{half}"] for k in KINDS}
+            reply = sum(total[k] for k in REPLY_KINDS)
+            share = served(total["context"] + total["first"] + total["tail"], reply)
+            if sum(measured[k] for k in REPLY_KINDS) < MIN_REPLY_ROWS:
+                share[DECODER:] = np.nan
+            halves.append(share)
+        shares[workload] = halves
+    return shares
+
+
+def combine(shares, weights, reduce):
+    """Weighted value of each expert. A layer uses only the workloads measured there."""
+    total, used = np.zeros((LAYERS, N)), np.zeros((LAYERS, 1))
+    for name, halves in shares.items():
+        value = reduce(halves[0], halves[1])
+        known = ~np.isnan(value).any(1, keepdims=True)
+        total += np.where(known, weights[name] * np.nan_to_num(value), 0)
+        used += known * weights[name]
+    return total / used
+
+
+def missed(kept, share):
+    by_layer = (share * ~kept).sum(1) * 100
+    return [float(np.nanmean(part)) if np.isfinite(part).any() else None
+            for part in (by_layer, by_layer[:DECODER], by_layer[DECODER:])]  # fmt: skip
+
+
+def swap(pack, enter, leave, free, budget):
+    """Replace the least valuable freeable bytes by the most valuable removed experts."""
+    kept, cost = pack.kept.copy(), pack.bytes
+    out = sorted((leave[at] / cost[at[0]], at) for at in map(tuple, np.argwhere(kept & free)))
+    entries = sorted(
+        ((enter[at] / cost[at[0]], at) for at in map(tuple, np.argwhere(~kept))), reverse=True
+    )
+    done = 0
+    for _, (layer, expert) in entries:
+        if kept[layer].sum() >= MAX_WIDTH:
+            continue
+        stop, room = done, budget
+        while room < cost[layer] and stop < len(out):
+            room += cost[out[stop][1][0]]
+            stop += 1
+        loss = sum(value * cost[at[0]] for value, at in out[done:stop])
+        if room < cost[layer] or enter[layer, expert] <= loss:
+            break
+        for _, at in out[done:stop]:
+            kept[at] = False
+        kept[layer, expert] = True
+        budget, done = room - cost[layer], stop
+    return kept
+
+
+def names(selected):
+    return [f"{layer}:{expert}" for layer, expert in np.argwhere(selected).tolist()]
+
+
+def levers(pack, shares, weights):
+    """The candidate keep lists: swaps at equal bytes, and additions that lower precision funds."""
+    enter, leave = combine(shares, weights, np.minimum), combine(shares, weights, np.maximum)
+    compressed = pack.kept & ~pack.native
+    for layer, expert in LOOP_PROTECTED:
+        compressed[layer, expert] = False
+    kinds, none = pack.classes(), np.zeros_like(pack.kept)
+    freed = NATIVE_BYTES - XS_BYTES
+    return {
+        "swap-extras": swap(pack, enter, leave, compressed & ~pack.core, SPARE_BYTES),
+        "swap-any": swap(pack, enter, leave, compressed, SPARE_BYTES),
+        "fund-turn": swap(pack, enter, leave, none, SPARE_BYTES + freed * len(kinds["turn"])),
+        "fund-all": swap(pack, enter, leave, none, SPARE_BYTES + freed * int(pack.native.sum())),
+    }
+
+
+def show(value):
+    return "   -  " if value is None else f"{value:6.2f}"
+
+
+def report(pack, shares, weights):
+    print("source-precision records:", {k: len(v) for k, v in pack.classes().items()})
+    lists = {"03u4n": pack.kept} | levers(pack, shares, weights)
+    print("missed router share, % (all / layers 0-19 / layers 20-39), both halves")
+    for name, kept in lists.items():
+        moved = f"+{(kept & ~pack.kept).sum()} -{(pack.kept & ~kept).sum()}"
+        core = (pack.core & pack.kept & ~kept).sum()
+        cells = [
+            f"{w} " + "".join(show(v) for v in missed(kept, np.nanmean(halves, axis=0)))
+            for w, halves in shares.items()
+        ]
+        print(f"{name:12s} {moved:>11s} core -{core:<4d}", " | ".join(cells))
+    if set(shares) == {"code", "dec"}:
+        held_out(pack, shares, weights)
+        slope()
+
+
+def held_out(pack, shares, weights):
+    print("select on one half, read on the other (mean of both directions), missed %")
+    totals = defaultdict(lambda: np.zeros(3))
+    for fit, test in ((0, 1), (1, 0)):
+        one = {w: [h[fit], h[fit]] for w, h in shares.items()}
+        for name, kept in ({"03u4n": pack.kept} | levers(pack, one, weights)).items():
+            for w, halves in shares.items():
+                totals[name, w] += np.array(missed(kept, halves[test])) / 2
+    for (name, w), value in totals.items():
+        print(f"  {name:12s} {w:5s}", "".join(show(v) for v in value))
+
+
+def slope():
+    """Archived pruning-only KL of the v4 keep lists against their missed share."""
+    print("archived keep lists: missed % on served rows, pruning KL")
+    shares = v4_shares()
+    study = Path("/mnt/mediapool/jared_things/local_llm/deepseek-1214-study/results/summaries")
+    for w, view in (("code", "work"), ("dec", "decomp")):
+        saved = read_json(study / f"v4-candidates-{view}-main.json")
+        for arm, roles in saved.items():
+            keep = read_json(V4 / "v4-candidates/keeps" / arm)["kept_experts"]
+            kept = mask(keep[str(i)] for i in range(LAYERS))
+            miss = missed(kept, np.mean(shares[w], axis=0))
+            entry = roles["assistant_generated"]
+            print(f"  {w:5s} {arm:18s} {show(miss[0])}  KL {entry['candidate_kl']:.4f}"
+                  f"  (cal1 {entry['baseline_kl']:.4f})")  # fmt: skip
+
+
+def donor_entry(entry):
+    name, _, directory = entry.partition("=")
+    return name, {"dir": directory, "ids": str(Path(directory) / "ids.json")}
+
+
+def demotions(pack, donor=None):
+    """Every group once as a whole. The largest untested one also by plane."""
+    kinds = pack.classes()
+    name, entry = donor or (
+        "xs",
+        {"dir": str(PACK / "step2/iq2-control"), "ids": str(PACK / "step1/native.json")},
+    )
+
+    def lower(variant, *groups):
+        return {"donor": {f"{a}:{b}": variant for g in groups for a, b in sorted(kinds[g])}}
+
+    return {
+        "donors": {name: entry},
+        "arms": {
+            f"turn-{name}": lower(name, "turn"),
+            f"turn-{name}-down": lower(f"{name}:down", "turn"),
+            f"other-{name}": lower(name, "extreme", "bos", "clipped"),
+            f"super-{name}": lower(name, "super", "measured"),
+        },
+    }
+
+
+def mix(pack, shares, weights, count):
+    """Raise `count` compressed experts to 3 bits and drop the least used ones to pay for them.
+
+    The 171 source-precision records that are not proven go to 3 bits first; what they free is spent
+    here too. An expert is raised by the squared error it saves per byte, dropped by its share.
+    """
+    enter, leave = combine(shares, weights, np.minimum), combine(shares, weights, np.maximum)
+    kinds = pack.classes()
+    lowered = np.zeros_like(pack.kept)
+    for kind in ("turn", "extreme", "bos", "clipped"):
+        for record in kinds[kind]:
+            lowered[record] = True
+    compressed = pack.kept & ~pack.native
+    saved = enter * (pack.error - 3 * ERROR["mxb3"])[:, None] / (BOOK_BYTES - pack.bytes)[:, None]
+    order = np.argsort(-np.where(compressed, saved, -1), axis=None)[:count]
+    raised = np.zeros_like(pack.kept)
+    raised.flat[order] = True
+    extra = np.where(raised, (BOOK_BYTES - pack.bytes)[:, None], 0).sum()
+    budget = SPARE_BYTES + int(lowered.sum()) * (NATIVE_BYTES - BOOK_BYTES) - extra
+    removable = compressed & ~raised
+    for layer, expert in LOOP_PROTECTED:
+        removable[layer, expert] = False
+    dropped = np.zeros_like(pack.kept)
+    for at in np.argsort(np.where(removable, leave / pack.bytes[:, None], np.inf), axis=None):
+        if budget >= 0:
+            break
+        if not removable.flat[at]:
+            raise ValueError("the byte budget cannot be met")
+        dropped.flat[at] = True
+        budget += pack.bytes[at // N]
+    return raised, lowered, dropped
+
+
+def mixes(pack, shares, weights):
+    arms = {}
+    for count in (0, *MIX):
+        raised, lowered, dropped = mix(pack, shares, weights, count)
+        arms[f"book-{count}"] = {
+            "donor": dict.fromkeys(names(raised | lowered), "mxb3"),
+            "drop": names(dropped),
+        }
+        kept = pack.kept & ~dropped
+        damage = pack.error[:, None] * (kept & ~pack.native & ~raised)
+        damage = damage + 3 * ERROR["mxb3"] * (raised | lowered)
+        print(f"book-{count}: {int((raised | lowered).sum())} at 3 bits, {int(kept.sum())} kept,",
+              f"{int(kept.sum(1).min())}-{int(kept.sum(1).max())} a layer")  # fmt: skip
+        for name in shares:
+            share = np.nanmean(shares[name], axis=0)
+            left = np.nanmean((share * damage).sum(1) / 3)
+            print(f"  {name:7s} missed {np.nanmean((share * ~kept).sum(1)) * 100:5.2f}%",
+                  f"  mean weight error {left:.4f}")  # fmt: skip
+    # The price of the removals alone, at the widest swap that is likely to be chosen.
+    arms[f"drop-{MIX[1]}"] = {"drop": arms[f"book-{MIX[1]}"]["drop"]}
+    return {"donors": {}, "weights": weights, "arms": arms}
+
+
+def planes(pack, shares, weights):
+    """The bytes of book-1000 spent on one plane pair: half as many again gates, or three times as
+    many down planes. The removals and the lowered records are those of book-1000."""
+    _, lowered, dropped = mix(pack, shares, weights, MIX[0])
+    arms = {}
+    for plane, count in (("gate_up", MIX[0] * 3 // 2), ("down", MIX[0] * 3)):
+        raised, _, _ = mix(pack, shares, weights, count)
+        arms[f"{plane}-{count}"] = {
+            "donor": dict.fromkeys(names(raised & ~dropped), f"mxb3:{plane}")
+            | dict.fromkeys(names(lowered), "mxb3"),
+            "drop": names(dropped),
+        }
+    return {"donors": {}, "weights": weights, "arms": arms}
+
+
+def swaps(pack, shares, weights):
+    lists = levers(pack, shares, weights)
+    demoted = demotions(pack)
+    arms = {}
+    for name in ("swap-extras", "swap-any"):
+        kept = lists[name]
+        arms[name] = {"add": names(kept & ~pack.kept), "drop": names(pack.kept & ~kept)}
+    arms["out-any"] = {"drop": arms["swap-any"]["drop"]}
+    arms["fund-turn"] = demoted["arms"]["turn-xs"] | {"add": names(lists["fund-turn"] & ~pack.kept)}
+    return {"donors": demoted["donors"], "weights": weights, "arms": arms}
+
+
+def band_arms(pack, band, donors):
+    inside = pack.kept & ~pack.native
+    inside[[layer for layer in range(LAYERS) if layer not in band]] = False
+    records = names(inside)
+    out = {
+        "donors": {},
+        "arms": {
+            "band-source": {"add": records},
+            "band-gate_up": {"donor": dict.fromkeys(records, "source:gate_up")},
+            "band-down": {"donor": dict.fromkeys(records, "source:down")},
+        },
+    }
+    for name, entry in map(donor_entry, donors):
+        have = {f"{a}:{b}" for a, row in enumerate(read_json(entry["ids"])) for b in row}
+        if missing := set(records) - have:
+            raise ValueError(f"{name} lacks {len(missing)} records of the band")
+        out["donors"][name] = entry
+        out["arms"][f"band-{name}"] = {"donor": dict.fromkeys(records, name)}
+    return out
+
+
+def layer_range(text):
+    first, last = map(int, text.split("-"))
+    if not 0 <= first <= last < LAYERS:
+        raise argparse.ArgumentTypeError("expected FIRST-LAST within 0-39")
+    return range(first, last + 1)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "command", choices=("report", "mix", "planes", "demote", "swap", "layers", "encode")
+    )
+    parser.add_argument("out", type=Path, nargs="?")
+    parser.add_argument("--routes", type=Path, nargs="+", default=[])
+    parser.add_argument("--weights", type=json.loads, default=WEIGHTS)
+    parser.add_argument("--band", type=layer_range)
+    parser.add_argument("--donor", action="append", default=[])
+    args = parser.parse_args()
+    if (args.out is None) != (args.command == "report"):
+        parser.error("every command except report writes one arms file")
+    if (args.band is None) != (args.command not in ("layers", "encode")):
+        parser.error("--band belongs to layers and encode")
+    if args.command == "layers":
+        # c3fwd's own arms: the pack with every kept record of one layer at source precision.
+        args.out.write_text(json.dumps({"arms": {}, "builtin": [f"iql{i}" for i in args.band]}))
+        return
+    pack = Pack()
+    if args.command == "encode":
+        args.out.write_text(json.dumps(band_arms(pack, args.band, args.donor)))
+        return
+    if args.command == "demote":
+        donor = donor_entry(args.donor[0]) if args.donor else None
+        args.out.write_text(json.dumps(demotions(pack, donor)))
+        return
+    shares = v4_shares() | new_shares(args.routes)
+    if args.command == "report":
+        report(pack, shares, args.weights)
+        return
+    if args.command in ("mix", "planes"):
+        # A workload without routes has no say in the choice of experts, only in the verdict.
+        known = {k: v for k, v in args.weights.items() if k in shares}
+        build = {"mix": mixes, "planes": planes}[args.command]
+        args.out.write_text(json.dumps(build(pack, shares, known) | {"weights": args.weights}))
+        return
+    absent = sorted(set(args.weights) - set(shares))
+    if absent:
+        parser.error(f"no routes for {absent}; collect them or pass --weights without them")
+    args.out.write_text(json.dumps(swaps(pack, shares, args.weights)))
+
+
+if __name__ == "__main__":
+    main()
