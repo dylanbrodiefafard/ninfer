@@ -107,6 +107,18 @@ void Package::validate_options(const EngineOptions& options,
         throw std::invalid_argument("deepseek-v4.1-flash/gsq-rco-coder: --expert-pair-split "
                                     "needs two static helpers");
     }
+    if (options.expert_helper_margin_mib &&
+        (options.expert_helper_pcis.size() != kMaxExpertHelpers ||
+         options.expert_residency.mode != ExpertResidency::Static)) {
+        throw std::invalid_argument("deepseek-v4.1-flash/gsq-rco-coder: --expert-helper-margin "
+                                    "needs two static helpers");
+    }
+    if (options.expert_helper_margin_mib &&
+        (*options.expert_helper_margin_mib < kMinExpertHelperMarginMib ||
+         *options.expert_helper_margin_mib > kDefaultExpertHelperMarginMib)) {
+        throw std::invalid_argument("deepseek-v4.1-flash/gsq-rco-coder: --expert-helper-margin "
+                                    "is out of range");
+    }
     if (!options.expert_primary_pins.empty() && options.expert_primary_pins != "auto" &&
         (options.expert_helper_pcis.size() != kMaxExpertHelpers ||
          options.expert_residency.mode != ExpertResidency::Static || options.expert_flex_mirrors)) {

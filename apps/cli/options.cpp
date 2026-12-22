@@ -162,7 +162,7 @@ std::string usage_text(const char* argv0) {
            "       [--expert-helper-roles auto|ordered] [--expert-primary-pins "
            "auto|none|FILE]\n"
            "       [--expert-pair-split "
-           "ranked|layer-balanced]\n"
+           "ranked|layer-balanced] [--expert-helper-margin MIB]\n"
            "       [--expert-flex-mirrors] [--expert-profile cal1|code|decomp]\n"
            "       [--expert-residency static|adaptive] [--expert-residency-half-life LOOKUPS]\n"
            "       [--expert-residency-hysteresis RATIO] [--expert-residency-gen5-rate N]\n"
@@ -209,6 +209,8 @@ std::string usage_text(const char* argv0) {
            "--expert-pair-split layer-balanced divides every layer's helper records between\n"
            "DeepSeek's two static helpers by expected busy time; ranked (default) keeps\n"
            "contiguous hit-ranked bands.\n"
+           "--expert-helper-margin MIB leaves that much of each of these helpers' record\n"
+           "budget unallocated (64 to 512, default 512).\n"
            "--expert-primary-pins auto|none|FILE keeps DeepSeek decomp records on the\n"
            "5090; FILE lists layer:source lines, and auto (default) pins the source MXFP4\n"
            "records of packs without per-record codecs.\n"
@@ -353,6 +355,8 @@ Options parse_options(int argc, char** argv) {
             }
         } else if (arg == "--expert-pair-split") {
             options.expert_pair_split = parse_expert_pair_split_flag(value(arg));
+        } else if (arg == "--expert-helper-margin") {
+            options.expert_helper_margin_mib = parse_expert_helper_margin_flag(value(arg));
         } else if (arg == "--expert-primary-pins") {
             options.expert_primary_pins = value(arg);
         } else if (arg == "--expert-flex-mirrors") {

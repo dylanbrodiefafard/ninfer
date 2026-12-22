@@ -325,6 +325,27 @@ enum class ExpertPairSplit : std::uint8_t { Ranked, LayerBalanced };
     throw std::invalid_argument("--expert-pair-split must be ranked or layer-balanced");
 }
 
+// deepseek-v4.1-flash with two static expert helpers only: MiB of each helper's record budget that
+// startup leaves unallocated, beside the helper's measured reserve. The largest value is the
+// default.
+inline constexpr std::uint32_t kMinExpertHelperMarginMib     = 64;
+inline constexpr std::uint32_t kDefaultExpertHelperMarginMib = 512;
+
+// Parses `--expert-helper-margin`: a decimal MiB count in [kMinExpertHelperMarginMib,
+// kDefaultExpertHelperMarginMib].
+[[nodiscard]] inline std::uint32_t parse_expert_helper_margin_flag(std::string_view raw) {
+    std::uint32_t mib       = 0;
+    const char* const end   = raw.data() + raw.size();
+    const auto [rest, code] = std::from_chars(raw.data(), end, mib);
+    if (code != std::errc() || rest != end || mib < kMinExpertHelperMarginMib ||
+        mib > kDefaultExpertHelperMarginMib) {
+        throw std::invalid_argument("--expert-helper-margin must be " +
+                                    std::to_string(kMinExpertHelperMarginMib) + " to " +
+                                    std::to_string(kDefaultExpertHelperMarginMib) + " MiB");
+    }
+    return mib;
+}
+
 struct EngineOptions {
     std::filesystem::path artifact_path;
     int device                         = 0;
@@ -414,6 +435,9 @@ struct EngineOptions {
     // DeepSeek with two static helpers only; unset selects ExpertPairSplit::Ranked. Other targets
     // and layouts reject a value.
     std::optional<ExpertPairSplit> expert_pair_split;
+    // DeepSeek with two static helpers only; unset selects kDefaultExpertHelperMarginMib. Other
+    // targets and layouts reject a value.
+    std::optional<std::uint32_t> expert_helper_margin_mib;
     // Flash-Next with an expert helper, and DeepSeek: static or adaptive expert residency.
     ExpertResidencyOptions expert_residency;
     // qwen3.8-flash-next only; unset selects 512 blocks. Other targets reject a value.

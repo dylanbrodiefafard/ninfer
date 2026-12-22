@@ -96,6 +96,9 @@ void check_deepseek_capacity() {
     options.expert_pair_split = ExpertPairSplit::LayerBalanced;
     rejects(options, "--expert-pair-split needs two static helpers");
     options.expert_pair_split.reset();
+    options.expert_helper_margin_mib = 128;
+    rejects(options, "--expert-helper-margin needs two static helpers");
+    options.expert_helper_margin_mib.reset();
     options.expert_primary_pins = "none";
     rejects(options, "--expert-primary-pins needs two static helpers");
     options.expert_primary_pins = "auto";

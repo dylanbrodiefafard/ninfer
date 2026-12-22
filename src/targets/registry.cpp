@@ -164,6 +164,9 @@ ConstructedTarget construct_registered(const EngineOptions& options, DeviceConte
     if (options.expert_pair_split) {
         throw std::invalid_argument("--expert-pair-split is a DeepSeek-V4.1-Flash option");
     }
+    if (options.expert_helper_margin_mib) {
+        throw std::invalid_argument("--expert-helper-margin is a DeepSeek-V4.1-Flash option");
+    }
     if (options.expert_flex_mirrors) {
         throw std::invalid_argument("--expert-flex-mirrors is a DeepSeek-V4.1-Flash option");
     }

@@ -93,6 +93,8 @@ ExpertPairPlacementMode pair_placement_mode(const EngineOptions& options) {
 
 ProgramOptions program_options(const EngineOptions& options) {
     const bool adaptive = options.expert_residency.mode == ninfer::ExpertResidency::Adaptive;
+    const std::uint64_t helper_margin_mib =
+        options.expert_helper_margin_mib.value_or(kDefaultExpertHelperMarginMib);
     return ProgramOptions{
         .engram_tier = options.ngram_table_path,
         .engram_ram_bytes =
@@ -111,6 +113,7 @@ ProgramOptions program_options(const EngineOptions& options) {
         .expert_helper_roles    = options.expert_helper_roles,
         .pair_placement         = pair_placement_mode(options),
         .expert_pair_budget     = options.deepseek_expert_pair_budget,
+        .helper_margin_bytes    = helper_margin_mib << 20,
         .expert_flex_mirrors    = options.expert_flex_mirrors,
         .expert_residency       = adaptive ? runtime::expert_offload::ExpertResidencyMode::Adaptive
                                            : runtime::expert_offload::ExpertResidencyMode::Static,

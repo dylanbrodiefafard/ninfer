@@ -56,6 +56,10 @@ int main() {
         parse({"ninfer", "model.ninfer", "--prompt", "hi", "--expert-pair-split", "layer-balanced"})
                 .expert_pair_split == ninfer::ExpertPairSplit::LayerBalanced,
         "CLI did not forward the helper-pair record split");
+    failures +=
+        check(parse({"ninfer", "model.ninfer", "--prompt", "hi", "--expert-helper-margin", "128"})
+                      .expert_helper_margin_mib == 128U,
+              "CLI did not forward the helper margin");
     failures += check(
         parse({"ninfer", "model.ninfer", "--prompt", "hi", "--expert-primary-pins", "pins.txt"})
                 .expert_primary_pins == "pins.txt",

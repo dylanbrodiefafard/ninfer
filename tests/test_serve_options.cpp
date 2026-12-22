@@ -72,6 +72,21 @@ int main() {
                               split("layer-balanced") == ninfer::ExpertPairSplit::LayerBalanced,
                           "server did not parse the helper-pair record split");
     }
+    {
+        const auto margin = [](const char* value) {
+            return parse({"ninfer-serve", "model.ninfer", "--expert-helper-margin", value})
+                .expert_helper_margin_mib;
+        };
+        int rejected = 0;
+        for (const char* value : {"63", "513", "128MiB", "-1", ""}) {
+            try {
+                static_cast<void>(margin(value));
+            } catch (const std::invalid_argument&) { ++rejected; }
+        }
+        failures += check(!parse({"ninfer-serve", "model.ninfer"}).expert_helper_margin_mib &&
+                              margin("64") == 64U && margin("512") == 512U && rejected == 5,
+                          "server did not parse the helper margin");
+    }
     failures += check(parse({"ninfer-serve", "model.ninfer", "--expert-helper-pci", "ABCD:EF:1F.7"})
                               .expert_helper_pcis == std::vector<std::string>{"abcd:ef:1f.7"},
                       "server did not normalize the complete helper PCI address");

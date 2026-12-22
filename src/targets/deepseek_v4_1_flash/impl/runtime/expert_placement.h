@@ -250,6 +250,7 @@ struct ExpertHelperStartup {
     std::uint64_t primary_budget_bytes;
     PairExpertPlacementModel pair_model;
     ExpertPairPlacementMode mode;
+    std::uint64_t helper_margin_bytes; // usable_bank_bytes
     std::optional<DeepSeekExpertPairBudget> fixed_budget;
     const ExpertPairAssignment* pinned = nullptr;
 };
@@ -380,9 +381,11 @@ struct MixedDispatch {
 expert_offload_model(std::span<const std::uint64_t> counts,
                      const ExpertRecordFiles* files = nullptr);
 
-// IQ bank budget after the contiguous-allocation margin; throws if the helper reserve does not fit.
+// IQ bank budget less `margin_bytes` of free VRAM that stays unallocated; throws if the helper
+// reserve does not fit. ExpertHelper bounds the one contiguous bank allocation separately.
 [[nodiscard]] std::uint64_t
-usable_bank_bytes(const std::optional<runtime::expert_offload::ExpertBankBudget>& bank);
+usable_bank_bytes(const std::optional<runtime::expert_offload::ExpertBankBudget>& bank,
+                  std::uint64_t margin_bytes);
 #endif
 
 /**

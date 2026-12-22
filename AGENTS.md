@@ -177,7 +177,9 @@ continuation state. Static pair residency packs both helper
 banks' remaining budget with copies of records owned by another GPU, ordered by expected service
 relieved at the durable owner per encoded byte and skipping records that do not fit. `--expert-pair-split
 layer-balanced` (default `ranked`, qualification pending) keeps the primary's records and divides
-each layer's other records between the helpers by expected busy time. Each decode/verify layer starts from its
+each layer's other records between the helpers by expected busy time. Startup leaves 512 MiB of each helper's
+record budget unallocated; `--expert-helper-margin MIB` lowers that to at least 64 MiB on two static
+helpers (qualification pending). Each decode/verify layer starts from its
 durable assignment and picks the directed prefix of eligible active copies that most reduces the
 modelled maximum busy time, or keeps the durable assignment. The model prices distinct record
 reads, compact packet columns and first-packet service with each side's link costs. Prefill

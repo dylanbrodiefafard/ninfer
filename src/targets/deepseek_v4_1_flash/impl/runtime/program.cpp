@@ -413,6 +413,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
             ExpertHelperStartup{.primary_budget_bytes = budget,
                                 .pair_model           = *pair_model,
                                 .mode                 = options_.pair_placement,
+                                .helper_margin_bytes  = options_.helper_margin_bytes,
                                 .fixed_budget         = options_.expert_pair_budget,
                                 .pinned               = options_.qualification_assignment
                                                             ? &*options_.qualification_assignment
@@ -429,7 +430,8 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
         for (int iteration = 0; iteration < 32 && !plan; ++iteration) {
             const std::uint64_t helper_budget =
                 usable_bank_bytes(flex ? helper.bank_budget_after_upload_registration()
-                                       : helper.bank_budget(registration));
+                                       : helper.bank_budget(registration),
+                                  options_.helper_margin_bytes);
             ExpertPlacementPlan candidate =
                 plan_helper_expert_placement(placement_counts, budget, helper_budget);
             // One registration per nonempty allocation (ExpertPlacement::ram_chunks).

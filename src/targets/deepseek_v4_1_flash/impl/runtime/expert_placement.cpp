@@ -1621,17 +1621,16 @@ expert_offload_model(std::span<const std::uint64_t> counts, const ExpertRecordFi
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 std::uint64_t
-usable_bank_bytes(const std::optional<runtime::expert_offload::ExpertBankBudget>& bank) {
-    // One contiguous bank may not fit all free VRAM beside the helper's reserve.
-    constexpr std::uint64_t kHelperBankMarginBytes = std::uint64_t{512} << 20;
+usable_bank_bytes(const std::optional<runtime::expert_offload::ExpertBankBudget>& bank,
+                  std::uint64_t margin_bytes) {
     if (!bank) {
         throw std::runtime_error(
             "DeepSeek program: the expert helper's free VRAM does not cover its reserve");
     }
     const std::uint64_t bytes = bank->free_bytes - bank->reserve_bytes;
-    return bytes > kHelperBankMarginBytes ? (bytes - kHelperBankMarginBytes) /
-                                                ops::kIqRecordAlignment * ops::kIqRecordAlignment
-                                          : 0;
+    return bytes > margin_bytes
+               ? (bytes - margin_bytes) / ops::kIqRecordAlignment * ops::kIqRecordAlignment
+               : 0;
 }
 
 namespace {
@@ -1769,8 +1768,10 @@ ExpertPlacementPlan plan_pair_startup(const ExpertHelperStartup& startup,
         }
         return available - spare_bytes;
     };
-    const std::array available{budget(startup.primary_budget_bytes), budget(usable_bank_bytes(hot)),
-                               budget(usable_bank_bytes(cold))};
+    const auto margin = startup.helper_margin_bytes;
+    const std::array available{budget(startup.primary_budget_bytes),
+                               budget(usable_bank_bytes(hot, margin)),
+                               budget(usable_bank_bytes(cold, margin))};
     auto budgets = available;
     if (startup.fixed_budget) {
         const auto& fixed = *startup.fixed_budget;
@@ -1785,6 +1786,8 @@ ExpertPlacementPlan plan_pair_startup(const ExpertHelperStartup& startup,
             }
         }
     }
+    std::fprintf(stderr, "deepseek helper margin bytes=%llu\n",
+                 static_cast<unsigned long long>(margin));
     std::fprintf(stderr, "deepseek expert usable bytes primary=%llu hot=%llu cold=%llu\n",
                  static_cast<unsigned long long>(budgets[0]),
                  static_cast<unsigned long long>(budgets[1]),
