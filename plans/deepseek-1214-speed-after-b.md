@@ -122,10 +122,12 @@ reading them took over 12 minutes of CPU time without a result, and the 5090's e
 - **Choice: half and half.** It is near the best on real days and gains on every kind of work. Real counts alone lose on some work.
 - Limits: two days of traffic; 1,136 of B's experts are not in today's pack, so their share comes from the collections; the round model is not yet
   checked for B (section 5).
-- **Built:** `--expert-placement-counts FILE`, branch `deepseek-1214-placement-counts`, on top of the next server. Files, private:
-  `placement-counts-20261222/real-and-five.txt` (both real days, 871d2181...) and `five-kinds.txt` (dbd8d756...). The first moves 4,968 of 9,543 experts.
-  `out/tmp-prod/deepseek_counts_ab.py` compares both placements on one server with recorded agent turns and one News request: 4 pairs, about 52 min, all cards.
-  It needs a build of that branch (`/build/deepseek-1214-placement-counts`), a review, and B sealed for it.
+- **Built and reviewed:** `--expert-placement-counts SHA256:FILE`, branch and build `deepseek-1214-placement-counts`, on top of the next server. The server
+  refuses a file with another hash, or one that does not list exactly the pack's experts. The A/B's file is private:
+  `placement-counts-20261222/max-1214-c4p.real-and-five.txt` (5e1875a9...).
+- **A/B, not run yet:** `out/tmp-prod/deepseek_counts_ab.py`, both placements on one server, 4 pairs of about 16 min, all cards. Its requests are outside
+  the counts' data: turns of three sessions from before 12-19, and eight News requests on stories from before 12-21 that no collection uses.
+- Hits per round turned into shares per token: a correction for drafts and lanes changes the gain by at most 0.2 points, so the file stays.
 - **To qualify again:** the placement changes which card rounds what, so answers can differ. Needed: the pack gate's `correct` (records, three placements,
   Engine tests), `startup` (memory) and `speed`, about 75 min. The gate must first pass the counts file to its servers and P5. The pack, the kernels, the codec gate and saved
   conversations are unaffected. Repeating the quality parts is not needed if `correct` shows the usual distance between placements.
@@ -258,6 +260,9 @@ about 60 minutes on all cards; (3) replay of real arrivals over the best two, ab
 - On 12-21 gathering took 560 of 3,832 s of prefill; two thirds of it belongs to first chunks. Layer 14 alone hides 7%, both together 10% of prefill time [C from M]; this
   morning 5 and 8%.
 - Code: `engram_feeder.{h,cpp}` (second staging area, a job per module), `program.cpp` `upload_columns` and `prefill_step`, one wait in `forward.cpp`.
+- **Built and reviewed, no GPU run yet:** branch `deepseek-1214-engram-ahead` (85b4adaed). It reads ahead only within a step of up to 16,384 tokens, so no
+  decode round meets a read in progress. Tonight's `feeder`, `ahead` and `replay` parts check bit-identical results and time it. Not covered by them:
+  restores from RAM and SSD, and full prefill mode.
 
 **B. Decode beside a prefill chunk.** Not one mixed forward, and no hand-made interleaving by layer. The encoder part of a chunk (layers 0 to 19) is queued as today. While it runs,
 the worker thread runs ordinary decode rounds on high-priority streams of both kinds of cards; the hardware fills the gaps. The 128-token tail and
