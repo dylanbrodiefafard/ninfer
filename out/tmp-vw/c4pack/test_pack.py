@@ -188,27 +188,47 @@ def test_common_planes_are_compared_one_by_one():
     assert common == {(0, 5, part, "mxfp4") for part in td.PARTS} | {(0, 3, "gate_up", "vq4b6")}
 
 
-def test_a_changed_vq4b6_encoder_keeps_the_other_planes(tmp_path):
+@pytest.mark.parametrize("codec", ["vq4b6", "vq4b7"])
+def test_shared_vq4_planes_need_the_same_encoder_and_feedback(tmp_path, codec):
     work = tmp_path / "early"
     (work / "planes").mkdir(parents=True)
     data = work / "planes/data.bin"
     data.write_bytes(b"x")
-    receipt = {
-        "inputs": {"encoder": 1, "vq4b6": "old"},
-        "file": data.name,
-        "data": pack.file_identity(data.stat()),
-        "planes": [[3, "down", "vq4b6", "f", 0, "d"], [3, "gate_up", "mxb3", "f", 9, "e"]],
-    }
-    (work / "planes/layer-00.json").write_text(json.dumps(receipt))
-    campaign = SimpleNamespace(args=SimpleNamespace(share=[work]), proved={})
-    # A pack without VQ4B6 takes the others; one with VQ4B6 must not encode it again unnoticed.
-    found = pack.Campaign.shared_planes(campaign, 0, {"encoder": 1})
-    assert found == {(3, "gate_up", "mxb3"): ("f", 9, "e")}
-    with pytest.raises(ValueError, match="another encoder, factors"):
-        pack.Campaign.shared_planes(campaign, 0, {"encoder": 1, "vq4b6": "new"})
-    assert len(pack.Campaign.shared_planes(campaign, 0, receipt["inputs"])) == 2
+    fed = {"encoder.cpp": "sha", "factors": {"0": "f0", "1": "f1"}, "plain": ["0:7"]}
+    unfed = {"encoder.cpp": "sha"}
+
+    def shared(made, now, *planes):
+        places = [[*plane, codec, "f", 0, "d"] for plane in planes]
+        receipt = {
+            "inputs": {"encoder": 1, codec: made},
+            "file": data.name,
+            "data": pack.file_identity(data.stat()),
+            "planes": [*places, [3, "gate_up", "mxb3", "f", 9, "e"]],
+        }
+        (work / "planes/layer-00.json").write_text(json.dumps(receipt))
+        campaign = SimpleNamespace(args=SimpleNamespace(share=[work]), proved={})
+        return len(pack.Campaign.shared_planes(campaign, 0, {"encoder": 1} | now))
+
+    down, gate_up, plain = (3, "down"), (3, "gate_up"), (7, "gate_up")
+    assert shared(fed, {codec: fed}, down, gate_up, plain) == 4
+    # Down planes and plain records do not depend on the factors, in either direction.
+    assert shared(fed, {codec: unfed}, down, plain) == 3
+    assert shared(unfed, {codec: fed}, down, plain) == 3
+    # Another layer's factor does not matter; this layer's does.
+    assert shared(fed, {codec: fed | {"factors": {"0": "f0", "1": "new"}}}, gate_up) == 2
+    # A pack without the codec takes the others.
+    assert shared(fed, {}, down, gate_up) == 1
+    # Nothing is encoded again unnoticed.
+    for now, plane in (
+        (unfed, gate_up),
+        (fed | {"factors": {"0": "new"}}, gate_up),
+        (fed | {"plain": []}, plain),
+        (fed | {"encoder.cpp": "new"}, down),
+    ):
+        with pytest.raises(ValueError, match="another encoder or feedback"):
+            shared(fed, {codec: now}, plane)
     with pytest.raises(ValueError, match="other importance or encoder"):
-        pack.Campaign.shared_planes(campaign, 0, {"encoder": 2})
+        shared(fed, {"encoder": 2}, down)
 
 
 def test_older_planes_are_used_only_in_codecs_with_the_same_bytes(tmp_path, monkeypatch):
@@ -266,9 +286,12 @@ def test_older_planes_are_used_only_in_codecs_with_the_same_bytes(tmp_path, monk
     assert prove(without).proved == {work: {"mxb3"}}
     assert {codec for *_, codec in encoded} == {"mxb3"}
     changed.clear()
-    for other in ({"factors": {"0": "g"}}, {"plain": []}, {"factors": None, "plain": None}):
-        with pytest.raises(ValueError, match="other factors or plain records"):
-            prove(without | {"vq4b6": now["vq4b6"] | other})
+    for other in (fed | {"factors": {"0": "g"}}, fed | {"plain": []}, {}):
+        with pytest.raises(ValueError, match="has other feedback"):
+            prove(without | {"vq4b6": {"vq4_encoder.cpp": "new"} | other})
+    # Another layer's factor does not matter.
+    other = {"factors": {"0": "f", "1": "new"}, "plain": ["0:1", "1:4"]}
+    assert "vq4b6" in prove(without | {"vq4b6": {"vq4_encoder.cpp": "new"} | other}).proved[work]
     with pytest.raises(ValueError, match="other importance"):
         prove(now | {"importance": "j"})
 

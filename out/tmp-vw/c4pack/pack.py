@@ -368,17 +368,26 @@ def without_code(inputs):
     return common | {"encoder": encoder}
 
 
-def feedback_inputs(inputs, codec):
-    """The factors and plain records of a VQ4 codec's planes, both None without error feedback."""
-    made = inputs.get(codec, {})
-    return made.get("factors"), made.get("plain")
-
-
 def has_feedback(record, inputs, codec="vq4b6"):
     """Whether the gate|up plane in this VQ4 codec of the record "layer:expert" was encoded with error
     feedback. ``inputs`` names the factors and the records that stay plain; down planes never have it."""
-    factors, plain = feedback_inputs(inputs, codec)
-    return factors is not None and record not in plain
+    made = inputs.get(codec, {})
+    return "factors" in made and record not in made["plain"]
+
+
+def feedback_key(inputs, codec, layer, source, part):
+    """The checksum of the factor that a VQ4 plane was encoded with, None without error feedback. Down
+    planes and plain records are the same with and without factors."""
+    if part == "down" or not has_feedback(f"{layer}:{source}", inputs, codec):
+        return None
+    return inputs[codec]["factors"][str(layer)]
+
+
+def vq4_key(inputs, codec, *plane):
+    """What decides one VQ4 plane beyond the general inputs: the encoder's files and the feedback."""
+    made = inputs.get(codec, {})
+    files = {key: value for key, value in made.items() if key not in ("factors", "plain")}
+    return files, feedback_key(inputs, codec, *plane)
 
 
 def vq4_counts(selection, inputs, codec="vq4b6"):
@@ -473,9 +482,9 @@ class Campaign:
     def shared_planes(self, layer, inputs):
         """{(source, part, codec): (file, offset, digest)} of the --share packs' planes of one layer.
         They must come from the same importance, checkpoint and encoders, and for a pack with a VQ4 codec
-        its planes also from the same VQ4 encoder, books, factors and plain records. Of the --share-older
-        packs only the codecs count that prove_older() found unchanged. A layer that a pack has not finished
-        gives none. assemble compares each plane with its SHA-256."""
+        its planes also from the same VQ4 encoder and books, each with the feedback that it gets here. Of the
+        --share-older packs only the codecs count that prove_older() found unchanged. A layer that a pack has
+        not finished gives none. assemble compares each plane with its SHA-256."""
         found = {}
         for work, codecs in self.proved.items():
             for source, part, codec, *place in self.older_receipt(work, layer, inputs)["planes"]:
@@ -487,20 +496,22 @@ class Campaign:
                 continue
             receipt = json.loads(path.read_text())
             theirs = receipt["inputs"]
-            changed = {codec for codec in vq4_plane.BOOKS if theirs.get(codec) != inputs.get(codec)}
             data = path.with_name(receipt["file"])
             if {k: v for k, v in theirs.items() if k not in vq4_plane.BOOKS} != {
                 k: v for k, v in inputs.items() if k not in vq4_plane.BOOKS
             } or file_identity(data.stat()) != receipt["data"]:
                 raise ValueError(f"{path}: other importance or encoder, or its planes changed")
-            if refused := changed & inputs.keys() & {plane[2] for plane in receipt["planes"]}:
-                raise ValueError(
-                    f"{path}: its {sorted(refused)} planes have another encoder, factors or plain records;"
-                    " encode with the same --vq4b6 options from the same checkout, or do not share this folder"
-                )
             for source, part, codec, *place in receipt["planes"]:
-                if codec not in changed:
-                    found.setdefault((source, part, codec), tuple(place))
+                if codec in vq4_plane.BOOKS:
+                    if codec not in inputs:
+                        continue
+                    plane = (codec, layer, source, part)
+                    if vq4_key(theirs, *plane) != vq4_key(inputs, *plane):
+                        raise ValueError(
+                            f"{path}: {codec} {part} of {source} has another encoder or feedback; encode with"
+                            " the same --vq4b6 options from the same checkout, or do not share this folder"
+                        )
+                found.setdefault((source, part, codec), tuple(place))
         return found
 
     @staticmethod
@@ -512,11 +523,11 @@ class Campaign:
         receipt = json.loads(path.read_text())
         if without_code(receipt["inputs"]) != without_code(inputs):
             raise ValueError(f"{path}: other importance, checkpoint, ggml or MXB3 books")
-        for codec in (
-            {plane[2] for plane in receipt["planes"]} & vq4_plane.BOOKS.keys() & inputs.keys()
-        ):
-            if feedback_inputs(receipt["inputs"], codec) != feedback_inputs(inputs, codec):
-                raise ValueError(f"{path}: its {codec} planes have other factors or plain records")
+        for source, part, codec, *_ in receipt["planes"]:
+            if codec in vq4_plane.BOOKS and codec in inputs:
+                plane = (codec, layer, source, part)
+                if feedback_key(receipt["inputs"], *plane) != feedback_key(inputs, *plane):
+                    raise ValueError(f"{path}: {codec} {part} of {source} has other feedback")
         files = {str(path.with_name(receipt["file"])): receipt["data"], **receipt["shared"]}
         if not all(map(unchanged, files, files.values())):
             raise ValueError(f"{path}: its planes changed")
@@ -534,10 +545,8 @@ class Campaign:
                 for source, part, codec, *_, digest in receipt["planes"]:
                     if codec in vq4_plane.BOOKS and codec not in inputs:
                         continue
-                    fed = part == "gate_up" and has_feedback(
-                        f"{layer}:{source}", receipt["inputs"], codec
-                    )
-                    planes[codec, part, fed].append((digest, layer, source))
+                    key = feedback_key(receipt["inputs"], codec, layer, source, part)
+                    planes[codec, part, key is not None].append((digest, layer, source))
             jobs, expected = [], []
             for (codec, part, _), known in sorted(planes.items()):
                 for digest, layer, source in sorted(known)[:OLDER_SAMPLES]:  # In effect random.
@@ -782,7 +791,7 @@ def assemble(campaign):
     for codec, planes_of in counts.items():
         if any(planes_of.values()):
             print(f"{codec} planes: {planes_of}", flush=True)
-        without_factors = feedback_inputs(made, codec)[0] is None
+        without_factors = "factors" not in made.get(codec, {})
         if planes_of["gate_up_plain"] and without_factors and not args.vq4b6_no_feedback:
             raise ValueError(
                 f"no {codec} plane has error feedback; pass --vq4b6-no-feedback if intended"
@@ -830,9 +839,8 @@ def assemble(campaign):
         for expert, part, codec, *_, digest in receipt["planes"]:
             plane = records[layer][str(expert)][part] = {"sha256": digest}
             if codec in vq4_plane.BOOKS:
-                plane["feedback"] = part == "gate_up" and has_feedback(
-                    f"{layer}:{expert}", receipt["inputs"], codec
-                )
+                key = feedback_key(receipt["inputs"], codec, layer, expert, part)
+                plane["feedback"] = key is not None
     write(
         args.work / "receipt.json",
         {
