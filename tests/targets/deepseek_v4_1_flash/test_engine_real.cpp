@@ -1495,7 +1495,7 @@ ProfileSnapshot profile_snapshot(const std::filesystem::path& stem, std::string_
     for (std::size_t layer = 0; layer < counts.size(); ++layer) {
         const auto width = ids[layer].size();
         require(
-            counts[layer].size() == width && width >= ds::kExperts &&
+            counts[layer].size() == width && width >= ninfer::ops::kIqMinExpertsPerLayer &&
                 width <= ds::kWideRouterStride && (profile != "cal1" || width == ds::kExperts) &&
                 (profile != "code" || width == static_cast<std::size_t>(ds::kCodeWidths[layer])),
             "route snapshot includes padding or drops live experts");

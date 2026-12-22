@@ -26,7 +26,7 @@ inline constexpr std::int32_t kIqExpertMaskWords = iq_expert_mask_words(IqExpert
 
 /**
  * One layer's (or DSpark stage's) routed experts as iq_clamped_experts reads them. The table's
- * extent E is the true width: 192–320 for Target or 64 for DSpark.
+ * extent E is the true width: 6–320 for Target or 64 for DSpark.
  *
  *   records  I64 [E] on the device, the U64 bit pattern of each expert's record address: a
  *            kIqRecordAlignment-aligned record (ninfer/ops/iq_expert_record.h) in device memory or

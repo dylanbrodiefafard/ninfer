@@ -164,7 +164,7 @@ void publish_pair(const I8G32Activation& x, const Tensor& expert_ids, const Tens
         const auto stride = router->logits.ne[0];
         require((stride == kIqCoreExpertsPerLayer || stride == kIqCodeExpertsPerLayer ||
                  stride == kIqExpertsPerLayer) &&
-                    router->width >= kIqCoreExpertsPerLayer && router->width <= stride &&
+                    router->width >= kIqMinExpertsPerLayer && router->width <= stride &&
                     is_tensor(router->logits, DType::FP32, stride, tokens) &&
                     is_tensor(router->bias, DType::FP32, stride, 1) && std::isfinite(router->scale),
                 kOp, "expected aligned FP32 logits [S,T], bias [S], valid width and finite scale");
@@ -435,7 +435,7 @@ void iq_expert_route_counts(const Tensor& expert_ids, Tensor& counts, cudaStream
     const auto stride = counts.ne[0];
     if (offsets.data != nullptr) {
         require(is_tensor(offsets, DType::I32, layers + 1, 1) &&
-                    stride >= layers * kIqCoreExpertsPerLayer &&
+                    stride >= layers * kIqMinExpertsPerLayer &&
                     stride <= layers * kIqExpertsPerLayer &&
                     is_tensor(counts, DType::I64, stride, 1) && !overlaps(counts, offsets),
                 kOp, "invalid compact I64 counts or I32 layer offsets");

@@ -20,6 +20,7 @@ usage: forward.py [--arms-file FILE] [--collect DIR] C3FWD_ARGS...
 import argparse
 import hashlib
 import json
+import struct
 import subprocess
 import sys
 import types
@@ -33,6 +34,7 @@ import c3fwd
 import gguf
 import numpy as np
 import torch
+from iq_bank_decode import decode_bank
 from tools.reference.deepseek_v4_1_flash.measure_forward import EXPERTS
 from tools.reference.deepseek_v4_1_flash.measure_stats import Importance
 
@@ -174,22 +176,148 @@ class BookCodec:
         return (values * scale).view(len(exponents), -1).to(torch.bfloat16)
 
 
+PACK_PARTS = (("gate_up", 4608, 5120), ("down", 5120, 2304))
+PACK_FORMATS = {
+    "GGML_IQ1_M": "IQ1_M",
+    "GGML_IQ2_XXS": "IQ2_XXS",
+    "GGML_IQ2_XS": "IQ2_XS",
+    "MXB3_BOOK64": "mxb3",
+    "MXFP4_E2M1": "source",
+}
+
+
+class PackedArtifact:
+    """The routed records of a typed 1214 pack, read from its own bytes.
+
+    The measurement worktree's container reader does not know the 3-bit format, so this reads the
+    directory itself. Records come from the codec buckets, and in a shared inventory also from the
+    core planes. c4pack/pack.py verify checks the same bytes against the checkpoint.
+    """
+
+    def __init__(self, path):
+        with Path(path).open("rb") as stream:
+            magic, size = struct.unpack("<8sQ", stream.read(16))
+            if magic != b"NINFER\x00\x02":
+                raise ValueError(f"{path}: not a NInfer v2 artifact")
+            objects = json.loads(stream.read(size))["objects"]
+        self.payload = (16 + size + 4095) // 4096 * 4096
+        self.objects = {o["name"]: o for o in objects}
+        self.data = np.memmap(path, np.uint8, "r")
+        self.version = int(self.ids("text/routed_experts/decomp_codec_inventory_version")[0])
+        if self.version not in (1, 2):
+            raise ValueError(f"{path}: unknown inventory version")
+
+    def raw(self, name):
+        obj = self.objects[name]
+        start = self.payload + obj["offset"]
+        return self.data[start : start + obj["bytes"]]
+
+    def ids(self, name):
+        return self.raw(name).view("<i4")
+
+    def experts(self, layer):
+        """{source ID: ((format, plane bytes) of gate|up, the same of down)}, in router order."""
+        prefix = f"text/layers/{layer}/"
+        rows = self.ids(prefix + "router/decomp/rows").reshape(-1, 3)
+        found = {}
+        bucket = prefix + "routed_experts/decomp_extra/codec/"
+        members = {
+            name.removesuffix("source_ids"): self.ids(name).tolist()
+            for name in self.objects
+            if name.startswith(bucket) and name.endswith("/source_ids")
+        }
+        if self.version == 1:
+            core = self.ids("text/routed_experts/kept_experts").reshape(LAYERS, -1)[layer].tolist()
+            taken = {e for ids in members.values() for e in ids}
+            members[prefix + "routed_experts/"] = [None if e in taken else e for e in core]
+        for stem, ids in members.items():
+            for slot, expert in enumerate(ids):
+                if expert is None:
+                    continue
+                if expert in found:
+                    raise ValueError(f"{layer}:{expert}: two stored records")
+                record = []
+                for part, *_ in PACK_PARTS:
+                    planes = self.raw(stem + part).reshape(len(ids), -1)
+                    record.append((PACK_FORMATS[self.objects[stem + part]["format"]], planes[slot]))
+                found[expert] = tuple(record)
+        listed = rows[:, 0].tolist()
+        if sorted(found) != listed:
+            raise ValueError(f"layer {layer}: the router and the stored records differ")
+        return {expert: found[expert] for expert in listed}
+
+    @staticmethod
+    def book_rows(plane, rows, columns):
+        """An MXB3 plane as BookCodec's (nibble codes, book of each group, exponent of each group).
+
+        Chunk layout: storage-layouts.md Section 8.7. Rows are g + 8 r of a 16-row tile, weights
+        32 (4 q + s) + 8 t + j of a 256-weight segment.
+        """
+        tiles, segments = rows // 16, columns // 256
+        chunks = plane.view(tiles * segments, 1680)
+        words = chunks[:, :1536].reshape(-1, 3, 8, 4, 2, 2, 4)  # u, g, t, q, r, byte
+        nibbles = torch.stack((words & 15, words >> 4), -1).flatten(-2)  # j
+        last = sum((nibbles[:, u] >> 3) << u for u in range(3))
+        codes = torch.cat((nibbles & 7, last[:, None]), 1)  # s, g, t, q, r, j
+        # To tile, r, g, segment, q, s, t, j: rows first, then weights.
+        codes = codes.view(tiles, segments, 4, 8, 4, 2, 2, 8).permute(0, 6, 3, 1, 5, 2, 4, 7)
+        codes = codes.reshape(rows, columns)
+        described = chunks[:, 1536:1664].reshape(tiles, segments, 8, 2, 8).permute(0, 3, 2, 1, 4)
+        described = described.reshape(rows, -1)  # g, r, ib
+        base = chunks[:, 1664:].reshape(tiles, segments, 8, 2).permute(0, 3, 2, 1)
+        base = base.reshape(rows, segments).repeat_interleave(8, 1)
+        packed = codes[:, ::2] | codes[:, 1::2] << 4
+        return packed, (described & 63).flatten(), base - (described >> 6)
+
+    def planes(self, record, device):
+        """{projection: (rows, info), ("book", BookCodec's arrays) or "source"} of one record."""
+        out = {}
+        for (name, raw), (part, rows, columns) in zip(record, PACK_PARTS, strict=True):
+            projections = PLANES[part]
+            if name == "source":
+                out |= dict.fromkeys(projections, name)
+                continue
+            plane = torch.from_numpy(np.array(raw)).to(device)
+            if name == "mxb3":
+                codes, books, exponents = self.book_rows(plane, rows, columns)
+                fields = codes, books.view(rows, -1), exponents
+            else:
+                blocks = decode_bank(plane[None], "GGML_" + name, rows, columns)[0]
+                fields = (blocks.reshape(rows, -1),)
+            if part == "gate_up":  # Each tile holds eight gate rows, then eight up rows.
+                split = [f.view(-1, 2, 8, f.shape[-1]).unbind(1) for f in fields]
+                views = [[f[half].reshape(rows // 2, -1) for f in split] for half in (0, 1)]
+            else:
+                views = [list(fields)]
+            for projection, view in zip(projections, views, strict=True):
+                if name == "mxb3":
+                    out[projection] = "book", (view[0], view[1].flatten(), view[2])
+                else:
+                    info = SimpleNamespace(ne=(columns, len(view[0]), 1), type_name=name)
+                    out[projection] = view[0].reshape(1, -1), info
+        return out
+
+
 class Donors:
     """Alternative encodings of single records.
 
     A donor directory has one GGUF per layer, its experts in the order of an ID list. An arm names a
-    donor as NAME (the whole record), NAME:gate_up or NAME:down. Two names need no directory:
+    donor as NAME (the whole record), NAME:gate_up or NAME:down. An entry {"pack": FILE} reads the
+    records of a typed pack instead, each in its own codecs. Two names need no directory:
     `source` is the checkpoint's own MXFP4 record, `mxb3` its 3-bit encoding by BookCodec.
     """
 
     def __init__(self, entries, arms):
+        self.packs = {n: PackedArtifact(e["pack"]) for n, e in entries.items() if "pack" in e}
+        entries = {name: e for name, e in entries.items() if "pack" not in e}
         self.dirs = {name: Path(e["dir"]) for name, e in entries.items()}
         self.ids = {name: json.loads(Path(e["ids"]).read_text()) for name, e in entries.items()}
+        known = {"source", "mxb3", *self.dirs, *self.packs}
         used = {v for spec in arms.values() for v in spec.get("donor", {}).values()}
         self.variants = sorted(used)
         for variant in self.variants:
             name, _, planes = variant.partition(":")
-            if planes not in PLANES or (name not in ("source", "mxb3") and name not in self.dirs):
+            if planes not in PLANES or name not in known:
                 raise ValueError(f"unknown donor {variant}")
 
     def planes(self, tensors, name, layer, expert, device):
@@ -221,6 +349,12 @@ class Donors:
             keep = PLANES[part]
             if name in ("source", "mxb3"):
                 found[donor_key(expert, variant)] = dict.fromkeys(keep, name)
+                continue
+            if name in self.packs:
+                if name not in readers:
+                    readers[name] = self.packs[name].experts(layer)
+                planes = self.packs[name].planes(readers[name][expert], device)
+                found[donor_key(expert, variant)] = {p: planes[p] for p in keep}
                 continue
             if name not in readers:
                 path = self.dirs[name] / f"layer-{layer:02d}.gguf"
@@ -360,8 +494,8 @@ def install(arms, donors, collector):
         def book_plane(self, projection, slots):
             """Encoded on first use and kept packed for the layer, at the source's size."""
             key = projection, int(slots)
-            if self.books is None:
-                self.books, self.importance = BookCodec(self.device), ExpertImportance(self.layer)
+            self.books = self.books or BookCodec(self.device)
+            self.importance = self.importance or ExpertImportance(self.layer)
             if key not in self.encoded:
                 data, scales = self.lazy[projection].get(slots)
                 columns = self.importance.columns(projection, int(slots))
@@ -380,6 +514,10 @@ def install(arms, donors, collector):
                         plane = self.book_plane(projection, slots[row : row + 1])
                     elif planes[projection] == "source":
                         plane = self.experts(projection, slots[row : row + 1], False)[0]
+                    elif planes[projection][0] == "book":
+                        if self.books is None:
+                            self.books = BookCodec(self.device)
+                        plane = self.books.decode(*planes[projection][1])
                     else:
                         plane, info = planes[projection]
                         if info is not None:

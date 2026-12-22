@@ -868,9 +868,10 @@ constexpr MixedPairs kMxb3MixedPairs{{
 }};
 
 void run_projection_buckets(Totals& totals, bool sanitizer, const MixedPairs& pairs,
-                            const std::string& label) {
+                            const std::string& label,
+                            const std::vector<int>& widths = {ops::kIqCodeExpertsPerLayer,
+                                                              ops::kIqExpertsPerLayer}) {
     constexpr std::uint64_t seed = 6138;
-    constexpr std::array widths{ops::kIqCodeExpertsPerLayer, ops::kIqExpertsPerLayer};
     const auto extents =
         sanitizer ? std::vector{5, 49} : std::vector{1, 4, 5, 8, 9, 16, 47, 48, 49, 96, 97, 4096};
     for (const auto width : widths) {
@@ -1292,6 +1293,10 @@ int main(int argc, char** argv) {
             const bool sanitizer = mode == "--mixed-sanitizer";
             run_projection_buckets(totals, sanitizer, kIqMixedPairs, "IQ");
             run_projection_buckets(totals, sanitizer, kMxb3MixedPairs, "MXB3");
+        } else if (mode == "--narrow") {
+            // Tables with fewer experts than the cal1 core.
+            run_projection_buckets(totals, false, kIqMixedPairs, "IQ", {14, 129, 191});
+            run_projection_buckets(totals, false, kMxb3MixedPairs, "MXB3", {14, 129, 191});
         } else if (mode == "--mxb3" || mode == "--mxb3-sanitizer") {
             run_mxb3(totals, mode == "--mxb3" ? SpecialScope::Full : SpecialScope::Sanitizer);
         } else if (mode == "--mxb3-records") {

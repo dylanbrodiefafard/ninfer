@@ -56,6 +56,8 @@ inline constexpr std::int32_t kIqCoreExpertsPerLayer  = 192;
 inline constexpr std::int32_t kIqCodeExpertsPerLayer  = 224;
 inline constexpr std::int32_t kIqExpertsPerLayer      = 320;
 inline constexpr std::int32_t kIqExpertRoutesPerToken = 6;
+// The narrowest routed layer: every token needs that many distinct experts.
+inline constexpr std::int32_t kIqMinExpertsPerLayer = kIqExpertRoutesPerToken;
 
 // The DSpark drafter's routing (plans/deepseek-v4.1-flash.md Section 3.2): the 64 experts each
 // stage keeps of its 128, three routes per token, at the same H and I.

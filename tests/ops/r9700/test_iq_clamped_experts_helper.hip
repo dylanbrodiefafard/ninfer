@@ -1160,10 +1160,11 @@ void run_projection_timing() {
 }
 
 void check_mixed_staged(Totals& totals, const MappedFlag& flag,
-                        std::span<const IqExpertCodecPair, kDistinct> pairs) {
+                        std::span<const IqExpertCodecPair, kDistinct> pairs,
+                        std::initializer_list<int> widths = {224, 320}) {
     constexpr auto cap = ops::kIqHelperMaxTokens;
     DeviceCall dev(cap, ops::IqExpertSchedule::Mixed);
-    for (const int width : {224, 320}) {
+    for (const int width : widths) {
         const auto seed = static_cast<std::uint64_t>(width);
         auto bank       = make_bank(pairs.front(), seed, {}, width, pairs);
         std::mt19937_64 rng(seed);
@@ -1178,7 +1179,7 @@ void check_mixed_staged(Totals& totals, const MappedFlag& flag,
                 if (extent == cap && t != extent - 1) {
                     std::fill_n(call.experts.begin() + t * kRoutes + 1, kRoutes - 1,
                                 ops::kIqHelperInactiveExpert);
-                } else if (t % 4 == 1 && (extent > 8 || width == 224)) {
+                } else if (t % 4 == 1 && (extent > 8 || width != kExperts)) {
                     // At the wider bank the narrow extents keep every row, so that their items are
                     // as wide as the kernels.
                     std::fill_n(call.experts.begin() + t * kRoutes, kRoutes,
@@ -1216,7 +1217,8 @@ void check_mixed_staged(Totals& totals, const MappedFlag& flag,
 // paths on either side of the Split48 DMA boundary. No padded record pointers are allocated.
 void check_compact_mailbox(Totals& totals,
                            ops::IqExpertSchedule schedule = ops::IqExpertSchedule::Homogeneous,
-                           std::span<const IqExpertCodecPair, kDistinct> pairs = kMixedPairs) {
+                           std::span<const IqExpertCodecPair, kDistinct> pairs = kMixedPairs,
+                           std::initializer_list<int> mixed_widths = {224, 320}) {
     constexpr int kCapacity = static_cast<int>(kExpertMailboxDmaTokens);
 
     struct Packet {
@@ -1266,7 +1268,7 @@ void check_compact_mailbox(Totals& totals,
     const HipStream stream;
     std::uint64_t next_sequence = 1;
     const bool mixed            = schedule == ops::IqExpertSchedule::Mixed;
-    const auto widths = mixed ? std::vector{224, 320} : std::vector{193, 201, 257, 309, 320};
+    const auto widths = mixed ? std::vector(mixed_widths) : std::vector{193, 201, 257, 309, 320};
     for (const int width : widths) {
         const auto seed     = static_cast<std::uint64_t>(width);
         const Bank bank     = make_bank(kPair, seed, random_experts(kPair, seed), width,
@@ -1439,6 +1441,14 @@ int main(int argc, char** argv) {
         if (argc > 1 && std::string_view(argv[1]) == "--mixed") {
             check_mixed_staged(totals, flag, kMixedPairs);
             check_compact_mailbox(totals, ops::IqExpertSchedule::Mixed);
+        } else if (argc > 1 && std::string_view(argv[1]) == "--narrow") {
+            // Banks with fewer experts than the cal1 core, every codec in both planes.
+            for (const auto pairs : {std::span{kMixedPairs}, std::span{kMxfp4MixedPairs},
+                                     std::span{kMxb3MixedPairs}}) {
+                check_mixed_staged(totals, flag, pairs, {14, 129, 191});
+            }
+            check_compact_mailbox(totals, ops::IqExpertSchedule::Mixed, kMxb3MixedPairs,
+                                  {129, 191});
         } else if (argc > 1 && std::string_view(argv[1]) == "--mxfp4") {
             // MXFP4 in one or both planes, homogeneous and in mixed packets with the GGUF codecs.
             check_lanes(totals, m4, &decode_mxfp4_lanes);

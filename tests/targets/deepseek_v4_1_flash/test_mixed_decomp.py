@@ -225,7 +225,7 @@ def test_mixed_pack_projects_independently_and_preserves_compacted_source_bytes(
         bucket = result.find(p.bucket_prefix(0, (new_gate, down)) + "source_ids")
         payload_start = result.payload_offset
     for spec, bad_word, message in (
-        (marker, 2, "unknown decomp codec inventory version"),
+        (marker, 3, "unknown decomp codec inventory version"),
         (bucket, 193, "invalid codec bucket members"),  # Duplicate across distinct buckets.
         (bucket, 195, "invalid codec bucket members"),  # Inactive source.
         (bucket, 3, "missing codec buckets"),  # Valid core override, uncovered extra.

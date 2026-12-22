@@ -118,7 +118,7 @@ void iq_clamped_experts(const I8G32Activation& x, const Tensor& expert_ids,
                    "route_weights must be aligned contiguous FP32 [K,T]");
     const std::int32_t width = experts.records.ne[0];
     require(routing == IqExpertRouting::Target
-                ? width >= kIqCoreExpertsPerLayer && width <= kIqExpertsPerLayer
+                ? width >= kIqMinExpertsPerLayer && width <= kIqExpertsPerLayer
                 : width == kDsparkExpertsPerStage,
             "unsupported record table width");
     require_tensor(experts.records, DType::I64, width, 1,
