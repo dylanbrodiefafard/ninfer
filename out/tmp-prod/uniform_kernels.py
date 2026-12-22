@@ -3,6 +3,7 @@
 
     uniform_kernels.py BASE_BUILD NEW_BUILD
     uniform_kernels.py --r9700-digest BUILD
+    uniform_kernels.py --5090-digest BUILD
 
 Runs where both build trees and the GPU toolchains are visible. The kernels of a uniform pack are the
 ones the base build has. On the 5090 each must have a twin with identical instructions, or a
@@ -16,7 +17,8 @@ against the base build cover them. The same holds for the R9700's changed projec
 IQ2_XXS, IQ2_XS and MXB3, which group their table reads; every other R9700 kernel is judged.
 
 The second form prints one SHA-256 of the instructions, with operands, of every R9700 expert kernel,
-so that test results of one build can be tied to another.
+so that test results of one build can be tied to another. The third does so for the 5090's kernels that
+the first form reads; it leaves out their names, which contain a hash of the build.
 """
 
 import collections
@@ -184,7 +186,20 @@ def r9700_digest(build):
     return hashlib.sha256("\0".join(sorted(kernels)).encode()).hexdigest()
 
 
+def cuda_digest(build):
+    kernels = []
+    for path in CUDA_OBJECTS:
+        found = cuda_kernels(build / path)
+        if not found:
+            raise SystemExit(f"5090 {build / path}: no kernels found")
+        kernels += ["\n".join([path, *code]) for code in found.values()]
+    return hashlib.sha256("\0".join(sorted(kernels)).encode()).hexdigest()
+
+
 def main():
+    if sys.argv[1] == "--5090-digest":
+        print(cuda_digest(Path(sys.argv[2])))
+        return 0
     if sys.argv[1] == "--r9700-digest":
         print(r9700_digest(Path(sys.argv[2])))
         return 0

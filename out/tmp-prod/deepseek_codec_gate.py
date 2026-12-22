@@ -22,6 +22,9 @@ The codecs may own R9700 memory only once their correctness tests have passed th
 --seal, and with it every GPU part, is refused until all have passed on an R9700 in one build that
 has the R9700 kernels of the build under test.
 
+--adopt takes over a passed part of deepseek-1214-c4-v9 that the changed R9700 kernels cannot affect, after
+comparing the two plans, the sources and every 5090 expert kernel.
+
 --seal runs on the CPU and hashes the build. It takes a pack's hash from an earlier build's sealed plan
 if the file still has the stamp recorded there, and hashes it otherwise; the GPU parts then only compare
 file stamps.
@@ -229,6 +232,12 @@ SCRIPTS = (
 SEALED_BEFORE = ("deepseek-1214-c4-v9", "deepseek-1214-c4-v7")
 
 
+# The build whose passed parts --adopt may take over, these parts, and the only sources that differ.
+ADOPTED_BUILD = "deepseek-1214-c4-v9"
+ADOPTED_PARTS = ("primary", "racecheck", "margin")
+R9700_KERNELS = "src/ops/r9700/iq_clamped_experts_helper_kernels.cuh"
+
+
 def gate_sources():
     here = Path(__file__).resolve().parent
     return {name: gate.digest(here / name) for name in SCRIPTS}
@@ -350,6 +359,48 @@ def seal():
         },
         "gate_sha256": gate_sources(),
     }
+
+
+def adopt(part):
+    """Take over the other build's receipt of a part that tests nothing in which the builds differ."""
+    if part not in ADOPTED_PARTS:
+        raise RuntimeError(f"{part} runs the changed R9700 kernels: run it on this build")
+    source = results_root(ADOPTED_BUILD)
+    theirs, ours = (json.loads((root / "plan.json").read_text()) for root in (source, ROOT))
+    for key in ("files", "argv", "image", "engram"):
+        if theirs[key] != ours[key]:
+            raise RuntimeError(f"the two plans differ in {key}")
+    revisions = (theirs["source_revision"], ours["source_revision"])
+    changed = gate.run(
+        *("git", "-C", WORKTREE, "diff", "--name-only", *revisions, "--", ".", ":!out")
+    )
+    if changed.split() != [R9700_KERNELS]:
+        raise RuntimeError(f"the two builds differ in more than the R9700 kernels: {changed}")
+    for name, plan in ((ADOPTED_BUILD, theirs), (BUILDS["codec"].name, ours)):
+        path = str(Path("/build") / name / CUDA_TEST)
+        now = gate.run("docker", "exec", gate.BUILDER, "sha256sum", path).split()[0]
+        if now != plan["binaries"]["codec"][CUDA_TEST]:
+            raise RuntimeError(f"{path} changed after sealing")
+    script = str(BUILDS["codec"] / "source/out/tmp-prod/uniform_kernels.py")
+    digests = {
+        gate.run(
+            *("docker", "exec", gate.BUILDER, "python3", script, "--5090-digest", f"/build/{name}"),
+            timeout=300,
+        )
+        for name in (ADOPTED_BUILD, BUILDS["codec"].name)
+    }
+    if len(digests) != 1:
+        raise RuntimeError("the two builds have different 5090 kernels")
+    target = ROOT / f"{part}.json"
+    if target.exists():
+        raise RuntimeError(f"{target} exists already")
+    receipt = source / f"{part}.json"
+    value = json.loads(receipt.read_text())
+    if value["status"] != "measured":
+        raise RuntimeError(f"{receipt} is not a passed part")
+    origin = {"build": ADOPTED_BUILD, "receipt_sha256": gate.digest(receipt)}
+    atomic_json(target, value | {"adopted_from": origin})
+    print(f"{part}: taken over from {ADOPTED_BUILD}: {target}")
 
 
 def container(part):
@@ -1125,12 +1176,15 @@ def main():
         action="store_true",
         help="CPU only: judge the logits of a finished program part",
     )
+    mode.add_argument(
+        "--adopt", action="store_true", help=f"CPU only: take over --only's part of {ADOPTED_BUILD}"
+    )
     parser.add_argument("--only", choices=PARTS)
     parser.add_argument("--build", choices=tuple(CODEC_BUILDS), default=BUILDS["codec"].name)
     args = parser.parse_args()
     if args.build != BUILDS["codec"].name:
         select_build(args.build)
-    if (args.execute or args.worker) and args.only is None:
+    if (args.execute or args.worker or args.adopt) and args.only is None:
         parser.error("--only is required")
 
     def stop(signum, _frame):
@@ -1153,6 +1207,8 @@ def main():
             print(path)
         elif args.compare:
             compare_logits(ROOT)
+        elif args.adopt:
+            adopt(args.only)
         elif args.execute:
             execute(args.only)
         else:

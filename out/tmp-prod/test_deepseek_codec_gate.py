@@ -78,6 +78,50 @@ class CodecGateTest(unittest.TestCase):
                 pack.write_text("ab")
                 self.assertEqual(codec.known_digest(pack), gate.digest(pack))
 
+    def test_adopt_refuses_any_other_difference(self):
+        plan = {key: key for key in ("files", "argv", "image", "engram")} | {
+            "source_revision": "r",
+            "binaries": {"codec": {codec.CUDA_TEST: "sha"}},
+        }
+
+        def attempt(part="racecheck", changed=codec.R9700_KERNELS, sha="sha", digests="aa", **own):
+            def run(*argv, **_):
+                if argv[0] == "git":
+                    return changed
+                if "sha256sum" in argv:
+                    return f"{sha}  test"
+                return digests[0] if argv[-1].endswith(codec.ADOPTED_BUILD) else digests[1]
+
+            with tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                source, target = root / codec.ADOPTED_BUILD, root / "own"
+                source.mkdir()
+                target.mkdir()
+                (source / "plan.json").write_text(json.dumps(plan))
+                (source / "racecheck.json").write_text('{"status": "measured", "result": 1}')
+                (target / "plan.json").write_text(json.dumps(plan | own))
+                with (
+                    mock.patch.object(codec, "results_root", lambda build: root / build),
+                    mock.patch.object(codec, "ROOT", target),
+                    mock.patch.object(gate, "run", run),
+                ):
+                    codec.adopt(part)
+                return json.loads((target / "racecheck.json").read_text())
+
+        value = attempt()
+        self.assertEqual((value["status"], value["result"]), ("measured", 1))
+        self.assertEqual(value["adopted_from"]["build"], codec.ADOPTED_BUILD)
+        for case in (
+            {"part": "program"},
+            {"changed": codec.R9700_KERNELS + "\nsrc/core/device.cpp"},
+            {"changed": ""},
+            {"sha": "other"},
+            {"digests": "ab"},
+            {"argv": "other"},
+        ):
+            with self.subTest(case), self.assertRaises(RuntimeError):
+                attempt(**case)
+
     def test_margin_needs_the_option_and_full_helpers(self):
         line = f"deepseek helper margin bytes={128 << 20}\n"
         owners = {
