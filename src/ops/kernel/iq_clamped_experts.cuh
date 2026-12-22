@@ -205,6 +205,15 @@ __device__ __forceinline__ void mma(int (&c)[4], const std::uint32_t (&w)[2][2],
 
 // --- Decode route ---------------------------------------------------------------------------
 
+// Steps `next` by `stride` elements. The empty asm makes the result opaque: in a loop whose trip
+// count is not constant the compiler otherwise replaces the steps by precomputed multiples of the
+// stride, which exceed the register budget and spill.
+template <class T>
+__device__ __forceinline__ void advance_stream(const T*& next, std::int64_t stride) {
+    next += stride;
+    asm("" : "+l"(next));
+}
+
 // One warp's share of a 16-row tile: `kb_count` chunks from `chunks` (super-blocks kb_first..),
 // against an I8G32 activation whose column n of the job is cols[n]. `first` is the lane's part
 // of the first chunk, loaded by the caller before its grid-staging barrier so that the record's
@@ -264,11 +273,11 @@ decode_warp_tile(const std::uint8_t* chunks, int kb_first, int kb_count, const s
         for (int ib = 0; ib < iq_mma::kSubBlocks; ++ib) {
             acts[ib] = make_uint2(0, 0);
             if (b_load) { acts[ib] = __ldg(reinterpret_cast<const uint2*>(next_act)); }
-            next_act += code_stride;
+            advance_stream(next_act, code_stride);
 #pragma unroll
             for (int j = 0; j < kLaneTokens; ++j) {
                 scales[ib][j] = d_active[j] ? __ldg(next_scale[j]) : 0.0F;
-                next_scale[j] += param_stride;
+                advance_stream(next_scale[j], param_stride);
             }
         }
 #pragma unroll
