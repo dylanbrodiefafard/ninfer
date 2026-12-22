@@ -627,6 +627,13 @@ def test_an_evening_needs_the_codec_gate_of_its_build(host):
         host.run()
 
 
+def test_an_evening_of_a_marked_pack_needs_the_margin_part_first(host):
+    host.sides[0][1]["helper_margin_mib"] = 128
+    with pytest.raises(RuntimeError, match="b needs the codec gate's part margin"):
+        host.run()
+    assert host.order == []
+
+
 def test_a_stopped_evening_ends_the_codec_gate_in_order(tmp_path, monkeypatch):
     class Child:
         code, calls = None, []

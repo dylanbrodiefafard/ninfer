@@ -857,6 +857,8 @@ def verify(campaign):
     campaign.summary()
     receipt = json.loads((args.work / "receipt.json").read_text())
     keep = json.loads((args.work / "keep.json").read_text())["kept_experts"]
+    if "helper_margin_mib" not in receipt:
+        raise ValueError("an older packer assembled this pack: assemble it again")
     if receipt["helper_margin_mib"] != args.expert_helper_margin:
         raise ValueError("assemble ran with another --expert-helper-margin")
     if receipt["list_sha256"] != campaign.list_sha256:

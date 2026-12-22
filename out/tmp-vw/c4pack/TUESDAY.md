@@ -12,7 +12,7 @@ marks it, and the gate and the start script then pass the option on. The coordin
 03u4n, A and B start without the option. What this file says about B as the first pack holds for B+, and what it says about
 A as the backup for B. If the server fails in the evening, B+ has no other build: seal B again in the
 `deepseek-1214-c4-v8` checkout. `--seal` of B+ needs no option of its own. Its receipt also needs the codec gate's part `margin`,
-which the evening command does not run: `deepseek_codec_gate.py --build deepseek-1214-c4-v9 --execute --only margin`.
+which the evening command does not run and without which it does not start: `deepseek_codec_gate.py --build deepseek-1214-c4-v9 --execute --only margin`.
 
 A has today's formats and MXB3. B has the same recipe with VQ4B6 in place of IQ1_M, and its own list, because
 a VQ4B6 record is 146,432 bytes larger. A is the complete backup and goes first wherever both need the same

@@ -1253,6 +1253,11 @@ def codec_part_done(part):
     )
 
 
+def lacks_margin_part(config):
+    """Only a marked pack runs with the smaller margin. The evening does not run this codec gate part."""
+    return config["helper_margin_mib"] != DEFAULT_MARGIN and not codec_part_done("margin")
+
+
 def codec_gate_missing(config):
     """What the codec gate has not shown for the build of this campaign, or None if it has passed."""
     plan = CODEC_ROOT / "plan.json"
@@ -1260,10 +1265,9 @@ def codec_gate_missing(config):
         return f"not sealed ({plan})"
     if json.loads(plan.read_text())["binaries"]["codec"][gate.SERVER] != config["release_sha256"]:
         return "sealed for another build"
-    # Only a marked pack runs with the smaller margin. The evening does not run this part.
-    marked = config["helper_margin_mib"] != DEFAULT_MARGIN
-    needed = [*CODEC_PARTS, *(["margin"] if marked else [])]
-    if missing := [part for part in needed if not codec_part_done(part)]:
+    missing = [part for part in CODEC_PARTS if not codec_part_done(part)]
+    missing += ["margin"] if lacks_margin_part(config) else []
+    if missing:
         return f"unfinished: {', '.join(missing)}"
     if not (codec.ROOT / "racecheck.json").is_file():
         return f"unfinished: racecheck, in {codec.ROOT}"
@@ -1705,6 +1709,12 @@ def evening(sides, until, play_from, latest, go_on=False):
     gap = codec_gate_missing(sides[0][1])
     if gap and not gap.startswith("unfinished"):
         raise RuntimeError(f"the codec gate of this build is {gap}: seal it before the evening")
+    for _, config in sides:
+        if lacks_margin_part(config):
+            raise RuntimeError(
+                f"{config['pack']} needs the codec gate's part margin: run it with"
+                f" deepseek_codec_gate.py --build {BUILD.name} --execute --only margin"
+            )
     now = datetime.now().astimezone()
     if play_from is not None:
         plan_play(play_from, now)
