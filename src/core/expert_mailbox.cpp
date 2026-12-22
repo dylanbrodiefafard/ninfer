@@ -1,10 +1,12 @@
 #include "core/expert_mailbox.h"
 
 #include <cuda_runtime_api.h>
+#include <sys/mman.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -15,6 +17,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -176,22 +179,58 @@ ExpertMailboxView view_at(void* base, const ExpertMailboxGeometry& geometry, std
     return result;
 }
 
-struct CudaMappedMemory {
-    void* host = nullptr;
-
-    explicit CudaMappedMemory(std::size_t bytes) {
-        check(cudaHostAlloc(&host, bytes, cudaHostAllocMapped | cudaHostAllocPortable), "allocate");
-        std::memset(host, 0, bytes);
-    }
-
-    ~CudaMappedMemory() {
-        const auto status = cudaFreeHost(host);
-        if (status != cudaSuccess) {
-            // A poisoned CUDA context may reject deallocation. Keep the backing until process
-            // exit rather than terminate while propagating the original typed runtime failure.
-            std::fprintf(stderr, "expert mailbox release: %s\n", cudaGetErrorString(status));
+// The mailbox's backing: private anonymous memory that CUDA pins and maps. KFD maps the range
+// without a pin of its own and stops every queue of the process whenever the kernel unmaps one of
+// its pages. The kernel leaves pinned pages mapped only when they are private anonymous memory:
+// compaction and reclaim skip those before they unmap them, while pinned shared memory, which is
+// what cudaHostAlloc returns, is unmapped first and found pinned afterwards.
+class CudaPinnedMemory {
+public:
+    explicit CudaPinnedMemory(std::size_t bytes) : bytes_(bytes) {
+        void* const range =
+            mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (range == MAP_FAILED) { fail_mapping("map"); }
+        host_ = range;
+        try {
+            // A fork would write-protect the pages for copy-on-write, which also stops the queues.
+            if (madvise(host_, bytes_, MADV_DONTFORK) != 0) { fail_mapping("exclude from fork"); }
+            // Pinning for writes faults in every page; anonymous pages start zeroed.
+            check(
+                cudaHostRegister(host_, bytes_, cudaHostRegisterMapped | cudaHostRegisterPortable),
+                "pin");
+        } catch (...) {
+            unmap();
+            throw;
         }
     }
+
+    ~CudaPinnedMemory() {
+        const auto status = cudaHostUnregister(host_);
+        if (status != cudaSuccess) {
+            // A poisoned CUDA context may reject the release. Keep the backing until process
+            // exit rather than terminate while propagating the original typed runtime failure.
+            std::fprintf(stderr, "expert mailbox release: %s\n", cudaGetErrorString(status));
+            return;
+        }
+        unmap();
+    }
+
+    CudaPinnedMemory(const CudaPinnedMemory&)            = delete;
+    CudaPinnedMemory& operator=(const CudaPinnedMemory&) = delete;
+
+    [[nodiscard]] void* host() const noexcept { return host_; }
+private:
+    [[noreturn]] static void fail_mapping(const char* operation) {
+        throw HipError(std::string("expert helper CUDA mailbox: ") + operation + ": " +
+                       std::generic_category().message(errno));
+    }
+
+    void unmap() const noexcept {
+        if (munmap(host_, bytes_) != 0) { std::perror("expert mailbox unmap"); }
+    }
+
+    void* host_ = nullptr;
+    std::size_t bytes_;
 };
 
 } // namespace
@@ -200,7 +239,7 @@ struct ExpertMailbox::Impl {
     ExpertMailboxGeometry geometry;
     std::uint32_t capacity, split_capacity, prefill_capacity;
     std::size_t bytes;
-    CudaMappedMemory storage;
+    CudaPinnedMemory storage;
     HipHostRegistration registration;
     std::optional<HipBuffer> import_flags;
     // Indexed by ExpertDecodeRing; the split ring's entries are unused without a split ring.
@@ -235,9 +274,9 @@ struct ExpertMailbox::Impl {
          std::uint32_t prefill, ExpertImportRoute route)
         : geometry(shape), capacity(cap), split_capacity(split), prefill_capacity(prefill),
           bytes(allocation_bytes(shape, cap, split, prefill)), storage(bytes),
-          registration(storage.host, bytes),
+          registration(storage.host(), bytes),
           host_prefill(
-              prefill_view_at(storage.host, shape, decode_bytes(shape, cap, split), prefill)),
+              prefill_view_at(storage.host(), shape, decode_bytes(shape, cap, split), prefill)),
           hip_prefill(prefill_view_at(registration.alias(), shape, decode_bytes(shape, cap, split),
                                       prefill)) {
         if (route == ExpertImportRoute::Mapped) {
@@ -247,11 +286,11 @@ struct ExpertMailbox::Impl {
             zero.synchronize();
         }
         void* alias = nullptr;
-        check(cudaHostGetDevicePointer(&alias, storage.host, 0), "CUDA alias");
+        check(cudaHostGetDevicePointer(&alias, storage.host(), 0), "CUDA alias");
         for (const auto ring : {ExpertDecodeRing::Primary, ExpertDecodeRing::Split}) {
             const auto r = static_cast<std::size_t>(ring);
             if (ring == ExpertDecodeRing::Split && split == 0) { continue; }
-            host[r]              = view_at(storage.host, shape, cap, split, prefill, ring);
+            host[r]              = view_at(storage.host(), shape, cap, split, prefill, ring);
             cuda[r]              = view_at(alias, shape, cap, split, prefill, ring);
             cuda[r].hip_times    = nullptr;
             hip[r]               = view_at(registration.alias(), shape, cap, split, prefill, ring);

@@ -19,7 +19,7 @@ scheduler. Prefill also runs the helper-owned records on the R9700, through its 
 with a BF16 return (§11.2); exclusive placement means persistent routed-expert residency, and the
 host holds only the tail T (§11.1, §11.3).
 
-Use CUDA-owned mapped pinned mailboxes registered with HIP, separate request/response cache
+Use CUDA-pinned mapped mailboxes registered with HIP, separate request/response cache
 lines, and system-scope release/acquire. **Prequeue a HIP graph containing all 48 layer programs
 before launching CUDA graph A**, rather than implementing another persistent expert engine.
 There is no CPU per-layer dispatch. Decode/verification packets below 48 columns use vectorized
@@ -567,8 +567,15 @@ Flash-Next is not immune to the same queue pauses. See the
 [DeepSeek helper diagnosis](../../plans/deepseek-v4.1-flash.md#82-stages-after-m0)
 for the limits of the comparison and the host mitigation.
 
+The mailbox itself must not cause such a pause. KFD maps it without a pin of its own and stops
+the queues when the kernel unmaps one of its pages. Its backing is therefore private anonymous
+memory pinned with `cudaHostRegister`: compaction and reclaim skip pinned anonymous pages before
+they unmap them, while the pinned shared memory of `cudaHostAlloc` is unmapped first. The
+mailbox test's `reclaim` mode checks this. ROCr's own queue context-save areas are unpinned
+anonymous memory and remain exposed.
+
 Normal teardown: stop submissions, complete/cancel the active round, join both graphs and fill
-stream, destroy graph executables, unregister HIP, then free CUDA-owned pinned memory and
+stream, destroy graph executables, unregister HIP, then unpin and free the mailbox memory and
 helper VRAM. Check asynchronous runtime errors as well as launch results. If a driver/runtime
 is wedged and no longer honors bounded kernels or API calls, in-process recovery is not
 promised: use an external whole-process deadline, as in phase 0. No destructor may free mailbox

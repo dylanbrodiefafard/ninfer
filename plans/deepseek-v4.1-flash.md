@@ -1764,6 +1764,22 @@ and `ninfer_deepseek_v4_1_flash_parity` with `--expert-helper-pci`):
   than the compactor PID. Correlate those with actual KFD eviction/restore events and their cause.
   Require mailbox-overlapping, migration-triggered evictions on A and their absence on B under
   comparable stress, and identify any residual source before changing production.
+- **Production deadline of 2026-12-22 and the mailbox backing.** A decode round failed with
+  `code=2 layer=35 side=1` while 16 packing workers allocated huge pages. Eviction time was not
+  recorded then; 9 minutes later the same load stopped both R9700s for about 19 s in 20 s, in step
+  with direct compaction (`vm.compaction_proactiveness` was 0; numpy's `MADV_HUGEPAGE` under
+  `defrag=madvise` compacts in the allocating process). The live memory map shows two exposed kinds
+  of memory: the two mailboxes (184 MiB each), which `cudaHostAlloc` places in pinned *shared*
+  memory, and nine ROCr context-save areas (29 MiB each) in unpinned anonymous memory. Linux 7.0
+  skips pinned pages before unmapping them only when they are anonymous; pinned shared pages are
+  unmapped, which stops the queues, and then fail to move. The mailbox is therefore private
+  anonymous memory pinned with `cudaHostRegister`. For ROCr's memory,
+  `start-deepseek-1214.sh --rocr-driver-memory` sets `HSA_USE_SVM=0` and
+  `HSA_USERPTR_FOR_PAGED_MEM=0`, which by ROCr's source moves it to driver buffers. The new
+  mailbox alone does not end the pauses: the save areas stay exposed, so the failure can recur
+  until that option is tested and used. It may also change how the mailbox is registered, so the
+  mailbox tests, word atomicity above all, must pass with both variables set first. Neither change
+  is measured on the cards yet; `out/tmp-prod/kfd_evict_probe.cpp` compares them.
 - Served, p-less 1.5, `run_constrained_output.py`, aggregate tok/s constrained / plain, 0 invalid
   everywhere:
 

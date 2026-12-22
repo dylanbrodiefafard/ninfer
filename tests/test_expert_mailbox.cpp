@@ -5,6 +5,11 @@
 #include "runtime/expert_offload/helper_round_coordination.h"
 
 #include <cuda_runtime_api.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -12,8 +17,11 @@
 #include <chrono>
 #include <cstdio>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -926,6 +934,110 @@ void asynchronous_error() {
     }
     require(hip.ready(), "asynchronous CUDA error left HIP work pending");
     std::puts("mailbox asynchronous CUDA failure and non-terminating teardown=ok");
+}
+
+// Counts how often KFD stops this process's queues, from the driver's own events.
+class QueueEvictions {
+public:
+    QueueEvictions() : kfd_(open("/dev/kfd", O_RDWR | O_CLOEXEC)) {
+        require(kfd_ >= 0, "cannot open /dev/kfd");
+        for (const auto& node :
+             std::filesystem::directory_iterator("/sys/class/kfd/kfd/topology/nodes")) {
+            Request request{};
+            // CPU nodes have the ID 0; the driver refuses a GPU outside this container.
+            if (!(std::ifstream(node.path() / "gpu_id") >> request.gpu) || request.gpu == 0 ||
+                ioctl(kfd_, _IOWR('K', 0x1F, Request), &request) != 0) {
+                continue;
+            }
+            const auto stream          = static_cast<int>(request.stream);
+            const std::uint64_t events = std::uint64_t{1} << (kQueueEviction - 1);
+            streams_.push_back(stream);
+            require(write(stream, &events, sizeof events) == sizeof events,
+                    "cannot subscribe to KFD events");
+        }
+        require(!streams_.empty(), "no KFD device reports events");
+    }
+
+    ~QueueEvictions() {
+        for (const int stream : streams_) { static_cast<void>(close(stream)); }
+        static_cast<void>(close(kfd_));
+    }
+
+    QueueEvictions(const QueueEvictions&)            = delete;
+    QueueEvictions& operator=(const QueueEvictions&) = delete;
+
+    // Asks the kernel to reclaim the pages of `range`, as a full host would, and returns the
+    // evictions that follow. Each event is one text line.
+    [[nodiscard]] std::size_t after_reclaim(std::span<std::byte> range) const {
+        static_cast<void>(drain());
+        require(madvise(range.data(), range.size(), MADV_PAGEOUT) == 0, "MADV_PAGEOUT failed");
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        return drain();
+    }
+private:
+    // struct kfd_ioctl_smi_events_args and KFD_SMI_EVENT_QUEUE_EVICTION of linux/kfd_ioctl.h.
+    struct Request {
+        std::uint32_t gpu, stream;
+    };
+
+    static constexpr unsigned kQueueEviction = 9;
+
+    [[nodiscard]] std::size_t drain() const {
+        std::size_t lines = 0;
+        for (const int stream : streams_) {
+            pollfd ready{.fd = stream, .events = POLLIN, .revents = 0};
+            while (poll(&ready, 1, 0) > 0) {
+                std::array<char, 4096> text{};
+                const auto count = read(stream, text.data(), text.size());
+                require(count > 0, "cannot read KFD events");
+                lines +=
+                    static_cast<std::size_t>(std::count(text.begin(), text.begin() + count, '\n'));
+            }
+        }
+        return lines;
+    }
+
+    int kfd_;
+    std::vector<int> streams_;
+};
+
+// Reclaim of the mailbox's pages must not stop the helper's queues. Exposed memory stops them on
+// every attempt, while the host may also move ROCr's own pages meanwhile, so one quiet attempt of
+// three passes. The control repeats the reclaim on pinned shared memory, which does stop the
+// queues, so that a silent event source cannot pass.
+void reclaim_keeps_queues() {
+    CudaStream cuda;
+    const HipStream hip;
+    ExpertMailbox box(kIqGeometry, kTokens, kTokens, 0);
+    qualify_expert_mailbox(box, cuda.value, hip); // The helper's queues exist from here on.
+    const QueueEvictions evictions;
+    const std::span<std::byte> mailbox(
+        reinterpret_cast<std::byte*>(box.host_prefill_view().control), box.bytes());
+    bool quiet = false;
+    for (int attempt = 1; attempt <= 3 && !quiet; ++attempt) {
+        const auto stopped = evictions.after_reclaim(mailbox);
+        std::printf("mailbox reclaim attempt=%d bytes=%zu evictions=%zu\n", attempt, box.bytes(),
+                    stopped);
+        quiet = stopped == 0;
+    }
+
+    constexpr std::size_t kBytes = std::size_t{1} << 20;
+    void* const shared =
+        mmap(nullptr, kBytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    require(shared != MAP_FAILED, "cannot map the shared control");
+    cuda_check(cudaHostRegister(shared, kBytes, cudaHostRegisterMapped));
+    std::size_t control = 0;
+    {
+        const HipHostRegistration registration(shared, kBytes);
+        control = evictions.after_reclaim({static_cast<std::byte*>(shared), kBytes});
+    }
+    cuda_check(cudaHostUnregister(shared));
+    require(munmap(shared, kBytes) == 0, "cannot unmap the shared control");
+
+    std::printf("mailbox reclaim shared control evictions=%zu\n", control);
+    require(control > 0, "reclaim of pinned shared memory did not stop the queues");
+    require(quiet, "reclaim of the mailbox stopped the helper's queues");
+    qualify_expert_mailbox(box, cuda.value, hip);
 }
 
 void round_deadline() {
@@ -1925,6 +2037,8 @@ int main(int argc, char** argv) {
             split_suite();
         } else if (argc == 2 && std::string_view(argv[1]) == "shared-host-alias") {
             shared_host_alias(device);
+        } else if (argc == 2 && std::string_view(argv[1]) == "reclaim") {
+            reclaim_keeps_queues();
         } else if (argc == 2 && std::string_view(argv[1]) == "host-abort") {
             host_abort();
         } else if (argc == 2 && std::string_view(argv[1]) == "iq-geometry") {

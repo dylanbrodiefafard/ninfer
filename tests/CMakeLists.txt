@@ -1144,6 +1144,10 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> shared-host-alias)
   set_tests_properties(ninfer_expert_mailbox_shared_host_alias_test PROPERTIES
     LABELS "cuda;hip" TIMEOUT 60)
+  add_test(NAME ninfer_expert_mailbox_reclaim_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> reclaim)
+  set_tests_properties(ninfer_expert_mailbox_reclaim_test PROPERTIES
+    LABELS "cuda;hip" TIMEOUT 60)
   add_test(NAME ninfer_expert_mailbox_host_abort_test
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> host-abort)
   set_tests_properties(ninfer_expert_mailbox_host_abort_test PROPERTIES
