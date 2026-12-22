@@ -18,6 +18,18 @@
 //                         join fault in the next one throws HipError and commits nothing; the
 //                         poisoned helper then refuses the next decode round and a prefill on
 //                         another lane, and teardown completes.
+//   --program-partial-fault  Program level, the pair: every record the cold bank holds for one
+//                         layer gets NaN scales, so its kernels return non-finite partials. The
+//                         first decode round that uses one throws ExpertHelperDataFault naming
+//                         that card and layer, returns no token and leaves the position; the
+//                         card's counter shows the round, and later decode and prefill rounds are
+//                         refused with the same error.
+//   --engine-partial-fault  Engine level, the pair with the RAM and SSD tiers: after one request
+//                         has finished and its lane is retained, the hot bank's records of layer
+//                         0 get infinite scales at the start of the next prefill. The request
+//                         fails with RequestErrorKind::ExpertHelperFault, the Engine becomes
+//                         unavailable, the counter names the card, and no state reaches a tier,
+//                         not even the retained lane an ordinary failure would save.
 //   --residency-fault     Program level, adaptive residency: with the H->RAM copy of a scripted
 //                         helper <-> RAM exchange held in flight on the x4 stream, an injected
 //                         deadline expiry fails the next boundary with HipError and commits
@@ -34,6 +46,10 @@
 //                         its boundary services them; at the end the device
 //                         tables and every record's bytes at its location are verified.
 //
+// The two partial-fault modes start the pair as a server would: NINFER_DEEPSEEK_V4_1_FLASH_PROFILE,
+// _PAIR_SPLIT and _PRIMARY_PINS give the values of --expert-profile, --expert-pair-split and
+// --expert-primary-pins, each optional.
+//
 // Skips (77) without NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS, NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM and
 // NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI.
 
@@ -42,6 +58,7 @@
 #include "core/device.h"
 #include "core/expert_helper_pci.h"
 #include "core/hip_device.h"
+#include "runtime/contract/types.h"
 #include "runtime/engine/concurrent_executor.h"
 #include "runtime/expert_offload/expert_directory.h"
 #include "runtime/expert_offload/expert_helper.h"
@@ -54,11 +71,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -143,12 +162,12 @@ using Instance = ninfer::targets::DeepSeekV4_1FlashInstance;
 using Executor = ninfer::runtime::ConcurrentExecutor<Instance>;
 
 Executor::Submission submit(Executor& executor, const Instance& instance, std::uint32_t prompt,
-                            std::uint32_t seed) {
+                            std::uint32_t seed, bool prefix_reuse = false) {
     auto prepared = instance.loaded->frontend.prepare_tokens(prompt_tokens(prompt, seed));
     const ninfer::PromptSummary summary = prepared.summary();
     ninfer::runtime::ResolvedRequestOptions options;
     options.execution.requested_output_tokens = 16;
-    options.execution.allow_prefix_reuse      = false;
+    options.execution.allow_prefix_reuse      = prefix_reuse;
     options.stop.include_model_defaults       = false;
     return executor.submit(std::move(prepared), summary, 0.0, std::move(options),
                            ninfer::OutputDelivery::TerminalOnly);
@@ -443,6 +462,190 @@ void program_fault(const Inputs& inputs) {
                  "refused decode and prefill, teardown completed\n";
 }
 
+// ---- --program-partial-fault, --engine-partial-fault
+// ---------------------------------------------------------------------------
+
+// Damages every record of `layer` that the helper holds and returns their number.
+std::size_t damage_layer(const ds::ExpertPlacement& placement, eo::ExpertHelper& helper,
+                         std::int32_t layer, std::uint16_t pattern) {
+    std::size_t first = 0;
+    for (std::int32_t l = 0; l < layer; ++l) {
+        first += static_cast<std::size_t>(placement.table(l).records.ne[0]);
+    }
+    const auto end       = first + static_cast<std::size_t>(placement.table(layer).records.ne[0]);
+    const auto addresses = helper.bank_addresses();
+    std::size_t damaged  = 0;
+    for (std::size_t record = first; record < end; ++record) {
+        if (addresses.at(record) == 0) { continue; }
+        helper.damage_iq_record(record, pattern);
+        ++damaged;
+    }
+    return damaged;
+}
+
+// Whether `call` throws ExpertHelperDataFault naming the card and layer; the message goes to
+// stdout.
+template <class Call>
+bool throws_data_fault(const char* what, const std::string& card, std::int32_t layer, Call&& call) {
+    try {
+        std::forward<Call>(call)();
+    } catch (const ninfer::runtime::ExpertHelperDataFault& error) {
+        const std::string_view text(error.what());
+        std::cout << what << ": " << text << '\n';
+        return text.find("card " + card) != std::string_view::npos &&
+               text.find("first at layer " + std::to_string(layer) + ";") != std::string_view::npos;
+    }
+    return false;
+}
+
+std::string environment(const char* name) {
+    const char* value = std::getenv(name);
+    return value != nullptr ? value : "";
+}
+
+// Two lanes of 4,096 tokens on the pair, placed as the environment asks.
+ninfer::EngineOptions pair_options(const Inputs& inputs) {
+    ninfer::EngineOptions options;
+    options.artifact_path       = inputs.artifact;
+    options.ngram_table_path    = inputs.engram;
+    options.max_concurrency     = 2;
+    options.max_context         = 4096;
+    options.kv_capacity         = ninfer::KvCapacityPolicy::explicit_capacity(2 * 4096);
+    options.mixed_forward       = 0;
+    options.expert_helper_pcis  = {inputs.pci, inputs.cold_pci};
+    options.expert_helper_roles = ninfer::ExpertHelperRoles::Ordered;
+    options.expert_profile      = environment("NINFER_DEEPSEEK_V4_1_FLASH_PROFILE");
+    options.expert_primary_pins = environment("NINFER_DEEPSEEK_V4_1_FLASH_PRIMARY_PINS");
+    const std::string split     = environment("NINFER_DEEPSEEK_V4_1_FLASH_PAIR_SPLIT");
+    if (!split.empty()) { options.expert_pair_split = ninfer::parse_expert_pair_split_flag(split); }
+    return options;
+}
+
+std::unique_ptr<Instance> construct_pair(const ninfer::EngineOptions& options,
+                                         ninfer::DeviceContext& device) {
+    ninfer::targets::ConstructedTarget constructed =
+        ninfer::targets::construct_target(options, device);
+    auto* const owned = std::get_if<std::unique_ptr<Instance>>(&constructed.active);
+    require(owned != nullptr && *owned != nullptr, "the artifact did not construct DeepSeek");
+    auto* const helpers = (*owned)->program->program().expert_helpers();
+    require(helpers != nullptr && helpers->size() == 2, "the target started without the pair");
+    return std::move(*owned);
+}
+
+void program_partial_fault(const Inputs& inputs) {
+    constexpr std::int32_t kDamagedLayer = 21;
+    constexpr int kMostRounds            = 64;
+    ninfer::DeviceContext device(0);
+    auto instance        = construct_pair(pair_options(inputs), device);
+    ds::Program& program = instance->program->program();
+    const ds::Lane lane  = program.open_lane(1024, ds::LaneSampling{}).value();
+    const auto prefilled =
+        program.prefill_step(lane, prompt_tokens(300, 11), ds::TurnCheckpoint::Skip);
+    require(prefilled.complete, "the prompt did not complete in one step");
+    std::int32_t token = decode_one(program, lane, prefilled.next.token);
+    auto& cold         = program.expert_helpers()->helper(eo::ExpertHelperRole::Cold);
+    const auto damaged = damage_layer(program.experts(), cold, kDamagedLayer, 0xFFFF);
+    require(damaged != 0, "the cold bank holds no record of the damaged layer");
+    // A round is clean until one of its routes runs on a damaged record.
+    std::int64_t position = 0;
+    int clean             = 0;
+    const bool faulted = throws_data_fault("faulted decode", inputs.cold_pci, kDamagedLayer, [&] {
+        for (; clean < kMostRounds; ++clean) {
+            position = program.position(lane);
+            token    = decode_one(program, lane, token);
+        }
+    });
+    require(faulted, "no decode round reported the damaged card and layer");
+    require(program.position(lane) == position, "the damaged round advanced its lane");
+    const auto faults = program.expert_helper_faults();
+    require(faults.size() == 2 && faults[0].card == inputs.pci && faults[0].nonfinite_rounds == 0 &&
+                faults[1].card == inputs.cold_pci && faults[1].nonfinite_rounds == 1,
+            "the counters do not show one non-finite round of the cold card alone");
+    require(throws_data_fault("next decode", inputs.cold_pci, kDamagedLayer,
+                              [&] { decode_one(program, lane, token); }),
+            "a decode round ran after damaged partials");
+    const ds::Lane other = program.open_lane(1024, ds::LaneSampling{}).value();
+    require(throws_data_fault("prefill", inputs.cold_pci, kDamagedLayer,
+                              [&] {
+                                  static_cast<void>(program.prefill_step(
+                                      other, prompt_tokens(300, 12), ds::TurnCheckpoint::Skip));
+                              }),
+            "a prefill round ran after damaged partials");
+    require(program.position(other) == 0, "a refused prefill appended its prompt");
+    device.synchronize_all();
+    instance.reset();
+    std::cout << "program partial fault: " << damaged << " records damaged, found after " << clean
+              << " clean rounds; nothing committed, later rounds refused, teardown completed\n";
+}
+
+void engine_partial_fault(const Inputs& inputs) {
+    const auto disk = std::filesystem::temp_directory_path() / "ninfer_partial_fault_kv";
+    require(!std::filesystem::exists(disk), disk.string() + " exists; move it away first");
+    ninfer::EngineOptions options  = pair_options(inputs);
+    options.kv_ram_capacity_bytes  = std::size_t{1} << 30;
+    options.kv_disk_capacity_bytes = std::size_t{1} << 30;
+    options.kv_disk_location       = disk;
+    ninfer::DeviceContext device(options.device);
+    auto owned                   = construct_pair(options, device);
+    Instance& instance           = *owned;
+    const auto& placement        = instance.program->program().experts();
+    eo::ExpertHelperSet* helpers = instance.program->program().expert_helpers();
+    // The probe runs on the worker thread, which owns the helpers' streams.
+    std::atomic<bool> armed{false};
+    std::atomic<bool> retained{false};
+    std::atomic<std::size_t> damaged{0};
+    helpers->set_prefill_submit_probe([&](eo::ExpertHelperRole role, std::uint32_t) {
+        if (role == eo::ExpertHelperRole::Hot && armed.exchange(false)) {
+            retained =
+                instance.program->has_retained_lane(0) || instance.program->has_retained_lane(1);
+            damaged = damage_layer(placement, helpers->hot(), 0, 0x7C00);
+        }
+    });
+    {
+        Executor executor(instance, options);
+        static_cast<void>(
+            submit(executor, instance, 600, 31, true).wait(nullptr, ninfer::CancellationView{}));
+        const auto before = executor.runtime_stats();
+        require(before.kv_ram_captures == 0 && before.kv_disk_captures == 0,
+                "the finished request already reached a tier");
+        armed          = true;
+        auto damaged_a = submit(executor, instance, 700, 32);
+        auto damaged_b = submit(executor, instance, 700, 33);
+        for (auto* const request : {&damaged_a, &damaged_b}) {
+            bool typed = false;
+            try {
+                static_cast<void>(request->wait(nullptr, ninfer::CancellationView{}));
+            } catch (const ninfer::RequestError& error) {
+                std::cout << "request: " << error.what() << '\n';
+                typed = error.kind() == ninfer::RequestErrorKind::ExpertHelperFault &&
+                        std::string_view(error.what()).find("card " + inputs.pci) !=
+                            std::string_view::npos;
+            }
+            require(typed, "a request did not fail with the typed helper fault");
+        }
+        require(damaged != 0, "the hot bank holds no record of layer 0");
+        require(retained, "no lane was retained when the fault happened");
+        require(!executor.available(), "the Engine stayed available after damaged partials");
+        const auto after = executor.runtime_stats();
+        require(after.expert_helper_faults.size() == 2 &&
+                    after.expert_helper_faults[0].nonfinite_rounds +
+                            after.expert_helper_faults[0].out_of_range_rounds !=
+                        0 &&
+                    after.expert_helper_faults[1].nonfinite_rounds == 0 &&
+                    after.expert_helper_faults[1].out_of_range_rounds == 0,
+                "the counters do not name the hot card alone");
+        require(after.kv_ram_captures == 0 && after.kv_disk_captures == 0 &&
+                    after.kv_disk_entry_count == 0,
+                "the failed Engine stored state in a tier");
+    }
+    device.synchronize_all();
+    owned.reset();
+    std::cout << "engine partial fault: " << damaged
+              << " records damaged, both requests failed with the typed error, no state was "
+                 "stored, teardown completed; the test directory is "
+              << disk << '\n';
+}
+
 // ---- --residency-fault
 // ---------------------------------------------------------------------------
 
@@ -646,10 +849,12 @@ int main(int argc, char** argv) {
     const bool marked =
         argc == 3 && mode == "--pair-replay-fault" && std::string_view(argv[2]) == "decomp";
     if (!marked && (argc != 2 || (mode != "--pair-replay-fault" && mode != "--engine-fault" &&
-                                  mode != "--program-fault" && mode != "--residency-fault" &&
+                                  mode != "--program-fault" && mode != "--program-partial-fault" &&
+                                  mode != "--engine-partial-fault" && mode != "--residency-fault" &&
                                   mode != "--residency-schedule" && !trace))) {
         std::cerr << "usage: " << argv[0]
                   << " --engine-fault | --pair-replay-fault [decomp] | --program-fault |"
+                     " --program-partial-fault | --engine-partial-fault |"
                      " --residency-fault | --residency-schedule | --marked-prefill-trace |"
                      " --marked-replay-prefill-trace\n";
         return 2;
@@ -665,7 +870,9 @@ int main(int argc, char** argv) {
     }
     try {
         const char* cold = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI");
-        if ((mode == "--pair-replay-fault" || trace) && (cold == nullptr || *cold == '\0')) {
+        const bool pair  = mode == "--pair-replay-fault" || mode == "--program-partial-fault" ||
+                           mode == "--engine-partial-fault" || trace;
+        if (pair && (cold == nullptr || *cold == '\0')) {
             std::cout << "skip: the pair needs NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI\n";
             return 77;
         }
@@ -683,6 +890,10 @@ int main(int argc, char** argv) {
                                                                   : EngineFault::TraceReplay);
         } else if (mode == "--program-fault") {
             program_fault(inputs);
+        } else if (mode == "--program-partial-fault") {
+            program_partial_fault(inputs);
+        } else if (mode == "--engine-partial-fault") {
+            engine_partial_fault(inputs);
         } else if (mode == "--residency-fault") {
             residency_fault(inputs);
         } else {

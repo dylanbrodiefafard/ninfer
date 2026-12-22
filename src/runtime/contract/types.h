@@ -35,6 +35,14 @@ private:
     CacheRestoreFailureKind kind_;
 };
 
+// An expert helper returned data that failed validation, so every state written by that round is
+// damaged and the card can no longer be trusted. Never request-local: it fails the Engine, which
+// ends the active requests with RequestErrorKind::ExpertHelperFault.
+class ExpertHelperDataFault : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 enum class CacheReadIntent : std::uint8_t { Consume, Fork };
 enum class CacheRetention : std::uint8_t { Ordinary, Disposable };
 

@@ -4,6 +4,7 @@
 
 #include "ninfer/ops/iq_expert_partition.h"
 
+#include <array>
 #include <cstdint>
 
 namespace ninfer::ops::detail {
@@ -46,7 +47,9 @@ void iq_pair_mailbox_publish_launch(const I8G32Activation& x, const std::int32_t
                                     std::int32_t tokens, cudaStream_t stream);
 
 void iq_pair_mailbox_acquire_join_launch(const IqPairMailbox& banks, std::uint32_t layer, float* y,
-                                         std::int32_t tokens, cudaStream_t stream);
+                                         std::int32_t tokens,
+                                         const std::array<PartialCheck, 2>& checks,
+                                         cudaStream_t stream);
 
 void iq_expert_prefill_routes_launch(const std::int32_t* expert_ids, const float* route_weights,
                                      const std::uint32_t* local_experts, std::int32_t* helper_ids,
@@ -64,7 +67,7 @@ void iq_expert_prefill_activation_launch(const std::int8_t* codes, std::int64_t 
 // names.
 void iq_expert_join_launch(const std::uint16_t* remote, std::int32_t columns,
                            const std::int32_t* compact_map, float* y, std::int32_t tokens,
-                           cudaStream_t stream);
+                           const PartialCheck& check, cudaStream_t stream);
 
 // counts I64 [L][stride] (+= 1 per expert named in layer l's ids [T][6], read at
 // expert_ids + l * layer_stride elements).

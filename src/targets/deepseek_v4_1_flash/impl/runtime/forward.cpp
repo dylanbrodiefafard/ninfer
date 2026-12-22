@@ -778,11 +778,17 @@ void Forward::run(std::int32_t tokens, std::int32_t lane, std::int32_t start, Wi
         ops::iq_clamped_experts(ffn_input_i8, ids, weights, experts_.table(layer),
                                 local.data != nullptr ? &local : nullptr, routed, expert_workspace,
                                 stream);
-        ops::MhcWritePartials partials{.shared = shared, .remote = {}, .remote_map = {}};
+        ops::MhcWritePartials partials{
+            .shared = shared, .remote = {}, .remote_map = {}, .remote_check = {}};
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
         if (pair_mailbox) {
             // Both BF16 partials are added into the routed sum (Hot, then Cold) in one launch.
-            ops::iq_pair_mailbox_acquire_join(*pair_mailbox, wire_layer, routed, stream);
+            ops::iq_pair_mailbox_acquire_join(
+                *pair_mailbox, wire_layer, routed, stream,
+                {helper_set_->partial_check(runtime::expert_offload::ExpertHelperRole::Hot,
+                                            wire_layer),
+                 helper_set_->partial_check(runtime::expert_offload::ExpertHelperRole::Cold,
+                                            wire_layer)});
         } else {
             for (std::size_t bank = 0; bank < helper_count_; ++bank) {
                 helper_receive(bank, layer, t, window, span, routed, partials, stream);
@@ -912,18 +918,20 @@ void Forward::helper_send(std::size_t bank, std::int32_t layer, std::int32_t t, 
 void Forward::helper_receive(std::size_t bank, std::int32_t layer, std::int32_t t,
                              WindowWrite window, LayerSpan span, Tensor& routed,
                              ops::MhcWritePartials& partials, cudaStream_t stream) {
-    const auto& v = helpers_.at(bank).view;
+    const auto& v    = helpers_.at(bank).view;
+    const auto role  = static_cast<runtime::expert_offload::ExpertHelperRole>(bank);
+    const auto check = helper_set_->partial_check(role, static_cast<std::uint32_t>(layer));
     const bool after_shared =
-        helper_count_ == 1 ||
-        bank == static_cast<std::size_t>(runtime::expert_offload::ExpertHelperRole::Cold);
+        helper_count_ == 1 || role == runtime::expert_offload::ExpertHelperRole::Cold;
     // Preserve arithmetic by role, not by participation. On the pair, Hot joins routed before
     // Shared; Cold joins after Shared in mhc_write, even when the other role is absent.
     const auto join = [&](const Tensor& remote, const Tensor& map) {
         if (after_shared) {
-            partials.remote     = remote;
-            partials.remote_map = map;
+            partials.remote       = remote;
+            partials.remote_map   = map;
+            partials.remote_check = check;
         } else {
-            ops::iq_expert_join(remote, &map, routed, stream);
+            ops::iq_expert_join(remote, &map, routed, stream, check);
         }
     };
     if (window == WindowWrite::Append) {
@@ -935,8 +943,7 @@ void Forward::helper_receive(std::size_t bank, std::int32_t layer, std::int32_t 
              Tensor(p.compact_map, DType::I32, {t}));
         return;
     }
-    const auto ticket = experts_.prefill_ticket(
-        span, static_cast<runtime::expert_offload::ExpertHelperRole>(bank), layer);
+    const auto ticket = experts_.prefill_ticket(span, role, layer);
     if (!ticket) { return; }
     helpers_.at(static_cast<std::size_t>(ticket->role))
         .device->collect_prefill(

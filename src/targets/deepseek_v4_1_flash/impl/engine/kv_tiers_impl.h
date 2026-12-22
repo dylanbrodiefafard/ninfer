@@ -252,6 +252,12 @@ void EngineProgram::discard_ram_capture(std::uint64_t ram_id) {
 
 void EngineProgram::shutdown_kv_tiers(const LoadProgress& progress) {
     if (!impl_->tiers || !impl_->tiers->begin_shutdown()) { return; }
+    // State that exists only in VRAM or RAM may come from the card's earlier undetected errors, so
+    // none of it may outlive the process. The tier still syncs what it already holds.
+    if (impl_->program.helper_data_faulted()) {
+        impl_->tiers->abandon_shutdown();
+        return;
+    }
     for (std::uint32_t lane = 0; lane < static_cast<std::uint32_t>(impl_->program.lanes());
          ++lane) {
         if (has_retained_lane(lane)) { static_cast<void>(capture_retained_lane(lane)); }

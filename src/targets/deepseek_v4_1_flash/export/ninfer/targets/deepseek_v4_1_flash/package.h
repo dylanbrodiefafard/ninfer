@@ -444,6 +444,8 @@ public:
 
     [[nodiscard]] runtime::kv_tiers::KvRamSnapshot kv_ram_snapshot() const noexcept;
     [[nodiscard]] EngramStats engram_stats() const noexcept;
+    // Program::expert_helper_faults. Callable from any thread.
+    [[nodiscard]] std::vector<ExpertHelperFaultStats> expert_helper_faults() const;
     [[nodiscard]] runtime::kv_tiers::KvRamCopySeconds harvest_kv_ram_copy_seconds();
     [[nodiscard]] std::optional<runtime::kv_tiers::KvDiskSnapshot> try_kv_disk_snapshot() const;
     [[nodiscard]] runtime::kv_tiers::KvDiskCopySeconds harvest_kv_disk_copy_seconds();

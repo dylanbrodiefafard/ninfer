@@ -106,6 +106,7 @@ void mhc_write_launch(const Tensor& f, const Tensor& x_in, const Tensor& post, c
     args.remote         = static_cast<const __nv_bfloat16*>(partials->remote.data);
     args.remote_map     = static_cast<const std::int32_t*>(partials->remote_map.data);
     args.remote_columns = partials->remote.ne[1];
+    args.remote_check   = partials->remote_check;
     launch_mix<MhcMixMode::WritePartials>(args, x_in.ne[2], stream);
 }
 

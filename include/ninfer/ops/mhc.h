@@ -5,6 +5,7 @@
 // doubly stochastic mix.
 
 #include "ninfer/ops/i8g32_activation.h"
+#include "ninfer/ops/partial_check.h"
 
 #include "core/arena.h"
 #include "core/tensor.h"
@@ -88,6 +89,8 @@ struct MhcWritePartials {
     Tensor shared;
     Tensor remote;
     Tensor remote_map;
+    // Classifies the remote values the write adds; needs a remote partial.
+    PartialCheck remote_check;
 };
 
 /**
@@ -99,7 +102,8 @@ struct MhcWritePartials {
  * RN32(f[d,t] + shared[d,t]) plus remote[d,c], when present, by a second RN32 addition.
  * shared is FP32 [5120,T] and remote is BF16 [5120,C]. When remote_map (I32 [T]) is
  * present, c = clamp(remote_map[t], -1, C - 1) and c == -1 skips the remote read and add.
- * Otherwise c = t and C >= T. A map requires a remote tensor.
+ * Otherwise c = t and C >= T. A map requires a remote tensor, as does a remote_check, which
+ * classifies the remote values added (partial_check.h).
  *
  * x_in, x_out FP32 [5120, 4, T]; x_out may be x_in but must not otherwise overlap it or
  * any other input. With `then`, applies MhcRead to X'; its outputs are disjoint from all

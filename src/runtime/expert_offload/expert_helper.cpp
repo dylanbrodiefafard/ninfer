@@ -1549,6 +1549,23 @@ void ExpertHelper::read_iq_record(std::size_t record, std::span<std::byte> pinne
     impl_->stream.synchronize();
 }
 
+void ExpertHelper::damage_iq_record(std::size_t record, std::uint16_t pattern) {
+    impl_->require_records();
+    const auto& slot = impl_->bank_slots.at(record);
+    if (impl_->shape.moe || slot.ordinal < 0) {
+        throw std::invalid_argument("expert helper: only a resident IQ record can be damaged");
+    }
+    const std::size_t down  = slot.parts.offsets[1];
+    const std::size_t bytes = slot.parts.offsets[2] - down;
+    impl_->device.bind();
+    const HipPinnedBuffer plane(bytes);
+    std::ranges::fill(std::span(static_cast<std::uint16_t*>(plane.data()), bytes / sizeof(pattern)),
+                      pattern);
+    hip_copy_to_device(static_cast<std::byte*>(impl_->records->data()) + slot.offset + down,
+                       plane.data(), bytes, impl_->stream);
+    impl_->stream.synchronize();
+}
+
 RoundSides ExpertHelper::round_sides(RoundShape shape, const ExpertCudaRoundTimes& cuda,
                                      const TailDemand& tail, float replay_ms,
                                      RoundEnds previous) const noexcept {

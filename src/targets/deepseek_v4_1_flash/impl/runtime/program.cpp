@@ -355,9 +355,10 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
                                        .round_width = round_width,
                                        .prefill_tokens =
                                            static_cast<std::uint32_t>(options_.prefill_chunk),
-                                       .pipeline  = eo::HelperPipeline::Disabled,
-                                       .sides     = sides,
-                                       .residency = options_.expert_residency},
+                                       .pipeline                = eo::HelperPipeline::Disabled,
+                                       .sides                   = sides,
+                                       .residency               = options_.expert_residency,
+                                       .partial_magnitude_limit = kPartialMagnitudeLimit},
             device_.stream);
         helpers = helpers_.get();
         if (flex || (adaptive && pair_model)) {
@@ -1181,6 +1182,21 @@ void Program::emit_logits(std::int64_t first, std::int32_t count, const LogitsSi
         std::transform(column, column + kVocab, row.begin(), widen);
         sink(first + j, row);
     }
+}
+
+std::vector<ExpertHelperFaultStats> Program::expert_helper_faults() const {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helpers_) { return helpers_->data_faults(); }
+#endif
+    return {};
+}
+
+bool Program::helper_data_faulted() const noexcept {
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    return helpers_ && helpers_->data_faulted();
+#else
+    return false;
+#endif
 }
 
 EngramStats Program::engram_stats() const noexcept {

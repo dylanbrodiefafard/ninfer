@@ -5,6 +5,7 @@
 #include "core/expert_mailbox_protocol.h"
 #include "ninfer/ops/iq_clamped_experts.h"
 #include "ops/common/i8g32_activation_check.h"
+#include "ops/common/partial_check.h"
 #include "ops/launcher/iq_expert_partition.h"
 
 #include <cmath>
@@ -265,7 +266,7 @@ void iq_pair_route_publish(const I8G32Activation& x, const Tensor& logits, const
 }
 
 void iq_pair_mailbox_acquire_join(const IqPairMailbox& banks, std::uint32_t layer, Tensor& y,
-                                  cudaStream_t stream) {
+                                  cudaStream_t stream, const std::array<PartialCheck, 2>& checks) {
     constexpr const char* kOp = "iq_pair_mailbox_acquire_join";
     const auto tokens         = y.ne[1];
     const auto scratch        = validate_mailboxes(banks, layer, tokens, kOp);
@@ -274,8 +275,11 @@ void iq_pair_mailbox_acquire_join(const IqPairMailbox& banks, std::uint32_t laye
     for (const auto& panel : scratch) {
         require(!overlaps(y, panel), kOp, "y must be disjoint from bank maps and counts");
     }
+    for (const PartialCheck& check : checks) {
+        require(detail::partial_check_valid(check), kOp, "invalid partial check");
+    }
     detail::iq_pair_mailbox_acquire_join_launch(banks, layer, static_cast<float*>(y.data), tokens,
-                                                stream);
+                                                checks, stream);
 }
 
 void iq_expert_partition(const I8G32Activation& x, const Tensor& expert_ids,
@@ -392,8 +396,8 @@ void iq_expert_prefill_activation(const I8G32Activation& x, Tensor& codes, Tenso
         static_cast<std::int8_t*>(codes.data), static_cast<float*>(scales.data), tokens, stream);
 }
 
-void iq_expert_join(const Tensor& remote, const Tensor* compact_map, Tensor& y,
-                    cudaStream_t stream) {
+void iq_expert_join(const Tensor& remote, const Tensor* compact_map, Tensor& y, cudaStream_t stream,
+                    const PartialCheck& check) {
     constexpr const char* kOp  = "iq_expert_join";
     const std::int32_t tokens  = y.ne[1];
     const std::int32_t columns = remote.ne[1];
@@ -410,10 +414,11 @@ void iq_expert_join(const Tensor& remote, const Tensor* compact_map, Tensor& y,
                 "compact_map must be aligned contiguous I32 [T]");
         require(!overlaps(y, *compact_map), kOp, "y must be disjoint from the map");
     }
+    require(detail::partial_check_valid(check), kOp, "invalid partial check");
     detail::iq_expert_join_launch(
         static_cast<const std::uint16_t*>(remote.data), columns,
         compact_map == nullptr ? nullptr : static_cast<const std::int32_t*>(compact_map->data),
-        static_cast<float*>(y.data), tokens, stream);
+        static_cast<float*>(y.data), tokens, check, stream);
 }
 
 void iq_expert_route_counts(const Tensor& expert_ids, Tensor& counts, cudaStream_t stream,

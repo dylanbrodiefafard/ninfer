@@ -614,6 +614,11 @@ int test_reasoning_effort() {
                   rejection.code == "generation_recovery_exhausted" &&
                   rejection.recovery.outcome == ninfer::RecoveryOutcome::Exhausted,
               "a tool framing mismatch and a deferred recovery exhaustion remain distinguishable");
+    const auto helper_fault = request_error_to_api_error(ninfer::RequestError(
+        ninfer::RequestErrorKind::ExpertHelperFault, "expert helper data fault"));
+    failures += check(helper_fault.status == 500 && helper_fault.code == "expert_helper_fault" &&
+                          helper_fault.type == "server_error" && helper_fault.param.empty(),
+                      "damaged helper data must fail a request with its own error code");
 
     Json low                            = base;
     low["reasoning_effort"]             = "low";

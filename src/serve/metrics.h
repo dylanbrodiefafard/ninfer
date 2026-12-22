@@ -136,6 +136,7 @@ inline constexpr std::string_view kMetricFamilies[] = {
     "ninfer_recovery_framing_repairs_total",
     "ninfer_recovery_discarded_content_tokens_total",
     "ninfer_recovery_attempts",
+    "ninfer_expert_helper_data_faults_total",
     "ninfer_engram_row_lookups_total",
     "ninfer_engram_disk_read_bytes_total",
     "ninfer_engram_disk_read_batch_seconds",

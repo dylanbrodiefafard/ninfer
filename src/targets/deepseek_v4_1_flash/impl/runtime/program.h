@@ -270,6 +270,10 @@ enum class TurnCheckpoint : std::uint8_t { Capture, KeepExisting, Skip };
  * must outlive the Program. Calls come from one thread; every call returns with its device work
  * complete, except adaptive residency's record copies, which run on their own stream across calls.
  *
+ * Every helper partial is validated where the primary joins it. A non-finite or implausibly large
+ * value makes the call that ran the round throw runtime::ExpertHelperDataFault before it returns
+ * a token or advances a lane's position, and every later round throws it again.
+ *
  * With adaptive residency, decode and verification forwards count their routed-set lookups on the
  * device, and the boundary after every decode round, committed verification and prefill step
  * services the movement executor (runtime::expert_offload::ExpertMovement): it polls copies,
@@ -568,6 +572,13 @@ public:
 
     // The Engram tier file's content identity (EngramFeeder::content_identity).
     [[nodiscard]] EngramStats engram_stats() const noexcept;
+
+    // Each expert helper's rounds with damaged partials, hot first; empty without helpers. Callable
+    // from any thread.
+    [[nodiscard]] std::vector<ExpertHelperFaultStats> expert_helper_faults() const;
+    // Whether damaged helper data poisoned execution. The state of the faulted round is damaged,
+    // and nothing distinguishes a card's earlier finite but wrong results from good ones.
+    [[nodiscard]] bool helper_data_faulted() const noexcept;
 
     [[nodiscard]] const std::string& engram_identity() const noexcept {
         return feeder_->content_identity();

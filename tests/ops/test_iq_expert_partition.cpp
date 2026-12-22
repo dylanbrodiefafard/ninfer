@@ -10,6 +10,8 @@
 #include "ninfer/ops/iq_clamped_experts.h"
 #include "ninfer/ops/iq_expert_partition.h"
 #include "ninfer/ops/mhc.h"
+#include "ninfer/ops/partial_check.h"
+#include "core/arena.h"
 #include "ops/op_tester.h"
 
 #include <cuda_runtime.h>
@@ -23,6 +25,7 @@
 #include <exception>
 #include <random>
 #include <ranges>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -363,7 +366,8 @@ int check_single_role_prefill_join() {
         upload(residual, std::vector<float>(kElems * ops::kMhcCopies, 0.0F));
         ops::iq_expert_prefill_routes(ids, weights, excluded, helper_ids, helper_weights, nullptr,
                                       &map);
-        ops::MhcWritePartials partials{.shared = shared, .remote = {}, .remote_map = {}};
+        ops::MhcWritePartials partials{
+            .shared = shared, .remote = {}, .remote_map = {}, .remote_check = {}};
         if (hot) {
             ops::iq_expert_join(remote, &map, routed, nullptr);
         } else {
@@ -384,6 +388,127 @@ int check_single_role_prefill_join() {
         failures += ok ? 0 : 1;
     }
     return failures;
+}
+
+// The checks of both prefill joins against a scalar classification of every BF16 bit pattern. The
+// remote panel holds all 65,536 patterns; the map drops one column and repeats another, so values
+// that no token adds must not count and values added twice count twice. Counters accumulate over
+// calls, a clean join leaves both the counters and the host word alone, and the sums are those of
+// the unchecked join.
+int check_partial_checks() {
+    constexpr int kColumns           = 13; // 13 x 5,120 values hold every pattern.
+    constexpr std::uint16_t kLimit   = (127 + 30) << 7;
+    constexpr std::uint16_t kInf     = ops::kBf16InfinityBits;
+    constexpr std::size_t kMhcValues = std::size_t{kHidden} * ops::kMhcCopies * kColumns;
+    std::vector<std::uint16_t> patterns(std::size_t{kHidden} * kColumns);
+    for (std::size_t i = 0; i < patterns.size(); ++i) {
+        patterns[i] = static_cast<std::uint16_t>(i);
+    }
+    std::vector<std::int32_t> map(kColumns);
+    for (int t = 0; t < kColumns; ++t) { map[static_cast<std::size_t>(t)] = t; }
+    map[2] = -1;
+    map[5] = 6;
+
+    DeviceArena arena(8U << 20);
+    Tensor remote     = arena.alloc(DType::BF16, {kHidden, kColumns});
+    Tensor dmap       = arena.alloc(DType::I32, {kColumns});
+    Tensor y          = arena.alloc(DType::FP32, {kHidden, kColumns});
+    const Tensor f    = arena.alloc(DType::FP32, {kHidden, kColumns});
+    const Tensor zero = arena.alloc(DType::FP32, {kHidden, kColumns});
+    Tensor residual   = arena.alloc(DType::FP32, {kHidden, ops::kMhcCopies, kColumns});
+    const Tensor post = arena.alloc(DType::FP32, {ops::kMhcCopies, kColumns});
+    const Tensor comb = arena.alloc(DType::FP32, {16, kColumns});
+    upload(dmap, map);
+    upload(f, std::vector<float>(patterns.size(), 1.0F));
+    upload(zero, std::vector<float>(patterns.size(), 0.0F));
+    upload(post, std::vector<float>(std::size_t{ops::kMhcCopies} * kColumns, 1.0F));
+    upload(comb, std::vector<float>(std::size_t{16} * kColumns, 0.0F));
+    DeviceBuffer counts(sizeof(ops::PartialFaultCounts));
+    const PinnedHostBuffer raised(sizeof(std::uint32_t));
+    auto& word = *static_cast<std::uint32_t*>(raised.data());
+    const ops::PartialCheck check{.counts = static_cast<ops::PartialFaultCounts*>(counts.p),
+                                  .raised = &word,
+                                  .magnitude_limit = kLimit};
+
+    // Runs one join of `panel` and returns its output bits: the routed sum or the residual.
+    const auto join = [&](bool write, bool mapped, const std::vector<std::uint16_t>& panel,
+                          const ops::PartialCheck& with) {
+        upload(remote, panel);
+        upload(y, std::vector<float>(patterns.size(), 1.0F));
+        upload(residual, std::vector<float>(kMhcValues, 0.0F));
+        if (write) {
+            const ops::MhcWritePartials partials{.shared       = zero,
+                                                 .remote       = remote,
+                                                 .remote_map   = mapped ? dmap : Tensor(),
+                                                 .remote_check = with};
+            ops::mhc_write(f, residual, post, comb, residual, nullptr, nullptr, &partials);
+        } else {
+            ops::iq_expert_join(remote, mapped ? &dmap : nullptr, y, nullptr, with);
+        }
+        test::cuda_synchronize();
+        return write ? download<std::uint32_t>(residual, kMhcValues)
+                     : download<std::uint32_t>(y, patterns.size());
+    };
+    const auto found = [&] {
+        ops::PartialFaultCounts value{};
+        counts.copy_to_host(&value, sizeof(value));
+        return value;
+    };
+
+    int failures = 0;
+    for (const bool write : {false, true}) {
+        for (const bool mapped : {false, true}) {
+            ops::PartialFaultCounts want{};
+            std::vector<std::uint16_t> clean = patterns;
+            for (int t = 0; t < kColumns; ++t) {
+                const int c = mapped ? map[static_cast<std::size_t>(t)] : t;
+                for (int d = 0; c >= 0 && d < kHidden; ++d) {
+                    const std::uint16_t magnitude = patterns[static_cast<std::size_t>(c) * kHidden +
+                                                             static_cast<std::size_t>(d)] &
+                                                    0x7FFFU;
+                    if (magnitude >= kInf) {
+                        ++want.nonfinite;
+                    } else if (magnitude > kLimit) {
+                        ++want.out_of_range;
+                    }
+                }
+            }
+            for (auto& bits : clean) {
+                if ((bits & 0x7FFFU) > kLimit) {
+                    bits = static_cast<std::uint16_t>((bits & 0x8000U) | kLimit);
+                }
+            }
+            counts.fill();
+            word             = 0;
+            const bool kept  = join(write, mapped, clean, check) == join(write, mapped, clean, {});
+            const auto none  = found();
+            const bool quiet = none.nonfinite == 0 && none.out_of_range == 0 && word == 0;
+            const bool same =
+                join(write, mapped, patterns, check) == join(write, mapped, patterns, {});
+            static_cast<void>(join(write, mapped, patterns, check));
+            const auto twice   = found();
+            const bool counted = twice.nonfinite == 2 * want.nonfinite &&
+                                 twice.out_of_range == 2 * want.out_of_range && word == 1;
+            const bool ok      = kept && quiet && same && counted;
+            std::printf("  %s partial check %s%s: nonfinite=%u out_of_range=%u\n",
+                        ok ? "PASS" : "FAIL", write ? "mhc_write" : "iq_expert_join",
+                        mapped ? " mapped" : "", want.nonfinite, want.out_of_range);
+            failures += ok ? 0 : 1;
+        }
+    }
+
+    const auto rejects = [&](const ops::PartialCheck& bad) {
+        try {
+            ops::iq_expert_join(remote, nullptr, y, nullptr, bad);
+        } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    const bool refused =
+        rejects({.counts = check.counts, .raised = nullptr, .magnitude_limit = 0}) &&
+        rejects({.counts = check.counts, .raised = check.raised, .magnitude_limit = kInf}) &&
+        rejects({.counts = nullptr, .raised = check.raised});
+    std::printf("  %s invalid partial checks\n", refused ? "PASS" : "FAIL");
+    return failures + (refused ? 0 : 1);
 }
 
 // Route counts of `layers` layers of `tokens` columns, the ids of layer l at element l * stride,
@@ -488,6 +613,7 @@ int main() {
     try {
         std::mt19937_64 rng(20261129);
         int failures = check_single_role_prefill_join();
+        failures += check_partial_checks();
         for (const int tokens : {1, 5, 16, 31, 32, 33, 64, 96, ops::kIqPartitionMaxTokens}) {
             for (const int mode : {0, 1, 2}) {
                 failures += check_partition(tokens, tokens, mode, false, rng);

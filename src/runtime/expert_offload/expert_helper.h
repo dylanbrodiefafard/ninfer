@@ -390,6 +390,11 @@ public:
     // boundary. The caller owns the pinned output and retains the helper until replay joins.
     [[nodiscard]] const IqHelperBank& iq_decode_bank(std::uint32_t layer) const;
     void read_iq_record(std::size_t record, std::span<std::byte> pinned_output) const;
+    // Qualification only: overwrites the down plane of a resident IQ record with `pattern`, so the
+    // kernels compute damaged partials from it. A pattern of 0xFFFF is a NaN scale in every codec,
+    // 0x7C00 an infinite one in the codecs with FP16 scales. Joins the execution stream; the
+    // record stays damaged. std::invalid_argument for a record outside this bank.
+    void damage_iq_record(std::size_t record, std::uint16_t pattern);
     // Both cards' timing of the last decode round finish_round joined, of `shape` (its rows,
     // packed columns per row and split, as begun): the 5090's stamps `cuda` (which its CUDA
     // mailbox views wrote), demand `tail` and event span replay_ms, with the mailbox's HIP stamps,

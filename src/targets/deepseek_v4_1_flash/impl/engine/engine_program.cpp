@@ -1937,6 +1937,10 @@ void EngineProgram::synchronize_all() { impl_->device.synchronize_all(); }
 
 EngramStats EngineProgram::engram_stats() const noexcept { return impl_->program.engram_stats(); }
 
+std::vector<ExpertHelperFaultStats> EngineProgram::expert_helper_faults() const {
+    return impl_->program.expert_helper_faults();
+}
+
 SpeculativeStats EngineProgram::speculative_stats_lane(std::uint32_t lane) const noexcept {
     if (lane >= kMaxLanes) { return {}; }
     try {

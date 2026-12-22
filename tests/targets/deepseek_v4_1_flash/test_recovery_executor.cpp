@@ -118,6 +118,9 @@ public:
     std::binary_semaphore* first_reasoning_gate = nullptr;
     // A row-local sampling failure after the specified number of committed tokens in its script.
     std::optional<std::pair<std::size_t, std::size_t>> sampling_failure;
+    // A decode round whose expert helper returned damaged data, at this script and cursor.
+    std::optional<std::pair<std::size_t, std::size_t>> helper_data_fault;
+    std::atomic<std::uint32_t> tier_shutdowns{0};
     enum class CompletionFailure { None, Assembly, Retirement };
     CompletionFailure completion_failure = CompletionFailure::None;
     std::vector<std::uint32_t> prefill_lanes;
@@ -460,6 +463,9 @@ public:
                 !first_reasoning_gate->try_acquire_for(std::chrono::seconds(5))) {
                 throw std::runtime_error("first reasoning delta did not arrive before decode");
             }
+            if (helper_data_fault == std::pair{state.script, state.cursor}) {
+                throw rt::ExpertHelperDataFault("scripted damaged partial");
+            }
             if (sampling_failure == std::pair{state.script, state.cursor}) {
                 round.row_errors[row] = std::make_exception_ptr(ninfer::RequestError(
                     ninfer::RequestErrorKind::InvalidOutputConstraint, "scripted sampling error"));
@@ -713,7 +719,13 @@ public:
         }
     }
 
-    void shutdown_kv_tiers(const ninfer::LoadProgress& = {}) {}
+    void shutdown_kv_tiers(const ninfer::LoadProgress& = {}) { ++tier_shutdowns; }
+
+    [[nodiscard]] std::vector<ninfer::ExpertHelperFaultStats> expert_helper_faults() const {
+        return {{.card                = "0000:16:00.0",
+                 .nonfinite_rounds    = helper_data_fault ? 1U : 0U,
+                 .out_of_range_rounds = 0}};
+    }
 
     void set_cache_idle(bool) {}
 
@@ -3710,6 +3722,57 @@ void cancel_completing_prefill(const ds::Frontend& frontend) {
           "cancelling a completing step must leave the old frontier reusable");
 }
 
+// Damaged helper data in a decode round fails every request of the Engine with the typed error,
+// not only one row, and the Engine stays unavailable.
+void helper_data_fault(const ds::Frontend& frontend) {
+    ScriptProgram program;
+    program.attempts.assign(2, Tokens{41, 42, 43, 44, fi::kEosToken});
+    program.lane_count        = 2;
+    program.kv_pages          = 64;
+    program.helper_data_fault = std::pair<std::size_t, std::size_t>{1, 2};
+    std::latch submitted(1);
+    program.submissions = &submitted;
+    ScriptLoaded loaded{frontend};
+    ScriptInstance instance;
+    instance.program = &program;
+    instance.loaded  = &loaded;
+    ninfer::EngineOptions options;
+    options.max_concurrency = 2;
+    rt::ConcurrentExecutor<ScriptInstance> executor(instance, options);
+    const auto start = [&](Tokens ids) {
+        auto prompt        = frontend.prepare_tokens(std::move(ids));
+        const auto summary = prompt.summary();
+        rt::ResolvedRequestOptions request;
+        request.execution.requested_output_tokens = 64;
+        return executor.submit(std::move(prompt), summary, 0.0, std::move(request),
+                               ninfer::OutputDelivery::TerminalOnly);
+    };
+    const auto kind_of = [](const auto& call) -> std::optional<ninfer::RequestErrorKind> {
+        try {
+            call();
+        } catch (const ninfer::RequestError& error) { return error.kind(); } catch (...) {
+        }
+        return std::nullopt;
+    };
+    auto first  = start({0, 31, 32});
+    auto second = start({0, 51, 52, 53});
+    submitted.count_down();
+    for (auto* const request : {&first, &second}) {
+        check(kind_of([&] { static_cast<void>(request->wait(nullptr, {})); }) ==
+                  ninfer::RequestErrorKind::ExpertHelperFault,
+              "damaged helper data must fail every active request with its typed error");
+    }
+    check(!executor.available() && program.tier_shutdowns == 1,
+          "damaged helper data must stop the Engine and settle its tiers once");
+    check(kind_of([&] { static_cast<void>(start({0, 31})); }) ==
+              ninfer::RequestErrorKind::Unavailable,
+          "an Engine stopped by damaged helper data must refuse new requests");
+    const auto stats = executor.runtime_stats();
+    check(stats.expert_helper_faults.size() == 1 &&
+              stats.expert_helper_faults.front().nonfinite_rounds == 1,
+          "a stopped Engine must still report its helper faults");
+}
+
 } // namespace
 
 int main() {
@@ -3735,6 +3798,7 @@ int main() {
     hidden_content_closes(frontend, *tokenizer);
     answer_cycle_recheck_probes(*tokenizer);
     cancel_completing_prefill(frontend);
+    helper_data_fault(frontend);
     if (failures == 0) { std::cout << "PASS\n"; }
     return failures == 0 ? 0 : 1;
 }

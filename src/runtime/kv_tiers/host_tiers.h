@@ -84,6 +84,9 @@ public:
     // finish_shutdown writes every RAM entry the SSD tier does not hold and syncs it.
     [[nodiscard]] bool begin_shutdown();
     void finish_shutdown();
+    // Instead of finish_shutdown, when the entries held only in RAM must not be persisted: waits
+    // for the writes already in progress and writes nothing more.
+    void abandon_shutdown();
 
     [[nodiscard]] bool shutting_down() const noexcept { return shutdown_; }
 
