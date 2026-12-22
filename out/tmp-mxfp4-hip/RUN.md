@@ -8,8 +8,9 @@ Branch `deepseek-1214-mxfp4-hip`. Nothing here has run on a GPU yet. Everything 
     out/tmp-mxfp4-hip/run.sh
 
 It takes only the R9700 lock (`.ninfer-coordination/gpu.lock`), one card, and stops 15 minutes after
-the lock is granted. The production server must be down (the script refuses when either R9700 holds
-more than 2 GB). RTX 5090 kernel tests may run beside it. It times kernels, so the caller sets
+the lock is granted. The production server must be down: the script waits up to 60 s for both R9700s
+to hold less than 2 GB and for 30 GB of host memory, then gives up. Stopping the script at any point
+also ends the program in the container, and the lock is released only after that. RTX 5090 kernel tests may run beside it. It times kernels, so the caller sets
 `out/tmp-prod/TIMED-RUN` for its duration. `CARD`, `BUILD` and `RESULTS` override the card UUID, the
 build directory and the output directory.
 
@@ -23,6 +24,9 @@ build directory and the output directory.
    reverse order, at 1 to 8 columns per expert and with router-like routes up to 128 columns.
    `summarize.py` prints the time per byte relative to IQ2_XS per plane; the record value goes into
    `helper_service` of `mxfp4` in `include/ninfer/ops/iq_expert_record.h`.
+
+3. **Launch cost** (at most 60 s): the same IQ2_XS records and routes under the homogeneous schedule,
+   the mixed schedule with one codec, and the mixed schedule with an unrouted MXFP4 bucket.
 
 The existing GGUF kernels need no new run: all 116 compile to the same gfx1201 instructions as at
 00cc021b7.
@@ -52,7 +56,8 @@ chunk, each code byte once per wave.
 |---|---:|---:|
 | Read and compute | 30 us (620 GB/s) to 37 us (510 GB/s, IQ2_XS measured at one column) | 16 us (1.2 TB/s) |
 | Link, per column: 5,808 B out, 10,240 B back | 1.2 us hot (13 GB/s), 2.5 us cold (6.5 GB/s) | none |
-| First MXFP4 record of a layer on that card | up to two more launches, 2.2 to 2.7 us each | the same kind of launches |
+| First MXFP4 record of an already mixed layer on that card | two more launches, 2.2 to 2.7 us each | the same kind of launches |
+| First MXFP4 record of a homogeneous layer on that card | two more, plus merge and publish: 9 to 11 us | not estimated |
 
 The link cost is per column and card, not per expert: it is already paid when the token uses any
 other expert on that card. A layer that would otherwise skip the card also pays its exchange, 30 us
