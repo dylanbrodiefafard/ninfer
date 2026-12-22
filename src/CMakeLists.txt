@@ -368,6 +368,7 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   # moe_helper_experts and DeepSeek-V4.1-Flash's iq_clamped_experts_helper.
   add_library(ninfer_hip_ops STATIC
     ops/r9700/iq_clamped_experts_helper.hip
+    ops/r9700/iq_clamped_experts_helper_mixed.hip
     ops/r9700/moe_helper_experts.hip
     ops/r9700/moe_helper_experts_grouped.hip)
   ninfer_hip_target(ninfer_hip_ops)

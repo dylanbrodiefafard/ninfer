@@ -1,8 +1,9 @@
 #pragma once
 
 // The gfx1201 lane decode of an MXFP4_E2M1 record chunk (storage-layouts.md Section 8.6), used by
-// Column<IqExpertCodec::Mxfp4> in iq_clamped_experts_helper.hip. Everything except the cross-lane
-// moves compiles for the host too, where tests/ops/test_mxfp4_lane.cpp runs it lane by lane.
+// Column<IqExpertCodec::Mxfp4> in iq_clamped_experts_helper_kernels.cuh. Everything except the
+// cross-lane moves compiles for the host too, where tests/ops/test_mxfp4_lane.cpp runs it lane by
+// lane.
 //
 // --- Loads ------------------------------------------------------------------------------------
 //
