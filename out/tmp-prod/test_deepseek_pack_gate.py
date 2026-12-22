@@ -528,6 +528,56 @@ def test_replies_of_another_build_are_refused(tmp_path, monkeypatch):
         pack.claim_replies(plan | {"pack": "c"})
 
 
+def test_correct_is_published_only_after_the_logits_pass(tmp_path, monkeypatch):
+    numpy = pytest.importorskip("numpy")
+    vocab, rows, random = 64, len(pack.cand.p5_rows()), numpy.random.default_rng(0)
+    monkeypatch.setattr(pack.codec, "VOCAB", vocab)
+    monkeypatch.setattr(pack.gate, "locks_free", lambda: pytest.fail("the GPU runs are done"))
+    truth = random.normal(size=(rows, vocab))
+
+    def write(name, scale):
+        (tmp_path / name).mkdir(exist_ok=True)
+        logits = truth + scale * random.normal(size=truth.shape)
+        logits.astype("<f4").tofile(tmp_path / name / "logits.bin")
+        step = {"result": {"directory": name}}
+        (tmp_path / f"step-{name}.json").write_text(json.dumps(step))
+
+    def host(argv, **_):
+        assert argv[0] == pack.codec.NUMPY_PYTHON
+        assert argv[-3:] == ["--judge", "--pack", tmp_path.name]
+        try:
+            pack.judge(tmp_path)
+        except RuntimeError:
+            return SimpleNamespace(returncode=1)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(pack.subprocess, "run", host)
+    (tmp_path / pack.CORRECT_RUNS).write_text('{"status": "pass"}')
+    for name in pack.P5_RUNS:
+        write(name, 0.2)
+    write("p5-swapped", 1.0)
+    with pytest.raises(RuntimeError, match="comparison of the logits failed"):
+        pack.run_part(tmp_path, {}, "correct", None, lambda: None)
+    assert not (tmp_path / "correct.json").exists()
+    assert json.loads((tmp_path / "correct-logits.json").read_text())["failures"]
+    write("p5-swapped", 0.2)
+    pack.run_part(tmp_path, {}, "correct", None, lambda: None)
+    assert json.loads((tmp_path / "correct.json").read_text())["logits"]["failures"] == []
+    # A shortened file is no pass.
+    (tmp_path / "correct.json").rename(tmp_path / "old.json")
+    (tmp_path / "p5-third/logits.bin").write_bytes(b"")
+    with pytest.raises(RuntimeError, match="comparison of the logits failed"):
+        pack.run_part(tmp_path, {}, "correct", None, lambda: None)
+
+
+@pytest.mark.parametrize("served", pack.cand.P5_SPLITS)
+def test_the_third_placement_is_the_other_split(served, monkeypatch):
+    monkeypatch.setattr(pack, "p5", lambda _directory, _config, placement: placement)
+    settings = {"expert_pair_split": served}
+    placements = {pack.p5_served(None, settings, None), pack.p5_third(None, settings, None)}
+    assert placements == set(pack.cand.P5_SPLITS.values())
+
+
 def test_a_part_waits_for_the_cards_before_it_needs_memory(tmp_path, monkeypatch):
     # Another run holds the cards and the memory: before the part starts, and again after the wait for a build.
     busy, started = [2], []

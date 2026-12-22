@@ -166,7 +166,7 @@ A takes over from B's campaign what does not depend on A, and only finished work
 
 | Step | Minutes | Ends |
 |---|---:|---|
-| B: `correct` | 27 | 17:57 |
+| B: `correct` | 28 | 17:58 |
 | B: 4 speed pairs, then 2 more | 39 + 20 | 18:56 |
 | B: `startup`, `longctx`, `server` | 33 | 19:30 |
 | codec gate of this build: `primary`, `helper`, `program` | 34 | 20:04 |
@@ -251,7 +251,7 @@ The parts of one pack alone:
 | Order | Part | Estimate, min | Cards | Leave out if short |
 |---:|---|---:|---|---|
 | 0 | codec gate `primary`, `racecheck`; `helper` | 3, 11; 7 | 5090; R9700s | racecheck |
-| 1 | `correct` | 27 | all | never |
+| 1 | `correct` | 28 | all | never |
 | 2 | `startup` | 10 | all | never |
 | 3 | `speed` (4 pairs, C1 to C12) | 39 | all | with a reason |
 | 4 | `longctx` | 7 | all | never |
