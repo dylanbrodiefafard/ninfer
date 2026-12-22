@@ -6550,9 +6550,12 @@ int test_abandoned_spills_publish_nothing(ninfer::DeviceContext& ctx, ninfer::Pa
     using Window = ninfer::runtime::kv_tiers::DiskUnlockedIo;
     const std::vector<ninfer::TokenId> saved(64, 4);
     const std::vector<ninfer::TokenId> unsaved(128, 5);
-    const auto query = [](const std::vector<ninfer::TokenId>& tokens) {
+    // A query borrows its prompt and hash chain, so both live until the lookup returns.
+    const auto serves = [](ninfer::runtime::kv_tiers::KVDiskCache& disk,
+                           const std::vector<ninfer::TokenId>& tokens) {
         const auto prompt = text_prompt(tokens);
-        return q36::detail::prefix_query(prompt, q36::detail::prefix_hash_chain(prompt));
+        const auto chain  = q36::detail::prefix_hash_chain(prompt);
+        return disk.plan_match(q36::detail::prefix_query(prompt, chain)).has_value();
     };
     for (const std::optional<Window> window :
          {std::optional<Window>{}, std::optional{Window::PayloadWrite},
@@ -6599,15 +6602,15 @@ int test_abandoned_spills_publish_nothing(ninfer::DeviceContext& ctx, ninfer::Pa
             if (error == nullptr && disk.ram_is_durable(second)) {
                 error = "an abandoned spill was published";
             }
-            if (error == nullptr && !disk.ram_is_durable(first)) {
+            if (error == nullptr && (!disk.ram_is_durable(first) || !serves(disk, saved))) {
                 error = "abandon_spills dropped an entry saved before";
             }
         }
         if (error == nullptr) {
             ninfer::runtime::kv_tiers::KVDiskCache reopened(cfg);
-            if (reopened.plan_match(query(unsaved))) {
+            if (serves(reopened, unsaved)) {
                 error = "a reopened cache serves an abandoned spill";
-            } else if (!reopened.plan_match(query(saved))) {
+            } else if (!serves(reopened, saved)) {
                 error = "a reopened cache lost the entry saved before";
             }
         }
