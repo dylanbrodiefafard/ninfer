@@ -1025,6 +1025,14 @@ add_test(NAME ninfer_qwen3_8_27b_eight_windows_real_test
     --eight-windows)
 set_tests_properties(ninfer_qwen3_8_27b_eight_windows_real_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
+# All 2^32 FP32 patterns, about 13 CPU seconds on eight threads.
+add_executable(ninfer_bf16_round_test ops/test_bf16_round.cpp)
+target_include_directories(ninfer_bf16_round_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(ninfer_bf16_round_test PRIVATE Threads::Threads)
+add_test(NAME ninfer_bf16_round_test
+  COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_bf16_round_test>)
+set_tests_properties(ninfer_bf16_round_test PROPERTIES LABELS cpu)
+
 # The decode mailbox's wire codec is host/device-neutral C++, so its exact oracle runs in every
 # build, with or without the HIP expert helper.
 add_executable(ninfer_expert_mailbox_word_test test_expert_mailbox_word.cpp)
@@ -1236,6 +1244,10 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   add_test(NAME ninfer_iq_clamped_experts_helper_mxb3_test
     COMMAND $<TARGET_FILE:ninfer_iq_clamped_experts_helper_test> --mxb3)
   set_tests_properties(ninfer_iq_clamped_experts_helper_mxb3_test PROPERTIES
+    LABELS "kernel;hip" TIMEOUT 900 SKIP_RETURN_CODE 77)
+  add_test(NAME ninfer_iq_clamped_experts_helper_damaged_test
+    COMMAND $<TARGET_FILE:ninfer_iq_clamped_experts_helper_test> --damaged)
+  set_tests_properties(ninfer_iq_clamped_experts_helper_damaged_test PROPERTIES
     LABELS "kernel;hip" TIMEOUT 900 SKIP_RETURN_CODE 77)
   add_test(NAME ninfer_iq_clamped_experts_helper_narrow_test
     COMMAND $<TARGET_FILE:ninfer_iq_clamped_experts_helper_test> --narrow)
