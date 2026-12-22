@@ -36,19 +36,19 @@ base, ref = collect.base, collect.ref
 PRIVATE = Path("/home/battlefront/ai/deepseek-1214-calib/private/c4x-20261221")
 CORPORA = ("panel/corpus", "news/panel/corpus", "offdec2/fit/panel/corpus")
 TESTS = ("panel", "news/panel", "offdec2/part-1/panel", "offdec2/part-2/panel")
-# Rows to run per group of workloads: coding, News, decompiling with thinking and without (with the
-# other thinking-off calls). Coding replies are the rarest per row, so coding runs the most rows.
+# Rows to run per group of workloads: coding, News, decompiling with thinking and without. Coding has
+# the largest weight in the statistics, so it runs the most rows.
 MIX = (
     (120_000, ("valcraft_jobs", "work", "chat_regenerated", "valcraft_regenerated")),
     (20_000, ("news",)),
     (85_000, ("fantasy_tooling", "fe", "fantasy")),
-    (45_000, ("offdec", "off")),
+    (52_000, ("offdec",)),
 )
 REPLY = ("reasoning", "text", "tool_call", "control")
 CONTEXT_ROWS = 14_000  # Saved context rows, in proportion to each session's own.
 RUN = 24
 MAX_TEST_SHARE = 0.2  # Of the test request's own runs.
-COMMON_SESSIONS = 12  # Runs found in more corpus sessions are common text.
+COMMON_SESSIONS = 2  # Runs found in more corpus sessions are common text.
 
 
 def runs(tokens):
