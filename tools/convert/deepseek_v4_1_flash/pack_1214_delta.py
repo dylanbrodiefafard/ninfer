@@ -27,7 +27,17 @@ from tools.reference.deepseek_v4_1_flash.extras_audit_1214 import (
 from .append_dspark import inventory as dspark_inventory
 from .convert import check_block_scales, gate_up_lane_plane
 from .inventory import EXPERTS, HIDDEN, INTERMEDIATE, VOCAB
-from .pack_1214 import LLAMA, PIN, PROJ, Q, Source, convert_layer, layer_spec, write
+from .pack_1214 import (
+    LLAMA,
+    PIN,
+    PROJ,
+    Q,
+    Source,
+    add_expert_inputs,
+    convert_layer,
+    layer_spec,
+    write,
+)
 from .profiles import (
     CODE,
     CONTIGUOUS,
@@ -530,7 +540,7 @@ def write_routers(writer, native, base, layer, ids, rows, specs):
 def encode_iq(args, native, reader, layer, collected, iq, work, recipe, iq_specs):
     """Quantize `iq` (sorted source IDs) at the layer codec; return the GGUF and per-slot planes.
 
-    llama-quantize encodes each expert slice of the 3D tensor from that expert's own source
+    Either encoder derives each expert slice of the 3D tensor from that expert's own source
     weights and imatrix row only, so a record's bytes do not depend on which other records are
     encoded with it. The caller unlinks the returned GGUF after consuming both planes.
     """
@@ -685,6 +695,7 @@ def main():
         "--iq2-control", type=Path, help="diagnostic-only IQ2_XS copies of the overlay"
     )
     parser.add_argument("--quantizer", type=Path, default=LLAMA / "build-cpu/bin/llama-quantize")
+    add_expert_inputs(parser)
     parser.add_argument("--threads", type=int, choices=range(1, 17), default=8)
     args = parser.parse_args()
     if args.profile == CODE.name:

@@ -5,8 +5,9 @@ MXFP4 overlay. Each is a slot-major plane of per-record lane tiles in ascending 
 A record's bytes depend only on its own source weights, plus, for IQ, its own imatrix row and
 the collection's layer prior:
 - `native_payloads` is a lossless layout change of one expert's E2M1 codes and E8M0 scales;
-- `encode_iq` hands llama-quantize one 3D tensor, and llama-quantize quantizes each expert slice
-  with that slice's imatrix row, sharing no state between slices;
+- `encode_iq` hands the encoder one 3D tensor, and both encoders treat each expert slice alone
+  with that slice's imatrix row, sharing no state between slices (`--expert-inputs` must be as in
+  the base's pack);
 - `select_imatrix` derives each record's importance from its collected row and a layer prior
   over the whole collection, independent of which records are selected.
 The swap therefore copies every record whose representation is unchanged from the sealed base
@@ -74,7 +75,7 @@ from tools.artifact.container import Artifact, ArtifactWriter, TensorSpec
 from tools.artifact.geometry import encoded_size
 
 from .inventory import LAYERS
-from .pack_1214 import LLAMA
+from .pack_1214 import LLAMA, add_expert_inputs
 from .pack_1214_delta import (
     BF16_EMBEDDING,
     EMBEDDING_NAME,
@@ -855,6 +856,7 @@ def main():
     parser.add_argument("--payload-source-receipt", required=True, type=Path)
     parser.add_argument("--iq2-control", type=Path)
     parser.add_argument("--quantizer", type=Path, default=LLAMA / "build-cpu/bin/llama-quantize")
+    add_expert_inputs(parser)
     parser.add_argument("--threads", type=int, choices=range(1, 9), default=8)
     parser.add_argument("--prove-layer", type=int)
     parser.add_argument("--prove-stride", type=int, default=3)

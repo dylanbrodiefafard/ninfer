@@ -359,6 +359,19 @@ to both `convert` and `verify_artifact`. `pack_1214` creates the five
 biases. It publishes that order as `kept-experts.json`. Omit `--imatrix` for uniform importance;
 for calibration supply both the llama.cpp collector GGUF and the keep list used to collect it
 (`--imatrix-kept`). The GGUF statistics contain local expert slots, not checkpoint expert IDs.
+
+By default the pinned `llama-quantize` encodes the routed IQ experts. With `--expert-inputs DIR`,
+`pack_1214`, `pack_1214_delta` and `swap_1214_delta` encode them with `iq_encode.py` instead: the
+same block formats and sizes, but an encoder that searches the whole codebook and carries the error
+of each group of eight weights into the groups that follow, weighted by the correlation of the
+expert's inputs, so that the errors cancel in the output (GPTQ-style error feedback). The imatrix
+keeps its role as the scale of each input column. `DIR` comes from
+`tools.convert.deepseek_v4_1_flash.expert_inputs`, which reads a capture of the original model's
+routed inputs; its `statistics.json` lists the sessions used and the digest of every file. The
+encoder and the correlation code are compiled with the host C++ compiler on first use and use only
+correctly rounded operations in a fixed order (plus the C library's `exp`), so the bytes do not
+depend on the thread count. A swap must use the same `--expert-inputs` as its base's pack.
+
 For both Engram commands, replace
 `--gguf-dir` with `--engram-1214-dir` pointing to ggml-org's 1214 Q2_K shards 1 (metadata) and 5
 (the IQ4_NL table). The tier writer checks the source hash arrays against `--artifact` exactly.

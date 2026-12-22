@@ -188,7 +188,7 @@ class ApprovedPlanes:
             require(
                 donor["checkpoint"] == checkpoint["canonical"], "plane source differs from audit"
             )
-            if donor["kind"] == "cal1-cpu-quantizer":
+            if donor["kind"] == "cpu-iq-encoder":
                 require(
                     donor["imatrix_sha256"] == collection["imatrix_sha256"]
                     and encoder["quantizer"],

@@ -327,6 +327,7 @@ def test_encoder_bundle_supplies_exact_splice_inputs(tmp_path, monkeypatch):
             code=w0,
             workers=1,
             quantizer=None,
+            expert_inputs=None,
         )
     )
     assert calls == [(7, "down", new_down), (193, "down", new_down)]
@@ -334,8 +335,8 @@ def test_encoder_bundle_supplies_exact_splice_inputs(tmp_path, monkeypatch):
     draft = json.loads(approval.read_bytes())
     for (expert, part, codec), kind in {
         (7, "gate_up", gate): "inherited-cal1",
-        (7, "down", new_down): "cal1-cpu-quantizer",
-        (193, "down", new_down): "cal1-cpu-quantizer",
+        (7, "down", new_down): "cpu-iq-encoder",
+        (193, "down", new_down): "cpu-iq-encoder",
         (194, "gate_up", "mxfp4"): "source-mxfp4",
         (194, "down", "mxfp4"): "source-mxfp4",
     }.items():

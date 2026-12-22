@@ -29,7 +29,7 @@ from mixcodec_source import AuditedSource, check_source, snapshot_source
 
 from tools.convert.deepseek_v4_1_flash import mixed_decomp as mix
 from tools.convert.deepseek_v4_1_flash import profiles as p
-from tools.convert.deepseek_v4_1_flash.pack_1214 import LLAMA, PIN
+from tools.convert.deepseek_v4_1_flash.pack_1214 import LLAMA, PIN, add_expert_inputs
 from tools.convert.deepseek_v4_1_flash.pack_1214_delta import (
     IMATRIX,
     MAX_PRIOR_ROWS,
@@ -182,7 +182,7 @@ def store(root, name, data):
     return {"path": name, "sha256": hashlib.sha256(data).hexdigest()}
 
 
-def worker_init(inputs, work, quantizer, needs_iq):
+def worker_init(inputs, work, quantizer, expert_inputs, needs_iq):
     global worker  # noqa: PLW0603 - The pool initializer owns this per-process state.
     require(os.sched_getscheduler(0) == os.SCHED_IDLE, "encoder worker must run under chrt --idle")
     torch.set_num_threads(1)
@@ -190,7 +190,7 @@ def worker_init(inputs, work, quantizer, needs_iq):
     scratch = work / f"worker-{os.getpid()}"
     scratch.mkdir(mode=0o700)
     worker = SimpleNamespace(
-        args=SimpleNamespace(threads=1, quantizer=quantizer),
+        args=SimpleNamespace(threads=1, quantizer=quantizer, expert_inputs=expert_inputs),
         source=AuditedSource(inputs.root, inputs.snapshot, inputs.shards),
         reader=gguf.GGUFReader(inputs.imatrix) if needs_iq else None,
         keep=inputs.keep,
@@ -249,7 +249,7 @@ def execute_batches(args, inputs, work, encodes):
         max_workers=args.workers,
         mp_context=mp.get_context("spawn"),
         initializer=worker_init,
-        initargs=(inputs, work, args.quantizer, needs_iq),
+        initargs=(inputs, work, args.quantizer, args.expert_inputs, needs_iq),
     ) as pool:
         pending = {pool.submit(encode_batch, job): job for job in islice(jobs, args.workers)}
         while pending:
@@ -278,8 +278,21 @@ def encoder_identity(args, needs_iq):
         ),
         *(
             root / "tools/convert/deepseek_v4_1_flash" / (module + ".py")
-            for module in ("pack_1214", "pack_1214_delta", "convert", "mixed_decomp", "profiles")
+            for module in (
+                "pack_1214",
+                "pack_1214_delta",
+                "convert",
+                "expert_inputs",
+                "iq_encode",
+                "mixed_decomp",
+                "profiles",
+            )
         ),
+        *(
+            root / "tools/convert/deepseek_v4_1_flash" / name
+            for name in ("input_correlation.cpp", "iq_encoder.cpp")
+        ),
+        root / "tools/reference/deepseek_v4_1_flash/ggml_grids.py",
         root / "tools/artifact/container.py",
         root / "tools/artifact/ggml_layouts.py",
         root / "tools/reference/deepseek_v4_1_flash/extras_audit_1214.py",
@@ -310,6 +323,8 @@ def encoder_identity(args, needs_iq):
     return {
         "code_sha256": {str(path.relative_to(root)): sha(path) for path in files},
         "quantizer": quantizer,
+        # Lists the digest of every statistics file.
+        "expert_inputs": args.expert_inputs and sha(args.expert_inputs / "statistics.json"),
         "python": sys.version.split()[0],
         "numpy": np.__version__,
         "torch": torch.__version__,
@@ -347,7 +362,7 @@ def populate(args, output, w0, audited, pair_map, work, donors, encodes, restore
             codec,
             "mxfp4-source-lossless:iq-lane-tiles-v1"
             if codec == "mxfp4"
-            else f"cal1-or-{MAX_RECIPE}+{MAX_PRIOR_ROWS}:{PIN}:{collection['imatrix_sha256']}:iq-lane-tiles-v1:{codec}",
+            else f"cal1-or-{MAX_RECIPE}+{MAX_PRIOR_ROWS}:{'feedback' if args.expert_inputs else 'llama'}:{PIN}:{collection['imatrix_sha256']}:iq-lane-tiles-v1:{codec}",
         )
         planes[key] = store(output, f"planes/{layer}-{expert}-{part}-{codec}.bin", data) | {
             "donor": donor,
@@ -376,9 +391,7 @@ def populate(args, output, w0, audited, pair_map, work, donors, encodes, restore
                 if codec == "mxfp4":
                     donor["kind"] = "source-mxfp4"
                 else:
-                    donor.update(
-                        kind="cal1-cpu-quantizer", imatrix_sha256=collection["imatrix_sha256"]
-                    )
+                    donor.update(kind="cpu-iq-encoder", imatrix_sha256=collection["imatrix_sha256"])
                 plane(layer, expert, part, codec, (folder / f"{expert}.bin").read_bytes(), donor)
     for layer, expert in restored:
         for part in ("gate", "bias"):
@@ -491,6 +504,7 @@ def main():
         default=1,
         help="single-threaded record workers (default: 1); pause during timed GPU runs",
     )
+    add_expert_inputs(parser)
     parser.set_defaults(quantizer=LLAMA / "build-cpu/bin/llama-quantize")
     args = parser.parse_args()
     if args.workers < 1:

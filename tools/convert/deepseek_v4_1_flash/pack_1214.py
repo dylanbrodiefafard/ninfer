@@ -27,7 +27,9 @@ from conversion import deepseek41
 from conversion.base import LazyTorchTensor
 from gguf.utility import SafetensorsLocal
 
+from . import iq_encode
 from .convert import read_kept_experts
+from .expert_inputs import LayerInputs
 from .gguf import GgufModel, read_shard
 from .inventory import (
     DATA_METADATA,
@@ -47,6 +49,7 @@ EXPECTED = expected_gguf_tensors()
 Q = gguf.GGMLQuantizationType
 ROUTER = ("ffn.gate.weight", "ffn.gate.bias", "ffn.gate.bias_vl")
 PROJ = {"gate": "w1", "up": "w3", "down": "w2"}
+E2M1 = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6], dtype=np.float32)
 ROOTS = ("embed.weight", "norm.weight", "head.weight")
 
 
@@ -231,9 +234,6 @@ def raw_tensor(path, offset, shape):
 
 def spot(source, layer, keep, shard, packed_path):
     """Independent HF nibble/scale decode, exact check of the MXFP4 staging, then IQ error."""
-    e2m1 = np.array(
-        [0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6], dtype=np.float32
-    )
     packed = {t.name: t for t in gguf.GGUFReader(packed_path).tensors}
     for tensor in shard.tensors:
         if tensor.name.endswith(("ffn_gate_inp.weight", "exp_probs_b.bias", "exp_probs_b_vl.bias")):
@@ -263,7 +263,7 @@ def spot(source, layer, keep, shard, packed_path):
                 scale = source.raw(base + ".scale")[r].reshape(-1)
                 codes = np.empty(cols, np.uint8)
                 codes[::2], codes[1::2] = b & 15, b >> 4
-                ref = np.ldexp(e2m1[codes], np.repeat(scale.astype(np.int32) - 127, 32))
+                ref = np.ldexp(E2M1[codes], np.repeat(scale.astype(np.int32) - 127, 32))
                 np.testing.assert_array_equal(
                     gguf.dequantize(packed[name].data[j, r], Q.MXFP4), ref
                 )
@@ -306,6 +306,78 @@ def verify_delta_staging(source, layer, keep, path, projections):
             np.testing.assert_array_equal(
                 blocks[..., 0], source.raw(base + ".scale").reshape(blocks.shape[:-1])
             )
+
+
+def importance_rows(tensors, name):
+    """Mean squared input per slice and column, as llama-quantize reads its GGUF imatrix."""
+    sums, counts = (tensors[name + suffix].data for suffix in (".in_sum2", ".counts"))
+    sums, counts = np.atleast_2d(sums), counts.reshape(-1, 1)
+    return np.divide(sums, counts, out=np.ones_like(sums), where=counts > 0)
+
+
+def source_matrix(source, layer, expert, matrix):
+    """FP32 weights of one MXFP4 expert matrix of the checkpoint."""
+    base = f"layers.{layer}.ffn.experts.{expert}.{matrix}"
+    packed = source.raw(base + ".weight").view(np.uint8)
+    packed = packed.reshape(len(packed), -1)
+    codes = np.stack((packed & 15, packed >> 4), axis=-1).reshape(len(packed), -1)
+    scales = source.raw(base + ".scale").view(np.uint8).reshape(len(packed), -1)
+    return np.ldexp(E2M1[codes], np.repeat(scales.astype(np.int32) - 127, 32, axis=1))
+
+
+def feedback_blocks(source, layer, expert, projections, importance, inputs, threads):
+    """Blocks of an expert's routed matrices, encoded for the least error of its output.
+
+    `projections` maps "gate", "up" and "down" to their codecs and `importance` to the mean square
+    of each input column.
+    """
+    gate, up = (source_matrix(source, layer, expert, PROJ[name]) for name in ("gate", "up"))
+    for name, codec in projections.items():
+        if name == "down":
+            rows = source_matrix(source, layer, expert, PROJ[name])
+            factor = inputs.down_factor(expert, gate, up)
+        else:
+            rows, factor = gate if name == "gate" else up, inputs.gate_up
+        yield name, iq_encode.encode(codec, rows, importance[name], factor, threads=threads)
+
+
+def replace_routed(source, layer, keep, copied, output, spec, imatrix, inputs, threads):
+    """Write `copied` to `output` with its routed MXFP4 experts encoded with error feedback."""
+    importance = {t.name: t for t in gguf.GGUFReader(imatrix).tensors}
+    names = {
+        projection: f"blk.{layer}.ffn_{projection}_exps.weight"
+        for projection in PROJ
+        if spec.get(f"blk.{layer}.ffn_{projection}_exps.weight", ("",))[0] in iq_encode.CODECS
+    }
+    codecs = {projection: spec[name][0] for projection, name in names.items()}
+    weights = {projection: importance_rows(importance, name) for projection, name in names.items()}
+    # The writer consumes all tensors at the end, so the planes wait on disk.
+    with tempfile.TemporaryFile(dir=output.parent) as spool:
+        planes, offset = {}, 0
+        for projection, name in names.items():
+            shape = gguf.quant_shape_to_byte_shape(spec[name][1][::-1], Q[codecs[projection]])
+            planes[projection] = offset, shape
+            offset += int(np.prod(shape))
+        spool.truncate(offset)
+        for slot, expert in enumerate(keep):
+            own = {projection: rows[slot] for projection, rows in weights.items()}
+            for projection, blocks in feedback_blocks(
+                source, layer, expert, codecs, own, inputs, threads
+            ):
+                spool.seek(planes[projection][0] + slot * blocks.nbytes)
+                spool.write(blocks)
+        spool.flush()
+        encoded = {
+            names[projection]: np.memmap(spool, np.uint8, "r", start, shape)
+            for projection, (start, shape) in planes.items()
+        }
+        writer = gguf.GGUFWriter(path=None, arch="deepseek41")
+        for tensor in gguf.GGUFReader(copied).tensors:
+            data, qt = tensor.data, tensor.tensor_type
+            if tensor.name in encoded:
+                data, qt = encoded[tensor.name], Q[spec[tensor.name][0]]
+            writer.add_tensor(tensor.name, data, raw_dtype=qt)
+        write(writer, output)
 
 
 def convert_layer(
@@ -370,8 +442,15 @@ def convert_layer(
             start = time.monotonic()
             flat_imatrix(imatrix, spec)
             stage(f"layer {layer} uniform imatrix", start, imatrix)
+        feedback = args.expert_inputs is not None
+        # llama-quantize copies a tensor whose type does not change.
+        types = {
+            name: "MXFP4" if feedback and codec in iq_encode.CODECS else codec
+            for name, (codec, _) in spec.items()
+        }
         overrides = work / "types.txt"
-        overrides.write_text("".join(f"^{re.escape(n)}$={t}\n" for n, (t, _) in spec.items()))
+        overrides.write_text("".join(f"^{re.escape(n)}$={t}\n" for n, t in types.items()))
+        converted = work / "copied.gguf" if feedback else quantized
         start = time.monotonic()
         with (folder / f"layer-{layer:02d}.quant.log").open("w") as log:
             subprocess.run(
@@ -389,7 +468,7 @@ def convert_layer(
                     "--imatrix",
                     str(imatrix),
                     str(inter),
-                    str(quantized),
+                    str(converted),
                     "IQ2_XXS",
                     str(args.threads),
                 ],
@@ -397,13 +476,30 @@ def convert_layer(
                 stderr=subprocess.STDOUT,
                 check=True,
             )
-        stage(f"layer {layer} llama-quantize", start, quantized)
+        stage(f"layer {layer} llama-quantize", start, converted)
+        if feedback:
+            start = time.monotonic()
+            inputs = LayerInputs(args.expert_inputs, layer)
+            replace_routed(
+                source, layer, keep, converted, quantized, spec, imatrix, inputs, args.threads
+            )
+            converted.unlink()
+            stage(f"layer {layer} error-feedback encoder", start, quantized)
         shard = require_inventory(quantized, spec)
         start = time.monotonic()
         spot(source, layer, keep, shard, inter)
         stage(f"layer {layer} row checks", start)
         quantized.replace(final)
     return final
+
+
+def add_expert_inputs(parser):
+    parser.add_argument(
+        "--expert-inputs",
+        type=Path,
+        help="expert_inputs.py directory; encodes the routed IQ experts with error feedback "
+        "instead of llama-quantize",
+    )
 
 
 def output_shard(output, i):
@@ -452,6 +548,7 @@ def main():
         "--output", type=Path, required=True, help="Text GGUF output (or spot scratch)"
     )
     parser.add_argument("--quantizer", type=Path, default=LLAMA / "build-cpu/bin/llama-quantize")
+    add_expert_inputs(parser)
     parser.add_argument("--threads", type=int, choices=range(1, 17), default=8)
     parser.add_argument(
         "--imatrix", type=Path, help="Calibrated llama.cpp imatrix in retained expert order"
@@ -549,6 +646,7 @@ def main():
             "keep": keep.tolist(),
             "pin": PIN,
             "imatrix": imatrix_id,
+            "expert_inputs": args.expert_inputs and str(args.expert_inputs.resolve()),
         }
     )
     if manifest.exists() and manifest.read_text() != run_info:

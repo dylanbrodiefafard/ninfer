@@ -434,6 +434,7 @@ def test_real_clean_pack_and_worker_scaling(tmp_path, monkeypatch):
         collection=Path(os.environ["C4_COLLECTION"]),
         collection_step1=Path(os.environ["C4_DONOR_STEP1"]),
         quantizer=enc.LLAMA / "build-cpu/bin/llama-quantize",
+        expert_inputs=None,  # The clean reference runs llama-quantize.
         workers=1,
     )
     sealed_w0, _, freeze, audit = binding(args.w0)

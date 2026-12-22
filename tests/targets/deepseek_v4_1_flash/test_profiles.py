@@ -273,6 +273,7 @@ def test_delta_pack_publishes_only_a_closed_valid_artifact(tmp_path, monkeypatch
         source_bf16_embedding=False,
         keep=tmp_path / "keep",
         quantizer=delta.LLAMA / "build-cpu/bin/llama-quantize",
+        expert_inputs=None,
     )
     imatrix = args.collection / delta.IMATRIX
     imatrix.parent.mkdir(parents=True)
