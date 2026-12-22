@@ -130,8 +130,13 @@ __device__ __forceinline__ void down_part(DownLds<Codec<CodecId>, Cap>& lds, con
         if constexpr (kPlaneBooks<C>) {
             tables.load(plane + std::size_t{kIqDownTiles} * kIqDownKb * C::kBytes);
         }
+        // IQ1_M goes without the touch of the next item's first chunk: with it, the Simt loop of caps
+        // 4 and 5 reaches the 120 VGPRs of its occupancy target, and the compiler then waits for the
+        // table reads of every sub-block in turn.
         const GlobalBytes follow =
-            more ? down_plane(next, 0) + wave_chunk_offset<CodecId>(row_block) : nullptr;
+            more && CodecId != IqExpertCodec::Iq1M
+                ? down_plane(next, 0) + wave_chunk_offset<CodecId>(row_block)
+                : nullptr;
         if (item.tokens == 1) {
             down_item_ksplit<CodecId, Cap, 1, Path::Simt>(lds, p, row_block, item.first, 1, plane,
                                                           follow, tables, pending);
