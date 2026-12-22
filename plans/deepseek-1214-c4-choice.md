@@ -1,93 +1,90 @@
-# DeepSeek 1214 for Wednesday: pack A or pack B
+# DeepSeek 1214 for Wednesday: which new pack?
 
-Draft of 2026-12-22, 02:20, for the owner. Production starts on Wednesday, about 09:00.
+As of 2026-12-22, 03:45, for the owner. Production starts on Wednesday, about 09:00.
 
 ## In short
 
-- **Both lists are final and are being encoded.** You approved that in advance.
-- **Two things came out differently from what you were told.** Turn control is a little under two thirds, and A's lead on coding is almost
-  gone. The packs are not put together until you have seen this.
-- **B looks better than A in every calculated figure except turn control, where they are level.** It depends on a new storage format,
-  which is still being tested on the model.
-- **No score of A or B exists yet.** The real packs are measured on Tuesday evening, and that decides.
+- **I recommend pack B in its final form.** By calculation it stores coding experts much more precisely than today's pack, covers News
+  far better and gives turn control much more precision. It is about 3 to 4% slower with one request.
+- **B changed last night.** Its new storage format helps in two of the three parts of an expert and probably harms in the third. That third
+  part now uses today's formats.
+- **On coding, B doesn't cover more than today's pack.** On work that no list has seen, it may miss slightly more. A test on 25 of your
+  recent sessions runs at about 07:25 and answers this before you decide.
+- **No finished pack is scored yet.** That happens on Tuesday evening and decides about production.
 
 ## What you decide
 
-1. **Are the final lists fine as they are?** I recommend yes.
-2. **Which version of B?** Both are encoded, so either can go into the pack at once.
+1. **Which pack goes first?** I recommend B.
+2. **Is slightly less speed with one request fine?** Every new pack costs about 3 to 4% there. With four requests all are about as fast as today
+   or slightly faster.
 
-## The two versions of B
+## The packs
 
-| | Today's pack | B, normal | B, more turn control |
-|---|---:|---:|---:|
-| Turn control: other tool use, at 3 bits or better | 8% | 58% | 62% |
-| Turn control: decompiling with thinking off, at 3 bits or better | 8% | 60% | 66% |
-| Turn starts alone, at 3 bits or better | 11% | 79% | 84% |
-| Coding: missed | 4.34% | 4.06% | 4.23% |
-| Your recent private chats: missed | 4.87% | 4.66% | 4.82% |
-| News: missed | 27.1% | 9.8% | 10.2% |
-| Speed with 1 / 4 requests | 0 / 0 | -0.9 / +2.9% | -1.0 / +2.8% |
+| | Today | **B (recommended)** | B, smaller | A |
+|---|---:|---:|---:|---:|
+| Size of the experts | 82.4 GB | 83.2 GB | 82.2 GB | 82.4 GB |
+| Decode speed with 1 request | 0 | -3.4% | -3.1% | -3.4% |
+| Decode speed with 4 requests | 0 | +1.0% | +1.4% | -0.3% |
+| Coding error | .135 | .072 | .072 | .112 |
+| Coding: missed | 4.3% | 4.1% | 4.1% | 4.1% |
+| Your recent private chats: missed | 4.9% | 4.7% | 4.7% | 4.6% |
+| News: missed | 27% | 10% | 10% | 10% |
+| Turn control at 3 bits or better | 8% | 63 to 67% | 58 to 60% | 54 to 55% |
+| Turn starts at 3 bits or better | 11% | 85% | 79% | 74% |
 
-I recommend the normal version. It is better at coding and at your recent private chats, and the turn starts tested so far can't show a
-difference between 79 and 84%. Choose the other one if a turn control of about two thirds matters more to you. It still misses less than
-today's pack everywhere, though on recent private chats only just.
-
-## Calculated figures
-
-Lower is better for "missed" and for "coding error".
-
-| | Today's pack | A: told | A: final | B: told | B: final | B with more turn control |
-|---|---:|---:|---:|---:|---:|---:|
-| Speed with 1 request | 0 | -4.3% | -4.2% | -2.9% | -0.9% | -1.0% |
-| Speed with 4 requests | 0 | -1.9% | -2.3% | +0.8% | +2.9% | +2.8% |
-| Coding error | .135 | .100 | .101 | .060 | .062 | .062 |
-| Coding: missed | 4.3% | 4.1% | 4.3% | 4.0% | 4.1% | 4.2% |
-| Your recent private chats: missed | 4.9% | 4.2% | 4.8% | 4.2% | 4.7% | 4.8% |
-| News: missed | **27%** | not known | **10%** | not known | **10%** | 10% |
-| Turn control at 3 bits or better | 8% | about 2/3 or more | 59 to 62% | about 2/3 or more | 58 to 60% | 62 to 66% |
-
-- **Missed** is the share of the model's expert use that falls on experts left out of the pack. The model then uses others instead.
+- **All figures are calculated.** The speeds compare the packs on the same new server and can be off by about half a point.
+- **Missed** is the share of the model's expert use that falls on experts left out of the pack. **These rows were also used to choose the new
+  packs, so read coding and recent private chats as "about equal", not as better.**
 - **Coding error** is how far the stored weights are from the original ones, for the experts that coding uses.
-- **Turn control** is how the model starts and ends a turn with thinking off, for example by calling a tool instead of writing prose. It
-  works better when the experts it uses are stored at 3 bits.
+- **Turn control** is how the model starts and ends a turn with thinking off, for example by calling a tool instead of writing prose.
+- **B is 1 GB larger** and leaves less free memory on the R9700s. If the server tests need that space, "B, smaller" takes its place.
+- **A** uses only known formats. It is the safe choice if the new format fails in the finished pack.
 
-## Why the figures moved
+## Coding on work that the lists have not seen
 
-**News.** Its expert use was measured last night for the first time. Today's pack lacks 27% of the experts that News uses. News has
-15% of your weighting, so both lists now keep more of its experts. That takes space from 3-bit experts and from coding.
+Each list was built from one half of the tasks and read on the other half:
 
-**B is faster than you were told** because the new format's reading speed has now been measured on all three cards, instead of assumed.
+| Missed | Today | B | B, smaller | A |
+|---|---:|---:|---:|---:|
+| Coding | 4.3% | 4.6% | 4.6% | 4.9% |
+| Your recent private chats | 4.9% | 5.3% | 5.4% | 5.4% |
+| News | 27% | 11% | 11% | 11% |
 
-**The faster 5090 kernels hardly show in the speed of the whole model.** They read the new and the 2-bit formats 7 to 9% faster, but in
-most layers the 5090 then waits for the two R9700s. The gain is about 0.1% of decode speed. Faster R9700 kernels would help more.
+This test is hard on the new packs: today's pack was chosen with all of the coding tasks, and the new ones had only half of all tasks here. By
+our measurements, missing 0.3 points more costs far less than the lower coding error should gain.
 
-**More turn control and more coding together need more memory.** With 1 GB more for experts, the version with more turn control would miss
-4.04% on coding, as little as the normal one. That list is ready. Whether the cards have the space is being checked.
+**Test on 25 sessions that no list used:** *result at about 08:00.* It can only show large differences, of about 0.35 points or more, and
+covers the first part of each session.
 
-## A or B
+## What changed since you were told
 
-| | A | B |
-|---|---|---|
-| For it | known formats | half the error on coding, and faster |
-| Against it | 2,158 experts are stored less precisely than today; they carry 10% of coding use | depends on the new format |
-| Compared with today | misses about as much on coding, is more precise, is much better for News | misses less, is much more precise, is much better for News |
+- **News.** Its expert use was measured for the first time last night. 27% of it falls on experts that today's pack doesn't have. Keeping them
+  takes space from 3-bit experts and from coding.
+- **Turn control:** you were told about two thirds. B has that, the smaller B and A have less.
+- **recent private chats:** you were told 4.2% missed; it is 4.6 to 4.7%.
+- **Coding error of B:** you were told .060; it is .072, because of the change last night.
+- **A was rebuilt** to stay under your 5% limit. Several formats in one layer cost more time on the R9700s than assumed.
+- **Speed:** new R9700 programs make every pack faster, today's most. Compared with today's pack on today's programs, B would be about 0.5%
+  slower with one request and 2.7% faster with four.
 
-**The plan:** B, if its format shows no clear harm in the running test and the finished pack does well on Tuesday evening. If the test does
-show clear harm, I recommend A and you decide. If neither qualifies, today's pack stays in production.
+## What is measured
 
-## Measured so far
+"Closer" means closer to the full model.
 
 | What | Result |
 |---|---|
-| Turn starts with thinking off, four cases | The more is stored at 3 bits, the closer to the full model. Today's pack leans to prose; versions with 69 to 83% at 3 bits lean to a tool call, as the full model does. Four cases are few; four more follow. |
-| Coding with more 3-bit experts | Closer to the full model, even with somewhat more missed. Beyond a point, leaving out more experts makes it worse again. A second run on the 5090 is checking this. |
-| The new format on coding and News | *running* |
-| Packs A and B: coding, turn starts, News, speed | *Tuesday evening* |
+| New format in two of three parts of an expert, with its correction | Closer on coding, clearly so over 8 groups of sessions. |
+| New format in the third part | Slightly worse on coding in 7 of 8 groups, and on News on average. Not proven, but dropped by a rule set beforehand. |
+| B as it is now | Not tested in this combination. Tuesday evening does that. |
+| More experts at 3 bits | Closer on coding. Leaving out many more experts for it may make it worse again. |
+| Turn starts with thinking off, four cases | Versions with 69 to 83% at 3 bits mostly call a tool, as the full model does. Today's pack leans to prose. Four cases are few. |
+| Finished packs: coding, turn starts, News, speed | *Tuesday evening* |
 
 ## Risks
 
-- **The figures above are calculated.** They come from counting which experts are used, and they do not show the quality of answers.
-- **Only a few turn starts are measured** so far.
-- **One run stopped on an invalid number on an R9700.** The cause is not known. Repeated tests of the cards found no fault, and extra checks
-  are being added before Tuesday evening.
-- **Thinking-off tool use outside decompiling** has no weight of its own, by your choice. About 13% of its use is missed, against 15% today.
+- **Few texts.** The tests on coding use early turns of 13 sessions, and nothing here covers long contexts.
+- **One run stopped on an invalid number on an R9700.** The cause is unknown. Repeated tests found no fault in the cards, and extra checks are
+  being added.
+- **Thinking-off tool use outside decompiling** has no weight of its own, by your choice. About 13% of it is missed, against 15% today.
+
+If neither B nor A does well on Tuesday evening, today's pack stays in production.

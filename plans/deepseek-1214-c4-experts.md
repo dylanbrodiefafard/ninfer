@@ -530,6 +530,22 @@ The panel has 8 sessions with 3 different prompts (5, 2 and 1 sessions). The coo
   used seven of them.
 - The first panel is also shown without sessions 0020 and 0026, which overlap with the fitted text.
 
+**Result (2026-12-22, 03:35): VQ4B6 downs are dropped,** and `lists/spare/bm-plus-1gb-downs.json` is used. Gain over `packed` in KL, with
+90% t intervals over units:
+
+| Arm | 8 units | Row-weighted | Old five | New three |
+|---|---:|---:|---:|---:|
+| `vq4-down` | -0.0035 (-0.0071 to +0.0001) | -0.0040 | -0.0041 | -0.0024 |
+| `vq4-gate_up` | +0.0037 (-0.0040 to +0.0115) | +0.0031 | +0.0073 | -0.0022 |
+| `vq4f` | +0.0063 (+0.0018 to +0.0108) | +0.0057 | +0.0057 | +0.0074 |
+
+- **It stays negative** without session 0081 (-0.0027), without 0026 (-0.0038) and without both (-0.0029). 0081 is in the fitted
+  corpus, and 0026 shares 64 scored rows with it.
+- **News** (9 stories, 1,152 rows): `vq4-down` -0.0114 (-0.0261 to +0.0033), `vq4f` +0.0059 (-0.0057 to +0.0174).
+- **Gate and up with error feedback help,** even beside VQ4B6 downs. The list in use, with IQ1_M downs beside them, is not tested directly.
+- **Noise:** `packed-again` differs from `packed` by -0.0005 on average, by up to 0.0066 in one session and 1.1 in one row. Only 128
+  of 1,024 rows are equal.
+
 ## 4f. Changes after the review, and the test on unseen sessions (2026-12-22)
 
 - **A** is `final-2` (`lists/a.json`, SHA-256 `32f1921e...`), built with a limit of 2.5% in the old speed model. The R9700s need time to
