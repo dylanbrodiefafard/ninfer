@@ -16,15 +16,16 @@ the [record-selection draft](deepseek-1214-c4-selection.md) (branch `deepseek-12
    | Pack, 82.38 GB of routed experts | Kept | At 3 bits | Missed, coding / decompiling | Weight error |
    |---|---:|---:|---:|---:|
    | `03u4n` today | 9,358 | 0 (227 MXFP4) | 4.3% / 4.5% | about 0.13 |
-   | Cautious removal | 8,631 | 1,269 (56 MXFP4) | 4.6% / 4.3% | 0.061 |
-   | Middle | 7,881 | 1,956 | 6.2% / 6.0% | 0.045 |
-   | Precision first | 6,741 | 3,403 | 9.5% / 9.2% | 0.025 |
+   | Cautious removal | 8,630 | 1,272 (56 MXFP4) | 4.5% / 4.5% | 0.061 |
+   | Middle | 7,886 | 1,948 | 6.1% / 6.2% | 0.045 |
+   | Precision first | 6,732 | 3,419 | 9.5% / 9.5% | 0.025 |
 
    These are **calculations** from the v4 routes and measured codec errors, not behaviour. How many
    experts to give up for precision is the open question, and tonight's mix test answers it.
 3. **Keep 56 experts at MXFP4:** the 52 with massive activations and the four measured decision experts.
    The other 171 go to 3 bits.
-4. **Fallback:** if the new codecs do not qualify on Tuesday evening, Wednesday runs `03u4n`.
+4. **Coding is a hard limit.** No list may be clearly worse than `03u4n` on coding, whatever its other gains.
+5. **Fallback:** if the new codecs do not qualify on Tuesday evening, Wednesday runs `03u4n`.
 
 "Missed" is the share of the full model's router weight that falls on removed experts, on rows that
 serving runs. "Weight error" is the squared error relative to the source, weighted by importance and
@@ -62,6 +63,21 @@ sensitive, `arms.py final --gate-factor` shifts the bytes.
 **Free correction:** `03u4n` dropped expert 31:189 to save 8.7 MB. It carries 12–15% of layer 31's
 router weight in decompilation reasoning. The new allocation decides from use, over all 384 experts.
 
+**Where a coding loss would come from.** Codecs can only improve here: no expert gets a worse one, except the 171
+that go from MXFP4 to 3 bits and, in the final list, some of the least used. Removal is the risk. At the archived
+price of 0.0045 nats a point, the extra removals cost coding about:
+
+| Arm | Extra missed share, coding | Expected loss from removal |
+|---|---:|---:|
+| `book-1000` | 0.5 points | 0.002 nats |
+| `book-2000` | 1.8 points | 0.008 nats |
+| `book-3000` | 3.7 points | 0.016 nats |
+| `book-4000` | 5.9 points | 0.027 nats |
+
+The price comes from smaller changes than these, and two archived swaps of core experts cost more than it
+predicts. What the codecs give back is not known yet. The readout measures both for `book-2000`: `drop-2000`
+against `03u4n` is the removal part, `book-2000` against `drop-2000` the codec part.
+
 ## 3. Tonight: collection (RTX 5090)
 
 Router statistics and importance of the **original** model for all 384 experts in each layer.
@@ -70,12 +86,15 @@ Router statistics and importance of the **original** model for all 384 experts i
     ./collect.sh --until '2026-12-22 08:55'                                      # main, 9 sweeps
     C4X_ROOT=/home/battlefront/ai/deepseek-1214-calib/private/c4x-20261221/news \
         ./collect.sh --until '2026-12-22 08:55'                                  # News, 2 sweeps
+    C4X_ROOT=/home/battlefront/ai/deepseek-1214-calib/private/c4x-20261221/offdec2/fit \
+        ./collect.sh --until '2026-12-22 08:55'                                  # decompiling, 1 sweep
 
-- **Time:** 2.31 million rows, about 2–3 h; News, 0.54 million rows, about 30–40 min. Scaled from the last
+- **Time:** 2.31 million rows, about 2–3 h; News, 0.54 million rows, about 30–40 min;
+  more thinking-off decompiling, 0.18 million rows, about 15 min. Scaled from the last
   collection (1.8 million rows in 89 min).
 - **Resume:** each sweep is saved on its own. A stop loses at most one, about 20 min.
 - **Memory:** 41.5 GiB available at the start, about 30 of it used.
-- **State:** both sets are built. The worker passed a two-layer CPU run and a resume. It has not run on a GPU,
+- **State:** all three sets are built; the second and third wait for their review. The worker passed a two-layer CPU run and a resume. It has not run on a GPU,
   so watch its first layers.
 
 Rows by kind:
@@ -86,19 +105,17 @@ Rows by kind:
 | Decompiling, thinking on | 132,841 | 5,190 | 400 | 6,878 | 62 | 4,608 |
 | Tool use, thinking off | 156,019 | 35,374 | 2,902 | – | 34,329 | 56,320 |
 | Decompiling, thinking off | 55,633 | 2,622 | 202 | – | 586 | 3,223 |
+| The same, seven more functions | 156,439 | 8,986 | 613 | – | 520 | 15,619 |
 | recent private turns | 144,330 | 4,699 | 317 | 4,988 | 11 | 5,645 |
+| News, 188 requests | 313,264 | 23,876 | 1,174 | 86,327 | 42,791 | – |
 
-| News, 188 requests | 313,888 | 23,876 | 1,174 | 89,703 | 42,700 | – |
-
-News has another 68,407 rows of reasoning past the app's thinking budget. The server cuts replies off there, so
+News has another 72,257 rows of reasoning past the app's thinking budget. The server cuts replies off there, so
 those rows are a kind of their own with weight 0. A further 821,059 rows of text from other models run as context and are not counted. `control` rows read
 or predict a turn or thinking mark, or open a tool call. The first row of a sequence is kept apart.
 
-**Thinking-off decompiling is too thin on its own.** Its three tasks share a 13,700-token brief, so the 62,269
-rows hold about 35,000 different ones, and only 4,011 are reply rows: about 60 per expert and layer on average,
-from three functions. Thinking-on decompiling supports it with the same kind of code. **Add about 20 more
-functions** with thinking-off replies from the hosted full model: about 0.4 million rows, 25 min on the 5090,
-and by today's prices well under $1. That needs the owner's OK.
+**Thinking-off decompiling needed more data.** Its three tasks share a 13,700-token brief, so the 62,269 rows hold
+about 35,000 different ones, and only 4,011 are reply rows. The third set adds seven functions from the hosted
+full model and 16,752 reply rows. No new hosted requests are needed.
 
 **Other tool use with thinking off has weight 0**, in the choice of experts and in importance: the owner does not
 work that way. Its rows stay a guardrail for reading results. They are not used as a fallback, because
@@ -110,7 +127,8 @@ has 736,000. Use them as a cross-check: an expert that they use heavily and the 
 deserves a look.
 
 **Never fitted:** the known-wrong News story and everything that shares its topic or text, the bias
-reference titles and stories, the hosted holdout tasks and the News holdout stories.
+reference titles and stories, the hosted holdout tasks, the News holdout stories, and the functions whose
+turns are scored. News topics that are partly about the known-wrong story are left out too.
 
 **How the rows are pooled for importance** (`merge.py`):
 
@@ -126,6 +144,7 @@ reference titles and stories, the hosted holdout tasks and the News holdout stor
 
     ARMS=mix ./run.sh --until '2026-12-22 08:55' start start2 coding offdec turns     # running
     ARMS=mix ./run.sh --until '2026-12-22 08:55' news
+    C4X_ROOT=…/offdec2/part-1 ARMS=mix ./run.sh --until '2026-12-22 08:55' offdec     # then part-2
     ARMS=planes ./run.sh --until '2026-12-22 08:55' start start2 coding               # if time is left
 
 | Part | Rows it scores | Time |
@@ -135,8 +154,11 @@ reference titles and stories, the hosted holdout tasks and the News holdout stor
 | `offdec` | two thinking-off decompiling tries; the known-wrong story | 46 min |
 | `turns` | two decompiling sessions; eight turn-control contexts | 65 min |
 | `news` | 19 held-out requests; eight about the known-wrong story, reported apart | 59 min |
+| `offdec2`, two parts | eight more thinking-off decompiling functions, 1,024 rows | about 1 h each |
 | `planes` | three parts again, two arms | about 95 min |
 
+These are estimates. The first layer of `start` took 190–200 s, not 110, so the parts may take longer.
+`offdec` alone has 50 scored rows from two texts: passing there is weak evidence of no harm.
 No separate conclusion is possible for the News kinds: each has one or two held-out requests.
 
 `book-1000` to `book-4000` have the size of `03u4n`; `book-0` is 0.73 GB smaller:
@@ -158,10 +180,12 @@ contexts are part of that calibration set, so they are a guardrail and not held-
 
 1. An arm fails if a weighted workload's KL is worse than `03u4n` by more than 0.002 nats on average **and** the
    paired 95% interval is above zero. The same double condition applies to more prose at turn starts and to
-   think-close or end-of-turn distances that grow by more than 0.1.
+   think-close or end-of-turn distances that grow by more than 0.1. **Coding has no 0.002 allowance:** worse on
+   average with the interval above zero is a failure.
 2. Of the rest, the lowest weighted KL wins. An arm with fewer 3-bit experts wins if it is within 0.002 nats
    or if the paired interval contains zero.
-3. `03u4n` stays the choice if no arm passes with a lower weighted KL.
+3. That arm replaces `03u4n` only if a paired 95% interval is clear of zero in its favour, in weighted KL or in
+   prose at turn starts. Otherwise `03u4n` stays.
 4. Without News scores the result is provisional.
 
 With fewer than four texts the interval comes from blocks of 32 rows. It then says nothing about other texts.
@@ -214,7 +238,7 @@ the 2-bit figure is the existing encoder. The better same-size encoder that is b
 | **Score the final list** against `03u4n` on tonight's panels | about 3 h on the pair | `start`, `coding` and `news` only, about 1.7 h | A weaker workload is seen by users first |
 
 The last gate replaces the usual KL comparison (4a, 2–4 h): it answers the same question on rows that nothing
-was fitted to. The final list is a new pack that no test tonight covers, so do not skip it. All gates in a row
+was fitted to. It uses the same rule, with the hard limit on coding. The final list is a new pack that no test tonight covers, so do not skip it. All gates in a row
 take about 8–10 h with judging.
 
 The kernel gate is the critical one. If the 3-bit kernels are not reviewed by Tuesday 17:30, build with the
@@ -231,14 +255,18 @@ The kernel gate is the critical one. If the 3-bit kernels are not reviewed by Tu
 
 ## 6. Weights and guardrails
 
-**Proposed weights, for the owner to approve:**
+**Proposed weights.** The owner approves them together with the expert list on Tuesday:
 
 | Workload | Weight | What the usage shows |
 |---|---:|---|
-| Coding, thinking on | 50% | Work alone wrote 35% of the output tokens on 2026-12-21 |
-| News: bias scoring and summaries | 25% | 539 calls on a normal day, few tokens. Raised because mistakes are visible |
+| Coding, thinking on | 60% | Work alone wrote 35% of the output tokens on 2026-12-21 |
+| News: bias scoring and summaries | 15% | 539 calls on a normal day, few tokens. Raised because mistakes are visible |
 | Decompiling, thinking on | 15% | Part of the 44% from other thinking-on tools |
 | Decompiling, thinking off | 10% | Quick first attempts; thinking-off tools wrote 11% of output tokens |
+
+**News at 15% or 25%.** The difference between the two lists cannot be computed before News has router
+statistics. After the collection, `arms.py final` for both weights and `arms.py compare` show which experts
+change and what each list misses for coding and News. It takes minutes on the CPU.
 
 General chat and other thinking-off tool use have no weight. Within News, request kinds follow their calls per day after
 three of every kind.
@@ -249,8 +277,7 @@ reference set as a final test that nothing was fitted to.
 
 ## 7. Decisions for the owner
 
-1. The weights in section 6.
+1. The weights in section 6, on Tuesday, with the expert list for News at 15% and at 25%.
 2. May experts that `cal1` also keeps be removed? The allocation needs it: it removes 1,100–2,700
    experts. Earlier policy forbade it.
-3. May about 20 more functions go to the hosted full model with thinking off (section 3)?
-4. If Tuesday evening runs out of time, is the shortened score of the final list enough?
+3. If Tuesday evening runs out of time, is the shortened score of the final list enough?
