@@ -3,9 +3,20 @@
 As of Tuesday, 2026-12-22, 08:20. Production starts on Wednesday, about 09:00.
 
 **I recommend pack B.** It stores the experts that coding uses about twice as precisely as today's pack, covers News far better and gives turn
-control much more precision. With one request it is about 3 to 4% slower than today's pack on the same new server. How much of coding it covers is about the same as today.
+control much more precision. In this morning's tests it was clearly closer to the full model than today's pack. With one request it is about 3 to 4% slower than today's pack on the same new server. It covers about as much of coding as today's pack.
 
 **What you decide:** which pack goes first, and whether 3 to 4% less speed with one request is fine. Every new pack costs about that much.
+
+**B is not quite the pack described to you at 01:50.** News was added to the choice of experts, the new format did worse in one part of the experts, and
+the cards turned out to have room for 1 GB more. Everything on this page is about B as it is now. Its pack file is about two thirds assembled.
+**Assembling is stopped until you say yes to this version:**
+
+| | At 01:50 | B now |
+|---|---:|---:|
+| Second, smaller part of each expert | mostly in the new format | mostly in today's formats, the rest at 3 bits |
+| Turn control at 3 bits or better | 66 / 72% | 63 / 67% |
+| Coding: storage error | .060 | .072 |
+| Size of the experts | 82.2 GB | 83.2 GB |
 
 **B's real contents beat today's pack in the tests on the model** (Tuesday morning):
 - *Coding:* B is about 30% closer to the full model. All 13 sessions, with 8 different prompts, favour B. Each was tested twice.
@@ -72,12 +83,10 @@ pack was chosen with all coding tasks, though not with recent private chats.
 | B's real contents, turn starts with thinking off | measured, 8 cases | Clearly closer to the full model. The chance that the turn opens with a tool call is 86 to 98% with B, 82 to 96% with the full model and 0.1 to 28% with today's pack. |
 | B, smaller B and A as finished packs | **untested** | Tuesday evening: coding, turn starts, News and speed. |
 
-## What changed since you were told
+## What else changed since you were told
 
 - **News** was measured for the first time last night. Keeping its experts takes space from coding and turn control.
-- **Turn control** was told as about two thirds. Only B has that.
 - **recent private chats** was told as 4.2% missed. It is 4.6 to 4.7%.
-- **B's storage error on coding** was told as .060. It is .072, because its second parts use today's formats.
 - **A was rebuilt** to stay under your 5% limit.
 - **Against this morning's production,** two other things change, and both speed up every pack. Both are calculated and won't be measured on
   Tuesday evening:
