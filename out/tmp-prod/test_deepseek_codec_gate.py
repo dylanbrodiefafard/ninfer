@@ -1,5 +1,6 @@
 """CPU contract checks for the per-plane codec gate."""
 
+import itertools
 import json
 import os
 import signal
@@ -11,6 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import deepseek_balance_gate as balance
 import deepseek_codec_gate as codec
 import deepseek_main_gate as gate
 
@@ -122,6 +124,27 @@ class CodecGateTest(unittest.TestCase):
         ):
             with self.subTest(case), self.assertRaises(RuntimeError):
                 attempt(**case)
+
+    def test_the_container_gives_the_server_what_the_balance_gate_does(self):
+        def options(argv):
+            flags = ("--device", "-e", "--group-add", "--cap-add", "--ulimit", "--network")
+            return {(flag, value) for flag, value in itertools.pairwise(argv) if flag in flags}
+
+        reference = options(balance.launch_argv(CONFIG, ["engine"]))
+        for part in ("program", "served", "margin"):
+            self.assertEqual(options(codec.launch_argv(CONFIG, part)), reference)
+
+    def test_a_step_replaces_the_containers_environment(self):
+        argv = [sys.executable, "-c", "import os; print(os.environ['HIP_VISIBLE_DEVICES'])"]
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(gate, "FDS", ()),
+            mock.patch.object(gate, "check_memory"),
+            mock.patch.dict(os.environ, HIP_VISIBLE_DEVICES="0,1"),
+        ):
+            for own, seen in (({}, "0,1"), ({"HIP_VISIBLE_DEVICES": "1"}, "1")):
+                console = codec.command(argv, Path(directory), codec.ORACLE, **own)
+                self.assertEqual(console.strip(), seen)
 
     def test_program_judges_the_exact_checks_and_not_the_batching_floors(self):
         exact = {"b1": {"identical": 16, "rows": 16}}

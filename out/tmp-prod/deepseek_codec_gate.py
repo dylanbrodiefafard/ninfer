@@ -448,6 +448,9 @@ def launch_argv(config, part):
         for node in RENDER_NODES:
             argv += ["--device", node]
         argv += ["-e", f"ROCR_VISIBLE_DEVICES={','.join(HELPER_UUIDS)}"]
+        # Without it HIP takes CUDA_VISIBLE_DEVICES as its own filter and finds no R9700. The steps of
+        # `helper` replace it to select one card.
+        argv += ["-e", "HIP_VISIBLE_DEVICES=0,1"]
     for build in BUILDS.values():
         volume = f"type=volume,src={gate.VOLUME},dst={build},volume-subpath={build.name}"
         argv += ["--mount", f"{volume},volume-nocopy,readonly"]
