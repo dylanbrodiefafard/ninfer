@@ -510,7 +510,8 @@ std::string environment(const char* name) {
     return value != nullptr ? value : "";
 }
 
-// Two lanes of 4,096 tokens on the pair, placed as the environment asks.
+// Two lanes of 4,096 tokens on the pair with bounded-replay prefill, placed as the environment
+// asks.
 ninfer::EngineOptions pair_options(const Inputs& inputs) {
     ninfer::EngineOptions options;
     options.artifact_path       = inputs.artifact;
@@ -519,6 +520,7 @@ ninfer::EngineOptions pair_options(const Inputs& inputs) {
     options.max_context         = 4096;
     options.kv_capacity         = ninfer::KvCapacityPolicy::explicit_capacity(2 * 4096);
     options.mixed_forward       = 0;
+    options.prefill_mode        = ninfer::PrefillMode::DecoderReplay;
     options.expert_helper_pcis  = {inputs.pci, inputs.cold_pci};
     options.expert_helper_roles = ninfer::ExpertHelperRoles::Ordered;
     options.expert_profile      = environment("NINFER_DEEPSEEK_V4_1_FLASH_PROFILE");

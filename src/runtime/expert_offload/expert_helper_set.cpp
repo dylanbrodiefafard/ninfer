@@ -539,7 +539,7 @@ bool ExpertHelperSet::recheck_records() {
         data_fault_.emplace(where +
                             (bank->matches_now(part)
                                  ? "; a second read matches, so the first read was wrong"
-                                 : "; a second read agrees, so the stored bytes are damaged"));
+                                 : "; a second read fails too, so the stored bytes are damaged"));
         std::fprintf(stderr, "%s; execution is poisoned\n", data_fault_->what());
         throw ExpertHelperDataFault(*data_fault_);
     }
