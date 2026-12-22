@@ -160,9 +160,9 @@ void Package::validate_options(const EngineOptions& options,
             std::to_string(kMaxForwardTokens) + "]");
     }
     if (options.prefill_step && !valid_prefill_step(*options.prefill_step, options.prefill_chunk)) {
-        throw std::invalid_argument("deepseek-v4.1-flash/gsq-rco-coder --prefill-step must be a "
-                                    "positive multiple of --prefill-chunk and at most " +
-                                    std::to_string(kMaxPrefillStep));
+        throw std::invalid_argument("deepseek-v4.1-flash/gsq-rco-coder --prefill-step must be " +
+                                    std::to_string(kMaxPrefillStep) +
+                                    " or a smaller positive multiple of --prefill-chunk");
     }
     if (options.prefill_mode == PrefillMode::DecoderReplay &&
         options.prefill_chunk < static_cast<std::uint32_t>(kReplayTokens)) {

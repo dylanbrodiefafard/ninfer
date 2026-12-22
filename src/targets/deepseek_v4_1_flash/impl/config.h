@@ -225,13 +225,12 @@ inline constexpr std::int32_t kMaxKvPages = kMaxKvCapacity / ops::kCompressedPag
 inline constexpr std::int32_t kMaxForwardTokens = ops::kIqExpertsMaxTokens;
 
 // The largest and default prompt tokens of one prefill step, between which the Engine may run other
-// lanes' decode rounds, and whether a step of `step` tokens is a positive multiple of the prefill
-// chunk within it.
+// lanes' decode rounds. A smaller step must be a multiple of the prefill chunk.
 inline constexpr std::int32_t kMaxPrefillStep = 16384;
 
 [[nodiscard]] constexpr bool valid_prefill_step(std::uint32_t step, std::uint32_t chunk) noexcept {
-    return step != 0 && step <= static_cast<std::uint32_t>(kMaxPrefillStep) && chunk != 0 &&
-           step % chunk == 0;
+    constexpr auto kMax = static_cast<std::uint32_t>(kMaxPrefillStep);
+    return step == kMax || (step != 0 && step < kMax && chunk != 0 && step % chunk == 0);
 }
 
 } // namespace ninfer::targets::deepseek_v4_1_flash

@@ -4079,9 +4079,7 @@ private:
             return true;
         }
         if (!step.complete) {
-            if (step.processed_prompt_tokens != 0 && !suspended_prefill_lane_) {
-                prefill_interruptible_ = true;
-            }
+            if (!suspended_prefill_lane_) { prefill_interruptible_ = true; }
             return false;
         }
         if (!request->lane) { throw std::logic_error("completed prefill has no request lane"); }

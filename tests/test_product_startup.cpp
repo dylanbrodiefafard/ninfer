@@ -96,6 +96,11 @@ void check_deepseek_capacity() {
         options.prefill_step = step;
         rejects(options, "--prefill-step must be");
     }
+    // The default also serves a chunk that does not divide it.
+    options.prefill_step  = 16384;
+    options.prefill_chunk = 3072;
+    DeepSeek::validate_options(options);
+    options.prefill_chunk = 4096;
     options.prefill_step.reset();
 
     // Bounded replay accepts host retention and either no helper or the ordered pair.

@@ -131,6 +131,8 @@ public:
     bool first_step_waits = false;
     std::optional<std::uint32_t> waiting_since;
     std::vector<std::uint32_t> rounds_waited;
+    // Decode rounds since a prompt began to wait, when another prompt completed its prefill.
+    std::optional<std::uint32_t> short_prefill_round;
     std::latch* submissions             = nullptr;
     std::latch* retry_prefill_gate      = nullptr;
     std::latch* completing_prefill_gate = nullptr;
@@ -432,6 +434,7 @@ public:
             result.complete                = false;
             return result;
         }
+        if (waiting_since) { short_prefill_round = decode_rounds - *waiting_since; }
         state.sampled.front() = next(state);
         result.round.tokens   = std::span(state.sampled).first(1);
         if (scored) { result.round.logprobs = scores(1); }
@@ -462,9 +465,13 @@ public:
         return waiting_since ? static_cast<std::uint32_t>(states_.at(lane).prompt.size()) : 0;
     }
 
-    [[nodiscard]] bool prefill_suspendable(std::uint32_t) const noexcept { return false; }
+    [[nodiscard]] bool prefill_suspendable(std::uint32_t) const noexcept {
+        return waiting_since.has_value();
+    }
 
-    void resume_prefill_lane(std::uint32_t) const { absent("prefill suspension"); }
+    void resume_prefill_lane(std::uint32_t) const {
+        if (!waiting_since) { absent("prefill suspension"); }
+    }
 
     [[nodiscard]] bool prefill_mixable(std::uint32_t) const noexcept { return false; }
 
@@ -3965,6 +3972,47 @@ void first_step_waits(const ds::Frontend& frontend) {
     }
 }
 
+// A short prompt runs before a long one that waits for its first step.
+void short_prompt_passes_waiting(const ds::Frontend& frontend) {
+    ScriptProgram program;
+    Tokens reply(400);
+    std::iota(reply.begin(), reply.end(), 1000);
+    program.attempts         = {reply, Tokens{41, fi::kEosToken}, Tokens{42, fi::kEosToken}};
+    program.lane_count       = 3;
+    program.kv_pages         = 3;
+    program.first_step_waits = true;
+    std::latch submitted(1);
+    program.submissions = &submitted;
+    ScriptLoaded loaded{frontend};
+    ScriptInstance instance;
+    instance.program = &program;
+    instance.loaded  = &loaded;
+    ninfer::EngineOptions options;
+    options.max_concurrency      = 3;
+    options.max_context          = kContextCapacity;
+    options.mixed_forward_rounds = 200;
+    rt::ConcurrentExecutor<ScriptInstance> executor(instance, options);
+    const auto submit = [&](std::size_t tokens, std::uint32_t outputs) {
+        auto prompt        = frontend.prepare_tokens(Tokens(tokens, 31));
+        const auto summary = prompt.summary();
+        rt::ResolvedRequestOptions request;
+        request.execution.requested_output_tokens = outputs;
+        return executor.submit(std::move(prompt), summary, 0.0, std::move(request),
+                               ninfer::OutputDelivery::TerminalOnly);
+    };
+    auto running  = submit(10, 400);
+    auto waiting  = submit(5000, 2);
+    auto arriving = submit(100, 2);
+    submitted.count_down();
+    static_cast<void>(running.wait(nullptr, {}));
+    static_cast<void>(waiting.wait(nullptr, {}));
+    static_cast<void>(arriving.wait(nullptr, {}));
+    check(program.rounds_waited.size() == 1 && program.prefilled.size() == 3 &&
+              program.prefilled[2].size() == 100 && program.short_prefill_round &&
+              *program.short_prefill_round < 100,
+          "a short prompt must not wait for the rounds of a prompt before its first step");
+}
+
 // A score that the target refuses leaves the Engine running; one that fails in execution stops it.
 void failed_score(const ds::Frontend& frontend) {
     ScriptProgram program;
@@ -4025,6 +4073,7 @@ int main() {
     recheck_under_load(frontend, ScriptProgram::Recheck::Clean);
     recheck_under_load(frontend, ScriptProgram::Recheck::DamagedUnderLoad);
     first_step_waits(frontend);
+    short_prompt_passes_waiting(frontend);
     failed_score(frontend);
     if (failures == 0) { std::cout << "PASS\n"; }
     return failures == 0 ? 0 : 1;
