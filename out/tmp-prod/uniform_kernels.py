@@ -33,6 +33,9 @@ CUDA_OBJECTS = (
 HIP_MIXED_OBJECT = (
     "src/CMakeFiles/ninfer_hip_ops.dir/ops/r9700/iq_clamped_experts_helper_mixed.hip.o"
 )
+HIP_VQ4B6_OBJECT = (
+    "src/CMakeFiles/ninfer_hip_ops.dir/ops/r9700/iq_clamped_experts_helper_vq4b6.hip.o"
+)
 HIP_OBJECT = "src/CMakeFiles/ninfer_hip_ops.dir/ops/r9700/iq_clamped_experts_helper.hip.o"
 # The base has 64 gfx1201 kernels here, the largest of about 7,500 instructions.
 MAX_LENGTH_CHANGE = 6
@@ -156,7 +159,7 @@ def check_hip(base, new):
 def r9700_digest(build):
     """Hash the kernels' instructions; addresses and symbol names depend on the build tree."""
     kernels = []
-    for path in (HIP_OBJECT, HIP_MIXED_OBJECT):
+    for path in (HIP_OBJECT, HIP_MIXED_OBJECT, HIP_VQ4B6_OBJECT):
         # The text before the first symbol names the temporary file.
         for line in hip_disassembly(build / path).splitlines():
             if re.match(r"^(?:[0-9a-f]+ )?<.*>:", line):

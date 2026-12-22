@@ -7,9 +7,19 @@ set -euo pipefail
 repo=/ssdpool2nvme/local_llm/ninfer-dylan
 lock=/ssdpool2nvme/local_llm/.ninfer-coordination/gpu.lock
 container=ninfer-builder-dual-gpu
-build=${BUILD:-/build/deepseek-1214-codec-r9700}
+# The VQ4B6 plan keeps its own build and results: deepseek_codec_gate.py reads the default ones.
+branch=deepseek-1214-codec-r9700
+default_results=$repo/out/worktrees/deepseek-1214-codec/out/tmp-mxfp4-hip/results-codec-branch
+if [[ ${PLAN:-} == vq4b6 ]]; then
+  branch=deepseek-1214-vq4-hip
+  default_results=$repo/out/worktrees/deepseek-1214-vq4-hip/out/tmp-mxfp4-hip/results-vq4b6
+elif [[ -n ${PLAN:-} ]]; then
+  echo "unknown PLAN=$PLAN" >&2
+  exit 2
+fi
+build=${BUILD:-/build/$branch}
 card=${CARD:-GPU-61cf1f37e8b26ed6}
-results=${RESULTS:-$repo/out/worktrees/deepseek-1214-codec/out/tmp-mxfp4-hip/results-codec-branch}
+results=${RESULTS:-$default_results}
 
 if [[ ${1:-} != --locked ]]; then
   for program in tests/ninfer_iq_clamped_experts_helper_test bench/ninfer_iq_clamped_experts_helper_bench; do
@@ -87,6 +97,47 @@ if [[ -n ${ONLY:-} ]]; then
   # Written only after a pass: deepseek_codec_gate.py accepts the log for this binary alone.
   echo "$sum" >"$results/$ONLY-rerun.sha256"
   echo "PASSED: $ONLY correctness; log in $results/$ONLY-rerun.log"
+  exit 0
+fi
+# PLAN=vq4b6: that codec's correctness, mixed packets of all six, and the speed of every codec without
+# an R9700 timing (VQ4B6, IQ1_M, IQ2_XXS) against IQ2_XS and MXB3, in an estimated six minutes. A
+# correctness step that passed with this binary is not repeated.
+if [[ ${PLAN:-} == vq4b6 ]]; then
+  sum=$(docker exec "$container" sha256sum "$test" | cut -d' ' -f1)
+  check() {
+    local limit=$1 name=$2
+    shift 2
+    if [[ -f $results/$name.sha256 && $(<"$results/$name.sha256") == "$sum" ]]; then
+      echo "$name passed before with this binary"
+      return
+    fi
+    if step "$limit" "$name.log" "$test" "$@"; then
+      echo "$sum" >"$results/$name.sha256"
+    else
+      failed+=("$name")
+    fi
+  }
+  check 60 vq4b6-lanes --vq4b6 lanes
+  # A wrong decode makes everything after it meaningless.
+  (( ${#failed[@]} == 0 )) || { echo "FAILED: ${failed[*]}" >&2; exit 1; }
+  check 180 vq4b6-mixed --vq4b6 mixed
+  check 240 vq4b6-pairs --vq4b6 pairs
+  check 120 mixed --mixed
+  bench=$build/bench/ninfer_iq_clamped_experts_helper_bench
+  forward=iq2_xs/iq2_xs,iq1_m/iq1_m,vq4b6/vq4b6,iq2_xxs/iq2_xxs,mxb3/mxb3
+  backward=mxb3/mxb3,iq2_xxs/iq2_xxs,vq4b6/vq4b6,iq1_m/iq1_m,iq2_xs/iq2_xs
+  uniform=(--tokens 1 --tokens 2 --tokens 4 --tokens 8)
+  routed=(--mode routed --owned 40 --tokens 1 --tokens 4 --tokens 12 --tokens 48)
+  step 60 uniform-a.log "$bench" --pairs "$forward" "${uniform[@]}"
+  step 60 routed-a.log "$bench" --pairs "$forward" "${routed[@]}"
+  step 60 routed-b.log "$bench" --pairs "$backward" "${routed[@]}"
+  step 60 uniform-b.log "$bench" --pairs "$backward" "${uniform[@]}"
+  python3 -I "$(dirname "$0")/summarize.py" "$results" --homogeneous | tee "$results/summary.txt"
+  step 110 prefill.log "$bench" --mode routed --owned 40 --tokens 4096 \
+    --pairs iq2_xs/iq2_xs,iq1_m/iq1_m,vq4b6/vq4b6,iq1_m/iq1_m,iq2_xs/iq2_xs ||
+    echo "prefill.log is incomplete" >&2
+  (( ${#failed[@]} == 0 )) || { echo "FAILED: ${failed[*]}" >&2; exit 1; }
+  echo "PASSED: vq4b6 and mixed correctness; timings in $results"
   exit 0
 fi
 step 180 mxb3.log "$test" --mxb3 || failed+=(mxb3)

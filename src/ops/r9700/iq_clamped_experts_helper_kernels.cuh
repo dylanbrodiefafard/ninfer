@@ -485,6 +485,7 @@ struct Codec<IqExpertCodec::Vq4b6> : iq::Vq4b6Chunk {
     static constexpr int kGridWords   = iq::vq4b6::kTableWords;
     template <bool Wide>
     using GridWord = std::uint32_t;
+    static_assert(iq_codec_traits(IqExpertCodec::Vq4b6).table_bytes == 4 * iq::vq4b6::kBookWords);
 };
 
 // MXFP4 differs from the GGUF codecs in two ways the shared loops see. Its scale is one power of
