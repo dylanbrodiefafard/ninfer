@@ -118,10 +118,9 @@ struct ExpertInventory {
  *                  with a plane whose codec is not IqExpertCodecTraits::helper_default
  *   none           no record
  *   a file         one `layer:source` per line; blank lines and lines starting with # are skipped
- * Every value but auto needs the decomp profile. `placement_counts` (--expert-placement-counts)
- * names a file that replaces the compiled route counts of the decomp profile: one
- * `layer:source count` per line, comments as above. It must count every record of the pack once and
- * may count experts that the pack lacks, so one file serves every pack. Throws
+ * Every value but auto needs the decomp profile. `placement_counts` (--expert-placement-counts,
+ * SHA256:FILE) replaces the compiled route counts of the decomp profile: one `layer:source count`
+ * per line, comments as above, for exactly the experts of the pack. Throws
  * artifact::ArtifactError as LoadedModel does and std::invalid_argument for an unusable pin or
  * count list or a pack with more codecs than the mixed schedule has slots.
  */
@@ -131,12 +130,13 @@ struct ExpertInventory {
                                                     std::string_view placement_counts = {});
 
 /**
- * Reads a --expert-placement-counts file (bind_expert_inventory) for the active rows of a bound
- * decomp pack, in slot order. Throws std::invalid_argument for an unreadable file, a malformed
- * line, an expert outside the checkpoint or counted twice, and an active record without a count.
+ * Reads the counts that `pinned_file`, the value SHA256:FILE of --expert-placement-counts, gives
+ * the active rows of a bound decomp pack, in slot order. Throws std::invalid_argument for an
+ * unreadable file, contents without the given lowercase hexadecimal SHA-256, a malformed line, an
+ * expert that the pack lacks or that has two counts, and an expert of the pack without a count.
  */
 [[nodiscard]] std::vector<std::uint64_t> read_placement_counts(const ExpertRecordFiles& experts,
-                                                               std::string_view path);
+                                                               std::string_view pinned_file);
 
 /**
  * The resident dense model: every tensor of Sections 5 and 6 in device memory, except the token

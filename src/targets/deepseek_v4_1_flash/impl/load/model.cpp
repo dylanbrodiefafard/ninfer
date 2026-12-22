@@ -8,6 +8,8 @@
 #include "artifact/binder.h"
 #include "artifact/typed_binding.h"
 
+#include <openssl/evp.h>
+
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -16,8 +18,10 @@
 #include <cstring>
 #include <fstream>
 #include <initializer_list>
+#include <iterator>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -842,18 +846,57 @@ std::string LoadedModel::continuation_content_identity(const artifact::Reader& r
     return reader.tensor_content_identity(selected);
 }
 
+namespace {
+
+[[noreturn]] void reject_counts(const std::string& what) {
+    throw std::invalid_argument("--expert-placement-counts: " + what);
+}
+
+std::string sha256_hex(std::string_view content) {
+    std::array<unsigned char, 32> digest{};
+    unsigned bytes = 0;
+    if (EVP_Digest(content.data(), content.size(), digest.data(), &bytes, EVP_sha256(), nullptr) !=
+            1 ||
+        bytes != digest.size()) {
+        throw std::runtime_error("cannot compute the SHA-256 of the placement counts");
+    }
+    constexpr std::string_view hex = "0123456789abcdef";
+    std::string text;
+    for (const auto value : digest) {
+        text += hex[value >> 4U];
+        text += hex[value & 15U];
+    }
+    return text;
+}
+
+} // namespace
+
 std::vector<std::uint64_t> read_placement_counts(const ExpertRecordFiles& experts,
-                                                 std::string_view path) {
-    const auto fail = [](const std::string& what) -> void {
-        throw std::invalid_argument("--expert-placement-counts: " + what);
-    };
+                                                 std::string_view pinned_file) {
+    const std::size_t colon = pinned_file.find(':');
+    if (colon != 64 || colon + 1 == pinned_file.size()) { reject_counts("expected SHA256:FILE"); }
+    const std::string name(pinned_file.substr(colon + 1));
+    std::ifstream file(name, std::ios::binary);
+    if (!file) { reject_counts("cannot read " + name); }
+    const std::string content{std::istreambuf_iterator<char>(file), {}};
+    if (file.bad()) { reject_counts("failed reading " + name); }
+    if (sha256_hex(content) != pinned_file.substr(0, colon)) {
+        reject_counts(name + " does not have the given SHA-256");
+    }
+
     constexpr std::size_t source_width = kCheckpointExperts;
-    const std::string name(path);
-    std::ifstream file(name);
-    if (!file) { fail("cannot read " + name); }
-    std::vector<std::optional<std::uint64_t>> given(experts.active.size() * source_width);
+    // The slot of each active expert, by layer and source ID.
+    std::vector<std::optional<std::size_t>> slots(experts.active.size() * source_width);
+    std::size_t records = 0;
+    for (std::size_t layer = 0; layer < experts.active.size(); ++layer) {
+        for (const auto& record : experts.active[layer].records) {
+            slots.at(layer * source_width + static_cast<std::size_t>(record.source_id)) = records++;
+        }
+    }
+    std::vector<std::optional<std::uint64_t>> given(records);
+    std::istringstream lines(content);
     std::string line;
-    while (std::getline(file, line)) {
+    while (std::getline(lines, line)) {
         if (line.empty() || line.front() == '#') { continue; }
         std::size_t layer   = 0;
         std::size_t source  = 0;
@@ -870,38 +913,34 @@ std::vector<std::uint64_t> read_placement_counts(const ExpertRecordFiles& expert
         const char* at = number(line.data(), ':', layer);
         at             = number(at, ' ', source);
         at             = number(at, '\0', count);
-        if (at == nullptr || layer >= experts.active.size() || source >= source_width) {
-            fail("expected layer:source count, got " + line);
+        if (at == nullptr) { reject_counts("expected layer:source count, got " + line); }
+        if (layer >= experts.active.size() || source >= source_width ||
+            !slots[layer * source_width + source]) {
+            reject_counts("the pack has no expert for " + line);
         }
-        auto& slot = given[layer * source_width + source];
-        if (slot) { fail("a second count: " + line); }
+        auto& slot = given[*slots[layer * source_width + source]];
+        if (slot) { reject_counts("a second count: " + line); }
         slot = count;
     }
-    if (file.bad()) { fail("failed reading " + name); }
-    std::vector<std::uint64_t> counts;
-    for (std::size_t layer = 0; layer < experts.active.size(); ++layer) {
-        for (const auto& record : experts.active[layer].records) {
-            const auto source = static_cast<std::size_t>(record.source_id);
-            const auto& count = given[layer * source_width + source];
-            if (!count) {
-                fail("no count for " + std::to_string(layer) + ":" + std::to_string(source));
-            }
-            counts.push_back(*count);
-        }
+    const auto missing = std::ranges::count(given, false, &std::optional<std::uint64_t>::has_value);
+    if (missing != 0) {
+        reject_counts("no count for " + std::to_string(missing) + " of the pack's experts");
     }
+    std::vector<std::uint64_t> counts(records);
+    std::ranges::transform(given, counts.begin(), [](const auto& count) { return count.value(); });
     return counts;
 }
 
 namespace {
 
 std::vector<std::uint64_t> selected_route_prior(Checkpoint checkpoint, const BoundModel& bound,
-                                                std::string_view counts_file) {
-    if (!counts_file.empty()) {
+                                                std::string_view pinned_counts) {
+    if (!pinned_counts.empty()) {
         if (bound.experts.profile != "decomp") {
             throw std::invalid_argument(
                 "--expert-placement-counts requires the decomp expert profile");
         }
-        return read_placement_counts(bound.experts, counts_file);
+        return read_placement_counts(bound.experts, pinned_counts);
     }
     if (bound.experts.profile != "decomp") {
         const auto counts =

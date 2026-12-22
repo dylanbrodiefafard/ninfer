@@ -106,7 +106,7 @@
 // Adding NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI runs the ordered pair on a qualification build.
 // NINFER_DEEPSEEK_V4_1_FLASH_PAIR_SPLIT=layer-balanced (or ranked) sets the pair's record split,
 // and NINFER_DEEPSEEK_V4_1_FLASH_PRIMARY_PINS=auto|none the decomp records that stay on the 5090.
-// NINFER_DEEPSEEK_V4_1_FLASH_PLACEMENT_COUNTS is a --expert-placement-counts file.
+// NINFER_DEEPSEEK_V4_1_FLASH_PLACEMENT_COUNTS is a value of --expert-placement-counts.
 // NINFER_DEEPSEEK_V4_1_FLASH_HELPER_MARGIN sets the pair's --expert-helper-margin in MiB.
 
 #include "ninfer/engine.h"

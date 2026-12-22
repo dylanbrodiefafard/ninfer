@@ -99,7 +99,7 @@ constexpr std::string_view kUsage =
   --expert-helper-pci ADDRESS  select an R9700 by PCI address
   --expert-profile NAME        select cal1, code or decomp on the 1214 superset
   --expert-primary-pins auto|none|FILE  the decomp records the 5090 must own (default auto)
-  --expert-placement-counts FILE  route counts that place the decomp records (default compiled)
+  --expert-placement-counts SHA256:FILE  route counts that place the decomp records
   --expert-helper-margin MIB   64 to 512 (default) of two helpers' record budgets stay unallocated
   --pair-placement MODE        band (default), interleaved, symmetric-mirrors, ranked-mirrors,
                                or layer-balanced

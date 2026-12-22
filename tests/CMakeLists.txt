@@ -361,7 +361,7 @@ ninfer_add_test(ninfer_deepseek_v4_1_flash_grammar_test
 # artifact's record descriptors (NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS). Host only.
 ninfer_add_test(ninfer_deepseek_v4_1_flash_expert_placement_test
   SOURCES targets/deepseek_v4_1_flash/test_expert_placement.cpp
-  LIBRARIES ninfer_deepseek_v4_1_flash ninfer_artifact)
+  LIBRARIES ninfer_deepseek_v4_1_flash ninfer_artifact OpenSSL::Crypto)
 set_tests_properties(ninfer_deepseek_v4_1_flash_expert_placement_test PROPERTIES LABELS cpu)
 # The decomp load and placement path on a real artifact
 # (NINFER_DEEPSEEK_V4_1_FLASH_DECOMP_WEIGHTS), without a GPU.
