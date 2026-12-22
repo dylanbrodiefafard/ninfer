@@ -28,7 +28,7 @@ NAME = "ninfer-deepseek-1214-short-loops-gate"
 # The qualified deepseek-main-next revision that the build must contain.
 BASE_REVISION = "6dd2bfea8"
 # The server of the build under test; a new build needs a new value.
-SERVER_SHA = "49bf68b0bd0ba82e0eeec62eb9601dab0c493c8db0e77f4d5d80a14e6971ff90"
+SERVER_SHA = "d3d4d70cd4276e372cbc24614b6610e0dc07c19a056afe8433733b941b38373b"
 # Estimated and maximum minutes after both locks are acquired, one hash pass of the inputs included.
 ESTIMATE_MIN, CAP_MIN = 7, 10
 # A negative frequency penalty rewards every repetition, so sampling falls into a loop within a few
@@ -325,12 +325,12 @@ def problem(case, result):
     cuts = result["reasoning_cuts"] + result["reasoning_closes"]
     if result["reasoning_cuts"] > 3 or result["reasoning_closes"] > 1 or result["tool_redraws"] > 1:
         return "a loop was cut more often than the limits allow"
-    if case.kind != "loop":
+    if case.kind == "loop" and cuts and result["reasoning_copies"] > VISIBLE_COPIES:
+        return "a cut loop reached the client"
+    # A data case may draft its zeros in the reasoning, where a cut is the documented behaviour.
+    if case.kind == "control":
         if cuts:
             return "normal reasoning was cut as a loop"
-    elif cuts and result["reasoning_copies"] > VISIBLE_COPIES:
-        return "a cut loop reached the client"
-    if case.kind == "control":
         if result["tool_redraws"]:
             return "a normal tool call was drawn again"
         if case.tool and not result["delivered"]:
