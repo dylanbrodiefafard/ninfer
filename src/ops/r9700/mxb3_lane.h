@@ -94,6 +94,18 @@ __device__ __forceinline__ Rows exchange(const Raw& raw, int r) {
 NINFER_IQ_HD std::uint32_t code_word(const std::uint32_t (&stream)[kCodeStreams], int u) {
     if (u < kCodeStreams) { return stream[u]; }
     // Each step is one bit-field insert after a shift.
+#if defined(__HIP_DEVICE_COMPILE__) && TRIM
+    // Bits 3, 2 and 1 of each nibble from bit 3 of streams 2, 1 and 0, then one shift.
+    std::uint32_t upper;
+    std::uint32_t bits;
+    asm("v_bfi_b32 %0, %1, %2, %3"
+        : "=v"(upper)
+        : "s"(0x88888888U), "v"(stream[2]), "v"(stream[1] >> 1));
+    asm("v_bfi_b32 %0, %1, %2, %3"
+        : "=v"(bits)
+        : "s"(0xCCCCCCCCU), "v"(upper), "v"(stream[0] >> 2));
+    return bits >> 1;
+#endif
     constexpr std::uint32_t kBit1 = 0x22222222U;
     constexpr std::uint32_t kBit2 = 0x44444444U;
     const std::uint32_t low       = ((stream[1] >> 2) & kBit1) | ((stream[0] >> 3) & ~kBit1);

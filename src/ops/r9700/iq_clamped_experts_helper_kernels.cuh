@@ -94,6 +94,22 @@
 #include <cstdint>
 #include <type_traits>
 
+#ifndef SCALAR_BASE
+#    define SCALAR_BASE 1
+#endif
+#ifndef TRIM
+#    define TRIM 1
+#endif
+#ifndef GROUP
+#    define GROUP 1
+#endif
+#ifndef TOUCH
+#    define TOUCH 1
+#endif
+#ifndef NARROW
+#    define NARROW 1
+#endif
+
 namespace ninfer::ops {
 namespace {
 
@@ -140,6 +156,9 @@ constexpr int kW8CallTokens = 96;
 // of LDS with Simt alone, up to about 240 VGPRs and 58 KB with every path). A token naming one
 // expert several times can give an expert more columns than max_tokens; its items stay capped.
 constexpr int item_cap(int max_tokens) {
+#if NARROW
+    if (max_tokens > 3 && max_tokens <= 16) { return 3; }
+#endif
     return max_tokens <= kW8MaxTokens
                ? max_tokens
                : (max_tokens <= kW8CallTokens ? kW8MaxTokens : kItemMaxTokens);
@@ -281,6 +300,17 @@ __device__ __forceinline__ GlobalBytes global_bytes(const void* p) {
     return reinterpret_cast<GlobalBytes>(reinterpret_cast<std::uintptr_t>(p));
 }
 
+// The wave-uniform pointer `p` as the scalar base of the accesses that follow. Without the asm the
+// compiler folds a chunk's offset into each lane's 64-bit address, two carry-chained vector
+// additions per access; with it an access adds the lane's 32-bit offset to the scalar base itself.
+__device__ __forceinline__ GlobalBytes scalar_base(GlobalBytes p) {
+#if SCALAR_BASE
+    // NOLINTNEXTLINE(portability-no-assembler): an empty asm with a read-write SGPR operand
+    asm("" : "+s"(p));
+#endif
+    return p;
+}
+
 // The constant address space: loads are invariant for the kernel's lifetime, so wave-uniform
 // addresses become scalar loads (a global pointer read after a barrier, which clobbers memory for
 // the compiler, stays a vector load and waits behind the record prefetch on the in-order load
@@ -299,24 +329,24 @@ __device__ __forceinline__ Constant<T> constant(const T* p) {
 struct DeviceLoader {
     GlobalBytes base;
 
-    __device__ U32x4 stream16(int offset) const {
+    __device__ U32x4 stream16(std::uint32_t offset) const {
         const V4 v = __builtin_nontemporal_load(
             reinterpret_cast<const __attribute__((address_space(1))) V4*>(base + offset));
         return U32x4{v.x, v.y, v.z, v.w};
     }
 
-    __device__ U32x2 stream8(int offset) const {
+    __device__ U32x2 stream8(std::uint32_t offset) const {
         const V2 v = __builtin_nontemporal_load(
             reinterpret_cast<const __attribute__((address_space(1))) V2*>(base + offset));
         return U32x2{v.x, v.y};
     }
 
-    __device__ std::uint32_t half(int offset) const {
+    __device__ std::uint32_t half(std::uint32_t offset) const {
         return *reinterpret_cast<const __attribute__((address_space(1))) std::uint16_t*>(base +
                                                                                          offset);
     }
 
-    __device__ std::uint32_t word(int offset) const {
+    __device__ std::uint32_t word(std::uint32_t offset) const {
         return *reinterpret_cast<const __attribute__((address_space(1))) std::uint32_t*>(base +
                                                                                          offset);
     }
@@ -335,6 +365,15 @@ __device__ __forceinline__ std::uint32_t perm(std::uint32_t high, std::uint32_t 
 // The value of lane L ^ 16 (the same lane of the other 16-lane row): one v_permlanex16_b32 with
 // the identity lane selects.
 __device__ __forceinline__ int other_row(int value) {
+#if TRIM
+    // The instruction overwrites every lane, so what its destination held is of no interest. Naming
+    // `value` there would cost a copy wherever `value` is still needed.
+    unsigned discarded;
+    // NOLINTNEXTLINE(portability-no-assembler): an empty asm that leaves any register's contents
+    asm("" : "=v"(discarded));
+    return static_cast<int>(__builtin_amdgcn_permlanex16(discarded, static_cast<unsigned>(value),
+                                                         0x76543210U, 0xFEDCBA98U, false, false));
+#endif
     return static_cast<int>(__builtin_amdgcn_permlanex16(static_cast<unsigned>(value),
                                                          static_cast<unsigned>(value), 0x76543210U,
                                                          0xFEDCBA98U, false, false));
@@ -349,11 +388,13 @@ __device__ __forceinline__ void launder(float& value) {
     asm volatile("" : "+v"(value));
 }
 
-// Keeps the memory accesses before this point ahead of those after it in the instruction stream.
-// Unlike launder it takes no register, so nothing waits for the loads here.
-__device__ __forceinline__ void hold_loads() {
-    // NOLINTNEXTLINE(portability-no-assembler): an empty asm that clobbers memory
-    asm volatile("" ::: "memory");
+// Issues every memory access before this point ahead of the work that uses the four values: the asm
+// clobbers memory, which keeps the accesses before it, and takes the values, which keeps their uses
+// after it. Clobbering memory alone would let the compiler move the point itself past those uses.
+__device__ __forceinline__ void issue_loads_before(std::uint32_t& a, std::uint32_t& b,
+                                                   std::uint32_t& c, std::uint32_t& d) {
+    // NOLINTNEXTLINE(portability-no-assembler): an empty asm with read-write VGPR operands
+    asm volatile("" : "+v"(a), "+v"(b), "+v"(c), "+v"(d)::"memory");
 }
 
 // --- Codec decode tables
@@ -527,11 +568,27 @@ template <class C>
 inline constexpr int kLaunderInterval =
     std::is_same_v<C, Codec<IqExpertCodec::Mxb3>> || kPlaneBooks<C> ? 2 : 4;
 
-// Whether a Simt super-block issues all of its table reads before its first dot product. VQ4B6
-// reads its table four times per sub-block, and left to its own order the compiler issues a few
-// reads and waits for them, eight times over.
+// The sub-blocks whose table reads a Simt super-block issues together, a multiple of
+// kActivationsAhead, or 0 where the compiler orders the reads. Left to its own order the compiler
+// often issues one sub-block's reads and waits for them before the next, because it assumes a short
+// LDS latency: more than twenty waits in a row for an IQ2 super-block. VQ4 reads one register per
+// group of four weights and holds a whole super-block's; the others hold two for the entry and up
+// to two for its signs.
+template <class C, bool Wide>
+inline constexpr int kDecodeAhead = !GROUP                      ? 0
+                                    : kPlaneBooks<C>            ? 8
+                                    : Wide && C::kGridWords > 0 ? 4
+                                                                : 0;
+
+// The sub-blocks whose activations such a super-block reads together. Eight would spill VGPRs at
+// 16 waves per SIMD.
+constexpr int kActivationsAhead = 4;
+
+// The cache line the touch loads step by: the R9700's L2 line.
+constexpr int kL2LineBytes = 128;
+
 template <class C>
-inline constexpr bool kDecodeAhead = kPlaneBooks<C>;
+inline constexpr bool kTouchAhead = TOUCH;
 
 // Wide selects IQ1_M's grid form (the other codecs have one form).
 template <class C, bool Wide>
@@ -978,12 +1035,41 @@ struct Vq4Column {
     using Raw                  = iq::vq4::Raw<kBits>;
     using Rows                 = iq::vq4::Rows<kBits>;
 
-    // The loads depend on the lane's row half r, as MXFP4's do.
-    __device__ static Raw load(const DeviceLoader& loader, int g, int kh) {
+    // The lane's byte offsets in a chunk, which every chunk's loads add to its scalar address.
+    struct Offsets {
+        std::uint32_t low, high, tail, descriptors, bases;
+
+        // Makes the offsets new values at this point of a loop: known to be the same in every
+        // iteration, the compiler would widen them ahead of the loop to 64-bit registers, which the
+        // scalar-base addressing mode does not take.
+        __device__ void renew() {
+            // NOLINTNEXTLINE(portability-no-assembler): an empty asm with read-write VGPR operands
+            asm("" : "+v"(low), "+v"(high), "+v"(descriptors), "+v"(bases));
+            // NOLINTNEXTLINE(portability-no-assembler): the same
+            if constexpr (kBits == 7) { asm("" : "+v"(tail)); }
+        }
+    };
+
+    // They depend on the lane's row half r, as MXFP4's do.
+    __device__ static Offsets offsets(int g, int kh) {
         const int r = (static_cast<int>(threadIdx.x) >> 3) & 1;
+        return {.low  = static_cast<std::uint32_t>(iq::vq4::code_low_offset(g, r, kh)),
+                .high = static_cast<std::uint32_t>(iq::vq4::code_high_offset<kBits>(g, r, kh)),
+                .tail = kBits == 7
+                            ? static_cast<std::uint32_t>(iq::vq4::code_tail_offset<7>(g, r, kh))
+                            : 0,
+                .descriptors = static_cast<std::uint32_t>(iq::vq4::descriptor_offset<kBits>(g, r)),
+                .bases       = static_cast<std::uint32_t>(iq::vq4::base_offset<kBits>(g))};
+    }
+
+    __device__ static Raw load(const DeviceLoader& loader, int g, int kh) {
+        return load(loader, offsets(g, kh));
+    }
+
+    __device__ static Raw load(const DeviceLoader& loader, const Offsets& at) {
         Raw raw;
-        const U32x4 low  = loader.stream16(iq::vq4::code_low_offset(g, r, kh));
-        const U32x2 high = loader.stream8(iq::vq4::code_high_offset<kBits>(g, r, kh));
+        const U32x4 low  = loader.stream16(at.low);
+        const U32x2 high = loader.stream8(at.high);
         raw.code[0][0]   = low.x;
         raw.code[0][1]   = low.y;
         raw.code[1][0]   = low.z;
@@ -991,14 +1077,14 @@ struct Vq4Column {
         raw.code[2][0]   = high.x;
         raw.code[2][1]   = high.y;
         if constexpr (kBits == 7) {
-            raw.tail = loader.word(iq::vq4::code_tail_offset<kBits>(g, r, kh));
+            raw.tail = loader.word(at.tail);
         } else {
             raw.tail = 0;
         }
-        const U32x2 descriptors = loader.stream8(iq::vq4::descriptor_offset<kBits>(g, r));
+        const U32x2 descriptors = loader.stream8(at.descriptors);
         raw.descriptors[0]      = descriptors.x;
         raw.descriptors[1]      = descriptors.y;
-        raw.bases               = loader.half(iq::vq4::base_offset<kBits>(g));
+        raw.bases               = loader.half(at.bases);
         return raw;
     }
 
@@ -1273,6 +1359,31 @@ struct TokenScales {
 // kb_first..), against the LDS rows x (stride K + 16; rows below `tokens` staged) and the
 // columns' scales xs (a Scales accessor above). acc[v] is column v's range sum (lanes 0..15, row
 // c; Simt also lanes 16..31 with the same value); columns at or past `tokens` are discarded.
+template <class Col>
+inline constexpr bool kScalarChunks = SCALAR_BASE && requires { typename Col::Offsets; };
+
+struct NoOffsets {};
+
+template <class Col>
+__device__ __forceinline__ auto lane_offsets(int g, int kh) {
+    if constexpr (kScalarChunks<Col>) {
+        return Col::offsets(g, kh);
+    } else {
+        return NoOffsets{};
+    }
+}
+
+template <class Col, class Offsets>
+__device__ __forceinline__ typename Col::Raw load_chunk(GlobalBytes chunk, Offsets& offsets, int g,
+                                                        int kh) {
+    if constexpr (kScalarChunks<Col>) {
+        offsets.renew();
+        return Col::load(DeviceLoader{chunk}, offsets);
+    } else {
+        return Col::load(DeviceLoader{chunk}, g, kh);
+    }
+}
+
 template <IqExpertCodec CodecId, int KTotal, int T, Path P, bool Wide, class Scales>
 __device__ __forceinline__ void
 wave_range(const typename Column<CodecId>::Raw& first, GlobalBytes chunks, int kb_first,
@@ -1290,14 +1401,32 @@ wave_range(const typename Column<CodecId>::Raw& first, GlobalBytes chunks, int k
     const std::uint8_t* xa = x + (P == Path::W8 && c < tokens ? c : 0) * kStride + 16 * kh;
 #pragma unroll
     for (int n = 0; n < T; ++n) { acc[n] = 0.0F; }
-    typename Col::Raw cur = first;
+    constexpr bool kTouch  = kTouchAhead<C> && KTotal == kHidden;
+    const int touch_offset = min(kL2LineBytes * lane, C::kBytes - 4);
+    typename Col::Raw cur  = first;
+    auto offsets           = lane_offsets<Col>(g, kh);
     for (int q = 0; q < kb_count; ++q) {
+#if !TRIM
         typename Col::Raw next = cur;
         if (q + 1 < kb_count) {
-            next = Col::load(DeviceLoader{chunks + (q + 1) * C::kBytes}, g, kh);
+            next = load_chunk<Col>(scalar_base(chunks + (q + 1) * C::kBytes), offsets, g, kh);
+        }
+#endif
+        std::uint32_t touched = 0;
+        if constexpr (kTouch) {
+            if (q + 2 < kb_count) {
+                touched =
+                    DeviceLoader{scalar_base(chunks + (q + 2) * C::kBytes)}.word(touch_offset);
+            }
         }
         const typename Col::Rows rows = Col::prepare(cur, r, kh);
-        const int kb                  = kb_first + q;
+#if TRIM
+        typename Col::Raw next = cur;
+        if (q + 1 < kb_count) {
+            next = load_chunk<Col>(scalar_base(chunks + (q + 1) * C::kBytes), offsets, g, kh);
+        }
+#endif
+        const int kb = kb_first + q;
         float xsb[T][kSubBlocks];
 #pragma unroll
         for (int n = 0; n < T; ++n) {
@@ -1309,31 +1438,39 @@ wave_range(const typename Column<CodecId>::Raw& first, GlobalBytes chunks, int k
 #pragma unroll
             for (int n = 0; n < T; ++n) { sb[n] = acc[n]; }
         }
-        constexpr bool kAhead = kDecodeAhead<C> && P == Path::Simt;
-        std::uint32_t ahead[kAhead ? kSubBlocks : 1][2][2];
-        if constexpr (kAhead) {
-#pragma unroll
-            for (int ib = 0; ib < kSubBlocks; ++ib) { Col::decode(rows, ib, tables, ahead[ib]); }
-            hold_loads();
-        }
+        constexpr int kAhead = P == Path::Simt ? kDecodeAhead<C, Wide> : 0;
+        static_assert(kAhead % kActivationsAhead == 0 && kSubBlocks % std::max(kAhead, 1) == 0);
+        std::uint32_t ahead[kSubBlocks][2][2];
+        uint4 activations[kSubBlocks];
 #pragma unroll
         for (int ib = 0; ib < kSubBlocks; ++ib) {
-            std::uint32_t w[2][2];
-            if constexpr (kAhead) {
+            const int koff = kSuperK * kb + kSubK * ib;
+            if constexpr (kAhead > 0) {
+                if (ib % kAhead == 0) {
 #pragma unroll
-                for (int s = 0; s < 2; ++s) {
-                    w[s][0] = ahead[ib][s][0];
-                    w[s][1] = ahead[ib][s][1];
+                    for (int i = ib; i < ib + kAhead; ++i) {
+                        Col::decode(rows, i, tables, ahead[i]);
+                    }
+                }
+                if (ib % kActivationsAhead == 0) {
+#pragma unroll
+                    for (int i = 0; i < kActivationsAhead; ++i) {
+                        activations[ib + i] =
+                            *reinterpret_cast<const uint4*>(xa + koff + kSubK * i);
+                    }
+                    issue_loads_before(ahead[ib][0][1], ahead[ib + 1][0][1], ahead[ib + 2][0][1],
+                                       ahead[ib + 3][0][1]);
                 }
             } else {
-                Col::decode(rows, ib, tables, w);
+                Col::decode(rows, ib, tables, ahead[ib]);
+                activations[ib] = *reinterpret_cast<const uint4*>(xa + koff);
             }
-            const int level0  = Col::level(rows, ib, 0);
-            const int level1  = C::kScalePer16 ? Col::level(rows, ib, 1) : 0;
-            const float power = sub_block_power<Col>(rows, ib);
-            const int koff    = kSuperK * kb + kSubK * ib;
+            const std::uint32_t (&w)[2][2] = ahead[ib];
+            const uint4 a                  = activations[ib];
+            const int level0               = Col::level(rows, ib, 0);
+            const int level1               = C::kScalePer16 ? Col::level(rows, ib, 1) : 0;
+            const float power              = sub_block_power<Col>(rows, ib);
             if constexpr (P == Path::W8) {
-                const uint4 a = *reinterpret_cast<const uint4*>(xa + koff);
                 WmmaI32 d0;
                 WmmaI32 d1;
                 wmma_sub_block<C>(a, w, d0, d1);
@@ -1349,8 +1486,7 @@ wave_range(const typename Column<CodecId>::Raw& first, GlobalBytes chunks, int k
                 }
             } else {
                 static_assert(T == 1);
-                const uint4 a = *reinterpret_cast<const uint4*>(x + 16 * kh + koff);
-                int e         = 0;
+                int e = 0;
                 if constexpr (C::kScalePer16) {
                     const int s0 = dot4(w[0][0], a.x, dot4(w[0][1], a.y, 0));
                     const int s1 = dot4(w[1][0], a.z, dot4(w[1][1], a.w, 0));
@@ -1358,6 +1494,11 @@ wave_range(const typename Column<CodecId>::Raw& first, GlobalBytes chunks, int k
                 } else if constexpr (kFloatScales<C>) {
                     e = dot4(w[1][0], a.z,
                              dot4(w[1][1], a.w, dot4(w[0][0], a.x, dot4(w[0][1], a.y, 0))));
+                } else if constexpr (kShiftLevels<C> && TRIM) {
+                    const int half =
+                        dot4(w[1][0], a.z,
+                             dot4(w[1][1], a.w, dot4(w[0][0], a.x, dot4(w[0][1], a.y, 0))));
+                    e = (half + other_row(half)) << level0;
                 } else {
                     e = apply_level<C>(
                         dot4(w[1][0], a.z,
@@ -1366,12 +1507,14 @@ wave_range(const typename Column<CodecId>::Raw& first, GlobalBytes chunks, int k
                 }
                 // The other K half of the row's sub-block lives in lane L ^ 16; the sum is the
                 // sub-block's exact integer total in both lanes.
-                e += other_row(e);
+                if constexpr (!(kShiftLevels<C> && TRIM)) { e += other_row(e); }
                 sb[0] = add_sub_block<C>(sb[0], e, xsb[0][ib], power);
             }
         }
 #pragma unroll
         for (int n = 0; n < T; ++n) { acc[n] = close_super_block<Col>(sb[n], rows, acc[n]); }
+        // NOLINTNEXTLINE(portability-no-assembler): keeps the touch load, whose value is unused
+        if constexpr (kTouch) { asm volatile("" ::"v"(touched)); }
         cur = next;
     }
 }
@@ -1951,7 +2094,13 @@ gate_up_item_ksplit(GateUpLds<Codec<CodecId>, Cap>& lds, const Params& p, int ro
     const int kb0            = Sh::kb_begin(ks);
     const int kb1            = Sh::kb_begin(ks + 1);
     const GlobalBytes chunks = plane + (static_cast<std::size_t>(tile) * Sh::kKb + kb0) * C::kBytes;
-    const typename Col::Raw raw = Col::load(DeviceLoader{chunks}, (lane & 15) & 7, lane >> 4);
+    const typename Col::Raw raw =
+        Col::load(DeviceLoader{scalar_base(chunks)}, (lane & 15) & 7, lane >> 4);
+    std::uint32_t touched = 0;
+    if constexpr (kTouchAhead<C>) {
+        touched = DeviceLoader{scalar_base(chunks + C::kBytes)}.word(
+            min(kL2LineBytes * lane, C::kBytes - 4));
+    }
 
     // Recover each column's token with a scalar load from the grouped entry order.
     int token[T];
@@ -1982,6 +2131,7 @@ gate_up_item_ksplit(GateUpLds<Codec<CodecId>, Cap>& lds, const Params& p, int ro
     });
     if (store_tables) { tables.store(lds.tables); }
     stage.store(&lds.u.x[0][0], tokens);
+    if constexpr (kTouchAhead<C>) { asm volatile("" ::"v"(touched)); }
     lds_barrier();
 
     float acc[T];
@@ -2260,9 +2410,6 @@ __device__ __forceinline__ std::size_t wave_chunk_offset(int row_block) {
            Codec<CodecId>::kBytes;
 }
 
-// The cache line the follow touch (down_item_ksplit) steps by: the R9700's L2 line.
-constexpr int kL2LineBytes = 128;
-
 // Simt or W8 over one down item of `tokens` columns (at most the width T, as for gate|up) at sorted
 // positions [first, first + tokens) (also their activation rows), with the record load first.
 //
@@ -2281,19 +2428,26 @@ down_item_ksplit(DownLds<Codec<CodecId>, Cap>& lds, const Params& p, int row_blo
                  int tokens, GlobalBytes plane, GlobalBytes follow,
                  const TableStage<Codec<CodecId>, DownShape::kThreads, (Cap > 1)>& tables,
                  bool store_tables) {
-    using Sh                    = DownShape;
-    using Col                   = Column<CodecId>;
-    using C                     = Codec<CodecId>;
-    const int tid               = static_cast<int>(threadIdx.x);
-    const int wave              = __builtin_amdgcn_readfirstlane(tid >> 5);
-    const int lane              = tid & 31;
-    const int local             = wave % Sh::kTiles;
-    const int ks                = wave / Sh::kTiles;
-    const int kb0               = Sh::kb_begin(ks);
-    const int kb1               = Sh::kb_begin(ks + 1);
-    const GlobalBytes chunks    = plane + wave_chunk_offset<CodecId>(row_block);
-    const typename Col::Raw raw = Col::load(DeviceLoader{chunks}, (lane & 15) & 7, lane >> 4);
-    std::uint32_t touched       = 0;
+    using Sh                 = DownShape;
+    using Col                = Column<CodecId>;
+    using C                  = Codec<CodecId>;
+    const int tid            = static_cast<int>(threadIdx.x);
+    const int wave           = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int lane           = tid & 31;
+    const int local          = wave % Sh::kTiles;
+    const int ks             = wave / Sh::kTiles;
+    const int kb0            = Sh::kb_begin(ks);
+    const int kb1            = Sh::kb_begin(ks + 1);
+    const GlobalBytes chunks = plane + wave_chunk_offset<CodecId>(row_block);
+    const typename Col::Raw raw =
+        Col::load(DeviceLoader{scalar_base(chunks)}, (lane & 15) & 7, lane >> 4);
+    std::uint32_t ahead = 0;
+    if constexpr (kTouchAhead<C>) {
+        static_assert(Sh::kSteps == 3);
+        ahead = DeviceLoader{scalar_base(chunks + C::kBytes)}.word(
+            min(kL2LineBytes * lane, 2 * C::kBytes - 4));
+    }
+    std::uint32_t touched = 0;
     if (follow != nullptr && kL2LineBytes * lane < C::kBytes + kL2LineBytes - 1) {
         touched = DeviceLoader{follow}.word(min(kL2LineBytes * lane, C::kBytes - 4));
     }
@@ -2307,6 +2461,7 @@ down_item_ksplit(DownLds<Codec<CodecId>, Cap>& lds, const Params& p, int row_blo
     stage.store(&lds.u.x[0][0], tokens);
     // NOLINTNEXTLINE(portability-no-assembler): keeps the touch load, whose value is unused
     asm volatile("" ::"v"(touched));
+    if constexpr (kTouchAhead<C>) { asm volatile("" ::"v"(ahead)); }
     lds_barrier();
 
     float acc[T];
