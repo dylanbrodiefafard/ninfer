@@ -191,14 +191,16 @@ def _expert_blocks(model: GgufModel, name: str, expert: int, rows: int) -> np.nd
     return blocks
 
 
-def gate_up_lane_plane(gate: np.ndarray, up: np.ndarray, codec: str) -> np.ndarray:
+def gate_up_lane_plane(
+    gate: np.ndarray, up: np.ndarray, codec: str, table: np.ndarray | None = None
+) -> np.ndarray:
     """Interleave 8 gate rows and 8 up rows before lossless IQ plane encoding."""
     rows, kb, block_bytes = gate.shape
     tiles = rows // 8
     fused = np.stack(
         (gate.reshape(tiles, 8, kb, block_bytes), up.reshape(tiles, 8, kb, block_bytes)), axis=1
     ).reshape(2 * rows, kb, block_bytes)
-    return encode_iq_lane_tiles_plane(fused, codec)
+    return encode_iq_lane_tiles_plane(fused, codec, table)
 
 
 def _gate_up_planes(model: GgufModel, plan: ObjectPlan) -> Iterator[memoryview]:

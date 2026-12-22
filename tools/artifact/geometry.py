@@ -11,6 +11,7 @@ from types import MappingProxyType
 from .numeric import (
     GGML_BLOCK_FORMATS,
     MICROSCALING_FORMATS,
+    VECTOR_BOOK_FORMATS,
     DirectFormat,
     ExpertCodeFormat,
     Fp8RowFormat,
@@ -19,6 +20,7 @@ from .numeric import (
     NumericFormat,
     Nvfp4Format,
     QuantFormat,
+    VectorBookFormat,
     get_format,
 )
 
@@ -28,16 +30,21 @@ K_ALIGNMENT = 128
 SUPER_K = 256
 TILE_ROWS = 16
 IQ_TILE_FORMATS = frozenset(
-    ("GGML_IQ1_M", "GGML_IQ2_XXS", "GGML_IQ2_XS", "MXFP4_E2M1", "MXB3_BOOK64")
+    ("GGML_IQ1_M", "GGML_IQ2_XXS", "GGML_IQ2_XS", "MXFP4_E2M1", "MXB3_BOOK64", "VQ4B6_BOOK32")
 )
 BLOCK_ROW_FORMATS = frozenset(("GGML_Q5_K",))
 # Bytes of one MXFP4_E2M1 row segment (Section 8.6): eight UE8M0 scales, then 128 code bytes.
 MXFP4_SEGMENT_BYTES = 136
 # Bytes of one MXB3_BOOK64 row segment (Section 8.7): a base word, eight descriptors, 96 code bytes.
 MXB3_SEGMENT_BYTES = 105
-_MICROSCALING_SEGMENT_BYTES = {
+# Bytes of one VQ4B6_BOOK32 row segment (Section 8.8): a base byte, eight descriptors, 48 code bytes.
+VQ4B6_SEGMENT_BYTES = 57
+# Bytes of the book table that ends each VQ4B6_BOOK32 plane.
+VQ4B6_TABLE_BYTES = 4096
+_SEGMENT_BYTES = {
     "MXFP4_E2M1": MXFP4_SEGMENT_BYTES,
     "MXB3_BOOK64": MXB3_SEGMENT_BYTES,
+    "VQ4B6_BOOK32": VQ4B6_SEGMENT_BYTES,
 }
 
 
@@ -340,6 +347,7 @@ class IqLaneTilesGeometry:
     tiles: int
     k_blocks: int
     chunk_bytes: int
+    table_bytes: int
     plane_bytes: int
     payload_bytes: int
 
@@ -364,13 +372,16 @@ def _ggml_format(format: str | GgmlBlockFormat, allowed: frozenset[str], layout:
     return spec
 
 
-def _tile_format(format: str | GgmlBlockFormat | MicroscalingFormat) -> tuple[str, int]:
+def _tile_format(
+    format: str | GgmlBlockFormat | MicroscalingFormat | VectorBookFormat,
+) -> tuple[str, int]:
     """The name and row segment bytes of a format `iq-lane-tiles-v1` admits."""
     spec = get_format(format) if isinstance(format, str) else format
-    if isinstance(spec, MicroscalingFormat):
-        if spec.name not in IQ_TILE_FORMATS or MICROSCALING_FORMATS[spec.name] != spec:
+    if isinstance(spec, MicroscalingFormat | VectorBookFormat):
+        registered = {**MICROSCALING_FORMATS, **VECTOR_BOOK_FORMATS}
+        if spec.name not in IQ_TILE_FORMATS or registered[spec.name] != spec:
             raise ValueError(f"iq-lane-tiles-v1 requires one of {sorted(IQ_TILE_FORMATS)}")
-        return spec.name, _MICROSCALING_SEGMENT_BYTES[spec.name]
+        return spec.name, _SEGMENT_BYTES[spec.name]
     spec = _ggml_format(spec, IQ_TILE_FORMATS, "iq-lane-tiles-v1")
     return spec.name, spec.block_bytes
 
@@ -385,13 +396,14 @@ def _positive_shape(shape: Sequence[int], ranks: tuple[int, ...], layout: str) -
 def iq_lane_tiles_geometry(
     format: str | GgmlBlockFormat | MicroscalingFormat, shape: Sequence[int]
 ) -> IqLaneTilesGeometry:
-    _, block_bytes = _tile_format(format)
+    name, block_bytes = _tile_format(format)
     experts, rows, k = _positive_shape(shape, (3,), "iq-lane-tiles-v1")
     if rows % TILE_ROWS or k % SUPER_K:
         raise ValueError("iq-lane-tiles-v1 requires rows divisible by 16 and K divisible by 256")
     tiles, k_blocks = rows // TILE_ROWS, k // SUPER_K
     chunk_bytes = TILE_ROWS * block_bytes
-    plane_bytes = tiles * k_blocks * chunk_bytes
+    table_bytes = VQ4B6_TABLE_BYTES if name == "VQ4B6_BOOK32" else 0
+    plane_bytes = tiles * k_blocks * chunk_bytes + table_bytes
     return IqLaneTilesGeometry(
         experts=experts,
         rows=rows,
@@ -400,6 +412,7 @@ def iq_lane_tiles_geometry(
         tiles=tiles,
         k_blocks=k_blocks,
         chunk_bytes=chunk_bytes,
+        table_bytes=table_bytes,
         plane_bytes=plane_bytes,
         payload_bytes=experts * plane_bytes,
     )
@@ -459,9 +472,10 @@ def encoded_size(
             raise ValueError("moe-expert-tiles-v1 requires an expert code format")
         return expert_tiles_geometry(numeric_spec, shape).payload_bytes
     if layout_spec is IQ_LANE_TILES_V1:
-        if not isinstance(numeric_spec, GgmlBlockFormat | MicroscalingFormat):
+        if not isinstance(numeric_spec, GgmlBlockFormat | MicroscalingFormat | VectorBookFormat):
             raise ValueError(
-                "iq-lane-tiles-v1 requires a GGML IQ format, MXFP4_E2M1 or MXB3_BOOK64"
+                "iq-lane-tiles-v1 requires a GGML IQ format, MXFP4_E2M1, MXB3_BOOK64 or "
+                "VQ4B6_BOOK32"
             )
         return iq_lane_tiles_geometry(numeric_spec, shape).payload_bytes
     if layout_spec is GGML_BLOCK_ROWS_V1:

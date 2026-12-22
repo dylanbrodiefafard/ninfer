@@ -151,11 +151,16 @@ def base_specs(base, inventory):
     ]
 
 
-def assemble(base, output, selection, inventory, *, router_rows, planes):
+def pieces(raw, size=8 << 20):
+    return (raw[at : at + size] for at in range(0, len(raw), size))
+
+
+def assemble(base, output, selection, inventory, *, router_rows, planes, copied=pieces):
     """Publish a create-only artifact.
 
     ``router_rows(layer, ids, part, stride)`` returns the encoded, zero-padded router tensor, and
     ``planes(layer, pair, ids, part)`` yields the encoded planes of one bucket in ID order.
+    ``copied(raw)`` yields a base object's bytes in pieces, and may pause between them.
     """
     core = p.core_keep(base)
     stored = stored_records(selection, core, inventory)
@@ -185,7 +190,7 @@ def assemble(base, output, selection, inventory, *, router_rows, planes):
         with ArtifactWriter(packed, base.identity, kept + added) as writer:
             for spec in kept:
                 with base.payload(spec.name) as raw:
-                    writer.write(spec.name, raw)
+                    writer.write(spec.name, copied(raw))
                 base.release(spec.name)
             writer.write(p.DECOMP_CODEC_VERSION.name, inventory.to_bytes(4, "little"))
             for layer, (ids, directory, specs, groups) in enumerate(layers):

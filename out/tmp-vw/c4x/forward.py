@@ -176,6 +176,39 @@ class BookCodec:
         return (values * scale).view(len(exponents), -1).to(torch.bfloat16)
 
 
+def vector_rows(plane, rows, columns):
+    """The fields of a VQ4B6 plane by row: 6-bit codes [rows, columns / 4], descriptors
+    [rows, columns / 32] and base bytes [rows, columns / 256], and the books that end the plane.
+
+    Chunk layout: storage-layouts.md Section 8.8. Rows are g + 8 r of a 16-row tile; code 2 ib + h of
+    lane 4 g + t holds the weights 32 ib + 8 t + 4 h .. + 3 of a 256-weight segment.
+    """
+    tiles, segments = rows // 16, columns // 256
+    table = plane[-4096:].view(torch.int8).view(32, 32, 4)
+    chunks = plane[:-4096].view(tiles * segments, 912)
+    packed = chunks[:, :768].contiguous().view(torch.int32).long() & 0xFFFFFFFF
+    low = packed[:, :128].view(-1, 8, 4, 2, 2)  # g, t, u, r
+    words = torch.cat((low, packed[:, 128:].view(-1, 8, 4, 1, 2)), 3)
+    codes = [words[..., n // 5, :] >> 6 * (n % 5) & 63 for n in range(15)]
+    codes.append(sum((words[..., u, :] >> 30) << 2 * u for u in range(3)))
+    codes = torch.stack(codes, -1).view(tiles, segments, 8, 4, 2, 8, 2)  # g, t, r, ib, h
+    codes = codes.permute(0, 4, 2, 1, 5, 3, 6).reshape(rows, -1)
+    described = chunks[:, 768:896].view(tiles, segments, 8, 2, 8).permute(0, 3, 2, 1, 4)
+    base = chunks[:, 896:].view(tiles, segments, 8, 2).permute(0, 3, 2, 1)
+    fields = (codes, described.reshape(rows, -1), base.reshape(rows, -1))
+    return *(field.to(torch.uint8) for field in fields), table
+
+
+def vector_weights(codes, described, base, table):
+    """A VQ4B6 matrix as BF16: entry times (7 + gain) times (1 + (B mod 8) / 8) 2^(B // 8 - 32)."""
+    described, base = described.repeat_interleave(8, 1).long(), base.long()
+    values = table[described & 31, codes.long() & 31]
+    values = torch.where((codes >> 5 != 0)[..., None], ~values, values).float()
+    scale = torch.ldexp(1 + (base & 7) / 8, (base >> 3) - 32).repeat_interleave(64, 1)
+    weights = values * ((7 + (described >> 5)) * scale)[..., None]
+    return weights.flatten(1).to(torch.bfloat16)
+
+
 PACK_PARTS = (("gate_up", 4608, 5120), ("down", 5120, 2304))
 PACK_FORMATS = {
     "GGML_IQ1_M": "IQ1_M",
@@ -183,14 +216,15 @@ PACK_FORMATS = {
     "GGML_IQ2_XS": "IQ2_XS",
     "MXB3_BOOK64": "mxb3",
     "MXFP4_E2M1": "source",
+    "VQ4B6_BOOK32": "vq4b6",
 }
 
 
 class PackedArtifact:
     """The routed records of a typed 1214 pack, read from its own bytes.
 
-    The measurement worktree's container reader does not know the 3-bit format, so this reads the
-    directory itself. Records come from the codec buckets, and in a shared inventory also from the
+    The measurement worktree's container reader does not know the 3-bit and vector formats, so this
+    reads the directory itself. Records come from the codec buckets, and in a shared inventory also from the
     core planes. c4pack/pack.py verify checks the same bytes against the checkpoint.
     """
 
@@ -270,7 +304,8 @@ class PackedArtifact:
         return packed, (described & 63).flatten(), base - (described >> 6)
 
     def planes(self, record, device):
-        """{projection: (rows, info), ("book", BookCodec's arrays) or "source"} of one record."""
+        """{projection: (rows, info), ("book", BookCodec's arrays), ("vector", vector_weights'
+        arguments) or "source"} of one record."""
         out = {}
         for (name, raw), (part, rows, columns) in zip(record, PACK_PARTS, strict=True):
             projections = PLANES[part]
@@ -281,6 +316,8 @@ class PackedArtifact:
             if name == "mxb3":
                 codes, books, exponents = self.book_rows(plane, rows, columns)
                 fields = codes, books.view(rows, -1), exponents
+            elif name == "vq4b6":
+                *fields, table = vector_rows(plane, rows, columns)
             else:
                 blocks = decode_bank(plane[None], "GGML_" + name, rows, columns)[0]
                 fields = (blocks.reshape(rows, -1),)
@@ -292,6 +329,8 @@ class PackedArtifact:
             for projection, view in zip(projections, views, strict=True):
                 if name == "mxb3":
                     out[projection] = "book", (view[0], view[1].flatten(), view[2])
+                elif name == "vq4b6":
+                    out[projection] = "vector", (*view, table)
                 else:
                     info = SimpleNamespace(ne=(columns, len(view[0]), 1), type_name=name)
                     out[projection] = view[0].reshape(1, -1), info
@@ -518,6 +557,8 @@ def install(arms, donors, collector):
                         if self.books is None:
                             self.books = BookCodec(self.device)
                         plane = self.books.decode(*planes[projection][1])
+                    elif planes[projection][0] == "vector":
+                        plane = vector_weights(*planes[projection][1])
                     else:
                         plane, info = planes[projection]
                         if info is not None:

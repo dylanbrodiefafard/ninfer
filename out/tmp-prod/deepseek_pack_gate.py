@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify one new 1214 expert pack against 03u4n, on one build of deepseek-1214-c4-server.
+"""Qualify one new 1214 expert pack against 03u4n, on one build of deepseek-1214-c4-vq4.
 
 Both packs run on the same build in the same session. Parts, in running order:
   correct  whole-model logits with every record moved to another card, then the Engine tests
@@ -20,13 +20,18 @@ STOP. start-deepseek-1214.sh starts the pack only from the receipt complete.json
 that ran here. The receipt needs every part but speed-2 to speed-4. When the owner decides to start without a
 measured part, --finish --without PART --reason TEXT names it in the receipt.
 
+--backup ID seals a second pack for the same session. The first pack's scoring runs score it too. When
+it runs, it takes over what the first pack's campaign finished on the same build and settings: those
+scores, 03u4n's replies, and `server`, which tests the program and not the pack. The rest is its own:
+every other blocking part, speed pairs of its own beside 03u4n, and its own replies.
+
 Steps end early only when their output is silent for the stall time, or at a backstop of about three
 times the estimate. A repeated command skips finished steps. No part starts while production is up, and
 with --until none that is estimated to end later; a part that has started is never cut off for it. The
 parts that can block the pack run first. The extra speed pairs run last, whenever they fit: never decide
 on them by the first result.
 
-usage: deepseek_pack_gate.py --pack ID [--split S] [--pins P] --seal          CPU, hashes the build
+usage: deepseek_pack_gate.py --pack ID [--backup ID] [--split S] [--pins P] --seal          CPU, hashes the build
        deepseek_pack_gate.py --pack ID --dry-run | --execute [--only PART]... [--until HH:MM]
        deepseek_pack_gate.py --pack ID --report | --finish [--without PART]... [--reason TEXT]
 The water-cannon story is a test only: never fit a pack to it.
@@ -57,7 +62,7 @@ from deepseek_codec_gate import Limit
 from deepseek_main_lineage import verify as verify_lineage
 from engram_ab_worker import atomic_json, connection
 
-BUILD = Path("/build/deepseek-1214-c4-server")
+BUILD = Path("/build/deepseek-1214-c4-vq4")
 RUNS = gate.CHECKOUT / "out/tmp-prod/deepseek-pack-gate"
 PACKS = gate.CHECKOUT / "models/deepseek-1214-packs"
 NAME = "ninfer-deepseek-pack-gate"
@@ -138,6 +143,7 @@ SCORING = {"coding": (("coding",), 40), "starts": (("start", "turns"), 80)}
 REQUIRED = ("correct", "startup", "speed", "longctx", "server", "coding", "leaks", "turns", "replies",
             "starts")  # fmt: skip
 PARTS = (*REQUIRED, *EXTRA_SPEED)
+REPLY_PARTS = ("leaks", "turns", "replies")
 BLOCKING = ("correct", "startup", "longctx", "server")
 VERIFY_MINUTES = (1, 5)
 PACK_PARTS = tuple(part for part in PARTS if part in STEPS)
@@ -282,9 +288,79 @@ def seal(pack, split, pins, baseline_split):
     }
 
 
+SESSION = ("source_revision", "release_sha256", "binaries", "image", "engram_sha256", "max_context",
+           "baseline_split", "contexts_sha256", "case_sha256", "gate_sha256")  # fmt: skip
+
+
+def seal_both(pack, backup, *settings):
+    """The plans of two packs that share a session, by pack."""
+    first, second = seal(pack, *settings), seal(backup, *settings)
+    first["backup"] = {"pack": backup, "path": second["files"]["new"]["path"]}
+    return {pack: first, backup: second | {"shared": pack}}
+
+
+def shared_session(config):
+    """The campaign whose finished work a backup pack may take over, or None."""
+    if "shared" not in config:
+        return None
+    root = RUNS / config["shared"]
+    plan = root / "plan.json"
+    if not plan.is_file():
+        return None
+    other = json.loads(plan.read_text())
+    same = (
+        all(other[key] == config[key] for key in SESSION)
+        and other["argv"]["03u4n"] == config["argv"]["03u4n"]
+        and other["files"]["03u4n"] == config["files"]["03u4n"]
+    )
+    if not same:
+        raise RuntimeError(f"{plan} is another session; its work cannot be shared")
+    return root
+
+
+def take_shared(root, config, part):
+    """Take over what the first pack's campaign finished of this part."""
+    other = shared_session(config)
+    if other is None or (root / f"{part}.json").is_file():
+        return
+    source = {"from_pack": config["shared"]}
+    done = other / f"{part}.json"
+    if part == "server" and done.is_file():
+        atomic_json(root / f"{part}.json", json.loads(done.read_text()) | source)
+    elif part in SCORING and done.is_file():
+        value = json.loads(done.read_text())
+        if value.get("backup") == config["pack"]:
+            taken = {"status": "measured", "readout": value["readout"], "arm": "backup"}
+            atomic_json(root / f"{part}.json", taken | source)
+    elif part in REPLY_PARTS:
+        steps = [f"step-{name}.json" for name in STEPS[part] if name.endswith("-03u4n")]
+        marker = root / f"shared-{part}.json"
+        own = any((root / step).is_file() for step in steps)
+        if not all((other / step).is_file() for step in steps) or (own and not marker.is_file()):
+            return
+        # The marker comes first: with it, a repeated command completes the copies.
+        atomic_json(marker, source)
+        for step in steps:
+            atomic_json(root / step, json.loads((other / step).read_text()) | source)
+    else:
+        return
+    print(f"{part}: took over the finished work of {config['shared']}", flush=True)
+
+
 def private_root(config):
     """Replies to recorded requests stay in the private store."""
     return PRIVATE / "pack-gate" / config["pack"]
+
+
+def arm_pack(root, config, part, arm):
+    """The pack in whose campaign this arm's replies were drawn."""
+    marker = root / f"shared-{part}.json"
+    return config["shared"] if arm == "03u4n" and marker.is_file() else config["pack"]
+
+
+def arm_replies(root, config, kind, arm):
+    part = "replies" if kind == "holdout" else kind
+    return PRIVATE / "pack-gate" / arm_pack(root, config, part, arm) / kind / arm
 
 
 def arm_config(config, arm):
@@ -314,7 +390,7 @@ def launch_argv(config, root, part):
         )
     if part == "server":
         extra += bind(gate.RECOVERY, gate.PRIVATE, "")
-    if part in ("turns", "leaks", "replies"):
+    if part in REPLY_PARTS:
         extra += bind(private_root(config), "/replies", "")
         extra += bind(CONTEXTS, "/contexts")
         extra += [*bind(CASE, "/case"), *bind(HOLDOUT, "/holdout")]
@@ -727,7 +803,7 @@ def child_main(name, directory, root=Path("/ab")):
 # --- on the host
 
 
-def score_replies(config):
+def score_replies(root, config):
     """Score both arms' replies with the reader of the earlier screens; write counts only."""
     sys.path[:0] = [str(path) for path in SCORER_PATH]
     import common
@@ -743,7 +819,7 @@ def score_replies(config):
     table = {}
     for kind in FIRST_SEED:
         for arm in ARMS:
-            directory = private_root(config) / kind / arm
+            directory = arm_replies(root, config, kind, arm)
             logs = sorted(directory.glob("server-*/logs/requests.jsonl"))
             completions, seen, rows = stop_causes.load_completions(logs), set(), []
             for path in sorted(directory.glob("*.sse")):
@@ -879,13 +955,15 @@ def speed_table(root):
     return lines, {"widths": report["widths"], "long": report["long"]}
 
 
-def water_table(root):
+def water_table(root, config):
     sys.path.insert(0, str(CASE))
     from news_classify import LABELS, tally
 
     lines = ["\nwater-cannon request (a test only): " + ", ".join(LABELS)]
     for arm in ARMS:
-        for directory in sorted((root / "water" / arm).glob("*")):
+        for directory in sorted(
+            (RUNS / arm_pack(root, config, "replies", arm) / "water" / arm).glob("*")
+        ):
             counts = tally(directory)
             lines.append(
                 f"  {arm:6} {directory.name:14} " + " ".join(f"{counts[k]:4}" for k in LABELS)
@@ -893,9 +971,14 @@ def water_table(root):
     return lines
 
 
+def arms_name(config):
+    backup = f"-and-{config['backup']['pack']}" if "backup" in config else ""
+    return f"pack-{config['pack']}{backup}"
+
+
 def scoring_argv(config, part, *, readout=False):
     """The reference-scoring command of c4x for the pack's own bytes."""
-    name = f"pack-{config['pack']}"
+    name = arms_name(config)
     if readout:
         runs = [
             str(path)
@@ -949,18 +1032,24 @@ def session_alive(process):
 
 
 def score(root, config, part):
-    name = f"pack-{config['pack']}"
-    work = Path(config["files"]["new"]["path"]).parent
-    c3_python(["../c4pack/score_arms.py", str(work), str(SCORES / f"{name}.json")])
+    name = arms_name(config)
+    packs = {"final": config["files"]["new"]["path"]}
+    if "backup" in config:
+        packs["backup"] = config["backup"]["path"]
+    works = [f"{arm}={Path(path).parent}" for arm, path in packs.items()]
+    c3_python(["../c4pack/score_arms.py", str(SCORES / f"{name}.json"), *works])
     env = os.environ | {"ARMS": name, "C4X_ROOT": str(SCORES)}
     run_group(scoring_argv(config, part), cwd=C4 / "c4x", env=env)
     text = c3_python(scoring_argv(config, part, readout=True), stdout=subprocess.PIPE).stdout
-    atomic_json(root / f"{part}.json", {"status": "measured", "readout": text})
+    value = {"status": "measured", "readout": text, "arm": "final"}
+    if "backup" in config:
+        value["backup"] = config["backup"]["pack"]
+    atomic_json(root / f"{part}.json", value)
 
 
-def coding_stop(text):
-    """readout.py's rule: `final` fails on code if it is worse and the paired interval excludes 0."""
-    match = re.search(r"^ *final +weighted KL \S+(.*)$", text, re.MULTILINE)
+def coding_stop(value):
+    """readout.py's rule: a pack fails on code if it is worse and the paired interval excludes 0."""
+    match = re.search(rf"^ *{value['arm']} +weighted KL \S+(.*)$", value["readout"], re.MULTILINE)
     return None if match is None else "code" in match[1].split()
 
 
@@ -976,23 +1065,24 @@ def report(root, config):
     for part in SCORING:
         path = root / f"{part}.json"
         if path.is_file():
-            text = json.loads(path.read_text())["readout"]
-            lines += [f"\n{part}, reference scoring:", text.rstrip()]
+            value = json.loads(path.read_text())
+            lines += [f"\n{part}, reference scoring; this pack is {value['arm']}:",
+                      value["readout"].rstrip()]  # fmt: skip
             if part == "coding":
-                stop = coding_stop(text)
+                stop = coding_stop(value)
                 lines.append({
                     None: "CODING: the readout has no paired interval; read it above",
                     True: "STOP: coding is clearly worse than 03u4n",
                     False: "coding is not clearly worse than 03u4n",
                 }[stop])  # fmt: skip
     if any((private_root(config) / kind).is_dir() for kind in FIRST_SEED):
-        lines += reply_table(score_replies(config))
+        lines += reply_table(score_replies(root, config))
         lines.append(f"  Read the flagged replies in {private_root(config)} before deciding.")
     if (root / "water").is_dir():
-        lines += water_table(root)
+        lines += water_table(root, config)
     print("\n".join(lines))
     for arm in ARMS:
-        out = private_root(config) / "holdout" / arm
+        out = arm_replies(root, config, "holdout", arm)
         if any(out.glob("calls/*.response.json")):
             print(f"\nthinking off, {arm}, against the hosted model", flush=True)
             measure = [sys.executable, "-B", str(HOLDOUT / "measure.py"), str(out)]
@@ -1013,7 +1103,7 @@ def finish(root, config, without=(), reason=None):
     values = {part: path for part, path in values.items() if part not in missing}
     clearly_worse = None
     if "coding" in values:
-        clearly_worse = coding_stop(json.loads(values["coding"].read_text())["readout"])
+        clearly_worse = coding_stop(json.loads(values["coding"].read_text()))
     keys = ("pack", "expert_list_sha256", "inventory", "expert_pair_split", "expert_primary_pins",
             "source_revision", "release_sha256", "artifact_sha256", "engram_sha256", "image",
             "max_context")  # fmt: skip
@@ -1031,14 +1121,15 @@ def finish(root, config, without=(), reason=None):
     print(root / "complete.json")
 
 
-def minutes_left(root, part):
+def minutes_left(root, config, part):
     """The estimate of a part, less its finished steps."""
     done = sum(
         limit.estimate
         for name, limit in STEPS.get(part, {}).items()
         if (root / f"step-{name}.json").is_file()
     )
-    return minutes(part)[0] - done
+    # Both packs' scores come from the first pack's runs, with five arms instead of four.
+    return round(minutes(part)[0] * (1.25 if part in SCORING and "backup" in config else 1) - done)
 
 
 def clock(minutes_ahead, now=None):
@@ -1061,9 +1152,9 @@ def parse_until(text, now=None):
     return until.timestamp()
 
 
-def fits(root, part, until, now=None):
+def fits(root, config, part, until, now=None):
     """Announce when a part would end; whether that is before --until (seconds since the epoch)."""
-    end = clock(minutes_left(root, part), now)
+    end = clock(minutes_left(root, config, part), now)
     late = until is not None and end.timestamp() > until
     print(f"{part}: would end about {end:%H:%M}{', after --until: not started' if late else ''}",
           flush=True)  # fmt: skip
@@ -1085,6 +1176,7 @@ def execute(root, config, parts, until=None):
                     (place / "calls").mkdir(exist_ok=True)
         failed = []
         for part in parts:
+            take_shared(root, config, part)
             if (root / f"{part}.json").is_file():
                 print(f"{part}: done")
                 continue
@@ -1107,7 +1199,7 @@ def execute(root, config, parts, until=None):
 def run_part(root, config, part, until):
     """Run one part to its end, unless it no longer fits before --until once the cards are free."""
     while not (root / f"{part}.json").is_file():
-        if not fits(root, part, until):
+        if not fits(root, config, part, until):
             return
         gate.check_production()
         gate.check_memory()
@@ -1121,7 +1213,7 @@ def run_part(root, config, part, until):
             # The wait for a build can be long.
             gate.check_production()
             gate.check_memory()
-            if not fits(root, part, until):
+            if not fits(root, config, part, until):
                 return
             with subprocess.Popen(launch_argv(config, root, part)) as client:
                 try:
@@ -1146,7 +1238,7 @@ def preview(root, config, parts):
     ends, ahead = {}, 0
     for part in parts:
         if not (root / f"{part}.json").is_file():
-            ahead += minutes_left(root, part)
+            ahead += minutes_left(root, config, part)
             ends[part] = f"{clock(ahead):%H:%M}"
     show = {
         part: dict(zip(("estimate_min", "backstop_min"), minutes(part), strict=True))
@@ -1176,6 +1268,7 @@ def main():
     mode.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--step", nargs=2, help=argparse.SUPPRESS)
     parser.add_argument("--pack", metavar="ID")
+    parser.add_argument("--backup", metavar="ID", help="with --seal: a second pack for the session")
     parser.add_argument("--split", choices=balance.SPLITS, default="layer-balanced")
     parser.add_argument("--pins", choices=PINS, default="auto")
     parser.add_argument(
@@ -1213,13 +1306,19 @@ def main():
     parts = [part for part in PARTS if part in (args.only or PARTS)]
     try:
         if args.seal:
-            config = seal(args.pack, args.split, args.pins, args.baseline_split)
-            root.mkdir(parents=True, exist_ok=True)
-            path = root / "plan.json"
-            if path.exists() and json.loads(path.read_text()) != config:
-                raise RuntimeError(f"{path} has other inputs; archive {root} first")
-            atomic_json(path, config)
-            print(path)
+            settings = (args.split, args.pins, args.baseline_split)
+            if args.backup in (None, args.pack):
+                plans = {args.pack: seal(args.pack, *settings)}
+            else:
+                plans = seal_both(args.pack, args.backup, *settings)
+            paths = {RUNS / pack / "plan.json": config for pack, config in plans.items()}
+            for path, config in paths.items():
+                if path.exists() and json.loads(path.read_text()) != config:
+                    raise RuntimeError(f"{path} has other inputs; archive {path.parent} first")
+            for path, config in paths.items():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                atomic_json(path, config)
+                print(path)
             return
         config = json.loads((root / "plan.json").read_text())
         if args.dry_run:

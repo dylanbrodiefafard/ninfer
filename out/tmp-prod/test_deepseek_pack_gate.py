@@ -75,10 +75,14 @@ def test_coding_is_a_stop_only_when_the_readout_fails_it():
     passed = "  packed     weighted KL 0.0435 \n  final      weighted KL 0.0410 \n"
     failed = "  final      weighted KL 0.0510 fails: code prose\n"
     prose = "  final      weighted KL 0.0510 fails: prose\n"
-    assert pack.coding_stop(passed) is False
-    assert pack.coding_stop(failed) is True
-    assert pack.coding_stop(prose) is False
-    assert pack.coding_stop("verdict: none without coding scores\n") is None
+    absent = "verdict: none without coding scores\n"
+    for text, expected in ((passed, False), (failed, True), (prose, False), (absent, None)):
+        assert pack.coding_stop({"readout": text, "arm": "final"}) is expected
+    # Both packs of a session are in one readout.
+    both = {"readout": failed + "  backup     weighted KL 0.0430 \n"}
+    assert pack.coding_stop(both | {"arm": "final"}) and not pack.coding_stop(
+        both | {"arm": "backup"}
+    )
 
 
 def test_difference_interval():
@@ -193,12 +197,12 @@ def test_finish_leaves_out_only_named_measured_parts(tmp_path, monkeypatch):
 def test_until_never_starts_a_part_that_would_end_later(tmp_path, capsys):
     now = datetime(2026, 12, 23, 7, 0).astimezone()
     limit = now.timestamp() + 60 * pack.minutes("speed")[0]
-    assert pack.fits(tmp_path, "speed", limit, now)
-    assert not pack.fits(tmp_path, "speed", limit - 60, now)
+    assert pack.fits(tmp_path, {}, "speed", limit, now)
+    assert not pack.fits(tmp_path, {}, "speed", limit - 60, now)
     assert "speed: would end about 07:39" in capsys.readouterr().out
     # Finished steps are not run again.
     (tmp_path / "step-pair-0.json").write_text("{}")
-    assert pack.fits(tmp_path, "speed", limit - 60, now)
+    assert pack.fits(tmp_path, {}, "speed", limit - 60, now)
 
 
 def test_until_is_the_next_such_time(capsys):
@@ -236,6 +240,39 @@ def test_stopping_the_runner_ends_the_scoring_workers(tmp_path):
         runner.terminate()
         assert runner.wait(timeout=20) == 143
     assert subprocess.run(["flock", "-n", lock, "true"], check=False).returncode == 0
+
+
+def test_a_backup_pack_takes_over_only_finished_work_of_the_same_session(tmp_path, monkeypatch):
+    monkeypatch.setattr(pack, "RUNS", tmp_path)
+    session = config() | dict.fromkeys(pack.SESSION, "same")
+    backup = session | {"pack": "a", "shared": "b"}
+    first, own = tmp_path / "b", tmp_path / "a"
+    first.mkdir()
+    own.mkdir()
+    pack.take_shared(own, backup, "server")  # The first pack was never sealed.
+    (first / "plan.json").write_text(json.dumps(session | {"pack": "b"}))
+    legs = [name for name in pack.STEPS["turns"] if name.endswith("-03u4n")]
+    (first / f"step-{legs[0]}.json").write_text('{"result": {}}')
+    (first / "server.json").write_text('{"status": "pass"}')
+    (first / "correct.json").write_text('{"status": "pass"}')
+    (first / "coding.json").write_text('{"readout": "text", "arm": "final", "backup": "a"}')
+    (first / "starts.json").write_text('{"readout": "text", "arm": "final"}')
+    for part in pack.PARTS:
+        pack.take_shared(own, backup, part)
+    # Not the pack's own blocking parts, a run that did not score it, or half of the replies.
+    assert sorted(path.name for path in own.iterdir()) == ["coding.json", "server.json"]
+    assert json.loads((own / "coding.json").read_text())["arm"] == "backup"
+    assert pack.arm_replies(own, backup, "turns", "03u4n").parts[-3:] == ("a", "turns", "03u4n")
+    for name in legs:
+        (first / f"step-{name}.json").write_text('{"result": {}}')
+    before = pack.minutes_left(own, backup, "turns")
+    pack.take_shared(own, backup, "turns")
+    assert pack.minutes_left(own, backup, "turns") == before - 32
+    assert pack.arm_replies(own, backup, "turns", "03u4n").parts[-3:] == ("b", "turns", "03u4n")
+    assert pack.arm_replies(own, backup, "turns", "new").parts[-3:] == ("a", "turns", "new")
+    (first / "plan.json").write_text(json.dumps(session | {"pack": "b", "image": "other"}))
+    with pytest.raises(RuntimeError, match="another session"):
+        pack.take_shared(own, backup, "leaks")
 
 
 def test_swapped_placement_keeps_the_pinned_records():

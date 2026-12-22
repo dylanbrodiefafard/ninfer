@@ -1,43 +1,95 @@
-# Candidate 4: from the expert list to production
+# Two packs for Wednesday: from the expert lists to production
+
+A has today's formats and MXB3. B has the same recipe with VQ4B6 in place of IQ1_M, and its own list, because
+a VQ4B6 record is 146,432 bytes larger. A is the complete backup and goes first wherever both need the same
+resource. 03u4n stays the way back.
 
 Everything here is resumable: repeat a stopped command. Paths are below the main checkout.
-`P`= `out/worktrees/deepseek-1214-c4-pack`, `G` = `out/worktrees/deepseek-1214-c4-merge`.
+`P` = `out/worktrees/deepseek-1214-c4-packb`; the server for 03u4n, A and B is `deepseek-1214-c4-vq4`.
+Without that server, A alone runs from `out/worktrees/deepseek-1214-c4-merge` on `deepseek-1214-c4-server`.
 
-## 1. Build the pack (CPU, may run beside production)
+## 1. Build the packs (CPU, beside production)
 
-Inputs: the approved list, and `merge.py`'s importance file of the finished collections.
-
-```bash
-export LIST=.../final.json IMPORTANCE=.../importance.gguf
-W=/ssdpool2nvme/local_llm/ninfer-dylan/models/deepseek-1214-packs/max-1214-c4
-$P/out/tmp-vw/c4pack/run.sh $W encode   --threads 16
-$P/out/tmp-vw/c4pack/run.sh $W assemble
-$P/out/tmp-vw/c4pack/run.sh $W verify  
-```
-
-- `--pins` is how the server will start. The packer refuses a list whose pinned records do not fit the 5090,
-  a list over 82,385,141,760 routed bytes, and one that weakens a protected record.
-- `--inventory shared` builds the fallback in the older format. That file is 146 GB instead of 94 GB, because
-  the loader binds all cal1 planes; start-up hashing then takes about half a minute more.
-- The packer and its workers run at idle priority, so production always goes first. A busy host makes the
-  encode slower; its CPU seconds do not depend on that.
-- The packer pauses below 30 GiB of free memory and while `out/tmp-prod/TIMED-RUN` exists.
-- `verify` reads 94 GB from the pack and 70 GB from the checkpoint, neither of them production's files.
-
-| Step | Measured time |
-|---|---|
-TIMES
-
-## 2. Qualify it (Tuesday evening, production stopped)
+Inputs: the approved lists, and `merge.py`'s importance file of the finished collections.
 
 ```bash
-$G/out/tmp-prod/deepseek_pack_gate.py --pack max-1214-c4 --split layer-balanced --pins auto --seal     # CPU, before 17:30
-$G/out/tmp-prod/deepseek_pack_gate.py --pack max-1214-c4 --dry-run                   # when each part would end
-$G/out/tmp-prod/deepseek_pack_gate.py --pack max-1214-c4 --execute --until 08:50
-$G/out/tmp-prod/deepseek_pack_gate.py --pack max-1214-c4 --report
+export IMPORTANCE=.../importance.gguf
+M=/ssdpool2nvme/local_llm/ninfer-dylan/models/deepseek-1214-packs
+LIST=.../final-a.json $P/out/tmp-vw/c4pack/run.sh $M/max-1214-c4a encode
+LIST=.../final-b.json $P/out/tmp-vw/c4pack/run.sh $M/max-1214-c4b encode --share $M/max-1214-c4a
 ```
 
-`--baseline-split` must be the split that production uses with 03u4n on Tuesday.
+then `assemble` and `verify` for each pack with the same variables.
+
+- `--share` copies every plane that A has in the same codec, after checking its SHA-256. It refuses planes from
+  another importance file, checkpoint or encoder. A must be encoded first.
+- The packer refuses a list whose pinned records do not fit the 5090, one over 82,385,141,760 routed bytes, and
+  one that weakens a protected record. While `helper_default` is off for VQ4B6, it refuses B.
+- `verify` checks that every VQ4B6 plane ends with the known books.
+- `--inventory shared` builds the fallback in the older format; that file is 146 GB instead of 94 GB.
+- The packer and its workers run at idle CPU priority, keep 30 GiB free, pause while `out/tmp-prod/TIMED-RUN`
+  exists, and keep their disk traffic below 300 MB/s on average (`--max-mbps`).
+- No step reads 03u4n's pack or the Engram table. The dense model comes from 03n's pack. Only the evening's
+  first container and the start script read production's files.
+
+| Step | CPU | Disk traffic | Time at 8 free cores |
+|---|---|---:|---|
+| A encode | about 18 CPU hours (from 10 real layers) | 250 GB | about 2.2 h |
+| B encode | 11.6 to 23 CPU hours for the VQ4B6 planes | 215 GB | 1.5 to 2.9 h |
+| assemble, each pack | small | 187 GB | 10 min at 300 MB/s |
+| verify, each pack | about 2.4 CPU hours | 366 GB | 20 min at 300 MB/s |
+
+The times are estimates until the trial on Tuesday at 08:15. The lower VQ4B6 figure was measured here on four
+experts, the higher one by the format's author. The traffic counts reads and writes, as if nothing were cached.
+
+Latest approval: list A by 10:00, list B by 12:00. Then both packs are verified by about 16:15.
+
+## 2. Qualify them (Tuesday evening, production stopped)
+
+```bash
+G="$P/out/tmp-prod/deepseek_pack_gate.py"
+$G --pack max-1214-c4b --backup max-1214-c4a --split layer-balanced --seal     # CPU, before 17:30; both plans
+# 1. The parts that can block a pack, B first
+$G --pack max-1214-c4b --execute --until 08:50 --only correct --only startup --only longctx --only server
+$G --pack max-1214-c4a --execute --until 08:50 --only correct --only startup --only longctx --only server
+# 2. Everything else
+$G --pack max-1214-c4b --execute --until 08:50
+$G --pack max-1214-c4a --execute --until 08:50
+```
+
+`--dry-run` shows when each part would end, `--report` the results. `--baseline-split` must be the split that
+production uses with 03u4n on Tuesday.
+
+A takes over from B's campaign what does not depend on A, and only finished work of the same build and settings:
+
+| Part | A's own | Taken from B's session |
+|---|---|---|
+| `correct`, `startup`, `longctx` | all | nothing |
+| `server` | nothing | all: it tests the program, with B loaded |
+| `coding`, `starts` | nothing | B's runs score A as a fifth arm |
+| `leaks`, `turns`, `replies` | its replies | 03u4n's replies; the seeds are the same |
+| `speed` | its own pairs beside 03u4n | nothing: only neighbouring starts compare fairly |
+
+| Step | Minutes | Ends, from 17:30 |
+|---|---:|---|
+| B: blocking parts | 60 | 18:30 |
+| A: blocking parts | 44 | 19:15 |
+| B: the rest, with A's scores | 322 | 00:35 |
+| A: the rest | 107 | 02:25 |
+| extra speed pairs of both | 120 | 04:25 |
+
+When to give up on B:
+
+- **17:30:** B is not verified, or its server or kernels have not passed. A runs alone on `deepseek-1214-c4-server`
+  (5 h 52 min).
+- **About 18:30:** a blocking part of B failed. If A passes the same part, the pack is at fault: A continues on
+  this server and needs 5 h 52 min in all. If A fails too, the server is at fault: A moves to
+  `deepseek-1214-c4-server`. Archive `out/tmp-prod/deepseek-pack-gate/max-1214-c4a` first and seal it there.
+- **01:30:** the last time at which A can still start from nothing, with 1.5 hours to spare.
+- **05:30:** the last time to leave B for A if A has its blocking parts and its scores (107 minutes, 1.5 hours to
+  spare).
+
+The parts of one pack alone:
 
 | Order | Part | Estimate, min | Cards | Leave out if short |
 |---:|---|---:|---|---|
@@ -70,7 +122,7 @@ its container or its scoring workers; a repeated command skips finished steps.
 To start without a measured part, when the owner decides so:
 
 ```bash
-$G/out/tmp-prod/deepseek_pack_gate.py --pack max-1214-c4 --finish --without starts --reason "..."
+$G --pack max-1214-c4b --finish --without starts --reason "..."
 ```
 
 The start script then also needs `--accept-gate-status`, as it does when coding is clearly worse.
@@ -83,15 +135,18 @@ Someone has to read the replies that `--report` counts as leaks, loops or broken
 ## 3. Start it (Wednesday)
 
 ```bash
-$G/out/tmp-prod/start-deepseek-1214.sh --pack max-1214-c4 --dry-run --build deepseek-1214-c4-server
-$G/out/tmp-prod/start-deepseek-1214.sh --pack max-1214-c4 --execute --build deepseek-1214-c4-server
+$P/out/tmp-prod/start-deepseek-1214.sh --pack max-1214-c4b --dry-run --build deepseek-1214-c4-vq4
+$P/out/tmp-prod/start-deepseek-1214.sh --pack max-1214-c4b --execute --build deepseek-1214-c4-vq4
 ```
 
-The script reads the pack, server, split and pins from the gate's receipt. The way back to 03u4n is one
-command, printed by `--help`.
+The same commands with `max-1214-c4a` start the backup. The script reads the pack, server, split and pins from
+the gate's receipt. The way back to 03u4n is one command, printed by `--help`.
 
-## The server
+## The servers
 
-`deepseek-1214-c4-server` holds `deepseek-main-cand1222` (1d020f39f), `deepseek-1214-codec` and
-`deepseek-1214-c4-pack`. They merge without conflicts. It builds into `/build/deepseek-1214-c4-server` in
-`ninfer-builder-dylan`; publish `source-revision` there only after the build and its CPU tests pass.
+- `deepseek-1214-c4-vq4`: `deepseek-1214-c4-server` plus `deepseek-1214-codec-vq4`. It must load 03u4n, A and B.
+- `deepseek-1214-c4-server`: `deepseek-main-cand1222` (1d020f39f), `deepseek-1214-codec` and
+  `deepseek-1214-c4-pack`.
+
+Each builds into `/build/<name>` in `ninfer-builder-dylan`; publish `source-revision` there only after the build
+and its CPU tests pass.

@@ -1,12 +1,12 @@
-"""Write the arms file that scores a finished pack against 03u4n with c4x/run.sh (CPU only).
+"""Write the arms file that scores finished packs against 03u4n with c4x/run.sh (CPU only).
 
-The arm `final` takes its experts and every encoded plane from the pack's own bytes. The list is
-read from the pack and compared with the one it was built from (keep.json) and with the receipt.
+Each arm takes its experts and every encoded plane from its pack's own bytes. The list is read
+from the pack and compared with the one it was built from (keep.json) and with the receipt.
 
 The reader's weights are checked too: for the worst record of every codec and matrix, its error
 against the checkpoint must be the one that pack.py verify measured with the project's decoder.
 
-usage: score_arms.py WORK OUT.json     (WORK is pack.py's --work directory, after verify)
+usage: score_arms.py OUT.json final=WORK [backup=WORK]   (WORK: pack.py's --work directory, verified)
 then:  C4X_ROOT=DIR ARMS=NAME ./run.sh start coding ...    with OUT.json at DIR/NAME.json
 """
 
@@ -41,6 +41,8 @@ def check_reader(pack, samples):
                 weights = exact
             elif stored[0] == "book":
                 weights = books.decode(*stored[1]).double()
+            elif stored[0] == "vector":
+                weights = forward.vector_weights(*stored[1]).double()
             else:
                 weights = decode.gguf(*stored)[0].double()
             error = float(((weights - exact) ** 2).sum() / (exact**2).sum())
@@ -49,10 +51,10 @@ def check_reader(pack, samples):
     print(f"the scoring reader matches the project's decoder on {len(samples)} matrices")
 
 
-def main():
-    work, out = Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2])
+def pack_arm(work, name, production):
+    """The donor and the arm that score one finished pack."""
     path = work / "superset.ninfer"
-    pack, production = forward.PackedArtifact(path), arms.Pack()
+    pack = forward.PackedArtifact(path)
     keep = json.loads((work / "keep.json").read_text())["kept_experts"]
     records = json.loads((work / "receipt.json").read_text())["layers"]
     verified = json.loads(
@@ -69,30 +71,32 @@ def main():
             raise ValueError(f"layer {layer}: the pack, its list and its receipt differ")
         for expert, planes in stored.items():
             kept[layer, expert] = True
-            codecs = [name.lower() if name != "source" else "mxfp4" for name, _ in planes]
+            codecs = [codec.lower() if codec != "source" else "mxfp4" for codec, _ in planes]
             if codecs != receipt[str(expert)]["new"]:
                 raise ValueError(f"{layer}:{expert}: the pack's codecs differ from its receipt")
-            donor[f"{layer}:{expert}"] = "pack"
-    spec = {
-        # The digest makes run.sh score a rebuilt pack anew.
-        "donors": {
-            "pack": {
-                "pack": str(path),
-                "receipt_sha256": hashlib.sha256((work / "receipt.json").read_bytes()).hexdigest(),
-            }
-        },
-        "null": False,
-        "arms": {
-            "final": {
-                "add": arms.names(kept & ~production.kept),
-                "drop": arms.names(production.kept & ~kept),
-                "donor": donor,
-            }
-        },
+            donor[f"{layer}:{expert}"] = name
+    arm = {
+        "add": arms.names(kept & ~production.kept),
+        "drop": arms.names(production.kept & ~kept),
+        "donor": donor,
     }
+    print(f"{name}: {int(kept.sum())} experts; {len(arm['add'])} new, {len(arm['drop'])} removed;",
+          "the pack, its list and its receipt agree")  # fmt: skip
+    # The digest makes run.sh score a rebuilt pack anew.
+    digest = hashlib.sha256((work / "receipt.json").read_bytes()).hexdigest()
+    return {"pack": str(path), "receipt_sha256": digest}, arm
+
+
+def main():
+    out, production = Path(sys.argv[1]), arms.Pack()
+    spec = {"donors": {}, "null": False, "arms": {}}
+    for item in sys.argv[2:]:
+        name, work = item.split("=", 1)
+        donor = f"pack-{name}"
+        spec["donors"][donor], spec["arms"][name] = pack_arm(
+            Path(work).resolve(strict=True), donor, production
+        )
     out.write_text(json.dumps(spec))
-    print(f"{int(kept.sum())} experts; {len(spec['arms']['final']['add'])} new,",
-          f"{len(spec['arms']['final']['drop'])} removed; the pack, its list and its receipt agree")  # fmt: skip
 
 
 if __name__ == "__main__":

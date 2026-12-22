@@ -22,7 +22,7 @@ Intervals resample groups. With fewer than four groups they resample blocks of 3
 covers the chosen texts only and says nothing about other texts: those workloads are named. Without all
 weighted workloads the verdict is provisional, on the weights of those present.
 
-The verdict judges the arms named book-N, `reencoded` and, for the final pack, `final`. The coding loss is split
+The verdict judges the arms named book-N, `reencoded` and, for the final packs, `final` and `backup`. The coding loss is split
 where a removals-only arm (drop-N) exists: what it loses comes from removed experts, the rest from codecs.
 
 usage: readout.py [--verdict] [--weights JSON] RESULT_DIR...    (each is runs/NAME-SEAL/result)
@@ -41,7 +41,7 @@ TURN_MARGIN = 0.1  # Log-probability.
 MIN_GROUPS = 4
 # Texts that share much with a fit; their workloads are also shown without them.
 OVERLAP = {"offdec": "offdec-fn_001CD2A8", "code": "code-0020"}
-NAMED = ("reencoded", "final")  # Judged beside the book arms.
+NAMED = ("reencoded", "final", "backup")  # Judged beside the book arms.
 BLOCK = 32  # Rows.
 
 

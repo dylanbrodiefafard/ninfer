@@ -46,7 +46,8 @@ from plane_encoder import GGML, PROJECTIONS, Ggml, Importance, encode, load_plug
 
 from tools.artifact.container import Artifact
 from tools.artifact.mxb3 import BOOKS
-from tools.convert.deepseek_v4_1_flash import mxb3_encode
+from tools.artifact.vq4b6 import BOOKS as VQ4B6_BOOKS
+from tools.convert.deepseek_v4_1_flash import mxb3_encode, vq4_encode
 from tools.convert.deepseek_v4_1_flash import profiles as p
 from tools.convert.deepseek_v4_1_flash import typed_decomp as td
 from tools.convert.deepseek_v4_1_flash.pack_1214 import PIN
@@ -72,6 +73,38 @@ CODEC_TABLE = ROOT / "include/ninfer/ops/iq_expert_record.h"
 DISK_SPARE_BYTES = 50 * 10**9
 MAX_PLANE_ERROR = 0.6  # Relative squared error; another expert's plane gives about 2.
 TIMED_RUN = Path("/ssdpool2nvme/local_llm/ninfer-dylan/out/tmp-prod/TIMED-RUN")
+
+
+class Pace:
+    """Keeps the average rate of this process's bulk reads and writes below a limit, so that
+    production, which reads its Engram rows from the same pool, does not wait for them."""
+
+    def __init__(self, megabytes):
+        self.rate, self.due, self.total = megabytes * 1e6, 0.0, 0
+
+    def __call__(self, count):
+        self.total += count
+        self.due = max(self.due, time.monotonic()) + count / self.rate
+        time.sleep(max(0.0, self.due - time.monotonic()))
+
+    def pieces(self, raw, passes=1):
+        """The bytes of `raw` in pieces; `passes` counts how often each is read or written."""
+        for piece in td.pieces(raw):
+            self(passes * len(piece))
+            yield piece
+
+    def sha256(self, path):
+        digest = hashlib.sha256()
+        with path.open("rb", buffering=0) as stream:
+            while piece := stream.read(8 << 20):
+                self(len(piece))
+                digest.update(piece)
+        return digest.hexdigest()
+
+    def report(self):
+        print(
+            f"about {self.total / 1e9:,.0f} GB read and written, at most {self.rate / 1e6:.0f} MB/s"
+        )
 
 
 def sha256(path):
@@ -107,9 +140,16 @@ def start_worker(audit, snapshot, shards, importance, plugin):
 
 
 def encode_plane(job):
-    layer, source, part, codec, path, offset = job
+    layer, source, part, codec, path, offset, shared = job
     begin = time.process_time()
-    data = encode(worker, layer, source, part, codec)
+    if shared:
+        path_shared, offset_shared, digest = shared
+        with open(path_shared, "rb", buffering=0) as stream:
+            data = os.pread(stream.fileno(), td.plane_bytes(codec, part), offset_shared)
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(f"{layer}:{source}:{part}: the shared plane changed on disk")
+    else:
+        data = encode(worker, layer, source, part, codec)
     if len(data) != td.plane_bytes(codec, part):
         raise ValueError(f"{layer}:{source}:{part}:{codec}: wrong plane size")
     with open(path, "r+b", buffering=0) as stream:
@@ -154,12 +194,19 @@ def encoder_identity(plugin):
     }
 
 
+def vq4_identity():
+    root = Path(vq4_encode.__file__).parent
+    files = [root / "vq4_encode.py", root / "vq4_encoder.cpp", ROOT / "tools/artifact/vq4b6.py"]
+    return {path.name: sha256(path) for path in files}
+
+
 INVENTORIES = {"separate": p.SEPARATE, "shared": p.SHARED_CORE}
 
 
 class Campaign:
     def __init__(self, args):
         self.args = args
+        self.pace = Pace(args.max_mbps)
         raw = args.list.read_bytes()
         self.list_sha256 = hashlib.sha256(raw).hexdigest()
         self.selection = td.parse_selection(raw)
@@ -192,6 +239,29 @@ class Campaign:
 
     def layer_seal(self, layer, inputs):
         return seal({"records": [[s, *pair] for s, pair in self.stored[layer].items()], **inputs})
+
+    def shared_planes(self, layer, inputs):
+        """{(source, part, codec): (file, offset, digest)} of the --share pack's planes of one layer,
+        which must come from the same importance, checkpoint and encoders. VQ4B6's own encoder is
+        exempt: a pack without VQ4B6 planes does not name it."""
+        if self.args.share is None:
+            return {}
+        stage = self.args.share / "planes"
+        path = stage / f"layer-{layer:02d}.json"
+        if not path.is_file():
+            raise FileNotFoundError(f"{path}: encode the pack that --share names first")
+        receipt = json.loads(path.read_text())
+        theirs, ours = (
+            {k: v for k, v in i.items() if k != "vq4b6"} for i in (receipt["inputs"], inputs)
+        )
+        data = stage / receipt["file"]
+        if theirs != ours or file_identity(data.stat()) != receipt["data"]:
+            raise ValueError(f"{path}: other importance or encoder, or its planes changed")
+        return {
+            (source, part, codec): (str(data), offset, digest)
+            for source, part, codec, offset, digest in receipt["planes"]
+            if codec != "vq4b6"
+        }
 
     def finished(self, layer, inputs):
         path = self.stage / f"layer-{layer:02d}.json"
@@ -254,6 +324,10 @@ def encode_layers(campaign):
         "encoder": encoder_identity(args.iq_encoder),
         "checkpoint": sha256(AUDIT),
     }
+    if any("vq4b6" in pair for layer in campaign.selection for pair in layer.values()):
+        inputs["vq4b6"] = vq4_identity()
+        # Compiled once, before the workers fork.
+        vq4_encode.encode(np.zeros((1, 256), np.float32), np.ones(256, np.float32), threads=1)
     layers = [layer for layer in LAYER_ORDER if args.layers is None or layer in args.layers]
     todo = [layer for layer in layers if campaign.finished(layer, inputs) is None]
     need = sum(td.routed_bytes(campaign.stored[layer]) for layer in todo) + DISK_SPARE_BYTES
@@ -265,7 +339,7 @@ def encode_layers(campaign):
     with ExitStack() as stack:
         snapshot, shards, metadata = open_source(stack, args)
         pool = worker_pool(stack, args, snapshot, shards)
-        jobs, owners, state = [], [], {}
+        jobs, owners, state, copied = [], [], {}, 0
         for layer in todo:
             planes, size = layer_planes(campaign.stored[layer])
             data = (
@@ -274,9 +348,13 @@ def encode_layers(campaign):
             state[layer] = SimpleNamespace(
                 planes=planes, size=size, data=data, left=len(planes), sha=[""] * len(planes)
             )
+            shared = campaign.shared_planes(layer, inputs)
             for at, (source, part, codec, offset) in enumerate(planes):
-                jobs.append((layer, source, part, codec, str(data), offset))
+                donor = shared.get((source, part, codec))
+                copied += donor is not None
+                jobs.append((layer, source, part, codec, str(data), offset, donor))
                 owners.append((layer, at))
+        print(f"{len(jobs) - copied} planes to encode, {copied} shared", flush=True)
 
         def prepared():
             opened = None
@@ -285,6 +363,9 @@ def encode_layers(campaign):
                     opened = job[0]
                     with state[opened].data.open("wb") as stream:
                         stream.truncate(state[opened].size)
+                # The plane that is written, and its shared copy or its checkpoint record.
+                size = td.plane_bytes(job[3], job[2])
+                campaign.pace(size + (size if job[6] else td.plane_bytes("mxfp4", job[2])))
                 yield job
 
         seconds, done_bytes, all_bytes = defaultdict(list), 0, sum(s.size for s in state.values())
@@ -295,7 +376,8 @@ def encode_layers(campaign):
             plan = state[layer]
             plan.sha[at] = digest
             plan.left -= 1
-            seconds[jobs[index][3], jobs[index][2]].append(spent)
+            kind = "shared" if jobs[index][6] else jobs[index][3]
+            seconds[kind, jobs[index][2]].append(spent)
             if plan.left:
                 continue
             with plan.data.open("rb") as stream:
@@ -330,6 +412,7 @@ def encode_layers(campaign):
         check_source(SOURCE, metadata | shards)
     for (codec, part), values in sorted(seconds.items()):
         print(f"  {codec:8s} {part:8s} {len(values):5d} planes, {np.mean(values):6.2f} CPU s each")
+    campaign.pace.report()
     print(
         f"encoded in {(time.monotonic() - start) / 60:.1f} min at {args.threads} processes,"
         f" {sum(map(sum, seconds.values())):,.0f} CPU seconds"
@@ -379,6 +462,7 @@ def assemble(campaign):
         wait_for_host(args.ram_floor)
         for source in ids:
             codec, offset, digest = index[layer][source, part]
+            campaign.pace(2 * td.plane_bytes(codec, part))
             data = files[layer][offset : offset + td.plane_bytes(codec, part)].tobytes()
             if codec != pair[td.PARTS.index(part)] or hashlib.sha256(data).hexdigest() != digest:
                 raise ValueError(f"{layer}:{source}:{part}: the encoded plane changed on disk")
@@ -395,6 +479,7 @@ def assemble(campaign):
             campaign.inventory,
             router_rows=lambda *row: router_payload(source, *row).tobytes(),
             planes=planes,
+            copied=lambda raw: campaign.pace.pieces(raw, passes=2),
         )
         check_source(SOURCE, metadata | shards)
     keep = {str(layer): list(chosen) for layer, chosen in enumerate(campaign.selection)}
@@ -422,6 +507,7 @@ def assemble(campaign):
     )
     size = campaign.artifact.stat().st_size
     print(f"{campaign.artifact}: {size:,} bytes in {(time.monotonic() - start) / 60:.1f} min")
+    campaign.pace.report()
 
 
 def verify_plane(job):
@@ -431,6 +517,8 @@ def verify_plane(job):
         data = os.pread(stream.fileno(), size, offset)
     if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
         raise ValueError(f"{layer}:{source}:{part}: stored bytes differ from the encoded plane")
+    if codec == "vq4b6" and data[-VQ4B6_BOOKS.nbytes :] != VQ4B6_BOOKS.tobytes():
+        raise ValueError(f"{layer}:{source}:{part}: the plane does not end with the known books")
     rows, k = (2 * p.INTERMEDIATE, p.HIDDEN) if part == "gate_up" else (p.HIDDEN, p.INTERMEDIATE)
     stored = PLANE_DECODERS[p.CODECS[codec].format](np.frombuffer(data, np.uint8), rows, k)
     if part == "gate_up":
@@ -453,7 +541,7 @@ def verify_plane(job):
     return errors
 
 
-def same_base(artifact, base, inventory):
+def same_base(artifact, base, inventory, pace):
     """The dense objects, and a shared inventory's core planes, are the base's, byte for byte, and
     nothing else came from it."""
     wanted = {spec.name: spec for spec in td.base_specs(base, inventory)}
@@ -467,7 +555,7 @@ def same_base(artifact, base, inventory):
         if p.object_spec(artifact.find(name)) != spec:
             raise ValueError(f"{name}: descriptor differs from the base")
         with artifact.payload(name) as left, base.payload(name) as right:
-            if left != right:
+            if any(a != b for a, b in zip(pace.pieces(left, 2), td.pieces(right), strict=True)):
                 raise ValueError(f"{name}: bytes differ from the base")
             total += len(left)
         artifact.release(name)
@@ -528,14 +616,21 @@ def verify(campaign):
         if stored_bytes != sum(map(td.routed_bytes, campaign.stored)):
             raise ValueError("the stored planes and the list differ in bytes")
         with Artifact.open(args.base) as base:
-            dense = same_base(artifact, base, campaign.inventory)
+            dense = same_base(artifact, base, campaign.inventory, campaign.pace)
         if args.layers is not None:
             jobs = [job for job in jobs if job[0] in args.layers]
         print(f"lists, routers and {dense:,} base bytes match; {len(jobs)} planes to decode")
         sys.stdout.flush()
         errors = defaultdict(list)
+
+        def paced():
+            for job in jobs:
+                # The stored plane and its checkpoint record.
+                campaign.pace(td.plane_bytes(job[3], job[2]) + td.plane_bytes("mxfp4", job[2]))
+                yield job
+
         for at, (index, result) in enumerate(
-            bounded(pool, verify_plane, jobs, 2 * args.threads, args.ram_floor), 1
+            bounded(pool, verify_plane, paced(), 2 * args.threads, args.ram_floor), 1
         ):
             for matrix, plain, weighted in result:
                 errors[jobs[index][3], matrix].append((plain, weighted, jobs[index][:2]))
@@ -554,7 +649,7 @@ def verify(campaign):
             f"{codec:8s} {matrix:6s} {len(values):6d}   {plain.mean():.4f} / {plain.max():.4f}"
             f"    {weighted.mean():.4f} / {weighted.max():.4f}   {worst[0]}:{worst[1]}"
         )
-    digest = sha256(campaign.artifact)
+    digest = campaign.pace.sha256(campaign.artifact)
     write(
         args.work / ("verified.json" if args.layers is None else "verified-part.json"),
         {
@@ -567,6 +662,7 @@ def verify(campaign):
         },
     )
     print(f"PASS {digest} in {(time.monotonic() - start) / 60:.1f} min")
+    campaign.pace.report()
 
 
 def layer_list(text):
@@ -598,8 +694,14 @@ def main():
     parser.add_argument("--primary-bytes", type=int, default=PRIMARY_BYTES)
     parser.add_argument("--threads", type=int, choices=range(1, 17), default=16)
     parser.add_argument("--ram-floor", type=float, default=RAM_FLOOR_GIB, help="GiB to leave free")
+    parser.add_argument(
+        "--max-mbps", type=float, default=300, help="limit of the bulk disk traffic, MB/s"
+    )
     parser.add_argument("--inventory", choices=tuple(INVENTORIES), default="separate")
     parser.add_argument("--layers", type=layer_list, help="only these, for a rehearsal")
+    parser.add_argument(
+        "--share", type=Path, metavar="WORK", help="copy the planes that this pack also has"
+    )
     parser.add_argument("--iq-encoder", type=Path, help="replacement 1-2-bit encoder")
     args = parser.parse_args()
     # Production and GPU runs come first: this process and its workers use only idle CPU time.

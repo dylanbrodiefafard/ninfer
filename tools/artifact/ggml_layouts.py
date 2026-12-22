@@ -1,4 +1,4 @@
-"""Layouts of the admitted GGUF codecs, `MXFP4_E2M1` and `MXB3_BOOK64`: `iq-lane-tiles-v1` and
+"""Layouts of the admitted GGUF codecs, `MXFP4_E2M1`, `MXB3_BOOK64` and `VQ4B6_BOOK32`: `iq-lane-tiles-v1` and
 `ggml-block-rows-v1`.
 
 `ggml-block-rows-v1` stores GGUF super-blocks unchanged in row-major order. `iq-lane-tiles-v1`
@@ -6,7 +6,8 @@ rearranges the 256-weight row segments of 16 consecutive rows into one chunk of 
 (the record contract of `docs/maintainer/storage-layouts.md` Section 8 shared by the sm_120a and
 gfx1201 expert kernels). A row segment is a GGUF super-block, or for `MXFP4_E2M1` the 136-byte
 segment of Section 8.6 (eight UE8M0 scales, then 128 bytes of E2M1 code pairs), or for
-`MXB3_BOOK64` the 105-byte segment of Section 8.7. A chunk holds
+`MXB3_BOOK64` the 105-byte segment of Section 8.7 and for `VQ4B6_BOOK32` the 57-byte segment of
+Section 8.8. A chunk holds
 exactly the bits of its 16 segments: every stream field is a copy of one segment bit field, so the
 chunk is a fixed permutation of the segments' bits. This module builds that permutation once per
 format from the field placement rules and applies it with numpy; it never decodes a weight. The
@@ -182,12 +183,39 @@ def _mxb3_book64_source(p: _Placement) -> None:
             p.field(8 * (1664 + 2 * g + r), g + 8 * r, 0, 8)
 
 
+def _vq4b6_book32_source(p: _Placement) -> None:
+    # Segment: byte 0 is the base byte, byte 1 + ib the descriptor of sub-block ib, and its group m
+    # (weights 4 m .. 4 m + 3) has its 6-bit code at bit 6 m of byte 9 + 6 ib. A lane's row has
+    # sixteen codes n = 2 ib + h, h the half of the lane's eight weights: codes 0 .. 14 fill bits
+    # 0 .. 29 of the row's three words, five to a word, and code 15 their top two bits.
+    for lane, g, t in _lanes():
+        for r in range(2):
+            words = [
+                8 * (16 * lane + 4 * r),
+                8 * (16 * lane + 4 * (2 + r)),
+                8 * (512 + 8 * lane + 4 * r),
+            ]
+            for n in range(16):
+                code = 8 * (9 + 6 * (n >> 1)) + 6 * (2 * t + (n & 1))
+                if n < 15:
+                    p.field(words[n // 5] + 6 * (n % 5), g + 8 * r, code, 6)
+                else:
+                    for u in range(3):
+                        p.field(words[u] + 30, g + 8 * r, code + 2 * u, 2)
+    for g in range(8):
+        for r in range(2):
+            for ib in range(SUB_BLOCKS):
+                p.field(8 * (768 + 16 * g + 8 * r + ib), g + 8 * r, 8 * (1 + ib), 8)
+            p.field(8 * (896 + 2 * g + r), g + 8 * r, 0, 8)
+
+
 _SOURCES = {
     "GGML_IQ2_XXS": _iq2_xxs_source,
     "GGML_IQ2_XS": _iq2_xs_source,
     "GGML_IQ1_M": _iq1_m_source,
     "MXFP4_E2M1": _mxfp4_e2m1_source,
     "MXB3_BOOK64": _mxb3_book64_source,
+    "VQ4B6_BOOK32": _vq4b6_book32_source,
 }
 
 
@@ -218,13 +246,17 @@ def _permute_bits(rows: np.ndarray, index: np.ndarray) -> np.ndarray:
     return np.packbits(np.take(bits, index, axis=1), axis=1, bitorder="little")
 
 
-def encode_iq_lane_tiles_plane(blocks: np.ndarray, format_name: str) -> np.ndarray:
+def encode_iq_lane_tiles_plane(
+    blocks: np.ndarray, format_name: str, table: np.ndarray | None = None
+) -> np.ndarray:
     """One expert's `iq-lane-tiles-v1` plane from its row segments.
 
     ``blocks`` is uint8 ``[rows, K / 256, block_bytes]``: row n's segments in K order (GGUF
-    super-blocks unchanged, or the segments of `mxfp4_e2m1_segments` or `mxb3.pack_segments`).
-    Returns the plane, uint8 ``[tiles * K / 256 * chunk_bytes]``, with chunk (m, q) (rows 16 m .. 16 m + 15,
-    segment q) at byte (m * K / 256 + q) * chunk_bytes.
+    super-blocks unchanged, or the segments of `mxfp4_e2m1_segments`, `mxb3.pack_segments` or
+    `vq4_encode.encode`).
+    ``table`` holds the 4096 bytes of a VQ4B6_BOOK32 plane's books; the other formats take none.
+    Returns the plane, uint8 ``[plane_bytes]``, with chunk (m, q) (rows 16 m .. 16 m + 15,
+    segment q) at byte (m * K / 256 + q) * chunk_bytes and the table after the last chunk.
     """
     name, block_bytes = _tile_format(format_name)
     if blocks.dtype != np.uint8 or blocks.ndim != 3 or blocks.shape[2] != block_bytes:
@@ -232,24 +264,31 @@ def encode_iq_lane_tiles_plane(blocks: np.ndarray, format_name: str) -> np.ndarr
     rows, k_blocks, _ = blocks.shape
     if rows % TILE_ROWS:
         raise ValueError("iq-lane-tiles-v1 requires rows divisible by 16")
+    table_bytes = iq_lane_tiles_geometry(name, (1, rows, k_blocks * SUPER_K)).table_bytes
+    end = np.zeros(0, np.uint8) if table is None else np.ascontiguousarray(table).view(np.uint8)
+    if end.size != table_bytes:
+        raise ValueError(f"a {name} plane needs a table of {table_bytes} bytes")
     chunks = (
         blocks.reshape(rows // TILE_ROWS, TILE_ROWS, k_blocks, block_bytes)
         .transpose(0, 2, 1, 3)
         .reshape(-1, TILE_ROWS * block_bytes)
     )
-    return _permute_bits(chunks, chunk_bit_source(name)).reshape(-1)
+    tiles = _permute_bits(chunks, chunk_bit_source(name)).reshape(-1)
+    return np.concatenate((tiles, end.reshape(-1))) if table_bytes else tiles
 
 
 def decode_iq_lane_tiles_plane(
     plane: np.ndarray, format_name: str, rows: int, k: int
 ) -> np.ndarray:
-    """The row segments ``[rows, K / 256, block_bytes]`` of one `iq-lane-tiles-v1` plane."""
+    """The row segments ``[rows, K / 256, block_bytes]`` of one `iq-lane-tiles-v1` plane, without
+    its table."""
     name, block_bytes = _tile_format(format_name)
     geometry = iq_lane_tiles_geometry(name, (1, rows, k))
     plane = np.ascontiguousarray(plane, dtype=np.uint8).reshape(-1)
     if plane.size != geometry.plane_bytes:
         raise ValueError(f"plane has {plane.size} bytes, expected {geometry.plane_bytes}")
-    chunks = _permute_bits(plane.reshape(-1, geometry.chunk_bytes), chunk_bit_inverse(name))
+    tiles = plane[: plane.size - geometry.table_bytes]
+    chunks = _permute_bits(tiles.reshape(-1, geometry.chunk_bytes), chunk_bit_inverse(name))
     return (
         chunks.reshape(geometry.tiles, geometry.k_blocks, TILE_ROWS, block_bytes)
         .transpose(0, 2, 1, 3)

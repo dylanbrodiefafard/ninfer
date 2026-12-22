@@ -91,7 +91,8 @@ def test_separate_artifact_holds_only_the_listed_experts(tmp_path, base):
     codecs = list(p.CODECS)
     selection = [
         # 129 experts of which some lie outside the core, in every codec and in mixed pairs.
-        {s: (codecs[s % 5], codecs[s // 3 % 5]) for s in range(0, 384, 3)} | {383: p.NATIVE_PAIR},
+        {s: (codecs[s % len(codecs)], codecs[s // 3 % len(codecs)]) for s in range(0, 384, 3)}
+        | {383: p.NATIVE_PAIR},
         dict.fromkeys(range(20, 260), p.default_pair(1)),
     ]
     assert [len(layer) for layer in selection] == [129, 240]

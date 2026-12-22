@@ -15,8 +15,10 @@ import gguf
 import numpy as np
 import torch
 
+from tools.artifact import vq4b6
 from tools.artifact.container import Artifact, ArtifactWriter, TensorSpec
 from tools.artifact.ggml_layouts import encode_iq_lane_tiles_plane, mxfp4_e2m1_segments
+from tools.artifact.numeric import decode_e2m1_word
 from tools.reference.deepseek_v4_1_flash.extras_audit_1214 import (
     IMATRIX,
     MAX_RECIPE,
@@ -24,7 +26,7 @@ from tools.reference.deepseek_v4_1_flash.extras_audit_1214 import (
     RECIPE,
 )
 
-from . import mxb3_encode
+from . import mxb3_encode, vq4_encode
 from .append_dspark import inventory as dspark_inventory
 from .convert import check_block_scales, gate_up_lane_plane
 from .inventory import EXPERTS, HIDDEN, INTERMEDIATE, VOCAB
@@ -312,9 +314,19 @@ def source_mxfp4(source, layer, expert, matrix):
     return mxfp4_e2m1_segments(*source_mxfp4_words(source, layer, expert, matrix))
 
 
-def encode_mxb3_planes(source, reader, layer, keep, ids, part):
-    """Yield one MXB3_BOOK64 plane per ID from the checkpoint's MXFP4 words, with the importance rows
-    and prior of the sealed max-profile recipe (those of `encode_iq_planes`)."""
+def mxfp4_values(codes, scales):
+    """The FP32 values of `source_mxfp4_words`: E2M1 times 2^(scale - 127), exact."""
+    values = np.array([decode_e2m1_word(word) for word in range(16)], dtype=np.float32)
+    pairs = np.stack((np.tile(values, 16), np.repeat(values, 16)), axis=-1)  # by code byte
+    power = np.ldexp(np.float32(1), scales.astype(np.int32) - 127)
+    rows = pairs[codes].reshape(*scales.shape, 32) * power[..., None]
+    return rows.reshape(len(codes), -1)
+
+
+def encode_book_planes(source, reader, layer, keep, ids, part, format_name, encode, table=None):
+    """Yield one plane per ID in a book-coded format: ``encode(codes, scales, importance)`` gives a
+    matrix's row segments from the checkpoint's MXFP4 words, ``table`` ends each plane, with the importance rows and prior of
+    the sealed max-profile recipe (those of `encode_iq_planes`)."""
     tensors = collected_tensors(reader, layer)
     projections = PLANE_PROJECTIONS[part]
     importance = {
@@ -331,16 +343,31 @@ def encode_mxb3_planes(source, reader, layer, keep, ids, part):
     }
     for row, expert in enumerate(ids):
         segments = [
-            mxb3_encode.encode(
+            encode(
                 *source_mxfp4_words(source, layer, expert, PROJ[projection]),
                 importance[projection][row],
             )
             for projection in projections
         ]
         if part == "gate_up":
-            yield memoryview(gate_up_lane_plane(*segments, "MXB3_BOOK64"))
+            yield memoryview(gate_up_lane_plane(*segments, format_name, table))
         else:
-            yield memoryview(encode_iq_lane_tiles_plane(*segments, "MXB3_BOOK64"))
+            yield memoryview(encode_iq_lane_tiles_plane(*segments, format_name, table))
+
+
+def encode_mxb3_planes(source, reader, layer, keep, ids, part):
+    return encode_book_planes(
+        source, reader, layer, keep, ids, part, "MXB3_BOOK64", mxb3_encode.encode
+    )
+
+
+def encode_vq4b6_planes(source, reader, layer, keep, ids, part, *, threads):
+    def encode(codes, scales, importance):
+        return vq4_encode.encode(mxfp4_values(codes, scales), importance, threads=threads)
+
+    return encode_book_planes(
+        source, reader, layer, keep, ids, part, "VQ4B6_BOOK32", encode, vq4b6.BOOKS
+    )
 
 
 def native_plane(source, layer, expert, part):
