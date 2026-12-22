@@ -19,11 +19,19 @@
              with and without rechecks, two tolerated wrong reads, then one damaged record
   load       all cards: the time that a recheck adds to the round after it, without drafts, at one
              request and at four
+  feeder     RTX 5090: every Engram row that a prefill or a decode round uploads, read ahead or not,
+             and failed reads, on a small synthetic table
+  ahead      all cards: prompts of 1,001 to 20,001 tokens with and without the Engram read-ahead,
+             ABBA, and once more with two disk reads that take 40 s: state and logits must be
+             identical; prints the prefill times
+  replay     all cards: the Engine's replay-prefill tests: a short prompt that interrupts a long
+             prefill, cancelled prefills, turn checkpoints, system prompts, constrained output and
+             continued chats
   speed      all cards: decode round time against deepseek-1214-c4-v9k, ABBA server visits
 
 Each part takes only the GPU locks it needs, without waiting for them, and ends early only when its
-output stops for the stall time or at about three times its estimate. `speed` and `load` hold TIMED-RUN.
-Running `op`, `sanitizer`, `disk` or `kernels` again skips the steps that passed with the same test
+output stops for the stall time or at about three times its estimate. `speed`, `load` and `ahead` hold
+TIMED-RUN. Running `op`, `sanitizer`, `disk`, `kernels` or `feeder` again skips the steps that passed with the same test
 binary.
 
 --adopt runs on the CPU. It takes over a pass of `op`, `sanitizer`, `disk` or `kernels` from the
@@ -33,6 +41,7 @@ byte-identical. The other parts run on every build.
 
 import argparse
 import collections
+import filecmp
 import json
 import math
 import os
@@ -49,6 +58,9 @@ import deepseek_main_gate as gate
 from deepseek_codec_gate import Limit
 
 BUILD = Path("/build/deepseek-1214-placement-counts")
+# The same server without the Engram read-ahead: the reference of `ahead`.
+AHEAD_BASE = Path("/build/deepseek-1214-recheck-load")
+AHEAD_BASE_COMMIT = "18a5eda65ffcc225503062365da4c66fead54f53"
 # The build whose own runs passed. --adopt takes them over.
 EARLIER_BUILD = Path("/build/deepseek-1214-next")
 EARLIER_ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-next"
@@ -67,6 +79,26 @@ DISK_TESTS = {
     "tests/ninfer_flash_next_kv_tiers_test": (),
 }
 SANITIZERS = ("memcheck", "racecheck")
+ENGINE_TEST = "tests/ninfer_deepseek_v4_1_flash_engine_real_test"
+REPLAY_TESTS = {"interrupted": ("--prefill",), "engine": ()}
+FEEDER_TEST = "tests/ninfer_deepseek_v4_1_flash_engram_feeder_test"
+PARITY = "src/targets/deepseek_v4_1_flash/ninfer_deepseek_v4_1_flash_parity"
+# Token ids of this repository's sources and documentation at 18a5eda65, in ROOT/prompts. The first
+# prompt only warms the server up. Every other one reads rows that no earlier one has read.
+AHEAD_PROMPTS = {
+    "warm-1001": "615dd151b8f5f82076e564cdfd4a909caaba79a82ad3dae35a36755fe8418970",
+    "short-3001": "d31e3cc33572f91be166bdfa2bc04d8153cf6b2a29174dd478d0626548bb3ddc",
+    "first-14001": "de1776d3ec85a43eab49d37b1f146565ba9d23aebbb7a82d5b67b2838a306157",
+    "second-14001": "e7868af475e1528a6e5a6fde9c0718d0ba50800b571bd6582a9a219020015bfb",
+    "steps-20001": "1176c1a119481b8268a87f91c7383df067381c2bbf65c92e1f8dd646e378e7e7",
+}
+AHEAD_WARM_UP = "warm-1001"
+# Decode rounds after each prefill whose logits are compared.
+AHEAD_LOGITS = 8
+# A fifth run holds the first row read of each Engram layer for longer than an R9700 waits for a
+# request (kExpertPrefillWaitNs, 30 s). The library is slow_engram_read.c.
+SLOW_READ = "bench-base/slow_engram_read.so"
+SLOW_READ_SECONDS = 40
 KERNEL_BENCH = "bench/ninfer_iq_clamped_experts_helper_bench"
 # The runs of the kernel test: the options and the R9700s, by index.
 KERNEL_TESTS = (
@@ -96,6 +128,10 @@ LIMITS = {
     "op": Limit(1, 3, 6),
     "sanitizer": Limit(4, 20, 30),
     "disk": Limit(1, 3, 6),
+    "feeder": Limit(0.5, 2, 4),
+    "ahead": Limit(3, 6, 10),
+    # Several Engine starts each; silent between their cases.
+    "replay": Limit(7, 10, 20),
     "kernels": Limit(1, 4, 8),
     # Every program: about 5 s.
     "causes": Limit(0.1, 1, 2),
@@ -107,7 +143,7 @@ LIMITS = {
     "load": Limit(5, 6, 15),
     "speed": Limit(2.5, 3, 8),
 }
-PRIMARY_ONLY = ("op", "sanitizer", "disk")
+PRIMARY_ONLY = ("op", "sanitizer", "disk", "feeder")
 HELPERS_ONLY = ("kernels", "causes")
 MODES = {
     "decode": "--program-partial-fault",
@@ -184,6 +220,8 @@ def backstop_minutes(part, visits):
         "disk": len(DISK_TESTS),
         "kernels": kernels,
         "causes": 2,
+        "ahead": len(codec.ARM_ORDER) + 1,
+        "replay": len(REPLAY_TESTS),
     }
     steps = visits if part == "speed" else steps.get(part, 1)
     return LIMITS[part].cap * steps + 2
@@ -212,7 +250,7 @@ def launch_argv(config, part, visits):
     if len(locks) == 2:
         argv += bind(config["files"]["artifact"]["path"], config["argv"][1])
         argv += bind(config["files"]["engram"]["path"], config["engram"])
-    builds = (BUILD,) if part == "kernels" else (BUILD, BASE)
+    builds = (BUILD,) if part == "kernels" else (BUILD, AHEAD_BASE if part == "ahead" else BASE)
     for build in (BUILD, ROUNDING_BENCH.parents[1]) if part == "causes" else builds:
         volume = f"type=volume,src={gate.VOLUME},dst={build},volume-subpath={build.name}"
         argv += ["--mount", f"{volume},volume-nocopy,readonly"]
@@ -419,23 +457,130 @@ def bench_times(console):
     return times
 
 
+def model_environment(directory, config):
+    temporary = directory / "tmp"
+    temporary.mkdir()
+    return {
+        "NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS": config["argv"][1],
+        "NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM": config["engram"],
+        "NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI": gate.HELPERS[0],
+        "NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI": gate.HELPERS[1],
+        "NINFER_DEEPSEEK_V4_1_FLASH_PROFILE": argument(config, "--expert-profile"),
+        "NINFER_DEEPSEEK_V4_1_FLASH_PAIR_SPLIT": argument(config, "--expert-pair-split"),
+        "NINFER_DEEPSEEK_V4_1_FLASH_PRIMARY_PINS": argument(config, "--expert-primary-pins"),
+        "TMPDIR": str(temporary),
+    }
+
+
 def model_test(mode):
     def run(directory, limit, config, _visits):
-        temporary = directory / "tmp"
-        temporary.mkdir()
-        env = {
-            "NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS": config["argv"][1],
-            "NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM": config["engram"],
-            "NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI": gate.HELPERS[0],
-            "NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI": gate.HELPERS[1],
-            "NINFER_DEEPSEEK_V4_1_FLASH_PROFILE": argument(config, "--expert-profile"),
-            "NINFER_DEEPSEEK_V4_1_FLASH_PAIR_SPLIT": argument(config, "--expert-pair-split"),
-            "NINFER_DEEPSEEK_V4_1_FLASH_PRIMARY_PINS": argument(config, "--expert-primary-pins"),
-            "TMPDIR": str(temporary),
-        }
+        env = model_environment(directory, config)
         codec.command([*codec.LINES, BUILD / HELPER_TEST, mode], directory, limit, **env)
 
     return run
+
+
+def replay(directory, limit, config, _visits):
+    env = model_environment(directory, config)
+    for name, options in REPLAY_TESTS.items():
+        step = directory / name
+        step.mkdir()
+        argv = [*codec.LINES, BUILD / ENGINE_TEST, *options, "--prefill-mode", "replay"]
+        codec.command(argv, step, limit, **env)
+        print(f"{name}: passed", flush=True)
+
+
+def feeder(directory, limit, _config, _visits):
+    test = BUILD / FEEDER_TEST
+    temporary = directory / "tmp"
+    temporary.mkdir()
+    run_step(directory, limit, "feeder", test, [test], TMPDIR=str(temporary))
+
+
+def ahead(directory, limit, config, _visits):
+    """Compare every file that the parity tool writes; print the prefill times of each prompt."""
+    prompts = {name: Path("/ab/prompts") / f"{name}.json" for name in AHEAD_PROMPTS}
+    if changed := [
+        name for name, sha in AHEAD_PROMPTS.items() if gate.digest(prompts[name]) != sha
+    ]:
+        raise RuntimeError(f"prompts changed: {changed}")
+    # Two copies of one tool would agree in everything.
+    tools = {
+        arm: gate.digest(build / PARITY) for arm, build in (("base", AHEAD_BASE), ("codec", BUILD))
+    }
+    print(f"parity tools: {tools}", flush=True)
+    base_commit = (AHEAD_BASE / "source-revision").read_text().split()[0]
+    if tools["base"] == tools["codec"] or base_commit != AHEAD_BASE_COMMIT:
+        raise RuntimeError(f"wrong builds: {tools}, base commit {base_commit}")
+    runs = []
+    for index, arm in enumerate((*codec.ARM_ORDER, "slow")):
+        step = directory / f"visit-{index}-{arm}"
+        step.mkdir()
+        argv = [
+            (AHEAD_BASE if arm == "base" else BUILD) / PARITY,
+            *("--weights", config["argv"][1], "--engram-tier", config["engram"]),
+            *("--engram-ram-bytes", int(argument(config, "--ngram-ram-capacity")) << 20),
+            *("--expert-profile", argument(config, "--expert-profile")),
+            *("--expert-helper-pci", gate.HELPERS[0], "--expert-helper-pci", gate.HELPERS[1]),
+            *("--prefill-mode", argument(config, "--prefill-mode"), "--state-taps"),
+            *("--tail", AHEAD_LOGITS, "--out", step / "state", *prompts.values()),
+        ]
+        slow = {"LD_PRELOAD": str(BUILD / SLOW_READ), "SLOW_READ_SECONDS": str(SLOW_READ_SECONDS)}
+        console = codec.command([*argv], step, limit, **(slow if arm == "slow" else {}))
+        if arm == "slow" and console.count("held the first row read of Engram module") != 2:
+            raise RuntimeError(f"{step.name}: the two disk reads were not held")
+        summary = json.loads((step / "state/summary.step-replay.json").read_text())
+        runs.append({"arm": arm, "step": step, "summary": summary})
+    first = runs[0]
+    names = sorted(
+        path.name for path in (first["step"] / "state").iterdir() if path.name[:8] != "summary."
+    )
+    if len(names) < 10 * len(prompts):
+        raise RuntimeError(f"the parity tool wrote only {len(names)} files")
+    for run in runs[1:]:
+        if run["summary"]["owner_digest"] != first["summary"]["owner_digest"]:
+            raise RuntimeError(f"{run['step'].name} placed the experts differently")
+        _, different, missing = filecmp.cmpfiles(
+            first["step"] / "state", run["step"] / "state", names, shallow=False
+        )
+        if different or missing:
+            raise RuntimeError(f"{run['step'].name}: different {different}, missing {missing}")
+    held = runs.pop()["summary"]["panels"][0]["prefill_seconds"]
+    if held < 2 * SLOW_READ_SECONDS:
+        raise RuntimeError(f"the prefill with two held reads took only {held:.1f} s")
+    print(f"two reads of {SLOW_READ_SECONDS} s: the prefill took {held:.1f} s and passed")
+    print(f"{len(names)} files of state and logits are identical in all {len(runs) + 1} runs")
+    panels = [{panel["panel"]: panel for panel in run["summary"]["panels"]} for run in runs]
+    # Without the read-ahead the gathers add to the forwards' time; with it most of them do not.
+    for run, arm in zip(panels, codec.ARM_ORDER, strict=True):
+        values = run["first-14001"]
+        phases = values["prefill_phases_seconds"]
+        exposed = values["prefill_seconds"] - phases["encoder"] - phases["tail"]
+        share = exposed / phases["host_engram"]
+        print(
+            f"first-14001 {arm}: {100 * share:.0f}% of the gathers' time lies outside the forwards"
+        )
+        if (share > 0.5) != (arm == "base"):
+            raise RuntimeError("the read-ahead is not where it should be")
+    for name in AHEAD_PROMPTS:
+        times = {
+            arm: [
+                1000 * run[name]["prefill_seconds"]
+                for run, of in zip(panels, codec.ARM_ORDER, strict=True)
+                if of == arm
+            ]
+            for arm in ("base", "codec")
+        }
+        base, new = (statistics.mean(times[arm]) for arm in ("base", "codec"))
+        gather = statistics.mean(
+            1000 * run[name]["prefill_phases_seconds"]["host_engram"] for run in panels
+        )
+        rounded = {arm: [round(value, 1) for value in values] for arm, values in times.items()}
+        note = " (warm-up)" if name == AHEAD_WARM_UP else ""
+        print(
+            f"{name}{note}: prefill ms without and with {rounded}, change "
+            f"{100 * (new / base - 1):+.1f}%, row gathers {gather:.0f} ms"
+        )
 
 
 def speed(directory, limit, config, visits):
@@ -468,6 +613,9 @@ PARTS = {
     "disk": disk,
     "kernels": kernels,
     "causes": causes,
+    "feeder": feeder,
+    "ahead": ahead,
+    "replay": replay,
     **{part: model_test(mode) for part, mode in MODES.items()},
     "speed": speed,
 }
@@ -599,7 +747,7 @@ def main():
         adopt(args.part)
         return 0
     ROOT.mkdir(mode=0o700, exist_ok=True)
-    with codec.timed_run("served" if args.part in ("speed", "load") else args.part):
+    with codec.timed_run("served" if args.part in ("speed", "load", "ahead") else args.part):
         # The wait for another run's mark can be long.
         if args.part not in PRIMARY_ONLY:
             gate.check_production()

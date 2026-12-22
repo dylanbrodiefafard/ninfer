@@ -402,6 +402,11 @@ ninfer_add_test(ninfer_deepseek_v4_1_flash_engram_hash_test
   SOURCES targets/deepseek_v4_1_flash/test_engram_hash.cpp
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_deepseek_v4_1_flash)
+# The Engram row feeder's prefill and decode gathers, byte-exact against a synthetic sparse table.
+ninfer_add_test(ninfer_deepseek_v4_1_flash_engram_feeder_test
+  SOURCES targets/deepseek_v4_1_flash/test_engram_feeder.cpp
+  LIBRARIES ninfer_deepseek_v4_1_flash)
+set_tests_properties(ninfer_deepseek_v4_1_flash_engram_feeder_test PROPERTIES SKIP_RETURN_CODE 77)
 set_tests_properties(ninfer_deepseek_v4_1_flash_frontend_test ninfer_deepseek_v4_1_flash_grammar_test
   ninfer_deepseek_v4_1_flash_output_session_test
   PROPERTIES LABELS cpu SKIP_RETURN_CODE 77)

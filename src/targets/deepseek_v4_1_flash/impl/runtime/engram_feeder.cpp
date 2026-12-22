@@ -7,6 +7,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace ninfer::targets::deepseek_v4_1_flash {
 namespace {
@@ -126,9 +127,14 @@ EngramFeeder::EngramFeeder(const std::filesystem::path& tier, const std::string&
                            std::uint64_t ram_capacity_bytes, std::int32_t max_tokens)
     : EngramFeeder(OpenedTier(tier, binding, checkpoint), hash, ram_capacity_bytes, max_tokens) {}
 
+EngramFeeder::Slot::Slot(std::int32_t max_tokens)
+    : staging(staging_bytes(max_tokens)),
+      rows(static_cast<std::size_t>(kEngramLayers) * kEngramColumns *
+           static_cast<std::size_t>(max_tokens)) {}
+
 EngramFeeder::EngramFeeder(OpenedTier tier, const EngramHash& hash,
                            std::uint64_t ram_capacity_bytes, std::int32_t max_tokens)
-    : hash_(hash), max_tokens_(max_tokens), staging_(staging_bytes(max_tokens)) {
+    : hash_(hash), max_tokens_(max_tokens), slots_{Slot(max_tokens), Slot(max_tokens)} {
     auto& header      = tier.header;
     content_identity_ = std::move(header.content_identity);
     store_ = std::make_unique<PagedRowStore>(std::move(tier.file),
@@ -141,20 +147,26 @@ EngramFeeder::EngramFeeder(OpenedTier tier, const EngramHash& hash,
             throw std::logic_error("Engram feeder: the resident load stopped without a request");
         }
     }
-    rows_.resize(static_cast<std::size_t>(kEngramLayers) * kEngramColumns *
-                 static_cast<std::size_t>(max_tokens));
     gathers_.reserve(static_cast<std::size_t>(max_tokens));
     for (std::int32_t t = 1; t <= max_tokens; ++t) {
-        gathers_.push_back(Gather{this, static_cast<std::size_t>(t) * kEngramColumns});
+        gathers_.push_back(
+            Gather{this, slots_.data(), static_cast<std::size_t>(t) * kEngramColumns});
     }
 }
 
 void EngramFeeder::prepare(std::span<const Segment> segments, std::int32_t tokens) {
+    if (ahead_) {
+        throw std::logic_error("Engram feeder: a decode round with prefill rows read ahead");
+    }
+    bind(slots_.front(), segments, tokens);
+}
+
+void EngramFeeder::bind(Slot& slot, std::span<const Segment> segments, std::int32_t tokens) {
     if (tokens < 1 || tokens > max_tokens_) {
         throw std::invalid_argument("Engram feeder: 1 to max_tokens columns per gather");
     }
     const auto per_module = static_cast<std::size_t>(tokens) * kEngramColumns;
-    const std::span<std::int64_t> rows(rows_.data(), kEngramLayers * per_module);
+    const std::span<std::int64_t> rows(slot.rows.data(), kEngramLayers * per_module);
     std::size_t first = 0;
     for (const Segment& segment : segments) {
         if (segment.tokens.size() > (per_module - first) / kEngramColumns) {
@@ -168,16 +180,79 @@ void EngramFeeder::prepare(std::span<const Segment> segments, std::int32_t token
     if (first != per_module) {
         throw std::invalid_argument("Engram feeder: segments do not fill the declared columns");
     }
-    rows_per_module_ = per_module;
-    failure_         = nullptr;
+    slot.rows_per_module = per_module;
+    slot.failure         = nullptr;
+    slot.elapsed         = {};
 }
 
-std::span<const std::uint8_t> EngramFeeder::gather_now() {
-    const std::size_t count = kEngramLayers * rows_per_module_;
-    const std::span<std::uint8_t> out(static_cast<std::uint8_t*>(staging_.data()),
-                                      count * ops::kEngramRowBytes);
-    store_->gather(std::span<const std::int64_t>(rows_).first(count), out, RowReplay::Immediate);
-    return out;
+void EngramFeeder::upload(const Gather& gather, std::size_t module, const Tensor& device_rows) {
+    auto* const transfer = transfer_.get();
+    const auto bytes     = gather.rows_per_module * ops::kEngramRowBytes;
+    CUDA_CHECK(cudaMemcpyAsync(device_rows.data,
+                               static_cast<const std::uint8_t*>(gather.slot->staging.data()) +
+                                   module * bytes,
+                               bytes, cudaMemcpyHostToDevice, transfer));
+    CUDA_CHECK(cudaEventRecord(ready_[module].get(), transfer));
+}
+
+EngramFeeder::Ready
+EngramFeeder::enqueue_prefill(const Segment& segment,
+                              const std::array<Tensor, kEngramLayerIds.size()>& device_rows,
+                              cudaStream_t compute) {
+    const bool gathered = ahead_.has_value();
+    if (gathered) {
+        if (ahead_->data() != segment.tokens.data() || ahead_->size() != segment.tokens.size()) {
+            throw std::logic_error("Engram feeder: the rows read ahead are another segment's");
+        }
+        ahead_.reset();
+        prefill_slot_ ^= 1;
+    } else {
+        bind_prefill(prefill_slot_, segment);
+    }
+    // The device views are still the previous forward's until compute reaches this point.
+    auto* const transfer = transfer_.get();
+    CUDA_CHECK(cudaEventRecord(forked_.get(), compute));
+    CUDA_CHECK(cudaStreamWaitEvent(transfer, forked_.get(), 0));
+    Ready events{};
+    for (std::size_t module = 0; module < events.size(); ++module) {
+        if (!gathered) { enqueue_gather(module, prefill_gathers_[prefill_slot_]); }
+        upload(prefill_gathers_[prefill_slot_], module, device_rows[module]);
+        events[module] = ready_[module].get();
+    }
+    return events;
+}
+
+void EngramFeeder::read_ahead(const Segment& segment) {
+    if (ahead_) { throw std::logic_error("Engram feeder: rows are already read ahead"); }
+    const std::size_t slot = prefill_slot_ ^ 1;
+    bind_prefill(slot, segment);
+    ahead_ = segment.tokens;
+    for (std::size_t module = 0; module < kEngramLayerIds.size(); ++module) {
+        enqueue_gather(module, prefill_gathers_[slot]);
+    }
+}
+
+std::chrono::nanoseconds EngramFeeder::settle_prefill() const {
+    const Slot& slot = slots_[prefill_slot_];
+    if (slot.failure) { std::rethrow_exception(slot.failure); }
+    return slot.elapsed;
+}
+
+void EngramFeeder::bind_prefill(std::size_t slot, const Segment& segment) {
+    const auto started = std::chrono::steady_clock::now();
+    Slot& bound        = slots_[slot];
+    // The bound check in bind() needs the exact count, so an oversized segment must not wrap.
+    if (std::cmp_greater(segment.tokens.size(), max_tokens_)) {
+        throw std::invalid_argument("Engram feeder: 1 to max_tokens columns per gather");
+    }
+    bind(bound, std::span(&segment, 1), static_cast<std::int32_t>(segment.tokens.size()));
+    prefill_gathers_[slot] = Gather{this, &bound, bound.rows_per_module};
+    bound.elapsed          = std::chrono::steady_clock::now() - started;
+}
+
+void EngramFeeder::enqueue_gather(std::size_t module, Gather& gather) {
+    constexpr std::array callbacks{&gather_module<0>, &gather_module<1>};
+    CUDA_CHECK(cudaLaunchHostFunc(transfer_.get(), callbacks.at(module), &gather));
 }
 
 EngramFeeder::Ready
@@ -185,18 +260,13 @@ EngramFeeder::enqueue(const std::array<Tensor, kEngramLayerIds.size()>& device_r
                       std::int32_t tokens, cudaStream_t compute) {
     auto* const transfer = transfer_.get();
     auto& gather         = gathers_.at(static_cast<std::size_t>(tokens) - 1);
-    const auto bytes     = gather.rows_per_module * ops::kEngramRowBytes;
     CUDA_CHECK(cudaEventRecord(forked_.get(), compute));
     CUDA_CHECK(cudaStreamWaitEvent(transfer, forked_.get(), 0));
-    constexpr std::array callbacks{&gather_module<0>, &gather_module<1>};
     Ready events{};
-    for (std::size_t i = 0; i < callbacks.size(); ++i) {
-        CUDA_CHECK(cudaLaunchHostFunc(transfer, callbacks[i], &gather));
-        CUDA_CHECK(cudaMemcpyAsync(device_rows[i].data,
-                                   static_cast<const std::uint8_t*>(staging_.data()) + i * bytes,
-                                   bytes, cudaMemcpyHostToDevice, transfer));
-        events[i] = ready_[i].get();
-        CUDA_CHECK(cudaEventRecord(events[i], transfer));
+    for (std::size_t module = 0; module < events.size(); ++module) {
+        enqueue_gather(module, gather);
+        upload(gather, module, device_rows[module]);
+        events[module] = ready_[module].get();
     }
     return events;
 }
@@ -204,29 +274,24 @@ EngramFeeder::enqueue(const std::array<Tensor, kEngramLayerIds.size()>& device_r
 template <std::size_t Module>
 void CUDART_CB EngramFeeder::gather_module(void* payload) noexcept {
     const auto& gather      = *static_cast<const Gather*>(payload);
-    auto& feeder            = *gather.feeder;
+    auto& slot              = *gather.slot;
     const std::size_t count = gather.rows_per_module;
     const std::size_t bytes = count * ops::kEngramRowBytes;
     const std::span<std::uint8_t> out(
-        static_cast<std::uint8_t*>(feeder.staging_.data()) + Module * bytes, bytes);
-    if (!feeder.failure_) {
+        static_cast<std::uint8_t*>(slot.staging.data()) + Module * bytes, bytes);
+    if (!slot.failure) {
         try {
-            if (feeder.rows_per_module_ != count) {
+            if (slot.rows_per_module != count) {
                 throw std::logic_error(
                     "Engram feeder: prepared column count differs from the forward");
             }
             const auto started = std::chrono::steady_clock::now();
-            feeder.store_->gather(
-                std::span<const std::int64_t>(feeder.rows_).subspan(Module * count, count), out,
+            gather.feeder->store_->gather(
+                std::span<const std::int64_t>(slot.rows).subspan(Module * count, count), out,
                 RowReplay::Immediate);
-            const auto elapsed = std::chrono::steady_clock::now() - started;
-            if constexpr (Module == 0) {
-                feeder.gather_elapsed_ = elapsed;
-            } else {
-                feeder.gather_elapsed_ += elapsed;
-            }
+            slot.elapsed += std::chrono::steady_clock::now() - started;
             return;
-        } catch (...) { feeder.failure_ = std::current_exception(); }
+        } catch (...) { slot.failure = std::current_exception(); }
     }
     // A host node cannot abort the graph. Zero scales let the helper round drain, but the
     // forward may update device state from zero inputs. The owner rethrows before publication;
@@ -245,13 +310,14 @@ EngramStats EngramFeeder::metrics() const noexcept {
 }
 
 void EngramFeeder::check_failure() const {
-    if (failure_) { std::rethrow_exception(failure_); }
+    if (slots_.front().failure) { std::rethrow_exception(slots_.front().failure); }
 }
 
 void EngramFeeder::drain(cudaStream_t compute) noexcept {
     // Preserve the original exception while making sure neither stream still borrows the round.
     static_cast<void>(cudaStreamSynchronize(compute));
     static_cast<void>(cudaStreamSynchronize(transfer_.get()));
+    ahead_.reset();
 }
 
 } // namespace ninfer::targets::deepseek_v4_1_flash

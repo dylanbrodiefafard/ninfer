@@ -400,13 +400,14 @@ void Forward::layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
 }
 
 void Forward::encoder_layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
-                             const ReplayKeep& keep, cudaStream_t stream) {
+                             const ReplayKeep& keep, cudaStream_t stream,
+                             const std::array<cudaEvent_t, kEngramLayerIds.size()>& rows_ready) {
     if (prefill_mode_ != PrefillMode::DecoderReplay || keep.count < 0 || keep.column < 0 ||
         keep.slot < 0 || keep.column > tokens - keep.count ||
         keep.slot > kReplayTokens - keep.count) {
         throw std::invalid_argument("DeepSeek forward: invalid bounded-replay encoder forward");
     }
-    run(tokens, lane, start, WindowWrite::Stage, LayerSpan::Encoder, keep, stream, {});
+    run(tokens, lane, start, WindowWrite::Stage, LayerSpan::Encoder, keep, stream, rows_ready);
 }
 
 void Forward::decoder_layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
@@ -470,6 +471,12 @@ void Forward::run(std::int32_t tokens, std::int32_t lane, std::int32_t start, Wi
                                     cudaStream_t s) {
         if (window == WindowWrite::Append) {
             CUDA_CHECK(cudaStreamWaitEvent(s, rows_ready.at(module), 0));
+        } else {
+            // A helper's prefill kernels start counting kExpertPrefillWaitNs once they are
+            // launched, which happens while this forward is enqueued. Waiting on the host keeps
+            // every later layer unlaunched, so a stalled disk delays the round instead of failing
+            // it, and the GPUs still work on the layers enqueued before this one.
+            CUDA_CHECK(cudaEventSynchronize(rows_ready.at(module)));
         }
         ops::engram_activation(columns(b.engram_rows.at(module), 1, t), input, s);
         const auto layer = static_cast<std::size_t>(kEngramLayerIds.at(module));
