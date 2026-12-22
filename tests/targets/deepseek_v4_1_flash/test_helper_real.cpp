@@ -28,6 +28,12 @@
 //                         ExpertHelperDataFault naming the phase, card and layer, commit nothing
 //                         and refuse further rounds. The bytes are then restored; at the end the
 //                         first requests' tokens and logits repeat exactly.
+//   --engine-partial-fault  Engine level, the pair with the RAM and SSD tiers: after one request
+//                         has finished and its lane is retained, the hot bank's records of layer
+//                         0 get infinite scales at the start of the next prefill. The request
+//                         fails with RequestErrorKind::ExpertHelperFault, the Engine becomes
+//                         unavailable, the counter names the card, and no state reaches a tier,
+//                         not even the retained lane an ordinary failure would save.
 //   --failed-round-fault  Program level, the pair: a decode round whose cold partials are damaged
 //                         also loses the hot helper's join. The round reports the helper failure,
 //                         and the damage found in it still marks the Program's data as faulted,
@@ -559,9 +565,11 @@ public:
         }
     }
 
-    // Runs the three patterns; false when the card holds no copies and `records` asks for them.
+    // Runs the three patterns; false when no undamaged round of the phase used such a record.
     bool run(std::size_t role, FaultPhase phase, FaultRecords records) {
-        if (records == FaultRecords::Copies && copies(role).empty()) { return false; }
+        if (phase != FaultPhase::Prefill && std::ranges::max(uses(role, phase, records)) == 0) {
+            return false;
+        }
         const std::int32_t layer = pick_layer(role, phase, records);
         for (const std::uint16_t pattern : {0xFFFF, 0x7E00, 0x7C00}) {
             run(role, phase, records, layer, pattern);
@@ -592,6 +600,10 @@ public:
             finish();
         }
         return result;
+    }
+
+    [[nodiscard]] bool holds_copies(std::size_t role) const {
+        return std::ranges::count(copies(role), true) != 0;
     }
 
 private:
@@ -642,6 +654,12 @@ private:
     void finish() {
         for (const ds::Lane lane : open_) { program_.close_lane(lane); }
         open_.clear();
+    }
+
+    [[nodiscard]] std::vector<std::int64_t> lane_positions() const {
+        std::vector<std::int64_t> positions;
+        for (const ds::Lane lane : open_) { positions.push_back(program_.position(lane)); }
+        return positions;
     }
 
     void step(Requests& requests, FaultPhase phase) {
@@ -703,9 +721,6 @@ private:
         }
         const auto& counts = uses(role, phase, records);
         const auto most    = std::ranges::max_element(counts);
-        require(*most != 0, std::string("no ") + phase_name(phase) + " round used " +
-                                (records == FaultRecords::Copies ? "a copy" : "an owned record") +
-                                " on card " + pci(role) + ": this placement cannot test the path");
         return static_cast<std::int32_t>(most - counts.begin());
     }
 
@@ -733,6 +748,7 @@ private:
 
         int clean           = 0;
         std::int64_t routes = 0;
+        std::vector<std::int64_t> positions;
         std::string message;
         const auto damaged_routes = [&] {
             std::int64_t count = 0;
@@ -746,6 +762,7 @@ private:
                 static_cast<void>(start(FaultPhase::Decode));
             } else {
                 for (; clean < kRounds; ++clean) {
+                    positions = lane_positions();
                     step(requests, phase);
                     routes = damaged_routes();
                     require(routes == 0, "a " + std::string(phase_name(phase)) + " round used " +
@@ -762,6 +779,8 @@ private:
             routes = damaged_routes();
             require(routes > 0, "a round without a damaged route reported a fault: " + message);
         }
+        if (phase == FaultPhase::Prefill) { positions = {0}; }
+        require(lane_positions() == positions, "the faulted round advanced a lane");
         const std::string round = phase == FaultPhase::Prefill ? "prefill" : "decode";
         require(message.find(round + " round, first at layer " + std::to_string(layer) + ";") !=
                         std::string::npos &&
@@ -776,8 +795,9 @@ private:
         try {
             static_cast<void>(start(FaultPhase::Decode));
         } catch (const ninfer::runtime::ExpertHelperDataFault&) { refused = true; }
+        require(refused && lane_positions() == std::vector<std::int64_t>{0},
+                "a prefill ran after damaged partials");
         finish();
-        require(refused, "a round ran after damaged partials");
 
         for (std::size_t i = 0; i < damaged.size(); ++i) {
             helper(role).restore_iq_record(damaged[i], saved[i]);
@@ -815,14 +835,21 @@ void program_partial_fault(const Inputs& inputs) {
         for (std::size_t role = 0; role < 2; ++role) {
             for (const FaultPhase phase :
                  {FaultPhase::Decode, FaultPhase::Verify, FaultPhase::Prefill}) {
-                require(cases.run(role, phase, FaultRecords::Owned), "a card owns no record");
+                require(cases.run(role, phase, FaultRecords::Owned),
+                        "no undamaged round of a phase used a record that a card owns");
             }
+            bool covered = false;
             for (const FaultPhase phase : {FaultPhase::Decode, FaultPhase::Verify}) {
-                if (!cases.run(role, phase, FaultRecords::Copies)) {
+                const bool ran = cases.run(role, phase, FaultRecords::Copies);
+                covered        = covered || ran;
+                if (!ran) {
                     std::cout << "case " << (role == 0 ? "hot " : "cold ") << phase_name(phase)
-                              << " copies: the card holds none\n";
+                              << " copies: not covered, "
+                              << (cases.holds_copies(role) ? "no round used one\n"
+                                                           : "the card holds none\n");
                 }
             }
+            require(covered || !cases.holds_copies(role), "no round used a card's copies");
         }
         require(cases.reference() == before,
                 "the requests before and after the restored damage differ");
