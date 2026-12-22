@@ -200,12 +200,46 @@ def test_a_changed_vq4b6_encoder_keeps_the_other_planes(tmp_path):
         "planes": [[3, "down", "vq4b6", "f", 0, "d"], [3, "gate_up", "mxb3", "f", 9, "e"]],
     }
     (work / "planes/layer-00.json").write_text(json.dumps(receipt))
-    campaign = SimpleNamespace(args=SimpleNamespace(share=[work]))
+    campaign = SimpleNamespace(args=SimpleNamespace(share=[work]), proved={})
     found = pack.Campaign.shared_planes(campaign, 0, {"encoder": 1, "vq4b6": "new"})
     assert found == {(3, "gate_up", "mxb3"): ("f", 9, "e")}
     assert len(pack.Campaign.shared_planes(campaign, 0, receipt["inputs"])) == 2
     with pytest.raises(ValueError, match="other importance or encoder"):
         pack.Campaign.shared_planes(campaign, 0, {"encoder": 2})
+
+
+def test_older_planes_are_used_only_in_codecs_with_the_same_bytes(tmp_path, monkeypatch):
+    work = tmp_path / "early"
+    (work / "planes").mkdir(parents=True)
+    data = work / "planes/data.bin"
+    data.write_bytes(b"x")
+    inputs = {"importance": "i", "encoder": {"code": "old", "ggml": "g"}, "vq4b6": "old"}
+    planes = [
+        [expert, part, codec, "f", 0, f"{codec}{expert}"]
+        for expert in range(9)
+        for part in td.PARTS
+        for codec in ("mxb3", "vq4b6")
+    ]
+    receipt = {"inputs": inputs, "file": data.name, "data": pack.file_identity(data.stat())}
+    (work / "planes/layer-00.json").write_text(
+        json.dumps(receipt | {"shared": {}, "planes": planes})
+    )
+    # One of the sampled VQ4B6 planes has other bytes now.
+    monkeypatch.setattr(
+        pack,
+        "plane_digest",
+        lambda job: "other" if job[1:] == (2, "down", "vq4b6") else job[3] + str(job[1]),
+    )
+    campaign = pack.Campaign.__new__(pack.Campaign)
+    campaign.args = SimpleNamespace(share=[], share_older=[work])
+    campaign.pace, campaign.proved = lambda _: None, {}
+    now = {"importance": "i", "encoder": {"code": "new", "ggml": "g"}, "vq4b7": "new"}
+    campaign.prove_older(SimpleNamespace(map=map), now)
+    assert campaign.proved == {work: {"mxb3"}}
+    found = campaign.shared_planes(0, now)
+    assert len(found) == 18 and {codec for *_, codec in found} == {"mxb3"}
+    with pytest.raises(ValueError, match="other importance"):
+        campaign.prove_older(None, now | {"importance": "j"})
 
 
 def test_vq4b6_planes_are_counted_by_their_encoding():
