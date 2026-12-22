@@ -33,6 +33,10 @@ usage: arms.py report  [--routes DIR]...           tables; numbers only
                                                    DIR holds layer-LL.gguf files and ids.json, the
                                                    expert IDs of each layer in file order
 
+A list (the output of `final`) is JSON. `mxfp4` holds the experts kept at source precision and `codecs` all
+other kept experts, as "LAYER:EXPERT" in the checkpoint's own numbering: [codec of gate and up, codec of
+down], each iq1_m, iq2_xxs, iq2_xs or mxb3. An expert in neither is removed. The two sets are disjoint.
+
 --errors '{"iq1_m": 0.11, ...}' replaces the codec errors in every command, for a better encoder.
 """
 
@@ -465,8 +469,23 @@ def final(pack, shares, weights, drop_error, gate_factor):
         x = np.nanmean(shares[name], axis=0)
         print(f"  {name:7s} missed {np.nanmean((x * ~kept).sum(1)) * 100:5.2f}%",
               f"  mean weight error {np.nanmean((x * damage).sum(1)):.4f}")  # fmt: skip
-    return {"mxfp4": names(fixed), "codecs": pairs, "weights": weights,
-            "drop_error": drop_error, "gate_factor": gate_factor}  # fmt: skip
+    return {
+        "mxfp4": names(fixed),
+        "codecs": pairs,
+        "weights": weights,
+        "drop_error": drop_error,
+        "gate_factor": gate_factor,
+    }
+
+
+def list_text(plan):
+    """One line a layer, so that two lists can be compared as text."""
+    lines = []
+    for layer in range(LAYERS):
+        own = {r: p for r, p in plan["codecs"].items() if r.startswith(f"{layer}:")}
+        lines.append(json.dumps(own)[1:-1])
+    head = json.dumps({k: v for k, v in plan.items() if k != "codecs"}, indent=1)[:-2]
+    return head + ',\n "codecs": {\n' + ",\n".join(x for x in lines if x) + "\n}\n}\n"
 
 
 def arm_costs(pack, halves, spec):
@@ -723,7 +742,7 @@ def main():
             parser.error("final needs --drop-error")
         known = {k: v for k, v in args.weights.items() if k in shares}
         plan = final(pack, shares, known, args.drop_error, args.gate_factor)
-        args.out.write_text(json.dumps(plan))
+        args.out.write_text(list_text(plan))
         return
     if args.command == "price":
         price(pack, shares, read_json(args.out), args.results)

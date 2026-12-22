@@ -188,6 +188,7 @@ class Reencode(unittest.TestCase):
         pack, shares = arms.Pack(), arms.v4_shares()
         with contextlib.redirect_stdout(io.StringIO()):
             plan = arms.final(pack, shares, {"code": 1.0}, 0.8, 1.0)
+        self.assertEqual(json.loads(arms.list_text(plan)), plan)
         with tempfile.TemporaryDirectory() as name:
             entries = []
             for codec in ("iq1_m", "iq2_xxs", "iq2_xs"):

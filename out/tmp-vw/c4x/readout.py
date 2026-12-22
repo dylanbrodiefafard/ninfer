@@ -39,6 +39,8 @@ from arms import WEIGHTS
 KL_MARGIN = 0.002  # Nats.
 TURN_MARGIN = 0.1  # Log-probability.
 MIN_GROUPS = 4
+# Texts that share much with a fit; their workloads are also shown without them.
+OVERLAP = {"offdec": "offdec-fn_001CD2A8", "code": "code-0020"}
 NAMED = ("reencoded", "final")  # Judged beside the book arms.
 BLOCK = 32  # Rows.
 
@@ -198,9 +200,16 @@ def main():
     if not rows:
         parser.error("no scores found")
     tested = [a for a in arms if a != "full"]
+    shown = []
     for workload, groups in sorted(rows.items()):
+        shown.append((workload, workload, groups))
+        less = {k: g for k, g in groups.items() if k != OVERLAP.get(workload)}
+        if less and len(less) < len(groups):
+            shown.append((f"{workload} without {OVERLAP[workload]}", workload, less))
+    for title, workload, groups in shown:
         clusters = list(groups.values())
-        print(f"{workload}: {sum(map(len, clusters))} rows, {len(clusters)} groups")
+        note = ", calibration contexts: a guardrail only" if workload == "turn" else ""
+        print(f"{title}: {sum(map(len, clusters))} rows, {len(clusters)} groups{note}")
         for arm in tested:
             if any(arm not in r for g in clusters for r in g):
                 continue

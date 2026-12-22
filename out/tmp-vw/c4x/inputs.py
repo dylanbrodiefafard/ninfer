@@ -25,7 +25,8 @@ usage: inputs.py OUT_DIR          every workload but News
        inputs.py OUT_DIR --offdec thinking-off decompiling only: hosted conversations about functions
                                   that no other fit text names, in OUT_DIR/{part-1,part-2,fit}
        inputs.py OUT_DIR --starts turn starts as a kind of their own: the corpus of `--offdec`, and the
-                                  thinking-off sequences of the main corpus with only their starts counted
+                                  thinking-off decompiling of the main corpus with only its starts counted.
+                                  It replaces the `--offdec` corpus: never collect or pool both
 """
 
 import argparse
@@ -752,9 +753,7 @@ def build_starts(corpus):
     for directory, whole in ((OFFDEC_CORPUS, True), (MAIN_CORPUS, False)):
         manifest = json.loads((directory / "manifest.json").read_text())
         names = manifest["classes"] + [None] * (256 - len(manifest["classes"]))
-        order = {"offdec": 0, "off": 1}
-        chosen = [s for s in manifest["sessions"] if s["workload"] in order]
-        for session in sorted(chosen, key=lambda s: order[s["workload"]]):
+        for session in (s for s in manifest["sessions"] if s["workload"] == "offdec"):
             ids = np.fromfile(directory / session["tokens"], "<u4")
             old = [names[code] for code in np.fromfile(directory / session["labels"], np.uint8)]
             (half,) = {name.split("/")[2] for name in old if name}
