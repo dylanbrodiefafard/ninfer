@@ -63,8 +63,8 @@ not change the planes, but the finished pack must fit the pins of the server.
 | common planes, encode | about 1 CPU hour | 44 GB | minutes |
 | B, the rest | 15 to 24 CPU hours | 210 GB | about 1 h |
 | A, the rest | about 13 CPU hours | 206 GB | about 0.8 h |
-| assemble, each pack | small | 187 GB | 10 min at 300 MB/s |
-| verify, each pack | about 2.4 CPU hours | 366 GB | 20 min at 300 MB/s |
+| assemble, each pack | small | 187 GB | 21 min at 150 MB/s |
+| verify, each pack | about 2.4 CPU hours | 366 GB | 41 min at 150 MB/s |
 
 Measured on 2026-12-21 at 23:37, beside both GPU runs and 18 to 21 busy CPUs of other work: a VQ4B6 expert
 costs 12.2 CPU seconds with 16 workers and 11.5 with 24, an IQ1_M expert 6.6. The GPU run's layer times did not
@@ -72,23 +72,29 @@ grow. The workers got only about 8 CPUs, so 24 workers were hardly faster than 1
 free CPUs, which is what the host's records show for 10:00 to 17:30 on 12-18 and 12-21 (15 to 25). They are
 estimates until the encode runs by day. The traffic counts reads and writes, as if nothing were cached.
 
-Latest approval: list A by 13:00 and list B by 13:30, if the likely lists are encoded first and share at least
-60% of the final planes; otherwise 12:00 and 12:30. Both leave about 1.5 hours to spare before 17:30.
+Approval: both lists by 12:30, at the latest 14:00. That assumes that the early encode is finished and that the final lists
+differ from it by a few hundred planes. Assemble and verify then take about an hour per pack at 150 MB/s, B first; if
+the `vq4b6` phase is late, A first. Watch production's response times during the first pack; if they do not change,
+use `--max-mbps 200` for the second.
 
 ## 2. Qualify them (Tuesday evening, production stopped)
 
 ```bash
 G="$P/out/tmp-prod/deepseek_pack_gate.py"
+"$P/out/tmp-prod/deepseek_codec_gate.py" --build deepseek-1214-c4-vq4 --seal   # first: CPU, needs the finished build
 $G --pack max-1214-c4b --backup max-1214-c4a --split layer-balanced --seal     # CPU, before 17:30; both plans
 # 17:30, one command for the whole night; repeat it after any stop
 $G --pack max-1214-c4b --backup max-1214-c4a --execute --until 08:50 --play-from 19:00
 # The moment people stop playing (the ValCraft session or the owner says so), from any shell
 $G --play-over
+# They play again. With --play-from HH:MM: since then, also when --play-over was a mistake
+$G --play-on
 ```
 
 From 19:00 the ValCraft server may use every CPU, so no timed part starts that would end after 19:00. After
 `--play-over` the timed parts that are left come next, as soon as the running part ends. Without `--play-over` they
-run from 04:30 on (`--speed-latest`). `--report` works at any time, `--dry-run` shows the parts of one pack.
+run from 04:30 on (`--speed-latest`). Before play has begun, a repeated command may change `--play-from`; later only
+an earlier time counts. A failed part gives a line `FAILED ...` at the very end of the output. `--report` works at any time, `--dry-run` shows the parts of one pack.
 `--baseline-split` must be the split that production uses with 03u4n on Tuesday.
 
 A takes over from B's campaign what does not depend on A, and only finished work of the same build and settings:
@@ -106,24 +112,24 @@ A takes over from B's campaign what does not depend on A, and only finished work
 | B: `correct` | 27 | 17:57 |
 | B: 4 speed pairs, then 2 more | 39 + 20 | 18:56 |
 | B: `startup`, `longctx`, `server` | 33 | 19:30 |
-| codec gate: `primary`, `helper`, `program` | 45 | 20:15 |
-| A: `correct`, `startup`, `longctx` | 44 | 21:00 |
-| B: the rest without speed, with A's scores | 283 | 01:45 |
-| A: the rest without speed | 68 | 02:50 |
-| after play: A's 4 pairs, B's last 4, A's extra 6 | 39 + 40 + 60 | 2 h 20 min, at whatever time play ends |
+| codec gate of this build: `primary`, `helper`, `program` | 34 | 20:04 |
+| A: `correct`, `startup`, `longctx` | 44 | 20:48 |
+| B: the rest without speed, with A's scores | 283 | 01:33 |
+| A: the rest without speed | 68 | 02:40 |
+| after play: A's 4 pairs, codec gate `served`, B's last 4, A's extra 6 | 39 + 14 + 40 + 60 | 2 h 35 min, at whatever time play ends |
 
-- Play ends before 02:50: everything is done by about 05:10. The later the timed parts start, the later the others end.
-- Nobody reports the end: the timed parts run from 04:30 to about 06:50, and the report marks their legs.
-- If the first container needs more than a minute to hash both packs, the two extra pairs no longer fit before 19:00
-  and wait. Then B has 4 quiet pairs instead of 6.
-- **If play goes on all night,** we have by 07:00: B with 6 quiet pairs (about +/-4%, or +/-6% with 4), enough to see
-  the expected loss of 5-10% and to decide on B; A with 4 to 10 marked pairs. Pairs under play alternate too, so a mean
-  that agrees with the model is usable, but do not decide on a small difference with them.
-- The codec gate's `served` part is timed, so it belongs after play. Start the codec gate as its own command at about
-  19:00; both runners wait for the locks of the cards.
+- Play ends before 02:40: everything is done by about 05:15. The later the timed parts start, the later the others end.
+- Nobody reports the end: the timed parts run from 04:30 to about 07:05, and the report marks their legs.
+- If B's first parts take 5 minutes longer than planned, the two extra pairs no longer fit before 19:00 and wait. Then B
+  has 4 quiet pairs instead of 6. `--seal` skips the hash of files that `verify` or a codec gate already hashed.
+- **If play goes on all night,** we have by 07:00: B with 6 quiet pairs (about +/-4%, or +/-6% with 4), enough to
+  accept B if a loss of about 8% at C1 would be tolerable. That is not enough to tell the expected loss of 3-4% from
+  zero, or B from A. A has 4 to 10 marked pairs, for information only.
+- **The codec gate decides about everything.** B's first pairs run before it. If it fails and the fix changes the
+  build, all results of the evening are void, and the packs need a new seal. Without its pass there is no receipt.
 
-The runner records the host's busy CPUs for every leg. `--report` shows them, names legs far above the median, and
-gives each speed interval with and without the pairs that ran during play.
+The runner records the host's busy CPUs for every leg. `--report` shows them and names legs far above the median. The
+speed intervals and the comparison of B with A use the quiet pairs alone; the pairs under play stand apart.
 
 Tonight's coding run took 62 minutes with four arms, so the scores may take longer than planned.
 
@@ -136,8 +142,7 @@ Memory, with the ValCraft server at 34 GB from about 15:00 (124 GB in the host; 
 | evening, server parts | 30 GB at the start (checked) | about 78 GB |
 | evening, scoring with five arms | 32 GB `coding`, 40 GB `start`, 38 GB `turns` (checked by `gpu.sh`) | about 78 GB |
 
-Never run two reference-scoring jobs at once: two would need up to 80 GB. The codec gate's 5090 parts may run
-beside `coding` or `starts`.
+Never run two reference-scoring jobs at once: two would need up to 80 GB.
 
 When to give up on B so that A still gets its receipt by 08:50, with 1.5 hours to spare:
 

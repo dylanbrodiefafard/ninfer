@@ -1,3 +1,4 @@
+import contextlib
 import json
 import math
 import subprocess
@@ -5,6 +6,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import deepseek_pack_gate as pack
 import pytest
@@ -183,6 +185,10 @@ def test_finish_leaves_out_only_named_measured_parts(tmp_path, monkeypatch):
             (tmp_path / f"{part}.json").write_text("{}")
     startup = {"steps": {"c16": {"placement_digest": "0"}}}
     (tmp_path / "startup.json").write_text(json.dumps(startup))
+    gap = "unfinished: program"
+    monkeypatch.setattr(pack, "codec_gate_missing", lambda _: gap)
+    pack.finish(tmp_path, sealed, ["coding", "starts"], "no time")
+    gap = None
     pack.finish(tmp_path, sealed)
     pack.finish(tmp_path, sealed, ["coding"], "no time")
     assert not published
@@ -374,68 +380,151 @@ def test_busy_legs_are_named():
     assert pack.busy_legs({0: {"03u4n": {}, "new": {}}}) == []
 
 
-def test_no_timed_part_runs_while_people_play(tmp_path):
-    sides = [(tmp_path / name, {"pack": name}) for name in ("b", "a")]
+def at(day, hour, minute=0):
+    return datetime(2026, 12, day, hour, minute).astimezone()
+
+
+@pytest.fixture
+def host(tmp_path, monkeypatch):
+    """An evening of both packs on a simulated clock: each part takes its estimate."""
+    sides = [(tmp_path / name, {"pack": name, "release_sha256": "r"}) for name in ("b", "a")]
     for root, _ in sides:
         root.mkdir()
-    start = datetime(2026, 12, 22, 17, 30).astimezone().timestamp()
-    clock, play, latest = start, [start + 90 * 60, math.inf], start + 20 * 3600
-    queue, order = list(pack.EVENING), []
-
-    def run(limit):
-        nonlocal clock
-        while len(order) < limit:
-            entry = pack.next_entry(queue, sides, tuple(play), latest, clock)
-            if entry is None:
-                return
-            queue.remove(entry)
-            root, config = sides[entry[0]]
-            clock += 60 * pack.minutes_left(root, config, entry[1])
-            (root / f"{entry[1]}.json").write_text("{}")
-            order.append((config["pack"], entry[1]))
-
-    run(8)
-    # Six speed pairs end before 19:00; then everything that is not timed goes on.
-    assert order[:4] == [("b", part) for part in ("correct", "speed", "speed-2", "startup")]
-    assert not {part for _, part in order[3:]} & set(pack.TIMED)
-    play[1] = clock  # People stopped: the timed parts come first.
-    assert ("a", "correct") in order
-    run(9)
-    assert order[-1] == ("a", "speed")
-    play[1] = math.inf  # They never stop: the timed parts wait, and run from `latest` on.
-    run(99)
-    assert {part for _, part in queue} <= set(pack.TIMED) and queue
-    clock = latest
-    run(99)
-    assert not queue and len(order) == len(pack.EVENING)
-    # The order holds every part of both packs once.
-    assert sorted(order) == sorted((name, part) for name in "ab" for part in pack.PARTS)
-
-
-def test_a_repeated_command_means_the_same_evening():
-    evening = datetime(2026, 12, 22, 17, 25).astimezone()
-    expected = pack.play_times("19:00", "04:30", evening)
-    assert expected == (
-        datetime(2026, 12, 22, 19, 0).astimezone().timestamp(),
-        datetime(2026, 12, 23, 4, 30).astimezone().timestamp(),
-    )
-    for hour in (3, 6):
-        night = datetime(2026, 12, 23, hour, 0).astimezone()
-        assert pack.play_times("19:00", "04:30", night) == expected
-    assert pack.play_times(None, "04:30", evening) == (None, 0.0)
-
-
-def test_pairs_during_play_are_reported_apart(tmp_path, monkeypatch):
+    state = SimpleNamespace(sides=sides, order=[], broken={}, now=at(22, 17, 30).timestamp())
+    state.at_time = []
     monkeypatch.setattr(pack, "PLAY", tmp_path / "play.json")
+    monkeypatch.setattr(pack, "CODEC_ROOT", tmp_path)
+    plan = {"binaries": {"codec": {pack.gate.SERVER: "r"}}}
+    (tmp_path / "plan.json").write_text(json.dumps(plan))
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromtimestamp(state.now, tz)
+
+    def advance(seconds):
+        state.now += seconds
+        while state.at_time and state.at_time[0][0] <= state.now:
+            state.at_time.pop(0)[1]()
+
+    def run(root, name, part, minutes):
+        if part in state.broken:
+            advance(60)
+            raise RuntimeError(state.broken[part])
+        state.order.append((name, part, state.now, state.now + 60 * minutes))
+        advance(60 * minutes)
+        (root / f"{part}.json").write_text("{}")
+
+    def run_part(root, config, part, until, may_start):
+        may_start()
+        if pack.fits(root, config, part, until):
+            run(root, config["pack"], part, pack.minutes_left(root, config, part))
+
+    def codec_gate(argv, **_):
+        run(tmp_path, "codec", argv[-1], pack.CODEC_MINUTES[argv[-1]])
+        if argv[-1] == "program":
+            (tmp_path / "program-logits.json").write_text('{"passed": true}')
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(pack, "datetime", Clock)
+    monkeypatch.setattr(pack, "time", SimpleNamespace(
+        time=lambda: state.now, sleep=advance, ctime=lambda: "now"))  # fmt: skip
+    monkeypatch.setattr(pack, "run_part", run_part)
+    monkeypatch.setattr(pack.subprocess, "run", codec_gate)
+    monkeypatch.setattr(pack.gate, "locks_free", lambda: True)
+    monkeypatch.setattr(pack, "open_campaign", lambda *_: contextlib.nullcontext())
+    monkeypatch.setattr(pack, "take_shared", lambda *_: None)
+    monkeypatch.setattr(pack, "finish", lambda *_: None)
+    until = at(23, 8, 50).timestamp()
+    state.run = lambda: pack.evening(sides, until, "19:00", "04:30")
+    state.timed = lambda: [
+        row for row in state.order if row[1] in (*pack.TIMED, "served")
+    ]  # fmt: skip
+    return state
+
+
+def test_an_evening_without_an_end_of_play_times_nothing_during_it(host):
+    host.run()
+    names = [row[:2] for row in host.order]
+    # Six speed pairs end before 19:00; then everything that is not timed goes on.
+    assert names[:7] == [
+        *(("b", part) for part in ("correct", "speed", "speed-2", "startup", "longctx", "server")),
+        ("codec", "primary"),
+    ]
+    assert all(end <= at(22, 19).timestamp() or start >= at(23, 4, 30).timestamp()
+               for *_, start, end in host.timed())  # fmt: skip
+    # Every part of both packs and of the codec gate ran once.
+    assert sorted(names) == sorted(
+        [(name, part) for name in "ab" for part in pack.PARTS]
+        + [("codec", part) for part in pack.CODEC_PARTS]
+    )
+    assert pack.codec_gate_missing(host.sides[0][1]) is None
+
+
+def test_play_over_and_play_on_move_the_timed_parts(host):
+    def say(over, when):
+        return when.timestamp(), lambda: pack.play_changes(over, None, when)
+
+    host.at_time = [say(True, at(22, 22)), say(False, at(23, 1)), say(True, at(23, 3))]
+    host.run()
+    late = [start for *_, start, _ in host.timed() if start > at(22, 19).timestamp()]
+    assert any(start < at(23, 1).timestamp() for start in late)
+    assert not any(at(23, 1).timestamp() <= start < at(23, 3).timestamp() for start in late)
+
+
+def test_an_evening_ends_when_correct_no_longer_fits(host):
+    host.now = at(23, 8, 30).timestamp()
+    host.run()
+    assert {name for name, *_ in host.order} == {"codec"}  # Its short parts still fit.
+
+
+def test_failures_end_the_output(host):
+    host.broken = {"longctx": "stopped (1)"}
+    with pytest.raises(RuntimeError) as error:
+        host.run()
+    assert str(error.value).splitlines()[1:] == [
+        "FAILED b longctx: stopped (1)",
+        "FAILED a longctx: stopped (1)",
+    ]
+
+
+def test_an_evening_needs_the_codec_gate_of_its_build(host):
+    host.sides[0][1]["release_sha256"] = "other"
+    with pytest.raises(RuntimeError, match="sealed for another build"):
+        host.run()
+
+
+def test_repeated_commands_keep_the_hours_of_play(tmp_path, monkeypatch):
+    monkeypatch.setattr(pack, "PLAY", tmp_path / "play.json")
+    seven = at(22, 19).timestamp()
+    pack.plan_play("19:00", at(22, 17, 25))
+    pack.plan_play("18:30", at(22, 17, 40))  # Before play, the last command counts.
+    assert pack.play_intervals() == [[at(22, 18, 30).timestamp(), math.inf]]
+    pack.plan_play("19:00", at(22, 17, 45))
+    for now in (at(22, 23), at(23, 6), at(23, 7, 10)):  # The last one means Wednesday's 19:00.
+        pack.plan_play("19:00", now)
+        assert pack.play_intervals() == [[seven, math.inf]]
+    pack.plan_play("18:30", at(22, 23))
+    assert pack.play_intervals()[0][0] == at(22, 18, 30).timestamp()
+    pack.play_changes(True, None, at(22, 23, 30))
+    pack.plan_play("19:00", at(23, 1))
+    assert len(pack.play_intervals()) == 1
+    with pytest.raises(RuntimeError, match="nobody plays"):
+        pack.play_changes(True, None, at(23, 1))
+    pack.play_changes(False, None, at(23, 2))
+    assert pack.play_intervals()[1] == [at(23, 2).timestamp(), math.inf]
+    pack.play_changes(True, None, at(23, 3))
+    pack.play_changes(False, "23:00", at(23, 3, 10))  # Both ends were wrong.
+    assert pack.play_intervals() == [[at(22, 18, 30).timestamp(), math.inf]]
+
+
+def test_pairs_during_play_are_reported_apart():
     pairs = {
         n: {arm: {"started": 10 * n, "ended": 10 * n + 9} for arm in pack.ARMS} for n in range(6)
     }
-    assert pack.without_play(pairs) == []
-    (tmp_path / "play.json").write_text('{"from": 35}')
-    assert sorted(pack.quiet_pairs(pairs, pack.play_time())) == [0, 1, 2]
-    assert "only 3 quiet pairs" in pack.without_play(pairs)[1]
-    pack.play_over()
-    assert pack.play_time()[0] == 35 and pack.play_time()[1] > 1e9
+    assert pack.quiet_pairs(pairs, []) == pairs and pack.play_lines({}) == []
+    assert sorted(pack.quiet_pairs(pairs, [[35, 41], [55, math.inf]])) == [0, 1, 2]
+    assert pack.play_lines({4: pairs[4]})[0].startswith("  pairs 4 ran while people played")
 
 
 def test_only_files_in_an_unknown_state_are_hashed_again(tmp_path, monkeypatch):

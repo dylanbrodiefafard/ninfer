@@ -69,6 +69,11 @@ BUILDS = {
     "base": Path("/build/deepseek-1214-balance"),
     "codec": Path("/build/deepseek-1214-codec-vq4"),
 }
+# The builds under test and their worktrees; each has its own plan and receipts.
+CODEC_BUILDS = {
+    "deepseek-1214-codec-vq4": "deepseek-1214-codec-vq4",
+    "deepseek-1214-c4-vq4": "deepseek-1214-c4-packb",
+}
 CUDA_TEST = "tests/ninfer_iq_clamped_experts_test"
 HIP_TEST = "tests/ninfer_iq_clamped_experts_helper_test"
 P5 = "src/targets/deepseek_v4_1_flash/ninfer_deepseek_v4_1_flash_p5"
@@ -156,6 +161,17 @@ shift
 exec timeout --foreground --kill-after=20s "$cap" \
   python3 -B /gate/deepseek_codec_gate.py --worker "$@"
 """
+
+
+def results_root(build):
+    return gate.CHECKOUT / f"out/tmp-prod/{build}-gate"
+
+
+def select_build(build):
+    """Test this build instead of the default one."""
+    global ROOT, WORKTREE
+    ROOT, WORKTREE = results_root(build), WORKTREES / CODEC_BUILDS[build]
+    BUILDS["codec"] = Path("/build") / build
 
 
 def gate_sources():
@@ -309,7 +325,16 @@ def launch_argv(config, part):
             *bind(PANELS, "/panels"),
         ]
     image = config["image"] if whole_model else TOOL_IMAGE
-    return [*argv, image, "-ec", ENTRY, "sh", str(round(60 * minutes(part)[1])), f"--only={part}"]
+    return [
+        *argv,
+        image,
+        "-ec",
+        ENTRY,
+        "sh",
+        str(round(60 * minutes(part)[1])),
+        f"--only={part}",
+        f"--build={BUILDS['codec'].name}",
+    ]
 
 
 def locks_free(part):
@@ -397,7 +422,8 @@ def execute(part):
     print(f"{part} passed: {receipt}")
     if part == "program":
         # On the host: this needs NumPy and no GPU, so the locks are free again.
-        subprocess.run([NUMPY_PYTHON, "-B", Path(__file__).resolve(), "--compare"], check=True)
+        compare = ["--compare", f"--build={BUILDS['codec'].name}"]
+        subprocess.run([NUMPY_PYTHON, "-B", Path(__file__).resolve(), *compare], check=True)
 
 
 def verify_inputs(config, part):
@@ -919,7 +945,10 @@ def main():
         help="CPU only: judge the logits of a finished program part",
     )
     parser.add_argument("--only", choices=PARTS)
+    parser.add_argument("--build", choices=tuple(CODEC_BUILDS), default=BUILDS["codec"].name)
     args = parser.parse_args()
+    if args.build != BUILDS["codec"].name:
+        select_build(args.build)
     if (args.execute or args.worker) and args.only is None:
         parser.error("--only is required")
 

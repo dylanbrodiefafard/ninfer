@@ -23,7 +23,10 @@ measured part, --finish --without PART --reason TEXT names it in the receipt.
 An evening runs both packs with one command: --pack ID --backup ID --execute --play-from HH:MM. From then
 on people play on this host and may use every CPU, so no timed part starts that would run into it. --play-over,
 given as a command of its own at any moment, says that they have stopped: the timed parts that are left come
-next. If nobody says so, they run from --speed-latest on, and --report marks their legs.
+next. --play-on takes it back, or says that people play again; with --play-from since when. If nobody says
+anything, the timed parts run from --speed-latest on. --report decides on the quiet pairs alone and shows
+the others apart. The evening also runs the codec gate of this build (seal it first: deepseek_codec_gate.py
+--build deepseek-1214-c4-vq4 --seal); without its pass there is no receipt.
 
 --backup ID seals a second pack for the same session. The first pack's scoring runs score it too. When
 it runs, it takes over what the first pack's campaign finished on the same build and settings: those
@@ -39,7 +42,7 @@ on them by the first result.
 usage: deepseek_pack_gate.py --pack ID [--backup ID] [--split S] [--pins P] --seal          CPU, hashes the build
        deepseek_pack_gate.py --pack ID --dry-run | --execute [--only PART]... [--until HH:MM]
        deepseek_pack_gate.py --pack ID --backup ID --execute --play-from HH:MM [--speed-latest HH:MM]
-       deepseek_pack_gate.py --play-over
+       deepseek_pack_gate.py --play-over | --play-on [--play-from HH:MM]
        deepseek_pack_gate.py --pack ID --report | --finish [--without PART]... [--reason TEXT]
 The water-cannon story is a test only: never fit a pack to it.
 """
@@ -164,13 +167,22 @@ EVENING = (
     (False, "correct"),
     *((False, part) for part in ("speed", "speed-2")),
     (True, "speed"),
+    ("codec", "served"),
     *((False, part) for part in ("speed-3", "speed-4")),
     *((True, part) for part in EXTRA_SPEED),
     *((False, part) for part in ("startup", "longctx", "server")),
+    *(("codec", part) for part in ("primary", "helper", "program")),
     *((True, part) for part in ("correct", "startup", "longctx", "server")),
     *((False, part) for part in ("coding", "leaks", "turns", "replies", "starts")),
     *((True, part) for part in ("coding", "leaks", "turns", "replies", "starts")),
 )
+# The codec gate of this very build. Its race check needs no repeat: tested_kernels() requires the kernels
+# of the build that passed it.
+CODEC_PARTS = tuple(part for owner, part in EVENING if owner == "codec")
+CODEC_MINUTES = {
+    part: codec.minutes(part)[0] for part in CODEC_PARTS
+}  # Before STEPS is replaced below.
+CODEC_ROOT = codec.results_root(BUILD.name)
 PLAY = RUNS / "play.json"
 PACK_PARTS = tuple(part for part in PARTS if part in STEPS)
 
@@ -222,8 +234,9 @@ def verified_pack(path, pins):
     """The checksum that pack.py verify gave this exact file, built for these pins."""
     verified = json.loads(path.with_name("verified.json").read_text())
     receipt = json.loads(path.with_name("receipt.json").read_text())
-    _, inode, size, modified, _ = verified["artifact"]
-    if codec.stamp(path) != [size, modified, inode]:
+    now = path.stat()
+    # The change time shows a rewrite that restored the modification time.
+    if verified["artifact"][1:] != [now.st_ino, now.st_size, now.st_mtime_ns, now.st_ctime_ns]:
         raise RuntimeError(f"{path} changed after pack.py verify")
     if receipt["list_sha256"] != verified["list_sha256"]:
         raise RuntimeError("the pack's receipt and its verification name different expert lists")
@@ -309,10 +322,12 @@ def seal(pack, split, pins, baseline_split):
         "new": (path, digest),
         "engram": (Path("/home/battlefront" + checks["engram_path"]), checks["engram_sha256"]),
     }
-    # pack.py verify hashed the pack, and the codec gate production's files.
-    hashed = json.loads((codec.ROOT / "plan.json").read_text())["files"]
-    hashed = [{"sha256": digest, "stamp": codec.stamp(path)}, hashed["artifact"], hashed["engram"]]
-    hashed = [[value["sha256"], value["stamp"]] for value in hashed]
+    # pack.py verify hashed the pack, and the codec gates production's files. Others are hashed again.
+    hashed = [[digest, codec.stamp(path)]]
+    for plan in (codec.ROOT / "plan.json", CODEC_ROOT / "plan.json"):
+        if plan.is_file():
+            known = json.loads(plan.read_text())["files"].values()
+            hashed += [[value["sha256"], value["stamp"]] for value in known]
     return {
         "version": 1,
         "pack": pack,
@@ -1095,26 +1110,30 @@ def compare_packs(first, second):
     names = [config["pack"] for _, config in (first, second)]
     lines = [f"\n{names[1]} against {names[0]}, on the same draws:"]
     pairs = [speed_pairs(root) for root, _ in (first, second)]
-    common = sorted(pairs[0].keys() & pairs[1].keys())
-    if len(common) >= SPEED_PAIRS:
+    common = pairs[0].keys() & pairs[1].keys()
+    times = play_intervals()
+    quiet = common & quiet_pairs(pairs[0], times).keys() & quiet_pairs(pairs[1], times).keys()
 
-        def ratio(result, names):
-            return sum(
-                math.log(
-                    result["new"]["cells"][name]["full_width_tok_s"]
-                    / result["03u4n"]["cells"][name]["full_width_tok_s"]
-                )
-                for name in names
-            ) / len(names)
+    def ratio(result, names):
+        return sum(
+            math.log(
+                result["new"]["cells"][name]["full_width_tok_s"]
+                / result["03u4n"]["cells"][name]["full_width_tok_s"]
+            )
+            for name in names
+        ) / len(names)
 
+    for label, keys in (("quiet pairs", quiet), ("pairs with people playing", common - quiet)):
+        if len(keys) < SPEED_PAIRS:
+            continue
         for c in balance.WIDTHS:
             cells = [cell.name for cell in balance.CELLS if cell.c == c]
-            gaps = [ratio(pairs[1][k], cells) - ratio(pairs[0][k], cells) for k in common]
+            gaps = [ratio(pairs[1][k], cells) - ratio(pairs[0][k], cells) for k in sorted(keys)]
             value = gate.paired_interval(gaps, 0)
             low, high = value["ci95_pct"]
             lines.append(
                 f"  C{c} speed, each beside its own 03u4n: {value['delta_pct']:+.1f}%"
-                f" [{low:+.1f}, {high:+.1f}] over {len(common)} pairs"
+                f" [{low:+.1f}, {high:+.1f}] over {len(keys)} {label}"
             )
     tables = [score_replies(*side) for side in (first, second)]
     for kind in FIRST_SEED:
@@ -1136,56 +1155,79 @@ def compare_packs(first, second):
     return [*lines, "  Reference scores: the lines `final - backup` under coding and starts above."]
 
 
-def play_time():
-    """When people played on the host, (start, end) in seconds since the epoch, or None."""
+def play_intervals():
+    """When people played on the host: [[start, end]] in seconds since the epoch; no end yet is inf."""
     if not PLAY.is_file():
-        return None
-    play = json.loads(PLAY.read_text())
-    return play["from"], play.get("over", math.inf)
-
-
-def quiet_pairs(pairs, play):
-    """The pairs of which no leg ran while people played."""
-    return {
-        pair: result
-        for pair, result in pairs.items()
-        if play is None
-        or all(
-            result[arm].get("ended", 0) <= play[0] or result[arm].get("started", 0) >= play[1]
-            for arm in ARMS
-        )
-    }
-
-
-def without_play(pairs):
-    quiet = quiet_pairs(pairs, play_time())
-    if len(quiet) == len(pairs):
         return []
-    noisy = ", ".join(str(pair) for pair in sorted(pairs.keys() - quiet.keys()))
-    lines = [f"  pairs {noisy} ran while people played on the host"]
-    if len(quiet) < SPEED_PAIRS:
-        return [*lines, f"  only {len(quiet)} quiet pairs: no interval without the others"]
-    named = [dict(zip(balance.SPLITS, (p["03u4n"], p["new"]), strict=True)) for p in quiet.values()]
-    for width, entry in balance.ab_report(named)["widths"].items():
+    times = json.loads(PLAY.read_text())["times"]
+    return [[start, math.inf if end is None else end] for start, end in times]
+
+
+def save_play(times):
+    rows = [[start, None if end == math.inf else end] for start, end in times]
+    atomic_json(PLAY, {"times": rows})
+
+
+def quiet_pairs(pairs, times):
+    """The pairs of which no leg ran while people played."""
+
+    def quiet(leg):
+        return not any(leg["started"] < end and start < leg["ended"] for start, end in times)
+
+    return {n: pair for n, pair in pairs.items() if all(quiet(pair[arm]) for arm in ARMS)}
+
+
+def named_report(pairs):
+    # balance.ab_report() compares its second split with its first.
+    named = [dict(zip(balance.SPLITS, (p["03u4n"], p["new"]), strict=True)) for p in pairs.values()]
+    return balance.ab_report(named)
+
+
+def play_lines(pairs):
+    """The pairs that ran while people played: for information only."""
+    if not pairs:
+        return []
+    numbers = ", ".join(map(str, sorted(pairs)))
+    lines = [f"  pairs {numbers} ran while people played, and count nowhere above:"]
+    if len(pairs) < SPEED_PAIRS:
+        return [*lines, "    too few for an interval"]
+    for width, entry in named_report(pairs)["widths"].items():
         value = entry["full_width_tok_s"]
         low, high = value["ci95_pct"]
-        lines.append(
-            f"  {width}, the {len(quiet)} quiet pairs: {value['delta_pct']:+.1f}%"
-            f" [{low:+.1f}, {high:+.1f}]"
-        )
+        lines.append(f"    {width}: {value['delta_pct']:+.1f}% [{low:+.1f}, {high:+.1f}]")
     return lines
+
+
+def codec_part_done(part):
+    logits = CODEC_ROOT / "program-logits.json"
+    return (CODEC_ROOT / f"{part}.json").is_file() and (
+        part != "program" or (logits.is_file() and json.loads(logits.read_text())["passed"])
+    )
+
+
+def codec_gate_missing(config):
+    """What the codec gate has not shown for the build of this campaign, or None if it has passed."""
+    plan = CODEC_ROOT / "plan.json"
+    if not plan.is_file():
+        return f"not sealed ({plan})"
+    if json.loads(plan.read_text())["binaries"]["codec"][gate.SERVER] != config["release_sha256"]:
+        return "sealed for another build"
+    if missing := [part for part in CODEC_PARTS if not codec_part_done(part)]:
+        return f"unfinished: {', '.join(missing)}"
+    return None
 
 
 def speed_table(root):
     finished_pairs = speed_pairs(root)
-    pairs = list(finished_pairs.values())
+    quiet = quiet_pairs(finished_pairs, play_intervals())
+    pairs = list(quiet.values())
+    others = play_lines({n: pair for n, pair in finished_pairs.items() if n not in quiet})
+    others += busy_legs(finished_pairs)
     if len(pairs) < SPEED_PAIRS:
-        return [f"speed: {len(pairs)} of {SPEED_PAIRS} pairs"], None
-    # balance.ab_report() compares its second split with its first.
-    named = [dict(zip(balance.SPLITS, (p["03u4n"], p["new"]), strict=True)) for p in pairs]
-    report = balance.ab_report(named)
+        return [f"speed: {len(pairs)} of {SPEED_PAIRS} quiet pairs: no decision yet", *others], None
+    report = named_report(quiet)
     lines = [
-        f"\nspeed, new against 03u4n [95% over {len(pairs)} of {PLANNED_PAIRS} planned restart pairs]"
+        f"\nspeed, new against 03u4n [95% over {len(pairs)} of {PLANNED_PAIRS} restart pairs, quiet ones]"
     ]
     for part in EXTRA_SPEED:
         if not (root / f"{part}.json").is_file():
@@ -1215,8 +1257,7 @@ def speed_table(root):
     for metric, value in report["long"].items():
         low, high = value["ci95_pct"]
         lines.append(f"  {metric}: {value['delta_pct']:+.1f}% [{low:+.1f}, {high:+.1f}]")
-    lines += without_play(finished_pairs) + busy_legs(finished_pairs)
-    return lines, {"widths": report["widths"], "long": report["long"]}
+    return lines + others, {"widths": report["widths"], "long": report["long"]}
 
 
 def water_table(root, config):
@@ -1324,6 +1365,11 @@ def report(root, config):
     for part in PARTS:
         done = (root / f"{part}.json").is_file()
         lines.append(f"  {part:8} {'done' if done else 'not finished'}")
+    if missing := codec_gate_missing(config):
+        lines.append(
+            f"THE CODEC GATE OF THIS BUILD HAS NOT PASSED: {missing}. No result here counts before it"
+            " does; after a fix that changes the build, all of them are void"
+        )
     speed, _ = speed_table(root)
     lines += speed
     for part in SCORING:
@@ -1371,6 +1417,9 @@ def finish(root, config, without=(), reason=None):
         return
     if missing and not (reason and reason.strip()):
         raise RuntimeError("leaving out a part needs --reason")
+    if codec_gap := codec_gate_missing(config):
+        print(f"No receipt yet; the codec gate of this build: {codec_gap}")
+        return
     values = {part: path for part, path in values.items() if part not in missing}
     clearly_worse = None
     if "coding" in values:
@@ -1423,16 +1472,47 @@ def parse_until(text, now=None):
     return until.timestamp()
 
 
-def play_times(play_from, latest, now=None):
-    """The nearest `play_from` and the first `latest` after it, so that a command repeated during the
-    night means the same evening. Without `play_from` nothing is held back."""
-    if play_from is None:
-        return None, 0.0
-    now = now or datetime.now().astimezone()
-    hour, minute = map(int, play_from.split(":"))
+def nearest(text, now):
+    """The HH:MM nearest to now: during the night, the one of the evening before."""
+    hour, minute = map(int, text.split(":"))
     start = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    start += timedelta(days=round((now - start) / timedelta(days=1)))
-    return start.timestamp(), parse_until(latest, start)
+    return (start + timedelta(days=round((now - start) / timedelta(days=1)))).timestamp()
+
+
+def plan_play(play_from, now):
+    """Enter the evening's --play-from. A time that has begun holds until --play-over; an earlier one
+    replaces it, so a repeated command changes nothing."""
+    times, start = play_intervals(), nearest(play_from, now)
+    if not times or start > times[-1][1]:
+        times.append([start, math.inf])
+    elif start < times[-1][0] or now.timestamp() < times[-1][0]:
+        times[-1][0] = start
+    elif start > times[-1][0]:
+        since = datetime.fromtimestamp(times[-1][0]).astimezone()
+        print(f"people play since {since:%a %H:%M}: --play-from {play_from} changes nothing before"
+              " --play-over", flush=True)  # fmt: skip
+    save_play(times)
+
+
+def play_changes(over, play_from, now):
+    """--play-over: people stopped at `now`. --play-on: they play, since `now` or --play-from."""
+    times = play_intervals()
+    playing = bool(times) and times[-1][1] == math.inf
+    if over:
+        if not playing:
+            raise RuntimeError("nobody plays, as far as this gate knows")
+        if times[-1][0] >= now.timestamp():
+            times.pop()
+        else:
+            times[-1][1] = now.timestamp()
+    elif not playing or times[-1][0] > now.timestamp():
+        start = nearest(play_from, now) if play_from else now.timestamp()
+        while times and start <= times[-1][1]:
+            start = min(start, times.pop()[0])  # Joined: that end was not one.
+        times.append([start, math.inf])
+    save_play(times)
+    state = "over: the timed parts that are left come next" if over else "on: no timed part starts"
+    print(f"{now:%H:%M}: play is {state}")
 
 
 def fits(root, config, part, until, now=None):
@@ -1460,96 +1540,158 @@ def open_campaign(root, config):
         yield
 
 
-def attempt(root, config, part, until):
-    """Run one part unless it is done; whether it did not fail."""
+def attempt(root, config, part, until, may_start=lambda: None):
+    """Run one part unless it is done. Returns the reason of a failure, or None. `may_start` raises
+    Postponed when the part must not start at this moment."""
     cand.ROOT, cand.NAME, cand.TIMED = root, NAME, TIMED
     take_shared(root, config, part)
     if (root / f"{part}.json").is_file():
         print(f"{config['pack']} {part}: done", flush=True)
-        return True
+        return None
     print(f"{config['pack']} {part}", flush=True)
-    reason = "no time before --until"
+    reason, failure = "no time before --until", None
     try:
-        run_part(root, config, part, until)
+        run_part(root, config, part, until, may_start)
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        failure = str(error)
         reason = f"failed: {error}"
         print(f"FAILED {config['pack']} {part}: {error}", flush=True)
     if part in EXTRA_SPEED and not (root / f"{part}.json").is_file():
         atomic_json(root / f"{part}-not-run.json", {"reason": reason, "at": time.ctime()})
-    return not reason.startswith("failed")
+    return failure
+
+
+def end_with(failures):
+    """End the output with one line for each failed part, so that a notification shows them."""
+    if failures:
+        lines = [f"FAILED {name}: {reason}" for name, reason in failures.items()]
+        raise RuntimeError("\n".join(["repeat the command to resume", *lines]))
 
 
 def execute(root, config, parts, until=None):
-    failed = []
+    failures = {}
     with open_campaign(root, config):
         for part in parts:
-            if not attempt(root, config, part, until):
-                failed.append(part)
-            if failed == ["correct"]:
+            if failure := attempt(root, config, part, until):
+                failures[part] = failure
+            if list(failures) == ["correct"]:
                 break  # Nothing measured on a wrong pack is worth GPU time.
         finish(root, config)
-    if failed:
-        raise RuntimeError(f"failed: {', '.join(failed)}. Repeat the command to resume")
+    end_with(failures)
 
 
-def next_entry(queue, sides, play, latest, now):
-    """The first entry of the evening that may run at `now`, or None while only timed parts are left
-    and people play. `play` is play_time(); from `latest` on, timed parts run in any case."""
-    for backup, part in queue:
-        root, config = sides[backup]
-        if part != "correct" and not (root / "correct.json").is_file():
-            continue
-        if part in TIMED and play is not None:
-            end = now + 60 * minutes_left(root, config, part)
-            if end > play[0] and now < min(play[1], latest):
-                continue
-        return backup, part
+class Postponed(Exception):
+    """A timed part must wait: people play, or would before it ends."""
+
+
+def entry_minutes(sides, entry):
+    owner, part = entry
+    if owner == "codec":
+        return CODEC_MINUTES[part]
+    return minutes_left(*sides[owner], part)
+
+
+def held(sides, entry, times, latest, now):
+    """Whether people play before a timed entry would end. From `latest` on nothing is held."""
+    if entry[1] not in (*TIMED, "served") or now >= latest:
+        return False
+    ends = now + 60 * entry_minutes(sides, entry)
+    return any(start < ends and now < end for start, end in times)
+
+
+def next_entry(queue, sides, times, latest, now):
+    """The first entry of the evening that may run at `now`, or None."""
+    for entry in queue:
+        owner, part = entry
+        ready = (
+            owner == "codec" or part == "correct" or (sides[owner][0] / "correct.json").is_file()
+        )
+        if ready and not held(sides, entry, times, latest, now):
+            return entry
     return None
 
 
+def codec_part(part, until, may_start):
+    """Run one part of this build's codec gate. Returns the reason of a failure, or None."""
+    if codec_part_done(part):
+        return None
+    end = clock(CODEC_MINUTES[part])
+    late = until is not None and end.timestamp() > until
+    print(f"codec gate {part}: would end about {end:%H:%M}{', after --until' if late else ''}",
+          flush=True)  # fmt: skip
+    if late:
+        return None
+    while not gate.locks_free():  # Both cards, as for the other parts: its own start needs no wait.
+        may_start()
+        gate.check_production()
+        time.sleep(5)
+    may_start()
+    script = Path(codec.__file__).resolve()
+    argv = [sys.executable, "-B", script, "--build", BUILD.name, "--execute", "--only", part]
+    code = subprocess.run(argv, check=False).returncode
+    if code == 0:
+        return None
+    print(f"FAILED codec gate {part}", flush=True)
+    return f"stopped ({code}); see {CODEC_ROOT}. If the fix changes the build, all results are void"
+
+
 def evening(sides, until, play_from, latest):
-    """Run both packs; `sides` are (root, config) of the first pack and of its backup."""
+    """Run both packs and the codec gate of their build; `sides` are (root, config) of the first pack and
+    of its backup. `latest` is the HH:MM from which timed parts no longer wait."""
+    gap = codec_gate_missing(sides[0][1])
+    if gap and not gap.startswith("unfinished"):
+        raise RuntimeError(f"the codec gate of this build is {gap}: seal it before the evening")
+    now = datetime.now().astimezone()
     if play_from is not None:
-        known = play_time()
-        if known is None or known[0] < play_from:  # Nothing yet, or an earlier evening's.
-            atomic_json(PLAY, {"from": play_from})
-    failed, waiting, queue = [], False, list(EVENING)
+        plan_play(play_from, now)
+    times = play_intervals()
+    playing = times and times[-1][1] == math.inf
+    base = datetime.fromtimestamp(times[-1][0]).astimezone() if playing else now
+    latest = parse_until(latest, base)
+    failures, waiting, queue = {}, False, list(EVENING)
+
+    def may_start(entry):
+        def check():
+            if held(sides, entry, play_intervals(), latest, time.time()):
+                raise Postponed
+
+        return check
+
     with open_campaign(*sides[0]), open_campaign(*sides[1]):
         while queue:
-            entry = next_entry(queue, sides, play_time(), latest, time.time())
-            if entry is None and not any(part in TIMED for _, part in queue):
-                break  # What is left needs a `correct` that did not pass.
+            entry = next_entry(queue, sides, play_intervals(), latest, time.time())
             if entry is None:
+                if until is not None and time.time() >= until:
+                    break
                 if not waiting:
                     print("only timed parts are left: waiting for --play-over", flush=True)
                 waiting = True
                 time.sleep(20)
                 continue
-            waiting = False
-            queue.remove(entry)
-            backup, part = entry
-            if attempt(*sides[backup], part, until):
+            waiting, (owner, part) = False, entry
+            try:
+                if owner == "codec":
+                    name, failure = f"codec gate {part}", codec_part(part, until, may_start(entry))
+                else:
+                    name = f"{sides[owner][1]['pack']} {part}"
+                    failure = attempt(*sides[owner], part, until, may_start(entry))
+            except Postponed:
                 continue
-            failed.append(f"{sides[backup][1]['pack']} {part}")
-            if part == "correct":
-                queue = [other for other in queue if other[0] != backup]
+            queue.remove(entry)
+            if failure:
+                failures[name] = failure
+            if part == "correct" and not (sides[owner][0] / "correct.json").is_file():
+                # It failed or came too late: nothing else of this pack can run.
+                queue = [other for other in queue if other[0] != owner]
         for side in sides:
             finish(*side)
-    if failed:
-        raise RuntimeError(f"failed: {', '.join(failed)}. Repeat the command to resume")
+    end_with(failures)
 
 
-def play_over():
-    play = play_time()
-    if play is None:
-        raise RuntimeError("no evening with --play-from has started")
-    atomic_json(PLAY, {"from": play[0], "over": time.time()})
-    print(f"Play is over since {datetime.now().astimezone():%H:%M}; the timed parts come next")
-
-
-def run_part(root, config, part, until):
+def run_part(root, config, part, until, may_start):
     """Run one part to its end, unless it no longer fits before --until once the cards are free."""
     while not (root / f"{part}.json").is_file():
+        may_start()
         if not fits(root, config, part, until):
             return
         gate.check_production()
@@ -1562,6 +1704,7 @@ def run_part(root, config, part, until):
             return
         with cand.timed_run([part]):
             # The wait for a build can be long.
+            may_start()
             gate.check_production()
             gate.check_memory()
             if not fits(root, config, part, until):
@@ -1616,7 +1759,8 @@ def main():
     mode.add_argument("--execute", action="store_true")
     mode.add_argument("--report", action="store_true")
     mode.add_argument("--finish", action="store_true", help="CPU: publish the start receipt")
-    mode.add_argument("--play-over", action="store_true", help="people stopped playing: time now")
+    mode.add_argument("--play-over", action="store_true", help="people stopped playing just now")
+    mode.add_argument("--play-on", action="store_true", help="they play again, or still")
     mode.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--step", nargs=2, help=argparse.SUPPRESS)
     parser.add_argument("--pack", metavar="ID")
@@ -1654,9 +1798,9 @@ def main():
     if args.worker:
         worker(*args.only)
         return
-    if args.play_over:
+    if args.play_over or args.play_on:
         try:
-            play_over()
+            play_changes(args.play_over, args.play_from, datetime.now().astimezone())
         except RuntimeError as error:
             parser.exit(1, f"DeepSeek pack gate: {error}\n")
         return
@@ -1695,7 +1839,7 @@ def main():
             other = RUNS / args.backup
             sides = [(root, config), (other, json.loads((other / "plan.json").read_text()))]
             until = parse_until(args.until) if args.until else None
-            evening(sides, until, *play_times(args.play_from, args.speed_latest))
+            evening(sides, until, args.play_from, args.speed_latest)
         else:
             execute(root, config, parts, parse_until(args.until) if args.until else None)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
