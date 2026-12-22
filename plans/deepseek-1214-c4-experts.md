@@ -707,6 +707,18 @@ of both panels.
 
 The KL to `full` falls from 0.061 to 0.039. The gain is 5 to 10 times what `vq4f` and `packed-again` moved between runs.
 
+**Coding, still preliminary (07:12, one run of each panel):** clearly better so far. The repeats on the 5090 are not in yet.
+
+| Rows | Gain over `packed` (90% t interval) | Worse in | Row-weighted |
+|---|---:|---:|---:|
+| **8 units of both panels** | **+0.0228** (+0.0125 to +0.0331) | 0 of 8 | +0.0193 |
+| Without 0020 and 0026 | +0.0272 (+0.0153 to +0.0390) | 0 of 6 | |
+| Second panel alone, 3 prompts, on the R9700s | +0.0247 (-0.0005 to +0.0500) | 0 of 3 | +0.0179 |
+| `packed-again`, second panel, 3 prompts | -0.0029 (-0.0054 to -0.0003) | 3 of 3 | -0.0031 |
+
+`packed-again` is the same pack as `packed`, yet its interval leaves out zero. Intervals over the 3 prompts alone are therefore not reliable. The gain
+of the real list is about 6 to 8 times as large.
+
 ## 4h. For the next pack: a factor on down weights (2026-12-22, 03:48, before any score)
 
 The outputs of `03u4n`'s experts seem too short, by about 11% in the first fits. A factor on each expert's down weights can correct that. The

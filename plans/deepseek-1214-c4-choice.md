@@ -9,8 +9,8 @@ control much more precision. With one request it is about 3 to 4% slower than to
 
 **B's real contents beat today's pack in the first tests on the model** (Tuesday, 07:00):
 - *News:* B is about half as far from the full model as today's pack, on 9 stories.
-- *Coding, preliminary:* B is about a third closer to the full model, on 5 sessions. *About 08:30:* the second set of coding sessions, repeats,
-  and how B starts turns with thinking off.
+- *Coding, preliminary:* B is about a third closer to the full model, over 13 sessions with 8 different prompts. All 8 prompts favour B.
+- *About 08:30:* repeats of the coding tests, and how B starts turns with thinking off.
 
 **No finished pack is scored yet.** That happens on Tuesday evening. If neither B nor A does well there, today's pack stays.
 
@@ -65,7 +65,7 @@ pack was chosen with all coding tasks, though not with recent private chats.
 | Turn starts with thinking off | measured, only 4 cases | With many experts at 3 bits the model mostly calls a tool, as the full model does. Today's pack leans to prose. |
 | Memory for B's extra 1 GB | measured with a synthetic pack | It fits. Both R9700s were full to within 8 MB, during 16 requests at once and one prompt of 390,000 tokens. The lowest free memory was 186 MB and did not shrink. By calculation B leaves about 100 MB free of the space for experts. B's own check follows on Tuesday evening. |
 | B's real contents, News | measured, 9 stories, one run | Clearly closer to the full model: the distance falls from 0.24 to 0.12. Closer in 8 of 9 stories. |
-| B's real contents, coding | **preliminary**, 5 sessions, one run | Closer to the full model in all 5: the distance falls from 0.061 to 0.039. *Final about 08:30.* |
+| B's real contents, coding | **preliminary**, 13 sessions with 8 prompts, one run each | Clearly closer to the full model, for all 8 prompts: the distance falls from about 0.065 to 0.045. *Final about 08:30.* |
 | B's real contents, turn starts with thinking off | **untested** | *About 08:30.* |
 | B, smaller B and A as finished packs | **untested** | Tuesday evening: coding, turn starts, News and speed. |
 
