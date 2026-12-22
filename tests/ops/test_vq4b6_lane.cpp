@@ -46,9 +46,7 @@ int signed_byte(std::uint32_t word, int b) {
 Table staged_table(const Books& books) {
     Table table{};
     for (int i = 0; i < lane_decode::kBookWords; ++i) {
-        const int index                           = lane_decode::table_index(i);
-        table.at(static_cast<std::size_t>(index)) = books[i];
-        table.at(static_cast<std::size_t>(index) + lane_decode::kBookEntries) = ~books[i];
+        lane_decode::store_entry(table.data(), i, books[i]);
     }
     return table;
 }
@@ -75,17 +73,19 @@ void check_codes(const Books& books, const Table& table) {
                 const int ib                 = n / 2;
                 std::uint32_t descriptors[2] = {static_cast<std::uint32_t>(rng()),
                                                 static_cast<std::uint32_t>(rng())};
-                const unsigned gain          = static_cast<unsigned>(rng()) & 7U;
+                const unsigned twin          = static_cast<unsigned>(rng()) & 1U;
+                const unsigned gain          = static_cast<unsigned>(rng()) & 3U;
                 descriptors[ib / 4] &= ~(0xFFU << (8 * (ib % 4)));
-                descriptors[ib / 4] |= (book | gain << 5) << (8 * (ib % 4));
-                const std::uint32_t entry = books[32 * book + code % 32];
+                descriptors[ib / 4] |= (book | twin << 5 | gain << 6) << (8 * (ib % 4));
+                const std::uint32_t entry =
+                    books[32 * book + code % 32] ^ (twin != 0 ? 0xFFFF0000U : 0U);
                 require(
                     read_table(table, lane_decode::entry_offset(
                                           words, n, lane_decode::book_offset(descriptors, ib))) ==
                         (code >= 32 ? ~entry : entry),
                     "book " + std::to_string(book) + " code " + std::to_string(code) +
                         " at position " + std::to_string(n));
-                require(lane_decode::level(descriptors, ib) == 7 + static_cast<int>(gain), "level");
+                require(lane_decode::level(descriptors, ib) == 5 + static_cast<int>(gain), "level");
             }
         }
     }

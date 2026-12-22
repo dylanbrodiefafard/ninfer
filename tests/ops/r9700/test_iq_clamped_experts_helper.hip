@@ -1167,9 +1167,7 @@ __global__ void decode_vq4b6_lanes(const std::uint8_t* chunks, LaneDecode* out) 
     __shared__ std::uint32_t table[vq4b6::kTableWords];
     const int lane = static_cast<int>(threadIdx.x);
     for (int i = lane; i < vq4b6::kBookWords; i += 32) {
-        const std::uint32_t entry    = check_book_word(static_cast<std::uint32_t>(i));
-        table[vq4b6::table_index(i)] = entry;
-        table[vq4b6::table_index(i) + vq4b6::kBookEntries] = ~entry;
+        vq4b6::store_entry(table, i, check_book_word(static_cast<std::uint32_t>(i)));
     }
     __syncthreads();
     const int g       = lane & 7;
