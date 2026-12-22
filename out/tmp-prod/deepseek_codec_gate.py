@@ -99,13 +99,15 @@ def seal():
             *(str(BUILDS[arm] / path) for path in paths),
         ).split()[::2]
         binaries[arm] = dict(zip(paths, hashes, strict=True))
-    # Today's packs must run the base build's kernels; raises with the list of changed ones.
-    print(
-        gate.run(
+    # Today's packs must run the base build's kernels; the check prints what changed.
+    subprocess.run(
+        [
             *("docker", "exec", gate.BUILDER, "python3"),
             str(BUILDS["codec"] / "source/out/tmp-prod/uniform_kernels.py"),
             *(str(BUILDS[arm]) for arm in ("base", "codec")),
-        )
+        ],
+        check=True,
+        timeout=300,
     )
     if binaries["base"][gate.SERVER] != balance.SERVER_SHA:
         raise RuntimeError("the base build is not the pinned balance build")
