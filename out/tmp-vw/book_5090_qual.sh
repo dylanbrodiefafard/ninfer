@@ -8,6 +8,9 @@
 #
 # BOOK_ALTERNATIVE=BUILD_DIR also tests a second build and times the format with it, in turns with the first.
 #
+# BOOK_SHARED=1 is for a change in code that every expert format shares: the tests, memcheck or racecheck, and
+# the timings against BOOK_ALTERNATIVE then cover all formats, for at most 40 minutes.
+#
 # BOOK_RACECHECK=1 runs racecheck instead of the other steps, for at most 30 minutes. It is too slow to
 # share their budget, and a step that is cut off restarts from zero.
 #
@@ -28,6 +31,17 @@ case $codec in
         exit 2
         ;;
 esac
+shared=${BOOK_SHARED:-0}
+test_mode=("--$codec")
+sanitizer_mode=--$codec-sanitizer
+if ((shared)); then
+    baselines=()
+    for c in iq1_m iq2_xxs iq2_xs mxb3 vq4b6 vq4b7; do
+        [[ $c == "$codec" ]] || baselines+=("$c")
+    done
+    test_mode=()
+    sanitizer_mode=--sanitizer
+fi
 build=$2
 records=$(realpath -e -- "$3")
 mkdir -p -- "$4"
@@ -37,7 +51,7 @@ timed=/ssdpool2nvme/local_llm/ninfer-dylan/out/tmp-prod/TIMED-RUN
 image=local/ninfer-builder:dual-gpu
 racecheck=${BOOK_RACECHECK:-0}
 alternative=${BOOK_ALTERNATIVE:-}
-readonly BUDGET_SECONDS=$(((racecheck ? 30 : 15) * 60))
+readonly BUDGET_SECONDS=$(((shared ? 40 : racecheck ? 30 : 15) * 60))
 
 available_gib() { awk '/MemAvailable/{print int($2 / 1048576)}' /proc/meminfo; }
 
@@ -125,13 +139,13 @@ for c in "${baselines[@]}" "$codec" mxfp4; do
 done
 
 if ((racecheck)); then
-    step racecheck 1800 "${sanitizer[@]}" racecheck "$experts" "--$codec-sanitizer"
+    step racecheck "$BUDGET_SECONDS" "${sanitizer[@]}" racecheck "$experts" "$sanitizer_mode"
     exit
 fi
 # Expected 5 s, 115 s, 55 s.
 step decode 120 "$decode"
 step records 400 "$experts" "--$codec-records" /records.bin
-step op 900 "$experts" "--$codec"
+step op 1500 "$experts" "${test_mode[@]}"
 step mixed 600 "$experts" --mixed
 # Expected 20 s each: every pair in both orders, through the launch schedule of marked packs.
 decode_widths=(--per-expert "1,2,3,4,6,8")
@@ -141,6 +155,7 @@ step prefill-1 300 "$bench" --mixed --pairs "$pairs" "${prefill[@]}"
 if [[ -n $alternative ]]; then
     other=$alternative/bench/ninfer_iq_clamped_experts_bench
     own=$codec/$codec
+    ((!shared)) || own=$pairs
     for round in 1 2; do
         step "speed-other-$round" 300 "$other" --mixed --pairs "$own" "${decode_widths[@]}"
         step "speed-own-$round" 300 "$bench" --mixed --pairs "$own" "${decode_widths[@]}"
@@ -151,6 +166,6 @@ fi
 step speed-2 300 "$bench" --mixed --pairs "$reverse" "${decode_widths[@]}"
 step prefill-2 300 "$bench" --mixed --pairs "$reverse" "${prefill[@]}"
 # Expected 20 s.
-step memcheck 900 "${sanitizer[@]}" memcheck "$experts" "--$codec-sanitizer"
+step memcheck 900 "${sanitizer[@]}" memcheck "$experts" "$sanitizer_mode"
 grep -E "per-expert|prefill" "$results"/speed-*.log "$results"/prefill-*.log
 echo "ALL PASS in $((SECONDS - start)) s"
