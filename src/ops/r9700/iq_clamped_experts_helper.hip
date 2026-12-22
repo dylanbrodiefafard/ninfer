@@ -224,6 +224,22 @@ enum class InputStorage { Staged, Mapped };
         params.control += kMixedOffset;
         params.down_items = reinterpret_cast<Item*>(base + layout.down_items);
     }
+    const auto set_tables = [&](std::size_t slot, IqExpertCodecPair codecs) {
+        const auto offset = [](IqExpertCodec codec, std::int64_t plane_bytes) {
+            const auto bytes = iq_codec_traits(codec).table_bytes;
+            return bytes == 0 ? 0 : static_cast<std::int32_t>(plane_bytes - bytes);
+        };
+        params.tables[0][slot] = offset(codecs.gate_up, iq_gate_up_plane_bytes(codecs.gate_up));
+        params.tables[1][slot] = offset(codecs.down, iq_down_plane_bytes(codecs.down));
+    };
+    if (params.row_codecs == nullptr) {
+        set_tables(0, args.bank.codecs);
+    } else {
+        for (std::size_t slot = 0; slot < kIqPackCodecs; ++slot) {
+            const auto codec = args.bank.slots.codecs[slot];
+            set_tables(slot, {codec, codec});
+        }
+    }
     return params;
 }
 

@@ -201,6 +201,9 @@ constexpr int down_waves(IqExpertCodec codec, int cap) {
 // hundreds of items loop in each.
 constexpr int kItemSlots = 8;
 
+// Bytes of the table that a kPlaneBooks codec's planes end with.
+constexpr int kIqPlaneTableBytes = 4 * iq::vq4::kBookWords;
+
 static_assert(kHidden % (8 * kTileRows) == 0 && kInter % 64 == 0);
 
 // The kernel shapes: Tiles tiles of 16 rows x KSplit K ranges, one wave each, in every path; Wb
@@ -259,6 +262,22 @@ using V4          = std::uint32_t __attribute__((ext_vector_type(4)));
 using V2          = std::uint32_t __attribute__((ext_vector_type(2)));
 using WmmaI8      = int __attribute__((ext_vector_type(2)));
 using WmmaI32     = int __attribute__((ext_vector_type(8)));
+
+// Requests `bytes` from the wave-uniform address `p` from memory into the L2. A scalar prefetch
+// takes no register, nothing waits for it, and it stays outside the order in which vector loads
+// return.
+__device__ __forceinline__ void prefetch(GlobalBytes p, int bytes) {
+    constexpr int kLineBytes = 64;
+    constexpr int kCallLines = 32; // the most lines of one s_prefetch_data
+    // `p` may start inside a line, so one more line than `bytes` holds.
+#pragma unroll
+    for (int line = 0; line < bytes / kLineBytes + 1; line += kCallLines) {
+        __builtin_amdgcn_s_prefetch_data(
+            reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(p) +
+                                          static_cast<std::size_t>(line) * kLineBytes),
+            min(kCallLines, bytes / kLineBytes + 1 - line) - 1);
+    }
+}
 
 struct alignas(16) U32x4 {
     std::uint32_t x, y, z, w;
@@ -1315,6 +1334,11 @@ wave_range(const typename Column<CodecId>::Raw& first, GlobalBytes chunks, int k
         if (q + 1 < kb_count) {
             next = Col::load(DeviceLoader{chunks + (q + 1) * C::kBytes}, g, kh);
         }
+#ifdef PF_GATE
+        if constexpr (kPlaneBooks<C> && KTotal == kHidden) {
+            if (q + 2 < kb_count) { prefetch(chunks + (q + 2) * C::kBytes, C::kBytes); }
+        }
+#endif
         const typename Col::Rows rows = Col::prepare(cur, r, kh);
         const int kb                  = kb_first + q;
         float xsb[T][kSubBlocks];
@@ -1638,6 +1662,9 @@ struct Params {
     const std::int32_t* row_codecs;
     Item* down_items;
     std::int32_t bucket;
+    // By codec slot (homogeneous calls use slot 0): the byte offset in a gate|up and in a down
+    // plane of the plane's own table (kPlaneBooks), or 0 for a codec without one.
+    std::int32_t tables[2][kIqPackCodecs];
 };
 
 // Two lists of one bucket per codec slot. A mixed call uses stream-ordered projection and merge,
@@ -1656,6 +1683,32 @@ __device__ __forceinline__ int call_tokens(const Params& p) {
 
 __device__ __forceinline__ bool entry_active(std::int32_t expert, std::int32_t width) {
     return expert >= 0 && expert < width;
+}
+
+// Requests the kIqPlaneTableBytes bytes at `table`, which may differ between lanes, from memory
+// into the L2. Scalar prefetches take no register and nothing waits for them.
+__device__ __forceinline__ void prefetch_table(std::uint64_t table) {
+    constexpr int kCallLines = 32; // the most 64-byte lines of one s_prefetch_data
+    constexpr int kCallBytes = 64 * kCallLines;
+    // The instruction takes one address per wave: each pass serves the lanes that share the first
+    // waiting lane's.
+    for (bool waiting = true; waiting;) {
+        const auto low = static_cast<std::uint32_t>(
+            __builtin_amdgcn_readfirstlane(static_cast<int>(static_cast<std::uint32_t>(table))));
+        const auto high = static_cast<std::uint32_t>(
+            __builtin_amdgcn_readfirstlane(static_cast<int>(table >> 32)));
+        const std::uint64_t first = low | (static_cast<std::uint64_t>(high) << 32);
+        if (first == table) {
+            for (int offset = 0; offset < kIqPlaneTableBytes; offset += kCallBytes) {
+                __builtin_amdgcn_s_prefetch_data(
+                    // NOLINTNEXTLINE(performance-no-int-to-ptr): a device address
+                    reinterpret_cast<const void*>(
+                        static_cast<std::uintptr_t>(first + static_cast<std::uint64_t>(offset))),
+                    kCallLines - 1);
+            }
+            waiting = false;
+        }
+    }
 }
 
 // --- group
@@ -1799,6 +1852,15 @@ __device__ __forceinline__ void group_items(const Params& p, int n, const float*
         const auto record = p.records[expert];
         auto down_plane   = record;
         if constexpr (Mixed) { down_plane += iq::tag_down_offset(p.row_codecs[expert]); }
+        // Every workgroup of an item starts by staging its plane's table, which is cold in the L2.
+        const int tag = Mixed ? p.row_codecs[expert] : 0;
+        if (const int table = p.tables[0][iq::tag_slot(tag, 0)]; table != 0) {
+            prefetch_table(record + static_cast<std::uint64_t>(table));
+        }
+        if (const int table = p.tables[1][iq::tag_slot(tag, 1)]; table != 0) {
+            prefetch_table((Mixed ? down_plane : record + p.down_offset) +
+                           static_cast<std::uint64_t>(table));
+        }
         for (int k = 0; k < items; ++k) {
             const int size                   = count / items + (k < count % items ? 1 : 0);
             p.items[s_item_base[expert] + k] = Item{record, first, size};
@@ -1999,6 +2061,9 @@ gate_up_item_ksplit(GateUpLds<Codec<CodecId>, Cap>& lds, const Params& p, int ro
     const int kb1            = Sh::kb_begin(ks + 1);
     const GlobalBytes chunks = plane + (static_cast<std::size_t>(tile) * Sh::kKb + kb0) * C::kBytes;
     const typename Col::Raw raw = Col::load(DeviceLoader{chunks}, (lane & 15) & 7, lane >> 4);
+#ifdef PF_GATE
+    if constexpr (kPlaneBooks<C>) { prefetch(chunks + C::kBytes, C::kBytes); }
+#endif
 
     // Recover each column's token with a scalar load from the grouped entry order.
     int token[T];
@@ -2160,7 +2225,11 @@ __global__ void __launch_bounds__(GateUpShape::kThreads)
         const GlobalBytes plane =
             global_bytes(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(item.record)));
         if constexpr (kPlaneBooks<C>) {
+#ifdef SHARED_TABLE
+            tables.load(global_bytes(p.x_codes));
+#else
             tables.load(plane + std::size_t{kIqGateUpTiles} * kIqGateUpKb * C::kBytes);
+#endif
         }
         // Grouping caps item sizes at Cap, which bounds the compiled projection paths.
         if (tokens == 1) {
@@ -2341,6 +2410,10 @@ down_item_ksplit(DownLds<Codec<CodecId>, Cap>& lds, const Params& p, int row_blo
     const GlobalBytes chunks    = plane + wave_chunk_offset<CodecId>(row_block);
     const typename Col::Raw raw = Col::load(DeviceLoader{chunks}, (lane & 15) & 7, lane >> 4);
     std::uint32_t touched       = 0;
+#ifdef PF_DOWN
+    static_assert(Sh::kSteps == 3);
+    if constexpr (kPlaneBooks<C>) { prefetch(chunks + C::kBytes, 2 * C::kBytes); }
+#endif
     if (follow != nullptr && kL2LineBytes * lane < C::kBytes + kL2LineBytes - 1) {
         touched = DeviceLoader{follow}.word(min(kL2LineBytes * lane, C::kBytes - 4));
     }
@@ -2479,7 +2552,11 @@ __global__ void __launch_bounds__(DownShape::kThreads)
         const int tokens        = item.tokens;
         const GlobalBytes plane = down_plane(item, down_offset);
         if constexpr (kPlaneBooks<C>) {
+#ifdef SHARED_TABLE
+            tables.load(global_bytes(p.x_codes));
+#else
             tables.load(plane + std::size_t{kIqDownTiles} * kIqDownKb * C::kBytes);
+#endif
         }
         // The wave's first chunk of the slot's next item (down_item_ksplit touches it).
         const GlobalBytes follow =
