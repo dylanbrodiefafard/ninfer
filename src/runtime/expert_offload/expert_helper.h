@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/expert_mailbox.h"
+#include "runtime/expert_offload/expert_bank_check.h"
 #include "runtime/expert_offload/expert_helper_placement.h"
 #include "runtime/expert_offload/expert_directory.h"
 #include "runtime/expert_offload/expert_side_table.h"
@@ -262,6 +263,10 @@ public:
     // Qualification only: the checksum of `code`'s bank record of `bytes` bytes as a helper kernel
     // reads it on the execution stream after its queued work (launch_bank_record_checksum).
     [[nodiscard]] std::uint64_t bank_record_checksum(std::int32_t code, std::size_t bytes) const;
+    // The recheck of this bank's records against their upload checksums; null for a bank whose
+    // contents move (adaptive residency), for the MoE family, before finish_upload, and for an
+    // empty bank. The caller binds the device first (bind_device).
+    [[nodiscard]] ExpertBankCheck* bank_check() noexcept;
     // Charges `bytes` of helper VRAM, the measured cost on this device of one RAM-pool chunk's
     // registration (ExpertHelperSet::register_ram_pool), to the registration reserve place()
     // took. HipError when the charges so far exceed that reserve plus the allocator headroom.

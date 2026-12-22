@@ -1019,6 +1019,33 @@ struct ExpertHelper::Impl {
                      bank_limit_bytes, registration_unit_bytes, registration_reserve_bytes,
                      foreign_bytes, registration_use_bytes);
     }
+
+    // After the upload verified every part and before the uploader is released.
+    void prepare_bank_check() {
+        if (shape.moe || residency != ExpertResidencyMode::Static) { return; }
+        const auto checksums = uploader->checksums();
+        std::vector<ExpertBankPart> resident;
+        resident.reserve(checksums.size());
+        for (std::size_t record = 0; record < bank_slots.size(); ++record) {
+            const BankSlot& slot = bank_slots[record];
+            if (slot.ordinal < 0) { continue; }
+            for (std::size_t part = 0; part < slot.parts.parts; ++part) {
+                resident.push_back(
+                    {.record   = record,
+                     .part     = part,
+                     .offset   = slot.offset + slot.parts.offsets[part],
+                     .bytes    = slot.parts.offsets[part + 1] - slot.parts.offsets[part],
+                     .checksum = checksums[static_cast<std::size_t>(slot.ordinal) * parts + part]});
+            }
+        }
+        if (resident.empty()) { return; }
+        bank_check.emplace(
+            std::span(static_cast<const std::byte*>(records->data()), records->size()), stream,
+            std::move(resident));
+    }
+
+    // Destroyed before the bank and the stream it reads through.
+    std::optional<ExpertBankCheck> bank_check;
 };
 
 ExpertHelper::ExpertHelper(const ExpertOffloadModel& model, std::string_view pci,
@@ -1218,7 +1245,12 @@ void ExpertHelper::finish_upload() {
     }
     impl_->device.bind();
     impl_->finished_upload = impl_->uploader->finish();
+    impl_->prepare_bank_check();
     impl_->uploader.reset();
+}
+
+ExpertBankCheck* ExpertHelper::bank_check() noexcept {
+    return impl_->bank_check ? &*impl_->bank_check : nullptr;
 }
 
 void ExpertHelper::begin_service() {

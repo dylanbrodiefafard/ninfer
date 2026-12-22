@@ -1661,6 +1661,10 @@ on a started stream), one stderr line names each card, its first damaged layer, 
 and the counts, `/health` answers 503, and state held only in VRAM or RAM is discarded instead of
 saved to the SSD tier. Restart the server to continue; startup uploads and checks every record again.
 The series is present only with expert helpers, and any value above zero deserves an alert.
+`kind="resident_record"` counts expert records in a card's memory that no longer match the checksum
+their upload verified. While the engine is idle it rechecks one of the two parts of one record on
+each card every 250 ms (static residency only), about 25 minutes for a whole pass, and a mismatch
+stops the engine in the same way. `ninfer_expert_helper_rechecked_parts_total{card}` shows the progress.
 `ninfer_generation_media_requests_total` counts every generation attempt whose prompt had media,
 whatever its result.
 

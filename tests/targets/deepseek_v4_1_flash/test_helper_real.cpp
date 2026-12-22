@@ -30,6 +30,12 @@
 //                         fails with RequestErrorKind::ExpertHelperFault, the Engine becomes
 //                         unavailable, the counter names the card, and no state reaches a tier,
 //                         not even the retained lane an ordinary failure would save.
+//   --record-recheck      Program level, the pair: one full pass of the resident recheck, with
+//   decode
+//                         rounds in between, finds every record of both banks intact and reports
+//                         the time per step; after one cold record is damaged, the next pass
+//                         throws ExpertHelperDataFault naming the card, layer and record, and
+//                         decode is refused.
 //   --residency-fault     Program level, adaptive residency: with the H->RAM copy of a scripted
 //                         helper <-> RAM exchange held in flight on the x4 stream, an injected
 //                         deadline expiry fails the next boundary with HipError and commits
@@ -46,8 +52,9 @@
 //                         its boundary services them; at the end the device
 //                         tables and every record's bytes at its location are verified.
 //
-// The two partial-fault modes start the pair as a server would: NINFER_DEEPSEEK_V4_1_FLASH_PROFILE,
-// _PAIR_SPLIT and _PRIMARY_PINS give the values of --expert-profile, --expert-pair-split and
+// The two partial-fault modes and the recheck start the pair as a server would:
+// NINFER_DEEPSEEK_V4_1_FLASH_PROFILE, _PAIR_SPLIT and _PRIMARY_PINS give the values of
+// --expert-profile, --expert-pair-split and
 // --expert-primary-pins, each optional.
 //
 // Skips (77) without NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS, NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM and
@@ -578,6 +585,99 @@ void program_partial_fault(const Inputs& inputs) {
               << " clean rounds; nothing committed, later rounds refused, teardown completed\n";
 }
 
+void record_recheck(const Inputs& inputs) {
+    ninfer::DeviceContext device(0);
+    auto instance        = construct_pair(pair_options(inputs), device);
+    ds::Program& program = instance->program->program();
+    auto& helpers        = *program.expert_helpers();
+    const ds::Lane lane  = program.open_lane(2048, ds::LaneSampling{}).value();
+    const auto prefilled =
+        program.prefill_step(lane, prompt_tokens(300, 11), ds::TurnCheckpoint::Skip);
+    require(prefilled.complete, "the prompt did not complete in one step");
+    std::int32_t token = decode_one(program, lane, prefilled.next.token);
+
+    std::array<std::uint64_t, 2> parts{};
+    std::array<std::vector<std::uint64_t>, 2> addresses;
+    for (std::size_t i = 0; i < 2; ++i) {
+        addresses[i] = helpers.helper(static_cast<eo::ExpertHelperRole>(i)).bank_addresses();
+        parts[i]     = 2 * static_cast<std::uint64_t>(std::ranges::count_if(
+                               addresses[i], [](std::uint64_t address) { return address != 0; }));
+        require(parts[i] != 0, "a bank holds no record");
+    }
+    const auto pass_complete = [&](const std::array<std::uint64_t, 2>& start) {
+        const auto faults = program.expert_helper_faults();
+        return faults[0].rechecked_parts >= start[0] + parts[0] &&
+               faults[1].rechecked_parts >= start[1] + parts[1];
+    };
+    using Clock = std::chrono::steady_clock;
+    // The longest host time of one step, and of one part from its queueing to its result.
+    Clock::duration longest_step{}, longest_part{};
+    std::uint64_t steps = 0;
+    const auto started  = Clock::now();
+    while (!pass_complete({})) {
+        const auto begin  = Clock::now();
+        const auto before = program.expert_helper_faults();
+        static_cast<void>(helpers.recheck_records());
+        longest_step = std::max(longest_step, Clock::now() - begin);
+        while (true) {
+            const auto now = program.expert_helper_faults();
+            if (now[0].rechecked_parts > before[0].rechecked_parts &&
+                now[1].rechecked_parts > before[1].rechecked_parts) {
+                break;
+            }
+            static_cast<void>(helpers.recheck_records());
+        }
+        longest_part = std::max(longest_part, Clock::now() - begin);
+        // A round may start while a part is still queued.
+        if (++steps % 512 == 0) { token = decode_one(program, lane, token); }
+    }
+    const auto milliseconds = [](Clock::duration elapsed) {
+        return std::chrono::duration<double, std::milli>(elapsed).count();
+    };
+    std::cout << "record recheck: " << parts[0] << " hot and " << parts[1]
+              << " cold parts intact in " << milliseconds(Clock::now() - started) / 1000.0
+              << " s; longest step " << milliseconds(longest_step) << " ms, longest part "
+              << milliseconds(longest_part) << " ms\n";
+
+    // The last cold record, so the pass must reach it.
+    const auto last   = std::ranges::find_if(addresses[1].rbegin(), addresses[1].rend(),
+                                             [](std::uint64_t address) { return address != 0; });
+    const auto record = static_cast<std::size_t>(addresses[1].rend() - last) - 1;
+    auto& cold        = helpers.helper(eo::ExpertHelperRole::Cold);
+    cold.damage_iq_record(record, 0xFFFF);
+    std::size_t first  = 0;
+    std::int32_t layer = 0;
+    while (record >=
+           first + static_cast<std::size_t>(program.experts().table(layer).records.ne[0])) {
+        first += static_cast<std::size_t>(program.experts().table(layer).records.ne[0]);
+        ++layer;
+    }
+    const auto faults = program.expert_helper_faults();
+    const std::array start{faults[0].rechecked_parts, faults[1].rechecked_parts};
+    std::string message;
+    try {
+        while (!pass_complete({start[0] + 2, start[1] + 2})) {
+            static_cast<void>(helpers.recheck_records());
+        }
+    } catch (const ninfer::runtime::ExpertHelperDataFault& error) { message = error.what(); }
+    std::cout << "damaged record: " << message << '\n';
+    require(message.find("card " + inputs.cold_pci + " (cold) layer=" + std::to_string(layer) +
+                         " record=" + std::to_string(record - first) + " part=1 ") !=
+                    std::string::npos &&
+                message.find("stored bytes are damaged") != std::string::npos,
+            "the recheck did not name the damaged card, layer, record and part");
+    require(program.expert_helper_faults()[1].damaged_records == 1,
+            "the counter does not show the damaged record");
+    bool refused = false;
+    try {
+        decode_one(program, lane, token);
+    } catch (const ninfer::runtime::ExpertHelperDataFault&) { refused = true; }
+    require(refused, "a decode round ran on a damaged bank");
+    device.synchronize_all();
+    instance.reset();
+    std::cout << "record recheck: damage found, decode refused, teardown completed\n";
+}
+
 void engine_partial_fault(const Inputs& inputs) {
     const auto disk = std::filesystem::temp_directory_path() / "ninfer_partial_fault_kv";
     require(!std::filesystem::exists(disk), disk.string() + " exists; move it away first");
@@ -848,13 +948,14 @@ int main(int argc, char** argv) {
     const bool trace = mode == "--marked-prefill-trace" || mode == "--marked-replay-prefill-trace";
     const bool marked =
         argc == 3 && mode == "--pair-replay-fault" && std::string_view(argv[2]) == "decomp";
-    if (!marked && (argc != 2 || (mode != "--pair-replay-fault" && mode != "--engine-fault" &&
-                                  mode != "--program-fault" && mode != "--program-partial-fault" &&
-                                  mode != "--engine-partial-fault" && mode != "--residency-fault" &&
-                                  mode != "--residency-schedule" && !trace))) {
+    if (!marked &&
+        (argc != 2 || (mode != "--pair-replay-fault" && mode != "--engine-fault" &&
+                       mode != "--program-fault" && mode != "--program-partial-fault" &&
+                       mode != "--engine-partial-fault" && mode != "--record-recheck" &&
+                       mode != "--residency-fault" && mode != "--residency-schedule" && !trace))) {
         std::cerr << "usage: " << argv[0]
                   << " --engine-fault | --pair-replay-fault [decomp] | --program-fault |"
-                     " --program-partial-fault | --engine-partial-fault |"
+                     " --program-partial-fault | --engine-partial-fault | --record-recheck |"
                      " --residency-fault | --residency-schedule | --marked-prefill-trace |"
                      " --marked-replay-prefill-trace\n";
         return 2;
@@ -871,7 +972,7 @@ int main(int argc, char** argv) {
     try {
         const char* cold = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI");
         const bool pair  = mode == "--pair-replay-fault" || mode == "--program-partial-fault" ||
-                           mode == "--engine-partial-fault" || trace;
+                           mode == "--engine-partial-fault" || mode == "--record-recheck" || trace;
         if (pair && (cold == nullptr || *cold == '\0')) {
             std::cout << "skip: the pair needs NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI\n";
             return 77;
@@ -894,6 +995,8 @@ int main(int argc, char** argv) {
             program_partial_fault(inputs);
         } else if (mode == "--engine-partial-fault") {
             engine_partial_fault(inputs);
+        } else if (mode == "--record-recheck") {
+            record_recheck(inputs);
         } else if (mode == "--residency-fault") {
             residency_fault(inputs);
         } else {

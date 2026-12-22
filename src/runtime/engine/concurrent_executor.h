@@ -5748,6 +5748,35 @@ private:
         for (const auto& request : pending) { publish_failure(request); }
     }
 
+    // Waits, holding `lock` on the queue mutex, until `wake` or the maintenance deadline. Until
+    // then a Program with resident expert records to recheck does so in small steps. They run here
+    // and not as a maintenance deadline, which would end the disk tier's idle period each time.
+    // The step releases `lock`, since submit() must never queue behind it.
+    template <class Wake>
+    void wait_idle(std::unique_lock<std::mutex>& lock, const Wake& wake,
+                   const std::optional<Clock::time_point>& deadline) {
+        if constexpr (requires { instance_.program->recheck_idle_experts(); }) {
+            while (!wake()) {
+                lock.unlock();
+                std::optional<std::chrono::milliseconds> interval;
+                {
+                    std::scoped_lock execution_lock(execution_mutex_);
+                    interval = instance_.program->recheck_idle_experts();
+                }
+                lock.lock();
+                if (!interval) { break; }
+                const auto next = Clock::now() + *interval;
+                if (deadline && *deadline <= next) { break; }
+                if (queue_cv_.wait_until(lock, next, wake)) { return; }
+            }
+        }
+        if (deadline) {
+            queue_cv_.wait_until(lock, *deadline, wake);
+        } else {
+            queue_cv_.wait(lock, wake);
+        }
+    }
+
     void worker_loop() noexcept {
         // Once a decode-ready donor exists, successful binds spend frozen free-lane debt without
         // refund. A maximal decode is the only operation that refreshes it.
@@ -5853,10 +5882,12 @@ private:
                         return stopping_ || !pending_.empty() ||
                                control_dirty_.load(std::memory_order_acquire);
                     };
-                    if (maintenance_deadline) {
-                        queue_cv_.wait_until(lock, *maintenance_deadline, wake);
-                    } else {
-                        queue_cv_.wait(lock, wake);
+                    try {
+                        wait_idle(lock, wake, maintenance_deadline);
+                    } catch (...) {
+                        // Thrown by an idle recheck, which runs without the queue lock.
+                        fail_executor(std::current_exception());
+                        return;
                     }
                     // A deadline is a control boundary even when ingress stays empty.
                     if (maintenance_deadline && Clock::now() >= *maintenance_deadline &&

@@ -263,8 +263,16 @@ public:
     // Whether damaged helper data poisoned the set.
     [[nodiscard]] bool data_faulted() const noexcept { return data_fault_.has_value(); }
 
-    // Per helper in role order, its address and the rounds in which its partial was damaged at
-    // the first damaged layer. Callable from any thread.
+    // One step of the resident recheck, at an idle boundary: for every helper with a bank_check it
+    // takes the outcome of the part its last step queued and queues the next, without waiting. A
+    // part that no longer matches its upload checksum is checked once more, for the diagnosis
+    // alone, and then handled as a damaged partial is: logged with card, layer and expert, counted,
+    // and poisoning the set through an ExpertHelperDataFault. Returns whether any helper has a
+    // bank to recheck.
+    bool recheck_records();
+
+    // Per helper in role order: its address, the rounds in which its partial was damaged at the
+    // first damaged layer, and the outcome of the resident rechecks. Callable from any thread.
     [[nodiscard]] std::vector<ExpertHelperFaultStats> data_faults() const;
     // Qualification only, once per injection, for the helper of `role` (std::logic_error for Cold
     // in a one-helper set): the next decode or prefill start (Start) or the
@@ -349,10 +357,14 @@ private:
     // The active round's mailbox sequence by role index; zero for a helper outside it.
     std::array<std::uint64_t, kMaxExpertHelpers> round_sequences_{};
     std::optional<ExpertHelperDataFault> data_fault_;
+    // The first record index of every layer, for naming a damaged record (IQ family).
+    std::vector<std::size_t> layer_begins_;
 
     struct DataFaultCounters {
         std::atomic<std::uint64_t> nonfinite_rounds{0};
         std::atomic<std::uint64_t> out_of_range_rounds{0};
+        std::atomic<std::uint64_t> damaged_records{0};
+        std::atomic<std::uint64_t> rechecked_parts{0};
     };
 
     std::array<DataFaultCounters, kMaxExpertHelpers> data_fault_counters_;

@@ -1087,7 +1087,7 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   target_link_libraries(ninfer_deepseek_v4_1_flash_helper_real_test PRIVATE
     ninfer_engine ninfer_deepseek_v4_1_flash)
   foreach(mode IN ITEMS engine-fault pair-replay-fault program-fault program-partial-fault
-      engine-partial-fault residency-fault residency-schedule)
+      engine-partial-fault record-recheck residency-fault residency-schedule)
     string(REPLACE "-" "_" test_mode "${mode}")
     add_test(NAME ninfer_deepseek_v4_1_flash_helper_${test_mode}_real_test
       COMMAND ${NINFER_TEST_LAUNCHER}

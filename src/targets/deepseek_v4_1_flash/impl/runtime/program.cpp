@@ -2383,6 +2383,22 @@ bool Program::poll_idle_expert_movement() {
     return service_expert_movement(false);
 }
 
+std::optional<std::chrono::milliseconds> Program::recheck_idle_experts() {
+    require_no_pending_verify();
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    if (helpers_) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now < next_recheck_) {
+            return std::chrono::ceil<std::chrono::milliseconds>(next_recheck_ - now);
+        }
+        if (!helpers_->recheck_records()) { return std::nullopt; }
+        next_recheck_ = now + kRecheckInterval;
+        return kRecheckInterval;
+    }
+#endif
+    return std::nullopt;
+}
+
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
 bool Program::service_copy_refill(FlexRefillPhase phase) {
     if (movement_held_) { return false; }

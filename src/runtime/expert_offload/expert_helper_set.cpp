@@ -512,13 +512,50 @@ void ExpertHelperSet::require_valid_partials(std::string_view phase) {
     throw ExpertHelperDataFault(*data_fault_);
 }
 
+bool ExpertHelperSet::recheck_records() {
+    check_failure();
+    bool any = false;
+    for (std::size_t index = 0; index < count_; ++index) {
+        ExpertBankCheck* const bank = helpers_[index]->bank_check();
+        if (bank == nullptr) { continue; }
+        any = true;
+        helpers_[index]->bind_device();
+        const auto outcome = bank->step();
+        if (!outcome) { continue; }
+        DataFaultCounters& counters = data_fault_counters_[index];
+        counters.rechecked_parts.fetch_add(1);
+        if (outcome->matches) { continue; }
+        counters.damaged_records.fetch_add(1);
+        const ExpertBankPart& part = *outcome->part;
+        const auto layer           = std::ranges::upper_bound(layer_begins_, part.record) - 1;
+        const std::string where    = "expert helper data fault in resident memory: card " +
+                                     pcis_[index] + (index == kHot ? " (hot)" : " (cold)") +
+                                     " layer=" + std::to_string(layer - layer_begins_.begin()) +
+                                     " record=" + std::to_string(part.record - *layer) +
+                                     " part=" + std::to_string(part.part) +
+                                     " no longer matches its upload checksum";
+        // Poison before the second read, which may fail.
+        data_fault_.emplace(where);
+        data_fault_.emplace(where +
+                            (bank->matches_now(part)
+                                 ? "; a second read matches, so the first read was wrong"
+                                 : "; a second read agrees, so the stored bytes are damaged"));
+        std::fprintf(stderr, "%s; execution is poisoned\n", data_fault_->what());
+        throw ExpertHelperDataFault(*data_fault_);
+    }
+    if (any) { hot().bind_device(); }
+    return any;
+}
+
 std::vector<ExpertHelperFaultStats> ExpertHelperSet::data_faults() const {
     std::vector<ExpertHelperFaultStats> stats;
     for (std::size_t index = 0; partials_ && index < count_; ++index) {
         const DataFaultCounters& counters = data_fault_counters_[index];
         stats.push_back({.card                = pcis_[index],
                          .nonfinite_rounds    = counters.nonfinite_rounds.load(),
-                         .out_of_range_rounds = counters.out_of_range_rounds.load()});
+                         .out_of_range_rounds = counters.out_of_range_rounds.load(),
+                         .damaged_records     = counters.damaged_records.load(),
+                         .rechecked_parts     = counters.rechecked_parts.load()});
     }
     return stats;
 }

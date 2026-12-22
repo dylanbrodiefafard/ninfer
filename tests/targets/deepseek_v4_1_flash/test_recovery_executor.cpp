@@ -721,10 +721,26 @@ public:
 
     void shutdown_kv_tiers(const ninfer::LoadProgress& = {}) { ++tier_shutdowns; }
 
+    // Idle rechecks of expert records: off, on, or finding a damaged one.
+    enum class Recheck { Off, Clean, Damaged };
+    std::atomic<Recheck> recheck{Recheck::Off};
+    std::atomic<std::uint32_t> recheck_steps{0};
+
+    [[nodiscard]] std::optional<std::chrono::milliseconds> recheck_idle_experts() {
+        if (recheck == Recheck::Off) { return std::nullopt; }
+        if (recheck == Recheck::Damaged) {
+            throw rt::ExpertHelperDataFault("scripted damaged record");
+        }
+        ++recheck_steps;
+        return std::chrono::milliseconds(1);
+    }
+
     [[nodiscard]] std::vector<ninfer::ExpertHelperFaultStats> expert_helper_faults() const {
         return {{.card                = "0000:16:00.0",
                  .nonfinite_rounds    = helper_data_fault ? 1U : 0U,
-                 .out_of_range_rounds = 0}};
+                 .out_of_range_rounds = 0,
+                 .damaged_records     = 0,
+                 .rechecked_parts     = recheck_steps}};
     }
 
     void set_cache_idle(bool) {}
@@ -3773,6 +3789,52 @@ void helper_data_fault(const ds::Frontend& frontend) {
           "a stopped Engine must still report its helper faults");
 }
 
+// Record rechecks run while the worker is idle, let requests through, and stop the Engine when
+// they find damage although no request is active.
+void idle_record_recheck(const ds::Frontend& frontend) {
+    ScriptProgram program;
+    program.attempts.assign(2, Tokens{41, fi::kEosToken});
+    program.recheck = ScriptProgram::Recheck::Clean;
+    ScriptLoaded loaded{frontend};
+    ScriptInstance instance;
+    instance.program = &program;
+    instance.loaded  = &loaded;
+    ninfer::EngineOptions options;
+    options.max_concurrency = 1;
+    rt::ConcurrentExecutor<ScriptInstance> executor(instance, options);
+    const auto submit = [&] {
+        auto prompt        = frontend.prepare_tokens(Tokens{0, 31, 32});
+        const auto summary = prompt.summary();
+        rt::ResolvedRequestOptions request;
+        request.execution.requested_output_tokens = 1;
+        return executor.submit(std::move(prompt), summary, 0.0, std::move(request),
+                               ninfer::OutputDelivery::TerminalOnly);
+    };
+    const auto await = [](const auto& ready) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!ready() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return ready();
+    };
+    check(await([&] { return program.recheck_steps >= 3; }), "an idle Engine must recheck records");
+    check(submit().wait(nullptr, {}).generated_token_ids.size() == 1,
+          "a request must run between idle rechecks");
+    const std::uint32_t before = program.recheck_steps;
+    check(await([&] { return program.recheck_steps >= before + 3; }),
+          "rechecks must resume after a request");
+    program.recheck = ScriptProgram::Recheck::Damaged;
+    check(await([&] { return !executor.available(); }) && program.tier_shutdowns == 1,
+          "a damaged record must stop an idle Engine");
+    bool refused = false;
+    try {
+        static_cast<void>(submit());
+    } catch (const ninfer::RequestError& error) {
+        refused = error.kind() == ninfer::RequestErrorKind::Unavailable;
+    }
+    check(refused, "an Engine stopped by a damaged record must refuse new requests");
+}
+
 } // namespace
 
 int main() {
@@ -3799,6 +3861,7 @@ int main() {
     answer_cycle_recheck_probes(*tokenizer);
     cancel_completing_prefill(frontend);
     helper_data_fault(frontend);
+    idle_record_recheck(frontend);
     if (failures == 0) { std::cout << "PASS\n"; }
     return failures == 0 ? 0 : 1;
 }

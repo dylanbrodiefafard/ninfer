@@ -1159,6 +1159,10 @@ std::optional<std::chrono::milliseconds> EngineProgram::poll_idle_expert_movemen
     return std::chrono::milliseconds(1);
 }
 
+std::optional<std::chrono::milliseconds> EngineProgram::recheck_idle_experts() {
+    return impl_->program.recheck_idle_experts();
+}
+
 RequestBasePlan
 EngineProgram::plan_request_base(const PreparedPrompt& prompt,
                                  const runtime::ResolvedExecutionOptions& options) const {

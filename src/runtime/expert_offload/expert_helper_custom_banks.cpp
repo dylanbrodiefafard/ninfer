@@ -30,8 +30,12 @@ void ExpertHelperSet::place(const ExpertOffloadModel& model,
         throw std::logic_error("only adaptive residency registers a RAM pool");
     }
     const auto records = expert_record_count(model);
-    const bool pair    = count_ == kMaxExpertHelpers;
-    const bool mixed   = !std::get<IqExpertRecords>(model.records).row_pairs.empty();
+    const auto& iq     = std::get<IqExpertRecords>(model.records);
+    for (std::size_t layer = 0; layer < iq.layers.size(); ++layer) {
+        layer_begins_.push_back(iq.begin(layer));
+    }
+    const bool pair  = count_ == kMaxExpertHelpers;
+    const bool mixed = !iq.row_pairs.empty();
     if (mixed && (!pair || instances_ != ExpertHelperInstances::PerDevice ||
                   residency_ != ExpertResidencyMode::Static)) {
         throw std::invalid_argument("mixed IQ banks require two physical static helpers");

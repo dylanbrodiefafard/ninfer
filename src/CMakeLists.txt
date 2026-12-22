@@ -397,6 +397,7 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   ninfer_hip_target(ninfer_expert_offload_hip)
   target_link_libraries(ninfer_expert_offload_hip PRIVATE ninfer_hip_core ninfer_hip_ops)
   target_sources(ninfer_expert_offload PRIVATE
+    runtime/expert_offload/expert_bank_check.cpp
     runtime/expert_offload/expert_helper.cpp
     runtime/expert_offload/expert_helper_placement.cpp
     runtime/expert_offload/expert_helper_set.cpp

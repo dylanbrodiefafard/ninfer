@@ -81,6 +81,9 @@ public:
     // count bytes and parts.
     [[nodiscard]] ExpertHelperUploadStats finish();
 
+    // The CPU checksum of every part by ordinal; verified once finish() has returned.
+    [[nodiscard]] std::span<const std::uint64_t> checksums() const noexcept { return expected_; }
+
 private:
     std::span<std::byte> destination_;
     const HipStream& stream_;

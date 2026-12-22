@@ -438,6 +438,10 @@ public:
     // Polls pending expert movement when the executor has no requests. A failure poisons the
     // executor. A returned delay asks for another poll unless ingress wakes the worker first.
     [[nodiscard]] std::optional<std::chrono::milliseconds> poll_idle_expert_movement();
+    // Rechecks a small part of the expert helpers' resident records while the executor has nothing
+    // to do, and returns when to call again; nullopt when there is nothing to recheck. A failure
+    // poisons the executor.
+    [[nodiscard]] std::optional<std::chrono::milliseconds> recheck_idle_experts();
     [[nodiscard]] bool has_decode_expert_refill() const noexcept;
     // Called after a joined decode only with no queued, active or interrupted prefill.
     void poll_decode_expert_refill();

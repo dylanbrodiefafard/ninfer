@@ -1294,11 +1294,15 @@ struct EngramStats {
     std::optional<StallHistogramSnapshot> round_helper_join;
 };
 
-// Rounds in which one expert helper card returned damaged partial results.
+// What validation found on one expert helper card: rounds with damaged partial results, and
+// resident records that no longer match their upload checksum.
 struct ExpertHelperFaultStats {
     std::string card; // PCI address
     std::uint64_t nonfinite_rounds    = 0;
     std::uint64_t out_of_range_rounds = 0;
+    std::uint64_t damaged_records     = 0;
+    // Record parts rechecked while idle; a record has two.
+    std::uint64_t rechecked_parts = 0;
 };
 
 struct RuntimeStats {

@@ -1051,14 +1051,24 @@ std::string render_text(const MetricsSnapshotData& data) {
 
     if (!stats.expert_helper_faults.empty()) {
         w.family("ninfer_expert_helper_data_faults_total",
-                 "Rounds in which an expert helper card returned damaged partial results. The "
-                 "first one makes the Engine unavailable.",
+                 "Rounds in which an expert helper card returned damaged partial results, and "
+                 "resident records that no longer match their checksum. The first one makes the "
+                 "Engine unavailable.",
                  "counter");
         for (const auto& helper : stats.expert_helper_faults) {
             w.sample(label_text({{"card", helper.card}, {"kind", "nonfinite"}}),
                      helper.nonfinite_rounds);
             w.sample(label_text({{"card", helper.card}, {"kind", "out_of_range"}}),
                      helper.out_of_range_rounds);
+            w.sample(label_text({{"card", helper.card}, {"kind", "resident_record"}}),
+                     helper.damaged_records);
+        }
+        w.family("ninfer_expert_helper_rechecked_parts_total",
+                 "Resident expert record parts rechecked against their checksum while idle; a "
+                 "record has two.",
+                 "counter");
+        for (const auto& helper : stats.expert_helper_faults) {
+            w.sample(label_text({{"card", helper.card}}), helper.rechecked_parts);
         }
     }
 
@@ -1308,7 +1318,9 @@ Json render_json(const MetricsSnapshotData& data) {
         for (const auto& helper : stats.expert_helper_faults) {
             faults.push_back({{"card", helper.card},
                               {"nonfinite", helper.nonfinite_rounds},
-                              {"out_of_range", helper.out_of_range_rounds}});
+                              {"out_of_range", helper.out_of_range_rounds},
+                              {"resident_record", helper.damaged_records},
+                              {"rechecked_parts", helper.rechecked_parts}});
         }
     }
     if (stats.engram) {

@@ -284,6 +284,10 @@ enum class TurnCheckpoint : std::uint8_t { Capture, KeepExisting, Skip };
  */
 class Program {
 public:
+    // One step rechecks one part of about 6,000 on each card, so a whole pass over the banks takes
+    // about 25 idle minutes, and a request that arrives during a step waits for one checksum
+    // kernel.
+    static constexpr std::chrono::milliseconds kRecheckInterval{250};
     // Prompt tokens one prefill_step appends at most: the unit at which the Engine may run other
     // lanes' decode rounds between two steps of a long prompt.
     static constexpr std::int32_t kSuperChunkTokens = 16384;
@@ -666,6 +670,12 @@ public:
     // Throws on a failed move; the Engine poisons execution rather than retrying it.
     [[nodiscard]] bool poll_idle_expert_movement();
 
+    // At a settled idle boundary: takes one step of the helpers' resident recheck
+    // (ExpertHelperSet::recheck_records) when kRecheckInterval has passed since the last, and
+    // returns the time until the next; nullopt when no helper bank can be rechecked. A damaged
+    // record throws runtime::ExpertHelperDataFault and poisons execution.
+    [[nodiscard]] std::optional<std::chrono::milliseconds> recheck_idle_experts();
+
     [[nodiscard]] bool has_primary_flex() const noexcept {
         return experts_->primary_mirrors() != nullptr;
     }
@@ -878,6 +888,7 @@ private:
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     std::unique_ptr<runtime::expert_offload::ExpertHelperSet> helpers_;
     StallHistogram helper_joins_;
+    std::chrono::steady_clock::time_point next_recheck_;
     // Drained before teardown can release the shared staging or the destination KV pool.
     std::unique_ptr<PrimaryFlexCopy> flex_copy_;
     std::unique_ptr<PairExpertCopy> pair_copy_;
