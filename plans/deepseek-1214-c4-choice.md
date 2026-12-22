@@ -7,7 +7,7 @@ control much more precision. In this morning's tests it was clearly closer to th
 
 **What you decide:** which pack goes first, and whether 3 to 4% less speed with one request is fine. Every new pack costs about that much.
 
-**B is not quite the pack described to you at 01:50.** News was added to the choice of experts, the new format did worse in one part of the experts, and
+**B is not quite the pack described to you at 01:50.** News was added to the choice of experts, the new format showed no gain in one part of the experts, and
 the cards turned out to have room for 1 GB more. Everything on this page is about B as it is now. Its pack file is about two thirds assembled.
 **Assembling is stopped until you say yes to this version:**
 
