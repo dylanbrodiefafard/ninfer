@@ -31,7 +31,9 @@ def layer_rows(group):
 
 def arm_list(path):
     spec = json.loads(path.read_text())
-    return ",".join(["full", "null", "packed", *spec.get("builtin", []), *spec["arms"]])
+    # `null` repeats `full` as a noise check. An arms file can leave it out: no verdict reads it.
+    noise = ["null"] if spec.get("null", True) else []
+    return ",".join(["full", *noise, "packed", *spec.get("builtin", []), *spec["arms"]])
 
 
 def unit(args):

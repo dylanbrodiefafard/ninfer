@@ -67,12 +67,14 @@ for unit in "$@"; do
         echo "$name: does not fit before the cutoff; stopping"
         exit 0
     fi
+    # A stuck run ends through gpu.sh's stall check. The cap only backs that up, so it is far above any
+    # estimate: a run that is merely slow must not lose its result.
     # A lost attempt is kept beside the new one.
     attempt=$out/attempt-$(date +%s)
     mkdir -p "$attempt"
     mode=()
     [[ $cards == pair ]] && mode=(--pair)
-    NEWS_MIN_GIB=$gib NEWS_CAP_MIN=$((minutes * 3)) "$NEWS/gpu.sh" ${mode[@]+"${mode[@]}"} \
+    NEWS_MIN_GIB=$gib NEWS_CAP_MIN=720 "$NEWS/gpu.sh" ${mode[@]+"${mode[@]}"} \
         "$attempt/run.log" --arms-file "$arms_file" --manifest "$manifest" --groups "$groups" \
         --arms "$list" --out "$attempt/scores.json"
     ln -sfn "$(basename "$attempt")" "$out/result"
