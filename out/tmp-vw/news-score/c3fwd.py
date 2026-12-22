@@ -819,6 +819,7 @@ def main():
             t0 = time.monotonic()
             recorder.new_layer()
             bank = LW(source, quant, L, device, decode)
+            bank.seals.entries += tables.entries  # With the sums from the start of the run.
             blocks = {}
             for arm in arms:
                 for key, cfg in ((arm.name, arm), ((arm.name, PROMPT), arm.prompt)):
@@ -856,7 +857,6 @@ def main():
                     flush=True,
                 )
             bank.seals.verify(f"weights of layer {L}")
-            tables.verify(f"layer {L}")
             del blocks, bank
             if device.type == "cuda":
                 torch.cuda.empty_cache()
