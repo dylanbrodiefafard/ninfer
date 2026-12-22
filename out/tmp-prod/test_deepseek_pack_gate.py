@@ -375,15 +375,22 @@ def test_a_campaign_on_the_earlier_build_is_taken_over_where_it_holds(tmp_path, 
     }.items():
         monkeypatch.setattr(pack, name, value)
     monkeypatch.setattr(pack.codec, "results_root", lambda _: earlier_codec)
+    split = {"old": False, "new": False}
+    monkeypatch.setattr(pack, "splits_at_the_last_message", split.get)
     argv = config()["argv"]
     prompts = argv["new"].index("--kv-ram-system-prompts") + 1
-    plan = dict.fromkeys(pack.EARLIER_SAME, "x") | {"pack": "a", "argv": argv}
+    plan = dict.fromkeys(pack.EARLIER_SAME, "x") | {
+        "pack": "a",
+        "argv": argv,
+        "source_revision": "new",
+    }
     plan["gate_sha256"] = pack.gate_sources()
     other = plan | {
+        "source_revision": "old",
         "argv": {
             arm: ["/build/old", *words[1:prompts], "16", *words[prompts + 1 :]]
             for arm, words in argv.items()
-        }
+        },
     }
     # The scripts of the earlier build's gate that name a build.
     ported = dict.fromkeys(pack.PORTED_SCRIPTS, "old")
@@ -424,6 +431,9 @@ def test_a_campaign_on_the_earlier_build_is_taken_over_where_it_holds(tmp_path, 
     assert value["arm"] == "final" and value["from_build"] == pack.EARLIER_BUILD
     assert "backup" not in value
     passed(earlier_codec)
+    split["new"] = True  # Other replies, although `program` may be identical.
+    assert take(*pack.PARTS) == scores
+    split["new"] = False
     with pytest.raises(RuntimeError, match="program first"):
         take("turns")
     passed(codec_root)

@@ -33,8 +33,9 @@ an evening from another worktree.
 
 What a finished campaign of the same pack on deepseek-1214-c4-v9k measured is taken over where it holds for
 this build too, if both campaigns have the same files, settings and helper scripts. `coding` and `starts`
-score the pack's own bytes without the server. `leaks`, `turns` and `replies` need the part `program` of the
-codec gates of both builds: it shows that this build computes the base build's logits bit for bit. Speed,
+score the pack's own bytes without the server. `leaks`, `turns` and `replies` are taken over only from a
+build that splits prompts in the same way, which c4-v9k does not, and need the part `program` of the codec
+gates of both builds: it shows that this build computes the base build's logits bit for bit. Speed,
 start-up, memory, long contexts, loop recovery and the correctness of the pack run on this build.
 
 --backup ID seals a second pack for the same session. The first pack's scoring runs score it too. When
@@ -533,6 +534,19 @@ def earlier_campaign(config, part):
     return root
 
 
+def splits_at_the_last_message(revision):
+    """Whether the server of this commit ends a prompt's prefill at its last message first.
+
+    Such a server computes the few tokens behind the message in a pass of their own, so its logits
+    and replies differ from those of a server that prefills the prompt as one append. `program` of
+    the codec gate prefills without that split and cannot show the difference.
+    """
+    source = "src/targets/deepseek_v4_1_flash/impl/engine/engine_program.cpp"
+    return "turn_frontier" in gate.run(
+        "git", "-C", str(gate.CHECKOUT), "show", f"{revision}:{source}"
+    )
+
+
 def take_earlier(root, config, part):
     """Take over what this pack's campaign on the earlier build measured, where it holds here too."""
     begun = any((root / f"step-{name}.json").is_file() for name in STEPS.get(part, ()))
@@ -542,6 +556,12 @@ def take_earlier(root, config, part):
     if other is None or not (other / f"{part}.json").is_file():
         return
     if part in REPLY_PARTS:
+        before = json.loads((other / "plan.json").read_text())["source_revision"]
+        if splits_at_the_last_message(before) != splits_at_the_last_message(
+            config["source_revision"]
+        ):
+            print(f"{part}: not taken over, {EARLIER_BUILD} splits prompts differently", flush=True)
+            return
         if not codec_part_done("program", codec.results_root(EARLIER_BUILD)):
             print(f"{part}: not taken over, {EARLIER_BUILD} has not passed `program`", flush=True)
             return
