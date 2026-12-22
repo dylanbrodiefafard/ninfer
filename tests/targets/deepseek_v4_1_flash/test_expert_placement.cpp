@@ -936,13 +936,19 @@ struct TypedInventory {
         }
     }
 
+    // The typed records of every layer, which the constructor always creates.
+    [[nodiscard]] const auto& layers() const {
+        if (!files.mixed_layers) { throw std::logic_error("typed inventory without records"); }
+        return *files.mixed_layers;
+    }
+
     [[nodiscard]] std::uint64_t bytes(std::size_t slot) const {
-        const auto& file = files.mixed_layers->at(slot / kWidth).at(slot % kWidth);
+        const auto& file = layers().at(slot / kWidth).at(slot % kWidth);
         return file.gate_up.bytes + file.down.bytes;
     }
 
     [[nodiscard]] bool has_mxfp4(std::size_t slot) const {
-        const auto pair = files.mixed_layers->at(slot / kWidth).at(slot % kWidth).codecs;
+        const auto pair = layers().at(slot / kWidth).at(slot % kWidth).codecs;
         return pair.gate_up == ninfer::ops::IqExpertCodec::Mxfp4 ||
                pair.down == ninfer::ops::IqExpertCodec::Mxfp4;
     }
@@ -1150,7 +1156,7 @@ void check_codecs_on_every_card() {
         bool native = false;
         for (std::size_t row = 0; row < TypedInventory::kWidth; ++row) {
             const auto slot = layer * TypedInventory::kWidth + row;
-            const auto pair = files.mixed_layers->at(layer).at(row).codecs;
+            const auto pair = inventory.layers().at(layer).at(row).codecs;
             require(dispatch.tags[layer * 320 + row] == ninfer::ops::iq_expert_codec_tag(pair),
                     "every row needs its codec tag");
             if (plan.tiers[slot] != ds::ExpertTier::Device) { continue; }
@@ -1163,12 +1169,14 @@ void check_codecs_on_every_card() {
     // One IQ pair with whole MXFP4 records keeps the separate MXFP4 pass only while the primary
     // holds all of them; that pass would otherwise read a helper's record address.
     TypedInventory uniform;
-    for (auto& records : *uniform.files.mixed_layers) {
+    auto one_pair = uniform.layers();
+    for (auto& records : one_pair) {
         const auto iq = records.back();
         for (auto& file : records) {
             if (file.codecs != records.front().codecs) { file = iq; }
         }
     }
+    uniform.files.mixed_layers = std::move(one_pair);
     ds::ExpertPlacementPlan owners;
     owners.tiers.assign(uniform.counts.size(), ds::ExpertTier::Device);
     auto layer = ds::plan_mixed_dispatch(uniform.files, owners, model).layers.front();
@@ -1190,7 +1198,8 @@ void check_typed_upload() {
         const auto& range = upload.ranges[i];
         for (std::size_t j = 0; j < run.slots.size(); ++j) {
             const auto slot   = run.slots[j];
-            const auto& file  = inventory.files.mixed_layers->at(slot / TypedInventory::kWidth)
+            const auto& file  = inventory.layers()
+                                    .at(slot / TypedInventory::kWidth)
                                     .at(slot % TypedInventory::kWidth);
             const auto& plane = run.down ? file.down : file.gate_up;
             require(range.range.offset + j * range.unit_bytes == plane.offset &&

@@ -1,8 +1,8 @@
 #pragma once
 
 // The gfx1201 lane decode of an MXB3_BOOK64 record chunk (storage-layouts.md Section 8.7), used by
-// Column<IqExpertCodec::Mxb3> in iq_clamped_experts_helper.hip. It compiles for the host too, where
-// tests/ops/test_mxb3_lane.cpp runs it lane by lane.
+// Column<IqExpertCodec::Mxb3> in iq_clamped_experts_helper_kernels.cuh. It compiles for the host
+// too, where tests/ops/test_mxb3_lane.cpp runs it lane by lane.
 //
 // --- Loads ------------------------------------------------------------------------------------
 //

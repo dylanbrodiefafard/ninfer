@@ -1,7 +1,7 @@
 # Expert codecs on the R9700: qualification and expected cost
 
 The run below covers MXB3, MXFP4 and the IQ kernels of the merged code (branch
-`deepseek-1214-r9700-codecs`). The analysis after it is MXFP4's, from before the MXB3 branch moved the
+`deepseek-1214-codec`). The analysis after it is MXFP4's, from before the MXB3 branch moved the
 activation reorder to the shared-memory store. Nothing here has run on a GPU yet; values marked
 *estimate* are to be replaced by the results.
 
@@ -13,7 +13,7 @@ It takes one R9700 lock (`.ninfer-coordination/gpu.lock`) for the whole run, wai
 limit, and stops 15 minutes after it is granted. It then waits up to 60 s for both R9700s to hold less
 than 2 GB and for 30 GB of host memory. Stopping the script at any point also ends the program in the
 container, and the lock is released only after that. RTX 5090 kernel tests may run beside it. It times
-kernels, so the caller sets `out/tmp-prod/TIMED-RUN` once the first log, `results-codecs/mxb3.log`,
+kernels, so the caller sets `out/tmp-prod/TIMED-RUN` once the first log, `results-codec-branch/mxb3.log`,
 appears. `CARD`, `BUILD` and `RESULTS` override the card UUID, the build directory and the output
 directory.
 

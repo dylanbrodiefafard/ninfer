@@ -191,8 +191,8 @@ def test_create_only_bundle_publication(sealed_encoder, monkeypatch):
 def test_signal_during_bundle_build(sealed_encoder, signum):
     args = sealed_encoder
     script = """
-import signal
 import sys
+import time
 from pathlib import Path
 
 import mixcodec_encode as enc
@@ -206,7 +206,10 @@ enc.requests = lambda *_: ([], {}, [])
 def populate(_, stage, *_jobs):
     enc.store(stage, "planes/first.bin", b"sample")
     print("ready", flush=True)
-    signal.pause()
+    # Not signal.pause(): a signal delivered just before the call would leave it waiting.
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        time.sleep(0.01)
     raise AssertionError("expected a termination signal")
 
 enc.populate = populate
