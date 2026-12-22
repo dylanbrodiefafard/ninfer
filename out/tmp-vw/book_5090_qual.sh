@@ -5,8 +5,7 @@
 #
 #   out/tmp-vw/book_5090_qual.sh CODEC BUILD_DIR RECORDS RESULTS_DIR
 #
-# BOOK_ALTERNATIVE=BUILD_DIR also times the format with the benchmark of a second build, in turns with the
-# first.
+# BOOK_ALTERNATIVE=BUILD_DIR also tests a second build and times the format with it, in turns with the first.
 #
 # BOOK_RACECHECK=1 runs racecheck instead of the other steps, for at most 30 minutes. It is too slow to
 # share their budget, and a step that is cut off restarts from zero.
@@ -127,7 +126,7 @@ if ((racecheck)); then
     step racecheck 1800 "${sanitizer[@]}" racecheck "$experts" "--$codec-sanitizer"
     exit
 fi
-# Expected 5 s, 60 s, 240 s.
+# Expected 5 s, 115 s, 55 s.
 step decode 120 "$decode"
 step records 400 "$experts" "--$codec-records" /records.bin
 step op 900 "$experts" "--$codec"
@@ -144,11 +143,12 @@ if [[ -n $alternative ]]; then
         step "speed-other-$round" 300 "$other" --mixed --pairs "$own" "${decode_widths[@]}"
         step "speed-own-$round" 300 "$bench" --mixed --pairs "$own" "${decode_widths[@]}"
     done
+    step op-other 900 "$alternative/tests/ninfer_iq_clamped_experts_test" "--$codec"
     step prefill-other 300 "$other" --mixed --pairs "$own" "${prefill[@]}"
 fi
 step speed-2 300 "$bench" --mixed --pairs "$reverse" "${decode_widths[@]}"
 step prefill-2 300 "$bench" --mixed --pairs "$reverse" "${prefill[@]}"
-# Expected 120 s.
+# Expected 20 s.
 step memcheck 900 "${sanitizer[@]}" memcheck "$experts" "--$codec-sanitizer"
-grep -hE "per-expert|prefill" "$results"/speed-*.log "$results"/prefill-*.log
+grep -E "per-expert|prefill" "$results"/speed-*.log "$results"/prefill-*.log
 echo "ALL PASS in $((SECONDS - start)) s"
