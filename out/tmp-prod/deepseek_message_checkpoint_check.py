@@ -2,18 +2,20 @@
 """Check on all three GPUs what a chat keeps cached after its client drops a cancelled reply.
 
   program   the Program test of the turn frontier: every checkpoint equals a prefill that ends there
+  engine    the Engine test in replay mode, with its cancelled and dropped reply
   served    two servers in turn, `before` and `after` the change, on the production command. At
             about 10,000 and 200,000 tokens each sends the same synthetic conversations and reports
             the cached tokens and the time to the first token of the request after the cancelled one
 
 Without --execute this prints the container command. It refuses to start beside production or
-without both GPU locks. A part that has passed is not run again.
+without both GPU locks. A part that has passed is not run again. `served` holds the TIMED-RUN mark.
 """
 
 import argparse
 import http.client
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -32,7 +34,10 @@ NAME = "ninfer-deepseek-message-checkpoint"
 PACKS = gate.CHECKOUT / "models/deepseek-1214-packs"
 PACK = Path(gate.PACK) / "step2/superset.ninfer"
 ENGRAM = "/ai/deepseek-v4.1-flash-1214-ninfer/engram/deepseek-v4.1-flash-1214-engram-iq4nl.bin"
-REPLAY_TEST = "tests/ninfer_deepseek_v4_1_flash_prefill_replay_real_test"
+TESTS = {
+    "program": ["tests/ninfer_deepseek_v4_1_flash_prefill_replay_real_test"],
+    "engine": [gate.ENGINE_TEST, "--prefill-mode", "replay"],
+}
 # The image production runs.
 IMAGE = "sha256:deda9bffb853fab9fb70f3d9d7c2cb2054b1c0b1e81dbfbec43cb315a4ab6b62"
 PORT = 8002
@@ -41,7 +46,7 @@ SIZES = (10_000, 200_000)
 # Tokens of one synthetic log line, for the prompt sizes; the report gives the exact counts.
 LINE_TOKENS = 19
 # Minutes of the whole container, as an estimate and as the cap.
-MINUTES = {"program": (4, 12), "served": (13, 30)}
+MINUTES = {"program": (4, 12), "engine": (8, 20), "served": (13, 30)}
 ENTRY = codec.ENTRY.replace("deepseek_codec_gate.py", Path(__file__).name)
 TOOL = {
     "type": "function",
@@ -224,22 +229,23 @@ def served(output):
     return results, problems
 
 
-def program(output):
+def gpu_test(part, output):
     env = os.environ | {
         "NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS": f"/models/{PACK}",
         "NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM": ENGRAM,
         "NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI": gate.HELPERS[0],
         "NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI": gate.HELPERS[1],
     }
-    log = output / "program.log"
-    with gate.workload([str(BUILDS["after"] / REPLAY_TEST)], log, env=env) as process:
+    log = output / f"{part}.log"
+    test, *options = TESTS[part]
+    with gate.workload([str(BUILDS["after"] / test), *options], log, env=env) as process:
         code = process.wait()
     print(log.read_text()[-3000:], flush=True)
-    return {"exit": code}, [] if code == 0 else [f"the Program test ended with {code}"]
+    return {"exit": code}, [] if code == 0 else [f"the {part} test ended with {code}"]
 
 
 def worker(part, output):
-    results, problems = {"program": program, "served": served}[part](output)
+    results, problems = SERVED[part](output) if part in SERVED else gpu_test(part, output)
     status = "fail" if problems else "pass"
     (output / "result.json").write_text(
         json.dumps({"status": status, "problems": problems, "results": results}, indent=1) + "\n"
@@ -280,15 +286,25 @@ def launch_argv(part, output):
     return [*argv, IMAGE, "-ec", ENTRY, "sh", str(60 * MINUTES[part][1]), part, "--output=/ab"]
 
 
-def main():
+def stop(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+# The parts that start servers and report times; the others run a program of TESTS.
+SERVED = {"served": served}
+
+
+def main(description):
     parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawTextHelpFormatter
+        description=description, formatter_class=argparse.RawTextHelpFormatter
     )
     parser.add_argument("part", choices=MINUTES)
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--output", type=Path, help=argparse.SUPPRESS)
     options = parser.parse_args()
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, stop)
     if options.worker:
         return worker(options.part, options.output)
     output = ROOT / options.part
@@ -305,7 +321,8 @@ def main():
     gate.check_memory()
     output.mkdir(parents=True, exist_ok=True)
     try:
-        return subprocess.run(argv, check=False).returncode
+        with codec.timed_run("served" if options.part in SERVED else ""):
+            return subprocess.run(argv, check=False).returncode
     except BaseException:
         # Killing the docker client leaves the container running.
         subprocess.run(["docker", "stop", "--time", "60", NAME], check=False, capture_output=True)
@@ -313,4 +330,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(__doc__))
