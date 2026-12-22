@@ -51,6 +51,7 @@ enum class Routes { Both, Mixed, Local, Hot, Cold };
 enum class Copy { None, ToPrimary, ToHot, ToCold };
 enum class Fault { None, HotInvalidCrossAbort, ColdInvalid, HotSealed };
 enum class Publish { Separate, Pair, RankedPair };
+enum class Pricing { Layer, Record };
 
 void require(bool ok, const char* what) {
     if (!ok) { throw std::runtime_error(what); }
@@ -488,7 +489,7 @@ void check_bank(const MockBank& bank, const Packet& packet, ExpertWireError fail
 
 void check_device(const DeviceContext& device, const Input& in,
                   const std::array<Packet, 2>& packets, Publish publish, Fault fault,
-                  const RouterInput* router = nullptr) {
+                  const RouterInput* router = nullptr, Pricing pricing = Pricing::Layer) {
     DeviceArena arena(std::size_t{8} << 20);
     auto x                 = ops::allocate_i8g32_activation(arena, kHidden, in.group_stride);
     auto ids               = arena.alloc(DType::I32, {kRoutes, in.tokens});
@@ -529,6 +530,23 @@ void check_device(const DeviceContext& device, const Input& in,
         costs                   = {{10'000, 1, 1}, {2, 2, 2}, {3, 3, 3}};
     }
     upload(eligibility, copies);
+    if (pricing == Pricing::Record) {
+        // The single candidate dominates the durable bottleneck. Charging it on the
+        // destination instead must select the same exact packet and local mask as the oracle.
+        std::array<std::uint32_t, 3 * kExperts> reads;
+        for (std::size_t row = 0; row < kExperts; ++row) {
+            reads[3 * row]     = costs.primary.record_ns;
+            reads[3 * row + 1] = costs.hot.record_ns;
+            reads[3 * row + 2] = costs.cold.record_ns;
+        }
+        reads[3 * 2 + 2]   = 0xfff0'0000U;
+        const auto service = arena.alloc(DType::I32, {3, kExperts});
+        upload(service, reads);
+        costs.mixed_record_ns = static_cast<const std::uint32_t*>(service.data);
+        costs.launch_ns[0]    = 3000;
+        costs.launch_ns[1]    = 2000;
+        costs.launch_ns[2]    = 5000;
+    }
     const auto mask = [&](std::size_t plane) {
         return Tensor(static_cast<std::int32_t*>(partition.data) + plane * kStride, DType::I32,
                       {kMask});
@@ -752,6 +770,38 @@ void check_device(const DeviceContext& device, const Input& in,
     }
 }
 
+void check_mixed(const DeviceContext& device) {
+    Input narrow(ops::kIqPairRouteMaxTokens, Routes::Both, Copy::ToPrimary);
+    const auto router = rank_fixture(narrow, 320);
+    const std::array ranked{expected_packet(narrow, 0), expected_packet(narrow, 1)};
+    check_device(device, narrow, ranked, Publish::RankedPair, Fault::None, &router,
+                 Pricing::Record);
+    Input wide(49, Routes::Mixed, Copy::ToPrimary);
+    const std::array packets{expected_packet(wide, 0), expected_packet(wide, 1)};
+    for (const auto path : {Publish::Pair, Publish::Separate}) {
+        check_device(device, wide, packets, path, Fault::None, nullptr, Pricing::Record);
+    }
+}
+
+// Layers with fewer experts than the cal1 core, in the smaller router bucket.
+void check_narrow(const DeviceContext* device) {
+    for (const int width : {129, 173, 191}) {
+        for (const int tokens : {4, ops::kIqPairRouteMaxTokens}) {
+            Input in(tokens, Routes::Both, Copy::None);
+            const auto router = rank_fixture(in, width);
+            const std::array packets{expected_packet(in, 0), expected_packet(in, 1)};
+            require(std::ranges::all_of(in.ids, [&](int id) { return id < width; }),
+                    "a padding row must never win a route");
+            if (device == nullptr) {
+                check_cpu(in, packets);
+            } else {
+                check_device(*device, in, packets, Publish::Separate, Fault::None, &router);
+                check_device(*device, in, packets, Publish::RankedPair, Fault::None, &router);
+            }
+        }
+    }
+}
+
 void run(bool cpu) {
     struct Case {
         int tokens;
@@ -829,18 +879,32 @@ void run(bool cpu) {
     };
     if (cpu) {
         check(nullptr);
+        check_narrow(nullptr);
     } else {
         const DeviceContext device;
         check(&device);
+        check_narrow(&device);
+        check_mixed(device);
     }
 }
 } // namespace
 
 int main(int argc, char** argv) {
     try {
-        const bool cpu = argc == 2 && std::string_view(argv[1]) == "--cpu";
-        require(cpu || argc == 1, "usage: ninfer_iq_pair_mailbox_test [--cpu]");
-        run(cpu);
+        const bool cpu       = argc == 2 && std::string_view(argv[1]) == "--cpu";
+        const bool sanitizer = argc == 2 && std::string_view(argv[1]) == "--sanitizer";
+        const bool narrow    = argc == 2 && std::string_view(argv[1]) == "--narrow";
+        require(argc == 1 || cpu || sanitizer || narrow,
+                "usage: ninfer_iq_pair_mailbox_test [--cpu | --sanitizer | --narrow]");
+        if (narrow) {
+            const DeviceContext device;
+            check_narrow(&device);
+        } else if (sanitizer) {
+            const DeviceContext device;
+            check_mixed(device);
+        } else {
+            run(cpu);
+        }
         std::printf("OK iq_pair_mailbox (%s)\n", cpu ? "CPU" : "CUDA");
         return 0;
     } catch (const std::exception& error) {

@@ -69,6 +69,12 @@ struct IqHelperExpertBank {
     const std::uint64_t* records = nullptr;
     IqExpertCodecPair codecs;
     std::int32_t width = kIqExpertsPerLayer;
+
+    // Mixed only. Immutable I32 [width] tags (iq_expert_codec_tag), and the launch bounds
+    // including all records eligible for this phase, not just this packet's routes.
+    const std::int32_t* row_codecs = nullptr;
+    IqCodecCounts gate_up_eligible{};
+    IqCodecCounts down_eligible{};
 };
 
 /**
@@ -104,25 +110,26 @@ struct IqClampedExpertsHelperArgs {
 /**
  * Device workspace of iq_clamped_experts_helper for every call with max_tokens <= this
  * max_tokens: the route grouping, the A8 down-projection input and the FP32 per-route
- * contributions; device_bytes(max_tokens) bytes, about 136 KiB per token (542 MiB at 4096; the
- * contributions are 120 KiB per token of it). The workspace must not overlap any call operand
- * (unchecked). Allocated on the device current at construction, with its counters zeroed; every
- * completed call leaves them zero again. Calls sharing a workspace must be ordered (one stream, or
- * explicit dependencies): it serves one call at a time. A call that does not complete (an aborted
- * launch or graph, a device fault) may leave the counters in an arbitrary state, and a later call
- * would then merge or signal wrongly: after any failed round, the owner calls reset() before the
- * next call.
+ * contributions. Storage is device_bytes(max_tokens, schedule) bytes, of which 120 KiB per token
+ * holds contributions. It is allocated on the device current at construction and must not overlap
+ * any call operand (unchecked). A completed homogeneous call leaves its counters zero. Mixed
+ * grouping overwrites the counts and bases for each Work packet; mapped Skip clears them. Calls
+ * sharing a workspace must be ordered on one stream or by explicit dependencies. After an
+ * incomplete call, the owner must reset() before reuse because the counters may be inconsistent.
  */
 class IqClampedExpertsHelperWorkspace {
 public:
     /** Allocates and zeroes the workspace; max_tokens in [1, kIqHelperMaxTokens]. */
-    explicit IqClampedExpertsHelperWorkspace(std::int32_t max_tokens);
+    explicit IqClampedExpertsHelperWorkspace(
+        std::int32_t max_tokens, IqExpertSchedule schedule = IqExpertSchedule::Homogeneous);
 
     /**
      * Device bytes a workspace for max_tokens allocates; throws std::invalid_argument outside
      * [1, kIqHelperMaxTokens].
      */
-    [[nodiscard]] static std::size_t device_bytes(std::int32_t max_tokens);
+    [[nodiscard]] static std::size_t
+    device_bytes(std::int32_t max_tokens,
+                 IqExpertSchedule schedule = IqExpertSchedule::Homogeneous);
     ~IqClampedExpertsHelperWorkspace();
 
     IqClampedExpertsHelperWorkspace(const IqClampedExpertsHelperWorkspace&)            = delete;
@@ -131,6 +138,8 @@ public:
     [[nodiscard]] std::int32_t max_tokens() const noexcept { return max_tokens_; }
 
     [[nodiscard]] int device() const noexcept { return device_; }
+
+    [[nodiscard]] IqExpertSchedule schedule() const noexcept { return schedule_; }
 
     [[nodiscard]] std::byte* base() const noexcept { return base_; }
 
@@ -146,6 +155,7 @@ private:
     std::byte* base_         = nullptr;
     std::int32_t max_tokens_ = 0;
     int device_              = 0;
+    IqExpertSchedule schedule_;
 };
 
 /**
@@ -170,13 +180,17 @@ private:
  * IQ2_XS and IQ1_M, each 16-K half by its own level, the two products added in int32); each
  * sub-block integer times x's FP32 group scale is accumulated in FP32 per super-block, which is
  * then scaled by the row's d / 8 and accumulated over a fixed super-block range (gate|up: two
- * ranges of 10, down: three of 3), and the range sums are added in range order. SiLU, the clamps
- * and the product are FP32. The product h is quantized per (token, route, 32 intermediate rows) to
- * int8 with scale amax / 127 and codes rint(h / scale) (round to nearest even), and the down
- * projection takes those codes and scales the same way. That quantization dominates the error
- * against the oracle (about 1e-2 relative L2); each route's contribution w_j E_{e_j}(x_t) is FP32,
- * a token's contributions are summed in FP32 in slot order j = 0..5 starting from +0, and the sum
- * is rounded once to BF16 (round to nearest even).
+ * ranges of 10, down: three of 3), and the range sums are added in range order. An MXFP4 plane has
+ * one power-of-two scale per row and sub-block and no row scale: each sub-block integer is
+ * multiplied by the FP32 product of that scale and x's group scale and accumulated over the range
+ * directly. An MXB3 plane has
+ * one level 8 >> o per row and sub-block, o the sub-block's exponent offset, and the row factor
+ * 2^(B - 134) in the place of d / 8. SiLU, the clamps and the product are FP32. The product h is
+ * quantized per (token, route, 32 intermediate rows) to int8 with scale amax / 127 and codes rint(h
+ * / scale) (round to nearest even), and the down projection takes those codes and scales the same
+ * way. That quantization dominates the error against the oracle (about 1e-2 relative L2); each
+ * route's contribution w_j E_{e_j}(x_t) is FP32, a token's contributions are summed in FP32 in slot
+ * order j = 0..5 starting from +0, and the sum is rounded once to BF16 (round to nearest even).
  *
  * Every arithmetic step of a token is the same whatever the other tokens of the call, max_tokens
  * or the token's position: y[t,:] is bit-identical for identical x_t, route entries and records.

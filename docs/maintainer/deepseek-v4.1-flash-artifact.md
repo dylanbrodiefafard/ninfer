@@ -89,6 +89,7 @@ pre-tokenizer `joyai-llm`, BOS 0, EOS 1, padding 1, no automatic BOS or EOS. The
 | Source type | Stored as | Transform |
 |---|---|---|
 | IQ1_M, IQ2_XXS, IQ2_XS routed experts | `GGML_IQ1_M`, `GGML_IQ2_XXS`, `GGML_IQ2_XS`, `iq-lane-tiles-v1` | gate and up fused by 8-row interleave; every bit field copied into lane streams |
+| MXFP4 routed experts of the source checkpoint, 3-bit | `MXB3_BOOK64`, `iq-lane-tiles-v1` | the source exponents kept, each 32-weight sub-block's values mapped to one of 64 fixed eight-entry books by the importance-weighted encoder (`mxb3_encode.py`); slug `mxb3` in either plane of a marked record |
 | Q5_K | `GGML_Q5_K`, `ggml-block-rows-v1` | the GGUF bytes unchanged |
 | Q8_0 (`attn_q_a`, `attn_kv`) | `W8G32_F16S`, `row-split-k128-v1` | each block's FP16 `d` and 32 int8 codes become one W8 group (canonicalized, `tensor-formats.md` Section 3.6) |
 | BF16, F32 | `BF16`, `FP32`, `contiguous-le-v1` | the GGUF words unchanged |
@@ -186,8 +187,8 @@ extra ID order. Router rows list unique source IDs in ascending order and includ
 only the six unbiased sqrt-softplus scores are normalized. DSpark is unchanged. Inactive
 records stay on disk. Both expanded profiles require two static helpers without flex mirrors.
 Code puts extras on Hot before stocking mirrors. Decomp prices the ragged IQ inventory across
-all three banks and allocates optional static helper mirrors last. Source MXFP4 replacements are
-primary-only and never mirrored; the 5090 computes separate IQ and native job groups into the
+all three banks and allocates optional static helper mirrors last. Source MXFP4 replacements
+are primary-only and never mirrored unless `--expert-primary-pins none` or a pin list releases them; the 5090 computes separate IQ and native job groups into the
 same per-route contribution slots and merges in router order. The required decomp policy
 tensor `text/routed_experts/decomp_hot_mirror_min_bytes` (`I32 [2]`, one nonnegative little-endian
 signed 64-bit value) sets the minimum post-durable Hot budget for mirrors. This is a space floor,
@@ -215,6 +216,30 @@ exact turn-control rows contribute four times to both sums and counts. The packe
 sealed population, ordered IDs, and shared gate/up/down support. For IQ extras it pools each
 layer's activation-square mean and adds 128 pseudo-observations of that mean to each record's
 sums and count. Unobserved records use that mean rather than fictional samples or a code imatrix.
+The experimental marked decomp object set is specified in
+[`plans/deepseek-1214-mixcodec.md`](../../plans/deepseek-1214-mixcodec.md). Its marker,
+`text/routed_experts/decomp_codec_inventory_version`, is contiguous-le I32 `[1]` with value
+1. It replaces the legacy decomp expert planes with typed pair buckets, not the logical
+router directory or the cal1/code contents. Any two codecs may share a record, gate and up in one
+and down in the other, and any card may own or copy a record when its kernels read both codecs
+(`helper` in `kIqExpertCodecs`, `include/ninfer/ops/iq_expert_record.h`); `--expert-primary-pins`
+keeps records on the 5090. Marked decomp uses the same two-static-helper,
+no-tail admission contract, with per-record byte accounting and per-projection codec schedules.
+The primary and each helper reduce their routed contributions once; the helper returns one
+BF16 partial per compact column. The marker and the selected typed planes are part of the
+marked decomp SSD identity. Cal1 and code validate the extension but exclude it from their
+identities and execution paths. Mixed device qualification remains pending; see the
+[qualification commands](../../plans/deepseek-1214-mixcodec-qual.md).
+
+Marker value 2 is a separate inventory. Decomp is then the artifact's only expert profile, and the
+default one: the artifact has no `routed_experts/{gate_up,down}`, no `code` objects and no
+`decomp_extra/source_ids`. A layer names any 6 to 320 experts, in or outside the cal1 core, and every
+one has a record in a codec bucket, also in the layer's default codecs. Rows of
+`router/decomp/rows` are (source ID, row, row) in ascending ID order; the router uses the 224-row
+bucket up to 224 experts and the 320-row bucket above. `kept_experts` and the 192-row router stay
+as the checkpoint's canonical cal1 identity; router rows of cal1 experts must equal them.
+`tools.convert.deepseek_v4_1_flash.typed_decomp` builds both marked inventories from an expert list.
+
 The code and decomp encodings are independent. A profile may be appended to a canonical cal1
 artifact or one already containing the other profile.
 

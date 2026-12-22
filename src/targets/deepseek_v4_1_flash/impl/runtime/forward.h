@@ -235,7 +235,7 @@ public:
     // Device bytes of the workspace, and of the workspace a Forward of these bounds allocates.
     [[nodiscard]] std::size_t workspace_bytes() const noexcept { return arena_.capacity(); }
 
-    enum class ExpertWorkspace : std::uint8_t { Fixed, PrimaryMirrors, Pair };
+    enum class ExpertWorkspace : std::uint8_t { Fixed, PrimaryMirrors, Pair, MixedPair };
     // The second form includes the attention workspace for `state`'s capacity and the
     // mirror partition and/or pair prefill maps when the placement needs them. Pass
     // measure_helper_wait only when prefill timing is enabled and helpers are present.

@@ -18,6 +18,36 @@ from .inventory import EXPERTS, HIDDEN, INTERMEDIATE, LAYERS, build_plan, down_c
 CORE_IDS = "text/routed_experts/kept_experts"
 DECOMP_MIRROR_FLOOR = "text/routed_experts/decomp_hot_mirror_min_bytes"
 CONTIGUOUS = "contiguous-le-v1"
+DECOMP_CODEC_VERSION = TensorSpec(
+    "text/routed_experts/decomp_codec_inventory_version", (1,), "I32", CONTIGUOUS
+)
+# The marker's values. A shared inventory extends the packed cal1 core. A separate one is the
+# artifact's only profile: it names any MIN_EXPERTS to 320 experts of a layer, each has its own
+# record in a codec bucket, and the artifact stores no core planes.
+SHARED_CORE, SEPARATE = 1, 2
+MIN_EXPERTS = 6  # The routes of one token.
+
+
+class PlaneCodec(NamedTuple):
+    """A routed-plane codec: its artifact format, and the pinned llama.cpp type that encodes it.
+
+    A codec without a llama.cpp type needs its own entry in mixcodec_encode.ENCODERS.
+    """
+
+    format: str
+    llama_type: str | None
+
+
+# In the order of kIqExpertCodecs (include/ninfer/ops/iq_expert_record.h), with the same slugs.
+CODECS = {
+    "iq1_m": PlaneCodec("GGML_IQ1_M", "IQ1_M"),
+    "iq2_xxs": PlaneCodec("GGML_IQ2_XXS", "IQ2_XXS"),
+    "iq2_xs": PlaneCodec("GGML_IQ2_XS", "IQ2_XS"),
+    "mxfp4": PlaneCodec("MXFP4_E2M1", None),
+    "mxb3": PlaneCodec("MXB3_BOOK64", None),
+}
+NATIVE_PAIR = ("mxfp4", "mxfp4")
+CODEC_PAIRS = tuple((gate, down) for gate in CODECS for down in CODECS)
 
 
 class Profile(NamedTuple):
@@ -122,41 +152,68 @@ def directory_rows(core, keep):
     return extras, np.array([(v, slots[v], row) for row, v in enumerate(keep)], dtype="<i4")
 
 
+def separate_rows(keep):
+    """The (source ID, router row, router row) relation of one layer of a separate inventory."""
+    if (
+        not MIN_EXPERTS <= len(keep) <= DECOMP.max_width
+        or list(keep) != sorted(set(keep))
+        or not 0 <= keep[0] <= keep[-1] < 384
+    ):
+        raise ValueError("a separate layer needs 6 to 320 IDs in increasing source ID order")
+    return np.array([(v, row, row) for row, v in enumerate(keep)], dtype="<i4")
+
+
 def router_stride(width):
     return CODE.max_width if width <= CODE.max_width else DECOMP.max_width
 
 
-def profile_specs(layer, profile, width, native_count=0, native_extras=0):
-    p = layer_prefix(layer)
-    router = p + f"router/{profile.name}/"
-    extra_path = p + profile.extra_path
-    extra = width - EXPERTS
+def router_specs(layer, profile, width):
+    router = layer_prefix(layer) + f"router/{profile.name}/"
     stride = router_stride(width)
-    routers = (
+    return (
         TensorSpec(router + "rows", (width, 3), "I32", CONTIGUOUS),
         TensorSpec(router + "gate", (stride, HIDDEN), "BF16", CONTIGUOUS),
         TensorSpec(router + "bias", (stride,), "FP32", CONTIGUOUS),
     )
+
+
+def core_plane_names():
+    return {
+        layer_prefix(layer) + "routed_experts/" + part
+        for layer in range(LAYERS)
+        for part in ("gate_up", "down")
+    }
+
+
+def profile_directory_specs(layer, profile, width):
+    extra_path = layer_prefix(layer) + profile.extra_path
+    extra = width - EXPERTS
+    routers = router_specs(layer, profile, width)
     specs = (TensorSpec(extra_path + "source_ids", (extra,), "I32", CONTIGUOUS),) if extra else ()
-    specs += routers
+    return specs + routers
 
-    def planes(prefix, count, gate_up, down):
-        return (
-            TensorSpec(
-                prefix + "gate_up", (count, 2 * INTERMEDIATE, HIDDEN), gate_up, "iq-lane-tiles-v1"
-            ),
-            TensorSpec(prefix + "down", (count, HIDDEN, INTERMEDIATE), down, "iq-lane-tiles-v1"),
-        )
 
-    iq_count = extra - native_extras
+def expert_plane_specs(prefix, count, gate_up, down):
+    return (
+        TensorSpec(
+            prefix + "gate_up", (count, 2 * INTERMEDIATE, HIDDEN), gate_up, "iq-lane-tiles-v1"
+        ),
+        TensorSpec(prefix + "down", (count, HIDDEN, INTERMEDIATE), down, "iq-lane-tiles-v1"),
+    )
+
+
+def profile_specs(layer, profile, width, native_count=0, native_extras=0):
+    specs = profile_directory_specs(layer, profile, width)
+    extra_path = layer_prefix(layer) + profile.extra_path
+    iq_count = width - EXPERTS - native_extras
     if iq_count:
-        specs += planes(
+        specs += expert_plane_specs(
             extra_path, iq_count, "GGML_" + gate_up_codec(layer), "GGML_" + down_codec(layer)
         )
     if native_count:
         native_path = extra_path + "native/"
         specs += (TensorSpec(native_path + "source_ids", (native_count,), "I32", CONTIGUOUS),)
-        specs += planes(native_path, native_count, "MXFP4_E2M1", "MXFP4_E2M1")
+        specs += expert_plane_specs(native_path, native_count, "MXFP4_E2M1", "MXFP4_E2M1")
     return specs
 
 
@@ -204,6 +261,56 @@ def freeze_inventory(core, keep, native):
     )
 
 
+def bucket_prefix(layer, pair):
+    return layer_prefix(layer) + DECOMP.extra_path + f"codec/{'-'.join(pair)}/"
+
+
+def bucket_specs(layer, pair, count):
+    if pair not in CODEC_PAIRS or not 0 < count <= DECOMP.max_width:
+        raise ValueError("invalid mixed decomp codec group")
+    prefix = bucket_prefix(layer, pair)
+    return (
+        TensorSpec(prefix + "source_ids", (count,), "I32", CONTIGUOUS),
+        *expert_plane_specs(prefix, count, *(CODECS[codec].format for codec in pair)),
+    )
+
+
+def default_pair(layer):
+    return gate_up_codec(layer).lower(), down_codec(layer).lower()
+
+
+def mixed_bucket_specs(artifact, objects, layer, core, extra):
+    """Validate bucket members; every extra must have exactly one physical record. The core of a
+    separate inventory is empty, so all of its records are extras."""
+    claimed = set()
+    inherited = set(core)
+    extras = set(extra)
+    active = inherited | extras
+    for pair in CODEC_PAIRS:
+        name = bucket_prefix(layer, pair) + "source_ids"
+        if name not in objects:
+            continue
+        obj = objects[name]
+        if isinstance(obj, ResourceObject) or len(obj.shape) != 1:
+            raise ValueError(f"{name}: invalid codec bucket directory")
+        specs = bucket_specs(layer, pair, obj.shape[0])
+        for spec in specs:
+            checked_spec(objects, spec)
+        with artifact.payload(name) as raw:
+            ids = np.frombuffer(bytes(raw), "<i4").tolist()
+        if (
+            ids != sorted(set(ids))
+            or not set(ids) <= active
+            or claimed.intersection(ids)
+            or (pair == default_pair(layer) and inherited.intersection(ids))
+        ):
+            raise ValueError(f"{name}: invalid codec bucket members")
+        claimed.update(ids)
+        yield from specs
+    if not extras <= claimed:
+        raise ValueError(f"layer {layer}: missing codec buckets for decomp extras")
+
+
 def object_spec(obj):
     if isinstance(obj, ResourceObject):
         return ResourceSpec(obj.name, obj.encoding, obj.bytes)
@@ -227,10 +334,26 @@ def closed_base_specs(artifact, companion=()):
         raise ValueError("base artifact lacks vocabulary") from exc
     expected = {entry.spec for entry in build_plan(vocabulary.bytes)}
     expected.update(companion)
+    if inventory_version(artifact) == SEPARATE:
+        core_planes = core_plane_names()
+        expected = {spec for spec in expected if spec.name not in core_planes}
     expected.update(validate_profile_directory(artifact))
     if set(specs) != expected:
         raise ValueError("base has an incomplete or unrecognized DeepSeek inventory")
     return specs
+
+
+def inventory_version(artifact):
+    """The marker of a typed decomp inventory, or None for an unmarked artifact."""
+    objects = {obj.name: obj for obj in artifact.objects}
+    if DECOMP_CODEC_VERSION.name not in objects:
+        return None
+    checked_spec(objects, DECOMP_CODEC_VERSION)
+    with artifact.payload(DECOMP_CODEC_VERSION.name) as version:
+        value = int.from_bytes(version, "little")
+    if value not in (SHARED_CORE, SEPARATE):
+        raise ValueError("unknown decomp codec inventory version")
+    return value
 
 
 def checked_spec(objects, spec):
@@ -244,11 +367,18 @@ def validate_profile_directory(artifact: Artifact) -> set[TensorSpec]:
     extension_specs = set()
     objects = {obj.name: obj for obj in artifact.objects}
     core = None
+    if inventory_version(artifact) == SEPARATE and (
+        core_plane_names() & objects.keys()
+        or any("/router/code/" in name or "/" + CODE.extra_path in name for name in objects)
+    ):
+        raise ValueError("a separate decomp inventory stores no other expert profile")
     for profile in PROFILES:
         router = f"/router/{profile.name}/"
         names = {name for name in objects if router in name or "/" + profile.extra_path in name}
-        if profile == DECOMP and DECOMP_MIRROR_FLOOR in objects:
-            names.add(DECOMP_MIRROR_FLOOR)
+        if profile == DECOMP:
+            names.update(
+                name for name in (DECOMP_MIRROR_FLOOR, DECOMP_CODEC_VERSION.name) if name in objects
+            )
         if not names:
             continue
         if core is None:
@@ -296,6 +426,10 @@ def native_ids(artifact, layer, profile):
 
 def validate_profile(artifact, objects, profile, core):
     bound = set()
+    mixed = profile == DECOMP and DECOMP_CODEC_VERSION.name in objects
+    separate = mixed and inventory_version(artifact) == SEPARATE
+    if mixed:
+        bound.add(DECOMP_CODEC_VERSION)
     if profile == DECOMP:
         floor = TensorSpec(DECOMP_MIRROR_FLOOR, (2,), "I32", CONTIGUOUS)
         checked_spec(objects, floor)
@@ -310,23 +444,34 @@ def validate_profile(artifact, objects, profile, core):
             obj is None
             or isinstance(obj, ResourceObject)
             or len(obj.shape) != 2
-            or not EXPERTS <= obj.shape[0] <= profile.max_width
+            or not (MIN_EXPERTS if separate else EXPERTS) <= obj.shape[0] <= profile.max_width
         ):
             raise ValueError(f"{rows_name}: missing or invalid profile width")
         width = obj.shape[0]
-        native = native_ids(artifact, layer, profile)
+        native = [] if mixed else native_ids(artifact, layer, profile)
+        checked_spec(objects, TensorSpec(rows_name, (width, 3), "I32", CONTIGUOUS))
         rows = np.frombuffer(bytes(artifact.payload(rows_name)), "<i4").reshape(-1, 3)
-        extra, expected = directory_rows(keep, rows[:, 0].tolist())
+        if separate:
+            extra, expected = rows[:, 0].tolist(), separate_rows(rows[:, 0].tolist())
+        else:
+            extra, expected = directory_rows(keep, rows[:, 0].tolist())
         if not set(native) <= set(rows[:, 0]):
             raise ValueError(f"{rows_name}: source MXFP4 IDs must be active")
-        specs = profile_specs(layer, profile, width, len(native), len(set(native) & set(extra)))
+        if separate:
+            specs = router_specs(layer, profile, width)
+            bound.update(mixed_bucket_specs(artifact, objects, layer, (), extra))
+        elif mixed:
+            specs = profile_directory_specs(layer, profile, width)
+            bound.update(mixed_bucket_specs(artifact, objects, layer, keep, extra))
+        else:
+            specs = profile_specs(layer, profile, width, len(native), len(set(native) & set(extra)))
         for spec in specs:
             checked_spec(objects, spec)
         bound.update(specs)
-        has_extra = width > EXPERTS
+        has_extra = not separate and width > EXPERTS
         ids = np.frombuffer(bytes(artifact.payload(specs[0].name)), "<i4") if has_extra else []
         _, gate, bias = specs[int(has_extra) : int(has_extra) + 3]
-        if not np.array_equal(ids, extra) or not np.array_equal(rows, expected):
+        if (not separate and not np.array_equal(ids, extra)) or not np.array_equal(rows, expected):
             raise ValueError(f"layer {layer}: inconsistent physical slots and router rows")
         ordered.append(rows[:, 0])
         for spec, part in ((gate, "gate"), (bias, "bias")):
@@ -337,11 +482,10 @@ def validate_profile(artifact, objects, profile, core):
             original = np.frombuffer(
                 bytes(artifact.payload(layer_prefix(layer) + "router/" + part)), dtype
             ).reshape(EXPERTS, -1)
-            live = rows[:, 1] < EXPERTS
-            if (
-                not np.array_equal(target[np.flatnonzero(live)], original[rows[live, 1]])
-                or target[len(rows) :].any()
-            ):
+            slots = {source: slot for slot, source in enumerate(keep)}
+            live = [(row, slots[e]) for row, e in enumerate(rows[:, 0].tolist()) if e in slots]
+            packed, stored = np.array(live, dtype=np.intp).reshape(-1, 2).T
+            if not np.array_equal(target[packed], original[stored]) or target[len(rows) :].any():
                 raise ValueError(f"{spec.name}: cal1 or structural padding differs")
     if profile == CODE:
         check_code_keep(ordered)

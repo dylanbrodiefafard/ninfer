@@ -31,7 +31,7 @@ static_assert(kPairThreads >= kIqPartitionMaxTokens && kPairThreads / 32 >= iq_p
 // block sorts both possible move keys per expert together; lane 0 scans them and emits
 // the three 16-byte-aligned mask planes. The sort pads excess keys with sentinels;
 // the prefix scan sees only the first two keys per expert. No pass rereads the route array.
-template <int kThreads>
+template <int kThreads, bool Mixed>
 __device__ void select_pair_partition(const std::int32_t* __restrict__ ids,
                                       const std::uint32_t* __restrict__ eligibility,
                                       IqPairRoundCost cost, std::uint32_t* __restrict__ partition,
@@ -57,8 +57,12 @@ __device__ void select_pair_partition(const std::int32_t* __restrict__ ids,
     for (int i = thread; i < kIqExpertsPerLayer * pair::kColumnWords; i += kThreads) {
         round.columns[i / pair::kColumnWords][i % pair::kColumnWords] = 0;
     }
-    if (thread < 3) { round.active[thread] = 0; }
-    if (thread == 0) { round.mapped = 0; }
+    if constexpr (Mixed) {
+        if (thread < 3) { round.mixed_reads[thread] = 0; }
+    } else {
+        if (thread < 3) { round.active[thread] = 0; }
+        if (thread == 0) { round.mapped = 0; }
+    }
     __syncthreads();
     int degree[2]{};
     if (thread < tokens) {
@@ -95,18 +99,22 @@ __device__ void select_pair_partition(const std::int32_t* __restrict__ ids,
 #pragma unroll
     for (int i = 0; i < kKeysPerThread; ++i) {
         const int key_index = thread + i * kThreads;
-        keys[i]             = pair::kUnusedKey;
+        keys[i]             = pair::kSentinel<Mixed>;
         if (key_index >= kPairKeys) { continue; }
         const bool second = key_index >= kIqExpertsPerLayer;
         const int expert  = key_index % kIqExpertsPerLayer;
         int side          = -1;
         if (pair::any_column(round, expert)) {
             side    = pair::owner(eligibility, expert);
-            keys[i] = pair::candidate(round, eligibility, cost, expert, side, second);
+            keys[i] = pair::candidate<Mixed>(round, eligibility, cost, expert, side, second);
         }
-        mirrored |= keys[i] != pair::kUnusedKey;
+        mirrored |= keys[i] != pair::kSentinel<Mixed>;
         // kIqExpertsPerLayer is warp-aligned, so all lanes agree on this branch.
-        if (!second) {
+        if constexpr (Mixed) {
+            if (!second && side >= 0) {
+                atomicAdd(&round.mixed_reads[side], cost.mixed_record_ns[expert * 3 + side]);
+            }
+        } else if (!second) {
             for (int card = 0; card < 3; ++card) {
                 const auto active = __ballot_sync(0xffffffffU, side == card);
                 if (lane == 0 && active != 0) { atomicAdd(&round.active[card], __popc(active)); }
@@ -125,22 +133,23 @@ __device__ void select_pair_partition(const std::int32_t* __restrict__ ids,
         return;
     }
     // The all-ones sentinel follows every valid key (iq_pair's key bound).
-    Sort(sort).SortBlockedToStriped(keys, 0, pair::kKeyBits);
+    Sort(sort).SortBlockedToStriped(keys, 0, pair::kSortBits<Mixed>);
     for (int i = 0; i < kKeysPerThread; ++i) {
         const auto index = static_cast<unsigned>(i * kThreads) + threadIdx.x;
         if (index < kPairKeys) { sorted[index] = keys[i]; }
     }
     __syncthreads();
     if (thread == 0) {
-        const auto best = pair::choose(round, sorted, kPairKeys, cost, remaining, tokens);
-        pair::write_partition(eligibility, sorted, best, partition);
+        const auto best = pair::choose<Mixed>(round, sorted, kPairKeys, cost, remaining, tokens);
+        pair::write_partition<Mixed>(eligibility, sorted, best, partition);
     }
 }
 
+template <bool Mixed>
 __global__ void __launch_bounds__(kPairThreads)
     pair_round_partition(const std::int32_t* ids, const std::uint32_t* eligibility,
                          IqPairRoundCost cost, std::uint32_t* partition, int tokens) {
-    select_pair_partition<kPairThreads>(ids, eligibility, cost, partition, tokens);
+    select_pair_partition<kPairThreads, Mixed>(ids, eligibility, cost, partition, tokens);
 }
 
 // A compact row is the token's A8 activation in the helper's row-major planes: for every group g,
@@ -218,7 +227,8 @@ struct PairPublish {
 // compact index; a shared inverse map lets the block stripe the 16-byte-aligned I8G32-to-A8
 // copy directly into the pinned slot. Only the slot leader touches the guard and publication
 // word. Every payload writer fences at system scope before the final CTA barrier.
-template <bool kMirrors, bool kRank, int kThreads = kRank ? kPairRankThreads : kPairThreads>
+template <bool kMirrors, bool kRank, bool Mixed = false,
+          int kThreads = kRank ? kPairRankThreads : kPairThreads>
 __global__ void __launch_bounds__(kThreads)
     pair_mailbox_publish(I8G32RowPayload::Args input, const std::int32_t* ids, const float* weights,
                          IqPairRouteSelection router, PairPublish publish, std::uint32_t layer,
@@ -251,7 +261,8 @@ __global__ void __launch_bounds__(kThreads)
     if constexpr (kMirrors) {
         alignas(16)
             __shared__ std::uint32_t partition[kIqPairPartitionPlanes * kIqPairMaskStrideWords];
-        select_pair_partition<kThreads>(ids, publish.eligibility, publish.cost, partition, tokens);
+        select_pair_partition<kThreads, Mixed>(ids, publish.eligibility, publish.cost, partition,
+                                               tokens);
         __syncthreads();
         if (blockIdx.x == 0 && thread < IqPartition::kMaskWords) {
             publish.primary[thread] = partition[thread];
@@ -528,8 +539,13 @@ void iq_pair_round_partition_launch(const std::int32_t* expert_ids,
                                     const std::uint32_t* eligibility, IqPairRoundCost cost,
                                     std::uint32_t* partition, std::int32_t tokens,
                                     cudaStream_t stream) {
-    pair_round_partition<<<1, kPairThreads, 0, stream>>>(expert_ids, eligibility, cost, partition,
-                                                         tokens);
+    if (cost.mixed_record_ns != nullptr) {
+        pair_round_partition<true>
+            <<<1, kPairThreads, 0, stream>>>(expert_ids, eligibility, cost, partition, tokens);
+    } else {
+        pair_round_partition<false>
+            <<<1, kPairThreads, 0, stream>>>(expert_ids, eligibility, cost, partition, tokens);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -564,12 +580,18 @@ void iq_pair_mailbox_publish_launch(const I8G32Activation& x, const std::int32_t
         if (eligibility == nullptr) {
             pair_mailbox_publish<false, true><<<2, kPairRankThreads, 0, stream>>>(
                 input, nullptr, nullptr, router, args, layer, tokens);
+        } else if (cost.mixed_record_ns != nullptr) {
+            pair_mailbox_publish<true, true, true><<<2, kPairRankThreads, 0, stream>>>(
+                input, nullptr, nullptr, router, args, layer, tokens);
         } else {
             pair_mailbox_publish<true, true><<<2, kPairRankThreads, 0, stream>>>(
                 input, nullptr, nullptr, router, args, layer, tokens);
         }
     } else if (eligibility == nullptr) {
         pair_mailbox_publish<false, false><<<2, kPairThreads, 0, stream>>>(
+            input, expert_ids, route_weights, {}, args, layer, tokens);
+    } else if (cost.mixed_record_ns != nullptr) {
+        pair_mailbox_publish<true, false, true><<<2, kPairThreads, 0, stream>>>(
             input, expert_ids, route_weights, {}, args, layer, tokens);
     } else {
         pair_mailbox_publish<true, false><<<2, kPairThreads, 0, stream>>>(

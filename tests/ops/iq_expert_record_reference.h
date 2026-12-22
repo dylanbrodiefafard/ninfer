@@ -2,7 +2,8 @@
 
 // Test-side reference of the DeepSeek-V4.1-Flash expert record (ninfer/ops/iq_expert_record.h):
 // synthetic GGUF super-blocks of IQ1_M, IQ2_XXS and IQ2_XS and MXFP4_E2M1 row segments (eight
-// UE8M0 scales, then 128 bytes of E2M1 code pairs; storage-layouts.md Section 8.6), their
+// UE8M0 scales, then 128 bytes of E2M1 code pairs; storage-layouts.md Section 8.6), MXB3_BOOK64
+// segments (ops/mxb3_record_reference.h), their
 // dequantization by the ggml formulas (ggml-quants.c dequantize_row_*) straight from the
 // normative codebooks or by the OCP MX formula, and a packer that writes the record's chunk
 // streams from the segments as the header lays them out. The dequantizer shares no code with the
@@ -11,6 +12,7 @@
 
 #include "ninfer/ops/iq_expert_record.h"
 #include "ops/kernel/iq_grids.h"
+#include "ops/mxb3_record_reference.h"
 
 #include <array>
 #include <cmath>
@@ -36,6 +38,8 @@ inline constexpr int kTileRows = ops::kIqTileRows;
         return 66;
     case IqExpertCodec::Iq2Xs:
         return 74;
+    case IqExpertCodec::Mxb3:
+        return kMxb3SegmentBytes;
     case IqExpertCodec::Mxfp4:
         return 136;
     }
@@ -144,6 +148,9 @@ inline void dequantize_block(IqExpertCodec codec, const std::uint8_t* b, double*
         }
         return;
     }
+    case IqExpertCodec::Mxb3:
+        mxb3_dequantize_segment(b, y);
+        return;
     case IqExpertCodec::Mxfp4: {
         // OCP MX: weight 32 ib + k is E2M1(code) * 2^(scale[ib] - 127); code of weight j in the
         // low (j even) or high nibble of byte 8 + j / 2.
@@ -177,6 +184,10 @@ inline std::uint16_t random_half(std::mt19937_64& rng, int min_exp, int max_exp)
 // 64 a scale 2^-12 .. 2^-7 and one in 64 a scale 2^-3 .. 2^0, so the decode of every scale class
 // is exercised without the large scales dominating the sums.
 inline void random_block(IqExpertCodec codec, std::mt19937_64& rng, std::uint8_t* b) {
+    if (codec == IqExpertCodec::Mxb3) {
+        mxb3_random_segment(rng, b);
+        return;
+    }
     const int bytes = block_bytes(codec);
     for (int i = 0; i < bytes; ++i) { b[i] = static_cast<std::uint8_t>(rng()); }
     if (codec == IqExpertCodec::Mxfp4) {
@@ -266,10 +277,16 @@ inline void put64(std::uint8_t* out, std::uint64_t v) { std::memcpy(out, &v, siz
 // One chunk from its 16 rows' super-blocks (rows[rho] is local row rho's GGUF block).
 inline void pack_chunk(IqExpertCodec codec, const std::uint8_t* const (&rows)[kTileRows],
                        std::uint8_t* out) {
+    if (codec == IqExpertCodec::Mxb3) {
+        mxb3_pack_chunk(rows, out);
+        return;
+    }
     for (int lane = 0; lane < 32; ++lane) {
         const int g = lane >> 2;
         const int t = lane & 3;
         switch (codec) {
+        case IqExpertCodec::Mxb3:
+            break; // packed above
         case IqExpertCodec::Iq2Xxs: {
             std::uint8_t idx[16]  = {};
             std::uint64_t half[2] = {0, 0};
@@ -470,11 +487,15 @@ inline std::vector<std::int32_t> build_chunk_sources(IqExpertCodec codec) {
     return source;
 }
 
-// The permutations of the four codecs, built once (a thread-safe static initialization).
+// The permutations of every codec, built once (a thread-safe static initialization).
 inline const std::vector<std::int32_t>& chunk_sources(IqExpertCodec codec) {
-    static const std::array<std::vector<std::int32_t>, 4> sources = {
-        build_chunk_sources(IqExpertCodec::Iq1M), build_chunk_sources(IqExpertCodec::Iq2Xxs),
-        build_chunk_sources(IqExpertCodec::Iq2Xs), build_chunk_sources(IqExpertCodec::Mxfp4)};
+    static const auto sources = [] {
+        std::array<std::vector<std::int32_t>, ops::kIqExpertCodecCount> built;
+        for (std::size_t c = 0; c < built.size(); ++c) {
+            built[c] = build_chunk_sources(static_cast<IqExpertCodec>(c));
+        }
+        return built;
+    }();
     return sources[static_cast<std::size_t>(codec)];
 }
 

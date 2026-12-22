@@ -58,6 +58,9 @@ void Package::validate_options(const EngineOptions& options) {
     if (!options.expert_profile.empty()) {
         throw std::invalid_argument("--expert-profile is a DeepSeek 1214 superset option");
     }
+    if (!options.expert_primary_pins.empty()) {
+        throw std::invalid_argument("--expert-primary-pins is a DeepSeek-V4.1-Flash option");
+    }
     if (options.expert_pair_split) {
         throw std::invalid_argument("--expert-pair-split is a DeepSeek-V4.1-Flash option");
     }

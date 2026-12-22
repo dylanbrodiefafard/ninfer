@@ -443,7 +443,7 @@ int check_route_counts(int tokens, int layers, int spread, std::mt19937_64& rng)
 
 int check_ragged_route_counts() {
     constexpr int kTokens = 3;
-    constexpr std::array<std::int32_t, 5> offsets{0, 193, 450, 759, 1079};
+    constexpr std::array<std::int32_t, 6> offsets{0, 193, 450, 759, 1079, 1208};
     constexpr int kLayers = static_cast<int>(offsets.size()) - 1;
     constexpr int kStride = kRoutes * kTokens + 6;
     std::vector<std::int32_t> ids(kStride * kLayers, 77);
@@ -476,7 +476,8 @@ int check_ragged_route_counts() {
     }
     test::cuda_synchronize();
     const bool ok = download<std::int64_t>(dcounts, counts.size()) == want;
-    std::printf("  %s ragged route counts (193/257/309/320, two rounds)\n", ok ? "PASS" : "FAIL");
+    std::printf("  %s ragged route counts (193/257/309/320/129, two rounds)\n",
+                ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
 

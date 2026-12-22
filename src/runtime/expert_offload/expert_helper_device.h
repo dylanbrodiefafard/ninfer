@@ -16,6 +16,7 @@
 #include <vector>
 
 namespace ninfer::runtime::expert_offload {
+struct PrefillDmaTrace;
 [[nodiscard]] std::string_view expert_helper_toolchain() noexcept;
 
 // One MoE layer's bank as ops::moe_helper_experts reads it: the layer's 512 table entries
@@ -28,9 +29,15 @@ struct ExpertHelperBank {
 
 // One IQ layer's compact record-address table (0 outside the bank) and its codec pair.
 struct IqHelperBank {
+    struct Schedule {
+        ops::IqExpertCodecPair codecs;
+        const std::int32_t* row_codecs = nullptr;
+        ops::IqCodecCounts gate_up{}, down{};
+    };
+
     const std::uint64_t* records = nullptr;
-    ops::IqExpertCodecPair codecs;
-    std::int32_t width = ops::kIqExpertsPerLayer;
+    std::int32_t width           = ops::kIqExpertsPerLayer;
+    Schedule decode, prefill;
 };
 
 // Every geometry layer's bank, of the model's family.
@@ -73,7 +80,8 @@ public:
     ExpertHelperExecution(ExpertMailboxView mailbox, std::optional<ExpertMailboxView> split,
                           ExpertPrefillView prefill, const ExpertHelperBanks& banks,
                           std::int32_t lanes, std::int32_t round_width, HelperPipeline pipeline,
-                          const HipStream& stream, const HipStream& prefill_response_stream);
+                          const HipStream& stream, const HipStream& prefill_response_stream,
+                          bool mixed_envelope = false);
     ~ExpertHelperExecution();
     ExpertHelperExecution(const ExpertHelperExecution&)            = delete;
     ExpertHelperExecution& operator=(const ExpertHelperExecution&) = delete;
@@ -83,13 +91,16 @@ public:
     // Imports and computes on the fixed stream; the response stream exports the BF16 return
     // and publishes its ticket after compute. Requests are launched in publication order, each
     // after its CUDA publication was enqueued; seal_prefill_round records response completion.
-    void launch_prefill(const ExpertPrefillShape& shape);
+    void launch_prefill(const ExpertPrefillShape& shape, std::uint64_t round = 0,
+                        PrefillDmaTrace* trace = nullptr);
+    [[nodiscard]] bool mixed_prefill(std::uint32_t layer) const;
     void seal_prefill_round();
     // Requested bytes of every device buffer and workspace this object allocated, prefill
     // included; runtime-internal allocations (graphs, queues, scratch, code objects) excluded.
     [[nodiscard]] std::size_t device_bytes() const noexcept;
     // Device bytes of the prefill workspace and planes.
     [[nodiscard]] std::size_t prefill_device_bytes() const noexcept;
+    [[nodiscard]] const IqHelperBank& iq_decode_bank(std::uint32_t layer) const;
     // Joins a sealed round's completion event; no CPU polling tax.
     void join();
     // All streams used by the round must already have synchronized successfully. Retires

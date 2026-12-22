@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# R9700-only qualification of every expert codec's kernels: correctness, then speed against IQ2_XS.
+# Takes the R9700 lock alone, so RTX 5090 work can run beside it. At most 15 minutes after the
+# lock is granted. See RUN.md.
+set -euo pipefail
+
+repo=/ssdpool2nvme/local_llm/ninfer-dylan
+lock=/ssdpool2nvme/local_llm/.ninfer-coordination/gpu.lock
+container=ninfer-builder-dual-gpu
+build=${BUILD:-/build/deepseek-1214-codec-r9700}
+card=${CARD:-GPU-61cf1f37e8b26ed6}
+results=${RESULTS:-$repo/out/worktrees/deepseek-1214-codec/out/tmp-mxfp4-hip/results-codec-branch}
+
+if [[ ${1:-} != --locked ]]; then
+  for program in tests/ninfer_iq_clamped_experts_helper_test bench/ninfer_iq_clamped_experts_helper_bench; do
+    docker exec "$container" test -x "$build/$program" || { echo "missing $build/$program" >&2; exit 1; }
+  done
+  exec flock --exclusive "$lock" "$0" --locked
+fi
+
+deadline=$((SECONDS + 900))
+
+# The lock serializes, but the previous holder's processes may still be freeing memory, and a server
+# started outside the lock shows only as used VRAM.
+blocked() {
+  local pci used available
+  for pci in 0000:03:00.0 0000:16:00.0; do
+    used=$(<"/sys/bus/pci/devices/$pci/mem_info_vram_used")
+    if (( used > 2 * 1024 ** 3 )); then
+      echo "R9700 $pci holds $((used >> 20)) MiB: a server or another job is using it"
+      return 0
+    fi
+  done
+  available=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
+  if (( available < 30 )); then
+    echo "MemAvailable is ${available} GB, need 30"
+    return 0
+  fi
+  return 1
+}
+
+wait_until=$((SECONDS + 60))
+while reason=$(blocked); do
+  (( SECONDS < wait_until )) || { echo "gave up after 60 s: $reason" >&2; exit 1; }
+  sleep 2
+done
+
+mkdir -p "$results"
+
+# Only this shell keeps the lease pipe open for writing. When it exits, however it is stopped, the
+# program's guard in the container reads end-of-file and ends the program. The docker client holds
+# the inherited GPU lock until the program is gone, so the lock outlives the program.
+lease=$(mktemp -u "$results/lease.XXXXXX")
+mkfifo "$lease"
+exec {hold}<>"$lease"
+
+# shellcheck disable=SC2016 # expanded by the container's shell
+guard='exec 3<&0
+"$@" </dev/null 3<&- &
+program=$!
+( read -r _ <&3; kill "$program" ) >/dev/null 2>&1 &
+watcher=$!
+wait "$program"
+status=$?
+kill "$watcher" 2>/dev/null
+exit "$status"'
+
+# step LIMIT LOG PROGRAM ARGS...
+step() {
+  local limit=$1 log=$2
+  shift 2
+  local left=$((deadline - SECONDS))
+  (( left > 10 )) || { echo "out of time before $log" >&2; return 1; }
+  (( limit < left )) || limit=$left
+  docker exec -i -e CUDA_VISIBLE_DEVICES= -e "ROCR_VISIBLE_DEVICES=$card" -e HIP_VISIBLE_DEVICES=0 \
+    "$container" sh -c "$guard" guard timeout -k 5 "$limit" "$@" <"$lease" 2>&1 {hold}>&- |
+    tee "$results/$log" {hold}>&-
+}
+
+# A failed correctness step does not cost the other codecs their results; the script fails at the end.
+failed=()
+test=$build/tests/ninfer_iq_clamped_experts_helper_test
+step 180 mxb3.log "$test" --mxb3 || failed+=(mxb3)
+step 180 mxfp4.log "$test" --mxfp4 || failed+=(mxfp4)
+step 150 iq.log "$test" || failed+=(iq)
+
+bench=$build/bench/ninfer_iq_clamped_experts_helper_bench
+forward=iq2_xs/iq2_xs,mxb3/mxb3,mxfp4/mxfp4,mxfp4/iq2_xs,iq2_xs/mxfp4
+backward=iq2_xs/mxfp4,mxfp4/iq2_xs,mxfp4/mxfp4,mxb3/mxb3,iq2_xs/iq2_xs
+uniform=(--tokens 1 --tokens 2 --tokens 4 --tokens 8)
+routed=(--mode routed --owned 40 --tokens 1 --tokens 4 --tokens 12 --tokens 48)
+step 80 uniform-a.log "$bench" --pairs "$forward" "${uniform[@]}"
+step 80 routed-a.log "$bench" --pairs "$forward" "${routed[@]}"
+step 80 routed-b.log "$bench" --pairs "$backward" "${routed[@]}"
+step 80 uniform-b.log "$bench" --pairs "$backward" "${uniform[@]}"
+python3 -I "$(dirname "$0")/summarize.py" "$results" | tee "$results/summary.txt"
+
+# Extras, in order of value; the deadline cuts them first. The mixed packets of all five codecs route
+# the IQ2_XXS down plane, which no packet above does.
+step 90 mixed.log "$test" --mixed || failed+=(mixed)
+step 60 launch-cost.log "$bench" --launch-cost --pairs iq2_xs/iq2_xs --tokens 1 --tokens 4 --tokens 8 ||
+  echo "launch-cost.log is incomplete" >&2
+step 110 prefill.log "$bench" --mode routed --owned 40 --tokens 4096 \
+  --pairs iq2_xs/iq2_xs,mxb3/mxb3,mxfp4/mxfp4,mxb3/mxb3,iq2_xs/iq2_xs ||
+  echo "prefill.log is incomplete" >&2
+
+if (( ${#failed[@]} )); then
+  echo "FAILED or cut off: ${failed[*]}" >&2
+  exit 1
+fi
+echo "PASSED: mxb3, mxfp4, iq and mixed correctness; timings in $results"

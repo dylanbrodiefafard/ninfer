@@ -618,18 +618,19 @@ void check_helper_plan(std::uint64_t device_budget, std::uint64_t helper_budget)
     }
 }
 
+bool rejects(const auto& fn) {
+    try {
+        fn();
+    } catch (const std::invalid_argument&) { return true; }
+    return false;
+}
+
 void check_profile_directory(bool wide) {
     ds::ExpertRecordFiles files;
     ds::ExpertPlacementPlan plan;
     std::int32_t first        = 0;
     std::size_t extra_offset  = 0;
     std::uint64_t extra_bytes = 0;
-    const auto rejects        = [](const auto& fn) {
-        try {
-            fn();
-        } catch (const std::invalid_argument&) { return true; }
-        return false;
-    };
     for (std::size_t layer = 0; layer < files.active.size(); ++layer) {
         constexpr std::array widths{320, 192, 257, 276, 287, 309, 224, 225, 256};
         const auto width  = wide ? widths[layer % widths.size()] : ds::kCodeWidths[layer];
@@ -795,6 +796,461 @@ void check_profile_directory(bool wide) {
     }
 }
 
+void check_mixed_placement() {
+    using ninfer::ops::IqExpertCodec;
+    constexpr std::uint64_t gate_iq1 = 5'160'960, down_iq1 = 2'580'480;
+    constexpr std::uint64_t down_iq2xs  = 3'409'920;
+    constexpr std::uint64_t gate_native = 12'533'760, down_native = 6'266'880;
+    constexpr auto native_bytes     = gate_native + down_native;
+    constexpr std::int32_t width    = 320;
+    constexpr std::size_t alternate = width - 2;
+    ds::ExpertRecordFiles files;
+    files.profile       = "decomp";
+    files.helper_codecs = {true, true, true, false, false};
+    files.mixed_layers.emplace();
+    auto& active         = files.active.front();
+    active.router_stride = width;
+    auto& records        = files.mixed_layers->front();
+    std::vector<std::uint64_t> counts(width, 100);
+    std::vector<std::uint64_t> sizes(width, gate_iq1 + down_iq1);
+    sizes[alternate]  = gate_iq1 + down_iq2xs;
+    sizes.back()      = native_bytes;
+    counts[alternate] = 10'000;
+    for (std::int32_t row = 0; row < width; ++row) {
+        active.records.push_back({row, row, row});
+        if (row == width - 1) {
+            records.push_back(
+                {{0, gate_native}, {0, down_native}, {IqExpertCodec::Mxfp4, IqExpertCodec::Mxfp4}});
+        } else if (row == static_cast<std::int32_t>(alternate)) {
+            records.push_back(
+                {{0, gate_iq1}, {0, down_iq2xs}, {IqExpertCodec::Iq1M, IqExpertCodec::Iq2Xs}});
+        } else {
+            records.push_back(
+                {{0, gate_iq1}, {0, down_iq1}, {IqExpertCodec::Iq1M, IqExpertCodec::Iq1M}});
+        }
+    }
+    for (auto& layer : std::span(files.active).subspan(1)) { layer.active_offset = width; }
+    const auto iq_bytes        = std::accumulate(sizes.begin(), sizes.end() - 1, std::uint64_t{0});
+    files.hot_mirror_min_bytes = 2 * sizes[alternate];
+    const auto bank            = iq_bytes - 3 * sizes[alternate];
+    const std::array budgets{native_bytes, bank + files.hot_mirror_min_bytes, bank};
+    ds::PairExpertPlacementModel model;
+    model.mixed_projection_launch_seconds.fill(0);
+    model.mixed_helper_epilogue_launch_seconds.fill(0);
+    const auto uncharged = ds::plan_decomp_placement(files, counts, budgets, model);
+    require(uncharged.mirrors[0][alternate] || uncharged.mirrors[1][alternate],
+            "a hot mixed record should be eligible when the destination's new class is free");
+    model.mixed_helper_epilogue_launch_seconds.fill(0.5e-3);
+    const auto plan = ds::plan_decomp_placement(files, counts, budgets, model);
+    require(!plan.mirrors[0][alternate] && !plan.mirrors[1][alternate],
+            "a mirror cannot open a class whose fixed cost exceeds its expected relief");
+    ds::require_profile_capacity(plan, budgets, files.profile, files.hot_mirror_min_bytes);
+    const auto owner = ds::expert_ownership(plan, 2, &files);
+    std::array<std::uint64_t, 3> durable{}, packed{};
+    std::array<std::uint64_t, 2> mirrors{};
+    for (std::size_t row = 0; row < sizes.size(); ++row) {
+        const auto tier = plan.tiers[row];
+        const auto side = tier == ds::ExpertTier::Device   ? 0
+                          : tier == ds::ExpertTier::Helper ? 1
+                                                           : 2;
+        require(tier != ds::ExpertTier::Host && (side == 0) == (row == sizes.size() - 1),
+                "mixed placement must pin native records and cannot spill to host");
+        require(owner.offsets[row] == packed.at(side),
+                "typed record bytes must set durable offsets");
+        durable.at(side) += sizes[row];
+        packed.at(side) += sizes[row];
+        for (std::size_t dst = 0; dst < mirrors.size(); ++dst) {
+            if (plan.mirrors[dst][row]) {
+                require(dst + 1 != static_cast<std::size_t>(side) && row != sizes.size() - 1,
+                        "a mixed mirror must be a remote IQ copy");
+                mirrors[dst] += sizes[row];
+                packed[dst + 1] += sizes[row];
+            }
+        }
+    }
+    require(durable == std::array{plan.device_bytes, plan.helper_bytes, plan.cold_helper_bytes} &&
+                mirrors == plan.mirror_bytes,
+            "mixed placement's exact durable and copied bytes must reconcile");
+    auto short_primary = budgets;
+    --short_primary[0];
+    require(rejects([&] {
+                static_cast<void>(ds::plan_decomp_placement(files, counts, short_primary, model));
+            }),
+            "moving a native record to a helper cannot fund the primary");
+}
+
+// A typed inventory of 240 records a layer. The first fifteen have an MXFP4 plane (both planes,
+// gate and up only, or down only, in turn) and the others cycle through IQ pairs. Planes lie back
+// to back by codec pair, as a pack stores its buckets.
+struct TypedInventory {
+    static constexpr std::size_t kWidth = 240;
+    static constexpr std::size_t kMxfp4 = 15;
+
+    ds::ExpertRecordFiles files;
+    std::vector<std::uint64_t> counts;
+
+    TypedInventory() {
+        using Codec = ninfer::ops::IqExpertCodec;
+        constexpr std::array<ninfer::ops::IqExpertCodecPair, 8> pairs{{
+            {Codec::Mxfp4, Codec::Mxfp4},
+            {Codec::Mxfp4, Codec::Iq2Xs},
+            {Codec::Iq2Xs, Codec::Mxfp4},
+            {Codec::Iq2Xxs, Codec::Iq1M},
+            {Codec::Iq1M, Codec::Iq2Xs},
+            {Codec::Iq2Xs, Codec::Iq2Xs},
+            {Codec::Iq1M, Codec::Iq1M},
+            {Codec::Iq2Xxs, Codec::Iq2Xs},
+        }};
+        files.profile              = "decomp";
+        files.hot_mirror_min_bytes = 0;
+        files.mixed_layers.emplace();
+        std::uint64_t offset = 4096;
+        for (std::size_t layer = 0; layer < files.active.size(); ++layer) {
+            auto& active         = files.active[layer];
+            active.active_offset = static_cast<std::int32_t>(layer * kWidth);
+            active.router_stride = 320;
+            auto& records        = files.mixed_layers->at(layer);
+            records.resize(kWidth);
+            for (std::size_t p = 0; p < pairs.size(); ++p) {
+                const auto gate = static_cast<std::uint64_t>(
+                    ninfer::ops::iq_gate_up_plane_bytes(pairs[p].gate_up));
+                const auto down =
+                    static_cast<std::uint64_t>(ninfer::ops::iq_down_plane_bytes(pairs[p].down));
+                const bool mxfp4       = p < 3;
+                const auto members     = mxfp4 ? kMxfp4 / 3 : (kWidth - kMxfp4) / 5;
+                const std::size_t base = mxfp4 ? p : kMxfp4 + p - 3;
+                for (std::size_t i = 0; i < members; ++i) {
+                    records[base + i * (mxfp4 ? 3 : 5)] = {
+                        {offset + i * gate, gate},
+                        {offset + members * gate + i * down, down},
+                        pairs[p]};
+                }
+                offset += members * (gate + down);
+            }
+            for (std::size_t row = 0; row < kWidth; ++row) {
+                const auto id = static_cast<std::int32_t>(row);
+                active.records.push_back({id, id, id});
+                // A Zipf-like tail whose hot rows differ by layer and cover every codec pair.
+                counts.push_back(1'000'000 / (1 + (row * 77 + layer * 31) % kWidth));
+            }
+        }
+    }
+
+    // The typed records of every layer, which the constructor always creates.
+    [[nodiscard]] const auto& layers() const {
+        if (!files.mixed_layers) { throw std::logic_error("typed inventory without records"); }
+        return *files.mixed_layers;
+    }
+
+    [[nodiscard]] std::uint64_t bytes(std::size_t slot) const {
+        const auto& file = layers().at(slot / kWidth).at(slot % kWidth);
+        return file.gate_up.bytes + file.down.bytes;
+    }
+
+    [[nodiscard]] bool has_mxfp4(std::size_t slot) const {
+        const auto pair = layers().at(slot / kWidth).at(slot % kWidth).codecs;
+        return pair.gate_up == ninfer::ops::IqExpertCodec::Mxfp4 ||
+               pair.down == ninfer::ops::IqExpertCodec::Mxfp4;
+    }
+};
+
+// Checks that a plan funds and packs every record once at its own encoded size.
+void check_typed_ownership(const TypedInventory& inventory, const ds::ExpertPlacementPlan& plan,
+                           const std::array<std::uint64_t, 3>& budgets) {
+    ds::require_profile_capacity(plan, budgets, "decomp", 0);
+    const auto owner = ds::expert_ownership(plan, 2, &inventory.files);
+    std::array<std::uint64_t, 3> packed{};
+    std::array<std::uint64_t, 3> durable{};
+    for (std::size_t slot = 0; slot < plan.tiers.size(); ++slot) {
+        const auto tier        = plan.tiers[slot];
+        const std::size_t side = tier == ds::ExpertTier::Device   ? 0
+                                 : tier == ds::ExpertTier::Helper ? 1
+                                                                  : 2;
+        const auto bytes       = inventory.bytes(slot);
+        require(tier != ds::ExpertTier::Host && owner.offsets[slot] == packed[side],
+                "a typed record must follow the encoded bytes of the records before it");
+        const auto word = slot / TypedInventory::kWidth * ds::ExpertOwnership::kMaskStrideWords +
+                          slot % TypedInventory::kWidth / 32;
+        require(((owner.local[word] >> (slot % TypedInventory::kWidth % 32)) & 1U) == (side == 0),
+                "the primary's mask must name exactly its own records");
+        durable[side] += bytes;
+        packed[side] += bytes;
+        for (std::size_t bank = 0; bank < plan.mirrors.size(); ++bank) {
+            if (!plan.mirrors[bank].empty() && plan.mirrors[bank][slot]) {
+                require(bank + 1 != side, "a mirror must be a remote copy");
+                packed[bank + 1] += bytes;
+            }
+        }
+    }
+    require(durable == std::array{plan.device_bytes, plan.helper_bytes, plan.cold_helper_bytes},
+            "typed durable bytes must reconcile");
+}
+
+// A separate inventory: layers narrower and wider than the cal1 core, core experts left out, and
+// every codec in both planes.
+void check_separate_inventory() {
+    constexpr std::array<std::int32_t, 6> widths{129, 320, 191, 267, 192, 224};
+    ds::ExpertRecordFiles files;
+    files.profile = "decomp";
+    files.mixed_layers.emplace();
+    std::vector<std::uint64_t> counts;
+    std::int32_t first        = 0;
+    std::uint64_t file_offset = 4096, total = 0;
+    for (std::size_t layer = 0; layer < files.active.size(); ++layer) {
+        const auto width = widths[layer % widths.size()];
+        std::vector<std::int32_t> rows;
+        for (std::int32_t row = 0; row < width; ++row) {
+            // Ascending source IDs spread over the checkpoint, so each layer omits core experts.
+            rows.insert(rows.end(), {row * ds::kCheckpointExperts / width, row, row});
+        }
+        auto& active = files.active[layer];
+        active       = ds::bind_separate_layer(rows, first);
+        require(active.router_stride == (width <= 224 ? 224 : 320) &&
+                    active.records.size() == static_cast<std::size_t>(width) &&
+                    active.active_offset == first,
+                "a separate layer keeps its own width in the smaller fitting router bucket");
+        const auto core =
+            std::span(ds::kExpertKeep1214).subspan(layer * ds::kExperts).first<ds::kExperts>();
+        if (width != 320) {
+            require(std::ranges::any_of(core,
+                                        [&](std::int32_t id) {
+                                            return std::ranges::find(
+                                                       active.records, id,
+                                                       &ds::ExpertReference::source_id) ==
+                                                   active.records.end();
+                                        }),
+                    "the fixture must leave out core experts");
+        }
+        for (const std::size_t at : {std::size_t{0}, std::size_t{4}, std::size_t{5}}) {
+            auto wrong = rows;
+            wrong[at] += 2;
+            require(rejects([&] { static_cast<void>(ds::bind_separate_layer(wrong, first)); }),
+                    "a separate row must hold ascending IDs and its own ordinal");
+        }
+        for (const auto& row : active.records) {
+            const auto pair = ds::kDecompCodecPairs[static_cast<std::size_t>(row.router_row) %
+                                                    ds::kDecompCodecPairs.size()];
+            const auto gate_up =
+                static_cast<std::uint64_t>(ninfer::ops::iq_gate_up_plane_bytes(pair.gate_up));
+            const auto down =
+                static_cast<std::uint64_t>(ninfer::ops::iq_down_plane_bytes(pair.down));
+            files.mixed_layers->at(layer).push_back(
+                {{file_offset, gate_up}, {file_offset + gate_up, down}, pair});
+            file_offset += gate_up + down;
+            total += gate_up + down;
+            counts.push_back(1'000'000 / (1 + (static_cast<std::size_t>(row.router_row) * 77) %
+                                                  static_cast<std::size_t>(width)));
+        }
+        first += width;
+    }
+    const std::vector<std::int32_t> narrow{0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4};
+    require(rejects([&] { static_cast<void>(ds::bind_separate_layer(narrow, 0)); }),
+            "a layer needs the six experts of one token");
+    files.helper_codecs.fill(true);
+    const auto bank = total / 3 + 400'000'000;
+    const std::array<std::uint64_t, 3> budgets{bank, bank, bank};
+    ds::PairExpertPlacementModel model;
+    model.primary_link_bytes_per_second = 13e9;
+    model.hot.link_bytes_per_second     = 13e9;
+    for (const auto mode :
+         {ds::ExpertPairPlacementMode::RankedMirrors, ds::ExpertPairPlacementMode::LayerBalanced}) {
+        const auto plan = ds::plan_decomp_placement(files, counts, budgets, model, mode);
+        ds::require_profile_capacity(plan, budgets, "decomp", 0);
+        require(plan.tiers.size() == static_cast<std::size_t>(first) &&
+                    plan.device_bytes + plan.helper_bytes + plan.cold_helper_bytes == total,
+                "every separate record has one durable owner");
+        const auto owner = ds::expert_ownership(plan, 2, &files);
+        for (std::size_t layer = 0; layer < files.active.size(); ++layer) {
+            const auto base = layer * ds::ExpertOwnership::kMaskStrideWords;
+            for (std::size_t row = 0; row < 320; ++row) {
+                const auto slot = static_cast<std::size_t>(files.active[layer].active_offset) + row;
+                const bool local = row < files.active[layer].records.size() &&
+                                   plan.tiers[slot] == ds::ExpertTier::Device;
+                require(((owner.local[base + row / 32] >> (row % 32)) & 1U) == local,
+                        "the primary's mask names its own records and no padding row");
+            }
+        }
+    }
+    const auto upload  = ds::plan_expert_upload(files);
+    std::size_t planes = 0;
+    for (const auto& run : upload.runs) { planes += run.slots.size(); }
+    require(planes == 2 * static_cast<std::size_t>(first),
+            "the upload reads both planes of every separate record and no core plane");
+    std::printf("  PASS separate inventory of 129 to 320 experts\n");
+}
+
+void check_codecs_on_every_card() {
+    using Mode = ds::ExpertPairPlacementMode;
+    TypedInventory inventory;
+    auto& files         = inventory.files;
+    std::uint64_t total = 0, mxfp4 = 0;
+    for (std::size_t slot = 0; slot < inventory.counts.size(); ++slot) {
+        total += inventory.bytes(slot);
+        if (inventory.has_mxfp4(slot)) { mxfp4 += inventory.bytes(slot); }
+    }
+    // The primary holds every MXFP4 record and as many bytes again; the helpers have 0.4 GB each
+    // beyond the rest.
+    const auto primary = 2 * mxfp4;
+    const auto helper  = (total - primary) / 2 + 400'000'000;
+    const std::array<std::uint64_t, 3> budgets{primary, helper, helper};
+    ds::PairExpertPlacementModel model;
+    model.primary_link_bytes_per_second = 13e9;
+    model.hot.link_bytes_per_second     = 13e9;
+    const auto remote_mxfp4             = [&](const ds::ExpertPlacementPlan& plan) {
+        std::size_t owned = 0;
+        for (std::size_t slot = 0; slot < plan.tiers.size(); ++slot) {
+            owned += static_cast<std::size_t>(inventory.has_mxfp4(slot) &&
+                                              plan.tiers[slot] != ds::ExpertTier::Device);
+        }
+        return owned;
+    };
+    const auto primary_hits = [&](const ds::ExpertPlacementPlan& plan) {
+        std::uint64_t hits = 0;
+        for (std::size_t slot = 0; slot < plan.tiers.size(); ++slot) {
+            if (plan.tiers[slot] == ds::ExpertTier::Device) { hits += inventory.counts[slot]; }
+        }
+        return hits;
+    };
+    for (const auto mode : {Mode::RankedMirrors, Mode::LayerBalanced}) {
+        files.primary_pins.clear();
+        files.helper_codecs = {true, true, true, false, false};
+        const auto fixed = ds::plan_decomp_placement(files, inventory.counts, budgets, model, mode);
+        check_typed_ownership(inventory, fixed, budgets);
+        require(remote_mxfp4(fixed) == 0,
+                "a plane without a helper kernel must keep its record on the primary");
+        for (std::size_t slot = 0; slot < inventory.counts.size(); ++slot) {
+            require(!inventory.has_mxfp4(slot) ||
+                        (!fixed.mirrors[0][slot] && !fixed.mirrors[1][slot]),
+                    "a helper cannot copy a record it has no kernel for");
+        }
+
+        files.helper_codecs.fill(true);
+        const auto free = ds::plan_decomp_placement(files, inventory.counts, budgets, model, mode);
+        check_typed_ownership(inventory, free, budgets);
+        require(remote_mxfp4(free) > 0 && primary_hits(free) > primary_hits(fixed),
+                "rare MXFP4 records must leave primary memory to frequently routed ones");
+        require(
+            ds::model_decomp_placement(files, free, inventory.counts, model).decode_seconds <
+                ds::model_decomp_placement(files, fixed, inventory.counts, model).decode_seconds,
+            "unpinned MXFP4 records must not slow the modelled round");
+
+        const auto pinned = static_cast<std::size_t>(
+            std::ranges::find_if(free.tiers,
+                                 [](auto tier) { return tier != ds::ExpertTier::Device; }) -
+            free.tiers.begin());
+        files.primary_pins.assign(inventory.counts.size(), false);
+        files.primary_pins[pinned] = true;
+        const auto kept = ds::plan_decomp_placement(files, inventory.counts, budgets, model, mode);
+        check_typed_ownership(inventory, kept, budgets);
+        require(kept.tiers[pinned] == ds::ExpertTier::Device,
+                "a pinned record must stay on the primary");
+    }
+    files.primary_pins.clear();
+#ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+    const auto plan =
+        ds::plan_decomp_placement(files, inventory.counts, budgets, model, Mode::LayerBalanced);
+    const auto dispatch = ds::plan_mixed_dispatch(files, plan, model);
+    for (std::size_t layer = 0; layer < dispatch.layers.size(); ++layer) {
+        const auto& entry = dispatch.layers[layer];
+        ninfer::ops::IqCodecCounts gate{};
+        bool native = false;
+        for (std::size_t row = 0; row < TypedInventory::kWidth; ++row) {
+            const auto slot = layer * TypedInventory::kWidth + row;
+            const auto pair = inventory.layers().at(layer).at(row).codecs;
+            require(dispatch.tags[layer * 320 + row] == ninfer::ops::iq_expert_codec_tag(pair),
+                    "every row needs its codec tag");
+            if (plan.tiers[slot] != ds::ExpertTier::Device) { continue; }
+            ++gate[static_cast<std::size_t>(pair.gate_up)];
+            native = native || files.native_record(layer, row);
+        }
+        require(entry.native == native && (!entry.mixed || entry.gate_up == gate),
+                "the primary's launch bounds must count its own planes");
+    }
+    // One IQ pair with whole MXFP4 records keeps the separate MXFP4 pass only while the primary
+    // holds all of them; that pass would otherwise read a helper's record address.
+    TypedInventory uniform;
+    auto one_pair = uniform.layers();
+    for (auto& records : one_pair) {
+        const auto iq = records.back();
+        for (auto& file : records) {
+            if (file.codecs != records.front().codecs) { file = iq; }
+        }
+    }
+    uniform.files.mixed_layers = std::move(one_pair);
+    ds::ExpertPlacementPlan owners;
+    owners.tiers.assign(uniform.counts.size(), ds::ExpertTier::Device);
+    auto layer = ds::plan_mixed_dispatch(uniform.files, owners, model).layers.front();
+    require(!layer.mixed && layer.native, "primary-owned MXFP4 records need no mixed schedule");
+    owners.tiers.front() = ds::ExpertTier::Helper;
+    layer                = ds::plan_mixed_dispatch(uniform.files, owners, model).layers.front();
+    require(layer.mixed, "a helper-owned MXFP4 record must rule out the separate pass");
+#endif
+}
+
+// Startup must stream each plane of each record exactly once, to the slot that owns it.
+void check_typed_upload() {
+    const TypedInventory inventory;
+    const auto upload = ds::plan_expert_upload(inventory.files);
+    require(upload.runs.size() == upload.ranges.size(), "every range needs its destination");
+    std::vector<std::array<int, 2>> seen(inventory.counts.size());
+    for (std::size_t i = 0; i < upload.runs.size(); ++i) {
+        const auto& run   = upload.runs[i];
+        const auto& range = upload.ranges[i];
+        for (std::size_t j = 0; j < run.slots.size(); ++j) {
+            const auto slot   = run.slots[j];
+            const auto& file  = inventory.layers()
+                                    .at(slot / TypedInventory::kWidth)
+                                    .at(slot % TypedInventory::kWidth);
+            const auto& plane = run.down ? file.down : file.gate_up;
+            require(range.range.offset + j * range.unit_bytes == plane.offset &&
+                        range.unit_bytes == plane.bytes && run.down_offset == file.gate_up.bytes,
+                    "a streamed plane must land in its own record");
+            ++seen.at(slot).at(run.down ? 1 : 0);
+        }
+    }
+    require(std::ranges::all_of(seen, [](const auto& n) { return n == std::array{1, 1}; }),
+            "startup must stream every plane once");
+}
+
+void check_legacy_replay_file_ranges() {
+    using ninfer::ops::IqExpertCodec;
+    constexpr std::uint64_t gate_bytes  = 5'160'960;
+    constexpr std::uint64_t down_bytes  = 3'409'920;
+    constexpr std::uint64_t native_gate = 12'533'760;
+    constexpr std::uint64_t native_down = 6'266'880;
+    constexpr std::uint64_t core_gate   = 1UL << 30U;
+    constexpr std::uint64_t core_down   = 2UL << 30U;
+    constexpr std::uint64_t extra_gate  = 3UL << 30U;
+    constexpr std::uint64_t extra_down  = 4UL << 30U;
+    constexpr std::uint64_t mxfp4_gate  = 5UL << 30U;
+    constexpr std::uint64_t mxfp4_down  = 6UL << 30U;
+    constexpr ninfer::ops::IqExpertCodecPair iq{IqExpertCodec::Iq1M, IqExpertCodec::Iq2Xs};
+    constexpr ninfer::ops::IqExpertCodecPair mx{IqExpertCodec::Mxfp4, IqExpertCodec::Mxfp4};
+    ds::ExpertRecordFiles files;
+    files.layers.front() = {
+        {core_gate, gate_bytes * ds::kExperts}, {core_down, down_bytes * ds::kExperts}, iq};
+    files.extra_layers.front()   = {{extra_gate, 2 * gate_bytes}, {extra_down, 2 * down_bytes}, iq};
+    files.native_layers.front()  = {{mxfp4_gate, native_gate}, {mxfp4_down, native_down}, mx};
+    files.active.front().records = {
+        {12, ds::kExperts, 0},
+        {13, ds::kExperts + 1, 1, 0},
+        {14, 66, 2},
+        {15, ds::kExperts + 2, 3},
+    };
+    const auto slices = files.layer_records(0);
+    require(slices.at(0).gate_up.offset == extra_gate && slices.at(0).down.offset == extra_down,
+            "legacy replay must address the first IQ extra");
+    require(slices.at(1).gate_up.offset == mxfp4_gate && slices.at(1).down.offset == mxfp4_down &&
+                slices.at(1).gate_up.bytes == native_gate && slices.at(1).down.bytes == native_down,
+            "legacy replay must select exact native bytes");
+    require(slices.at(2).gate_up.offset == core_gate + 66 * gate_bytes &&
+                slices.at(2).down.offset == core_down + 66 * down_bytes,
+            "legacy replay must follow the original core slot");
+    require(slices.at(3).gate_up.offset == extra_gate + gate_bytes &&
+                slices.at(3).down.offset == extra_down + down_bytes,
+            "legacy IQ extra offsets must skip native overrides");
+}
+
 } // namespace
 
 int main() {
@@ -806,6 +1262,11 @@ int main() {
                 "cal1 and its native incumbent use the assistant-generated prior");
         check_profile_directory(false);
         check_profile_directory(true);
+        check_separate_inventory();
+        check_mixed_placement();
+        check_codecs_on_every_card();
+        check_typed_upload();
+        check_legacy_replay_file_ranges();
         // The bring-up plan: no helper records.
         const ds::ExpertPlacementPlan bringup =
             ds::plan_expert_placement(ds::kExpertRouteCounts, 10'000'000'000ULL);

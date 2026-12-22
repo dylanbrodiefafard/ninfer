@@ -313,7 +313,8 @@ void ExpertHelperSet::place_banks(
     const ExpertOffloadModel& model, const std::array<std::vector<bool>, kMaxExpertHelpers>& banks,
     std::size_t primary_flex_slots,
     const std::array<std::size_t, kMaxExpertHelpers>& registration_bytes,
-    std::span<std::byte> upload_source, std::size_t upload_fences, std::size_t iq_spare_bytes) {
+    std::span<std::byte> upload_source, std::size_t upload_fences, std::size_t iq_spare_bytes,
+    std::span<const std::vector<bool>> iq_durable) {
     if (!upload_registration_) {
         prepare_upload(upload_source);
     } else if (upload_registration_->host().data() != upload_source.data() ||
@@ -326,7 +327,8 @@ void ExpertHelperSet::place_banks(
         attributed(index, [&] {
             helpers_[index]->place(model, banks[index], primary_flex_slots,
                                    registration_bytes[index], upload_source, upload_fences,
-                                   iq_readback_staging(), iq_spare_bytes);
+                                   iq_readback_staging(), iq_spare_bytes,
+                                   iq_durable.empty() ? nullptr : &iq_durable[index]);
         });
     }
 }
@@ -504,7 +506,13 @@ void ExpertHelperSet::check_start_fault(std::size_t index) {
     if (take_fault(index, RoundFault::Start)) { throw injected_failure(index, RoundFault::Start); }
 }
 
-void ExpertHelperSet::check_prefill_submit_fault(ExpertHelperRole role) {
+void ExpertHelperSet::set_prefill_submit_probe(
+    std::function<void(ExpertHelperRole, std::uint32_t)> probe) {
+    prefill_submit_probe_ = std::move(probe);
+}
+
+void ExpertHelperSet::check_prefill_submit_fault(ExpertHelperRole role, std::uint32_t layer) {
+    if (prefill_submit_probe_) { prefill_submit_probe_(role, layer); }
     const auto index = static_cast<std::size_t>(role);
     if (take_fault(index, RoundFault::PrefillSubmit)) {
         throw injected_failure(index, RoundFault::PrefillSubmit);

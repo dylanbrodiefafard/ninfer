@@ -140,6 +140,9 @@ ProgramOptions validated(const ProgramOptions& options, const LoadedModel& model
         throw std::invalid_argument("DeepSeek program: fixed pair budgets require two helpers and "
                                     "three positive byte counts");
     }
+    if (options.qualification_assignment && model.expert_records().profile != "decomp") {
+        throw std::invalid_argument("DeepSeek program: a pinned qualification map requires decomp");
+    }
     if (options.pair_placement != ExpertPairPlacementMode::RankedBand &&
         options.expert_helper_pcis.size() != kMaxExpertHelpers) {
         throw std::invalid_argument("DeepSeek program: pair placement requires two helpers");
@@ -358,9 +361,12 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
             device_.stream);
         helpers = helpers_.get();
         if (flex || (adaptive && pair_model)) {
-            constexpr auto largest =
-                ops::iq_expert_record_bytes({ops::IqExpertCodec::Iq2Xs, ops::IqExpertCodec::Iq2Xs});
             constexpr std::size_t alignment = 4096;
+            std::size_t largest             = 0;
+            for (const auto pair : kExpertClassPairs) {
+                largest =
+                    std::max(largest, static_cast<std::size_t>(ops::iq_expert_record_bytes(pair)));
+            }
             helpers_->prepare_iq_readback((largest + alignment - 1) / alignment * alignment);
         }
     }
@@ -370,16 +376,21 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
     std::size_t free_bytes  = 0;
     std::size_t total_bytes = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-    using Workspace = Forward::ExpertWorkspace;
-    const auto workspace =
-        pair_model ? Workspace::Pair : (flex ? Workspace::PrimaryMirrors : Workspace::Fixed);
+    using Workspace      = Forward::ExpertWorkspace;
+    const auto mixed     = model.expert_records().mixed_layers.has_value();
+    const auto workspace = mixed        ? Workspace::MixedPair
+                           : pair_model ? Workspace::Pair
+                           : flex       ? Workspace::PrimaryMirrors
+                                        : Workspace::Fixed;
     // Each expert address slice starts on a 16-byte boundary, including the companion.
     std::size_t table_slots = options_.dspark ? kDsparkStages * kDsparkExperts : 0;
     bool native_records     = false;
-    for (const auto& layer : model.expert_records().active) {
-        table_slots += (layer.records.size() + 1) / 2 * 2;
-        native_records |=
-            std::ranges::any_of(layer.records, [](const auto& r) { return r.native_slot >= 0; });
+    for (std::size_t layer = 0; layer < model.expert_records().active.size(); ++layer) {
+        const auto width = model.expert_records().active[layer].records.size();
+        table_slots += (width + 1) / 2 * 2;
+        for (std::size_t row = 0; !native_records && row < width; ++row) {
+            native_records = model.expert_records().native_record(layer, row);
+        }
     }
     const std::uint64_t other =
         Forward::workspace_bytes(model.view(), *state_, options_.prefill_chunk, head_columns,
@@ -389,7 +400,8 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
         sizeof(ExpertOwnership::Masks) + (native_records ? sizeof(ExpertOwnership::Masks) : 0) +
         (counted && model.expert_records().expanded() ? (kLayers + 1) * sizeof(std::int32_t) : 0) +
         (pair_model ? kMaxExpertHelpers * sizeof(ExpertOwnership::Masks) : 0) +
-        (pair_model || flex ? sizeof(ExpertOwnership::Eligibility) : 0);
+        (pair_model || flex ? sizeof(ExpertOwnership::Eligibility) : 0) +
+        (mixed ? ExpertPlacement::kMixedMetadataBytes : 0);
     const std::uint64_t budget = free_bytes > other ? free_bytes - other : 0;
     // Without DSpark the placement must not read the companion's records.
     ExpertRecordFiles records = model.expert_records();
@@ -401,7 +413,10 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
             ExpertHelperStartup{.primary_budget_bytes = budget,
                                 .pair_model           = *pair_model,
                                 .mode                 = options_.pair_placement,
-                                .fixed_budget         = options_.expert_pair_budget},
+                                .fixed_budget         = options_.expert_pair_budget,
+                                .pinned               = options_.qualification_assignment
+                                                            ? &*options_.qualification_assignment
+                                                            : nullptr},
             device, options_.expert_residency, helpers, placement_counts, 0,
             flex ? state_.get() : nullptr);
     } else if (helpers != nullptr) {

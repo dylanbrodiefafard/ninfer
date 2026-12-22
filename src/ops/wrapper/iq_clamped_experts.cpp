@@ -46,6 +46,7 @@ constexpr std::size_t align_up(std::size_t bytes) {
 struct WorkspaceBytes {
     std::size_t jobs;
     std::size_t schedule;
+    std::size_t down_jobs;
     std::size_t sorted;
     std::size_t h_codes;
     std::size_t h_params;
@@ -56,13 +57,17 @@ struct WorkspaceBytes {
     return tokens > detail::kIqFp32ContributionMaxTokens;
 }
 
-constexpr WorkspaceBytes workspace_bytes(IqExpertRouting routing, std::int32_t tokens) {
+constexpr WorkspaceBytes workspace_bytes(IqExpertRouting routing, std::int32_t tokens,
+                                         IqExpertSchedule schedule) {
     const auto assignments =
         static_cast<std::size_t>(tokens) * static_cast<std::size_t>(detail::iq_slots(routing));
     const auto groups = static_cast<std::size_t>(kIqExpertIntermediate / detail::kI8G32GroupRows);
-    return {static_cast<std::size_t>(detail::iq_experts_max_jobs(routing, tokens)) *
-                sizeof(detail::MoeJob),
-            sizeof(detail::MoeJobSchedule),
+    const auto jobs   = static_cast<std::size_t>(detail::iq_experts_max_jobs(routing, tokens)) *
+                        sizeof(detail::MoeJob);
+    const bool mixed  = schedule == IqExpertSchedule::Mixed;
+    return {jobs,
+            mixed ? 2 * sizeof(detail::IqProjectionJobs) : sizeof(detail::MoeJobSchedule),
+            mixed ? jobs : 0,
             assignments * sizeof(std::int32_t),
             assignments * kIqExpertIntermediate,
             2 * assignments * groups * sizeof(float),
@@ -71,16 +76,19 @@ constexpr WorkspaceBytes workspace_bytes(IqExpertRouting routing, std::int32_t t
 }
 
 // High-water bytes from a 256-byte aligned cursor: internal alignment gaps, no trailing padding.
-constexpr std::size_t workspace_total(IqExpertRouting routing, std::int32_t tokens) {
-    const WorkspaceBytes bytes = workspace_bytes(routing, tokens);
-    return align_up(bytes.jobs) + align_up(bytes.schedule) + align_up(bytes.sorted) +
-           align_up(bytes.h_codes) + align_up(bytes.h_params) + bytes.contributions;
+constexpr std::size_t workspace_total(IqExpertRouting routing, std::int32_t tokens,
+                                      IqExpertSchedule schedule) {
+    const WorkspaceBytes bytes = workspace_bytes(routing, tokens, schedule);
+    return align_up(bytes.jobs) + align_up(bytes.schedule) + align_up(bytes.down_jobs) +
+           align_up(bytes.sorted) + align_up(bytes.h_codes) + align_up(bytes.h_params) +
+           bytes.contributions;
 }
 
 } // namespace
 
 std::size_t iq_clamped_experts_workspace_capacity_bytes(IqExpertRouting routing,
-                                                        std::int32_t max_tokens) {
+                                                        std::int32_t max_tokens,
+                                                        IqExpertSchedule schedule) {
     if (max_tokens < 1 || max_tokens > kIqExpertsMaxTokens) {
         throw std::invalid_argument(
             "iq_clamped_experts_workspace_capacity_bytes: max_tokens must be in [1,4096]");
@@ -89,7 +97,7 @@ std::size_t iq_clamped_experts_workspace_capacity_bytes(IqExpertRouting routing,
     // take the maximum.
     std::size_t capacity = 0;
     for (std::int32_t tokens = 1; tokens <= max_tokens; ++tokens) {
-        capacity = std::max(capacity, workspace_total(routing, tokens));
+        capacity = std::max(capacity, workspace_total(routing, tokens, schedule));
     }
     return capacity;
 }
@@ -110,16 +118,35 @@ void iq_clamped_experts(const I8G32Activation& x, const Tensor& expert_ids,
                    "route_weights must be aligned contiguous FP32 [K,T]");
     const std::int32_t width = experts.records.ne[0];
     require(routing == IqExpertRouting::Target
-                ? width >= kIqCoreExpertsPerLayer && width <= kIqExpertsPerLayer
+                ? width >= kIqMinExpertsPerLayer && width <= kIqExpertsPerLayer
                 : width == kDsparkExpertsPerStage,
             "unsupported record table width");
     require_tensor(experts.records, DType::I64, width, 1,
                    "records must be aligned contiguous I64 [E]");
-    for (const IqExpertCodec codec : {experts.codecs.gate_up, experts.codecs.down}) {
-        const bool iq = codec == IqExpertCodec::Iq1M || codec == IqExpertCodec::Iq2Xxs ||
-                        codec == IqExpertCodec::Iq2Xs;
-        require(routing == IqExpertRouting::Target ? iq : codec == IqExpertCodec::Mxfp4,
-                "codecs must be IQ1_M, IQ2_XXS or IQ2_XS for Target routing and MXFP4 for Dspark");
+    const auto schedule = experts.row_codecs.data == nullptr ? IqExpertSchedule::Homogeneous
+                                                             : IqExpertSchedule::Mixed;
+    if (schedule == IqExpertSchedule::Mixed) {
+        require(routing == IqExpertRouting::Target && experts.native.data == nullptr,
+                "mixed projection schedule is Target-only and includes its native bucket");
+        require_tensor(experts.row_codecs, DType::I32, width, 1,
+                       "row_codecs must be aligned contiguous I32 [E]");
+        const auto count = [width](const auto& eligible) {
+            std::int32_t total = 0;
+            for (const auto n : eligible) {
+                require(n >= 0 && n <= width - total, "invalid projection bucket eligibility");
+                total += n;
+            }
+            return total;
+        };
+        require(count(experts.gate_up_eligible) == count(experts.down_eligible),
+                "gate/up and down must cover the same eligible rows");
+        require(!overlaps(y, experts.row_codecs), "y must be disjoint from the row codec table");
+    } else {
+        for (const IqExpertCodec codec : {experts.codecs.gate_up, experts.codecs.down}) {
+            require(static_cast<std::size_t>(codec) < kIqExpertCodecCount &&
+                        (codec == IqExpertCodec::Mxfp4) == (routing == IqExpertRouting::Dspark),
+                    "a homogeneous call takes MXFP4 for Dspark and any other codec for Target");
+        }
     }
     require_tensor(y, DType::FP32, kIqExpertHidden, tokens,
                    "y must be aligned contiguous FP32 [5120,T]");
@@ -140,13 +167,18 @@ void iq_clamped_experts(const I8G32Activation& x, const Tensor& expert_ids,
     }
 
     auto scope                 = workspace.scope();
-    const WorkspaceBytes bytes = workspace_bytes(routing, tokens);
+    const WorkspaceBytes bytes = workspace_bytes(routing, tokens, schedule);
     const auto carve           = [&](std::size_t size) {
         return workspace.alloc_bytes(size, kWorkspaceAlign).data;
     };
     detail::IqExpertsWorkspace scratch{};
-    scratch.jobs     = static_cast<detail::MoeJob*>(carve(bytes.jobs));
-    scratch.schedule = static_cast<detail::MoeJobSchedule*>(carve(bytes.schedule));
+    scratch.jobs = static_cast<detail::MoeJob*>(carve(bytes.jobs));
+    if (schedule == IqExpertSchedule::Mixed) {
+        scratch.projections = static_cast<detail::IqProjectionJobs*>(carve(bytes.schedule));
+        scratch.down_jobs   = static_cast<detail::MoeJob*>(carve(bytes.down_jobs));
+    } else {
+        scratch.schedule = static_cast<detail::MoeJobSchedule*>(carve(bytes.schedule));
+    }
     scratch.sorted   = static_cast<std::int32_t*>(carve(bytes.sorted));
     scratch.h_codes  = static_cast<std::int8_t*>(carve(bytes.h_codes));
     scratch.h_params = static_cast<float*>(carve(bytes.h_params));
@@ -169,10 +201,13 @@ void iq_clamped_experts(const I8G32Activation& x, const Tensor& expert_ids,
     operands.codecs        = experts.codecs;
     operands.local_experts =
         local_experts != nullptr ? static_cast<const std::uint32_t*>(local_experts->data) : nullptr;
-    operands.native = static_cast<const std::uint32_t*>(experts.native.data);
-    operands.y      = static_cast<float*>(y.data);
-    operands.tokens = tokens;
-    operands.width  = width;
+    operands.native           = static_cast<const std::uint32_t*>(experts.native.data);
+    operands.y                = static_cast<float*>(y.data);
+    operands.tokens           = tokens;
+    operands.width            = width;
+    operands.row_codecs       = static_cast<const std::int32_t*>(experts.row_codecs.data);
+    operands.gate_up_eligible = experts.gate_up_eligible;
+    operands.down_eligible    = experts.down_eligible;
     detail::iq_clamped_experts_launch(operands, scratch, stream);
 }
 

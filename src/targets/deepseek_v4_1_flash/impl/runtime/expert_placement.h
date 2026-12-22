@@ -196,6 +196,11 @@ struct PairExpertPlacementModel {
     Helper cold{0.45e12, 6.5e9, 30e-6};             // chipset Gen4 x4
     std::array<HelperPlacementModel::Round, 4> rounds = HelperPlacementModel{}.rounds;
     double prefill_columns_per_decode_round           = 2.0; // upper bound before decode cap
+    // Provisional incremental costs per device launch, pending fixed-route graph replay. A gfx1201
+    // kernel boundary measured 2.2 to 2.7 us, paid whether or not the round routes to the kernel.
+    std::array<double, 3> mixed_projection_launch_seconds{1e-6, 2.5e-6, 2.5e-6};
+    // The mixed helper launches a merge and, only for decode/verify, a completion publisher.
+    std::array<double, 2> mixed_helper_epilogue_launch_seconds{2.5e-6, 2.5e-6};
 
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     // Use the independently resolved, qualified PCIe paths, with provisional effective payload
@@ -232,11 +237,19 @@ plan_iq_helper_pair(std::span<const std::uint64_t> counts,
 
 // The primary budget and the pair's link model are known before registration. A pair samples
 // its bank budgets only after the upload pool has been registered on both devices.
+// P5-only placement input. A same-content legacy/marked comparison fixes exact router-row
+// assignment, not just matching capacities. Startup recomputes the complete byte ledger.
+struct ExpertPairAssignment {
+    std::vector<PairExpertTier> owners;
+    std::array<std::vector<bool>, kMaxExpertHelpers> mirrors;
+};
+
 struct ExpertHelperStartup {
     std::uint64_t primary_budget_bytes;
     PairExpertPlacementModel pair_model;
     ExpertPairPlacementMode mode;
     std::optional<DeepSeekExpertPairBudget> fixed_budget;
+    const ExpertPairAssignment* pinned = nullptr;
 };
 
 [[nodiscard]] ExpertPlacementPlan make_expert_placement_plan(const PairExpertPlacement& pair);
@@ -280,11 +293,32 @@ struct PrefillSchedule {
 // Price all active rows together, including extras, in primary/Hot/Cold order. Counts are
 // in the bound router's compact order. Reserve the Hot mirror floor before searching for a
 // no-tail durable cut, then stock mirrors from remaining helper space. Throws if unfunded.
+// Records that ExpertRecordFiles::primary_only names stay on the primary. A typed inventory prices
+// every record by both planes' codecs on each GPU and by the launches its codecs open there, and a
+// final pass applies each layer's best move or exchange: between the helpers only for
+// LayerBalanced, which keeps the primary's records.
+//
+// A helper pays an added codec's launches in every round once a layer has one of its planes there,
+// which costs more than a rarely routed record or two save. Records with a codec that no layer uses
+// by default (MXFP4, MXB3) therefore leave the primary only in the layers with the most idle bytes
+// of them, in as many layers as make the modelled decode round shortest.
 [[nodiscard]] ExpertPlacementPlan
 plan_decomp_placement(const ExpertRecordFiles& files, std::span<const std::uint64_t> counts,
                       const std::array<std::uint64_t, 3>& budgets,
                       const PairExpertPlacementModel& model,
                       ExpertPairPlacementMode mode = ExpertPairPlacementMode::RankedMirrors);
+
+// The placement model's critical-path time of a decode round, weighted over the model's rounds, and
+// of a prefill column, for the durable owners of a decomp plan. Copies are not modelled.
+struct PairPlacementTimes {
+    double decode_seconds             = 0;
+    double prefill_seconds_per_column = 0;
+};
+
+[[nodiscard]] PairPlacementTimes model_decomp_placement(const ExpertRecordFiles& files,
+                                                        const ExpertPlacementPlan& plan,
+                                                        std::span<const std::uint64_t> counts,
+                                                        const PairExpertPlacementModel& model);
 
 // Every selected durable record, mirror and the Hot mirror floor must fit the usable budgets.
 void require_profile_capacity(const ExpertPlacementPlan& plan,
@@ -295,7 +329,48 @@ void require_profile_capacity(const ExpertPlacementPlan& plan,
                                                std::size_t helper_count,
                                                const ExpertRecordFiles* files = nullptr);
 
+// The file ranges startup streams, in one pass, and where each plane goes. A range holds the planes
+// of consecutive physical slots; plane j of range i belongs to record runs[i].slots[j], counted in
+// compact active-row order with the DSpark stages' records after the target's. A down plane starts
+// `down_offset` bytes into its record.
+struct ExpertUploadPlan {
+    struct Run {
+        std::vector<std::size_t> slots;
+        std::size_t down_offset;
+        bool down;
+    };
+
+    std::vector<Run> runs;
+    std::vector<artifact::StreamRange> ranges;
+    ExpertOwnership::Masks native{}; // rows with both planes MXFP4
+    std::array<bool, kLayers> has_native{};
+};
+
+[[nodiscard]] ExpertUploadPlan plan_expert_upload(const ExpertRecordFiles& files);
+
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+// What a typed inventory's Ops read beside the record addresses: per router row, at a stride of
+// kWideRouterStride rows per layer, the codec tag and the read service on Primary, Hot and Cold;
+// and per layer the primary's schedule with its launch bounds, and the round cost without its
+// device pointer.
+struct MixedDispatch {
+    struct Layer {
+        bool mixed  = false;
+        bool native = false;           // the primary owns whole MXFP4 records
+        ops::IqExpertCodecPair codecs; // of the homogeneous schedule
+        ops::IqCodecCounts gate_up{}, down{};
+        ops::IqPairRoundCost cost{};
+    };
+
+    std::vector<std::int32_t> tags;
+    std::vector<std::uint32_t> service_ns;
+    std::array<Layer, kLayers> layers{};
+};
+
+[[nodiscard]] MixedDispatch plan_mixed_dispatch(const ExpertRecordFiles& files,
+                                                const ExpertPlacementPlan& plan,
+                                                const PairExpertPlacementModel& model);
+
 // The expert-offload runtime's view of the routed experts: the IQ family with every layer's codec
 // pair, and `counts` as the placement counts (borrowed).
 [[nodiscard]] runtime::expert_offload::ExpertOffloadModel
@@ -341,6 +416,13 @@ public:
 
     // The layer's record table: device and host records' addresses, 0 for helper records (the
     // local bitset keeps the expert Op from reading them).
+    // Per-layer tables use the 320-row allocation stride to align every captured view.
+    static constexpr std::size_t kMixedMetadataRows = std::size_t{kLayers} * kWideRouterStride;
+    static constexpr std::size_t kMixedMetadataBytes =
+        kMixedMetadataRows * 4 * sizeof(std::uint32_t);
+
+    [[nodiscard]] bool mixed_inventory() const noexcept { return row_codecs_.p != nullptr; }
+
     [[nodiscard]] const ops::IqExpertTable& table(std::int32_t layer) const {
         return tables_.at(static_cast<std::size_t>(layer));
     }
@@ -496,7 +578,7 @@ private:
     // [40, 8]: bitsets, six words per layer at a 32-byte stride.
     DeviceBuffer addresses_;
     DeviceBuffer local_experts_;
-    DeviceBuffer native_experts_;
+    DeviceBuffer native_experts_, row_codecs_, row_read_costs_;
     std::array<DeviceBuffer, kMaxExpertHelpers> helper_excluded_;
     std::array<PrefillSchedule, 3> prefill_schedules_{};
     std::size_t helper_count_ = 0;

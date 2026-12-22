@@ -20,9 +20,27 @@
 namespace ninfer::runtime::expert_offload {
 struct ExpertOffloadModel;
 struct ExpertSlotPlan;
+struct IqHelperBank;
+
+// Qualification receipt for the HIP stream edges and executed records of one live DMA packet.
+struct PrefillDmaTrace {
+    std::uint64_t round;
+    ExpertPrefillShape shape;
+    std::uint32_t slot;
+    std::optional<std::uint64_t> waits_for_export;
+    const void* compute_stream;
+    const void* response_stream;
+    const HipEvent* computed_event;
+    const HipEvent* exported_event;
+    bool mixed;
+    bool prior_export_pending;
+    // Settled Work tickets carry sorted, distinct layer-local IDs, possibly empty.
+    std::vector<std::int32_t> executed_records;
+};
 
 // Borrowed operands and BF16 result of a settled A8 mailbox packet, in compact-column order.
 struct JoinedA8Packet {
+    std::uint32_t extent = 0; // Uncompacted round width selecting the helper item profile.
     std::span<const std::int8_t> codes;
     std::span<const float> scales;
     std::span<const std::int32_t> ids;
@@ -213,7 +231,8 @@ public:
     void place(const ExpertOffloadModel& model, const std::vector<bool>& owned,
                std::size_t primary_flex_slots, std::size_t registration_reserve_bytes,
                std::span<std::byte> upload_source, std::size_t upload_fences,
-               std::span<std::byte> iq_readback_staging = {}, std::size_t iq_spare_bytes = 0);
+               std::span<std::byte> iq_readback_staging = {}, std::size_t iq_spare_bytes = 0,
+               const std::vector<bool>* iq_durable = nullptr);
     // Destruction calls settle_for_teardown and retains every resource of the helper until
     // process exit when it fails.
     ~ExpertHelper();
@@ -367,6 +386,10 @@ public:
     // decode round. Borrowed until the next round begins. Throws on a wrong boundary, malformed
     // packet, or out-of-range layer.
     [[nodiscard]] JoinedA8Packet joined_a8_packet(std::uint32_t layer) const;
+    // Qualification only: the immutable bank view and exact resident bytes at a settled
+    // boundary. The caller owns the pinned output and retains the helper until replay joins.
+    [[nodiscard]] const IqHelperBank& iq_decode_bank(std::uint32_t layer) const;
+    void read_iq_record(std::size_t record, std::span<std::byte> pinned_output) const;
     // Both cards' timing of the last decode round finish_round joined, of `shape` (its rows,
     // packed columns per row and split, as begun): the 5090's stamps `cuda` (which its CUDA
     // mailbox views wrote), demand `tail` and event span replay_ms, with the mailbox's HIP stamps,
@@ -389,6 +412,19 @@ public:
     void collect_prefill(const ExpertPrefillShape& shape, void* result,
                          std::uint64_t* wait_ns = nullptr);
     void seal_prefill_round();
+
+    // Qualification only. Install before starting the worker; the sink must outlive its rounds.
+    // Each round fits one ticket per layer in preallocated capture storage. Receipts are appended
+    // only after the normal round join; read the sink only after the worker settles the request.
+    void trace_prefill(std::vector<PrefillDmaTrace>& sink);
+    [[nodiscard]] bool mixed_prefill(std::uint32_t layer) const;
+    // Host submission metadata only, for the partial-submit probe on the worker thread.
+    [[nodiscard]] const PrefillDmaTrace& latest_prefill_submission() const;
+    // Wait for the enqueued export and validate its Work ticket, including before collection at
+    // the partial-submit seam.
+    // The returned IDs borrow the request slot until more work is enqueued; the caller must
+    // guarantee that no subsequent publication can have reused the slot.
+    [[nodiscard]] std::span<const std::int32_t> witness_prefill_work(const PrefillDmaTrace& packet);
     // Idle-boundary check used by every Forward entry point; poisoned state cannot be reused.
     void check_failure() const;
     // The mailbox's latched failure record (ExpertMailbox::failure): code None when clean. Only at

@@ -1,0 +1,707 @@
+"""Build and verify the candidate 4 pack: a typed decomp inventory encoded from the checkpoint.
+
+usage (c4pack/run.sh sets the paths and environment):
+  pack.py encode    every plane of the expert list, one file per layer; resumes at the first
+                    layer without a finished file
+  pack.py assemble  the .ninfer from the finished layers, the base's dense model and the
+                    checkpoint's router rows
+  pack.py verify    decode every plane of the .ninfer with the project's reader and compare it with
+                    the checkpoint; check the expert list, the sizes and the dense model
+Every step can be repeated. A finished layer is kept as long as its records, its importance and the
+encoder are unchanged, so a new list encodes only the layers it changes.
+
+--inventory shared builds the older format instead, which needs no change in the server: the list must
+keep every cal1 expert, and those in the layer's default codecs keep cal1's own bytes.
+
+--iq-encoder FILE replaces llama.cpp's encoder for the 1-2-bit codecs (default: off). FILE defines
+IDENTITY (a string that changes with its results) and
+encode(layer, source, projection, codec, weight, importance) -> uint8 [rows, K / 256, block bytes].
+"""
+
+import argparse
+import ctypes
+import hashlib
+import json
+import multiprocessing as mp
+import os
+import shutil
+import signal
+import sys
+import time
+from collections import Counter, defaultdict
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from contextlib import ExitStack
+from functools import cache
+from pathlib import Path
+from types import SimpleNamespace
+
+import gguf
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from mixcodec_qual import file_identity
+from mixcodec_qual import write as publish_json
+from mixcodec_source import AuditedSource, check_source, snapshot_source
+
+from tools.artifact.container import Artifact
+from tools.artifact.ggml_layouts import encode_iq_lane_tiles_plane, mxfp4_e2m1_segments
+from tools.artifact.mxb3 import BOOKS
+from tools.convert.deepseek_v4_1_flash import mxb3_encode
+from tools.convert.deepseek_v4_1_flash import profiles as p
+from tools.convert.deepseek_v4_1_flash import typed_decomp as td
+from tools.convert.deepseek_v4_1_flash.convert import check_block_scales, gate_up_lane_plane
+from tools.convert.deepseek_v4_1_flash.pack_1214 import LLAMA, PIN
+from tools.convert.deepseek_v4_1_flash.pack_1214_delta import (
+    MAX_PRIOR_ROWS,
+    router_payload,
+    source_mxfp4_words,
+)
+from tools.reference.deepseek_v4_1_flash.ninfer_decode import PLANE_DECODERS
+
+ROOT = Path(__file__).resolve().parents[3]
+SOURCE = Path("/ssdpool2nvme/local_llm/models/deepseek_v4.1_flash_1214")
+AUDIT = Path(
+    "/home/battlefront/ai/deepseek-1214-calib/private/corrected-calib-1214-v4/audit"
+    "/calibration.receipt.json"
+)
+GGML = LLAMA / "build-cpu/bin/libggml-base.so.1"
+PROJECTIONS = {"gate_up": ("w1", "w3"), "down": ("w2",)}
+IMPORTANCE = {"w1": "ffn_gate_exps", "w3": "ffn_up_exps", "w2": "ffn_down_exps"}
+# Layers 20-39 first: the older importance fits what serving runs there least.
+LAYER_ORDER = (*range(20, 40), *range(20))
+MIN_ROWS = 32  # Observed rows below which a record's importance is mostly the layer mean.
+RAM_FLOOR_GIB = 30
+# The RTX 5090's expert bytes at the 1214 pack's production settings, and the codecs that each
+# --expert-primary-pins value of the server keeps there.
+PRIMARY_BYTES = 17_592_673_884
+PINS = {"auto": ("mxb3", "mxfp4"), "none": ()}
+DISK_SPARE_BYTES = 50 * 10**9
+MAX_PLANE_ERROR = 0.6  # Relative squared error; another expert's plane gives about 2.
+TIMED_RUN = Path("/ssdpool2nvme/local_llm/ninfer-dylan/out/tmp-prod/TIMED-RUN")
+E2M1 = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6], np.float32)
+
+
+def sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def write(path, value):
+    path.with_suffix(".tmp").unlink(missing_ok=True)  # Left by a stopped run.
+    publish_json(path, value)
+
+
+def seal(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def available_gib():
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemAvailable:"):
+            return int(line.split()[1]) / 2**20
+    raise RuntimeError("/proc/meminfo has no MemAvailable")
+
+
+def source_values(codes, scales):
+    """The checkpoint's weights, exact in FP32."""
+    words = np.empty((len(codes), 2 * codes.shape[1]), np.uint8)
+    words[:, ::2], words[:, 1::2] = codes & 15, codes >> 4
+    return np.ldexp(E2M1[words], np.repeat(scales.astype(np.int32) - 127, 32, axis=1))
+
+
+class Ggml:
+    """The pinned llama.cpp row quantizer, called for one matrix at a time."""
+
+    def __init__(self):
+        self.library = ctypes.CDLL(str(GGML))
+        pointer, size = ctypes.c_void_p, ctypes.c_int64
+        self.library.ggml_quantize_chunk.restype = ctypes.c_size_t
+        self.library.ggml_quantize_chunk.argtypes = [
+            ctypes.c_int, pointer, pointer, size, size, size, pointer,
+        ]  # fmt: skip
+        self.ready = set()
+
+    def encode(self, codec, weight, importance):
+        kind = gguf.GGMLQuantizationType[p.CODECS[codec].llama_type]
+        if kind not in self.ready:
+            self.library.ggml_quantize_init(int(kind))
+            self.ready.add(kind)
+        rows, k = weight.shape
+        out = np.empty((rows, k // 256, gguf.GGML_QUANT_SIZES[kind][1]), np.uint8)
+        weight = np.ascontiguousarray(weight, np.float32)
+        importance = np.ascontiguousarray(importance, np.float32)
+        written = self.library.ggml_quantize_chunk(
+            int(kind), weight.ctypes.data, out.ctypes.data, 0, rows, k, importance.ctypes.data
+        )
+        if written != out.size:
+            raise ValueError(f"{codec}: ggml wrote {written} bytes, expected {out.size}")
+        return out
+
+
+class Importance:
+    """merge.py's file: weighted sums and counts for all 384 experts, plus plain row counts."""
+
+    def __init__(self, path):
+        self.tensors = {t.name: t.data for t in gguf.GGUFReader(path).tensors}
+
+    @cache  # noqa: B019 - The object lives as long as its worker.
+    def layer(self, layer, matrix):
+        name = f"blk.{layer}.{IMPORTANCE[matrix]}.weight"
+        sums, counts, rows = (
+            self.tensors[f"{name}.{part}"] for part in ("in_sum2", "counts", "rows")
+        )
+        k = p.INTERMEDIATE if matrix == "w2" else p.HIDDEN
+        if sums.shape != (384, k) or counts.shape != (384,) or rows.shape != (384,):
+            raise ValueError(f"{name}: importance must cover all 384 experts")
+        if (
+            not (np.isfinite(sums).all() and np.isfinite(counts).all())
+            or min(sums.min(), counts.min(), rows.min()) < 0
+        ):
+            raise ValueError(f"{name}: invalid importance")
+        mean = sums.sum(0, dtype=np.float64) / counts.sum(dtype=np.float64)
+        if not mean.any():
+            raise ValueError(f"{name}: the layer has no importance")
+        return sums, counts, rows, mean
+
+    def columns(self, layer, matrix, source):
+        """The record's mean squared inputs with the layer mean added as 128 rows."""
+        sums, counts, _, mean = self.layer(layer, matrix)
+        total = (sums[source] + MAX_PRIOR_ROWS * mean).astype(np.float32)
+        return total / np.float32(counts[source] + MAX_PRIOR_ROWS)
+
+    def rows(self, layer, source):
+        return int(self.layer(layer, "w1")[2][source])
+
+
+def load_plugin(path):
+    """The optional encoder: a trusted file of this project, named on the command line."""
+    space = {"__name__": "iq_encoder_plugin", "__file__": str(path)}
+    exec(compile(path.read_text(), str(path), "exec"), space)
+    return SimpleNamespace(identity=space["IDENTITY"], encode=space["encode"])
+
+
+def start_worker(audit, snapshot, shards, importance, plugin):
+    global worker  # noqa: PLW0603 - The pool initializer owns this per-process state.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    worker = SimpleNamespace(
+        source=AuditedSource(audit, snapshot, shards),
+        importance=Importance(importance) if importance else None,
+        ggml=Ggml(),
+        plugin=load_plugin(plugin) if plugin else None,
+    )
+
+
+def encode_plane(job):
+    layer, source, part, codec, path, offset = job
+    begin = time.monotonic()
+    segments = []
+    for matrix in PROJECTIONS[part]:
+        codes, scales = source_mxfp4_words(worker.source, layer, source, matrix)
+        if codec == "mxfp4":
+            segments.append(mxfp4_e2m1_segments(codes, scales))
+            continue
+        importance = worker.importance.columns(layer, matrix, source)
+        if codec == "mxb3":
+            segments.append(mxb3_encode.encode(codes, scales, importance))
+            continue
+        weight = source_values(codes, scales)
+        if worker.plugin:
+            blocks = worker.plugin.encode(layer, source, matrix, codec, weight, importance)
+        else:
+            blocks = worker.ggml.encode(codec, weight, importance)
+        check_block_scales(
+            blocks.reshape(-1, blocks.shape[-1]),
+            p.CODECS[codec].llama_type,
+            f"{layer}:{source}:{matrix}",
+        )
+        segments.append(blocks)
+    name = p.CODECS[codec].format
+    plane = (
+        gate_up_lane_plane(*segments, name)
+        if part == "gate_up"
+        else encode_iq_lane_tiles_plane(*segments, name)
+    )
+    data = plane.tobytes()
+    if len(data) != td.plane_bytes(codec, part):
+        raise ValueError(f"{layer}:{source}:{part}:{codec}: wrong plane size")
+    with open(path, "r+b", buffering=0) as stream:
+        if os.pwrite(stream.fileno(), data, offset) != len(data):
+            raise OSError(f"{path}: short write")
+    return hashlib.sha256(data).hexdigest(), time.monotonic() - begin
+
+
+def layer_planes(selection):
+    """``[(source, part, codec, offset)]`` in artifact order: bucket, then part, then source."""
+    planes, offset = [], 0
+    for pair, ids in td.buckets(selection):
+        for part, codec in zip(td.PARTS, pair, strict=True):
+            for source in ids:
+                planes.append((source, part, codec, offset))
+                offset += td.plane_bytes(codec, part)
+    return planes, offset
+
+
+def encoder_identity(plugin):
+    files = [Path(__file__), Path(mxb3_encode.__file__)]
+    files += [ROOT / "tools/artifact" / name for name in ("mxb3.py", "ggml_layouts.py")]
+    return {
+        "code": {path.name: sha256(path) for path in files},
+        "ggml": sha256(GGML.resolve(strict=True)),
+        "llama_revision": PIN,
+        "books": hashlib.sha256(repr(BOOKS).encode()).hexdigest(),
+        "prior_rows": MAX_PRIOR_ROWS,
+        "plugin": load_plugin(plugin).identity if plugin else None,
+    }
+
+
+INVENTORIES = {"separate": p.SEPARATE, "shared": p.SHARED_CORE}
+
+
+class Campaign:
+    def __init__(self, args):
+        self.args = args
+        raw = args.list.read_bytes()
+        self.list_sha256 = hashlib.sha256(raw).hexdigest()
+        self.selection = td.parse_selection(raw)
+        if not args.allow_weak_protected:
+            td.require_protected(self.selection, json.loads(args.protected.read_bytes()))
+        self.bytes = sum(map(td.routed_bytes, self.selection))
+        if self.bytes > args.budget:
+            raise ValueError(f"the list needs {self.bytes:,} bytes, the budget is {args.budget:,}")
+        self.pinned = td.require_startable(self.selection, PINS[args.pins], args.primary_bytes)
+        self.inventory = INVENTORIES[args.inventory]
+        with Artifact.open(args.base) as base:
+            core = p.core_keep(base)
+        self.stored = td.stored_records(self.selection, core, self.inventory)
+        self.stage = args.work / "planes"
+        self.artifact = args.work / "superset.ninfer"
+
+    def summary(self):
+        pairs = Counter("+".join(pair) for layer in self.selection for pair in layer.values())
+        widths = [len(layer) for layer in self.selection]
+        print(
+            f"{sum(widths)} experts, {min(widths)}-{max(widths)} a layer, {self.bytes:,} bytes,"
+            f" {self.args.budget - self.bytes:,} below the budget,"
+            f" {self.pinned:,} of the 5090's {self.args.primary_bytes:,} pinned"
+            f" (--pins {self.args.pins}),"
+            f" {sum(map(len, self.stored))} to encode; {dict(pairs.most_common())}",
+            flush=True,
+        )
+
+    def layer_seal(self, layer, inputs):
+        return seal({"records": [[s, *pair] for s, pair in self.stored[layer].items()], **inputs})
+
+    def finished(self, layer, inputs):
+        path = self.stage / f"layer-{layer:02d}.json"
+        if not path.is_file():
+            return None
+        receipt = json.loads(path.read_text())
+        same = receipt["seal"] == self.layer_seal(layer, inputs)
+        data = self.stage / receipt["file"]
+        return receipt if same and file_identity(data.stat()) == receipt["data"] else None
+
+
+def open_source(stack, args):
+    """The audited checkpoint: private metadata and descriptors that match the audit."""
+    snapshot = args.work / f"source-{os.getpid()}"
+    stack.callback(lambda: shutil.rmtree(snapshot, ignore_errors=True))
+    shards, metadata = snapshot_source(json.loads(AUDIT.read_bytes()), SOURCE, snapshot)
+    return snapshot, shards, metadata
+
+
+def wait_for_host(floor):
+    said = False
+    while available_gib() < floor or TIMED_RUN.exists():
+        if not said:
+            print(f"waiting: {available_gib():.0f} GiB available, timed run {TIMED_RUN.exists()}")
+            sys.stdout.flush()
+            said = True
+        time.sleep(5)
+
+
+def bounded(pool, function, jobs, limit, floor):
+    """Yield (job index, result) with at most `limit` jobs queued, pausing below the RAM floor."""
+    pending, jobs = {}, enumerate(jobs)
+    while True:
+        while len(pending) < limit and (item := next(jobs, None)) is not None:
+            wait_for_host(floor)
+            pending[pool.submit(function, item[1])] = item[0]
+        if not pending:
+            return
+        for future in wait(pending, return_when=FIRST_COMPLETED).done:
+            yield pending.pop(future), future.result()
+
+
+def worker_pool(stack, args, snapshot, shards):
+    pool = ProcessPoolExecutor(
+        args.threads,
+        mp_context=mp.get_context("fork"),
+        initializer=start_worker,
+        initargs=(SOURCE, snapshot, shards, args.importance, args.iq_encoder),
+    )
+    stack.push(lambda *_: pool.shutdown(cancel_futures=True))
+    return pool
+
+
+def encode(campaign):
+    args = campaign.args
+    campaign.summary()
+    campaign.stage.mkdir(mode=0o700, parents=True, exist_ok=True)
+    inputs = {
+        "importance": sha256(args.importance),
+        "encoder": encoder_identity(args.iq_encoder),
+        "checkpoint": sha256(AUDIT),
+    }
+    layers = [layer for layer in LAYER_ORDER if args.layers is None or layer in args.layers]
+    todo = [layer for layer in layers if campaign.finished(layer, inputs) is None]
+    need = sum(td.routed_bytes(campaign.stored[layer]) for layer in todo) + DISK_SPARE_BYTES
+    if shutil.disk_usage(campaign.stage).free < need:
+        raise OSError(f"{campaign.stage}: {need:,} free bytes are needed")
+    print(f"{len(layers) - len(todo)} layers are finished, {len(todo)} to encode", flush=True)
+    importance = Importance(args.importance)
+    start = time.monotonic()
+    with ExitStack() as stack:
+        snapshot, shards, metadata = open_source(stack, args)
+        pool = worker_pool(stack, args, snapshot, shards)
+        jobs, owners, state = [], [], {}
+        for layer in todo:
+            planes, size = layer_planes(campaign.stored[layer])
+            data = (
+                campaign.stage / f"layer-{layer:02d}.{campaign.layer_seal(layer, inputs)[:12]}.bin"
+            )
+            state[layer] = SimpleNamespace(
+                planes=planes, size=size, data=data, left=len(planes), sha=[""] * len(planes)
+            )
+            for at, (source, part, codec, offset) in enumerate(planes):
+                jobs.append((layer, source, part, codec, str(data), offset))
+                owners.append((layer, at))
+
+        def prepared():
+            opened = None
+            for job in jobs:
+                if job[0] != opened:
+                    opened = job[0]
+                    with state[opened].data.open("wb") as stream:
+                        stream.truncate(state[opened].size)
+                yield job
+
+        seconds, done_bytes, all_bytes = defaultdict(list), 0, sum(s.size for s in state.values())
+        for index, (digest, spent) in bounded(
+            pool, encode_plane, prepared(), 2 * args.threads, args.ram_floor
+        ):
+            layer, at = owners[index]
+            plan = state[layer]
+            plan.sha[at] = digest
+            plan.left -= 1
+            seconds[jobs[index][3], jobs[index][2]].append(spent)
+            if plan.left:
+                continue
+            with plan.data.open("rb") as stream:
+                os.fsync(stream.fileno())
+            low = {
+                str(s): importance.rows(layer, s)
+                for s, pair in campaign.stored[layer].items()
+                if importance.rows(layer, s) < MIN_ROWS and pair != p.NATIVE_PAIR
+            }
+            write(
+                campaign.stage / f"layer-{layer:02d}.json",
+                {
+                    "seal": campaign.layer_seal(layer, inputs),
+                    "inputs": inputs,
+                    "file": plan.data.name,
+                    "data": file_identity(plan.data.stat()),
+                    "under_32_rows": low,
+                    "planes": [
+                        [*plane, digest]
+                        for plane, digest in zip(plan.planes, plan.sha, strict=True)
+                    ],
+                },
+            )
+            done_bytes += plan.size
+            elapsed = time.monotonic() - start
+            print(
+                f"layer {layer:02d}: {len(plan.planes)} planes, {elapsed / 60:.1f} min in all, about"
+                f" {elapsed * (all_bytes / done_bytes - 1) / 60:.0f} min left by bytes",
+                flush=True,
+            )
+        check_source(SOURCE, metadata | shards)
+    for (codec, part), values in sorted(seconds.items()):
+        print(f"  {codec:8s} {part:8s} {len(values):5d} planes, {np.mean(values):6.2f} s each")
+    print(f"encoded in {(time.monotonic() - start) / 60:.1f} min at {args.threads} processes")
+    return inputs
+
+
+def stage_receipts(campaign):
+    """Every layer's receipt, all from the same importance and encoder and from this list."""
+    receipts = []
+    for layer in range(td.LAYERS):
+        path = campaign.stage / f"layer-{layer:02d}.json"
+        if not path.is_file():
+            raise FileNotFoundError(f"layer {layer} is not encoded")
+        inputs = json.loads(path.read_text())["inputs"]
+        if receipts and inputs != receipts[0]["inputs"]:
+            raise ValueError(f"layer {layer} comes from another importance or encoder")
+        receipt = campaign.finished(layer, inputs)
+        if receipt is None:
+            raise ValueError(f"layer {layer} differs from the list or changed on disk")
+        receipts.append(receipt)
+    if receipts[0]["inputs"]["importance"] != sha256(campaign.args.importance):
+        raise ValueError("the layers were encoded with another importance file")
+    return receipts
+
+
+def assemble(campaign):
+    args = campaign.args
+    campaign.summary()
+    receipts = stage_receipts(campaign)
+    if campaign.artifact.exists():
+        raise FileExistsError(f"{campaign.artifact}: move it away to assemble again")
+    need = args.base.stat().st_size + campaign.bytes + DISK_SPARE_BYTES
+    if shutil.disk_usage(args.work).free < need:
+        raise OSError(f"{args.work}: {need:,} free bytes are needed")
+    files = [np.memmap(campaign.stage / r["file"], np.uint8, "r") for r in receipts]
+    index = [
+        {
+            (source, part): (codec, offset, digest)
+            for source, part, codec, offset, digest in r["planes"]
+        }
+        for r in receipts
+    ]
+    start = time.monotonic()
+
+    def planes(layer, pair, ids, part):
+        wait_for_host(args.ram_floor)
+        for source in ids:
+            codec, offset, digest = index[layer][source, part]
+            data = files[layer][offset : offset + td.plane_bytes(codec, part)].tobytes()
+            if codec != pair[td.PARTS.index(part)] or hashlib.sha256(data).hexdigest() != digest:
+                raise ValueError(f"{layer}:{source}:{part}: the encoded plane changed on disk")
+            yield data
+
+    with ExitStack() as stack:
+        snapshot, shards, metadata = open_source(stack, args)
+        source = AuditedSource(SOURCE, snapshot, shards)
+        base = stack.enter_context(Artifact.open(args.base))
+        td.assemble(
+            base,
+            campaign.artifact,
+            campaign.selection,
+            campaign.inventory,
+            router_rows=lambda *row: router_payload(source, *row).tobytes(),
+            planes=planes,
+        )
+        check_source(SOURCE, metadata | shards)
+    keep = {str(layer): list(chosen) for layer, chosen in enumerate(campaign.selection)}
+    native = [[s for s, c in chosen.items() if c == p.NATIVE_PAIR] for chosen in campaign.selection]
+    write(args.work / "keep.json", {"kept_experts": keep})
+    write(args.work / "native.json", native)
+    # The layout that ninfer_deepseek_v4_1_flash_expert_load_real_test checks.
+    records = [defaultdict(dict) for _ in campaign.selection]
+    for layer, receipt in enumerate(receipts):
+        for expert, pair in campaign.selection[layer].items():
+            records[layer][str(expert)]["new"] = list(pair)
+        for expert, part, _, _, digest in receipt["planes"]:
+            records[layer][str(expert)][part] = {"sha256": digest}
+    write(
+        args.work / "receipt.json",
+        {
+            "list_sha256": campaign.list_sha256,
+            "inventory": args.inventory,
+            "inputs": receipts[0]["inputs"],
+            "base": {"path": str(args.base), "stat": file_identity(args.base.stat())},
+            "durable_bytes": campaign.bytes,
+            "primary_pins": args.pins,
+            "layers": [{"layer": i, "records": r} for i, r in enumerate(records)],
+        },
+    )
+    size = campaign.artifact.stat().st_size
+    print(f"{campaign.artifact}: {size:,} bytes in {(time.monotonic() - start) / 60:.1f} min")
+
+
+def verify_plane(job):
+    layer, source, part, codec, path, offset, digest = job
+    size = td.plane_bytes(codec, part)
+    with open(path, "rb", buffering=0) as stream:
+        data = os.pread(stream.fileno(), size, offset)
+    if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError(f"{layer}:{source}:{part}: stored bytes differ from the encoded plane")
+    rows, k = (2 * p.INTERMEDIATE, p.HIDDEN) if part == "gate_up" else (p.HIDDEN, p.INTERMEDIATE)
+    stored = PLANE_DECODERS[p.CODECS[codec].format](np.frombuffer(data, np.uint8), rows, k)
+    if part == "gate_up":
+        tiles = stored.reshape(-1, 2, 8, k)  # Eight gate rows, then eight up rows.
+        views = [tiles[:, half].reshape(-1, k) for half in (0, 1)]
+    else:
+        views = [stored]
+    errors = []
+    for matrix, view in zip(PROJECTIONS[part], views, strict=True):
+        exact = source_values(*source_mxfp4_words(worker.source, layer, source, matrix))
+        if codec == "mxfp4" and not np.array_equal(view, exact):
+            raise ValueError(f"{layer}:{source}:{matrix}: source precision is not exact")
+        difference = (view - exact).astype(np.float64) ** 2
+        plain = difference.sum() / (exact.astype(np.float64) ** 2).sum()
+        if not plain < MAX_PLANE_ERROR:
+            raise ValueError(f"{layer}:{source}:{matrix}:{codec}: relative error {plain:.3f}")
+        weight = worker.importance.columns(layer, matrix, source).astype(np.float64)
+        weighted = (difference.sum(0) @ weight) / ((exact.astype(np.float64) ** 2).sum(0) @ weight)
+        errors.append((matrix, float(plain), float(weighted)))
+    return errors
+
+
+def same_base(artifact, base, inventory):
+    """The dense objects, and a shared inventory's core planes, are the base's, byte for byte, and
+    nothing else came from it."""
+    wanted = {spec.name: spec for spec in td.base_specs(base, inventory)}
+    routed = {spec.name for spec in p.validate_profile_directory(artifact)} - {
+        p.DECOMP_MIRROR_FLOOR
+    }
+    if {obj.name for obj in artifact.objects} != wanted.keys() | routed:
+        raise ValueError("the pack holds other objects than the base's and its own experts")
+    total = 0
+    for name, spec in wanted.items():
+        if p.object_spec(artifact.find(name)) != spec:
+            raise ValueError(f"{name}: descriptor differs from the base")
+        with artifact.payload(name) as left, base.payload(name) as right:
+            if left != right:
+                raise ValueError(f"{name}: bytes differ from the base")
+            total += len(left)
+        artifact.release(name)
+        base.release(name)
+    return total
+
+
+def verify(campaign):
+    args = campaign.args
+    campaign.summary()
+    receipt = json.loads((args.work / "receipt.json").read_text())
+    keep = json.loads((args.work / "keep.json").read_text())["kept_experts"]
+    if receipt["list_sha256"] != campaign.list_sha256:
+        raise ValueError("the pack was built from another expert list")
+    start = time.monotonic()
+    with ExitStack() as stack:
+        snapshot, shards, metadata = open_source(stack, args)
+        pool = worker_pool(stack, args, snapshot, shards)
+        source = AuditedSource(SOURCE, snapshot, shards)
+        artifact = stack.enter_context(Artifact.open(campaign.artifact))
+        jobs, stored_bytes = [], 0
+        for layer, chosen in enumerate(campaign.selection):
+            rows = np.frombuffer(
+                bytes(artifact.payload(p.layer_prefix(layer) + "router/decomp/rows")), "<i4"
+            )
+            ids = rows.reshape(-1, 3)[:, 0].tolist()
+            if ids != list(chosen) or keep[str(layer)] != ids:
+                raise ValueError(f"layer {layer}: the pack's experts differ from the list")
+            for part in ("gate", "bias"):
+                stored = artifact.payload(p.layer_prefix(layer) + "router/decomp/" + part)
+                stride = p.router_stride(len(ids))
+                if bytes(stored) != router_payload(source, layer, ids, part, stride).tobytes():
+                    raise ValueError(
+                        f"layer {layer}: router {part} rows differ from the checkpoint"
+                    )
+            seen = {}
+            for obj in artifact.objects:
+                prefix = p.layer_prefix(layer) + p.DECOMP.extra_path + "codec/"
+                if not obj.name.startswith(prefix) or obj.name.endswith("/source_ids"):
+                    continue
+                pair, part = obj.name.removeprefix(prefix).split("/")
+                codec = pair.split("-")[td.PARTS.index(part)]
+                members = np.frombuffer(
+                    bytes(artifact.payload(f"{prefix}{pair}/source_ids")), "<i4"
+                ).tolist()
+                stored_bytes += obj.bytes
+                for slot, expert in enumerate(members):
+                    seen.setdefault(expert, []).append(codec)
+                    digest = receipt["layers"][layer]["records"][str(expert)][part]["sha256"]
+                    offset = (
+                        artifact.payload_offset + obj.offset + slot * td.plane_bytes(codec, part)
+                    )
+                    jobs.append(
+                        (layer, expert, part, codec, str(campaign.artifact), offset, digest)
+                    )
+            if {e: tuple(codecs) for e, codecs in seen.items()} != campaign.stored[layer]:
+                raise ValueError(f"layer {layer}: stored records or codecs differ from the list")
+        if stored_bytes != sum(map(td.routed_bytes, campaign.stored)):
+            raise ValueError("the stored planes and the list differ in bytes")
+        with Artifact.open(args.base) as base:
+            dense = same_base(artifact, base, campaign.inventory)
+        if args.layers is not None:
+            jobs = [job for job in jobs if job[0] in args.layers]
+        print(f"lists, routers and {dense:,} base bytes match; {len(jobs)} planes to decode")
+        sys.stdout.flush()
+        errors = defaultdict(list)
+        for at, (index, result) in enumerate(
+            bounded(pool, verify_plane, jobs, 2 * args.threads, args.ram_floor), 1
+        ):
+            for matrix, plain, weighted in result:
+                errors[jobs[index][3], matrix].append((plain, weighted, jobs[index][:2]))
+            if at % 1000 == 0:
+                print(f"{at} planes, {(time.monotonic() - start) / 60:.1f} min", flush=True)
+        check_source(SOURCE, metadata | shards)
+    print("codec    matrix  planes  plain error mean/max   weighted mean/max   worst record")
+    table, samples = {}, {}
+    for (codec, matrix), values in sorted(errors.items()):
+        plain, weighted = (np.array([v[i] for v in values]) for i in (0, 1))
+        worst = max(values)[2]
+        # score_arms.py must find the same error for this record through the scoring reader.
+        samples[f"{codec}/{matrix}"] = [*worst, float(plain.max())]
+        table[f"{codec}/{matrix}"] = [float(weighted.mean()), float(weighted.max())]
+        print(
+            f"{codec:8s} {matrix:6s} {len(values):6d}   {plain.mean():.4f} / {plain.max():.4f}"
+            f"    {weighted.mean():.4f} / {weighted.max():.4f}   {worst[0]}:{worst[1]}"
+        )
+    digest = sha256(campaign.artifact)
+    write(
+        args.work / ("verified.json" if args.layers is None else "verified-part.json"),
+        {
+            "sha256": digest,
+            "artifact": file_identity(campaign.artifact.stat()),
+            "list_sha256": campaign.list_sha256,
+            "planes": len(jobs),
+            "weighted_error": table,
+            "worst_records": samples,
+        },
+    )
+    print(f"PASS {digest} in {(time.monotonic() - start) / 60:.1f} min")
+
+
+def layer_list(text):
+    layers = [int(part) for part in text.split(",")]
+    if not set(layers) <= set(range(td.LAYERS)):
+        raise argparse.ArgumentTypeError("expected layers 0-39, separated by commas")
+    return layers
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("command", choices=("encode", "assemble", "verify"))
+    parser.add_argument("--list", type=Path, required=True, help="arms.py final output")
+    parser.add_argument("--importance", type=Path, required=True, help="merge.py output")
+    parser.add_argument("--work", type=Path, required=True, help="output directory on NVMe")
+    parser.add_argument(
+        "--base", type=Path, required=True, help="1214 artifact with the dense model and DSpark"
+    )
+    parser.add_argument("--protected", type=Path, required=True, help="03u4n's native.json")
+    parser.add_argument("--allow-weak-protected", action="store_true")
+    parser.add_argument("--budget", type=int, default=82_385_141_760, help="routed bytes")
+    parser.add_argument(
+        "--pins",
+        choices=tuple(PINS),
+        default="auto",
+        help="the server's --expert-primary-pins: auto keeps MXB3 and MXFP4 records on the 5090",
+    )
+    parser.add_argument("--primary-bytes", type=int, default=PRIMARY_BYTES)
+    parser.add_argument("--threads", type=int, choices=range(1, 17), default=16)
+    parser.add_argument("--ram-floor", type=float, default=RAM_FLOOR_GIB, help="GiB to leave free")
+    parser.add_argument("--inventory", choices=tuple(INVENTORIES), default="separate")
+    parser.add_argument("--layers", type=layer_list, help="only these, for a rehearsal")
+    parser.add_argument("--iq-encoder", type=Path, help="replacement 1-2-bit encoder")
+    args = parser.parse_args()
+    os.umask(0o077)
+    args.work.mkdir(mode=0o700, parents=True, exist_ok=True)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    campaign = Campaign(args)
+    {"encode": encode, "assemble": assemble, "verify": verify}[args.command](campaign)
+
+
+if __name__ == "__main__":
+    main()

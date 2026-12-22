@@ -389,7 +389,7 @@ def predecessor(work, args):
 
 
 def container_command(
-    step, work, live, *, build, image, timing=False, leak_inputs=(), superset=None
+    step, work, live, *, build, image, timing=False, private_inputs=(), superset=None
 ):
     """Shared runner resources; an independent multi-context arm supplies its own artifact."""
     mounts = ["-v", f"{WT}:/repo:ro", "-e", "PYTHONPATH=/repo"]
@@ -414,7 +414,7 @@ def container_command(
             "-v",
             f"{SOURCE}/tokenizer.json:/input/tokenizer.json:ro",
         ]
-        mounts.extend(leak_inputs)
+    mounts.extend(private_inputs)
     return docker_command(
         work,
         step,
@@ -431,10 +431,13 @@ def container_command(
 
 def container(args, work, live, *, image_id=None, timing=False):
     build = getattr(args, "build_dir", C2_BUILD)
-    leak_inputs = []
+    private_inputs = []
+    identity = args.step == 3 and live and not timing and args.cal1_identity_weights is not None
+    if identity:
+        private_inputs = ["-v", f"{args.cal1_identity_weights}:/input/cal1-identity.ninfer:ro"]
     if args.step == 5 and live:
         # Private request bytes travel only over the isolated container's loopback.
-        leak_inputs = [
+        private_inputs = [
             "-v",
             f"{args.request}:{args.request}:ro",
             "-v",
@@ -449,7 +452,7 @@ def container(args, work, live, *, image_id=None, timing=False):
         build=build,
         image=image_id if image_id is not None else args.image,
         timing=timing,
-        leak_inputs=leak_inputs,
+        private_inputs=private_inputs,
     )
     return [
         *command,
@@ -465,6 +468,7 @@ def container(args, work, live, *, image_id=None, timing=False):
         str(args.prod_kv),
         "--cal1-kv",
         str(args.cal1_kv),
+        *(["--cal1-identity-weights", "/input/cal1-identity.ninfer"] if identity else []),
         *(["--timing-probe"] if timing else []),
     ]
 
@@ -1290,6 +1294,9 @@ def main():
     parser.add_argument("--hot-mirror-min-bytes", type=int, default=0)
     parser.add_argument("--prod-kv", type=int, default=2_970_000)
     parser.add_argument("--cal1-kv", type=int, default=2_970_000)
+    parser.add_argument(
+        "--cal1-identity-weights", type=Path, help="step 3: preflight-proven Q5_K cal1 superset"
+    )
     parser.add_argument("--repeats", type=int, default=4)
     parser.add_argument("--speed-only", action="store_true", help="run optional 4a speed bands")
     parser.add_argument(
@@ -1449,6 +1456,18 @@ def main():
     args.collection = PRIVATE / f"max-profile-{adopted or args.id}"
     args.leak_out = PRIVATE / f"max-leak-{args.id}-abba"
     work = campaign / step_name(args.step, args.attempt, speed_only=args.speed_only)
+    if args.cal1_identity_weights is not None:
+        if args.step != 3:
+            parser.error("only step 3 selects --cal1-identity-weights")
+        args.cal1_identity_weights = args.cal1_identity_weights.resolve(strict=True)
+        read_file(args.cal1_identity_weights)
+    if (
+        args.step == 3
+        and args.execute_reviewed
+        and args.cal1_identity_weights is None
+        and source_bf16_embedding(work)
+    ):
+        parser.error("source BF16 requires --cal1-identity-weights")
     if args.attempt != 1:
         prior = campaign / step_name(args.step, args.attempt - 1, speed_only=args.speed_only)
         earlier = prior / "verdict"

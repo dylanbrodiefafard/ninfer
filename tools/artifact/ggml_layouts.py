@@ -1,11 +1,12 @@
-"""Layouts of the admitted GGUF codecs and of `MXFP4_E2M1`: `iq-lane-tiles-v1` and
+"""Layouts of the admitted GGUF codecs, `MXFP4_E2M1` and `MXB3_BOOK64`: `iq-lane-tiles-v1` and
 `ggml-block-rows-v1`.
 
 `ggml-block-rows-v1` stores GGUF super-blocks unchanged in row-major order. `iq-lane-tiles-v1`
 rearranges the 256-weight row segments of 16 consecutive rows into one chunk of per-lane streams
 (the record contract of `docs/maintainer/storage-layouts.md` Section 8 shared by the sm_120a and
 gfx1201 expert kernels). A row segment is a GGUF super-block, or for `MXFP4_E2M1` the 136-byte
-segment of Section 8.6 (eight UE8M0 scales, then 128 bytes of E2M1 code pairs). A chunk holds
+segment of Section 8.6 (eight UE8M0 scales, then 128 bytes of E2M1 code pairs), or for
+`MXB3_BOOK64` the 105-byte segment of Section 8.7. A chunk holds
 exactly the bits of its 16 segments: every stream field is a copy of one segment bit field, so the
 chunk is a fixed permutation of the segments' bits. This module builds that permutation once per
 format from the field placement rules and applies it with numpy; it never decodes a weight. The
@@ -156,11 +157,37 @@ def _mxfp4_e2m1_source(p: _Placement) -> None:
                 p.field(8 * (2048 + 16 * g + 8 * r + ib), g + 8 * r, 8 * ib, 8)
 
 
+def _mxb3_book64_source(p: _Placement) -> None:
+    # Segment: byte 0 is the base word, byte 1 + ib the descriptor of sub-block ib, and weight k of
+    # sub-block ib has its 3-bit code at bit 3 k of byte 9 + 12 ib. Sub-blocks 4 q .. 4 q + 3 of a
+    # lane's row share word 2 q + r of the three code streams: code j of sub-block 4 q + s is in
+    # bits 4 j .. 4 j + 2 of stream s's word for s < 3, and bit b of code j of sub-block 4 q + 3 in
+    # bit 4 j + 3 of stream b's word.
+    for lane, g, t in _lanes():
+        for ib in range(SUB_BLOCKS):
+            for r in range(2):
+                rho, s = g + 8 * r, ib & 3
+                word = 8 * (16 * lane + 4 * (2 * (ib >> 2) + r))
+                for j in range(8):
+                    code = 8 * (9 + 12 * ib) + 3 * (8 * t + j)
+                    if s < 3:
+                        p.field(8 * 512 * s + word + 4 * j, rho, code, 3)
+                    else:
+                        for b in range(3):
+                            p.field(8 * 512 * b + word + 4 * j + 3, rho, code + b, 1)
+    for g in range(8):
+        for r in range(2):
+            for ib in range(SUB_BLOCKS):
+                p.field(8 * (1536 + 16 * g + 8 * r + ib), g + 8 * r, 8 * (1 + ib), 8)
+            p.field(8 * (1664 + 2 * g + r), g + 8 * r, 0, 8)
+
+
 _SOURCES = {
     "GGML_IQ2_XXS": _iq2_xxs_source,
     "GGML_IQ2_XS": _iq2_xs_source,
     "GGML_IQ1_M": _iq1_m_source,
     "MXFP4_E2M1": _mxfp4_e2m1_source,
+    "MXB3_BOOK64": _mxb3_book64_source,
 }
 
 
@@ -195,8 +222,8 @@ def encode_iq_lane_tiles_plane(blocks: np.ndarray, format_name: str) -> np.ndarr
     """One expert's `iq-lane-tiles-v1` plane from its row segments.
 
     ``blocks`` is uint8 ``[rows, K / 256, block_bytes]``: row n's segments in K order (GGUF
-    super-blocks unchanged, or the `MXFP4_E2M1` segments of `mxfp4_e2m1_segments`). Returns the
-    plane, uint8 ``[tiles * K / 256 * chunk_bytes]``, with chunk (m, q) (rows 16 m .. 16 m + 15,
+    super-blocks unchanged, or the segments of `mxfp4_e2m1_segments` or `mxb3.pack_segments`).
+    Returns the plane, uint8 ``[tiles * K / 256 * chunk_bytes]``, with chunk (m, q) (rows 16 m .. 16 m + 15,
     segment q) at byte (m * K / 256 + q) * chunk_bytes.
     """
     name, block_bytes = _tile_format(format_name)

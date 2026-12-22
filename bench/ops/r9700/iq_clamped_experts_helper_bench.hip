@@ -21,9 +21,14 @@
 // four blocks in alternating ABBA and BAAB order with 20 samples per leg. Requests are published
 // before the graph runs; this measures the helper's work, not the wait for the NVIDIA producer.
 //
+// --launch-cost times one fixed set of routes to homogeneous records under three schedules: the
+// homogeneous one, the mixed one with a single bucket per projection, and the mixed one with a
+// second, never routed bucket (another codec) per projection. The records read are the same, so
+// the differences are what a layer pays for the mixed schedule and for an extra codec.
+//
 //   ninfer_iq_clamped_experts_helper_bench [--pairs iq1_m/iq1_m,iq2_xxs/iq2_xxs,...]
 //       [--mode uniform|routed] [--experts E] [--owned P] [--tokens T ...]
-//       [--mailbox|--mailbox-repeat]
+//       [--mailbox|--mailbox-repeat|--launch-cost]
 #include "ninfer/ops/iq_clamped_experts_helper.h"
 
 #include "core/expert_mailbox.h"
@@ -113,6 +118,21 @@ __global__ void bound_record_scales(std::uint8_t* records, std::size_t stride, s
     for (int i = 0; i < 4; ++i) { d[i] = (d[i] & 0x83FF83FF83FF83FFULL) | 0x2400240024002400ULL; }
 }
 
+// The same for the codecs with power-of-two scales, whose chunks end in one-byte exponent words
+// (128 UE8M0 scales of MXFP4, 16 base words of MXB3): `words` U64s of them, set to 121 .. 124,
+// which also keeps out the words the formats do not admit.
+__global__ void bound_exponent_words(std::uint8_t* records, std::size_t stride, std::size_t plane,
+                                     std::size_t chunks, std::size_t chunk_bytes,
+                                     std::size_t offset, int words) {
+    const std::size_t idx = blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
+    if (idx >= chunks * kIqExpertsPerLayer) { return; }
+    const auto addr = idx / chunks * stride + plane + idx % chunks * chunk_bytes + offset;
+    auto* const s = reinterpret_cast<std::uint64_t*>(records + addr);
+    for (int i = 0; i < words; ++i) {
+        s[i] = (s[i] & 0x0303030303030303ULL) + 0x7979797979797979ULL;
+    }
+}
+
 std::size_t scale_offset(IqExpertCodec codec) {
     switch (codec) {
     case IqExpertCodec::Iq1M:
@@ -122,15 +142,17 @@ std::size_t scale_offset(IqExpertCodec codec) {
     case IqExpertCodec::Iq2Xs:
         return iq::Iq2XsChunk::kDOffset;
     case IqExpertCodec::Mxfp4:
-        break;
+        return iq::Mxfp4Chunk::kScaleOffset;
+    case IqExpertCodec::Mxb3:
+        return iq::Mxb3Chunk::kBaseOffset;
     }
-    throw std::invalid_argument("unsupported mailbox bench codec");
+    throw std::invalid_argument("unknown bench codec");
 }
 
 IqExpertCodec parse_codec(const std::string& name) {
-    if (name == "iq1_m") { return IqExpertCodec::Iq1M; }
-    if (name == "iq2_xxs") { return IqExpertCodec::Iq2Xxs; }
-    if (name == "iq2_xs") { return IqExpertCodec::Iq2Xs; }
+    for (std::size_t c = 0; c < kIqExpertCodecCount; ++c) {
+        if (name == kIqExpertCodecs[c].slug) { return static_cast<IqExpertCodec>(c); }
+    }
     throw std::invalid_argument("unknown codec " + name);
 }
 
@@ -140,6 +162,7 @@ const char* codec_name(IqExpertCodec codec) {
     case IqExpertCodec::Iq2Xxs: return "IQ2_XXS";
     case IqExpertCodec::Iq2Xs: return "IQ2_XS";
     case IqExpertCodec::Mxfp4: return "MXFP4";
+    case IqExpertCodec::Mxb3: return "MXB3";
     }
     return "?";
 }
@@ -419,12 +442,97 @@ void mailbox_abba(int t, const std::vector<RouteSet>& sets, const DeviceBuffer& 
     }
 }
 
+struct LaunchCostOperands {
+    IqClampedExpertsHelperArgs args; // without bank and completion; routes of each set below
+    std::vector<IqHelperRoutes> routes;
+    const std::uint64_t* records = nullptr;
+    IqExpertCodecPair codecs;
+};
+
+// Median chained time per call of the three schedules, each in the first and the second half of a
+// forward and reverse order.
+void launch_cost(const LaunchCostOperands& operands, const HipStream& stream, hipEvent_t start,
+                 hipEvent_t stop) {
+    constexpr int kUnrouted = kIqExpertsPerLayer - 1; // no uniform set names it
+    static_assert(kUnrouted >= kRouteSets * kIqExpertRoutesPerToken);
+    const auto queue  = static_cast<hipStream_t>(stream.get());
+    const auto tokens = operands.args.max_tokens;
+    const auto other  = operands.codecs.gate_up == IqExpertCodec::Mxfp4 ? IqExpertCodec::Iq2Xs
+                                                                        : IqExpertCodec::Mxfp4;
+    const IqExpertCodecPair unrouted{other, other};
+    std::vector<std::int32_t> tags(kIqExpertsPerLayer, iq_expert_codec_tag(operands.codecs));
+    const DeviceBuffer one_codec(tags.size() * sizeof(std::int32_t));
+    one_codec.upload(tags.data(), tags.size() * sizeof(std::int32_t));
+    tags[kUnrouted] = iq_expert_codec_tag(unrouted);
+    const DeviceBuffer two_codecs(tags.size() * sizeof(std::int32_t));
+    two_codecs.upload(tags.data(), tags.size() * sizeof(std::int32_t));
+    const DeviceBuffer flag(sizeof(std::uint64_t));
+    const DeviceBuffer value(sizeof(std::uint64_t));
+    const std::uint64_t done = 1;
+    value.upload(&done, sizeof(done));
+
+    const IqHelperExpertBank homogeneous{.records = operands.records, .codecs = operands.codecs};
+    auto mixed       = homogeneous;
+    mixed.row_codecs = one_codec.as<std::int32_t>();
+    mixed.gate_up_eligible.at(static_cast<std::size_t>(operands.codecs.gate_up)) =
+        kIqExpertsPerLayer;
+    mixed.down_eligible.at(static_cast<std::size_t>(operands.codecs.down)) = kIqExpertsPerLayer;
+    auto extra                                                             = mixed;
+    extra.row_codecs = two_codecs.as<std::int32_t>();
+    --extra.gate_up_eligible.at(static_cast<std::size_t>(operands.codecs.gate_up));
+    --extra.down_eligible.at(static_cast<std::size_t>(operands.codecs.down));
+    ++extra.gate_up_eligible.at(static_cast<std::size_t>(other));
+    ++extra.down_eligible.at(static_cast<std::size_t>(other));
+
+    IqClampedExpertsHelperWorkspace plain(tokens);
+    IqClampedExpertsHelperWorkspace typed(tokens, IqExpertSchedule::Mixed);
+    const auto capture = [&](const IqHelperExpertBank& bank) {
+        auto graph = std::make_unique<HipGraph>(stream);
+        for (int i = 0; i < kIterations; ++i) {
+            auto args       = operands.args;
+            args.routes     = operands.routes[static_cast<std::size_t>(i % kRouteSets)];
+            args.bank       = bank;
+            args.completion = {.flag  = flag.as<std::uint64_t>(),
+                               .value = value.as<std::uint64_t>()};
+            iq_clamped_experts_helper(args, bank.row_codecs == nullptr ? plain : typed, queue);
+        }
+        graph->instantiate();
+        stream.synchronize();
+        return graph;
+    };
+    const std::array graphs{capture(homogeneous), capture(mixed), capture(extra)};
+    std::array<std::array<double, 2>, 3> us{};
+    for (const int leg : {0, 1, 2, 5, 4, 3}) {
+        const HipGraph& graph = *graphs[static_cast<std::size_t>(leg % 3)];
+        for (int w = 0; w < kWarmupRounds; ++w) { graph.launch(stream); }
+        std::array<double, 4 * kRepeats + 1> samples{};
+        for (double& sample : samples) {
+            hip_check(hipEventRecord(start, queue), "record");
+            graph.launch(stream);
+            hip_check(hipEventRecord(stop, queue), "record");
+            hip_check(hipEventSynchronize(stop), "synchronize");
+            float ms = 0.0F;
+            hip_check(hipEventElapsedTime(&ms, start, stop), "elapsed");
+            sample = 1000.0 * ms / kIterations;
+        }
+        std::ranges::sort(samples);
+        us[static_cast<std::size_t>(leg % 3)][static_cast<std::size_t>(leg / 3)] =
+            samples[samples.size() / 2];
+    }
+    const auto mean = [&](std::size_t schedule) { return (us[schedule][0] + us[schedule][1]) / 2; };
+    std::printf("  T=%-5d homogeneous %.2f %.2f  mixed %.2f %.2f  mixed+unrouted %.2f %.2f us;  "
+                "mixed schedule %+.2f us, unrouted codec %+.2f us\n",
+                tokens, us[0][0], us[0][1], us[1][0], us[1][1], us[2][0], us[2][1],
+                mean(1) - mean(0), mean(2) - mean(1));
+}
+
 int main_impl(int argc, char** argv) {
     std::vector<IqExpertCodecPair> pairs;
     std::string mode  = "uniform";
     int experts       = 6;
     int owned_percent = 100;
     MailboxTiming mailbox = MailboxTiming::Off;
+    bool launches         = false;
     std::vector<int> extents;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -448,15 +556,20 @@ int main_impl(int argc, char** argv) {
             mailbox = MailboxTiming::Once;
         } else if (arg == "--mailbox-repeat") {
             mailbox = MailboxTiming::Counterbalanced;
+        } else if (arg == "--launch-cost") {
+            launches = true;
         } else {
             std::cerr << "usage: " << argv[0]
                       << " [--pairs iq1_m/iq1_m,...] [--mode uniform|routed] [--experts E]"
-                         " [--owned P] [--tokens T ...] [--mailbox|--mailbox-repeat]\n";
+                         " [--owned P] [--tokens T ...] [--mailbox|--mailbox-repeat|--launch-cost]\n";
             return 2;
         }
     }
     if ((mode != "uniform" && mode != "routed") || experts < 1 || experts > kIqExpertRoutesPerToken) {
         throw std::invalid_argument("mode uniform|routed, experts 1..6");
+    }
+    if (launches && (mode != "uniform" || mailbox != MailboxTiming::Off)) {
+        throw std::invalid_argument("--launch-cost takes uniform routes and no mailbox");
     }
     if (pairs.empty()) {
         pairs = {{IqExpertCodec::Iq1M, IqExpertCodec::Iq1M},
@@ -485,8 +598,9 @@ int main_impl(int argc, char** argv) {
     hip_check(hipEventCreate(&start), "hipEventCreate");
     hip_check(hipEventCreate(&stop), "hipEventCreate");
 
-    std::mt19937_64 rng(20261129);
     for (const IqExpertCodecPair& pair : pairs) {
+        // Reseeded, so that every pair times the same routes and activations.
+        std::mt19937_64 rng(20261129);
         const auto record_bytes = static_cast<std::size_t>(iq_expert_record_bytes(pair));
         const std::size_t stride =
             (record_bytes + kIqRecordAlignment - 1) / kIqRecordAlignment * kIqRecordAlignment;
@@ -498,6 +612,15 @@ int main_impl(int argc, char** argv) {
             constexpr auto kThreads = 256U;
             const auto blocks =
                 static_cast<unsigned>((chunks * kIqExpertsPerLayer + kThreads - 1) / kThreads);
+            if (codec == IqExpertCodec::Mxfp4 || codec == IqExpertCodec::Mxb3) {
+                const auto chunk_bytes = static_cast<std::size_t>(iq_expert_chunk_bytes(codec));
+                const auto offset      = scale_offset(codec);
+                bound_exponent_words<<<blocks, kThreads, 0, stream>>>(
+                    records.as<std::uint8_t>(), stride, plane, chunks, chunk_bytes, offset,
+                    static_cast<int>((chunk_bytes - offset) / sizeof(std::uint64_t)));
+                hip_check(hipGetLastError(), "bound exponent words");
+                return;
+            }
             bound_record_scales<<<blocks, kThreads, 0, stream>>>(
                 records.as<std::uint8_t>(), stride, plane, chunks,
                 static_cast<std::size_t>(iq_expert_chunk_bytes(codec)), scale_offset(codec));
@@ -547,6 +670,21 @@ int main_impl(int argc, char** argv) {
                 mailbox_abba(t, sets, codes,
                              {.records = table_device.as<std::uint64_t>(), .codecs = pair},
                              workspace, owned_stream, start, stop, mailbox);
+                continue;
+            }
+            if (launches) {
+                LaunchCostOperands operands{
+                    .args    = {.tokens     = tokens.as<std::int32_t>(),
+                                .max_tokens = t,
+                                .x = {.codes = codes.as<std::int8_t>(), .scales = scales.as<float>()},
+                                .y = y.as<std::uint16_t>()},
+                    .records = table_device.as<std::uint64_t>(),
+                    .codecs  = pair};
+                for (std::size_t s = 0; s < set_experts.size(); ++s) {
+                    operands.routes.push_back({.experts = set_experts[s]->as<std::int32_t>(),
+                                               .weights = set_weights[s]->as<float>()});
+                }
+                launch_cost(operands, owned_stream, start, stop);
                 continue;
             }
             const auto call = [&](int s) {

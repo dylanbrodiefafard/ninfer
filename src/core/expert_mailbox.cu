@@ -161,14 +161,37 @@ __global__ void prefill_publish(ExpertPrefillView view, std::uint32_t request, s
         expert_prefill_ticket(view.control->sequence, request));
 }
 
-template <bool Measure>
+template <bool Measure, bool Capture = false>
 __global__ void prefill_acquire(ExpertPrefillView view, std::uint32_t request, std::uint32_t layer,
-                                std::uint32_t tokens, std::uint64_t* wait_ns) {
-    const auto start = Measure ? expert_wire_cuda::now_ns() : 0;
-    expert_wire_cuda::acquire_prefill_response(
-        view, request % kExpertPrefillRing, layer, tokens,
-        expert_prefill_ticket(view.control->sequence, request));
-    if constexpr (Measure) { *wait_ns = expert_wire_cuda::now_ns() - start; }
+                                std::uint32_t tokens, std::uint64_t* wait_ns,
+                                ExpertPrefillCapture capture = {}) {
+    const auto entry = request % kExpertPrefillRing;
+    __shared__ bool work;
+    if (threadIdx.x == 0) {
+        const auto start    = Measure ? expert_wire_cuda::now_ns() : 0;
+        const bool acquired = expert_wire_cuda::acquire_prefill_response(
+            view, entry, layer, tokens, expert_prefill_ticket(view.control->sequence, request));
+        if constexpr (Measure) { *wait_ns = expert_wire_cuda::now_ns() - start; }
+        if constexpr (Capture) {
+            work = acquired;
+            if (acquired) {
+                capture.headers->request  = *view.slots[entry].request;
+                capture.headers->response = *view.slots[entry].response;
+            } else {
+                capture.headers->response.sequence = 0;
+            }
+        }
+    }
+    if constexpr (Capture) {
+        // One CTA snapshots the acquired request before this stream can publish into its slot
+        // again. Thread zero acquires the response and the barrier licenses the CTA's reads.
+        __syncthreads();
+        if (!work) { return; }
+        const auto* ids = static_cast<const std::int32_t*>(view.slots[entry].ids);
+        for (std::uint32_t i = threadIdx.x; i < tokens * view.geometry.routes; i += blockDim.x) {
+            capture.ids[i] = ids[i];
+        }
+    }
 }
 
 void checked_launch() {
@@ -271,10 +294,19 @@ void expert_mailbox_cuda_prefill_publish(ExpertPrefillView view, const ExpertPre
 }
 
 void expert_mailbox_cuda_prefill_acquire(ExpertPrefillView view, const ExpertPrefillShape& shape,
-                                         void* result, void* stream, std::uint64_t* wait_ns) {
+                                         void* result, void* stream, std::uint64_t* wait_ns,
+                                         ExpertPrefillCapture capture) {
     check_prefill(view, shape);
     const auto queue = static_cast<cudaStream_t>(stream);
-    if (wait_ns != nullptr) {
+    if (capture.headers != nullptr) {
+        if (wait_ns != nullptr) {
+            prefill_acquire<true, true><<<1, kCopyThreads, 0, queue>>>(
+                view, shape.request, shape.layer, shape.tokens, wait_ns, capture);
+        } else {
+            prefill_acquire<false, true><<<1, kCopyThreads, 0, queue>>>(
+                view, shape.request, shape.layer, shape.tokens, nullptr, capture);
+        }
+    } else if (wait_ns != nullptr) {
         prefill_acquire<true>
             <<<1, 1, 0, queue>>>(view, shape.request, shape.layer, shape.tokens, wait_ns);
     } else {

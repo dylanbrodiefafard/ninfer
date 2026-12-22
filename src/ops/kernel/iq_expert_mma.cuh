@@ -17,7 +17,8 @@
 // Every decoded code is the exact int8 of the weight divided by its scale: for the GGUF codecs the
 // scale is d (2 s + 1) / 8 (IQ2 magnitudes {8, 25, 43} with their signs, IQ1_M 8 (g + delta) in
 // {+-1, +-7, +-9}); for MXFP4 it is 2^(s - 128) (codes 2 e2m1 in {0, +-1, +-2, +-3, +-4, +-6, +-8,
-// +-12}).
+// +-12}); for MXB3_BOOK64 it is 2^(B - 134) times the level 8 >> o, and the codes are the int8 book
+// entries (at most 96 in magnitude).
 
 #include "ops/kernel/iq_expert_common.h"
 #include "ops/kernel/iq_grids.h"
@@ -38,10 +39,11 @@ inline constexpr int kSubBlocks = 8; // 32-K sub-blocks per 256-K super-block
 
 // --- Device grid tables ---------------------------------------------------------------------
 //
-// IQ2_XXS and IQ2_XS use the GGUF magnitude grids unchanged (byte j = weight j). IQ1_M stores
-// g + 1 in {0, 1, 2} of weight b in the low nibble of byte b and of weight b + 4 in its high
-// nibble, so one 32-bit word gives all eight weights. Each CTA copies its table into shared
-// memory (iq_stage_grid) before decoding. The source is 16-byte aligned for its uint4 loads.
+// IQ2_XXS and IQ2_XS use the GGUF magnitude grids unchanged (byte j = weight j), and MXB3_BOOK64
+// its book table unchanged (byte c = the entry of code c). IQ1_M stores g + 1 in {0, 1, 2} of
+// weight b in the low nibble of byte b and of weight b + 4 in its high nibble, so one 32-bit word
+// gives all eight weights. Each CTA copies its table into shared memory (iq_stage_grid) before
+// decoding. The source is 16-byte aligned for its uint4 loads.
 
 template <class Word, int N>
 struct alignas(16) IqGridTable {
@@ -57,6 +59,12 @@ constexpr IqGridTable<std::uint64_t, 256> iq2xxs_grid_table() {
 constexpr IqGridTable<std::uint64_t, 512> iq2xs_grid_table() {
     IqGridTable<std::uint64_t, 512> table{};
     for (int i = 0; i < 512; ++i) { table.words[i] = ops::iq::kIq2xsGrid[i]; }
+    return table;
+}
+
+constexpr IqGridTable<std::uint64_t, 64> mxb3_book_table() {
+    IqGridTable<std::uint64_t, 64> table{};
+    for (int i = 0; i < 64; ++i) { table.words[i] = ops::iq::kMxb3Books[i]; }
     return table;
 }
 
@@ -82,6 +90,7 @@ constexpr IqGridTable<std::uint32_t, 2048> iq1m_grid_table() {
 __device__ const IqGridTable<std::uint64_t, 256> kIq2XxsDeviceGrid = iq2xxs_grid_table();
 __device__ const IqGridTable<std::uint64_t, 512> kIq2XsDeviceGrid  = iq2xs_grid_table();
 __device__ const IqGridTable<std::uint32_t, 2048> kIq1MDeviceGrid  = iq1m_grid_table();
+__device__ const IqGridTable<std::uint64_t, 64> kMxb3DeviceBooks   = mxb3_book_table();
 
 // NOLINTEND(bugprone-throwing-static-initialization)
 
@@ -94,10 +103,11 @@ __device__ const IqGridTable<std::uint32_t, 2048> kIq1MDeviceGrid  = iq1m_grid_t
 //                             from the four lanes t = 0..3 of the quad (kQuadScales codecs);
 //   decode(raw, ib, grid, w)  the lane's group of sub-block ib as int8 (w[r][0] weights 0..3,
 //                             w[r][1] weights 4..7 of row r, byte i = weight i);
-// and either (kSubBlockScales false, the GGUF codecs: an integer level per sub-block or half times
-// one FP32 scale per row and chunk)
-//   level(raw, q, r, ib, h)   the integer level 2 s + 1 of row r, sub-block ib, 16-K half h;
-//   d8(raw, r)                the row's FP16 d / 8, exact in FP32;
+// and either (kSubBlockScales false, the GGUF codecs and MXB3_BOOK64: an integer level per
+// sub-block or half times one FP32 scale per row and chunk)
+//   level(raw, q, r, ib, h)   the integer level (2 s + 1, or 8 >> o for MXB3_BOOK64) of row r,
+//                             sub-block ib, 16-K half h;
+//   d8(raw, r)                the row's scale, exact in FP32 (FP16 d / 8, or 2^(B - 134));
 // or (kSubBlockScales true, MXFP4: one FP32 scale per row and sub-block)
 //   sub_scale(raw, r, ib)     the scale of row r, sub-block ib, exact in FP32.
 
@@ -406,6 +416,121 @@ struct IqLaneMxfp4 {
         }
     }
 };
+
+// MXB3_BOOK64 chunk: [0, 1536) three code streams of 512 bytes, lane L's 16 bytes at 512 u + 16 L.
+// Word 2 q + r of stream u holds, for group t of row g + 8 r, the eight 3-bit codes of sub-block
+// 4 q + u in bits 0..2 of its nibbles and bit u of those of sub-block 4 q + 3 in their bit 3;
+// [1536, 1664) the descriptors (book in bits 0..5, exponent offset in 6..7), quad g's 16 bytes at
+// 1536 + 16 g (byte 8 r + ib), which the quad's four lanes read alike; [1664, 1680) the base words
+// of rows g, g + 8 as the halfword at 1664 + 2 g. Level per 32 K, no sign step: a book is the byte
+// pair a prmt selects from, and four masked nibbles are its selector.
+struct IqLaneMxb3 {
+    using Layout                          = ops::iq::Mxb3Chunk;
+    static constexpr int kChunkBytes      = Layout::kBytes;
+    static constexpr bool kPer16          = false;
+    static constexpr bool kQuadScales     = false;
+    static constexpr bool kSubBlockScales = false;
+    static constexpr int kGridWords       = 64;
+    using GridWord                        = std::uint64_t;
+    static_assert(sizeof(kMxb3DeviceBooks.words) == kGridWords * sizeof(GridWord));
+
+    struct QuadScales {};
+
+    struct Raw {
+        uint4 codes[3];
+        uint4 descriptors;
+        std::uint32_t base;
+    };
+
+    __device__ static const GridWord* device_grid() { return kMxb3DeviceBooks.words; }
+
+    template <bool Stream>
+    __device__ static Raw load(const std::uint8_t* chunk, int lane) {
+        const int g = lane >> 2;
+        Raw raw;
+#pragma unroll
+        for (int u = 0; u < 3; ++u) {
+            raw.codes[u] =
+                iq_record_load<Stream, uint4>(chunk + Layout::kCodeStreamBytes * u + 16 * lane);
+        }
+        raw.descriptors =
+            __ldg(reinterpret_cast<const uint4*>(chunk + Layout::kDescriptorOffset + 16 * g));
+        raw.base =
+            __ldg(reinterpret_cast<const unsigned short*>(chunk + Layout::kBaseOffset + 2 * g));
+        return raw;
+    }
+
+    __device__ static std::uint32_t scale_word(const Raw& /*raw*/) { return 0; }
+
+    __device__ static QuadScales quad_scales(const std::uint32_t (& /*words*/)[4]) { return {}; }
+
+    __device__ static std::uint32_t descriptor(const Raw& raw, int r, int ib) {
+        return (word_at(raw.descriptors, 2 * r + (ib >> 2)) >> (8 * (ib & 3))) & 0xFFU;
+    }
+
+    __device__ static int level(const Raw& raw, QuadScales /*q*/, int r, int ib, int /*h*/) {
+        return static_cast<int>(8U >> (descriptor(raw, r, ib) >> 6));
+    }
+
+    __device__ static float d8(const Raw& raw, int r) {
+        return ops::iq::mxb3_row_scale((raw.base >> (8 * r)) & 0xFFU);
+    }
+
+    __device__ static void decode(const Raw& raw, int ib, const GridWord* grid,
+                                  std::uint32_t (&w)[2][2]) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int word = 2 * (ib >> 2) + r;
+            std::uint32_t select;
+            if ((ib & 3) < 3) {
+                select = word_at(raw.codes[ib & 3], word) & 0x77777777U;
+            } else {
+                select = ((word_at(raw.codes[0], word) >> 3) & 0x11111111U) |
+                         ((word_at(raw.codes[1], word) >> 2) & 0x22222222U) |
+                         ((word_at(raw.codes[2], word) >> 1) & 0x44444444U);
+            }
+            // Bit 3 of every selector nibble is clear, so each prmt only selects book bytes; it
+            // reads the low 16 selector bits.
+            const std::uint64_t book = grid[descriptor(raw, r, ib) & 63U];
+            const auto low           = static_cast<std::uint32_t>(book);
+            const auto high          = static_cast<std::uint32_t>(book >> 32);
+            w[r][0]                  = __byte_perm(low, high, select);
+            w[r][1]                  = __byte_perm(low, high, select >> 16);
+        }
+    }
+};
+
+// The lane codec of an IqExpertCodec.
+template <IqExpertCodec>
+struct IqLaneOf;
+
+template <>
+struct IqLaneOf<IqExpertCodec::Iq1M> {
+    using Lane = IqLaneIq1M;
+};
+
+template <>
+struct IqLaneOf<IqExpertCodec::Iq2Xxs> {
+    using Lane = IqLaneIq2Xxs;
+};
+
+template <>
+struct IqLaneOf<IqExpertCodec::Iq2Xs> {
+    using Lane = IqLaneIq2Xs;
+};
+
+template <>
+struct IqLaneOf<IqExpertCodec::Mxfp4> {
+    using Lane = IqLaneMxfp4;
+};
+
+template <>
+struct IqLaneOf<IqExpertCodec::Mxb3> {
+    using Lane = IqLaneMxb3;
+};
+
+template <IqExpertCodec Codec>
+using IqLaneFor = typename IqLaneOf<Codec>::Lane;
 
 // Shared-memory words a codec's grid occupies in a statically sized array: a grid-free codec keeps
 // one unused word so the array stays well formed.

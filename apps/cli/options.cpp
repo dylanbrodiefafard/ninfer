@@ -159,7 +159,9 @@ std::string usage_text(const char* argv0) {
            "       [--expert-prefill-activation a8|a16] [--prefill-mode full|replay]\n"
            "       [--expert-route-profile PATH] [--speculation-log PATH]\n"
            "       [--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION]...\n"
-           "       [--expert-helper-roles auto|ordered] [--expert-pair-split "
+           "       [--expert-helper-roles auto|ordered] [--expert-primary-pins "
+           "auto|none|FILE]\n"
+           "       [--expert-pair-split "
            "ranked|layer-balanced]\n"
            "       [--expert-flex-mirrors] [--expert-profile cal1|code|decomp]\n"
            "       [--expert-residency static|adaptive] [--expert-residency-half-life LOOKUPS]\n"
@@ -207,6 +209,9 @@ std::string usage_text(const char* argv0) {
            "--expert-pair-split layer-balanced divides every layer's helper records between\n"
            "DeepSeek's two static helpers by expected busy time; ranked (default) keeps\n"
            "contiguous hit-ranked bands.\n"
+           "--expert-primary-pins auto|none|FILE keeps DeepSeek decomp records on the\n"
+           "5090; FILE lists layer:source lines, and auto (default) pins every record with an\n"
+           "MXFP4 or MXB3 plane.\n"
            "--expert-residency adaptive moves expert records while serving; static (default)\n"
            "keeps the startup placement. Adaptive requires the HIP-enabled build. Flash-Next\n"
            "requires --expert-helper-pci; DeepSeek exchanges host records with either card and\n"
@@ -348,6 +353,8 @@ Options parse_options(int argc, char** argv) {
             }
         } else if (arg == "--expert-pair-split") {
             options.expert_pair_split = parse_expert_pair_split_flag(value(arg));
+        } else if (arg == "--expert-primary-pins") {
+            options.expert_primary_pins = value(arg);
         } else if (arg == "--expert-flex-mirrors") {
             options.expert_flex_mirrors = true;
         } else if (is_expert_residency_flag(arg)) {

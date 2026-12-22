@@ -585,6 +585,10 @@ def test_admission_requires_completed_verdict_publication(
         )
         attestation = dict(worklist_sha256="e" * 64, judged_sha256="f" * 64)
         monkeypatch.setattr(max_leak, "read_judgement", lambda *_: ({}, attestation))
+    else:
+        cal1 = tmp_path / "cal1.ninfer"
+        cal1.write_bytes(b"profiled Q5_K control")
+        cli += ["--cal1-identity-weights", str(cal1)]
     if fault in ("coverage", "capture") and step != 5:
         pytest.skip("capture and judgement coverage are 4b conditions")
     if fault == "capture":
@@ -1149,6 +1153,7 @@ def test_numerics_worker_seals_only_the_tested_artifact(tmp_path, monkeypatch, r
         engram="engram",
         prod_kv=1,
         cal1_kv=1,
+        cal1_identity_weights=None,
         source_bf16_embedding=False,
     )
     receipt = tmp_path / "tested-inputs.json"

@@ -1495,7 +1495,7 @@ ProfileSnapshot profile_snapshot(const std::filesystem::path& stem, std::string_
     for (std::size_t layer = 0; layer < counts.size(); ++layer) {
         const auto width = ids[layer].size();
         require(
-            counts[layer].size() == width && width >= ds::kExperts &&
+            counts[layer].size() == width && width >= ninfer::ops::kIqMinExpertsPerLayer &&
                 width <= ds::kWideRouterStride && (profile != "cal1" || width == ds::kExperts) &&
                 (profile != "code" || width == static_cast<std::size_t>(ds::kCodeWidths[layer])),
             "route snapshot includes padding or drops live experts");
@@ -1527,7 +1527,10 @@ void compare_profile_transition(const ninfer::GenerationResult& resident,
     }
 }
 
-void expert_profile_tiers(const char* artifact, const char* engram, ninfer::PrefillMode mode) {
+enum class ForeignNamespaces { All, Cal1 };
+
+void expert_profile_tiers(const char* artifact, const char* engram, ninfer::PrefillMode mode,
+                          ForeignNamespaces foreign) {
     const TemporaryDirectory directory(std::filesystem::temp_directory_path() /
                                        ("deepseek-expert-profiles-" + std::to_string(::getpid())));
     namespace ds = ninfer::targets::deepseek_v4_1_flash;
@@ -1536,7 +1539,8 @@ void expert_profile_tiers(const char* artifact, const char* engram, ninfer::Pref
     profiles.emplace_back("cal1", TierPrompts(1100));
     {
         const ninfer::artifact::Reader reader(artifact);
-        if (reader.find("text/layers/0/router/code/rows") != nullptr) {
+        if (foreign == ForeignNamespaces::All &&
+            reader.find("text/layers/0/router/code/rows") != nullptr) {
             profiles.emplace_back("code", TierPrompts(1110));
         }
         if (reader.find("text/layers/0/router/decomp/rows") != nullptr) {
@@ -1585,6 +1589,8 @@ void expert_profile_tiers(const char* artifact, const char* engram, ninfer::Pref
                     const auto cold = run(engine, *input, fork, "cross-profile SSD rejection");
                     require(cold.reused_prompt_tokens == 0, "cross-profile SSD state was reused");
                 }
+                std::cout << "SSD namespace rejection: active=" << profile
+                          << " foreign=" << previous << " frontier=pass checkpoint=pass\n";
             }
             (void)run(engine, prompts.head, greedy(1), "SSD frontier seed");
             expected[0] = run(engine, *inputs[0], fork, "resident frontier reference");
@@ -1895,15 +1901,18 @@ int main(int argc, char** argv) {
                                   std::string_view(argv[3]) == "replay";
     const bool tiers            = (argc == 2 || replay_suite) && mode == "--kv-tiers";
     const bool prefill_mode     = (argc == 2 || replay_suite) && mode == "--prefill";
-    const bool profile_tiers    = (argc == 2 || replay_suite) && mode == "--expert-profiles";
-    const bool logprob_mode     = argc == 2 && mode == "--dspark-logprobs";
-    const bool telemetry_mode   = argc == 3 && mode == "--telemetry";
+    const bool cal1_foreign     = (argc == 2 || replay_suite) && mode == "--decomp-cal1-tier";
+    const bool profile_tiers =
+        cal1_foreign || ((argc == 2 || replay_suite) && mode == "--expert-profiles");
+    const bool logprob_mode   = argc == 2 && mode == "--dspark-logprobs";
+    const bool telemetry_mode = argc == 3 && mode == "--telemetry";
     const bool replay_mode =
         argc == 3 && mode == "--prefill-mode" && std::string_view(argv[2]) == "replay";
     if (argc > 1 && !tiers && !prefill_mode && !logprob_mode && !telemetry_mode && !replay_mode &&
         !profile_tiers) {
         std::cerr << "usage: " << argv[0]
-                  << " [(--kv-tiers | --prefill | --expert-profiles) [--prefill-mode replay] | "
+                  << " [(--kv-tiers | --prefill | --expert-profiles | --decomp-cal1-tier)"
+                     " [--prefill-mode replay] | "
                      "--dspark-logprobs |"
                      " --telemetry DIR | --prefill-mode replay]\n";
         return 2;
@@ -1912,7 +1921,8 @@ int main(int argc, char** argv) {
         if (profile_tiers) {
             expert_profile_tiers(artifact, engram,
                                  replay_suite ? ninfer::PrefillMode::DecoderReplay
-                                              : ninfer::PrefillMode::Full);
+                                              : ninfer::PrefillMode::Full,
+                                 cal1_foreign ? ForeignNamespaces::Cal1 : ForeignNamespaces::All);
             std::cout << "PASS\n";
             return 0;
         }

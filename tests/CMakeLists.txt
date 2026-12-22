@@ -363,6 +363,13 @@ ninfer_add_test(ninfer_deepseek_v4_1_flash_expert_placement_test
   SOURCES targets/deepseek_v4_1_flash/test_expert_placement.cpp
   LIBRARIES ninfer_deepseek_v4_1_flash ninfer_artifact)
 set_tests_properties(ninfer_deepseek_v4_1_flash_expert_placement_test PROPERTIES LABELS cpu)
+# The decomp load and placement path on a real artifact
+# (NINFER_DEEPSEEK_V4_1_FLASH_DECOMP_WEIGHTS), without a GPU.
+ninfer_add_test(ninfer_deepseek_v4_1_flash_expert_load_real_test
+  SOURCES targets/deepseek_v4_1_flash/test_expert_load_real.cpp
+  LIBRARIES ninfer_deepseek_v4_1_flash ninfer_artifact OpenSSL::Crypto)
+set_tests_properties(ninfer_deepseek_v4_1_flash_expert_load_real_test PROPERTIES
+  LABELS cpu SKIP_RETURN_CODE 77)
 
 ninfer_add_test(ninfer_deepseek_v4_1_flash_flex_mirrors_test
   SOURCES targets/deepseek_v4_1_flash/test_flex_mirrors.cpp
@@ -786,7 +793,18 @@ add_test(NAME ninfer_iq_clamped_experts_real_test
   COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_iq_clamped_experts_test> --real)
 set_tests_properties(ninfer_iq_clamped_experts_real_test PROPERTIES
   LABELS "kernel;slow" SKIP_RETURN_CODE 77)
+# Record tables with fewer experts than the cal1 core.
+add_test(NAME ninfer_iq_clamped_experts_narrow_test
+  COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_iq_clamped_experts_test> --narrow)
+set_tests_properties(ninfer_iq_clamped_experts_narrow_test PROPERTIES
+  LABELS kernel SKIP_RETURN_CODE 77)
 ninfer_add_op_test(ninfer_iq_lane_decode_test SOURCES ops/test_iq_lane_decode.cu)
+ninfer_add_test(ninfer_mxb3_record_reference_test SOURCES ops/test_mxb3_record_reference.cpp)
+set_property(TEST ninfer_mxb3_record_reference_test APPEND PROPERTY LABELS cpu)
+ninfer_add_test(ninfer_mxfp4_lane_test SOURCES ops/test_mxfp4_lane.cpp)
+set_property(TEST ninfer_mxfp4_lane_test APPEND PROPERTY LABELS cpu)
+ninfer_add_test(ninfer_mxb3_lane_test SOURCES ops/test_mxb3_lane.cpp)
+set_property(TEST ninfer_mxb3_lane_test APPEND PROPERTY LABELS cpu)
 ninfer_add_op_test(ninfer_iq_expert_partition_test
   SOURCES ops/test_iq_expert_partition.cpp
   LIBRARIES ninfer_ops)
@@ -796,6 +814,7 @@ ninfer_add_op_test(ninfer_iq_pair_round_partition_test
 add_test(NAME ninfer_iq_pair_round_partition_cpu_test
   COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_iq_pair_round_partition_test> --cpu)
 set_tests_properties(ninfer_iq_pair_round_partition_cpu_test PROPERTIES LABELS cpu)
+ninfer_add_sanitizer_cases(ninfer_iq_pair_round_partition_test)
 # About sixty small launches of every partition, prefill-route and route-count kernel: the sweep
 # joins the sanitizer and racecheck sets unchanged. The lane decode test's kernel is a test harness
 # around device functions that iq_clamped_experts' sanitizer cases run in production kernels.
@@ -1023,6 +1042,7 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   add_test(NAME ninfer_iq_pair_mailbox_cpu_test
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_iq_pair_mailbox_test> --cpu)
   set_tests_properties(ninfer_iq_pair_mailbox_cpu_test PROPERTIES LABELS cpu)
+  ninfer_add_sanitizer_cases(ninfer_iq_pair_mailbox_test)
 
   ninfer_add_test(ninfer_expert_helper_custom_banks_test
     SOURCES test_expert_helper_custom_banks.cpp
@@ -1197,6 +1217,18 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   add_test(NAME ninfer_iq_clamped_experts_helper_test
     COMMAND $<TARGET_FILE:ninfer_iq_clamped_experts_helper_test>)
   set_tests_properties(ninfer_iq_clamped_experts_helper_test PROPERTIES
+    LABELS "kernel;hip" TIMEOUT 900 SKIP_RETURN_CODE 77)
+  add_test(NAME ninfer_iq_clamped_experts_helper_mxfp4_test
+    COMMAND $<TARGET_FILE:ninfer_iq_clamped_experts_helper_test> --mxfp4)
+  set_tests_properties(ninfer_iq_clamped_experts_helper_mxfp4_test PROPERTIES
+    LABELS "kernel;hip" TIMEOUT 900 SKIP_RETURN_CODE 77)
+  add_test(NAME ninfer_iq_clamped_experts_helper_mxb3_test
+    COMMAND $<TARGET_FILE:ninfer_iq_clamped_experts_helper_test> --mxb3)
+  set_tests_properties(ninfer_iq_clamped_experts_helper_mxb3_test PROPERTIES
+    LABELS "kernel;hip" TIMEOUT 900 SKIP_RETURN_CODE 77)
+  add_test(NAME ninfer_iq_clamped_experts_helper_narrow_test
+    COMMAND $<TARGET_FILE:ninfer_iq_clamped_experts_helper_test> --narrow)
+  set_tests_properties(ninfer_iq_clamped_experts_helper_narrow_test PROPERTIES
     LABELS "kernel;hip" TIMEOUT 900 SKIP_RETURN_CODE 77)
   # The same criteria over eight records of one layer per codec pair of the real artifact
   # (NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS), which must repack to their stored bytes.

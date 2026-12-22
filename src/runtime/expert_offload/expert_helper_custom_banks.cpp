@@ -31,6 +31,11 @@ void ExpertHelperSet::place(const ExpertOffloadModel& model,
     }
     const auto records = expert_record_count(model);
     const bool pair    = count_ == kMaxExpertHelpers;
+    const bool mixed   = !std::get<IqExpertRecords>(model.records).row_pairs.empty();
+    if (mixed && (!pair || instances_ != ExpertHelperInstances::PerDevice ||
+                  residency_ != ExpertResidencyMode::Static)) {
+        throw std::invalid_argument("mixed IQ banks require two physical static helpers");
+    }
     if (iq_spare_bytes != 0 && (!pair || residency_ != ExpertResidencyMode::Adaptive)) {
         throw std::invalid_argument("IQ bank spares require adaptive pair placement");
     }
@@ -67,7 +72,8 @@ void ExpertHelperSet::place(const ExpertOffloadModel& model,
     // address table, and the uploader requires and checksums every encoded part of every slot.
     std::array<std::size_t, kMaxExpertHelpers> reserves{};
     std::ranges::copy(registration_bytes, reserves.begin());
-    place_banks(model, stocked, 0, reserves, upload_source, upload_fences, iq_spare_bytes);
+    place_banks(model, stocked, 0, reserves, upload_source, upload_fences, iq_spare_bytes,
+                mixed ? durable : std::span<const std::vector<bool>>{});
     std::fprintf(stderr, "expert-helper banks records=%zu of %zu mirrors=%zu\n", durable_count,
                  records, mirror_count);
 }

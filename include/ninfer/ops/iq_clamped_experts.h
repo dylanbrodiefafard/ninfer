@@ -26,7 +26,7 @@ inline constexpr std::int32_t kIqExpertMaskWords = iq_expert_mask_words(IqExpert
 
 /**
  * One layer's (or DSpark stage's) routed experts as iq_clamped_experts reads them. The table's
- * extent E is the true width: 192–320 for Target or 64 for DSpark.
+ * extent E is the true width: 6–320 for Target or 64 for DSpark.
  *
  *   records  I64 [E] on the device, the U64 bit pattern of each expert's record address: a
  *            kIqRecordAlignment-aligned record (ninfer/ops/iq_expert_record.h) in device memory or
@@ -47,6 +47,13 @@ struct IqExpertTable {
     IqExpertCodecPair codecs;
     IqExpertRouting routing = IqExpertRouting::Target;
     Tensor native           = {};
+
+    // Mixed Target only. One I32 per row: gate/up codec in bits [0,8), down in [8,16).
+    // The immutable launch bounds count all eligible records, including selectable copies,
+    // independently for the two projections. The local mask may only narrow that set.
+    Tensor row_codecs = {};
+    IqCodecCounts gate_up_eligible{};
+    IqCodecCounts down_eligible{};
 };
 
 /**
@@ -54,8 +61,9 @@ struct IqExpertTable {
  * in [1, kIqExpertsMaxTokens], else std::invalid_argument. For Target routing about 137 KiB per
  * token at T <= 48 and 77 KiB per token above (308 MiB at 4096); Dspark routing needs half.
  */
-[[nodiscard]] std::size_t iq_clamped_experts_workspace_capacity_bytes(IqExpertRouting routing,
-                                                                      std::int32_t max_tokens);
+[[nodiscard]] std::size_t iq_clamped_experts_workspace_capacity_bytes(
+    IqExpertRouting routing, std::int32_t max_tokens,
+    IqExpertSchedule schedule = IqExpertSchedule::Homogeneous);
 
 /**
  * Op: iq_clamped_experts
@@ -87,18 +95,18 @@ struct IqExpertTable {
  * every GGUF-coded matrix of the target): each 32-K sub-block's products of the int8 weight codes
  * and the activation codes are summed exactly in int32 (IQ2_XS and IQ1_M, whose levels are per
  * 16 K, sum each half separately and combine the halves with their integer levels 2 s + 1 in
- * int32; IQ2_XXS multiplies its sum by its level), and that exact integer, scaled by the row's
- * d / 8 and the activation's group scale, is accumulated in FP32. SiLU, the clamps and
- * the product are FP32. The product h is quantized per (route entry, 32 intermediate rows) by the
- * I8G32 codec (scale amax / 127, codes rint(h / scale)), which dominates the error against the
- * oracle (about 1e-2 relative L2), and the down projection takes those codes the same way. MXFP4
- * (the DSpark records) sums each 32-K sub-block's code products exactly in int32 and scales that
- * integer by the sub-block's 2^(s - 128) and the activation's group scale, accumulating in FP32.
- * Each entry's contribution w_j E_{e_j}(x_t) is computed in FP32 and stored as FP32 for T <= 48
- * (decode and narrow verification rounds), else rounded once to BF16 (relative error 2^-9); a
- * token's contributions are summed in FP32 in slot order j = 0..K-1 and stored as FP32. No float
- * atomics: y is bit-identical for identical inputs and T, and a token's column depends only on its
- * own inputs at a given T.
+ * int32; IQ2_XXS and MXB3_BOOK64 multiply their sum by its level), and that exact integer, scaled
+ * by the row's d / 8 (MXB3_BOOK64: 2^(B - 134)) and the activation's group scale, is accumulated
+ * in FP32. SiLU, the clamps and the product are FP32. The product h is quantized per (route entry,
+ * 32 intermediate rows) by the I8G32 codec (scale amax / 127, codes rint(h / scale)), which
+ * dominates the error against the oracle (about 1e-2 relative L2), and the down projection takes
+ * those codes the same way. MXFP4 (the DSpark records) sums each 32-K sub-block's code products
+ * exactly in int32 and scales that integer by the sub-block's 2^(s - 128) and the activation's
+ * group scale, accumulating in FP32. Each entry's contribution w_j E_{e_j}(x_t) is computed in FP32
+ * and stored as FP32 for T <= 48 (decode and narrow verification rounds), else rounded once to BF16
+ * (relative error 2^-9); a token's contributions are summed in FP32 in slot order j = 0..K-1 and
+ * stored as FP32. No float atomics: y is bit-identical for identical inputs and T, and a token's
+ * column depends only on its own inputs at a given T.
  *
  * Effects: writes y and the workspace only. Records are immutable while enqueued work may read
  * them.
