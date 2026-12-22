@@ -37,8 +37,8 @@
 // a record holds only in the admitted range [0, 252] (the converter rejects others; the Op does
 // not check); MXB3_BOOK64 weights are 2^(B - 134) (8 >> o) times an int8 book entry of magnitude at
 // most 96, B the row segment's base word in [8, 252] (rejected and unchecked likewise) and o the
-// sub-block's exponent offset in [0, 3]; VQ4B6_BOOK32 weights are vq4_row_scale(B) (7 + g) times an
-// int8 value, B the row segment's base byte and g the sub-block's gain in [0, 7]. Each scale is
+// sub-block's exponent offset in [0, 3]; VQ4B6_BOOK32 weights are vq4_row_scale(B) (5 + g) times an
+// int8 value, B the row segment's base byte and g the sub-block's gain in [0, 3]. Each scale is
 // exact in FP32, and every weight code is exact in int8.
 
 #include <algorithm>

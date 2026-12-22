@@ -63,7 +63,7 @@ struct Mxb3Chunk {
 };
 
 // VQ4B6_BOOK32: two code streams, then the descriptors and the base bytes. A code selects four int8
-// entries of the sub-block's book in the table that ends the plane; the level of a sub-block is 7 +
+// entries of the sub-block's book in the table that ends the plane; the level of a sub-block is 5 +
 // gain and the row factor vq4_row_scale(base), so that entry * level * row factor is the exact
 // weight.
 struct Vq4b6Chunk {

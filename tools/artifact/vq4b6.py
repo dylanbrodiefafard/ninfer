@@ -2,7 +2,7 @@
 
 Every plane stores its own table, `BOOKS.tobytes()` when this module's books encoded it: `BOOKS[b, i, j]`
 is weight j of entry i of book b, an int8. A code is an entry `i` (bits 0..4) and a complement bit
-(bit 5), which replaces each value v by -1 - v.
+(bit 5), which replaces each value v by -1 - v; a sub-block's twin bit does the same to weights 2 and 3.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ import numpy as np
 SEGMENT_WEIGHTS = 256
 
 # The producer's starting scale of a segment over the weighted RMS of its source.
-SCALE_PER_RMS = 0.003979339264333248
+SCALE_PER_RMS = 0.006428163427
 
 # The 32 entries of each book in turn, four int8 values each, as hexadecimal bytes.
 _BOOK_BYTES = """

@@ -44,7 +44,7 @@ inline constexpr int kSubBlocks = 8; // 32-K sub-blocks per 256-K super-block
 // weight b in the low nibble of byte b and of weight b + 4 in its high nibble, so one 32-bit word
 // gives all eight weights. Each CTA copies its table into shared memory (iq_stage_grid) before
 // decoding. The source is 16-byte aligned for its uint4 loads. VQ4B6_BOOK32 has no device table:
-// its books end each plane (iq_stage_plane_grid), and word 32 b + i is entry i of book b.
+// its books end each plane (iq_stage_plane_grid).
 
 template <class Word, int N>
 struct alignas(16) IqGridTable {
@@ -504,8 +504,9 @@ struct IqLaneMxb3 {
 // VQ4B6_BOOK32 chunk: [0, 768) the code words, lane L's u32 (u, r) at 16 L + 4 (2 u + r) for u < 2
 // and at 512 + 8 L + 4 r for u = 2. Row g + 8 r's sixteen 6-bit codes n = 2 ib + h (h: weights 8 t
 // + 4 h .. + 3) are bits 6 (n % 5) .. + 5 of word n / 5, and code 15 the top two bits of words 0,
-// 1, 2; [768, 896) the descriptors (book in bits 0..4, gain in 5..7), quad g's 16 bytes at 768 + 16
-// g (byte 8 r + ib), which the quad's four lanes read alike; [896, 912) the base bytes of rows g, g
+// 1, 2; [768, 896) the descriptors (book in bits 0..4, twin in 5, gain in 6..7), quad g's 16 bytes
+// at 768 + 16 g (byte 8 r + ib), which the quad's four lanes read alike; [896, 912) the base bytes
+// of rows g, g
 // + 8 as the halfword at 896 + 2 g. A code is an entry of the book (bits 0..4) and a complement
 // bit. Level per 32 K.
 struct IqLaneVq4b6 {
@@ -514,10 +515,12 @@ struct IqLaneVq4b6 {
     static constexpr bool kPer16          = false;
     static constexpr bool kQuadScales     = false;
     static constexpr bool kSubBlockScales = false;
-    static constexpr int kGridWords       = 1024;
+    static constexpr int kGridWords       = 2048;
     using GridWord                        = std::uint32_t;
-    static_assert(iq_codec_traits(IqExpertCodec::Vq4b6).table_bytes ==
-                  kGridWords * sizeof(GridWord));
+    // The grid holds each book of the plane's table and its twin, which complements weights 2 and
+    // 3: word 32 (b + 32 t) + i is entry i of book b with twin bit t.
+    static constexpr int kPlaneTableBytes = kGridWords / 2 * static_cast<int>(sizeof(GridWord));
+    static_assert(iq_codec_traits(IqExpertCodec::Vq4b6).table_bytes == kPlaneTableBytes);
 
     struct QuadScales {};
 
@@ -527,6 +530,19 @@ struct IqLaneVq4b6 {
         uint4 descriptors;
         std::uint32_t base;
     };
+
+    // Copies the 16-byte aligned plane table and its twins, spread over the CTA's threads.
+    __device__ static void stage_plane_grid(GridWord* grid, const std::uint8_t* table) {
+        constexpr std::uint32_t kTwin = 0xFFFF0000U;
+        constexpr int kUnits          = kPlaneTableBytes / 16;
+        for (int i = static_cast<int>(threadIdx.x); i < kUnits; i += static_cast<int>(blockDim.x)) {
+            const uint4 book = __ldg(reinterpret_cast<const uint4*>(table) + i);
+            auto* out        = reinterpret_cast<uint4*>(grid);
+            out[i]           = book;
+            out[kUnits + i] =
+                make_uint4(book.x ^ kTwin, book.y ^ kTwin, book.z ^ kTwin, book.w ^ kTwin);
+        }
+    }
 
     template <bool Stream>
     __device__ static Raw load(const std::uint8_t* chunk, int lane) {
@@ -546,8 +562,8 @@ struct IqLaneVq4b6 {
     __device__ static QuadScales quad_scales(const std::uint32_t (& /*words*/)[4]) { return {}; }
 
     __device__ static int level(const Raw& raw, QuadScales /*q*/, int r, int ib, int /*h*/) {
-        return 7 + static_cast<int>(
-                       (word_at(raw.descriptors, 2 * r + (ib >> 2)) >> (8 * (ib & 3) + 5)) & 7U);
+        return 5 + static_cast<int>(
+                       (word_at(raw.descriptors, 2 * r + (ib >> 2)) >> (8 * (ib & 3) + 6)) & 3U);
     }
 
     __device__ static float d8(const Raw& raw, int r) {
@@ -584,7 +600,7 @@ struct IqLaneVq4b6 {
             const std::uint32_t descriptors = word_at(raw.descriptors, 2 * r + (ib >> 2));
             const int byte                  = 8 * (ib & 3);
             const std::uint32_t book =
-                (byte == 0 ? descriptors << 7 : descriptors >> (byte - 7)) & 0xF80U;
+                (byte == 0 ? descriptors << 7 : descriptors >> (byte - 7)) & 0x1F80U;
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 std::uint32_t entry;
@@ -642,39 +658,32 @@ __host__ __device__ constexpr int iq_grid_array_words() {
     return Codec::kGridWords > 0 ? Codec::kGridWords : 1;
 }
 
-// Copies a table of kGridWords words into shared memory in 16-byte units, spread over the CTA's
-// threads. `source` is 16-byte aligned.
-template <class Codec>
-__device__ __forceinline__ void iq_copy_grid(typename Codec::GridWord* grid, const void* source) {
-    constexpr int kBytes = Codec::kGridWords * static_cast<int>(sizeof(typename Codec::GridWord));
-    static_assert(kBytes % 16 == 0);
-    const auto* units = static_cast<const uint4*>(source);
-    for (int i = static_cast<int>(threadIdx.x); i < kBytes / 16;
-         i += static_cast<int>(blockDim.x)) {
-        reinterpret_cast<uint4*>(grid)[i] = __ldg(units + i);
-    }
-}
-
-// Whether a codec's grid table is a device constant; otherwise each plane ends with its own.
+// Whether a codec's grid table is a device constant; otherwise each plane ends with a table.
 template <class Codec>
 concept IqDeviceGrid = requires { Codec::device_grid(); };
 
-// Stages a constant grid table; nothing for a grid-free codec or one whose planes hold the table.
-// The caller synchronizes before the first decode, as after iq_stage_plane_grid.
+// Copies a codec's constant grid table into shared memory (16-byte units; every table is a multiple
+// of 16 bytes); nothing for a grid-free codec or one whose planes hold the table. The caller
+// synchronizes before the first decode, as after iq_stage_plane_grid.
 template <class Codec>
 __device__ __forceinline__ void iq_stage_grid(typename Codec::GridWord* grid) {
-    if constexpr (IqDeviceGrid<Codec> && Codec::kGridWords > 0) {
-        iq_copy_grid<Codec>(grid, Codec::device_grid());
+    constexpr int kBytes = Codec::kGridWords * static_cast<int>(sizeof(typename Codec::GridWord));
+    static_assert(kBytes % 16 == 0);
+    if constexpr (kBytes > 0 && IqDeviceGrid<Codec>) {
+        const auto* source = reinterpret_cast<const uint4*>(Codec::device_grid());
+        for (int i = static_cast<int>(threadIdx.x); i < kBytes / 16;
+             i += static_cast<int>(blockDim.x)) {
+            reinterpret_cast<uint4*>(grid)[i] = __ldg(source + i);
+        }
     }
 }
 
-// Stages the grid table that follows the `Chunks` chunks of `plane`, for a codec without a device
-// table.
+// Stages the grid from the table that follows the `Chunks` chunks of `plane`, for a codec without
+// a device table.
 template <class Codec, int Chunks>
 __device__ __forceinline__ void iq_stage_plane_grid(typename Codec::GridWord* grid,
                                                     const std::uint8_t* plane) {
-    static_assert(!IqDeviceGrid<Codec>);
-    iq_copy_grid<Codec>(grid, plane + std::int64_t{Chunks} * Codec::kChunkBytes);
+    Codec::stage_plane_grid(grid, plane + std::int64_t{Chunks} * Codec::kChunkBytes);
 }
 
 // The quad's scales of the lane's chunk, gathered from its four lanes (every lane must call it).
