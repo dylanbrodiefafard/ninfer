@@ -35,7 +35,7 @@ CASES_DIR = Path("/home/battlefront/ai/deepseek-1214-calib/private/nothink-close
 RUNS_DIR = CASES_DIR / "close-continue-runs"
 PRIVATE_CASES = "close-continue-cases.json"
 # The server of the build under test; a new build needs a new value.
-SERVER_SHA = "0" * 64
+SERVER_SHA = "a12df2aad0a0475a68a5547b28efd4886c4550f9cbb013e37924bf76f67340f7"
 # Estimated and maximum minutes after both locks are acquired. A launch also verifies its inputs
 # once, which takes about 3 of these minutes.
 PARTS = {"loops": (7, 10), "close": (5, 10), "private": (11, 15), "private-forced": (9, 13)}
