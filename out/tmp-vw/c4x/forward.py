@@ -5,7 +5,8 @@ c3fwd supplies the layer-streamed forward, its launcher contract and its shardin
   --arms-file FILE   arms by name (see arms.py). An arm starts from `packed`, the pack as served.
                      `add` admits records, or raises kept ones, at source precision; `drop` removes
                      records from the routable set; `donor` serves kept records, or one plane pair
-                     of them, from another encoding
+                     of them, from another encoding; `down_scale` multiplies the down weights of
+                     served records by a factor each, whatever encoding they come from
   --collect DIR      for the `full` arm, per group: routes and router weight of all 384 experts,
                      split into rows that predict a native reply and all other rows. Per workload:
                      the squared-activation sums an IQ encoder needs, for all 384 experts
@@ -45,16 +46,79 @@ TOP_K = c3fwd.ref.TOP_K
 
 @dataclass(frozen=True)
 class Arm(c3fwd.Arm):
-    donor: tuple = ()  # (layer, expert, donor index)
+    donor: tuple = ()  # (layer, expert, index of its `Override`)
+    down_scale: tuple = ()  # (layer, expert, factor), as the arms file has it; kept for the result
+
+
+@dataclass(frozen=True)
+class Override:
+    """How an arm serves one expert: another encoding, a factor on its down weights, or both."""
+
+    variant: (
+        int | None
+    )  # Index in `Donors.variants`; None keeps the planes that the arm has anyway.
+    down_scale: float | None = None
 
 
 def pairs(items):
     return tuple(sorted(tuple(map(int, item.split(":"))) for item in items))
 
 
-def donor_key(expert, donor):
-    """Donor records share c3fwd's per-tile set of overridden experts as negative numbers."""
-    return -(1 + expert + N * donor)
+def donor_key(expert, index):
+    """Overrides share c3fwd's per-tile set of overridden experts as negative numbers."""
+    return -(1 + expert + N * index)
+
+
+def key_parts(key):
+    """(expert, index) of a `donor_key`."""
+    index, expert = divmod(-key - 1, N)
+    return expert, index
+
+
+SCALES = 0.5, 2.0  # A factor outside is a mistake in the arms file.
+
+
+def overrides(arms, variants):
+    """The table of `Override`s and, for each arm, its (layer, expert, table index) triples.
+
+    The first entries are the donors alone, so an index below len(variants) is a donor's own. Every other pair of a donor
+    and a factor has an entry of its own: arms share a tile's expert weights only if they serve all of them alike. A
+    factor of 1 is not left out. It takes the same path as any other and must reproduce the unscaled weights.
+    """
+    table = [Override(i) for i in range(len(variants))]
+    index, chosen = {entry: i for i, entry in enumerate(table)}, {}
+    for name, spec in arms.items():
+        donor, scale = spec.get("donor", {}), spec.get("down_scale", {})
+        if both := scale.keys() & set(spec.get("drop", ())):
+            raise ValueError(f"{name}: scaled experts are also dropped: {sorted(both)[:3]}")
+        rows = []
+        for record in donor.keys() | scale.keys():
+            factor = scale.get(record)
+            if factor is not None and not SCALES[0] <= factor <= SCALES[1]:
+                raise ValueError(f"{name}: the factor of {record} is {factor}")
+            entry = Override(
+                variants.index(donor[record]) if record in donor else None,
+                None if factor is None else float(factor),
+            )
+            if entry not in index:
+                index[entry] = len(table)
+                table.append(entry)
+            rows.append((*pairs([record])[0], index[entry]))
+        chosen[name] = tuple(sorted(rows))
+    return table, chosen
+
+
+def check_scaled(arms, kept):
+    """A factor on an expert that no row can be routed to would change nothing and show no error."""
+    for name, spec in arms.items():
+        known = set(pairs(spec.get("add", ())))
+        lost = [
+            x
+            for x in pairs(spec.get("down_scale", ()))
+            if x[1] not in kept[x[0]] and x not in known
+        ]
+        if lost:
+            raise ValueError(f"{name}: scaled experts that the arm does not keep: {lost[:3]}")
 
 
 def parts(variant):
@@ -67,6 +131,14 @@ def parts(variant):
 
 
 PLANES = {"gate_up": (0, 1), "down": (2,), "": (0, 1, 2)}
+DOWN = 2  # The projection that `down_scale` changes.
+
+
+def scaled(weights, factor):
+    """BF16 weights times a factor, multiplied in FP32 and rounded once. A factor of 1 is exact."""
+    return (weights.float() * factor).to(torch.bfloat16)
+
+
 DEVICE_CODECS = {"IQ1_M", "IQ2_XXS", "IQ2_XS"}  # What the reference's device decoder reads.
 MAX_DECODED = 64  # Records of other codecs per layer, held decoded: 71 MB each.
 
@@ -342,15 +414,12 @@ class Recorder(c3fwd.Recorder):
 def install(arms, donors, collector):
     base_parse, base_added = c3fwd.parse_arm, c3fwd.added_at
     base_window = c3fwd.window
+    table, chosen = overrides(arms, donors.variants)
 
     def parse_arm(name):
         if name not in arms:
             return base_parse(name)
         spec = arms[name]
-        donor = tuple(
-            (*pairs([record])[0], donors.variants.index(source))
-            for record, source in sorted(spec.get("donor", {}).items())
-        )
         return Arm(
             name,
             keep=True,
@@ -359,7 +428,11 @@ def install(arms, donors, collector):
             io_q=True,
             added=pairs(spec.get("add", ())),
             dropped=pairs(spec.get("drop", ())),
-            donor=donor,
+            donor=chosen[name],
+            down_scale=tuple(
+                (*pairs([record])[0], float(factor))
+                for record, factor in sorted(spec.get("down_scale", {}).items())
+            ),
         )
 
     def added_at(arm, layer):
@@ -370,6 +443,7 @@ def install(arms, donors, collector):
     for spec in arms.values():
         for record, source in spec.get("donor", {}).items():
             layer, expert = pairs([record])[0]
+            # Keyed by the donor alone, so that arms with different factors share its planes.
             used.setdefault(layer, set()).add((expert, donors.variants.index(source)))
 
     class LW(c3fwd.LW):
@@ -399,12 +473,15 @@ def install(arms, donors, collector):
 
         def promoted_expert(self, projection, slots):
             weights = super().promoted_expert(projection, slots)
-            keys = {(-key - 1) % N: key for key in self.added.tolist() if key < 0}
-            if keys:
-                for row, expert in enumerate(slots.tolist()):
-                    planes = self.donor[keys[expert]] if expert in keys else {}
-                    if projection not in planes:
-                        continue
+            keys = dict(key_parts(key) for key in self.added.tolist() if key < 0)
+            for row, expert in enumerate(slots.tolist() if keys else ()):
+                if expert not in keys:
+                    continue
+                entry = table[keys[expert]]
+                planes = (
+                    {} if entry.variant is None else self.donor[donor_key(expert, entry.variant)]
+                )
+                if projection in planes:
                     if planes[projection] == "mxb3":
                         plane = self.book_plane(projection, slots[row : row + 1])
                     elif planes[projection] == "source":
@@ -416,6 +493,8 @@ def install(arms, donors, collector):
                         if info is not None:
                             plane = self.decode.gguf(plane, info)[0].to(torch.bfloat16)
                     weights[row] = plane.T
+                if projection == DOWN and entry.down_scale is not None:
+                    weights[row] = scaled(weights[row], entry.down_scale)
             return weights
 
     class ArmBlock(c3fwd.ArmBlock):
@@ -486,6 +565,9 @@ def main():
     if args.collect:
         groups, slot = selected_groups(rest)
         collector = Collector(args.collect.with_name(f"{args.collect.name}.shard-{slot}"), groups)
+    if any("down_scale" in arm for arm in spec["arms"].values()):
+        kept = c3fwd.read_keep(c3fwd.RUN / "step1/keep.json", max_experts=320)
+        check_scaled(spec["arms"], kept)
     install(spec["arms"], donors, collector)
     sys.argv[1:] = rest
     c3fwd.main()

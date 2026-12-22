@@ -291,6 +291,102 @@ class Reencode(unittest.TestCase):
         self.assertEqual(float(vq4.decode(plane.segments, plane.books)[row, column]), expected)
         self.assertEqual(tuple(both[2].weights().shape), (5120, 2304))
 
+    def test_a_factor_changes_only_the_down_weights_of_its_arm(self):
+        spec = {
+            "one": {"donor": {}, "down_scale": {"0:3": 1.0, "0:4": 1.0}},
+            "longer": {"donor": {"0:4": "vq"}, "down_scale": {"0:3": 1.1, "0:4": 1.1}},
+            "donor": {"donor": {"0:4": "vq"}},
+        }
+        other = {
+            p: torch.full((6, 5) if p < 2 else (5, 6), 3.0 + p, dtype=torch.bfloat16)
+            for p in range(3)
+        }
+        donors = SimpleNamespace(
+            variants=["vq"],
+            layer=lambda _layer, wanted, _device: {
+                forward.donor_key(*key): {p: (x, None) for p, x in other.items()} for key in wanted
+            },
+        )
+        rng = torch.Generator().manual_seed(1)
+        stored = [
+            torch.randn((8, 6, 5) if p < 2 else (8, 5, 6), generator=rng).to(torch.bfloat16)
+            for p in range(3)
+        ]
+
+        class Bank:
+            def __init__(self, *_):
+                self.seals, self.device = SimpleNamespace(add=lambda *_: None), torch.device("cpu")
+                self.added = torch.empty(0, dtype=torch.long)
+
+            def promoted_expert(self, projection, slots):
+                return stored[projection][slots].transpose(1, 2)
+
+        slots = torch.tensor([4, 2, 3])
+        c3fwd = forward.c3fwd
+        names = (
+            "LW",
+            "ArmBlock",
+            "Recorder",
+            "PackedWeights",
+            "parse_arm",
+            "added_at",
+            "window",
+            "local_ffn",
+        )
+        with contextlib.ExitStack() as stack:
+            for name in names:
+                stack.enter_context(mock.patch.object(c3fwd, name, getattr(c3fwd, name)))
+            c3fwd.LW = Bank
+            forward.install(spec, donors, None)
+            bank, seen = c3fwd.LW(None, None, 0, torch.device("cpu"), None), {}
+            for name in spec:
+                bank.added = torch.tensor(
+                    c3fwd.added_at(c3fwd.parse_arm(name), 0), dtype=torch.long
+                )
+                seen[name] = [bank.promoted_expert(p, slots) for p in range(3)]
+        plain = [x[slots].transpose(1, 2) for x in stored]
+        self.assertTrue(all(torch.equal(a, b) for a, b in zip(seen["one"], plain, strict=True)))
+        for p in range(3):
+            self.assertTrue(
+                torch.equal(seen["longer"][p][1], plain[p][1])
+            )  # Expert 2 has no factor.
+            self.assertTrue(torch.equal(seen["donor"][p][0], other[p].T))
+        for p in (0, 1):
+            self.assertTrue(torch.equal(seen["longer"][p][2], plain[p][2]))
+            self.assertTrue(torch.equal(seen["longer"][p][0], other[p].T))
+        exact = lambda x: (x.double() * 1.1).float().to(torch.bfloat16)  # noqa: E731
+        self.assertTrue(torch.equal(seen["longer"][2][2], exact(plain[2][2])))
+        self.assertTrue(torch.equal(seen["longer"][2][0], exact(other[2].T)))
+
+    def test_arms_share_expert_weights_only_with_equal_factors(self):
+        spec = {
+            "a": {"donor": {"3:5": "y"}},
+            "b": {"donor": {"3:5": "y"}, "down_scale": {"3:5": 1.1}},
+            "c": {"donor": {"3:5": "y"}, "down_scale": {"3:5": 1.2}},
+            "d": {"down_scale": {"3:5": 1.1}},
+            "e": {"down_scale": {"3:5": 1.0}},
+            "f": {"down_scale": {"3:5": 1.1}},
+        }
+        table, chosen = forward.overrides(spec, ["x", "y"])
+        self.assertEqual(chosen["a"], ((3, 5, 1),))
+        self.assertEqual(chosen["d"], chosen["f"])
+        self.assertEqual(len(set(chosen.values())), 5)
+        for name, rows in chosen.items():
+            entry = table[rows[0][2]]
+            self.assertEqual(entry.variant, 1 if name in "abc" else None)
+            self.assertEqual(entry.down_scale, spec[name].get("down_scale", {}).get("3:5"))
+        for expert, index in ((0, 0), (383, 0), (0, 1), (383, 5000)):
+            self.assertEqual(forward.key_parts(forward.donor_key(expert, index)), (expert, index))
+        for bad in ({"0:1": 2.5}, {"0:1": float("nan")}):
+            with self.assertRaises(ValueError):
+                forward.overrides({"a": {"down_scale": bad}}, [])
+        with self.assertRaises(ValueError):
+            forward.overrides({"a": {"down_scale": {"0:1": 1.1}, "drop": ["0:1"]}}, [])
+        kept = [{1, 2}]
+        forward.check_scaled({"a": {"down_scale": {"0:1": 1.1, "0:7": 1.1}, "add": ["0:7"]}}, kept)
+        with self.assertRaises(ValueError):
+            forward.check_scaled({"a": {"down_scale": {"0:7": 1.1}}}, kept)
+
     def test_an_earlier_list_changes_only_for_a_gain(self):
         pack = arms.Pack()
         before = {"mxfp4": [], "codecs": {"0:1": ["iq1_m", "mxb3"], "0:2": ["iq2_xs", "iq2_xs"]}}
