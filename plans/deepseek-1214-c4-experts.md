@@ -701,7 +701,7 @@ for the owner stays "no measurable loss, no proven gain".
 The one story that is worse loses 0.014 and is close to the full model in both (0.008 and 0.022). The gain is about 19 times the loss that
 the format alone showed in the test above. No story is in the fitted text, but the lists were fitted to requests of the same kinds.
 
-**Coding, preliminary (06:54, first panel, first run on the 5090).** 5 sessions, 640 rows, exit 0, all values finite. The verdict needs the 8 units
+**Coding, first reading (06:54, first panel, first run on the 5090).** 5 sessions, 640 rows, exit 0, all values finite. The verdict needs the 8 units
 of both panels.
 
 | Rows | Gain over `packed` (90% t interval) | Worse in |
@@ -711,7 +711,7 @@ of both panels.
 
 The KL to `full` falls from 0.061 to 0.039. The gain is 5 to 10 times what `vq4f` and `packed-again` moved between runs.
 
-**Coding, still preliminary (07:12, one run of each panel):** clearly better so far. The repeats on the 5090 are not in yet.
+**Coding, second reading (07:12, one run of each panel):** clearly better so far, before the repeats on the 5090. The final result is below.
 
 | Rows | Gain over `packed` (90% t interval) | Worse in | Row-weighted |
 |---|---:|---:|---:|
@@ -722,6 +722,19 @@ The KL to `full` falls from 0.061 to 0.039. The gain is 5 to 10 times what `vq4f
 
 `packed-again` is the same pack as `packed`, yet its interval leaves out zero. Intervals over the 3 prompts alone are therefore not reliable. The gain
 of the real list is about 6 to 8 times as large.
+
+**Coding, final (08:02): clearly better.** Both panels ran twice; all four runs ended with exit 0, with every row and only finite values.
+
+| Rows | Gain over `packed` (90% t interval) | Worse in | Row-weighted |
+|---|---:|---:|---:|
+| **8 units, each the mean of its runs** | **+0.0229** (+0.0130 to +0.0329) | 0 of 8 | +0.0190 |
+| Without 0020 and 0026 | +0.0276 (+0.0168 to +0.0385) | 0 of 6 | |
+| First panel, run 1 / run 2 (both 5090) | +0.0216 (+0.0051 to +0.0381) / +0.0229 (+0.0078 to +0.0380) | 0 of 5 / 0 of 5 | +0.0216 / +0.0229 |
+| Second panel, R9700s / 5090 | +0.0247 (-0.0005 to +0.0500) / +0.0234 (-0.0029 to +0.0497) | 0 of 3 / 0 of 3 | +0.0179 / +0.0161 |
+
+- The KL to `full` falls from 0.063 to 0.044 over all rows, by 30%. All 13 sessions favour the real list on average.
+- `packed-again` on the second panel: -0.0017 (-0.0035 to +0.0001) over both runs.
+- The first panel never ran on the R9700s.
 
 **Turn starts, `start2` (07:45): direction "less prose", no verdict yet.** 4 prompts that were never scored before, exit 0, all values finite. `start` is running;
 the verdict comes from all 8 prompts.

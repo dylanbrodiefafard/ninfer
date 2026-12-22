@@ -7,10 +7,13 @@ control much more precision. With one request it is about 3 to 4% slower than to
 
 **What you decide:** which pack goes first, and whether 3 to 4% less speed with one request is fine. Every new pack costs about that much.
 
-**B's real contents beat today's pack in the first tests on the model** (Tuesday, 07:00):
-- *News:* B is about half as far from the full model as today's pack, on 9 stories.
-- *Coding, preliminary:* B is about a third closer to the full model, over 13 sessions with 8 different prompts. All 8 prompts favour B.
-- *About 08:30:* repeats of the coding tests, and how B starts turns with thinking off.
+**B's real contents beat today's pack in the tests on the model** (Tuesday morning):
+- *Coding:* B is about 30% closer to the full model. All 13 sessions, with 8 different prompts, favour B. Each was tested twice.
+- *News:* B is about half as far from the full model as today's pack, on 9 stories, tested once.
+- *How turns start with thinking off:* 4 of 8 cases are in and point to B. *The rest about 08:30.*
+
+"Closer to the full model" means that B's word choices are more like those of the uncompressed model. It does not measure whether an answer is right. Smaller
+B and A were not tested this way.
 
 **No finished pack is scored yet.** That happens on Tuesday evening. If neither B nor A does well there, today's pack stays.
 
@@ -65,7 +68,7 @@ pack was chosen with all coding tasks, though not with recent private chats.
 | Turn starts with thinking off | measured, only 4 cases | With many experts at 3 bits the model mostly calls a tool, as the full model does. Today's pack leans to prose. |
 | Memory for B's extra 1 GB | measured with a synthetic pack | It fits. Both R9700s were full to within 8 MB, during 16 requests at once and one prompt of 390,000 tokens. The lowest free memory was 186 MB and did not shrink. By calculation B leaves about 100 MB free of the space for experts. B's own check follows on Tuesday evening. |
 | B's real contents, News | measured, 9 stories, one run | Clearly closer to the full model: the distance falls from 0.24 to 0.12. Closer in 8 of 9 stories. |
-| B's real contents, coding | **preliminary**, 13 sessions with 8 prompts, one run each | Clearly closer to the full model, for all 8 prompts: the distance falls from about 0.065 to 0.045. *Final about 08:30.* |
+| B's real contents, coding | measured, 13 sessions with 8 prompts, each twice | Clearly closer to the full model, for all 8 prompts: the distance falls from 0.063 to 0.044. |
 | B's real contents, turn starts with thinking off | **open**, 4 of 8 cases measured | Points to B: in all 4 the model most likely calls a tool, as the full model does. Today's pack most likely starts with prose in all 4. *All 8 cases about 08:30.* |
 | B, smaller B and A as finished packs | **untested** | Tuesday evening: coding, turn starts, News and speed. |
 
