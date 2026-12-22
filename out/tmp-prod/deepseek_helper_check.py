@@ -57,6 +57,7 @@ from deepseek_codec_gate import Limit
 BUILD = Path("/build/deepseek-1214-engram-ahead")
 # The same server without the Engram read-ahead: the reference of `ahead`.
 AHEAD_BASE = Path("/build/deepseek-1214-recheck-load")
+AHEAD_BASE_COMMIT = "18a5eda65ffcc225503062365da4c66fead54f53"
 # The build before the last change to the server, and its results. --adopt takes over its passes.
 EARLIER_BUILD = Path("/build/deepseek-1214-next")
 EARLIER_ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-next"
@@ -451,6 +452,14 @@ def ahead(directory, limit, config, _visits):
         name for name, sha in AHEAD_PROMPTS.items() if gate.digest(prompts[name]) != sha
     ]:
         raise RuntimeError(f"prompts changed: {changed}")
+    # Two copies of one tool would agree in everything.
+    tools = {
+        arm: gate.digest(build / PARITY) for arm, build in (("base", AHEAD_BASE), ("codec", BUILD))
+    }
+    print(f"parity tools: {tools}", flush=True)
+    base_commit = (AHEAD_BASE / "source-revision").read_text().split()[0]
+    if tools["base"] == tools["codec"] or base_commit != AHEAD_BASE_COMMIT:
+        raise RuntimeError(f"wrong builds: {tools}, base commit {base_commit}")
     runs = []
     for index, arm in enumerate((*codec.ARM_ORDER, "slow")):
         step = directory / f"visit-{index}-{arm}"
@@ -490,6 +499,17 @@ def ahead(directory, limit, config, _visits):
     print(f"two reads of {SLOW_READ_SECONDS} s: the prefill took {held:.1f} s and passed")
     print(f"{len(names)} files of state and logits are identical in all {len(runs) + 1} runs")
     panels = [{panel["panel"]: panel for panel in run["summary"]["panels"]} for run in runs]
+    # Without the read-ahead the gathers add to the forwards' time; with it most of them do not.
+    for run, arm in zip(panels, codec.ARM_ORDER, strict=True):
+        values = run["first-14001"]
+        phases = values["prefill_phases_seconds"]
+        exposed = values["prefill_seconds"] - phases["encoder"] - phases["tail"]
+        share = exposed / phases["host_engram"]
+        print(
+            f"first-14001 {arm}: {100 * share:.0f}% of the gathers' time lies outside the forwards"
+        )
+        if (share > 0.5) != (arm == "base"):
+            raise RuntimeError("the read-ahead is not where it should be")
     for name in AHEAD_PROMPTS:
         times = {
             arm: [
