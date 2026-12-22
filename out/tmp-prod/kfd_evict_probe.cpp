@@ -343,7 +343,11 @@ int compact(std::size_t gib, int seconds, long long floor_gib) {
             madvise(p + at, kPage, MADV_DONTNEED);
         }
     }
-    std::printf("LOAD filled %zu GiB, available %lld GiB\n", blocks.size(), available_gib());
+    std::printf("LOAD filled %zu GiB, available %lld GiB, free %lld GiB\n", blocks.size(),
+                available_gib(), counters("/proc/meminfo")["MemFree:"] >> 20);
+    // Free 2 MiB blocks, the last two columns, are used up before the kernel has to compact.
+    std::ifstream buddies("/proc/buddyinfo");
+    for (std::string line; std::getline(buddies, line);) { std::printf("LOAD %s\n", line.c_str()); }
     std::fflush(stdout);
     const auto end  = Clock::now() + std::chrono::seconds(seconds);
     long long asked = 0, made = 0;

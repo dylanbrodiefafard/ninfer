@@ -7,7 +7,7 @@
                   b  the new mailbox memory          must not
                   c  ROCr's own memory               must pause the cards
                   d  the same with both variables    must not
-  compact       run e on the R9700s, about 4 minutes: real compaction, first with today's memory as
+  compact       run e on the R9700s, about 4 minutes, with both locks: real compaction, first with today's memory as
                 the control, then with the new memory and both variables. It loads the WHOLE host
   mailbox       the mailbox test on both R9700s with the 5090, about 15 minutes
   mailbox-rocr  the same with both variables
@@ -72,7 +72,7 @@ MAILBOX_CASES = {
     "async-error": (("async-error",), 90),
     "prefill-cuda-fault": (("prefill-cuda-fault",), 90),
 }
-PARTS = {"probe": (1,), "compact": (1,), "mailbox": (0, 1), "mailbox-rocr": (0, 1)}
+PARTS = {"probe": (1,), "compact": (0, 1), "mailbox": (0, 1), "mailbox-rocr": (0, 1)}
 
 
 def available_gib():
@@ -177,16 +177,22 @@ def probe_values(text):
     }
 
 
-def judge(values, must_pause):
-    """`as expected`, `not as expected`, `unclear` or, without a result, `no result`."""
+def judge(values, must_pause, reclaim):
+    """`as expected`, `not as expected`, `unclear` or, without a result, `no result`.
+
+    Under reclaim a control must pause at nearly every reclaim, and a few pauses beside pages that the
+    host moved by itself say nothing. Under compaction every pause is a result: our load moves the pages.
+    """
     if values is None:
         return "no result"
     count = sum(values["pauses"].values())
     paused = count > 0 or values["evicted_ms"] > 0
+    if must_pause:
+        return "as expected" if count >= (FEW_PAUSES if reclaim else 1) else "not as expected"
     moved = values["host"].get("pgmigrate_success", 0) + values["host"].get("pgmigrate_fail", 0)
-    if paused and not must_pause and count < FEW_PAUSES and moved > 0:
+    if reclaim and paused and count < FEW_PAUSES and moved > 0:
         return "unclear: the host moved pages itself, run it again"
-    return "as expected" if paused == must_pause else "not as expected"
+    return "not as expected" if paused else "as expected"
 
 
 def run_probe(name, runs, directory, part):
@@ -208,7 +214,12 @@ def run_probe(name, runs, directory, part):
     values = probe_values(log.read_text())
     if process.returncode != 0:
         values = None
-    row = {"run": name, "what": label, "verdict": judge(values, must_pause), "values": values}
+    row = {
+        "run": name,
+        "what": label,
+        "verdict": judge(values, must_pause, part == "probe"),
+        "values": values,
+    }
     print(f"{name}  {label}: {describe(row)}", flush=True)
     return row
 
