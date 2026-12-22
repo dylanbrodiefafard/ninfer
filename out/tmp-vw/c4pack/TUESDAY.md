@@ -27,6 +27,10 @@ Everything here is resumable: repeat a stopped command. Paths are below the main
 `$P` = `out/worktrees/deepseek-1214-c4-v9k`; the server for all packs is `deepseek-1214-c4-v9k`.
 Without any of these servers, A alone runs from `out/worktrees/deepseek-1214-c4-merge` on `deepseek-1214-c4-server`.
 
+**Decided on 2026-12-22 at 08:29:** B+ is the first pack and B (`b-downs`) its backup, both on `deepseek-1214-c4-v9k`, with today's
+formats instead of VQ4B6 in every down plane. A stands by, sealed alone. A memory problem of B+: B takes over within the
+same command. A problem of VQ4B6, which B has too: change to A, see "Change to A" in section 2.
+
 **Which checkout:** if the codec gate of `deepseek-1214-c4-v9k` passes, everything after the encode runs from this checkout.
 Otherwise `out/worktrees/deepseek-1214-c4-v9` with its own copy of this file, and then `deepseek-1214-c4-packb` with
 `deepseek-1214-c4-v7`, are the ways back. Never mix them: each gate knows only its own build. They share
@@ -134,14 +138,40 @@ use `--max-mbps 200` for the second.
 ```bash
 G="$P/out/tmp-prod/deepseek_pack_gate.py"
 "$P/out/tmp-prod/deepseek_codec_gate.py" --build deepseek-1214-c4-v9k --seal    # only if tonight's gate of this build is not sealed
-$G --pack max-1214-c4b --backup max-1214-c4a --split layer-balanced --seal     # CPU, before 17:30; both plans
+$G --pack max-1214-c4p --backup max-1214-c4b --split layer-balanced --seal     # CPU, before 17:30; both plans
+$G --pack max-1214-c4a --split layer-balanced --seal                           # A alone, once it is verified
 # 17:30, one command for the whole night; repeat it after any stop
-$G --pack max-1214-c4b --backup max-1214-c4a --execute --until 09:10 --play-from 19:00
+$G --pack max-1214-c4p --backup max-1214-c4b --execute --until 09:10 --play-from 19:00
 # The moment people stop playing (the ValCraft session or the owner says so), from any shell
 $G --play-over
 # They play again. With --play-from HH:MM: since then, also when --play-over was a mistake
 $G --play-on
 ```
+
+### Change to A
+
+When VQ4B6 itself is at fault: `correct` fails for B+ and for B in the same way, or the replies or scores of both show the same
+damage. Nothing has to be archived or sealed again: A has its own plan, results and replies.
+
+```bash
+# 1. Stop the running command with Ctrl-C, or `kill -TERM` its process ID. It ends its container or scoring run itself. Then check:
+docker ps --filter name=ninfer-deepseek                 # no row
+# 2. A's untimed parts, 5 h 14 min; repeat the command after a stop
+$G --pack max-1214-c4a --execute --until 09:10 --only correct --only startup --only longctx --only server \
+    --only coding --only leaks --only replies --only turns --only starts
+# 3. The four speed pairs, 39 min, after play has ended. This command does not wait for the end of play by itself
+$G --pack max-1214-c4a --execute --until 09:10 --only speed
+# 4. The report and, once every part is there, the start receipt; then Wednesday's start with this pack
+$G --pack max-1214-c4a --report
+$G --pack max-1214-c4a --finish
+$P/out/tmp-prod/start-deepseek-1214.sh --pack max-1214-c4a --dry-run --build deepseek-1214-c4-v9k
+```
+
+- A runs all its parts itself, 5 h 53 min: sealed alone, it takes nothing over from the other two, neither `server` nor
+  03u4n's replies. The codec gate of the build counts for it too and is not repeated.
+- With 1.5 hours to spare before 09:10, change by 01:45. Later, leave out parts in the order given below, with `--finish --without`.
+- If people play, do step 3 last, or from 04:30 on in any case.
+- The results of B+ and B stay where they are. Going back means running their command again.
 
 From 19:00 the ValCraft server may use every CPU, so no timed part starts that would end after 19:00. After
 `--play-over` the timed parts that are left come next, as soon as the running part ends. Without `--play-over` they
