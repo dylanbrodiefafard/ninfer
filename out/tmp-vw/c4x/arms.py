@@ -1595,6 +1595,7 @@ def main():
         for name, value in saved.items():
             setattr(args, name, value)
         args.routes = [Path(x) for x in args.routes]
+        args.stay_near = args.stay_near and Path(args.stay_near)
     if (args.band is None) != (args.command not in ("layers", "encode")):
         parser.error("--band belongs to layers and encode")
     if args.command == "layers":
