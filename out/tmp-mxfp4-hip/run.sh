@@ -19,6 +19,9 @@ elif [[ ${PLAN:-} == vq4b7 ]]; then
 elif [[ ${PLAN:-} == compare ]]; then
   branch=deepseek-1214-hip-decode
   default_results=$repo/out/worktrees/$branch/out/tmp-mxfp4-hip/results-compare
+elif [[ ${PLAN:-} == suite ]]; then
+  branch=deepseek-1214-hip-decode
+  default_results=$repo/out/worktrees/$branch/out/tmp-mxfp4-hip/results-suite
 elif [[ -n ${PLAN:-} ]]; then
   echo "unknown PLAN=$PLAN" >&2
   exit 2
@@ -27,14 +30,15 @@ build=${BUILD:-/build/$branch}
 card=${CARD:-GPU-61cf1f37e8b26ed6}
 results=${RESULTS:-$default_results}
 
-# PLAN=compare: the build(s) NEW against OLD, each the path of a benchmark program in the container.
+# PLAN=compare and PLAN=suite: the benchmark programs NEW against OLD, paths in the container.
 old=${OLD:-$build/compare/old}
-read -ra new <<<"${NEW:-$build/compare/new}"
+read -ra new <<<"${NEW:-$build/bench/ninfer_iq_clamped_experts_helper_bench}"
 
 if [[ ${1:-} != --locked ]]; then
   programs=("$build/tests/ninfer_iq_clamped_experts_helper_test"
     "$build/bench/ninfer_iq_clamped_experts_helper_bench")
   if [[ ${PLAN:-} == compare ]]; then programs=("$old" "${new[@]}"); fi
+  if [[ ${PLAN:-} == suite ]]; then programs+=("$old" "${new[@]}"); fi
   for program in "${programs[@]}"; do
     docker exec "$container" test -x "$program" || { echo "missing $program" >&2; exit 1; }
   done
@@ -42,7 +46,7 @@ if [[ ${1:-} != --locked ]]; then
 fi
 
 deadline=$((SECONDS + 900))
-if [[ ${PLAN:-} == compare ]]; then deadline=$((SECONDS + 720)); fi
+if [[ ${PLAN:-} == compare || ${PLAN:-} == suite ]]; then deadline=$((SECONDS + 720)); fi
 
 # The lock serializes, but the previous holder's processes may still be freeing memory, and a server
 # started outside the lock shows only as used VRAM.
@@ -103,31 +107,18 @@ step() {
 
 # A failed correctness step does not cost the other codecs their results; the script fails at the end.
 failed=()
-# First the times of each build in turns, forwards and backwards, under the mixed schedule with 20% of
-# the experts owned, about what a card of the server sees: 5 tokens are a round of one request, 13 of
-# four. Then a digest of every output, for all formats, both schedules and every kernel width, which
-# must equal the old build's. SUITE=1 also runs the correctness suite of $BUILD.
-if [[ ${PLAN:-} == compare ]]; then
-  pairs_of() {
-    local codec pairs=
-    for codec in "$@"; do pairs+=,$codec/$codec; done
-    echo "${pairs#,}"
-  }
-  all=(vq4b6 iq1_m iq2_xxs iq2_xs mxb3 mxfp4 vq4b7)
-  read -ra timed_codecs <<<"${CODECS:-${all[*]}}"
-  programs=("$old" "${new[@]}")
-  order=("${!programs[@]}")
-  for round in a b c d; do
-    for i in "${order[@]}"; do
-      step 90 "time-$round-${programs[i]##*/}.log" "${programs[i]}" \
-        --pairs "$(pairs_of "${timed_codecs[@]}")" --mixed --mode routed --owned 20 \
-        --tokens 1 --tokens 5 --tokens 13 --tokens 48
-    done
-    mapfile -t order < <(printf '%s\n' "${order[@]}" | tac)
-    if [[ $round == "${ROUNDS:-d}" ]]; then break; fi
-  done
-  python3 -I "$(dirname "$0")/compare.py" "$results" "${programs[@]##*/}" | tee "$results/summary.txt"
-  widths=()
+pairs_of() {
+  local codec pairs=
+  for codec in "$@"; do pairs+=,$codec/$codec; done
+  echo "${pairs#,}"
+}
+all=(vq4b6 iq1_m iq2_xxs iq2_xs mxb3 mxfp4 vq4b7)
+programs=("$old" "${new[@]}")
+
+# A digest of every output, for all formats, both schedules and every kernel width, which must equal
+# the old build's.
+compare_outputs() {
+  local widths=() flags program schedule name t
   for t in 1 2 3 4 5 6 7 8 13 16 17 48 96 129; do widths+=(--tokens "$t"); done
   for schedule in homogeneous mixed; do
     flags=(--digest --mode routed --owned 50 --pairs "$(pairs_of "${all[@]}")" "${widths[@]}")
@@ -139,12 +130,25 @@ if [[ ${PLAN:-} == compare ]]; then
         echo "$name equals ${old##*/}" || failed+=("$name")
     done
   done
-  if [[ -n ${SUITE:-} ]]; then
-    for codec in vq4b6 vq4b7 mxb3 mxfp4 mixed; do
-      step 240 "suite-$codec.log" "$build/tests/ninfer_iq_clamped_experts_helper_test" "--$codec" ||
-        failed+=("suite-$codec")
+}
+
+# First the times of each build in turns, forwards and backwards, under the mixed schedule with 20% of
+# the experts owned, about what a card of the server sees: 5 tokens are a round of one request, 13 of
+# four. Then the outputs.
+if [[ ${PLAN:-} == compare ]]; then
+  read -ra timed_codecs <<<"${CODECS:-${all[*]}}"
+  order=("${!programs[@]}")
+  for round in a b c d; do
+    for i in "${order[@]}"; do
+      step 90 "time-$round-${programs[i]##*/}.log" "${programs[i]}" \
+        --pairs "$(pairs_of "${timed_codecs[@]}")" --mixed --mode routed --owned 20 \
+        --tokens 1 --tokens 5 --tokens 13 --tokens 48
     done
-  fi
+    mapfile -t order < <(printf '%s\n' "${order[@]}" | tac)
+    if [[ $round == "${ROUNDS:-d}" ]]; then break; fi
+  done
+  python3 -I "$(dirname "$0")/compare.py" "$results" "${programs[@]##*/}" | tee "$results/summary.txt"
+  compare_outputs
   (( ${#failed[@]} == 0 )) || { echo "FAILED: ${failed[*]}" >&2; exit 1; }
   echo "PASSED: outputs equal bit for bit; times in $results/summary.txt"
   exit 0
@@ -157,6 +161,25 @@ if [[ -n ${ONLY:-} ]]; then
   # Written only after a pass: deepseek_codec_gate.py accepts the log for this binary alone.
   echo "$sum" >"$results/$ONLY-rerun.sha256"
   echo "PASSED: $ONLY correctness; log in $results/$ONLY-rerun.log"
+  exit 0
+fi
+# PLAN=suite: the outputs of the build's benchmark (NEW) against OLD, then the correctness of every
+# format from the build's test, the formats without a decode table last. About nine minutes.
+if [[ ${PLAN:-} == suite ]]; then
+  compare_outputs
+  sum=$(docker exec "$container" sha256sum "$test" | cut -d' ' -f1)
+  for part in iq mxb3 mixed vq4b6 vq4b7 mxfp4; do
+    arguments=("--$part")
+    if [[ $part == iq ]]; then arguments=(); fi
+    # The receipt names the program that passed; deepseek_codec_gate.py reads both files.
+    if step 240 "$part-rerun.log" "$test" "${arguments[@]}"; then
+      echo "$sum" >"$results/$part-rerun.sha256"
+    else
+      failed+=("$part")
+    fi
+  done
+  (( ${#failed[@]} == 0 )) || { echo "FAILED or cut off: ${failed[*]}" >&2; exit 1; }
+  echo "PASSED: outputs equal bit for bit, every format correct; logs in $results"
   exit 0
 fi
 # PLAN=vq4b6: that codec's correctness, mixed packets of all six, and the speed of every codec without
