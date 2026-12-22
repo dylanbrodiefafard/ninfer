@@ -10,6 +10,10 @@ counterpart that adds at most a few and is then listed. On the R9700 its counter
 argument `Mixed` false) may differ only by a few scheduling instructions: the larger kernel-argument
 struct reorders some scalar loads.
 
+The 5090's decode kernels are listed but not judged: their activation loads advance by a stride, which
+changes registers and spills in all of them. The Op tests of the new build and whole-model logits
+against the base build cover them.
+
 The second form prints one SHA-256 of the instructions, with operands, of every R9700 expert kernel,
 so that test results of one build can be tied to another.
 """
@@ -36,6 +40,8 @@ HIP_OBJECT_COUNT = 4
 HIP_OBJECT = f"{HIP_OBJECTS}/iq_clamped_experts_helper.hip.o"
 # The base has 64 gfx1201 kernels here, the largest of about 7,500 instructions.
 MAX_LENGTH_CHANGE = 6
+# decode_warp_tile's kernels.
+REWRITTEN = re.compile("iq_(gate_up|down)_decode_kernel")
 # The partition and mailbox kernels take a larger argument struct on the 5090 as well.
 MAX_CUDA_GROWTH = 4
 # Instructions that carry a kernel's work: weight and activation access, products and sums.
@@ -104,7 +110,7 @@ def cuda_operations(code):
 
 
 def check_cuda(base, new):
-    failures, total, identical = [], 0, 0
+    failures, total, identical, rewritten = [], 0, 0, 0
     for path in CUDA_OBJECTS:
         old, now = cuda_kernels(base / path), cuda_kernels(new / path)
         if not old or not now:
@@ -118,6 +124,9 @@ def check_cuda(base, new):
                 identical += 1
                 continue
             before = cuda_operations(code)
+            if REWRITTEN.search(name):
+                rewritten += 1
+                continue
             nearest = min(counts, key=lambda c: ((c - before) + (before - c)).total())
             growth = nearest - before
             label = re.sub(r".*_cu_[0-9a-f]{8}", "", name)[:70]
@@ -127,7 +136,10 @@ def check_cuda(base, new):
                 )
             else:
                 print(f"  5090 {label}: {before.total()} -> {nearest.total()} instructions")
-    print(f"5090: {identical} of {total} base kernels have an identical twin")
+    print(
+        f"5090: {identical} of {total} base kernels have an identical twin; {rewritten} decode "
+        "kernels are rewritten and need the Op tests"
+    )
     return failures
 
 

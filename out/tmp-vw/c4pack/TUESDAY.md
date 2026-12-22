@@ -5,7 +5,7 @@ a VQ4B6 record is 146,432 bytes larger. A is the complete backup and goes first 
 resource. 03u4n stays the way back.
 
 Everything here is resumable: repeat a stopped command. Paths are below the main checkout.
-`P` = `out/worktrees/deepseek-1214-c4-packb`; the server for 03u4n, A and B is `deepseek-1214-c4-v7`.
+`P` = `out/worktrees/deepseek-1214-c4-v8`; the server for 03u4n, A and B is `deepseek-1214-c4-v8`.
 Without that server, A alone runs from `out/worktrees/deepseek-1214-c4-merge` on `deepseek-1214-c4-server`.
 
 ## 1. Build the packs (CPU, beside production)
@@ -89,7 +89,7 @@ use `--max-mbps 200` for the second.
 
 ```bash
 G="$P/out/tmp-prod/deepseek_pack_gate.py"
-"$P/out/tmp-prod/deepseek_codec_gate.py" --build deepseek-1214-c4-v7 --seal    # only if tonight's gate of this build is not sealed
+"$P/out/tmp-prod/deepseek_codec_gate.py" --build deepseek-1214-c4-v8 --seal    # only if tonight's gate of this build is not sealed
 $G --pack max-1214-c4b --backup max-1214-c4a --split layer-balanced --seal     # CPU, before 17:30; both plans
 # 17:30, one command for the whole night; repeat it after any stop
 $G --pack max-1214-c4b --backup max-1214-c4a --execute --until 08:50 --play-from 19:00
@@ -225,8 +225,8 @@ Someone has to read the replies that `--report` counts as leaks, loops or broken
 ## 3. Start it (Wednesday)
 
 ```bash
-$P/out/tmp-prod/start-deepseek-1214.sh --pack max-1214-c4b --dry-run --build deepseek-1214-c4-v7
-$P/out/tmp-prod/start-deepseek-1214.sh --pack max-1214-c4b --execute --build deepseek-1214-c4-v7
+$P/out/tmp-prod/start-deepseek-1214.sh --pack max-1214-c4b --dry-run --build deepseek-1214-c4-v8
+$P/out/tmp-prod/start-deepseek-1214.sh --pack max-1214-c4b --execute --build deepseek-1214-c4-v8
 ```
 
 The same commands with `max-1214-c4a` start the backup. The script reads the pack, server, split and pins from
@@ -240,16 +240,17 @@ $P/out/tmp-prod/start-deepseek-1214.sh --pack max-1214-protected-03u4n --execute
 ```
 
 Do not use the command that `--help` prints: it names no build and so means `deepseek-main-cand1222`, which has no
-completed gate. 03u4n does not start on `deepseek-1214-c4-v7`, because no gate writes a receipt for it there. After a
-start on `deepseek-1214-c4-v7`, every older build needs `--allow-rollback`.
+completed gate. 03u4n does not start on `deepseek-1214-c4-v8`, because no gate writes a receipt for it there. After a
+start on `deepseek-1214-c4-v8`, every older build needs `--allow-rollback`.
 
 ## The servers
 
-- `deepseek-1214-c4-v7`: `deepseek-1214-c4-vq4` plus `deepseek-1214-codec-v7`, whose slots make VQ4B6 about 10%
+- `deepseek-1214-c4-v8`: `deepseek-1214-c4-v7` with shorter decode loops on the 5090 (e8c681c6f). `deepseek-1214-c4-v7` is
+  `deepseek-1214-c4-vq4` plus `deepseek-1214-codec-v7`, whose slots make VQ4B6 about 10%
   faster on the 5090. The parts of its codec gate that passed in the night before are not repeated in the evening.
 - `deepseek-1214-c4-vq4`, the fallback: `deepseek-1214-c4-server` plus `deepseek-1214-codec-vq4`. It must load 03u4n, A and B.
-  This checkout cannot qualify a pack on it, because both gates name `deepseek-1214-c4-v7`. Use the gates of a8d95c029
-  for it, or give up the plan sealed for `deepseek-1214-c4-v7` and change `BUILD` and `CODEC_BUILDS`.
+  This checkout cannot qualify a pack on it, because both gates name `deepseek-1214-c4-v8`. Use the gates of a8d95c029
+  for it, or give up the plan sealed for `deepseek-1214-c4-v8` and change `BUILD` and `CODEC_BUILDS`.
 - `deepseek-1214-c4-server`: `deepseek-main-cand1222` (1d020f39f), `deepseek-1214-codec` and
   `deepseek-1214-c4-pack`.
 

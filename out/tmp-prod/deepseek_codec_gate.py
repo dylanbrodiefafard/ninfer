@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify per-plane expert codecs on every card, for one deepseek-1214-c4-v7 build.
+"""Qualify per-plane expert codecs on every card, for one deepseek-1214-c4-v8 build.
 
 Five parts, each under only the GPU locks it needs, so the first three can run beside work on the
 other cards:
@@ -55,9 +55,9 @@ import deepseek_main_gate as gate
 from deepseek_main_gate import Cell
 from engram_ab_worker import atomic_json
 
-ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-c4-v7-gate"
+ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-c4-v8-gate"
 WORKTREES = gate.CHECKOUT / "out/worktrees"
-WORKTREE = WORKTREES / "deepseek-1214-c4-v7"
+WORKTREE = WORKTREES / "deepseek-1214-c4-v8"
 # mixcodec_synthetic.py of deepseek-1214-codec-vq4 wrote it, without VQ4B7: a pack holds at most six
 # codecs. The Op tests cover VQ4B7. The runs do not stream weights from this disk.
 MIXED = Path("/home/battlefront/ai/deepseek-1214-codec-vq4/full/mixed.ninfer")
@@ -68,11 +68,11 @@ TIMED_RUN = gate.CHECKOUT / "out/tmp-prod/TIMED-RUN"
 PANELS = gate.CHECKOUT / "out/sol/deepseek-v41/s7b/panels"
 BUILDS = {
     "base": Path("/build/deepseek-1214-balance"),
-    "codec": Path("/build/deepseek-1214-c4-v7"),
+    "codec": Path("/build/deepseek-1214-c4-v8"),
 }
 # The builds under test and their worktrees; each has its own plan and receipts.
 CODEC_BUILDS = {
-    "deepseek-1214-c4-v7": "deepseek-1214-c4-v7",
+    "deepseek-1214-c4-v8": "deepseek-1214-c4-v8",
 }
 CUDA_TEST = "tests/ninfer_iq_clamped_experts_test"
 HIP_TEST = "tests/ninfer_iq_clamped_experts_helper_test"
@@ -120,7 +120,12 @@ RACECHECK_KERNELS = {
 }
 RACECHECK_REST = "cuda-racecheck-rest"
 STEPS = {
-    "primary": {"cuda-oracle": ORACLE, "cuda-vq4b6": ORACLE, "cuda-vq4b7": ORACLE},
+    "primary": {
+        "cuda-oracle": ORACLE,
+        "cuda-vq4b6": ORACLE,
+        "cuda-vq4b7": ORACLE,
+        "cuda-uniform": Limit(4, 3, 15),
+    },
     "racecheck": dict.fromkeys((*RACECHECK_KERNELS, RACECHECK_REST), RACECHECK),
     "helper": dict.fromkeys(
         ("hip-mixed-0", "hip-mixed-1", "hip-homogeneous", "hip-vq4b7-1"), ORACLE
@@ -269,7 +274,9 @@ def seal():
             *(str(BUILDS[arm] / path) for path in paths),
         ).split()[::2]
         binaries[arm] = dict(zip(paths, hashes, strict=True))
-    # Today's packs must run the base build's kernels; the check prints what changed.
+    # Today's packs must run the base build's kernels, except the 5090's decode kernels: their loads
+    # were reordered, so `primary` tests them and `program` compares whole-model logits. The check
+    # prints what changed.
     subprocess.run(
         [
             *("docker", "exec", gate.BUILDER, "python3"),
@@ -579,13 +586,15 @@ LINES = ("stdbuf", "-oL")
 def primary_part(steps, _config):
     test = gate.VERIFIED / f"codec-{Path(CUDA_TEST).name}"
 
-    def oracle(name, option):
-        return steps.run(name, lambda *a: op_cases(command([*LINES, test, option], *a)))
+    def oracle(name, *options):
+        return steps.run(name, lambda *a: op_cases(command([*LINES, test, *options], *a)))
 
     return {
         "mixed": oracle("cuda-oracle", "--mixed"),
         "vq4b6": oracle("cuda-vq4b6", "--vq4b6"),
         "vq4b7": oracle("cuda-vq4b7", "--vq4b7"),
+        # The uniform decode kernels of today's packs, which uniform_kernels.py does not compare.
+        "uniform": oracle("cuda-uniform"),
     }
 
 
