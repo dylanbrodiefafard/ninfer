@@ -185,3 +185,23 @@ def test_common_planes_are_compared_one_by_one():
     second = {"mxfp4": ["0:5"], "codecs": {"0:3": ["vq4b6", "vq4b7"], "1:4": ["mxb3", "mxb3"]}}
     common = pack.list_planes(json.dumps(first)) & pack.list_planes(json.dumps(second))
     assert common == {(0, 5, part, "mxfp4") for part in td.PARTS} | {(0, 3, "gate_up", "vq4b6")}
+
+
+def test_a_changed_vq4b6_encoder_keeps_the_other_planes(tmp_path):
+    work = tmp_path / "early"
+    (work / "planes").mkdir(parents=True)
+    data = work / "planes/data.bin"
+    data.write_bytes(b"x")
+    receipt = {
+        "inputs": {"encoder": 1, "vq4b6": "old"},
+        "file": data.name,
+        "data": pack.file_identity(data.stat()),
+        "planes": [[3, "down", "vq4b6", "f", 0, "d"], [3, "gate_up", "mxb3", "f", 9, "e"]],
+    }
+    (work / "planes/layer-00.json").write_text(json.dumps(receipt))
+    campaign = SimpleNamespace(args=SimpleNamespace(share=[work]))
+    found = pack.Campaign.shared_planes(campaign, 0, {"encoder": 1, "vq4b6": "new"})
+    assert found == {(3, "gate_up", "mxb3"): ("f", 9, "e")}
+    assert len(pack.Campaign.shared_planes(campaign, 0, receipt["inputs"])) == 2
+    with pytest.raises(ValueError, match="other importance or encoder"):
+        pack.Campaign.shared_planes(campaign, 0, {"encoder": 2})

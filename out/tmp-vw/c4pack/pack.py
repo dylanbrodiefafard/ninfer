@@ -42,6 +42,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import plane_encoder
+import vq4_plane
 from mixcodec_qual import file_identity
 from mixcodec_qual import write as publish_json
 from mixcodec_source import AuditedSource, check_source, snapshot_source
@@ -319,7 +320,7 @@ def pinned_codecs(pins):
     if pins == "none":
         return ()
     table = CODEC_TABLE.read_text().split("kIqExpertCodecs[]{", 1)[1].split("};", 1)[0]
-    rows = re.findall(r'\{"(\w+)", \d+, \d+, (?:true|false), (true|false),', table)
+    rows = re.findall(r'\{"(\w+)", \d+, \d+, (?:true|false), (true|false)\}', table)
     if [slug for slug, _ in rows] != list(p.CODECS):
         raise ValueError(f"{CODEC_TABLE}: the codec table does not list {list(p.CODECS)}")
     return tuple(slug for slug, default in rows if default == "false")
@@ -345,8 +346,10 @@ def encoder_identity(plugin):
 
 
 def vq4_identity():
+    """What decides the bytes of the VQ4B6 planes only."""
     root = Path(vq4_encode.__file__).parent
     files = [root / "vq4_encode.py", root / "vq4_encoder.cpp", ROOT / "tools/artifact/vq4b6.py"]
+    files.append(Path(vq4_plane.__file__))
     return {path.name: sha256(path) for path in files}
 
 
@@ -377,15 +380,17 @@ class Campaign:
         with Artifact.open(args.base) as base:
             core = p.core_keep(base)
         self.stored = td.stored_records(self.selection, core, self.inventory)
-        # With --common-with: the planes to encode, {layer: {(source, part, codec)}}.
-        self.common = None
-        if args.common_with:
-            planes = list_planes(raw).intersection(
-                *(list_planes(path.read_bytes()) for path in args.common_with)
-            )
-            self.common = defaultdict(set)
+        planes = list_planes(raw).intersection(
+            *(list_planes(path.read_bytes()) for path in args.common_with)
+        )
+        planes = {plane for plane in planes if plane[-1] not in args.without}
+        self.codecs = {codec for *_, codec in planes}
+        # With --common-with or --without: the planes to encode, {layer: {(source, part, codec)}}.
+        self.wanted = None
+        if args.common_with or args.without:
+            self.wanted = defaultdict(set)
             for layer, *plane in planes:
-                self.common[layer].add(tuple(plane))
+                self.wanted[layer].add(tuple(plane))
         self.stage = args.work / "planes"
         self.artifact = args.work / "superset.ninfer"
 
@@ -403,8 +408,8 @@ class Campaign:
 
     def layer_seal(self, layer, inputs):
         records = [[s, *pair] for s, pair in self.stored[layer].items()]
-        if self.common is not None:
-            return seal({"common": sorted(self.common[layer]), **inputs})
+        if self.wanted is not None:
+            return seal({"planes": sorted(self.wanted[layer]), **inputs})
         return seal({"records": records, **inputs})
 
     def shared_planes(self, layer, inputs):
@@ -482,7 +487,7 @@ def encode_layers(campaign):
         "encoder": encoder_identity(args.iq_encoder),
         "checkpoint": sha256(AUDIT),
     }
-    if any("vq4b6" in pair for layer in campaign.selection for pair in layer.values()):
+    if "vq4b6" in campaign.codecs:
         inputs["vq4b6"] = vq4_identity()
         # Compiled once, before the workers fork.
         vq4_encode.encode(np.zeros((1, 256), np.float32), np.ones(256, np.float32), threads=1)
@@ -506,7 +511,7 @@ def encode_layers(campaign):
                 campaign.stored[layer],
                 data,
                 campaign.shared_planes(layer, inputs),
-                None if campaign.common is None else campaign.common[layer],
+                None if campaign.wanted is None else campaign.wanted[layer],
             )
             own = [plane for plane in planes if plane[-1] is None]
             state[layer] = SimpleNamespace(planes=planes, size=size, data=data, left=len(own))
@@ -901,6 +906,13 @@ def main():
         help="encode only the planes that this expert list has in the same codec, for other packs to"
         " --share; may be repeated; such a stage cannot be assembled",
     )
+    parser.add_argument(
+        "--without",
+        action="append",
+        default=[],
+        choices=tuple(p.CODECS),
+        help="leave the planes in this codec out, as with --common-with; may be repeated",
+    )
     parser.add_argument("--iq-encoder", type=Path, help="replacement 1-2-bit encoder")
     args = parser.parse_args()
     # Production and GPU runs come first: this process and its workers use only idle CPU time.
@@ -908,8 +920,8 @@ def main():
     host = Host(args.max_mbps, args.ram_floor, args.limits)
     host.watch()
     os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
-    if args.common_with and args.command != "encode":
-        parser.error("--common-with belongs to encode")
+    if (args.common_with or args.without) and args.command != "encode":
+        parser.error("--common-with and --without belong to encode")
     os.umask(0o077)
     args.work.mkdir(mode=0o700, parents=True, exist_ok=True)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))

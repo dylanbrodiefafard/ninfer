@@ -246,7 +246,7 @@ def pinned_codecs(pins):
         return []
     header = BUILD / "source/include/ninfer/ops/iq_expert_record.h"
     table = gate.run("docker", "exec", gate.BUILDER, "cat", str(header))
-    rows = re.findall(r'\{"(\w+)", \d+, \d+, (?:true|false), (true|false),', table)
+    rows = re.findall(r'\{"(\w+)", \d+, \d+, (?:true|false), (true|false)\}', table)
     codecs = dict(rows)
     if set(codecs) != set(codec.BLOCK_BYTES):
         raise RuntimeError(f"unexpected codec table in {header}")

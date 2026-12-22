@@ -7,10 +7,10 @@ from types import SimpleNamespace
 
 import gguf
 import numpy as np
+import vq4_plane
 
-from tools.artifact import vq4b6
 from tools.artifact.ggml_layouts import encode_iq_lane_tiles_plane, mxfp4_e2m1_segments
-from tools.convert.deepseek_v4_1_flash import mxb3_encode, vq4_encode
+from tools.convert.deepseek_v4_1_flash import mxb3_encode
 from tools.convert.deepseek_v4_1_flash import profiles as p
 from tools.convert.deepseek_v4_1_flash.convert import check_block_scales, gate_up_lane_plane
 from tools.convert.deepseek_v4_1_flash.pack_1214 import LLAMA
@@ -114,7 +114,7 @@ def encode(worker, layer, source, part, codec):
             continue
         weight = source_values(codes, scales)
         if codec == "vq4b6":
-            segments.append(vq4_encode.encode(weight, importance, threads=1))
+            segments.append(vq4_plane.segments(weight, importance))
             continue
         if worker.plugin:
             blocks = worker.plugin.encode(layer, source, matrix, codec, weight, importance)
@@ -127,7 +127,7 @@ def encode(worker, layer, source, part, codec):
         )
         segments.append(blocks)
     name = p.CODECS[codec].format
-    table = vq4b6.BOOKS if codec == "vq4b6" else None  # Stored at the end of the plane.
+    table = vq4_plane.BOOKS if codec == "vq4b6" else None
     plane = (
         gate_up_lane_plane(*segments, name, table)
         if part == "gate_up"

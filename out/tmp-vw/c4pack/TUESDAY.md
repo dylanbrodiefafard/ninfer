@@ -20,11 +20,12 @@ L=/ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-1214-c4-experts/ou
 # Before approval, as soon as the importance is final and VQ4B6 has passed on the 5090
 # (a third list, B with VQ4B7, goes last on the line while that format is undecided)
 cp $C/early-limits.json /home/battlefront/ai/deepseek-1214-packs-early/limits.json      # rates and memory by the clock
-$C/early.sh $L/a.json $L/b.json                                                         # runs through the gates
+$C/early.sh today $L/a.json $L/b.json      # 3-bit planes and today's codecs; runs through the gates
+$C/early.sh vq4b6 $L/a.json $L/b.json      # after it, once the VQ4B6 encoder is final
 touch /ssdpool2nvme/local_llm/ninfer-dylan/out/tmp-prod/ENCODE-PAUSE                    # stops it within seconds; delete it to go on
 # After approval: only what is still missing
 E=/home/battlefront/ai/deepseek-1214-packs-early
-S=(--pins none --threads 16 --max-mbps 150 --share $E/common --share $E/a --share $E/b)   # and common-b, if there were two B lists
+S=(--pins none --threads 16 --max-mbps 150 --share $E/common --share $E/a --share $E/b-today --share $E/b)   # and b-sure, if there were two B lists
 LIST=.../final-a.json $C/run.sh $M/max-1214-c4a encode "${S[@]}"
 LIST=.../final-b.json $C/run.sh $M/max-1214-c4b encode "${S[@]}" --share $M/max-1214-c4a
 ```
