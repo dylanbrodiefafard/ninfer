@@ -40,7 +40,7 @@ $G/out/tmp-prod/deepseek_pack_gate.py --pack max-1214-c4 --report
 | Order | Part | Estimate, min | Cards | Leave out if short |
 |---:|---|---:|---|---|
 | 0 | codec gate `primary`, `racecheck`; `helper` | 3, 11; 7 | 5090; R9700s | racecheck |
-| 1 | `correct` | 25 | all | never |
+| 1 | `correct` | 27 | all | never |
 | 2 | `startup` | 10 | all | never |
 | 3 | `speed` (4 pairs, C1 to C12) | 39 | all | with a reason |
 | 4 | `longctx` | 7 | all | never |
@@ -50,14 +50,18 @@ $G/out/tmp-prod/deepseek_pack_gate.py --pack max-1214-c4 --report
 | 8 | `turns` | 65 | all | with a reason |
 | 9 | `replies` | 27 | all | with a reason, second |
 | 10 | `starts` | 80 | R9700s | with a reason, first |
-| 11 | `speed-2`, `speed-3`, `speed-4` (2 pairs each) | 20 each | all | not needed for the receipt |
+| 11 | `speed-2`, `speed-3`, `speed-4` (2 pairs each) | 20 each | all | only by time |
 
-The ten parts of the receipt add up to 5 h 50 min, and the extra speed pairs to one hour more. From 17:30 to
+The ten parts of the receipt add up to 5 h 52 min, and the extra speed pairs to one hour more. From 17:30 to
 08:50 there are 15 hours, so one complete repetition fits. Four speed pairs resolve about 6%, ten about 3%.
-Only `coding` and `starts` leave a card free: the codec gate's 5090 parts can run beside them. The codec
-gate's `helper` part can run beside a job that needs only the 5090.
+The extra pairs are part of the plan: they run whenever they fit before `--until`, whatever the first four
+showed. Otherwise the interval would be too narrow. `--report` says how many ran, and why the others did not.
+Only `coding` and `starts` leave a card free, the 5090. They wait until both locks are free, so start `coding`
+before any other 5090 work, and then the codec gate's 5090 parts beside it. The codec gate's `helper` part
+can run beside a job that needs only the 5090.
 
-`--until` starts no part that is estimated to end later, and never cuts off a part that runs. A step ends early
+`--until 08:50` means the next 08:50; the command prints the full date. It starts no part that is estimated to
+end later, and never cuts off a part that runs. A step ends early
 only when its output is silent, or at a backstop of three times the estimate. Stopping the command also ends
 its container or its scoring workers; a repeated command skips finished steps.
 
