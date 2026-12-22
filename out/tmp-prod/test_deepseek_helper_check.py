@@ -125,13 +125,12 @@ class HelperCheckTest(unittest.TestCase):
             usable = 2 if arm == "mailbox+rocr" else 1
             return {"arm": arm, "placement": {"digests": [usable], "usable_bytes": [usable]}}
 
-        copy = mock.Mock(read_bytes=lambda: b"")
         with (
             tempfile.TemporaryDirectory() as directory,
             mock.patch.object(check, "mailbox_visit", visit),
             mock.patch.object(check.gate, "VERIFIED", Path(directory)),
             mock.patch.object(check.gate, "digest", lambda _: check.MAILBOX_BASE_SHA256),
-            mock.patch.object(Path, "read_bytes", copy.read_bytes),
+            mock.patch.object(Path, "read_bytes", lambda _: b""),
             self.assertRaisesRegex(RuntimeError, "usable bytes differ"),
         ):
             check.mailbox_speed(Path(directory), None, None, None)
