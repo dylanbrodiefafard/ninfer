@@ -1,35 +1,31 @@
-# MXFP4 experts on the R9700: qualification and expected cost
+# Expert codecs on the R9700: qualification and expected cost
 
-Branch `deepseek-1214-mxfp4-hip`. Nothing here has run on a GPU yet. Everything below marked
-*estimate* is to be replaced by `results/summary.txt`.
+The run below covers MXB3, MXFP4 and the IQ kernels of the merged code (branch
+`deepseek-1214-r9700-codecs`). The analysis after it is MXFP4's, from before the MXB3 branch moved the
+activation reorder to the shared-memory store. Nothing here has run on a GPU yet; values marked
+*estimate* are to be replaced by the results.
 
 ## Run
 
     out/tmp-mxfp4-hip/run.sh
 
-It takes only the R9700 lock (`.ninfer-coordination/gpu.lock`), one card, and stops 15 minutes after
-the lock is granted. The production server must be down: the script waits up to 60 s for both R9700s
-to hold less than 2 GB and for 30 GB of host memory, then gives up. Stopping the script at any point
-also ends the program in the container, and the lock is released only after that. RTX 5090 kernel tests may run beside it. It times kernels, so the caller sets
-`out/tmp-prod/TIMED-RUN` for its duration. `CARD`, `BUILD` and `RESULTS` override the card UUID, the
-build directory and the output directory.
+It takes one R9700 lock (`.ninfer-coordination/gpu.lock`) for the whole run, waits for it without a
+limit, and stops 15 minutes after it is granted. It then waits up to 60 s for both R9700s to hold less
+than 2 GB and for 30 GB of host memory. Stopping the script at any point also ends the program in the
+container, and the lock is released only after that. RTX 5090 kernel tests may run beside it. It times
+kernels, so the caller sets `out/tmp-prod/TIMED-RUN` once the first log, `results-codecs/mxb3.log`,
+appears. `CARD`, `BUILD` and `RESULTS` override the card UUID, the build directory and the output
+directory.
 
-1. **Correctness** (`ninfer_iq_clamped_experts_helper_test --mxfp4`, at most 8 minutes): every weight
-   and scale decoded on the card, exact against the OCP formula over the whole scale range; the Op
-   against the FP64 oracle for MXFP4/MXFP4, MXFP4/IQ2_XS and IQ1_M/MXFP4 at 1 to 4,096 columns
-   (every path and item width, repeated experts, inactive routes, a row's bits independent of the
-   other rows); mixed packets with MXFP4 beside each GGUF codec, staged and through the mailbox.
-   Any failure stops the script.
-2. **Speed** (at most 4 x 100 s): MXFP4 and IQ2_XS in both planes and one plane each, in forward and
-   reverse order, at 1 to 8 columns per expert and with router-like routes up to 128 columns.
-   `summarize.py` prints the time per byte relative to IQ2_XS per plane; the record value goes into
-   `helper_service` of `mxfp4` in `include/ninfer/ops/iq_expert_record.h`.
-
-3. **Launch cost** (at most 60 s): the same IQ2_XS records and routes under the homogeneous schedule,
-   the mixed schedule with one codec, and the mixed schedule with an unrouted MXFP4 bucket.
-
-The existing GGUF kernels need no new run: all 116 compile to the same gfx1201 instructions as at
-00cc021b7.
+1. **Correctness** (`mxb3.log`, `mxfp4.log`, `iq.log`): for MXB3 and MXFP4, every weight and scale
+   decoded on the card, exact against the format; the Op against the FP64 oracle at 1 to 4,096 columns;
+   mixed packets at every narrow width, staged and through the mailbox. For IQ, the eight codec pairs
+   of the GGUF. A failure is reported at the end and does not stop the other steps.
+2. **Speed** (`uniform-*.log`, `routed-*.log`, `summary.txt`): both formats against IQ2_XS in forward
+   and reverse order. The summary's time per byte is `helper_service` in
+   `include/ninfer/ops/iq_expert_record.h`.
+3. **If time remains:** mixed packets of all five codecs (`mixed.log`), the launch cost of the mixed
+   schedule and of an unrouted codec (`launch-cost.log`), and 4,096-column prefill (`prefill.log`).
 
 ## Static analysis (gfx1201 code of this branch, ROCm core-10.0)
 
