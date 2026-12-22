@@ -15,6 +15,9 @@ shift 2
 export PYTHONPATH=$D/../../..:$repo/out/tmp-1214/llama.cpp:$repo/out/tmp-1214/llama.cpp/gguf-py
 export PYTHONDONTWRITEBYTECODE=1 CUDA_VISIBLE_DEVICES='' HIP_VISIBLE_DEVICES=''
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+# Beside production's R9700s: no huge pages, and freed memory stays with the process instead of being
+# requested again for every plane.
+export NUMPY_MADVISE_HUGEPAGE=0 MALLOC_MMAP_MAX_=0 MALLOC_TRIM_THRESHOLD_=4294967296
 # The base is 03n, not the pack that production serves; their dense models are the same bytes.
 exec /ssdpool2nvme/local_llm/.venv-qwen4-py311/bin/python3.11 -u \
     "$D/pack.py" "$command" --work "$work" --list "${LIST:?}" --importance "${IMPORTANCE:?}" \
