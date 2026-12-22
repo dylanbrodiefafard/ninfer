@@ -7,10 +7,11 @@ control much more precision. With one request it is about 3 to 4% slower. How mu
 
 **What you decide:** which pack goes first, and whether 3 to 4% less speed with one request is fine. Every new pack costs about that much.
 
-**Two answers are still missing:**
+**Three answers are still missing:**
 - *About 06:45:* does B fit? It needs 1 GB more on the R9700s than the smaller B. A server test fills both cards to the limit. If it
   fails, the smaller B takes B's place.
 - *About 08:00:* how do the packs do on 25 of your recent sessions that were not used to choose them?
+- *About 08:40:* is B's answer quality on coding and News at least as good as today's? Its real contents are tested on the model.
 
 **No finished pack is scored yet.** That happens on Tuesday evening. If neither B nor A does well there, today's pack stays.
 
@@ -47,10 +48,11 @@ the tasks and read on the other. It is hard on the new packs, because today's pa
 
 | What | Status | Result |
 |---|---|---|
-| B's new format in the first, larger half of an expert | measured | Closer to the full model on coding, clearly so. |
-| The new format in the second half | measured | Probably slightly worse on coding and News, so B doesn't use it there. |
+| B's new format in the first, larger part of an expert | measured on 954 experts | No measurable loss on coding, and no proven gain. |
+| The new format in the second, smaller part | measured | Probably slightly worse on coding and News, so B doesn't use it there. |
 | More experts at 3 bits | measured | Closer to the full model on coding. |
 | Turn starts with thinking off | measured, only 4 cases | With many experts at 3 bits the model mostly calls a tool, as the full model does. Today's pack leans to prose. |
+| B's real contents, before the pack is put together | **untested** | *About 08:40:* coding and News. |
 | B, smaller B and A as finished packs | **untested** | Tuesday evening: coding, turn starts, News and speed. |
 
 ## What changed since you were told
@@ -58,7 +60,7 @@ the tasks and read on the other. It is hard on the new packs, because today's pa
 - **News** was measured for the first time last night. Keeping its experts takes space from coding and turn control.
 - **Turn control** was told as about two thirds. Only B has that.
 - **recent private chats** was told as 4.2% missed. It is 4.6 to 4.7%.
-- **B's storage error on coding** was told as .060. It is .072, because its second halves use today's formats.
+- **B's storage error on coding** was told as .060. It is .072, because its second parts use today's formats.
 - **A was rebuilt** to stay under your 5% limit.
 - **New R9700 programs** make every pack faster, today's most. Against today's pack on today's programs, B would be about 0.5% slower with one
   request and 2.7% faster with four.
