@@ -24,12 +24,15 @@ from forward import c3fwd
 
 BLOCK = 1 << 28  # int32 values of one memory block: 1 GiB.
 RESERVE = 6 << 30
+CHUNK = 1 << 26
 
 
 def bits(x):
     """Sum of a tensor's bits; exact, and independent of the order."""
     kind = {1: torch.uint8, 2: torch.int16, 4: torch.int32}[x.element_size()]
-    return x.contiguous().view(kind).sum(dtype=torch.int64)
+    # The sum widens its input to eight bytes per value first, so it takes at most CHUNK values at a time.
+    parts = x.contiguous().view(kind).flatten().split(CHUNK)
+    return torch.stack([part.sum(dtype=torch.int64) for part in parts]).sum()
 
 
 def small_copies(device, busy):
