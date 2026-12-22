@@ -354,6 +354,16 @@ def vq4_identity():
     return {path.name: sha256(path) for path in files}
 
 
+def vq4b6_key(made, layer, source, part):
+    """What decides one VQ4B6 plane beyond the general inputs; `made` is a pack's "vq4b6" input. Error
+    feedback counts with the factor of the plane's layer, and only where the plane has it: down planes and
+    plain records are the same with and without factors."""
+    made = made or {}
+    files = {key: value for key, value in made.items() if key not in ("factors", "plain")}
+    fed = part != "down" and "factors" in made and f"{layer}:{source}" not in made["plain"]
+    return files, made["factors"][str(layer)] if fed else None
+
+
 def vq4b6_counts(selection, inputs):
     """How a pack's VQ4B6 planes were encoded. Error feedback is for gate and up only, and `inputs` names
     its factors and the records that stay plain."""
@@ -445,8 +455,8 @@ class Campaign:
     def shared_planes(self, layer, inputs):
         """{(source, part, codec): (file, offset, digest)} of the --share packs' planes of one layer.
         They must come from the same importance, checkpoint and encoders, and for a pack with VQ4B6 its
-        planes also from the same VQ4B6 encoder, books, factors and plain records. A layer that a pack
-        has not finished gives none. assemble compares each plane with its SHA-256."""
+        planes also from the same VQ4B6 encoder and books, each with the feedback that it gets here. A layer
+        that a pack has not finished gives none. assemble compares each plane with its SHA-256."""
         found = {}
         for work in self.args.share:
             path = work / f"planes/layer-{layer:02d}.json"
@@ -454,25 +464,24 @@ class Campaign:
                 continue
             receipt = json.loads(path.read_text())
             theirs = dict(receipt["inputs"])
-            same_vq4 = theirs.pop("vq4b6", None) == inputs.get("vq4b6")
+            made = theirs.pop("vq4b6", None)
             data = path.with_name(receipt["file"])
             if (
                 theirs != {k: v for k, v in inputs.items() if k != "vq4b6"}
                 or file_identity(data.stat()) != receipt["data"]
             ):
                 raise ValueError(f"{path}: other importance or encoder, or its planes changed")
-            if (
-                "vq4b6" in inputs
-                and not same_vq4
-                and any(q[2] == "vq4b6" for q in receipt["planes"])
-            ):
-                raise ValueError(
-                    f"{path}: its VQ4B6 planes have another encoder, factors or plain records; encode"
-                    " with the same --vq4b6 options from the same checkout, or do not share this folder"
-                )
             for source, part, codec, *place in receipt["planes"]:
-                if codec != "vq4b6" or same_vq4:
-                    found.setdefault((source, part, codec), tuple(place))
+                if codec == "vq4b6":
+                    if "vq4b6" not in inputs:
+                        continue
+                    plane = (layer, source, part)
+                    if vq4b6_key(made, *plane) != vq4b6_key(inputs["vq4b6"], *plane):
+                        raise ValueError(
+                            f"{path}: VQ4B6 {part} of {source} has another encoder or feedback; encode with"
+                            " the same --vq4b6 options from the same checkout, or do not share this folder"
+                        )
+                found.setdefault((source, part, codec), tuple(place))
         return found
 
     def finished(self, layer, inputs):
