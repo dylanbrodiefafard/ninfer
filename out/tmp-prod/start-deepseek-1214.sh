@@ -287,6 +287,9 @@ primary_pins=()
 helper_margin=()
 placement_counts=()
 counts_mount=()
+# MiB of the pinned RAM tier. Older builds were qualified with 6144.
+kv_ram_mib=6144
+[[ $build_subpath != deepseek-1214-release-next ]] || kv_ram_mib=16384
 
 # A pack of deepseek_pack_gate.py: one receipt pins the pack, server, image, split and pins together.
 pack_receipt="$checkout/out/tmp-prod/deepseek-pack-gate/$pack/complete.json"
@@ -648,7 +651,7 @@ server_argv=(
   --speculation-log "/src/$telemetry/deepseek-speculation.jsonl"
   --host 0.0.0.0 --port "$port" --model-id deepseek
   --max-concurrency 16 --max-context "$max_context" --kv-capacity 2970000
-  --kv-ram-capacity 6144 --kv-ram-system-prompts 48
+  --kv-ram-capacity "$kv_ram_mib" --kv-ram-system-prompts 48
   --default-thinking-token-budget 8192 --pending-timeout-ms 900000 --default-max-tokens 32768
   --temperature 1.0 --top-p 1.0 --no-p-less-sampling
   --request-log-jsonl /dev/fd/3
