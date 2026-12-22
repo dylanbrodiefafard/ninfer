@@ -1665,40 +1665,43 @@ constexpr IqExpertCodec combined_codec(std::size_t bucket) {
     return static_cast<IqExpertCodec>(bucket);
 }
 
-// The slots of a combined launch that take bucket `bucket`'s items, given the items of every
-// bucket: one slot per item when all items fit into `slots`. Otherwise every bucket with items gets
-// one slot and its share, rounded down, of the slots beyond those, and the longest list also gets
-// what the rounding leaves. The buckets then fill `slots` exactly, because slots >= kIqBuckets
-// whenever the items can exceed it (max_items bounds the items of a narrower launch).
-struct BucketItems {
-    int items[kIqBuckets];
-};
+static_assert(kItemSlots >= kIqBuckets && kIqBuckets <= 8);
 
-__host__ __device__ constexpr int deal_slots(const BucketItems& all, int bucket, int slots) {
-    int total = 0, used = 0, longest = 0;
+// The sum of `v` over lanes [0, 8) of the calling wave, in those lanes.
+__device__ __forceinline__ int sum_of_eight(int v) {
 #pragma unroll
-    for (int b = 0; b < kIqBuckets; ++b) {
-        total += all.items[b];
-        used += all.items[b] > 0 ? 1 : 0;
-        if (all.items[b] > all.items[longest]) { longest = b; }
-    }
-    if (total <= slots) { return all.items[bucket]; }
-    int dealt = 0, own = 0;
-#pragma unroll
-    for (int b = 0; b < kIqBuckets; ++b) {
-        const int share = all.items[b] > 0 ? 1 + (slots - used) * all.items[b] / total : 0;
-        dealt += share;
-        if (b == bucket) { own = share; }
-    }
-    return bucket == longest ? own + slots - dealt : own;
+    for (int offset = 4; offset > 0; offset /= 2) { v += __shfl_xor(v, offset, kWave); }
+    return v;
 }
 
-static_assert(kItemSlots >= kIqBuckets);
-static_assert(deal_slots({{3, 0, 2, 0, 0, 1}}, 2, 8) == 2);
-static_assert(deal_slots({{13, 0, 1, 0, 1, 0}}, 0, 8) == 6 &&
-              deal_slots({{13, 0, 1, 0, 1, 0}}, 4, 8) == 1);
-static_assert(deal_slots({{1, 1, 1, 1, 1, 20}}, 5, 8) == 3 &&
-              deal_slots({{1, 1, 1, 1, 1, 20}}, 0, 8) == 1);
+// floor(a / b) of 0 <= a < 2^14 and 0 < b < 2^11: a quotient off an integer is off by at least 1 /
+// b, so the half keeps the rounded FP32 product on the right side of it.
+__device__ __forceinline__ int small_quotient(int a, int b) {
+    return static_cast<int>((static_cast<float>(a) + 0.5F) * (1.0F / static_cast<float>(b)));
+}
+
+// The slots of a combined launch that take the items of a bucket. Lane b < kIqBuckets passes the
+// `items` of bucket b, lanes up to 7 pass 0 (the other lanes' results are unused). When all items
+// fit into `slots`, each gets its own. Otherwise every bucket with items gets one slot and its
+// share, rounded down, of the slots beyond those, and the slots that the rounding leaves go in turn
+// to the buckets with more items than slots. The buckets then fill `slots` exactly, because slots
+// >= kIqBuckets whenever the items can exceed it (max_items bounds the items of a narrower launch).
+__device__ __forceinline__ int deal_slots(int items, int slots) {
+    const int lane  = static_cast<int>(threadIdx.x) & (kWave - 1);
+    const int total = sum_of_eight(items);
+    if (total <= slots) { return items; }
+    const int used  = sum_of_eight(items > 0 ? 1 : 0);
+    int dealt       = items > 0 ? 1 + small_quotient((slots - used) * items, total) : 0;
+    const int left  = slots - sum_of_eight(dealt);
+    const int waits = items > dealt ? 1 << lane : 0;
+    const int mask  = sum_of_eight(waits);
+    if (waits != 0) {
+        const int takers = __popc(static_cast<unsigned>(mask));
+        const int turn   = __popc(static_cast<unsigned>(mask & (waits - 1)));
+        dealt += small_quotient(left + takers - 1 - turn, takers);
+    }
+    return dealt;
+}
 
 __device__ __forceinline__ int call_tokens(const Params& p) {
     return min(max(*constant(p.tokens), 0), p.max_tokens);
@@ -1802,6 +1805,11 @@ __device__ __forceinline__ void group_items(const Params& p, int n, const float*
             gate_total = __shfl(gate_scan, kWave - 1, kWave);
             down_total = __shfl(down_scan, kWave - 1, kWave);
         }
+        // The first item of every bucket, and from here on the next item of each for this lane.
+        const Packed gate_starts = Counts::starts(gate_total);
+        const Packed down_starts = Counts::starts(down_total);
+        gate_prefix += gate_starts;
+        down_prefix += down_starts;
 #pragma unroll
         for (int i = 0; i < kPerLane; ++i) {
             const int expert = kPerLane * tid + i;
@@ -1812,10 +1820,8 @@ __device__ __forceinline__ void group_items(const Params& p, int n, const float*
             if constexpr (Mixed) {
                 const int pair = expert < p.width ? p.row_codecs[expert] : 0;
                 const int gate = iq::tag_slot(pair, 0), down = iq::tag_slot(pair, 1);
-                s_item_base[expert] =
-                    Counts::before(gate_total, gate) + Counts::count(gate_prefix, gate);
-                s_down_base[expert] =
-                    Counts::before(down_total, down) + Counts::count(down_prefix, down);
+                s_item_base[expert] = Counts::count(gate_prefix, gate);
+                s_down_base[expert] = Counts::count(down_prefix, down);
                 gate_prefix += Counts::field(items, gate);
                 down_prefix += Counts::field(items, down);
             } else {
@@ -1829,20 +1835,18 @@ __device__ __forceinline__ void group_items(const Params& p, int n, const float*
                 p.control[tid + kIqBuckets] =
                     static_cast<std::uint32_t>(Counts::count(down_total, tid));
                 p.control[tid + kMixedCounts] =
-                    static_cast<std::uint32_t>(Counts::before(gate_total, tid));
+                    static_cast<std::uint32_t>(Counts::count(gate_starts, tid));
                 p.control[tid + kMixedCounts + kIqBuckets] =
-                    static_cast<std::uint32_t>(Counts::before(down_total, tid));
-                BucketItems gate_items, down_items;
-#pragma unroll
-                for (int b = 0; b < kIqBuckets; ++b) {
-                    gate_items.items[b] = Counts::count(gate_total, b);
-                    down_items.items[b] = Counts::count(down_total, b);
-                }
-                const int slots = combined_slots(p.max_tokens);
-                p.control[tid + kMixedSlots] =
-                    static_cast<std::uint32_t>(deal_slots(gate_items, tid, slots));
-                p.control[tid + kMixedSlots + kIqBuckets] =
-                    static_cast<std::uint32_t>(deal_slots(down_items, tid, slots));
+                    static_cast<std::uint32_t>(Counts::count(down_starts, tid));
+            }
+            const int slots = combined_slots(p.max_tokens);
+            const int gate_deal =
+                deal_slots(tid < kIqBuckets ? Counts::count(gate_total, tid) : 0, slots);
+            const int down_deal =
+                deal_slots(tid < kIqBuckets ? Counts::count(down_total, tid) : 0, slots);
+            if (tid < kIqBuckets) {
+                p.control[tid + kMixedSlots]              = static_cast<std::uint32_t>(gate_deal);
+                p.control[tid + kMixedSlots + kIqBuckets] = static_cast<std::uint32_t>(down_deal);
             }
         } else if (tid == kWave - 1) {
             p.control[0] = static_cast<std::uint32_t>(items_scan);

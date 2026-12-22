@@ -116,6 +116,14 @@ struct PackedCodecCounts {
         return static_cast<int>((packed >> (kBits * slot)) & ((Word{1} << kBits) - 1));
     }
 
+    // In every slot, the counts of the earlier slots: the sum of the word shifted up by one slot,
+    // by two and so on, as one product. The sum of all counts must fit into a slot.
+    static NINFER_IQ_HD Word starts(Word packed) {
+        Word ones = 0;
+        for (int s = 1; s < static_cast<int>(Slots); ++s) { ones += Word{1} << (kBits * s); }
+        return packed * ones;
+    }
+
     // The counts of every earlier slot.
     static NINFER_IQ_HD int before(Word packed, int slot) {
         int sum = 0;
