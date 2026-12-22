@@ -1,0 +1,179 @@
+"""Build a marked decomp pack with every codec pair family from planes that already exist.
+
+The base is a sealed unmarked decomp pack with its IQ2_XS control: the llama.cpp IQ2_XS encoding of
+every source MXFP4 record. Each such record then has up to three encodings of the same expert per
+plane (MXFP4, IQ2_XS and, for a cal1 core record, the inherited layer codec), so a mixed record
+needs no new quantization and stays a valid expert. The pack qualifies loading, placement and
+numerics; it is not a quality candidate.
+
+With --hollow the base's large objects become file holes except for the planes the map changes, so
+the CPU load and placement check does not read or store the whole pack.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+import gguf
+
+from tools.artifact.container import Artifact
+from tools.convert.deepseek_v4_1_flash import mixed_decomp as mix
+from tools.convert.deepseek_v4_1_flash import profiles as p
+from tools.convert.deepseek_v4_1_flash.pack_1214_delta import iq_plane_payloads
+
+CONTROL = "iq2_xs"
+SMALL_OBJECT_BYTES = 64 << 20
+COPY_BYTES = 8 << 20
+
+
+def choose(native, core, default):
+    """Cycle through the pair families of one layer's MXFP4 records, in source ID order."""
+    gate, down = default
+    families = (
+        (CONTROL, CONTROL),
+        ("mxfp4", CONTROL),
+        (CONTROL, "mxfp4"),
+        "native",
+        ("mxfp4", down),
+        (gate, "mxfp4"),
+        (CONTROL, down),
+        (gate, CONTROL),
+    )
+    changes = {}
+    turn = 0
+    for source in native:
+        inherited = source in core
+        # A record outside the core has no plane in the layer codec to reuse.
+        family = families[turn % (len(families) if inherited else 4)]
+        turn += 1
+        if family == "native":
+            continue
+        changes[source] = "inherited" if inherited and family == default else family
+    return changes
+
+
+def pair_map(base):
+    core = p.core_keep(base)
+    changes = {}
+    for layer, ids in enumerate(core):
+        native = p.native_ids(base, layer, p.DECOMP)
+        for source, choice in choose(native, ids, p.default_pair(layer)).items():
+            changes[layer, source] = choice
+    return changes
+
+
+def supplier(base, control):
+    """Return the plane source of assemble_mixed_decomp for records of pair_map."""
+    core = p.core_keep(base)
+    readers = {}
+
+    def supply(layer, source, part, codec):
+        if (
+            codec == p.default_pair(layer)[("gate_up", "down").index(part)]
+            and source in core[layer]
+        ):
+            record = mix.FileRecord(
+                p.default_pair(layer),
+                p.layer_prefix(layer) + "routed_experts/",
+                core[layer].index(source),
+            )
+            return mix._read_plane(base, record, part, mix.plane_bytes(codec, part))
+        if codec != CONTROL:
+            raise ValueError(f"layer {layer}: no existing {codec} {part} plane for {source}")
+        native = p.native_ids(base, layer, p.DECOMP)
+        if layer not in readers:
+            path = control / f"layer-{layer:02d}.gguf"
+            readers[layer] = {t.name: t for t in gguf.GGUFReader(path).tensors}
+        planes = iq_plane_payloads(
+            readers[layer], layer, len(native), part, p.CODECS[CONTROL].format
+        )
+        slot = native.index(source)
+        data = next(plane for j, plane in enumerate(planes) if j == slot)
+        return bytes(data), {"iq2_control_layer": layer, "slot": slot}
+
+    return supply
+
+
+def no_restored_router(layer, source, part):
+    raise ValueError(f"layer {layer}: the pair map must not restore expert {source} ({part})")
+
+
+def hollow(base_path, out, changes):
+    """Copy the base with holes for large objects, except the planes that changed records reuse."""
+    with Artifact.open(base_path) as base, base_path.open("rb") as source, out.open("xb") as target:
+
+        def copy(offset, size):
+            source.seek(offset)
+            target.seek(offset)
+            while size:
+                data = source.read(min(size, COPY_BYTES))
+                if not data:
+                    raise ValueError("base ended inside an object")
+                target.write(data)
+                size -= len(data)
+
+        copy(0, base.payload_offset)
+        for obj in base.objects:
+            if obj.bytes <= SMALL_OBJECT_BYTES:
+                copy(base.payload_offset + obj.offset, obj.bytes)
+        core = p.core_keep(base)
+        for layer, ids in enumerate(core):
+            _, records = mix._w0_records(base, layer, ids)
+            for source_id in (s for index, s in changes if index == layer):
+                slots = [records[source_id]]
+                if source_id in ids:
+                    slots.append(
+                        mix.FileRecord(
+                            p.default_pair(layer),
+                            p.layer_prefix(layer) + "routed_experts/",
+                            ids.index(source_id),
+                        )
+                    )
+                for record in slots:
+                    for part, codec in zip(("gate_up", "down"), record.pair, strict=True):
+                        obj = base.find(record.prefix + part)
+                        size = mix.plane_bytes(codec, part)
+                        copy(base.payload_offset + obj.offset + record.slot * size, size)
+        target.truncate(os.fstat(source.fileno()).st_size)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base", type=Path, required=True, help="sealed unmarked decomp pack")
+    parser.add_argument("--control", type=Path, required=True, help="its iq2-control directory")
+    parser.add_argument("--out", type=Path, required=True, help="new directory for the results")
+    parser.add_argument("--hollow", action="store_true")
+    args = parser.parse_args()
+    args.out.mkdir(mode=0o700)
+    base_path = args.base.resolve(strict=True)
+    with Artifact.open(base_path) as base:
+        changes = pair_map(base)
+    if args.hollow:
+        hollow(base_path, args.out / "hollow-base.ninfer", changes)
+        base_path = args.out / "hollow-base.ninfer"
+    with Artifact.open(base_path) as base:
+        receipt = mix.assemble_mixed_decomp(
+            base,
+            args.out / "mixed.ninfer",
+            changes,
+            protected=(),
+            ceiling_bytes=sys.maxsize,
+            restore_router=no_restored_router,
+            supply_plane=supplier(base, args.control),
+            audited_inputs={"synthetic": str(args.base)},
+        )
+    (args.out / "receipt.json").write_text(json.dumps(receipt, indent=1) + "\n")
+    pairs = {}
+    for layer in receipt["layers"]:
+        for record in layer["records"].values():
+            name = "-".join(record["new"])
+            pairs[name] = pairs.get(name, 0) + 1
+    print(json.dumps({"durable_bytes": receipt["durable_bytes"], "pairs": pairs}, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()
