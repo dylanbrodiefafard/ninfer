@@ -228,7 +228,9 @@ def read_reply(protocol, events):
         text += piece
     return reply | {
         "text": text,
-        "scores_match_text": protocol != "chat" or bytes(scored) == text.encode(),
+        # The scores of a turn with a call also cover the framing that opens it.
+        "scores_match_text": protocol != "chat"
+        or (bytes(scored).startswith(text.encode()) if calls else bytes(scored) == text.encode()),
         "calls": [(name, gate.call_arguments(arguments)) for name, arguments in calls.values()],
     }
 
@@ -293,7 +295,7 @@ def problem(case, reply, log):
     if found := rule_problem(case.hides, {"read_file": ["path"]}, reply, log):
         return found
     if not reply["scores_match_text"]:
-        return "Chat logprobs do not cover exactly the published text"
+        return "Chat logprobs do not match the published text"
     if case.hides and not log["closes"]:
         # A direct call leaves no sentence to close after; missing_evidence() covers it.
         return None if reply["calls"] and not reply["text"] else "no close was forced"

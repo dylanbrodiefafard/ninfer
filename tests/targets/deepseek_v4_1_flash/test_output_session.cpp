@@ -1546,8 +1546,6 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
     }
 }
 
-} // namespace
-
 // A close that a thinking-off request with tools samples in its answer text is hidden once, and the
 // text after it waits for a call. Every other ending publishes what ending at the close would have.
 void hidden_content_close(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {
@@ -1679,8 +1677,9 @@ void hidden_content_close(const ds::Frontend& frontend, const fi::Tokenizer& tok
                     std::min<std::size_t>(one_round ? rest.size() : 1, std::size_t{budget});
                 decision = preview(session, rest.first(width), budget);
                 if (decision.finished()) {
-                    check(std::ranges::none_of(session.preview_token_channels(),
-                                               [](const auto& channel) { return channel; }),
+                    check(std::ranges::none_of(
+                              session.preview_token_channels(),
+                              [](const auto& channel) { return channel.has_value(); }),
                           std::string(ending.name) + ": a dropped round scores no text");
                     shown = text(session.commit_preview());
                 } else {
@@ -1791,6 +1790,8 @@ void hidden_content_close(const ds::Frontend& frontend, const fi::Tokenizer& tok
               "the switch forces one close");
     }
 }
+
+} // namespace
 
 int main() {
     const auto tokenizer = load_deepseek_tokenizer();

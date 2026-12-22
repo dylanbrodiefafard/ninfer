@@ -3430,19 +3430,27 @@ void hidden_content_closes(const ds::Frontend& frontend, const fi::Tokenizer& to
                                       &next, {}, 20000, CancelRetry::No, delivery);
             const auto& result  = outcome.result;
             const auto visible  = concat({before, after});
-            const auto label    = std::string("a call after a hidden close") +
-                                  (speculative ? ", speculative: " : ": ") + outcome.error;
+            // The same turn without a close. Its scores also cover the framing that opens a call.
+            ScriptProgram plain;
+            plain.speculative  = speculative;
+            plain.scored       = true;
+            plain.attempts     = {concat({visible, call("ok"), eos})};
+            const auto control = run(frontend, plain, input, rt::ReasoningLimitAction::Close, {},
+                                     nullptr, {}, 20000, CancelRetry::No, delivery);
+            const auto label   = std::string("a call after a hidden close") +
+                                 (speculative ? ", speculative: " : ": ") + outcome.error;
             check(outcome.error.empty() && result.finish_reason == FinishReason::StopToken &&
                       result.stop_token_kind == StopTokenKind::Eos &&
                       result.content == text_of(tokenizer, visible) &&
                       result.tool_calls.size() == 1 &&
                       result.tool_calls.front().arguments_json == R"({"text": "ok"})",
                   label);
-            check(std::ranges::equal(result.content_logprobs, visible, {},
-                                     &ninfer::TokenLogprob::token) &&
+            check(std::ranges::equal(result.content_logprobs, control.result.content_logprobs, {},
+                                     &ninfer::TokenLogprob::token, &ninfer::TokenLogprob::token) &&
+                      result.content_logprobs.size() >= visible.size() &&
                       result.generated_token_ids == program.attempts.front() &&
                       result.reasoning_tokens == 0,
-                  label + " scores the visible text once and counts every generated token");
+                  label + " scores the same tokens as without the close and counts every token");
             const auto events = close_events(outcome);
             check(events.size() == 2 && events[0].kind == RecoveryEventKind::CloseHidden &&
                       events[0].hidden_close->position == before.size() + 1 &&
@@ -3455,7 +3463,7 @@ void hidden_content_closes(const ds::Frontend& frontend, const fi::Tokenizer& to
                   label + " reports the close and its release");
             if (delivery == Streaming) {
                 check(streamed(outcome, ninfer::OutputChannel::Content) == result.content &&
-                          scored_content(outcome) == visible,
+                          scored_content(outcome) == scored_content(control),
                       label + " streams each text and score once, in order");
             }
             // The retained lane holds the hidden close, so the next turn must not match it past the
