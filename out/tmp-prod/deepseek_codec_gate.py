@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify per-plane expert codecs on every card, for one deepseek-1214-c4-v8 build.
+"""Qualify per-plane expert codecs on every card, for one deepseek-1214-c4-v9 build.
 
 Five parts, each under only the GPU locks it needs, so the first three can run beside work on the
 other cards:
@@ -55,9 +55,9 @@ import deepseek_main_gate as gate
 from deepseek_main_gate import Cell
 from engram_ab_worker import atomic_json
 
-ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-c4-v8-gate"
+ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-c4-v9-gate"
 WORKTREES = gate.CHECKOUT / "out/worktrees"
-WORKTREE = WORKTREES / "deepseek-1214-c4-v8"
+WORKTREE = WORKTREES / "deepseek-1214-c4-v9"
 # mixcodec_synthetic.py of deepseek-1214-codec-vq4 wrote it, without VQ4B7: a pack holds at most six
 # codecs. The Op tests cover VQ4B7. The runs do not stream weights from this disk.
 MIXED = Path("/home/battlefront/ai/deepseek-1214-codec-vq4/full/mixed.ninfer")
@@ -68,11 +68,11 @@ TIMED_RUN = gate.CHECKOUT / "out/tmp-prod/TIMED-RUN"
 PANELS = gate.CHECKOUT / "out/sol/deepseek-v41/s7b/panels"
 BUILDS = {
     "base": Path("/build/deepseek-1214-balance"),
-    "codec": Path("/build/deepseek-1214-c4-v8"),
+    "codec": Path("/build/deepseek-1214-c4-v9"),
 }
 # The builds under test and their worktrees; each has its own plan and receipts.
 CODEC_BUILDS = {
-    "deepseek-1214-c4-v8": "deepseek-1214-c4-v8",
+    "deepseek-1214-c4-v9": "deepseek-1214-c4-v9",
 }
 CUDA_TEST = "tests/ninfer_iq_clamped_experts_test"
 HIP_TEST = "tests/ninfer_iq_clamped_experts_helper_test"

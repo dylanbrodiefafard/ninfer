@@ -19,6 +19,7 @@ RELEASE_LINES = (
     "deepseek-1214-c4-vq4",
     "deepseek-1214-c4-v7",
     "deepseek-1214-c4-v8",
+    "deepseek-1214-c4-v9",
 )
 FIRST_RELEASE = (LEGACY_REVISION, "839e7ab0fe68cc067ed3d8bfe969026759245396")
 LEGACY_INCIDENT = Path(

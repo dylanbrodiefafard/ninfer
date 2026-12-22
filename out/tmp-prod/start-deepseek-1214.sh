@@ -3,7 +3,7 @@
 set -euo pipefail
 
 usage() {
-  printf 'Usage: %s --pack <campaign-id> (--dry-run|--execute) [--build deepseek-1214-c4-v8|deepseek-1214-c4-v7|deepseek-1214-c4-vq4|deepseek-1214-c4-server|deepseek-main-cand1222|deepseek-main-next|deepseek-main|deepseek-1214-max-c2] [--allow-rollback] [--accept-gate-status] [--yes]\n' "$0"
+  printf 'Usage: %s --pack <campaign-id> (--dry-run|--execute) [--build deepseek-1214-c4-v9|deepseek-1214-c4-v8|deepseek-1214-c4-v7|deepseek-1214-c4-vq4|deepseek-1214-c4-server|deepseek-main-cand1222|deepseek-main-next|deepseek-main|deepseek-1214-max-c2] [--allow-rollback] [--accept-gate-status] [--yes]\n' "$0"
   printf '       %s --rollback-network (--dry-run|--execute)\n' "$0"
   cat <<'HELP'
 
@@ -19,7 +19,7 @@ split, run that gate with --keep-ranked and its unfinished parts, or start an ol
 lineage exception after printing the missing commits; it does not waive build or gate pins.
 A dry run can preview a pending main gate or an occupied proxy without changing either.
 
-A pack qualified by deepseek_pack_gate.py starts with the build it was tested on, --build deepseek-1214-c4-v8, deepseek-1214-c4-v7 or deepseek-1214-c4-server. Its receipt
+A pack qualified by deepseek_pack_gate.py starts with the build it was tested on, --build deepseek-1214-c4-v9, deepseek-1214-c4-v8, deepseek-1214-c4-v7 or deepseek-1214-c4-server. Its receipt
 out/tmp-prod/deepseek-pack-gate/<pack>/complete.json supplies every pin, the pair split and
 --expert-primary-pins, all as tested; without it, or with another pack or server, nothing starts.
 A receipt that leaves out a measured part, or whose coding score is clearly worse or unknown, also needs
@@ -110,7 +110,7 @@ case ${1-} in
         --yes) [[ $yes == false ]] || usage_error; yes=true ;;
         --allow-rollback) ((${#allow_rollback[@]} == 0)) || usage_error; allow_rollback=("$1") ;;
         --build)
-          [[ -z $build_choice && ${2-} =~ ^(deepseek-1214-c4-v8|deepseek-1214-c4-v7|deepseek-1214-c4-vq4|deepseek-1214-c4-server|deepseek-main-cand1222|deepseek-main-next|deepseek-main|deepseek-1214-max-c2)$ ]] || usage_error
+          [[ -z $build_choice && ${2-} =~ ^(deepseek-1214-c4-v9|deepseek-1214-c4-v8|deepseek-1214-c4-v7|deepseek-1214-c4-vq4|deepseek-1214-c4-server|deepseek-main-cand1222|deepseek-main-next|deepseek-main|deepseek-1214-max-c2)$ ]] || usage_error
           build_choice=$2; shift ;;
         *) usage_error ;;
       esac
@@ -135,7 +135,7 @@ build_subpath=${build_choice:-deepseek-main-cand1222}
 # for deepseek-main-next: its gate ran at 262144, and the owner accepted the larger limit for it on
 # 2026-12-21, because its server code already served 1M-token prompts on 2026-12-17.
 case $build_subpath in
-  deepseek-1214-c4-v8 | deepseek-1214-c4-v7 | deepseek-1214-c4-vq4 | deepseek-1214-c4-server | deepseek-main-cand1222) max_context=409600 gate_context=409600 ;;
+  deepseek-1214-c4-v9 | deepseek-1214-c4-v8 | deepseek-1214-c4-v7 | deepseek-1214-c4-vq4 | deepseek-1214-c4-server | deepseek-main-cand1222) max_context=409600 gate_context=409600 ;;
   deepseek-main-next) max_context=409600 gate_context=262144 ;;
   *) max_context=262144 gate_context=262144 ;;
 esac
