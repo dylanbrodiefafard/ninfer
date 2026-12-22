@@ -407,6 +407,33 @@ struct IqLaneMxfp4 {
     }
 };
 
+// The lane codec of an IqExpertCodec.
+template <IqExpertCodec>
+struct IqLaneOf;
+
+template <>
+struct IqLaneOf<IqExpertCodec::Iq1M> {
+    using Lane = IqLaneIq1M;
+};
+
+template <>
+struct IqLaneOf<IqExpertCodec::Iq2Xxs> {
+    using Lane = IqLaneIq2Xxs;
+};
+
+template <>
+struct IqLaneOf<IqExpertCodec::Iq2Xs> {
+    using Lane = IqLaneIq2Xs;
+};
+
+template <>
+struct IqLaneOf<IqExpertCodec::Mxfp4> {
+    using Lane = IqLaneMxfp4;
+};
+
+template <IqExpertCodec Codec>
+using IqLaneFor = typename IqLaneOf<Codec>::Lane;
+
 // Shared-memory words a codec's grid occupies in a statically sized array: a grid-free codec keeps
 // one unused word so the array stays well formed.
 template <class Codec>

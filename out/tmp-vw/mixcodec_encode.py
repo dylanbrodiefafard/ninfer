@@ -13,11 +13,13 @@ import subprocess
 import sys
 import tempfile
 from collections import defaultdict
+from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from contextlib import closing
 from itertools import islice
 from pathlib import Path
 from types import SimpleNamespace
+from typing import NamedTuple
 
 import gguf
 import numpy as np
@@ -198,35 +200,73 @@ def worker_init(inputs, work, quantizer, needs_iq):
     )
 
 
+def encode_source(layer, part, _codec, ids, _folder):
+    return (native_plane(worker.source, layer, expert, part) for expert in ids)
+
+
+def encode_llama(layer, part, codec, ids, folder):
+    return encode_iq_planes(
+        worker.args,
+        worker.source,
+        worker.reader,
+        layer,
+        worker.keep[layer],
+        ids,
+        part,
+        codec,
+        folder,
+        worker.scratch / "metadata.gguf",
+    )
+
+
+class PlaneEncoder(NamedTuple):
+    """How a codec's planes are made: `encode(layer, part, codec, ids, folder)` yields one encoded
+    plane per ID in a worker. `kind` names the producer in a plane's donor record. A calibrated
+    encoder reads the sealed importance rows, and its `recipe` describes everything else that
+    determines the bytes."""
+
+    kind: str
+    calibrated: bool
+    recipe: str
+    encode: Callable
+
+
+ENCODERS = {
+    "mxfp4": PlaneEncoder("source-mxfp4", False, "mxfp4-source-lossless", encode_source),
+    **{
+        slug: PlaneEncoder(
+            "cal1-cpu-quantizer", True, f"cal1-or-{MAX_RECIPE}+{MAX_PRIOR_ROWS}:{PIN}", encode_llama
+        )
+        for slug, codec in p.CODECS.items()
+        if codec.llama_type is not None
+    },
+}
+require(ENCODERS.keys() == p.CODECS.keys(), "every plane codec needs an encoder")
+
+
+def calibrated(encodes):
+    return any(ENCODERS[codec].calibrated for _, _, codec in encodes)
+
+
+def support_below_minimum(layer, part, codec, ids):
+    """Observed calibration rows of the IDs that have fewer than the reviewed minimum."""
+    projection = "gate" if part == "gate_up" else "down"
+    name = f"blk.{layer}.ffn_{projection}_exps.weight.counts"
+    counts = next(t.data for t in worker.reader.tensors if t.name == name)
+    observed = dict(zip(worker.keep[layer], counts, strict=True))
+    return {
+        f"{layer}:{expert}:{part}:{codec}": int(observed.get(expert, 0))
+        for expert in ids
+        if observed.get(expert, 0) < MIN_EXPERT_ROWS
+    }
+
+
 def encode_batch(job):
     layer, part, codec, ids = job
     folder = Path(tempfile.mkdtemp(dir=worker.scratch))
-    if codec == "mxfp4":
-        payloads = (native_plane(worker.source, layer, expert, part) for expert in ids)
-        low_support = {}
-    else:
-        keep = worker.keep[layer]
-        projection = "gate" if part == "gate_up" else "down"
-        name = f"blk.{layer}.ffn_{projection}_exps.weight.counts"
-        counts = next(t.data for t in worker.reader.tensors if t.name == name)
-        observed = dict(zip(keep, counts, strict=True))
-        low_support = {
-            f"{layer}:{expert}:{part}:{codec}": int(observed.get(expert, 0))
-            for expert in ids
-            if observed.get(expert, 0) < MIN_EXPERT_ROWS
-        }
-        payloads = encode_iq_planes(
-            worker.args,
-            worker.source,
-            worker.reader,
-            layer,
-            keep,
-            ids,
-            part,
-            codec,
-            folder,
-            worker.scratch / "metadata.gguf",
-        )
+    encoder = ENCODERS[codec]
+    low_support = support_below_minimum(layer, part, codec, ids) if encoder.calibrated else {}
+    payloads = encoder.encode(layer, part, codec, ids, folder)
     for expert, data in zip(ids, payloads, strict=True):
         (folder / f"{expert}.bin").write_bytes(data)
     return folder, low_support
@@ -244,7 +284,7 @@ def execute_batches(args, inputs, work, encodes):
     jobs = record_batches(encodes, args.workers)
     if not encodes:
         return
-    needs_iq = any(codec != "mxfp4" for _, _, codec in encodes)
+    needs_iq = calibrated(encodes)
     with ProcessPoolExecutor(
         max_workers=args.workers,
         mp_context=mp.get_context("spawn"),
@@ -335,7 +375,7 @@ def populate(args, output, w0, audited, pair_map, work, donors, encodes, restore
         )
     inputs = collection_inputs(args, collection, audited["w0_collection_seal_sha256"], work)
     source = AuditedSource(inputs.root, inputs.snapshot, inputs.shards)
-    needs_iq = any(codec != "mxfp4" for _, _, codec in encodes)
+    needs_iq = calibrated(encodes)
     implementation = encoder_identity(args, needs_iq)
 
     def plane(layer, expert, part, codec, data, donor):
@@ -345,9 +385,9 @@ def populate(args, output, w0, audited, pair_map, work, donors, encodes, restore
         # produced the bytes, including inherited cal1 planes that were never refit.
         recipe = recipes.setdefault(
             codec,
-            "mxfp4-source-lossless:iq-lane-tiles-v1"
-            if codec == "mxfp4"
-            else f"cal1-or-{MAX_RECIPE}+{MAX_PRIOR_ROWS}:{PIN}:{collection['imatrix_sha256']}:iq-lane-tiles-v1:{codec}",
+            f"{ENCODERS[codec].recipe}:{collection['imatrix_sha256']}:iq-lane-tiles-v1:{codec}"
+            if ENCODERS[codec].calibrated
+            else f"{ENCODERS[codec].recipe}:iq-lane-tiles-v1",
         )
         planes[key] = store(output, f"planes/{layer}-{expert}-{part}-{codec}.bin", data) | {
             "donor": donor,
@@ -372,13 +412,10 @@ def populate(args, output, w0, audited, pair_map, work, donors, encodes, restore
         for (layer, part, codec, ids), folder, batch_support in batches:
             low_support.update(batch_support)
             for expert in ids:
-                donor = {"checkpoint": str(inputs.root)}
-                if codec == "mxfp4":
-                    donor["kind"] = "source-mxfp4"
-                else:
-                    donor.update(
-                        kind="cal1-cpu-quantizer", imatrix_sha256=collection["imatrix_sha256"]
-                    )
+                encoder = ENCODERS[codec]
+                donor = {"checkpoint": str(inputs.root), "kind": encoder.kind}
+                if encoder.calibrated:
+                    donor["imatrix_sha256"] = collection["imatrix_sha256"]
                 plane(layer, expert, part, codec, (folder / f"{expert}.bin").read_bytes(), donor)
     for layer, expert in restored:
         for part in ("gate", "bias"):

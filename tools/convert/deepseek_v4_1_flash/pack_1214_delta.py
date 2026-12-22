@@ -30,10 +30,10 @@ from .inventory import EXPERTS, HIDDEN, INTERMEDIATE, VOCAB
 from .pack_1214 import LLAMA, PIN, PROJ, Q, Source, convert_layer, layer_spec, write
 from .profiles import (
     CODE,
+    CODECS,
     CONTIGUOUS,
     DECOMP,
     DECOMP_MIRROR_FLOOR,
-    PLANE_FORMAT,
     PROFILES,
     closed_base_specs,
     core_keep,
@@ -273,14 +273,14 @@ def encode_iq_planes(args, source, reader, layer, keep, ids, part, codec, work, 
             metadata,
             imatrix=importance,
             routed_only=True,
-            routed_codec=codec.upper(),
+            routed_codec=CODECS[codec].llama_type,
             projections=projections,
         )
     except subprocess.CalledProcessError as error:
         log = (work / f"layer-{layer:02d}.quant.log").read_text()
         raise ValueError(f"cal1 CPU quantizer failed for {layer}:{part}:{codec}: {log}") from error
     tensors = {t.name: t for t in gguf.GGUFReader(path).tensors}
-    yield from iq_plane_payloads(tensors, layer, len(ids), part, PLANE_FORMAT[codec])
+    yield from iq_plane_payloads(tensors, layer, len(ids), part, CODECS[codec].format)
 
 
 def source_mxfp4(source, layer, expert, matrix):

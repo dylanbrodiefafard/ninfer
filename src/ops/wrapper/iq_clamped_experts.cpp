@@ -138,17 +138,14 @@ void iq_clamped_experts(const I8G32Activation& x, const Tensor& expert_ids,
             }
             return total;
         };
-        require(count(experts.gate_up_eligible) == count(experts.down_eligible) &&
-                    experts.gate_up_eligible.back() == experts.down_eligible.back(),
-                "gate/up and down must cover the same eligible rows and native records");
+        require(count(experts.gate_up_eligible) == count(experts.down_eligible),
+                "gate/up and down must cover the same eligible rows");
         require(!overlaps(y, experts.row_codecs), "y must be disjoint from the row codec table");
     } else {
         for (const IqExpertCodec codec : {experts.codecs.gate_up, experts.codecs.down}) {
-            const bool iq = codec == IqExpertCodec::Iq1M || codec == IqExpertCodec::Iq2Xxs ||
-                            codec == IqExpertCodec::Iq2Xs;
-            require(
-                routing == IqExpertRouting::Target ? iq : codec == IqExpertCodec::Mxfp4,
-                "codecs must be IQ1_M, IQ2_XXS or IQ2_XS for Target routing and MXFP4 for Dspark");
+            require(static_cast<std::size_t>(codec) < kIqExpertCodecCount &&
+                        (codec == IqExpertCodec::Mxfp4) == (routing == IqExpertRouting::Dspark),
+                    "a homogeneous call takes MXFP4 for Dspark and any other codec for Target");
         }
     }
     require_tensor(y, DType::FP32, kIqExpertHidden, tokens,

@@ -341,6 +341,17 @@ class Artifact:
         begin = self.payload_offset + obj.offset
         return memoryview(self._mapping)[begin : begin + obj.bytes]
 
+    def release(self, obj: ArtifactObject | str) -> None:
+        """Unmap an object's resident pages, so a long copy does not grow resident memory."""
+        if isinstance(obj, str):
+            obj = self.find(obj)
+        if self._mapping is None:
+            raise RuntimeError("artifact is closed")
+        begin = self.payload_offset + obj.offset
+        page = begin // mmap.PAGESIZE * mmap.PAGESIZE
+        if obj.bytes:
+            self._mapping.madvise(mmap.MADV_DONTNEED, page, begin + obj.bytes - page)
+
     def close(self) -> None:
         if self._mapping is not None:
             self._mapping.close()

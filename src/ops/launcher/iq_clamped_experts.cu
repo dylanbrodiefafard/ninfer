@@ -21,9 +21,6 @@ static_assert(TargetGrouping::kSlots == iq_slots(IqExpertRouting::Target) &&
 static_assert(DsparkGrouping::kSlots == iq_slots(IqExpertRouting::Dspark) &&
               DsparkGrouping::kMaskWords == iq_expert_mask_words(IqExpertRouting::Dspark));
 
-using iq_mma::IqLaneIq1M;
-using iq_mma::IqLaneIq2Xs;
-using iq_mma::IqLaneIq2Xxs;
 using iq_mma::IqLaneMxfp4;
 
 // Raises a wide kernel's dynamic shared-memory limit once (the product runs on one device).
@@ -98,42 +95,45 @@ void launch_down(const IqKernelParams& params, std::int32_t token_tile, std::int
     }
 }
 
+// Whether a call of grouping G launches `codec` as its own projection: DSpark only MXFP4, the
+// mixed Target schedule every codec and the homogeneous one every codec but MXFP4, whose records
+// it launches as a separate pass (launch_routing).
+template <class G, bool Mixed>
+constexpr bool launches_codec(IqExpertCodec codec) {
+    const bool native = codec == IqExpertCodec::Mxfp4;
+    return std::is_same_v<G, DsparkGrouping> ? native : Mixed || !native;
+}
+
 // Runs body.template operator()<Lane>() with the lane codec of `codec`, which the wrapper has
-// matched to the routing: the GGUF IQ codecs for the target, MXFP4 for DSpark. Each routing
-// instantiates only its own codecs.
-template <class G, bool Mixed = false, class Body>
+// matched to the routing. Each routing instantiates only the codecs it launches.
+template <class G, bool Mixed = false, std::size_t Index = 0, class Body>
 void with_codec(IqExpertCodec codec, Body&& body) {
-    if constexpr (std::is_same_v<G, DsparkGrouping>) {
-        if (codec == IqExpertCodec::Mxfp4) {
-            body.template operator()<IqLaneMxfp4>();
-            return;
-        }
+    if constexpr (Index == kIqExpertCodecCount) {
+        throw std::logic_error("iq_clamped_experts: codec does not belong to the routing");
     } else {
-        switch (codec) {
-        case IqExpertCodec::Iq1M:
-            body.template operator()<IqLaneIq1M>();
-            return;
-        case IqExpertCodec::Iq2Xxs:
-            body.template operator()<IqLaneIq2Xxs>();
-            return;
-        case IqExpertCodec::Iq2Xs:
-            body.template operator()<IqLaneIq2Xs>();
-            return;
-        case IqExpertCodec::Mxfp4:
-            if constexpr (Mixed) {
-                body.template operator()<IqLaneMxfp4>();
+        constexpr auto kCodec = static_cast<IqExpertCodec>(Index);
+        if constexpr (launches_codec<G, Mixed>(kCodec)) {
+            if (codec == kCodec) {
+                body.template operator()<iq_mma::IqLaneFor<kCodec>>();
                 return;
             }
-            break;
         }
+        with_codec<G, Mixed, Index + 1>(codec, body);
     }
-    throw std::logic_error("iq_clamped_experts: codec does not belong to the routing");
 }
 
 // The grouping CTA supplies one sorted range per expert. Thread e emits that range's jobs
-// into both lists, scanning four counts in packed 16-bit lanes (at most 4096 * 6 jobs, so
-// carries cannot cross lanes). The scans share one warp-prefix scratch region and barrier
-// before each reuse; sorted positions and intermediate activations are not duplicated.
+// into both lists, scanning one packed job count per codec. The scans share one warp-prefix scratch
+// region and barrier before each reuse; sorted positions and intermediate activations are not
+// duplicated.
+inline constexpr std::int32_t kMaxTargetJobs = [] {
+    std::int32_t jobs = 0;
+    for (std::int32_t tokens = 1; tokens <= kIqExpertsMaxTokens; ++tokens) {
+        jobs = std::max(jobs, iq_experts_max_jobs(IqExpertRouting::Target, tokens));
+    }
+    return jobs;
+}();
+
 struct EmitProjectionJobs {
     const std::int32_t* codecs;
     MoeJob* down_jobs;
@@ -141,26 +141,23 @@ struct EmitProjectionJobs {
 
     __device__ void operator()(int expert, int width, int assignments, int jobs, int sorted_base,
                                int tile, MoeJob* gate_up_jobs) const {
-        using Packed = unsigned long long;
-        static_assert(kIqExpertsMaxTokens * TargetGrouping::kSlots < (1 << 16));
+        using Counts = iq::PackedCodecCounts<kIqExpertCodecCount>;
+        using Packed = typename Counts::Word;
+        static_assert(kMaxTargetJobs < (1 << Counts::kBits));
         __shared__ Packed scratch[TargetGrouping::kWarps + 1];
         const auto pair = expert < width ? codecs[expert] : 0;
         for (int projection = 0; projection < 2; ++projection) {
-            const int bucket       = (pair >> (8 * projection)) & 3;
-            const auto packed_jobs = static_cast<Packed>(jobs) << (16 * bucket);
+            const int bucket       = iq::tag_codec(pair, projection);
+            const auto packed_jobs = Counts::field(jobs, bucket);
             Packed total           = 0;
             const auto offset =
                 moe_block_exclusive_sum<TargetGrouping::kWarps>(packed_jobs, scratch, total);
-            int base = 0;
-            for (int c = 0; c < bucket; ++c) { base += (total >> (16 * c)) & 0xffff; }
-            if (expert < 4) {
-                int prefix = 0;
-                for (int c = 0; c < expert; ++c) { prefix += (total >> (16 * c)) & 0xffff; }
-                projections[projection].base[expert]  = prefix;
-                projections[projection].count[expert] = (total >> (16 * expert)) & 0xffff;
+            if (expert < static_cast<int>(kIqExpertCodecCount)) {
+                projections[projection].base[expert]  = Counts::before(total, expert);
+                projections[projection].count[expert] = Counts::count(total, expert);
             }
-            base += (offset >> (16 * bucket)) & 0xffff;
-            auto* list = projection == 0 ? gate_up_jobs : down_jobs;
+            const int base = Counts::before(total, bucket) + Counts::count(offset, bucket);
+            auto* list     = projection == 0 ? gate_up_jobs : down_jobs;
             for (int job = 0; job < jobs; ++job) {
                 list[base + job] =
                     MoeJob{expert, sorted_base + job * tile, min(tile, assignments - job * tile)};

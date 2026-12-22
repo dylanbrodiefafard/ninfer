@@ -10,15 +10,18 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <initializer_list>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -191,8 +194,8 @@ std::vector<ExpertRecordFile> bind_codec_buckets(artifact::Binder& binder,
                                                  const ExpertLayerFiles& core) {
     std::vector<ExpertRecordFile> selected(active.records.size());
     std::array<bool, kCheckpointExperts> covered{};
-    for (const auto& bucket : kDecompCodecBuckets) {
-        const auto prefix = extra_prefix + "codec/" + std::string(bucket.path) + "/";
+    for (const auto pair : kDecompCodecPairs) {
+        const auto prefix = extra_prefix + "codec/" + codec_pair_name(pair) + "/";
         const auto name   = prefix + "source_ids";
         if (!binder.contains(name)) { continue; }
         const auto* tensor = std::get_if<artifact::TensorDescriptor>(binder.find(name));
@@ -205,7 +208,7 @@ std::vector<ExpertRecordFile> bind_codec_buckets(artifact::Binder& binder,
                                                   artifact::TensorPlacement::ValidateOnly);
         const auto ids    = binder.payload(handle).data;
         const auto planes =
-            bind_expert_planes(binder, prefix, bucket.codecs, static_cast<std::int32_t>(count));
+            bind_expert_planes(binder, prefix, pair, static_cast<std::int32_t>(count));
         auto next = active.records.begin();
         for (std::size_t j = 0; j < count; ++j) {
             const auto id = read_u32_le(ids, sizeof(std::int32_t) * j);
@@ -215,8 +218,7 @@ std::vector<ExpertRecordFile> bind_codec_buckets(artifact::Binder& binder,
             next = std::ranges::find(std::ranges::subrange(next, active.records.end()),
                                      static_cast<std::int32_t>(id), &ExpertReference::source_id);
             if (next == active.records.end() ||
-                (next->physical_slot < kExperts && core.codecs.gate_up == bucket.codecs.gate_up &&
-                 core.codecs.down == bucket.codecs.down)) {
+                (next->physical_slot < kExperts && core.codecs == pair)) {
                 throw artifact::ArtifactError(name + ": inactive, unordered or inherited ID");
             }
             covered.at(id)                = true;
@@ -459,7 +461,71 @@ struct BoundModel {
 
 namespace {
 
-BoundModel bind_model(const artifact::Reader& reader, std::string_view expert_profile) {
+// Applies --expert-primary-pins (bind_expert_inventory) to the bound decomp inventory.
+void apply_primary_pins(ExpertRecordFiles& experts, std::string_view pins) {
+    if (pins.empty() || pins == "auto") { return; }
+    if (experts.profile != "decomp") {
+        throw std::invalid_argument("--expert-primary-pins requires the decomp expert profile");
+    }
+    const bool marked = experts.mixed_layers.has_value();
+    if (pins == "mxfp4" && !marked) { return; }
+    if (!marked) {
+        std::array<std::vector<ExpertRecordFile>, kLayers> typed;
+        for (std::size_t layer = 0; layer < typed.size(); ++layer) {
+            typed[layer] = experts.layer_records(layer);
+        }
+        experts.mixed_layers = std::move(typed);
+    }
+    if (pins == "none") { return; }
+    const auto& last = experts.active.back();
+    experts.primary_pins.assign(static_cast<std::size_t>(last.active_offset) + last.records.size(),
+                                false);
+    const auto slot_of = [&](std::size_t layer, const ExpertReference& ref) {
+        return static_cast<std::size_t>(experts.active[layer].active_offset) +
+               static_cast<std::size_t>(ref.router_row);
+    };
+    if (pins == "mxfp4") {
+        for (std::size_t layer = 0; layer < experts.active.size(); ++layer) {
+            for (const auto& ref : experts.active[layer].records) {
+                const auto pair = experts.mixed_layers->at(layer).at(ref.router_row).codecs;
+                experts.primary_pins.at(slot_of(layer, ref)) =
+                    pair.gate_up == ops::IqExpertCodec::Mxfp4 ||
+                    pair.down == ops::IqExpertCodec::Mxfp4;
+            }
+        }
+        return;
+    }
+    const std::string path(pins);
+    std::ifstream file(path);
+    if (!file) { throw std::invalid_argument("--expert-primary-pins: cannot read " + path); }
+    std::string line;
+    while (std::getline(file, line)) {
+        if (line.empty() || line.front() == '#') { continue; }
+        std::size_t layer = 0;
+        int source        = 0;
+        const char* end   = line.data() + line.size();
+        const auto first  = std::from_chars(line.data(), end, layer);
+        const bool split  = first.ec == std::errc{} && first.ptr != end && *first.ptr == ':';
+        const auto second = split ? std::from_chars(first.ptr + 1, end, source) : first;
+        if (!split || second.ec != std::errc{} || second.ptr != end ||
+            layer >= experts.active.size()) {
+            throw std::invalid_argument("--expert-primary-pins: expected layer:source, got " +
+                                        line);
+        }
+        const auto& records = experts.active[layer].records;
+        const auto ref      = std::ranges::find(records, source, &ExpertReference::source_id);
+        if (ref == records.end()) {
+            throw std::invalid_argument("--expert-primary-pins: inactive record " + line);
+        }
+        experts.primary_pins.at(slot_of(layer, *ref)) = true;
+    }
+    if (file.bad()) {
+        throw std::invalid_argument("--expert-primary-pins: failed reading " + path);
+    }
+}
+
+BoundModel bind_model(const artifact::Reader& reader, std::string_view expert_profile,
+                      std::string_view expert_primary_pins) {
     const artifact::ArtifactIdentity& identity = reader.identity();
     if (identity.model_id != kModelId || identity.weights_id != kWeightsId) {
         throw artifact::ArtifactError("artifact is " + identity.model_id + "/" +
@@ -660,6 +726,7 @@ BoundModel bind_model(const artifact::Reader& reader, std::string_view expert_pr
         bound.dspark = bind_dspark(binder, *bound.experts.dspark);
     }
     bound.plan = binder.finish();
+    apply_primary_pins(bound.experts, expert_primary_pins);
     return bound;
 }
 
@@ -696,8 +763,10 @@ std::vector<ExpertRecordFile> ExpertRecordFiles::layer_records(std::size_t layer
 }
 
 LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
-                         artifact::LoadProgress* progress, std::string_view expert_profile)
-    : LoadedModel(reader, device, progress, bind_model(reader, expert_profile)) {}
+                         artifact::LoadProgress* progress, std::string_view expert_profile,
+                         std::string_view expert_primary_pins)
+    : LoadedModel(reader, device, progress,
+                  bind_model(reader, expert_profile, expert_primary_pins)) {}
 
 std::string LoadedModel::continuation_content_identity(const artifact::Reader& reader,
                                                        bool dspark) const {
@@ -756,6 +825,13 @@ std::vector<std::uint64_t> selected_route_prior(Checkpoint checkpoint, const Bou
 }
 
 } // namespace
+
+ExpertInventory bind_expert_inventory(const artifact::Reader& reader, std::string_view profile,
+                                      std::string_view primary_pins) {
+    auto bound  = bind_model(reader, profile, primary_pins);
+    auto counts = selected_route_prior(artifact_checkpoint(reader), bound);
+    return {.files = std::move(bound.experts), .counts = std::move(counts)};
+}
 
 LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
                          artifact::LoadProgress* progress, BoundModel bound)

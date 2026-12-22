@@ -672,8 +672,13 @@ struct ExpertHelper::Impl {
                 const auto* tags = static_cast<const std::int32_t*>(iq_row_codecs->data()) + begin;
                 if (eligible == nullptr) {
                     schedule.row_codecs = tags;
-                    // Eight slots per row block saturate well before a third of a layer.
-                    schedule.gate_up.fill(static_cast<std::int32_t>(width / 3));
+                    // An even share per codec already saturates the eight slots per row block.
+                    for (std::size_t c = 0; c < ops::kIqExpertCodecCount; ++c) {
+                        if (ops::kIqExpertCodecs[c].helper) {
+                            schedule.gate_up[c] =
+                                static_cast<std::int32_t>(width / ops::kIqExpertCodecCount);
+                        }
+                    }
                     schedule.down = schedule.gate_up;
                     return schedule;
                 }
@@ -681,13 +686,11 @@ struct ExpertHelper::Impl {
                 for (std::size_t row = begin; row < begin + width; ++row) {
                     if (!eligible->at(row)) { continue; }
                     const auto pair = iq.pair_for(row);
-                    if (pair.gate_up == ops::IqExpertCodec::Mxfp4 ||
-                        pair.down == ops::IqExpertCodec::Mxfp4) {
+                    if (!ops::iq_reads_pair(ops::kIqHelperCodecs, pair)) {
                         throw std::logic_error(
-                            "expert helper: a native record was assigned to an IQ bank");
+                            "expert helper: a 5090-only codec was assigned to a helper bank");
                     }
-                    heterogeneous |= !first && (schedule.codecs.gate_up != pair.gate_up ||
-                                                schedule.codecs.down != pair.down);
+                    heterogeneous |= !first && schedule.codecs != pair;
                     if (first) {
                         schedule.codecs = pair;
                         first           = false;

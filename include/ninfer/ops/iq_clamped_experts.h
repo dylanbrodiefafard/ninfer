@@ -8,7 +8,6 @@
 
 #include <cuda_runtime.h> // cudaStream_t
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -53,8 +52,8 @@ struct IqExpertTable {
     // The immutable launch bounds count all eligible records, including selectable copies,
     // independently for the two projections. The local mask may only narrow that set.
     Tensor row_codecs = {};
-    std::array<std::int32_t, 4> gate_up_eligible{};
-    std::array<std::int32_t, 4> down_eligible{};
+    IqCodecCounts gate_up_eligible{};
+    IqCodecCounts down_eligible{};
 };
 
 /**

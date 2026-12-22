@@ -2,9 +2,9 @@
 
 // DeepSeek-V4.1-Flash routed-expert record: the joint byte layout of one expert's gate, up and down
 // matrices, read by the RTX 5090 and R9700 expert Ops alike, so residency moves records byte for
-// byte between the devices. The target's records hold the GGUF IQ codecs; the DSpark drafter's hold
-// MXFP4_E2M1 (5090 only). Pure host constants with no device-runtime dependency; the per-device
-// lane decode lives with each kernel.
+// byte between the devices. The target's records hold the GGUF IQ codecs and MXFP4_E2M1; the DSpark
+// drafter's hold MXFP4_E2M1. kIqExpertCodecs states which codecs the R9700 Op reads. Pure host
+// constants with no device-runtime dependency; the per-device lane decode lives with each kernel.
 //
 // The authority is docs/maintainer/storage-layouts.md: Section 8 (`iq-lane-tiles-v1`) defines the
 // planes, chunks and lane streams, and Section 8.5 the record, which the artifact stores as plane e
@@ -36,7 +36,12 @@
 // a record holds only in the admitted range [0, 252] (the converter rejects others; the Op does
 // not check). Each scale is exact in FP32, and every weight code is exact in int8.
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <iterator>
+#include <string_view>
 
 namespace ninfer::ops {
 
@@ -66,14 +71,70 @@ enum class IqExpertRouting : std::uint8_t { Target, Dspark };
                                               : kDsparkExpertRoutesPerToken;
 }
 
-/** Storage codec of one record plane: a GGUF IQ codec (the target) or MXFP4_E2M1 (DSpark). */
+/**
+ * Storage codec of one record plane. Values index kIqExpertCodecs and never leave the process: an
+ * artifact names codecs by numeric format and slug.
+ */
 enum class IqExpertCodec : std::uint8_t { Iq1M, Iq2Xxs, Iq2Xs, Mxfp4 };
+
+/**
+ * What the loader, the placement and the Ops need to know of a codec apart from its lane decode.
+ *
+ *   slug             name in artifact bucket paths and pack tools
+ *   block_bytes      bytes of one 256-weight row segment; a chunk is sixteen of them
+ *   helper           the gfx1201 Op has gate|up and down kernels for it; a record with a plane of
+ *                    a codec without them lives on the 5090
+ *   primary_service  5090 and R9700 seconds per encoded byte, relative to the read rate the
+ *   helper_service   placement model gives that device
+ */
+struct IqExpertCodecTraits {
+    std::string_view slug;
+    std::int64_t block_bytes;
+    bool helper;
+    double primary_service;
+    double helper_service;
+};
+
+/** In IqExpertCodec order. */
+inline constexpr IqExpertCodecTraits kIqExpertCodecs[]{
+    {"iq1_m", 56, true, 1.0, 1.0},
+    {"iq2_xxs", 66, true, 1.0, 1.0},
+    {"iq2_xs", 74, true, 1.0, 1.0},
+    {"mxfp4", 136, false, 1.0, 1.0},
+};
+inline constexpr std::size_t kIqExpertCodecCount = std::size(kIqExpertCodecs);
+static_assert(kIqExpertCodecs[static_cast<std::size_t>(IqExpertCodec::Mxfp4)].slug == "mxfp4");
+
+[[nodiscard]] constexpr const IqExpertCodecTraits& iq_codec_traits(IqExpertCodec codec) {
+    return kIqExpertCodecs[static_cast<std::size_t>(codec)];
+}
+
+/** Record counts by codec of one projection (gate|up or down). */
+using IqCodecCounts = std::array<std::int32_t, kIqExpertCodecCount>;
 
 /** The codecs of a layer's records: gate and up always share one; down has its own. */
 struct IqExpertCodecPair {
     IqExpertCodec gate_up = IqExpertCodec::Iq1M;
     IqExpertCodec down    = IqExpertCodec::Iq1M;
+
+    [[nodiscard]] bool operator==(const IqExpertCodecPair&) const = default;
 };
+
+/** A set of codecs, by IqExpertCodec. */
+using IqCodecSet = std::array<bool, kIqExpertCodecCount>;
+
+/** The codecs the helper Op has kernels for. */
+inline constexpr IqCodecSet kIqHelperCodecs = [] {
+    IqCodecSet codecs{};
+    for (std::size_t c = 0; c < codecs.size(); ++c) { codecs[c] = kIqExpertCodecs[c].helper; }
+    return codecs;
+}();
+
+/** Whether `codecs` holds both planes' codecs. A helper owns or copies only such records. */
+[[nodiscard]] constexpr bool iq_reads_pair(const IqCodecSet& codecs, IqExpertCodecPair pair) {
+    return codecs[static_cast<std::size_t>(pair.gate_up)] &&
+           codecs[static_cast<std::size_t>(pair.down)];
+}
 
 enum class IqExpertSchedule : std::uint8_t { Homogeneous, Mixed };
 
@@ -93,17 +154,7 @@ inline constexpr std::int32_t kIqDownKb      = kIqExpertIntermediate / kIqSuperK
 inline constexpr std::int64_t kIqRecordAlignment = 256;
 
 [[nodiscard]] constexpr std::int64_t iq_expert_chunk_bytes(IqExpertCodec codec) {
-    switch (codec) {
-    case IqExpertCodec::Iq1M:
-        return 16 * 56;
-    case IqExpertCodec::Iq2Xxs:
-        return 16 * 66;
-    case IqExpertCodec::Iq2Xs:
-        return 16 * 74;
-    case IqExpertCodec::Mxfp4:
-        return 16 * 136;
-    }
-    return 0;
+    return kIqTileRows * iq_codec_traits(codec).block_bytes;
 }
 
 [[nodiscard]] constexpr std::int64_t iq_gate_up_plane_bytes(IqExpertCodec codec) {
@@ -117,6 +168,18 @@ inline constexpr std::int64_t kIqRecordAlignment = 256;
 [[nodiscard]] constexpr std::int64_t iq_expert_record_bytes(IqExpertCodecPair pair) {
     return iq_gate_up_plane_bytes(pair.gate_up) + iq_down_plane_bytes(pair.down);
 }
+
+/** The largest record a helper bank can hold. */
+inline constexpr std::int64_t kIqMaxHelperRecordBytes = [] {
+    std::int64_t bytes = 0;
+    for (std::size_t c = 0; c < kIqExpertCodecCount; ++c) {
+        const auto codec = static_cast<IqExpertCodec>(c);
+        if (kIqExpertCodecs[c].helper) {
+            bytes = std::max(bytes, iq_expert_record_bytes({codec, codec}));
+        }
+    }
+    return bytes;
+}();
 
 // The record byte classes of the GGUF's eight layer codec pairs.
 static_assert(iq_expert_record_bytes({IqExpertCodec::Iq1M, IqExpertCodec::Iq1M}) == 7741440);

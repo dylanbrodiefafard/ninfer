@@ -44,16 +44,35 @@ struct ExpertRecordFiles {
     std::array<ExpertLayerFiles, kLayers> extra_layers;
     std::array<ExpertLayerFiles, kLayers> native_layers;
     std::array<LayerExperts, kLayers> active;
-    // Marked decomp binds each router row directly to its selected pair and file ranges.
+    // A typed decomp inventory: every router row's selected pair and file ranges. Marked packs
+    // always have one; an unmarked pack gets one when its MXFP4 records may leave the primary.
     std::optional<std::array<std::vector<ExpertRecordFile>, kLayers>> mixed_layers;
 
     // Resolve a layer in compact router order. Legacy extra planes omit native overlays.
     [[nodiscard]] std::vector<ExpertRecordFile> layer_records(std::size_t layer) const;
 
+    // Whether both planes are source MXFP4, which the primary's homogeneous schedule launches
+    // apart from the layer's IQ pair.
     [[nodiscard]] bool native_record(std::size_t layer, std::size_t row) const {
-        return mixed_layers
-                   ? mixed_layers->at(layer).at(row).codecs.gate_up == ops::IqExpertCodec::Mxfp4
-                   : active.at(layer).records.at(row).native_slot >= 0;
+        constexpr ops::IqExpertCodecPair native{ops::IqExpertCodec::Mxfp4,
+                                                ops::IqExpertCodec::Mxfp4};
+        return mixed_layers ? mixed_layers->at(layer).at(row).codecs == native
+                            : active.at(layer).records.at(row).native_slot >= 0;
+    }
+
+    // Typed inventories only: active rows, in compact order, that the primary must own. Empty when
+    // no record is pinned.
+    std::vector<bool> primary_pins;
+    // The codecs a helper bank may hold; tests can admit a codec before it has gfx1201 kernels.
+    ops::IqCodecSet helper_codecs = ops::kIqHelperCodecs;
+
+    // Whether the primary must own the row's record: it is pinned, a helper cannot read it, or it
+    // is a source MXFP4 record of an inventory without typed rows.
+    [[nodiscard]] bool primary_only(std::size_t layer, std::size_t row) const {
+        if (!mixed_layers) { return native_record(layer, row); }
+        const auto slot = static_cast<std::size_t>(active.at(layer).active_offset) + row;
+        return (!primary_pins.empty() && primary_pins.at(slot)) ||
+               !ops::iq_reads_pair(helper_codecs, mixed_layers->at(layer).at(row).codecs);
     }
 
     std::string_view profile           = "native";
@@ -70,6 +89,25 @@ struct ExpertRecordFiles {
 
 // The binding result the constructor materializes (load/model.cpp).
 struct BoundModel;
+
+// The routed-expert half of the binding result, with the placement counts of its active rows.
+struct ExpertInventory {
+    ExpertRecordFiles files;
+    std::vector<std::uint64_t> counts;
+};
+
+/**
+ * Binds the whole artifact as LoadedModel does and returns the selected expert inventory, without
+ * a device. `primary_pins` (--expert-primary-pins) names the decomp records the 5090 must own:
+ *   empty or auto  MXFP4 records of an unmarked pack, none of a marked one
+ *   none, mxfp4    no record, or every record with an MXFP4 plane
+ *   a file         one `layer:source` per line; blank lines and lines starting with # are skipped
+ * Every value but auto needs the decomp profile. Throws artifact::ArtifactError as LoadedModel
+ * does and std::invalid_argument for an unusable pin list.
+ */
+[[nodiscard]] ExpertInventory bind_expert_inventory(const artifact::Reader& reader,
+                                                    std::string_view profile      = {},
+                                                    std::string_view primary_pins = {});
 
 /**
  * The resident dense model: every tensor of Sections 5 and 6 in device memory, except the token
@@ -91,7 +129,8 @@ struct BoundModel;
 class LoadedModel {
 public:
     LoadedModel(const artifact::Reader& reader, DeviceContext& device,
-                artifact::LoadProgress* progress = nullptr, std::string_view expert_profile = {});
+                artifact::LoadProgress* progress = nullptr, std::string_view expert_profile = {},
+                std::string_view expert_primary_pins = {});
 
     LoadedModel(const LoadedModel&)            = delete;
     LoadedModel& operator=(const LoadedModel&) = delete;

@@ -415,7 +415,9 @@ struct ExpertHelperExecution::Impl {
                 // (and down epilogue) are separate code objects from the mixed kernels.
                 auto& representative = layers.front();
                 const auto saved     = representative;
-                for (const auto codec : {Codec::Iq1M, Codec::Iq2Xxs, Codec::Iq2Xs}) {
+                for (std::size_t c = 0; c < ops::kIqExpertCodecCount; ++c) {
+                    if (!ops::kIqExpertCodecs[c].helper) { continue; }
+                    const auto codec       = static_cast<Codec>(c);
                     representative.decode  = {.codecs = {codec, codec}};
                     representative.prefill = representative.decode;
                     warm(0);
