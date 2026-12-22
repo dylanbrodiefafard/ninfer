@@ -23,6 +23,10 @@ Each part takes only the GPU locks it needs, without waiting for them, and ends 
 output stops for the stall time or at about three times its estimate. `speed` holds TIMED-RUN.
 Running `op`, `sanitizer`, `disk` or `kernels` again skips the steps that passed with the same test
 binary.
+
+--adopt runs on the CPU. It takes over a pass of `op`, `sanitizer`, `disk` or `kernels` from the
+build before the last change to the server, if the part's programs and every compiled Op are
+byte-identical. The other parts test code that the server shares, so they run on every build.
 """
 
 import argparse
@@ -42,12 +46,15 @@ import deepseek_codec_gate as codec
 import deepseek_main_gate as gate
 from deepseek_codec_gate import Limit
 
-BUILD = Path("/build/deepseek-1214-next")
+BUILD = Path("/build/deepseek-1214-next-typed")
+# The build before the last change to the server, and its results. --adopt takes over its passes.
+EARLIER_BUILD = Path("/build/deepseek-1214-next")
+EARLIER_ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-next"
 BASE = Path("/build/deepseek-1214-c4-v9k")
 # The benchmark with the kernels of 2c2f36006, which deepseek-1214-c4-v9k has.
 BASE_BENCH = BUILD / "bench-base/today"
 BASE_BENCH_SHA256 = "979276bcada3111496daae915084f62fe8d7ee6a3761348b016c5e4932215fbc"
-ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-next"
+ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-next-typed"
 # Any sealed plan of the production pack: it holds the server's arguments, image and file paths.
 PLAN = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-c4-v7-gate/plan.json"
 HELPER_TEST = "tests/ninfer_deepseek_v4_1_flash_helper_real_test"
@@ -104,6 +111,15 @@ MODES = {
     "engine": "--engine-partial-fault",
     "recheck": "--record-recheck",
 }
+# The programs of the parts that --adopt accepts. The other parts run code that the server shares.
+ADOPTED_PROGRAMS = {
+    "op": OP_TESTS,
+    "sanitizer": (PAIR_TEST,),
+    "disk": tuple(DISK_TESTS),
+    "kernels": (codec.HIP_TEST, KERNEL_BENCH, "bench-base/today"),
+}
+# The compiled Ops of both kinds of card, which the tests and the server link.
+OP_OBJECTS = ("src/CMakeFiles/ninfer_ops.dir", "src/CMakeFiles/ninfer_hip_ops.dir")
 ENTRY = codec.ENTRY.replace("deepseek_codec_gate.py --worker", Path(__file__).name)
 
 
@@ -439,6 +455,51 @@ def worker(part, visits):
     print(f"{part}: passed, {ROOT / directory.name}", flush=True)
 
 
+def builder_digests(build, paths):
+    """The SHA-256 of each file, read in the builder, by its path inside the build."""
+    argv = ("docker", "exec", "-w", str(build), gate.BUILDER, "sha256sum", *paths)
+    return {
+        path: sha for sha, path in (line.split(None, 1) for line in gate.run(*argv).splitlines())
+    }
+
+
+def adopt(part):
+    """Take over the earlier build's pass of a part whose programs and Ops are byte-identical."""
+    earlier = EARLIER_ROOT / f"{part}.json"
+    value = json.loads(earlier.read_text())
+    tested = (gate.SERVER, codec.HIP_TEST)
+    if builder_digests(EARLIER_BUILD, tested) != value["binaries"]:
+        raise RuntimeError(f"{earlier} is not of {EARLIER_BUILD} as it is now")
+    programs = ADOPTED_PROGRAMS[part]
+    find = ("find", *OP_OBJECTS, "-name", "*.o")
+    objects = [
+        sorted(gate.run("docker", "exec", "-w", str(build), gate.BUILDER, *find).split())
+        for build in (EARLIER_BUILD, BUILD)
+    ]
+    if not objects[0] or objects[0] != objects[1]:
+        raise RuntimeError("the two builds have different Op objects")
+    old, new = (
+        builder_digests(build, (*programs, *objects[0])) for build in (EARLIER_BUILD, BUILD)
+    )
+    if changed := [path for path in old if old[path] != new[path]]:
+        raise RuntimeError(f"run {part} on this build, it differs in {changed}")
+    ROOT.mkdir(mode=0o700, exist_ok=True)
+    target = ROOT / f"{part}.json"
+    if target.exists():
+        raise RuntimeError(f"{target} exists already")
+    origin = {"build": EARLIER_BUILD.name, "receipt_sha256": gate.digest(earlier)}
+    codec.atomic_json(
+        target,
+        {
+            "binaries": builder_digests(BUILD, tested),
+            "run": value["run"],
+            "programs": {path: new[path] for path in programs},
+            "adopted_from": origin,
+        },
+    )
+    print(f"{part}: taken over from {EARLIER_BUILD.name}, {len(objects[0])} Op objects identical")
+
+
 def check_source():
     """Require that the build comes from this worktree's sources; `out` does not reach a program."""
     build = gate.run("docker", "exec", gate.BUILDER, "cat", str(BUILD / "source-revision")).strip()
@@ -469,7 +530,10 @@ def main():
     parser.add_argument("part", choices=PARTS)
     parser.add_argument("--visits", type=int, default=8, help="server visits of speed")
     parser.add_argument("--dry-run", action="store_true", help="print the container command")
+    parser.add_argument("--adopt", action="store_true", help="take over the earlier build's pass")
     args = parser.parse_args()
+    if args.adopt and args.part not in ADOPTED_PROGRAMS:
+        parser.error(f"--adopt takes one of {', '.join(ADOPTED_PROGRAMS)}")
     if args.visits < 4 or args.visits % 4 != 0:
         parser.error("--visits must be a multiple of four")
 
@@ -486,6 +550,9 @@ def main():
         print(json.dumps(argv, indent=1))
         return 0
     check_source()
+    if args.adopt:
+        adopt(args.part)
+        return 0
     ROOT.mkdir(mode=0o700, exist_ok=True)
     with codec.timed_run("served" if args.part == "speed" else args.part):
         # The wait for another run's mark can be long.
