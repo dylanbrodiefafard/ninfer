@@ -1775,7 +1775,10 @@ and `ninfer_deepseek_v4_1_flash_parity` with `--expert-helper-pci`):
   unmapped, which stops the queues, and then fail to move. The mailbox is therefore private
   anonymous memory pinned with `cudaHostRegister`. For ROCr's memory,
   `start-deepseek-1214.sh --rocr-driver-memory` sets `HSA_USE_SVM=0` and
-  `HSA_USERPTR_FOR_PAGED_MEM=0`, which by ROCr's source moves it to driver buffers. Neither change
+  `HSA_USERPTR_FOR_PAGED_MEM=0`, which by ROCr's source moves it to driver buffers. The new
+  mailbox alone does not end the pauses: the save areas stay exposed, so the failure can recur
+  until that option is tested and used. It may also change how the mailbox is registered, so the
+  mailbox tests, word atomicity above all, must pass with both variables set first. Neither change
   is measured on the cards yet; `out/tmp-prod/kfd_evict_probe.cpp` compares them.
 - Served, p-less 1.5, `run_constrained_output.py`, aggregate tok/s constrained / plain, 0 invalid
   everywhere:

@@ -15,6 +15,11 @@
 //       compacts the host in this process even with transparent_hugepage/defrag=never.
 //       Stops when MemAvailable would fall below the floor.
 //
+// Hold the R9700 lock for every run:
+//   flock --exclusive /ssdpool2nvme/local_llm/.ninfer-coordination/gpu.lock ./probe run ...
+// `compact` slows the whole host and stops exposed queues of every process: never beside
+// production or a timed run (out/tmp-prod/TIMED-RUN), and with a floor of at least 30 GiB.
+//
 // ROCr variants are chosen by environment: HSA_USE_SVM=0, HSA_USERPTR_FOR_PAGED_MEM=0.
 // Build: g++ -O2 -std=c++20 -D__HIP_PLATFORM_AMD__ -I/opt/rocm/core-10.0/include
 //        kfd_evict_probe.cpp -L/opt/rocm/core-10.0/lib -lamdhip64 -lhiprtc
@@ -142,7 +147,7 @@ std::vector<iovec> rocr_ranges(const std::vector<void*>& own) {
         if (n >= 6) {
             a = x, b = y;
             anonymous = n == 6 && std::strcmp(perm, "rw-p") == 0;
-            shared    = std::strcmp(name, "/dev/zero") == 0;
+            shared    = std::strcmp(perm, "rw-s") == 0 && std::strcmp(name, "/dev/zero") == 0;
         } else if (line.starts_with("VmFlags:") &&
                    (shared || (anonymous && line.find(" dc") != std::string::npos)) &&
                    std::find(own.begin(), own.end(), reinterpret_cast<void*>(a)) == own.end()) {

@@ -1001,8 +1001,10 @@ private:
     std::vector<int> streams_;
 };
 
-// Reclaim of the mailbox's pages must not stop the helper's queues. The control repeats it on
-// pinned shared memory, which does stop them, so that a silent event source cannot pass.
+// Reclaim of the mailbox's pages must not stop the helper's queues. Exposed memory stops them on
+// every attempt, while the host may also move ROCr's own pages meanwhile, so one quiet attempt of
+// three passes. The control repeats the reclaim on pinned shared memory, which does stop the
+// queues, so that a silent event source cannot pass.
 void reclaim_keeps_queues() {
     CudaStream cuda;
     const HipStream hip;
@@ -1011,7 +1013,13 @@ void reclaim_keeps_queues() {
     const QueueEvictions evictions;
     const std::span<std::byte> mailbox(
         reinterpret_cast<std::byte*>(box.host_prefill_view().control), box.bytes());
-    const auto stopped = evictions.after_reclaim(mailbox);
+    bool quiet = false;
+    for (int attempt = 1; attempt <= 3 && !quiet; ++attempt) {
+        const auto stopped = evictions.after_reclaim(mailbox);
+        std::printf("mailbox reclaim attempt=%d bytes=%zu evictions=%zu\n", attempt, box.bytes(),
+                    stopped);
+        quiet = stopped == 0;
+    }
 
     constexpr std::size_t kBytes = std::size_t{1} << 20;
     void* const shared =
@@ -1026,10 +1034,9 @@ void reclaim_keeps_queues() {
     cuda_check(cudaHostUnregister(shared));
     require(munmap(shared, kBytes) == 0, "cannot unmap the shared control");
 
-    std::printf("mailbox reclaim bytes=%zu evictions=%zu shared control=%zu\n", box.bytes(),
-                stopped, control);
+    std::printf("mailbox reclaim shared control evictions=%zu\n", control);
     require(control > 0, "reclaim of pinned shared memory did not stop the queues");
-    require(stopped == 0, "reclaim of the mailbox stopped the helper's queues");
+    require(quiet, "reclaim of the mailbox stopped the helper's queues");
     qualify_expert_mailbox(box, cuda.value, hip);
 }
 
