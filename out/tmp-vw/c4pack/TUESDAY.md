@@ -19,9 +19,9 @@ C=/ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-1214-c4-encode/out
 L=/ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-1214-c4-experts/out/tmp-vw/c4x/lists
 # Before approval, as soon as the importance is final and VQ4B6 has passed on the 5090
 # (a third list, B with VQ4B7, goes last on the line while that format is undecided)
-$C/early.sh "2026-12-22 04:50" $L/a.json $L/b.json                # exit code 75: stopped, go on later
-MBPS=300 $C/early.sh "2026-12-22 09:00" $L/a.json $L/b.json       # after the production gate, about 08:15
-$C/early.sh "2026-12-22 16:00" $L/a.json $L/b.json                # beside production
+cp $C/early-limits.json /home/battlefront/ai/deepseek-1214-packs-early/limits.json      # rates and memory by the clock
+$C/early.sh $L/a.json $L/b.json                                                         # runs through the gates
+touch /ssdpool2nvme/local_llm/ninfer-dylan/out/tmp-prod/ENCODE-PAUSE                    # stops it within seconds; delete it to go on
 # After approval: only what is still missing
 E=/home/battlefront/ai/deepseek-1214-packs-early
 S=(--pins none --threads 16 --max-mbps 150 --share $E/common --share $E/a --share $E/b)   # and common-b, if there were two B lists
@@ -41,9 +41,10 @@ not change the planes, but the finished pack must fit the pins of the server.
 - `--share` uses the planes that another pack's stage already has, in place, without copying them: keep those files
   until the packs are assembled. `assemble` checks every plane's SHA-256. Planes from another importance file,
   checkpoint or encoder are refused, and a layer that is not finished gives none.
-- **Limits:** 150 MB/s beside GPU runs and beside production, 300 MB/s between the production gate (about 08:15) and
-  the production start. Stop by 04:50 for the production gate; `--until` does it, and the same command goes on later.
-  A stop loses at most the layers under way.
+- **Limits** (`limits.json`, read again twice a second): 150 MB/s and 30 GiB available until 04:55, 100 MB/s and
+  40 GiB during the production gate, 100 MB/s and 30 GiB beside production. The early encode runs through the gates.
+  It stops within a second or two, also in the middle of a plane, while `TIMED-RUN` or `ENCODE-PAUSE` exists. A stop
+  of the command itself loses at most the layers under way.
 - The early planes go to the root drive, away from the checkpoint and the packs, so reading and writing do not
   compete on one drive. The checkpoint and the packs are read past the page cache.
 - The packer refuses a list whose pinned records do not fit the 5090, one over 82,385,141,760 routed bytes, and

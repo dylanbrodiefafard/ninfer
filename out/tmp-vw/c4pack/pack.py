@@ -28,10 +28,11 @@ import re
 import shutil
 import signal
 import sys
+import threading
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -77,7 +78,11 @@ CODEC_TABLE = ROOT / "include/ninfer/ops/iq_expert_record.h"
 CPUS = (*range(8, 16), *range(24, 32), *range(4, 8), *range(20, 24))
 DISK_SPARE_BYTES = 50 * 10**9
 MAX_PLANE_ERROR = 0.6  # Relative squared error; another expert's plane gives about 2.
-TIMED_RUN = Path("/ssdpool2nvme/local_llm/ninfer-dylan/out/tmp-prod/TIMED-RUN")
+# While one of these exists, nothing here runs: a timed GPU run, or a server that loads its weights.
+PAUSE_FILES = tuple(
+    Path("/ssdpool2nvme/local_llm/ninfer-dylan/out/tmp-prod") / name
+    for name in ("TIMED-RUN", "ENCODE-PAUSE")
+)
 
 
 def read_direct(path, offset, size):
@@ -101,20 +106,104 @@ def drop_cached(path, offset, size):
         os.posix_fadvise(stream.fileno(), offset, size, os.POSIX_FADV_DONTNEED)
 
 
-class Pace:
-    """Keeps the average rate of this process's bulk reads and writes below a limit, so that
-    production, which reads its Engram rows from the same pool, does not wait for them. It stops
-    them while a timed GPU run marks the host."""
+class Host:
+    """Stops this process's work while the host belongs to others: while one of PAUSE_FILES exists, or
+    while less memory than the floor is available.
 
-    def __init__(self, megabytes):
-        self.rate, self.due, self.total = megabytes * 1e6, 0.0, 0
+    A thread looks every half second. It stops the workers with SIGSTOP, also in the middle of a plane, and
+    holds back the main thread in wait(). Stopped workers use neither CPU nor disk; they keep their memory.
+    `limits` is None or a JSON file of [local "YYYY-MM-DD HH:MM", MB/s, GiB] rows, of which the last one
+    that has begun applies. It is read again every time, so it can be changed during a run."""
+
+    PERIOD = 0.5
+    FLOOR_MARGIN_GIB = 2  # Above the floor before the work goes on, so that it does not flutter.
+
+    def __init__(self, megabytes, floor, limits=None):
+        self.megabytes, self.floor, self.limits = megabytes, floor, limits
+        self.free, self.closed = threading.Event(), threading.Event()
+        if limits is not None:
+            self.read_limits()
+        self.reason = self.trouble()
+        if self.reason is None:
+            self.free.set()
+
+    def read_limits(self):
+        rows = [
+            (datetime.fromisoformat(start).timestamp(), float(rate), float(floor))
+            for start, rate, floor in json.loads(self.limits.read_text())
+        ]
+        begun = [row for row in sorted(rows) if row[0] <= time.time()]
+        if not begun or begun[-1][1] <= 0:
+            raise ValueError(f"{self.limits}: no row with a positive rate has begun")
+        _, self.megabytes, self.floor = begun[-1]
+
+    def trouble(self):
+        for path in PAUSE_FILES:
+            if path.exists():
+                return f"{path.name} exists"
+        floor = self.floor + (0 if self.free.is_set() else self.FLOOR_MARGIN_GIB)
+        available = available_gib()
+        return f"{available:.0f} GiB available" if available < floor else None
+
+    def look(self):
+        """One look at the host: stop or continue the workers."""
+        if self.limits is not None:
+            try:
+                self.read_limits()
+            except (OSError, ValueError) as error:
+                print(f"keeping the last limits: {error}", flush=True)
+        reason = self.trouble()
+        if (reason is None) != (self.reason is None):
+            state = "going on" if reason is None else f"paused: {reason}"
+            print(f"{datetime.now().astimezone():%H:%M:%S} {state}", flush=True)
+        self.reason = reason
+        if reason is None:
+            self.signal_workers(signal.SIGCONT)
+            self.free.set()
+        else:
+            self.free.clear()
+            self.signal_workers(signal.SIGSTOP)
+
+    @staticmethod
+    def signal_workers(number):
+        for child in mp.active_children():
+            with suppress(ProcessLookupError, ValueError):
+                os.kill(child.pid, number)
+
+    def watch(self):
+        """Start the thread. A thread keeps the scheduling class of its creator: call this before the
+        process becomes idle priority, or a busy host would delay the pauses."""
+
+        def run():
+            while not self.closed.wait(self.PERIOD):
+                self.look()
+
+        self.thread = threading.Thread(target=run, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        """End the thread and let the workers run, so that they can end."""
+        self.closed.set()
+        self.thread.join()
+        self.signal_workers(signal.SIGCONT)
+
+    def wait(self):
+        self.free.wait()
+
+
+class Pace:
+    """Keeps the average rate of this process's bulk reads and writes below the host's limit, so that
+    production, which reads its Engram rows from the same pool, does not wait for them."""
+
+    def __init__(self, host):
+        self.host, self.due, self.total = host, 0.0, 0
 
     def __call__(self, count):
-        while TIMED_RUN.exists():
-            time.sleep(5)
+        self.host.wait()
         self.total += count
-        self.due = max(self.due, time.monotonic()) + count / self.rate
+        self.due = max(self.due, time.monotonic()) + count / (self.host.megabytes * 1e6)
         time.sleep(max(0.0, self.due - time.monotonic()))
+        self.host.wait()
 
     def pieces(self, raw, passes=1):
         """The bytes of `raw` in pieces; `passes` counts how often each is read or written."""
@@ -133,7 +222,8 @@ class Pace:
 
     def report(self):
         print(
-            f"about {self.total / 1e9:,.0f} GB read and written, at most {self.rate / 1e6:.0f} MB/s"
+            f"about {self.total / 1e9:,.0f} GB read and written, at last at most"
+            f" {self.host.megabytes:.0f} MB/s"
         )
 
 
@@ -188,6 +278,9 @@ def encode_plane(job):
     with open(path, "r+b", buffering=0) as stream:
         if os.pwrite(stream.fileno(), data, offset) != len(data):
             raise OSError(f"{path}: short write")
+        # Written now, so that no write-back goes on during a pause.
+        os.fdatasync(stream.fileno())
+        os.posix_fadvise(stream.fileno(), offset, len(data), os.POSIX_FADV_DONTNEED)
     return hashlib.sha256(data).hexdigest(), time.process_time() - begin
 
 
@@ -266,9 +359,9 @@ def unchanged(path, identity):
 
 
 class Campaign:
-    def __init__(self, args):
-        self.args = args
-        self.pace = Pace(args.max_mbps)
+    def __init__(self, args, host):
+        self.args, self.host = args, host
+        self.pace = Pace(host)
         raw = args.list.read_bytes()
         self.list_sha256 = hashlib.sha256(raw).hexdigest()
         self.selection = td.parse_selection(raw)
@@ -356,22 +449,11 @@ def open_source(stack, args):
     return snapshot, shards, metadata
 
 
-def wait_for_host(floor):
-    said = False
-    while available_gib() < floor or TIMED_RUN.exists():
-        if not said:
-            print(f"waiting: {available_gib():.0f} GiB available, timed run {TIMED_RUN.exists()}")
-            sys.stdout.flush()
-            said = True
-        time.sleep(5)
-
-
-def bounded(pool, function, jobs, limit, floor):
-    """Yield (job index, result) with at most `limit` jobs queued, pausing below the RAM floor."""
+def bounded(pool, function, jobs, limit):
+    """Yield (job index, result) with at most `limit` jobs queued."""
     pending, jobs = {}, enumerate(jobs)
     while True:
         while len(pending) < limit and (item := next(jobs, None)) is not None:
-            wait_for_host(floor)
             pending[pool.submit(function, item[1])] = item[0]
         if not pending:
             return
@@ -379,7 +461,7 @@ def bounded(pool, function, jobs, limit, floor):
             yield pending.pop(future), future.result()
 
 
-def worker_pool(stack, args, snapshot, shards):
+def worker_pool(stack, host, args, snapshot, shards):
     pool = ProcessPoolExecutor(
         args.threads,
         mp_context=mp.get_context("fork"),
@@ -387,6 +469,7 @@ def worker_pool(stack, args, snapshot, shards):
         initargs=(SOURCE, snapshot, shards, args.importance, args.iq_encoder),
     )
     stack.push(lambda *_: pool.shutdown(cancel_futures=True))
+    stack.push(lambda *_: host.close())  # First: a stopped worker would never end.
     return pool
 
 
@@ -413,7 +496,7 @@ def encode_layers(campaign):
     start = time.monotonic()
     with ExitStack() as stack:
         snapshot, shards, metadata = open_source(stack, args)
-        pool = worker_pool(stack, args, snapshot, shards)
+        pool = worker_pool(stack, campaign.host, args, snapshot, shards)
         jobs, owners, state = [], [], {}
         for layer in todo:
             data = (
@@ -467,20 +550,18 @@ def encode_layers(campaign):
         def prepared():
             opened = None
             for job in jobs:
+                # The plane that is written and its checkpoint record.
+                campaign.pace(td.plane_bytes(job[3], job[2]) + td.plane_bytes("mxfp4", job[2]))
                 if args.until is not None and time.time() >= args.until:
                     return  # The planes under way are finished; an unfinished layer starts again.
                 if job[0] != opened:
                     opened = job[0]
                     with state[opened].data.open("wb") as stream:
                         stream.truncate(state[opened].size)
-                # The plane that is written and its checkpoint record.
-                campaign.pace(td.plane_bytes(job[3], job[2]) + td.plane_bytes("mxfp4", job[2]))
                 yield job
 
         seconds, done_bytes, all_bytes = defaultdict(list), 0, sum(s.size for s in state.values())
-        for index, (digest, spent) in bounded(
-            pool, encode_plane, prepared(), 2 * args.threads, args.ram_floor
-        ):
+        for index, (digest, spent) in bounded(pool, encode_plane, prepared(), 2 * args.threads):
             layer, _, part, codec, *_ = jobs[index]
             plan = state[layer]
             owners[index][-1] = digest
@@ -543,7 +624,6 @@ def assemble(campaign):
     start = time.monotonic()
 
     def planes(layer, pair, ids, part):
-        wait_for_host(args.ram_floor)
         for source in ids:
             codec, path, offset, digest = index[layer][source, part]
             campaign.pace(2 * td.plane_bytes(codec, part))
@@ -657,7 +737,7 @@ def verify(campaign):
     start = time.monotonic()
     with ExitStack() as stack:
         snapshot, shards, metadata = open_source(stack, args)
-        pool = worker_pool(stack, args, snapshot, shards)
+        pool = worker_pool(stack, campaign.host, args, snapshot, shards)
         source = AuditedSource(SOURCE, snapshot, shards)
         artifact = stack.enter_context(Artifact.open(campaign.artifact))
         jobs, stored_bytes = [], 0
@@ -714,7 +794,7 @@ def verify(campaign):
                 yield job
 
         for at, (index, result) in enumerate(
-            bounded(pool, verify_plane, paced(), 2 * args.threads, args.ram_floor), 1
+            bounded(pool, verify_plane, paced(), 2 * args.threads), 1
         ):
             for matrix, plain, weighted in result:
                 errors[jobs[index][3], matrix].append((plain, weighted, jobs[index][:2]))
@@ -796,6 +876,11 @@ def main():
     parser.add_argument(
         "--max-mbps", type=float, default=300, help="limit of the bulk disk traffic, MB/s"
     )
+    parser.add_argument(
+        "--limits",
+        type=Path,
+        help="JSON rows [time, MB/s, GiB to leave free] instead of these two; see Host",
+    )
     parser.add_argument("--inventory", choices=tuple(INVENTORIES), default="separate")
     parser.add_argument("--until", type=next_time, metavar="TIME", help="encode: stop then")
     parser.add_argument("--layers", type=layer_list, help="only these, for a rehearsal")
@@ -819,14 +904,16 @@ def main():
     parser.add_argument("--iq-encoder", type=Path, help="replacement 1-2-bit encoder")
     args = parser.parse_args()
     # Production and GPU runs come first: this process and its workers use only idle CPU time.
-    os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
     os.sched_setaffinity(0, CPUS[: max(args.threads, 16)])
+    host = Host(args.max_mbps, args.ram_floor, args.limits)
+    host.watch()
+    os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
     if args.common_with and args.command != "encode":
         parser.error("--common-with belongs to encode")
     os.umask(0o077)
     args.work.mkdir(mode=0o700, parents=True, exist_ok=True)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    campaign = Campaign(args)
+    campaign = Campaign(args, host)
     {"encode": encode_layers, "assemble": assemble, "verify": verify}[args.command](campaign)
 
 

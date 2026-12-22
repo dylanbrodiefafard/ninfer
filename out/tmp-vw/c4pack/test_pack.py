@@ -2,6 +2,7 @@
 
 import json
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -55,7 +56,7 @@ def test_verify_reads_every_plane_and_publishes_its_result(tmp_path, monkeypatch
             yield data
 
     artifact = tmp_path / "superset.ninfer"
-    pace = pack.Pace(1e6)
+    pace = pack.Pace(pack.Host(1e6, 0))
     with Artifact.open(base) as source:
         td.assemble(
             source, artifact, selection, marker, router_rows=router, planes=planes,
@@ -86,8 +87,8 @@ def test_verify_reads_every_plane_and_publishes_its_result(tmp_path, monkeypatch
         pack, "bounded", lambda _pool, _run, jobs, *_: ((i, plane(j)) for i, j in enumerate(jobs))
     )
     campaign = SimpleNamespace(
-        args=SimpleNamespace(work=tmp_path, base=base, layers=None, threads=1, ram_floor=0),
-        artifact=artifact, selection=selection, inventory=marker, pace=pace, list_sha256="x",
+        args=SimpleNamespace(work=tmp_path, base=base, layers=None, threads=1),
+        artifact=artifact, selection=selection, inventory=marker, pace=pace, host=None, list_sha256="x",
         stored=td.stored_records(selection, [core] * 2, marker), summary=lambda: None,
     )  # fmt: skip
     pack.verify(campaign)
@@ -125,6 +126,58 @@ def test_direct_reads_return_any_range_and_refuse_a_short_one(tmp_path):
     assert pack.read_direct(path, 0, len(data)) == data
     with pytest.raises(OSError, match="short read"):
         pack.read_direct(path, 12000, 5000)
+
+
+def spin():
+    while True:
+        pass
+
+
+def cpu_ticks(pid):
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    return fields[0], int(fields[11]) + int(fields[12])
+
+
+def test_a_pause_stops_working_processes_at_once(tmp_path, monkeypatch):
+    marker = tmp_path / "ENCODE-PAUSE"
+    monkeypatch.setattr(pack, "PAUSE_FILES", (marker,))
+    host = pack.Host(100, 0)
+    host.watch()
+    worker = pack.mp.get_context("fork").Process(target=spin, daemon=True)
+    worker.start()
+    waiting = pack.threading.Thread(target=host.wait)
+    try:
+        marker.touch()
+        time.sleep(2)
+        state, before = cpu_ticks(worker.pid)
+        waiting.start()
+        time.sleep(1)
+        assert state == "T" and cpu_ticks(worker.pid) == ("T", before) and waiting.is_alive()
+        marker.unlink()
+        time.sleep(2)
+        assert cpu_ticks(worker.pid)[1] > before and not waiting.is_alive()
+        marker.touch()
+        time.sleep(1)
+    finally:
+        host.close()
+    assert cpu_ticks(worker.pid)[0] == "R"  # A closed pause leaves nothing stopped.
+    worker.kill()
+    worker.join()
+
+
+def test_limits_follow_the_clock(tmp_path, monkeypatch):
+    monkeypatch.setattr(pack, "PAUSE_FILES", ())
+    monkeypatch.setattr(pack, "available_gib", lambda: 35)
+    limits = tmp_path / "limits.json"
+    limits.write_text('[["2026-01-01 00:00", 150, 30], ["2999-01-01 00:00", 100, 40]]')
+    host = pack.Host(1, 0, limits)
+    assert (host.megabytes, host.floor, host.reason) == (150, 30, None)
+    limits.write_text('[["2026-01-01 00:00", 150, 30], ["2026-01-02 00:00", 100, 40]]')
+    host.look()
+    assert (host.megabytes, host.reason) == (100, "35 GiB available")
+    limits.write_text("[")  # Half written: the last limits stay.
+    host.look()
+    assert host.megabytes == 100 and not host.free.is_set()
 
 
 def test_common_planes_are_compared_one_by_one():
