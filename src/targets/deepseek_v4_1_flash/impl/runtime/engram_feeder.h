@@ -43,12 +43,12 @@ namespace ninfer::targets::deepseek_v4_1_flash {
  * as the resident tier (one sequential read). The hash is borrowed and must outlive the object.
  *
  * Every gather runs as a host callback of one transfer stream, which serializes access to the row
- * store. Each module's H2D copy depends only on the gathers before it, and the compute stream waits
- * separately at each consumer. One owner binds the row IDs: prepare() for a decode or verification
- * round, enqueue_prefill() for a prefill sub-chunk, each once the previous forward has joined or
- * drained. While a sub-chunk's forward runs, read_ahead() may bind and gather the next one's rows
- * into the other of two host slots; the next enqueue_prefill() uploads them, so no round of another
- * kind may come between.
+ * store. Each module's H2D copy depends only on the gathers before it, and the compute stream (or,
+ * in a prefill, the enqueuing thread) waits separately at each consumer. One owner binds the row
+ * IDs: prepare() for a decode or verification round, enqueue_prefill() for a prefill sub-chunk,
+ * each once the previous forward has joined or drained. While a sub-chunk's forward runs,
+ * read_ahead() may bind and gather the next one's rows into the other of two host slots; the next
+ * enqueue_prefill() uploads them, so no round of another kind may come between.
  */
 class EngramFeeder {
 public:
@@ -76,10 +76,10 @@ public:
     using Ready = std::array<cudaEvent_t, kEngramLayerIds.size()>;
 
     // Prefill: hashes and gathers the segment's rows, unless read_ahead() already did, and uploads
-    // each module to its U8 [3456, T] view after the work `compute` holds now. Join each returned
-    // event on compute before consuming that module, and call settle_prefill() once compute has
-    // finished the forward. Throws std::logic_error when the rows read ahead are another
-    // segment's, and propagates hash argument errors.
+    // each module to its U8 [3456, T] view after the work `compute` holds now. Wait for each
+    // returned event, on compute or on the host, before consuming that module, and call
+    // settle_prefill() once compute has finished the forward. Throws std::logic_error when the rows
+    // read ahead are another segment's, and propagates hash argument errors.
     [[nodiscard]] Ready
     enqueue_prefill(const Segment& segment,
                     const std::array<Tensor, kEngramLayerIds.size()>& device_rows,

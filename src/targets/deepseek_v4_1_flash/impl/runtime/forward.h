@@ -258,8 +258,9 @@ public:
      * Enqueues the 40 layers for columns 0..tokens-1. Column t is token token_ids[t] of lane
      * lanes[t] at position positions[t]; the input buffers (token ids, positions, lanes) must
      * already hold the columns, and every lane's pages must map its positions. `rows_ready`
-     * are the feeder's upload events of both Engram modules; each projection waits for its own
-     * upload, on the side stream during capture and on the caller's stream in eager.
+     * are the feeder's upload events of both Engram modules, and each projection waits for its own
+     * upload: Append on the side stream during capture and on the caller's stream in eager, Stage
+     * on the host, before it enqueues the projection's layer.
      * Append: columns of one lane hold consecutive positions after the lane's frontier, at most
      * 128 per lane (the caller guarantees it). Stage: every column belongs to lane `lane` at
      * positions start..start + tokens - 1. Afterwards the head input of every column, the route

@@ -469,7 +469,15 @@ void Forward::run(std::int32_t tokens, std::int32_t lane, std::int32_t start, Wi
     };
     const auto project_engram = [&](std::size_t module, ops::I8G32Activation input, Tensor& kv,
                                     cudaStream_t s) {
-        CUDA_CHECK(cudaStreamWaitEvent(s, rows_ready.at(module), 0));
+        if (window == WindowWrite::Append) {
+            CUDA_CHECK(cudaStreamWaitEvent(s, rows_ready.at(module), 0));
+        } else {
+            // A helper's prefill kernels start counting kExpertPrefillWaitNs once they are
+            // launched, which happens while this forward is enqueued. Waiting on the host keeps
+            // every later layer unlaunched, so a stalled disk delays the round instead of failing
+            // it, and the GPUs still work on the layers enqueued before this one.
+            CUDA_CHECK(cudaEventSynchronize(rows_ready.at(module)));
+        }
         ops::engram_activation(columns(b.engram_rows.at(module), 1, t), input, s);
         const auto layer = static_cast<std::size_t>(kEngramLayerIds.at(module));
         ops::linear(input, model_.layers.at(layer).engram.kv, kv, s);

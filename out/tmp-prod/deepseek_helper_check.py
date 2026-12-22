@@ -22,7 +22,8 @@
   feeder     RTX 5090: every Engram row that a prefill or a decode round uploads, read ahead or not,
              and failed reads, on a small synthetic table
   ahead      all cards: prompts of 1,001 to 20,001 tokens with and without the Engram read-ahead,
-             ABBA: state and logits must be identical; prints the prefill times
+             ABBA, and once more with two disk reads that take 40 s: state and logits must be
+             identical; prints the prefill times
   speed      all cards: decode round time against deepseek-1214-c4-v9k, ABBA server visits
 
 Each part takes only the GPU locks it needs, without waiting for them, and ends early only when its
@@ -88,6 +89,10 @@ AHEAD_PROMPTS = {
 AHEAD_WARM_UP = "warm-1001"
 # Decode rounds after each prefill whose logits are compared.
 AHEAD_LOGITS = 8
+# A fifth run holds the first row read of each Engram layer for longer than an R9700 waits for a
+# request (kExpertPrefillWaitNs, 30 s). The library is slow_engram_read.c.
+SLOW_READ = "bench-base/slow_engram_read.so"
+SLOW_READ_SECONDS = 40
 KERNEL_BENCH = "bench/ninfer_iq_clamped_experts_helper_bench"
 # The runs of the kernel test: the options and the R9700s, by index.
 KERNEL_TESTS = (
@@ -177,7 +182,7 @@ def backstop_minutes(part, visits):
         "disk": len(DISK_TESTS),
         "kernels": kernels,
         "causes": 2,
-        "ahead": len(codec.ARM_ORDER),
+        "ahead": len(codec.ARM_ORDER) + 1,
     }
     steps = visits if part == "speed" else steps.get(part, 1)
     return LIMITS[part].cap * steps + 2
@@ -447,7 +452,7 @@ def ahead(directory, limit, config, _visits):
     ]:
         raise RuntimeError(f"prompts changed: {changed}")
     runs = []
-    for index, arm in enumerate(codec.ARM_ORDER):
+    for index, arm in enumerate((*codec.ARM_ORDER, "slow")):
         step = directory / f"visit-{index}-{arm}"
         step.mkdir()
         argv = [
@@ -459,7 +464,10 @@ def ahead(directory, limit, config, _visits):
             *("--prefill-mode", argument(config, "--prefill-mode"), "--state-taps"),
             *("--tail", AHEAD_LOGITS, "--out", step / "state", *prompts.values()),
         ]
-        codec.command([*codec.LINES, *argv], step, limit)
+        slow = {"LD_PRELOAD": str(BUILD / SLOW_READ), "SLOW_READ_SECONDS": str(SLOW_READ_SECONDS)}
+        console = codec.command([*argv], step, limit, **(slow if arm == "slow" else {}))
+        if arm == "slow" and console.count("held the first row read of Engram module") != 2:
+            raise RuntimeError(f"{step.name}: the two disk reads were not held")
         summary = json.loads((step / "state/summary.step-replay.json").read_text())
         runs.append({"arm": arm, "step": step, "summary": summary})
     first = runs[0]
@@ -476,7 +484,11 @@ def ahead(directory, limit, config, _visits):
         )
         if different or missing:
             raise RuntimeError(f"{run['step'].name}: different {different}, missing {missing}")
-    print(f"{len(names)} files of state and logits are identical in all {len(runs)} runs")
+    held = runs.pop()["summary"]["panels"][0]["prefill_seconds"]
+    if held < 2 * SLOW_READ_SECONDS:
+        raise RuntimeError(f"the prefill with two held reads took only {held:.1f} s")
+    print(f"two reads of {SLOW_READ_SECONDS} s: the prefill took {held:.1f} s and passed")
+    print(f"{len(names)} files of state and logits are identical in all {len(runs) + 1} runs")
     panels = [{panel["panel"]: panel for panel in run["summary"]["panels"]} for run in runs]
     for name in AHEAD_PROMPTS:
         times = {
