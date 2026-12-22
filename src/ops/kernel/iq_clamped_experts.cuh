@@ -20,8 +20,8 @@
 // times d / 8. Both per-16 decode mappings of a TMax = 8 kernel form the same int32 values and FP32
 // chain, so a column's result does not depend on which one its job took.
 // MXB3_BOOK64 takes the same arithmetic with the level 8 >> o (below 32 * 96 * 127 * 8 < 2^22) and
-// the row factor 2^(B - 134) in place of d / 8, and VQ4B6_BOOK32 with the level 7 + g (below
-// 32 * 128 * 128 * 14 < 2^23) and the row factor vq4_row_scale(B).
+// the row factor 2^(B - 134) in place of d / 8, and VQ4B6_BOOK32 with the level 5 + g (at most
+// 32 * 128 * 128 * 8 = 2^22) and the row factor vq4_row_scale(B).
 // For MXFP4 the sum (below 32 * 12 * 127 < 2^16, exact in FP32) is multiplied by the FP32 product
 // of its sub-block scale 2^(s - 128) and the activation group scale; the decode route accumulates
 // these in FP32 in ascending K, the wide route sums a super-block's eight sub-blocks first and adds

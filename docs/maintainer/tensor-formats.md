@@ -549,22 +549,25 @@ private implementation profile.
 
 ```text
 byte 0                B, the base byte, any value
-byte 1 + ib           sub-block descriptor: book b in bits 0..4, gain g in bits 5..7
+byte 1 + ib           sub-block descriptor: book b in bits 0..4, twin t in bit 5, gain g in
+                      bits 6..7
 bytes 9 + 6 ib .. +5  the 6-bit codes: the code of weights 32 ib + 4 m + j, j in [0,4), in bits
                       6 m .. 6 m + 5 of this little-endian 48-bit field; its bits 0..4 are the entry
                       i, bit 5 the complement s
-v = T[128 b + 4 i + j]       if s = 0, an int8
-v = -1 - T[128 b + 4 i + j]  if s = 1
-w = v * (7 + g) * (1 + (B mod 8) / 8) * 2^(floor(B / 8) - 32)
+v = T[128 b + 4 i + j]       if s ^ (t and j >= 2) = 0, an int8
+v = -1 - T[128 b + 4 i + j]  if s ^ (t and j >= 2) = 1
+w = v * (5 + g) * (1 + (B mod 8) / 8) * 2^(floor(B / 8) - 32)
 ```
 
 `T` is the book table: 32 books of 32 entries of four int8 values, 4096 bytes. It is data, not part of
 the format: every stored plane ends with its own (`storage-layouts.md` Section 8.8), any byte values are
 valid, and two planes may hold different tables. Better books, or a set per plane type, layer or expert,
-therefore change the artifact only. The complement is the bitwise NOT of the int8 values, so one table of
-32 entries serves 64 codes. Every bit pattern is valid. Every value is an integer of at most 11
+therefore change the artifact only. The complement is the bitwise NOT of an int8 value, so an entry read as
+one little-endian word gives a code's four weights as `word ^ (s ? 0xffffffff : 0) ^ (t ? 0xffff0000 : 0)`,
+in either order: one table of 32 entries serves 64 codes, and the twin of a book is a second book that
+takes no storage. Every bit pattern is valid. Every value is an integer of at most 11
 significant bits times a base scale of four, exact in binary32, and the scale factors into the
-integer level `7 + g` in `[7, 14]` (at most `32 * 128 * 128 * 14 < 2^23` summed with int8 activations
+integer level `5 + g` in `[5, 8]` (at most `32 * 128 * 128 * 8 = 2^22` summed with int8 activations
 over a sub-block) and a normal binary32 factor per row segment, whose bits are
 `(B + 760) << 20`. The format has no exact zero: a segment of zeros takes base 0 and values below
 `2^-21`.
@@ -572,7 +575,7 @@ over a sub-block) and a normal binary32 factor per row segment, whose bits are
 The producer (`tools/convert/deepseek_v4_1_flash/vq4_encode.py`, `vq4_encoder.cpp`) encodes from the
 represented source values and a column importance with the books `tools/artifact/vq4b6.py::BOOKS`,
 which it stores in every plane. The starting scale of a segment is its weighted RMS
-times `SCALE_PER_RMS`. For each sub-block it searches every code of every book at every gain and takes
+times `SCALE_PER_RMS`. For each sub-block it searches every code of every book and twin at every gain and takes
 the descriptor with the least weighted squared error, the lowest on a tie. It then stretches the row's
 scales so that the weighted projection of the encoded row on its source equals the source, and rounds
 them to base bytes, carrying the rounding error of that projection from segment to segment. The decode
@@ -1120,7 +1123,7 @@ checkpoint, one record plane at a time (gate and up together, or down):
 - **Layout.** `iq-lane-tiles-v1` with a table after each plane's chunks (`storage-layouts.md`
   Section 8.8).
 - **Kernels.** The existing int8 expert kernels: book entries and their complements are the int8 weight
-  codes, and the gain is an integer level per 32 weights. The 4096 bytes are staged in shared memory
+  codes, and the gain is an integer level per 32 weights. The books and their twins are staged in shared memory
   per job and plane.
 - **Cost.** One encoder, one layout codec and one kernel decode per device; the format retires with its
   target.

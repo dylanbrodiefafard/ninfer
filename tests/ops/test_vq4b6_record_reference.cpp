@@ -27,7 +27,7 @@ using namespace ninfer::test::iq_record;
 using Chunk = ninfer::ops::iq::Vq4b6Chunk;
 
 constexpr std::uint64_t kChunkDigest = 0x1243ad641d597d2bULL;
-constexpr std::uint64_t kValueDigest = 0xc2e633f34a14773eULL;
+constexpr std::uint64_t kValueDigest = 0xd30d47583b62c8dfULL;
 
 std::uint64_t fnv1a(std::span<const std::uint8_t> bytes) {
     std::uint64_t hash = 0xcbf29ce484222325ULL;
@@ -62,8 +62,7 @@ bool chunk_fields_give(const std::vector<std::uint8_t>& chunk,
                 n < 15 ? (words[n / 5] >> (6 * (n % 5))) & 63U
                        : (words[0] >> 30) | (words[1] >> 30 << 2) | (words[2] >> 30 << 4);
             const unsigned descriptor = chunk[Chunk::kDescriptorOffset + 16 * g + 8 * r + ib];
-            const int product         = vq4b6_value(table.data(), descriptor % 32, code, k % 4) *
-                                        static_cast<int>(7 + descriptor / 32);
+            const int product         = vq4b6_product(table.data(), descriptor, code, k % 4);
             if (static_cast<float>(product) * scale != values[std::size_t{256} * rho + k]) {
                 return false;
             }

@@ -3,8 +3,9 @@
 //
 // For a row x and its encoding x' the encoder minimizes sum(w (x' - x)^2), w the importance of each
 // column. A segment of 256 weights starts from the scale f = unit * rms, the weighted RMS of its
-// source. For a sub-block with book b and gain g, a group of four weights and the scale
-// s = f (7 + g), the error of the code with values v is
+// source. For a sub-block with book b (its
+// twin bit included) and gain g, a group of four weights and the scale
+// s = f (5 + g), the error of the code with values v is
 //
 //     sum(w x^2) - 2 s A + s^2 B,   A = sum(w x v),   B = sum(w v^2),
 //
@@ -46,15 +47,14 @@ constexpr int kSubBlocks            = 8;
 constexpr int kSubBlockGroups       = 8;
 constexpr int kGroups               = kSubBlocks * kSubBlockGroups;
 constexpr int kGroupWeights         = 4;
-constexpr int kBooks                = 32;
+constexpr int kBooks                = 64; // 32 stored ones, then their twins.
 constexpr int kCodes                = 64;
-constexpr int kGains                = 8;
-constexpr int kMinLevel             = 7;
+constexpr int kGains                = 4;
+constexpr int kMinLevel             = 5;
 constexpr int kLanes                = 16;
 constexpr int kBookVectors          = kBooks / kLanes;
 constexpr int kBases                = 256;
 constexpr std::int64_t kRowsPerTask = 64; // They share a segment's tables in the cache.
-constexpr int kGainsPerPass         = 4;  // The passes' running minima stay in registers.
 constexpr float kInfinity           = std::numeric_limits<float>::infinity();
 
 using Vec = float __attribute__((vector_size(64)));
@@ -105,11 +105,13 @@ struct Problem {
 struct Codebook {
     explicit Codebook(const std::int8_t* books) {
         for (int book = 0; book < kBooks; ++book) {
+            const bool twin = book >= kBooks / 2;
             for (int code = 0; code < kCodes; ++code) {
                 const std::int8_t* entry =
-                    books + (book * (kCodes / 2) + code % 32) * kGroupWeights;
+                    books + (book % (kBooks / 2) * (kCodes / 2) + code % 32) * kGroupWeights;
                 for (int j = 0; j < kGroupWeights; ++j) {
-                    const int value = code < kCodes / 2 ? entry[j] : -1 - entry[j];
+                    const bool complement = (code >= kCodes / 2) != (twin && j >= 2);
+                    const int value       = complement ? -1 - entry[j] : entry[j];
                     values[j][code][book / kLanes][book % kLanes] = static_cast<float>(value);
                 }
             }
@@ -287,26 +289,22 @@ private:
                     overlaps[code][v] = sum;
                 }
             }
-            for (int pass = 0; pass < kGains; pass += kGainsPerPass) {
-                std::array<Vec, kGainsPerPass> level{};
-                std::array<std::array<Vec, kBookVectors>, kGainsPerPass> least{};
-                for (int gain = 0; gain < kGainsPerPass; ++gain) {
-                    level[gain] += static_cast<float>(kMinLevel + pass + gain);
-                    for (Vec& lanes : least[gain]) lanes += kInfinity;
-                }
+            std::array<Vec, kGains> level{};
+            for (int gain = 0; gain < kGains; ++gain) {
+                level[gain] += static_cast<float>(kMinLevel + gain);
+            }
+            for (int v = 0; v < kBookVectors; ++v) {
+                std::array<Vec, kGains> lowest{};
+                for (Vec& lanes : lowest) lanes += kInfinity;
                 for (int code = 0; code < kCodes; ++code) {
-                    for (int v = 0; v < kBookVectors; ++v) {
-                        for (int gain = 0; gain < kGainsPerPass; ++gain) {
-                            const Vec error =
-                                multiply_subtract(level[gain], square[code][v], overlaps[code][v]);
-                            least[gain][v] = lower(error, least[gain][v]);
-                        }
+                    for (int gain = 0; gain < kGains; ++gain) {
+                        const Vec error =
+                            multiply_subtract(level[gain], square[code][v], overlaps[code][v]);
+                        lowest[gain] = lower(error, lowest[gain]);
                     }
                 }
-                for (int gain = 0; gain < kGainsPerPass; ++gain) {
-                    for (int v = 0; v < kBookVectors; ++v) {
-                        cost[pass + gain][v] += level[gain] * least[gain][v];
-                    }
+                for (int gain = 0; gain < kGains; ++gain) {
+                    cost[gain][v] += level[gain] * lowest[gain];
                 }
             }
         }
