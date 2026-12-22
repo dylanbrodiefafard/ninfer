@@ -11,6 +11,7 @@ HERE = Path(__file__).resolve().parent
 NEWS = HERE.parent / "news-score"
 sys.path.insert(0, str(NEWS))
 
+import holdout  # noqa: E402
 from c3panel import panel_identity, partition, read_groups  # noqa: E402
 
 # Rows of all arms per second and layer, after LOAD_S seconds to load a layer. From the first-prompt
@@ -37,6 +38,7 @@ def arm_list(path):
 
 
 def unit(args):
+    holdout.check(args.manifest, args.groups)
     selected = read_groups(args.manifest, args.groups)
     shards = partition(selected, 2 if args.cards == "pair" else 1)
     arms = len(args.arms.split(","))
