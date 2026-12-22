@@ -114,6 +114,41 @@ inputs included) and starts the server twice:
 Whether a prompt loops is sampled, so a run that exercised too little fails as such and names the
 missing case. All prompts are synthetic.
 
+## The deepseek-1214-close-continue check
+
+`deepseek-1214-close-continue` extends `deepseek-1214-short-loops` with the hidden-close rule
+(docs/serving.md) and builds into `/build/deepseek-1214-close-continue`.
+`deepseek_close_continue_gate.py` has its own pins, container name and receipts under
+`out/tmp-prod/deepseek-1214-close-continue-gate/`, and reuses the short-loop gate's code without
+changing its pins.
+
+```sh
+python3.11 -B out/tmp-prod/deepseek_close_continue_gate.py --dry-run
+python3.11 -B out/tmp-prod/deepseek_close_continue_gate.py --execute
+python3.11 -B out/tmp-prod/deepseek_close_continue_gate.py --execute --only private
+```
+
+It needs both GPU locks and a stopped production. Parts, with estimated and maximum minutes; each
+launch verifies its inputs once, which takes about 3 of them:
+
+- **loops** (7, cap 10; default): the short-loop checks above, on this build.
+- **close** (5, cap 10; default): one server with `NINFER_DEEPSEEK_FORCE_CONTENT_CLOSE=1`, a
+  qualification switch that makes the close the only eligible token after the first sentence of the
+  answer. Synthetic requests on Chat, Responses and Messages: tasks that still need a call, tasks the
+  tool already answered, chats without tools, and thinking requests. It fails if text from after a
+  dropped close reaches the client, if a hidden close lacks one outcome, if a finished task goes on to
+  another call, if the rule touches the last two groups, or if no call followed a hidden close on some
+  protocol. A next turn after each released call must reuse exactly the previous prompt less its last
+  token.
+- **private** (11, cap 15): the twelve recorded prompts that production ended on a close, drawn for
+  about five minutes with production sampling, the recorded seed first. A close is rare (about one
+  draw in twenty), so a run may show none.
+- **private-forced** (9, cap 13): each of those prompts once with the forced close.
+
+Replies and server logs of the private parts stay under
+`/home/battlefront/ai/deepseek-1214-calib/private/nothink-close-ab/close-continue-runs/`; receipts
+hold counts and labels only.
+
 ## Run after production is stopped
 
 ```sh

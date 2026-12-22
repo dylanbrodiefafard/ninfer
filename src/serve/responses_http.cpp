@@ -322,6 +322,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                     write_stream_items(sink, *stream,
                                        stream->encoder->content_delta(text, logprobs));
                 };
+                output.on_keepalive = [&] { write_stream_item(sink, *stream, sse_keepalive()); };
                 output.is_cancelled = [&] {
                     return stream->cancelled.load(std::memory_order_acquire) ||
                            (sink.is_writable && !sink.is_writable());

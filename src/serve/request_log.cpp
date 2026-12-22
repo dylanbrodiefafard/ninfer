@@ -692,6 +692,12 @@ const char* recovery_stage_name(ninfer::RecoveryEventKind kind) noexcept {
         return "loop_cut";
     case ninfer::RecoveryEventKind::LoopKept:
         return "loop_kept";
+    case ninfer::RecoveryEventKind::CloseHidden:
+        return "close_hidden";
+    case ninfer::RecoveryEventKind::CloseReleased:
+        return "close_released";
+    case ninfer::RecoveryEventKind::CloseDropped:
+        return "close_dropped";
     }
     return "unknown";
 }
@@ -784,6 +790,10 @@ std::string format_recovery_event(std::uint64_t request_id, const ninfer::Recove
     if (event.loop) {
         out << " loop_position=" << event.loop->position << " loop_period=" << event.loop->period
             << " loop_repeated=" << event.loop->repeated << " kept=" << event.loop->kept_tokens;
+    }
+    if (event.hidden_close) {
+        out << " close_position=" << event.hidden_close->position
+            << " following=" << event.hidden_close->following_tokens;
     }
     if (event.sampling) {
         const auto& sampling = *event.sampling;
@@ -1173,6 +1183,8 @@ std::string format_request_done_json(const std::string& server_instance_id,
                               {"reasoning_loop_cuts", recovery.reasoning_loop_cuts},
                               {"reasoning_loop_closes", recovery.reasoning_loop_closes},
                               {"tool_loop_redraws", recovery.tool_loop_redraws},
+                              {"content_closes_hidden", recovery.content_closes_hidden},
+                              {"content_closes_released", recovery.content_closes_released},
                               {"prefill_samples", recovery.prefill_samples},
                               {"prefill_tokens", recovery.prefill_tokens},
                               {"prepare_seconds", recovery.prepare_seconds},
@@ -1239,6 +1251,10 @@ std::string format_recovery_event_json(const std::string& server_instance_id,
                               {"period", event.loop->period},
                               {"repeated", event.loop->repeated},
                               {"kept_tokens", event.loop->kept_tokens}};
+    }
+    if (event.hidden_close) {
+        record["hidden_close"] = Json{{"position", event.hidden_close->position},
+                                      {"following_tokens", event.hidden_close->following_tokens}};
     }
     if (event.sampling) { record["sampling"] = sampler_json(*event.sampling); }
     if (event.enable_thinking.has_value()) { record["enable_thinking"] = *event.enable_thinking; }

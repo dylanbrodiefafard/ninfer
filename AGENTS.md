@@ -263,6 +263,9 @@ Short exact loops are cut in either mode without using a replacement attempt: a 
 most eight tokens repeated for 128 tokens resumes before its second copy with one exclusion, or
 closes the reasoning after three such cuts; an argument unit of at most four tokens repeated for 512
 tokens redraws its unpublished tool block once, after which repeated data stands.
+A request that opens with thinking off and can call a tool hides its first content close before any
+call and withholds later text: a valid call releases it, and any other ending, a second close or 256
+text tokens without a tool block drops it and ends the turn as at that close.
 `--speculation-log` (DSpark) and `--expert-route-profile` write the Flash-Next formats. JSON-schema, `json_object` and grammar output constraints and declared tool schemas
 constrain decoding with masks built during the forward. DSML string arguments use the native raw
 form; embedded JSON escapes the fullwidth DSML bar. A deferred, decoded argument assertion can

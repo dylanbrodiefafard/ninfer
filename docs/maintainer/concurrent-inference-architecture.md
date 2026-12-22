@@ -433,6 +433,12 @@ otherwise resumes its loop. Reasoning withheld by the guard belongs to the reque
 before any other publication or terminal path. The request's service projection is raised to that of a
 fresh request with the remaining allowance.
 
+A frontend that provides `take_content_close_update` (DeepSeek) has output after a hidden content
+close withheld. The session decides when that text is released or dropped; the executor keeps the
+records on the request with their scores and token origins, so a release is charged and published
+like any other output. The real close stays in the token ledger, so prefix matching needs no
+exception.
+
 Calls remain unpublished until recovery accepts the terminal result. The executor charges each
 sampled token that contributed to streamed answer bytes or scores once, even when its bytes span
 deltas. Frontends carry token positions through UTF-8, framing and stop filtering. The protocol

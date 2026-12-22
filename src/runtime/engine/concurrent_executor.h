@@ -4,6 +4,7 @@
 
 #include "ninfer/types.h"
 #include "runtime/contract/answer_cycle.h"
+#include "runtime/contract/content_close.h"
 #include "runtime/contract/generation_recovery.h"
 #include "runtime/contract/published_output.h"
 #include "runtime/contract/reasoning_recovery.h"
@@ -111,6 +112,10 @@ public:
                                                     const OutputSession& output) {
         frontend.continue_generation(std::vector<TokenId>{}, std::vector<TokenId>{}, output, false);
     };
+    // A frontend that can hide a reasoning close in answer text has the text after it withheld
+    // here.
+    static constexpr bool kHiddenContentCloses =
+        requires(OutputSession& output) { output.take_content_close_update(); };
     using RecoveryContext = typename detail::RecoveryVocabulary<Frontend>::Context;
     using RecoveryNotice  = typename detail::RecoveryVocabulary<Frontend>::Notice;
 
@@ -562,29 +567,30 @@ private:
         for (;;) {
             events.clear();
             recovery_events.clear();
-            bool done = false;
+            bool withheld = false;
+            bool done     = false;
             {
                 std::unique_lock lock(request->mutex);
+                const auto ready = [&] {
+                    return request->done || request->output_withheld || !request->events.empty() ||
+                           !request->recovery_events.empty();
+                };
                 if (cancellation.armed()) {
-                    request->cv.wait_for(lock, std::chrono::milliseconds(10), [&] {
-                        return request->done || !request->events.empty() ||
-                               !request->recovery_events.empty();
-                    });
+                    request->cv.wait_for(lock, std::chrono::milliseconds(10), ready);
                 } else {
-                    request->cv.wait(lock, [&] {
-                        return request->done || !request->events.empty() ||
-                               !request->recovery_events.empty();
-                    });
+                    request->cv.wait(lock, ready);
                 }
                 events.swap(request->events);
                 recovery_events.swap(request->recovery_events);
-                done = request->done;
+                withheld = std::exchange(request->output_withheld, false);
+                done     = request->done;
             }
 
             if (caller_error == nullptr && sink != nullptr) {
                 try {
                     for (const auto& event : recovery_events) { sink->recovery_event(event); }
                     for (OutputDelta& event : events) { sink->publish(std::move(event)); }
+                    if (withheld && !done) { sink->output_withheld(); }
                 } catch (...) {
                     caller_error = std::current_exception();
                     request->cancelled.store(true, std::memory_order_release);
@@ -716,6 +722,10 @@ private:
         PublishedOutput held_reasoning;
         // The attempt token at which the held text begins.
         std::optional<std::size_t> hold_begin;
+        // Published output after a hidden content close, kept until the output session releases or
+        // drops it, and the one-based position of that close in the attempt.
+        PublishedOutput withheld_after_close;
+        std::optional<std::size_t> hidden_close_position;
         // The attempt's tokens: the ones a cut moved into the resident prompt, then `generated`
         // from segment_begin on.
         std::vector<TokenId> continued_tokens;
@@ -777,6 +787,8 @@ private:
         std::condition_variable cv;
         std::vector<OutputDelta> events;
         std::vector<RecoveryEvent> recovery_events;
+        // Text was withheld since the consumer last woke (OutputSink::output_withheld).
+        bool output_withheld = false;
         GenerationResult result;
         std::exception_ptr error;
         bool done              = false;
@@ -976,7 +988,62 @@ private:
         auto published = request->output.commit_preview();
         commit_reasoning_limit_provenance(request, records);
         attach_token_logprobs(published, std::move(records));
+        if constexpr (kHiddenContentCloses) {
+            published = settle_content_close(request, std::move(published));
+        }
         return release_held_reasoning(*request, std::move(published));
+    }
+
+    void publish_hidden_close(const std::shared_ptr<Request>& request, RecoveryEventKind kind,
+                              std::string_view cause) {
+        const std::size_t position = request->hidden_close_position.value();
+        auto event                 = make_recovery_event(*request, kind, cause);
+        event.hidden_close         = HiddenCloseEvidence{
+            .position = position, .following_tokens = attempt_tokens(*request) - position};
+        if (kind != RecoveryEventKind::CloseHidden) { request->hidden_close_position.reset(); }
+        {
+            std::lock_guard lock(request->mutex);
+            request->recovery_events.push_back(std::move(event));
+        }
+        request->cv.notify_one();
+    }
+
+    // Applies what the committed round did to a content close. Withheld output keeps its token
+    // scores and origins, so a release publishes and charges it like any other text, and a drop
+    // leaves no trace of it outside the generated tokens.
+    [[nodiscard]] PublishedOutput settle_content_close(const std::shared_ptr<Request>& request,
+                                                       PublishedOutput published) {
+        if (const auto update = request->output.take_content_close_update()) {
+            switch (update->action) {
+            case ContentCloseAction::Hidden:
+                // The round ends at the close, so its output precedes it.
+                request->hidden_close_position = attempt_tokens(*request);
+                ++request->recovery.content_closes_hidden;
+                publish_hidden_close(request, RecoveryEventKind::CloseHidden, "content_close");
+                return published;
+            case ContentCloseAction::Released: {
+                PublishedOutput output = std::exchange(request->withheld_after_close, {});
+                for (auto& delta : published) { output.push_back(std::move(delta)); }
+                ++request->recovery.content_closes_released;
+                publish_hidden_close(request, RecoveryEventKind::CloseReleased, "tool_calls");
+                return output;
+            }
+            case ContentCloseAction::Dropped:
+                request->withheld_after_close.clear();
+                publish_hidden_close(request, RecoveryEventKind::CloseDropped, update->cause);
+                return published;
+            }
+        }
+        if (!request->output.withholds_content()) { return published; }
+        for (auto& delta : published) { request->withheld_after_close.push_back(std::move(delta)); }
+        if (request->delivery == OutputDelivery::Streaming) {
+            {
+                std::lock_guard lock(request->mutex);
+                request->output_withheld = true;
+            }
+            request->cv.notify_one();
+        }
+        return {};
     }
 
     [[nodiscard]] static PublishedOutput release_held_reasoning(Request& request,
@@ -1166,6 +1233,13 @@ private:
         if (request_done(*request)) { return; }
         discard_replacement(request);
         request->recovery.cycle_exclusions = request->cycle_exclusions;
+        if (request->hidden_close_position) {
+            detail::run_secondary_cleanup([&] {
+                publish_hidden_close(request, RecoveryEventKind::CloseDropped,
+                                     is_request_local_error(error) ? "request_error"
+                                                                   : "engine_error");
+            });
+        }
         detail::run_secondary_cleanup(
             [&] { flush_tool_diagnostics(request, ToolRetryDisposition::Exhausted); });
         // Explicit recovery exhaustion already published its terminal event.
@@ -2470,6 +2544,11 @@ private:
                 request->short_loops.observe(tokens, channels,
                                              request->output.preview_in_tool_block());
             }
+        }
+        if constexpr (kHiddenContentCloses) {
+            // Withheld text is bounded and may never be published, so it is no evidence of an
+            // answer loop: a loop in it ends the turn at the hidden close.
+            if (request->output.withholds_content()) { return; }
         }
         if (!request->guard_repeated_content) { return; }
         const bool free_text = request->output.preview_free_text_content();

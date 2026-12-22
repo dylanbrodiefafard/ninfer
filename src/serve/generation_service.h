@@ -94,6 +94,9 @@ struct StreamSink {
                                        std::span<const TokenLogprobEntry> logprobs)>;
     OnDelta on_content;
     OnDelta on_reasoning;
+    // The model is generating text the Engine withholds, and nothing was sent for a second: write
+    // something that carries no output, so that the client and proxies keep the connection.
+    std::function<void()> on_keepalive;
     std::function<bool()> is_cancelled;
 };
 

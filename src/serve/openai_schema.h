@@ -124,6 +124,8 @@ std::string make_chat_chunk_usage(const std::string& id, const std::string& mode
                                   std::int64_t created, const CompletionUsage& usage,
                                   const CompletionTimings* timings = nullptr);
 std::string sse_done();
+// A comment line, which every server-sent-event client skips.
+std::string sse_keepalive();
 
 // /v1/models payloads.
 std::string make_models_list(const std::string& model_id, std::int64_t created);
