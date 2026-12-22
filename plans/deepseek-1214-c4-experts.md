@@ -683,6 +683,10 @@ for the owner stays "no measurable loss, no proven gain".
   - The prompts are all of one kind and from one project. The result does not carry over to other work with thinking off.
   - None of the 8 prompts is in a text that a list was fitted to. But the scores of the 4 `start` prompts helped choose the recipe of the
     lists (4a). The 4 of `start2` were never scored, so their mean is also shown alone. If it points the other way, the result is called open.
+  - **With `start2` alone** (07:21, before its score; `start` moved to Tuesday night): 4 prompts can show a direction, but never "clearly better" or
+    "clearly worse", however large the difference is. The direction is **"less prose"** if all 4 prompts have a lower log-odds than `packed`, **"more
+    prose"** if all 4 have a higher one, and otherwise "no direction". The interval is shown but decides nothing. The owner's page calls the
+    question open and names the direction. The verdict over all 8 prompts follows on Tuesday night.
 
 ### Results of the real list
 
