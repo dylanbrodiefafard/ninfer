@@ -747,7 +747,7 @@ of the real list is about 6 to 8 times as large.
 - **The first panel comes from the v4 holdout** (found at 11:41). Its five sessions are the starts of holdout files 0006, 0012, 0020, 0026 and 0027. The panel was built on Monday
   evening as "score only", before the holdout was locked at 02:52 on Tuesday. The dose test, the plane test and the VQ4B6 test had used it by then or were running. After the
   lock it was still used for the readings of 4g and for both runs of the real list. That was a mistake: these scores helped choose between the first pack and `03u4n`, and
-  the owner had not been asked. Nothing was fitted to the holdout. These five sessions no longer count as untouched; no scores exist for the other 49.
+  the owner had not been asked. Nothing was fitted to the holdout. The owner has declared these five sessions spent. All 54 had already been scored on 2026-12-18 (4l).
 - **Without the first panel,** the real list gains +0.0170 (+0.0077 to +0.0263) over the 8 sessions of the second panel, mean of both runs, worse in 0 of 8. Over its 3 prompts it is +0.0241
   (-0.0017 to +0.0498). That panel is in the text that the lists were fitted to, so no clean coding score of the real list exists yet.
 - **Overlap with the fitted text** (checked at 08:22, after the scores were read, at the reviewer's request): the whole second panel is in it. So are
@@ -919,7 +919,27 @@ The first coding panel (`code-0006`, `-0012`, `-0020`, `-0026`, `-0027`) consist
   fitted to this panel only. They must be measured again on other sessions before a list or a rule uses them. In 4h to 4j they served only to say what size of effect to expect.
 - **Not affected:** News, turn starts, the count on unseen sessions, the gate-only test, and all calculated values of the lists.
 - **The program refuses such panels** (commit `751453478`, `news-score/holdout.py`, called by `run.sh` and `gpu.sh`): any selected sequence that equals a holdout session or starts like one.
-  It does not find holdout text in the middle of a sequence. The other 49 sessions stay locked. Whether the five count as spent is the owner's decision; until then nobody uses them.
+  It does not find holdout text in the middle of a sequence. The owner has declared the five spent (11:46). The other 49 stay locked.
+
+**The other 49 were not untouched either** (found at 11:53, from the scored rows of every run on record). On 2026-12-18, before they were locked, three runs of the reference program scored **all 54 sessions** with the
+full model, `cal1` and candidate expert lists, in `corrected-calib-1214-v4/v4-candidates`:
+
+| Run | Finished | Sessions | Scored rows |
+|---|---|---|---:|
+| `work-main` | 12-18 07:44 | 41 of 41: 0000 to 0039 and 0053 | 42,471 |
+| `decomp-main` | 12-18 08:56 | 13 of 13: 0040 to 0052, so also 0042 and 0050 | 6,837 |
+| `work-halves` | 12-18 18:39 | the same 41 | 42,471 |
+
+- **What they were used for:** choosing how many experts a pack keeps. The largest list, `S-fill`, lost 60% less on work than `cal1` and 79% less on decompiling. That evening
+  the owner asked for the largest size, and `03u4n` descends from that list. The lists themselves were built from calibration counts, not from these scores.
+- **What this means for B against `03u4n`:** the 49 did not help choose B's changes, but they helped choose the base that both packs share. They were never used to fit anything:
+  none is in the calibration text or in the fitted text of the lists. They can still serve as a test that B's choices have not seen, but not as an untouched one.
+- **`dec-0042` and `dec-0050`** are starts of holdout sessions 0042 and 0050. They were in the first panel's folder and its copies, for the unit `turns`, which was planned but never ran. Since Monday no run
+  has scored them, and nothing in this plan or on the owner's page rests on them.
+- **All scores since Monday** were checked by the sequences in the score files, 34 files in `c4x-20261221` and `c4pack-20261221`. Only the five runs above scored holdout sessions, and only these five sessions.
+  `c4pack-20261221/readout-test` holds copies of the dose scores under other names. Attempts that ended early left no score files.
+- **Copies:** 19 holdout sessions are in `c4x-20261221/unseen`, which was never collected or scored. Older corpora (`corrected-calib-1214` to `-v3`) hold 48 to 54 of the same files as their evaluation part. What
+  was scored from those before 2026-12-18 was not traced one by one.
 
 ## 5. Path to Wednesday
 

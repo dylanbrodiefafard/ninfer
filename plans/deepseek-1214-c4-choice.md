@@ -1,9 +1,9 @@
 # DeepSeek 1214 for Wednesday: which new pack?
 
-As of Tuesday, 2026-12-22, 08:25. Production starts on Wednesday, about 09:00.
+As of Tuesday, 2026-12-22, 11:53. Production starts on Wednesday, about 09:00.
 
-**I recommend pack B.** This morning its contents were clearly closer to the full model than today's pack in all three tests: coding, News, and how turns
-start with thinking off. With one request it is about 3 to 4% slower than today's pack on the same new server.
+**I recommend pack B.** This morning its contents were clearly closer to the full model than today's pack on News and in how turns start with thinking off. On
+coding they were also closer, but a clean test of that is still missing. With one request it is about 3 to 4% slower than today's pack on the same new server.
 
 ## What you decide
 
@@ -31,15 +31,17 @@ figure changed because the costs were measured better, not because of the new co
 
 | Test | Today's pack | **B** | Better in |
 |---|---:|---:|---|
-| Coding: distance to the full model | 0.063 | **0.044** | all 8 prompts, on average over two runs |
+| **Coding: distance to the full model** | 0.066 | **0.049** | all 8 sessions, average of two runs; they have only 3 different prompts |
+| Older coding value, **not to be used**: with 5 sessions from the locked test set | 0.063 | 0.044 | all 13 sessions, average of two runs |
 | News: distance to the full model | 0.240 | **0.119** | 8 of 9 stories, one run |
 | Thinking off: chance that a turn opens with a tool call (full model: 82 to 96%) | 0.1 to 28% | **86 to 98%** | all 8 cases |
 
 - **"Closer to the full model"** means that B's word choices are more like those of the uncompressed model. It does not measure whether an answer is right.
-- **Coding:** 13 sessions, early turns only. 8 of them are in the text that the packs were chosen with. In the other 5, the passages that were not used
-  for choosing show the same gain. In one of those 5, both packs are practically equal.
-  **These 5 come from the test set that was meant to stay untouched, and you were not asked before they were used.** Without them, B is still closer to the full
-  model in all of the other 8, but those are the ones the packs were chosen with. A test on 17 of your own recent sessions is possible tonight.
+- **Coding:** 8 sessions, early turns only. The packs were chosen with text that includes these 8, so this is not a clean test. By the rule we fixed beforehand, which counts
+  the 3 prompts, the result is "no clear difference". **Tonight a clean test on 17 of your own recent sessions follows,** before the choice for Wednesday.
+- **The older coding value** also used 5 sessions from the locked test set, and you were not asked first. It is shown only because you have seen it.
+- **The locked test set was not untouched before that.** On 18 December all 54 of its sessions were scored when the number of experts for today's pack was chosen. No pack
+  was fitted to them.
 - **Turn starts:** only how the turn begins is scored. All 8 cases are the same kind of decompiling task and share most of their text. 4 of
   them helped to choose B's recipe; the other 4 alone show the same.
 - **The new 1-bit format alone** showed no measurable loss on coding and was slightly worse on News. B as a whole is still clearly better on News.
