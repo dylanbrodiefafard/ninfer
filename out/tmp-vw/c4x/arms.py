@@ -674,8 +674,9 @@ def within_speed(pack, limit, share, build):
 
 def most_turn(pack, coding, low, high, build):
     """The highest weight of turn control, in steps of 0.05 from `low` to `high`, whose list misses no more of the
-    coding router share than 03u4n does on the same rows. `low` if none does."""
-    share = np.nanmean(coding, axis=0)
+    coding router share than 03u4n does. `low` if none does. `coding` has the shares of the new rows and of the v4 ones,
+    which count alike: each set favours the lists that were chosen on it."""
+    share = np.mean([np.nanmean(halves, axis=0) for halves in coding], axis=0)
     limit = (share * ~pack.kept).sum(1).mean()
 
     def fits(turn):
@@ -1636,7 +1637,9 @@ def main():
                          args.speed_loss, args.no_worse, args.worse_limit)  # fmt: skip
 
         if args.most_turn:
-            args.turn = most_turn(pack, shares["code"], args.turn, args.most_turn, build)
+            args.turn = most_turn(
+                pack, (shares["code"], v4_shares()["code"]), args.turn, args.most_turn, build
+            )
             args.weights = args.weights | {"turn": args.turn}
         plan = build(args.turn)
         plan["inputs"] = {
