@@ -46,15 +46,15 @@ import deepseek_codec_gate as codec
 import deepseek_main_gate as gate
 from deepseek_codec_gate import Limit
 
-BUILD = Path("/build/deepseek-1214-next-typed")
+BUILD = Path("/build/deepseek-1214-placement-counts")
 # The build before the last change to the server, and its results. --adopt takes over its passes.
-EARLIER_BUILD = Path("/build/deepseek-1214-next")
-EARLIER_ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-next"
+EARLIER_BUILD = Path("/build/deepseek-1214-next-typed")
+EARLIER_ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-next-typed"
 BASE = Path("/build/deepseek-1214-c4-v9k")
 # The benchmark with the kernels of 2c2f36006, which deepseek-1214-c4-v9k has.
 BASE_BENCH = BUILD / "bench-base/today"
 BASE_BENCH_SHA256 = "979276bcada3111496daae915084f62fe8d7ee6a3761348b016c5e4932215fbc"
-ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-next-typed"
+ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-placement-counts"
 # Any sealed plan of the production pack: it holds the server's arguments, image and file paths.
 PLAN = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-c4-v7-gate/plan.json"
 HELPER_TEST = "tests/ninfer_deepseek_v4_1_flash_helper_real_test"

@@ -31,6 +31,7 @@ def config():
         },
         "expert_primary_pins": "none",
         "helper_margin_mib": 512,
+        "placement_counts": None,
     }
 
 
@@ -396,6 +397,10 @@ def test_a_campaign_on_the_earlier_build_is_taken_over_where_it_holds(tmp_path, 
         assert take(*pack.PARTS) == []
     (done / "plan.json").write_text(json.dumps(other))
     scores = ["coding.json", "starts.json"]
+    counts = pack.counts_option({"sha256": "c"})
+    placed = plan | {"argv": argv | {"new": [*argv["new"], *counts]}}
+    assert pack.earlier_campaign(placed, "coding") == done
+    assert pack.earlier_campaign(placed, "turns") is None
     # The earlier build must have shown that its logits are the base build's, and so must this one.
     assert take(*pack.PARTS) == scores
     value = json.loads((root / "coding.json").read_text())
@@ -843,3 +848,36 @@ def test_swapped_placement_keeps_the_pinned_records():
     )
     assert target["source_ids"] == assignment["source_ids"]
     assert target["owners"][0] == 0 and target["owners"][1] != 0
+
+
+def test_a_pack_runs_with_its_placement_counts_everywhere(tmp_path, monkeypatch):
+    counts = {"path": "/private/counts.txt", "sha256": "c" * 64}
+    value = f"{'c' * 64}:{pack.COUNTS}"
+    served = pack.settings(SERVED, pack.CANDIDATE, "layer-balanced", "auto", 128, counts)
+    assert served[-2:] == ["--expert-placement-counts", value]
+    plan = config() | {"placement_counts": counts, "expert_pair_split": "layer-balanced"}
+    assert f"type=bind,src=/private/counts.txt,dst={pack.COUNTS},readonly" in pack.launch_argv(
+        plan, tmp_path, "startup"
+    )
+    assert not any(pack.COUNTS in item for item in pack.launch_argv(config(), tmp_path, "startup"))
+    started = []
+
+    @contextlib.contextmanager
+    def workload(argv, _log, env=None):
+        started.append((argv, env))
+        yield SimpleNamespace(wait=lambda: 1)
+
+    monkeypatch.setattr(pack.gate, "workload", workload)
+    with pytest.raises(RuntimeError, match="P5 failed"):
+        pack.run_p5(tmp_path, plan, "interleaved")
+    with pytest.raises(RuntimeError, match="Engine test failed"):
+        pack.engine()(tmp_path, plan, None)
+    (p5, _), (_, env) = started
+    assert p5[p5.index("--expert-placement-counts") + 1] == value
+    assert env["NINFER_DEEPSEEK_V4_1_FLASH_PLACEMENT_COUNTS"] == value
+
+
+def test_a_counts_file_names_every_expert_once():
+    assert pack.counted_experts("# x\n\n0:3 7\n39:383 0\n") == {(0, 3), (39, 383)}
+    with pytest.raises(RuntimeError, match="twice"):
+        pack.counted_experts("0:3 7\n0:3 8\n")

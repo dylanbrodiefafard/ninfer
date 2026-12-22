@@ -34,13 +34,10 @@ import deepseek_main_gate as gate
 import deepseek_pack_gate as pack
 from engram_ab_worker import atomic_json, connection
 
-# The build needs --expert-placement-counts and the expert kernels of the qualified next server.
-BUILD = Path("/build/deepseek-1214-placement-counts")
 RUNS = gate.CHECKOUT / "out/tmp-prod/deepseek-counts-ab"
 NAME = "ninfer-deepseek-counts-ab"
 PART = "ab"
 ARMS = ("compiled", "counts")
-COUNTS = "/placement-counts.txt"
 PAIRS = 4
 # Minutes for a start with its long prompts, and for both arms of a pair.
 PAIR_MINUTES = 13
@@ -58,8 +55,6 @@ T95 = 3.182
 
 
 def bind_modules(root):
-    pack.BUILD = balance.BUILD = BUILD
-    pack.MARGIN_BUILDS = (*pack.MARGIN_BUILDS, BUILD.name)
     balance.ROOT, balance.NAME, balance.PARTS = root, NAME, {PART: (PAIRS * PAIR_MINUTES, CAP)}
     balance.ENTRY = gate.ENTRY.replace("deepseek_main_gate.py", Path(__file__).name)
 
@@ -68,38 +63,19 @@ def sources():
     return {Path(__file__).name: gate.digest(__file__)}
 
 
-def counts_lines(text):
-    """The placement counts by (layer, source ID); the server checks them again."""
-    values = {}
-    for line in text.splitlines():
-        if not line or line.startswith("#"):
-            continue
-        key, count = line.split(" ")
-        layer, source = map(int, key.split(":"))
-        if (layer, source) in values:
-            raise RuntimeError(f"a second count for {key}")
-        values[layer, source] = int(count)
-    return values
-
-
 def seal(name, counts):
-    if not counts_lines(counts.read_text()):
-        raise RuntimeError(f"{counts} is empty")
-    config = pack.seal(name, "layer-balanced", "auto", "layer-balanced")
+    config = pack.seal(name, "layer-balanced", "auto", "layer-balanced", counts=counts)
     served = config["argv"]["new"]
+    at = served.index("--expert-placement-counts")
     return config | {
-        "argv": {
-            "compiled": served,
-            "counts": [*served, "--expert-placement-counts", COUNTS],
-        },
-        "counts": {"path": str(counts), "sha256": gate.digest(counts)},
+        "argv": {"compiled": served[:at] + served[at + 2 :], "counts": served},
         "pairs": PAIRS,
         "ab_sha256": sources(),
     }
 
 
 def launch_argv(config, root):
-    # The gate's launcher mounts both packs, the build and the locks.
+    # The gate's launcher mounts the packs, the counts file, the build and the locks.
     argv = pack.launch_argv(config, root, PART)
 
     def bind(host, inside):
@@ -107,7 +83,6 @@ def launch_argv(config, root):
 
     at = argv.index(config["image"])
     extra = [
-        *bind(config["counts"]["path"], COUNTS),
         *bind(pack.CONTEXTS, "/contexts"),
         *bind(pack.CASE, "/case"),
     ]
@@ -209,8 +184,8 @@ def worker(root=Path("/ab")):
     os.umask(0o022)
     cand.require_locks()
     config = json.loads((root / "plan.json").read_text())
-    if config["ab_sha256"] != sources() or gate.digest(COUNTS) != config["counts"]["sha256"]:
-        raise RuntimeError("this script or the counts file changed after sealing")
+    if config["ab_sha256"] != sources():
+        raise RuntimeError("this script changed after sealing")
     sys.path.insert(0, "/case")
     pack.copy_binaries(config)
     pack.check_files(config, root)

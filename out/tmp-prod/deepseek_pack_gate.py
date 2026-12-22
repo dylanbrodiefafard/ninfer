@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify one new 1214 expert pack against 03u4n on the build deepseek-1214-next-typed.
+"""Qualify one new 1214 expert pack against 03u4n on the build deepseek-1214-placement-counts.
 
 Both packs run on the same build in the same session. Parts, in running order:
   correct  whole-model logits in three placements, one with every record moved to another card, then
@@ -27,8 +27,8 @@ given as a command of its own at any moment, says that they have stopped: the ti
 next. --play-on takes it back, or says that people play again; with --play-from since when. If nobody says
 anything, the timed parts run from --speed-latest on. --report decides on the quiet pairs alone and shows
 the others apart. The evening also runs the codec gate of this build (seal it first: deepseek_codec_gate.py
---build deepseek-1214-next-typed --seal); without its pass there is no receipt. The codec gate sealed in
-the worktree deepseek-1214-next-fault-type runs only from there: finish all its parts, `margin` too, before
+--build deepseek-1214-placement-counts --seal); without its pass there is no receipt. The codec gate sealed in
+the worktree deepseek-1214-placement-counts runs only from there: finish all its parts, `margin` too, before
 an evening from another worktree.
 
 What a finished campaign of the same pack on deepseek-1214-c4-v9k measured is taken over where it holds for
@@ -85,7 +85,7 @@ from deepseek_codec_gate import Limit
 from deepseek_main_lineage import verify as verify_lineage
 from engram_ab_worker import atomic_json, connection
 
-BUILD = Path("/build/deepseek-1214-next-typed")
+BUILD = Path("/build/deepseek-1214-placement-counts")
 RUNS = gate.CHECKOUT / f"out/tmp-prod/{BUILD.name}-packs"
 # The build whose campaigns take_earlier() reads.
 EARLIER_BUILD = "deepseek-1214-c4-v9k"
@@ -95,7 +95,7 @@ NAME = "ninfer-deepseek-pack-gate"
 PINS = ("auto", "none")
 # The server's default --expert-helper-margin, MiB. pack.py marks a pack that needs a smaller one.
 DEFAULT_MARGIN = 512
-MARGIN_BUILDS = ("deepseek-1214-c4-v9k", "deepseek-1214-next-typed")
+MARGIN_BUILDS = ("deepseek-1214-c4-v9k", "deepseek-1214-placement-counts")
 BINARIES = (gate.SERVER, gate.ENGINE_TEST, codec.P5)
 PRIVATE = Path("/home/battlefront/ai/deepseek-1214-calib/private")
 # Replies to recorded requests, by pack, of this build's campaigns and of the earlier build's.
@@ -117,6 +117,8 @@ SCORER_PATH = (
 ARMS = ("03u4n", "new")
 BASELINE = "/packs/03u4n.ninfer"
 CANDIDATE = "/packs/new.ninfer"
+# The file of --expert-placement-counts, in the container.
+COUNTS = "/packs/placement-counts.txt"
 P5_LANES = codec.LANES
 # deepseek-main-next's six pairs gave about +/-4% at C4: four give about +/-6%, ten about +/-3%.
 SPEED_PAIRS = 4
@@ -278,8 +280,9 @@ def verified_pack(path, pins):
     return verified["sha256"], receipt["list_sha256"], receipt["inventory"]
 
 
-def settings(argv, artifact, split, pins, margin=DEFAULT_MARGIN):
-    """The served command for one pack. Only the artifact, the split, the pins and the margin differ.
+def settings(argv, artifact, split, pins, margin=DEFAULT_MARGIN, counts=None):
+    """The served command for one pack. Only the artifact, the split, the pins, the margin and the
+    placement counts differ.
     The context limit and the system-prompt entries are start-deepseek-1214.sh's, not the served ones."""
     argv = [str(BUILD / gate.SERVER), artifact, *argv[2:]]
     argv[argv.index("--max-context") + 1] = str(cand.MAX_CONTEXT)
@@ -287,11 +290,20 @@ def settings(argv, artifact, split, pins, margin=DEFAULT_MARGIN):
     argv += ["--expert-pair-split", split]
     if pins != "auto":
         argv += ["--expert-primary-pins", pins]
-    return argv + margin_option(margin)
+    return argv + margin_option(margin) + counts_option(counts)
 
 
 def margin_option(margin):
     return [] if margin == DEFAULT_MARGIN else ["--expert-helper-margin", str(margin)]
+
+
+def counts_value(counts):
+    """The option's value: the server itself refuses other contents and another pack's experts."""
+    return f"{counts['sha256']}:{COUNTS}"
+
+
+def counts_option(counts):
+    return ["--expert-placement-counts", counts_value(counts)] if counts else []
 
 
 def pinned_codecs(pins):
@@ -325,13 +337,22 @@ def tested_build():
     codec.require_helper_check(config)
 
 
-def seal(pack, split, pins, baseline_split, allow_rollback=False):
+def counted_experts(text):
+    """The (layer, source ID) of every line of a placement counts file."""
+    keys = [line.split()[0] for line in text.splitlines() if line and not line.startswith("#")]
+    experts = {tuple(map(int, key.split(":"))) for key in keys}
+    if len(experts) != len(keys):
+        raise RuntimeError("the placement counts name an expert twice")
+    return experts
+
+
+def seal(pack, split, pins, baseline_split, allow_rollback=False, counts=None):
     checks = json.loads(gate.MANIFEST.read_text())
     argv = checks["server_argv"]
     if checks["pack"] != gate.PACK or argv[1] != checks["artifact_path"]:
         raise RuntimeError("unexpected production manifest")
-    if {"--expert-pair-split", "--expert-primary-pins"} & set(argv):
-        raise RuntimeError("the production command already sets the split or the pins")
+    if {"--expert-pair-split", "--expert-primary-pins", "--expert-placement-counts"} & set(argv):
+        raise RuntimeError("the production command already sets the split, the pins or the counts")
     path = pack_file(pack)
     digest, expert_list, inventory = verified_pack(path, pins)
     if inventory == "shared" and pins != "auto":
@@ -366,6 +387,11 @@ def seal(pack, split, pins, baseline_split, allow_rollback=False):
         "vq4b6" in record["new"] for layer in layers for record in layer["records"].values()
     ):
         raise RuntimeError("this build keeps VQ4B6 on the 5090, where the pack does not fit")
+    if counts is not None:
+        experts = {(layer["layer"], int(source)) for layer in layers for source in layer["records"]}
+        if counted_experts(counts.read_text()) != experts:
+            raise RuntimeError(f"{counts} does not count exactly the experts of {pack}")
+        counts = {"path": str(counts), "sha256": gate.digest(counts)}
     files = {
         "03u4n": (gate.CHECKOUT / argv[1][1:], checks["artifact_sha256"]),
         "new": (path, digest),
@@ -383,6 +409,7 @@ def seal(pack, split, pins, baseline_split, allow_rollback=False):
         "expert_pair_split": split,
         "expert_primary_pins": pins,
         "helper_margin_mib": margin,
+        "placement_counts": counts,
         "pinned_codecs": pinned,
         "baseline_split": baseline_split,
         "source_revision": revision,
@@ -395,7 +422,7 @@ def seal(pack, split, pins, baseline_split, allow_rollback=False):
         "max_context": cand.MAX_CONTEXT,
         "argv": {
             "03u4n": settings(argv, BASELINE, baseline_split, "auto"),
-            "new": settings(argv, CANDIDATE, split, pins, margin),
+            "new": settings(argv, CANDIDATE, split, pins, margin, counts),
         },
         "files": {
             name: {
@@ -472,8 +499,12 @@ def take_shared(root, config, part):
     print(f"{part}: took over the finished work of {config['shared']}", flush=True)
 
 
-def earlier_campaign(config):
-    """The same pack's campaign on the earlier build, or None without a comparable one."""
+def earlier_campaign(config, part):
+    """The same pack's campaign on the earlier build, or None without a comparable one.
+
+    Reference scoring reads the pack without a server, so the placement counts do not matter to it.
+    Replies come from the served placement: with other counts they are not comparable.
+    """
     root = EARLIER_RUNS / config["pack"]
     if not (root / "plan.json").is_file():
         return None
@@ -481,6 +512,9 @@ def earlier_campaign(config):
     differs = [key for key in EARLIER_SAME if other[key] != config[key]]
 
     def served(argv):
+        if part in SCORING and "--expert-placement-counts" in argv:
+            at = argv.index("--expert-placement-counts")
+            argv = argv[:at] + argv[at + 2 :]
         at = argv.index(EARLIER_IGNORED) if EARLIER_IGNORED in argv else len(argv)
         return argv[1:at] + argv[at + 2 :]  # Without the build's server.
 
@@ -504,7 +538,7 @@ def take_earlier(root, config, part):
     begun = any((root / f"step-{name}.json").is_file() for name in STEPS.get(part, ()))
     if part not in (*SCORING, *REPLY_PARTS) or begun or (root / f"{part}.json").is_file():
         return
-    other = earlier_campaign(config)
+    other = earlier_campaign(config, part)
     if other is None or not (other / f"{part}.json").is_file():
         return
     if part in REPLY_PARTS:
@@ -594,6 +628,8 @@ def launch_argv(config, root, part):
         *bind(config["files"]["03u4n"]["path"], BASELINE),
         *bind(config["files"]["new"]["path"], CANDIDATE),
     ]
+    if config["placement_counts"]:
+        argv[at:at] = bind(config["placement_counts"]["path"], COUNTS)
     extra = []
     if part == "correct":
         extra += bind(codec.PANELS, "/panels")
@@ -664,6 +700,7 @@ def run_p5(directory, config, placement, *extra):
         *("--prompt", cand.P5_PROMPT, "--steps", cand.P5_STEPS, "--speed-rounds", 0),
         *("--expert-primary-pins", config["expert_primary_pins"], "--out", report),
         *margin_option(config["helper_margin_mib"]),
+        *counts_option(config["placement_counts"]),
         *extra,
         *(f"/panels/p{lane:02}.json" for lane in range(P5_LANES)),
     ]
@@ -780,6 +817,10 @@ def engine(*options):
         }
         if config["helper_margin_mib"] != DEFAULT_MARGIN:
             env["NINFER_DEEPSEEK_V4_1_FLASH_HELPER_MARGIN"] = str(config["helper_margin_mib"])
+        if config["placement_counts"]:
+            env["NINFER_DEEPSEEK_V4_1_FLASH_PLACEMENT_COUNTS"] = counts_value(
+                config["placement_counts"]
+            )
         argv = [*codec.LINES, str(gate.VERIFIED / Path(gate.ENGINE_TEST).name), *options]
         log = directory / "engine.log"
         with gate.workload(argv, log, env=env) as test:
@@ -1511,6 +1552,7 @@ def report(root, config):
     lines = [
         f"{config['pack']}: {config['expert_pair_split']} split, pins {config['expert_primary_pins']}",
         f"helper margin {config['helper_margin_mib']} MiB",
+        f"placement counts {(config['placement_counts'] or {'sha256': 'compiled'})['sha256']}",
     ]
     for part in PARTS:
         done = (root / f"{part}.json").is_file()
@@ -1575,7 +1617,7 @@ def finish(root, config, without=(), reason=None):
     if "coding" in values:
         clearly_worse = coding_stop(json.loads(values["coding"].read_text()))
     keys = ("pack", "expert_list_sha256", "inventory", "expert_pair_split", "expert_primary_pins",
-            "helper_margin_mib", "source_revision", "release_sha256", "artifact_sha256", "engram_sha256", "image",
+            "helper_margin_mib", "placement_counts", "source_revision", "release_sha256", "artifact_sha256", "engram_sha256", "image",
             "max_context")  # fmt: skip
     startup_value = json.loads(values["startup"].read_text())["steps"]["c16"]
     atomic_json(
@@ -1972,6 +2014,9 @@ def main():
         "--speed-latest", metavar="HH:MM", default="04:30", help="time the packs then in any case"
     )
     parser.add_argument("--split", choices=balance.SPLITS, default="layer-balanced")
+    parser.add_argument(
+        "--counts", type=Path, metavar="FILE", help="with --seal: place the pack's experts by these"
+    )
     parser.add_argument("--pins", choices=PINS, default="auto")
     parser.add_argument(
         "--baseline-split",
@@ -2020,13 +2065,16 @@ def main():
         parser.error(f"the extra speed pairs run together: {', '.join(EXTRA_SPEED)}")
     if args.allow_rollback and not args.seal:
         parser.error("--allow-rollback belongs to --seal")
+    if args.counts and (not args.seal or args.backup):
+        parser.error("--counts belongs to --seal of one pack")
     root = RUNS / args.pack
     parts = [part for part in PARTS if part in (args.only or PARTS)]
     try:
         if args.seal:
             settings = (args.split, args.pins, args.baseline_split, args.allow_rollback)
             if args.backup in (None, args.pack):
-                plans = {args.pack: seal(args.pack, *settings)}
+                counts = args.counts.resolve() if args.counts else None
+                plans = {args.pack: seal(args.pack, *settings, counts=counts)}
             else:
                 plans = seal_both(args.pack, args.backup, *settings)
             paths = {RUNS / pack / "plan.json": config for pack, config in plans.items()}

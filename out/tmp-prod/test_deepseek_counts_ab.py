@@ -7,29 +7,29 @@ from test_deepseek_pack_gate import config
 
 @pytest.fixture(autouse=True)
 def restore_gates(monkeypatch):
-    for module, names in (
-        (ab.balance, ("BUILD", "ROOT", "NAME", "PARTS", "ENTRY")),
-        (ab.pack, ("BUILD", "MARGIN_BUILDS")),
-    ):
-        for name in names:
-            monkeypatch.setattr(module, name, getattr(module, name))
+    for name in ("ROOT", "NAME", "PARTS", "ENTRY"):
+        monkeypatch.setattr(ab.balance, name, getattr(ab.balance, name))
 
 
 def test_the_container_gets_both_inputs_and_this_script(tmp_path):
     ab.bind_modules(tmp_path)
     counts = {"path": "/private/counts.txt", "sha256": "0"}
-    argv = ab.launch_argv(config() | {"counts": counts}, tmp_path)
-    assert f"type=bind,src=/private/counts.txt,dst={ab.COUNTS},readonly" in argv
+    argv = ab.launch_argv(config() | {"placement_counts": counts}, tmp_path)
+    assert f"type=bind,src=/private/counts.txt,dst={ab.pack.COUNTS},readonly" in argv
     assert any(item.endswith("dst=/contexts,readonly") for item in argv)
     assert "/gate/deepseek_counts_ab.py --worker" in argv[-4]
-    assert any(f"volume-subpath={ab.BUILD.name}" in item for item in argv)
+    assert any(f"volume-subpath={ab.pack.BUILD.name}" in item for item in argv)
     assert argv.index("sh") > argv.index(config()["image"]) > argv.index("--mount")
 
 
-def test_counts_are_read_once_per_expert():
-    assert ab.counts_lines("# x\n\n0:3 7\n39:383 0\n") == {(0, 3): 7, (39, 383): 0}
-    with pytest.raises(RuntimeError, match="second"):
-        ab.counts_lines("0:3 7\n0:3 8\n")
+def test_the_arms_differ_only_in_the_counts(monkeypatch):
+    counts = {"path": "/private/counts.txt", "sha256": "ab"}
+    served = [*config()["argv"]["new"], *ab.pack.counts_option(counts), "--last", "1"]
+    monkeypatch.setattr(ab.pack, "seal", lambda *_, **__: {"argv": {"new": served}})
+    arms = ab.seal("a", "/private/counts.txt")["argv"]
+    assert arms["counts"] == served
+    assert "ab:/packs/placement-counts.txt" in served
+    assert arms["compiled"] == [*config()["argv"]["new"], "--last", "1"]
 
 
 def rows(c, ms, count):
