@@ -1,10 +1,13 @@
 """Build a marked decomp pack with every codec pair family from planes that already exist.
 
 The base is a sealed unmarked decomp pack with its IQ2_XS control: the llama.cpp IQ2_XS encoding of
-every source MXFP4 record. Each such record then has up to four encodings of the same expert per
-plane (MXFP4, IQ2_XS, MXB3 made from its MXFP4 words with equal importances and, for a cal1 core
-record, the inherited layer codec), so a mixed record stays a valid expert. The pack qualifies loading, placement and
-numerics; it is not a quality candidate.
+every source MXFP4 record. Each such record then has up to five encodings of the same expert per
+plane (MXFP4, IQ2_XS, MXB3 and VQ4B6 made from its MXFP4 words with equal importances and, for a cal1
+core record, the inherited layer codec), so a mixed record stays a valid expert. The pack qualifies
+loading, placement and numerics; it is not a quality candidate.
+
+Every VQ4B6 plane stores the same books in another order, so a kernel that reads the table of another
+record computes wrong weights.
 
 With --hollow the base's large objects become file holes except for the planes the map changes, so
 the CPU load and placement check does not read or store the whole pack.
@@ -21,17 +24,19 @@ from pathlib import Path
 import gguf
 import numpy as np
 
+from tools.artifact import vq4b6
 from tools.artifact.container import Artifact
 from tools.artifact.ggml_layouts import decode_iq_lane_tiles_plane, encode_iq_lane_tiles_plane
 from tools.convert.deepseek_v4_1_flash import mixed_decomp as mix
-from tools.convert.deepseek_v4_1_flash import mxb3_encode
+from tools.convert.deepseek_v4_1_flash import mxb3_encode, vq4_encode
 from tools.convert.deepseek_v4_1_flash import profiles as p
 from tools.convert.deepseek_v4_1_flash.inventory import HIDDEN, INTERMEDIATE
-from tools.convert.deepseek_v4_1_flash.pack_1214_delta import iq_plane_payloads
+from tools.convert.deepseek_v4_1_flash.pack_1214_delta import iq_plane_payloads, mxfp4_values
 
 CONTROL = "iq2_xs"
 SMALL_OBJECT_BYTES = 64 << 20
 COPY_BYTES = 8 << 20
+ENCODER_THREADS = 4
 
 
 def choose(native, core, default):
@@ -47,6 +52,13 @@ def choose(native, core, default):
         ("mxfp4", "mxb3"),
         (CONTROL, "mxb3"),
         ("mxb3", "mxfp4"),
+        ("vq4b6", "vq4b6"),
+        ("vq4b6", CONTROL),
+        ("mxfp4", "vq4b6"),
+        ("vq4b6", "mxb3"),
+        (CONTROL, "vq4b6"),
+        ("vq4b6", "mxfp4"),
+        ("mxb3", "vq4b6"),
     )
     families = (
         *anywhere,
@@ -54,6 +66,8 @@ def choose(native, core, default):
         (gate, "mxfp4"),
         (CONTROL, down),
         (gate, CONTROL),
+        ("vq4b6", down),
+        (gate, "vq4b6"),
     )
     changes = {}
     turn = 0
@@ -78,14 +92,31 @@ def pair_map(base):
     return changes
 
 
-def mxb3_plane(plane, part):
-    """Encode a stored MXFP4 plane as MXB3 in place, row for row."""
+def mxb3_plane(codes, scales, _seed):
+    blocks = mxb3_encode.encode(codes, scales, np.ones(2 * codes.shape[1]))
+    return encode_iq_lane_tiles_plane(blocks, "MXB3_BOOK64")
+
+
+def vq4b6_plane(codes, scales, seed):
+    rows = mxfp4_values(codes, scales)
+    blocks = vq4_encode.encode(rows, np.ones(rows.shape[1], np.float32), threads=ENCODER_THREADS)
+    # Book b becomes book b + shift: bits 0..4 of the eight descriptors after the base byte.
+    shift = 1 + seed % 31
+    descriptors = blocks[..., 1:9]
+    descriptors[...] = (descriptors & 0xE0) | ((descriptors + shift) & 0x1F)
+    return encode_iq_lane_tiles_plane(blocks, "VQ4B6_BOOK32", np.roll(vq4b6.BOOKS, shift, axis=0))
+
+
+FROM_NATIVE = {"mxb3": mxb3_plane, "vq4b6": vq4b6_plane}
+
+
+def from_native(plane, part, codec, seed):
+    """Encode a stored MXFP4 plane in another codec, row for row."""
     rows, k = (2 * INTERMEDIATE, HIDDEN) if part == "gate_up" else (HIDDEN, INTERMEDIATE)
     segments = decode_iq_lane_tiles_plane(np.frombuffer(plane, np.uint8), "MXFP4_E2M1", rows, k)
     scales = segments[..., :8].reshape(rows, -1)
     codes = segments[..., 8:].reshape(rows, -1)
-    blocks = mxb3_encode.encode(codes, scales, np.ones(k))
-    return encode_iq_lane_tiles_plane(blocks, "MXB3_BOOK64").tobytes()
+    return FROM_NATIVE[codec](codes, scales, seed).tobytes()
 
 
 def supplier(base, control):
@@ -104,11 +135,12 @@ def supplier(base, control):
                 core[layer].index(source),
             )
             return mix._read_plane(base, record, part, mix.plane_bytes(codec, part))
-        if codec == "mxb3":
+        if codec in FROM_NATIVE:
             _, records = mix._w0_records(base, layer, core[layer])
             native_bytes = mix.plane_bytes("mxfp4", part)
             plane, origin = mix._read_plane(base, records[source], part, native_bytes)
-            return mxb3_plane(plane, part), origin | {"encoder": "equal importances"}
+            seed = 97 * layer + source
+            return from_native(plane, part, codec, seed), origin | {"encoder": "equal importances"}
         if codec != CONTROL:
             raise ValueError(f"layer {layer}: no existing {codec} {part} plane for {source}")
         native = p.native_ids(base, layer, p.DECOMP)

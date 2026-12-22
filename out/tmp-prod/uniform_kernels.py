@@ -2,7 +2,7 @@
 """Check that uniform packs run the base build's kernel instructions (CPU only, about a minute).
 
     uniform_kernels.py BASE_BUILD NEW_BUILD
-    uniform_kernels.py --r9700-digest BUILD
+    uniform_kernels.py --r9700-digest BUILD CODEC
 
 Runs where both build trees and the GPU toolchains are visible. The kernels of a uniform pack are the
 ones the base build has. On the 5090 each must have a twin with identical instructions, or a
@@ -10,8 +10,8 @@ counterpart that adds at most a few and is then listed. On the R9700 its counter
 argument `Mixed` false) may differ only by a few scheduling instructions: the larger kernel-argument
 struct reorders some scalar loads.
 
-The second form prints one SHA-256 of every R9700 expert kernel's instructions, with operands, so that
-test results of one build can be tied to another.
+The second form prints one SHA-256 of the instructions, with operands, of the R9700 projection kernels
+of one codec (its IqExpertCodec value), so that its test results on one build can be tied to another.
 """
 
 import collections
@@ -30,10 +30,8 @@ CUDA_OBJECTS = (
     "src/CMakeFiles/ninfer_ops.dir/ops/launcher/iq_expert_partition.cu.o",
     "src/CMakeFiles/ninfer_core.dir/core/expert_mailbox.cu.o",
 )
-HIP_MIXED_OBJECT = (
-    "src/CMakeFiles/ninfer_hip_ops.dir/ops/r9700/iq_clamped_experts_helper_mixed.hip.o"
-)
-HIP_OBJECT = "src/CMakeFiles/ninfer_hip_ops.dir/ops/r9700/iq_clamped_experts_helper.hip.o"
+HIP_OBJECTS = "src/CMakeFiles/ninfer_hip_ops.dir/ops/r9700"
+HIP_OBJECT = f"{HIP_OBJECTS}/iq_clamped_experts_helper.hip.o"
 # The base has 64 gfx1201 kernels here, the largest of about 7,500 instructions.
 MAX_LENGTH_CHANGE = 6
 # The partition and mailbox kernels take a larger argument struct on the 5090 as well.
@@ -76,14 +74,14 @@ def hip_disassembly(path):
 
 
 def hip_kernels(path):
-    text = hip_disassembly(path)
+    """The instruction lines of each kernel, without addresses and symbols of the build tree."""
     kernels, name = {}, None
-    for line in text.splitlines():
+    for line in hip_disassembly(path).splitlines():
         if found := re.match(r"^(?:[0-9a-f]+ )?<(.*)>:", line):
             name = found[1]
             kernels[name] = []
         elif name and line.strip():
-            kernels[name].append(line.split()[0])
+            kernels[name].append(re.sub(r"<.*?>|//.*", "", line).strip())
     names = demangle(kernels, "c++filt")
     return {
         re.sub(
@@ -140,7 +138,7 @@ def check_hip(base, new):
         if other is None:
             failures.append(f"R9700 {name}: missing")
             continue
-        a, b = collections.Counter(code), collections.Counter(other)
+        a, b = (collections.Counter(line.split()[0] for line in c) for c in (code, other))
         work = {
             op: b[op] - a[op] for op in a.keys() | b.keys() if a[op] != b[op] and WORK.match(op)
         }
@@ -153,22 +151,22 @@ def check_hip(base, new):
     return failures
 
 
-def r9700_digest(build):
-    """Hash the kernels' instructions; addresses and symbol names depend on the build tree."""
-    kernels = []
-    for path in (HIP_OBJECT, HIP_MIXED_OBJECT):
-        # The text before the first symbol names the temporary file.
-        for line in hip_disassembly(build / path).splitlines():
-            if re.match(r"^(?:[0-9a-f]+ )?<.*>:", line):
-                kernels.append([])
-            elif kernels and line.strip() and "file format" not in line:
-                kernels[-1].append(re.sub(r"<.*?>|//.*", "", line).strip())
-    return hashlib.sha256("\0".join(sorted(map("\n".join, kernels))).encode()).hexdigest()
+def r9700_digest(build, codec):
+    argument = f"IqExpertCodec){codec},"
+    kernels = [
+        "\n".join([name, *code])
+        for path in sorted((build / HIP_OBJECTS).glob("iq_clamped_experts_helper*.hip.o"))
+        for name, code in hip_kernels(path).items()
+        if argument in name
+    ]
+    if not kernels:
+        raise SystemExit(f"{build} has no R9700 kernels of codec {codec}")
+    return hashlib.sha256("\0".join(sorted(kernels)).encode()).hexdigest()
 
 
 def main():
     if sys.argv[1] == "--r9700-digest":
-        print(r9700_digest(Path(sys.argv[2])))
+        print(r9700_digest(Path(sys.argv[2]), int(sys.argv[3])))
         return 0
     base, new = map(Path, sys.argv[1:3])
     failures = check_cuda(base, new) + check_hip(base, new)
