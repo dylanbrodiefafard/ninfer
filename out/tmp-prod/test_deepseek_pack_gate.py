@@ -865,7 +865,7 @@ def test_a_pack_runs_with_its_placement_counts_everywhere(tmp_path, monkeypatch)
     @contextlib.contextmanager
     def workload(argv, _log, env=None):
         started.append((argv, env))
-        yield SimpleNamespace(wait=lambda: 1)
+        yield SimpleNamespace(wait=lambda: 1, returncode=1)
 
     monkeypatch.setattr(pack.gate, "workload", workload)
     with pytest.raises(RuntimeError, match="P5 failed"):
