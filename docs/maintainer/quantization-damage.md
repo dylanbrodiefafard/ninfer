@@ -250,10 +250,50 @@ Gate design lessons:
   counts are strong evidence, not proof. Tool declarations, default effort, gateways that drop
   fields, and client-built briefs all differ silently. If prompts differ, score the exact local
   prompt on the reference model instead.
+- **Count rows by kind, not only by workload:** prompt, reasoning, answer, tool call, control. Agent sessions are
+  mostly prompt text, so importance and input captures can describe text that the served model never
+  processes in its later layers. In DeepSeek-V4.1-Flash an encoder change removed more than half of the output error on
+  such a capture and about 5% on unseen replies.
+- **Judge an encoder on whole-expert output error and output length,** on held-out replies. Minimizing weight error alone can shrink
+  the output of an expert.
+- An optimizer that weights workloads must stop when one of them has no data. Dropping it silently
+  gives a list that looks complete.
+- **Label results as calculated or measured.** A speed from a placement model, a missed router share on unseen sessions and a fitted KL change are calculated;
+  they do not replace a scored arm or a served gate. A speed model must include the cost of every additional format in a mixed call, and calls of mixed formats must be
+  measured, not summed from single-format calls.
+- **Uncalibrated limits for two placements.** A KL or top-1 limit that was calibrated for one placement fails by rounding when it compares two valid placements.
+  On random tokens, top-1 is a coin toss. Compare three placements of one pack, with each lane and step counted once, and fail only when the largest pair KL is
+  proven above 1.5 times the smallest or lane correlation exceeds 0.05; report top-1. The thresholds are chosen, not derived, and a ratio of 1.47 was already close;
+  the rule cannot see an error common to all three placements. Before blaming a kernel, rebuild with the same placement and compare bits.
 - Set every mode explicitly and check the reply for it. A request labelled "thinking off" counts only
   if it used no reasoning tokens.
 - **Fix the reading thresholds before the run:** what counts as high, low and mixed, and what each
-  outcome will mean.
+  outcome will mean. Compare the predicted effect with the expected interval first. If the run may not resolve it,
+  define "unclear" and its consequence too.
+- **Separate the price of removals from the gain in precision.** When bytes move from rare experts to better codecs, score an arm
+  with the removals alone. An interval that contains zero does not show that removals are free.
+- **Test the downgrades too.** A new allocation at equal size lowers the codec of many experts while the
+  average improves. Report how much router weight gets a worse codec; arms that only raise experts do not cover it.
+- Repeat a baseline arm in a second run before using small differences. A copy of a result file is not a repeat.
+- **Know the noise before reading a difference.** In one 640-row panel the same packed arm scored 0.0568, 0.0583 and 0.0613 in three runs on
+  different cards, and a null arm differed by 0.006 from its twin. A repeat of one candidate moved its gain from +0.0057 to −0.0023. Single runs
+  cannot settle differences below about 0.005 KL here. Exact repeats of batched runs match on a small share of rows, which is normal. On short
+  first-token probes a repeat moved the packed arm by more than 2 nats, so such probes show direction, not rank.
+- **Do not trust an interval over three prompts.** A control arm (the same pack scored again) once showed −0.0029 [−0.0054, −0.0003] on three prompts. A single run that lands within the noise (here ±0.005) needs a repeat, and the mean of both decides; one run alone calls a difference better or worse wrongly in roughly half the cases at realistic noise. A check made on rows after seeing the scores (for example, the rows not used to choose the lists) is supporting only.
+- **Count units, not rows.** Sessions that share a prompt are one unit; eight sessions built from three prompts have three units. Average by unit,
+  report row means beside it, and call a result "not shown" when the two disagree in sign.
+- **Set the rule for the unclear case and for a tie before the run,** including the value a mean must reach (a result of +0.00099 against a threshold of
+  +0.001 is not rounded up). A rule changed after one score has been seen applies only to scores not yet seen; say which scores were known. A test
+  without a rule, such as a News arm that scored slightly worse, is reported as a single observation, and its rule is written before the next score.
+- **Lower expert output error is not a better model.** A format change cut whole-expert output error in every tested expert (19–23%), yet the same planes lowered
+  the coding and News scores in three separate tests. Local error and output length decide whether an encoder is correct; only the whole-model score decides whether
+  a plane is worth its bytes. Gate/up and down planes can differ in sensitivity by a factor of about 2.4 per byte, so test them separately.
+- **Approval covers the description.** If a pack differs from what the owner approved (codecs, size, speed, turn control), it is not approved; ask. Assemble nothing on the strength of an earlier general approval.
+- **Check a start with a real request.** A fault during warm-up can leave a server up but unavailable, so a health endpoint is not enough.
+- **Test the test before the product.** A failing integrity or damage check was a use-after-free in the test itself. A check that cannot see damage (for example, scales that are always finite)
+  must say so in its documentation, and a conversion step can hide a fault by itself: one NaN pattern rounded to zero.
+- **A finite check is not an integrity check.** Most flipped bits give finite wrong values, and clamps and quantizers can turn a NaN into
+  plausible zeros. Checksum stored state and copies, and record which physical device each test used.
 - State the scope of an interval. Many cut points in one story, or many functions under one agent prompt,
   describe that story or prompt only.
 - Record which model produced each dataset, by date if an alias changed models.
@@ -300,6 +340,10 @@ Gate design lessons:
   Keep sealed gate inputs, including the harness files and server binary, fixed for the campaign.
 - Treat agent session logs and worker event logs as data sinks. Workers reading private data
   must write their own logs inside the private store, with restricted permissions.
+- CPU priority set with `nice` does not act between containers in separate control groups. Use an idle scheduling class
+  and separate cores for background work, and check how long the GPU program waits for the CPU.
+- Bind a kernel qualification to the compiled kernel, and compare digests after every merge. A build can silently keep an old kernel if
+  its sources change while it runs.
 - Assign a single owner to each scan or other CPU job running alongside GPU work to avoid
   duplicate jobs competing for shared resources. In one case, duplicate scans slowed a GPU
   job by about 40%.
