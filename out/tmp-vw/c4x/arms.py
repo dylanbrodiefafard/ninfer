@@ -115,14 +115,14 @@ KINDS = (
 RESTORE = (31, 189)
 BOOK_BYTES = 14_515_200  # One expert in MXB3_BOOK64.
 # Importance-weighted squared error relative to the source, by codec (held-out planes, 2026-12-21).
-# vq4b6 has 0.60-0.62 of iq1_m's output error on the first experts measured with its final books; 0.115 is 0.63.
-# vq4b7 has 0.97-0.99 of iq2_xs's output error on the same first experts.
+# The vq4 codecs follow from the whole-expert output errors of ten held-out experts: vq4b6 has 0.62 of iq1_m's and 1.06
+# of iq2_xxs's, vq4b7 0.94 of iq2_xs's and 0.71 of iq2_xxs's.
 ERROR = {
     "iq1_m": 0.182,
     "vq4b6": 0.115,
     "iq2_xxs": 0.110,
     "iq2_xs": 0.082,
-    "vq4b7": 0.080,
+    "vq4b7": 0.077,
     "mxb3": 0.0124,
 }
 USED = ("iq1_m", "iq2_xxs", "iq2_xs", "mxb3")  # What a list may use without --codecs.
