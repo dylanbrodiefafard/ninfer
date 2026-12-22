@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+import deepseek_message_checkpoint_check as messages
 import deepseek_pack_gate as pack
 import pytest
 
@@ -62,7 +63,12 @@ def test_the_server_parts_run_with_the_memory_limits_of_the_start_script(tmp_pat
     (tmp_path / "memory.swap.peak").write_text("0\n")
     with pack.MemoryWatch("startup") as watch:
         pass
-    assert watch.result() == {"peak_gib": 25.0, "gpu_free_mib": 290, "swap_peak_bytes": 0}
+    assert watch.result() == {
+        "peak_gib": 25.0,
+        "gpu_free_mib": 290,
+        "swap_peak_bytes": 0,
+        "failed_samples": 0,
+    }
     with pack.MemoryWatch("speed") as timed:
         pass
     assert timed.result()["gpu_free_mib"] is None
@@ -296,6 +302,22 @@ def test_finish_leaves_out_only_named_measured_parts(tmp_path, monkeypatch):
     monkeypatch.setattr(pack, "codec_gate_missing", lambda _: gap)
     pack.finish(tmp_path, sealed, ["coding", "starts"], "no time")
     gap = None
+    monkeypatch.setattr(pack, "BUILD_CHECKS", {"tiers": tmp_path / "tiers-check.json"})
+    monkeypatch.setattr(pack, "OPTIONAL_CHECKS", {"load": tmp_path / "load-check.json"})
+    # A check that is missing, failed, without a server or of an earlier server gives no receipt.
+    server = pack.gate.SERVER
+    for check in (
+        None,
+        {"binaries": {server: "0" * 64}},
+        {"status": "fail", "server_sha256": "b" * 64},
+        {"status": "pass"},
+        {"status": "pass", "server_sha256": "0" * 64},
+    ):
+        if check:
+            pack.BUILD_CHECKS["tiers"].write_text(json.dumps(check))
+        pack.finish(tmp_path, sealed, ["coding", "starts"], "no time")
+    assert not published
+    pack.BUILD_CHECKS["tiers"].write_text(json.dumps({"binaries": {server: "b" * 64}}))
     pack.finish(tmp_path, sealed)
     pack.finish(tmp_path, sealed, ["coding"], "no time")
     assert not published
@@ -306,6 +328,35 @@ def test_finish_leaves_out_only_named_measured_parts(tmp_path, monkeypatch):
     receipt = published["complete.json"]
     assert receipt["missing_parts"] == ["coding", "starts"]
     assert receipt["missing_reason"] == "no time" and receipt["coding_clearly_worse"] is None
+    assert receipt["optional_checks_missing"] == ["load"] and list(receipt["build_checks"]) == [
+        "tiers"
+    ]
+
+
+def test_nothing_runs_before_the_pack_is_correct(tmp_path, monkeypatch):
+    ran = []
+    monkeypatch.setattr(pack, "take_earlier", lambda *_: None)
+    monkeypatch.setattr(pack, "take_shared", lambda *_: None)
+    monkeypatch.setattr(pack, "run_part", lambda _root, _config, part, *_: ran.append(part))
+    for part in ("startup", "longctx", "server", "speed", "turns"):
+        assert "needs a pass of `correct`" in pack.attempt(tmp_path, {"pack": "p"}, part, None)
+    assert not ran
+    (tmp_path / "correct.json").write_text("{}")
+    assert pack.attempt(tmp_path, {"pack": "p"}, "startup", None) is None and ran == ["startup"]
+
+
+def test_the_message_check_counts_only_for_the_server_that_is_built(tmp_path, monkeypatch):
+    receipt, built = tmp_path / "result.json", "b" * 64
+    monkeypatch.setattr(messages.gate, "run", lambda *_: f"{built}  server\n")
+    assert not messages.passed(receipt)
+    for value, expected in (
+        ({"status": "pass"}, False),
+        ({"status": "fail", "server_sha256": built}, False),
+        ({"status": "pass", "server_sha256": "a" * 64}, False),
+        ({"status": "pass", "server_sha256": built}, True),
+    ):
+        receipt.write_text(json.dumps(value))
+        assert messages.passed(receipt) is expected
 
 
 def test_until_never_starts_a_part_that_would_end_later(tmp_path, capsys):

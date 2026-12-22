@@ -8,7 +8,8 @@
             the cached tokens and the time to the first token of the request after the cancelled one
 
 Without --execute this prints the container command. It refuses to start beside production or
-without both GPU locks. A part that has passed is not run again. `served` holds the TIMED-RUN mark.
+without both GPU locks. A part that has passed with this very server is not run again; after a rebuild it is.
+`served` holds the TIMED-RUN mark.
 """
 
 import argparse
@@ -245,10 +246,15 @@ def gpu_test(part, output):
 
 
 def worker(part, output):
+    server = gate.digest(BUILDS["after"] / gate.SERVER)
     results, problems = SERVED[part](output) if part in SERVED else gpu_test(part, output)
     status = "fail" if problems else "pass"
     (output / "result.json").write_text(
-        json.dumps({"status": status, "problems": problems, "results": results}, indent=1) + "\n"
+        json.dumps(
+            {"status": status, "server_sha256": server, "problems": problems, "results": results},
+            indent=1,
+        )
+        + "\n"
     )
     print(status.upper(), *problems, sep="\n  ", flush=True)
     return 1 if problems else 0
@@ -286,6 +292,16 @@ def launch_argv(part, output):
     return [*argv, IMAGE, "-ec", ENTRY, "sh", str(60 * MINUTES[part][1]), part, "--output=/ab"]
 
 
+def passed(receipt):
+    """Whether the part has passed with the server that is built now."""
+    if not receipt.is_file():
+        return False
+    value = json.loads(receipt.read_text())
+    server = BUILDS["after"] / gate.SERVER
+    built = gate.run("docker", "exec", gate.BUILDER, "sha256sum", str(server)).split()[0]
+    return (value["status"], value.get("server_sha256")) == ("pass", built)
+
+
 def stop(signum, _frame):
     raise SystemExit(128 + signum)
 
@@ -309,7 +325,7 @@ def main(description):
         return worker(options.part, options.output)
     output = ROOT / options.part
     receipt = output / "result.json"
-    if receipt.is_file() and json.loads(receipt.read_text())["status"] == "pass":
+    if passed(receipt):
         print(f"already passed: {receipt}")
         return 0
     argv = launch_argv(options.part, output)
@@ -320,6 +336,7 @@ def main(description):
     gate.check_production()
     gate.check_memory()
     output.mkdir(parents=True, exist_ok=True)
+    receipt.unlink(missing_ok=True)  # A run that ends early leaves none.
     try:
         with codec.timed_run("served" if options.part in SERVED else ""):
             return subprocess.run(argv, check=False).returncode

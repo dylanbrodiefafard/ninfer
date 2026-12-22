@@ -18,7 +18,8 @@ Both packs run on the same build in the same session. Parts, in running order:
 `correct`, `startup`, `longctx` and `server` must pass. The others are measured: --report shows them
 beside 03u4n with 95% intervals, and the owner decides. Coding clearly worse than 03u4n is reported as
 STOP. start-deepseek-1214.sh starts the pack only from the receipt complete.json, with the split and pins
-that ran here. The receipt needs every part but speed-2 to speed-4. When the owner decides to start without a
+that ran here. The receipt needs every part but speed-2 to speed-4, the codec gate, and the passes in
+BUILD_CHECKS of deepseek_helper_check.py and deepseek_message_checkpoint_check.py on this very server. When the owner decides to start without a
 measured part, --finish --without PART --reason TEXT names it in the receipt.
 
 An evening runs both packs with one command: --pack ID --backup ID --execute --play-from HH:MM. From then
@@ -222,6 +223,18 @@ CODEC_MINUTES = {
     part: codec.minutes(part)[0] for part in CODEC_PARTS
 }  # Before STEPS is replaced below.
 CODEC_ROOT = codec.results_root(BUILD.name)
+# The receipts of deepseek_helper_check.py and deepseek_message_checkpoint_check.py that a release needs. Each
+# names the server it ran with. A build without one of the branch's changes needs a shorter list.
+HELPER_PARTS = ("kernels", "op", "sanitizer", "disk", "feeder", "ahead", "engine", "decode", "failed",
+                "recheck", "tiers", "replay")  # fmt: skip
+MESSAGES = Path(f"{codec.HELPER_CHECK}-messages")
+BUILD_CHECKS = {part: codec.HELPER_CHECK / f"{part}.json" for part in HELPER_PARTS} | {
+    "message check program": MESSAGES / "program/result.json"
+}
+# Measured or unused in production: reported, but no condition.
+OPTIONAL_CHECKS = {part: codec.HELPER_CHECK / f"{part}.json" for part in ("load", "full")} | {
+    "message check served": MESSAGES / "served/result.json"
+}
 PLAY = RUNS / "play.json"
 FAILED = gate.CHECKOUT / "out/tmp-prod/evening-FAILED"  # A line for each failed part, at once.
 PACK_PARTS = tuple(part for part in PARTS if part in STEPS)
@@ -1107,7 +1120,7 @@ class MemoryWatch:
 
     def __init__(self, part):
         self.watch_gpu = part not in TIMED
-        self.peak_bytes, self.gpu_free_mib = 0, None
+        self.peak_bytes, self.gpu_free_mib, self.failed_samples = 0, None, 0
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self.run)
 
@@ -1126,7 +1139,10 @@ class MemoryWatch:
 
     def run(self):
         while not self.stop.wait(2):
-            self.sample()
+            try:
+                self.sample()
+            except (OSError, ValueError, subprocess.SubprocessError):
+                self.failed_samples += 1  # One slow nvidia-smi must not end the watch.
 
     def __enter__(self):
         self.sample()
@@ -1145,6 +1161,7 @@ class MemoryWatch:
             "peak_gib": round(self.peak_bytes / (1 << 30), 2),
             "gpu_free_mib": self.gpu_free_mib,
             "swap_peak_bytes": swapped,
+            "failed_samples": self.failed_samples,
         }
         print(f"container memory: {value}", flush=True)
         if swapped or killed:
@@ -1493,6 +1510,23 @@ def codec_gate_missing(config):
     return None
 
 
+def checks_missing(config, checks):
+    """The names of `checks` that have not passed with exactly the server of this campaign."""
+
+    def passed(path):
+        if not path.is_file():
+            return False
+        value = json.loads(path.read_text())
+        if "status" in value:  # The message check keeps the results of a failed run too.
+            return (value["status"], value.get("server_sha256")) == (
+                "pass",
+                config["release_sha256"],
+            )
+        return value["binaries"][gate.SERVER] == config["release_sha256"]
+
+    return [name for name, path in checks.items() if not passed(path)]
+
+
 def speed_table(root):
     finished_pairs = speed_pairs(root)
     quiet = quiet_pairs(finished_pairs, play_intervals())
@@ -1648,6 +1682,9 @@ def report(root, config):
             f"THE CODEC GATE OF THIS BUILD HAS NOT PASSED: {missing}. No result here counts before it"
             " does; after a fix that changes the build, all of them are void"
         )
+    for label, checks in (("REQUIRED", BUILD_CHECKS), ("optional", OPTIONAL_CHECKS)):
+        if missing := checks_missing(config, checks):
+            lines.append(f"{label} checks not passed with this server: {', '.join(missing)}")
     speed, _ = speed_table(root)
     lines += speed
     for part in SCORING:
@@ -1698,6 +1735,9 @@ def finish(root, config, without=(), reason=None):
     if codec_gap := codec_gate_missing(config):
         print(f"No receipt yet; the codec gate of this build: {codec_gap}")
         return
+    if gap := checks_missing(config, BUILD_CHECKS):
+        print(f"No receipt yet; checks not passed with this server: {', '.join(gap)}")
+        return
     values = {part: path for part, path in values.items() if part not in missing}
     clearly_worse = None
     if "coding" in values:
@@ -1714,6 +1754,8 @@ def finish(root, config, without=(), reason=None):
         | {
             "placement_digest": startup_value["placement_digest"],
             "parts": {part: gate.digest(path) for part, path in values.items()},
+            "build_checks": {name: gate.digest(path) for name, path in BUILD_CHECKS.items()},
+            "optional_checks_missing": checks_missing(config, OPTIONAL_CHECKS),
         },
     )  # fmt: skip
     print(root / "complete.json")
@@ -1832,6 +1874,8 @@ def attempt(root, config, part, until, may_start=lambda: None):
         if (root / f"{part}.json").is_file():
             print(f"{config['pack']} {part}: done", flush=True)
             return None
+        if part != "correct" and not (root / "correct.json").is_file():
+            raise RuntimeError("needs a pass of `correct` first")
         print(f"{config['pack']} {part}", flush=True)
         run_part(root, config, part, until, may_start)
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
