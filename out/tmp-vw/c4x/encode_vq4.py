@@ -4,7 +4,10 @@ Takes the experts in the order of their coding router share and writes one file 
 importance that 03u4n's own planes used. So a test arm differs from 03u4n by the codec alone, and the experts
 that are there when it is made are the most used ones. The same command resumes.
 
-usage: encode_vq4.py OUT [--count N] [--threads N]
+With --feedback FACTORS it encodes gate and up again with error feedback, for the experts that PLAIN has, a folder
+of an earlier run, and copies their down matrix. Experts whose gate and up are not IQ1_M are left out.
+
+usage: encode_vq4.py OUT [--count N] [--threads N] [--feedback FACTORS --plain PLAIN --except RECORDS.json]
 """
 
 import argparse
@@ -26,12 +29,29 @@ def main():
     parser.add_argument("out", type=Path)
     parser.add_argument("--count", type=int, default=3000)
     parser.add_argument("--threads", type=int, default=5)
+    parser.add_argument("--feedback", type=Path, help="folder of the layers' factors")
+    parser.add_argument("--plain", type=Path)
+    parser.add_argument("--except", dest="skip", type=Path, help="records to leave out")
     args = parser.parse_args()
     torch.set_num_threads(1)
     args.out.mkdir(parents=True, exist_ok=True)
     pack = arms.Pack()
     order = arms.most_used(pack, arms.v4_shares(), "iq1_m")[: args.count]
-    cpu, encoder = torch.device("cpu"), vq4.encoder()
+    factors = None
+    if args.feedback:
+        factors = [
+            np.load(args.feedback / f"L{x:02d}.npy", mmap_mode="r") for x in range(arms.LAYERS)
+        ]
+        skip = {tuple(map(int, r.split(":"))) for r in arms.read_json(args.skip)}
+        order = [
+            (x, e)
+            for x, e in order
+            if pack.pairs[x][0] == "iq1_m"
+            and (x, e) not in skip
+            and (args.plain / vq4.name(x, e)).exists()
+        ]
+    cpu = torch.device("cpu")
+    encoder = vq4.encoder(vq4.FEEDBACK_COMMIT if factors else vq4.COMMIT)
     decode = c3fwd.base.ExpertDecode(cpu)
     importance = functools.cache(forward.ExpertImportance)
     for layer in range(arms.LAYERS):
@@ -46,17 +66,24 @@ def main():
             path = args.out / vq4.name(layer, expert)
             if path.exists():
                 return False
-            planes = {}
+            planes, recipe, options = {}, encoder.recipe(), {}
+            if factors:
+                recipe, options = (
+                    f"{recipe}:feedback-{args.feedback.name}",
+                    {"factor": factors[layer]},
+                )
+                with np.load(args.plain / vq4.name(layer, expert)) as plain:
+                    planes |= {m: plain[m] for m in ("down",) if m in plain}
             for projection, matrix in enumerate(vq4.MATRICES):
-                if pack.pairs[layer][projection == 2] != "iq1_m":
+                if pack.pairs[layer][projection == 2] != "iq1_m" or matrix in planes:
                     continue
                 lazy = c3fwd.LazySource(source, layer, projection, cpu)
                 exact = decode.mxfp4(*lazy.get(torch.tensor([expert])))[0].float().numpy()
                 columns = importance(layer).columns(projection, expert)
-                planes[matrix] = encoder.encode(exact, columns, threads=1)
+                planes[matrix] = encoder.encode(exact, columns, threads=1, **options)
             partial = path.with_suffix(".partial")
             with partial.open("wb") as stream:
-                np.savez(stream, **planes, books=encoder.BOOKS, recipe=encoder.recipe())
+                np.savez(stream, **planes, books=encoder.BOOKS, recipe=recipe)
             partial.replace(path)
             return True
 

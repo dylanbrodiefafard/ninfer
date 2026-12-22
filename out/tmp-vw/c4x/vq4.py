@@ -17,6 +17,7 @@ import torch
 
 # The format's text is docs/maintainer/tensor-formats.md Section 3.9 of this commit of deepseek-1214-vq4.
 COMMIT = "89ce52a48"
+FEEDBACK_COMMIT = "334d63f6b"  # Its encoder also takes a factor for error feedback; format and books are the same.
 BOOKS_SHA256 = "7b112631325b46fe10d0dfa999e272d0b4cb47cea764687f3483f03fff059143"
 MATRICES = (
     "gate",
@@ -26,13 +27,13 @@ MATRICES = (
 SEGMENT_BYTES = 57
 
 
-def committed(path):
-    command = ["git", "-C", str(Path(__file__).parent), "show", f"{COMMIT}:{path}"]
+def committed(path, commit):
+    command = ["git", "-C", str(Path(__file__).parent), "show", f"{commit}:{path}"]
     return subprocess.run(command, check=True, stdout=subprocess.PIPE).stdout
 
 
 @functools.cache
-def encoder():
+def encoder(commit=COMMIT):
     """The committed encoder module, compiled, beside the measurement worktree's `tools`."""
     geometry = types.ModuleType("tools.artifact.geometry")
     geometry.VQ4B6_SEGMENT_BYTES = SEGMENT_BYTES
@@ -43,13 +44,13 @@ def encoder():
     before = {name: sys.modules.get(name) for name in ("tools.artifact.geometry", *names)}
     with tempfile.TemporaryDirectory(prefix="c4x-vq4-") as folder:
         source = Path(folder) / "vq4_encoder.cpp"
-        source.write_bytes(committed("tools/convert/deepseek_v4_1_flash/vq4_encoder.cpp"))
+        source.write_bytes(committed("tools/convert/deepseek_v4_1_flash/vq4_encoder.cpp", commit))
         sys.modules["tools.artifact.geometry"] = geometry
         try:
             for name, path in names.items():
                 module = sys.modules[name] = types.ModuleType(name)
                 module.__file__ = str(Path(folder) / Path(path).name)
-                exec(compile(committed(path), path, "exec"), module.__dict__)
+                exec(compile(committed(path, commit), path, "exec"), module.__dict__)
             module._library()  # Compile while its source is there; the module keeps the result.
         finally:
             for name, old in before.items():

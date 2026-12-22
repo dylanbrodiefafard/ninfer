@@ -355,14 +355,14 @@ def checked_upload(host, device, label):
     raise OSError(f"{label}: two copies to {device} differ from the host's")
 
 
-STAGED_BYTES = 1 << 16  # Copies up to this size are staged before the call returns.
+STAGED_BYTES = 1 << 16  # Smaller copies stay asynchronous: the reference makes thousands of them.
 
 
 def wait_for_large_copies():
     """Make a large copy from ordinary host memory wait, also where `non_blocking` is asked for.
 
-    For such a copy, ROCm pins the caller's memory and returns before the card has read it (DmaBlitManager in its
-    clr/rocclr/device/rocm/rocblit.cpp). The reference frees that memory at once, so the card could read something else.
+    The reference frees that memory as soon as the call returns. Neither CUDA nor ROCm documents that the card has read
+    it by then. On both, copies of 4 KB to 256 MB were safe in copy_test.py (2026-12-22, ROCm 10.0), so this is a guard.
     """
     move = torch.Tensor.to
 

@@ -39,7 +39,7 @@ usage: arms.py report  [--routes DIR]...           tables; numbers only
        arms.py raises  OUT.json --also LIST...     for each output of `final` an arm with only its 3-bit
                                                    experts and its removals; needs no encoded experts
        arms.py downgrades FINAL.json OUT.json --also DIR
-       arms.py vq4 DIR OUT.json
+       arms.py vq4 DIR OUT.json [--also FEEDBACK_DIR]
        arms.py common FIRST.json OUT.json --also SECOND.json
                                                    03u4n with only the worse codecs of a list, encoded in DIR
                                                    by encode_worse.py
@@ -102,6 +102,9 @@ MIN_REPLY_ROWS = 1000  # Below this, a workload has no usable reply rows for the
 # Proposed, for the owner to approve. Tool use with thinking off outside decompiling (`off`) has no
 # weight: the owner does not work that way. News requests that the app sends that way are `news`.
 WEIGHTS = {"code": 0.60, "dec": 0.15, "offdec": 0.10, "news": 0.15}
+# For the lists and the importance: a part of coding's weight goes to the sessions of 2026-12-21, which are few and unlike
+# the other coding rows. Lists chosen on half of them also miss less on the other half.
+LIST_WEIGHTS = WEIGHTS | {"code": 0.50, "work": 0.10}
 # The part of a workload that its turn control gets, in the choice of experts and in importance, and
 # the part of that for turn starts, where they are a kind of their own. Proposed.
 CONTROL_SHARE, START_PART = 0.05, 0.4
@@ -144,7 +147,8 @@ PRICES = (0.45, 0.6, 0.8, 1.0, 1.15, 1.25, 1.6, 2.0, 3.0)
 # these entries. The R9700 times of iq2_xs, mxb3 and mxfp4 were measured on 2026-12-21; its iq1_m and iq2_xxs, and
 # those of the 5090, are scaled from a prototype by their ratio to iq2_xs, and vq4b6 and vq4b7
 # have iq1_m's time for a byte.
-# cost-measured.json holds the R9700 times measured on 2026-12-21 at 4 and 12 routed columns (mean of both).
+# cost-measured.json holds times measured on 2026-12-21 and -22: R9700 at 4 and 12 routed columns, 5090 at 1 and 2
+# tokens an expert with the kernels of codec-v7 (means; mxb3 on the 5090 from the earlier test).
 COST = {
     # One read of an expert, [gate and up, down].
     "primary": {
@@ -1374,9 +1378,10 @@ def most_used(pack, shares, codec):
     return sorted(map(tuple, held.tolist()), key=lambda at: -share[at])
 
 
-def vq4_arms(pack, folder, shares):
+def vq4_arms(pack, folder, shares, feedback=None):
     """Test arms: 03u4n with the IQ1_M planes that encode_vq4.py has encoded in VQ4B6: all of them, only those of
-    gate and up, and only those of down."""
+    gate and up, and only those of down. With the folder `feedback` also `vq4f`: all of them, and gate and up with
+    error feedback where that folder has the expert."""
     share, arms = np.nanmean(shares["code"], axis=0), {"vq4": {}, "vq4-gate_up": {}, "vq4-down": {}}
     size = extents(CODECS)
     part, count, grown, better = 0.0, 0, dict.fromkeys(arms, 0), dict.fromkeys(arms, 0.0)
@@ -1406,6 +1411,18 @@ def vq4_arms(pack, folder, shares):
           ", ".join(f"{a}: {len(d)} experts, {grown[a] / 1e6:.0f} MB larger, weight error -{better[a]:.4f}"
                     for a, d in arms.items()))  # fmt: skip
     entry = {"vq4b6": {"dir": str(folder.resolve())}}
+    if feedback:
+        fed = {
+            r: v.replace("vq4b6", "fed", 1)
+            for r, v in arms["vq4"].items()
+            if (feedback / vq4.name(*map(int, r.split(":")))).exists()
+        }
+        arms["vq4f"] = arms["vq4"] | fed
+        entry["fed"] = {"dir": str(feedback.resolve())}
+        used = sum(share[tuple(map(int, r.split(":")))] for r in fed) / LAYERS
+        print(
+            f"vq4f: {len(fed)} of them with error feedback, {used:.1%} of the coding router share"
+        )
     return {"donors": entry, "null": False, "arms": {a: {"donor": d} for a, d in arms.items()}}
 
 
@@ -1634,7 +1651,7 @@ def main():
         args.other.write_text(json.dumps(planes))
         return
     if args.command == "vq4":
-        args.other.write_text(json.dumps(vq4_arms(pack, args.out, v4_shares())))
+        args.other.write_text(json.dumps(vq4_arms(pack, args.out, v4_shares(), *args.also)))
         return
     if args.command == "downgrades":
         spec = downgrades(pack, read_json(args.out), args.also[0], v4_shares())

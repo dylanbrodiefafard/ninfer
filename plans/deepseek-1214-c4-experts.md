@@ -436,6 +436,32 @@ weight error, which `arms.py vq4` prints. The gain is the KL of `packed` minus t
 - `start` is a guard: if `vq4` opens with prose more readily than `packed` on most of the four rows, the result is at most
   open.
 - The two single arms only say whether one of the planes falls short. They change no list by themselves.
+- `vq4f`, added before the scores: `vq4` with error feedback on gate and up, as B's encoder does it, for the experts that
+  were ready. It shows whether feedback helps further; the verdict on the format rests on `vq4`.
+
+## 4d. Weights of the lists, and VQ4B7 (2026-12-22)
+
+**recent private chats gets 10 of coding's 60 points** (`arms.LIST_WEIGHTS`), in both lists and in the importance. Its sessions use
+experts that the other coding rows hardly use. Lists were chosen on one half of its tasks and measured on the other:
+
+| Missed | `03u4n` | B without it | B with 10 points |
+|---|---:|---:|---:|
+| Half B, chosen on half A | 4.29% | 4.38% | 4.09% |
+| Half A, chosen on half B | 5.45% | 5.62% | 5.27% |
+| Coding, tonight's rows | 4.34% | 3.88% | 3.96 to 3.97% |
+
+Weight error, turn control, speed and size stay the same. With 20 points the unseen halves miss 0.1 points less, and coding
+misses 0.2 points more. Both halves go into the final lists, so these rows are no longer a neutral set.
+
+**The coding limit** counts the v4 rows and tonight's rows alike: `03u4n` was chosen on the first set, the new lists on
+the second.
+
+**The turn weight is 0.3.** The highest one that the limit allows costs coding, and recent private chats even more. Only a clear
+result of `raises` changes it.
+
+**VQ4B7 (65 bytes) is not in Wednesday's lists.** At the same speed as B it is 2% better on coding (weight error plus 1.6
+times the missed share) and level on turn control, with 3 points less of turn control at 3 bits. With error feedback of its own
+it would be about 4% and 2% better, if feedback helps it as much as VQ4B6. It is the first candidate for the next pack.
 
 ## 5. Path to Wednesday
 
