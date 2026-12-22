@@ -3,7 +3,7 @@
 set -euo pipefail
 
 usage() {
-  printf 'Usage: %s --pack <campaign-id> (--dry-run|--execute) [--build deepseek-1214-release-next|deepseek-1214-next-typed|deepseek-1214-c4-v9k|deepseek-1214-c4-v9|deepseek-1214-c4-v8|deepseek-1214-c4-v7|deepseek-1214-c4-vq4|deepseek-1214-c4-server|deepseek-main-cand1222|deepseek-main-next|deepseek-main|deepseek-1214-max-c2] [--allow-rollback] [--accept-gate-status] [--yes]\n' "$0"
+  printf 'Usage: %s --pack <campaign-id> (--dry-run|--execute) [--build deepseek-1214-release-next|deepseek-1214-next-typed|deepseek-1214-c4-v9k|deepseek-1214-c4-v9|deepseek-1214-c4-v8|deepseek-1214-c4-v7|deepseek-1214-c4-vq4|deepseek-1214-c4-server|deepseek-main-cand1222|deepseek-main-next|deepseek-main|deepseek-1214-max-c2] [--allow-rollback] [--accept-gate-status] [--rocr-driver-memory] [--yes]\n' "$0"
   printf '       %s --rollback-network (--dry-run|--execute)\n' "$0"
   cat <<'HELP'
 
@@ -24,6 +24,8 @@ out/tmp-prod/deepseek-pack-gate/<pack>/complete.json supplies every pin, the pai
 --expert-primary-pins and, for a pack that needs it, --expert-helper-margin (c4-v9 and later only), and the file of --expert-placement-counts (release-next only), all as tested; without it, or with another pack or server, nothing starts.
 A receipt that leaves out a measured part, or whose coding score is clearly worse or unknown, also needs
 --accept-gate-status; the reason goes into the manifest.
+--rocr-driver-memory asks ROCr to keep its own host buffers in driver memory, which the kernel cannot move
+or swap; its effect and speed are not measured yet. attempt.json records it.
 Back to 03u4n on its previous build, after stopping the container:
      out/tmp-prod/start-deepseek-1214.sh --pack max-1214-protected-03u4n --execute \
        --allow-rollback --accept-gate-status --yes
@@ -91,6 +93,7 @@ usage_error() { usage >&2; exit 2; }
 accept=false
 yes=false
 rollback=false
+rocr_env=()
 allow_rollback=()
 build_choice=
 case ${1-} in
@@ -108,6 +111,9 @@ case ${1-} in
       case $1 in
         --accept-gate-status) [[ $accept == false ]] || usage_error; accept=true ;;
         --yes) [[ $yes == false ]] || usage_error; yes=true ;;
+        --rocr-driver-memory)
+          ((${#rocr_env[@]} == 0)) || usage_error
+          rocr_env=(-e HSA_USE_SVM=0 -e HSA_USERPTR_FOR_PAGED_MEM=0) ;;
         --allow-rollback) ((${#allow_rollback[@]} == 0)) || usage_error; allow_rollback=("$1") ;;
         --build)
           [[ -z $build_choice && ${2-} =~ ^(deepseek-1214-release-next|deepseek-1214-next-typed|deepseek-1214-c4-v9k|deepseek-1214-c4-v9|deepseek-1214-c4-v8|deepseek-1214-c4-v7|deepseek-1214-c4-vq4|deepseek-1214-c4-server|deepseek-main-cand1222|deepseek-main-next|deepseek-main|deepseek-1214-max-c2)$ ]] || usage_error
@@ -703,6 +709,7 @@ docker_argv=(
   --cap-add SYS_NICE --ulimit core=0:0 --ulimit memlock=-1:-1 --ulimit nice=30:30
   -e "CUDA_VISIBLE_DEVICES=$primary_gpu"
   -e 'ROCR_VISIBLE_DEVICES=GPU-61cf1f37e8b26ed6,GPU-c2146e1b61370523' -e 'HIP_VISIBLE_DEVICES=0,1'
+  "${rocr_env[@]}"
   --mount "type=volume,src=$build_volume,dst=$build,volume-subpath=$build_subpath,volume-nocopy,readonly"
   --mount "type=bind,src=$artifact_host,dst=$artifact,readonly"
   --mount "type=bind,src=$engram_host,dst=$engram,readonly"
@@ -753,13 +760,13 @@ mkdir -- "$incident" "$checkout/$telemetry"
 : > "$incident/request.jsonl"
 python3.11 - "$started" "$pack" "$artifact_sha" "$server_sha" "$pinned_image" "$engram" "$engram_sha" \
   "$step3_receipt" "$step3_sha" "$gate_decision" "$build_volume" "$build_subpath" "$proxy_network" \
-  "$proxy_alias" "$launch_container" "$source_revision" "${allow_rollback[0]:-}" "${server_argv[@]}" \
+  "$proxy_alias" "$launch_container" "$source_revision" "${allow_rollback[0]:-}" "${#rocr_env[@]}" "${server_argv[@]}" \
   > "$incident/attempt.tmp" <<'PY'
 import json
 import sys
 
 (started, pack, artifact_sha, server_sha, image_id, engram, engram_sha, step3, step3_sha,
- decision, volume, subpath, network, alias, container, source_revision, rollback, *argv) = sys.argv[1:]
+ decision, volume, subpath, network, alias, container, source_revision, rollback, rocr_env, *argv) = sys.argv[1:]
 json.dump({
     "start_time_utc": started,
     "pack": pack,
@@ -771,6 +778,7 @@ json.dump({
     "build_subpath": subpath,
     "source_revision": source_revision,
     "lineage_override": bool(rollback),
+    "rocr_driver_memory": rocr_env != "0",
     "network": network,
     "network_alias": alias,
     "launch_container": container,
