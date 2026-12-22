@@ -326,6 +326,37 @@ class CodecGateTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "swapped placement needs"):
             codec.swapped_map(assignment, {"layers": layers}, [10 * size, 98 * size, 98 * size])
 
+    def test_copied_map_gives_each_r9700_copies_of_the_other(self):
+        plain, added = ["iq2_xs", "iq2_xs"], ["vq4b6", "iq2_xs"]
+        layers = [
+            {
+                "records": {
+                    str(source): {"new": plain if source % 10 else added} for source in range(60)
+                }
+            }
+            for _ in range(4)
+        ]
+        size = 16 * (5760 * 74 + 2880 * 74)
+        owners = [row % 3 for row in range(240)]
+        swapped = {"source_ids": list(range(60)) * 4, "owners": owners, "mirrors": [[], []]}
+        with mock.patch.object(codec, "COPY_BYTES", 20 * size):
+            target = codec.copied_map(
+                swapped, {"layers": layers}, [130 * size, 82 * size, 82 * size]
+            )
+            with self.assertRaisesRegex(RuntimeError, "no room for copies"):
+                codec.copied_map(swapped, {"layers": layers}, [79 * size] * 3)
+        rows = [row for row in range(240) if row % 10 == 0]
+        new = target["owners"]
+        _, sizes = codec.map_records(target, {"layers": layers})
+        for bank, copies in enumerate(target["mirrors"], start=1):
+            copied = {row for row, copy in enumerate(copies) if copy}
+            self.assertEqual({new[row] for row in copied}, {3 - bank})
+            self.assertLessEqual({row for row in rows if new[row] == 3 - bank}, copied)
+            self.assertGreaterEqual(len(copied), 20)
+            held = copied | {row for row in range(240) if new[row] == bank}
+            self.assertLessEqual(sum(sizes[row] for row in held), 82 * size)
+        self.assertEqual([new[row] for row in rows], [owners[row] for row in rows])
+
     def test_judge_placements(self):
         try:
             import numpy as np
