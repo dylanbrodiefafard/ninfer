@@ -113,7 +113,7 @@ def test_shared_planes_stay_in_the_file_of_the_pack_that_has_them(tmp_path):
     ends = [plane[4] + td.plane_bytes(plane[2], plane[1]) for plane in own]
     # The planes to encode fill the pack's own file without gaps.
     assert sorted(plane[4] for plane in own) == [0, *sorted(ends)[:-1]] and max(ends) == size
-    planes, _ = pack.layer_planes(selection, tmp_path / "own.bin", {}, {"vq4b6"})
+    planes, _ = pack.layer_planes(selection, tmp_path / "own.bin", {}, {(3, "down", "vq4b6")})
     assert [plane[:3] for plane in planes] == [[3, "down", "vq4b6"]]
 
 
@@ -125,3 +125,10 @@ def test_direct_reads_return_any_range_and_refuse_a_short_one(tmp_path):
     assert pack.read_direct(path, 0, len(data)) == data
     with pytest.raises(OSError, match="short read"):
         pack.read_direct(path, 12000, 5000)
+
+
+def test_common_planes_are_compared_one_by_one():
+    first = {"mxfp4": ["0:5"], "codecs": {"0:3": ["vq4b6", "iq2_xs"], "1:3": ["mxb3", "mxb3"]}}
+    second = {"mxfp4": ["0:5"], "codecs": {"0:3": ["vq4b6", "vq4b7"], "1:4": ["mxb3", "mxb3"]}}
+    common = pack.list_planes(json.dumps(first)) & pack.list_planes(json.dumps(second))
+    assert common == {(0, 5, part, "mxfp4") for part in td.PARTS} | {(0, 3, "gate_up", "vq4b6")}

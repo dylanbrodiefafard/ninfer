@@ -438,6 +438,26 @@ def test_pairs_during_play_are_reported_apart(tmp_path, monkeypatch):
     assert pack.play_time()[0] == 35 and pack.play_time()[1] > 1e9
 
 
+def test_only_files_in_an_unknown_state_are_hashed_again(tmp_path, monkeypatch):
+    paths = {name: tmp_path / name for name in ("03u4n", "new", "engram")}
+    monkeypatch.setattr(pack, "BASELINE", paths["03u4n"])
+    monkeypatch.setattr(pack, "CANDIDATE", paths["new"])
+    files = {}
+    for name, path in paths.items():
+        path.write_text(name)
+        files[name] = {
+            "sha256": pack.gate.digest(path), "stamp": pack.codec.stamp(path), "hashed": name != "engram"
+        }  # fmt: skip
+    hashed, digest = [], pack.gate.digest
+    monkeypatch.setattr(pack.gate, "digest", lambda path: hashed.append(path) or digest(path))
+    sealed = {"engram": paths["engram"], "files": files}
+    pack.check_files(sealed, tmp_path)
+    assert hashed == [paths["engram"]]
+    paths["new"].write_text("changed")
+    with pytest.raises(RuntimeError, match="new changed after sealing"):
+        pack.check_files(sealed, tmp_path)
+
+
 def test_swapped_placement_keeps_the_pinned_records():
     names = ["mxfp4", "iq1_m", "iq2_xxs", "mxb3", "iq1_m", "iq1_m"]
     records = {str(i): {"new": [name, name]} for i, name in enumerate(names)}

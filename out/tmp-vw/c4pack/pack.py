@@ -191,20 +191,33 @@ def encode_plane(job):
     return hashlib.sha256(data).hexdigest(), time.process_time() - begin
 
 
-def layer_planes(selection, data, shared, codecs=None):
+def layer_planes(selection, data, shared, wanted=None):
     """A layer's planes in artifact order (bucket, then part, then source), each a list [source,
     part, codec, file, offset, SHA-256], and the bytes to encode. ``shared`` has the planes that
     another pack's stage holds: they stay in its file. The others go to ``data`` without a digest.
-    ``codecs`` limits the planes to those codecs."""
+    ``wanted`` limits the planes to those (source, part, codec)."""
     planes, size = [], 0
     for pair, ids in td.buckets(selection):
         for part, codec in zip(td.PARTS, pair, strict=True):
-            for source in ids if codecs is None or codec in codecs else ():
+            for source in ids:
+                if wanted is not None and (source, part, codec) not in wanted:
+                    continue
                 place = shared.get((source, part, codec))
                 planes.append([source, part, codec, *(place or (str(data), size, None))])
                 if place is None:
                     size += td.plane_bytes(codec, part)
     return planes, size
+
+
+def list_planes(raw):
+    """{(layer, source, part, codec)} of an expert list. The codecs may be unknown to this checkout."""
+    data = json.loads(raw)
+    pairs = {**dict.fromkeys(data["mxfp4"], p.NATIVE_PAIR), **data["codecs"]}
+    return {
+        (*map(int, record.split(":")), part, codec)
+        for record, pair in pairs.items()
+        for part, codec in zip(td.PARTS, pair, strict=True)
+    }
 
 
 def pinned_codecs(pins):
@@ -271,6 +284,15 @@ class Campaign:
         with Artifact.open(args.base) as base:
             core = p.core_keep(base)
         self.stored = td.stored_records(self.selection, core, self.inventory)
+        # With --common-with: the planes to encode, {layer: {(source, part, codec)}}.
+        self.common = None
+        if args.common_with:
+            planes = list_planes(raw).intersection(
+                *(list_planes(path.read_bytes()) for path in args.common_with)
+            )
+            self.common = defaultdict(set)
+            for layer, *plane in planes:
+                self.common[layer].add(tuple(plane))
         self.stage = args.work / "planes"
         self.artifact = args.work / "superset.ninfer"
 
@@ -288,8 +310,9 @@ class Campaign:
 
     def layer_seal(self, layer, inputs):
         records = [[s, *pair] for s, pair in self.stored[layer].items()]
-        only = {"codecs": sorted(self.args.codecs)} if self.args.codecs else {}
-        return seal({"records": records, **only, **inputs})
+        if self.common is not None:
+            return seal({"common": sorted(self.common[layer]), **inputs})
+        return seal({"records": records, **inputs})
 
     def shared_planes(self, layer, inputs):
         """{(source, part, codec): (file, offset, digest)} of the --share packs' planes of one layer.
@@ -400,7 +423,7 @@ def encode_layers(campaign):
                 campaign.stored[layer],
                 data,
                 campaign.shared_planes(layer, inputs),
-                args.codecs,
+                None if campaign.common is None else campaign.common[layer],
             )
             own = [plane for plane in planes if plane[-1] is None]
             state[layer] = SimpleNamespace(planes=planes, size=size, data=data, left=len(own))
@@ -727,11 +750,16 @@ def verify(campaign):
 
 
 def next_time(text):
-    """The next HH:MM on the local clock, as seconds since the epoch."""
+    """A local "YYYY-MM-DD HH:MM", or the next HH:MM, as seconds since the epoch."""
     now = datetime.now().astimezone()
-    hour, minute = map(int, text.split(":"))
-    until = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    until += timedelta(days=until <= now)
+    if re.fullmatch(r"\d{1,2}:\d{2}", text):
+        hour, minute = map(int, text.split(":"))
+        until = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        until += timedelta(days=until <= now)
+    else:
+        until = datetime.fromisoformat(text).astimezone()
+        if until <= now:
+            raise argparse.ArgumentTypeError(f"{text} has passed")
     print(f"no plane starts after {until:%A %Y-%m-%d %H:%M}", flush=True)
     return until.timestamp()
 
@@ -769,7 +797,7 @@ def main():
         "--max-mbps", type=float, default=300, help="limit of the bulk disk traffic, MB/s"
     )
     parser.add_argument("--inventory", choices=tuple(INVENTORIES), default="separate")
-    parser.add_argument("--until", type=next_time, metavar="HH:MM", help="encode: stop then")
+    parser.add_argument("--until", type=next_time, metavar="TIME", help="encode: stop then")
     parser.add_argument("--layers", type=layer_list, help="only these, for a rehearsal")
     parser.add_argument(
         "--share",
@@ -780,18 +808,21 @@ def main():
         help="use the planes that this pack also has, in place: keep its files; may be repeated",
     )
     parser.add_argument(
-        "--codecs",
-        type=lambda text: frozenset(text.split(",")),
-        help="encode only the planes in these codecs, for other packs to --share; such a stage cannot"
-        " be assembled",
+        "--common-with",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="LIST",
+        help="encode only the planes that this expert list has in the same codec, for other packs to"
+        " --share; may be repeated; such a stage cannot be assembled",
     )
     parser.add_argument("--iq-encoder", type=Path, help="replacement 1-2-bit encoder")
     args = parser.parse_args()
     # Production and GPU runs come first: this process and its workers use only idle CPU time.
     os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
     os.sched_setaffinity(0, CPUS[: max(args.threads, 16)])
-    if args.codecs and (args.command != "encode" or not args.codecs <= p.CODECS.keys()):
-        parser.error("--codecs belongs to encode and names codecs of the pack")
+    if args.common_with and args.command != "encode":
+        parser.error("--common-with belongs to encode")
     os.umask(0o077)
     args.work.mkdir(mode=0o700, parents=True, exist_ok=True)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))

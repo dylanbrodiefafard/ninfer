@@ -18,11 +18,13 @@ M=/ssdpool2nvme/local_llm/ninfer-dylan/models/deepseek-1214-packs
 C=/ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-1214-c4-encode/out/tmp-vw/c4pack   # the frozen checkout
 L=/ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-1214-c4-experts/out/tmp-vw/c4x/lists
 # Before approval, as soon as the importance is final and VQ4B6 has passed on the 5090
-$C/early.sh $L/a.json $L/b.json 04:50        # at night; again after 08:15 until 09:00 with --max-mbps 300
-$C/early.sh $L/a.json $L/b.json 17:00        # beside production
+# (a third list, B with VQ4B7, goes last on the line while that format is undecided)
+$C/early.sh "2026-12-22 04:50" $L/a.json $L/b.json                # exit code 75: stopped, go on later
+MBPS=300 $C/early.sh "2026-12-22 09:00" $L/a.json $L/b.json       # after the production gate, about 08:15
+$C/early.sh "2026-12-22 16:00" $L/a.json $L/b.json                # beside production
 # After approval: only what is still missing
 E=/home/battlefront/ai/deepseek-1214-packs-early
-S=(--pins none --threads 16 --max-mbps 150 --share $E/common --share $E/b-first --share $E/a --share $E/b)
+S=(--pins none --threads 16 --max-mbps 150 --share $E/common --share $E/a --share $E/b)   # and common-b, if there were two B lists
 LIST=.../final-a.json $C/run.sh $M/max-1214-c4a encode "${S[@]}"
 LIST=.../final-b.json $C/run.sh $M/max-1214-c4b encode "${S[@]}" --share $M/max-1214-c4a
 ```

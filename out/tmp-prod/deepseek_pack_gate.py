@@ -309,6 +309,10 @@ def seal(pack, split, pins, baseline_split):
         "new": (path, digest),
         "engram": (Path("/home/battlefront" + checks["engram_path"]), checks["engram_sha256"]),
     }
+    # pack.py verify hashed the pack, and the codec gate production's files.
+    hashed = json.loads((codec.ROOT / "plan.json").read_text())["files"]
+    hashed = [{"sha256": digest, "stamp": codec.stamp(path)}, hashed["artifact"], hashed["engram"]]
+    hashed = [[value["sha256"], value["stamp"]] for value in hashed]
     return {
         "version": 1,
         "pack": pack,
@@ -332,7 +336,12 @@ def seal(pack, split, pins, baseline_split):
             "new": settings(argv, CANDIDATE, split, pins),
         },
         "files": {
-            name: {"path": str(file), "sha256": value, "stamp": codec.stamp(file)}
+            name: {
+                "path": str(file),
+                "sha256": value,
+                "stamp": codec.stamp(file),
+                "hashed": [value, codec.stamp(file)] in hashed,
+            }
             for name, (file, value) in files.items()
         },
         "recovery_cases_sha256": gate.digest(gate.RECOVERY / gate.RECOVERY_CASES),
@@ -470,7 +479,8 @@ def copy_binaries(config):
 
 
 def check_files(config, root):
-    """Hash the packs and the Engram table once per file version; later parts compare stamps."""
+    """Compare size, time and inode of the packs and the Engram table with the sealed ones, and hash
+    each file once that --seal did not find hashed in exactly this state."""
     inside = {"03u4n": BASELINE, "new": CANDIDATE, "engram": config["engram"]}
     for name, path in inside.items():
         if codec.stamp(path) != config["files"][name]["stamp"]:
@@ -478,9 +488,11 @@ def check_files(config, root):
     receipt = root / "inputs.json"
     if receipt.is_file():
         return
-    print("Hashing both packs and the Engram table", flush=True)
+    todo = {name: path for name, path in inside.items() if not config["files"][name]["hashed"]}
+    found = {name: config["files"][name]["sha256"] for name in inside.keys() - todo.keys()}
+    print(f"Hashing {', '.join(todo) or 'nothing: every file is unchanged'}", flush=True)
     with ThreadPoolExecutor(len(inside)) as pool:
-        found = dict(zip(inside, pool.map(gate.digest, inside.values()), strict=True))
+        found |= zip(todo, pool.map(gate.digest, todo.values()), strict=True)
     for name, value in found.items():
         if value != config["files"][name]["sha256"]:
             raise RuntimeError(f"SHA-256 mismatch: {name}")
