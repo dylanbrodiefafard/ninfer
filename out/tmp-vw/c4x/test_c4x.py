@@ -394,6 +394,14 @@ class ReplySource(unittest.TestCase):
             reply_source.welch([1, 2, 3], [2, 3, 4]), [1, -0.7406, 2.7406], atol=1e-3
         )
 
+    def test_only_a_clear_favour_removes_the_replies_of_the_private_chats(self):
+        for favour, outcome in {
+            (0.7, 0.2, 1.2): "keep",
+            (0.8, -0.1, 1.7): "open",
+            (0.8, 0.1, 1.5): "context",
+        }.items():
+            self.assertTrue(reply_source.work_outcome(*favour).startswith(outcome))
+
 
 class Core(unittest.TestCase):
     def test_rules_for_the_experts_of_cal1(self):

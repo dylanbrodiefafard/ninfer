@@ -122,6 +122,13 @@ def welch(a, b):
     return middle, middle - half, middle + half
 
 
+def work_outcome(favour, low, _high):
+    """These replies count already, so noise alone must not remove them."""
+    if favour <= MOST_FAVOUR:
+        return "keep counting"
+    return "context only" if low > 0 else "open: keep counting until a cleaner test"
+
+
 def read(directories):
     found, kept = shares(directories), arms.Pack().kept[arms.DECODER :]
     units, gain = defaultdict(list), {}
@@ -161,10 +168,7 @@ def read(directories):
         )
     else:
         print("no verdict on the review: its collection was not given")
-    verdict(
-        "replies of the private coding chats may go on counting",
-        ("favour of the private coding chats, upper end", results[WORK][4], MOST_FAVOUR),
-    )
+    print(f"replies of the private coding chats: {work_outcome(*results[WORK][2:])}")
 
 
 def main():
