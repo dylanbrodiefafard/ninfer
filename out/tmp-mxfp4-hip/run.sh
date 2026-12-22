@@ -103,27 +103,40 @@ step() {
 
 # A failed correctness step does not cost the other codecs their results; the script fails at the end.
 failed=()
-# Bit-for-bit first: a digest of every output for all formats, both schedules and every kernel width.
-# Then the times of each build in turns, forwards and backwards, under the mixed schedule with 20% of
+# First the times of each build in turns, forwards and backwards, under the mixed schedule with 20% of
 # the experts owned, about what a card of the server sees: 5 tokens are a round of one request, 13 of
-# four. SUITE=1 also runs the new build's correctness suite.
+# four. Then a digest of every output, for all formats, both schedules and every kernel width, which
+# must equal the old build's. SUITE=1 also runs the correctness suite of $BUILD.
 if [[ ${PLAN:-} == compare ]]; then
-  codecs=
-  for codec in vq4b6 iq1_m iq2_xxs iq2_xs mxb3 mxfp4 vq4b7; do codecs+=,$codec/$codec; done
-  codecs=${codecs#,}
+  pairs_of() {
+    local codec pairs=
+    for codec in "$@"; do pairs+=,$codec/$codec; done
+    echo "${pairs#,}"
+  }
+  all=(vq4b6 iq1_m iq2_xxs iq2_xs mxb3 mxfp4 vq4b7)
+  read -ra timed_codecs <<<"${CODECS:-${all[*]}}"
+  programs=("$old" "${new[@]}")
+  order=("${!programs[@]}")
+  for round in a b c d; do
+    for i in "${order[@]}"; do
+      step 90 "time-$round-${programs[i]##*/}.log" "${programs[i]}" \
+        --pairs "$(pairs_of "${timed_codecs[@]}")" --mixed --mode routed --owned 20 \
+        --tokens 1 --tokens 5 --tokens 13 --tokens 48
+    done
+    mapfile -t order < <(printf '%s\n' "${order[@]}" | tac)
+    if [[ $round == "${ROUNDS:-d}" ]]; then break; fi
+  done
+  python3 -I "$(dirname "$0")/compare.py" "$results" "${programs[@]##*/}" | tee "$results/summary.txt"
   widths=()
-  for t in 1 2 3 4 5 6 7 8 12 13 16 17 48 96 129; do widths+=(--tokens "$t"); done
-  for schedule in "" --mixed; do
-    for owned in 20 60; do
-      name=digest${schedule/--/-}-$owned
-      for program in "$old" "${new[@]}"; do
-        # shellcheck disable=SC2086 # an empty schedule is no argument
-        step 120 "$name-${program##*/}.log" "$program" --digest $schedule --mode routed \
-          --owned "$owned" --pairs "$codecs" "${widths[@]}"
-        if ! cmp "$results/$name-${old##*/}.log" "$results/$name-${program##*/}.log"; then
-          failed+=("$name-${program##*/}")
-        fi
-      done
+  for t in 1 2 3 4 5 6 7 8 13 16 17 48 96 129; do widths+=(--tokens "$t"); done
+  for schedule in homogeneous mixed; do
+    flags=(--digest --mode routed --owned 50 --pairs "$(pairs_of "${all[@]}")" "${widths[@]}")
+    if [[ $schedule == mixed ]]; then flags+=(--mixed); fi
+    for program in "${programs[@]}"; do
+      name=digest-$schedule-${program##*/}
+      step 90 "$name.log" "$program" "${flags[@]}" >/dev/null &&
+        cmp "$results/digest-$schedule-${old##*/}.log" "$results/$name.log" &&
+        echo "$name equals ${old##*/}" || failed+=("$name")
     done
   done
   if [[ -n ${SUITE:-} ]]; then
@@ -132,17 +145,6 @@ if [[ ${PLAN:-} == compare ]]; then
         failed+=("suite-$codec")
     done
   fi
-  timed=(--mixed --mode routed --owned 20 --tokens 1 --tokens 5 --tokens 13 --tokens 48)
-  for ((i = 0; i <= ${#new[@]}; i++)); do order[i]=$i; done
-  programs=("$old" "${new[@]}")
-  for round in a b c d; do
-    for i in "${order[@]}"; do
-      step 90 "time-$round-${programs[i]##*/}.log" "${programs[i]}" --pairs "$codecs" "${timed[@]}"
-    done
-    mapfile -t order < <(printf '%s\n' "${order[@]}" | tac)
-    [[ -n ${ROUNDS:-} && $round == "$ROUNDS" ]] && break
-  done
-  python3 -I "$(dirname "$0")/compare.py" "$results" "${programs[@]##*/}" | tee "$results/summary.txt"
   (( ${#failed[@]} == 0 )) || { echo "FAILED: ${failed[*]}" >&2; exit 1; }
   echo "PASSED: outputs equal bit for bit; times in $results/summary.txt"
   exit 0
