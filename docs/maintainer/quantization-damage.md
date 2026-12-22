@@ -50,7 +50,12 @@ precautionary budget. Run in this order:
 3. **Gap decomposition.** Before searching for individual experts, use separate arms to isolate
    the effect of restoring each component to source precision: dense tensors other than the
    head, the head itself, pruned experts, and the codecs of kept experts. Compare with the full
-   and packed baselines in the same run. If component effects do not account for the gap within
+   and packed baselines in the same run. Always include a **pruned-at-source arm**: the pruned keep
+   list with every remaining tensor at source precision. It separates pruning from quantization, which
+   need different repairs, and the split differs by behaviour. In DeepSeek-V4.1-Flash one factual error
+   was about 40% pruning, while reasoning aloud with thinking off came from quantization alone. The
+   split depends on order: without a quantized-but-unpruned arm, any interaction counts as quantization.
+   If component effects do not account for the gap within
    the null floor, report the residual rather than assuming they add independently. A component
    below the floor needs no further search. Add-backs of pruned records can address only the
    pruning share; a dominant kept-codec share calls for precision trades instead.
@@ -238,6 +243,19 @@ Gate design lessons:
   sparse-attention models. Validate dequantized weights on the device against a CPU oracle.
 - Calibrate and score on the target model's own generated positions. Text another model wrote
   is context only; never count it as the target's behavior.
+- **Test calibration coverage per behaviour mode**, before selection: thinking on and off, with and
+  without tools, and each kind of text users send. Read the mode from the rendered tokens, not from a
+  client label. A mode with no rows is unmeasured, and an average cannot show it.
+- **Compare models only on byte-identical prompts.** Render both sides and compare tokens; equal token
+  counts are strong evidence, not proof. Tool declarations, default effort, gateways that drop
+  fields, and client-built briefs all differ silently. If prompts differ, score the exact local
+  prompt on the reference model instead.
+- Set every mode explicitly and check the reply for it. A request labelled "thinking off" counts only
+  if it used no reasoning tokens.
+- **Fix the reading thresholds before the run:** what counts as high, low and mixed, and what each
+  outcome will mean.
+- State the scope of an interval. Many cut points in one story, or many functions under one agent prompt,
+  describe that story or prompt only.
 - Record which model produced each dataset, by date if an alias changed models.
 - Record absolute metrics for each arm alongside paired differences and confidence intervals.
   A difference alone cannot recover either arm's distance from the reference.
@@ -255,6 +273,14 @@ Gate design lessons:
   redraw that seals only clean draws filters out exactly the behavior under test, and it
   biases any comparison against a reference without that intervention. Score the
   intervention as an event, and keep the first draw.
+- **Keep failed generations as results.** Loops, length stops, stalls and invalid endings are outcomes.
+  Retrying or dropping them favours the arm that fails more. Save partial output, and count a draw cut by
+  a deadline with the labels seen so far.
+- For a rare event, replay the prompts that triggered it and stop at a fixed number of exposures. Such
+  counts compare policies; they are not production rates.
+- Before cutover, check that the release contains every commit of the build it replaces, and measure
+  speed in service with the mix of draft lengths. Quality gates do not notice a missing scheduler
+  feature.
 - Measure two targets for every precision raise, separately:
   - turn control: reasoning close, end of turn after a complete answer, tool-call emission;
   - looping incidence: visible repetition against the full model, and server loop recoveries

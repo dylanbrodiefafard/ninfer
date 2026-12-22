@@ -4,6 +4,12 @@ Goal: a `.ninfer` artifact of DeepSeek-V4.1-Flash-1214 that runs on the RTX 5090
 helpers as a drop-in replacement for the current 1017 GSQ-RCO Coder artifact, with fewer
 reasoning/answer loops and no material decode loss.
 
+Ledger location (since 2026-12-21): this decision log, the
+[damage record](deepseek-1214-quantization-damage.md) and the
+[generic guide](../docs/maintainer/quantization-damage.md) live on the `deepseek-main` line, the one
+main DeepSeek branch. Updates are made on `deepseek-1214-ledger` and merge there. The copies on
+`deepseek-1214-max-c2` are frozen. Last sweep: queue entries up to 2026-12-21 20:42.
+
 ## Inputs
 
 | Input | Location |
@@ -210,6 +216,7 @@ Open items, in order:
 5. Hosted-API decomp benchmark: Fantasy Life runs the pilot (tier_D, gateway/deepseek-flash, thinking off, 3 tries)
    after the user's go-ahead in that session; matched bands wait for its no-land replay mode; then the same subset on a
    local 1214 server. Logprob capture skipped in round 1 (needs new logging tooling).
+   Correction (2026-12-21): the hosted runs of 2026-12-17 labelled "thinking off" ran with thinking **on**.
 6. Engram FP8 vs IQ4_NL A/B (step 4 leftover). 7. GSQ one-layer pilot only if bit upgrades disappoint.
 8. Remaining loop-prod arms (E, I, S, R, T, min-p-002, min-p-005, temperature-11) on the EOS-fixed build as GPU filler.
 
@@ -556,5 +563,147 @@ BOS diagnosis result (DIAG-C2-BOS14, 2026-12-19 17:00): the 4a BOS failure comes
 - **03u4n** (B-with-margin on NVMe, sha `9ed34711…`): step 3 PASS, 4b PASS (improved over cal1),
   and 4a attempt 3 PASS under beat-cal1 with precision report-only. Selected for Monday.
 - **03n** (W0 on NVMe, sha `bd0ddde7…`): step 3 PASS, 4b attempt 2 PASS (improved over cal1),
-  and 4a in progress with precision report-only.
+  and 4a attempt 1 PASS at 04:55 (precision report-only). Its KL equals 03u4n's within noise;
+  03u4n stays selected for its better multi-context turn control.
 - Measurements: [Monday candidate gates and loop recovery](deepseek-1214-quantization-damage.md#monday-candidate-gates-and-loop-recovery-2026-12-2021).
+
+### Production on B-with-margin (2026-12-21)
+
+- 03u4n has served since 08:57:47 on 2026-12-21, built from `deepseek-1214-max-c2`. cal1 is the
+  rollback. The owner stopped it at 17:54 for the evening's GPU work.
+- First-day rates: [damage record](deepseek-1214-quantization-damage.md#first-production-day-of-b-with-margin-2026-12-21).
+- **Release defect: no drafting at C4 and above.** The max-c2 branch never received the later work
+  on `deepseek-1214-prod`, including the online draft picker (S30). Every round at C4+ ran without
+  drafts (1.49 million K0 row-rounds). The same omission had been seen on 2026-12-17.
+
+### Decisions (user, 2026-12-21, day and evening)
+
+**Release process**
+
+- **One main DeepSeek branch, `deepseek-main`.** Every finished fix or feature merges there:
+  reviewed, tests pass, no measured regression that matters. Experiments stay on branches cut from
+  it. The start script refuses a build that misses anything from main or from the last production
+  build, except for an explicit rollback.
+- **Every production start uses the newest qualified `deepseek-main`.** Finished server upgrades
+  need no separate approval. The owner still decides when production stops and starts, and sees
+  every change of model pack first.
+- **Useful GPU work runs until production time.** Production never starts early to fill a gap.
+- **Workers.** Claude subagents replace pi for now: Sonnet for mechanical work, Opus for complex
+  work and reviews.
+
+**Production times**
+
+- 2026-12-22: the owner authorized one start, back by 09:30. The News app needs the server by 09:15
+  for its 09:30 report, so GPU work is cut at 08:57 and the start is at 09:00. Pack 03u4n, on the
+  newest build that has passed its own gate and review. It stops around 17:30; the owner will give
+  the exact time.
+- 2026-12-23: candidate 4 (below). This is the work test day.
+
+**Candidate 4: the most premium 1214 pack, for production on Wednesday 2026-12-23**
+
+- It moves from Tuesday to Wednesday so that quality comes first.
+- 3-bit support is the minimum. Mixed codecs per projection (gate/up versus down) are wanted if
+  ready. This overrides the 2026-12-20 order, which put new formats after the mixed-codec
+  experiments. It also brings part of PM11 forward.
+- Some MXFP4 experts go down to 3 bits to fund more experts. Each projection gets the lowest codec
+  that causes no measured damage.
+- Workloads to protect: coding, function decompilation, news summarizing and bias scoring, plus
+  turn control and super weights.
+- All code is written and thoroughly reviewed before GPU time, which is kept minimal.
+- Calibration must gain native thinking-off turns and general/news prose
+  ([evidence](deepseek-1214-quantization-damage.md#thinking-off-prose-cause-2026-12-21)). The News
+  request sample gives request types and weights. The water-cannon request and the bias reference
+  articles stay out of the fit.
+- **Open:** owner approval of the updated pair map, including the conditional rule for replacing
+  native raises. The 3-bit codec has a plan (`out/tmp-vw/IQ3-PLAN.md`) and no qualified code; mixed
+  codecs are coded and CPU-reviewed, with no GPU qualification.
+
+**Hosted API data**
+
+- The News quality case may run on the hosted full model.
+- The News request sample may go to the hosted full model to collect calibration replies, up to $2.
+  Collection is running.
+- A hosted thinking-off set of about 300–500 calls is approved for both measurement and
+  calibration. It uses synthetic and public tasks only. **No private chats go to the hosted
+  API for this set.**
+- Fantasy Life runs 20 functions, one try each, hosted with thinking off. Fire Emblem's
+  decompilation is complete and supplies no new runs.
+
+**Speed and serving**
+
+- **Engram cache:** the owner asked whether a decaying cache would beat the fixed list. The
+  simulation says no, so the plan is a fixed tier re-ranked on DeepSeek traffic. It is low priority: the
+  profile caps its gain at about 1.4%.
+- **Prefill/decode share:** choose it by sustained total throughput on replayed arrival traces. The
+  owner picks from the measured frontier. Back of the queue, after quality.
+- **Effort default stays 50 for now.** This is our server's choice (decision D2), not the model's:
+  the model's own encoder defaults to 75. Changing it is the owner's decision.
+- DeepSeek clients should send `reasoning_effort: "none"` to turn thinking off. `deepseek-main`
+  also honours `thinking: {"type": "disabled"}`.
+
+### Build status (2026-12-21 20:42)
+
+| Build | Contents | Status |
+|---|---|---|
+| `deepseek-main` `2094268cc` | max-c2 + 1214-prod + thinking type + Engram metrics + graph residency fix | Reviewed GO; fallback, its own gate has not run |
+| `deepseek-main-next` `6dd2bfea8` | + early answer-loop recovery for thinking-off tool turns (S35), zero-probability draft fix, start-script fixes | Gate complete; recommended for the next start |
+| `deepseek-1214-balance` `18d7e657d` | Even split of experts between the two R9700s | Reviewed GO; GPU gate open |
+| `deepseek-1214-short-loops` `2847d8e72` | Short-loop rules; no inserted `strict` | Built; review and gate open |
+| `deepseek-1214-close-continue` | Continue after a think-close in thinking-off tool turns | Being implemented |
+
+Gate results of `deepseek-main-next` (study `results/main-next-gate/`):
+
+- Engine, recovery and C16 parts pass. Both forced-loop probes became valid calls, 0 of 7 controls
+  were touched, and 0 of 7 recorded 1017 loops recurred on 03u4n. C16 had no graph recaptures over
+  41–42 shape switches; memory never got tight, so eviction itself was not exercised.
+- Full-width decode against max-c2, paired, 95% CI:
+
+| Width | Change in tok/s | 95% CI |
+|---|---:|---|
+| C1 | +4.2% | [2.5, 5.9] |
+| C2 | −3.5% | [−17.3, 12.7] |
+| C4 | +12.4% | [8.6, 16.4] |
+| C6 | +7.7% | [2.3, 13.4] |
+| C12 | +5.7% | [2.9, 8.6] |
+| C16 | 0.0% | [−2.0, 2.1] |
+
+- The formal verdict is "inconclusive", for C2 only. One prose pair ran at 171 against 237 tok/s
+  while the picker was still learning.
+- The rate of the slowest stream fell at C12 (−6.6% [−10.1, −2.9]) and C16 (−5.3% [−9.9, −0.5]).
+
+**Graph recapture.** The first merged build recaptured the CUDA graphs at every draft-shape switch
+once free memory reached its floor: 168 of 168 switches, 0 of 577 same-shape rounds, about 5 ms per
+affected C1 round. `ab29c459c` keeps a settled set of graphs instead. cal1 production never
+recaptured, so it was not slowed.
+
+**Nsight profile of `deepseek-main-next`** (study `results/NSIGHT-MAIN-NEXT.md`):
+
+- At C4+ the RTX 5090 waits for the R9700s for about 37–50% of a decode round.
+- In 11 of 40 layers the cold R9700 owns no experts, so the hot card does all helper work. Those
+  layers hold 3.6 of the 10.0 ms wait at C4 and 5.2 of 14.5 ms at C8. Cause: the placement solver was
+  weighted for one-column rounds, while drafting runs 12–16 columns.
+- Modelled, not measured: an even split gains 5–8% at C4 and 7–12% at C8; prefill may lose 2–9%.
+  The author of the balance build models less than 1% prefill change in replay mode.
+
+**Engram policy simulation** (study `results/ENGRAM-POLICY.md`; CPU trace replay, hit rates only):
+
+| Policy | Decode hits, 4 GiB | Decode hits, 8 GiB |
+|---|---:|---:|
+| Corpus ranking (today) | 58.7% | 62.7% |
+| Re-ranked on owner traffic | 71.0% | 76.0% |
+| LRU | 67.8% | 68.3% |
+| Decay, cold / warm start | 67.5% / 71.0% | 68.1% / 75.3% |
+
+At full C4 the re-ranked list reads 35% fewer pages per round (81 → 53). The holdout covers about
+five hours directly after training and has no full C8 rounds.
+
+**Open work**
+
+- GPU gate of the balance build, then the record experiments (c4exp), News test A with the
+  thinking-off holdout, incident replays and absolute KL.
+- Before the 2026-12-22 start: integrate balance and short-loops if both pass; otherwise start
+  `deepseek-main-next`.
+- Picker warm start, to avoid the learning phase after each start.
+- Production decode fell to 5–25 tok/s per request at C6 for about ten minutes from 11:50 on
+  2026-12-21. **Cause unknown.** A CPU job was blamed first; decode recovered before that job was
+  stopped, so swap is not shown to be the cause.

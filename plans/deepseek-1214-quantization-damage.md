@@ -5,6 +5,8 @@ This is the DeepSeek-V4.1-Flash 1214 instance of
 each step found, what was decided, and what is still open. Calibration data is private and is
 never quoted here; all numbers are aggregates. Times are US Central.
 
+Current corrections: [2026-12-21](#corrections-2026-12-21).
+
 ## Target and constraints
 
 - 40 layers, hidden 5,120, 384 routed experts per layer (top-6) plus one shared expert,
@@ -644,7 +646,12 @@ within 5% of full; the protected sink check remained out of tolerance. The paire
 | Work (11 families) | 0.0158 | [0.0073, 0.0254] | 19,675 |
 | Decomp | 0.0435 | [0.0316, 0.0578] | 6,508 |
 
-Absolute per-arm KL was not recorded for this attempt.
+Absolute per-arm KL was not recorded for this attempt. The scorer now saves it (`5bda55aba`), and a
+measurement-only run for both packs is prepared (`49ac19ef0`) but has not run.
+
+**W0 (03n) 4a.** Attempt 1 passed beat-cal1 with precision report-only. Gain over cal1: work
+0.0167 [0.0077, 0.0265] on 19,675 rows; decomp 0.0411 [0.0275, 0.0571] on 6,508 rows. W0 and
+B-with-margin are equal within noise, so B's record changes do not show in KL.
 
 **Loop recovery was hidden in the multi-context screen.**
 
@@ -709,7 +716,186 @@ results; the IQ replacements have not been compared with their native controls.
 
 The encoder check (`bf78b5f2d`) matched the legacy bytes on seven IQ planes. Single-thread IQ
 encoding took about 15–20 seconds per record; copying a native MXFP4 donor took about 0.1
-seconds per record. No independent clean-pack comparison was available.
+seconds per record. A later check matched an independent clean pack byte for byte (`e60c30a7f`), and
+the encoder is reviewed GO at `148896052`.
+
+**Loop localisation (PM6, contexts 6, 7 and 8).**
+
+- Every expanded arm beat cal1 on loop-window KL. Lower KL did not mean closer stop-token scores:
+  context 7 kept large think-close and EOS gaps, and no arm won in all contexts.
+- B's four raises lowered loop KL only in context 6. Its seven drops lowered it in 7 and 8. Neither
+  effect cleared the noise reference, which comes from an earlier run; PM6 has no matched floor.
+- Layers 18 and 21 carry the largest excess of missed gate mass.
+- Candidates to test: 18:307 first, then 19:237. Protect 15:77, 14:98 and 12:132. No whole-layer
+  promotion. The GPU record experiments (c4exp) have not run.
+
+**Byte budget of 03u4n.** It keeps 9,358 of 15,360 routed experts (205–295 per layer). 227 are MXFP4
+(18.8 MB each, 4.27 GB); the others are IQ at about 8.6 MB. Moving all 227 to IQ2_XS would free about
+1.9 GB, enough for about 225 more experts; a 3-bit codec would free about 1.2 GB, enough for about
+140. These are estimates, not quality results.
+
+## First production day of B-with-margin (2026-12-21)
+
+Production ran from 08:57 to 17:54. Sources: the server log and matched client transcripts
+(`deepseek-1214-incidents`, `0ac1e0755`).
+
+| Server log | Thinking on | Thinking off |
+|---|---:|---:|
+| Requests | 4,272 | 2,102 |
+| Repeated-reasoning retries | 3 | 0 |
+| Reasoning-limit closes | 157 | — |
+| Turn ended by a think-close in content | 3 | 12 |
+| Replies of 8,192 tokens or more | 82 | 1 |
+| Stopped at the length limit | 50 | 0 |
+| Client disconnects | 19 | 7 |
+
+There were no server errors. 69 of the 157 reasoning-limit closes were at the 8,192 default.
+
+In 4,699 transcripts:
+
+- Coding: 10 of 3,876 tool calls had bad arguments; cal1 had 9 of 1,930. No call broke its schema.
+- Coding: 13 replies looped on one word, all in **one** of 39 conversations; cal1 had 1 of 32
+  conversations. This is no clear difference.
+- Fantasy Life: one reply looped inside a tool argument to 32,768 tokens.
+- Long visible text before a tool call (over 200 characters): 182 of 1,921 thinking-off replies
+  against 2 of 2,778 thinking-on replies. Length is only a proxy for reasoning aloud.
+
+**Short loops.** The recovery rule needs 4,352 repeated tokens, so it caught 3 of the 13. The other 10
+ended by themselves after 193–2,021 tokens. The conversation had 129 clean replies first, then 13 of
+its last 21 looped: earlier loops in the history probably feed later ones (not proven). Two new rules, replayed
+offline:
+
+| Rule | Caught | False positives |
+|---|---|---|
+| Reasoning: last 128 tokens repeat with period 1–8 | 13/13 | 0 in 6,435 replies |
+| Tool argument: 512 tokens with period 1–4 | the one case | 0 in 8,456 replies |
+
+One of four extra hits of the first rule, a 242-token repeat that then finished normally, is
+debatable. The rules save few tokens on loops that end by themselves; their value is a cleaner history.
+Not yet run on a GPU.
+
+## Think-close with thinking off (2026-12-21)
+
+- **What happens.** With thinking off, the model sometimes samples think-close in visible content.
+  Our server treats that as the end of the turn. No tool call was lost by the parser, and the
+  prompt encoding matches the model's reference on the tested conversations.
+- **Test on 03u4n:** 269 draws that hide the close and continue. 13 reached a close, and **13 of
+  13** then made a valid tool call. The current stop rule would have returned no call in any of them.
+- In all 13 the text before the close was unfinished reasoning, and the call was a sensible next step
+  (one had a code bug). Of the 256 draws without a close, 254 made a call.
+- Masking the close, on 6 matched seeds: 3 calls, 1 at the length cap, 2 without a call.
+- The prompts were chosen because they had ended on a close, so the counts are not production rates.
+- **Rule being built:** with thinking off and tools callable, hide the first close, hold later
+  text, and release it with a valid call. Otherwise drop it and stop as today.
+- **Open:** chats in which the turn should end, and turns without tools.
+
+## News attribution error (2026-12-21)
+
+One public news story. The brief does not say who used the water cannon; the error is to credit the
+protesters.
+
+| Arm | Wrong |
+|---|---:|
+| Local 03u4n, thinking on, 2,000-token budget | 8/12 |
+| Local 03u4n with an added prompt rule | 0/12 |
+| Hosted full 1214, thinking on, effort medium | 0/24 |
+| Hosted full 1214, thinking on, default effort | 1/24 |
+| Hosted full 1214, thinking off | 0/24 |
+
+8/12 against 0/24 gives p ≈ 2e-5 (Fisher, one-sided). The hosted runs had no 2,000-token cap on reasoning.
+
+**Cause, by reference scoring** (17 cut points, log-odds of blaming the protesters, study
+`results/news-score/`):
+
+| Step | Change in log-odds | 95% CI | Up in |
+|---|---:|---|---:|
+| Pruning | +1.37 | [0.51, 2.30] | 12/17 |
+| Quantization, after pruning | +1.94 | [1.54, 2.37] | 17/17 |
+| Compression, total | +3.31 | [2.48, 4.17] | 17/17 |
+| Null arm (noise) | +0.46 | [0.07, 0.86] | 12/17 |
+
+- Compression raises the odds about 27 times. The split is about **40% pruning, 60%
+  quantization**. Dense tensors and the embedding add only about 0.1.
+- The split depends on the sentence form: pruning's share is 26% in participle phrases and 72% in
+  whole sentences. It also depends on order: any interaction counts as quantization.
+- The server is not needed to explain the error.
+- The intervals describe these drafts of one story, not news in general.
+- **Open:** the served comparison of 03u4n and cal1, 24 draws per arm (News test A).
+
+## Thinking-off prose cause (2026-12-21)
+
+With thinking off, the local model often writes its reasoning into visible text before a tool call.
+Scored on our exact first prompts for 8 functions, with the reading thresholds fixed beforehand
+(mean P of 0.6 or more is high, 0.3 or less is low):
+
+| Arm | Mean P(start with prose) |
+|---|---:|
+| Full | 0.15 |
+| Pruned only | 0.13 |
+| Pruned, quantized experts | 0.88 |
+| Packed 03u4n | 0.88 |
+
+- **Expert quantization causes it:** +6.04 log-odds [4.58, 7.40], up in 8/8.
+- Pruning has no resolved effect: −0.32 [−0.72, 0.07]. The rest of the pack, dense tensors and head:
+  −0.64 [−1.47, 0.01].
+- The prompt is not the cause, because the full model is low on the same prompts.
+- All 8 prompts share one agent prompt, so this describes that use, not thinking-off use in general.
+- **Coverage gap:** the calibration fit has no native thinking-off turns; all 323 assistant headers
+  open thinking. That this gap causes the damage is plausible, not shown.
+- **Open:** localisation by 10-layer band is running. The other 7 functions (`served-b`) were stopped
+  at layer 13 of 40 to free memory; they were only confirmatory.
+
+**Fantasy Life, hosted against local** (17 functions, one try each; **not a controlled comparison**,
+see the corrections):
+
+| | Hosted full 1214 | Local 03u4n |
+|---|---:|---:|
+| 100% matches | 4/17 | 5/17 |
+| Better score (3 ties) | 7 | 7 |
+| Output tokens | 136k | 626k |
+
+Over all tries, 0 of 20 hosted and 2 of 17 local stopped without a scored attempt; both local stops
+came from our think-close rule. Four local tries hold 89% of the prose.
+
+## Hosted thinking-off baseline (2026-12-21)
+
+Full 1214 through the hosted API, synthetic and public tasks only. 498 calls, 100 tasks (73 train, 27
+holdout), $0.12, no reasoning tokens in any reply.
+
+| Measure | Hosted full 1214 |
+|---|---:|
+| Prose before a tool call | 76/389 (19.5%) |
+| – coding tasks | 16/316 (5.1%) |
+| – other tool tasks | 60/73 (82.2%) |
+| Prose before the call on the first turn | 15/52 |
+| Neither text nor a call | 0/498 |
+| Think tags in text | 0/498 |
+| Checked tasks solved | 42/45 |
+
+- Prose before a call is normal for the full model on some tasks, so the target is this baseline, not
+  zero. The hosted prose is short (median 91 characters, maximum 308).
+- **Open:** the holdout replay on 03u4n and cal1. Only 14 of its 118 prompts have the hosted token
+  count on the current build; the short-loops build matches 97. Compare on those.
+
+## Corrections (2026-12-21)
+
+- **Fantasy Life hosted-against-local comparison.** The first prompts were not equal. All 15 hosted
+  briefs reported a broken context header and none of the 15 local ones did; 7 local briefs had an extra
+  section. The "12/15 against 2/15 start with prose" result cannot be read as compression damage. The
+  scoring on identical prompts above replaces it.
+- **W0 is not less compressed than B-with-margin.** They are siblings of 94 GB that differ in 11
+  records (seven dropped, two restored, two raised to native; checked in the keep lists and the
+  selection record), with equal KL. The working notes said 10. cal1 (72 GB) is more compressed. No servable near-full 1214 build exists.
+- **The default effort of 50 is ours.** The model's encoder defaults to 75, and `low` and `medium` are
+  both 50 on our server. Hosted-against-local comparisons without an explicit effort are confounded.
+- **Hosted "thinking off" runs of 2026-12-17 had thinking on.** In the 16 tries, 661,125 of 929,628
+  output tokens were reasoning. This includes the early hosted benchmark (2 of 7 matched). The
+  gateway dropped the `thinking` field until 2026-12-21 17:59.
+- **Our server inserted `strict: false` in every tool declaration** (5 tokens per tool), so local and
+  hosted tool prompts differed. The fix is in `deepseek-1214-short-loops`.
+- **The first production day ran without drafting at C4+**, so its speed does not describe the pack.
+- **First-day summary, "no template text".** One thinking-off reply has template text inside a tool
+  argument; visible text has none.
 
 ## Open items
 
@@ -722,6 +908,15 @@ seconds per record. No independent clean-pack comparison was available.
   turn-control rows, about 1.5 M tokens, after candidate 2's gates.
 - Engram FP8 A/B.
 - Incident teacher-forced diagnostic: full vs cal1 unquantized vs cal1 quantized.
+- Replay of 10 first-day incidents, 44 draws on each of three arms (`a7f54b4ee`): ready, not run.
+  Count the labels of cut draws as failures.
+- Absolute KL of 03u4n and 03n (`49ac19ef0`): ready, not run.
+- c4exp: IQ2_XS against native for 38:215 and 37:16, single records 18:307 and 19:237, the three
+  protected records, and per-projection probes (PM11). A first start failed before any result; the fix is
+  reviewed GO (`d3ce4b0c7`).
+- Thinking-off prose by layer band; News test A; hosted holdout replay on 03u4n and cal1.
+- Native thinking-off turns and general/news prose in candidate 4's calibration, then a check that both
+  errors shrink.
 - Per-turn producer labels at the next data intake.
 - Decomp KL reported separately for Fantasy Life (1214) and Fire Emblem (1017).
 - Every later candidate reports both targets, turn control and looping (visible loops plus server recoveries), on the same panels.
