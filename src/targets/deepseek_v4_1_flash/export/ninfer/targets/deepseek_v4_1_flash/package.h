@@ -55,7 +55,7 @@
 // but the last, or every published token when a cancelled round appended the last one. A later
 // request whose prompt extends those tokens by at least Program::minimum_held_append() tokens
 // continues the lane; one that extends only the tokens before the lane's turn checkpoint
-// (Program::checkpoint: its last captured prompt's final position minus one, or the state a
+// (Program::checkpoint: its last captured prompt's turn frontier, or the state a
 // reverted continuation resumed) rewinds the lane there first; a
 // disposable request (cache_write: false) forks it into another lane and
 // leaves it unchanged. A cancelled prefill of a cache-writing request that continued retained or

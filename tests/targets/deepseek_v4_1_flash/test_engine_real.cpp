@@ -791,7 +791,7 @@ void dropped_reply(ninfer::Engine& engine, bool same_placement) {
     }
     const ninfer::PromptInput asked = user(text + "Which step failed?", true);
     ninfer::PromptInput followed    = asked;
-    // At least one decoder window long, so that a bounded replay of it equals the cold prompt's.
+    // At least one decoder window long, so that a bounded replay runs as in the cold prompt.
     std::string follow_up;
     for (int line = 0; line < 30; ++line) {
         follow_up += "Look at step " + std::to_string(line) + " again. ";
@@ -825,11 +825,19 @@ void dropped_reply(ninfer::Engine& engine, bool same_placement) {
     const auto next = engine.generate(engine.prepare(followed), greedy(kShortOutputs));
     require_resumed(next, "dropped reply, next message");
     if (same_placement) {
-        require_equal(forked.generated_token_ids, reference, "dropped reply, disposable");
-        require_equal(next.generated_token_ids, reference, "dropped reply, next message");
+        require_equal(next.generated_token_ids, forked.generated_token_ids,
+                      "dropped reply, next message against its disposable fork");
     }
+    // The checkpoint lies inside a sub-chunk of the cold prompt, whose other shapes may round
+    // differently.
+    const auto parted = std::ranges::mismatch(next.generated_token_ids, reference).in1;
     std::cout << "dropped reply: the next message resumed at " << prompt_size - 3 << " of "
-              << prompt_size << (same_placement ? "; equal to the cold request\n" : "\n");
+              << prompt_size << "; its reply "
+              << (parted == next.generated_token_ids.end()
+                      ? std::string("equals the cold prompt's")
+                      : "parts from the cold prompt's at " +
+                            std::to_string(parted - next.generated_token_ids.begin()))
+              << '\n';
 }
 
 ninfer::RequestOptions p_less(std::uint32_t outputs, std::uint64_t seed) {

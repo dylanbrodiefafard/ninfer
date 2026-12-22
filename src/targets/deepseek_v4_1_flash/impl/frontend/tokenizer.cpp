@@ -366,10 +366,16 @@ std::optional<std::size_t> Tokenizer::tokens_before_line_break(std::span<const T
     if (begin == chars.size()) { return ids.size(); }
     if (begin == 0 && first == 0) { return std::nullopt; }
     std::size_t word = begin;
+    bool blank       = false; // the word before i is whitespace only
     for (std::size_t i = begin; i < chars.size();) {
-        word                    = i;
-        const std::size_t after = match_word(chars, i, chars.size());
-        i                       = std::max(after, i + 1);
+        const std::size_t after = std::max(match_word(chars, i, chars.size()), i + 1);
+        const bool was_blank =
+            std::exchange(blank, std::all_of(chars.begin() + static_cast<std::ptrdiff_t>(i),
+                                             chars.begin() + static_cast<std::ptrdiff_t>(after),
+                                             [](const Char& c) { return has(c, kSpace); }));
+        // A line break behind a run of whitespace words joins them into one.
+        if (!(blank && was_blank)) { word = i; }
+        i = after;
     }
     const auto before = std::ranges::upper_bound(ends, chars[word].offset);
     return first + static_cast<std::size_t>(before - ends.begin());

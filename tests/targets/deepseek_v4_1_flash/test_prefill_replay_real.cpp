@@ -14,11 +14,11 @@
 //   - boundary: a prompt whose first step ends at a prefill boundary completes its replay there,
 //     so the rest equals the same tokens appended to a lane that completed the prefix as a prompt
 //     and to a lane restored from both the live image and the compressed-KV pages at the boundary;
-//   - turn checkpoint: a replayed prompt's checkpoint at P - 1 resumes a replayed continuation
-//     that equals the cold replay of the whole sequence bit for bit, and a one-token regeneration
-//     whose logits stay within route tolerance of the prompt's (a one-column forward against the
-//     128-column decoder tail); retain_at_checkpoint and a Checkpoint reopen of a lane mid-replay
-//     end its replay, so the lane then takes continuations of any length;
+//   - turn checkpoint: a replayed prompt's checkpoint at its turn frontier equals a prefill that
+//     ends there, and resumes a replayed continuation that equals the cold replay of the whole
+//     sequence and a regeneration that equals the prompt, all bit for bit; retain_at_checkpoint and
+//     a Checkpoint reopen of a lane mid-replay end its replay, so the lane then takes continuations
+//     of any length;
 //   - split tail: a prompt of 4,096 + 50 tokens keeps its decoder tail from two sub-chunks; it
 //     equals the same prompt in a Program of 2,000-column sub-chunks, which keeps it from one;
 //   - super-chunk sizing: a prompt of 16,384 + 50 tokens ends its first step 128 tokens early so

@@ -839,6 +839,9 @@ void turn_frontier(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer)
         ninfer::PromptInput input;
         input.messages                = std::move(messages);
         input.options.enable_thinking = thinking;
+        // An agent's chat: declared tools keep the reasoning of every turn.
+        input.options.tool_jsons = {
+            R"({"type":"function","function":{"name":"ls","parameters":{"type":"object"}}})"};
         return frontend.prepare(std::move(input));
     };
     const auto shared = [](std::span<const ninfer::TokenId> a, std::span<const ninfer::TokenId> b) {
@@ -852,6 +855,10 @@ void turn_frontier(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer)
                                            "a list:\n",
                                            "code();\n}\n",
                                            "trailing  ",
+                                           "a\n  ",
+                                           "}\n \n ",
+                                           "a\n\t",
+                                           ".\n  ",
                                            "`quoted`",
                                            "1234567",
                                            "x = 12",
@@ -870,32 +877,41 @@ void turn_frontier(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer)
     const std::vector<std::string> followers{"Next.",  "\nindented", "\n\n\n",      " ",
                                              "- item", "7",          "\xe5\xa5\xbd"};
     for (const std::string& ending : endings) {
-        for (const bool tool : {false, true}) {
+        for (const int results : {0, 1, 3}) {
+            const bool tool     = results != 0;
+            const bool thinking = results != 1;
             std::vector<ninfer::ChatMessage> turn{
                 text_message(ninfer::ChatRole::System, "Be brief."),
                 text_message(ninfer::ChatRole::User, "Look at this: " + ending)};
             if (tool) {
-                turn.push_back(call);
-                ninfer::ChatMessage result = text_message(ninfer::ChatRole::Tool, ending);
-                result.tool_call_id        = "c1";
-                turn.push_back(std::move(result));
+                ninfer::ChatMessage calls = text_message(ninfer::ChatRole::Assistant, "");
+                calls.reasoning_content   = thinking ? "I list the files." : "";
+                std::vector<ninfer::ChatMessage> answers;
+                for (int n = 0; n < results; ++n) {
+                    const std::string id = "c" + std::to_string(n);
+                    calls.tool_calls.push_back(
+                        ninfer::ToolCall{.id = id, .name = "ls", .arguments_json = "{}"});
+                    answers.push_back(text_message(ninfer::ChatRole::Tool, ending));
+                    answers.back().tool_call_id = id;
+                }
+                turn.push_back(std::move(calls));
+                turn.insert(turn.end(), answers.begin(), answers.end());
             }
-            const ds::PreparedPrompt prompt = prepared(turn, false);
+            const ds::PreparedPrompt prompt = prepared(turn, thinking);
             const auto ids                  = prompt.token_ids();
             const std::size_t frontier      = prompt.turn_frontier();
             const std::size_t message_end   = ids.size() - 2;
-            const std::string label =
-                "turn ending in '" + ending + "'" + (tool ? " as a tool result: " : ": ");
+            const std::string label         = "turn ending in '" + ending + "'" + " after " +
+                                              std::to_string(results) + " tool results: ";
             check(ids[message_end] == fi::kAssistantToken && frontier > 0 &&
                       frontier <= message_end && ids.size() - frontier <= ds::kMaxTurnTail,
                   label + "the frontier lies in the last message");
             for (const std::string& follower : followers) {
                 auto next = turn;
                 next.push_back(text_message(ninfer::ChatRole::User, follower));
-                const ds::PreparedPrompt continued = prepared(std::move(next), false);
+                const ds::PreparedPrompt continued = prepared(std::move(next), thinking);
                 check(shared(ids, continued.token_ids()) >= frontier,
-                      label + "a prompt with the message '" + follower +
-                          "' behind it shares the tokens before the frontier");
+                      label + "another message behind it shares the tokens before the frontier");
             }
             // It gives up only the end of the message.
             std::string dropped;
@@ -904,7 +920,7 @@ void turn_frontier(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer)
             }
             check((tool ? std::string("</tool_result>") : "Look at this: " + ending)
                       .ends_with(dropped),
-                  label + "the frontier gives up '" + dropped + "'");
+                  label + "the frontier gives up only the end of the message");
         }
     }
     const auto dropped_tokens = [&](const std::string& text) {
