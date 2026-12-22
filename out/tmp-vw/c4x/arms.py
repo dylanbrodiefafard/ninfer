@@ -5,6 +5,9 @@ on the rows that serving runs there. Layers 0-19 see prompt and reply rows (repl
 times, as in the v4 selection); layers 20-39 see reply rows only, because replay prefill skips them
 for all but the last 128 prompt rows. "Missed" is the share that falls on removed experts.
 
+`--turn W` adds the turn control of thinking-off conversations as a workload of its own with weight W, beside
+the others. It is for lists that must protect turn starts; its rows come from collect.py.
+
 Every share is measured on two halves with no common task. An expert enters on the smaller of its two
 half values and leaves on the larger one, so a swap must hold in both halves.
 
@@ -17,6 +20,9 @@ usage: arms.py report  [--routes DIR]...           tables; numbers only
        arms.py ladder  DIR [--core RULE] [--routes DIR]...
                                                    one list for each removal price in PRICES, and a table
                                                    to choose from once `price` has measured it
+       arms.py cover   FILE [--also FILE...] --routes DIR...  which codecs the router weight of turn control meets, for
+                                                   lists and for test arms; at 3 bits or better, at 1-2
+                                                   bits, and removed
        arms.py compare A.json B.json [--routes DIR]...
                                                    two outputs of `final`: what changes, and the cost
        arms.py price   ARMS.json --results DIR...  --drop-error for `final`, from the scores of the mix
@@ -509,6 +515,88 @@ def final(pack, shares, weights, drop_error, gate_factor, core="free"):
     }
 
 
+def turn_mass(directories):
+    """Router weight of thinking-off turn control by workload, kind and half; `turn start` rows are a
+    kind of their own only where they were collected apart."""
+    mass = defaultdict(lambda: np.zeros((LAYERS, N)))
+    for sweep in (s for d in directories for s in sorted(d.glob("sweep-*"))):
+        for layer in range(LAYERS):
+            saved = np.load(sweep / f"layer-{layer:02d}.npz")
+            for name, values in zip(saved["classes"].tolist(), saved["mass"], strict=True):
+                workload, kind, half = name.split("/")
+                if workload in ("off", "offdec") and kind in ("control", "start"):
+                    mass[workload, kind, half][layer] += values
+    return mass
+
+
+def turn_shares(directories):
+    """One workload from all of it. Decompiling and other tool use count alike, whatever their rows."""
+    mass, halves = turn_mass(directories), []
+    for half in "AB":
+        cells = [x / x.sum(1, keepdims=True) for (_, _, h), x in mass.items() if h == half]
+        if not cells:
+            raise ValueError("no thinking-off turn control in these collections")
+        halves.append(np.mean(cells, axis=0))
+    return halves
+
+
+def precision(pack, changes):
+    """0 removed, 1 at 1-2 bits, 2 at 3 bits or better, for a list or a test arm."""
+    level = np.zeros_like(pack.kept, int)
+    if "codecs" in changes:
+        for record in changes["mxfp4"]:
+            level[tuple(map(int, record.split(":")))] = 2
+        for record, pair in changes["codecs"].items():
+            level[tuple(map(int, record.split(":")))] = 1 + (tuple(pair) == ("mxb3", "mxb3"))
+        return level
+    level[pack.kept] = 1
+    level[pack.native] = 2
+    for record in changes.get("donor", {}):
+        level[tuple(map(int, record.split(":")))] = 2
+    for record in changes.get("drop", ()):
+        level[tuple(map(int, record.split(":")))] = 0
+    return level
+
+
+def cover(pack, files, directories, shares):
+    mass = turn_mass(directories)
+    groups = {}
+    for (workload, kind, _), values in sorted(mass.items()):
+        groups[f"{workload} {kind}"] = groups.get(f"{workload} {kind}", 0) + values
+    lists = {"03u4n": {}}
+    for path in files:
+        found = read_json(path)
+        if "codecs" in found:
+            lists[path.stem] = found
+        else:
+            lists |= {
+                a: c
+                for a, c in found["arms"].items()
+                if set(c.get("donor", {}).values()) <= {"mxb3"}
+            }
+    print("share of the router weight at 3 bits or better / at 1-2 bits / removed, in %")
+    print(f"{'':20s}", "  ".join(f"{g:>18s}" for g in groups), "  coding missed")
+    code = np.nanmean(shares["code"], axis=0)
+    for name, changes in lists.items():
+        level = precision(pack, changes)
+        for part, layers in (
+            ("", slice(None)),
+            ("  layers 0-19", slice(DECODER)),
+            ("  layers 20-39", slice(DECODER, None)),
+        ):
+            cells = []
+            for values in groups.values():
+                share = (values / values.sum(1, keepdims=True))[layers]
+                cells.append(
+                    " / ".join(
+                        f"{(share * (level[layers] == k)).sum(1).mean() * 100:4.1f}"
+                        for k in (2, 1, 0)
+                    )
+                )
+            tail = "" if part else f"  {(code * (level == 0)).sum(1).mean():.2%}"
+            print(f"{(part or name):20s}", "  ".join(f"{c:>18s}" for c in cells), tail)
+
+
 def ladder(pack, shares, weights, gate_factor, core, out):
     """Lists for PRICES, and for each the coding damage and the price at which it equals 03u4n's.
 
@@ -777,6 +865,7 @@ def main():
             "mix",
             "final",
             "ladder",
+            "cover",
             "compare",
             "price",
             "reencode",
@@ -792,6 +881,8 @@ def main():
     parser.add_argument("out", type=Path, nargs="?")
     parser.add_argument("other", type=Path, nargs="?")
     parser.add_argument("--routes", type=Path, nargs="+", default=[])
+    parser.add_argument("--also", type=Path, nargs="+", default=[], help="more files for cover")
+    parser.add_argument("--turn", type=float, default=0)
     parser.add_argument("--control", type=float, default=CONTROL_SHARE)
     parser.add_argument("--weights", type=json.loads, default=WEIGHTS)
     parser.add_argument("--core", choices=("free", "kept", "default", "frozen"), default="free")
@@ -828,6 +919,12 @@ def main():
         args.out.write_text(json.dumps(demotions(pack, donor)))
         return
     shares = v4_shares() | new_shares(args.routes, args.control)
+    if args.turn:
+        shares["turn"] = turn_shares(args.routes)
+        args.weights = args.weights | {"turn": args.turn}
+    if args.command == "cover":
+        cover(pack, [args.out, *args.also], args.routes, v4_shares())
+        return
     if args.command == "report":
         report(pack, shares, args.weights)
         return

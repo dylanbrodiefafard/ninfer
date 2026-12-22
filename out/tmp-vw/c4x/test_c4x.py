@@ -292,6 +292,18 @@ class Ladder(unittest.TestCase):
         self.assertLess(len(few["codecs"]), len(many["codecs"]))
 
 
+class Cover(unittest.TestCase):
+    def test_levels_of_a_list_and_an_arm(self):
+        pack = arms.Pack()
+        kept = arms.names(pack.kept & ~pack.native)
+        level = arms.precision(pack, {"donor": {kept[0]: "mxb3"}, "drop": [kept[1]]})
+        at = [level[tuple(map(int, r.split(":")))] for r in kept[:3]]
+        self.assertEqual(at, [2, 0, 1])
+        self.assertTrue((level[pack.native] == 2).all() and (level[~pack.kept] == 0).all())
+        plan = {"mxfp4": ["0:1"], "codecs": {"0:2": ["mxb3", "mxb3"], "0:3": ["mxb3", "iq1_m"]}}
+        self.assertEqual(arms.precision(pack, plan)[0, :5].tolist(), [0, 2, 2, 1, 0])
+
+
 class Boost(unittest.TestCase):
     def test_control_and_starts_get_their_share(self):
         def collection(kind, expert, routes):
