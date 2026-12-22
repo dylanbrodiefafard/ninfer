@@ -566,7 +566,9 @@ void turn_checkpoint(ninfer::Engine& engine, bool same_placement) {
               << (same_placement ? "; equal to the cold requests\n" : "\n");
 }
 
-void prefill_interruption(const char* artifact, const char* engram, ninfer::PrefillMode mode) {
+// Runs with prefill steps of `step` tokens; returns the long prompt's solo reply.
+Tokens prefill_interruption(const char* artifact, const char* engram, ninfer::PrefillMode mode,
+                            std::uint32_t step) {
     constexpr std::uint32_t kOwnerPrompt  = 100000;
     constexpr std::uint32_t kOwnerOutputs = 16;
     constexpr std::uint32_t kInterContext = 102400;
@@ -575,6 +577,7 @@ void prefill_interruption(const char* artifact, const char* engram, ninfer::Pref
     options.max_context           = kInterContext;
     // Shared pacing: decode rounds and short prefills run between the owner's super-chunks.
     options.mixed_forward = ninfer::EngineOptions{}.mixed_forward;
+    options.prefill_step  = step;
     ninfer::Engine engine(options);
     const bool same_placement = stable_arithmetic(options);
 
@@ -589,7 +592,7 @@ void prefill_interruption(const char* artifact, const char* engram, ninfer::Pref
     const std::uint64_t base = engine.runtime_stats().computed_prefill_tokens;
     auto owner               = wait_for_progress(
         engine.submit(engine.prepare_tokens(owner_prompt, false), cold_greedy(kOwnerOutputs)),
-        [&] { return engine.runtime_stats().computed_prefill_tokens >= base + kPrefillStep; },
+        [&] { return engine.runtime_stats().computed_prefill_tokens >= base + step; },
         std::chrono::seconds(90), "interrupted owner: first prefill step");
     const ninfer::GenerationResult interrupting =
         run(engine, short_prompt, cold_greedy(kShortOutputs), "interrupting request");
@@ -606,13 +609,14 @@ void prefill_interruption(const char* artifact, const char* engram, ninfer::Pref
         require_equal(interrupting.generated_token_ids, short_solo.generated_token_ids,
                       "interrupting request against its solo run");
     }
-    std::cout << "prefill interruption: short request finished after " << computed
-              << " prefill tokens; its time to first token "
+    std::cout << "prefill interruption, steps of " << step << ": short request finished after "
+              << computed << " prefill tokens; its time to first token "
               << interrupting.timings.first_token_seconds << " s (solo "
               << short_solo.timings.first_token_seconds << " s); owner first token "
               << owned.timings.first_token_seconds << " s (solo "
               << owner_solo.timings.first_token_seconds << " s)"
               << (same_placement ? "; both equal to their solo runs\n" : "\n");
+    return owner_solo.generated_token_ids;
 }
 
 // Submits `prompt` and cancels it once its first prefill step has run; the step continues a
@@ -1796,10 +1800,12 @@ void require_replay_hazard_reuse(const std::filesystem::path& log) {
 }
 
 void cancel_revert(const char* artifact, const char* engram, bool dspark,
-                   ninfer::PrefillMode prefill_mode) {
+                   ninfer::PrefillMode prefill_mode,
+                   std::optional<std::uint32_t> prefill_step = std::nullopt) {
     auto options            = engine_options(artifact, engram, kCancelContext, prefill_mode);
     options.max_concurrency = 1;
     options.max_context     = kCancelContext;
+    options.prefill_step    = prefill_step;
     if (dspark) {
         options.speculative.backend        = ninfer::SpeculativeBackend::DSpark;
         options.speculative.draft_tokens   = 5;
@@ -1814,6 +1820,53 @@ void cancel_revert(const char* artifact, const char* engram, bool dspark,
     options.speculation_log_path = directory.path / "speculation.jsonl";
     exercise_cancel_revert(options);
     require_replay_hazard_reuse(options.speculation_log_path);
+}
+
+// Cancels a continuation while its first step waits for the decode rounds of a running reply: the
+// retained lane must return to its frontier.
+void cancel_waiting_prefill(const char* artifact, const char* engram, ninfer::PrefillMode mode) {
+    auto options                 = engine_options(artifact, engram, 2 * kCancelContext, mode);
+    options.max_concurrency      = 2;
+    options.max_context          = kCancelContext;
+    options.mixed_forward        = ninfer::EngineOptions{}.mixed_forward;
+    options.mixed_forward_rounds = 100;
+    options.prefill_step         = 4096;
+    ninfer::Engine engine(options);
+    const Tokens head          = prompt_tokens(kShortPrompt, 820);
+    const Tokens reply         = run(engine, head, greedy(8), "first turn").generated_token_ids;
+    const std::size_t frontier = head.size() + reply.size() - 1;
+    const Tokens next_tail     = suffix_tokens(300, 821);
+    const Tokens long_tail     = suffix_tokens(3 * 4096, 822);
+    const Tokens next          = concat({&head, &reply, &next_tail});
+    ninfer::RequestOptions disposable = greedy(kShortOutputs);
+    disposable.execution.cache_write  = false;
+    const auto reference              = run(engine, next, disposable, "reference fork");
+    require_reused(reference, frontier, "reference fork");
+
+    const auto decoded = [&] { return engine.runtime_stats().committed_decode_tokens; };
+    const auto start   = decoded();
+    auto running       = wait_for_progress(
+        engine.submit(engine.prepare_tokens(prompt_tokens(500, 823), false), cold_greedy(600)),
+        [&] { return decoded() > start; }, std::chrono::seconds(60), "running reply");
+    const auto prefilled = engine.runtime_stats().computed_prefill_tokens;
+    const auto submitted = decoded();
+    // Fewer rounds than the first step waits for.
+    const ninfer::CancellationView cancel([&] { return decoded() >= submitted + 10; });
+    const auto cancelled =
+        engine.generate(engine.prepare_tokens(concat({&head, &reply, &long_tail}), false),
+                        greedy(16), nullptr, cancel);
+    require(cancelled.finish_reason == ninfer::FinishReason::Cancelled &&
+                cancelled.generated_token_ids.empty() &&
+                engine.runtime_stats().computed_prefill_tokens - prefilled <= 4096,
+            "a waiting prompt was not cancelled at its first step");
+    require(running.get().generated_token_ids.size() == 600, "the running reply did not finish");
+    const auto resumed = run(engine, next, greedy(kShortOutputs), "after the cancelled wait");
+    require_reused(resumed, frontier, "after the cancelled wait");
+    if (stable_arithmetic(options)) {
+        require_equal(resumed.generated_token_ids, reference.generated_token_ids,
+                      "after the cancelled wait");
+    }
+    std::cout << "cancelled wait: the lane returned to its frontier " << frontier << '\n';
 }
 
 void telemetry(const char* artifact, const char* engram, const std::filesystem::path& directory) {
@@ -2008,9 +2061,15 @@ int main(int argc, char** argv) {
         if (prefill_mode) {
             const auto prefill =
                 replay_suite ? ninfer::PrefillMode::DecoderReplay : ninfer::PrefillMode::Full;
-            prefill_interruption(artifact, engram, prefill);
+            const Tokens whole = prefill_interruption(artifact, engram, prefill, kPrefillStep);
+            const Tokens split = prefill_interruption(artifact, engram, prefill, 4096);
+            if (stable_arithmetic(engine_options(artifact, engram, kContext, prefill))) {
+                require_equal(split, whole, "4,096-token prefill steps against 16,384-token steps");
+            }
             cancel_revert(artifact, engram, false, prefill);
             cancel_revert(artifact, engram, true, prefill);
+            cancel_revert(artifact, engram, false, prefill, 4096);
+            cancel_waiting_prefill(artifact, engram, prefill);
             std::cout << "PASS\n";
             return 0;
         }

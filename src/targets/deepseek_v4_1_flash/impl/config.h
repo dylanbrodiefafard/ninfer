@@ -224,4 +224,13 @@ inline constexpr std::int32_t kMaxKvPages = kMaxKvCapacity / ops::kCompressedPag
 // The prefill sub-chunk bound: the widest forward the workspace and the expert Op admit.
 inline constexpr std::int32_t kMaxForwardTokens = ops::kIqExpertsMaxTokens;
 
+// The largest and default prompt tokens of one prefill step, between which the Engine may run other
+// lanes' decode rounds. A smaller step must be a multiple of the prefill chunk.
+inline constexpr std::int32_t kMaxPrefillStep = 16384;
+
+[[nodiscard]] constexpr bool valid_prefill_step(std::uint32_t step, std::uint32_t chunk) noexcept {
+    constexpr auto kMax = static_cast<std::uint32_t>(kMaxPrefillStep);
+    return step == kMax || (step != 0 && step < kMax && chunk != 0 && step % chunk == 0);
+}
+
 } // namespace ninfer::targets::deepseek_v4_1_flash

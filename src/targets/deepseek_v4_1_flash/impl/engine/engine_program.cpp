@@ -99,10 +99,12 @@ ProgramOptions program_options(const EngineOptions& options) {
         .engram_tier = options.ngram_table_path,
         .engram_ram_bytes =
             options.ngram_ram_capacity_bytes.value_or(ProgramOptions{}.engram_ram_bytes),
-        .lanes                  = static_cast<std::int32_t>(options.max_concurrency),
-        .kv_capacity_pages      = static_cast<std::int32_t>(kv_capacity_pages(options)),
-        .max_context            = static_cast<std::int32_t>(options.max_context),
-        .prefill_chunk          = static_cast<std::int32_t>(options.prefill_chunk),
+        .lanes             = static_cast<std::int32_t>(options.max_concurrency),
+        .kv_capacity_pages = static_cast<std::int32_t>(kv_capacity_pages(options)),
+        .max_context       = static_cast<std::int32_t>(options.max_context),
+        .prefill_chunk     = static_cast<std::int32_t>(options.prefill_chunk),
+        .prefill_step      = static_cast<std::int32_t>(
+            options.prefill_step.value_or(static_cast<std::uint32_t>(kMaxPrefillStep))),
         .head_columns           = 1,
         .max_verify_width       = 1,
         .execution              = DecodeExecution::Graph,
@@ -175,22 +177,30 @@ bool admits_token(std::span<const std::uint32_t> words, std::span<const TokenId>
     return std::any_of(eligible.begin(), eligible.end(), [](std::uint32_t w) { return w != 0; });
 }
 
-// Prefill steps (super-chunks) of an append of `tokens` prompt tokens: at least one, since even an
-// empty append is finalized by a step.
-std::uint64_t prefill_steps(std::uint32_t tokens) noexcept {
-    constexpr std::uint64_t kStep = Program::kSuperChunkTokens;
-    return std::max<std::uint64_t>(1, (tokens + kStep - 1) / kStep);
+// Whether a prompt's first step of at most `step` tokens waits its turn while other requests
+// decode, as every later step does (start_prefill_lane).
+bool first_step_waits(std::uint32_t step) noexcept {
+    return step < static_cast<std::uint32_t>(kMaxPrefillStep);
 }
 
-// Prefill steps of a prompt of `prompt` tokens that reuses `reuse` of them: a step ends at the
-// system frontier when the prefill starts before it (run_prefill_step), and a user token always
-// follows the frontier.
+// Prefill steps, of at most `step` tokens each, of an append of `tokens` prompt tokens: at least
+// one, since even an empty append is finalized by a step.
+std::uint64_t append_steps(std::uint32_t tokens, std::uint32_t step) noexcept {
+    return std::max<std::uint64_t>(1, (std::uint64_t{tokens} + step - 1) / step);
+}
+
+// The most prefill steps of a prompt of `prompt` tokens that reuses `reuse` of them: a step ends at
+// the system frontier when the prefill starts before it (run_prefill_step), a user token always
+// follows the frontier, and a first step that waits its turn counts as one without tokens.
 std::uint64_t prefill_steps(std::uint32_t prompt, std::uint32_t reuse,
-                            std::optional<std::uint32_t> system_frontier) noexcept {
+                            std::optional<std::uint32_t> system_frontier,
+                            std::uint32_t step) noexcept {
+    const std::uint64_t wait = first_step_waits(step) ? 1 : 0;
     if (system_frontier && *system_frontier > reuse) {
-        return prefill_steps(*system_frontier - reuse) + prefill_steps(prompt - *system_frontier);
+        return wait + append_steps(*system_frontier - reuse, step) +
+               append_steps(prompt - *system_frontier, step);
     }
-    return prefill_steps(prompt - reuse);
+    return wait + append_steps(prompt - reuse, step);
 }
 
 // The slot image a VRAM reuse plan resumes from: the retained frontier, or the turn checkpoint.
@@ -204,17 +214,19 @@ SlotImage resume_image(const RequestPlan& plan) noexcept {
 // prompt extends them by Program::minimum_held_append() tokens at least; returns whether it does.
 // The suffix's prefill steps replace the prompt's.
 bool plan_host_reuse(runtime::RequestPlanSummary& summary,
-                     std::optional<std::uint32_t> system_frontier, PrefixReuseSource source,
-                     std::uint32_t reuse_base, PrefixReusePath path) noexcept {
+                     std::optional<std::uint32_t> system_frontier, std::uint32_t prefill_step,
+                     PrefixReuseSource source, std::uint32_t reuse_base,
+                     PrefixReusePath path) noexcept {
     if (std::uint64_t{reuse_base} + Program::minimum_held_append() > summary.prompt_tokens) {
         return false;
     }
     summary.reuse_source           = source;
     summary.reusable_prompt_tokens = reuse_base;
     summary.disk_reuse_path        = path;
-    summary.service_work_quanta -= prefill_steps(summary.prompt_tokens, 0, system_frontier);
+    summary.service_work_quanta -=
+        prefill_steps(summary.prompt_tokens, 0, system_frontier, prefill_step);
     summary.service_work_quanta +=
-        prefill_steps(summary.prompt_tokens, reuse_base, system_frontier);
+        prefill_steps(summary.prompt_tokens, reuse_base, system_frontier, prefill_step);
     return true;
 }
 
@@ -957,7 +969,7 @@ public:
         } catch (const std::bad_alloc&) { tiers->ram().record_drop(); }
     }
 
-    // Appends the next super-chunk of the lane's prompt (Program::kSuperChunkTokens), ending it
+    // Appends the next super-chunk of the lane's prompt (the Program's prefill_step), ending it
     // early at the system-prefix frontier F, a prefill boundary. Ending the step there, not only
     // splitting it, makes every later step start at F plus whole super-chunks, as the prefill of
     // a request restored from the system entry does, so both run the same sub-chunk and
@@ -1210,17 +1222,18 @@ EngineProgram::plan_request_base(const PreparedPrompt& prompt,
     if (impl_->tiers && impl_->system_prompt_limit != 0) {
         base.system_frontier_ = prompt.system_prompt_frontier();
     }
+    base.prefill_step_ = static_cast<std::uint32_t>(impl_->program.options().prefill_step);
     // One quantum per prefill step (super-chunk, ending early at the system frontier) and per
     // decoded token after the first. Each recovery retry can re-prefill and decode the full
     // original allowance; admission must not pledge that work to a protected head.
     summary.service_work_quanta =
-        prefill_steps(summary.prompt_tokens, 0, base.system_frontier_) +
+        prefill_steps(summary.prompt_tokens, 0, base.system_frontier_, base.prefill_step_) +
         (summary.effective_output_tokens == 0 ? 0U : summary.effective_output_tokens - 1U);
     if (const auto recovery = prompt.generation_recovery_context()) {
         summary.service_work_quanta +=
             recovery->attempt_bound() *
-            (prefill_steps(base.reserve_tokens_, 0, base.system_frontier_) + 2ULL +
-             summary.effective_output_tokens);
+            (prefill_steps(base.reserve_tokens_, 0, base.system_frontier_, base.prefill_step_) +
+             2ULL + summary.effective_output_tokens);
     }
 
     base.sampling_ = options.sampling;
@@ -1290,9 +1303,10 @@ RequestPlan EngineProgram::plan_request_for_lane(std::uint32_t lane, const Prepa
     summary.disk_reuse_path              = reuse_path;
     // The suffix's prefill steps replace the prompt's; finalization is one step at least.
     summary.service_work_quanta -=
-        prefill_steps(summary.prompt_tokens, 0, plan.base_.system_frontier_);
-    summary.service_work_quanta += prefill_steps(
-        summary.prompt_tokens, summary.reusable_prompt_tokens, plan.base_.system_frontier_);
+        prefill_steps(summary.prompt_tokens, 0, plan.base_.system_frontier_, base.prefill_step_);
+    summary.service_work_quanta +=
+        prefill_steps(summary.prompt_tokens, summary.reusable_prompt_tokens,
+                      plan.base_.system_frontier_, base.prefill_step_);
     return plan;
 }
 
@@ -1396,7 +1410,7 @@ runtime::AdmissionResources EngineProgram::admission_capacity() const noexcept {
 
 runtime::PrefillStepResult
 EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, RequestPlan&& plan,
-                                  runtime::TransientRegion transient, runtime::PrefillPace /*pace*/,
+                                  runtime::TransientRegion transient, runtime::PrefillPace pace,
                                   const OutputSession* output) {
     Impl::LaneRecord& entry = impl_->record(lane);
     const RequestPlan owned = std::move(plan);
@@ -1535,6 +1549,13 @@ EngineProgram::start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, R
             }
             entry.revert = Impl::LaneRecord::Revert{
                 .frontier = reuse, .next_input = resumed_next_input, .draft = resumed_draft};
+        }
+        if (pace == runtime::PrefillPace::Shared && first_step_waits(base.prefill_step_)) {
+            // The lane is ready; the executor runs decode rounds before advance_prefill_lane.
+            runtime::PrefillStepResult waiting;
+            waiting.summary             = entry.begin;
+            waiting.host_input_consumed = true;
+            return waiting;
         }
         return impl_->run_prefill_step(entry);
     } catch (...) {

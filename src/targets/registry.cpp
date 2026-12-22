@@ -110,8 +110,8 @@ decltype(auto) with_automatic_headroom_hint(const KvCapacityPolicy& policy, Fn&&
     }
 }
 
-// Engine options that only qwen3.8-flash-next implements, and --prefill-mode, which only
-// deepseek-v4.1-flash implements.
+// Engine options that only qwen3.8-flash-next implements, and --prefill-mode and --prefill-step,
+// which only deepseek-v4.1-flash implements.
 void reject_flash_next_and_deepseek_options(const EngineOptions& options,
                                             std::string_view target_key) {
     static_cast<void>(validate_expert_helper_option(options.expert_helper_pcis,
@@ -143,9 +143,9 @@ void reject_flash_next_and_deepseek_options(const EngineOptions& options,
                                     "qwen3.8-flash-next, not to target '" +
                                     std::string(target_key) + "'");
     }
-    if (options.prefill_mode.has_value()) {
-        throw std::invalid_argument("--prefill-mode applies only to deepseek-v4.1-flash, not to "
-                                    "target '" +
+    if (options.prefill_mode.has_value() || options.prefill_step.has_value()) {
+        throw std::invalid_argument("--prefill-mode and --prefill-step apply only to "
+                                    "deepseek-v4.1-flash, not to target '" +
                                     std::string(target_key) + "'");
     }
 }

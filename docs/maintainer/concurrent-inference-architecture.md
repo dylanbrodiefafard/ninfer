@@ -114,11 +114,13 @@ answers:
   the most recently idle retained lane, and expires lanes only while demand requires it (§6.4).
   Expiry saves complete ordinary originals to RAM and
   releases disposable state at a safe boundary; active requests keep their state unchanged.
-- **Prefill.** One prefill step appends one super-chunk (16,384 tokens, layer-major over
-  `--prefill-chunk` sub-chunks); it is the target's only interruption unit. Shared pace (§7.3)
+- **Prefill.** One prefill step appends one super-chunk (`--prefill-step`, 16,384 tokens by
+  default, layer-major over `--prefill-chunk` sub-chunks); it is the target's only interruption unit. Shared pace (§7.3)
   interleaves `--mixed-forward-rounds` decode rounds between super-chunks, and a short prompt may
   start on a spare lane between two super-chunks of a suspended owner, whose per-lane state needs
-  no restaging. There is no mixed forward (`prefill_mixable` is false).
+  no restaging. With a smaller step `start_prefill_lane` at Shared pace opens the lane and returns
+  a step without tokens, so the first super-chunk follows the same decode rounds. There is no mixed
+  forward (`prefill_mixable` is false).
 - **Decode.** One round is one graph replay over all decode-ready lanes (up to the target's
   startup concurrency). Before the
   round the adapter re-arms each lane's one-shot token mask (`OutputSession::fill_token_masks` at

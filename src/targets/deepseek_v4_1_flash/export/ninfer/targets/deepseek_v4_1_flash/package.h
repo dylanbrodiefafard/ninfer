@@ -19,7 +19,8 @@
 //   admission_capacity                         {lanes, kv_capacity_tokens / 64, 0}
 //   start_prefill_lane, advance_prefill_lane   open_lane, reopen_lane (retained) or the fork's
 //                                              lane, then prefill_step (one super-chunk of
-//                                              16,384 tokens, split at a system-prefix frontier)
+//                                              --prefill-step tokens, split at a system-prefix
+//                                              frontier)
 //                                              per call; the session's mask is armed before the
 //                                              completing step
 //   prefill_suspendable / resume_prefill_lane  true while prefilling / nothing to restage
@@ -150,6 +151,8 @@ private:
     // With system-prompt entries: the prompt's system-prefix frontier, where a prefill that
     // starts before it ends a step (PreparedPrompt::system_prompt_frontier).
     std::optional<std::uint32_t> system_frontier_;
+    // The Program's prefill step (EngineOptions::prefill_step), which the service work counts.
+    std::uint32_t prefill_step_ = 0;
 };
 
 /** A base plan bound to the executor lane it was planned for. */
@@ -279,9 +282,11 @@ public:
 
     // ---- Prefill and decode ------------------------------------------------------------------
 
-    // Opens a Program lane for the plan and prefills the first super-chunk. `output` must stay
-    // alive until the lane closes; `transient` is empty (no request transient) and `pace` is not
-    // used, because the super-chunk is the target's only interruption unit.
+    // Opens a Program lane for the plan and prefills the first super-chunk, or, at Shared pace with
+    // a --prefill-step below the default, returns a step without tokens so that the first
+    // super-chunk waits its turn too. `output` must stay alive until the lane closes; `transient`
+    // is empty (no request transient). advance_prefill_lane does not use `pace`, because the
+    // super-chunk is the target's only interruption unit.
     [[nodiscard]] runtime::PrefillStepResult
     start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, RequestPlan&& plan,
                        runtime::TransientRegion transient, runtime::PrefillPace pace,

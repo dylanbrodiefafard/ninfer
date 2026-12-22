@@ -184,6 +184,13 @@ ProgramOptions validated(const ProgramOptions& options, const LoadedModel& model
             "DeepSeek program: an expert helper requires NINFER_ENABLE_HIP_EXPERT_HELPER=ON");
 #endif
     }
+    if (options.prefill_step < 1 ||
+        !valid_prefill_step(static_cast<std::uint32_t>(options.prefill_step),
+                            static_cast<std::uint32_t>(options.prefill_chunk))) {
+        throw std::invalid_argument("DeepSeek program: the prefill step must be a positive "
+                                    "multiple of the prefill chunk and at most " +
+                                    std::to_string(kMaxPrefillStep));
+    }
     if (options.prefill_mode == PrefillMode::DecoderReplay &&
         options.prefill_chunk < kReplayTokens) {
         throw std::invalid_argument(
@@ -1553,17 +1560,17 @@ bool Program::replays(const LaneControl& l, std::size_t end) const noexcept {
 }
 
 std::size_t Program::append_step_tokens(const LaneControl& l, std::size_t end) const {
-    constexpr auto kTail       = static_cast<std::size_t>(kReplayTokens);
-    constexpr auto kSuperChunk = static_cast<std::size_t>(kSuperChunkTokens);
+    constexpr auto kTail = static_cast<std::size_t>(kReplayTokens);
+    const auto limit     = static_cast<std::size_t>(options_.prefill_step);
     if (l.replay_pending && end < kTail) {
         throw std::logic_error("DeepSeek program: the completing step of a bounded-replay append "
                                "must hold its 128-token decoder tail");
     }
-    if (replays(l, end) && end > kSuperChunk && end - kSuperChunk < kTail) {
+    if (replays(l, end) && end > limit && end - limit < kTail) {
         // Leave the whole decoder tail to the completing step.
         return end - kTail;
     }
-    return std::min(end, kSuperChunk);
+    return std::min(end, limit);
 }
 
 void Program::prefill_append(Lane lane, std::span<const std::int32_t> tokens,

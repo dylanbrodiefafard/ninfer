@@ -1236,6 +1236,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--max-pending-requests N` | additional requests allowed to wait for admission | `16` |
 | `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `300000` |
 | `--prefill-chunk N` | text-prefill chunk | `4096` |
+| `--prefill-step N` | DeepSeek-V4.1-Flash only: prompt tokens per prefill step: `16384` or a smaller multiple of `--prefill-chunk`. Other requests decode only between steps, so a smaller step shortens their pauses. Below `16384` the first step of a prompt also waits for `--mixed-forward-rounds` decode rounds while other requests decode; at the default it runs at once | `16384` |
 | `--mixed-forward N` | prefill step width while other requests decode: the prefilling request advances at most `N` tokens per step and yields `--mixed-forward-rounds` decode rounds between steps; a multiple of `256`, at most `--prefill-chunk` and `4096`; `0` prefills the whole prompt first | `4096` |
 | `--mixed-forward-rounds N` | decode rounds between shared prefill steps | `12` |
 | `--mixed-forward-min-tokens N` | remaining uncached suffix threshold for shared pacing; smaller suffixes finish prefill-first; `0` applies the fixed cadence to every suffix and disables short-prefill interruption | `4096` |
@@ -1919,9 +1920,14 @@ least-recently restored first, only by another system prefix or past N; ordinary
 evict them. A longer retained lane or RAM entry of the same conversation wins over the system
 entry.
 
-A DeepSeek prompt advances one 16,384-token super-chunk per prefill step. With shared pacing
+A DeepSeek prompt advances one super-chunk of `--prefill-step` tokens (default 16,384) per prefill
+step. With shared pacing
 (`--mixed-forward`, on by default), decode-ready requests run `--mixed-forward-rounds` rounds
-between the steps of a prompt whose remainder is at least `--mixed-forward-min-tokens`, and a
+between the steps of a prompt whose remainder is at least `--mixed-forward-min-tokens`; a remainder
+below it follows the step before it at once, so a pause can cover a step and almost that many tokens
+more. By default the first step of a prompt runs as soon as
+the request has its lane; with a smaller `--prefill-step` it waits for the same rounds, so prompts
+that arrive one after another no longer hold up the running replies. A
 short text prompt (below that threshold, no media) may start on a spare lane whose pages fit
 without releasing a retained lane, between two steps of a long one; the long prompt keeps its
 lane and state and must advance a step before the next interruption. A request that continued a

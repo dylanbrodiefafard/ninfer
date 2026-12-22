@@ -87,6 +87,22 @@ void check_deepseek_capacity() {
     rejects(options, "--kv-dtype");
     options.kv_cache = KvCacheStorage::Nvfp4;
 
+    // A prefill step is a multiple of the chunk, at most the default 16384.
+    for (const std::uint32_t step : {4096U, 12288U, 16384U}) {
+        options.prefill_step = step;
+        DeepSeek::validate_options(options);
+    }
+    for (const std::uint32_t step : {0U, 2048U, 6144U, 20480U}) {
+        options.prefill_step = step;
+        rejects(options, "--prefill-step must be");
+    }
+    // The default also serves a chunk that does not divide it.
+    options.prefill_step  = 16384;
+    options.prefill_chunk = 3072;
+    DeepSeek::validate_options(options);
+    options.prefill_chunk = 4096;
+    options.prefill_step.reset();
+
     // Bounded replay accepts host retention and either no helper or the ordered pair.
     options.prefill_mode  = PrefillMode::DecoderReplay;
     options.prefill_chunk = 127;

@@ -381,6 +381,10 @@ int main() {
                           full.prefill_mode == ninfer::PrefillMode::Full &&
                           !configured.prefill_mode.has_value(),
                       "--prefill-mode parsing or unset forwarding failed");
+    failures += check(
+        parse({"ninfer-serve", "model.ninfer", "--prefill-step", "4096"}).prefill_step == 4096U &&
+            !configured.prefill_step.has_value(),
+        "--prefill-step parsing or unset forwarding failed");
     bool bad_prefill_mode = false;
     try {
         (void)parse({"ninfer-serve", "model.ninfer", "--prefill-mode", "bounded"});
