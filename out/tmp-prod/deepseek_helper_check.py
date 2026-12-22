@@ -8,6 +8,8 @@
              the other tier tests of direct spills)
   kernels    R9700s: rounding of all 2^32 inputs and damaged inputs on both cards, every format's
              correctness, then outputs and times against today's kernels
+  causes     one R9700: what slows single IQ formats in this build's mixed calls: times of today's
+             kernels, of today's with the NaN-safe rounding, and of this build's
   decode     all cards: three kinds of damage on each card in decode, verification, prefill and the
              copies of other owners' records; the first round that uses it must fail
   engine     all cards: infinite scales in layer 0 of the hot card; two requests must fail with the
@@ -24,6 +26,7 @@ binary.
 """
 
 import argparse
+import collections
 import json
 import math
 import os
@@ -68,6 +71,16 @@ KERNEL_TESTS = (
     ("vq4b6", (0,)),
     ("narrow", (0,)),
 )
+# Today's kernels with the NaN-safe rounding and nothing else changed.
+ROUNDING_BENCH = Path("/build/deepseek-1214-helper-check") / KERNEL_BENCH
+ROUNDING_BENCH_SHA256 = "e6310e6463092d01d76293b57994faecb14d463a289c99496ab37ff05661b9de"
+# This build's benchmark: the source commit alone would not reveal a replaced file.
+KERNEL_BENCH_SHA256 = "db1e34c50db5ecc6ecabd0be5009739d66a4ec79ca19a5c7f3e4774722aa1d06"
+# VQ4B7 alone never takes the combined launch, so it is a control.
+CAUSE_FORMATS = ("iq1_m", "iq2_xxs", "iq2_xs", "vq4b6", "vq4b7")
+CAUSE_ROUNDS = 4
+# The times each kind of call prints.
+CAUSE_CELLS = {"mixed": 20, "homogeneous": 20, "iq-together": 44}
 KERNEL_FORMATS = ("vq4b6", "iq1_m", "iq2_xxs", "iq2_xs", "mxb3", "mxfp4", "vq4b7")
 # Per step. Estimates include the model start of about 1.5 minutes.
 LIMITS = {
@@ -75,6 +88,8 @@ LIMITS = {
     "sanitizer": Limit(4, 20, 30),
     "disk": Limit(1, 3, 6),
     "kernels": Limit(1, 4, 8),
+    # Every program: about 5 s.
+    "causes": Limit(0.1, 1, 2),
     "decode": Limit(5, 6, 15),
     "failed": Limit(3, 6, 10),
     "engine": Limit(3, 6, 10),
@@ -82,7 +97,7 @@ LIMITS = {
     "speed": Limit(2.5, 3, 8),
 }
 PRIMARY_ONLY = ("op", "sanitizer", "disk")
-HELPERS_ONLY = ("kernels",)
+HELPERS_ONLY = ("kernels", "causes")
 MODES = {
     "decode": "--program-partial-fault",
     "failed": "--failed-round-fault",
@@ -117,6 +132,7 @@ def backstop_minutes(part, visits):
         "sanitizer": len(SANITIZERS),
         "disk": len(DISK_TESTS),
         "kernels": kernels,
+        "causes": 2,
     }
     steps = visits if part == "speed" else steps.get(part, 1)
     return LIMITS[part].cap * steps + 2
@@ -145,7 +161,8 @@ def launch_argv(config, part, visits):
     if len(locks) == 2:
         argv += bind(config["files"]["artifact"]["path"], config["argv"][1])
         argv += bind(config["files"]["engram"]["path"], config["engram"])
-    for build in (BUILD,) if part in HELPERS_ONLY else (BUILD, BASE):
+    builds = (BUILD,) if part == "kernels" else (BUILD, BASE)
+    for build in (BUILD, ROUNDING_BENCH.parents[1]) if part == "causes" else builds:
         volume = f"type=volume,src={gate.VOLUME},dst={build},volume-subpath={build.name}"
         argv += ["--mount", f"{volume},volume-nocopy,readonly"]
     for lock in locks:
@@ -289,6 +306,68 @@ def compare_kernels(directory, limit):
         )
 
 
+def causes(directory, limit, _config, _visits):
+    """Time each program in turns, forwards and backwards; print medians and every round's change."""
+    programs = {"today": BASE_BENCH, "rounding": ROUNDING_BENCH, "new": BUILD / KERNEL_BENCH}
+    hashes = (BASE_BENCH_SHA256, ROUNDING_BENCH_SHA256, KERNEL_BENCH_SHA256)
+    for path, sha in zip(programs.values(), hashes, strict=True):
+        if gate.digest(path) != sha:
+            raise RuntimeError(f"{path} is another program")
+    routed = ["--mode", "routed", "--owned", 20]
+    routed += [word for count in (1, 5, 13, 48) for word in ("--tokens", count)]
+    routed += ["--pairs", ",".join(f"{name}/{name}" for name in CAUSE_FORMATS)]
+    iq = ",".join(f"{name}/{name}" for name in ("iq1_m", "iq2_xxs", "iq2_xs"))
+    # The benchmark of `rounding` has no --format-cost.
+    calls = {
+        "mixed": ([*routed, "--mixed"], tuple(programs)),
+        "homogeneous": (routed, tuple(programs)),
+        "iq-together": (
+            ["--format-cost", "--tokens", 5, "--tokens", 13, "--pairs", iq],
+            ("today", "new"),
+        ),
+    }
+    times = {}
+    for index in range(CAUSE_ROUNDS):
+        for call, (options, names) in calls.items():
+            for name in names if index % 2 == 0 else names[::-1]:
+                step = directory / f"{call}-{index}-{name}"
+                step.mkdir()
+                argv = [*codec.LINES, programs[name], *options]
+                console = codec.command(argv, step, limit, HIP_VISIBLE_DEVICES="0")
+                for cell, value in bench_times(console).items():
+                    times.setdefault((call, *cell), {}).setdefault(name, []).append(value)
+    printed = collections.Counter(call for call, *_ in times)
+    if printed != CAUSE_CELLS:
+        raise RuntimeError(f"the benchmark printed {dict(printed)} times, not {CAUSE_CELLS}")
+    for cell, values in times.items():
+        expected = dict.fromkeys(calls[cell[0]][1], CAUSE_ROUNDS)
+        if {name: len(rounds) for name, rounds in values.items()} != expected:
+            raise RuntimeError(f"the benchmark did not print every time of {cell}")
+        today = values["today"]
+        line = f"{' '.join(map(str, cell))}: {statistics.median(today):.1f} us"
+        for name in (name for name in programs if name != "today" and name in values):
+            changes = [100 * (b / a - 1) for a, b in zip(today, values[name], strict=True)]
+            line += f"; {name} {statistics.median(changes):+.1f}% ({', '.join(f'{c:+.1f}' for c in changes)})"
+        print(line, flush=True)
+
+
+def bench_times(console):
+    """The chained time per call of every cell of the benchmark, in microseconds."""
+    times, group = {}, None
+    for line in console.splitlines():
+        if found := re.match(r"(\w+)/\w+: record", line):
+            group = found[1]
+        elif found := re.match(r"(\d+) experts, one token each, (\d+) columns", line):
+            group = f"{found[1]} experts, {found[2]} tokens,"
+        elif found := re.search(r"T=(\d+) .*chained\s+([\d.]+) us", line):
+            times[group, f"{found[1]} tokens"] = float(found[2])
+        elif found := re.match(
+            r"  (\w+/\S+(?: \([^)]*\))?)\s+([\d.]+)\s+([\d.]+)\s+[\d.]+ MB", line
+        ):
+            times[group, found[1]] = (float(found[2]) + float(found[3])) / 2
+    return times
+
+
 def model_test(mode):
     def run(directory, limit, config, _visits):
         temporary = directory / "tmp"
@@ -337,6 +416,7 @@ PARTS = {
     "sanitizer": sanitizer,
     "disk": disk,
     "kernels": kernels,
+    "causes": causes,
     **{part: model_test(mode) for part, mode in MODES.items()},
     "speed": speed,
 }
