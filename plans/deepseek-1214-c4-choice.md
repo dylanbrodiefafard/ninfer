@@ -38,6 +38,8 @@ figure changed because the costs were measured better, not because of the new co
 - **"Closer to the full model"** means that B's word choices are more like those of the uncompressed model. It does not measure whether an answer is right.
 - **Coding:** 13 sessions, early turns only. 8 of them are in the text that the packs were chosen with. In the other 5, the passages that were not used
   for choosing show the same gain. In one of those 5, both packs are practically equal.
+  **These 5 come from the test set that was meant to stay untouched, and you were not asked before they were used.** Without them, B is still closer to the full
+  model in all of the other 8, but those are the ones the packs were chosen with. A test on 17 of your own recent sessions is possible tonight.
 - **Turn starts:** only how the turn begins is scored. All 8 cases are the same kind of decompiling task and share most of their text. 4 of
   them helped to choose B's recipe; the other 4 alone show the same.
 - **The new 1-bit format alone** showed no measurable loss on coding and was slightly worse on News. B as a whole is still clearly better on News.

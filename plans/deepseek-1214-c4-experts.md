@@ -736,6 +736,12 @@ of the real list is about 6 to 8 times as large.
 - `packed-again` on the second panel: -0.0017 (-0.0035 to +0.0001) over both runs.
 - The first panel never ran on the R9700s.
 - "All 13 sessions" holds for the mean of both runs. In the second panel's run on the R9700s, session 0077 was worse by 0.0019.
+- **The first panel comes from the v4 holdout** (found at 11:41). Its five sessions are the starts of holdout files 0006, 0012, 0020, 0026 and 0027. The panel was built on Monday
+  evening as "score only", before the holdout was locked at 02:52 on Tuesday. The dose test, the plane test and the VQ4B6 test had used it by then or were running. After the
+  lock it was still used for the readings of 4g and for both runs of the real list. That was a mistake: these scores helped choose between the first pack and `03u4n`, and
+  the owner had not been asked. Nothing was fitted to the holdout. These five sessions no longer count as untouched; no scores exist for the other 49.
+- **Without the first panel,** the real list gains +0.0170 (+0.0077 to +0.0263) over the 8 sessions of the second panel, mean of both runs, worse in 0 of 8. Over its 3 prompts it is +0.0241
+  (-0.0017 to +0.0498). That panel is in the text that the lists were fitted to, so no clean coding score of the real list exists yet.
 - **Overlap with the fitted text** (checked at 08:22, after the scores were read, at the reviewer's request): the whole second panel is in it. So are
   135 of the 640 scored rows of the first panel, by stretches of 24 tokens. On the other 505 rows the gain is **+0.0231** (+0.0044 to +0.0418) over the 5
   sessions, worse in 0 of 5; the two runs alone give +0.0230 and +0.0232. The overlap therefore does not explain the gain.
@@ -769,6 +775,9 @@ Only the first token of a turn is scored, in one kind of task from one project.
 The outputs of `03u4n`'s experts seem too short, by about 11% in the first fits. A factor on each expert's down weights can correct that. The
 test arms are `packed`, `packed-again`, `down-length-1` (full length), `down-least-error` and, if time allows, `down-length-half`.
 
+- **Changed at 11:41, before any score:** the first coding panel is from the v4 holdout and is not used any more. Five other recent sessions of the owner take its place
+  (`private/c4x-20261221/more-chats`): those outside the 12 whose 128th new reply row comes first (0007, 0019, 0012, 0018, 0013). None of their scored rows is in holdout
+  text. "First panel" below means these five.
 - **Rows:** the first coding panel (5 sessions) and 12 recent sessions of the owner that no list or fit used, 128 rows each
   (`private/c4x-20261221/down-scale`).
 - **Units:** ten of the twelve share one system prompt but have different tasks. Tonight the sessions of one prompt differed from each
@@ -781,7 +790,7 @@ test arms are `packed`, `packed-again`, `down-length-1` (full length), `down-lea
 **Ready for Tuesday night (07:37, before any score).** The factors cover 1,717 experts (SHA-256 `3dfb7bdf...` of `factors.json`, private); 18 of them have too
 few rows and keep 1. The program is `80909765a`, reviewed with GO. Run it in its own worktree, `deepseek-1214-down-scale`:
 
-    C4X_ROOT=.../c4x-20261221 ARMS=down-scale ./run.sh --5090 coding             # first coding panel, 60 to 80 min
+    C4X_ROOT=.../c4x-20261221/more-chats ARMS=down-scale ./run.sh --5090 coding   # the 5 sessions of more-chats, 60 to 80 min
     C4X_ROOT=.../c4x-20261221/down-scale ARMS=down-scale ./run.sh coding         # 12 recent sessions, R9700s, 40 to 55 min
 
 - **Overlap with the fit:** none of the scored rows of the 12 sessions, 0006, 0012, 0020 and 0026 is in it; 0027 shares 4 of 128 rows. Some prompts share
@@ -799,8 +808,8 @@ inside `03u4n`. Later runs showed that one run moves by about as much. In every 
 
 **Units and measures.** The gain is KL(`iq1m`) minus KL(`vq`), paired by row; positive favours VQ4B6. 90% t intervals.
 
-- **Coding, 20 units:** the 5 sessions of the first panel, the 3 prompts of the second and 12 recent sessions of the owner that no list was chosen on (the panel of
-  4h). The 12 are also shown alone, and so is the mean over the 11 prompts.
+- **Coding, 20 units** (changed at 11:41, before any score, because the first panel is from the v4 holdout): the 3 prompts of the second panel and 17 recent sessions of the owner that
+  no list was chosen on (the 12 of the panel of 4h and the 5 of `more-chats`). The 17 are also shown alone.
 - **News, 9 stories. Turn starts, 8 prompts,** as log-odds of prose. **Other work with thinking off, 10 tasks** (unit `off`): it had no weight in the choice of experts, so it is
   the one other kind of text that was not used for choosing. It is shown and decides nothing.
 
