@@ -45,10 +45,10 @@ NAME = "ninfer-deepseek-main-cand1222-gate"
 P5 = "src/targets/deepseek_v4_1_flash/ninfer_deepseek_v4_1_flash_p5"
 # The binaries of the build under test; a new build needs new values.
 PINS = {
-    gate.SERVER: "0" * 64,
-    gate.ENGINE_TEST: "0" * 64,
-    gate.SAMPLER_TEST: "0" * 64,
-    P5: "0" * 64,
+    gate.SERVER: "eadee16ace5c1270a50fe995291bb3520844c5eba7839a35baa955846e09ef73",
+    gate.ENGINE_TEST: "121880eda1671d5ddfbb88515a39b62653dbdc17a25fb17619a9cdf32c1578c9",
+    gate.SAMPLER_TEST: "ac377147c6dc69f762097e7da451343097f3d265226838038c8ca76ee8198454",
+    P5: "4e1f9bd54bb605681325965ebdb6805238d0fbb4fc7ea25488399dcbb740d1c4",
 }
 # Estimated and maximum minutes after both locks are acquired, in running order. Each launch
 # hashes the inputs once (about 3 of these minutes).
