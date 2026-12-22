@@ -992,7 +992,7 @@ void run_speed_only(ds::Program& program, const std::vector<Stream>& streams, co
         const auto round = [&](std::int32_t r) {
             tokens.clear();
             for (std::size_t i = 0; i < lanes.size(); ++i) {
-                const auto first = streams[i].speed_inputs.begin() + r * kWidth;
+                const auto first = streams[i].speed_inputs.begin() + std::ptrdiff_t{r} * kWidth;
                 tokens.insert(tokens.end(), first, first + kWidth);
             }
             program.verify(lanes, tokens, kWidth);

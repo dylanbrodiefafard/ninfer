@@ -1946,6 +1946,10 @@ ops::IqPairRoundCost mixed_pair_cost(const PairExpertPlacementModel& model,
 
 MixedDispatch plan_mixed_dispatch(const ExpertRecordFiles& files, const ExpertPlacementPlan& plan,
                                   const PairExpertPlacementModel& model) {
+    if (!files.mixed_layers) {
+        throw std::invalid_argument("mixed dispatch: the pack has no typed expert inventory");
+    }
+    const auto& mixed_layers = *files.mixed_layers;
     const std::array read_rates{model.primary_read_bytes_per_second,
                                 model.hot.read_bytes_per_second, model.cold.read_bytes_per_second};
     MixedDispatch dispatch;
@@ -1953,7 +1957,7 @@ MixedDispatch plan_mixed_dispatch(const ExpertRecordFiles& files, const ExpertPl
     dispatch.service_ns.resize(3 * ExpertPlacement::kMixedMetadataRows);
     for (std::size_t layer = 0; layer < dispatch.layers.size(); ++layer) {
         const auto base              = layer * kWideRouterStride;
-        const auto& records_on_layer = files.mixed_layers->at(layer);
+        const auto& records_on_layer = mixed_layers.at(layer);
         auto& entry                  = dispatch.layers[layer];
         entry.codecs                 = expert_codecs(static_cast<std::int32_t>(layer));
         std::array<ProjectionCounts, 3> eligible{};
