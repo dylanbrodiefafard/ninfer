@@ -130,9 +130,9 @@ if [[ ${PLAN:-} == formats-pairs ]]; then
   }
   pairs_step own-1 --format-cost iq1_m/iq1_m,iq2_xxs/iq1_m,iq2_xs/iq1_m
   pairs_step spare --format-cost-uneven vq4b6/iq1_m,mxb3/mxb3,vq4b6/iq2_xxs
-  pairs_step b --format-cost-uneven vq4b6/vq4b6,mxb3/mxb3,iq2_xs/iq2_xs
   pairs_step own-2 --format-cost iq2_xxs/iq2_xxs,iq2_xxs/iq2_xs,iq1_m/iq2_xxs
   pairs_step a --format-cost-uneven iq1_m/iq1_m,mxb3/mxb3,iq2_xxs/iq2_xxs
+  pairs_step b --format-cost-uneven vq4b6/vq4b6,mxb3/mxb3,iq2_xs/iq2_xs
   echo "PASSED: times in $results"
   exit 0
 fi
