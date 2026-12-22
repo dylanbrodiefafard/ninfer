@@ -22,8 +22,9 @@ MXFP4, VQ4B6 and VQ4B7 may own R9700 memory only once their correctness tests ha
 --seal, and with it every GPU part, is refused until all have passed on an R9700 in one build that
 has the R9700 kernels of the build under test.
 
---seal runs on the CPU and hashes the build and packs once; the GPU parts then only compare file
-stamps.
+--seal runs on the CPU and hashes the build. It takes a pack's hash from an earlier build's sealed plan
+if the file still has the stamp recorded there, and hashes it otherwise; the GPU parts then only compare
+file stamps.
 
 Logit criteria of `program`, fixed before any run:
   - Production pack, base build against this build: the files must be identical. Both builds must
@@ -214,9 +215,37 @@ def select_build(build):
     BUILDS["codec"] = Path("/build") / build
 
 
+# This gate and every script it imports, directly or not.
+SCRIPTS = (
+    "deepseek_balance_gate.py",
+    "deepseek_candidate_gate.py",
+    "deepseek_close_continue_gate.py",
+    "deepseek_codec_gate.py",
+    "deepseek_main_gate.py",
+    "deepseek_main_lineage.py",
+    "deepseek_short_loops_gate.py",
+    "engram_ab_worker.py",
+)
+# Builds whose sealed plans may already hold the hashes of the packs.
+SEALED_BEFORE = ("deepseek-1214-c4-v8", "deepseek-1214-c4-v7")
+
+
 def gate_sources():
     here = Path(__file__).resolve().parent
-    return cand.gate_sources() | {Path(__file__).name: gate.digest(here / Path(__file__).name)}
+    return {name: gate.digest(here / name) for name in SCRIPTS}
+
+
+def known_digest(path):
+    """The SHA-256 of a large file: an earlier sealed plan's while its stamp is unchanged."""
+    for build in SEALED_BEFORE:
+        plan = results_root(build) / "plan.json"
+        if not plan.is_file():
+            continue
+        for value in json.loads(plan.read_text())["files"].values():
+            if value["path"] == str(path) and value["stamp"] == stamp(path):
+                print(f"{path}: hashed for {build}", flush=True)
+                return value["sha256"]
+    return gate.digest(path)
 
 
 def minutes(part):
@@ -309,7 +338,7 @@ def seal():
         "mixed": MIXED,
         "receipt": RECEIPT,
     }
-    hashes = {name: gate.digest(path) for name, path in files.items()}
+    hashes = {name: known_digest(path) for name, path in files.items()}
     for name in ("artifact", "engram"):
         if hashes[name] != checks[f"{name}_sha256"]:
             raise RuntimeError(f"the {name} differs from production's")

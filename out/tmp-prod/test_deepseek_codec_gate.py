@@ -51,6 +51,33 @@ class CodecGateTest(unittest.TestCase):
             self.assertEqual([str(lock) in text for lock in gate.LOCKS], [nvidia, amd])
         self.assertEqual(len({value[value.index("--name") + 1] for value in argv.values()}), 6)
 
+    def test_the_plan_pins_every_script_that_the_gate_imports(self):
+        here = Path(codec.__file__).resolve().parent
+        code = (
+            "import sys; from pathlib import Path; import deepseek_codec_gate\n"
+            "for m in list(sys.modules.values()):\n"
+            "    p = Path(getattr(m, '__file__', None) or '/')\n"
+            f"    if p.parent == Path({str(here)!r}): print(p.name)"
+        )
+        imported = subprocess.run(
+            [sys.executable, "-B", "-c", code], cwd=here, check=True, capture_output=True, text=True
+        )
+        self.assertEqual(sorted(imported.stdout.split()), sorted(codec.SCRIPTS))
+
+    def test_seal_takes_a_known_hash_only_for_an_unchanged_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            pack = root / "pack"
+            pack.write_text("a")
+            plan = root / codec.SEALED_BEFORE[-1] / "plan.json"
+            plan.parent.mkdir()
+            known = {"path": str(pack), "sha256": "known", "stamp": codec.stamp(pack)}
+            plan.write_text(json.dumps({"files": {"mixed": known}}))
+            with mock.patch.object(codec, "results_root", lambda build: root / build):
+                self.assertEqual(codec.known_digest(pack), "known")
+                pack.write_text("ab")
+                self.assertEqual(codec.known_digest(pack), gate.digest(pack))
+
     def test_margin_needs_the_option_and_full_helpers(self):
         line = f"deepseek helper margin bytes={128 << 20}\n"
         owners = {
