@@ -22,6 +22,9 @@ elif [[ ${PLAN:-} == formats ]]; then
 elif [[ ${PLAN:-} == formats-uneven ]]; then
   branch=deepseek-1214-mixed-cost-uneven
   default_results=$repo/out/worktrees/deepseek-1214-mixed-cost-uneven/out/tmp-mxfp4-hip/results-formats-uneven
+elif [[ ${PLAN:-} == formats-pairs ]]; then
+  branch=deepseek-1214-mixed-cost-uneven
+  default_results=$repo/out/worktrees/deepseek-1214-mixed-cost-uneven/out/tmp-mxfp4-hip/results-formats-pairs
 elif [[ -n ${PLAN:-} ]]; then
   echo "unknown PLAN=$PLAN" >&2
   exit 2
@@ -33,6 +36,7 @@ results=${RESULTS:-$default_results}
 if [[ ${1:-} != --locked ]]; then
   programs=(bench/ninfer_iq_clamped_experts_helper_bench)
   [[ ${PLAN:-} == formats* ]] || programs+=(tests/ninfer_iq_clamped_experts_helper_test)
+  [[ ${PLAN:-} == formats-pairs ]] && programs=(bench/format_cost_c4v8 bench/format_cost_2c2f36006)
   for program in "${programs[@]}"; do
     docker exec "$container" test -x "$build/$program" || { echo "missing $build/$program" >&2; exit 1; }
   done
@@ -112,6 +116,23 @@ if [[ ${PLAN:-} == formats-uneven ]]; then
   bench=$build/bench/ninfer_iq_clamped_experts_helper_bench
   step 100 uneven-a.log "$bench" --format-cost-uneven --pairs vq4b6/vq4b6,iq2_xs/iq2_xs,mxb3/mxb3
   step 100 uneven-b.log "$bench" --format-cost-uneven --pairs vq4b6/vq4b6,iq2_xxs/iq2_xxs,mxb3/mxb3
+  echo "PASSED: times in $results"
+  exit 0
+fi
+# PLAN=formats-pairs: the layers of 03u4n (own-*, each of one pair) and of the candidate packs, at the columns
+# of one and of four requests with drafting, on the c4-v8 kernels and on those of 2c2f36006.
+if [[ ${PLAN:-} == formats-pairs ]]; then
+  pairs_step() {
+    local name=$1 split=$2 pairs=$3 kernels
+    for kernels in c4v8 2c2f36006; do
+      step 60 "$name-$kernels.log" "$build/bench/format_cost_$kernels" "$split" --tokens 5 --tokens 13 --pairs "$pairs"
+    done
+  }
+  pairs_step own-1 --format-cost iq1_m/iq1_m,iq2_xxs/iq1_m,iq2_xs/iq1_m
+  pairs_step spare --format-cost-uneven vq4b6/iq1_m,mxb3/mxb3,vq4b6/iq2_xxs
+  pairs_step own-2 --format-cost iq2_xxs/iq2_xxs,iq2_xxs/iq2_xs,iq1_m/iq2_xxs
+  pairs_step a --format-cost-uneven iq1_m/iq1_m,mxb3/mxb3,iq2_xxs/iq2_xxs
+  pairs_step b --format-cost-uneven vq4b6/vq4b6,mxb3/mxb3,iq2_xs/iq2_xs
   echo "PASSED: times in $results"
   exit 0
 fi

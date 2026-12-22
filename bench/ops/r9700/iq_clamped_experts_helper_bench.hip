@@ -27,7 +27,8 @@
 // the differences are what a layer pays for the mixed schedule and for an extra codec.
 //
 // --format-cost times calls whose experts have one, two and three of the codecs of --pairs
-// (format_cost); --format-cost-uneven gives every codec but the first of a call one expert.
+// (format_cost); --format-cost-uneven gives every codec but the first of a call one expert. Both
+// take --tokens for the columns of a call (default 5).
 //
 //   ninfer_iq_clamped_experts_helper_bench [--pairs iq1_m/iq1_m,iq2_xxs/iq2_xxs,...]
 //       [--mode uniform|routed] [--experts E] [--owned P] [--tokens T ...]
@@ -568,26 +569,32 @@ void launch_cost(const LaunchCostOperands& operands, const HipStream& stream, hi
                 mean(1) - mean(0), mean(2) - mean(1));
 }
 
+// The widest call of decode and verification rounds (kW8CallTokens of the kernels).
+constexpr int kMaxDecodeColumns = 96;
+
 // How format_cost shares a call's experts among its n pairs: Even gives expert k pair k mod n;
 // Uneven gives each pair after the first one expert and the first pair the rest.
 enum class FormatSplit : std::uint8_t { Even, Uneven };
 
-// The cost of having several codecs in one call. A call routes kColumns tokens to `experts` distinct
+// The cost of having several codecs in one call. A call routes `columns` tokens to `experts` distinct
 // records, one token each, as a decode round with drafting does. It runs with every nonempty subset
 // of `pairs`, its experts shared by `split`, and with the first pair alone while the others are
-// eligible but not routed. All of them use the mixed schedule. A call of several codecs is
+// eligible but not routed. All of these use the mixed schedule; every pair alone also runs with the
+// homogeneous one, which the server uses for a layer of one pair. A call of several codecs is
 // compared with the mean of its codecs' own calls, weighted by their experts: for times linear in the
 // experts both read the same bytes, so the difference is what the additional codecs cost.
 void format_cost(const std::vector<IqExpertCodecPair>& pairs, FormatSplit split,
-                 const HipStream& stream, hipEvent_t start, hipEvent_t stop) {
-    constexpr int kColumns = 5;
+                 int column_count, const HipStream& stream, hipEvent_t start, hipEvent_t stop) {
+    if (column_count < 3 || column_count > kMaxDecodeColumns) {
+        throw std::invalid_argument("--format-cost needs 3 to 96 columns for its 15 experts");
+    }
     if (pairs.size() < 2 || pairs.size() > 3) {
         throw std::invalid_argument("--format-cost and --format-cost-uneven take two or three pairs");
     }
     const auto queue   = static_cast<hipStream_t>(stream.get());
     const int subsets  = 1 << pairs.size();
     const auto slots   = iq_codec_slots(pairs);
-    const auto columns = static_cast<std::size_t>(kColumns);
+    const auto columns = static_cast<std::size_t>(column_count);
 
     std::mt19937_64 rng(20261222);
     std::vector<std::unique_ptr<DeviceBuffer>> banks;
@@ -600,7 +607,7 @@ void format_cost(const std::vector<IqExpertCodecPair>& pairs, FormatSplit split,
         fill_records(*banks.back(), strides.back(), pair, rng(), queue);
     }
     const DeviceBuffer tokens(sizeof(std::int32_t));
-    const std::int32_t count = kColumns;
+    const std::int32_t count = column_count;
     tokens.upload(&count, sizeof(count));
     const DeviceBuffer codes(columns * kIqExpertHidden);
     const DeviceBuffer scales(columns * kIqActivationGroups * sizeof(float));
@@ -614,12 +621,13 @@ void format_cost(const std::vector<IqExpertCodecPair>& pairs, FormatSplit split,
     const DeviceBuffer value(sizeof(std::uint64_t));
     const std::uint64_t done = 1;
     value.upload(&done, sizeof(done));
-    IqClampedExpertsHelperWorkspace workspace(kColumns, IqExpertSchedule::Mixed);
+    IqClampedExpertsHelperWorkspace workspace(column_count, IqExpertSchedule::Mixed);
 
     // One timed table: `used` names the routed pairs by bit; the others are eligible if `open`.
     struct Case {
         int used;
         bool open;
+        IqExpertSchedule schedule;
         std::unique_ptr<DeviceBuffer> records, tags;
         IqHelperExpertBank bank;
         std::vector<int> routed; // routed experts of each pair
@@ -633,8 +641,8 @@ void format_cost(const std::vector<IqExpertCodecPair>& pairs, FormatSplit split,
         for (int set = 0; set < kRouteSets; ++set) {
             std::vector<std::int32_t> experts_host(entries, kIqHelperInactiveExpert);
             for (int k = 0; k < experts; ++k) {
-                experts_host.at(static_cast<std::size_t>(k % kColumns) * kIqExpertRoutesPerToken +
-                                static_cast<std::size_t>(k / kColumns)) = set * experts + k;
+                experts_host.at(static_cast<std::size_t>(k % column_count) * kIqExpertRoutesPerToken +
+                                static_cast<std::size_t>(k / column_count)) = set * experts + k;
             }
             const std::vector<float> weights_host(entries, 0.25F);
             ids.push_back(std::make_unique<DeviceBuffer>(entries * sizeof(std::int32_t)));
@@ -643,8 +651,8 @@ void format_cost(const std::vector<IqExpertCodecPair>& pairs, FormatSplit split,
             weights.back()->upload(weights_host.data(), entries * sizeof(float));
         }
         std::vector<Case> cases;
-        const auto add = [&](int used, bool open) {
-            Case c{.used = used, .open = open};
+        const auto add = [&](int used, bool open, IqExpertSchedule schedule) {
+            Case c{.used = used, .open = open, .schedule = schedule};
             std::vector<std::size_t> own;
             for (std::size_t p = 0; p < pairs.size(); ++p) {
                 if ((used >> p & 1) != 0) { own.push_back(p); }
@@ -678,13 +686,15 @@ void format_cost(const std::vector<IqExpertCodecPair>& pairs, FormatSplit split,
             c.bank.records    = c.records->as<std::uint64_t>();
             c.bank.codecs     = pairs[own.front()];
             c.bank.slots      = slots;
-            c.bank.row_codecs = c.tags->as<std::int32_t>();
+            if (schedule == IqExpertSchedule::Mixed) {
+                c.bank.row_codecs = c.tags->as<std::int32_t>();
+            }
             c.graph           = std::make_unique<HipGraph>(stream);
             for (int i = 0; i < kIterations; ++i) {
                 const auto set = static_cast<std::size_t>(i % kRouteSets);
                 iq_clamped_experts_helper(
                     {.tokens     = tokens.as<std::int32_t>(),
-                     .max_tokens = kColumns,
+                     .max_tokens = column_count,
                      .x          = {.codes = codes.as<std::int8_t>(), .scales = scales.as<float>()},
                      .routes     = {.experts = ids[set]->as<std::int32_t>(),
                                     .weights = weights[set]->as<float>()},
@@ -698,8 +708,11 @@ void format_cost(const std::vector<IqExpertCodecPair>& pairs, FormatSplit split,
             stream.synchronize();
             cases.push_back(std::move(c));
         };
-        for (int used = 1; used < subsets; ++used) { add(used, false); }
-        add(1, true);
+        for (int used = 1; used < subsets; ++used) { add(used, false, IqExpertSchedule::Mixed); }
+        add(1, true, IqExpertSchedule::Mixed);
+        for (int used = 1; used < subsets; used *= 2) {
+            add(used, false, IqExpertSchedule::Homogeneous);
+        }
 
         const auto time_case = [&](Case& c, std::size_t leg) {
             for (int w = 0; w < kWarmupRounds; ++w) { c.graph->launch(stream); }
@@ -720,7 +733,7 @@ void format_cost(const std::vector<IqExpertCodecPair>& pairs, FormatSplit split,
         for (auto c = cases.rbegin(); c != cases.rend(); ++c) { time_case(*c, 1); }
 
         std::printf("\n%d experts, one token each, %d columns, %s split, chained us per call\n",
-                    experts, kColumns, split == FormatSplit::Even ? "even" : "uneven");
+                    experts, column_count, split == FormatSplit::Even ? "even" : "uneven");
         const auto mean = [](const Case& c) { return (c.us[0] + c.us[1]) / 2; };
         for (const Case& c : cases) {
             std::string name;
@@ -736,6 +749,7 @@ void format_cost(const std::vector<IqExpertCodecPair>& pairs, FormatSplit split,
                              static_cast<double>(iq_expert_record_bytes(pairs[p]));
             }
             if (c.open) { name += " (others eligible)"; }
+            if (c.schedule == IqExpertSchedule::Homogeneous) { name += " (homogeneous)"; }
             std::printf("  %-52s %8.2f %8.2f  %6.1f MB  against own calls %+7.2f us\n",
                         name.c_str(), c.us[0], c.us[1], megabytes, mean(c) - own);
         }
@@ -798,7 +812,9 @@ int main_impl(int argc, char** argv) {
                  {IqExpertCodec::Iq2Xxs, IqExpertCodec::Iq2Xxs},
                  {IqExpertCodec::Iq2Xs, IqExpertCodec::Iq2Xs}};
     }
-    if (extents.empty()) { extents = {1, 2, 3, 4, 5, 6, 7, 8}; }
+    if (extents.empty()) {
+        extents = formats ? std::vector{5} : std::vector{1, 2, 3, 4, 5, 6, 7, 8};
+    }
 
     int device = -1;
     int count  = 0;
@@ -821,7 +837,9 @@ int main_impl(int argc, char** argv) {
     hip_check(hipEventCreate(&stop), "hipEventCreate");
 
     if (formats) {
-        format_cost(pairs, *formats, owned_stream, start, stop);
+        for (const int columns : extents) {
+            format_cost(pairs, *formats, columns, owned_stream, start, stop);
+        }
         pairs.clear();
     }
     for (const IqExpertCodecPair& pair : pairs) {
