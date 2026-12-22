@@ -36,7 +36,8 @@
              rounds
   mailbox-speed  all cards: decode, prefill and both at once, for the release without the new mailbox,
              with it, and with ROCr's driver memory too; four server visits each, in mirrored order.
-             It judges no loss: it prints the changes with 95% intervals
+             It judges no loss: it prints the changes with 95% intervals. If the servers place the
+             experts differently, it says at once by how many records on which card, and goes on
 
 Each part takes only the GPU locks it needs, without waiting for them, and ends early only when its
 output stops for the stall time or at about three times its estimate. `speed`, `load`, `ahead` and
@@ -762,6 +763,41 @@ def mailbox(directory, _limit, _config, _visits):
             run_step(directory, limit, f"mailbox-{name}-{card}", test, argv, **env)
 
 
+def owned_records(console):
+    """The records that each card holds, by layer, from the server's start report."""
+    line = r"^deepseek expert owner layer=(\d+) primary=(\d+)/\d+B hot=(\d+)/\d+B cold=(\d+)/\d+B"
+    found = [tuple(map(int, values)) for values in re.findall(line, console, re.MULTILINE)]
+    if not found or [layer for layer, *_ in found] != list(range(len(found))):
+        raise RuntimeError("the server log does not name every layer's owners")
+    return [counts for _, *counts in found]
+
+
+def placement_difference(old, new):
+    """How one server's expert placement differs from another's, as text, or None."""
+    if old["placement"]["digests"] == new["placement"]["digests"]:
+        return None
+    changes = [
+        [b - a for a, b in zip(*counts, strict=True)]
+        for counts in zip(old["records"], new["records"], strict=True)
+    ]
+    moved = sum(max(0, change) for layer in changes for change in layer)
+    layers = sum(any(layer) for layer in changes)
+    cards = ("5090", "hot R9700", "cold R9700")
+    # The report has counts by layer, so records that swapped places within a layer do not show.
+    lines = [f"at least {moved} records have another owner, in {layers} layers"]
+    for index, card in enumerate(cards):
+        count = sum(layer[index] for layer in new["records"])
+        change = sum(layer[index] for layer in changes)
+        usable = (
+            new["placement"]["usable_bytes"][index] - old["placement"]["usable_bytes"][index]
+        ) / 2**20
+        lines.append(f"{card}: {change:+d} records, now {count}; usable memory {usable:+.1f} MiB")
+    kinds = ("owners", "mirrors on the hot R9700", "mirrors on the cold R9700")
+    pairs = zip(kinds, old["placement"]["digests"], new["placement"]["digests"], strict=True)
+    lines.append("different maps: " + ", ".join(kind for kind, a, b in pairs if a != b))
+    return "\n  ".join(lines)
+
+
 def mailbox_visit(step, limit, config, arm):
     step.mkdir()
     build, driver_memory = MAILBOX_ARMS[arm]
@@ -776,7 +812,15 @@ def mailbox_visit(step, limit, config, arm):
     rates = {name: 1000 / value["round_forward_ms"] for name, value in cells.items()}
     rates["prefill"] = long["prefill_tok_s"]
     rates["decode beside prefills"] = long["mixed_decode_tok_s"]
-    return {"arm": arm, "placement": owners, "rates": rates, "cells": cells, "long": long}
+    records = owned_records((step / "console.log").read_text())
+    return {
+        "arm": arm,
+        "placement": owners,
+        "records": records,
+        "rates": rates,
+        "cells": cells,
+        "long": long,
+    }
 
 
 def mailbox_changes(visits):
@@ -812,20 +856,32 @@ def mailbox_speed(directory, limit, config, _visits):
         copy.chmod(0o555)
         if build == MAILBOX_BASE and gate.digest(copy) != MAILBOX_BASE_SHA256:
             raise RuntimeError(f"{build} is another build")
-    visits = []
+    visits, differences = [], {}
     for index, arm in enumerate(MAILBOX_ORDER):
         visits.append(mailbox_visit(directory / f"visit-{index}-{arm}", limit, config, arm))
         (directory / "visits.json").write_text(json.dumps(visits))
-        # At once: the R9700s' free memory decides the placement, and the ROCr setting may change it.
-        codec.require_same_placement([visit["placement"] for visit in visits])
+        # The R9700s' free memory decides the placement, and the ROCr setting may change it. That is known
+        # after the third server, and the owner decides with the speed that belongs to it.
+        first = next(visit for visit in visits if visit["arm"] == arm)
+        if first is not visits[-1]:
+            codec.require_same_placement([first["placement"], visits[-1]["placement"]])
+        elif text := placement_difference(visits[0], first):
+            differences[arm] = text
+            print(
+                f"OTHER EXPERT PLACEMENT, {arm} against {visits[0]['arm']}:\n  {text}", flush=True
+            )
     changes = mailbox_changes(visits)
-    codec.atomic_json(directory / "changes.json", changes)
+    codec.atomic_json(
+        directory / "changes.json", {"rates_pct": changes, "other_placement": differences}
+    )
     print(
         "change of the rates, 95% interval. Of this many intervals, one may well miss zero by chance:"
     )
     for name, (mean, low, high) in changes.items():
         note = "  CLEARLY SLOWER" if high < 0 else ""
         print(f"  {name}: {mean:+.1f}% [{low:+.1f}, {high:+.1f}]{note}")
+    for arm, text in differences.items():
+        print(f"{arm} placed the experts differently, and its changes include that:\n  {text}")
 
 
 PARTS = {

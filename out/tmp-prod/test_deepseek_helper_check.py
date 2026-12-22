@@ -1,6 +1,7 @@
 """CPU contract checks for the helper-check runner."""
 
 import contextlib
+import io
 import itertools
 import re
 import tempfile
@@ -86,8 +87,11 @@ class HelperCheckTest(unittest.TestCase):
         started = []
 
         @contextlib.contextmanager
-        def server(_step, _limit, binary, _config, rocr):
+        def server(step, _limit, binary, _config, rocr):
             started.append((Path(binary).name, rocr))
+            (step / "console.log").write_text(
+                "deepseek expert owner layer=0 primary=1/1B hot=1/1B cold=1/1B\n"
+            )
             yield None, 0, {"digests": ["a"], "usable_bytes": [1]}, 0.0
 
         def cell(*_):
@@ -117,13 +121,51 @@ class HelperCheckTest(unittest.TestCase):
         _, low, high = changes["mailbox against before, code-c1"]
         self.assertTrue(low <= 0 <= high)
 
-    def test_another_placement_ends_the_speed_comparison_at_once(self):
-        ran = []
+    def test_the_speed_comparison_names_the_moved_records_and_goes_on(self):
+        def visit(_step, _limit, _config, arm):
+            other = arm == "mailbox+rocr"
+            return {
+                "arm": arm,
+                "placement": {
+                    "digests": ["b" if other else "a", "h", "c"],
+                    "usable_bytes": [100 << 20, (90 if other else 100) << 20, 100 << 20],
+                },
+                "records": [[43, 85, 167], [40, 87, 163]]
+                if other
+                else [[43, 88, 164], [37, 87, 166]],
+                "rates": {"decode": 50.0},
+            }
+
+        written, printed = {}, io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(check, "mailbox_visit", visit),
+            mock.patch.object(check.gate, "VERIFIED", Path(directory)),
+            mock.patch.object(check.gate, "digest", lambda _: check.MAILBOX_BASE_SHA256),
+            mock.patch.object(Path, "read_bytes", lambda _: b""),
+            mock.patch.object(check.codec, "atomic_json", lambda _, value: written.update(value)),
+            contextlib.redirect_stdout(printed),
+        ):
+            check.mailbox_speed(Path(directory), None, None, None)
+        self.assertEqual(list(written["other_placement"]), ["mailbox+rocr"])
+        self.assertEqual(len(written["rates_pct"]), 3)
+        text = written["other_placement"]["mailbox+rocr"]
+        for line in (
+            "at least 6 records have another owner, in 2 layers",
+            "5090: +3 records, now 83; usable memory +0.0 MiB",
+            "hot R9700: -3 records, now 172; usable memory -10.0 MiB",
+            "cold R9700: +0 records, now 330; usable memory +0.0 MiB",
+            "different maps: owners",
+        ):
+            self.assertIn(line, text)
+        self.assertEqual(printed.getvalue().count("OTHER EXPERT PLACEMENT"), 1)
+
+    def test_one_server_must_place_the_experts_alike_at_every_start(self):
+        digests = iter("abcdefghijkl")
 
         def visit(_step, _limit, _config, arm):
-            ran.append(arm)
-            usable = 2 if arm == "mailbox+rocr" else 1
-            return {"arm": arm, "placement": {"digests": [usable], "usable_bytes": [usable]}}
+            placement = {"digests": [next(digests)] * 3, "usable_bytes": [1, 1, 1]}
+            return {"arm": arm, "placement": placement, "records": [[1, 1, 1]]}
 
         with (
             tempfile.TemporaryDirectory() as directory,
@@ -131,10 +173,19 @@ class HelperCheckTest(unittest.TestCase):
             mock.patch.object(check.gate, "VERIFIED", Path(directory)),
             mock.patch.object(check.gate, "digest", lambda _: check.MAILBOX_BASE_SHA256),
             mock.patch.object(Path, "read_bytes", lambda _: b""),
-            self.assertRaisesRegex(RuntimeError, "usable bytes differ"),
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaisesRegex(RuntimeError, "place the production pack differently"),
         ):
             check.mailbox_speed(Path(directory), None, None, None)
-        self.assertEqual(ran, ["before", "mailbox", "mailbox+rocr"])
+
+    def test_the_owners_come_from_the_start_report(self):
+        report = "".join(
+            f"deepseek expert owner layer={layer} primary=4{layer}/9B hot=8/7B cold=16/5B\n"
+            for layer in range(3)
+        )
+        self.assertEqual(check.owned_records(report), [[40, 8, 16], [41, 8, 16], [42, 8, 16]])
+        with self.assertRaises(RuntimeError):
+            check.owned_records(report.split("\n", 1)[1])
 
 
 if __name__ == "__main__":

@@ -61,7 +61,8 @@ with the setting, the driver registers memory on another path. Look at it before
 If a part reports that the builds place the pack differently and only the usable bytes differ, the setting has
 changed the free memory of the R9700s. That is no broken build, but `ahead`, `full`, `program` and `served`
 would then fail too, since their comparison builds run without the setting. It needs a decision.
-`mailbox-speed` shows it after its third server, about 10 minutes.
+`mailbox-speed` prints after its third server, about 10 minutes, at least how many records have another owner
+and the change on each card. It then goes on, so that the speed belongs to that placement.
 
 ### Leaving a part out
 
