@@ -113,8 +113,8 @@ def encode(worker, layer, source, part, codec):
             segments.append(mxb3_encode.encode(codes, scales, importance))
             continue
         weight = source_values(codes, scales)
-        if codec == "vq4b6":
-            segments.append(vq4_plane.segments(weight, importance))
+        if codec in vq4_plane.BOOKS:
+            segments.append(vq4_plane.segments(codec, weight, importance))
             continue
         if worker.plugin:
             blocks = worker.plugin.encode(layer, source, matrix, codec, weight, importance)
@@ -127,7 +127,7 @@ def encode(worker, layer, source, part, codec):
         )
         segments.append(blocks)
     name = p.CODECS[codec].format
-    table = vq4_plane.BOOKS if codec == "vq4b6" else None
+    table = vq4_plane.BOOKS.get(codec)
     plane = (
         gate_up_lane_plane(*segments, name, table)
         if part == "gate_up"

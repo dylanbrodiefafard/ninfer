@@ -15,7 +15,6 @@ import gguf
 import numpy as np
 import torch
 
-from tools.artifact import vq4b6
 from tools.artifact.container import Artifact, ArtifactWriter, TensorSpec
 from tools.artifact.ggml_layouts import encode_iq_lane_tiles_plane, mxfp4_e2m1_segments
 from tools.artifact.numeric import decode_e2m1_word
@@ -361,13 +360,13 @@ def encode_mxb3_planes(source, reader, layer, keep, ids, part):
     )
 
 
-def encode_vq4b6_planes(source, reader, layer, keep, ids, part, *, threads):
+def encode_vq4_planes(source, reader, layer, keep, ids, part, format_name, *, threads):
     def encode(codes, scales, importance):
-        return vq4_encode.encode(mxfp4_values(codes, scales), importance, threads=threads)
+        values = mxfp4_values(codes, scales)
+        return vq4_encode.encode(values, importance, format_name, threads=threads)
 
-    return encode_book_planes(
-        source, reader, layer, keep, ids, part, "VQ4B6_BOOK32", encode, vq4b6.BOOKS
-    )
+    books = vq4_encode.PRODUCERS[format_name].books
+    return encode_book_planes(source, reader, layer, keep, ids, part, format_name, encode, books)
 
 
 def native_plane(source, layer, expert, part):

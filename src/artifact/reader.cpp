@@ -119,6 +119,7 @@ NumericFormat parse_format(std::string_view name) {
     if (name == "MXFP4_E2M1") { return NumericFormat::MXFP4_E2M1; }
     if (name == "MXB3_BOOK64") { return NumericFormat::MXB3_BOOK64; }
     if (name == "VQ4B6_BOOK32") { return NumericFormat::VQ4B6_BOOK32; }
+    if (name == "VQ4B7_BOOK16") { return NumericFormat::VQ4B7_BOOK16; }
     throw ArtifactError("unknown tensor format: " + std::string(name));
 }
 

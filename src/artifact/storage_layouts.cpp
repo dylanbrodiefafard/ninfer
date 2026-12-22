@@ -54,7 +54,8 @@ constexpr std::uint64_t kSuperBlockK = 256;
 // (ggml-common.h block_iq1_m, block_iq2_xxs, block_iq2_xs, block_q5_K), the MXFP4_E2M1
 // segment of eight UE8M0 scales and 128 code bytes (storage-layouts.md Section 8.6), the
 // MXB3_BOOK64 segment of a base word, eight descriptors and 96 code bytes (Section 8.7), or the
-// VQ4B6_BOOK32 segment of a base byte, eight descriptors and 48 code bytes (Section 8.8).
+// VQ4B6_BOOK32 or VQ4B7_BOOK16 segment of a base byte, eight descriptors and 48 or 56 code bytes
+// (Sections 8.8 and 8.9).
 std::uint64_t ggml_block_bytes(NumericFormat format, StorageLayout layout) {
     if (layout == StorageLayout::IqLaneTilesV1) {
         switch (format) {
@@ -70,9 +71,11 @@ std::uint64_t ggml_block_bytes(NumericFormat format, StorageLayout layout) {
             return 105;
         case NumericFormat::VQ4B6_BOOK32:
             return 57;
+        case NumericFormat::VQ4B7_BOOK16:
+            return 65;
         default:
             throw ArtifactError("iq-lane-tiles-v1 requires GGML_IQ1_M, GGML_IQ2_XXS, GGML_IQ2_XS, "
-                                "MXFP4_E2M1, MXB3_BOOK64, or VQ4B6_BOOK32");
+                                "MXFP4_E2M1, MXB3_BOOK64, VQ4B6_BOOK32, or VQ4B7_BOOK16");
         }
     }
     if (format != NumericFormat::GGML_Q5_K) {
@@ -133,6 +136,8 @@ std::string_view format_name(NumericFormat format) noexcept {
         return "MXB3_BOOK64";
     case NumericFormat::VQ4B6_BOOK32:
         return "VQ4B6_BOOK32";
+    case NumericFormat::VQ4B7_BOOK16:
+        return "VQ4B7_BOOK16";
     }
     return {};
 }
@@ -342,7 +347,8 @@ IqLaneTilesGeometry iq_lane_tiles_geometry(NumericFormat format,
     out.tiles       = out.rows / kTileRows;
     out.k_blocks    = out.columns / kSuperBlockK;
     out.chunk_bytes = kTileRows * block_bytes;
-    out.table_bytes = format == NumericFormat::VQ4B6_BOOK32 ? 4096 : 0;
+    out.table_bytes =
+        format == NumericFormat::VQ4B6_BOOK32 || format == NumericFormat::VQ4B7_BOOK16 ? 4096 : 0;
     out.plane_bytes =
         checked_add(checked_mul(checked_mul(out.tiles, out.k_blocks, "IQ plane chunks"),
                                 out.chunk_bytes, "IQ plane bytes"),

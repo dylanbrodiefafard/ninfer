@@ -46,6 +46,7 @@ CODECS = {
     "mxfp4": PlaneCodec("MXFP4_E2M1", None),
     "mxb3": PlaneCodec("MXB3_BOOK64", None),
     "vq4b6": PlaneCodec("VQ4B6_BOOK32", None),
+    "vq4b7": PlaneCodec("VQ4B7_BOOK16", None),
 }
 NATIVE_PAIR = ("mxfp4", "mxfp4")
 CODEC_PAIRS = tuple((gate, down) for gate in CODECS for down in CODECS)

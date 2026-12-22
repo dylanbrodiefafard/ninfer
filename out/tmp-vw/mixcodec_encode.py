@@ -41,7 +41,7 @@ from tools.convert.deepseek_v4_1_flash.pack_1214_delta import (
     audited_row_count,
     encode_iq_planes,
     encode_mxb3_planes,
-    encode_vq4b6_planes,
+    encode_vq4_planes,
     native_plane,
     require_cal1_quantizer,
     router_payload,
@@ -227,9 +227,16 @@ def encode_mxb3(layer, part, _codec, ids, _folder):
     return encode_mxb3_planes(worker.source, worker.reader, layer, worker.keep[layer], ids, part)
 
 
-def encode_vq4b6(layer, part, _codec, ids, _folder):
-    return encode_vq4b6_planes(
-        worker.source, worker.reader, layer, worker.keep[layer], ids, part, threads=1
+def encode_vq4(layer, part, codec, ids, _folder):
+    return encode_vq4_planes(
+        worker.source,
+        worker.reader,
+        layer,
+        worker.keep[layer],
+        ids,
+        part,
+        p.CODECS[codec].format,
+        threads=1,
     )
 
 
@@ -260,12 +267,15 @@ ENCODERS = {
         f"mxb3-{MAX_RECIPE}+{MAX_PRIOR_ROWS}:{hashlib.sha256(repr(mxb3.BOOKS).encode()).hexdigest()}",
         encode_mxb3,
     ),
-    "vq4b6": PlaneEncoder(
-        "source-vq4b6",
-        True,
-        f"vq4b6-{MAX_RECIPE}+{MAX_PRIOR_ROWS}:{vq4_encode.recipe()}",
-        encode_vq4b6,
-    ),
+    **{
+        slug: PlaneEncoder(
+            f"source-{slug}",
+            True,
+            f"{slug}-{MAX_RECIPE}+{MAX_PRIOR_ROWS}:{vq4_encode.recipe(p.CODECS[slug].format)}",
+            encode_vq4,
+        )
+        for slug in ("vq4b6", "vq4b7")
+    },
 }
 require(ENCODERS.keys() == p.CODECS.keys(), "every plane codec needs an encoder")
 
@@ -357,6 +367,7 @@ def encoder_identity(args, needs_iq):
         root / "tools/convert/deepseek_v4_1_flash/vq4_encoder.cpp",
         root / "tools/artifact/mxb3.py",
         root / "tools/artifact/vq4b6.py",
+        root / "tools/artifact/vq4b7.py",
         root / "tools/artifact/container.py",
         root / "tools/artifact/ggml_layouts.py",
         root / "tools/reference/deepseek_v4_1_flash/extras_audit_1214.py",

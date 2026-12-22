@@ -1,10 +1,11 @@
-// Encoder from FP32 rows to `VQ4B6_BOOK32` row segments (docs/maintainer/tensor-formats.md Section
-// 3.9). `vq4_encode.py` compiles this file and calls `ninfer_vq4b6_encode`.
+// Encoder from FP32 rows to `VQ4B6_BOOK32` or `VQ4B7_BOOK16` row segments
+// (docs/maintainer/tensor-formats.md Sections 3.9 and 3.10). `vq4_encode.py` compiles this file
+// once per format, with NINFER_VQ4_CODE_BITS 6 or 7, and calls `ninfer_vq4_encode`.
 //
 // For a row x and its encoding x' the encoder minimizes sum(w (x' - x)^2), w the importance of each
 // column. A segment of 256 weights starts from the scale f = unit * rms, the weighted RMS of its
-// source. For a sub-block with book b (its twin bit included) and gain g, a group of four weights
-// and the scale s = f (5 + g), the error of the code with values v is
+// source. For a sub-block with book b (its twin bit included) and level m, a group of four weights
+// and the scale s = f m, the error of the code with values v is
 //
 //     sum(w x^2) + s (s B - 2 A),   A = sum(w x v),   B = sum(w v^2).
 //
@@ -43,15 +44,18 @@
 
 namespace {
 
-constexpr int kSegmentWeights       = 256;
-constexpr int kSegmentBytes         = 57;
-constexpr int kSubBlocks            = 8;
-constexpr int kSubBlockGroups       = 8;
+constexpr int kSegmentWeights = 256;
+constexpr int kSubBlocks      = 8;
+constexpr int kSubBlockGroups = 8;
+constexpr int kCodeBits       = NINFER_VQ4_CODE_BITS;
+static_assert(kCodeBits == 6 || kCodeBits == 7);
+constexpr int kSegmentBytes         = 1 + kSubBlocks + kSubBlocks * kCodeBits;
 constexpr int kGroups               = kSubBlocks * kSubBlockGroups;
 constexpr int kGroupWeights         = 4;
-constexpr int kBooks                = 64; // 32 stored ones, then their twins.
-constexpr int kCodes                = 64;
-constexpr int kGains                = 4;
+constexpr int kCodes                = 1 << kCodeBits;
+constexpr int kStoredBooks          = 2048 / kCodes;
+constexpr int kBooks                = 64; // The stored ones, then their twins by the twin bits.
+constexpr int kGains                = 256 / kBooks;
 constexpr int kMinLevel             = 5;
 constexpr int kLanes                = 16;
 constexpr int kBookVectors          = kBooks / kLanes;
@@ -98,25 +102,28 @@ float row_scale(int base) {
 }
 
 struct Problem {
-    const std::int8_t* books; // [32][32][4]
+    const std::int8_t* books; // [kStoredBooks][kCodes / 2][4]
     const float* rows;        // [row_count][columns]
     const float* importance;  // [columns]
     std::int64_t row_count;
     std::int64_t columns;
     float unit;
-    std::uint8_t* out; // [row_count][columns / 256][57]
+    std::uint8_t* out; // [row_count][columns / 256][kSegmentBytes]
 };
 
 struct Codebook {
     explicit Codebook(const std::int8_t* books) {
         for (int book = 0; book < kBooks; ++book) {
-            const bool twin = book >= kBooks / 2;
+            const int twin = book / kStoredBooks; // Bit 0: weights 2 and 3, bit 1: 1 and 3.
             for (int code = 0; code < kCodes; ++code) {
                 const std::int8_t* entry =
-                    books + (book % (kBooks / 2) * (kCodes / 2) + code % 32) * kGroupWeights;
+                    books +
+                    (book % kStoredBooks * (kCodes / 2) + code % (kCodes / 2)) * kGroupWeights;
                 for (int j = 0; j < kGroupWeights; ++j) {
-                    const bool complement = (code >= kCodes / 2) != (twin && j >= 2);
-                    const int value       = complement ? -1 - entry[j] : entry[j];
+                    const bool complement =
+                        ((code >= kCodes / 2) + (twin & 1) * (j / 2) + (twin >> 1) * (j % 2)) % 2 !=
+                        0;
+                    const int value = complement ? -1 - entry[j] : entry[j];
                     values[j][code][book / kLanes][book % kLanes] = static_cast<float>(value);
                     codes[j][book][code / kLanes][code % kLanes]  = static_cast<float>(value);
                     squares[j][book][code / kLanes][code % kLanes] =
@@ -414,10 +421,11 @@ private:
             std::uint64_t field = 0;
             for (int m = 0; m < kSubBlockGroups; ++m) {
                 field |= static_cast<std::uint64_t>(segment.code[ib * kSubBlockGroups + m])
-                         << (6 * m);
+                         << (kCodeBits * m);
             }
-            for (int i = 0; i < 6; ++i) {
-                out[1 + kSubBlocks + 6 * ib + i] = static_cast<std::uint8_t>(field >> (8 * i));
+            for (int i = 0; i < kCodeBits; ++i) {
+                out[1 + kSubBlocks + kCodeBits * ib + i] =
+                    static_cast<std::uint8_t>(field >> (8 * i));
             }
         }
     }
@@ -459,9 +467,9 @@ bool encode(const Problem& problem, int threads) {
 
 // Returns 0, 1 when a thread or memory could not be allocated, or 2 when a weight is too large for
 // the format. The caller validates shapes and finiteness.
-extern "C" int ninfer_vq4b6_encode(const std::int8_t* books, float unit, const float* rows,
-                                   const float* importance, std::int64_t row_count,
-                                   std::int64_t columns, int threads, std::uint8_t* out) {
+extern "C" int ninfer_vq4_encode(const std::int8_t* books, float unit, const float* rows,
+                                 const float* importance, std::int64_t row_count,
+                                 std::int64_t columns, int threads, std::uint8_t* out) {
     try {
         return encode({books, rows, importance, row_count, columns, unit, out}, threads) ? 0 : 2;
     } catch (const std::bad_alloc&) { return 1; } catch (const std::system_error&) {
