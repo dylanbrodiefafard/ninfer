@@ -176,7 +176,8 @@ ENGINE = "src/CMakeFiles/ninfer_engine.dir"
 DEEPSEEK = "src/targets/deepseek_v4_1_flash/CMakeFiles/ninfer_deepseek_v4_1_flash"
 FLASH_NEXT = "src/targets/qwen3_8_flash_next/CMakeFiles/ninfer_qwen3_8_flash_next"
 CHANGED_OBJECTS = (
-    # The recheck between decode rounds (concurrent_executor.h), the counts file in EngineOptions.
+    # The recheck between decode rounds and how a fault ends the Engine (concurrent_executor.h), the
+    # counts file in EngineOptions.
     f"{ENGINE}/runtime/engine/engine.cpp.o",
     # Takes the counts file for DeepSeek and refuses it for every other target.
     f"{ENGINE}/targets/registry.cpp.o",
@@ -208,8 +209,8 @@ CHANGED_OBJECTS = (
     f"{DEEPSEEK}.dir/impl/load/model.cpp.o",
     # Reads the Engram rows of the next prefill chunk ahead.
     f"{DEEPSEEK}.dir/impl/runtime/engram_feeder.cpp.o",
-    # Waits on the host for those rows before it launches the layer that needs them; the pending
-    # pairs always go to the live image. The launched kernels are the same.
+    # Waits on the host for those rows before it launches the layer that needs them, and commits a
+    # prefill's pending pairs once, no longer again for a checkpoint. No launch is new.
     f"{DEEPSEEK}.dir/impl/runtime/forward.cpp.o",
     # Splits a prefill at the last message and hands the next chunk to the feeder.
     f"{DEEPSEEK}.dir/impl/runtime/program.cpp.o",
