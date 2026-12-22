@@ -134,7 +134,8 @@ class FakeServer:
             mock.patch.object(close, "exchange", self.exchange),
             contextlib.redirect_stdout(io.StringIO()),
         ):
-            return function(Path(directory) / part, {}, close.time.monotonic() + 900, *args)
+            config = {"argv": ["server", "--max-concurrency", "4"]}
+            return function(Path(directory) / part, config, close.time.monotonic() + 900, *args)
 
 
 class CloseContinueGateTest(unittest.TestCase):

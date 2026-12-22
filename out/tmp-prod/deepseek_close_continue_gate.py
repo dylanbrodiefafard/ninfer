@@ -397,7 +397,9 @@ def close_part(output, config, deadline):
                 follow = exchange(case.protocol, next_turn(case, reply), path, limit)
             return reply, follow
 
-        with ThreadPoolExecutor(len(CASES)) as pool:
+        # One case per lane: the next turn then finds the lane of its own previous turn retained.
+        lanes = int(config["argv"][config["argv"].index("--max-concurrency") + 1])
+        with ThreadPoolExecutor(lanes) as pool:
             replies = dict(zip((case.name for case in CASES), pool.map(run, CASES), strict=True))
     # The server has stopped, so its log is complete.
     logged = server_view(log_path)
