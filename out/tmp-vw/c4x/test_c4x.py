@@ -280,6 +280,18 @@ class Core(unittest.TestCase):
             self.assertEqual(bool(changed), rule != "frozen")
 
 
+class Ladder(unittest.TestCase):
+    def test_a_dearer_removal_keeps_more_experts(self):
+        pack, shares = arms.Pack(), arms.v4_shares()
+        with tempfile.TemporaryDirectory() as name, contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch.object(arms, "PRICES", (0.8, 1.6)):
+                arms.ladder(pack, shares, {"code": 1.0}, 1.0, "free", Path(name))
+            few, many = (
+                json.loads((Path(name) / f"price-{x}.json").read_text()) for x in ("0.80", "1.60")
+            )
+        self.assertLess(len(few["codecs"]), len(many["codecs"]))
+
+
 class Boost(unittest.TestCase):
     def test_control_and_starts_get_their_share(self):
         def collection(kind, expert, routes):

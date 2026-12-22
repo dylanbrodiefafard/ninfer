@@ -26,7 +26,8 @@ the [record-selection draft](deepseek-1214-c4-selection.md) (branch `deepseek-12
    The other 171 go to 3 bits and no lower, 127 of them for turn control. Router share understates them, so
    the allocation may not trade them away.
 4. **Default for Wednesday: the middle row,** 7,850 experts with 2,020 at 3 bits, encoded with today's encoder and
-   tonight's importance data. Its size rests on an assumed removal price of 0.8, which tonight's test replaces.
+   tonight's importance data. Its size rests on an assumed removal price of 0.8. Tonight's coding part replaces it, by the lookup
+   table in section 4.
    Do not count on a better 1–2-bit encoder: on an unseen reply session, error feedback was only about 5% better,
    with lower output gain. The large early gains came from prompt text. **Option only:** if tonight's reply-rich
    capture shows about 37% lower errors after all, the same price gives 8,659 experts with 1,206 at 3 bits.
@@ -259,6 +260,35 @@ error (`arms.py price`), and that number drives `arms.py final`. New codec error
 better encoder changes the list without a new test. The fitted price is rough, so it comes with a 90% range;
 build the list at both ends too and prefer what all three have in common. The three packs in section 1 are its output for 1.25, 0.8
 and 0.45.
+
+**Choosing the list is a lookup.** `arms.py ladder` writes one list for each removal price, all at the size of
+`03u4n`, from the v4 routes:
+
+| Price | Kept | At 3 bits | Missed, coding | Missed, decompiling | Weight error, coding | Coding breaks even with `03u4n` at |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0.45 | 6,727 | 3,427 | 9.7% | 9.7% | 0.025 | 2.1 |
+| 0.6 | 7,240 | 2,647 | 8.0% | 8.0% | 0.034 | 2.7 |
+| 0.8 | 7,850 | 2,020 | 6.3% | 6.4% | 0.045 | 4.4 |
+| 1.0 | 8,226 | 1,670 | 5.5% | 5.4% | 0.053 | 7.3 |
+| **1.15** | 8,449 | 1,472 | **5.0%** | 4.9% | 0.059 | 12 |
+| 1.25 | 8,575 | 1,369 | 4.7% | 4.7% | 0.062 | 20 |
+| **1.6** | 8,918 | 1,101 | **4.1%** | 4.0% | 0.071 | always better |
+| 2.0 | 9,174 | 920 | 3.6% | 3.6% | 0.079 | always better |
+| 3.0 | 9,576 | 658 | 3.0% | 2.9% | 0.094 | always better |
+| `03u4n` | 9,358 | 0 | 4.3% | 4.5% | 0.135 | |
+
+The price says how harmful a missed point of router share is, compared with the same amount of weight error. The last
+column is the measured price above which a list would be worse than `03u4n` on coding, by this linear model. From a
+price of 1.6 on, a list misses less than today **and** has about half the weight error, so it needs no trade.
+
+1. Run `arms.py price` on the `coding` scores. It prints the price and a 90% range.
+2. Take the list for the **upper end** of that range, because coding is the hard limit.
+3. Without a usable range, take 1.6. It gives up little: if the true price is 0.8, it keeps about 90% of the gain
+   on coding that the best list would bring.
+4. Run `ladder` again with the new router statistics first. The prices stay valid, the lists change.
+
+The 0.8 list stays the packer's rehearsal list. For the fallback format, `ladder --core kept` does the same: at 1.15 it
+keeps 8,940 experts with 1,088 at 3 bits, misses 5.0% on coding, and has an error of 0.070.
 
 **What tonight's router statistics can change:** which experts are raised, lowered, removed or brought
 back, most of all for News and thinking off, which the current choice has never seen. If those workloads

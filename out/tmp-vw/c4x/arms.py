@@ -14,6 +14,9 @@ usage: arms.py report  [--routes DIR]...           tables; numbers only
                                                    the 192 experts a layer that cal1 keeps: `free`;
                                                    `kept`, in any codec; `default`, kept in cal1's codec
                                                    and bytes or raised to 3 bits; `frozen`, not even that
+       arms.py ladder  DIR [--core RULE] [--routes DIR]...
+                                                   one list for each removal price in PRICES, and a table
+                                                   to choose from once `price` has measured it
        arms.py compare A.json B.json [--routes DIR]...
                                                    two outputs of `final`: what changes, and the cost
        arms.py price   ARMS.json --results DIR...  --drop-error for `final`, from the scores of the mix
@@ -45,7 +48,9 @@ down], each iq1_m, iq2_xxs, iq2_xs or mxb3. An expert in neither is removed. The
 """
 
 import argparse
+import contextlib
 import csv
+import io
 import json
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -83,6 +88,7 @@ BOOK_BYTES = 14_515_200  # One expert in MXB3_BOOK64.
 ERROR = {"iq1_m": 0.182, "iq2_xxs": 0.110, "iq2_xs": 0.082, "mxb3": 0.0124}
 SEGMENT = {"iq1_m": 56, "iq2_xxs": 66, "iq2_xs": 74, "mxb3": 105}  # Bytes per 256 weights.
 PLANE_SEGMENTS = 2304 * 5120 // 256
+PRICES = (0.45, 0.6, 0.8, 1.0, 1.15, 1.25, 1.6, 2.0, 3.0)
 MIX = (1000, 2000, 3000, 4000)
 MEASURED = {(38, 215), (37, 16), (38, 319), (19, 130)}  # Gains measured on held-out decisions.
 CLIPPED = {(8, 237), (10, 102), (10, 278), (39, 182)}  # Peak weights that IQ2 clips.
@@ -503,6 +509,39 @@ def final(pack, shares, weights, drop_error, gate_factor, core="free"):
     }
 
 
+def ladder(pack, shares, weights, gate_factor, core, out):
+    """Lists for PRICES, and for each the coding damage and the price at which it equals 03u4n's.
+
+    Damage is weight error + price * missed share. A list is better than 03u4n on coding, by this model,
+    as long as the measured price stays below its break-even price.
+    """
+    out.mkdir(exist_ok=True)
+    halves = shares["code"]
+    share = np.nanmean(halves, axis=0)
+    error, missing = arm_costs(pack, halves, {"arms": {}})["packed"]
+    print(f"03u4n: coding missed {missing:.2%}, weight error {error:.4f}")
+    print(
+        "price  kept  mxb3  missed:", *(f"{n:>7s}" for n in shares), " error  coding breaks even at"
+    )
+    for price in PRICES:
+        with contextlib.redirect_stdout(io.StringIO()):
+            plan = final(pack, shares, weights, price, gate_factor, core)
+        (out / f"price-{price:.2f}.json").write_text(list_text(plan))
+        kept, damage = np.zeros_like(pack.kept), np.zeros((LAYERS, N))
+        for record in plan["mxfp4"]:
+            kept[tuple(map(int, record.split(":")))] = True
+        for record, (gate, down) in plan["codecs"].items():
+            at = tuple(map(int, record.split(":")))
+            kept[at], damage[at] = True, (2 * ERROR[gate] + ERROR[down]) / 3
+        lost = [np.nanmean((np.nanmean(x, axis=0) * ~kept).sum(1)) for x in shares.values()]
+        own = float(np.nanmean((share * ~kept).sum(1)))
+        left = float(np.nanmean((share * damage).sum(1)))
+        even = (error - left) / (own - missing) if own > missing else float("inf")
+        raised = sum(pair == ("mxb3", "mxb3") for pair in map(tuple, plan["codecs"].values()))
+        print(f"{price:5.2f} {int(kept.sum()):5d} {raised:5d}         ",
+              *(f"{x:7.2%}" for x in lost), f"{left:.4f}  {even:.1f}")  # fmt: skip
+
+
 def list_text(plan):
     """One line a layer, so that two lists can be compared as text."""
     lines = []
@@ -724,6 +763,7 @@ def main():
             "report",
             "mix",
             "final",
+            "ladder",
             "compare",
             "price",
             "reencode",
@@ -780,6 +820,10 @@ def main():
         return
     if args.command == "compare":
         compare(shares, args.out, args.other)
+        return
+    if args.command == "ladder":
+        known = {k: v for k, v in args.weights.items() if k in shares}
+        ladder(pack, shares, known, args.gate_factor, args.core, args.out)
         return
     if args.command == "final":
         if args.drop_error is None:
