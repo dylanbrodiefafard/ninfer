@@ -381,9 +381,10 @@ attention output does. Layout decoding returns each block's fields exactly.
 ### 8.1 Geometry
 
 The logical shape `[E,N,K]` is `E` matrices of `N` rows by `K` in one GGUF IQ format with block
-size `B` (56, 66 or 74 bytes per 256 weights), or in `MXFP4_E2M1`, `MXB3_BOOK64`, `VQ4B6_BOOK32` or
-`VQ4B7_BOOK16` with its 136-, 105-, 57- or 65-byte row segment (`tensor-formats.md` Sections 3.7 to
-3.10) as the block. Matrix `e` is plane `e`; a plane is `N/16` tiles by `K/256` chunks, and chunk `(m, q)` holds the 16 blocks of rows `16 m + rho`
+size `B` (56, 66 or 74 bytes per 256 weights), or in `MXFP4_E2M1`, `MXB3_BOOK64`,
+`VQ4B6_BOOK32` or `VQ4B7_BOOK16` with its 136-, 105-, 57- or 65-byte row segment (`tensor-formats.md`
+Sections 3.7 to 3.10) as the block. Matrix `e` is plane `e`; a plane is `N/16` tiles
+by `K/256` chunks, and chunk `(m, q)` holds the 16 blocks of rows `16 m + rho`
 (`rho` in `[0,16)`) for super-block `q`:
 
 ```text
@@ -394,14 +395,14 @@ chunk (m, q)  at e * plane_bytes + (m * K / 256 + q) * chunk_bytes
 payload_bytes = E * plane_bytes
 ```
 
-A plane's table follows its last chunk (Section 8.8). There is no padding; a chunk holds exactly the bits of its 16 blocks. Chunks are 16-byte
+A plane's table follows its last chunk (Sections 8.8 and 8.9). There is no padding; a chunk holds exactly the bits of its 16 blocks. Chunks are 16-byte
 aligned, and every stream below starts 16-byte aligned within its chunk.
 
 Lane `L = 4 g + t` (`L` in `[0,32)`, one 32-lane warp or wave) owns local rows `g` (`r = 0`) and
 `g + 8` (`r = 1`) and, in every sub-block `ib` (K offsets `32 ib .. 32 ib + 31` of the chunk), the
 eight-weight group `t` (K offsets `32 ib + 8 t .. 32 ib + 8 t + 7`). Entry `e = 2 ib + r` names the
 lane's (row, sub-block) pair. All fields below are copies of the block fields of
-`tensor-formats.md` Sections 3.6 to 3.9 for row `g + 8 r`; multi-byte stream words are
+`tensor-formats.md` Sections 3.6 to 3.10 for row `g + 8 r`; multi-byte stream words are
 little-endian.
 
 This ownership is chosen for exact int8 matrix instructions, whose K step sums in int32 and must
@@ -525,25 +526,22 @@ the table of the plane it decodes.
 
 ### 8.9 `VQ4B7_BOOK16` chunk (1040 bytes)
 
-Row `g + 8 r` of a lane has sixteen codes `n = 2 ib + h`, code `n` holding weights `8 t + 4 h .. + 3`
-of sub-block `ib`. They form one 112-bit stream, code `n` in bits `7 n .. 7 n + 6`, stored as three
-words and a halfword:
+Row `g + 8 r` of a lane joins its sixteen 7-bit codes `n = 2 ib + h`, code `n` holding weights
+`8 t + 4 h .. + 3` of sub-block `ib`, into one 112-bit little-endian stream with code `n` in bits
+`7 n .. 7 n + 6`. Bits `32 u .. 32 u + 31` of the stream are word `u`, bits 96 to 111 the tail:
 
 ```text
-[0, 512)     u32 at 16 L + 4 (2 u + r), u in [0,2)   stream bits 32 u .. 32 u + 31
-[512, 768)   u32 at 512 + 8 L + 4 r                  stream bits 64 .. 95
-[768, 896)   u16 at 768 + 4 L + 2 r                  stream bits 96 .. 111
-[896, 1024)  byte 896 + 16 g + 8 r + ib              descriptor of sub-block ib of row g + 8 r
-[1024, 1040) byte 1024 + 2 g + r                     base byte of row g + 8 r
+[0, 512)      u32 at 16 L + 4 (2 u + r), u in [0,2)   word u
+[512, 768)    u32 at 512 + 8 L + 4 r                  word 2
+[768, 896)    u16 at 768 + 4 L + 2 r                  tail
+[896, 1024)   byte 896 + 16 g + 8 r + ib              descriptor of sub-block ib of row g + 8 r
+[1024, 1040)  byte 1024 + 2 g + r                     base byte of row g + 8 r
 ```
 
-The lanes load and exchange these fields as in Section 8.8, with one more word per lane for the last
-code bits of its two rows. The chunk holds exactly its 16 segments' bytes.
-
-After its last chunk every `VQ4B7_BOOK16` plane stores its book table, 4096 bytes: byte
-`256 b + 4 i + j` is the int8 weight `j` of entry `i` of book `b`. The planes of a routed-expert record
-are then 5,994,496 bytes (gate|up, its table at byte 5,990,400) and 2,999,296 bytes (down, its table at
-byte 2,995,200), and stay 256-byte aligned.
+The chunk holds exactly its 16 segments' bytes. The plane's table follows its last chunk as in Section
+8.8, byte `256 b + 4 i + j` the int8 weight `j` of entry `i` of book `b`. The planes of a routed-expert
+record are 5,994,496 bytes (gate|up, its table at byte 5,990,400) and 2,999,296 bytes (down, its table at
+byte 2,995,200).
 
 ## 9. `raw-bytes-v1`
 

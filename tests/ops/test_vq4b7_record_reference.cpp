@@ -57,8 +57,8 @@ bool chunk_fields_give(const std::vector<std::uint8_t>& chunk,
             const int lane = 4 * g + k % 32 / 8;
             const int n    = 2 * ib + k % 8 / 4;
             std::uint16_t last;
-            std::memcpy(&last, chunk.data() + Chunk::kCodeTailOffset + 4 * lane + 2 * r,
-                        sizeof(last));
+            const int tail = Chunk::kCodeTailOffset + 4 * lane + 2 * r;
+            std::memcpy(&last, chunk.data() + tail, sizeof(last));
             const std::uint64_t low =
                 word(16 * lane + 4 * r) | std::uint64_t{word(16 * lane + 8 + 4 * r)} << 32;
             const std::uint64_t high =

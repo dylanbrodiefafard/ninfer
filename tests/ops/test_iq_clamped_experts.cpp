@@ -954,7 +954,8 @@ constexpr MixedPairs kVq4b6MixedPairs{{
     {IqExpertCodec::Iq1M, IqExpertCodec::Vq4b6},
 }};
 
-// VQ4B7 in either plane beside every other codec.
+// VQ4B7 in either plane beside every GGUF codec and VQ4B6. A pack has six codec slots, so
+// MXFP4 and MXB3 are left out.
 constexpr MixedPairs kVq4b7MixedPairs{{
     {IqExpertCodec::Vq4b7, IqExpertCodec::Iq1M},
     {IqExpertCodec::Vq4b6, IqExpertCodec::Vq4b7},

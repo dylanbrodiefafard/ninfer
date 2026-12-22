@@ -62,13 +62,13 @@ DeepSeek-V4.1-Flash DSpark drafter (Section 3.7, admission record Section 11.4):
 
 `MXB3_BOOK64`, `VQ4B6_BOOK32` and `VQ4B7_BOOK16` are the project's 3-bit, 1.8-bit and 2-bit encodings
 of such an MXFP4 matrix, for routed experts of the target that do not keep their source codes
-(Sections 3.8 to 3.10, admission records Sections 11.5 and 11.6):
+(Sections 3.8 to 3.10, admission records Sections 11.5 to 11.7):
 
 | Canonical name | Code | K group | Block scale |
 |---|---|---:|---|
 | `MXB3_BOOK64` | 3-bit index into one of 64 fixed eight-entry books | 32 | one power of two and one book per group |
 | `VQ4B6_BOOK32` | 6-bit index of four weights into one of the plane's 32 stored books (Section 3.9) | 32 | one gain and one book per group, one scale per 256 weights |
-| `VQ4B7_BOOK16` | 7-bit index of four weights into one of the plane's 16 stored books (Section 3.10) | 32 | one gain and one book per group, one scale per 256 weights |
+| `VQ4B7_BOOK16` | 7-bit index of four weights into one of the plane's 16 stored books (Section 3.10) | 32 | as `VQ4B6_BOOK32` |
 
 This is a closed registry, not a template from which arbitrary scalar types, bit widths, and group
 sizes may be constructed. In particular, `FP16`, `I64`, `Q4G32_F16S`, `Q6G128_F16S`, and
@@ -582,12 +582,18 @@ scales so that the weighted projection of the encoded row on its source equals t
 them to base bytes, carrying the rounding error of that projection from segment to segment. The decode
 oracle is the formula above (`tools/reference/deepseek_v4_1_flash/ninfer_decode.py`).
 
+Given the triangular factor of the correlation of the matrix's inputs, the encoder can also feed errors
+back: it takes a row's segments from the last to the first and shifts each one's target to make up for
+the output error of the later ones. It then stretches and rounds each segment's scale before it feeds that
+segment's error back. This changes the chosen codes only, not the format, and is off by default.
+
 Unlike `MXB3_BOOK64` it does not keep the source's exponents: at this size a free scale per segment
 and a gain per sub-block chosen by the encoder take the place of the exponent bits.
 
 ### 3.10 Vector-coded weights: `VQ4B7_BOOK16`
 
-`VQ4B7_BOOK16` is `VQ4B6_BOOK32` with one more bit per code, 65 bytes per row segment of 256 weights:
+`VQ4B7_BOOK16` is `VQ4B6_BOOK32` with one more bit per code and half as many books of twice the size:
+65 bytes per row segment of 256 weights, and the same 4096-byte table at the end of every plane.
 
 ```text
 byte 0                B, the base byte, any value
@@ -602,11 +608,13 @@ v = -1 - T[256 b + 4 i + j]  if c = 1
 w = v * (5 + g) * (1 + (B mod 8) / 8) * 2^(floor(B / 8) - 32)
 ```
 
-`T` is the book table at the end of every stored plane: 16 books of 64 entries of four int8 values, 4096
-bytes (`storage-layouts.md` Section 8.9). As a little-endian word a code's four weights are the entry,
-XOR `0xffffffff` for `s`, `0xffff0000` for `t0` and `0xff00ff00` for `t1`, so each stored book also
-serves as three further ones. Ranges, exactness, row factor and the missing zero are those of Section
-3.9, as is the encoder, with the books `tools/artifact/vq4b7.py::BOOKS`.
+As one little-endian word, a code's four weights are
+`word ^ (s ? 0xffffffff : 0) ^ (t0 ? 0xffff0000 : 0) ^ (t1 ? 0xff00ff00 : 0)`, so each stored book serves as
+four. `T` is data: 16 books of 64 entries of four int8 values, any bytes valid, and two planes may hold
+different tables. Every bit pattern of a segment is valid. Exactness, the bound of `2^22` on a sub-block's
+sum, the row factor and its bits, the missing exact zero, the search, the row stretch and the rounding of
+the bases are those of Section 3.9. The producer's books are `tools/artifact/vq4b7.py::BOOKS`; the decode
+oracle is the formula above (`tools/reference/deepseek_v4_1_flash/ninfer_decode.py`).
 
 ## 4. Grouped signed-integer tensor model
 
@@ -991,8 +999,8 @@ The registry contains no implicit or reserved support for:
   `GGML_Q5_K` (Section 3.6);
 - per-channel schemes disguised as an arbitrary group size;
 - codebook formats such as NF4, other than the three IQ lattice grids of Section 3.6, the 64
-  books of `MXB3_BOOK64` (Section 3.8) and the stored books of `VQ4B6_BOOK32` and `VQ4B7_BOOK16`
-  (Sections 3.9 and 3.10);
+  books of `MXB3_BOOK64` (Section 3.8) and the stored books of `VQ4B6_BOOK32` and
+  `VQ4B7_BOOK16` (Sections 3.9 and 3.10);
 - other GGUF K-quant, I-quant, or legacy types, and GGUF block structures as aliases of another
   scheme; the four `GGML_` formats are exact codecs with their own names;
 - GPTQ or AWQ serialization dialects as scheme aliases;
@@ -1152,6 +1160,26 @@ checkpoint, one record plane at a time (gate and up together, or down):
   per job and plane.
 - **Cost.** One encoder, one layout codec and one kernel decode per device; the format retires with its
   target.
+
+### 11.7 Admission record: `VQ4B7_BOOK16` (2026-12-22)
+
+`VQ4B7_BOOK16` is admitted for the routed experts of `deepseek-v4.1-flash` builds from the 1214
+checkpoint, one record plane at a time (gate and up together, or down):
+
+- **Need.** `GGML_IQ2_XXS` planes (66 bytes per 256 weights) are the build's second-largest group. This
+  format replaces them at 65 bytes plus 4096 bytes per plane.
+- **Quality basis.** All codecs with their best plain encoder. Importance-weighted squared error over 135
+  matrices of 45 experts that did not train the books: 0.068, against 0.094 for `GGML_IQ2_XXS` and 0.071
+  for `GGML_IQ2_XS`. Relative squared error of the router-weighted expert output on 1296 captured reply rows
+  of 17 experts in 7 layers, measured with interim books: the ratio to `GGML_IQ2_XXS` has geometric mean
+  0.64 and maximum 0.73, the ratio to `GGML_IQ2_XS` 0.91 and 1.00. The reply rows come from few sessions.
+- **Books.** As for `VQ4B6_BOOK32` (Section 11.6).
+- **Representation and oracle.** Section 3.10.
+- **Layout.** `iq-lane-tiles-v1` with a table after each plane's chunks (`storage-layouts.md`
+  Section 8.9).
+- **Kernels.** Those of `VQ4B6_BOOK32` with another chunk and code width.
+- **Cost.** It shares the encoder source, the table handling and the kernel structure of `VQ4B6_BOOK32`; the
+  format retires with its target.
 
 ## 12. Required conformance evidence
 
