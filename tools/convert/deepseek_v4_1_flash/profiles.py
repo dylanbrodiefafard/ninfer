@@ -39,6 +39,7 @@ CODECS = {
     "iq2_xxs": PlaneCodec("GGML_IQ2_XXS", "IQ2_XXS"),
     "iq2_xs": PlaneCodec("GGML_IQ2_XS", "IQ2_XS"),
     "mxfp4": PlaneCodec("MXFP4_E2M1", None),
+    "mxb3": PlaneCodec("MXB3_BOOK64", None),
 }
 NATIVE_PAIR = ("mxfp4", "mxfp4")
 CODEC_PAIRS = tuple((gate, down) for gate in CODECS for down in CODECS)

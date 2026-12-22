@@ -142,12 +142,14 @@ constexpr int kGateUpWavesTable[][kWaveCaps] = {
     {16, 16, 16, 16, 12, 16, 16, 16, 8}, // IQ2_XXS
     {16, 16, 16, 12, 12, 16, 16, 16, 8}, // IQ2_XS
     {},                                  // MXFP4
+    {},                                  // MXB3
 };
 constexpr int kDownWavesTable[][kWaveCaps] = {
     {12, 12, 12, 12, 12, 10, 10, 12, 6}, // IQ1_M
     {12, 12, 12, 12, 12, 12, 12, 12, 7}, // IQ2_XXS
     {12, 12, 12, 12, 12, 12, 12, 12, 6}, // IQ2_XS
     {},                                  // MXFP4
+    {},                                  // MXB3
 };
 
 template <std::size_t Rows>

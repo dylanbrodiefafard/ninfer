@@ -19,6 +19,8 @@
 // times the activation group scale over the super-block's eight sub-blocks, then adds that sum
 // times d / 8. Both per-16 decode mappings of a TMax = 8 kernel form the same int32 values and FP32
 // chain, so a column's result does not depend on which one its job took.
+// MXB3_BOOK64 takes the same arithmetic with the level 8 >> o (below 32 * 96 * 127 * 8 < 2^22) and
+// the row factor 2^(B - 134) in place of d / 8.
 // For MXFP4 the sum (below 32 * 12 * 127 < 2^16, exact in FP32) is multiplied by the FP32 product
 // of its sub-block scale 2^(s - 128) and the activation group scale; the decode route accumulates
 // these in FP32 in ascending K, the wide route sums a super-block's eight sub-blocks first and adds
@@ -45,10 +47,10 @@
 //            super-blocks per warp); warp w takes tile w % 4 over super-blocks of half w / 4.
 //   down:    grid (80, jobs), 384 threads: 4 tiles (64 output rows) x K split 3 (three
 //            super-blocks per warp).
-// MXFP4 chunks hold 80 bytes per lane against 28 to 37 for the IQ codecs, so its prefetched pair
-// takes about 40 registers: it keeps two gate|up and one down CTA per SM (decode_blocks), the same
-// bytes in flight per SM.
-// Partials go through shared memory partial[ks][tile][16 rows][8 columns].
+// A lane reads 80 bytes of an MXFP4 chunk and 66 of an MXB3_BOOK64 chunk against 28 to 37 for the
+// IQ codecs, so a prefetched pair takes 34 to 40 registers: these two keep two gate|up and one down
+// CTA per SM (large_chunk), at least the IQ codecs' bytes in flight per SM. Partials go through
+// shared memory partial[ks][tile][16 rows][8 columns].
 //
 // Wide route (jobs of at most 64 columns). A CTA of 16 warps covers 16 tiles; warp w owns tile w
 // over the whole K, for the job's columns rounded up to a power-of-two count of eight-column
@@ -147,16 +149,23 @@ __host__ __device__ constexpr int grid_bytes() {
     return Codec::kGridWords * static_cast<int>(sizeof(typename Codec::GridWord));
 }
 
+// Whether a codec's chunk takes so many registers per lane that its decode kernels spill the
+// prefetched pair at the register budget of the smaller codecs.
+template <class Codec>
+__host__ __device__ constexpr bool large_chunk() {
+    return sizeof(typename Codec::Raw) > 64;
+}
+
 // Decode-route CTAs per SM the launch bounds promise: register budgets for the memory parallelism
 // the T = 1 rate needs (gate|up 256 and down 384 threads per CTA).
 template <class Codec>
 __host__ __device__ constexpr int decode_gate_up_blocks() {
-    return Codec::kSubBlockScales ? 2 : 3;
+    return large_chunk<Codec>() ? 2 : 3;
 }
 
 template <class Codec>
 __host__ __device__ constexpr int decode_down_blocks() {
-    return Codec::kSubBlockScales ? 1 : 2;
+    return large_chunk<Codec>() ? 1 : 2;
 }
 
 template <class Codec>

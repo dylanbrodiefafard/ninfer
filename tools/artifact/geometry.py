@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from math import prod
 from types import MappingProxyType
 
-from . import mxb3
 from .numeric import (
     GGML_BLOCK_FORMATS,
     MICROSCALING_FORMATS,
@@ -34,9 +33,11 @@ IQ_TILE_FORMATS = frozenset(
 BLOCK_ROW_FORMATS = frozenset(("GGML_Q5_K",))
 # Bytes of one MXFP4_E2M1 row segment (Section 8.6): eight UE8M0 scales, then 128 code bytes.
 MXFP4_SEGMENT_BYTES = 136
+# Bytes of one MXB3_BOOK64 row segment (Section 8.7): a base word, eight descriptors, 96 code bytes.
+MXB3_SEGMENT_BYTES = 105
 _MICROSCALING_SEGMENT_BYTES = {
     "MXFP4_E2M1": MXFP4_SEGMENT_BYTES,
-    "MXB3_BOOK64": mxb3.SEGMENT_BYTES,
+    "MXB3_BOOK64": MXB3_SEGMENT_BYTES,
 }
 
 

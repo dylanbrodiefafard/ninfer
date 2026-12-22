@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import numpy as np
 
-SEGMENT_BYTES = 105
 SUB_BLOCKS = 8  # 32-weight sub-blocks per 256-weight row segment
 SUB_BLOCK_WEIGHTS = 32
 BOOK_BITS = 6
