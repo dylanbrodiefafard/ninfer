@@ -402,7 +402,7 @@ public:
     // Qualification only: overwrites the down plane of a damageable record with `pattern` and
     // returns its previous bytes. Every down weight is then the FP16 value `pattern`: 0xFFFF a NaN
     // of ones, 0x7E00 the default NaN (0x7FC00000 in FP32), 0x7C00 infinity. (Damage in a gate|up
-    // plane shows no non-finite partial: its products are quantized to int8.) Joins the execution
+    // plane is mostly hidden: its products are quantized to int8.) Joins the execution
     // stream. std::invalid_argument for any other record.
     std::vector<std::byte> damage_iq_record(std::size_t record, std::uint16_t pattern);
     // Undoes damage_iq_record.

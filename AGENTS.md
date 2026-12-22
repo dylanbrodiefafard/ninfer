@@ -205,7 +205,8 @@ to the local routed sum before Shared and Cold after Shared; decode and verifica
 Cold to the local routed sum before Shared. A single helper's partial joins after Shared. The
 primary performs these additions in FP32. Each addition also checks the partial's values: a
 non-finite one, or a magnitude above 2^30, poisons execution at the end of that round like any other
-helper failure, before anything is published. The requests in progress end with `expert_helper_fault`,
+helper failure, before anything is published. Finite wrong values pass; VQ4B6 and VQ4B7 records
+cannot produce others. The requests in progress end with `expert_helper_fault`,
 and shutdown then saves no state held only in VRAM or RAM. With static residency an idle Engine
 also rechecks the helpers' resident records against their upload checksums, one part of one record
 per card every 250 ms; a mismatch that a second read from memory confirms poisons execution in the
