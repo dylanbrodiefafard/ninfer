@@ -33,16 +33,20 @@ control much more precision. With one request it is about 3 to 4% slower. How mu
 - **Speed:** all packs on the same new server. It can be off by about half a point.
 - **A** uses only known storage formats. It is the safe choice if B's new format fails in the finished pack.
 
-**On 25 of your recent coding sessions that no pack was chosen on,** every new pack misses slightly less than today's. The gain is clear but too
-small to notice. It counts the experts that the full model uses in the first 10,400 tokens of each session; no pack was run on them.
+**On 25 of your recent coding sessions that no pack was chosen on,** every new pack misses slightly less than today's. The gain is consistent,
+but probably too small to notice, so it is no reason to choose between the packs.
 
 | Missed (calculated) | Today | B | Smaller B | A |
 |---|---:|---:|---:|---:|
 | 25 new sessions | 4.3% | 4.1% | 4.1% | 4.0% |
 | Difference to today, in points (90% range) | | -0.23 (-0.35 to -0.12) | -0.18 (-0.28 to -0.08) | -0.33 (-0.40 to -0.27) |
 
-**An older, stricter test points slightly the other way.** Each list was built from one half of the tasks and read on the other. It is hard on
-the new packs, because today's pack was chosen with all coding tasks.
+- It counts the experts that the full model uses in the first 10,400 tokens of each session. No pack was run on them.
+- Passages that also occur in the texts used for choosing are left out. With them the result is the same.
+- All 25 sessions are from Monday, and today's pack wrote the replies. If anything, that favours today's pack.
+
+**An older test points slightly the other way, but it is unfair to the new packs:** they were rebuilt from only half of the tasks. Today's
+pack was chosen with all coding tasks, though not with recent private chats.
 
 | Missed (calculated) | Today | B | Smaller B | A |
 |---|---:|---:|---:|---:|
@@ -73,7 +77,8 @@ the new packs, because today's pack was chosen with all coding tasks.
 
 ## Risks
 
-- **Few texts:** the coding tests use early turns of 13 sessions. Long contexts are not covered.
+- **Few texts:** the coding tests on the model use early turns of 13 sessions with 8 different prompts. The count over 25 sessions also
+  covers early turns only. Long contexts are not covered.
 - **One test run stopped on an invalid number on an R9700.** The cause is unknown. Repeated card tests found no fault, and extra checks are
   being added.
 - **Thinking-off tool use outside decompiling** has no weight of its own, by your choice. B misses about 13% of it, today's pack 15%.

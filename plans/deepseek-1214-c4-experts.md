@@ -580,6 +580,10 @@ tokens that also occur in the fitted text are not counted in the verdict; they h
 | `a` (`final-2`) | 3.99% | -0.33 (-0.40 to -0.27) | 0 of 8 | .108 | -0.0008 | -0.006 |
 
 - Over all rows, with the text that the fit also had, the differences are -0.20, -0.16 and -0.34 points.
+- The half-widths are 0.07 to 0.12 points, not the 0.35 expected above, so the test could show smaller losses than planned.
+- The KL from the weight error is calculated and not confirmed: it rests on the assumed error of VQ4B6, and gate and up in VQ4B6 showed no
+  proven gain on the model (4i).
+- All 25 sessions are from 2026-12-21, and `03u4n` wrote their replies, which favours `03u4n` if anything.
 - The differences are worth less than 0.001 KL, so coding coverage is no reason to choose between the lists.
 - The sessions are new, but come from the same owner and the same kind of work as the fitted ones. Only their first 10,400 tokens are read.
 - This is a calculation from the full model's routes. It does not score any list.
