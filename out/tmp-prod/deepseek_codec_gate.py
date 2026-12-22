@@ -105,10 +105,19 @@ PROGRAM = Limit(3, 6, 10)
 # Reads about 81 GB back from the cards without printing, and has not been timed.
 RESIDENT = Limit(3, 15, 20)
 VISIT = Limit(2.5, 3, 8)
+# No racecheck run has been timed, and compute-sanitizer may hold its output to the end.
+RACECHECK = Limit(3, 60, 60)
+# Each step runs all cases and has these kernels checked, by a part of their names. The last step
+# checks every kernel that the others do not, so together they check what one unfiltered run would.
+RACECHECK_KERNELS = {
+    "cuda-racecheck-gate-up": "iq_gate_up_decode_kernel",
+    "cuda-racecheck-down": "iq_down_decode_kernel",
+    "cuda-racecheck-gate-up-wide": "iq_gate_up_wide_kernel",
+}
+RACECHECK_REST = "cuda-racecheck-rest"
 STEPS = {
     "primary": {"cuda-oracle": ORACLE, "cuda-vq4b6": ORACLE},
-    # No run of this test has been timed, and compute-sanitizer may hold its output to the end.
-    "racecheck": {"cuda-racecheck": Limit(10, 60, 60)},
+    "racecheck": dict.fromkeys((*RACECHECK_KERNELS, RACECHECK_REST), RACECHECK),
     "helper": {"hip-mixed-0": ORACLE, "hip-mixed-1": ORACLE, "hip-homogeneous": ORACLE},
     "program": dict.fromkeys(("resident-pinned", "resident-swapped"), RESIDENT)
     | dict.fromkeys(
@@ -543,12 +552,27 @@ def primary_part(steps, _config):
     }
 
 
+def racecheck_filters():
+    """compute-sanitizer's kernel filter of each racecheck step."""
+    selected = {name: f"kernel_substring={part}" for name, part in RACECHECK_KERNELS.items()}
+    filters = {name: ("--kernel-name", value) for name, value in selected.items()}
+    rest = [word for value in selected.values() for word in ("--kernel-name-exclude", value)]
+    return filters | {RACECHECK_REST: tuple(rest)}
+
+
 def racecheck_part(steps, _config):
     test = gate.VERIFIED / f"codec-{Path(CUDA_TEST).name}"
-    argv = [*LINES, "compute-sanitizer", "--tool", "racecheck", "--error-exitcode", "1", test]
-    return steps.run(
-        "cuda-racecheck", lambda *a: op_cases(command([*argv, "--mixed-sanitizer"], *a))
-    )
+    program = test.read_bytes()
+    for name, part in RACECHECK_KERNELS.items():
+        if part.encode() not in program:
+            raise RuntimeError(f"{name}: the test has no kernel named {part}")
+    sanitizer = [*LINES, "compute-sanitizer", "--tool", "racecheck", "--error-exitcode", "1"]
+
+    def check(name, options):
+        argv = [*sanitizer, *options, test, "--mixed-sanitizer"]
+        return steps.run(name, lambda *a: op_cases(command(argv, *a)))
+
+    return {name: check(name, options) for name, options in racecheck_filters().items()}
 
 
 def helper_part(steps, _config):
