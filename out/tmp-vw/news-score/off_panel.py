@@ -10,25 +10,34 @@ weights. Decisions, one probe each (the logits row at position p predicts token 
   end     the last token of a paragraph of prose: end the turn, or break the paragraph
   open    after the paragraph break: open a tool call, or write another paragraph
 
-Groups, by name prefix (select a stage with --groups):
-  turn-   hosted tries. The first request is a replay prefill, as served, so its `start` is exact.
-          The rest of the try is teacher-forced behind it as one decode continuation. All 40 layers
-          run over its tool results, where serving would prefill them by replay.
-  late-   one later turn of a `turn-` try as its own replay prefill: checks that approximation
-  ours-   the first request of a hosted try with our server's prompt: "strict": false in each tool
-          and our model name in the system prompt. Tests the prompt with the weights held fixed
+Groups, by name prefix (select a run with --groups):
+  served-a-, served-b-   the first request of each of the 15 comparable local tries, exactly as our
+          server rendered it. The packed build's real choice is recorded, so `packed` checks the
+          scoring and `full` shows what the uncompressed model does with the same prompt
+  hosted-a-, hosted-b-   the first request of the hosted try of the same functions. Its brief
+          reports that ctx.h failed to build, which no local brief does, and other lines differ too
+  turn-   six hosted tries. The first request is a replay prefill, as served. The rest of the try is
+          teacher-forced behind it as one decode continuation: all 40 layers run over its tool
+          results, where serving would prefill them by replay. Later turns are therefore secondary
+  late-   one later turn of each `turn-` try as its own replay prefill: checks that approximation
+  ours-   a hosted first request with only our system prompt and tool rendering ("strict": false and
+          our model name): separates those from the brief
   aloud-  a local turn that reasoned aloud until </think>, on its own exact prompt. The packed build
           wrote this text, so its level is biased; use it only for paragraph ends
+
+The a and b halves alternate in name order. Batches are complete on their own and off_report.py
+joins them.
 
 Every request is rebuilt with pi's converters and DeepSeek's encoding.py and must have the token
 count that the API or our server reported; every later request must extend the one before it.
 The output holds private text as token files: keep it in the private area.
 
 usage: off_panel.py OUT_DIR
-then:  NEWS_CAP_MIN=270 gpu.sh --pair OUT_DIR/turn.log --manifest OUT_DIR/manifest.json \\
-           --groups turn- --arms full,null,prsrc,priq,packed --out OUT_DIR/turn.json
-       the same with --groups late-,ours-,aloud- for the second stage, and off_report.py on all shards
-       of one stage. Without --pair it runs on the RTX 5090.
+then:  NEWS_MIN_GIB=65 NEWS_CAP_MIN=150 gpu.sh --pair OUT_DIR/a.log --manifest OUT_DIR/manifest.json \\
+           --groups served-a- --arms full,prsrc,priq,packed --out OUT_DIR/a.json
+       the same for served-b-, hosted-a- and hosted-b-. The `turn-` run holds more rows in host
+       memory: leave NEWS_MIN_GIB at its default of 75, set NEWS_CAP_MIN=270 and add the null arm.
+       Without --pair a run uses the RTX 5090.
 """
 
 import argparse
@@ -51,7 +60,7 @@ DSML = 128825
 TURN_TRIES = (
     "fn_00325204", "fn_001B8628", "fn_004006E0", "fn_002A5AC8", "fn_0020AFC8", "fn_0044710C",
 )  # fmt: skip
-LATE = ("fn_0044710C", 7)
+REPLAY_WINDOW = 128  # A shorter append is served by the full forward, not by replay.
 OURS = ("fn_001B8628", "fn_0044710C")
 ALOUD = ("fn_0044710C", 8)
 MAX_CONTINUATION = 9000
@@ -96,8 +105,8 @@ def encode(text, body, strict=False):
     tools = [dict(t, function=dict(t["function"])) for t in body["tools"]]
     for tool in tools:
         if strict:
-            # Our server puts an omitted `strict` first in each function.
-            tool["function"] = {"strict": False, **tool["function"]}
+            # Our server appends an omitted `strict` as the last key of the function.
+            tool["function"]["strict"] = False
         else:
             tool["function"].pop("strict", None)
     messages[0]["tools"] = tools
@@ -180,9 +189,47 @@ def group(out, name, row, prompt_length, probes):
     return result
 
 
+def late_turn(rows, whole):
+    """The first turn in the second half of a try, but not its last, that serving would replay."""
+    for turn in range(len(rows) // 2, len(rows) - 1):
+        appended = len(rows[turn]) - whole.index(EOS, len(rows[turn - 1])) - 1
+        if appended >= REPLAY_WINDOW:
+            return turn
+    raise ValueError("no later turn has a replayed prefill")
+
+
+def first_requests(text, out, paths):
+    """The first request of both sides for every function whose two tries were not resumed."""
+    first = {}
+    for (side, func), path in paths.items():
+        history, message = requests(path)[0]
+        users = [m for m in history if m["role"] == "user"]
+        # A resumed try starts with a short note, and its earlier history is not in the transcript.
+        if len(users) == 1 and len(json.dumps(users[0]["content"])) > 1000:
+            first[func, side] = history, message
+    funcs = sorted(f for f, side in first if side == "local" and (f, "hosted") in first)
+    groups = []
+    for side, name in (("local", "served"), ("hosted", "hosted")):
+        built = bodies(
+            {f: {"messages": first[f, side][0], "selected": model_of(first[f, side][1])}
+             for f in funcs}
+        )  # fmt: skip
+        for i, func in enumerate(funcs):
+            message = first[func, side][1]
+            row = encode(text, built[func], strict=side == "local")
+            if len(row) != prompt_tokens(message):
+                raise ValueError(f"rebuilt {len(row)} tokens, reported {prompt_tokens(message)}")
+            prose = any(p["type"] == "text" and p["text"] for p in message["content"])
+            probe = {"pos": len(row) - 1, "target": BREAK, "kind": "start",
+                     "wrote": "prose" if prose else "call", "try": func, "turn": 0, "last": False,
+                     "origin": side}  # fmt: skip
+            groups.append(group(out, f"{name}-{'ab'[i % 2]}-{func}", row, len(row), [probe]))
+    return groups
+
+
 def build(text, out):
     paths = dict(transcripts())
-    groups, notes = [], Counter()
+    groups, notes = first_requests(text, out, paths), Counter()
     tries = {}
     for func in TURN_TRIES:
         turns = requests(paths["hosted", func])
@@ -200,12 +247,12 @@ def build(text, out):
             raise ValueError(f"{func}: continuation of {len(row) - len(rows[0])} rows")
         groups.append(group(out, f"turn-{func}", row, len(rows[0]), probes))
 
-    func, turn = LATE
-    rows, whole, _ = tries[func]
-    meta = {"try": func, "turn": turn, "last": False, "origin": "hosted"}
-    stop = whole.index(EOS, len(rows[turn])) + 1
-    start = turn_probes(text, whole, len(rows[turn]), stop, meta)[:1]
-    groups.append(group(out, f"late-{func}", rows[turn], len(rows[turn]), start))
+    for func, (rows, whole, _) in tries.items():
+        turn = late_turn(rows, whole)
+        meta = {"try": func, "turn": turn, "last": False, "origin": "hosted"}
+        stop = whole.index(EOS, len(rows[turn])) + 1
+        start = turn_probes(text, whole, len(rows[turn]), stop, meta)[:1]
+        groups.append(group(out, f"late-{func}", rows[turn], len(rows[turn]), start))
 
     for func in OURS:
         history, message = requests(paths["local", func])[0]
@@ -252,10 +299,15 @@ def main():
         length = max([g["prompt_length"], *(c["length"] for c in g["continuations"])])
         print(f"{g['name']}: prompt {g['prompt_length']}, rows {length}, {dict(kinds)}")
     print(dict(notes))
-    for name, stage in (("turn-", "turn-"), ("others", ("late-", "ours-", "aloud-"))):
-        work = 5 * sum(row_layers(g) for g in groups if g["name"].startswith(stage))
-        print(f"{name}: five arms {work / 1e6:.1f}M row-layers,",
-              ", ".join(f"{work / rate / 60:.0f} min on one {card}" for card, rate in RATE.items()))  # fmt: skip
+    for stage, arms in (
+        ("served-a-", 4), ("served-b-", 4), ("hosted-a-", 4), ("hosted-b-", 4), ("turn-", 5),
+        ("late-", 5), ("ours-", 5), ("aloud-", 5),
+    ):  # fmt: skip
+        chosen = [g for g in groups if g["name"].startswith(stage)]
+        work = arms * sum(row_layers(g) for g in chosen)
+        print(f"{stage} {len(chosen)} groups, {arms} arms, {work / 1e6:.1f}M row-layers:",
+              f"{work / RATE['5090'] / 60:.0f} min on the 5090,",
+              f"{work / RATE['R9700'] / 120:.0f} min on the R9700 pair if split evenly")  # fmt: skip
 
 
 if __name__ == "__main__":

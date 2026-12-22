@@ -4,33 +4,31 @@ Probabilities are at temperature 1 and top-p 1, as served, so a mean over turn s
 which that arm would open such turns with prose.
 
   start   P(prose) at a turn start = 1 - P(tool call opener) - P(end) - P(</think>)
-          `first`   first turn of a try. Served: 12 of 15 local tries opened with prose, 2 of the
-                    same 15 hosted ones. In log-odds that gap is about +3.3
+          `first`   first turn of a try: exact, and the primary result
           `middle`  later turns that the hosted model did not end on
           `final`   the turn on which the hosted model stopped working: here prose is right, and a
                     fall means that the arm would go on calling tools (longer tries)
   leave   P(stop writing) at the end of a paragraph: end of turn, </think>, or a paragraph break
           followed by a tool call. A fall means longer prose
 
+`middle`, `final` and `leave` of `turn` are secondary: use them only if `late` agrees with `turn`.
+
 Contrasts are paired log-odds differences, as in news_report.py: pruning (prsrc - full),
 quantization of the experts (priq - prsrc) and of the rest (packed - priq), compression
-(packed - full) and noise (null - full). Intervals resample whole tries; with six tries they are
-rough, so read the per-try values too.
+(packed - full) and noise (null - full). `prompt` is served - hosted for one function and arm.
+Intervals resample whole functions.
 
-How to read it:
-  full opens `first` with prose about as often as packed   the weights are not the cause; hosted and
-                                         local then differ by the prompt (`ours`) or by hosting
-  packed also opens `first` directly     the weights are not the cause; suspect our server, which
-                                         opened such turns with prose
-  packed high, prsrc like full           quantization: raise precision
-  prsrc already high                     pruning: the removed experts carry the habit
-  `ours` above `turn` in full too        our prompt text raises prose; fix it in the server
-  `late` far from the same turn          the decode-mode approximation of `turn` does not hold there
+How to read `served` and `hosted`, the two first prompts of each function:
+  served: packed high, full low          compression; the steps show which part
+  served: both high                      the prompt, not the weights; hosted low in full confirms it
+  served: packed low                     the served build wrote prose there in 12 of 15: suspect our
+                                         server or this scoring
 
-usage: off_report.py RESULT.json [SHARD.json ...]
+usage: off_report.py RESULT.json [...]    all shards of one or more runs with the same arms
 """
 
 import argparse
+import json
 import math
 from collections import defaultdict
 from pathlib import Path
@@ -47,6 +45,24 @@ CONTRASTS = (
 )
 FLOOR = 1e-7  # About the resolution of 1 - sum(p) from the runner's FP32 log-probabilities.
 DRAWS = 10_000
+
+
+def join(paths):
+    """Load each run on its own, then join runs of the same arms and of disjoint groups."""
+    runs = defaultdict(list)
+    for path in paths:
+        report = json.loads(path.read_text())
+        runs[report["panel_identity"]].append((path, report["arm_specs"], report["group_order"]))
+    specs = [run[0][1] for run in runs.values()]
+    names = [name for run in runs.values() for name in run[0][2]]
+    if any(s != specs[0] for s in specs) or len(set(names)) != len(names):
+        raise SystemExit("the runs differ in arms or share groups")
+    joined = {"probes": {}, "head": {}}
+    for run in runs.values():
+        arms, merged = load([path for path, *_ in run])
+        for key, values in joined.items():
+            values.update(merged[key])
+    return arms, joined
 
 
 def logit(p):
@@ -96,6 +112,9 @@ def interval(by_try):
 def summarize(name, rows, arms):
     tries = sorted({probe["try"] for probe, _ in rows})
     print(f"\n{name}: {len(rows)} decisions, {len(tries)} tries")
+    prose = sum(probe["wrote"] == "prose" for probe, _ in rows)
+    if rows[0][0]["kind"] == "start":
+        print(f"  prose was written in {prose} of {len(rows)}")
     print("  mean P  " + "  ".join(f"{a} {np.mean([c[a] for _, c in rows]):.3f}" for a in arms))
     for contrast, a, b in CONTRASTS:
         if a not in arms or b not in arms:
@@ -108,12 +127,28 @@ def summarize(name, rows, arms):
         print(f"  {contrast:13} {mean:+.2f} [{low:+.2f}, {high:+.2f}]  by try: {each}")
 
 
+def prompts(rows, arms):
+    """Compare the two first prompts of each function: P(prose), and the paired effect."""
+    pairs = {
+        place[0]: (chance, rows["hosted", slot, *place][1])
+        for (group, slot, *place), (_, chance) in rows.items()
+        if group == "served" and ("hosted", slot, *place) in rows
+    }
+    if not pairs:
+        return
+    print(f"\nprompt effect, served - hosted: {len(pairs)} functions")
+    for a in arms:
+        effect = {f: [logit(s[a]) - logit(h[a])] for f, (s, h) in pairs.items()}
+        mean, low, high = interval(effect)
+        print(f"  {a:7} {mean:+.2f} [{low:+.2f}, {high:+.2f}]")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("results", type=Path, nargs="+")
-    arms, merged = load(parser.parse_args().results)
+    arms, merged = join(parser.parse_args().results)
     rows = decisions(arms, merged)
     sets = defaultdict(list)
     for (group, slot, *_), row in rows.items():
@@ -122,7 +157,13 @@ def main():
     for (group, slot), chosen in sorted(
         sets.items(), key=lambda s: (s[0][0], order.index(s[0][1]))
     ):
-        summarize(f"{group} {slot}", chosen, arms)
+        secondary = " (secondary)" if group == "turn" and slot != "first" else ""
+        summarize(f"{group} {slot}{secondary}", chosen, arms)
+    prompts(rows, arms)
+    for (group, _, *place), (probe, chance) in sorted(rows.items(), key=str):
+        if group in ("served", "hosted"):
+            values = "  ".join(f"{a} {chance[a]:.3f}" for a in arms)
+            print(f"  {group} {place[0]}: {values}  wrote {probe['wrote']}")
     opener = [
         math.exp(merged["head"][k][a]["target"])
         for k, p in merged["probes"].items() if p["kind"] == "opener" for a in arms

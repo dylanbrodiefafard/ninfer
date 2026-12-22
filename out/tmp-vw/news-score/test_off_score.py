@@ -1,7 +1,10 @@
 """CPU tests of the thinking-off panel and report: run with the measurement venv's Python, no GPU."""
 
+import json
 import math
+import tempfile
 import unittest
+from pathlib import Path
 
 import news_panel
 import off_panel as panel
@@ -64,6 +67,24 @@ class Report(unittest.TestCase):
         self.assertAlmostEqual(chance["turn", "middle", "t", 1, None], 0.2)
         self.assertAlmostEqual(chance["turn", "leave", "t", 1, 0], 0.4)
         self.assertAlmostEqual(chance["turn", "leave", "t", 1, 1], 0.3)
+
+    def test_join_needs_disjoint_groups_and_equal_arms(self):
+        def write(name, group, arms):
+            path = self.dir / name
+            path.write_text(json.dumps({
+                "arms": arms, "arm_specs": arms, "panel_identity": name, "completed_groups": [group],
+                "group_order": [group], "probes": {name: {}}, "head": {name: {}}, "errors": {},
+            }))  # fmt: skip
+            return path
+
+        with tempfile.TemporaryDirectory() as scratch:
+            self.dir = Path(scratch)
+            a = write("a", "served-a-f", ["full"])
+            arms, joined = report.join([a, write("b", "served-b-g", ["full"])])
+            self.assertEqual((arms, set(joined["probes"])), (["full"], {"a", "b"}))
+            for other in (write("c", "served-a-f", ["full"]), write("d", "x", ["packed"])):
+                with self.assertRaises(SystemExit):
+                    report.join([a, other])
 
     def test_interval_resamples_tries(self):
         self.assertEqual(report.interval({"a": [1.0, 1.0], "b": [1.0]}), (1, 1, 1))

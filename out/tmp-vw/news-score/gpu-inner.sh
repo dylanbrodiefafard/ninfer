@@ -83,9 +83,14 @@ if ((idle_samples != 6)); then
     echo 'target cards did not stay idle for five seconds'; exit 3
 fi
 avail_kib=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
-if [[ ! $avail_kib =~ ^[0-9]+$ ]] || ((avail_kib < 45 * 1024 * 1024)); then
-    echo "MemAvailable ${avail_kib:-unknown} KiB < 45 GiB"; exit 3
+# Every row of every arm stays in host memory, about 50 KiB each: 31 GiB for 132,000 rows x 5 arms.
+min_gib=$NEWS_MIN_GIB
+[[ $min_gib =~ ^[1-9][0-9]*$ ]] || { echo 'NEWS_MIN_GIB is not a number'; exit 2; }
+if [[ ! $avail_kib =~ ^[0-9]+$ ]] || ((avail_kib < min_gib * 1024 * 1024)); then
+    echo "MemAvailable ${avail_kib:-unknown} KiB < $min_gib GiB"; exit 3
 fi
+stall_min=$NEWS_STALL_MIN
+[[ $stall_min =~ ^[1-9][0-9]*$ ]] || { echo 'NEWS_STALL_MIN is not a number'; exit 2; }
 
 worker() (
     local target=$1 python
@@ -101,32 +106,48 @@ worker() (
         python=$C3_ROCM_PY
     fi
     # About three times the estimate; the log gains a line per layer.
-    exec timeout --kill-after=30s "${NEWS_CAP_MIN:-120}m" \
+    exec timeout --kill-after=30s "${NEWS_CAP_MIN}m" \
         nice -n -5 "$python" -u "$D/run_news.py" "$@" --device cuda:0
 )
 
+# A worker logs one line per layer. Stop one whose log has been silent for stall_min minutes.
+watch_stall() {
+    local pid=$1 file=$2
+    while sleep 30 && kill -0 "$pid" 2>/dev/null; do
+        if (($(date +%s) - $(stat -c %Y "$file") > stall_min * 60)); then
+            echo "no progress in $file for $stall_min min; stopping its worker"
+            kill -TERM "$pid" 2>/dev/null
+            return
+        fi
+    done
+}
+
 echo "start $(date +%T) MemAvailable $avail_kib KiB"
-if ((count == 1)); then
-    worker "${targets[0]}" "${args[@]}"
-    exit 0
-fi
-pids=() shards=()
+pids=() logs=() watchers=()
 for i in "${!targets[@]}"; do
-    shard=${out%.json}.shard-$i.json
-    shards+=("$shard")
-    worker "${targets[i]}" "${args[@]}" --shard "$i/$count" --out "$shard" \
-        > "${shard%.json}.log" 2>&1 &
+    if ((count == 1)); then
+        file=${log%.log}.worker.log
+        worker "${targets[i]}" "${args[@]}" > "$file" 2>&1 &
+    else
+        shard=${out%.json}.shard-$i.json
+        file=${shard%.json}.log
+        worker "${targets[i]}" "${args[@]}" --shard "$i/$count" --out "$shard" > "$file" 2>&1 &
+    fi
     pids+=("$!")
+    logs+=("$file")
+    watch_stall "$!" "$file" &
+    watchers+=("$!")
 done
 # flock descriptors are inherited by the workers, including on interruption of this shell.
 rc=0
 for i in "${!pids[@]}"; do
     if wait "${pids[i]}"; then
-        echo "shard $i finished (${targets[i]})"
+        echo "worker $i finished (${targets[i]})"
     else
         status=$?
-        echo "shard $i failed (${targets[i]}), exit $status; see ${shards[i]%.json}.log"
+        echo "worker $i failed (${targets[i]}), exit $status; see ${logs[i]}"
         rc=$status
     fi
 done
+kill "${watchers[@]}" 2>/dev/null || true
 exit "$rc"
