@@ -405,8 +405,8 @@ struct BankPrefix {
 // Seconds per encoded byte of a codec's planes over those of IQ2_XS, on the 5090 and on an R9700.
 // The model's read rates are IQ2_XS's.
 struct CodecService {
-    double primary = 1.0;
-    double helper  = 1.0;
+    double primary = 0.0;
+    double helper  = 0.0;
 };
 
 // In IqExpertCodec order. The 5090 values are the mean at 1 and 4 tokens (2026-12-22): IQ1_M 1.02
