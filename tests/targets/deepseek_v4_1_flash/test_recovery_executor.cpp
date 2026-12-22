@@ -3598,35 +3598,31 @@ void hidden_content_closes(const ds::Frontend& frontend, const fi::Tokenizer& to
               std::string(thinking ? "a thinking turn" : "a chat without tools") +
                   " ends at the close: " + outcome.error);
     }
-    {
-        // Cancellation drops withheld text. The script may finish before the worker sees it.
+    // A cancellation drops the withheld text at every token before the call completes. The end
+    // token follows the call, so a cancellation between them ends a turn whose text is already
+    // released. The lane then serves another request.
+    const auto script = concat({before, close, after, call("ok"), eos});
+    for (std::size_t settled = before.size() + 1; settled < script.size(); ++settled) {
         ScriptProgram program;
-        program.attempts = {concat({before, close, Tokens(200, word), call("ok"), eos})};
-        ScriptLoaded loaded{frontend};
-        ScriptInstance instance;
-        instance.program = &program;
-        instance.loaded  = &loaded;
-        ninfer::EngineOptions options;
-        options.max_concurrency = 1;
-        options.max_context     = program.context_capacity;
-        rt::ConcurrentExecutor<ScriptInstance> executor(instance, options);
-        Outcome outcome;
-        RecoverySink sink(outcome);
-
-        auto prompt        = frontend.prepare(input);
-        const auto summary = prompt.summary();
-        rt::ResolvedRequestOptions request;
-        request.execution.requested_output_tokens = 20000;
-        const ninfer::CancellationView cancel([&] { return !close_events(outcome).empty(); });
-        const auto result    = executor.submit(std::move(prompt), summary, 0.0, request, Streaming)
-                                   .wait(&sink, cancel);
-        const auto events    = close_events(outcome);
-        const bool cancelled = result.finish_reason == FinishReason::Cancelled;
-        check(events.size() == 2 &&
-                  (cancelled ? result.content == text_of(tokenizer, before) &&
-                                   result.tool_calls.empty() && events[1].cause == "cancelled"
-                             : events[1].kind == RecoveryEventKind::CloseReleased),
-              "a cancellation while text is withheld drops it");
+        program.attempts           = {script, concat({before, eos})};
+        program.settlement_gate_at = {0, settled};
+        const auto outcome  = run(frontend, program, input, rt::ReasoningLimitAction::Close, {},
+                                  &input, {}, 20000, CancelRetry::Settlement, Streaming);
+        const auto& result  = outcome.result;
+        const auto events   = close_events(outcome);
+        const bool released = settled + 1 == script.size();
+        check(outcome.error.empty() && result.finish_reason == FinishReason::Cancelled &&
+                  result.generated_token_ids.size() == settled && events.size() == 2 &&
+                  events[1].kind == (released ? RecoveryEventKind::CloseReleased
+                                              : RecoveryEventKind::CloseDropped) &&
+                  events[1].cause == (released ? "tool_calls" : "cancelled") &&
+                  result.content ==
+                      text_of(tokenizer, released ? concat({before, after}) : before) &&
+                  result.tool_calls.empty() && program.prefilled.size() == 2 &&
+                  streamed(outcome, ninfer::OutputChannel::Content) == result.content,
+              "a cancellation after token " + std::to_string(settled) + " of " +
+                  std::to_string(script.size()) +
+                  " drops exactly the withheld text: " + outcome.error);
     }
     {
         // A looping argument after a hidden close is drawn again; the withheld text survives.
