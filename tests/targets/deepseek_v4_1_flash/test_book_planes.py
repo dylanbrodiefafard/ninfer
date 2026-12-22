@@ -7,7 +7,6 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from tools.artifact.vq4b6 import BOOKS
 from tools.convert.deepseek_v4_1_flash import pack_1214_delta as delta
 from tools.convert.deepseek_v4_1_flash import vq4_encode
 from tools.convert.deepseek_v4_1_flash.mxb3_encode import encode as encode_mxb3
@@ -52,12 +51,13 @@ def collection():
     return SimpleNamespace(tensors=tensors, fields={"imatrix.chunk_size": chunk})
 
 
-def encode_vq4b6(codes, scales, importance):
+def encode_vq4(codes, scales, importance, format_name):
     magnitudes = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6], np.float32)
     words = np.stack((codes & 15, codes >> 4), axis=-1).reshape(len(codes), -1)
     signs = np.where(words >> 3, -1, 1).astype(np.float32)
     power = np.exp2(scales.astype(np.float32) - 127).repeat(32, axis=1)
-    return vq4_encode.encode(signs * magnitudes[words & 7] * power, importance, threads=2)
+    values = signs * magnitudes[words & 7] * power
+    return vq4_encode.encode(values, importance, format_name, threads=2)
 
 
 @pytest.mark.parametrize(
@@ -66,10 +66,17 @@ def encode_vq4b6(codes, scales, importance):
         ("MXB3_BOOK64", delta.encode_mxb3_planes, encode_mxb3, (9_676_800, 4_838_400), 0.05),
         (
             "VQ4B6_BOOK32",
-            partial(delta.encode_vq4b6_planes, threads=2),
-            encode_vq4b6,
+            partial(delta.encode_vq4_planes, format_name="VQ4B6_BOOK32", threads=2),
+            partial(encode_vq4, format_name="VQ4B6_BOOK32"),
             (5_257_216, 2_630_656),
             0.75,  # Nearly all importance is on a few columns; the others pay for it.
+        ),
+        (
+            "VQ4B7_BOOK16",
+            partial(delta.encode_vq4_planes, format_name="VQ4B7_BOOK16", threads=2),
+            partial(encode_vq4, format_name="VQ4B7_BOOK16"),
+            (5_994_496, 2_999_296),
+            0.75,
         ),
     ],
 )
@@ -89,7 +96,8 @@ def test_planes_hold_each_matrix_encoded_with_its_own_importance(
         words = (source.planes[stem + "weight"], source.planes[stem + "scale"])
         return encode(*words, importance.astype(np.float32))
 
-    table = BOOKS if format_name == "VQ4B6_BOOK32" else None
+    producer = vq4_encode.PRODUCERS.get(format_name)
+    table = None if producer is None else producer.books
     encoded = {
         part: list(encode_planes(source, reader, 7, KEEP, IDS, part))
         for part in ("gate_up", "down")

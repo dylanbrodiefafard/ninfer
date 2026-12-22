@@ -1,7 +1,7 @@
 """`iq-lane-tiles-v1` and `ggml-block-rows-v1` against their storage-layouts.md definitions.
 
 The field check reads every stream field of a chunk where `storage-layouts.md` Section 8 places
-it and compares it with the block field of `tensor-formats.md` Sections 3.6 to 3.9, one scalar
+it and compares it with the block field of `tensor-formats.md` Sections 3.6 to 3.10, one scalar
 at a time; it shares no code with the vectorized bit-permutation encoder.
 """
 
@@ -20,6 +20,7 @@ BLOCK = {
     "MXFP4_E2M1": 136,
     "MXB3_BOOK64": 105,
     "VQ4B6_BOOK32": 57,
+    "VQ4B7_BOOK16": 65,
 }
 
 
@@ -32,7 +33,7 @@ def _bits(raw: bytes, bit: int, width: int) -> int:
 
 
 def _gguf_fields(fmt: str, block: bytes, ib: int, t: int) -> dict[str, int]:
-    """The fields of group t of sub-block ib (tensor-formats.md Sections 3.6 to 3.9)."""
+    """The fields of group t of sub-block ib (tensor-formats.md Sections 3.6 to 3.10)."""
     if fmt == "MXFP4_E2M1":
         # Weights 32 ib + 8 t + k, k < 8: code bytes 8 + 16 ib + 4 t .. +3, the even weight low.
         return {"codes": _u(block, 8 + 16 * ib + 4 * t, 4), "scale": block[ib]}
@@ -40,6 +41,13 @@ def _gguf_fields(fmt: str, block: bytes, ib: int, t: int) -> dict[str, int]:
         codes = _u(block, 9 + 6 * ib, 6) >> (12 * t)
         return {
             **{f"code{h}": (codes >> (6 * h)) & 63 for h in range(2)},
+            "descriptor": block[1 + ib],
+            "base": block[0],
+        }
+    if fmt == "VQ4B7_BOOK16":
+        codes = _u(block, 9 + 7 * ib, 7) >> (14 * t)
+        return {
+            **{f"code{h}": (codes >> (7 * h)) & 127 for h in range(2)},
             "descriptor": block[1 + ib],
             "base": block[0],
         }
@@ -77,7 +85,7 @@ def _gguf_fields(fmt: str, block: bytes, ib: int, t: int) -> dict[str, int]:
 
 
 def _chunk_fields(fmt: str, chunk: bytes, lane: int, ib: int, r: int) -> dict[str, int]:
-    """The same fields read from the lane streams (storage-layouts.md Sections 8.2-8.4, 8.6-8.8)."""
+    """The same fields read from the lane streams (storage-layouts.md Sections 8.2-8.4, 8.6-8.9)."""
     g, e = lane // 4, 2 * ib + r
     if fmt == "MXFP4_E2M1":
         return {
@@ -93,6 +101,15 @@ def _chunk_fields(fmt: str, chunk: bytes, lane: int, ib: int, r: int) -> dict[st
             **{f"code{h}": codes[2 * ib + h] for h in range(2)},
             "descriptor": chunk[768 + 16 * g + 8 * r + ib],
             "base": chunk[896 + 2 * g + r],
+        }
+    if fmt == "VQ4B7_BOOK16":
+        stream = sum(_u(chunk, 16 * lane + 4 * (2 * u + r), 4) << (32 * u) for u in range(2))
+        stream |= _u(chunk, 512 + 8 * lane + 4 * r, 4) << 64
+        stream |= _u(chunk, 768 + 4 * lane + 2 * r, 2) << 96
+        return {
+            **{f"code{h}": (stream >> (7 * (2 * ib + h))) & 127 for h in range(2)},
+            "descriptor": chunk[896 + 16 * g + 8 * r + ib],
+            "base": chunk[1024 + 2 * g + r],
         }
     if fmt == "MXB3_BOOK64":
         at = 16 * lane + 4 * (2 * (ib // 4) + r)
@@ -166,7 +183,15 @@ def test_every_stream_field_is_its_gguf_field(fmt):
 
 
 @pytest.mark.parametrize(
-    "fmt", ("GGML_IQ2_XXS", "GGML_IQ2_XS", "GGML_IQ1_M", "MXB3_BOOK64", "VQ4B6_BOOK32")
+    "fmt",
+    (
+        "GGML_IQ2_XXS",
+        "GGML_IQ2_XS",
+        "GGML_IQ1_M",
+        "MXB3_BOOK64",
+        "VQ4B6_BOOK32",
+        "VQ4B7_BOOK16",
+    ),
 )
 def test_delta_gate_up_lanes_keep_projection_and_rows(fmt):
     from tools.convert.deepseek_v4_1_flash.convert import gate_up_lane_plane
@@ -199,6 +224,8 @@ def test_geometry_and_registry():
     assert encoded_size("iq-lane-tiles-v1", "MXB3_BOOK64", (3, 5120, 2304)) == 3 * 4838400
     assert encoded_size("iq-lane-tiles-v1", "VQ4B6_BOOK32", (3, 4608, 5120)) == 3 * 5257216
     assert encoded_size("iq-lane-tiles-v1", "VQ4B6_BOOK32", (3, 5120, 2304)) == 3 * 2630656
+    assert encoded_size("iq-lane-tiles-v1", "VQ4B7_BOOK16", (3, 4608, 5120)) == 3 * 5994496
+    assert encoded_size("iq-lane-tiles-v1", "VQ4B7_BOOK16", (3, 5120, 2304)) == 3 * 2999296
     assert encoded_size("ggml-block-rows-v1", "GGML_Q5_K", (8, 1024, 4096)) == 23068672
     assert ggml_block_rows_geometry("GGML_Q5_K", (129280, 5120)).row_bytes == 3520
     with pytest.raises(ValueError):

@@ -14,6 +14,7 @@
 #include "ops/kernel/iq_grids.h"
 #include "ops/mxb3_record_reference.h"
 #include "ops/vq4b6_record_reference.h"
+#include "ops/vq4b7_record_reference.h"
 
 #include <algorithm>
 #include <array>
@@ -44,6 +45,8 @@ inline constexpr int kTileRows = ops::kIqTileRows;
         return kMxb3SegmentBytes;
     case IqExpertCodec::Vq4b6:
         return kVq4b6SegmentBytes;
+    case IqExpertCodec::Vq4b7:
+        return kVq4b7SegmentBytes;
     case IqExpertCodec::Mxfp4:
         return 136;
     }
@@ -160,6 +163,9 @@ inline void dequantize_block(IqExpertCodec codec, const std::uint8_t* b, double*
     case IqExpertCodec::Vq4b6:
         vq4b6_dequantize_segment(b, table, y);
         return;
+    case IqExpertCodec::Vq4b7:
+        vq4b7_dequantize_segment(b, table, y);
+        return;
     case IqExpertCodec::Mxfp4: {
         // OCP MX: weight 32 ib + k is E2M1(code) * 2^(scale[ib] - 127); code of weight j in the
         // low (j even) or high nibble of byte 8 + j / 2.
@@ -199,6 +205,10 @@ inline void random_block(IqExpertCodec codec, std::mt19937_64& rng, std::uint8_t
     }
     if (codec == IqExpertCodec::Vq4b6) {
         vq4b6_random_segment(rng, b);
+        return;
+    }
+    if (codec == IqExpertCodec::Vq4b7) {
+        vq4b7_random_segment(rng, b);
         return;
     }
     const int bytes = block_bytes(codec);
@@ -254,6 +264,7 @@ inline Matrix random_matrix(IqExpertCodec codec, int rows, int kb, std::mt19937_
              std::vector<std::uint8_t>(
                  static_cast<std::size_t>(ops::iq_codec_traits(codec).table_bytes))};
     if (codec == IqExpertCodec::Vq4b6) { vq4b6_random_table(rng, m.table.data()); }
+    if (codec == IqExpertCodec::Vq4b7) { vq4b7_random_table(rng, m.table.data()); }
     for (int row = 0; row < rows; ++row) {
         for (int q = 0; q < kb; ++q) {
             random_block(codec, rng,
@@ -303,12 +314,17 @@ inline void pack_chunk(IqExpertCodec codec, const std::uint8_t* const (&rows)[kT
         vq4b6_pack_chunk(rows, out);
         return;
     }
+    if (codec == IqExpertCodec::Vq4b7) {
+        vq4b7_pack_chunk(rows, out);
+        return;
+    }
     for (int lane = 0; lane < 32; ++lane) {
         const int g = lane >> 2;
         const int t = lane & 3;
         switch (codec) {
         case IqExpertCodec::Mxb3:
         case IqExpertCodec::Vq4b6:
+        case IqExpertCodec::Vq4b7:
             break; // packed above
         case IqExpertCodec::Iq2Xxs: {
             std::uint8_t idx[16]  = {};
