@@ -1667,7 +1667,6 @@ def evening(sides, until, play_from, latest, go_on=False):
     base = datetime.fromtimestamp(times[-1][0]).astimezone() if playing else now
     latest = parse_until(latest, base)
     failures, waiting, queue = {}, False, list(EVENING)
-    FAILED.unlink(missing_ok=True)
 
     def may_start(entry):
         def check():
@@ -1677,6 +1676,7 @@ def evening(sides, until, play_from, latest, go_on=False):
         return check
 
     with open_campaign(*sides[0]), open_campaign(*sides[1]):
+        FAILED.unlink(missing_ok=True)
         while queue:
             entry = next_entry(queue, sides, play_intervals(), latest, time.time())
             if entry is None:

@@ -104,7 +104,8 @@ an earlier time counts. `--play-over` before 19:00 is undone when the command is
 
 **Watch `out/tmp-prod/evening-FAILED`** in the main checkout: every failed part adds a line at once. The command goes on
 after most failures and repeats them at its very end. If a part of the codec gate fails (about 20:00), it ends at once,
-because a fix of the build would void everything after it; repeat it with `--go-on` to run the rest all the same.
+because a fix of the build would void everything after it; read the reason first. After a passing
+one, such as too little free memory, repeat the command; `--go-on` runs the rest in spite of a real failure.
 
 A takes over from B's campaign what does not depend on A, and only finished work of the same build and settings:
 
@@ -244,6 +245,8 @@ start on `deepseek-1214-c4-v7`, every older build needs `--allow-rollback`.
 - `deepseek-1214-c4-v7`: `deepseek-1214-c4-vq4` plus `deepseek-1214-codec-v7`, whose slots make VQ4B6 about 10%
   faster on the 5090. The parts of its codec gate that passed in the night before are not repeated in the evening.
 - `deepseek-1214-c4-vq4`, the fallback: `deepseek-1214-c4-server` plus `deepseek-1214-codec-vq4`. It must load 03u4n, A and B.
+  This checkout cannot qualify a pack on it, because both gates name `deepseek-1214-c4-v7`. Use the gates of a8d95c029
+  for it, or give up the plan sealed for `deepseek-1214-c4-v7` and change `BUILD` and `CODEC_BUILDS`.
 - `deepseek-1214-c4-server`: `deepseek-main-cand1222` (1d020f39f), `deepseek-1214-codec` and
   `deepseek-1214-c4-pack`.
 
