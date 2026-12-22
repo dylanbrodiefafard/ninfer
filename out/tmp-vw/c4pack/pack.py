@@ -70,6 +70,9 @@ MIN_ROWS = 32  # Observed rows below which a record's importance is mostly the l
 RAM_FLOOR_GIB = 30
 PRIMARY_BYTES = 17_592_673_884  # The 5090's expert bytes at the 1214 pack's production settings.
 CODEC_TABLE = ROOT / "include/ninfer/ops/iq_expert_record.h"
+# The second eight cores with their second threads, then half of the first eight: the other half stays
+# free for production's own threads.
+CPUS = (*range(8, 16), *range(24, 32), *range(4, 8), *range(20, 24))
 DISK_SPARE_BYTES = 50 * 10**9
 MAX_PLANE_ERROR = 0.6  # Relative squared error; another expert's plane gives about 2.
 TIMED_RUN = Path("/ssdpool2nvme/local_llm/ninfer-dylan/out/tmp-prod/TIMED-RUN")
@@ -241,27 +244,27 @@ class Campaign:
         return seal({"records": [[s, *pair] for s, pair in self.stored[layer].items()], **inputs})
 
     def shared_planes(self, layer, inputs):
-        """{(source, part, codec): (file, offset, digest)} of the --share pack's planes of one layer,
-        which must come from the same importance, checkpoint and encoders. VQ4B6's own encoder is
-        exempt: a pack without VQ4B6 planes does not name it."""
-        if self.args.share is None:
-            return {}
-        stage = self.args.share / "planes"
-        path = stage / f"layer-{layer:02d}.json"
-        if not path.is_file():
-            raise FileNotFoundError(f"{path}: encode the pack that --share names first")
-        receipt = json.loads(path.read_text())
-        theirs, ours = (
-            {k: v for k, v in i.items() if k != "vq4b6"} for i in (receipt["inputs"], inputs)
-        )
-        data = stage / receipt["file"]
-        if theirs != ours or file_identity(data.stat()) != receipt["data"]:
-            raise ValueError(f"{path}: other importance or encoder, or its planes changed")
-        return {
-            (source, part, codec): (str(data), offset, digest)
-            for source, part, codec, offset, digest in receipt["planes"]
-            if codec != "vq4b6"
-        }
+        """{(source, part, codec): (file, offset, digest)} of the --share packs' planes of one layer.
+        They must come from the same importance, checkpoint and encoders, and VQ4B6 planes also from
+        the same VQ4B6 encoder and books. A layer that a pack has not finished gives none."""
+        found = {}
+        for work in self.args.share:
+            path = work / f"planes/layer-{layer:02d}.json"
+            if not path.is_file():
+                continue
+            receipt = json.loads(path.read_text())
+            theirs = dict(receipt["inputs"])
+            same_vq4 = theirs.pop("vq4b6", None) == inputs.get("vq4b6")
+            data = path.with_name(receipt["file"])
+            if (
+                theirs != {k: v for k, v in inputs.items() if k != "vq4b6"}
+                or file_identity(data.stat()) != receipt["data"]
+            ):
+                raise ValueError(f"{path}: other importance or encoder, or its planes changed")
+            for source, part, codec, offset, digest in receipt["planes"]:
+                if codec != "vq4b6" or same_vq4:
+                    found.setdefault((source, part, codec), (str(data), offset, digest))
+        return found
 
     def finished(self, layer, inputs):
         path = self.stage / f"layer-{layer:02d}.json"
@@ -585,9 +588,9 @@ def verify(campaign):
             if ids != list(chosen) or keep[str(layer)] != ids:
                 raise ValueError(f"layer {layer}: the pack's experts differ from the list")
             for part in ("gate", "bias"):
-                stored = artifact.payload(p.layer_prefix(layer) + "router/decomp/" + part)
+                stored = bytes(artifact.payload(p.layer_prefix(layer) + "router/decomp/" + part))
                 stride = p.router_stride(len(ids))
-                if bytes(stored) != router_payload(source, layer, ids, part, stride).tobytes():
+                if stored != router_payload(source, layer, ids, part, stride).tobytes():
                     raise ValueError(
                         f"layer {layer}: router {part} rows differ from the checkpoint"
                     )
@@ -692,7 +695,7 @@ def main():
         " kernels are not qualified",
     )
     parser.add_argument("--primary-bytes", type=int, default=PRIMARY_BYTES)
-    parser.add_argument("--threads", type=int, choices=range(1, 17), default=16)
+    parser.add_argument("--threads", type=int, choices=range(1, 25), default=24)
     parser.add_argument("--ram-floor", type=float, default=RAM_FLOOR_GIB, help="GiB to leave free")
     parser.add_argument(
         "--max-mbps", type=float, default=300, help="limit of the bulk disk traffic, MB/s"
@@ -700,12 +703,18 @@ def main():
     parser.add_argument("--inventory", choices=tuple(INVENTORIES), default="separate")
     parser.add_argument("--layers", type=layer_list, help="only these, for a rehearsal")
     parser.add_argument(
-        "--share", type=Path, metavar="WORK", help="copy the planes that this pack also has"
+        "--share",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="WORK",
+        help="copy the planes that this pack also has; may be repeated",
     )
     parser.add_argument("--iq-encoder", type=Path, help="replacement 1-2-bit encoder")
     args = parser.parse_args()
     # Production and GPU runs come first: this process and its workers use only idle CPU time.
     os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
+    os.sched_setaffinity(0, CPUS[: max(args.threads, 16)])
     os.umask(0o077)
     args.work.mkdir(mode=0o700, parents=True, exist_ok=True)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))

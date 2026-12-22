@@ -15,34 +15,44 @@ Inputs: the approved lists, and `merge.py`'s importance file of the finished col
 ```bash
 export IMPORTANCE=.../importance.gguf
 M=/ssdpool2nvme/local_llm/ninfer-dylan/models/deepseek-1214-packs
-LIST=.../final-a.json $P/out/tmp-vw/c4pack/run.sh $M/max-1214-c4a encode
-LIST=.../final-b.json $P/out/tmp-vw/c4pack/run.sh $M/max-1214-c4b encode --share $M/max-1214-c4a
+E=$P/out/tmp-vw/c4pack/run.sh
+# Before approval, as soon as the importance and the books are final: the likeliest lists
+LIST=.../likely-a.json $E $M/early-a encode
+LIST=.../likely-b.json $E $M/early-b encode --share $M/early-a
+# After approval: only what is still missing
+LIST=.../final-a.json $E $M/max-1214-c4a encode --share $M/early-a --share $M/early-b
+LIST=.../final-b.json $E $M/max-1214-c4b encode --share $M/max-1214-c4a --share $M/early-a --share $M/early-b
 ```
 
 then `assemble` and `verify` for each pack with the same variables.
 
 - `--share` copies every plane that A has in the same codec, after checking its SHA-256. It refuses planes from
-  another importance file, checkpoint or encoder. A must be encoded first.
+  another importance file, checkpoint or encoder, and copies nothing from a layer that is not finished.
 - The packer refuses a list whose pinned records do not fit the 5090, one over 82,385,141,760 routed bytes, and
   one that weakens a protected record. While `helper_default` is off for VQ4B6, it refuses B.
 - `verify` checks that every VQ4B6 plane ends with the known books.
 - `--inventory shared` builds the fallback in the older format; that file is 146 GB instead of 94 GB.
-- The packer and its workers run at idle CPU priority, keep 30 GiB free, pause while `out/tmp-prod/TIMED-RUN`
-  exists, and keep their disk traffic below 300 MB/s on average (`--max-mbps`).
+- The packer runs 24 workers at idle CPU priority on CPUs 8-15, 24-31, 4-7 and 20-23, about 0.3 GB each. They
+  keep 30 GiB free, pause while `out/tmp-prod/TIMED-RUN`
+  exists (the production gate's timed parts), and keep their disk traffic below 300 MB/s on average (`--max-mbps`).
 - No step reads 03u4n's pack or the Engram table. The dense model comes from 03n's pack. Only the evening's
   first container and the start script read production's files.
 
-| Step | CPU | Disk traffic | Time at 8 free cores |
+| Step | CPU | Disk traffic | Time by day |
 |---|---|---:|---|
-| A encode | about 18 CPU hours (from 10 real layers) | 250 GB | about 2.2 h |
-| B encode | 11.6 to 23 CPU hours for the VQ4B6 planes | 215 GB | 1.5 to 2.9 h |
+| A encode, from nothing | about 17 CPU hours | 250 GB | about 1 h |
+| B encode, about 7,100 VQ4B6 experts | about 24 CPU hours | 280 GB | about 1.4 h |
 | assemble, each pack | small | 187 GB | 10 min at 300 MB/s |
 | verify, each pack | about 2.4 CPU hours | 366 GB | 20 min at 300 MB/s |
 
-The times are estimates until the trial on Tuesday at 08:15. The lower VQ4B6 figure was measured here on four
-experts, the higher one by the format's author. The traffic counts reads and writes, as if nothing were cached.
+Measured on 2026-12-21 at 23:37, beside both GPU runs and 18 to 21 busy CPUs of other work: a VQ4B6 expert
+costs 12.2 CPU seconds with 16 workers and 11.5 with 24, an IQ1_M expert 6.6. The GPU run's layer times did not
+grow. The workers got only about 8 CPUs, so 24 workers were hardly faster than 16. The times by day assume 18
+free CPUs, which is what the host's records show for 10:00 to 17:30 on 12-18 and 12-21 (15 to 25). They are
+estimates until the encode runs by day. The traffic counts reads and writes, as if nothing were cached.
 
-Latest approval: list A by 10:00, list B by 12:00. Then both packs are verified by about 16:15.
+Latest approval: list A by 13:00 and list B by 13:30, if the likely lists are encoded first and share at least
+60% of the final planes; otherwise 12:00 and 12:30. Both leave about 1.5 hours to spare before 17:30.
 
 ## 2. Qualify them (Tuesday evening, production stopped)
 

@@ -200,12 +200,15 @@ def vector_rows(plane, rows, columns):
 
 
 def vector_weights(codes, described, base, table):
-    """A VQ4B6 matrix as BF16: entry times (7 + gain) times (1 + (B mod 8) / 8) 2^(B // 8 - 32)."""
+    """A VQ4B6 matrix as BF16: entry times (5 + gain) times (1 + (B mod 8) / 8) 2^(B // 8 - 32). Bit 5
+    of a code complements the entry's four values, and bit 5 of a descriptor the last two of each."""
     described, base = described.repeat_interleave(8, 1).long(), base.long()
     values = table[described & 31, codes.long() & 31]
-    values = torch.where((codes >> 5 != 0)[..., None], ~values, values).float()
+    flip = (codes >> 5)[..., None].expand(*codes.shape, 4).clone()
+    flip[..., 2:] ^= (described >> 5 & 1)[..., None].to(torch.uint8)
+    values = torch.where(flip != 0, ~values, values).float()
     scale = torch.ldexp(1 + (base & 7) / 8, (base >> 3) - 32).repeat_interleave(64, 1)
-    weights = values * ((7 + (described >> 5)) * scale)[..., None]
+    weights = values * ((5 + (described >> 6)) * scale)[..., None]
     return weights.flatten(1).to(torch.bfloat16)
 
 
