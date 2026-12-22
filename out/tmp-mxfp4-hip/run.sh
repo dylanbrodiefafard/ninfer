@@ -16,9 +16,9 @@ if [[ ${PLAN:-} == vq4b6 ]]; then
 elif [[ ${PLAN:-} == vq4b7 ]]; then
   branch=deepseek-1214-vq4b7-hip
   default_results=$repo/out/worktrees/deepseek-1214-vq4b7-hip/out/tmp-mxfp4-hip/results-vq4b7
-elif [[ ${PLAN:-} == one-launch ]]; then
+elif [[ ${PLAN:-} == one-launch-repeat || ${PLAN:-} == one-launch-widths ]]; then
   branch=deepseek-1214-one-launch
-  default_results=$repo/out/worktrees/deepseek-1214-one-launch/out/tmp-mxfp4-hip/results-one-launch
+  default_results=$repo/out/worktrees/deepseek-1214-one-launch/out/tmp-mxfp4-hip/results-$PLAN
 elif [[ -n ${PLAN:-} ]]; then
   echo "unknown PLAN=$PLAN" >&2
   exit 2
@@ -29,7 +29,7 @@ results=${RESULTS:-$default_results}
 
 if [[ ${1:-} != --locked ]]; then
   programs=(tests/ninfer_iq_clamped_experts_helper_test bench/ninfer_iq_clamped_experts_helper_bench)
-  if [[ ${PLAN:-} == one-launch ]]; then programs=(bench/today bench/one_launch); fi
+  if [[ ${PLAN:-} == one-launch-* ]]; then programs=(bench/today bench/short_group bench/late_join); fi
   for program in "${programs[@]}"; do
     docker exec "$container" test -x "$build/$program" || { echo "missing $build/$program" >&2; exit 1; }
   done
@@ -37,7 +37,8 @@ if [[ ${1:-} != --locked ]]; then
 fi
 
 deadline=$((SECONDS + 900))
-if [[ ${PLAN:-} == one-launch ]]; then deadline=$((SECONDS + 420)); fi
+if [[ ${PLAN:-} == one-launch-repeat ]]; then deadline=$((SECONDS + 300)); fi
+if [[ ${PLAN:-} == one-launch-widths ]]; then deadline=$((SECONDS + 540)); fi
 
 # The lock serializes, but the previous holder's processes may still be freeing memory, and a server
 # started outside the lock shows only as used VRAM.
@@ -96,37 +97,48 @@ step() {
     tee "$results/$log" {hold}>&-
 }
 
-# PLAN=one-launch: one launch per projection for all codecs of a call against one launch per codec, with the
-# decode of 2c2f36006 in both. Outputs first: a single different bit ends the run. Then times: today, new, new,
-# today.
-if [[ ${PLAN:-} == one-launch ]]; then
+# One launch per projection for all codecs of a call against one launch per codec, with the decode of 2c2f36006 in
+# both: today, the shorter grouping (short_group), and that with the joins after a workgroup's projections
+# (late_join). Outputs first: a single different bit ends the run. Then two rounds of times, the second in
+# reverse order.
+# PLAN=one-launch-repeat: 5 and 13 columns, the columns of one and of four requests.
+# PLAN=one-launch-widths: the other columns of one request, with the codec pairs of pack b's spare list as well.
+if [[ ${PLAN:-} == one-launch-* ]]; then
   small=vq4b6/vq4b6,mxb3/mxb3,iq2_xs/iq2_xs
+  spare=vq4b6/iq1_m,mxb3/mxb3,vq4b6/iq2_xxs
   downs=vq4b6/iq1_m,mxfp4/mxfp4,iq2_xxs/iq2_xxs
   all=vq4b6/vq4b6,iq1_m/iq1_m,iq2_xxs/iq2_xxs,iq2_xs/iq2_xs,mxb3/mxb3
+  builds=(today short_group late_join)
   widths=(--tokens 3 --tokens 4 --tokens 5 --tokens 6 --tokens 7 --tokens 8 --tokens 13 --tokens 96)
-  for kernels in today one_launch; do
+  for kernels in "${builds[@]}"; do
     bench=$build/bench/$kernels
     step 60 "digest-small-$kernels.log" "$bench" --format-cost --digest --pairs "$small" "${widths[@]}"
     step 60 "digest-downs-$kernels.log" "$bench" --format-cost --digest --pairs "$downs" "${widths[@]}"
     step 60 "digest-single-$kernels.log" "$bench" --mixed --digest --mode routed --owned 40 --pairs "$all" \
       --tokens 1 --tokens 2 --tokens 5 --tokens 48
-  done
-  for calls in small downs single; do
-    cmp "$results/digest-$calls-today.log" "$results/digest-$calls-one_launch.log" ||
-      { echo "FAILED: the outputs of $calls differ" >&2; exit 1; }
+    for calls in small downs single; do
+      cmp "$results/digest-$calls-today.log" "$results/digest-$calls-$kernels.log" ||
+        { echo "FAILED: the outputs of $calls differ in $kernels" >&2; exit 1; }
+    done
   done
   echo "outputs are bit-identical"
   round() {
     local leg=$1 kernels=$2
     local bench=$build/bench/$kernels
+    if [[ $PLAN == one-launch-repeat ]]; then
+      step 60 "time-$leg-single-$kernels.log" "$bench" --mixed --mode routed --owned 40 --pairs "$all" \
+        --tokens 1 --tokens 5 --tokens 13
+      step 60 "time-$leg-small-$kernels.log" "$bench" --format-cost-uneven --tokens 5 --tokens 13 --pairs "$small"
+      return
+    fi
     step 60 "time-$leg-single-$kernels.log" "$bench" --mixed --mode routed --owned 40 --pairs "$all" \
-      --tokens 1 --tokens 5 --tokens 13 --tokens 48
-    step 60 "time-$leg-small-$kernels.log" "$bench" --format-cost-uneven --tokens 5 --tokens 13 --pairs "$small"
+      --tokens 1 --tokens 2 --tokens 3 --tokens 4 --tokens 6 --tokens 8
+    step 60 "time-$leg-spare-$kernels.log" "$bench" --format-cost-uneven --pairs "$spare" \
+      --tokens 3 --tokens 5 --tokens 8 --tokens 13
+    step 60 "time-$leg-small-$kernels.log" "$bench" --format-cost-uneven --tokens 3 --tokens 8 --pairs "$small"
   }
-  round a today
-  round a one_launch
-  round b one_launch
-  round b today
+  for kernels in "${builds[@]}"; do round a "$kernels"; done
+  for ((i = ${#builds[@]} - 1; i >= 0; --i)); do round b "${builds[i]}"; done
   echo "PASSED: bit-identical outputs; times in $results"
   exit 0
 fi

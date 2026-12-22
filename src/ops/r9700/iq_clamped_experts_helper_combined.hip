@@ -140,8 +140,15 @@ __device__ __forceinline__ void down_part(DownLds<Codec<CodecId>, Cap>& lds, con
                                   pending);
         }
         pending = kPlaneBooks<C>;
-        down_merge(lds, p, item.tokens, row_block);
         lds_barrier(); // the item's LDS reads precede the next item's writes
+    }
+    // The joins follow all of the part's projections, so that no item waits for one.
+    const int tid = static_cast<int>(threadIdx.x);
+    for (int i = part.first; i < part.items; i += part.step) {
+        const Item item = load_item(list + i);
+        if (tid < item.tokens) { lds.entry[tid] = p.order[item.first + tid]; }
+        down_merge(lds, p, item.tokens, row_block);
+        lds_barrier(); // the join's LDS reads precede the next one's writes
     }
 }
 
