@@ -91,7 +91,8 @@ def overrides(arms, variants):
         if both := scale.keys() & set(spec.get("drop", ())):
             raise ValueError(f"{name}: scaled experts are also dropped: {sorted(both)[:3]}")
         rows = []
-        for record in donor.keys() | scale.keys():
+        # Sorted, so that the workers of a pair number the entries alike and their results can be merged.
+        for record in sorted(donor.keys() | scale.keys()):
             factor = scale.get(record)
             if factor is not None and not SCALES[0] <= factor <= SCALES[1]:
                 raise ValueError(f"{name}: the factor of {record} is {factor}")

@@ -375,6 +375,10 @@ class Reencode(unittest.TestCase):
             entry = table[rows[0][2]]
             self.assertEqual(entry.variant, 1 if name in "abc" else None)
             self.assertEqual(entry.down_scale, spec[name].get("down_scale", {}).get("3:5"))
+        many = {f"{y}:{e}": 1 + (y + e) / 1000 for y in range(6) for e in range(20)}
+        table, _ = forward.overrides({"g": {"down_scale": many}}, [])
+        first = dict.fromkeys(many[record] for record in sorted(many))
+        self.assertEqual([entry.down_scale for entry in table], list(first))
         for expert, index in ((0, 0), (383, 0), (0, 1), (383, 5000)):
             self.assertEqual(forward.key_parts(forward.donor_key(expert, index)), (expert, index))
         for bad in ({"0:1": 2.5}, {"0:1": float("nan")}):
