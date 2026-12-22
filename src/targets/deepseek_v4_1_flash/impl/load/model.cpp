@@ -15,6 +15,7 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <initializer_list>
@@ -879,7 +880,6 @@ std::vector<std::uint64_t> read_placement_counts(const ExpertRecordFiles& expert
     std::ifstream file(name, std::ios::binary);
     if (!file) { reject_counts("cannot read " + name); }
     const std::string content{std::istreambuf_iterator<char>(file), {}};
-    if (file.bad()) { reject_counts("failed reading " + name); }
     if (sha256_hex(content) != pinned_file.substr(0, colon)) {
         reject_counts(name + " does not have the given SHA-256");
     }
@@ -986,6 +986,11 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
         {kHeadSizes, std::nullopt},
         {kTokenMap, std::nullopt},
     }};
+    // The first 64 characters are the counts' SHA-256.
+    const std::string counts_id(expert_placement_counts.empty()
+                                    ? std::string_view("compiled")
+                                    : expert_placement_counts.substr(0, 64));
+    std::fprintf(stderr, "deepseek expert placement counts=%s\n", counts_id.c_str());
     engram_binding_                         = reader.tensor_content_identity(binding);
     const std::vector<std::byte> vocabulary = dense_.take_resource_bytes(bound.vocabulary);
     vocabulary_.assign(reinterpret_cast<const char*>(vocabulary.data()), vocabulary.size());

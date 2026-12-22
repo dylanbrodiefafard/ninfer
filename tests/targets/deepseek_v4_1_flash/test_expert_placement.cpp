@@ -1366,13 +1366,20 @@ std::string pinned(const std::filesystem::path& path, std::string_view content) 
 
 // A counts file is read by source ID in any order, and only with its own SHA-256 and pack.
 void check_placement_counts() {
-    const TypedInventory inventory;
+    TypedInventory inventory;
+    // The pack lacks the first `layer` experts of each layer, so a source ID is not its row.
+    for (std::size_t layer = 0; layer < inventory.files.active.size(); ++layer) {
+        for (auto& record : inventory.files.active[layer].records) {
+            record.source_id += static_cast<std::int32_t>(layer);
+        }
+    }
     const auto path  = std::filesystem::temp_directory_path() / "ninfer-placement-counts-test.txt";
     const auto lines = [&](const std::string& skipped) {
         std::string text = "# comment\n\n";
         for (std::size_t layer = inventory.files.active.size(); layer-- > 0;) {
-            for (std::size_t source = 0; source < TypedInventory::kWidth; ++source) {
-                const auto key = std::to_string(layer) + ":" + std::to_string(source);
+            for (std::size_t row = TypedInventory::kWidth; row-- > 0;) {
+                const auto source = layer + row;
+                const auto key    = std::to_string(layer) + ":" + std::to_string(source);
                 if (key != skipped) {
                     text += key + " " + std::to_string(1000 * layer + source) + "\n";
                 }
@@ -1383,8 +1390,8 @@ void check_placement_counts() {
     const auto counts = ds::read_placement_counts(inventory.files, pinned(path, lines("")));
     require(counts.size() == inventory.counts.size(), "a counts file must cover every record");
     for (std::size_t slot = 0; slot < counts.size(); ++slot) {
-        require(counts[slot] ==
-                    1000 * (slot / TypedInventory::kWidth) + slot % TypedInventory::kWidth,
+        const auto layer = slot / TypedInventory::kWidth;
+        require(counts[slot] == 1000 * layer + layer + slot % TypedInventory::kWidth,
                 "a count must belong to its layer and source ID");
     }
     const auto rejects = [&](const std::string& value, const char* what) {
@@ -1393,9 +1400,9 @@ void check_placement_counts() {
         } catch (const std::invalid_argument&) { return; }
         throw std::runtime_error(what);
     };
-    rejects(pinned(path, lines("7:5")), "an expert without a count must be rejected");
-    for (const char* line : {"7:5 1\n", "7:300 1\n", "40:0 1\n", "0:384 1\n", "0:0\n", "0:0 1 \n",
-                             "0:0 -1\n", "0 0 1\n", "0:0 1x\n"}) {
+    rejects(pinned(path, lines("7:9")), "an expert without a count must be rejected");
+    for (const char* line : {"7:9 1\n", "7:5 1\n", "7:300 1\n", "40:0 1\n", "0:384 1\n", "0:0\n",
+                             "0:0 1 \n", "0:0 -1\n", "0 0 1\n", "0:0 1x\n"}) {
         rejects(pinned(path, lines("") + line),
                 "a second, foreign or malformed count must be rejected");
     }
