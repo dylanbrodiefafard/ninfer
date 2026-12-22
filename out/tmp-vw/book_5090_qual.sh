@@ -1,28 +1,37 @@
 #!/usr/bin/env bash
-# RTX 5090 qualification of the MXB3_BOOK64 expert kernels: correctness, then speed against IQ2_XS
-# and MXFP4. Takes only the 5090 queue lock and holds it for at most about 15 minutes. Run it again to
+# RTX 5090 qualification of the kernels of a book-coded expert format, `mxb3` or `vq4b6`: correctness,
+# then speed against MXFP4 and the GGUF format next to it in size (IQ2_XS or IQ1_M). Takes only the 5090 queue lock and holds it for at most about 15 minutes. Run it again to
 # resume: a step that passed with the same binary and records is skipped.
 #
-#   out/tmp-vw/mxb3_5090_qual.sh BUILD_DIR RECORDS RESULTS_DIR
+#   out/tmp-vw/book_5090_qual.sh CODEC BUILD_DIR RECORDS RESULTS_DIR
 #
-# MXB3_RACECHECK=1 runs racecheck instead of the other steps, for at most 30 minutes. It is too slow to
+# BOOK_RACECHECK=1 runs racecheck instead of the other steps, for at most 30 minutes. It is too slow to
 # share their budget, and a step that is cut off restarts from zero.
 #
 # BUILD_DIR is the build directory inside the ninfer-dylan-varwidth-build volume (/build/...), RECORDS
-# the output of tools/parity/deepseek_v4_1_flash/book_records.py --codec mxb3.
+# the output of tools/parity/deepseek_v4_1_flash/book_records.py --codec CODEC.
 set -euo pipefail
-(($# == 3)) || {
-    echo "usage: $0 BUILD_DIR RECORDS RESULTS_DIR" >&2
+(($# == 4)) || {
+    echo "usage: $0 mxb3|vq4b6 BUILD_DIR RECORDS RESULTS_DIR" >&2
     exit 2
 }
-build=$1
-records=$(realpath -e -- "$2")
-mkdir -p -- "$3"
-results=$(realpath -e -- "$3")
+codec=$1
+case $codec in
+    mxb3) baseline=iq2_xs ;;
+    vq4b6) baseline=iq1_m ;;
+    *)
+        echo "unknown codec: $codec" >&2
+        exit 2
+        ;;
+esac
+build=$2
+records=$(realpath -e -- "$3")
+mkdir -p -- "$4"
+results=$(realpath -e -- "$4")
 gpu=GPU-2c11f547-4542-3c8e-19b2-2ed0ce6fc810
 timed=/ssdpool2nvme/local_llm/ninfer-dylan/out/tmp-prod/TIMED-RUN
 image=local/ninfer-builder:dual-gpu
-racecheck=${MXB3_RACECHECK:-0}
+racecheck=${BOOK_RACECHECK:-0}
 readonly BUDGET_SECONDS=$(((racecheck ? 30 : 15) * 60))
 
 available_gib() { awk '/MemAvailable/{print int($2 / 1048576)}' /proc/meminfo; }
@@ -54,7 +63,7 @@ done
 }
 
 start=$SECONDS
-name=mxb3-5090-qual-$$
+name=$codec-5090-qual-$$
 trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
 
 # step NAME SECONDS COMMAND...: runs COMMAND in the container unless NAME already passed with this
@@ -103,23 +112,23 @@ decode=$build/tests/ninfer_iq_lane_decode_test
 experts=$build/tests/ninfer_iq_clamped_experts_test
 bench=$build/bench/ninfer_iq_clamped_experts_bench
 sanitizer=(compute-sanitizer --error-exitcode 1 --tool)
-pairs=iq2_xs/iq2_xs,mxb3/mxb3,mxfp4/mxfp4
-reverse=mxfp4/mxfp4,mxb3/mxb3,iq2_xs/iq2_xs
+pairs=$baseline/$baseline,$codec/$codec,mxfp4/mxfp4
+reverse=mxfp4/mxfp4,$codec/$codec,$baseline/$baseline
 
 if ((racecheck)); then
-    step racecheck 1800 "${sanitizer[@]}" racecheck "$experts" --mxb3-sanitizer
+    step racecheck 1800 "${sanitizer[@]}" racecheck "$experts" "--$codec-sanitizer"
     exit
 fi
 # Expected 5 s, 60 s, 240 s.
 step decode 120 "$decode"
-step records 400 "$experts" --mxb3-records /records.bin
-step op 900 "$experts" --mxb3
+step records 400 "$experts" "--$codec-records" /records.bin
+step op 900 "$experts" "--$codec"
 # Expected 20 s each: every pair in both orders, through the launch schedule of marked packs.
 step speed-1 300 "$bench" --mixed --pairs "$pairs" --per-expert 1,2,3,4,6,8
 step speed-2 300 "$bench" --mixed --pairs "$reverse" --per-expert 1,2,3,4,6,8
 step prefill-1 300 "$bench" --mixed --pairs "$pairs" --prefill 4096
 step prefill-2 300 "$bench" --mixed --pairs "$reverse" --prefill 4096
 # Expected 120 s.
-step memcheck 900 "${sanitizer[@]}" memcheck "$experts" --mxb3-sanitizer
+step memcheck 900 "${sanitizer[@]}" memcheck "$experts" "--$codec-sanitizer"
 grep -hE "per-expert|prefill" "$results"/speed-*.log "$results"/prefill-*.log
 echo "ALL PASS in $((SECONDS - start)) s"
