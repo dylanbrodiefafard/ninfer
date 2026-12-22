@@ -36,7 +36,7 @@ ENGINE_TEST_SHA = "d6318fac051a1212537e69a4d2b97d7ed079914b195cab1de77390c358050
 SPLITS = ("ranked", "layer-balanced")
 # Estimated and maximum minutes after both locks are acquired. Each launch hashes the inputs once
 # (about 3 of these minutes).
-PARTS = {"engine": (14, 17), "timing": (8, 10), "ab": (45, 48)}
+PARTS = {"engine": (14, 17), "timing": (8, 10), "ab": (46, 60)}
 PAIRS = 6
 PAIR_MINUTES = 8
 CELLS = [
@@ -47,7 +47,7 @@ CELLS = [
 WIDTHS = (1, 4, 6, 8)
 # The split passes if the lower 95% bound of the full-width decode delta exceeds this value at
 # every width: a gain at C4, C6 and C8, and no loss beyond C1's resolution.
-LOWER_BOUND_PCT = {1: -2, 4: 0, 6: 0, 8: 0}
+LOWER_BOUND_PCT = {1: -1, 4: 0, 6: 0, 8: 0}
 TARGET_PCT = 4
 # Fixed K2 gives both splits the same packed shapes: 3, 12, 24 and 36 columns.
 TIMING_DRAFT = 2

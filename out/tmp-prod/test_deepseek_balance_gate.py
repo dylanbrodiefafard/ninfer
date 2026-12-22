@@ -87,7 +87,7 @@ class BalanceGateTest(unittest.TestCase):
     def test_orders_are_balanced_and_the_campaign_fits(self):
         orders = [balance.pair_order(pair)[0] for pair in range(balance.PAIRS)]
         self.assertEqual(orders.count("ranked"), balance.PAIRS / 2)
-        self.assertLessEqual(balance.cap_seconds(balance.PARTS), 75 * 60)
+        self.assertLessEqual(balance.cap_seconds(balance.PARTS), 90 * 60)
 
     def test_long_prompts_are_distinct_and_reproducible(self):
         first = balance.long_prompt("a", balance.PREFILL_CHARS)

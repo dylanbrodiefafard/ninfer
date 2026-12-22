@@ -5290,10 +5290,10 @@ python3.11 -B out/tmp-prod/deepseek_balance_gate.py --execute --only ab
 |---|---:|---:|---|
 | `engine` | 14 min | 17 min | profile/SSD transitions and the replay suite with `layer-balanced` |
 | `timing` | 8 min | 10 min | round stamps at fixed K2, C1/C4/C8/C12, both splits: waits and busy time per card and layer |
-| `ab` | 45 min | 48 min | six pairs of fresh servers: C1/C4/C6/C8 code and prose, two 30K-token prefills, one prefill beside four decoding lanes |
+| `ab` | 46 min | 60 min | six pairs of fresh servers: C1/C4/C6/C8 code and prose, two 30K-token prefills, one prefill beside four decoding lanes |
 
 Decode decides: the 95% lower bound of the full-width tok/s delta must exceed 0 at C4, C6 and C8 and
--2% at C1. Prefill and mixed results are reported with intervals beside it. Each part resumes by
+-1% at C1. Prefill and mixed results are reported with intervals beside it. Each part resumes by
 case, split or pair; receipts are in `out/tmp-prod/deepseek-1214-balance-gate/`.
 
 **S33, decoder bounded replay on the helper pair (implemented; requalification pending).**
