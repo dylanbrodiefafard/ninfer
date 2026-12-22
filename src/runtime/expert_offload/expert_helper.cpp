@@ -1039,9 +1039,9 @@ struct ExpertHelper::Impl {
             }
         }
         if (resident.empty()) { return; }
-        bank_check.emplace(
-            std::span(static_cast<const std::byte*>(records->data()), records->size()), stream,
-            std::move(resident));
+        const auto& bank = records.value();
+        bank_check.emplace(std::span(static_cast<const std::byte*>(bank.data()), bank.size()),
+                           stream, std::move(resident));
     }
 
     // Destroyed before the bank and the stream it reads through.

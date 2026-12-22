@@ -3767,7 +3767,8 @@ void helper_data_fault(const ds::Frontend& frontend) {
         try {
             call();
         } catch (const ninfer::RequestError& error) { return error.kind(); } catch (...) {
-        }
+            return std::nullopt;
+        } // An untyped failure has no kind.
         return std::nullopt;
     };
     auto first  = start({0, 31, 32});

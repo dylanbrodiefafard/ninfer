@@ -40,10 +40,12 @@ void clean_round() {
 
 // The cold card damages layer 9; later findings on either card are consequences.
 void one_origin() {
-    const auto report = eo::attribute_partial_faults(
+    const auto found = eo::attribute_partial_faults(
         table(2, {{1, 9, {5120, 0}}, {0, 10, {7, 1}}, {1, 39, {0, 3}}}), 2);
-    require(report.has_value() && report->first_layer == 9, "wrong first damaged layer");
-    const auto& [hot, cold] = report->cards;
+    require(found.has_value(), "no fault was attributed");
+    const auto& report = found.value();
+    require(report.first_layer == 9, "wrong first damaged layer");
+    const auto& [hot, cold] = report.cards;
     require(!hot.origin && hot.first_layer == 10U && hot.nonfinite == 7 && hot.out_of_range == 1 &&
                 hot.at_origin.nonfinite == 0,
             "a later finding was attributed to the hot card");
@@ -52,7 +54,7 @@ void one_origin() {
                 cold.at_origin.out_of_range == 0,
             "the cold card's findings were not attributed to it");
     const std::string line = eo::partial_fault_message(
-        *report,
+        report,
         {.phase = "decode", .pcis = {"0000:03:00.0", "0000:16:00.0"}, .sequences = {71, 72}});
     require(contains(line, "decode round, first at layer 9") &&
                 contains(line, "card 0000:16:00.0 (cold) round=72 layer=9 nonfinite=5120 "
@@ -65,23 +67,24 @@ void one_origin() {
 
 // Both cards in the first layer: neither can be cleared (their common input may be damaged).
 void shared_origin() {
-    const auto report = eo::attribute_partial_faults(table(2, {{0, 0, {0, 2}}, {1, 0, {1, 0}}}), 2);
-    require(report.has_value() && report->first_layer == 0 && report->cards[0].origin &&
-                report->cards[1].origin,
+    const auto found = eo::attribute_partial_faults(table(2, {{0, 0, {0, 2}}, {1, 0, {1, 0}}}), 2);
+    require(found.has_value(), "no fault was attributed");
+    const auto& report = found.value();
+    require(report.first_layer == 0 && report.cards[0].origin && report.cards[1].origin,
             "two cards damaged in one layer must both be named");
     const std::string line = eo::partial_fault_message(
-        *report,
-        {.phase = "decode", .pcis = {"0000:03:00.0", "0000:16:00.0"}, .sequences = {1, 1}});
+        report, {.phase = "decode", .pcis = {"0000:03:00.0", "0000:16:00.0"}, .sequences = {1, 1}});
     require(contains(line, "both cards at once"), "a possible common cause was not reported");
 }
 
 void single_helper() {
-    const auto report = eo::attribute_partial_faults(table(1, {{0, 39, {0, 1}}}), 1);
-    require(report.has_value() && report->first_layer == 39 && report->cards[0].origin &&
-                !report->cards[1].first_layer,
+    const auto found = eo::attribute_partial_faults(table(1, {{0, 39, {0, 1}}}), 1);
+    require(found.has_value(), "no fault was attributed");
+    const auto& report = found.value();
+    require(report.first_layer == 39 && report.cards[0].origin && !report.cards[1].first_layer,
             "a single helper's finding was lost");
     const std::string line = eo::partial_fault_message(
-        *report, {.phase = "prefill", .pcis = {"0000:03:00.0", ""}, .sequences = {5, 0}});
+        report, {.phase = "prefill", .pcis = {"0000:03:00.0", ""}, .sequences = {5, 0}});
     require(contains(line, "prefill round, first at layer 39") && !contains(line, "(cold)"),
             "an absent helper was reported");
 }
