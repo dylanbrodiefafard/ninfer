@@ -69,7 +69,8 @@ $G/out/tmp-prod/deepseek_pack_gate.py --pack max-1214-c4 --finish --without star
 
 The start script then also needs `--accept-gate-status`, as it does when coding is clearly worse.
 The build has to allow MXB3 on the R9700s (`helper_default` in `iq_expert_record.h`); `--seal` checks it.
-`auto` then keeps only the MXFP4 records on the 5090.
+`auto` keeps on the 5090 only the codecs whose flag is off: MXFP4, or none once its flag is on too. The packer
+reads the flags of its own checkout, so pack from the revision that the server is built from.
 
 Someone has to read the replies that `--report` counts as leaks, loops or broken calls.
 
