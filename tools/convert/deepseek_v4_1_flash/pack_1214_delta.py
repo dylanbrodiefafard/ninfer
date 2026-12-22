@@ -361,9 +361,12 @@ def encode_mxb3_planes(source, reader, layer, keep, ids, part):
     )
 
 
-def encode_vq4b6_planes(source, reader, layer, keep, ids, part, *, threads):
+def encode_vq4b6_planes(source, reader, layer, keep, ids, part, *, threads, factor=None):
+    """``factor`` turns on the error feedback of `vq4_encode.encode` for inputs with that factor."""
+
     def encode(codes, scales, importance):
-        return vq4_encode.encode(mxfp4_values(codes, scales), importance, threads=threads)
+        values = mxfp4_values(codes, scales)
+        return vq4_encode.encode(values, importance, threads=threads, factor=factor)
 
     return encode_book_planes(
         source, reader, layer, keep, ids, part, "VQ4B6_BOOK32", encode, vq4b6.BOOKS
