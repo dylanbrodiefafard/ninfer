@@ -204,11 +204,20 @@ decode_warp_tile(const std::uint8_t* chunks, int kb_first, int kb_count, const s
                                 : Mode == MmaMode::AdjacentHalves ? (g >> 1)
                                                                   : g;
     const int b_col           = cols[b_load ? b_token : 0];
-    int d_col[kLaneTokens];
+    // The lane's B operand and scales of the next group to load. They advance by one stride per
+    // group: addresses formed from the group index keep more values live than the register budget
+    // of the launch bounds holds, and the compiler then spills inside the super-block loop.
+    const std::int64_t first_group = static_cast<std::int64_t>(kb_first) * iq_mma::kSubBlocks;
+    const std::int8_t* next_act =
+        x_codes + first_group * code_stride + 32 * static_cast<std::int64_t>(b_col) + 8 * t;
+    bool d_active[kLaneTokens];
+    const float* next_scale[kLaneTokens];
 #pragma unroll
     for (int j = 0; j < kLaneTokens; ++j) {
         const int token = iq_mma::mma_d_token(Mode, t, j);
-        d_col[j]        = token < tokens ? cols[token] : -1;
+        d_active[j]     = token < tokens;
+        next_scale[j]   = x_params + first_group * param_stride +
+                          2 * static_cast<std::int64_t>(d_active[j] ? cols[token] : 0);
     }
     acc[0][0] = acc[0][1] = acc[1][0] = acc[1][1] = 0.0F;
 
@@ -224,22 +233,17 @@ decode_warp_tile(const std::uint8_t* chunks, int kb_first, int kb_count, const s
             d8[0] = Codec::d8(cur, 0);
             d8[1] = Codec::d8(cur, 1);
         }
-        const std::int64_t group0 = static_cast<std::int64_t>(kb_first + q) * iq_mma::kSubBlocks;
         uint2 acts[iq_mma::kSubBlocks];
         float scales[iq_mma::kSubBlocks][kLaneTokens];
 #pragma unroll
         for (int ib = 0; ib < iq_mma::kSubBlocks; ++ib) {
-            const std::int64_t group = group0 + ib;
-            acts[ib]                 = make_uint2(0, 0);
-            if (b_load) {
-                acts[ib] = __ldg(reinterpret_cast<const uint2*>(
-                    x_codes + group * code_stride + 32 * static_cast<std::int64_t>(b_col) + 8 * t));
-            }
+            acts[ib] = make_uint2(0, 0);
+            if (b_load) { acts[ib] = __ldg(reinterpret_cast<const uint2*>(next_act)); }
+            next_act += code_stride;
 #pragma unroll
             for (int j = 0; j < kLaneTokens; ++j) {
-                scales[ib][j] = d_col[j] >= 0 ? __ldg(x_params + group * param_stride +
-                                                      2 * static_cast<std::int64_t>(d_col[j]))
-                                              : 0.0F;
+                scales[ib][j] = d_active[j] ? __ldg(next_scale[j]) : 0.0F;
+                next_scale[j] += param_stride;
             }
         }
 #pragma unroll
