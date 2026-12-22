@@ -953,7 +953,7 @@ of their own, `reply_pack`, with weight 0. Two questions decide whether that may
 
 - **What is compared:** layers 20 to 39, where only replies run in serving. The main collection keeps the replies of the full model on private coding tasks only mixed with those of ValCraft. So
   `reply_source.py` counts them again, apart (`private/c4x-20261221/reply-source`, 363,462 tokens, about 18 min on the 5090). None of its classes can enter a list or the importance.
-- **Units:** eight of the full model (19,707 reply rows) and eight of `03u4n`: six from nine recent private coding chats (10,356 rows) and the two halves of the review (9,628 rows).
+- **Units:** eight of the full model (19,707 reply rows) and eight of `03u4n`: six from nine recent private coding chats (10,356 rows) and the two halves of the review (about 9,700 rows).
 - **How different (question 1):** the shift between the two groups, in units of the mean distance between two units of the full model. Sampling noise cancels. The same number for the context shows how
   much comes from other topics.
 - **Does it favour `03u4n`'s experts (question 2):** the router share on kept experts, on replies minus on the same units' context. The favour is this difference for `03u4n`'s text minus that for the full
