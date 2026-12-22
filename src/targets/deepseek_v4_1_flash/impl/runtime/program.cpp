@@ -361,9 +361,12 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
             device_.stream);
         helpers = helpers_.get();
         if (flex || (adaptive && pair_model)) {
-            constexpr auto largest =
-                ops::iq_expert_record_bytes({ops::IqExpertCodec::Iq2Xs, ops::IqExpertCodec::Iq2Xs});
             constexpr std::size_t alignment = 4096;
+            std::size_t largest             = 0;
+            for (const auto pair : kExpertClassPairs) {
+                largest =
+                    std::max(largest, static_cast<std::size_t>(ops::iq_expert_record_bytes(pair)));
+            }
             helpers_->prepare_iq_readback((largest + alignment - 1) / alignment * alignment);
         }
     }

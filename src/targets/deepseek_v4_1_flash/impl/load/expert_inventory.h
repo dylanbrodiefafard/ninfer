@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -21,24 +22,22 @@ inline constexpr std::string_view kDecompMirrorFloor =
 inline constexpr std::string_view kDecompCodecInventoryVersion =
     "text/routed_experts/decomp_codec_inventory_version";
 
-struct ExpertCodecBucket {
-    std::string_view path;
-    ops::IqExpertCodecPair codecs;
-};
+// The codec pairs a marked decomp record may use: every pair of kIqExpertCodecs, ordered by gate|up
+// and then down codec.
+inline constexpr auto kDecompCodecPairs = [] {
+    std::array<ops::IqExpertCodecPair, ops::kIqExpertCodecCount * ops::kIqExpertCodecCount> pairs{};
+    for (std::size_t i = 0; i < pairs.size(); ++i) {
+        pairs[i] = {static_cast<ops::IqExpertCodec>(i / ops::kIqExpertCodecCount),
+                    static_cast<ops::IqExpertCodec>(i % ops::kIqExpertCodecCount)};
+    }
+    return pairs;
+}();
 
-using ops::IqExpertCodec;
-inline constexpr std::array kDecompCodecBuckets{
-    ExpertCodecBucket{"iq1_m-iq1_m", {IqExpertCodec::Iq1M, IqExpertCodec::Iq1M}},
-    ExpertCodecBucket{"iq1_m-iq2_xxs", {IqExpertCodec::Iq1M, IqExpertCodec::Iq2Xxs}},
-    ExpertCodecBucket{"iq1_m-iq2_xs", {IqExpertCodec::Iq1M, IqExpertCodec::Iq2Xs}},
-    ExpertCodecBucket{"iq2_xxs-iq1_m", {IqExpertCodec::Iq2Xxs, IqExpertCodec::Iq1M}},
-    ExpertCodecBucket{"iq2_xxs-iq2_xxs", {IqExpertCodec::Iq2Xxs, IqExpertCodec::Iq2Xxs}},
-    ExpertCodecBucket{"iq2_xxs-iq2_xs", {IqExpertCodec::Iq2Xxs, IqExpertCodec::Iq2Xs}},
-    ExpertCodecBucket{"iq2_xs-iq1_m", {IqExpertCodec::Iq2Xs, IqExpertCodec::Iq1M}},
-    ExpertCodecBucket{"iq2_xs-iq2_xxs", {IqExpertCodec::Iq2Xs, IqExpertCodec::Iq2Xxs}},
-    ExpertCodecBucket{"iq2_xs-iq2_xs", {IqExpertCodec::Iq2Xs, IqExpertCodec::Iq2Xs}},
-    ExpertCodecBucket{"mxfp4-mxfp4", {IqExpertCodec::Mxfp4, IqExpertCodec::Mxfp4}},
-};
+// The pair's name in bucket paths and startup reports, for example "iq1_m-iq2_xs".
+[[nodiscard]] inline std::string codec_pair_name(ops::IqExpertCodecPair pair) {
+    return std::string(ops::iq_codec_traits(pair.gate_up).slug) + "-" +
+           std::string(ops::iq_codec_traits(pair.down).slug);
+}
 
 // Cal1 is the shared packed core. Expanded profiles own their router and the extras
 // encoded with their own calibration; their slot numbers are local to that inventory.

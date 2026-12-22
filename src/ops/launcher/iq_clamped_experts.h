@@ -38,8 +38,8 @@ inline constexpr std::int32_t kIqWideTokenTile        = 64;
 }
 
 struct IqProjectionJobs {
-    std::int32_t base[4];
-    std::int32_t count[4];
+    std::int32_t base[kIqExpertCodecCount];
+    std::int32_t count[kIqExpertCodecCount];
 };
 
 // Per-route contributions are FP32 up to this T and BF16 above it.
@@ -86,8 +86,8 @@ struct IqExpertsOperands {
     std::int32_t tokens                = 0;
     std::int32_t width                 = 0;
     const std::int32_t* row_codecs     = nullptr;
-    std::array<std::int32_t, 4> gate_up_eligible{};
-    std::array<std::int32_t, 4> down_eligible{};
+    IqCodecCounts gate_up_eligible{};
+    IqCodecCounts down_eligible{};
 };
 
 void iq_clamped_experts_launch(const IqExpertsOperands& operands,

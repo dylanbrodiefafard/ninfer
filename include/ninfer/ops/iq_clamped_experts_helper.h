@@ -5,7 +5,6 @@
 
 #include <hip/hip_runtime_api.h> // hipStream_t
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -74,8 +73,8 @@ struct IqHelperExpertBank {
     // Mixed only. Immutable I32 [width] tags (iq_expert_codec_tag), and the launch bounds
     // including all records eligible for this phase, not just this packet's routes.
     const std::int32_t* row_codecs = nullptr;
-    std::array<std::int32_t, 3> gate_up_eligible{};
-    std::array<std::int32_t, 3> down_eligible{};
+    IqCodecCounts gate_up_eligible{};
+    IqCodecCounts down_eligible{};
 };
 
 /**

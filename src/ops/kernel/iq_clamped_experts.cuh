@@ -378,10 +378,9 @@ __device__ __forceinline__ void store_contribution(const IqKernelParams& p, int 
 template <bool Mixed>
 __device__ __forceinline__ std::int64_t down_offset(const IqKernelParams& p, int expert) {
     if constexpr (Mixed) {
-        constexpr int chunk_bytes[]{
-            iq_mma::IqLaneIq1M::kChunkBytes, iq_mma::IqLaneIq2Xxs::kChunkBytes,
-            iq_mma::IqLaneIq2Xs::kChunkBytes, iq_mma::IqLaneMxfp4::kChunkBytes};
-        return std::int64_t{kIqGateUpTiles} * kIqGateUpKb * chunk_bytes[p.row_codecs[expert] & 3];
+        constexpr auto chunks = iq::kCodecChunks<kIqExpertCodecCount>;
+        return std::int64_t{kIqGateUpTiles} * kIqGateUpKb *
+               chunks.bytes[iq::tag_codec(p.row_codecs[expert], 0)];
     }
     return p.down_offset;
 }

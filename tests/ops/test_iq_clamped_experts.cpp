@@ -836,12 +836,15 @@ void run_projection_buckets(Totals& totals, bool sanitizer) {
     constexpr auto i1 = IqExpertCodec::Iq1M;
     constexpr auto i2 = IqExpertCodec::Iq2Xxs;
     constexpr auto i3 = IqExpertCodec::Iq2Xs;
+    constexpr auto mx = IqExpertCodec::Mxfp4;
+    // The routed first six cover every codec in both projections, with MXFP4 in one plane only and
+    // in both.
     constexpr std::array<IqExpertCodecPair, kDistinct> pairs{{
         {i1, i2},
-        {i2, i2},
+        {mx, i2},
         {i1, i3},
         {i2, i1},
-        {i3, i1},
+        {i3, mx},
         kDsparkPair,
         {i1, i1},
         {i3, i3},

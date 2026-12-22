@@ -12,25 +12,30 @@ from tools.artifact.container import Artifact, ArtifactIdentity, ArtifactWriter,
 from tools.convert.deepseek_v4_1_flash import mixed_decomp as mix
 from tools.convert.deepseek_v4_1_flash import profiles as p
 
+IQ_CODECS = tuple(slug for slug in p.CODECS if slug != "mxfp4")
+
 
 def test_sparse_map(tmp_path):
     path = tmp_path / "pairs.json"
     path.write_text(
         '{"0:4":{"gate_up":"iq1_m","down":"iq2_xs"},'
-        '"1:5":"native","2:6":"inherited","3:7":"dropped"}'
+        '"1:5":"native","2:6":"inherited","3:7":"dropped",'
+        '"4:8":{"gate_up":"mxfp4","down":"iq2_xs"}}'
     )
     assert mix.read_pair_map(path) == {
         (0, 4): ("iq1_m", "iq2_xs"),
         (1, 5): p.NATIVE_PAIR,
         (2, 6): "inherited",
         (3, 7): "dropped",
+        (4, 8): ("mxfp4", "iq2_xs"),
     }
     for text in (
         '{"0:4":"native","0:4":"dropped"}',
         '{"00:4":"native"}',
         '{"40:4":"native"}',
         '{"0:384":"native"}',
-        '{"0:4":{"gate_up":"mxfp4","down":"iq2_xs"}}',
+        '{"0:4":{"gate_up":"mxfp4","down":"q5_k"}}',
+        '{"0:4":{"gate_up":"mxfp4","down":"mxfp4"}}',
     ):
         path.write_text(text)
         with pytest.raises(ValueError):
@@ -38,7 +43,7 @@ def test_sparse_map(tmp_path):
 
 
 def _payload(layer, source, part, codec):
-    byte = (layer + 3 * source + list(p.PLANE_FORMAT).index(codec) * 41 + len(part)) % 251
+    byte = (layer + 3 * source + list(p.CODECS).index(codec) * 41 + len(part)) % 251
     return bytes([byte]) * mix.plane_bytes(codec, part)
 
 
@@ -66,7 +71,7 @@ def _write_w0(path, core, orphan=False):
         for part, spec, codec in zip(
             ("gate_up", "down"),
             p.expert_plane_specs(
-                prefix + "routed_experts/", len(core), *(p.PLANE_FORMAT[c] for c in codecs)
+                prefix + "routed_experts/", len(core), *(p.CODECS[c].format for c in codecs)
             ),
             codecs,
             strict=True,
@@ -172,8 +177,8 @@ def test_mixed_pack_projects_independently_and_preserves_compacted_source_bytes(
 
     mixed = tmp_path / "mixed.ninfer"
     gate, down = p.default_pair(0)
-    new_gate = next(codec for codec in p.IQ_SLUGS if codec != gate)
-    new_down = next(codec for codec in reversed(p.IQ_SLUGS) if codec != down)
+    new_gate = next(codec for codec in IQ_CODECS if codec != gate)
+    new_down = next(codec for codec in reversed(IQ_CODECS) if codec != down)
     receipt = pack(
         w0,
         mixed,
@@ -263,7 +268,7 @@ def test_encoder_bundle_supplies_exact_splice_inputs(tmp_path, monkeypatch):
     w0 = tmp_path / "w0.ninfer"
     _write_w0(w0, core)
     gate, down = p.default_pair(0)
-    new_down = next(codec for codec in p.IQ_SLUGS if codec != down)
+    new_down = next(codec for codec in IQ_CODECS if codec != down)
     audited = {
         "w0_sha256": "fixture",
         "w0_collection": {"imatrix_sha256": "fixture"},

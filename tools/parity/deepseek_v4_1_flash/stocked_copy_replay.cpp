@@ -18,8 +18,7 @@ namespace {
 constexpr std::size_t kRoutes   = ops::kIqExpertRoutesPerToken;
 constexpr std::size_t kHidden   = ops::kIqExpertHidden;
 constexpr std::size_t kGroups   = ops::kIqActivationGroups;
-constexpr auto kLargestIqRecord = static_cast<std::size_t>(
-    ops::iq_expert_record_bytes({ops::IqExpertCodec::Iq2Xs, ops::IqExpertCodec::Iq2Xs}));
+constexpr auto kLargestIqRecord = static_cast<std::size_t>(ops::kIqMaxHelperRecordBytes);
 
 } // namespace
 

@@ -73,7 +73,7 @@ def read_pair_map(path, *, expected_sha256=None):
 
 def plane_bytes(codec, part):
     rows, cols = (2 * p.INTERMEDIATE, p.HIDDEN) if part == "gate_up" else (p.HIDDEN, p.INTERMEDIATE)
-    return encoded_size("iq-lane-tiles-v1", p.PLANE_FORMAT[codec], (1, rows, cols))
+    return encoded_size("iq-lane-tiles-v1", p.CODECS[codec].format, (1, rows, cols))
 
 
 def _ids(artifact, name):
@@ -267,6 +267,7 @@ def assemble_mixed_decomp(
             for donor, spec in copied:
                 with donor.payload(spec.name) as raw:
                     writer.write(spec.name, raw)
+                donor.release(spec.name)
             writer.write(p.DECOMP_CODEC_VERSION.name, b"\x01\x00\x00\x00")
             for layer, (active, old, ordered, extras, rows, specs, groups) in enumerate(layers):
                 if extras:

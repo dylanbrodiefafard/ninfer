@@ -21,10 +21,27 @@ CONTIGUOUS = "contiguous-le-v1"
 DECOMP_CODEC_VERSION = TensorSpec(
     "text/routed_experts/decomp_codec_inventory_version", (1,), "I32", CONTIGUOUS
 )
-IQ_SLUGS = ("iq1_m", "iq2_xxs", "iq2_xs")
+
+
+class PlaneCodec(NamedTuple):
+    """A routed-plane codec: its artifact format, and the pinned llama.cpp type that encodes it.
+
+    A codec without a llama.cpp type needs its own entry in mixcodec_encode.ENCODERS.
+    """
+
+    format: str
+    llama_type: str | None
+
+
+# In the order of kIqExpertCodecs (include/ninfer/ops/iq_expert_record.h), with the same slugs.
+CODECS = {
+    "iq1_m": PlaneCodec("GGML_IQ1_M", "IQ1_M"),
+    "iq2_xxs": PlaneCodec("GGML_IQ2_XXS", "IQ2_XXS"),
+    "iq2_xs": PlaneCodec("GGML_IQ2_XS", "IQ2_XS"),
+    "mxfp4": PlaneCodec("MXFP4_E2M1", None),
+}
 NATIVE_PAIR = ("mxfp4", "mxfp4")
-CODEC_PAIRS = (*((gate, down) for gate in IQ_SLUGS for down in IQ_SLUGS), NATIVE_PAIR)
-PLANE_FORMAT = {**{slug: "GGML_" + slug.upper() for slug in IQ_SLUGS}, "mxfp4": "MXFP4_E2M1"}
+CODEC_PAIRS = tuple((gate, down) for gate in CODECS for down in CODECS)
 
 
 class Profile(NamedTuple):
@@ -226,7 +243,7 @@ def bucket_specs(layer, pair, count):
     prefix = bucket_prefix(layer, pair)
     return (
         TensorSpec(prefix + "source_ids", (count,), "I32", CONTIGUOUS),
-        *expert_plane_specs(prefix, count, *(PLANE_FORMAT[codec] for codec in pair)),
+        *expert_plane_specs(prefix, count, *(CODECS[codec].format for codec in pair)),
     )
 
 

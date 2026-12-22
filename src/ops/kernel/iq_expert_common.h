@@ -68,6 +68,50 @@ static_assert(Iq2XxsChunk::kBytes == iq_expert_chunk_bytes(IqExpertCodec::Iq2Xxs
 static_assert(Iq2XsChunk::kBytes == iq_expert_chunk_bytes(IqExpertCodec::Iq2Xs));
 static_assert(Iq1MChunk::kBytes == iq_expert_chunk_bytes(IqExpertCodec::Iq1M));
 
+// The codec index of projection `projection` (0 gate|up, 1 down) in an iq_expert_codec_tag.
+NINFER_IQ_HD int tag_codec(std::int32_t tag, int projection) {
+    return (tag >> (8 * projection)) & 0xff;
+}
+
+// Chunk bytes of the first `Codecs` codecs. Device code indexes a local constexpr copy.
+template <std::size_t Codecs>
+struct CodecChunks {
+    int bytes[Codecs];
+};
+
+template <std::size_t Codecs>
+inline constexpr auto kCodecChunks = [] {
+    CodecChunks<Codecs> chunks{};
+    for (std::size_t c = 0; c < Codecs; ++c) {
+        chunks.bytes[c] = static_cast<int>(iq_expert_chunk_bytes(static_cast<IqExpertCodec>(c)));
+    }
+    return chunks;
+}();
+
+// One count per codec in a 64-bit word, so that a prefix scan sums every codec's jobs at once. The
+// caller's total job count stays below 2^kBits, so no field carries into the next.
+template <std::size_t Codecs>
+struct PackedCodecCounts {
+    using Word = unsigned long long;
+    static constexpr int kBits =
+        64 / static_cast<int>(Codecs) < 16 ? 64 / static_cast<int>(Codecs) : 16;
+
+    static NINFER_IQ_HD Word field(int count, int codec) {
+        return static_cast<Word>(count) << (kBits * codec);
+    }
+
+    static NINFER_IQ_HD int count(Word packed, int codec) {
+        return static_cast<int>((packed >> (kBits * codec)) & ((Word{1} << kBits) - 1));
+    }
+
+    // The counts of every earlier codec.
+    static NINFER_IQ_HD int before(Word packed, int codec) {
+        int sum = 0;
+        for (int c = 0; c < codec; ++c) { sum += count(packed, c); }
+        return sum;
+    }
+};
+
 NINFER_IQ_HD int popcount32(std::uint32_t v) {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return __popc(v);

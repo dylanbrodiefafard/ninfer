@@ -948,19 +948,20 @@ void run_artifact_layer(const artifact::Reader& reader, int layer, Totals& total
     }
 }
 
-constexpr auto i1 = IqExpertCodec::Iq1M;
-constexpr auto i2 = IqExpertCodec::Iq2Xxs;
-constexpr auto i3 = IqExpertCodec::Iq2Xs;
-constexpr std::array<IqExpertCodecPair, kDistinct> kMixedPairs{{
-    {i1, i2},
-    {i2, i2},
-    {i1, i3},
-    {i2, i1},
-    {i3, i1},
-    {i3, i2},
-    {i1, i1},
-    {i3, i3},
-}};
+// Pairs of the codecs with gfx1201 kernels. The routed first six use every codec in both
+// projections, most with a different codec in the other.
+constexpr auto kMixedPairs = [] {
+    std::array<IqExpertCodec, ops::kIqExpertCodecCount> codecs{};
+    std::size_t count = 0;
+    for (std::size_t c = 0; c < ops::kIqExpertCodecCount; ++c) {
+        if (ops::kIqHelperCodecs[c]) { codecs[count++] = static_cast<IqExpertCodec>(c); }
+    }
+    std::array<IqExpertCodecPair, kDistinct> pairs{};
+    for (std::size_t d = 0; d < pairs.size(); ++d) {
+        pairs[d] = {codecs[d % count], codecs[(d + d / count) % count]};
+    }
+    return pairs;
+}();
 
 void run_projection_timing() {
     constexpr IqExpertCodecPair pair{IqExpertCodec::Iq1M, IqExpertCodec::Iq1M};

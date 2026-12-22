@@ -131,29 +131,45 @@ constexpr int item_cap(int max_tokens) {
 }
 
 // The occupancy target (waves per SIMD, so at most 1536 / waves VGPRs) of each kernel per codec
-// and item cap 1..8 (cap 64: gate|up 8, the bound of its LDS, and down 6, or 7 for IQ2_XXS, the
-// highest without VGPR spills). Without it the allocator's choice varies by codec and cap (from 86
-// to 163 VGPRs for the same Simt code). Each entry is the highest target at which the kernel does
-// not spill VGPRs (the down entries stop at 12, the most its 12-wave workgroups reach); the kernels
-// take the lower of it and the occupancy their LDS allows (lds_waves).
-constexpr int kGateUpWavesTable[3][kW8MaxTokens] = {
-    {16, 12, 12, 12, 12, 16, 16, 16}, // IQ1_M
-    {16, 16, 16, 16, 12, 16, 16, 16}, // IQ2_XXS
-    {16, 16, 16, 12, 12, 16, 16, 16}, // IQ2_XS
+// and item cap 1..8, then the wide cap 64 (gate|up 8, the bound of its LDS). Without it the
+// allocator's choice varies by codec and cap (from 86 to 163 VGPRs for the same Simt code). Each
+// entry is the highest target at which the kernel does not spill VGPRs (the down entries stop at 12,
+// the most its 12-wave workgroups reach); the kernels take the lower of it and the occupancy their
+// LDS allows (lds_waves). Rows are in IqExpertCodec order; a codec without kernels here has zeros.
+constexpr int kWaveCaps                    = kW8MaxTokens + 1;
+constexpr int kGateUpWavesTable[][kWaveCaps] = {
+    {16, 12, 12, 12, 12, 16, 16, 16, 8}, // IQ1_M
+    {16, 16, 16, 16, 12, 16, 16, 16, 8}, // IQ2_XXS
+    {16, 16, 16, 12, 12, 16, 16, 16, 8}, // IQ2_XS
+    {},                                  // MXFP4
 };
-constexpr int kDownWavesTable[3][kW8MaxTokens] = {
-    {12, 12, 12, 12, 12, 10, 10, 12}, // IQ1_M
-    {12, 12, 12, 12, 12, 12, 12, 12}, // IQ2_XXS
-    {12, 12, 12, 12, 12, 12, 12, 12}, // IQ2_XS
+constexpr int kDownWavesTable[][kWaveCaps] = {
+    {12, 12, 12, 12, 12, 10, 10, 12, 6}, // IQ1_M
+    {12, 12, 12, 12, 12, 12, 12, 12, 7}, // IQ2_XXS
+    {12, 12, 12, 12, 12, 12, 12, 12, 6}, // IQ2_XS
+    {},                                  // MXFP4
 };
 
+template <std::size_t Rows>
+constexpr bool waves_cover_codecs(const int (&table)[Rows][kWaveCaps]) {
+    if (Rows != kIqExpertCodecCount) { return false; }
+    for (std::size_t c = 0; c < Rows; ++c) {
+        for (const int waves : table[c]) {
+            if ((waves > 0) != kIqExpertCodecs[c].helper) { return false; }
+        }
+    }
+    return true;
+}
+static_assert(waves_cover_codecs(kGateUpWavesTable) && waves_cover_codecs(kDownWavesTable));
+
+constexpr int wave_cap(int cap) { return cap <= kW8MaxTokens ? cap - 1 : kW8MaxTokens; }
+
 constexpr int gate_up_waves(IqExpertCodec codec, int cap) {
-    return cap <= kW8MaxTokens ? kGateUpWavesTable[static_cast<int>(codec)][cap - 1] : 8;
+    return kGateUpWavesTable[static_cast<int>(codec)][wave_cap(cap)];
 }
 
 constexpr int down_waves(IqExpertCodec codec, int cap) {
-    return cap <= kW8MaxTokens ? kDownWavesTable[static_cast<int>(codec)][cap - 1]
-                               : (codec == IqExpertCodec::Iq2Xxs ? 7 : 6);
+    return kDownWavesTable[static_cast<int>(codec)][wave_cap(cap)];
 }
 
 // Most workgroups per row block (fewer when a call's extent bounds its items lower): each takes
@@ -202,6 +218,15 @@ constexpr int max_items(int max_tokens, int eligible = kExperts) {
     const int entries = kRoutes * max_tokens;
     return std::min(entries, entries / item_cap(max_tokens) + std::min(eligible, entries));
 }
+
+// The most items of any call, which bounds a packed per-codec item count (group_items).
+constexpr int kMostItems = [] {
+    int most = 0;
+    for (int tokens = 1; tokens <= kIqHelperMaxTokens; ++tokens) {
+        most = std::max(most, max_items(tokens));
+    }
+    return most;
+}();
 
 // --- Device types
 // ---------------------------------------------------------------------------------
@@ -1159,9 +1184,9 @@ struct Params {
     std::int32_t bucket;
 };
 
-// Two lists of three IQ buckets. A mixed call uses stream-ordered projection and merge,
+// Two lists of one bucket per codec. A mixed call uses stream-ordered projection and merge,
 // so these controls do not need the legacy completion counter.
-constexpr int kIqBuckets    = 3;
+constexpr int kIqBuckets    = static_cast<int>(kIqExpertCodecCount);
 constexpr int kMixedCounts  = 2 * kIqBuckets;
 constexpr int kMixedControl = 2 * kMixedCounts;
 // A mixed-capable workspace can alternate schedules. Preserve the legacy completion counter
@@ -1224,10 +1249,10 @@ __device__ __forceinline__ void group_items(const Params& p, int n, const float*
     if (tid < kWave) {
         constexpr int kPerLane = kExperts / kWave;
         static_assert(kExperts % kWave == 0);
-        // Three independent 16-bit job totals fit one wave scan per projection, because
-        // even all assignments in one codec fit below 2^16.
-        using Packed = unsigned long long;
-        static_assert(kIqHelperMaxTokens * kRoutes < (1 << 16));
+        // One packed item total per codec takes one wave scan per projection.
+        using Counts = iq::PackedCodecCounts<kIqExpertCodecCount>;
+        using Packed = typename Counts::Word;
+        static_assert(kMostItems < (1 << Counts::kBits));
         int entries_sum = 0;
         int items_sum   = 0;
         Packed gate_sum = 0, down_sum = 0;
@@ -1239,8 +1264,8 @@ __device__ __forceinline__ void group_items(const Params& p, int n, const float*
             entries_sum += count;
             if constexpr (Mixed) {
                 const int pair = expert < p.width ? p.row_codecs[expert] : 0;
-                gate_sum += static_cast<Packed>(items) << (16 * (pair & 3));
-                down_sum += static_cast<Packed>(items) << (16 * ((pair >> 8) & 3));
+                gate_sum += Counts::field(items, iq::tag_codec(pair, 0));
+                down_sum += Counts::field(items, iq::tag_codec(pair, 1));
             } else {
                 items_sum += items;
             }
@@ -1269,14 +1294,6 @@ __device__ __forceinline__ void group_items(const Params& p, int n, const float*
         int item_base      = items_scan - items_sum;
         Packed gate_prefix = gate_scan - gate_sum, down_prefix = down_scan - down_sum;
         Packed gate_total = 0, down_total = 0;
-        const auto count_at = [](Packed packed, int bucket) {
-            return static_cast<int>((packed >> (16 * bucket)) & 0xffff);
-        };
-        const auto base_at = [&](Packed total, int bucket) {
-            int base = 0;
-            for (int c = 0; c < bucket; ++c) { base += count_at(total, c); }
-            return base;
-        };
         if constexpr (Mixed) {
             gate_total = __shfl(gate_scan, kWave - 1, kWave);
             down_total = __shfl(down_scan, kWave - 1, kWave);
@@ -1290,11 +1307,13 @@ __device__ __forceinline__ void group_items(const Params& p, int n, const float*
             entry_base += count;
             if constexpr (Mixed) {
                 const int pair = expert < p.width ? p.row_codecs[expert] : 0;
-                const int gate = pair & 3, down = (pair >> 8) & 3;
-                s_item_base[expert] = base_at(gate_total, gate) + count_at(gate_prefix, gate);
-                s_down_base[expert] = base_at(down_total, down) + count_at(down_prefix, down);
-                gate_prefix += static_cast<Packed>(items) << (16 * gate);
-                down_prefix += static_cast<Packed>(items) << (16 * down);
+                const int gate = iq::tag_codec(pair, 0), down = iq::tag_codec(pair, 1);
+                s_item_base[expert] =
+                    Counts::before(gate_total, gate) + Counts::count(gate_prefix, gate);
+                s_down_base[expert] =
+                    Counts::before(down_total, down) + Counts::count(down_prefix, down);
+                gate_prefix += Counts::field(items, gate);
+                down_prefix += Counts::field(items, down);
             } else {
                 s_item_base[expert] = item_base;
                 item_base += items;
@@ -1302,12 +1321,12 @@ __device__ __forceinline__ void group_items(const Params& p, int n, const float*
         }
         if constexpr (Mixed) {
             if (tid < kIqBuckets) {
-                p.control[tid]              = static_cast<std::uint32_t>(count_at(gate_total, tid));
-                p.control[tid + kIqBuckets] = static_cast<std::uint32_t>(count_at(down_total, tid));
+                p.control[tid]              = static_cast<std::uint32_t>(Counts::count(gate_total, tid));
+                p.control[tid + kIqBuckets] = static_cast<std::uint32_t>(Counts::count(down_total, tid));
                 p.control[tid + kMixedCounts] =
-                    static_cast<std::uint32_t>(base_at(gate_total, tid));
+                    static_cast<std::uint32_t>(Counts::before(gate_total, tid));
                 p.control[tid + kMixedCounts + kIqBuckets] =
-                    static_cast<std::uint32_t>(base_at(down_total, tid));
+                    static_cast<std::uint32_t>(Counts::before(down_total, tid));
             }
         } else if (tid == kWave - 1) {
             p.control[0] = static_cast<std::uint32_t>(items_scan);
@@ -1323,11 +1342,9 @@ __device__ __forceinline__ void group_items(const Params& p, int n, const float*
         const auto record = p.records[expert];
         auto down_plane   = record;
         if constexpr (Mixed) {
-            constexpr int chunks[]{Codec<IqExpertCodec::Iq1M>::kBytes,
-                                   Codec<IqExpertCodec::Iq2Xxs>::kBytes,
-                                   Codec<IqExpertCodec::Iq2Xs>::kBytes};
-            down_plane +=
-                std::uint64_t{kIqGateUpTiles} * kIqGateUpKb * chunks[p.row_codecs[expert] & 3];
+            constexpr auto chunks = iq::kCodecChunks<kIqExpertCodecCount>;
+            down_plane += std::uint64_t{kIqGateUpTiles} * kIqGateUpKb *
+                          chunks.bytes[iq::tag_codec(p.row_codecs[expert], 0)];
         }
         for (int k = 0; k < items; ++k) {
             const int size                   = count / items + (k < count % items ? 1 : 0);
@@ -2117,8 +2134,7 @@ bool overlaps(const Span& a, const Span& b) {
 }
 
 bool valid_codec(IqExpertCodec codec) {
-    return codec == IqExpertCodec::Iq1M || codec == IqExpertCodec::Iq2Xxs ||
-           codec == IqExpertCodec::Iq2Xs;
+    return static_cast<std::size_t>(codec) < kIqExpertCodecCount && iq_codec_traits(codec).helper;
 }
 
 template <IqExpertCodec CodecId, int Cap, bool Down, bool Mixed>
@@ -2154,20 +2170,18 @@ const void* projection_for_cap(int cap) {
     }
 }
 
-// valid_codec() admits the IQ codecs only: MXFP4 records stay on the 5090.
-template <bool Down, bool Mixed>
+// valid_codec() admits only the codecs with kernels here; records of the others stay on the 5090.
+template <bool Down, bool Mixed, std::size_t Index = 0>
 const void* projection_kernel_for(IqExpertCodec codec, int cap) {
-    switch (codec) {
-    case IqExpertCodec::Iq1M:
-        return projection_for_cap<IqExpertCodec::Iq1M, Down, Mixed>(cap);
-    case IqExpertCodec::Iq2Xxs:
-        return projection_for_cap<IqExpertCodec::Iq2Xxs, Down, Mixed>(cap);
-    case IqExpertCodec::Iq2Xs:
-        return projection_for_cap<IqExpertCodec::Iq2Xs, Down, Mixed>(cap);
-    case IqExpertCodec::Mxfp4:
-        break;
+    if constexpr (Index == kIqExpertCodecCount) {
+        return nullptr;
+    } else {
+        constexpr auto kCodec = static_cast<IqExpertCodec>(Index);
+        if constexpr (iq_codec_traits(kCodec).helper) {
+            if (codec == kCodec) { return projection_for_cap<kCodec, Down, Mixed>(cap); }
+        }
+        return projection_kernel_for<Down, Mixed, Index + 1>(codec, cap);
     }
-    return nullptr;
 }
 
 } // namespace
@@ -2233,6 +2247,11 @@ enum class InputStorage { Staged, Mapped };
             for (const auto n : buckets) {
                 if (n < 0 || n > args.bank.width - total) { reject("invalid mixed bucket bound"); }
                 total += n;
+            }
+            for (std::size_t c = 0; c < kIqExpertCodecCount; ++c) {
+                if (buckets[c] > 0 && !kIqExpertCodecs[c].helper) {
+                    reject("a mixed bucket names a codec without gfx1201 kernels");
+                }
             }
             return total;
         };

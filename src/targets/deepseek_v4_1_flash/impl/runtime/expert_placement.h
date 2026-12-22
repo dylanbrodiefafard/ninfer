@@ -292,11 +292,27 @@ struct PrefillSchedule {
 // Price all active rows together, including extras, in primary/Hot/Cold order. Counts are
 // in the bound router's compact order. Reserve the Hot mirror floor before searching for a
 // no-tail durable cut, then stock mirrors from remaining helper space. Throws if unfunded.
+// Records that ExpertRecordFiles::primary_only names stay on the primary. A typed inventory prices
+// every record by both planes' codecs on each GPU and by the launches its codecs open there, and a
+// final pass applies each layer's best move or exchange: between the helpers only for
+// LayerBalanced, which keeps the primary's records.
 [[nodiscard]] ExpertPlacementPlan
 plan_decomp_placement(const ExpertRecordFiles& files, std::span<const std::uint64_t> counts,
                       const std::array<std::uint64_t, 3>& budgets,
                       const PairExpertPlacementModel& model,
                       ExpertPairPlacementMode mode = ExpertPairPlacementMode::RankedMirrors);
+
+// The placement model's critical-path time of a decode round, weighted over the model's rounds, and
+// of a prefill column, for the durable owners of a decomp plan. Copies are not modelled.
+struct PairPlacementTimes {
+    double decode_seconds             = 0;
+    double prefill_seconds_per_column = 0;
+};
+
+[[nodiscard]] PairPlacementTimes model_decomp_placement(const ExpertRecordFiles& files,
+                                                        const ExpertPlacementPlan& plan,
+                                                        std::span<const std::uint64_t> counts,
+                                                        const PairExpertPlacementModel& model);
 
 // Every selected durable record, mirror and the Hot mirror floor must fit the usable budgets.
 void require_profile_capacity(const ExpertPlacementPlan& plan,
@@ -307,7 +323,48 @@ void require_profile_capacity(const ExpertPlacementPlan& plan,
                                                std::size_t helper_count,
                                                const ExpertRecordFiles* files = nullptr);
 
+// The file ranges startup streams, in one pass, and where each plane goes. A range holds the planes
+// of consecutive physical slots; plane j of range i belongs to record runs[i].slots[j], counted in
+// compact active-row order with the DSpark stages' records after the target's. A down plane starts
+// `down_offset` bytes into its record.
+struct ExpertUploadPlan {
+    struct Run {
+        std::vector<std::size_t> slots;
+        std::size_t down_offset;
+        bool down;
+    };
+
+    std::vector<Run> runs;
+    std::vector<artifact::StreamRange> ranges;
+    ExpertOwnership::Masks native{}; // rows with both planes MXFP4
+    std::array<bool, kLayers> has_native{};
+};
+
+[[nodiscard]] ExpertUploadPlan plan_expert_upload(const ExpertRecordFiles& files);
+
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
+// What a typed inventory's Ops read beside the record addresses: per router row, at a stride of
+// kWideRouterStride rows per layer, the codec tag and the read service on Primary, Hot and Cold;
+// and per layer the primary's schedule with its launch bounds, and the round cost without its
+// device pointer.
+struct MixedDispatch {
+    struct Layer {
+        bool mixed  = false;
+        bool native = false;           // the primary owns whole MXFP4 records
+        ops::IqExpertCodecPair codecs; // of the homogeneous schedule
+        ops::IqCodecCounts gate_up{}, down{};
+        ops::IqPairRoundCost cost{};
+    };
+
+    std::vector<std::int32_t> tags;
+    std::vector<std::uint32_t> service_ns;
+    std::array<Layer, kLayers> layers{};
+};
+
+[[nodiscard]] MixedDispatch plan_mixed_dispatch(const ExpertRecordFiles& files,
+                                                const ExpertPlacementPlan& plan,
+                                                const PairExpertPlacementModel& model);
+
 // The expert-offload runtime's view of the routed experts: the IQ family with every layer's codec
 // pair, and `counts` as the placement counts (borrowed).
 [[nodiscard]] runtime::expert_offload::ExpertOffloadModel
