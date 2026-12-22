@@ -1099,6 +1099,7 @@ void check_low_bit_codec_in_bulk() {
     using Codec = ninfer::ops::IqExpertCodec;
     TypedInventory inventory;
     auto& files = inventory.files;
+    if (!files.mixed_layers) { throw std::logic_error("typed inventory without records"); }
     for (auto& layer : *files.mixed_layers) {
         for (auto& file : layer) {
             if (file.codecs.gate_up == Codec::Iq1M) {
