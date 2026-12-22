@@ -19,6 +19,9 @@ elif [[ ${PLAN:-} == vq4b7 ]]; then
 elif [[ ${PLAN:-} == one-launch-repeat || ${PLAN:-} == one-launch-widths ]]; then
   branch=deepseek-1214-one-launch
   default_results=$repo/out/worktrees/deepseek-1214-one-launch/out/tmp-mxfp4-hip/results-$PLAN
+elif [[ ${PLAN:-} == r9700-next ]]; then
+  branch=deepseek-1214-r9700-next
+  default_results=$repo/out/worktrees/deepseek-1214-r9700-next/out/tmp-mxfp4-hip/results-$PLAN
 elif [[ -n ${PLAN:-} ]]; then
   echo "unknown PLAN=$PLAN" >&2
   exit 2
@@ -29,6 +32,7 @@ results=${RESULTS:-$default_results}
 
 if [[ ${1:-} != --locked ]]; then
   programs=(tests/ninfer_iq_clamped_experts_helper_test bench/ninfer_iq_clamped_experts_helper_bench)
+  if [[ ${PLAN:-} == r9700-next ]]; then programs+=(bench/today); fi
   if [[ ${PLAN:-} == one-launch-* ]]; then programs=(bench/today bench/short_group bench/late_join); fi
   for program in "${programs[@]}"; do
     docker exec "$container" test -x "$build/$program" || { echo "missing $build/$program" >&2; exit 1; }
@@ -140,6 +144,43 @@ if [[ ${PLAN:-} == one-launch-* ]]; then
   for kernels in "${builds[@]}"; do round a "$kernels"; done
   for ((i = ${#builds[@]} - 1; i >= 0; --i)); do round b "${builds[i]}"; done
   echo "PASSED: bit-identical outputs; times in $results"
+  exit 0
+fi
+# PLAN=r9700-next: every correctness mode of the test, with damaged records first, and outputs that are
+# bit-identical to those of today's kernels.
+if [[ ${PLAN:-} == r9700-next ]]; then
+  test=$build/tests/ninfer_iq_clamped_experts_helper_test
+  sum=$(docker exec "$container" sha256sum "$test" | cut -d' ' -f1)
+  failed=()
+  for mode in damaged mixed vq4b6-downs iq mxfp4 mxb3 vq4b6 vq4b7 narrow; do
+    if [[ -f $results/$mode-rerun.sha256 && $(<"$results/$mode-rerun.sha256") == "$sum" ]]; then
+      echo "$mode passed before with this binary"
+      continue
+    fi
+    arguments=("--$mode")
+    if [[ $mode == iq ]]; then arguments=(); fi
+    if step 240 "$mode-rerun.log" "$test" "${arguments[@]}"; then
+      echo "$sum" >"$results/$mode-rerun.sha256"
+    else
+      failed+=("$mode")
+    fi
+  done
+  all=vq4b6/vq4b6,iq1_m/iq1_m,iq2_xxs/iq2_xxs,iq2_xs/iq2_xs,mxb3/mxb3,mxfp4/mxfp4,vq4b7/vq4b7
+  for kernels in today ninfer_iq_clamped_experts_helper_bench; do
+    bench=$build/bench/$kernels
+    step 60 "digest-spare-$kernels.log" "$bench" --format-cost --digest --tokens 3 --tokens 5 --tokens 8 \
+      --tokens 13 --tokens 96 --pairs vq4b6/iq1_m,mxb3/mxb3,vq4b6/iq2_xxs
+    step 60 "digest-single-$kernels.log" "$bench" --mixed --digest --mode routed --owned 40 --pairs "$all" \
+      --tokens 1 --tokens 5 --tokens 48
+    step 60 "digest-homogeneous-$kernels.log" "$bench" --digest --mode routed --owned 40 --pairs "$all" \
+      --tokens 1 --tokens 5 --tokens 48
+  done
+  for calls in spare single homogeneous; do
+    cmp "$results/digest-$calls-today.log" \
+      "$results/digest-$calls-ninfer_iq_clamped_experts_helper_bench.log" || failed+=("digest-$calls")
+  done
+  (( ${#failed[@]} == 0 )) || { echo "FAILED: ${failed[*]}" >&2; exit 1; }
+  echo "PASSED: every correctness mode; outputs are bit-identical to today's"
   exit 0
 fi
 # A failed correctness step does not cost the other codecs their results; the script fails at the end.
