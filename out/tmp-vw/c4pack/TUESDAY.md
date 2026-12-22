@@ -1,10 +1,10 @@
 # The packs for Wednesday: from the expert lists to production
 
-**With `deepseek-1214-c4-v9`** (this checkout) there can be a third pack, **B+** (`max-1214-c4p`): B's recipe with turn weight 0.45
+**With `deepseek-1214-c4-v9k`** (this checkout) there can be a third pack, **B+** (`max-1214-c4p`): B's recipe with turn weight 0.45
 and 83.20 GB of experts. It fits only with the server's `--expert-helper-margin 128`, which only this build has. The packer
 marks it, and the gate and the start script then pass the option on. The coordinator chooses before 12:30:
 
-| `deepseek-1214-c4-v9` | Packs, in the order of building | In the evening commands below |
+| `deepseek-1214-c4-v9k` | Packs, in the order of building | In the evening commands below |
 |---|---|---|
 | passed, `margin` included | B+, then B (or its variant with turn weight 0.45), then A if time and space allow | `--pack max-1214-c4p --backup max-1214-c4b` |
 | failed | B (or that variant), then A | as written, from `out/worktrees/deepseek-1214-c4-v8` |
@@ -12,17 +12,17 @@ marks it, and the gate and the start script then pass the option on. The coordin
 03u4n, A and B start without the option. What this file says about B as the first pack holds for B+, and what it says about
 A as the backup for B. If the server fails in the evening, B+ has no other build: seal B again in the
 `deepseek-1214-c4-v8` checkout. `--seal` of B+ needs no option of its own. Its receipt also needs the codec gate's part `margin`,
-which the evening command does not run and without which it does not start: `deepseek_codec_gate.py --build deepseek-1214-c4-v9 --execute --only margin`.
+which the evening command does not run and without which it does not start: `deepseek_codec_gate.py --build deepseek-1214-c4-v9k --execute --only margin`.
 
 A has today's formats and MXB3. B has the same recipe with VQ4B6 in place of IQ1_M, and its own list, because
 a VQ4B6 record is 146,432 bytes larger. A is the complete backup and goes first wherever both need the same
 resource. 03u4n stays the way back.
 
 Everything here is resumable: repeat a stopped command. Paths are below the main checkout.
-`$P` = `out/worktrees/deepseek-1214-c4-v9`; the server for all packs is `deepseek-1214-c4-v9`.
+`$P` = `out/worktrees/deepseek-1214-c4-v9k`; the server for all packs is `deepseek-1214-c4-v9k`.
 Without any of these servers, A alone runs from `out/worktrees/deepseek-1214-c4-merge` on `deepseek-1214-c4-server`.
 
-**Which checkout:** if the codec gate of `deepseek-1214-c4-v9` passes, everything after the encode runs from this checkout.
+**Which checkout:** if the codec gate of `deepseek-1214-c4-v9k` passes, everything after the encode runs from this checkout.
 Otherwise `out/worktrees/deepseek-1214-c4-v8` with its own copy of this file, and then `deepseek-1214-c4-packb` with
 `deepseek-1214-c4-v7`, are the ways back. Never mix them: each gate knows only its own build. They share
 `out/tmp-prod/deepseek-pack-gate/` in the main checkout, so seal the packs from only one of them. Before a change to the other,
@@ -127,7 +127,7 @@ use `--max-mbps 200` for the second.
 
 ```bash
 G="$P/out/tmp-prod/deepseek_pack_gate.py"
-"$P/out/tmp-prod/deepseek_codec_gate.py" --build deepseek-1214-c4-v9 --seal    # only if tonight's gate of this build is not sealed
+"$P/out/tmp-prod/deepseek_codec_gate.py" --build deepseek-1214-c4-v9k --seal    # only if tonight's gate of this build is not sealed
 $G --pack max-1214-c4b --backup max-1214-c4a --split layer-balanced --seal     # CPU, before 17:30; both plans
 # 17:30, one command for the whole night; repeat it after any stop
 $G --pack max-1214-c4b --backup max-1214-c4a --execute --until 09:10 --play-from 19:00
@@ -286,8 +286,8 @@ Someone has to read the replies that `--report` counts as leaks, loops or broken
 ## 3. Start it (Wednesday)
 
 ```bash
-$P/out/tmp-prod/start-deepseek-1214.sh --pack max-1214-c4b --dry-run --build deepseek-1214-c4-v9
-$P/out/tmp-prod/start-deepseek-1214.sh --pack max-1214-c4b --execute --build deepseek-1214-c4-v9
+$P/out/tmp-prod/start-deepseek-1214.sh --pack max-1214-c4b --dry-run --build deepseek-1214-c4-v9k
+$P/out/tmp-prod/start-deepseek-1214.sh --pack max-1214-c4b --execute --build deepseek-1214-c4-v9k
 ```
 
 The same commands with `max-1214-c4a` start the backup. The script reads the pack, server, split and pins from
@@ -301,18 +301,19 @@ $P/out/tmp-prod/start-deepseek-1214.sh --pack max-1214-protected-03u4n --execute
 ```
 
 Do not use the command that `--help` prints: it names no build and so means `deepseek-main-cand1222`, which has no
-completed gate. 03u4n does not start on `deepseek-1214-c4-v9`, because no gate writes a receipt for it there. After a
-start on `deepseek-1214-c4-v9`, every older build needs `--allow-rollback`.
+completed gate. 03u4n does not start on `deepseek-1214-c4-v9k`, because no gate writes a receipt for it there. After a
+start on `deepseek-1214-c4-v9k`, every older build needs `--allow-rollback`.
 
 ## The servers
 
+- `deepseek-1214-c4-v9k`: `deepseek-1214-c4-v9` with faster R9700 kernels for IQ1_M, IQ2_XXS, IQ2_XS and MXB3.
 - `deepseek-1214-c4-v9`: `deepseek-1214-c4-v8` with the option `--expert-helper-margin`.
 - `deepseek-1214-c4-v8`: `deepseek-1214-c4-v7` with shorter decode loops on the 5090 (e8c681c6f). `deepseek-1214-c4-v7` is
   `deepseek-1214-c4-vq4` plus `deepseek-1214-codec-v7`, whose slots make VQ4B6 about 10%
   faster on the 5090. The parts of its codec gate that passed in the night before are not repeated in the evening.
 - `deepseek-1214-c4-vq4`, the fallback: `deepseek-1214-c4-server` plus `deepseek-1214-codec-vq4`. It must load 03u4n, A and B.
-  This checkout cannot qualify a pack on it, because both gates name `deepseek-1214-c4-v9`. Use the gates of a8d95c029
-  for it, or give up the plan sealed for `deepseek-1214-c4-v9` and change `BUILD` and `CODEC_BUILDS`.
+  This checkout cannot qualify a pack on it, because both gates name `deepseek-1214-c4-v9k`. Use the gates of a8d95c029
+  for it, or give up the plan sealed for `deepseek-1214-c4-v9k` and change `BUILD` and `CODEC_BUILDS`.
 - **Back to `deepseek-1214-c4-v7`:** run the evening from `out/worktrees/deepseek-1214-c4-packb`, whose gates name it, on
   the codec gate plan sealed for it at 01:35. Keep that checkout unchanged until then. Seal the packs from only one of
   the two checkouts.

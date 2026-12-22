@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify per-plane expert codecs on every card, for one deepseek-1214-c4-v9 build.
+"""Qualify per-plane expert codecs on every card, for one deepseek-1214-c4-v9k build.
 
 Six parts, each under only the GPU locks it needs, so the first three can run beside work on the
 other cards:
@@ -18,7 +18,7 @@ three times its estimate. A failed step does not stop the later ones. Running a 
 only the steps that have not passed, and does nothing when the part has passed. The TIMED-RUN mark
 exists while `served` runs; a mark that a killed run of this script left is replaced.
 
-MXFP4, VQ4B6 and VQ4B7 may own R9700 memory only once their correctness tests have passed there, so
+The codecs may own R9700 memory only once their correctness tests have passed there, so
 --seal, and with it every GPU part, is refused until all have passed on an R9700 in one build that
 has the R9700 kernels of the build under test.
 
@@ -60,9 +60,9 @@ import deepseek_main_gate as gate
 from deepseek_main_gate import Cell
 from engram_ab_worker import atomic_json
 
-ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-c4-v9-gate"
+ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-c4-v9k-gate"
 WORKTREES = gate.CHECKOUT / "out/worktrees"
-WORKTREE = WORKTREES / "deepseek-1214-c4-v9"
+WORKTREE = WORKTREES / "deepseek-1214-c4-v9k"
 # mixcodec_synthetic.py of deepseek-1214-codec-vq4 wrote it, without VQ4B7: a pack holds at most six
 # codecs. The Op tests cover VQ4B7. The runs do not stream weights from this disk.
 MIXED = Path("/home/battlefront/ai/deepseek-1214-codec-vq4/full/mixed.ninfer")
@@ -73,11 +73,11 @@ TIMED_RUN = gate.CHECKOUT / "out/tmp-prod/TIMED-RUN"
 PANELS = gate.CHECKOUT / "out/sol/deepseek-v41/s7b/panels"
 BUILDS = {
     "base": Path("/build/deepseek-1214-balance"),
-    "codec": Path("/build/deepseek-1214-c4-v9"),
+    "codec": Path("/build/deepseek-1214-c4-v9k"),
 }
 # The builds under test and their worktrees; each has its own plan and receipts.
 CODEC_BUILDS = {
-    "deepseek-1214-c4-v9": "deepseek-1214-c4-v9",
+    "deepseek-1214-c4-v9k": "deepseek-1214-c4-v9k",
 }
 CUDA_TEST = "tests/ninfer_iq_clamped_experts_test"
 HIP_TEST = "tests/ninfer_iq_clamped_experts_helper_test"
@@ -101,13 +101,12 @@ class Limit:
     cap: float
 
 
-# The separate R9700 build whose correctness runs qualify these codecs. All need a pass of one test
-# binary with all seven codecs, because they share the grouping kernels of mixed packets:
-#   PLAN=vq4b7 out/tmp-mxfp4-hip/run.sh
-R9700_CODECS = ("mxfp4", "vq4b6", "vq4b7")
-R9700_BUILD = Path("/build/deepseek-1214-vq4b7-hip")
-R9700_BUILDER = "ninfer-builder-dual-gpu"
-R9700_RESULTS = WORKTREES / "deepseek-1214-vq4b7-hip/out/tmp-mxfp4-hip/results-vq4b7"
+# The separate R9700 build whose correctness runs qualify the kernels: every family of cases of one test
+# binary, because the table reads of IQ1_M, IQ2 and MXB3 changed and all share the grouping kernels of
+# mixed packets.
+R9700_CODECS = ("iq", "mxb3", "mixed", "mxfp4", "vq4b6", "vq4b7")
+R9700_BUILD = Path("/build/deepseek-1214-hip-decode")
+R9700_RESULTS = WORKTREES / "deepseek-1214-hip-decode/out/tmp-mxfp4-hip/results-suite"
 # The Op tests print a line per case; P5 is silent while it loads 93 GB and replays packets.
 ORACLE = Limit(2, 3, 6)
 PROGRAM = Limit(3, 6, 10)
@@ -227,7 +226,7 @@ SCRIPTS = (
     "engram_ab_worker.py",
 )
 # Builds whose sealed plans may already hold the hashes of the packs.
-SEALED_BEFORE = ("deepseek-1214-c4-v8", "deepseek-1214-c4-v7")
+SEALED_BEFORE = ("deepseek-1214-c4-v9", "deepseek-1214-c4-v7")
 
 
 def gate_sources():
@@ -278,17 +277,12 @@ def qualified(codec, results, test_sha):
 
 def r9700_qualification():
     """The codecs' R9700 results, valid only while the build under test has the same kernels."""
-    test = gate.run("docker", "exec", R9700_BUILDER, "sha256sum", str(R9700_BUILD / HIP_TEST))
+    test = gate.run("docker", "exec", gate.BUILDER, "sha256sum", str(R9700_BUILD / HIP_TEST))
     value = {codec: qualified(codec, R9700_RESULTS, test.split()[0]) for codec in R9700_CODECS}
-    script = "out/tmp-prod/uniform_kernels.py"
+    script = str(BUILDS["codec"] / "source/out/tmp-prod/uniform_kernels.py")
+    in_builder = ("docker", "exec", gate.BUILDER, "python3", script, "--r9700-digest")
     digests = [
-        gate.run(
-            "docker", "exec", builder, "python3", path, "--r9700-digest", str(build), timeout=120
-        )
-        for builder, path, build in (
-            (R9700_BUILDER, f"/src/{WORKTREE.relative_to(gate.CHECKOUT)}/{script}", R9700_BUILD),
-            (gate.BUILDER, str(BUILDS["codec"] / "source" / script), BUILDS["codec"]),
-        )
+        gate.run(*in_builder, str(build), timeout=120) for build in (R9700_BUILD, BUILDS["codec"])
     ]
     if digests[0] != digests[1]:
         raise RuntimeError("the qualified R9700 kernels differ from this build's")

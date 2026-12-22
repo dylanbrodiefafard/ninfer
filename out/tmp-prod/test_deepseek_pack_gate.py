@@ -187,9 +187,10 @@ def test_start_needs_a_complete_receipt_for_this_pack(tmp_path):
     lines = result.stdout.splitlines()
     assert lines[:3] == ["b" * 64, "sha256:" + "c" * 64, "a" * 64]
     assert lines[5] == "false" and lines[7:] == ["d" * 40, "layer-balanced", "none", "512"]
-    # Only c4-v9 has the smaller margin that a marked pack needs.
+    # Only c4-v9 and c4-v9k have the smaller margin that a marked pack needs.
     marked = receipt | {"helper_margin_mib": 128}
     assert start(tmp_path, marked).stdout.splitlines()[10] == "128"
+    assert start(tmp_path, marked, "deepseek-1214-c4-v9k").stdout.splitlines()[10] == "128"
     assert start(tmp_path, marked, "deepseek-1214-c4-v8").returncode != 0
     assert start(tmp_path, receipt, "deepseek-1214-c4-v8").returncode == 0
     assert start(tmp_path, receipt | {"helper_margin_mib": 64}).returncode != 0

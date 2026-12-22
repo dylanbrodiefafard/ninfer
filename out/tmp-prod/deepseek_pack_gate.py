@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify one new 1214 expert pack against 03u4n, on one build of deepseek-1214-c4-v9.
+"""Qualify one new 1214 expert pack against 03u4n, on one build of deepseek-1214-c4-v9k.
 
 Both packs run on the same build in the same session. Parts, in running order:
   correct  whole-model logits with every record moved to another card, then the Engine tests
@@ -26,7 +26,7 @@ given as a command of its own at any moment, says that they have stopped: the ti
 next. --play-on takes it back, or says that people play again; with --play-from since when. If nobody says
 anything, the timed parts run from --speed-latest on. --report decides on the quiet pairs alone and shows
 the others apart. The evening also runs the codec gate of this build (seal it first: deepseek_codec_gate.py
---build deepseek-1214-c4-v9 --seal); without its pass there is no receipt.
+--build deepseek-1214-c4-v9k --seal); without its pass there is no receipt.
 
 --backup ID seals a second pack for the same session. The first pack's scoring runs score it too. When
 it runs, it takes over what the first pack's campaign finished on the same build and settings: those
@@ -76,14 +76,14 @@ from deepseek_codec_gate import Limit
 from deepseek_main_lineage import verify as verify_lineage
 from engram_ab_worker import atomic_json, connection
 
-BUILD = Path("/build/deepseek-1214-c4-v9")
+BUILD = Path("/build/deepseek-1214-c4-v9k")
 RUNS = gate.CHECKOUT / "out/tmp-prod/deepseek-pack-gate"
 PACKS = gate.CHECKOUT / "models/deepseek-1214-packs"
 NAME = "ninfer-deepseek-pack-gate"
 PINS = ("auto", "none")
 # The server's default --expert-helper-margin, MiB. pack.py marks a pack that needs a smaller one.
 DEFAULT_MARGIN = 512
-MARGIN_BUILDS = ("deepseek-1214-c4-v9",)
+MARGIN_BUILDS = ("deepseek-1214-c4-v9k",)
 BINARIES = (gate.SERVER, gate.ENGINE_TEST, codec.P5)
 PRIVATE = Path("/home/battlefront/ai/deepseek-1214-calib/private")
 CONTEXTS = PRIVATE / "multictx-20261219T2350Z"

@@ -12,7 +12,8 @@ struct reorders some scalar loads.
 
 The 5090's changed decode kernels are counted but not judged: their activation loads advance by a stride, which
 changes registers and spills in all of them. The Op tests of the new build and whole-model logits
-against the base build cover them.
+against the base build cover them. The same holds for the R9700's changed projection kernels of IQ1_M,
+IQ2_XXS, IQ2_XS and MXB3, which group their table reads; every other R9700 kernel is judged.
 
 The second form prints one SHA-256 of the instructions, with operands, of every R9700 expert kernel,
 so that test results of one build can be tied to another.
@@ -42,6 +43,8 @@ HIP_OBJECT = f"{HIP_OBJECTS}/iq_clamped_experts_helper.hip.o"
 MAX_LENGTH_CHANGE = 6
 # decode_warp_tile's kernels.
 REWRITTEN = re.compile("iq_(gate_up|down)_decode_kernel")
+# The R9700 projection kernels of IQ1_M, IQ2_XXS, IQ2_XS and MXB3, by their IqExpertCodec values.
+HIP_REWRITTEN = re.compile(r"(gate_up|down)_kernel<\(ninfer::ops::IqExpertCodec\)[0124],")
 # The partition and mailbox kernels take a larger argument struct on the 5090 as well.
 MAX_CUDA_GROWTH = 4
 # Instructions that carry a kernel's work: weight and activation access, products and sums.
@@ -145,12 +148,15 @@ def check_cuda(base, new):
 
 def check_hip(base, new):
     old, new = hip_kernels(base / HIP_OBJECT), hip_kernels(new / HIP_OBJECT)
-    failures, same = [], 0
+    failures, same, rewritten = [], 0, 0
     for name, code in old.items():
         uniform = f"{name[:-1]}, false>" if name.endswith(">") else f"{name}<false>"
         other = new.get(uniform, new.get(name))
         if other is None:
             failures.append(f"R9700 {name}: missing")
+            continue
+        if HIP_REWRITTEN.search(name):
+            rewritten += 1
             continue
         a, b = (collections.Counter(line.split()[0] for line in c) for c in (code, other))
         work = {
@@ -159,7 +165,10 @@ def check_hip(base, new):
         same += a == b
         if work or abs(len(other) - len(code)) > MAX_LENGTH_CHANGE:
             failures.append(f"R9700 {name}: {len(code)} -> {len(other)} instructions, work {work}")
-    print(f"R9700: {len(old) - len(failures)} of {len(old)} base kernels match, {same} exactly")
+    print(
+        f"R9700: {len(old) - len(failures) - rewritten} of {len(old)} base kernels match, {same} "
+        f"exactly; {rewritten} projection kernels are rewritten and need the Op tests"
+    )
     if not old:
         failures.append("no R9700 kernels found")
     return failures
