@@ -45,14 +45,10 @@ def unit(args):
     held = sum(layer_rows(g)[0] for _, g in selected) * arms * KIB_PER_ROW / 2**20
     digest = hashlib.sha256(panel_identity(selected).encode())
     digest.update(args.arms.encode())
-    # The 3-bit format belongs to another worktree; a changed encoder is a changed test.
-    tools = HERE.parents[3] / "deepseek-1214-iq3/tools"
     programs = [
         HERE / "forward.py",
         NEWS / "c3fwd.py",
         NEWS / "c3panel.py",
-        tools / "artifact/mxb3.py",
-        tools / "convert/deepseek_v4_1_flash/mxb3_encode.py",
     ]
     for path in [*programs, args.arms_file]:
         digest.update(path.read_bytes())

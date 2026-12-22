@@ -18,9 +18,11 @@ usage: forward.py [--arms-file FILE] [--collect DIR] C3FWD_ARGS...
 """
 
 import argparse
-import importlib.util
+import hashlib
 import json
+import subprocess
 import sys
+import types
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -59,7 +61,18 @@ DEVICE_CODECS = {"IQ1_M", "IQ2_XXS", "IQ2_XS"}  # What the reference's device de
 MAX_DECODED = 64  # Records of other codecs per layer, held decoded: 71 MB each.
 
 
-IQ3 = Path("/ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-1214-iq3/tools")
+# The 3-bit format and its encoder, read from one commit of deepseek-1214-iq3 and not from its files.
+ENCODER_COMMIT = "9e99a519389a13a09a39ce5bfdf1530fd2633315"
+ENCODER = {
+    "tools.artifact.mxb3": (
+        "tools/artifact/mxb3.py",
+        "3e06aa5cb4d30a374d4d7f553c8ea315d14796ceabf26d65baec50551a21c2b5",
+    ),
+    "mxb3_encode": (
+        "tools/convert/deepseek_v4_1_flash/mxb3_encode.py",
+        "77cd3ed4e4f6e05ea982d143a211cebfbc565e7d0d3ae0b6af89d3b6d92a417e",
+    ),
+}
 IMPORTANCE = Path(
     "/home/battlefront/ai/deepseek-1214-calib/private/max-profile-max-1214-protected-02/worker"
     "/imatrix-llama-collector.gguf"
@@ -72,17 +85,19 @@ PRIOR_ROWS = 128  # The packer's weight of the layer mean in every expert's impo
 
 
 def product_encoder():
-    """The 3-bit format and its encoder from their own worktree, beside the pinned `tools`."""
-    modules = {}
-    for name, path in (
-        ("tools.artifact.mxb3", IQ3 / "artifact/mxb3.py"),
-        ("mxb3_encode", IQ3 / "convert/deepseek_v4_1_flash/mxb3_encode.py"),
-    ):
-        spec = importlib.util.spec_from_file_location(name, path)
-        modules[name] = module = importlib.util.module_from_spec(spec)
+    """The committed 3-bit format and encoder, beside the measurement worktree's `tools`."""
+    for name, (path, digest) in ENCODER.items():
+        text = subprocess.run(
+            ["git", "-C", str(Path(__file__).parent), "show", f"{ENCODER_COMMIT}:{path}"],
+            check=True,
+            stdout=subprocess.PIPE,
+        ).stdout
+        if hashlib.sha256(text).hexdigest() != digest:
+            raise ValueError(f"{path} is not the expected encoder")
+        module = types.ModuleType(name)
         sys.modules[name] = module
-        spec.loader.exec_module(module)
-    return modules["mxb3_encode"]
+        exec(compile(text, path, "exec"), module.__dict__)
+    return sys.modules["mxb3_encode"]
 
 
 class ExpertImportance:
@@ -434,6 +449,7 @@ def main():
     print("pack", c3fwd.RUN.resolve(), flush=True)
     spec = json.loads(args.arms_file.read_text()) if args.arms_file else {"arms": {}}
     donors = Donors(spec.get("donors", {}), spec["arms"])
+    product_encoder()  # Fail before any card work if the encoder cannot be read.
     collector = None
     if args.collect:
         groups, slot = selected_groups(rest)

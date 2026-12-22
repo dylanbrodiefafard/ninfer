@@ -56,7 +56,7 @@ from tools.reference.deepseek_v4_1_flash.engram import build_compressed_token_ma
 SOURCE = Path("/ssdpool2nvme/local_llm/models/deepseek_v4.1_flash_1214")
 # About 330,000 rows a sweep: one lost sweep costs under an hour.
 SPOOL_BYTES = 14 * base.GIB
-FREE_FLOOR_GIB = 20
+FREE_FLOOR_GIB = 12
 IGNORED = 255
 N = SOURCE_EXPERTS
 STOPPED = 75  # Exit status of a run that ended at its cutoff with sweeps left.
