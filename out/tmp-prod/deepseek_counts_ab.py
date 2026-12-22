@@ -280,7 +280,10 @@ def report(root):
                 continue
             mean, low, high, count = value
             print(f"  {cell:9} {metric:16} {mean:+5.1f}% [{low:+.1f}, {high:+.1f}], {count} pairs")
-    print("  No request is in the traffic or the collections behind the counts file.")
+    print(
+        "  The requests are not from the traffic or the collections behind the counts file. The turns"
+    )
+    print("  share their system prompts with it, and under 2% of their tool results and replies.")
 
 
 def execute(root, config, until):
