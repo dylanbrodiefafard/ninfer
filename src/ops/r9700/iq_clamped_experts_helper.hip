@@ -45,8 +45,9 @@
 // of a super-block from sb = 0, acc = fma(sb, d / 8, acc) over the range's super-blocks from acc =
 // 0, and the ranges' sums added in range order. A column's result therefore depends only on its own
 // inputs, so the order assigned by the LDS cursors within an expert does not affect the output
-// bits. |e| <= 32 x 43 x 128 x 31 < 2^23: the integer products are exact 24-bit multiplies and e
-// is exact in FP32.
+// bits. For MXFP4, whose scales are powers of two, e is the plain integer sum and the range sum is
+// acc = fma(e, 2^(s - 128) xs, acc) over all of the range's sub-blocks. |e| <= 32 x 43 x 128 x 31 <
+// 2^23: the integer products are exact 24-bit multiplies and e is exact in FP32.
 //
 // --- Column ownership -------------------------------------------------------------------------
 //
@@ -57,7 +58,8 @@
 // decoded registers directly, and a Simt lane holds one row over 16 K. The lane loads the per-lane
 // streams of its two source lanes 4 g + t_s (two 16-byte loads where the quad mapping has one;
 // lanes c and c + 8 load the same addresses) and keeps row r's entries. Per-16-scale codecs: group
-// t_s lies in 16-K half s.
+// t_s lies in 16-K half s. MXFP4's codes take four 16-byte streams per source lane, so its lanes
+// load one source lane each and exchange words instead (ops/r9700/mxfp4_lane.h).
 //
 // Record streams use non-temporal loads through global-address-space pointers (flat loads would
 // also count on the LDS wait counter); a call reads each record byte once per item.
@@ -69,6 +71,7 @@
 #include "ops/kernel/iq_grids.h"
 #include "ops/r9700/iq_clamped_experts_mailbox.h"
 #include "ops/r9700/moe_helper_common.h"
+#include "ops/r9700/mxfp4_lane.h"
 
 #include <hip/hip_runtime.h>
 
@@ -133,21 +136,22 @@ constexpr int item_cap(int max_tokens) {
 // The occupancy target (waves per SIMD, so at most 1536 / waves VGPRs) of each kernel per codec
 // and item cap 1..8, then the wide cap 64 (gate|up 8, the bound of its LDS). Without it the
 // allocator's choice varies by codec and cap (from 86 to 163 VGPRs for the same Simt code). Each
-// entry is the highest target at which the kernel does not spill VGPRs (the down entries stop at 12,
-// the most its 12-wave workgroups reach); the kernels take the lower of it and the occupancy their
-// LDS allows (lds_waves). Rows are in IqExpertCodec order; a codec without kernels here has zeros.
-constexpr int kWaveCaps                    = kW8MaxTokens + 1;
+// entry is the highest target at which the kernel does not spill VGPRs (the down entries stop at
+// 12, the most its 12-wave workgroups reach); the kernels take the lower of it and the occupancy
+// their LDS allows (lds_waves). Rows are in IqExpertCodec order; a codec without kernels here has
+// zeros.
+constexpr int kWaveCaps                      = kW8MaxTokens + 1;
 constexpr int kGateUpWavesTable[][kWaveCaps] = {
     {16, 12, 12, 12, 12, 16, 16, 16, 8}, // IQ1_M
     {16, 16, 16, 16, 12, 16, 16, 16, 8}, // IQ2_XXS
     {16, 16, 16, 12, 12, 16, 16, 16, 8}, // IQ2_XS
-    {},                                  // MXFP4
+    {16, 16, 16, 16, 16, 16, 16, 16, 8}, // MXFP4
 };
 constexpr int kDownWavesTable[][kWaveCaps] = {
     {12, 12, 12, 12, 12, 10, 10, 12, 6}, // IQ1_M
     {12, 12, 12, 12, 12, 12, 12, 12, 7}, // IQ2_XXS
     {12, 12, 12, 12, 12, 12, 12, 12, 6}, // IQ2_XS
-    {},                                  // MXFP4
+    {12, 12, 12, 12, 12, 12, 12, 12, 8}, // MXFP4
 };
 
 template <std::size_t Rows>
@@ -160,6 +164,7 @@ constexpr bool waves_cover_codecs(const int (&table)[Rows][kWaveCaps]) {
     }
     return true;
 }
+
 static_assert(waves_cover_codecs(kGateUpWavesTable) && waves_cover_codecs(kDownWavesTable));
 
 constexpr int wave_cap(int cap) { return cap <= kW8MaxTokens ? cap - 1 : kW8MaxTokens; }
@@ -422,12 +427,32 @@ struct Codec<IqExpertCodec::Iq1M> : iq::Iq1MChunk {
     }
 };
 
+// MXFP4 decodes from registers alone, without a grid.
+template <>
+struct Codec<IqExpertCodec::Mxfp4> : iq::Mxfp4Chunk {
+    static constexpr bool kScalePer16 = false;
+    static constexpr int kGridWords   = 0;
+};
+
+// MXFP4 differs from the GGUF codecs in two ways the shared loops see. Its scale is one power of
+// two per row and sub-block (Column::sub_scale) instead of an integer level per sub-block and a d
+// per row, and its lanes hold a group's weights in the order 0, 2, 4, 6, 1, 3, 5, 7, in which the
+// activations are staged (load_sub_block).
+template <class C>
+inline constexpr bool kFloatScales = std::is_same_v<C, Codec<IqExpertCodec::Mxfp4>>;
+template <class C>
+inline constexpr bool kEvenOddWeights = std::is_same_v<C, Codec<IqExpertCodec::Mxfp4>>;
+
 // Wide selects IQ1_M's grid form (the IQ2 codecs have one form).
 template <class C, bool Wide>
 struct DecodeTables {
     typename C::template GridWord<Wide> grid[C::kGridWords];
     uint2 signs[C::kSignTable ? 128 : 1];
 };
+
+template <class C, bool Wide>
+    requires(C::kGridWords == 0)
+struct DecodeTables<C, Wide> {};
 
 // Stages the tables with Threads threads in two steps, so a workgroup issues its first record loads
 // between them: load() reads the grid words into registers, store() writes them and the computed
@@ -464,6 +489,14 @@ struct TableStage {
             }
         }
     }
+};
+
+template <class C, int Threads, bool Wide>
+    requires(C::kGridWords == 0)
+struct TableStage<C, Threads, Wide> {
+    __device__ void load() {}
+
+    __device__ void store(DecodeTables<C, Wide>& /*tables*/) const {}
 };
 
 // --- Column ownership decode
@@ -721,27 +754,120 @@ struct Column<IqExpertCodec::Iq1M> {
     }
 };
 
+// MXFP4 (one UE8M0 scale per 32): a lane loads one of its row's two groups for both rows of the
+// quad and trades words with lane c ^ 8 (ops/r9700/mxfp4_lane.h), 72 bytes per lane.
+template <>
+struct Column<IqExpertCodec::Mxfp4> {
+    using C    = Codec<IqExpertCodec::Mxfp4>;
+    using Raw  = iq::mxfp4::Raw;
+    using Rows = iq::mxfp4::Rows;
+
+    // Unlike the other codecs', the loads depend on the lane's row half r.
+    __device__ static Raw load(const DeviceLoader& loader, int g, int kh) {
+        const int r = (static_cast<int>(threadIdx.x) >> 3) & 1;
+        Raw raw;
+#pragma unroll
+        for (int j = 0; j < iq::mxfp4::kCodeStreams; ++j) {
+            const U32x4 v  = loader.stream16(iq::mxfp4::code_offset(g, r, kh, j));
+            raw.code[j][0] = v.x;
+            raw.code[j][1] = v.y;
+            raw.code[j][2] = v.z;
+            raw.code[j][3] = v.w;
+        }
+        const U32x2 scale = loader.stream8(iq::mxfp4::scale_offset(g, r));
+        raw.scale[0]      = scale.x;
+        raw.scale[1]      = scale.y;
+        return raw;
+    }
+
+    __device__ static Rows prepare(const Raw& raw, int /*r*/, int /*kh*/) {
+        return iq::mxfp4::exchange(raw);
+    }
+
+    template <bool Wide>
+    __device__ static void decode(const Rows& rows, int ib, const DecodeTables<C, Wide>& /*tables*/,
+                                  std::uint32_t (&w)[2][2]) {
+#pragma unroll
+        for (int s = 0; s < 2; ++s) { iq::mxfp4::decode_word(rows.code[s][ib], w[s][0], w[s][1]); }
+    }
+
+    // The integer sums carry no level: the scale is sub_scale's.
+    __device__ static int level(const Rows& /*rows*/, int /*ib*/, int /*h*/) { return 1; }
+
+    // 2^(s - 128) of row c's sub-block ib.
+    __device__ static float sub_scale(const Rows& rows, int ib) {
+        return iq::mxfp4::sub_scale(rows.scale, ib);
+    }
+};
+
+// --- Sub-block scales
+
+// sum + e x for a sub-block's exact integer sum e, which holds the integer levels of the GGUF
+// codecs, and its activation scale x. MXFP4's e is unscaled and `power` its FP32 power of two:
+// sum + e (power x), where power x is exact unless it leaves the normal range.
+template <class C>
+__device__ __forceinline__ float add_sub_block(float sum, int e, float x, float power) {
+    if constexpr (kFloatScales<C>) {
+        return fmaf(static_cast<float>(e), power * x, sum);
+    } else {
+        return fmaf(static_cast<float>(e), x, sum);
+    }
+}
+
+// The FP32 scale of sub-block ib (add_sub_block), 1 for the GGUF codecs.
+template <class Col>
+__device__ __forceinline__ float sub_block_power(const typename Col::Rows& rows, int ib) {
+    if constexpr (kFloatScales<typename Col::C>) {
+        return Col::sub_scale(rows, ib);
+    } else {
+        return 1.0F;
+    }
+}
+
+// The range sum after a super-block whose sub-blocks add up to `sum`: the GGUF codecs sum a
+// super-block from zero and scale it by the row's d / 8, MXFP4 continues the range sum itself.
+template <class Col>
+__device__ __forceinline__ float close_super_block(float sum, const typename Col::Rows& rows,
+                                                   float range) {
+    if constexpr (kFloatScales<typename Col::C>) {
+        return sum;
+    } else {
+        return fmaf(sum, rows.d8, range);
+    }
+}
+
 // --- Activation staging
 // ---------------------------------------------------------------------------
 //
 // LDS copies of int8 activation rows have the two middle eight-byte words of every 32-byte
 // sub-block swapped: byte 32 j + 16 (t % 2) + 8 (t / 2) + i holds activation k = 32 j + 8 t + i,
 // so a column lane's two groups t = kh and 2 + kh of sub-block j are one 16-byte read at
-// 32 j + 16 kh. A row stride of K + 16 keeps those reads 16-byte aligned and puts the columns of
-// a WMMA A read in different banks.
+// 32 j + 16 kh. For MXFP4 each eight-byte word also holds its codes in the order of the decoded
+// weights (kEvenOddWeights). A row stride of K + 16 keeps those reads 16-byte aligned and puts the
+// columns of a WMMA A read in different banks.
 
+__device__ __forceinline__ void even_odd_pairs(uint4& v) {
+    iq::mxfp4::activation_pair(v.x, v.y);
+    iq::mxfp4::activation_pair(v.z, v.w);
+}
+
+template <class C>
 __device__ __forceinline__ void load_sub_block(GlobalBytes p, uint4& lo_pair, uint4& hi_pair) {
     const auto* v = reinterpret_cast<const __attribute__((address_space(1))) V4*>(p);
     const V4 lo   = v[0];
     const V4 hi   = v[1];
     lo_pair       = make_uint4(lo.x, lo.y, hi.x, hi.y); // groups 0, 2
     hi_pair       = make_uint4(lo.z, lo.w, hi.z, hi.w); // groups 1, 3
+    if constexpr (kEvenOddWeights<C>) {
+        even_odd_pairs(lo_pair);
+        even_odd_pairs(hi_pair);
+    }
 }
 
 // Simt and W8: the item's first `columns` (at most T) rows of K activations, whole, into
 // x[T][K + 16], with Threads threads in two steps (load(): every global load of the thread,
 // store(): the permuted LDS stores), so the caller can issue its first record loads between them.
-template <int KTotal, int T, int Threads>
+template <class C, int KTotal, int T, int Threads>
 struct RowStage {
     static constexpr int kUnits  = KTotal / kSubK; // sub-blocks per row
     static constexpr int kStride = KTotal + 16;
@@ -759,7 +885,8 @@ struct RowStage {
             if (i < T * kUnits && i < columns * kUnits) {
                 const std::int8_t* row =
                     rows + static_cast<std::size_t>(row_of(i / kUnits)) * KTotal;
-                load_sub_block(global_bytes(row + kSubK * (i % kUnits)), words[j][0], words[j][1]);
+                load_sub_block<C>(global_bytes(row + kSubK * (i % kUnits)), words[j][0],
+                                  words[j][1]);
             }
         }
     }
@@ -793,7 +920,7 @@ struct WbEntry {
 
 // The register stage of one WbEntry: load() issues every global load of the thread for a step,
 // store() writes the entry, so a step's loads overlap the previous step's compute.
-template <class Sh>
+template <class C, class Sh>
 struct WbStageLoad {
     static constexpr int kUnits = Sh::kKSplit * Sh::kPassTokens * kSubBlocks; // (ks, column, ib)
     static constexpr int kIters = (kUnits + Sh::kThreads - 1) / Sh::kThreads;
@@ -816,8 +943,8 @@ struct WbStageLoad {
             if (i < kUnits && column < columns) {
                 const auto row = static_cast<std::size_t>(row_of(column));
                 const int kb   = Sh::kb_begin(ks) + step;
-                load_sub_block(global_bytes(rows + row * Sh::kK + kSuperK * kb + kSubK * ib),
-                               words[j][0], words[j][1]);
+                load_sub_block<C>(global_bytes(rows + row * Sh::kK + kSuperK * kb + kSubK * ib),
+                                  words[j][0], words[j][1]);
                 scale[j] = row_scales[row * (Sh::kK / kSubK) + kSubBlocks * kb + ib];
             }
         }
@@ -862,11 +989,13 @@ __device__ __forceinline__ void wmma_sub_block(const uint4& a, const std::uint32
     }
 }
 
-// The exact sub-block sum of D row v: level0 d0 + level1 d1 (per-16) or level0 d0 (per-32).
+// The exact sub-block sum of D row v: level0 d0 + level1 d1 (per-16), level0 d0 (per-32) or d0
+// (MXFP4).
 template <class C>
 __device__ __forceinline__ int sub_block_sum(const WmmaI32& d0, const WmmaI32& d1, int v,
                                              int level0, int level1) {
     if constexpr (C::kScalePer16) { return __mul24(d0[v], level0) + __mul24(d1[v], level1); }
+    if constexpr (kFloatScales<C>) { return d0[v]; }
     return __mul24(d0[v], level0);
 }
 
@@ -928,13 +1057,18 @@ wave_range(const typename Column<CodecId>::Raw& first, GlobalBytes chunks, int k
             for (int ib = 0; ib < kSubBlocks; ++ib) { xsb[n][ib] = xs(n, kSubBlocks * kb + ib); }
         }
         float sb[T] = {};
+        if constexpr (kFloatScales<C>) {
+#pragma unroll
+            for (int n = 0; n < T; ++n) { sb[n] = acc[n]; }
+        }
 #pragma unroll
         for (int ib = 0; ib < kSubBlocks; ++ib) {
             std::uint32_t w[2][2];
             Col::decode(rows, ib, tables, w);
-            const int level0 = Col::level(rows, ib, 0);
-            const int level1 = C::kScalePer16 ? Col::level(rows, ib, 1) : 0;
-            const int koff   = kSuperK * kb + kSubK * ib;
+            const int level0  = Col::level(rows, ib, 0);
+            const int level1  = C::kScalePer16 ? Col::level(rows, ib, 1) : 0;
+            const float power = sub_block_power<Col>(rows, ib);
+            const int koff    = kSuperK * kb + kSubK * ib;
             if constexpr (P == Path::W8) {
                 const uint4 a = *reinterpret_cast<const uint4*>(xa + koff);
                 WmmaI32 d0;
@@ -943,7 +1077,7 @@ wave_range(const typename Column<CodecId>::Raw& first, GlobalBytes chunks, int k
 #pragma unroll
                 for (int v = 0; v < T; ++v) {
                     const int e = sub_block_sum<C>(d0, d1, v, level0, level1);
-                    sb[v]       = fmaf(static_cast<float>(e), xsb[v][ib], sb[v]);
+                    sb[v]       = add_sub_block<C>(sb[v], e, xsb[v][ib], power);
                 }
                 // Every fourth sub-block (see launder): bounds the WMMA results in flight.
                 if (ib % 4 == 3) {
@@ -958,6 +1092,9 @@ wave_range(const typename Column<CodecId>::Raw& first, GlobalBytes chunks, int k
                     const int s0 = dot4(w[0][0], a.x, dot4(w[0][1], a.y, 0));
                     const int s1 = dot4(w[1][0], a.z, dot4(w[1][1], a.w, 0));
                     e            = __mul24(s0, level0) + __mul24(s1, level1);
+                } else if constexpr (kFloatScales<C>) {
+                    e = dot4(w[1][0], a.z,
+                             dot4(w[1][1], a.w, dot4(w[0][0], a.x, dot4(w[0][1], a.y, 0))));
                 } else {
                     e = __mul24(dot4(w[1][0], a.z,
                                      dot4(w[1][1], a.w, dot4(w[0][0], a.x, dot4(w[0][1], a.y, 0)))),
@@ -966,11 +1103,11 @@ wave_range(const typename Column<CodecId>::Raw& first, GlobalBytes chunks, int k
                 // The other K half of the row's sub-block lives in lane L ^ 16; the sum is the
                 // sub-block's exact integer total in both lanes.
                 e += other_row(e);
-                sb[0] = fmaf(static_cast<float>(e), xsb[0][ib], sb[0]);
+                sb[0] = add_sub_block<C>(sb[0], e, xsb[0][ib], power);
             }
         }
 #pragma unroll
-        for (int n = 0; n < T; ++n) { acc[n] = fmaf(sb[n], rows.d8, acc[n]); }
+        for (int n = 0; n < T; ++n) { acc[n] = close_super_block<Col>(sb[n], rows, acc[n]); }
         cur = next;
     }
 }
@@ -999,7 +1136,7 @@ wave_blocks(GlobalBytes chunks, int ks, int columns, WbEntry<Sh>& entry, const s
         for (int v = 0; v < 8; ++v) { acc[b][v] = 0.0F; }
     }
     typename Col::Raw cur = Col::load(DeviceLoader{chunks}, g, kh);
-    WbStageLoad<Sh> stage;
+    WbStageLoad<C, Sh> stage;
     stage.load(rows, row_scales, row_of, columns, 0);
     stage.store(entry, columns);
     lds_barrier();
@@ -1013,11 +1150,13 @@ wave_blocks(GlobalBytes chunks, int ks, int columns, WbEntry<Sh>& entry, const s
         std::uint32_t w[kSubBlocks][2][2];
         int level0[kSubBlocks];
         int level1[kSubBlocks];
+        float power[kSubBlocks];
 #pragma unroll
         for (int ib = 0; ib < kSubBlocks; ++ib) {
             Col::decode(rr, ib, tables, w[ib]);
             level0[ib] = Col::level(rr, ib, 0);
             level1[ib] = C::kScalePer16 ? Col::level(rr, ib, 1) : 0;
+            power[ib]  = sub_block_power<Col>(rr, ib);
         }
 #pragma unroll
         for (int b = 0; b < Sh::kPassBlocks; ++b) {
@@ -1025,6 +1164,10 @@ wave_blocks(GlobalBytes chunks, int ks, int columns, WbEntry<Sh>& entry, const s
                 const int col  = kBlockTokens * b + c; // WMMA A row c
                 const auto* xa = &entry.a[ks][col < columns ? col : 0][16 * kh];
                 float sb[8]    = {};
+                if constexpr (kFloatScales<C>) {
+#pragma unroll
+                    for (int v = 0; v < 8; ++v) { sb[v] = acc[b][v]; }
+                }
 #pragma unroll
                 for (int ib = 0; ib < kSubBlocks; ++ib) {
                     const uint4 a     = *reinterpret_cast<const uint4*>(xa + kSubK * ib);
@@ -1038,7 +1181,7 @@ wave_blocks(GlobalBytes chunks, int ks, int columns, WbEntry<Sh>& entry, const s
 #pragma unroll
                     for (int v = 0; v < 8; ++v) {
                         const int e = sub_block_sum<C>(d0, d1, v, level0[ib], level1[ib]);
-                        sb[v]       = fmaf(static_cast<float>(e), sv[v], sb[v]);
+                        sb[v]       = add_sub_block<C>(sb[v], e, sv[v], power[ib]);
                     }
                     if (ib % 4 == 3) {
 #pragma unroll
@@ -1046,7 +1189,9 @@ wave_blocks(GlobalBytes chunks, int ks, int columns, WbEntry<Sh>& entry, const s
                     }
                 }
 #pragma unroll
-                for (int v = 0; v < 8; ++v) { acc[b][v] = fmaf(sb[v], rr.d8, acc[b][v]); }
+                for (int v = 0; v < 8; ++v) {
+                    acc[b][v] = close_super_block<Col>(sb[v], rr, acc[b][v]);
+                }
             }
         }
         cur = next;
@@ -1321,8 +1466,9 @@ __device__ __forceinline__ void group_items(const Params& p, int n, const float*
         }
         if constexpr (Mixed) {
             if (tid < kIqBuckets) {
-                p.control[tid]              = static_cast<std::uint32_t>(Counts::count(gate_total, tid));
-                p.control[tid + kIqBuckets] = static_cast<std::uint32_t>(Counts::count(down_total, tid));
+                p.control[tid] = static_cast<std::uint32_t>(Counts::count(gate_total, tid));
+                p.control[tid + kIqBuckets] =
+                    static_cast<std::uint32_t>(Counts::count(down_total, tid));
                 p.control[tid + kMixedCounts] =
                     static_cast<std::uint32_t>(Counts::before(gate_total, tid));
                 p.control[tid + kMixedCounts + kIqBuckets] =
@@ -1567,7 +1713,7 @@ gate_up_item_ksplit(GateUpLds<Codec<CodecId>, Cap>& lds, const Params& p, int ro
             return scales;
         }
     }();
-    RowStage<Sh::kK, T, Sh::kThreads> stage;
+    RowStage<C, Sh::kK, T, Sh::kThreads> stage;
     stage.load(p.x_codes, tokens, [&](int n) {
         int row = token[0];
 #pragma unroll
@@ -1872,24 +2018,24 @@ down_item_ksplit(DownLds<Codec<CodecId>, Cap>& lds, const Params& p, int row_blo
                  int tokens, GlobalBytes plane, GlobalBytes follow,
                  const TableStage<Codec<CodecId>, DownShape::kThreads, (Cap > 1)>& tables,
                  bool store_tables) {
-    using Sh                 = DownShape;
-    using Col                = Column<CodecId>;
-    using C                  = Codec<CodecId>;
-    const int tid            = static_cast<int>(threadIdx.x);
-    const int wave           = __builtin_amdgcn_readfirstlane(tid >> 5);
-    const int lane           = tid & 31;
-    const int local          = wave % Sh::kTiles;
-    const int ks             = wave / Sh::kTiles;
-    const int kb0            = Sh::kb_begin(ks);
-    const int kb1            = Sh::kb_begin(ks + 1);
-    const GlobalBytes chunks = plane + wave_chunk_offset<CodecId>(row_block);
+    using Sh                    = DownShape;
+    using Col                   = Column<CodecId>;
+    using C                     = Codec<CodecId>;
+    const int tid               = static_cast<int>(threadIdx.x);
+    const int wave              = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int lane              = tid & 31;
+    const int local             = wave % Sh::kTiles;
+    const int ks                = wave / Sh::kTiles;
+    const int kb0               = Sh::kb_begin(ks);
+    const int kb1               = Sh::kb_begin(ks + 1);
+    const GlobalBytes chunks    = plane + wave_chunk_offset<CodecId>(row_block);
     const typename Col::Raw raw = Col::load(DeviceLoader{chunks}, (lane & 15) & 7, lane >> 4);
-    std::uint32_t touched = 0;
+    std::uint32_t touched       = 0;
     if (follow != nullptr && kL2LineBytes * lane < C::kBytes + kL2LineBytes - 1) {
         touched = DeviceLoader{follow}.word(min(kL2LineBytes * lane, C::kBytes - 4));
     }
 
-    RowStage<Sh::kK, T, Sh::kThreads> stage;
+    RowStage<C, Sh::kK, T, Sh::kThreads> stage;
     stage.load(p.gated, tokens, [first](int n) { return first + n; });
     const ColumnScales<kInterGroups> xs{constant(p.gated_scales) +
                                         static_cast<std::size_t>(first) * kInterGroups};
@@ -1932,12 +2078,12 @@ down_item_blocks(DownLds<Codec<CodecId>, Cap>& lds, const Params& p, int row_blo
                  int tokens, GlobalBytes plane,
                  const TableStage<Codec<CodecId>, DownShape::kThreads, (Cap > 1)>& tables,
                  bool store_tables) {
-    using Sh        = DownShape;
-    const int tid   = static_cast<int>(threadIdx.x);
-    const int wave  = __builtin_amdgcn_readfirstlane(tid >> 5);
-    const int lane  = tid & 31;
-    const int local = wave % Sh::kTiles;
-    const int ks    = wave / Sh::kTiles;
+    using Sh                 = DownShape;
+    const int tid            = static_cast<int>(threadIdx.x);
+    const int wave           = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int lane           = tid & 31;
+    const int local          = wave % Sh::kTiles;
+    const int ks             = wave / Sh::kTiles;
     const GlobalBytes chunks = plane + wave_chunk_offset<CodecId>(row_block);
 
     if (tid < tokens) { lds.entry[tid] = p.order[first + tid]; }
@@ -2031,7 +2177,8 @@ __global__ void __launch_bounds__(DownShape::kThreads)
                                                           follow, tables, pending);
         } else if constexpr (Cap > 1) {
             if (tokens <= kW8MaxTokens) {
-                down_w8<CodecId, Cap>(lds, p, row_block, first, tokens, plane, follow, tables, pending);
+                down_w8<CodecId, Cap>(lds, p, row_block, first, tokens, plane, follow, tables,
+                                      pending);
             } else if constexpr (Cap > kW8MaxTokens) {
                 down_item_blocks<CodecId, Cap>(lds, p, row_block, first, tokens, plane, tables,
                                                pending);

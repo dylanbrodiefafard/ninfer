@@ -37,6 +37,7 @@
 #include "ops/iq_expert_graph_timing.h"
 #include "ops/iq_expert_record_reference.h"
 #include "ops/r9700/iq_clamped_experts_mailbox.h"
+#include "ops/r9700/mxfp4_lane.h"
 
 #include <hip/hip_runtime.h>
 
@@ -963,6 +964,114 @@ constexpr auto kMixedPairs = [] {
     return pairs;
 }();
 
+constexpr auto i1 = IqExpertCodec::Iq1M;
+constexpr auto i2 = IqExpertCodec::Iq2Xxs;
+constexpr auto i3 = IqExpertCodec::Iq2Xs;
+constexpr auto m4 = IqExpertCodec::Mxfp4;
+
+// MXFP4 in either plane beside every GGUF codec in the other.
+constexpr std::array<IqExpertCodecPair, kDistinct> kMxfp4MixedPairs{{
+    {m4, i3},
+    {i3, m4},
+    {i1, m4},
+    {m4, i1},
+    {m4, m4},
+    {i2, m4},
+    {i3, i3},
+    {m4, i2},
+}};
+
+// --- MXFP4 lane decode ---------------------------------------------------------------------------
+
+// What the Op's Column<Mxfp4> holds of one chunk: out[ib][s][0..1] are the lane's weights of group
+// 2 s + kh, bytes in the order 0, 2, 4, 6, 1, 3, 5, 7, and scale[ib] the row's scale.
+struct LaneDecode {
+    std::uint32_t weight[8][2][2];
+    float scale[8];
+};
+
+// One wave per chunk.
+__global__ void decode_mxfp4_lanes(const std::uint8_t* chunks, LaneDecode* out) {
+    namespace mxfp4   = ops::iq::mxfp4;
+    const int lane    = static_cast<int>(threadIdx.x);
+    const int g       = lane & 7;
+    const int r       = (lane >> 3) & 1;
+    const auto* chunk = chunks + static_cast<std::size_t>(blockIdx.x) * ops::iq::Mxfp4Chunk::kBytes;
+    mxfp4::Raw raw;
+    for (int j = 0; j < mxfp4::kCodeStreams; ++j) {
+        const auto* words =
+            reinterpret_cast<const std::uint32_t*>(chunk + mxfp4::code_offset(g, r, lane >> 4, j));
+        for (int i = 0; i < 4; ++i) { raw.code[j][i] = words[i]; }
+    }
+    const auto* scales = reinterpret_cast<const std::uint32_t*>(chunk + mxfp4::scale_offset(g, r));
+    raw.scale[0]       = scales[0];
+    raw.scale[1]       = scales[1];
+    const auto rows    = mxfp4::exchange(raw);
+    auto& result       = out[32 * static_cast<std::size_t>(blockIdx.x) + lane];
+    for (int ib = 0; ib < 8; ++ib) {
+        for (int s = 0; s < 2; ++s) {
+            mxfp4::decode_word(rows.code[s][ib], result.weight[ib][s][0], result.weight[ib][s][1]);
+        }
+        result.scale[ib] = mxfp4::sub_scale(rows.scale, ib);
+    }
+}
+
+// Every weight of random chunks with scales over the whole admitted range [0, 252], decoded by the
+// gfx1201 instructions the Op uses, against the OCP MX formula: exact.
+void check_mxfp4_lanes(Totals& totals) {
+    constexpr int kChunks = 256;
+    constexpr int kRows   = test::iq_record::kTileRows;
+    constexpr int kK      = test::iq_record::kSuperK;
+    const auto block      = static_cast<std::size_t>(test::iq_record::block_bytes(m4));
+    std::mt19937_64 rng(1221);
+    std::vector<std::uint8_t> blocks(kRows * block);
+    std::vector<std::uint8_t> chunks(std::size_t{kChunks} * ops::iq::Mxfp4Chunk::kBytes);
+    std::vector<double> weights(std::size_t{kChunks} * kRows * kK);
+    std::uniform_int_distribution<int> any_scale(0, 252);
+    for (int q = 0; q < kChunks; ++q) {
+        const std::uint8_t* rows[kRows];
+        for (int row = 0; row < kRows; ++row) {
+            auto* segment = blocks.data() + static_cast<std::size_t>(row) * block;
+            test::iq_record::random_block(m4, rng, segment);
+            for (int ib = 0; ib < 8; ++ib) {
+                segment[ib] = static_cast<std::uint8_t>(any_scale(rng));
+            }
+            rows[row] = segment;
+            test::iq_record::dequantize_block(
+                m4, segment, weights.data() + (static_cast<std::size_t>(q) * kRows + row) * kK);
+        }
+        test::iq_record::pack_chunk(
+            m4, rows, chunks.data() + static_cast<std::size_t>(q) * ops::iq::Mxfp4Chunk::kBytes);
+    }
+    const DeviceBuffer device_chunks(chunks.size());
+    device_chunks.upload(chunks.data(), chunks.size());
+    std::vector<LaneDecode> lanes(std::size_t{kChunks} * 32);
+    const DeviceBuffer device_lanes(lanes.size() * sizeof(LaneDecode));
+    decode_mxfp4_lanes<<<kChunks, 32>>>(device_chunks.as<std::uint8_t>(),
+                                        device_lanes.as<LaneDecode>());
+    hip_check(hipGetLastError(), "MXFP4 lane decode launch");
+    hip_check(hipDeviceSynchronize(), "MXFP4 lane decode");
+    device_lanes.download(lanes.data(), lanes.size() * sizeof(LaneDecode));
+    Verdict v;
+    for (std::size_t i = 0; i < lanes.size() * 8 * 16; ++i) {
+        const auto wave_lane = i / 128;
+        const auto lane      = wave_lane % 32;
+        const auto ib        = i / 16 % 8;
+        const auto s         = i / 8 % 2;
+        const auto byte      = i % 8;
+        const auto k         = 32 * ib + 8 * (2 * s + lane / 16) + 2 * (byte % 4) + byte / 4;
+        const auto word      = lanes[wave_lane].weight[ib][s][byte / 4];
+        const auto code =
+            static_cast<std::int8_t>(static_cast<std::uint8_t>(word >> (8 * (byte % 4))));
+        const double expected = weights[(wave_lane / 32 * kRows + lane % 16) * kK + k];
+        if (code * static_cast<double>(lanes[wave_lane].scale[ib]) != expected) {
+            fail(v, "chunk " + std::to_string(wave_lane / 32) + " row " +
+                        std::to_string(lane % 16) + " weight " + std::to_string(k));
+        }
+    }
+    report(totals, "MXFP4 lane decode, exact", v);
+}
+
 void run_projection_timing() {
     constexpr IqExpertCodecPair pair{IqExpertCodec::Iq1M, IqExpertCodec::Iq1M};
     constexpr auto width = test::kIqTimingWidth;
@@ -988,12 +1097,13 @@ void run_projection_timing() {
     }
 }
 
-void check_mixed_staged(Totals& totals, const MappedFlag& flag) {
+void check_mixed_staged(Totals& totals, const MappedFlag& flag,
+                        std::span<const IqExpertCodecPair, kDistinct> pairs) {
     constexpr auto cap = ops::kIqHelperMaxTokens;
     DeviceCall dev(cap, ops::IqExpertSchedule::Mixed);
     for (const int width : {224, 320}) {
         const auto seed = static_cast<std::uint64_t>(width);
-        auto bank       = make_bank(kMixedPairs.front(), seed, {}, width, kMixedPairs);
+        auto bank       = make_bank(pairs.front(), seed, {}, width, pairs);
         std::mt19937_64 rng(seed);
         for (const int extent : {1, 4, 5, 8, 9, 16, 47, 48, 49, 96, 97, 4096}) {
             Call call;
@@ -1025,8 +1135,8 @@ void check_mixed_staged(Totals& totals, const MappedFlag& flag) {
                 // Its completion counter must not inherit a gate or down bucket's item count.
                 std::fill(call.experts.begin(), call.experts.end(), ops::kIqHelperInactiveExpert);
                 for (int t = 0; t < extent; ++t) { call.experts[t * kRoutes] = e; }
-                const ops::IqHelperExpertBank homogeneous{bank.metadata.records,
-                                                          kMixedPairs.front(), width};
+                const ops::IqHelperExpertBank homogeneous{bank.metadata.records, pairs.front(),
+                                                          width};
                 const auto control = run(bank, dev, call, extent, &flag, -1, &homogeneous);
                 Verdict switched;
                 check_rows(call, control, extent, switched);
@@ -1040,7 +1150,8 @@ void check_mixed_staged(Totals& totals, const MappedFlag& flag) {
 // Publish a settled request from the host, then exercise the actual HIP import and compute
 // paths on either side of the Split48 DMA boundary. No padded record pointers are allocated.
 void check_compact_mailbox(Totals& totals,
-                           ops::IqExpertSchedule schedule = ops::IqExpertSchedule::Homogeneous) {
+                           ops::IqExpertSchedule schedule = ops::IqExpertSchedule::Homogeneous,
+                           std::span<const IqExpertCodecPair, kDistinct> pairs = kMixedPairs) {
     constexpr int kCapacity = static_cast<int>(kExpertMailboxDmaTokens);
 
     struct Packet {
@@ -1094,7 +1205,7 @@ void check_compact_mailbox(Totals& totals,
     for (const int width : widths) {
         const auto seed     = static_cast<std::uint64_t>(width);
         const Bank bank     = make_bank(kPair, seed, random_experts(kPair, seed), width,
-                                        mixed ? std::span<const IqExpertCodecPair>{kMixedPairs}
+                                        mixed ? std::span<const IqExpertCodecPair>{pairs}
                                               : std::span<const IqExpertCodecPair>{});
         const auto& records = bank.metadata;
 
@@ -1261,8 +1372,19 @@ int main(int argc, char** argv) {
         };
         Totals totals;
         if (argc > 1 && std::string_view(argv[1]) == "--mixed") {
-            check_mixed_staged(totals, flag);
+            check_mixed_staged(totals, flag, kMixedPairs);
             check_compact_mailbox(totals, ops::IqExpertSchedule::Mixed);
+        } else if (argc > 1 && std::string_view(argv[1]) == "--mxfp4") {
+            // MXFP4 in one or both planes, homogeneous and in mixed packets with the GGUF codecs.
+            check_mxfp4_lanes(totals);
+            std::uint64_t seed = 20261221;
+            for (const IqExpertCodecPair& pair :
+                 {IqExpertCodecPair{m4, m4}, IqExpertCodecPair{m4, i3},
+                  IqExpertCodecPair{i1, m4}}) {
+                run_pair(pair, seed++, totals, &flag);
+            }
+            check_mixed_staged(totals, flag, kMxfp4MixedPairs);
+            check_compact_mailbox(totals, ops::IqExpertSchedule::Mixed, kMxfp4MixedPairs);
         } else if (real) {
             const artifact::Reader reader{std::filesystem::path(weights)};
             // One layer of each codec pair, in the order of pairs[].
