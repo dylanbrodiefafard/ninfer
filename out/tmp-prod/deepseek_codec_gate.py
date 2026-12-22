@@ -58,7 +58,8 @@ from engram_ab_worker import atomic_json
 ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-codec-vq4-gate"
 WORKTREES = gate.CHECKOUT / "out/worktrees"
 WORKTREE = WORKTREES / "deepseek-1214-codec-vq4"
-MIXED = WORKTREE / "out/tmp-codec/full/mixed.ninfer"
+# mixcodec_synthetic.py wrote it; the runs do not stream weights from this disk.
+MIXED = Path("/home/battlefront/ai/deepseek-1214-codec-vq4/full/mixed.ninfer")
 RECEIPT = MIXED.with_name("receipt.json")
 # An interpreter with NumPy, for the logit comparison on the host.
 NUMPY_PYTHON = gate.CHECKOUT / "out/tmp-1214/pipeline/.venv/bin/python"
