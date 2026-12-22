@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# RTX 5090 qualification of the kernels of a book-coded expert format, `mxb3` or `vq4b6`: correctness,
-# then speed against MXFP4 and GGUF formats near it in size. Takes only the 5090 queue lock and holds it for at most about 15 minutes. Run it again to
-# resume: a step that passed with the same binary and records is skipped.
+# RTX 5090 qualification of the kernels of a book-coded expert format, `mxb3`, `vq4b6` or `vq4b7`:
+# correctness, then speed against MXFP4 and formats near it in size. Takes only the 5090 queue lock and
+# holds it for at most about 15 minutes. Run it again to resume: a step that passed with the same binary
+# and records is skipped.
 #
 #   out/tmp-vw/book_5090_qual.sh CODEC BUILD_DIR RECORDS RESULTS_DIR
 #
@@ -14,13 +15,14 @@
 # the output of tools/parity/deepseek_v4_1_flash/book_records.py --codec CODEC.
 set -euo pipefail
 (($# == 4)) || {
-    echo "usage: $0 mxb3|vq4b6 BUILD_DIR RECORDS RESULTS_DIR" >&2
+    echo "usage: $0 mxb3|vq4b6|vq4b7 BUILD_DIR RECORDS RESULTS_DIR" >&2
     exit 2
 }
 codec=$1
 case $codec in
     mxb3) baselines=(iq2_xs) ;;
     vq4b6) baselines=(iq1_m iq2_xxs iq2_xs) ;;
+    vq4b7) baselines=(iq2_xxs iq2_xs vq4b6) ;;
     *)
         echo "unknown codec: $codec" >&2
         exit 2

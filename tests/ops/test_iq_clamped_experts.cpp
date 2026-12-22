@@ -42,10 +42,10 @@
 // artifact holds the drafter, unpacked by inverting the test packer; each must repack to its
 // stored bytes exactly, which binds the Op's record layout to the artifact's. The oracle then
 // evaluates the unpacked segments under the same criteria.
-// With --mxb3 or --vq4b6, only the cases of that codec: its own pair at every extent, pairs with it
-// in one plane, special cases and mixed launches with it beside every other codec. The suffix
-// -sanitizer selects the subset for compute-sanitizer. With the suffix -records and a FILE, FILE
-// holds eight records of real experts with that codec in both planes
+// With --mxb3, --vq4b6 or --vq4b7, only the cases of that codec: its own pair at every extent,
+// pairs with it in one plane, special cases and mixed launches with it beside every other codec.
+// The suffix -sanitizer selects the subset for compute-sanitizer. With the suffix -records and a
+// FILE, FILE holds eight records of real experts with that codec in both planes
 // (tools/parity/deepseek_v4_1_flash/book_records.py), checked as --real checks an artifact's.
 // With --sanitizer, one call per kernel route and codec in each projection, with a short check,
 // both per-16 job-width mappings, local-expert bitsets on the decode and wide routes, padded
@@ -121,6 +121,8 @@ const char* codec_name(IqExpertCodec codec) {
         return "MXB3";
     case IqExpertCodec::Vq4b6:
         return "VQ4B6";
+    case IqExpertCodec::Vq4b7:
+        return "VQ4B7";
     case IqExpertCodec::Mxfp4:
         return "MXFP4";
     }
@@ -881,6 +883,18 @@ constexpr MixedPairs kVq4b6MixedPairs{{
     {IqExpertCodec::Iq1M, IqExpertCodec::Vq4b6},
 }};
 
+// VQ4B7 in either plane beside every other codec.
+constexpr MixedPairs kVq4b7MixedPairs{{
+    {IqExpertCodec::Vq4b7, IqExpertCodec::Iq1M},
+    {IqExpertCodec::Vq4b6, IqExpertCodec::Vq4b7},
+    {IqExpertCodec::Vq4b7, IqExpertCodec::Vq4b6},
+    {IqExpertCodec::Iq2Xxs, IqExpertCodec::Vq4b7},
+    {IqExpertCodec::Vq4b7, IqExpertCodec::Vq4b7},
+    {IqExpertCodec::Vq4b7, IqExpertCodec::Iq2Xs},
+    {IqExpertCodec::Iq2Xs, IqExpertCodec::Vq4b7},
+    {IqExpertCodec::Iq1M, IqExpertCodec::Vq4b7},
+}};
+
 void run_projection_buckets(Totals& totals, bool sanitizer, const MixedPairs& pairs,
                             const std::string& label) {
     constexpr std::uint64_t seed = 6138;
@@ -1293,6 +1307,7 @@ struct BookCodec {
 
 constexpr BookCodec kMxb3{IqExpertCodec::Mxb3, 1, kMxb3MixedPairs};
 constexpr BookCodec kVq4b6{IqExpertCodec::Vq4b6, 2, kVq4b6MixedPairs};
+constexpr BookCodec kVq4b7{IqExpertCodec::Vq4b7, 1, kVq4b7MixedPairs};
 
 void run_book_codec(const BookCodec& book, Totals& totals, SpecialScope scope) {
     std::uint64_t seed = 20261221;
@@ -1328,12 +1343,16 @@ int main(int argc, char** argv) {
             run_projection_buckets(totals, sanitizer, kIqMixedPairs, "IQ");
             run_projection_buckets(totals, sanitizer, kMxb3.mixed, "MXB3");
             run_projection_buckets(totals, sanitizer, kVq4b6.mixed, "VQ4B6");
-        } else if (mode.starts_with("--mxb3") || mode.starts_with("--vq4b6")) {
-            const bool mxb3       = mode.starts_with("--mxb3");
-            const BookCodec& book = mxb3 ? kMxb3 : kVq4b6;
-            const auto cases      = mode.substr(mxb3 ? 6 : 7);
+            run_projection_buckets(totals, sanitizer, kVq4b7.mixed, "VQ4B7");
+        } else if (mode.starts_with("--mxb3") || mode.starts_with("--vq4b")) {
+            const BookCodec& book = mode.starts_with("--mxb3")    ? kMxb3
+                                    : mode.starts_with("--vq4b6") ? kVq4b6
+                                                                  : kVq4b7;
+            const auto slug       = ops::iq_codec_traits(book.codec).slug;
+            const auto name       = mode.substr(2, slug.size());
+            const auto cases      = name == slug ? mode.substr(2 + slug.size()) : "?";
             if (cases == "-records" && argc == 3) {
-                const std::string title{ops::iq_codec_traits(book.codec).slug};
+                const std::string title{slug};
                 run_stored_records(
                     book.pair(), IqExpertRouting::Target,
                     file_experts(argv[2], book.pair(),
@@ -1376,12 +1395,13 @@ int main(int argc, char** argv) {
         } else if (test::sanitizer_scope(argc, argv)) {
             run_mixed(totals);
             // Every codec in both projections, each kernel route once.
-            const std::array<std::pair<IqExpertCodecPair, IqExpertRouting>, 6> pairs = {{
+            const std::array<std::pair<IqExpertCodecPair, IqExpertRouting>, 7> pairs = {{
                 {{IqExpertCodec::Iq1M, IqExpertCodec::Iq2Xxs}, IqExpertRouting::Target},
                 {{IqExpertCodec::Iq2Xxs, IqExpertCodec::Iq2Xs}, IqExpertRouting::Target},
                 {{IqExpertCodec::Iq2Xs, IqExpertCodec::Iq1M}, IqExpertRouting::Target},
                 {kMxb3.pair(), IqExpertRouting::Target},
                 {kVq4b6.pair(), IqExpertRouting::Target},
+                {kVq4b7.pair(), IqExpertRouting::Target},
                 {kDsparkPair, IqExpertRouting::Dspark},
             }};
             std::uint64_t seed                                                       = 7;
@@ -1398,6 +1418,7 @@ int main(int argc, char** argv) {
             for (const IqExpertCodecPair& pair : kPairs) { run_target_pair(pair, seed++, totals); }
             run_book_codec(kMxb3, totals, SpecialScope::Full);
             run_book_codec(kVq4b6, totals, SpecialScope::Full);
+            run_book_codec(kVq4b7, totals, SpecialScope::Full);
             // DSpark: drafts of one to twelve lanes are 5 to 60 columns.
             const std::vector<int> dspark = {1,  2,  3,  4,  5,  6,  8,  10, 15,  20,  25,
                                              30, 40, 45, 48, 49, 50, 55, 60, 128, 4096};

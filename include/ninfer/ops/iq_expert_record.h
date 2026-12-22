@@ -14,8 +14,8 @@
 //   record         the gate|up plane at byte 0, then the down plane, each in its own codec (the
 //                  layer's codec pair); a plane is tiles of 16 local rows, tile m holding KB
 //                  chunks, one per 256-K row segment, chunk (m, kb) at plane byte (m KB + kb) *
-//                  chunk_bytes. A codec with a decode table (VQ4B6's books) stores one after the
-//                  last chunk of every plane.
+//                  chunk_bytes. A codec with a decode table (the books of VQ4B6 and VQ4B7) stores
+//                  one after the last chunk of every plane.
 //   gate|up plane  288 tiles, KB = 20 (K = 5120). Local row rho < 8 of tile m is gate row
 //                  8 m + rho and rho >= 8 is up row 8 m + rho - 8, so one tile yields eight
 //                  complete intermediate rows.
@@ -80,7 +80,7 @@ enum class IqExpertRouting : std::uint8_t { Target, Dspark };
  * Storage codec of one record plane. Values index kIqExpertCodecs and never leave the process: an
  * artifact names codecs by numeric format and slug.
  */
-enum class IqExpertCodec : std::uint8_t { Iq1M, Iq2Xxs, Iq2Xs, Mxfp4, Mxb3, Vq4b6 };
+enum class IqExpertCodec : std::uint8_t { Iq1M, Iq2Xxs, Iq2Xs, Mxfp4, Mxb3, Vq4b6, Vq4b7 };
 
 /**
  * What the loader, the placement and the Ops need to know of a codec apart from its lane decode.
@@ -111,9 +111,10 @@ struct IqExpertCodecTraits {
  * at eight tokens they are about a tenth lower. The helper factors are unmeasured.
  */
 inline constexpr IqExpertCodecTraits kIqExpertCodecs[]{
-    {"iq1_m", 56, 0, true, true, 1.0, 1.0},   {"iq2_xxs", 66, 0, true, true, 1.0, 1.0},
-    {"iq2_xs", 74, 0, true, true, 1.0, 1.0},  {"mxfp4", 136, 0, true, false, 0.81, 1.0},
-    {"mxb3", 105, 0, true, false, 0.86, 1.0}, {"vq4b6", 57, 4096, false, false, 1.0, 1.0},
+    {"iq1_m", 56, 0, true, true, 1.0, 1.0},      {"iq2_xxs", 66, 0, true, true, 1.0, 1.0},
+    {"iq2_xs", 74, 0, true, true, 1.0, 1.0},     {"mxfp4", 136, 0, true, false, 0.81, 1.0},
+    {"mxb3", 105, 0, true, false, 0.86, 1.0},    {"vq4b6", 57, 4096, false, false, 1.0, 1.0},
+    {"vq4b7", 65, 4096, false, false, 1.0, 1.0},
 };
 inline constexpr std::size_t kIqExpertCodecCount = std::size(kIqExpertCodecs);
 static_assert(kIqExpertCodecs[static_cast<std::size_t>(IqExpertCodec::Mxfp4)].slug == "mxfp4");

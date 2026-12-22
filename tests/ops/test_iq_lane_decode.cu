@@ -261,6 +261,9 @@ int main() {
         check_books<mma::IqLaneVq4b6>(
             device, {"VQ4B6_BOOK32", ref::kVq4b6SegmentBytes, 0, 256, ref::vq4b6_random_segment,
                      ref::kVq4b6TableBytes, ref::vq4b6_dequantize_segment, ref::vq4b6_pack_chunk});
+        check_books<mma::IqLaneVq4b7>(
+            device, {"VQ4B7_BOOK16", ref::kVq4b7SegmentBytes, 0, 256, ref::vq4b7_random_segment,
+                     ref::kVq4b7TableBytes, ref::vq4b7_dequantize_segment, ref::vq4b7_pack_chunk});
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "IQ lane decode: " << error.what() << '\n';

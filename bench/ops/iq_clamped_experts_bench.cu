@@ -76,6 +76,7 @@ IqExpertCodec parse_codec(std::string_view name) {
     if (name == "iq2_xs") { return IqExpertCodec::Iq2Xs; }
     if (name == "mxb3") { return IqExpertCodec::Mxb3; }
     if (name == "vq4b6") { return IqExpertCodec::Vq4b6; }
+    if (name == "vq4b7") { return IqExpertCodec::Vq4b7; }
     if (name == "mxfp4") { return IqExpertCodec::Mxfp4; }
     throw std::invalid_argument("unknown codec " + std::string(name));
 }
@@ -92,6 +93,8 @@ const char* codec_name(IqExpertCodec codec) {
         return "MXB3";
     case IqExpertCodec::Vq4b6:
         return "VQ4B6";
+    case IqExpertCodec::Vq4b7:
+        return "VQ4B7";
     case IqExpertCodec::Mxfp4:
         return "MXFP4";
     }

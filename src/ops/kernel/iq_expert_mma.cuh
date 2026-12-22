@@ -501,46 +501,69 @@ struct IqLaneMxb3 {
     }
 };
 
-// VQ4B6_BOOK32 chunk: [0, 768) the code words, lane L's u32 (u, r) at 16 L + 4 (2 u + r) for u < 2
-// and at 512 + 8 L + 4 r for u = 2. Row g + 8 r's sixteen 6-bit codes n = 2 ib + h (h: weights 8 t
-// + 4 h .. + 3) are bits 6 (n % 5) .. + 5 of word n / 5, and code 15 the top two bits of words 0,
-// 1, 2; [768, 896) the descriptors (book in bits 0..4, twin in 5, gain in 6..7), quad g's 16 bytes
-// at 768 + 16 g (byte 8 r + ib), which the quad's four lanes read alike; [896, 912) the base bytes
-// of rows g, g
-// + 8 as the halfword at 896 + 2 g. A code is an entry of the book (bits 0..4) and a complement
-// bit. Level per 32 K.
-struct IqLaneVq4b6 {
-    using Layout                          = ops::iq::Vq4b6Chunk;
+// VQ4B6_BOOK32 and VQ4B7_BOOK16, CodeBits 6 and 7. A row's sixteen codes n = 2 ib + h (h: weights 8
+// t
+// + 4 h .. + 3) are an entry of the book in the low bits and a complement bit on top. Chunk: lane
+// L's u32 code words (u, r) at 16 L + 4 (2 u + r) for u < 2 and at 512 + 8 L + 4 r for u = 2.
+//   VQ4B6  code n < 15 is bits 6 (n % 5) .. + 5 of word n / 5, code 15 the top two bits of words 0,
+//          1, 2.
+//   VQ4B7  the codes are one stream, code n its bits 7 n .. + 6, and its last 16 bits the u16 at
+//          768 + 4 L + 2 r.
+// Then the descriptors, quad g's 16 bytes (byte 8 r + ib), which the quad's four lanes read alike:
+// the book and its twin bits in bits 0 .. 5, the gain in 6 .. 7; and the base bytes of rows g, g +
+// 8 as one halfword per g. Level per 32 K.
+template <int CodeBits>
+struct IqLaneVq4 {
+    static_assert(CodeBits == 6 || CodeBits == 7);
+    using Layout = std::conditional_t<CodeBits == 6, ops::iq::Vq4b6Chunk, ops::iq::Vq4b7Chunk>;
     static constexpr int kChunkBytes      = Layout::kBytes;
     static constexpr bool kPer16          = false;
     static constexpr bool kQuadScales     = false;
     static constexpr bool kSubBlockScales = false;
-    static constexpr int kGridWords       = 2048;
+    // The grid holds every variant of each book, word E (b + B t) + i entry i of book b (E entries,
+    // B books) with twin bits t. Bit 0 complements weights 2 and 3, bit 1 (VQ4B7) weights 1 and 3.
+    static constexpr int kVariants        = CodeBits == 6 ? 2 : 4;
+    static constexpr int kPlaneTableWords = 1024;
+    static constexpr int kGridWords       = kVariants * kPlaneTableWords;
     using GridWord                        = std::uint32_t;
-    // The grid holds each book of the plane's table and its twin, which complements weights 2 and
-    // 3: word 32 (b + 32 t) + i is entry i of book b with twin bit t.
-    static constexpr int kPlaneTableBytes = kGridWords / 2 * static_cast<int>(sizeof(GridWord));
-    static_assert(iq_codec_traits(IqExpertCodec::Vq4b6).table_bytes == kPlaneTableBytes);
+    static_assert(iq_codec_traits(IqExpertCodec::Vq4b6).table_bytes ==
+                  kPlaneTableWords * sizeof(GridWord));
+    static_assert(iq_codec_traits(IqExpertCodec::Vq4b7).table_bytes ==
+                  kPlaneTableWords * sizeof(GridWord));
 
     struct QuadScales {};
 
-    struct Raw {
+    struct RawVq4b6 {
         uint4 code_low;
         uint2 code_high;
         uint4 descriptors;
         std::uint32_t base;
     };
 
+    struct RawVq4b7 {
+        uint4 code_low;
+        uint2 code_high;
+        std::uint32_t code_tail; // Row g + 8 r's last 16 bits in half r.
+        std::uint32_t base;
+        uint4 descriptors;
+    };
+
+    using Raw = std::conditional_t<CodeBits == 6, RawVq4b6, RawVq4b7>;
+
     // Copies the 16-byte aligned plane table and its twins, spread over the CTA's threads.
     __device__ static void stage_plane_grid(GridWord* grid, const std::uint8_t* table) {
-        constexpr std::uint32_t kTwin = 0xFFFF0000U;
-        constexpr int kUnits          = kPlaneTableBytes / 16;
+        constexpr int kUnits = kPlaneTableWords / 4;
         for (int i = static_cast<int>(threadIdx.x); i < kUnits; i += static_cast<int>(blockDim.x)) {
             const uint4 book = __ldg(reinterpret_cast<const uint4*>(table) + i);
             auto* out        = reinterpret_cast<uint4*>(grid);
             out[i]           = book;
-            out[kUnits + i] =
-                make_uint4(book.x ^ kTwin, book.y ^ kTwin, book.z ^ kTwin, book.w ^ kTwin);
+#pragma unroll
+            for (int t = 1; t < kVariants; ++t) {
+                const std::uint32_t twin =
+                    ((t & 1) != 0 ? 0xFFFF0000U : 0U) ^ ((t & 2) != 0 ? 0xFF00FF00U : 0U);
+                out[t * kUnits + i] =
+                    make_uint4(book.x ^ twin, book.y ^ twin, book.z ^ twin, book.w ^ twin);
+            }
         }
     }
 
@@ -550,6 +573,10 @@ struct IqLaneVq4b6 {
         Raw raw;
         raw.code_low  = iq_record_load<Stream, uint4>(chunk + 16 * lane);
         raw.code_high = iq_record_load<Stream, uint2>(chunk + Layout::kCodeHighOffset + 8 * lane);
+        if constexpr (CodeBits == 7) {
+            raw.code_tail =
+                iq_record_load<Stream, std::uint32_t>(chunk + Layout::kCodeTailOffset + 4 * lane);
+        }
         raw.descriptors =
             __ldg(reinterpret_cast<const uint4*>(chunk + Layout::kDescriptorOffset + 16 * g));
         raw.base =
@@ -572,47 +599,73 @@ struct IqLaneVq4b6 {
 
     __device__ static std::uint32_t code_word(const Raw& raw, int r, int u) {
         if (u < 2) { return word_at(raw.code_low, 2 * u + r); }
+        if constexpr (CodeBits == 7) {
+            if (u == 3) { return r == 0 ? raw.code_tail : raw.code_tail >> 16; }
+        }
         return r == 0 ? raw.code_high.x : raw.code_high.y;
     }
 
-    // Row r's code n: its entry in bits 2..6 (a byte offset into the book) and its complement mask.
+    // All ones when bit `bit` of `word` is set, else zero.
+    __device__ static std::uint32_t bit_mask(std::uint32_t word, int bit) {
+        return static_cast<std::uint32_t>(static_cast<std::int32_t>(word << (31 - bit)) >> 31);
+    }
+
+    // Row r's code n: its entry from bit 2 up (a byte offset into the book; higher bits are
+    // undefined) and its complement mask.
     __device__ static void code(const Raw& raw, int r, int n, std::uint32_t& entry,
                                 std::uint32_t& mask) {
-        if (n < 15) {
+        if constexpr (CodeBits == 7) {
+            const int first = 7 * n;
+            const int u     = first >> 5;
+            const int shift = first & 31;
+            if (shift < 2) {
+                entry = code_word(raw, r, u) << (2 - shift);
+            } else if (shift <= 26) {
+                entry = code_word(raw, r, u) >> (shift - 2);
+            } else {
+                entry = __funnelshift_r(code_word(raw, r, u), code_word(raw, r, u + 1), shift - 2);
+            }
+            mask = bit_mask(code_word(raw, r, (first + 6) >> 5), (first + 6) & 31);
+        } else if (n < 15) {
             const std::uint32_t word = code_word(raw, r, n / 5);
             const int shift          = 6 * (n % 5);
             entry                    = shift < 2 ? word << (2 - shift) : word >> (shift - 2);
-            mask =
-                static_cast<std::uint32_t>(static_cast<std::int32_t>(word << (26 - shift)) >> 31);
+            mask                     = bit_mask(word, shift + 5);
         } else {
             const std::uint32_t top = (code_word(raw, r, 0) >> 28) & 0xCU;
             entry                   = top | ((code_word(raw, r, 1) >> 26) & 0x30U) |
                                       ((code_word(raw, r, 2) >> 24) & 0x40U);
-            mask =
-                static_cast<std::uint32_t>(static_cast<std::int32_t>(code_word(raw, r, 2)) >> 31);
+            mask                    = bit_mask(code_word(raw, r, 2), 31);
         }
     }
 
     __device__ static void decode(const Raw& raw, int ib, const GridWord* grid,
                                   std::uint32_t (&w)[2][2]) {
+        constexpr int kBookShift           = CodeBits + 1; // A book is 2^(CodeBits - 1) words.
+        constexpr std::uint32_t kBookMask  = 63U << kBookShift;
+        constexpr std::uint32_t kEntryMask = (1U << kBookShift) - 4;
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
             const std::uint32_t descriptors = word_at(raw.descriptors, 2 * r + (ib >> 2));
             const int byte                  = 8 * (ib & 3);
-            const std::uint32_t book =
-                (byte == 0 ? descriptors << 7 : descriptors >> (byte - 7)) & 0x1F80U;
+            const std::uint32_t book = (byte < kBookShift ? descriptors << (kBookShift - byte)
+                                                          : descriptors >> (byte - kBookShift)) &
+                                       kBookMask;
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 std::uint32_t entry;
                 std::uint32_t mask;
                 code(raw, r, 2 * ib + h, entry, mask);
                 const auto* at =
-                    reinterpret_cast<const std::uint8_t*>(grid) + (book | (entry & 0x7CU));
+                    reinterpret_cast<const std::uint8_t*>(grid) + (book | (entry & kEntryMask));
                 w[r][h] = *reinterpret_cast<const GridWord*>(at) ^ mask;
             }
         }
     }
 };
+
+using IqLaneVq4b6 = IqLaneVq4<6>;
+using IqLaneVq4b7 = IqLaneVq4<7>;
 
 // The lane codec of an IqExpertCodec.
 template <IqExpertCodec>
@@ -646,6 +699,11 @@ struct IqLaneOf<IqExpertCodec::Mxb3> {
 template <>
 struct IqLaneOf<IqExpertCodec::Vq4b6> {
     using Lane = IqLaneVq4b6;
+};
+
+template <>
+struct IqLaneOf<IqExpertCodec::Vq4b7> {
+    using Lane = IqLaneVq4b7;
 };
 
 template <IqExpertCodec Codec>

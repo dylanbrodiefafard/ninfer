@@ -147,11 +147,14 @@ struct EmitProjectionJobs {
         __shared__ Packed scratch[TargetGrouping::kWarps + 1];
         const auto pair = expert < width ? codecs[expert] : 0;
         for (int projection = 0; projection < 2; ++projection) {
-            const int bucket       = iq::tag_codec(pair, projection);
-            const auto packed_jobs = Counts::field(jobs, bucket);
-            Packed total           = 0;
-            const auto offset =
-                moe_block_exclusive_sum<TargetGrouping::kWarps>(packed_jobs, scratch, total);
+            const int bucket = iq::tag_codec(pair, projection);
+            Packed total[Counts::kWords];
+            Packed offset[Counts::kWords];
+#pragma unroll
+            for (int word = 0; word < Counts::kWords; ++word) {
+                offset[word] = moe_block_exclusive_sum<TargetGrouping::kWarps>(
+                    Counts::field(jobs, bucket, word), scratch, total[word]);
+            }
             if (expert < static_cast<int>(kIqExpertCodecCount)) {
                 projections[projection].base[expert]  = Counts::before(total, expert);
                 projections[projection].count[expert] = Counts::count(total, expert);

@@ -78,7 +78,7 @@ struct Vq4b6Chunk {
 struct Vq4b7Chunk {
     static constexpr int kBytes            = 1040;
     static constexpr int kCodeHighOffset   = 512;
-    static constexpr int kCodeLastOffset   = 768;
+    static constexpr int kCodeTailOffset   = 768;
     static constexpr int kDescriptorOffset = 896;
     static constexpr int kBaseOffset       = 1024;
 };
@@ -110,24 +110,28 @@ inline constexpr auto kGateUpPlanes = [] {
     return planes;
 }();
 
-// One count per codec in a 64-bit word, so that a prefix scan sums every codec's jobs at once. The
-// caller's total job count stays below 2^kBits, so no field carries into the next.
+// One count per codec in 64-bit words of six, so that a prefix scan per word sums every codec's
+// jobs. The caller's total job count stays below 2^kBits, so no field carries into the next.
 template <std::size_t Codecs>
 struct PackedCodecCounts {
-    using Word = unsigned long long;
-    static constexpr int kBits =
-        64 / static_cast<int>(Codecs) < 16 ? 64 / static_cast<int>(Codecs) : 16;
+    using Word                    = unsigned long long;
+    static constexpr int kBits    = 10;
+    static constexpr int kPerWord = 64 / kBits;
+    static constexpr int kWords   = (static_cast<int>(Codecs) + kPerWord - 1) / kPerWord;
 
-    static NINFER_IQ_HD Word field(int count, int codec) {
-        return static_cast<Word>(count) << (kBits * codec);
+    // Word `word` of the counts that hold `count` for `codec` and zero for the others.
+    static NINFER_IQ_HD Word field(int count, int codec, int word) {
+        if (codec / kPerWord != word) { return 0; }
+        return static_cast<Word>(count) << (kBits * (codec % kPerWord));
     }
 
-    static NINFER_IQ_HD int count(Word packed, int codec) {
-        return static_cast<int>((packed >> (kBits * codec)) & ((Word{1} << kBits) - 1));
+    static NINFER_IQ_HD int count(const Word (&packed)[kWords], int codec) {
+        return static_cast<int>((packed[codec / kPerWord] >> (kBits * (codec % kPerWord))) &
+                                ((Word{1} << kBits) - 1));
     }
 
     // The counts of every earlier codec.
-    static NINFER_IQ_HD int before(Word packed, int codec) {
+    static NINFER_IQ_HD int before(const Word (&packed)[kWords], int codec) {
         int sum = 0;
         for (int c = 0; c < codec; ++c) { sum += count(packed, c); }
         return sum;
