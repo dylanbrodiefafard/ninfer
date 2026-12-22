@@ -5245,6 +5245,57 @@ short-context reasoning at T=1.0. The rule's highest plateau temperature is 1.5,
 arms; production stays at 1.0 unless the user chooses otherwise. Artifacts: `out/tmp-s35/results/` in the
 `deepseek-loops` worktree.
 
+**S36, per-layer split of the helper pair (2026-12-21; CPU verified, GPU gate pending).** On the
+94 GB 1214 decomp pack the `ranked` split leaves Cold without records in 11 of 40 layers (21-24,
+26-28, 30, 31, 33, 34), so Hot does all their helper work. The pack fills both cards (17 copies
+fit), so dispatch cannot repair it. The band solver accepts this because it weights one-column
+rounds at 62%, where a second exchange costs more than it saves; drafting runs 12-24 columns at
+C4-C8.
+
+`--expert-pair-split layer-balanced` keeps the ranked primary set and deals each other record, in
+rank order, to the fitting helper with the lower expected busy time in that layer. It uses the
+existing prior, round weights and per-card read and link rates, reserves the Hot mirror floor, and
+packs ranked copies into the remaining space. Both splits run the same kernels. On the real pack
+the planner reproduces both logged `ranked` owner digests and takes 20 ms.
+
+Monte Carlo of routes on the exact maps, fitted to the 2026-12-21 Nsight waits; saved round time as
+a share of the traced round (C6 K2: of its served round). The range covers an unflattened prior,
+popularity drift and a 17% slower Cold card; a flatter popularity gives more:
+
+| Split against `ranked` | C1 K3 | C4 K2 | C6 K2 | C8 K1 |
+|---|---:|---:|---:|---:|
+| `Interleaved` planner mode as built | +3.7% | +7.9% | +11.7% | +12.4% |
+| `layer-balanced` | +4.0% (3.8-4.2) | +8.3% (6.6-8.7) | +12.2% (9.7-13.0) | +13.0% (8.2-14.2) |
+
+- An exchange search over the expected per-layer maximum of the three GPUs, variance included, with
+  4-36 columns, fitted rates and a free primary set, matched `layer-balanced` within 0.5% of a
+  round in every case. Changing the round weights or rates did not change that, so no new constants
+  are needed. `Interleaved` also ignores link rates and leaves the per-layer balance to chance.
+- **Prefill.** Replay runs only layers 0-19 over the whole prompt, and Cold already owns records in
+  all of them. Its x4 packets dominate and do not change, so the model gives no loss (under 1%).
+  Full prefill would add Cold's packets in 11 decoder layers, about 14% more helper-path time per
+  sub-chunk; keep `ranked` for full prefill.
+
+The gate uses one build for both splits and leaves the deepseek-main-next gate untouched. Run it
+after production is stopped, from this branch's checkout:
+
+```sh
+python3.11 -B out/tmp-prod/deepseek_balance_gate.py --dry-run
+python3.11 -B out/tmp-prod/deepseek_balance_gate.py --execute --only engine
+python3.11 -B out/tmp-prod/deepseek_balance_gate.py --execute --only timing
+python3.11 -B out/tmp-prod/deepseek_balance_gate.py --execute --only ab
+```
+
+| Part | Estimate | Cap | Content |
+|---|---:|---:|---|
+| `engine` | 14 min | 17 min | profile/SSD transitions and the replay suite with `layer-balanced` |
+| `timing` | 8 min | 10 min | round stamps at fixed K2, C1/C4/C8/C12, both splits: waits and busy time per card and layer |
+| `ab` | 45 min | 48 min | six pairs of fresh servers: C1/C4/C6/C8 code and prose, two 30K-token prefills, one prefill beside four decoding lanes |
+
+Decode decides: the 95% lower bound of the full-width tok/s delta must exceed 0 at C4, C6 and C8 and
+-2% at C1. Prefill and mixed results are reported with intervals beside it. Each part resumes by
+case, split or pair; receipts are in `out/tmp-prod/deepseek-1214-balance-gate/`.
+
 **S33, decoder bounded replay on the helper pair (implemented; requalification pending).**
 DeepSeek-V4.1-Flash was post-trained for 8B-active prefill via 128-token decoder SWA bounded replay
 and 16B-active decode ([TR] pp. 19–20; [MODEL] §7 item 38 and §11 item 55). Full is the reference
