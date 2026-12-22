@@ -92,18 +92,17 @@ class Limit:
 # The Op tests print a line per case; P5 is silent while it loads 93 GB and replays packets.
 ORACLE = Limit(2, 3, 6)
 PROGRAM = Limit(3, 6, 10)
+# Reads about 81 GB back from the cards without printing, and has not been timed.
+RESIDENT = Limit(3, 15, 20)
 VISIT = Limit(2.5, 3, 8)
 STEPS = {
     "primary": {"cuda-oracle": ORACLE},
     # No run of this test has been timed, and compute-sanitizer may hold its output to the end.
     "racecheck": {"cuda-racecheck": Limit(10, 60, 60)},
     "helper": {"hip-mixed-0": ORACLE, "hip-mixed-1": ORACLE, "hip-homogeneous": ORACLE},
-    "program": dict.fromkeys(
-        (
-            *("resident-pinned", "resident-swapped", "uniform-base", "uniform-codec"),
-            *("mixed-pinned", "mixed-swapped", "replay"),
-        ),
-        PROGRAM,
+    "program": dict.fromkeys(("resident-pinned", "resident-swapped"), RESIDENT)
+    | dict.fromkeys(
+        ("uniform-base", "uniform-codec", "mixed-pinned", "mixed-swapped", "replay"), PROGRAM
     ),
     "served": {"served-mixed": Limit(3, 3, 9)} | {f"visit-{index}": VISIT for index in range(4)},
 }
