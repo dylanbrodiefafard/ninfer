@@ -30,6 +30,20 @@ the [record-selection draft](deepseek-1214-c4-selection.md) (branch `deepseek-12
    with lower output gain. The large early gains came from prompt text. **Option only:** if tonight's reply-rich
    capture shows about 37% lower errors after all, the same price gives 8,716 experts with 1,108 at 3 bits.
 
+   **If experts that `cal1` keeps cannot be removed.** The default removes 1,150 of its 7,680 experts (192 a layer),
+   which today's pack format and loader do not allow. The fallback keeps all of them, at the same total size and
+   removal price:
+
+   | List | Kept | At 3 bits, whole expert | Missed, coding / decompiling | Weight error, coding / decompiling |
+   |---|---:|---:|---:|---:|
+   | Default: free choice | 7,886 | 1,948 | 6.1% / 6.2% | 0.045 / 0.045 |
+   | B1: all kept, any codec | 8,523 | 1,365 | 6.0% / 6.1% | 0.056 / 0.056 |
+   | B2: all kept, `cal1`'s codec and bytes or 3 bits | 8,342 | 1,560 | 6.6% / 6.8% | 0.059 / 0.058 |
+   | All kept and none changed | 9,477 | 83 | 3.6% / 3.7% | 0.134 / 0.129 |
+
+   B2 also has 305 experts with only one part at 3 bits. Almost all experts worth raising are `cal1`'s own (1,893 of
+   1,948 in the default), so a fallback that cannot raise them gains almost nothing in precision.
+
 5. **Coding is a hard limit.** No list may be clearly worse than `03u4n` on coding, whatever its other gains.
 6. **Fallback:** if the new codecs do not qualify on Tuesday evening, Wednesday runs `03u4n`.
 
@@ -214,6 +228,10 @@ held-out requests. The exact known-wrong request gets a served check on Tuesday.
 The other compressed experts keep today's bytes. The 3-bit records use the format's own encoder choices
 and the v4 importance. Experts are chosen from v4 calibration routes only. The eight turn-control
 contexts are part of that calibration set, so they are a guardrail and not held-out evidence.
+
+**These arms also remove `cal1`'s experts:** 545, 1,004, 1,402 and 1,848 in the four mixes, and 1,004 in `drop-2000`.
+Today's server could not load such packs. For the fallback, `book-1000-core` and `book-2000-core` raise the same
+experts and remove only others (`arms.py fallback`).
 
 **Decision rule, fixed before any score was read** (`readout.py --verdict`):
 

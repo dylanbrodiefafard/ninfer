@@ -260,6 +260,22 @@ class Merge(unittest.TestCase):
         self.assertEqual(decoder["counts"][0], 0)
 
 
+class Core(unittest.TestCase):
+    def test_rules_for_the_experts_of_cal1(self):
+        pack, shares = arms.Pack(), arms.v4_shares()
+        core = set(arms.names(pack.core))
+        self.assertEqual(pack.core.sum(1).tolist(), [192] * 40)
+        for rule in ("kept", "default", "frozen"):
+            with contextlib.redirect_stdout(io.StringIO()):
+                plan = arms.final(pack, shares, {"code": 1.0}, 0.8, 1.0, rule)
+            self.assertLessEqual(core, set(plan["codecs"]) | set(plan["mxfp4"]))
+            changed = [pair for r, pair in plan["codecs"].items()
+                       if r in core and tuple(pair) != pack.pairs[int(r.split(":")[0])]]  # fmt: skip
+            if rule == "default":
+                self.assertTrue(all("mxb3" in pair for pair in changed))
+            self.assertEqual(bool(changed), rule != "frozen")
+
+
 class Boost(unittest.TestCase):
     def test_control_and_starts_get_their_share(self):
         def collection(kind, expert, routes):

@@ -9,8 +9,11 @@ Every share is measured on two halves with no common task. An expert enters on t
 half values and leaves on the larger one, so a swap must hold in both halves.
 
 usage: arms.py report  [--routes DIR]...           tables; numbers only
-       arms.py final   OUT.json --drop-error X [--gate-factor G] [--routes DIR]...
-                                                   the keep list with a codec for each plane
+       arms.py final   OUT.json --drop-error X [--gate-factor G] [--core RULE] [--routes DIR]...
+                                                   the keep list with a codec for each plane. RULE for
+                                                   the 192 experts a layer that cal1 keeps: `free`;
+                                                   `kept`, in any codec; `default`, kept in cal1's codec
+                                                   and bytes or raised to 3 bits; `frozen`, not even that
        arms.py compare A.json B.json [--routes DIR]...
                                                    two outputs of `final`: what changes, and the cost
        arms.py price   ARMS.json --results DIR...  --drop-error for `final`, from the scores of the mix
@@ -20,6 +23,7 @@ usage: arms.py report  [--routes DIR]...           tables; numbers only
        arms.py listed  FINAL.json OUT.json --donor CODEC=DIR...
                                                    the output of `final` as one test arm, from one
                                                    directory of encoded experts for each 1-2-bit codec
+       arms.py fallback OUT.json [--routes DIR]... the first two mixes without removing any of cal1's experts
        arms.py planes  OUT.json [--routes DIR]...  the bytes of the smallest mix on one plane pair
        arms.py mix     OUT.json [--routes DIR]...  how many experts at 3 bits: each arm raises more of
                                                    the most used ones and drops the least used to pay
@@ -111,7 +115,7 @@ class Pack:
         self.native = mask(read_json(PACK / "step1/native.json"))
         self.protection = read_json(PACK / "step1/freeze.json")["protection"]
         self.core = np.zeros_like(self.kept)
-        size, self.error = np.zeros(LAYERS), np.zeros(LAYERS)
+        size, self.error, self.pairs = np.zeros(LAYERS), np.zeros(LAYERS), {}
         with (PRIVATE / "c4sel/records.csv").open() as stream:
             for row in csv.DictReader(stream):
                 layer, expert = int(row["layer"]), int(row["expert"])
@@ -120,6 +124,7 @@ class Pack:
                     size[layer] = float(row["w0_bytes"])
                     first, down = json.loads(row["w0_pair"])
                     self.error[layer] = 2 * ERROR[first] + ERROR[down]
+                    self.pairs[layer] = first, down
         if not size.all():
             raise ValueError("a layer has no compressed record to price")
         self.bytes = size  # One compressed record; every record of a layer has the same codecs.
@@ -344,7 +349,7 @@ def demotions(pack, donor=None):
     }
 
 
-def mix(pack, shares, weights, count):
+def mix(pack, shares, weights, count, keep_core=False):
     """Raise `count` compressed experts to 3 bits and drop the least used ones to pay for them.
 
     The 171 source-precision records that are not proven go to 3 bits first; what they free is spent
@@ -363,7 +368,7 @@ def mix(pack, shares, weights, count):
     raised.flat[order] = True
     extra = np.where(raised, (BOOK_BYTES - pack.bytes)[:, None], 0).sum()
     budget = SPARE_BYTES + int(lowered.sum()) * (NATIVE_BYTES - BOOK_BYTES) - extra
-    removable = compressed & ~raised
+    removable = compressed & ~raised & ~(pack.core & keep_core)
     for layer, expert in LOOP_PROTECTED:
         removable[layer, expert] = False
     dropped = np.zeros_like(pack.kept)
@@ -415,7 +420,7 @@ def planes(pack, shares, weights):
     return {"donors": {}, "weights": weights, "arms": arms}
 
 
-def final(pack, shares, weights, drop_error, gate_factor):
+def final(pack, shares, weights, drop_error, gate_factor, core="free"):
     """Choose removal or a codec per plane for all 384 experts at the pack's byte total.
 
     Damage is an expert's share times its weight error, twice for gate and up; a removed expert
@@ -433,11 +438,19 @@ def final(pack, shares, weights, drop_error, gate_factor):
     codecs = list(ERROR)
     error = np.array([ERROR[c] for c in codecs])
     size = np.array([SEGMENT[c] for c in codecs]) * PLANE_SEGMENTS
+    # Codecs that the rule for cal1's experts forbids, by plane pair.
+    barred = np.zeros((2, LAYERS, N, len(codecs)), bool)
+    if core in ("default", "frozen"):
+        for layer, pair in pack.pairs.items():
+            for plane, codec in enumerate(pair):
+                allowed = {codec, "mxb3"} if core == "default" else {codec}
+                barred[plane, layer, pack.core[layer]] = [c not in allowed for c in codecs]
 
     def choose(price):
         cost, spent, picks = 0, 0, []
-        for factor, planes in ((2 * gate_factor, 2), (1, 1)):
+        for plane, (factor, planes) in enumerate(((2 * gate_factor, 2), (1, 1))):
             options = share[..., None] * factor * error + price * planes * size
+            options = np.where(barred[plane], np.inf, options)
             pick = options.argmin(-1)
             picks.append(pick)
             cost = cost + options.min(-1)
@@ -445,6 +458,8 @@ def final(pack, shares, weights, drop_error, gate_factor):
         keep = (cost < share * drop_error * (2 * gate_factor + 1)) & ~fixed
         for record in LOOP_PROTECTED:
             keep[record] = True
+        if core != "free":
+            keep |= pack.core & ~fixed
         return keep, picks, float((spent * keep).sum())
 
     low, high = 0.0, 1.0
@@ -463,6 +478,9 @@ def final(pack, shares, weights, drop_error, gate_factor):
         table["+".join(pair)] += 1
     print(f"{int(kept.sum())} kept ({int((kept & ~pack.kept).sum())} new,",
           f"{int((pack.kept & ~kept).sum())} removed), {spent / budget:.2%} of the bytes")  # fmt: skip
+    raised = keep & (picks[0] == codecs.index("mxb3")) & (picks[1] == codecs.index("mxb3"))
+    print(f"  of cal1's {int(pack.core.sum())} experts: {int((pack.core & ~kept).sum())} removed,",
+          f"{int((pack.core & raised).sum())} at 3 bits; others at 3 bits {int((raised & ~pack.core).sum())}")  # fmt: skip
     print("  gate/up+down:", dict(table.most_common()), f"mxfp4: {int(fixed.sum())}")
     damage = (2 * error[picks[0]] + error[picks[1]]) * keep / 3
     for name in shares:
@@ -475,6 +493,7 @@ def final(pack, shares, weights, drop_error, gate_factor):
         "weights": weights,
         "drop_error": drop_error,
         "gate_factor": gate_factor,
+        "core": core,
     }
 
 
@@ -634,6 +653,23 @@ def compare(shares, first, second):
                                          for label, (m, e) in zip("AB", cells, strict=True)))  # fmt: skip
 
 
+def fallback(pack, shares, weights):
+    """The first mixes again, but only experts that cal1 does not keep are removed."""
+    arms = {}
+    for count in MIX[:2]:
+        raised, lowered, dropped = mix(pack, shares, weights, count, keep_core=True)
+        arms[f"book-{count}-core"] = {
+            "donor": dict.fromkeys(names(raised | lowered), "mxb3"),
+            "drop": names(dropped),
+        }
+        kept = pack.kept & ~dropped
+        for name in shares:
+            share = np.nanmean(shares[name], axis=0)
+            print(f"book-{count}-core: {int(kept.sum())} kept; {name} missed",
+                  f"{np.nanmean((share * ~kept).sum(1)) * 100:.2f}%")  # fmt: skip
+    return {"donors": {}, "null": False, "arms": arms}
+
+
 def swaps(pack, shares, weights):
     lists = levers(pack, shares, weights)
     demoted = demotions(pack)
@@ -686,6 +722,7 @@ def main():
             "price",
             "reencode",
             "listed",
+            "fallback",
             "planes",
             "demote",
             "swap",
@@ -698,6 +735,7 @@ def main():
     parser.add_argument("--routes", type=Path, nargs="+", default=[])
     parser.add_argument("--control", type=float, default=CONTROL_SHARE)
     parser.add_argument("--weights", type=json.loads, default=WEIGHTS)
+    parser.add_argument("--core", choices=("free", "kept", "default", "frozen"), default="free")
     parser.add_argument("--mixes", action="store_true")
     parser.add_argument("--errors", type=json.loads, default={})
     parser.add_argument("--results", type=Path, nargs="+", default=[])
@@ -741,7 +779,7 @@ def main():
         if args.drop_error is None:
             parser.error("final needs --drop-error")
         known = {k: v for k, v in args.weights.items() if k in shares}
-        plan = final(pack, shares, known, args.drop_error, args.gate_factor)
+        plan = final(pack, shares, known, args.drop_error, args.gate_factor, args.core)
         args.out.write_text(list_text(plan))
         return
     if args.command == "price":
@@ -751,10 +789,10 @@ def main():
         known = {k: v for k, v in args.weights.items() if k in shares}
         args.out.write_text(json.dumps(reencode(pack, shares, known, args.donor[0], args.mixes)))
         return
-    if args.command in ("mix", "planes"):
+    if args.command in ("mix", "planes", "fallback"):
         # A workload without routes has no say in the choice of experts, only in the verdict.
         known = {k: v for k, v in args.weights.items() if k in shares}
-        build = {"mix": mixes, "planes": planes}[args.command]
+        build = {"mix": mixes, "planes": planes, "fallback": fallback}[args.command]
         args.out.write_text(json.dumps(build(pack, shares, known) | {"weights": args.weights}))
         return
     absent = sorted(set(args.weights) - set(shares))
