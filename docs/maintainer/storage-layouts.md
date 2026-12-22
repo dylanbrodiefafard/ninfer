@@ -497,6 +497,23 @@ words, and trades the other row's words with the lane of that row (`src/ops/r970
 The chunk holds exactly
 its 16 segments' bytes.
 
+### 8.8 `VQ4B6_BOOK32` chunk (912 bytes)
+
+Row `g + 8 r` of a lane has sixteen codes `n = 2 ib + h`, code `n` holding weights `8 t + 4 h .. + 3`
+of sub-block `ib`, in three words:
+
+```text
+[0, 512)    u32 at 16 L + 4 (2 u + r), u in [0,2)   word u
+[512, 768)  u32 at 512 + 8 L + 4 r                  word 2
+              bits 6 i .. 6 i + 5 of word u         code n = 5 u + i, i in [0,5)
+              bits 30, 31 of word u                 bits 2 u, 2 u + 1 of code 15
+[768, 896)  byte 768 + 16 g + 8 r + ib              descriptor of sub-block ib of row g + 8 r
+[896, 912)  byte 896 + 2 g + r                      base byte of row g + 8 r
+```
+
+An sm_120a lane loads its 16 and 8 bytes of code words, its quad's 16 descriptor bytes and its quad's
+base bytes. The chunk holds exactly its 16 segments' bytes.
+
 ## 9. `raw-bytes-v1`
 
 `raw-bytes-v1` is a required-resource encoding, not a tensor layout. Its enclosing object payload is

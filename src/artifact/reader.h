@@ -40,6 +40,7 @@ enum class NumericFormat {
     GGML_Q5_K,
     MXFP4_E2M1,
     MXB3_BOOK64,
+    VQ4B6_BOOK32,
 };
 
 enum class StorageLayout {
@@ -125,7 +126,7 @@ ExpertTilesGeometry expert_tiles_geometry(NumericFormat format,
                                           std::span<const std::uint64_t> shape);
 
 // iq-lane-tiles-v1 over [experts, rows, K] (GGML_IQ1_M, GGML_IQ2_XXS, GGML_IQ2_XS, MXFP4_E2M1,
-// MXB3_BOOK64):
+// MXB3_BOOK64, VQ4B6_BOOK32):
 // per expert, a plane of chunks (16 rows by one 256-K segment), chunk (m, q) at (m * k_blocks + q)
 // * chunk_bytes, each the bits of its 16 row segments (GGUF blocks, or MXFP4_E2M1's 136-byte
 // segments) rearranged into lane streams; no padding.

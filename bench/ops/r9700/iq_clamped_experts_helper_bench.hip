@@ -145,6 +145,8 @@ std::size_t scale_offset(IqExpertCodec codec) {
         return iq::Mxfp4Chunk::kScaleOffset;
     case IqExpertCodec::Mxb3:
         return iq::Mxb3Chunk::kBaseOffset;
+    case IqExpertCodec::Vq4b6:
+        return iq::Vq4b6Chunk::kBaseOffset;
     }
     throw std::invalid_argument("unknown bench codec");
 }
@@ -163,6 +165,7 @@ const char* codec_name(IqExpertCodec codec) {
     case IqExpertCodec::Iq2Xs: return "IQ2_XS";
     case IqExpertCodec::Mxfp4: return "MXFP4";
     case IqExpertCodec::Mxb3: return "MXB3";
+    case IqExpertCodec::Vq4b6: return "VQ4B6";
     }
     return "?";
 }

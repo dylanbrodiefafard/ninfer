@@ -62,6 +62,16 @@ struct Mxb3Chunk {
     static constexpr int kBaseOffset       = 1664;
 };
 
+// VQ4B6_BOOK32: two code streams, then the descriptors and the base bytes. A code selects four int8
+// entries of the sub-block's book; the level of a sub-block is 7 + gain and the row factor
+// vq4_row_scale(base), so that entry * level * row factor is the exact weight.
+struct Vq4b6Chunk {
+    static constexpr int kBytes            = 912;
+    static constexpr int kCodeHighOffset   = 512;
+    static constexpr int kDescriptorOffset = 768;
+    static constexpr int kBaseOffset       = 896;
+};
+
 static_assert(Mxb3Chunk::kBytes == kIqTileRows * 105);
 static_assert(Mxfp4Chunk::kBytes == iq_expert_chunk_bytes(IqExpertCodec::Mxfp4));
 static_assert(Iq2XxsChunk::kBytes == iq_expert_chunk_bytes(IqExpertCodec::Iq2Xxs));
@@ -157,6 +167,20 @@ NINFER_IQ_HD std::uint32_t ksign_byte(std::uint32_t s7) {
 // 2^(base - 134) of an admitted MXB3_BOOK64 base word in [8, 252]: a normal FP32 value.
 NINFER_IQ_HD float mxb3_row_scale(std::uint32_t base) {
     const std::uint32_t bits = (base - 7U) << 23;
+#if defined(__CUDA_ARCH__)
+    return __uint_as_float(bits);
+#elif defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_bit_cast(float, bits);
+#else
+    float value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+#endif
+}
+
+/** 2^(floor(base / 8) - 32) (1 + (base mod 8) / 8): bits (base + 760) << 20, always normal. */
+NINFER_IQ_HD float vq4_row_scale(std::uint32_t base) {
+    const std::uint32_t bits = (base + 760U) << 20;
 #if defined(__CUDA_ARCH__)
     return __uint_as_float(bits);
 #elif defined(__HIP_DEVICE_COMPILE__)

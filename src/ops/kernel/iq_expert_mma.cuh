@@ -68,6 +68,12 @@ constexpr IqGridTable<std::uint64_t, 64> mxb3_book_table() {
     return table;
 }
 
+constexpr IqGridTable<std::uint32_t, 1024> vq4b6_book_table() {
+    IqGridTable<std::uint32_t, 1024> table{};
+    for (int i = 0; i < 1024; ++i) { table.words[i] = ops::iq::kVq4b6Books[i]; }
+    return table;
+}
+
 constexpr IqGridTable<std::uint32_t, 2048> iq1m_grid_table() {
     IqGridTable<std::uint32_t, 2048> table{};
     for (int i = 0; i < 2048; ++i) {
@@ -87,10 +93,11 @@ constexpr IqGridTable<std::uint32_t, 2048> iq1m_grid_table() {
 
 // Constant initialization from constexpr functions: nothing runs, so nothing can throw.
 // NOLINTBEGIN(bugprone-throwing-static-initialization)
-__device__ const IqGridTable<std::uint64_t, 256> kIq2XxsDeviceGrid = iq2xxs_grid_table();
-__device__ const IqGridTable<std::uint64_t, 512> kIq2XsDeviceGrid  = iq2xs_grid_table();
-__device__ const IqGridTable<std::uint32_t, 2048> kIq1MDeviceGrid  = iq1m_grid_table();
-__device__ const IqGridTable<std::uint64_t, 64> kMxb3DeviceBooks   = mxb3_book_table();
+__device__ const IqGridTable<std::uint64_t, 256> kIq2XxsDeviceGrid  = iq2xxs_grid_table();
+__device__ const IqGridTable<std::uint64_t, 512> kIq2XsDeviceGrid   = iq2xs_grid_table();
+__device__ const IqGridTable<std::uint32_t, 2048> kIq1MDeviceGrid   = iq1m_grid_table();
+__device__ const IqGridTable<std::uint64_t, 64> kMxb3DeviceBooks    = mxb3_book_table();
+__device__ const IqGridTable<std::uint32_t, 1024> kVq4b6DeviceBooks = vq4b6_book_table();
 
 // NOLINTEND(bugprone-throwing-static-initialization)
 
@@ -500,6 +507,105 @@ struct IqLaneMxb3 {
     }
 };
 
+// VQ4B6_BOOK32 chunk: [0, 768) the code words, lane L's u32 (u, r) at 16 L + 4 (2 u + r) for u < 2
+// and at 512 + 8 L + 4 r for u = 2. Row g + 8 r's sixteen 6-bit codes n = 2 ib + h (h: weights 8 t
+// + 4 h
+// .. + 3) are bits 6 (n % 5) .. + 5 of word n / 5, and code 15 the top two bits of words 0, 1, 2;
+// [768, 896) the descriptors (book in bits 0..4, gain in 5..7), quad g's 16 bytes at 768 + 16 g
+// (byte 8 r + ib), which the quad's four lanes read alike; [896, 912) the base bytes of rows g, g +
+// 8 as the halfword at 896 + 2 g. A code is an entry of the book (bits 0..4) and a complement bit.
+// Level per 32 K.
+struct IqLaneVq4b6 {
+    using Layout                          = ops::iq::Vq4b6Chunk;
+    static constexpr int kChunkBytes      = Layout::kBytes;
+    static constexpr bool kPer16          = false;
+    static constexpr bool kQuadScales     = false;
+    static constexpr bool kSubBlockScales = false;
+    static constexpr int kGridWords       = 1024;
+    using GridWord                        = std::uint32_t;
+    static_assert(sizeof(kVq4b6DeviceBooks.words) == kGridWords * sizeof(GridWord));
+
+    struct QuadScales {};
+
+    struct Raw {
+        uint4 code_low;
+        uint2 code_high;
+        uint4 descriptors;
+        std::uint32_t base;
+    };
+
+    __device__ static const GridWord* device_grid() { return kVq4b6DeviceBooks.words; }
+
+    template <bool Stream>
+    __device__ static Raw load(const std::uint8_t* chunk, int lane) {
+        const int g = lane >> 2;
+        Raw raw;
+        raw.code_low  = iq_record_load<Stream, uint4>(chunk + 16 * lane);
+        raw.code_high = iq_record_load<Stream, uint2>(chunk + Layout::kCodeHighOffset + 8 * lane);
+        raw.descriptors =
+            __ldg(reinterpret_cast<const uint4*>(chunk + Layout::kDescriptorOffset + 16 * g));
+        raw.base =
+            __ldg(reinterpret_cast<const unsigned short*>(chunk + Layout::kBaseOffset + 2 * g));
+        return raw;
+    }
+
+    __device__ static std::uint32_t scale_word(const Raw& /*raw*/) { return 0; }
+
+    __device__ static QuadScales quad_scales(const std::uint32_t (& /*words*/)[4]) { return {}; }
+
+    __device__ static int level(const Raw& raw, QuadScales /*q*/, int r, int ib, int /*h*/) {
+        return 7 + static_cast<int>(
+                       (word_at(raw.descriptors, 2 * r + (ib >> 2)) >> (8 * (ib & 3) + 5)) & 7U);
+    }
+
+    __device__ static float d8(const Raw& raw, int r) {
+        return ops::iq::vq4_row_scale((raw.base >> (8 * r)) & 0xFFU);
+    }
+
+    __device__ static std::uint32_t code_word(const Raw& raw, int r, int u) {
+        if (u < 2) { return word_at(raw.code_low, 2 * u + r); }
+        return r == 0 ? raw.code_high.x : raw.code_high.y;
+    }
+
+    // Row r's code n: its entry in bits 2..6 (a byte offset into the book) and its complement mask.
+    __device__ static void code(const Raw& raw, int r, int n, std::uint32_t& entry,
+                                std::uint32_t& mask) {
+        if (n < 15) {
+            const std::uint32_t word = code_word(raw, r, n / 5);
+            const int shift          = 6 * (n % 5);
+            entry                    = shift < 2 ? word << (2 - shift) : word >> (shift - 2);
+            mask =
+                static_cast<std::uint32_t>(static_cast<std::int32_t>(word << (26 - shift)) >> 31);
+        } else {
+            const std::uint32_t top = (code_word(raw, r, 0) >> 28) & 0xCU;
+            entry                   = top | ((code_word(raw, r, 1) >> 26) & 0x30U) |
+                                      ((code_word(raw, r, 2) >> 24) & 0x40U);
+            mask =
+                static_cast<std::uint32_t>(static_cast<std::int32_t>(code_word(raw, r, 2)) >> 31);
+        }
+    }
+
+    __device__ static void decode(const Raw& raw, int ib, const GridWord* grid,
+                                  std::uint32_t (&w)[2][2]) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const std::uint32_t descriptors = word_at(raw.descriptors, 2 * r + (ib >> 2));
+            const int byte                  = 8 * (ib & 3);
+            const std::uint32_t book =
+                (byte == 0 ? descriptors << 7 : descriptors >> (byte - 7)) & 0xF80U;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                std::uint32_t entry;
+                std::uint32_t mask;
+                code(raw, r, 2 * ib + h, entry, mask);
+                const auto* at =
+                    reinterpret_cast<const std::uint8_t*>(grid) + (book | (entry & 0x7CU));
+                w[r][h] = *reinterpret_cast<const GridWord*>(at) ^ mask;
+            }
+        }
+    }
+};
+
 // The lane codec of an IqExpertCodec.
 template <IqExpertCodec>
 struct IqLaneOf;
@@ -527,6 +633,11 @@ struct IqLaneOf<IqExpertCodec::Mxfp4> {
 template <>
 struct IqLaneOf<IqExpertCodec::Mxb3> {
     using Lane = IqLaneMxb3;
+};
+
+template <>
+struct IqLaneOf<IqExpertCodec::Vq4b6> {
+    using Lane = IqLaneVq4b6;
 };
 
 template <IqExpertCodec Codec>

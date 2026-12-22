@@ -66,6 +66,7 @@ target that do not keep their source codes (Section 3.8, admission record Sectio
 | Canonical name | Code | K group | Block scale |
 |---|---|---:|---|
 | `MXB3_BOOK64` | 3-bit index into one of 64 fixed eight-entry books | 32 | one power of two and one book per group |
+| `VQ4B6_BOOK32` | 6-bit index of four weights into one of 32 fixed books (Section 3.9) | 32 | one gain and one book per group, one scale per 256 weights |
 
 This is a closed registry, not a template from which arbitrary scalar types, bit widths, and group
 sizes may be constructed. In particular, `FP16`, `I64`, `Q4G32_F16S`, `Q6G128_F16S`, and
@@ -539,6 +540,41 @@ each weight, the lower one on a tie. Importances are first scaled to integers of
 sub-block, which makes the choice exact. The decode oracle is the formula above
 (`tools/reference/deepseek_v4_1_flash/ninfer_decode.py`); integer-activation (A8) execution is a
 private implementation profile.
+
+### 3.9 Vector-coded weights: `VQ4B6_BOOK32`
+
+`VQ4B6_BOOK32` represents a matrix `[N,K]` (`K % 256 == 0`) as row segments of 256 weights in eight
+32-weight sub-blocks `ib`, each of eight groups `m` of four weights, as 57 bytes:
+
+```text
+byte 0                B, the base byte, any value
+byte 1 + ib           sub-block descriptor: book b in bits 0..4, gain g in bits 5..7
+bytes 9 + 6 ib .. +5  the 6-bit codes: the code of weights 32 ib + 4 m + j, j in [0,4), in bits
+                      6 m .. 6 m + 5 of this little-endian 48-bit field; its bits 0..4 are the entry
+                      i, bit 5 the complement s
+v = BOOKS[b][i][j]    if s = 0
+v = -1 - BOOKS[b][i][j]  if s = 1
+w = v * (7 + g) * (1 + (B mod 8) / 8) * 2^(floor(B / 8) - 32)
+```
+
+The 32 books of 32 entries of four int8 values are fixed and normative:
+`tools/artifact/vq4b6.py::BOOKS`. The complement is the bitwise NOT of the int8 values, so one table of
+32 entries serves 64 codes. Every bit pattern is valid. Every value is an integer of at most 11
+significant bits times a base scale of four, exact in binary32, and the scale factors into the
+integer level `7 + g` in `[7, 14]` and a normal binary32 factor per row segment, whose bits are
+`(B + 760) << 20`. The format has no exact zero: a segment of zeros takes base 0 and values below
+`2^-21`.
+
+The producer (`tools/convert/deepseek_v4_1_flash/vq4_encode.py`, `vq4_encoder.cpp`) encodes from the
+represented source values and a column importance. The starting scale of a segment is its weighted RMS
+times `SCALE_PER_RMS`. For each sub-block it searches every code of every book at every gain and takes
+the descriptor with the least weighted squared error, the lowest on a tie. It then stretches the row's
+scales so that the weighted projection of the encoded row on its source equals the source, and rounds
+them to base bytes, carrying the rounding error of that projection from segment to segment. The decode
+oracle is the formula above (`tools/reference/deepseek_v4_1_flash/ninfer_decode.py`).
+
+Unlike `MXB3_BOOK64` it does not keep the source's exponents: at this size a free scale per segment
+and a gain per sub-block chosen by the encoder take the place of the exponent bits.
 
 ## 4. Grouped signed-integer tensor model
 

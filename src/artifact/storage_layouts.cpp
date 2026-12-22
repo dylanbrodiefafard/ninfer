@@ -52,8 +52,9 @@ constexpr std::uint64_t kSuperBlockK = 256;
 
 // Bytes of one 256-weight row segment of a format that `layout` admits: a GGUF super-block
 // (ggml-common.h block_iq1_m, block_iq2_xxs, block_iq2_xs, block_q5_K), the MXFP4_E2M1
-// segment of eight UE8M0 scales and 128 code bytes (storage-layouts.md Section 8.6), or the
-// MXB3_BOOK64 segment of a base word, eight descriptors and 96 code bytes (Section 8.7).
+// segment of eight UE8M0 scales and 128 code bytes (storage-layouts.md Section 8.6), the
+// MXB3_BOOK64 segment of a base word, eight descriptors and 96 code bytes (Section 8.7), or the
+// VQ4B6_BOOK32 segment of a base byte, eight descriptors and 48 code bytes (Section 8.8).
 std::uint64_t ggml_block_bytes(NumericFormat format, StorageLayout layout) {
     if (layout == StorageLayout::IqLaneTilesV1) {
         switch (format) {
@@ -67,9 +68,11 @@ std::uint64_t ggml_block_bytes(NumericFormat format, StorageLayout layout) {
             return 136;
         case NumericFormat::MXB3_BOOK64:
             return 105;
+        case NumericFormat::VQ4B6_BOOK32:
+            return 57;
         default:
             throw ArtifactError("iq-lane-tiles-v1 requires GGML_IQ1_M, GGML_IQ2_XXS, GGML_IQ2_XS, "
-                                "MXFP4_E2M1, or MXB3_BOOK64");
+                                "MXFP4_E2M1, MXB3_BOOK64, or VQ4B6_BOOK32");
         }
     }
     if (format != NumericFormat::GGML_Q5_K) {
@@ -128,6 +131,8 @@ std::string_view format_name(NumericFormat format) noexcept {
         return "MXFP4_E2M1";
     case NumericFormat::MXB3_BOOK64:
         return "MXB3_BOOK64";
+    case NumericFormat::VQ4B6_BOOK32:
+        return "VQ4B6_BOOK32";
     }
     return {};
 }

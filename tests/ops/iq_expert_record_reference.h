@@ -13,6 +13,7 @@
 #include "ninfer/ops/iq_expert_record.h"
 #include "ops/kernel/iq_grids.h"
 #include "ops/mxb3_record_reference.h"
+#include "ops/vq4b6_record_reference.h"
 
 #include <array>
 #include <cmath>
@@ -40,6 +41,8 @@ inline constexpr int kTileRows = ops::kIqTileRows;
         return 74;
     case IqExpertCodec::Mxb3:
         return kMxb3SegmentBytes;
+    case IqExpertCodec::Vq4b6:
+        return kVq4b6SegmentBytes;
     case IqExpertCodec::Mxfp4:
         return 136;
     }
@@ -151,6 +154,9 @@ inline void dequantize_block(IqExpertCodec codec, const std::uint8_t* b, double*
     case IqExpertCodec::Mxb3:
         mxb3_dequantize_segment(b, y);
         return;
+    case IqExpertCodec::Vq4b6:
+        vq4b6_dequantize_segment(b, y);
+        return;
     case IqExpertCodec::Mxfp4: {
         // OCP MX: weight 32 ib + k is E2M1(code) * 2^(scale[ib] - 127); code of weight j in the
         // low (j even) or high nibble of byte 8 + j / 2.
@@ -186,6 +192,10 @@ inline std::uint16_t random_half(std::mt19937_64& rng, int min_exp, int max_exp)
 inline void random_block(IqExpertCodec codec, std::mt19937_64& rng, std::uint8_t* b) {
     if (codec == IqExpertCodec::Mxb3) {
         mxb3_random_segment(rng, b);
+        return;
+    }
+    if (codec == IqExpertCodec::Vq4b6) {
+        vq4b6_random_segment(rng, b);
         return;
     }
     const int bytes = block_bytes(codec);
@@ -281,11 +291,16 @@ inline void pack_chunk(IqExpertCodec codec, const std::uint8_t* const (&rows)[kT
         mxb3_pack_chunk(rows, out);
         return;
     }
+    if (codec == IqExpertCodec::Vq4b6) {
+        vq4b6_pack_chunk(rows, out);
+        return;
+    }
     for (int lane = 0; lane < 32; ++lane) {
         const int g = lane >> 2;
         const int t = lane & 3;
         switch (codec) {
         case IqExpertCodec::Mxb3:
+        case IqExpertCodec::Vq4b6:
             break; // packed above
         case IqExpertCodec::Iq2Xxs: {
             std::uint8_t idx[16]  = {};

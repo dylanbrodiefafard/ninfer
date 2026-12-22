@@ -3,6 +3,7 @@
 #include "ops/kernel/iq_expert_mma.cuh"
 #include "ops/kernel/iq_grids.h"
 #include "ops/mxb3_record_reference.h"
+#include "ops/vq4b6_record_reference.h"
 
 #include <array>
 #include <bit>
@@ -137,9 +138,8 @@ void check(const ninfer::DeviceContext& device, std::string_view name,
 // Every weight of `chunks` as the lanes of one warp decode it: lane L writes weight
 // 256 rho + 32 ib + 8 t + j of each chunk as code * level * d8, with the chunk loaded through
 // either load path.
-template <bool Stream>
-__global__ void decode_mxb3_chunks(const std::uint8_t* chunks, int count, float* weights) {
-    using Codec = mma::IqLaneMxb3;
+template <class Codec, bool Stream>
+__global__ void decode_book_chunks(const std::uint8_t* chunks, int count, float* weights) {
     __shared__ __align__(16) typename Codec::GridWord grid[Codec::kGridWords];
     mma::iq_stage_grid<Codec>(grid);
     __syncthreads();
@@ -147,8 +147,8 @@ __global__ void decode_mxb3_chunks(const std::uint8_t* chunks, int count, float*
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     for (int c = static_cast<int>(blockIdx.x) * (static_cast<int>(kThreads) / 32) + warp; c < count;
          c += static_cast<int>(gridDim.x * kThreads / 32)) {
-        const typename Codec::Raw raw =
-            Codec::load<Stream>(chunks + static_cast<std::ptrdiff_t>(c) * Codec::kChunkBytes, lane);
+        const typename Codec::Raw raw = Codec::template load<Stream>(
+            chunks + static_cast<std::ptrdiff_t>(c) * Codec::kChunkBytes, lane);
 #pragma unroll
         for (int ib = 0; ib < mma::kSubBlocks; ++ib) {
             std::uint32_t words[2][2];
@@ -170,33 +170,47 @@ __global__ void decode_mxb3_chunks(const std::uint8_t* chunks, int count, float*
     }
 }
 
-// Uniform random descriptors and codes, and every admitted base word: 2048 chunks hold each
+// The test reference of a book-coded format.
+struct BookFormat {
+    const char* name;
+    int segment_bytes;
+    int first_base; // Admitted base bytes: first_base .. first_base + bases - 1.
+    int bases;
+    void (*random_segment)(std::mt19937_64&, std::uint8_t*);
+    void (*dequantize)(const std::uint8_t*, double*);
+    void (*pack_chunk)(const std::uint8_t* const (&)[16], std::uint8_t*);
+};
+
+// Uniform random descriptors and codes, and every admitted base byte: 2048 chunks hold each
 // (descriptor, code) pair in every lane position many times over. The reference values are exact,
 // so the comparison is too.
-void check_mxb3(const ninfer::DeviceContext& device) {
-    namespace ref          = ninfer::test::iq_record;
+template <class Codec>
+void check_books(const ninfer::DeviceContext& device, const BookFormat& format) {
     constexpr int kChunks  = 2048;
     constexpr int kWeights = 4096;
     std::mt19937_64 rng(3);
-    std::vector<std::uint8_t> chunks(static_cast<std::size_t>(kChunks) * ref::kMxb3ChunkBytes);
+    const auto chunk_bytes = static_cast<std::size_t>(16) * format.segment_bytes;
+    if (chunk_bytes != Codec::kChunkBytes) { throw std::logic_error("chunk bytes"); }
+    std::vector<std::uint8_t> chunks(kChunks * chunk_bytes);
     std::vector<float> expected(static_cast<std::size_t>(kChunks) * kWeights);
-    std::array<std::uint8_t, ref::kMxb3ChunkBytes> segments{};
+    std::vector<std::uint8_t> segments(chunk_bytes);
     std::array<double, 256> decoded{};
     for (int c = 0; c < kChunks; ++c) {
         const std::uint8_t* rows[16];
         for (int rho = 0; rho < 16; ++rho) {
-            std::uint8_t* segment = segments.data() + rho * ref::kMxb3SegmentBytes;
-            ref::mxb3_random_segment(rng, segment);
-            segment[0] = static_cast<std::uint8_t>(8 + (16 * c + rho) % 245);
-            rows[rho]  = segment;
-            ref::mxb3_dequantize_segment(segment, decoded.data());
+            std::uint8_t* segment =
+                segments.data() + static_cast<std::ptrdiff_t>(rho) * format.segment_bytes;
+            format.random_segment(rng, segment);
+            segment[0] =
+                static_cast<std::uint8_t>(format.first_base + (16 * c + rho) % format.bases);
+            rows[rho] = segment;
+            format.dequantize(segment, decoded.data());
             for (int k = 0; k < 256; ++k) {
                 expected[static_cast<std::size_t>(c) * kWeights + 256 * rho + k] =
                     static_cast<float>(decoded[k]);
             }
         }
-        ref::mxb3_pack_chunk(rows,
-                             chunks.data() + static_cast<std::size_t>(c) * ref::kMxb3ChunkBytes);
+        format.pack_chunk(rows, chunks.data() + static_cast<std::size_t>(c) * chunk_bytes);
     }
     ninfer::DeviceBuffer input(chunks.size());
     input.copy_from_host(chunks.data(), chunks.size());
@@ -204,7 +218,8 @@ void check_mxb3(const ninfer::DeviceContext& device) {
     std::vector<float> actual(expected.size());
     for (const bool stream : {false, true}) {
         CUDA_CHECK(cudaMemset(output.p, 0xFF, output.bytes));
-        const auto kernel = stream ? decode_mxb3_chunks<true> : decode_mxb3_chunks<false>;
+        const auto kernel =
+            stream ? decode_book_chunks<Codec, true> : decode_book_chunks<Codec, false>;
         kernel<<<16, kThreads, 0, device.stream>>>(static_cast<const std::uint8_t*>(input.p),
                                                    kChunks, static_cast<float*>(output.p));
         CUDA_CHECK(cudaGetLastError());
@@ -212,13 +227,14 @@ void check_mxb3(const ninfer::DeviceContext& device) {
         output.copy_to_host(actual.data(), actual.size() * sizeof(float));
         for (std::size_t i = 0; i < actual.size(); ++i) {
             if (!(actual[i] == expected[i])) {
-                throw std::runtime_error("MXB3_BOOK64 chunk " + std::to_string(i / kWeights) +
-                                         " row " + std::to_string(i % kWeights / 256) + " weight " +
-                                         std::to_string(i % 256));
+                throw std::runtime_error(
+                    std::string(format.name) + " chunk " + std::to_string(i / kWeights) + " row " +
+                    std::to_string(i % kWeights / 256) + " weight " + std::to_string(i % 256));
             }
         }
     }
-    std::cout << "OK MXB3_BOOK64: " << kChunks << " random chunks through both load paths\n";
+    std::cout << "OK " << format.name << ": " << kChunks
+              << " random chunks through both load paths\n";
 }
 
 } // namespace
@@ -229,7 +245,13 @@ int main() {
         check<mma::IqLaneIq1M>(device, "IQ1_M", ggml::kIq1sGrid);
         check<mma::IqLaneIq2Xxs>(device, "IQ2_XXS", ggml::kIq2xxsGrid);
         check<mma::IqLaneIq2Xs>(device, "IQ2_XS", ggml::kIq2xsGrid);
-        check_mxb3(device);
+        namespace ref = ninfer::test::iq_record;
+        check_books<mma::IqLaneMxb3>(device, {"MXB3_BOOK64", ref::kMxb3SegmentBytes, 8, 245,
+                                              ref::mxb3_random_segment,
+                                              ref::mxb3_dequantize_segment, ref::mxb3_pack_chunk});
+        check_books<mma::IqLaneVq4b6>(
+            device, {"VQ4B6_BOOK32", ref::kVq4b6SegmentBytes, 0, 256, ref::vq4b6_random_segment,
+                     ref::vq4b6_dequantize_segment, ref::vq4b6_pack_chunk});
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "IQ lane decode: " << error.what() << '\n';

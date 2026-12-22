@@ -9,7 +9,7 @@
 # share their budget, and a step that is cut off restarts from zero.
 #
 # BUILD_DIR is the build directory inside the ninfer-dylan-varwidth-build volume (/build/...), RECORDS
-# the output of tools/parity/deepseek_v4_1_flash/mxb3_records.py.
+# the output of tools/parity/deepseek_v4_1_flash/book_records.py --codec mxb3.
 set -euo pipefail
 (($# == 3)) || {
     echo "usage: $0 BUILD_DIR RECORDS RESULTS_DIR" >&2

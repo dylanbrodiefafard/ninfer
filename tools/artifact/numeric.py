@@ -78,6 +78,17 @@ class MicroscalingFormat:
     group_size: int
 
 
+@dataclass(frozen=True, slots=True)
+class VectorBookFormat:
+    """Vector-coded weights (``tensor-formats.md`` Section 3.9): each ``code_bits``-bit code selects
+    ``code_weights`` K-consecutive weights from the book of their ``group_size`` weights."""
+
+    name: str
+    code_bits: int
+    code_weights: int
+    group_size: int
+
+
 NumericFormat: TypeAlias = (
     DirectFormat
     | QuantFormat
@@ -86,6 +97,7 @@ NumericFormat: TypeAlias = (
     | ExpertCodeFormat
     | GgmlBlockFormat
     | MicroscalingFormat
+    | VectorBookFormat
 )
 
 
@@ -107,6 +119,7 @@ GGML_IQ2_XS = GgmlBlockFormat("GGML_IQ2_XS", 74, 256)
 GGML_Q5_K = GgmlBlockFormat("GGML_Q5_K", 176, 256)
 MXFP4_E2M1 = MicroscalingFormat("MXFP4_E2M1", 4, 32)
 MXB3_BOOK64 = MicroscalingFormat("MXB3_BOOK64", 3, 32)
+VQ4B6_BOOK32 = VectorBookFormat("VQ4B6_BOOK32", 6, 4, 32)
 
 
 DIRECT_FORMATS = MappingProxyType({item.name: item for item in (BF16, FP32, I32)})
@@ -120,6 +133,7 @@ GGML_BLOCK_FORMATS = MappingProxyType(
     {item.name: item for item in (GGML_IQ1_M, GGML_IQ2_XXS, GGML_IQ2_XS, GGML_Q5_K)}
 )
 MICROSCALING_FORMATS = MappingProxyType({item.name: item for item in (MXFP4_E2M1, MXB3_BOOK64)})
+VECTOR_BOOK_FORMATS = MappingProxyType({VQ4B6_BOOK32.name: VQ4B6_BOOK32})
 NUMERIC_FORMATS = MappingProxyType(
     {
         **DIRECT_FORMATS,
@@ -129,6 +143,7 @@ NUMERIC_FORMATS = MappingProxyType(
         **EXPERT_CODE_FORMATS,
         **GGML_BLOCK_FORMATS,
         **MICROSCALING_FORMATS,
+        **VECTOR_BOOK_FORMATS,
     }
 )
 
@@ -226,6 +241,8 @@ __all__ = [
     "Q5G64_F16S",
     "Q6G64_F16S",
     "QUANT_FORMATS",
+    "VECTOR_BOOK_FORMATS",
+    "VQ4B6_BOOK32",
     "W8G32_F16S",
     "DirectFormat",
     "ExpertCodeFormat",
@@ -235,6 +252,7 @@ __all__ = [
     "NumericFormat",
     "Nvfp4Format",
     "QuantFormat",
+    "VectorBookFormat",
     "decode_e2m1_word",
     "decode_e4m3fn_word",
     "get_format",

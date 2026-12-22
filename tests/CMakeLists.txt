@@ -796,6 +796,8 @@ set_tests_properties(ninfer_iq_clamped_experts_real_test PROPERTIES
 ninfer_add_op_test(ninfer_iq_lane_decode_test SOURCES ops/test_iq_lane_decode.cu)
 ninfer_add_test(ninfer_mxb3_record_reference_test SOURCES ops/test_mxb3_record_reference.cpp)
 set_property(TEST ninfer_mxb3_record_reference_test APPEND PROPERTY LABELS cpu)
+ninfer_add_test(ninfer_vq4b6_record_reference_test SOURCES ops/test_vq4b6_record_reference.cpp)
+set_property(TEST ninfer_vq4b6_record_reference_test APPEND PROPERTY LABELS cpu)
 ninfer_add_test(ninfer_mxfp4_lane_test SOURCES ops/test_mxfp4_lane.cpp)
 set_property(TEST ninfer_mxfp4_lane_test APPEND PROPERTY LABELS cpu)
 ninfer_add_test(ninfer_mxb3_lane_test SOURCES ops/test_mxb3_lane.cpp)
