@@ -10,9 +10,17 @@ Early stop for way B of `plans/deepseek-1214-speed-after-b.md` (branch `deepseek
 - Needs 30 GB of available RAM, no server on any card, and no heavy CPU work beside it. Its own host memory is under 1 GB.
 - Results: `out/tmp-overlap-probe/results/`, verdict in `report.txt`. The folder must not exist before the run.
 
-**Rule, fixed before the run** (`report.py`): the score is prefill speed kept + decode speed kept. A stream mode passes on a card with a mean score
-of at least 1.05 and a mean decode call at most 3 times as long, at 5 columns (1 request) and at 13 columns (4 requests), and only if neither side blocks the
-other. The two R9700s need one common mode that passes, the 5090 one. Way B stops if complete results show that either has none. Missing results give no verdict.
+**Rule, fixed before the run** (`report.py`; changed once, on 12-22, before any result existed). The score is prefill speed kept + decode speed kept. Decode sizes are
+5 columns (1 request) and 13 columns (4 requests). Settings are normal and high decode priority; one in which a side blocks the other does not count.
+
+- **PASS:** on both kinds of card a setting has a mean score of at least 1.05 at both sizes, the same one on both R9700s, and a mean decode call at most 3 times as long.
+- **PASS, SLOW DECODE:** the same, but decode calls take more than 3 times as long. Today decode stands still during a prefill step, so this can still be better.
+- **STOP:** on some card no setting reaches 1.05 at either size, or every setting blocks.
+- **UNCLEAR:** the rest, for example a score that is good at one size only, or a different setting on each R9700.
+- **NO VERDICT:** a card's results are incomplete, and the complete ones do not already show a STOP.
+
+After a pass the report estimates what a running answer gets beside a prefill, against today's average over a step of 16,384 tokens and its 12 decode rounds.
+It adds the delays of both kinds of card. The longest pause is not measured; the report gives a rough upper estimate.
 
 ## What runs
 

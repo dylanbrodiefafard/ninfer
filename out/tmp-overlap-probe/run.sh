@@ -67,12 +67,13 @@ done
 
 mkdir "$results"
 
+# When docker does not answer, a program may still be there. pgrep would hide that: it and docker
+# both return 1.
 # shellcheck disable=SC2329 # called by finish
-# Only pgrep's status 1 means that none is left; a docker error does not.
 running() {
-  local status=0
-  docker exec "$container" pgrep -f "$build/bench/overlap_" >/dev/null || status=$?
-  ((status != 1))
+  local list
+  list=$(docker exec "$container" ps -eo args) || return 0
+  grep -qF "$build/bench/overlap_" <<<"$list"
 }
 
 # Both locks stay held until no probe program is left, even one that SIGKILL cannot end.
