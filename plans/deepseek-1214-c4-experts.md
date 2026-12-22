@@ -546,6 +546,11 @@ The panel has 8 sessions with 3 different prompts (5, 2 and 1 sessions). The coo
 - **Gate and up with error feedback help,** even beside VQ4B6 downs. The list in use, with IQ1_M downs beside them, is not tested directly.
 - **Which list:** B with 1 GB more needs the server test `margin`, which fills both R9700s to the limit. If that fails, `b-downs` takes its
   place. `bm-downs` stays a spare: at the smaller size it has more turn control, but misses 4.28% on coding and 4.88% on recent private chats.
+- **`margin` passed (05:14), so B with 1 GB more stays first.** The list needs 83,197,935,616 bytes. Each R9700 takes 32,852,784,896 with the
+  128 MiB margin, and the 5090 took 17,607,407,196 with the synthetic pack: 83,312,976,988 in all, 115 MB more than needed. With the packer's
+  5090 limit of 17,592,673,884 it is 100 MB. Each card can leave a gap smaller than one record (at most 18.8 MB), so at most 56 MB is lost.
+  If the 5090 gets more than about 44 MB less in the real pack, this no longer holds for certain, so its own start decides on Tuesday evening.
+  `b-downs` has 1.1 GB to spare.
 - **Noise:** `packed-again` differs from `packed` by -0.0005 on average, by up to 0.0066 in one session and 1.1 in one row. Only 128
   of 1,024 rows are equal.
 

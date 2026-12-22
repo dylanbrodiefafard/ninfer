@@ -7,9 +7,7 @@ control much more precision. With one request it is about 3 to 4% slower. How mu
 
 **What you decide:** which pack goes first, and whether 3 to 4% less speed with one request is fine. Every new pack costs about that much.
 
-**Two answers are still missing:**
-- *About 06:45:* does B fit? It needs 1 GB more on the R9700s than the smaller B. A server test fills both cards to the limit. If it
-  fails, the smaller B takes B's place.
+**One answer is still missing:**
 - *About 08:40:* is B's answer quality on coding and News at least as good as today's? Its real contents are tested on the model.
 
 **No finished pack is scored yet.** That happens on Tuesday evening. If neither B nor A does well there, today's pack stays.
@@ -62,6 +60,7 @@ pack was chosen with all coding tasks, though not with recent private chats.
 | The new format in the second, smaller part | measured | Probably slightly worse on coding and News, so B doesn't use it there. |
 | More experts at 3 bits | measured | Closer to the full model on coding. |
 | Turn starts with thinking off | measured, only 4 cases | With many experts at 3 bits the model mostly calls a tool, as the full model does. Today's pack leans to prose. |
+| Memory for B's extra 1 GB | measured with a synthetic pack | It fits. Both R9700s were full to within 8 MB, during 16 requests at once and one prompt of 390,000 tokens. The lowest free memory was 186 MB and did not shrink. By calculation B leaves about 100 MB free of the space for experts. B's own check follows on Tuesday evening. |
 | B's real contents, before the pack is put together | **untested** | *About 08:40:* coding and News. |
 | B, smaller B and A as finished packs | **untested** | Tuesday evening: coding, turn starts, News and speed. |
 
