@@ -473,7 +473,8 @@ void parse_tools(const Json& body, ResponsesRequest& out) {
             }
             parameters = item.at("parameters");
         }
-        if (item.contains("strict") && !item.at("strict").is_null()) {
+        const bool explicit_strict = item.contains("strict") && !item.at("strict").is_null();
+        if (explicit_strict) {
             if (!item.at("strict").is_boolean()) {
                 bad_request("function strict must be a boolean", "tools");
             }
@@ -489,11 +490,13 @@ void parse_tools(const Json& body, ResponsesRequest& out) {
                                 {"parameters", parameters},
                                 {"strict", false}};
         if (!tool.description.empty()) { canonical["description"] = tool.description; }
-        Json nested = {
-            {"type", "function"},
-            {"function", Json{{"name", tool.name}, {"parameters", parameters}, {"strict", false}}}};
-        if (!tool.description.empty()) { nested["function"]["description"] = tool.description; }
-        tool.definition_json = nested.dump();
+        // Prompts render this object verbatim, in the key order of a Chat declaration. The response
+        // echoes the resolved strict value; the prompt shows only one the client sent.
+        Json function = {{"name", tool.name}};
+        if (!tool.description.empty()) { function["description"] = tool.description; }
+        function["parameters"] = parameters;
+        if (explicit_strict) { function["strict"] = false; }
+        tool.definition_json = Json{{"type", "function"}, {"function", std::move(function)}}.dump();
         out.generation.tools.push_back(std::move(tool));
         out.tools.push_back(std::move(canonical));
     }

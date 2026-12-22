@@ -373,6 +373,20 @@ int test_typed_items_and_tools() {
     const Json nested = Json::parse(request.generation.tools[0].definition_json);
     failures += check(nested.at("function").at("name") == "weather",
                       "Qwen prompt receives normalized nested function definition");
+    failures +=
+        check(nested.at("function").at("strict") == false && request.tools[0].at("strict") == false,
+              "an explicit strict reaches the prompt and the response");
+    for (const bool null : {false, true}) {
+        Json omitted = body;
+        omitted["tools"][0].erase("strict");
+        if (null) { omitted["tools"][0]["strict"] = nullptr; }
+        const ResponsesRequest parsed = parse_responses_request(omitted, limits());
+        failures += check(!Json::parse(parsed.generation.tools[0].definition_json)
+                                  .at("function")
+                                  .contains("strict") &&
+                              parsed.tools[0].at("strict") == false,
+                          "an omitted strict stays out of the prompt; the response reports false");
+    }
     return failures;
 }
 

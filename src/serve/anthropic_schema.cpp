@@ -166,7 +166,14 @@ void parse_tools(const Json& body, GenerationRequest& out) {
         const Json& parameters = item.at("input_schema");
         tool.parameters_json   = parameters.dump();
         function["parameters"] = parameters;
-        function["strict"]     = false;
+        // Prompts render the declaration verbatim, so an omitted or null strict stays out of it.
+        if (item.contains("strict") && !item.at("strict").is_null()) {
+            if (!item.at("strict").is_boolean()) {
+                bad_request("tool strict must be a boolean", "tools");
+            }
+            tool.strict        = item.at("strict").get<bool>();
+            function["strict"] = tool.strict;
+        }
         // Normalized OpenAI-style function tool object consumed verbatim by the
         // Qwen chat template's <tools> block (render_tools_system_block).
         tool.definition_json = Json{{"type", "function"}, {"function", std::move(function)}}.dump();

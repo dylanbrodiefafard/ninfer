@@ -381,7 +381,22 @@ int test_tools_and_choice() {
     failures += check(def.at("function").at("name") == "get_weather", "definition name");
     failures += check(def.at("function").at("parameters").at("required").at(0) == "city",
                       "input_schema mapped to parameters");
-    failures += check(def.at("function").at("strict") == false, "strict defaulted false");
+    failures += check(!def.at("function").contains("strict"), "omitted strict stays omitted");
+    for (const Json& value : {Json(nullptr), Json(false), Json(true)}) {
+        Json declared                  = body;
+        declared["tools"][0]["strict"] = value;
+        const auto parsed   = parse_messages_request(declared, default_limits()).tools.at(0);
+        const Json function = Json::parse(parsed.definition_json).at("function");
+        failures += check(value.is_null() ? !function.contains("strict")
+                                          : function.at("strict") == value &&
+                                                parsed.strict == value.get<bool>(),
+                          "a boolean strict is kept and a null one is dropped");
+    }
+    Json malformed                  = body;
+    malformed["tools"][0]["strict"] = "true";
+    failures +=
+        check(throws_api([&] { (void)parse_messages_request(malformed, default_limits()); }),
+              "a non-boolean strict is rejected");
 
     Json any           = body;
     any["tool_choice"] = Json{{"type", "any"}};

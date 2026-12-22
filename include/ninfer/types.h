@@ -792,6 +792,21 @@ enum class RecoveryEventKind : std::uint8_t {
     Exhausted,
     ForcedToolCall,
     ToolGrammar,
+    // A short exact loop was cut and the attempt continues before it.
+    LoopCut,
+    // A short exact loop was found but runs on.
+    LoopKept,
+};
+
+// Positions count the attempt's generated tokens.
+struct ShortLoopEvidence {
+    // One-based position of the first repeated token, and the unit's length.
+    std::size_t position = 0;
+    std::uint32_t period = 0;
+    // Repeated tokens when the loop was proved.
+    std::uint32_t repeated = 0;
+    // The attempt's tokens that remain, an appended reasoning close excluded.
+    std::size_t kept_tokens = 0;
 };
 
 enum class ToolGrammarIssue : std::uint8_t { None, FramingMismatch, SchemaInvalid, Truncated };
@@ -839,6 +854,8 @@ struct RecoveryEvent {
     std::optional<ResolvedSamplingParameters> sampling;
     std::optional<bool> enable_thinking;
     std::optional<ToolGrammarDiagnostic> tool_grammar;
+    // Present on LoopCut and LoopKept.
+    std::optional<ShortLoopEvidence> loop;
 };
 
 class OutputSink {
@@ -974,6 +991,15 @@ struct GenerationRecoveryStats {
     bool tool_free_retry                   = false;
     // Request-wide, including when the opener did not produce a valid tool call.
     bool forced_tool_call = false;
+    // Short loops cut from reasoning, those that closed it instead, and looping tool calls that
+    // were drawn again. None of them consumes an attempt.
+    std::uint32_t reasoning_loop_cuts   = 0;
+    std::uint32_t reasoning_loop_closes = 0;
+    std::uint32_t tool_loop_redraws     = 0;
+
+    [[nodiscard]] std::uint32_t loop_cuts() const noexcept {
+        return reasoning_loop_cuts + reasoning_loop_closes + tool_loop_redraws;
+    }
 };
 
 struct ReasoningLimitForcedToken {

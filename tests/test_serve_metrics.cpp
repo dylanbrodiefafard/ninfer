@@ -323,6 +323,20 @@ int main() {
                           contains(replay_metrics.prometheus_text(),
                                    "ninfer_recovery_discarded_content_tokens_total 1140\n"),
                       "replay event or terminal discard counters were lost");
+    ninfer::RecoveryEvent loop_event;
+    loop_event.kind  = ninfer::RecoveryEventKind::LoopCut;
+    loop_event.cause = "tool_argument_loop";
+    metrics.observe_recovery_event(loop_event);
+    loop_event.kind = ninfer::RecoveryEventKind::LoopKept;
+    metrics.observe_recovery_event(loop_event);
+    const auto loops = metrics.snapshot(inputs).prometheus_text();
+    failures += check(
+        contains(
+            loops,
+            "ninfer_recovery_events_total{cause=\"tool_argument_loop\",kind=\"loop_cut\"} 1\n") &&
+            contains(loops, "ninfer_recovery_events_total{cause=\"tool_argument_loop\",kind=\"loop_"
+                            "kept\"} 1\n"),
+        "short loop events lost their metric labels");
     for (const auto detail :
          {ninfer::runtime::kRecoveryBudgetExhausted, ninfer::runtime::kRecoveryKvExhausted,
           ninfer::runtime::kRecoveryOutputSpent}) {

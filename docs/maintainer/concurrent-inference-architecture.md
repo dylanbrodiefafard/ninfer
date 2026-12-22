@@ -421,6 +421,20 @@ token. Retry queue entries are bounded by admitted slots and checked against cur
 host restore holds its lane in copy-hold like an admission, so they keep decoding while the
 RAM or disk image copies, and a failed host restore cold-prefills the same lane.
 
+A frontend that provides `continue_generation` (DeepSeek) also gets short-loop cuts
+(`runtime/contract/short_loop.h`). A cut uses the retry queue and funding path but is not an attempt:
+the continuation prompt is the resident prompt plus the attempt's kept tokens, and the frontend
+replays those tokens from the attempt's initial session state, so parser, grammar, stop and budget
+state match a run that never looped. Kept tokens move from the output reservation into the prompt, so
+the footprint does not grow. The excluded token enters the plan's suppression list and therefore binds
+only the sample of the continuation's prefill, whatever the draft depth. Sampling is keyed by seed and
+position, and a continuation samples again at positions where the loop was drawn, so each cut advances
+the request's seed by one. Like the retry before a
+forced close, a cut is optional: the lane stays decodable until the continuation is funded, and
+otherwise resumes its loop. Reasoning withheld by the guard belongs to the request and is released
+before any other publication or terminal path. The request's service projection is raised to that of a
+fresh request with the remaining allowance.
+
 Calls remain unpublished until recovery accepts the terminal result. The executor charges each
 sampled token that contributed to streamed answer bytes or scores once, even when its bytes span
 deltas. Frontends carry token positions through UTF-8, framing and stop filtering. The protocol
