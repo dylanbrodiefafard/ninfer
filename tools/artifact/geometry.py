@@ -39,6 +39,8 @@ MXFP4_SEGMENT_BYTES = 136
 MXB3_SEGMENT_BYTES = 105
 # Bytes of one VQ4B6_BOOK32 row segment (Section 8.8): a base byte, eight descriptors, 48 code bytes.
 VQ4B6_SEGMENT_BYTES = 57
+# Bytes of the book table that ends each VQ4B6_BOOK32 plane.
+VQ4B6_TABLE_BYTES = 4096
 _SEGMENT_BYTES = {
     "MXFP4_E2M1": MXFP4_SEGMENT_BYTES,
     "MXB3_BOOK64": MXB3_SEGMENT_BYTES,
@@ -345,6 +347,7 @@ class IqLaneTilesGeometry:
     tiles: int
     k_blocks: int
     chunk_bytes: int
+    table_bytes: int
     plane_bytes: int
     payload_bytes: int
 
@@ -393,13 +396,14 @@ def _positive_shape(shape: Sequence[int], ranks: tuple[int, ...], layout: str) -
 def iq_lane_tiles_geometry(
     format: str | GgmlBlockFormat | MicroscalingFormat, shape: Sequence[int]
 ) -> IqLaneTilesGeometry:
-    _, block_bytes = _tile_format(format)
+    name, block_bytes = _tile_format(format)
     experts, rows, k = _positive_shape(shape, (3,), "iq-lane-tiles-v1")
     if rows % TILE_ROWS or k % SUPER_K:
         raise ValueError("iq-lane-tiles-v1 requires rows divisible by 16 and K divisible by 256")
     tiles, k_blocks = rows // TILE_ROWS, k // SUPER_K
     chunk_bytes = TILE_ROWS * block_bytes
-    plane_bytes = tiles * k_blocks * chunk_bytes
+    table_bytes = VQ4B6_TABLE_BYTES if name == "VQ4B6_BOOK32" else 0
+    plane_bytes = tiles * k_blocks * chunk_bytes + table_bytes
     return IqLaneTilesGeometry(
         experts=experts,
         rows=rows,
@@ -408,6 +412,7 @@ def iq_lane_tiles_geometry(
         tiles=tiles,
         k_blocks=k_blocks,
         chunk_bytes=chunk_bytes,
+        table_bytes=table_bytes,
         plane_bytes=plane_bytes,
         payload_bytes=experts * plane_bytes,
     )

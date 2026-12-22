@@ -135,18 +135,20 @@ void check(const ninfer::DeviceContext& device, std::string_view name,
     std::cout << "OK " << name << ": all " << kCases << " codes in every lane group\n";
 }
 
-// Every weight of `chunks` as the lanes of one warp decode it: lane L writes weight
+// Every weight of `chunks`, `Chunks` of them and then the codec's table if its planes hold one, as
+// the lanes of one warp decode it: lane L writes weight
 // 256 rho + 32 ib + 8 t + j of each chunk as code * level * d8, with the chunk loaded through
 // either load path.
-template <class Codec, bool Stream>
-__global__ void decode_book_chunks(const std::uint8_t* chunks, int count, float* weights) {
+template <class Codec, bool Stream, int Chunks>
+__global__ void decode_book_chunks(const std::uint8_t* chunks, float* weights) {
     __shared__ __align__(16) typename Codec::GridWord grid[Codec::kGridWords];
     mma::iq_stage_grid<Codec>(grid);
+    mma::iq_stage_plane_grid<Codec, Chunks>(grid, chunks);
     __syncthreads();
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
-    for (int c = static_cast<int>(blockIdx.x) * (static_cast<int>(kThreads) / 32) + warp; c < count;
-         c += static_cast<int>(gridDim.x * kThreads / 32)) {
+    for (int c = static_cast<int>(blockIdx.x) * (static_cast<int>(kThreads) / 32) + warp;
+         c < Chunks; c += static_cast<int>(gridDim.x * kThreads / 32)) {
         const typename Codec::Raw raw = Codec::template load<Stream>(
             chunks + static_cast<std::ptrdiff_t>(c) * Codec::kChunkBytes, lane);
 #pragma unroll
@@ -177,11 +179,12 @@ struct BookFormat {
     int first_base; // Admitted base bytes: first_base .. first_base + bases - 1.
     int bases;
     void (*random_segment)(std::mt19937_64&, std::uint8_t*);
-    void (*dequantize)(const std::uint8_t*, double*);
+    int table_bytes;
+    void (*dequantize)(const std::uint8_t* segment, const std::uint8_t* table, double* values);
     void (*pack_chunk)(const std::uint8_t* const (&)[16], std::uint8_t*);
 };
 
-// Uniform random descriptors and codes, and every admitted base byte: 2048 chunks hold each
+// Uniform random descriptors, codes and tables, and every admitted base byte: 2048 chunks hold each
 // (descriptor, code) pair in every lane position many times over. The reference values are exact,
 // so the comparison is too.
 template <class Codec>
@@ -191,7 +194,9 @@ void check_books(const ninfer::DeviceContext& device, const BookFormat& format) 
     std::mt19937_64 rng(3);
     const auto chunk_bytes = static_cast<std::size_t>(16) * format.segment_bytes;
     if (chunk_bytes != Codec::kChunkBytes) { throw std::logic_error("chunk bytes"); }
-    std::vector<std::uint8_t> chunks(kChunks * chunk_bytes);
+    std::vector<std::uint8_t> chunks(kChunks * chunk_bytes + format.table_bytes);
+    std::uint8_t* table = chunks.data() + kChunks * chunk_bytes;
+    for (int i = 0; i < format.table_bytes; ++i) { table[i] = static_cast<std::uint8_t>(rng()); }
     std::vector<float> expected(static_cast<std::size_t>(kChunks) * kWeights);
     std::vector<std::uint8_t> segments(chunk_bytes);
     std::array<double, 256> decoded{};
@@ -204,7 +209,7 @@ void check_books(const ninfer::DeviceContext& device, const BookFormat& format) 
             segment[0] =
                 static_cast<std::uint8_t>(format.first_base + (16 * c + rho) % format.bases);
             rows[rho] = segment;
-            format.dequantize(segment, decoded.data());
+            format.dequantize(segment, table, decoded.data());
             for (int k = 0; k < 256; ++k) {
                 expected[static_cast<std::size_t>(c) * kWeights + 256 * rho + k] =
                     static_cast<float>(decoded[k]);
@@ -218,10 +223,10 @@ void check_books(const ninfer::DeviceContext& device, const BookFormat& format) 
     std::vector<float> actual(expected.size());
     for (const bool stream : {false, true}) {
         CUDA_CHECK(cudaMemset(output.p, 0xFF, output.bytes));
-        const auto kernel =
-            stream ? decode_book_chunks<Codec, true> : decode_book_chunks<Codec, false>;
+        const auto kernel = stream ? decode_book_chunks<Codec, true, kChunks>
+                                   : decode_book_chunks<Codec, false, kChunks>;
         kernel<<<16, kThreads, 0, device.stream>>>(static_cast<const std::uint8_t*>(input.p),
-                                                   kChunks, static_cast<float*>(output.p));
+                                                   static_cast<float*>(output.p));
         CUDA_CHECK(cudaGetLastError());
         device.synchronize();
         output.copy_to_host(actual.data(), actual.size() * sizeof(float));
@@ -246,12 +251,14 @@ int main() {
         check<mma::IqLaneIq2Xxs>(device, "IQ2_XXS", ggml::kIq2xxsGrid);
         check<mma::IqLaneIq2Xs>(device, "IQ2_XS", ggml::kIq2xsGrid);
         namespace ref = ninfer::test::iq_record;
-        check_books<mma::IqLaneMxb3>(device, {"MXB3_BOOK64", ref::kMxb3SegmentBytes, 8, 245,
-                                              ref::mxb3_random_segment,
-                                              ref::mxb3_dequantize_segment, ref::mxb3_pack_chunk});
+        check_books<mma::IqLaneMxb3>(
+            device, {"MXB3_BOOK64", ref::kMxb3SegmentBytes, 8, 245, ref::mxb3_random_segment, 0,
+                     [](const std::uint8_t* segment, const std::uint8_t* /*table*/,
+                        double* values) { ref::mxb3_dequantize_segment(segment, values); },
+                     ref::mxb3_pack_chunk});
         check_books<mma::IqLaneVq4b6>(
             device, {"VQ4B6_BOOK32", ref::kVq4b6SegmentBytes, 0, 256, ref::vq4b6_random_segment,
-                     ref::vq4b6_dequantize_segment, ref::vq4b6_pack_chunk});
+                     ref::kVq4b6TableBytes, ref::vq4b6_dequantize_segment, ref::vq4b6_pack_chunk});
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "IQ lane decode: " << error.what() << '\n';

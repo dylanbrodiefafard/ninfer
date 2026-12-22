@@ -14,7 +14,8 @@
 //   record         the gate|up plane at byte 0, then the down plane, each in its own codec (the
 //                  layer's codec pair); a plane is tiles of 16 local rows, tile m holding KB
 //                  chunks, one per 256-K row segment, chunk (m, kb) at plane byte (m KB + kb) *
-//                  chunk_bytes.
+//                  chunk_bytes. A codec with a decode table (VQ4B6's books) stores one after the
+//                  last chunk of every plane.
 //   gate|up plane  288 tiles, KB = 20 (K = 5120). Local row rho < 8 of tile m is gate row
 //                  8 m + rho and rho >= 8 is up row 8 m + rho - 8, so one tile yields eight
 //                  complete intermediate rows.
@@ -86,6 +87,7 @@ enum class IqExpertCodec : std::uint8_t { Iq1M, Iq2Xxs, Iq2Xs, Mxfp4, Mxb3, Vq4b
  *
  *   slug             name in artifact bucket paths and pack tools
  *   block_bytes      bytes of one 256-weight row segment; a chunk is sixteen of them
+ *   table_bytes      bytes of the decode table that ends each plane, after its last chunk
  *   helper           the gfx1201 Op has gate|up and down kernels for it; a record with a plane of
  *                    a codec without them lives on the 5090
  *   helper_default   those kernels passed their GPU qualification; until then a record with a plane
@@ -96,6 +98,7 @@ enum class IqExpertCodec : std::uint8_t { Iq1M, Iq2Xxs, Iq2Xs, Mxfp4, Mxb3, Vq4b
 struct IqExpertCodecTraits {
     std::string_view slug;
     std::int64_t block_bytes;
+    std::int64_t table_bytes;
     bool helper;
     bool helper_default;
     double primary_service;
@@ -114,9 +117,9 @@ struct IqExpertCodecTraits {
  * IQ1_M and IQ2_XXS were not timed against IQ2_XS.
  */
 inline constexpr IqExpertCodecTraits kIqExpertCodecs[]{
-    {"iq1_m", 56, true, true, 1.0, 1.0},   {"iq2_xxs", 66, true, true, 1.0, 1.0},
-    {"iq2_xs", 74, true, true, 1.0, 1.0},  {"mxfp4", 136, true, false, 0.81, 0.80},
-    {"mxb3", 105, true, true, 0.86, 0.83}, {"vq4b6", 57, true, false, 1.0, 1.0},
+    {"iq1_m", 56, 0, true, true, 1.0, 1.0},   {"iq2_xxs", 66, 0, true, true, 1.0, 1.0},
+    {"iq2_xs", 74, 0, true, true, 1.0, 1.0},  {"mxfp4", 136, 0, true, false, 0.81, 0.80},
+    {"mxb3", 105, 0, true, true, 0.86, 0.83}, {"vq4b6", 57, 4096, true, false, 1.0, 1.0},
 };
 inline constexpr std::size_t kIqExpertCodecCount = std::size(kIqExpertCodecs);
 static_assert(kIqExpertCodecs[static_cast<std::size_t>(IqExpertCodec::Mxfp4)].slug == "mxfp4");
@@ -174,11 +177,13 @@ inline constexpr std::int64_t kIqRecordAlignment = 256;
 }
 
 [[nodiscard]] constexpr std::int64_t iq_gate_up_plane_bytes(IqExpertCodec codec) {
-    return std::int64_t{kIqGateUpTiles} * kIqGateUpKb * iq_expert_chunk_bytes(codec);
+    return std::int64_t{kIqGateUpTiles} * kIqGateUpKb * iq_expert_chunk_bytes(codec) +
+           iq_codec_traits(codec).table_bytes;
 }
 
 [[nodiscard]] constexpr std::int64_t iq_down_plane_bytes(IqExpertCodec codec) {
-    return std::int64_t{kIqDownTiles} * kIqDownKb * iq_expert_chunk_bytes(codec);
+    return std::int64_t{kIqDownTiles} * kIqDownKb * iq_expert_chunk_bytes(codec) +
+           iq_codec_traits(codec).table_bytes;
 }
 
 [[nodiscard]] constexpr std::int64_t iq_expert_record_bytes(IqExpertCodecPair pair) {
