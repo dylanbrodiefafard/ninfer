@@ -7,10 +7,9 @@ control much more precision. With one request it is about 3 to 4% slower. How mu
 
 **What you decide:** which pack goes first, and whether 3 to 4% less speed with one request is fine. Every new pack costs about that much.
 
-**Three answers are still missing:**
+**Two answers are still missing:**
 - *About 06:45:* does B fit? It needs 1 GB more on the R9700s than the smaller B. A server test fills both cards to the limit. If it
   fails, the smaller B takes B's place.
-- *About 08:00:* how do the packs do on 25 of your recent sessions that were not used to choose them?
 - *About 08:40:* is B's answer quality on coding and News at least as good as today's? Its real contents are tested on the model.
 
 **No finished pack is scored yet.** That happens on Tuesday evening. If neither B nor A does well there, today's pack stays.
@@ -34,15 +33,22 @@ control much more precision. With one request it is about 3 to 4% slower. How mu
 - **Speed:** all packs on the same new server. It can be off by about half a point.
 - **A** uses only known storage formats. It is the safe choice if B's new format fails in the finished pack.
 
-**On texts that a pack was not chosen on,** the new packs may miss slightly more than today's. For this test each list was built from one half of
-the tasks and read on the other. It is hard on the new packs, because today's pack was chosen with all coding tasks.
+**On 25 of your recent coding sessions that no pack was chosen on,** every new pack misses slightly less than today's. The gain is clear but too
+small to notice. It counts the experts that the full model uses in the first 10,400 tokens of each session; no pack was run on them.
+
+| Missed (calculated) | Today | B | Smaller B | A |
+|---|---:|---:|---:|---:|
+| 25 new sessions | 4.3% | 4.1% | 4.1% | 4.0% |
+| Difference to today, in points (90% range) | | -0.23 (-0.35 to -0.12) | -0.18 (-0.28 to -0.08) | -0.33 (-0.40 to -0.27) |
+
+**An older, stricter test points slightly the other way.** Each list was built from one half of the tasks and read on the other. It is hard on
+the new packs, because today's pack was chosen with all coding tasks.
 
 | Missed (calculated) | Today | B | Smaller B | A |
 |---|---:|---:|---:|---:|
 | Coding | 4.3% | 4.6% | 4.6% | 4.9% |
 | recent private chats | 4.9% | 5.3% | 5.4% | 5.4% |
 | News | 27% | 11% | 11% | 11% |
-| 25 sessions of yours, not used before | *about 08:00* | | | |
 
 ## What is tested on the model
 

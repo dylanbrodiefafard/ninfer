@@ -570,6 +570,20 @@ tokens that also occur in the fitted text are not counted in the verdict; they h
 - The test can only show large losses: the interval is about 0.35 points to each side. It is reported with the result.
 - The v4 holdout is not measured here. It stays locked.
 
+**Result (05:08): no list is clearly worse; all miss slightly less than `03u4n`.** 25 sessions in 8 groups, 260,000 rows, all layers complete.
+
+| List | Missed | Difference to `03u4n`, points | Groups with more missed | Weight error | KL from missing | KL from weight error |
+|---|---:|---:|---:|---:|---:|---:|
+| `03u4n` | 4.32% | | | .134 | | |
+| `spare/bm-plus-1gb-downs` | 4.09% | -0.23 (-0.35 to -0.12) | 1 of 8 | .069 | -0.0006 | -0.016 |
+| `spare/b-downs` | 4.14% | -0.18 (-0.28 to -0.08) | 1 of 8 | .070 | -0.0004 | -0.016 |
+| `a` (`final-2`) | 3.99% | -0.33 (-0.40 to -0.27) | 0 of 8 | .108 | -0.0008 | -0.006 |
+
+- Over all rows, with the text that the fit also had, the differences are -0.20, -0.16 and -0.34 points.
+- The differences are worth less than 0.001 KL, so coding coverage is no reason to choose between the lists.
+- The sessions are new, but come from the same owner and the same kind of work as the fitted ones. Only their first 10,400 tokens are read.
+- This is a calculation from the full model's routes. It does not score any list.
+
 ## 4i. Two tests of B's combination (2026-12-22, 04:29, before any score)
 
 **1. The mix on the experts of the VQ4B6 test.** `vq4f-gate_up` has the gate and up planes of `vq4f` (954 experts, 731 of them with error
