@@ -31,8 +31,8 @@ CUDA_OBJECTS = (
     "src/CMakeFiles/ninfer_core.dir/core/expert_mailbox.cu.o",
 )
 HIP_OBJECTS = "src/CMakeFiles/ninfer_hip_ops.dir/ops/r9700"
-# The homogeneous, the mixed and the VQ4B6 kernels.
-HIP_OBJECT_COUNT = 3
+# The homogeneous, the mixed, the VQ4B6 and the VQ4B7 kernels.
+HIP_OBJECT_COUNT = 4
 HIP_OBJECT = f"{HIP_OBJECTS}/iq_clamped_experts_helper.hip.o"
 # The base has 64 gfx1201 kernels here, the largest of about 7,500 instructions.
 MAX_LENGTH_CHANGE = 6

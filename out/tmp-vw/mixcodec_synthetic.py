@@ -2,15 +2,17 @@
 
 The base is a sealed unmarked decomp pack with its IQ2_XS control: the llama.cpp IQ2_XS encoding of
 every source MXFP4 record. Each such record then has up to five encodings of the same expert per
-plane (MXFP4, IQ2_XS, MXB3 and VQ4B6 made from its MXFP4 words with equal importances and, for a cal1
-core record, the inherited layer codec), so a mixed record stays a valid expert. The pack qualifies
-loading, placement and numerics; it is not a quality candidate.
+plane (MXFP4, IQ2_XS, VQ4B7 and VQ4B6 made from its MXFP4 words with equal importances and, for a
+cal1 core record, the inherited layer codec), so a mixed record stays a valid expert. The pack
+qualifies loading, placement and numerics; it is not a quality candidate.
 
-In LOW_BIT_LAYERS no IQ1_M or IQ2_XXS plane is left: VQ4B6 and some MXB3 planes, made from the decoded
-old ones, replace them, as in a pack that uses VQ4B6 for its low-bit records.
+A pack may use six codecs. The base's layer codecs take three, so MXB3 is not among the added ones.
 
-Every VQ4B6 plane stores the same books in another order, so a kernel that reads the table of another
-record computes wrong weights.
+In LOW_BIT_LAYERS no IQ1_M or IQ2_XXS plane is left: VQ4B6 and some VQ4B7 planes, made from the
+decoded old ones, replace them, as in a pack that uses VQ4B6 for its low-bit records.
+
+Every VQ4B6 or VQ4B7 plane stores its format's books in another order, so a kernel that reads the
+table of another record computes wrong weights.
 
 The encoded planes stay in the directory --planes, from which a later run takes them.
 
@@ -24,18 +26,17 @@ import argparse
 import json
 import os
 import sys
+from functools import partial
 from pathlib import Path
 
 import gguf
 import numpy as np
 
-from tools.artifact import vq4b6
 from tools.artifact.container import Artifact
 from tools.artifact.ggml_layouts import encode_iq_lane_tiles_plane
-from tools.artifact.numeric import decode_e2m1_word
 from tools.convert.deepseek_v4_1_flash import mixed_decomp as mix
-from tools.convert.deepseek_v4_1_flash import mxb3_encode, vq4_encode
 from tools.convert.deepseek_v4_1_flash import profiles as p
+from tools.convert.deepseek_v4_1_flash import vq4_encode
 from tools.convert.deepseek_v4_1_flash.inventory import HIDDEN, INTERMEDIATE
 from tools.convert.deepseek_v4_1_flash.pack_1214_delta import iq_plane_payloads
 from tools.reference.deepseek_v4_1_flash.ninfer_decode import PLANE_DECODERS
@@ -44,17 +45,17 @@ CONTROL = "iq2_xs"
 SMALL_OBJECT_BYTES = 64 << 20
 COPY_BYTES = 8 << 20
 ENCODER_THREADS = 6
+THREE_BIT = "vq4b7"
 LOW_BIT_LAYERS = (13, 36)
 LOW_BIT_CODECS = ("iq1_m", "iq2_xxs")
-E2M1 = np.array([decode_e2m1_word(word) for word in range(8)], np.float32)
 
 
 def low_bit_replacements(records, default):
     """New pairs of a LOW_BIT_LAYERS layer's records in the layer codecs, in source ID order."""
     changes = {}
     for index, source in enumerate(s for s, r in sorted(records.items()) if r.pair == default):
-        # MXB3 is larger, so only every fourth record gets it, in one plane.
-        low = ("mxb3" if index % 4 == 0 else "vq4b6", "vq4b6")
+        # The larger codec is for every fourth record, in one plane.
+        low = (THREE_BIT if index % 4 == 0 else "vq4b6", "vq4b6")
         changes[source] = tuple(
             new if old in LOW_BIT_CODECS else old for old, new in zip(default, low, strict=True)
         )
@@ -68,20 +69,20 @@ def choose(native, core, default, turn):
     anywhere = (
         (CONTROL, CONTROL),
         ("mxfp4", CONTROL),
-        ("mxb3", "mxb3"),
+        (THREE_BIT, THREE_BIT),
         (CONTROL, "mxfp4"),
-        ("mxb3", CONTROL),
+        (THREE_BIT, CONTROL),
         "native",
-        ("mxfp4", "mxb3"),
-        (CONTROL, "mxb3"),
-        ("mxb3", "mxfp4"),
+        ("mxfp4", THREE_BIT),
+        (CONTROL, THREE_BIT),
+        (THREE_BIT, "mxfp4"),
         ("vq4b6", "vq4b6"),
         ("vq4b6", CONTROL),
         ("mxfp4", "vq4b6"),
-        ("vq4b6", "mxb3"),
+        ("vq4b6", THREE_BIT),
         (CONTROL, "vq4b6"),
         ("vq4b6", "mxfp4"),
-        ("mxb3", "vq4b6"),
+        (THREE_BIT, "vq4b6"),
     )
     families = (
         *anywhere,
@@ -123,33 +124,22 @@ def pair_map(base):
     return changes
 
 
-def e2m1_words(values):
-    """The nearest MXFP4_E2M1 code bytes and scales of FP32 rows."""
-    groups = values.reshape(len(values), -1, 32)
-    power = np.frexp(np.abs(groups).max(axis=-1) / E2M1[-1])[1]
-    scaled = np.abs(groups) * np.ldexp(np.float32(1), -power)[..., None]
-    words = np.searchsorted((E2M1[1:] + E2M1[:-1]) / 2, scaled).astype(np.uint8)
-    words |= np.signbit(groups).astype(np.uint8) << 3
-    words = words.reshape(len(values), -1)
-    return words[:, ::2] | words[:, 1::2] << 4, (power + 127).astype(np.uint8)
-
-
-def mxb3_plane(rows, _seed):
-    codes, scales = e2m1_words(rows)
-    blocks = mxb3_encode.encode(codes, scales, np.ones(2 * codes.shape[1]))
-    return encode_iq_lane_tiles_plane(blocks, "MXB3_BOOK64")
-
-
-def vq4b6_plane(rows, seed):
-    blocks = vq4_encode.encode(rows, np.ones(rows.shape[1], np.float32), threads=ENCODER_THREADS)
-    # Book b becomes book b + shift: bits 0..4 of the eight descriptors after the base byte.
-    shift = 1 + seed % 31
+def vq4_plane(rows, seed, format_name, book_bits):
+    books = vq4_encode.PRODUCERS[format_name].books
+    importance = np.ones(rows.shape[1], np.float32)
+    blocks = vq4_encode.encode(rows, importance, format_name, threads=ENCODER_THREADS)
+    # Book b becomes book b + shift: the low bits of the eight descriptors after the base byte.
+    mask = (1 << book_bits) - 1
+    shift = 1 + seed % mask
     descriptors = blocks[..., 1:9]
-    descriptors[...] = (descriptors & 0xE0) | ((descriptors + shift) & 0x1F)
-    return encode_iq_lane_tiles_plane(blocks, "VQ4B6_BOOK32", np.roll(vq4b6.BOOKS, shift, axis=0))
+    descriptors[...] = (descriptors & ~np.uint8(mask)) | ((descriptors + shift) & mask)
+    return encode_iq_lane_tiles_plane(blocks, format_name, np.roll(books, shift, axis=0))
 
 
-ENCODERS = {"mxb3": mxb3_plane, "vq4b6": vq4b6_plane}
+ENCODERS = {
+    "vq4b6": partial(vq4_plane, format_name="VQ4B6_BOOK32", book_bits=5),
+    "vq4b7": partial(vq4_plane, format_name="VQ4B7_BOOK16", book_bits=4),
+}
 
 
 def reencode(plane, part, old, codec, seed):

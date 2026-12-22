@@ -18,7 +18,7 @@ The storage registry contains exactly these identities:
 | `row-scale-v1` | tensor layout | `FP8_E4M3FN_ROW_BF16S` | positive rank 2 `[N,K]` | 256 bytes |
 | `moe-expert-tiles-v1` | tensor layout | `F3G32_E4M3FN`, `E2M1G16_E4M3FN` | rank 3 `[E,H,I]`, `H % 128 == 0`, `I % 128 == 0` | 256 bytes |
 | `ggml-block-rows-v1` | tensor layout | `GGML_Q5_K` | rank 2 `[N,K]` or 3 `[G,N,K]`, `K % 256 == 0` | 256 bytes |
-| `iq-lane-tiles-v1` | tensor layout | `GGML_IQ1_M`, `GGML_IQ2_XXS`, `GGML_IQ2_XS`, `MXFP4_E2M1`, `MXB3_BOOK64`, `VQ4B6_BOOK32` | rank 3 `[E,N,K]`, `N % 16 == 0`, `K % 256 == 0` | 256 bytes |
+| `iq-lane-tiles-v1` | tensor layout | `GGML_IQ1_M`, `GGML_IQ2_XXS`, `GGML_IQ2_XS`, `MXFP4_E2M1`, `MXB3_BOOK64`, `VQ4B6_BOOK32`, `VQ4B7_BOOK16` | rank 3 `[E,N,K]`, `N % 16 == 0`, `K % 256 == 0` | 256 bytes |
 
 These are closed identities, not templates. A format/layout combination not present in the table is
 unsupported. In particular, a direct format cannot use a quantized layout, grouped
@@ -381,15 +381,14 @@ attention output does. Layout decoding returns each block's fields exactly.
 ### 8.1 Geometry
 
 The logical shape `[E,N,K]` is `E` matrices of `N` rows by `K` in one GGUF IQ format with block
-size `B` (56, 66 or 74 bytes per 256 weights), or in `MXFP4_E2M1`, `MXB3_BOOK64` or
-`VQ4B6_BOOK32` with its 136-, 105- or 57-byte row segment (`tensor-formats.md` Sections 3.7 to 3.9) as
-the block. Matrix `e` is plane `e`; a plane is `N/16` tiles
-by `K/256` chunks, and chunk `(m, q)` holds the 16 blocks of rows `16 m + rho`
+size `B` (56, 66 or 74 bytes per 256 weights), or in `MXFP4_E2M1`, `MXB3_BOOK64`, `VQ4B6_BOOK32` or
+`VQ4B7_BOOK16` with its 136-, 105-, 57- or 65-byte row segment (`tensor-formats.md` Sections 3.7 to
+3.10) as the block. Matrix `e` is plane `e`; a plane is `N/16` tiles by `K/256` chunks, and chunk `(m, q)` holds the 16 blocks of rows `16 m + rho`
 (`rho` in `[0,16)`) for super-block `q`:
 
 ```text
-chunk_bytes   = 16 * B                      (896, 1056, 1184, 2176, 1680 or 912)
-table_bytes   = 4096 for VQ4B6_BOOK32, else 0
+chunk_bytes   = 16 * B                      (896, 1056, 1184, 2176, 1680, 912 or 1040)
+table_bytes   = 4096 for VQ4B6_BOOK32 and VQ4B7_BOOK16, else 0
 plane_bytes   = (N / 16) * (K / 256) * chunk_bytes + table_bytes
 chunk (m, q)  at e * plane_bytes + (m * K / 256 + q) * chunk_bytes
 payload_bytes = E * plane_bytes
@@ -523,6 +522,28 @@ After its last chunk every `VQ4B6_BOOK32` plane stores its book table, 4096 byte
 (Section 8.5) are then 5,257,216 bytes (gate|up, its table at byte 5,253,120) and 2,630,656 bytes (down,
 its table at byte 2,626,560), and stay 256-byte aligned. A record moves with its tables; a kernel takes
 the table of the plane it decodes.
+
+### 8.9 `VQ4B7_BOOK16` chunk (1040 bytes)
+
+Row `g + 8 r` of a lane has sixteen codes `n = 2 ib + h`, code `n` holding weights `8 t + 4 h .. + 3`
+of sub-block `ib`. They form one 112-bit stream, code `n` in bits `7 n .. 7 n + 6`, stored as three
+words and a halfword:
+
+```text
+[0, 512)     u32 at 16 L + 4 (2 u + r), u in [0,2)   stream bits 32 u .. 32 u + 31
+[512, 768)   u32 at 512 + 8 L + 4 r                  stream bits 64 .. 95
+[768, 896)   u16 at 768 + 4 L + 2 r                  stream bits 96 .. 111
+[896, 1024)  byte 896 + 16 g + 8 r + ib              descriptor of sub-block ib of row g + 8 r
+[1024, 1040) byte 1024 + 2 g + r                     base byte of row g + 8 r
+```
+
+The lanes load and exchange these fields as in Section 8.8, with one more word per lane for the last
+code bits of its two rows. The chunk holds exactly its 16 segments' bytes.
+
+After its last chunk every `VQ4B7_BOOK16` plane stores its book table, 4096 bytes: byte
+`256 b + 4 i + j` is the int8 weight `j` of entry `i` of book `b`. The planes of a routed-expert record
+are then 5,994,496 bytes (gate|up, its table at byte 5,990,400) and 2,999,296 bytes (down, its table at
+byte 2,995,200), and stay 256-byte aligned.
 
 ## 9. `raw-bytes-v1`
 

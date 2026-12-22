@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify per-plane expert codecs on every card, for one deepseek-1214-codec-vq4 build.
+"""Qualify per-plane expert codecs on every card, for one deepseek-1214-codec-v7 build.
 
 Five parts, each under only the GPU locks it needs, so the first three can run beside work on the
 other cards:
@@ -16,8 +16,8 @@ three times its estimate. A failed step does not stop the later ones. Running a 
 only the steps that have not passed, and does nothing when the part has passed. The TIMED-RUN mark
 exists while `served` runs; a mark that a killed run of this script left is replaced.
 
-MXFP4 and VQ4B6 may own R9700 memory only once their correctness tests have passed there, so --seal,
-and with it every GPU part, is refused until both have passed on an R9700 in one build that has the
+MXFP4, VQ4B6 and VQ4B7 may own R9700 memory only once their correctness tests have passed there, so --seal,
+and with it every GPU part, is refused until all have passed on an R9700 in one build that has the
 R9700 kernels of the build under test.
 
 --seal runs on the CPU and hashes the build and packs once; the GPU parts then only compare file
@@ -26,8 +26,8 @@ stamps.
 Logit criteria of `program`, fixed before any run:
   - Production pack, base build against this build: the files must be identical. Both builds must
     print the same placement, so every record runs the same arithmetic on the same card.
-  - Synthetic pack, `pinned` against `swapped`: `pinned` keeps every record with an MXFP4, MXB3
-    or VQ4B6 plane on the 5090; `swapped` moves every record that `pinned` has on the 5090 to an R9700. An
+  - Synthetic pack, `pinned` against `swapped`: `pinned` keeps every record with an MXFP4, VQ4B6
+    or VQ4B7 plane on the 5090; `swapped` moves every record that `pinned` has on the 5090 to an R9700. An
     R9700 rounds its partial sum to BF16 and adds in another order, so the logits cannot be identical.
     Over all rows the mean KL must be at most 0.025 and the top-1 agreement at least 0.95: P5's
     envelope for two routes of one model (kRouteFloorKl, kRouteFloorTop1). Neither run has mirrors, so
@@ -55,11 +55,11 @@ import deepseek_main_gate as gate
 from deepseek_main_gate import Cell
 from engram_ab_worker import atomic_json
 
-ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-codec-vq4-gate"
+ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-codec-v7-gate"
 WORKTREES = gate.CHECKOUT / "out/worktrees"
-WORKTREE = WORKTREES / "deepseek-1214-codec-vq4"
+WORKTREE = WORKTREES / "deepseek-1214-codec-v7"
 # mixcodec_synthetic.py wrote it; the runs do not stream weights from this disk.
-MIXED = Path("/home/battlefront/ai/deepseek-1214-codec-vq4/full/mixed.ninfer")
+MIXED = Path("/home/battlefront/ai/deepseek-1214-codec-v7/full/mixed.ninfer")
 RECEIPT = MIXED.with_name("receipt.json")
 # An interpreter with NumPy, for the logit comparison on the host.
 NUMPY_PYTHON = gate.CHECKOUT / "out/tmp-1214/pipeline/.venv/bin/python"
@@ -67,7 +67,7 @@ TIMED_RUN = gate.CHECKOUT / "out/tmp-prod/TIMED-RUN"
 PANELS = gate.CHECKOUT / "out/sol/deepseek-v41/s7b/panels"
 BUILDS = {
     "base": Path("/build/deepseek-1214-balance"),
-    "codec": Path("/build/deepseek-1214-codec-vq4"),
+    "codec": Path("/build/deepseek-1214-codec-v7"),
 }
 CUDA_TEST = "tests/ninfer_iq_clamped_experts_test"
 HIP_TEST = "tests/ninfer_iq_clamped_experts_helper_test"
@@ -91,14 +91,13 @@ class Limit:
     cap: float
 
 
-# The separate R9700 build whose correctness runs qualify these codecs. Both need a pass of one test
-# binary with all six codecs, because they share the grouping kernels of mixed packets:
-#   PLAN=vq4b6 BUILD=R9700_BUILD RESULTS=R9700_RESULTS out/tmp-mxfp4-hip/run.sh
-#   ONLY=mxfp4 BUILD=R9700_BUILD RESULTS=R9700_RESULTS out/tmp-mxfp4-hip/run.sh
-R9700_CODECS = ("mxfp4", "vq4b6")
-R9700_BUILD = Path("/build/deepseek-1214-vq4-hip-g4")
+# The separate R9700 build whose correctness runs qualify these codecs. All need a pass of one test
+# binary with all seven codecs, because they share the grouping kernels of mixed packets:
+#   PLAN=vq4b7 out/tmp-mxfp4-hip/run.sh
+R9700_CODECS = ("mxfp4", "vq4b6", "vq4b7")
+R9700_BUILD = Path("/build/deepseek-1214-vq4b7-hip")
 R9700_BUILDER = "ninfer-builder-dual-gpu"
-R9700_RESULTS = WORKTREES / "deepseek-1214-vq4-hip/out/tmp-mxfp4-hip/results-vq4b6-g4"
+R9700_RESULTS = WORKTREES / "deepseek-1214-vq4b7-hip/out/tmp-mxfp4-hip/results-vq4b7"
 # The Op tests print a line per case; P5 is silent while it loads 93 GB and replays packets.
 ORACLE = Limit(2, 3, 6)
 PROGRAM = Limit(3, 6, 10)
@@ -106,7 +105,7 @@ PROGRAM = Limit(3, 6, 10)
 RESIDENT = Limit(3, 15, 20)
 VISIT = Limit(2.5, 3, 8)
 STEPS = {
-    "primary": {"cuda-oracle": ORACLE, "cuda-vq4b6": ORACLE},
+    "primary": {"cuda-oracle": ORACLE, "cuda-vq4b6": ORACLE, "cuda-vq4b7": ORACLE},
     # No run of this test has been timed, and compute-sanitizer may hold its output to the end.
     "racecheck": {"cuda-racecheck": Limit(10, 60, 60)},
     "helper": {"hip-mixed-0": ORACLE, "hip-mixed-1": ORACLE, "hip-homogeneous": ORACLE},
@@ -140,12 +139,20 @@ CODEC_LINE = re.compile(
     r"^deepseek decomp codec (\S+) records=\d+/\d+B primary=(\d+) hot=(\d+) cold=(\d+)$",
     re.MULTILINE,
 )
-# The codecs no layer uses by default.
-ADDED_CODECS = ("mxfp4", "mxb3", "vq4b6")
+# The codecs of the synthetic pack that no layer uses by default.
+ADDED_CODECS = ("mxfp4", "vq4b6", "vq4b7")
 # block_bytes and table_bytes of kIqExpertCodecs. A gate|up plane has 5,760 chunks of 16 blocks, a
 # down plane 2,880, and each ends with the codec's table.
-BLOCK_BYTES = {"iq1_m": 56, "iq2_xxs": 66, "iq2_xs": 74, "mxfp4": 136, "mxb3": 105, "vq4b6": 57}
-TABLE_BYTES = {"vq4b6": 4096}
+BLOCK_BYTES = {
+    "iq1_m": 56,
+    "iq2_xxs": 66,
+    "iq2_xs": 74,
+    "mxfp4": 136,
+    "mxb3": 105,
+    "vq4b6": 57,
+    "vq4b7": 65,
+}
+TABLE_BYTES = {"vq4b6": 4096, "vq4b7": 4096}
 PLANE_BLOCKS = (16 * 5760, 16 * 2880)
 ENTRY = """
 for lock in /locks/*; do
@@ -539,7 +546,8 @@ def primary_part(steps, _config):
 
     return {
         "mixed": oracle("cuda-oracle", "--mixed"),
-        "homogeneous": oracle("cuda-vq4b6", "--vq4b6"),
+        "vq4b6": oracle("cuda-vq4b6", "--vq4b6"),
+        "vq4b7": oracle("cuda-vq4b7", "--vq4b7"),
     }
 
 

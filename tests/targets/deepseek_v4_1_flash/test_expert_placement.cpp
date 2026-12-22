@@ -1156,6 +1156,35 @@ void check_low_bit_codec_in_bulk() {
     }
 }
 
+// A pack may use as many codecs as the mixed schedule has slots, whichever they are.
+void check_codec_slots() {
+    using Codec = ninfer::ops::IqExpertCodec;
+    TypedInventory inventory;
+    auto& files = inventory.files;
+    if (!files.mixed_layers) { throw std::logic_error("typed inventory without records"); }
+    auto& first          = files.mixed_layers->front();
+    constexpr auto kLast = static_cast<Codec>(ninfer::ops::kIqExpertCodecCount - 1);
+    for (auto& layer : *files.mixed_layers) {
+        for (auto& file : layer) { file.codecs = {Codec::Iq2Xs, Codec::Iq2Xs}; }
+    }
+    static_assert(ninfer::ops::kIqExpertCodecCount > ninfer::ops::kIqPackCodecs);
+    for (std::size_t c = 0; c + 1 < ninfer::ops::kIqPackCodecs; ++c) {
+        first.at(c).codecs.gate_up = static_cast<Codec>(c);
+    }
+    first.back().codecs.down = kLast;
+    const auto slots         = files.codec_slots();
+    require(slots.find(kLast) < ninfer::ops::kIqPackCodecs, "the last codec needs a slot");
+    std::array<bool, ninfer::ops::kIqPackCodecs> taken{};
+    for (std::size_t c = 0; c + 1 < ninfer::ops::kIqPackCodecs; ++c) {
+        taken.at(slots.find(static_cast<Codec>(c))) = true;
+    }
+    require(!taken.at(slots.find(kLast)), "two codecs must not share a slot");
+    first.at(ninfer::ops::kIqPackCodecs - 1).codecs.gate_up =
+        static_cast<Codec>(ninfer::ops::kIqPackCodecs - 1);
+    require(rejects([&] { static_cast<void>(files.codec_slots()); }),
+            "a pack with more codecs than slots must be refused");
+}
+
 // Startup must stream each plane of each record exactly once, to the slot that owns it.
 void check_typed_upload() {
     const TypedInventory inventory;
@@ -1234,6 +1263,7 @@ int main() {
         check_mixed_placement();
         check_codecs_on_every_card();
         check_low_bit_codec_in_bulk();
+        check_codec_slots();
         check_typed_upload();
         check_legacy_replay_file_ranges();
         // The bring-up plan: no helper records.
