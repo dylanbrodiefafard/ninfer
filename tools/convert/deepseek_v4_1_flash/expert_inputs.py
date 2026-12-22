@@ -32,10 +32,13 @@ from . import iq_encode
 from .inventory import HIDDEN, INTERMEDIATE, LAYERS
 
 SOURCE_EXPERTS = 384
-# How far the correlations are drawn toward uncorrelated inputs. Chosen on held-out sessions; a down
-# matrix sees fewer rows and needs more.
+# How far the correlations are drawn toward uncorrelated inputs, chosen on workloads that were left
+# out of the statistics. A down matrix sees only its expert's rows and needs more: from
+# DOWN_DAMPING with many rows to DOWN_DAMPING + SPARSE_DAMPING with none, halfway at HALF_ROWS.
 GATE_UP_DAMPING = 0.2
 DOWN_DAMPING = 0.4
+SPARSE_DAMPING = 0.4
+HALF_ROWS = 256
 MAX_EXPERT_ROWS = 2048
 PRIOR_ROWS = 128
 PRIOR_SAMPLE = 512
@@ -73,7 +76,8 @@ class LayerInputs:
             moment += PRIOR_ROWS * scale * prior
         # A unit that is never active in any row still needs a nonzero diagonal.
         moment[np.diag_indices(INTERMEDIATE)] += 1e-9 * np.trace(moment) / INTERMEDIATE
-        return iq_encode.correlation_factor(moment, DOWN_DAMPING)
+        sparse = HALF_ROWS / (HALF_ROWS + len(own))
+        return iq_encode.correlation_factor(moment, DOWN_DAMPING + SPARSE_DAMPING * sparse)
 
 
 def _spread(count: int, limit: int) -> np.ndarray:

@@ -2,7 +2,7 @@
 # Capture routed expert inputs of the original model on the RTX 5090 (iq_capture.py).
 #
 # usage: iq_capture.sh --out DIR [--check] [--until TIME]
-#   --out     create-only capture directory (28 GB for the default 64,000 rows)
+#   --out     create-only capture directory (about 28 GB)
 #   --check   CPU only: the chosen rows and the host memory needed
 #   --until   hard cutoff (GNU date); layers finished by then are kept
 # Holds only the RTX 5090 lock, so work on the two R9700s can run beside it.
