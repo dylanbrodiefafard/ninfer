@@ -80,12 +80,12 @@ $G --pack max-1214-c4b --backup max-1214-c4a --split layer-balanced --seal     #
 # 1. The parts that can block a pack, B first
 $G --pack max-1214-c4b --execute --until 08:50 --only correct --only startup --only longctx --only server
 $G --pack max-1214-c4a --execute --until 08:50 --only correct --only startup --only longctx --only server
-# 2. The rest of the receipts
-$G --pack max-1214-c4b --execute --until 08:50 --only speed --only coding --only leaks --only turns \
-   --only replies --only starts
-$G --pack max-1214-c4a --execute --until 08:50 --only speed --only coding --only leaks --only turns \
-   --only replies --only starts
-# 3. The extra speed pairs of both
+# 2. The rest of the receipts, without speed
+$G --pack max-1214-c4b --execute --until 08:50 --only coding --only leaks --only turns --only replies --only starts
+$G --pack max-1214-c4a --execute --until 08:50 --only coding --only leaks --only turns --only replies --only starts
+# 3. Speed, when the game server is quiet: the pairs of the receipts, then the extra ones
+$G --pack max-1214-c4b --execute --until 08:50 --only speed
+$G --pack max-1214-c4a --execute --until 08:50 --only speed
 $G --pack max-1214-c4b --execute --until 08:50 --only speed-2 --only speed-3 --only speed-4
 $G --pack max-1214-c4a --execute --until 08:50 --only speed-2 --only speed-3 --only speed-4
 ```
@@ -105,15 +105,31 @@ A takes over from B's campaign what does not depend on A, and only finished work
 
 | Step | Minutes | Ends, from 17:30 |
 |---|---:|---|
-| B: blocking parts | 60 | 18:30 |
-| A: blocking parts | 44 | 19:15 |
-| B: the rest, with A's scores | 322 | 00:35 |
-| A: the rest | 107 | 02:25 |
-| B: extra speed pairs | 60 | 03:25 |
-| A: extra speed pairs | 60 | 04:25 |
+| codec gate of the server | 60 | 18:30 |
+| B: blocking parts | 60 | 19:30 |
+| A: blocking parts | 44 | 20:15 |
+| B: the rest without speed, with A's scores | 283 | 00:55 |
+| A: the rest without speed | 68 | 02:05 |
+| B: speed | 39 | 02:45 |
+| A: speed | 39 | 03:25 |
+| B, then A: extra speed pairs | 120 | 05:25 |
 
-The codec gate of the six-codec server comes before the packs. Each hour that it takes moves every time by an hour.
+People play on the ValCraft server from 19:00, and its CPU load comes in bursts. So the speed pairs run after
+midnight. The runner records the host's busy CPUs for every leg, and `--report` names legs far above the median.
+
 Tonight's coding run took 62 minutes with four arms, so the scores may take longer than planned.
+
+Memory, with the ValCraft server at 34 GB from about 15:00 (124 GB in the host; the other services take about
+10 GB, an estimate from the process list of 2026-12-22 00:03):
+
+| When | Needs | Available |
+|---|---|---|
+| afternoon, beside production (about 20 GB) | encode 8 GB, or assemble and verify 8 GB, never both at 24 workers | about 58 GB |
+| evening, server parts | 30 GB at the start (checked) | about 78 GB |
+| evening, scoring with five arms | 32 GB `coding`, 40 GB `start`, 38 GB `turns` (checked by `gpu.sh`) | about 78 GB |
+
+Never run two reference-scoring jobs at once: two would need up to 80 GB. The codec gate's 5090 parts may run
+beside `coding` or `starts`.
 
 When to give up on B so that A still gets its receipt by 08:50, with 1.5 hours to spare:
 

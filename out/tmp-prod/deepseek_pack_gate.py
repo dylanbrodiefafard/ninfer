@@ -49,10 +49,13 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
 
 import deepseek_balance_gate as balance
@@ -629,6 +632,65 @@ def far_deadline():
     return time.monotonic() + 3600
 
 
+def cpu_ticks():
+    """(busy, all) clock ticks of the whole host; a container sees the host's counters too."""
+    values = [int(v) for v in Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:9]]
+    return sum(values) - values[3] - values[4], sum(values)  # Without idle and iowait.
+
+
+@contextmanager
+def host_load(result, period=5):
+    """Put the host's busy CPUs during the block into `result`: the mean and the busiest period."""
+    samples, done = [cpu_ticks()], threading.Event()
+
+    def sample():
+        while not done.wait(period):
+            samples.append(cpu_ticks())
+
+    thread = threading.Thread(target=sample, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        done.set()
+        thread.join()
+        samples.append(cpu_ticks())
+
+        def busy(first, last):
+            return os.cpu_count() * (last[0] - first[0]) / max(1, last[1] - first[1])
+
+        steps = [busy(*pair) for pair in pairwise(samples[:-1])]
+        mean = busy(samples[0], samples[-1])
+        result["host_busy_cpus"] = {
+            "mean": round(mean, 1),
+            "peak": round(max(steps, default=mean), 1),
+        }
+
+
+def busy_legs(pairs):
+    """Report the host load of the speed legs, and the legs far above the usual one."""
+    legs = {
+        (pair, arm): result[arm]["host_busy_cpus"]
+        for pair, result in pairs.items()
+        for arm in ARMS
+        if "host_busy_cpus" in result[arm]
+    }
+    if not legs:
+        return []
+    means = [load["mean"] for load in legs.values()]
+    middle = statistics.median(means)
+    spread = 1.4826 * statistics.median(abs(mean - middle) for mean in means)
+    limit = middle + max(3.0, 3 * spread)
+    lines = [f"  host load per leg: median {middle:.1f} busy CPUs, {min(means)} to {max(means)}"]
+    for (pair, arm), load in legs.items():
+        if load["mean"] > limit:
+            lines.append(
+                f"  BUSY HOST: pair {pair}, {arm}: {load['mean']} CPUs, at most {load['peak']};"
+                " read this pair with care"
+            )
+    return lines
+
+
 def speed_pair(directory, config, root):
     pair = int(directory.name.removeprefix("pair-"))
     visits = {}
@@ -638,7 +700,10 @@ def speed_pair(directory, config, root):
         # balance.server() adds the split itself.
         at = served["argv"].index("--expert-pair-split")
         served["argv"] = served["argv"][:at] + served["argv"][at + 2 :]
-        visits[arm] = balance.visit(root, directory / arm, served, split, pair, far_deadline())
+        load = {}
+        with host_load(load):
+            visit = balance.visit(root, directory / arm, served, split, pair, far_deadline())
+        visits[arm] = visit | load
     return visits
 
 
@@ -1038,7 +1103,8 @@ def compare_packs(first, second):
 
 
 def speed_table(root):
-    pairs = list(speed_pairs(root).values())
+    finished_pairs = speed_pairs(root)
+    pairs = list(finished_pairs.values())
     if len(pairs) < SPEED_PAIRS:
         return [f"speed: {len(pairs)} of {SPEED_PAIRS} pairs"], None
     # balance.ab_report() compares its second split with its first.
@@ -1075,6 +1141,7 @@ def speed_table(root):
     for metric, value in report["long"].items():
         low, high = value["ci95_pct"]
         lines.append(f"  {metric}: {value['delta_pct']:+.1f}% [{low:+.1f}, {high:+.1f}]")
+    lines += busy_legs(finished_pairs)
     return lines, {"widths": report["widths"], "long": report["long"]}
 
 

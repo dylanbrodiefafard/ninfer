@@ -354,6 +354,25 @@ def test_report_before_the_partner_has_run(tmp_path, monkeypatch, capsys):
     assert "against" not in capsys.readouterr().out
 
 
+def test_busy_legs_are_named():
+    load = {}
+    with pack.host_load(load, period=0.05):
+        time.sleep(0.2)
+    assert 0 <= load["host_busy_cpus"]["mean"] <= load["host_busy_cpus"]["peak"] + 32
+
+    def pair(old, new):
+        return {
+            arm: {"host_busy_cpus": {"mean": mean, "peak": mean + 2}}
+            for arm, mean in (("03u4n", old), ("new", new))
+        }
+
+    lines = pack.busy_legs({0: pair(5.0, 5.4), 1: pair(5.2, 14.0), 2: pair(4.9, 5.1)})
+    assert [line for line in lines if "BUSY" in line] == [
+        "  BUSY HOST: pair 1, new: 14.0 CPUs, at most 16.0; read this pair with care"
+    ]
+    assert pack.busy_legs({0: {"03u4n": {}, "new": {}}}) == []
+
+
 def test_swapped_placement_keeps_the_pinned_records():
     names = ["mxfp4", "iq1_m", "iq2_xxs", "mxb3", "iq1_m", "iq1_m"]
     records = {str(i): {"new": [name, name]} for i, name in enumerate(names)}
