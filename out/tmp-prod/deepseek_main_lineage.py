@@ -24,6 +24,7 @@ RELEASE_LINES = (
     "deepseek-1214-next-fault-type",
     "deepseek-1214-placement-counts",
     "deepseek-1214-release-next",
+    "deepseek-1214-release-mailbox",
 )
 FIRST_RELEASE = (LEGACY_REVISION, "839e7ab0fe68cc067ed3d8bfe969026759245396")
 LEGACY_INCIDENT = Path(

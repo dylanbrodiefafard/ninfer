@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify one new 1214 expert pack against 03u4n on the build deepseek-1214-release-next.
+"""Qualify one new 1214 expert pack against 03u4n on the build deepseek-1214-anon-mailbox.
 
 Both packs run on the same build in the same session. Parts, in running order:
   correct  whole-model logits in three placements, one with every record moved to another card, then
@@ -28,8 +28,8 @@ given as a command of its own at any moment, says that they have stopped: the ti
 next. --play-on takes it back, or says that people play again; with --play-from since when. If nobody says
 anything, the timed parts run from --speed-latest on. --report decides on the quiet pairs alone and shows
 the others apart. The evening also runs the codec gate of this build (seal it first: deepseek_codec_gate.py
---build deepseek-1214-release-next --seal); without its pass there is no receipt. The codec gate sealed in
-the worktree deepseek-1214-release-next runs only from there: finish all its parts, `margin` too, before
+--build deepseek-1214-anon-mailbox --seal); without its pass there is no receipt. The codec gate sealed in
+the worktree deepseek-1214-release-mailbox runs only from there: finish all its parts, `margin` too, before
 an evening from another worktree.
 
 What a finished campaign of the same pack on deepseek-1214-c4-v9k measured is taken over where it holds for
@@ -87,7 +87,7 @@ from deepseek_codec_gate import Limit
 from deepseek_main_lineage import verify as verify_lineage
 from engram_ab_worker import atomic_json, connection
 
-BUILD = Path("/build/deepseek-1214-release-next")
+BUILD = Path("/build/deepseek-1214-anon-mailbox")
 RUNS = gate.CHECKOUT / f"out/tmp-prod/{BUILD.name}-packs"
 # The build whose campaigns take_earlier() reads.
 EARLIER_BUILD = "deepseek-1214-c4-v9k"
@@ -97,7 +97,7 @@ NAME = "ninfer-deepseek-pack-gate"
 PINS = ("auto", "none")
 # The server's default --expert-helper-margin, MiB. pack.py marks a pack that needs a smaller one.
 DEFAULT_MARGIN = 512
-MARGIN_BUILDS = ("deepseek-1214-c4-v9k", "deepseek-1214-release-next")
+MARGIN_BUILDS = ("deepseek-1214-c4-v9k", "deepseek-1214-anon-mailbox")
 BINARIES = (gate.SERVER, gate.ENGINE_TEST, codec.P5)
 PRIVATE = Path("/home/battlefront/ai/deepseek-1214-calib/private")
 # Replies to recorded requests, by pack, of this build's campaigns and of the earlier build's.
@@ -226,11 +226,12 @@ CODEC_ROOT = codec.results_root(BUILD.name)
 # The receipts of deepseek_helper_check.py and deepseek_message_checkpoint_check.py that a release needs. Each
 # names the server it ran with. A build without one of the branch's changes needs a shorter list.
 HELPER_PARTS = ("kernels", "op", "sanitizer", "disk", "feeder", "ahead", "engine", "decode", "failed",
-                "recheck", "tiers", "replay")  # fmt: skip
+                "recheck", "tiers", "replay", "mailbox", "mailbox-speed")  # fmt: skip
 MESSAGES = Path(f"{codec.HELPER_CHECK}-messages")
 BUILD_CHECKS = {part: codec.HELPER_CHECK / f"{part}.json" for part in HELPER_PARTS} | {
     "message check program": MESSAGES / "program/result.json"
 }
+# `mailbox-speed` must have run, but judges nothing: the owner reads its changes.
 # Measured or unused in production: reported, but no condition.
 OPTIONAL_CHECKS = {part: codec.HELPER_CHECK / f"{part}.json" for part in ("load", "full")} | {
     "message check served": MESSAGES / "served/result.json"
@@ -350,6 +351,8 @@ def tested_build():
     now = gate.run("docker", "exec", gate.BUILDER, "sha256sum", *paths).split()[::2]
     if now != list(sealed.values()):
         raise RuntimeError(f"{BUILD} changed after the codec gate sealed it")
+    if config["rocr_driver_memory"] != codec.ROCR_DRIVER_MEMORY:
+        raise RuntimeError("the codec gate was sealed with the other ROCr setting: seal it again")
     if not (CODEC_ROOT / "racecheck.json").is_file():
         raise RuntimeError(f"no racecheck.json in {CODEC_ROOT}: these kernels passed no race check")
     codec.require_helper_check(config)
@@ -436,6 +439,7 @@ def seal(pack, split, pins, baseline_split, allow_rollback=False, counts=None):
         "artifact_sha256": digest,
         "engram_sha256": checks["engram_sha256"],
         "image": checks["image_id"],
+        "rocr_driver_memory": codec.ROCR_DRIVER_MEMORY,
         "engram": checks["engram_path"],
         "max_context": cand.MAX_CONTEXT,
         "argv": {
@@ -458,7 +462,7 @@ def seal(pack, split, pins, baseline_split, allow_rollback=False, counts=None):
     }
 
 
-SESSION = ("source_revision", "release_sha256", "binaries", "image", "engram_sha256", "max_context",
+SESSION = ("rocr_driver_memory", "source_revision", "release_sha256", "binaries", "image", "engram_sha256", "max_context",
            "baseline_split", "contexts_sha256", "case_sha256", "gate_sha256")  # fmt: skip
 
 
@@ -681,6 +685,10 @@ def launch_argv(config, root, part):
         extra += [*bind(CASE, "/case"), *bind(HOLDOUT, "/holdout")]
     if part in LIMITED_PARTS:
         extra += MEMORY_LIMIT
+    if config["rocr_driver_memory"]:
+        # Every program here is of this build.
+        for name, value in codec.ROCR_VARIABLES.items():
+            extra += ["-e", f"{name}={value}"]
     at = argv.index(config["image"])
     return argv[:at] + extra + argv[at:]
 
@@ -1498,6 +1506,8 @@ def codec_gate_missing(config):
         return f"not sealed ({plan})"
     if json.loads(plan.read_text())["binaries"]["codec"][gate.SERVER] != config["release_sha256"]:
         return "sealed for another build"
+    if json.loads(plan.read_text())["rocr_driver_memory"] != config["rocr_driver_memory"]:
+        return "sealed with the other ROCr setting"
     missing = [part for part in CODEC_PARTS if not codec_part_done(part)]
     missing += ["margin"] if lacks_margin_part(config) else []
     if missing:
@@ -1511,18 +1521,20 @@ def codec_gate_missing(config):
 
 
 def checks_missing(config, checks):
-    """The names of `checks` that have not passed with exactly the server of this campaign."""
+    """The names of `checks` that have not passed with exactly the server and ROCr setting of this campaign."""
+    setting = config["rocr_driver_memory"]
 
     def passed(path):
         if not path.is_file():
             return False
         value = json.loads(path.read_text())
         if "status" in value:  # The message check keeps the results of a failed run too.
-            return (value["status"], value.get("server_sha256")) == (
-                "pass",
-                config["release_sha256"],
-            )
-        return value["binaries"][gate.SERVER] == config["release_sha256"]
+            found = [value.get(key) for key in ("status", "server_sha256", "rocr_driver_memory")]
+            return found == ["pass", config["release_sha256"], setting]
+        # None: the part has no mailbox, or measured both settings.
+        return value["binaries"][gate.SERVER] == config["release_sha256"] and value.get(
+            "rocr_driver_memory", "not recorded"
+        ) in (None, setting)
 
     return [name for name, path in checks.items() if not passed(path)]
 
@@ -1672,6 +1684,7 @@ def report(root, config):
     lines = [
         f"{config['pack']}: {config['expert_pair_split']} split, pins {config['expert_primary_pins']}",
         f"helper margin {config['helper_margin_mib']} MiB",
+        f"ROCr driver memory {'on' if config['rocr_driver_memory'] else 'off'}",
         f"placement counts {(config['placement_counts'] or {'sha256': 'compiled'})['sha256']}",
     ]
     for part in PARTS:
@@ -1743,7 +1756,7 @@ def finish(root, config, without=(), reason=None):
     if "coding" in values:
         clearly_worse = coding_stop(json.loads(values["coding"].read_text()))
     keys = ("pack", "expert_list_sha256", "inventory", "expert_pair_split", "expert_primary_pins",
-            "helper_margin_mib", "placement_counts", "source_revision", "release_sha256", "artifact_sha256", "engram_sha256", "image",
+            "helper_margin_mib", "placement_counts", "rocr_driver_memory", "source_revision", "release_sha256", "artifact_sha256", "engram_sha256", "image",
             "max_context")  # fmt: skip
     startup_value = json.loads(values["startup"].read_text())["steps"]["c16"]
     atomic_json(

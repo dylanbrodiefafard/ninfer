@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify the deepseek-1214-release-next build on every card against deepseek-1214-c4-v9k.
+"""Qualify the deepseek-1214-anon-mailbox build on every card against deepseek-1214-c4-v9k.
 
 Six parts, each under only the GPU locks it needs, so the first three can run beside work on the other
 cards:
@@ -70,9 +70,9 @@ import deepseek_main_gate as gate
 from deepseek_main_gate import Cell
 from engram_ab_worker import atomic_json
 
-ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-release-next-gate"
+ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-anon-mailbox-gate"
 WORKTREES = gate.CHECKOUT / "out/worktrees"
-WORKTREE = WORKTREES / "deepseek-1214-release-next"
+WORKTREE = WORKTREES / "deepseek-1214-release-mailbox"
 # mixcodec_synthetic.py of deepseek-1214-codec-vq4 wrote it, without VQ4B7: a pack holds at most six
 # codecs. The Op tests cover VQ4B7. The runs do not stream weights from this disk.
 MIXED = Path("/home/battlefront/ai/deepseek-1214-codec-vq4/full/mixed.ninfer")
@@ -84,11 +84,11 @@ TIMED_RUN = gate.CHECKOUT / "out/tmp-prod/TIMED-RUN"
 PANELS = gate.CHECKOUT / "out/sol/deepseek-v41/s7b/panels"
 BUILDS = {
     "base": Path("/build/deepseek-1214-c4-v9k"),
-    "codec": Path("/build/deepseek-1214-release-next"),
+    "codec": Path("/build/deepseek-1214-anon-mailbox"),
 }
 # The builds under test and their worktrees; each has its own plan and receipts.
 CODEC_BUILDS = {
-    "deepseek-1214-release-next": "deepseek-1214-release-next",
+    "deepseek-1214-anon-mailbox": "deepseek-1214-release-mailbox",
 }
 CUDA_TEST = "tests/ninfer_iq_clamped_experts_test"
 HIP_TEST = "tests/ninfer_iq_clamped_experts_helper_test"
@@ -114,9 +114,14 @@ class Limit:
 
 # The results of deepseek_helper_check.py, and its parts that test the kernels this build changes: those of
 # the R9700s, and the 5090's joins and mHC kernels.
-HELPER_CHECK = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-release-next"
+HELPER_CHECK = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-anon-mailbox"
 HELPER_CHECK_PARTS = ("kernels", "op", "sanitizer")
 KERNEL_SCRIPT = "uniform_kernels.py"
+# Whether ROCr keeps its own host buffers in driver memory, which the kernel can neither move nor swap.
+# Every gate, receipt and seal takes the setting from here, and the start script from the release's receipt.
+# Switch it here, before any part has run; a seal pins this file.
+ROCR_DRIVER_MEMORY = True
+ROCR_VARIABLES = {"HSA_USE_SVM": "0", "HSA_USERPTR_FOR_PAGED_MEM": "0"}
 # The Op tests print a line per case; P5 is silent while it loads 93 GB and replays packets.
 ORACLE = Limit(2, 3, 6)
 PROGRAM = Limit(3, 6, 10)
@@ -370,6 +375,7 @@ def seal():
             name: {"path": str(path), "sha256": hashes[name], "stamp": stamp(path)}
             for name, path in files.items()
         },
+        "rocr_driver_memory": ROCR_DRIVER_MEMORY,
         "gate_sha256": gate_sources(),
     }
 
@@ -619,9 +625,26 @@ def written_bytes(directory):
     return sum(path.stat().st_size for path in directory.rglob("*") if path.is_file())
 
 
+def rocr_environment(argv, env, on=None):
+    """`env` for one program: with the ROCr setting, or `on` instead, for a program of this build.
+
+    An earlier build, whose mailbox was never tested with driver memory, runs as it was qualified.
+    """
+    env = {name: value for name, value in env.items() if name not in ROCR_VARIABLES}
+    ours = f"{BUILDS['codec']}/"
+    earlier = any(
+        word.startswith(f"{gate.VERIFIED}/base-")
+        or (word.startswith("/build/") and not word.startswith(ours))
+        for word in map(str, argv)
+    )
+    on = ROCR_DRIVER_MEMORY and not earlier if on is None else on
+    return env | (ROCR_VARIABLES if on else {})
+
+
 @contextmanager
-def limited(argv, directory, limit, env, poll_seconds=2.0):
+def limited(argv, directory, limit, env, poll_seconds=2.0, rocr=None):
     """Run a workload; end it when nothing in `directory` grows for the stall time, or at the cap."""
+    env = rocr_environment(argv, env, rocr)
     gate.check_memory()
     done, stopped = threading.Event(), []
     log = directory / "console.log"
@@ -1076,7 +1099,15 @@ def placement(console):
 
 @contextmanager
 def server(
-    directory, limit, binary, config, artifact=None, extra=(), draft=FIXED_DRAFT, context=None
+    directory,
+    limit,
+    binary,
+    config,
+    artifact=None,
+    extra=(),
+    draft=FIXED_DRAFT,
+    context=None,
+    rocr=None,
 ):
     """Start one build at a fixed draft; yield its telemetry log, offset, placement and deadline."""
     log = directory / "speculation.jsonl"
@@ -1096,7 +1127,7 @@ def server(
         argv[argv.index(key) + 1] = value
     env = {k: v for k, v in os.environ.items() if not k.startswith("NINFER_DEEPSEEK_")}
     deadline = time.monotonic() + 60 * limit.cap
-    with limited(["nice", "-n", "-10", *argv], directory, limit, env) as process:
+    with limited(["nice", "-n", "-10", *argv], directory, limit, env, rocr=rocr) as process:
         gate.ready(process, deadline)
         offset, _ = gate.records(log, 0, 1, deadline)
         yield log, offset, placement((directory / "console.log").read_text()), deadline

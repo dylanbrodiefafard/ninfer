@@ -26,10 +26,10 @@ from pathlib import Path
 import deepseek_codec_gate as codec
 import deepseek_main_gate as gate
 
-ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-release-next-messages"
+ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-anon-mailbox-messages"
 BUILDS = {
     "before": Path("/build/deepseek-1214-recheck-load"),
-    "after": Path("/build/deepseek-1214-release-next"),
+    "after": Path("/build/deepseek-1214-anon-mailbox"),
 }
 NAME = "ninfer-deepseek-message-checkpoint"
 PACKS = gate.CHECKOUT / "models/deepseek-1214-packs"
@@ -202,9 +202,9 @@ def served(output):
     results = {}
     for arm in BUILDS:
         rows = results[arm] = []
-        with gate.workload(
-            ["nice", "-n", "-10", *server_argv(arm)], output / f"{arm}.log"
-        ) as process:
+        argv = ["nice", "-n", "-10", *server_argv(arm)]
+        env = codec.rocr_environment(argv, os.environ)
+        with gate.workload(argv, output / f"{arm}.log", env=env) as process:
             wait_ready(process)
 
             def report(case, value, arm=arm, rows=rows):
@@ -239,7 +239,8 @@ def gpu_test(part, output):
     }
     log = output / f"{part}.log"
     test, *options = TESTS[part]
-    with gate.workload([str(BUILDS["after"] / test), *options], log, env=env) as process:
+    argv = [str(BUILDS["after"] / test), *options]
+    with gate.workload(argv, log, env=codec.rocr_environment(argv, env)) as process:
         code = process.wait()
     print(log.read_text()[-3000:], flush=True)
     return {"exit": code}, [] if code == 0 else [f"the {part} test ended with {code}"]
@@ -251,7 +252,13 @@ def worker(part, output):
     status = "fail" if problems else "pass"
     (output / "result.json").write_text(
         json.dumps(
-            {"status": status, "server_sha256": server, "problems": problems, "results": results},
+            {
+                "status": status,
+                "server_sha256": server,
+                "rocr_driver_memory": codec.ROCR_DRIVER_MEMORY,
+                "problems": problems,
+                "results": results,
+            },
             indent=1,
         )
         + "\n"
@@ -293,13 +300,14 @@ def launch_argv(part, output):
 
 
 def passed(receipt):
-    """Whether the part has passed with the server that is built now."""
+    """Whether the part has passed with the server that is built now and today's ROCr setting."""
     if not receipt.is_file():
         return False
     value = json.loads(receipt.read_text())
     server = BUILDS["after"] / gate.SERVER
     built = gate.run("docker", "exec", gate.BUILDER, "sha256sum", str(server)).split()[0]
-    return (value["status"], value.get("server_sha256")) == ("pass", built)
+    keys = ("status", "server_sha256", "rocr_driver_memory")
+    return [value.get(key) for key in keys] == ["pass", built, codec.ROCR_DRIVER_MEMORY]
 
 
 def stop(signum, _frame):

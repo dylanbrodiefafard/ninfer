@@ -30,10 +30,17 @@
   full       all cards: the prompts of `ahead` in full prefill mode, once per build: state and logits
              must be identical
   speed      all cards: decode round time against deepseek-1214-c4-v9k, ABBA server visits
+  mailbox    all cards: the mailbox's own tests with the ROCr setting that is released, on each R9700:
+             the whole suite, reads of the publication word across both links while it is written
+             (word-atomicity), reclaim of its pages without a stop of the queues, stalled and failed
+             rounds
+  mailbox-speed  all cards: decode, prefill and both at once, for the release without the new mailbox,
+             with it, and with ROCr's driver memory too; four server visits each, in mirrored order.
+             It judges no loss: it prints the changes with 95% intervals
 
 Each part takes only the GPU locks it needs, without waiting for them, and ends early only when its
-output stops for the stall time or at about three times its estimate. `speed`, `load` and `ahead` hold
-TIMED-RUN. Running `op`, `sanitizer`, `disk`, `kernels` or `feeder` again skips the steps that passed with the same test
+output stops for the stall time or at about three times its estimate. `speed`, `load`, `ahead` and
+`mailbox-speed` hold TIMED-RUN. Running `op`, `sanitizer`, `disk`, `kernels` or `feeder` again skips the steps that passed with the same test
 binary.
 
 --adopt runs on the CPU. It takes over a pass of `op`, `sanitizer`, `disk` or `kernels` from the
@@ -55,11 +62,12 @@ import sys
 import tempfile
 from pathlib import Path
 
+import deepseek_balance_gate as balance
 import deepseek_codec_gate as codec
 import deepseek_main_gate as gate
 from deepseek_codec_gate import Limit
 
-BUILD = Path("/build/deepseek-1214-release-next")
+BUILD = Path("/build/deepseek-1214-anon-mailbox")
 # The same server without the Engram read-ahead: the reference of `ahead`.
 AHEAD_BASE = Path("/build/deepseek-1214-recheck-load")
 AHEAD_BASE_COMMIT = "18a5eda65ffcc225503062365da4c66fead54f53"
@@ -70,7 +78,7 @@ BASE = Path("/build/deepseek-1214-c4-v9k")
 # The benchmark with the kernels of 2c2f36006, which deepseek-1214-c4-v9k has.
 BASE_BENCH = BUILD / "bench-base/today"
 BASE_BENCH_SHA256 = "979276bcada3111496daae915084f62fe8d7ee6a3761348b016c5e4932215fbc"
-ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-release-next"
+ROOT = codec.HELPER_CHECK
 # Any sealed plan of the production pack: it holds the server's arguments, image and file paths.
 PLAN = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-c4-v7-gate/plan.json"
 HELPER_TEST = "tests/ninfer_deepseek_v4_1_flash_helper_real_test"
@@ -109,6 +117,37 @@ SLOW_READ_SECONDS = 40
 SLOW_READ_CHUNK = 3
 SLOW_READS = (("module 0", 0), ("module 1", 0), ("module 0", SLOW_READ_CHUNK))
 KERNEL_BENCH = "bench/ninfer_iq_clamped_experts_helper_bench"
+MAILBOX_TEST = "tests/ninfer_expert_mailbox_test"
+# Every CTest case of the program that the whole suite does not contain, each a process of its own, since
+# some leave a broken CUDA context: the estimate and the cap in minutes.
+MAILBOX_TESTS = {
+    "suite": Limit(3, 8, 8),
+    "word-atomicity": Limit(2, 6, 6),
+    "reclaim": Limit(0.2, 2, 2),
+    "iq-mapped": Limit(0.5, 3, 3),
+    "iq-mapped-failures": Limit(0.5, 2, 2),
+    "async-error": Limit(0.2, 2, 2),
+    "prefill-cuda-fault": Limit(0.2, 2, 2),
+    "late-finish": Limit(0.5, 3, 3),
+    "prefill-stall": Limit(0.7, 3, 3),
+    "prefill-hip-stall": Limit(0.7, 3, 3),
+    "prefill-sparse": Limit(0.3, 3, 3),
+    "prefill-blocked-acquire": Limit(0.3, 2, 2),
+    "shared-host-alias": Limit(0.2, 2, 2),
+}
+# The release without the new mailbox: the same sources but for the mailbox and its test.
+MAILBOX_BASE = Path("/build/deepseek-1214-release-next")
+MAILBOX_BASE_SHA256 = "afef45e220b8397d40b8e2880764a92496f66308649bc7be63b9818905e95307"
+# The servers of `mailbox-speed`, and whether ROCr uses driver memory.
+MAILBOX_ARMS = {
+    "before": (MAILBOX_BASE, False),
+    "mailbox": (BUILD, False),
+    "mailbox+rocr": (BUILD, True),
+}
+MAILBOX_ORDER = (*MAILBOX_ARMS, *reversed(MAILBOX_ARMS)) * 2
+MAILBOX_CELLS = tuple(gate.Cell("code", lanes, 1, 288, 128) for lanes in (1, 4, 8))
+# Two-sided 95% quantile of Student's t with the six degrees of freedom of two times four visits.
+T95_SIX = 2.447
 # The runs of the kernel test: the options and the R9700s, by index.
 KERNEL_TESTS = (
     ("damaged", (0, 1)),
@@ -153,9 +192,12 @@ LIMITS = {
     # 2,564 rounds and a whole pass of both banks for each of three calls; prints after each.
     "load": Limit(5, 6, 15),
     "speed": Limit(2.5, 3, 8),
+    # The start, three widths of decode, two long prompts, then four lanes beside prefills.
+    "mailbox-speed": Limit(3.5, 4, 10),
 }
 PRIMARY_ONLY = ("op", "sanitizer", "disk", "feeder")
 HELPERS_ONLY = ("kernels", "causes")
+TIMED = ("speed", "load", "ahead", "mailbox-speed")
 MODES = {
     "decode": "--program-partial-fault",
     "failed": "--failed-round-fault",
@@ -176,6 +218,8 @@ ENGINE = "src/CMakeFiles/ninfer_engine.dir"
 DEEPSEEK = "src/targets/deepseek_v4_1_flash/CMakeFiles/ninfer_deepseek_v4_1_flash"
 FLASH_NEXT = "src/targets/qwen3_8_flash_next/CMakeFiles/ninfer_qwen3_8_flash_next"
 CHANGED_OBJECTS = (
+    # Backs the mailbox with pinned anonymous memory.
+    "src/CMakeFiles/ninfer_core.dir/core/expert_mailbox.cpp.o",
     # The recheck between decode rounds and how a fault ends the Engine (concurrent_executor.h), the
     # counts file and the prefill step in EngineOptions.
     f"{ENGINE}/runtime/engine/engine.cpp.o",
@@ -241,6 +285,16 @@ def part_locks(part):
     return (1,) if part in HELPERS_ONLY else (0, 1)
 
 
+def rocr_setting(part):
+    """The ROCr setting that a pass of the part holds for, or None if it does not depend on it.
+
+    Only runs on all cards have a mailbox. `mailbox-speed` measures both settings.
+    """
+    return (
+        codec.ROCR_DRIVER_MEMORY if len(part_locks(part)) == 2 and part != "mailbox-speed" else None
+    )
+
+
 def container(part):
     return f"ninfer-helper-check-{part}"
 
@@ -258,7 +312,10 @@ def backstop_minutes(part, visits):
         "ahead": len(codec.ARM_ORDER) + 1,
         "replay": len(REPLAY_TESTS),
         "full": 2,
+        "mailbox-speed": len(MAILBOX_ORDER),
     }
+    if part == "mailbox":
+        return len(gate.HELPERS) * sum(limit.cap for limit in MAILBOX_TESTS.values()) + 2
     steps = visits if part == "speed" else steps.get(part, 1)
     return LIMITS[part].cap * steps + 2
 
@@ -286,12 +343,15 @@ def launch_argv(config, part, visits):
     if len(locks) == 2:
         argv += bind(config["files"]["artifact"]["path"], config["argv"][1])
         argv += bind(config["files"]["engram"]["path"], config["engram"])
-    builds = (
-        (BUILD,)
-        if part == "kernels"
-        else (BUILD, AHEAD_BASE if part in ("ahead", "full") else BASE)
-    )
-    for build in (BUILD, ROUNDING_BENCH.parents[1]) if part == "causes" else builds:
+    others = {
+        "kernels": (),
+        "mailbox": (),
+        "causes": (ROUNDING_BENCH.parents[1],),
+        "ahead": (AHEAD_BASE,),
+        "full": (AHEAD_BASE,),
+        "mailbox-speed": (MAILBOX_BASE,),
+    }
+    for build in (BUILD, *others.get(part, (BASE,))):
         volume = f"type=volume,src={gate.VOLUME},dst={build},volume-subpath={build.name}"
         argv += ["--mount", f"{volume},volume-nocopy,readonly"]
     for lock in locks:
@@ -306,6 +366,8 @@ def launch_argv(config, part, visits):
 def receipt(name, binary, argv):
     """Where a step's pass is recorded, and what it is valid for."""
     values = {"sha256": gate.digest(binary), "argv": [str(word) for word in argv]}
+    if binary == BUILD / MAILBOX_TEST:
+        values["rocr_driver_memory"] = codec.ROCR_DRIVER_MEMORY
     return Path("/ab") / f"step-{name}.json", values
 
 
@@ -314,7 +376,7 @@ def run_step(directory, limit, name, binary, argv, check=None, **env):
     path, values = receipt(name, binary, argv)
     if path.is_file():
         earlier = json.loads(path.read_text())
-        if {key: earlier[key] for key in values} == values:
+        if {key: earlier.get(key) for key in values} == values:
             print(f"{name}: passed before, {earlier['run']}", flush=True)
             return
     step = directory / name
@@ -685,6 +747,78 @@ def speed(directory, limit, config, visits):
         print(f"{cell.name}: round ms {times}, change {change:+.2f}%, visit sd % {spread}")
 
 
+def mailbox(directory, _limit, _config, _visits):
+    test = BUILD / MAILBOX_TEST
+    for card, pci in enumerate(gate.HELPERS):
+        for name, limit in MAILBOX_TESTS.items():
+            argv = [test] if name == "suite" else [test, name]
+            env = {"NINFER_EXPERT_MAILBOX_HELPER_PCI": pci}
+            run_step(directory, limit, f"mailbox-{name}-{card}", test, argv, **env)
+
+
+def mailbox_visit(step, limit, config, arm):
+    step.mkdir()
+    build, driver_memory = MAILBOX_ARMS[arm]
+    binary = gate.VERIFIED / f"{build.name}-ninfer-serve"
+    with codec.server(step, limit, binary, config, rocr=driver_memory) as started:
+        log, ready, owners, deadline = started
+        offset, cells = ready, {}
+        for cell in MAILBOX_CELLS:
+            offset, cells[cell.name] = gate.measure_cell(cell, 0, "main", log, offset, deadline)
+        # Last, because these requests are not matched against the speculation log.
+        long = balance.long_cell(0, deadline)
+    rates = {name: 1000 / value["round_forward_ms"] for name, value in cells.items()}
+    rates["prefill"] = long["prefill_tok_s"]
+    rates["decode beside prefills"] = long["mixed_decode_tok_s"]
+    return {"arm": arm, "placement": owners, "rates": rates, "cells": cells, "long": long}
+
+
+def mailbox_changes(visits):
+    """The change of every rate against `before`, in percent, with its 95% interval."""
+    logs = {
+        arm: {
+            name: [math.log(visit["rates"][name]) for visit in visits if visit["arm"] == arm]
+            for name in visits[0]["rates"]
+        }
+        for arm in MAILBOX_ARMS
+    }
+    changes = {}
+    for arm in (name for name in MAILBOX_ARMS if name != "before"):
+        for name, values in logs[arm].items():
+            old = logs["before"][name]
+            if len(old) != 4 or len(values) != 4:
+                raise RuntimeError("every arm needs four visits")
+            mean = statistics.mean(values) - statistics.mean(old)
+            pooled = (statistics.variance(values) + statistics.variance(old)) / 2
+            half = T95_SIX * math.sqrt(pooled / 2)
+            changes[f"{arm}, {name}"] = [
+                100 * math.expm1(value) for value in (mean, mean - half, mean + half)
+            ]
+    return changes
+
+
+def mailbox_speed(directory, limit, config, _visits):
+    """What the new mailbox and ROCr's driver memory cost: the changed allocation may be read more slowly
+    by either side."""
+    for build in (MAILBOX_BASE, BUILD):
+        copy = gate.VERIFIED / f"{build.name}-ninfer-serve"
+        copy.write_bytes((build / gate.SERVER).read_bytes())
+        copy.chmod(0o555)
+        if build == MAILBOX_BASE and gate.digest(copy) != MAILBOX_BASE_SHA256:
+            raise RuntimeError(f"{build} is another build")
+    visits = []
+    for index, arm in enumerate(MAILBOX_ORDER):
+        visits.append(mailbox_visit(directory / f"visit-{index}-{arm}", limit, config, arm))
+        (directory / "visits.json").write_text(json.dumps(visits))
+    codec.require_same_placement([visit["placement"] for visit in visits])
+    changes = mailbox_changes(visits)
+    codec.atomic_json(directory / "changes.json", changes)
+    print("change of the rate against the release without the new mailbox, 95% interval:")
+    for name, (mean, low, high) in changes.items():
+        note = "  CLEARLY SLOWER" if high < 0 else ""
+        print(f"  {name}: {mean:+.1f}% [{low:+.1f}, {high:+.1f}]{note}")
+
+
 PARTS = {
     "op": op,
     "sanitizer": sanitizer,
@@ -698,6 +832,8 @@ PARTS = {
     "full": full,
     **{part: model_test(mode) for part, mode in MODES.items()},
     "speed": speed,
+    "mailbox": mailbox,
+    "mailbox-speed": mailbox_speed,
 }
 
 
@@ -713,8 +849,11 @@ def worker(part, visits):
     receipt.unlink(missing_ok=True)
     binaries = {path: gate.digest(BUILD / path) for path in (gate.SERVER, codec.HIP_TEST)}
     print(f"server: SHA-256 {binaries[gate.SERVER]}", flush=True)
-    PARTS[part](directory, LIMITS[part], config, visits)
-    codec.atomic_json(receipt, {"binaries": binaries, "run": str(directory)})
+    PARTS[part](directory, LIMITS.get(part), config, visits)
+    codec.atomic_json(
+        receipt,
+        {"binaries": binaries, "rocr_driver_memory": rocr_setting(part), "run": str(directory)},
+    )
     print(f"{part}: passed, {ROOT / directory.name}", flush=True)
 
 
@@ -765,6 +904,7 @@ def adopt(part):
         target,
         {
             "binaries": builder_digests(BUILD, tested),
+            "rocr_driver_memory": rocr_setting(part),
             "run": value["run"],
             "programs": {path: new[path] for path in programs},
             "adopted_from": origin,
@@ -827,7 +967,7 @@ def main():
         adopt(args.part)
         return 0
     ROOT.mkdir(mode=0o700, exist_ok=True)
-    with codec.timed_run("served" if args.part in ("speed", "load", "ahead") else args.part):
+    with codec.timed_run("served" if args.part in TIMED else args.part):
         # The wait for another run's mark can be long.
         if args.part not in PRIMARY_ONLY:
             gate.check_production()

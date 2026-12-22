@@ -1,7 +1,12 @@
 """CPU contract checks for the helper-check runner."""
 
+import contextlib
 import itertools
+import re
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 import deepseek_balance_gate as balance
 import deepseek_helper_check as check
@@ -37,6 +42,80 @@ class HelperCheckTest(unittest.TestCase):
         for _, value in reference - given:
             self.assertRegex(value, "^(nvidia.com/gpu|CUDA_VISIBLE_DEVICES)=")
         self.assertNotIn("/locks/0", " ".join(argv))
+
+    def test_only_this_builds_programs_get_the_rocr_setting(self):
+        codec = check.codec
+        environment = {"HOME": "/", "HSA_USE_SVM": "1"}
+        on, off = {"HOME": "/", **codec.ROCR_VARIABLES}, {"HOME": "/"}
+        ours, copy = check.BUILD / check.PARITY, f"{check.gate.VERIFIED}/codec-ninfer-serve"
+        for argv, expected in (
+            (["stdbuf", ours, "--x"], on),
+            (["nice", copy], on),
+            ([check.AHEAD_BASE / check.PARITY], off),
+            ([check.BASE / check.gate.SERVER], off),
+            ([f"{check.gate.VERIFIED}/base-ninfer-serve"], off),
+        ):
+            with mock.patch.object(codec, "ROCR_DRIVER_MEMORY", True):
+                self.assertEqual(codec.rocr_environment(argv, environment), expected)
+                self.assertEqual(codec.rocr_environment(argv, environment, False), off)
+            with mock.patch.object(codec, "ROCR_DRIVER_MEMORY", False):
+                self.assertEqual(codec.rocr_environment(argv, environment), off)
+                self.assertEqual(codec.rocr_environment(argv, environment, True), on)
+
+    def test_a_pass_names_the_setting_it_holds_for(self):
+        setting = check.codec.ROCR_DRIVER_MEMORY
+        for part in check.PARTS:
+            independent = part in (*check.PRIMARY_ONLY, *check.HELPERS_ONLY, "mailbox-speed")
+            self.assertEqual(check.rocr_setting(part), None if independent else setting)
+
+    def test_the_mailbox_part_runs_every_case_on_both_cards(self):
+        source = Path(check.__file__).resolve().parents[2] / "tests/CMakeLists.txt"
+        cases = set(re.findall(r"ninfer_expert_mailbox_test> ([\w-]+)\)", source.read_text()))
+        # The whole suite, which runs without an argument, contains these.
+        inside = {"prefill-cancel", "host-exception-reuse", "split", "host-abort", "iq-geometry"}
+        self.assertEqual(set(check.MAILBOX_TESTS) - {"suite"}, cases - inside)
+        ran = []
+        with mock.patch.object(check, "run_step", lambda *a, **env: ran.append((a[2], a[4], env))):
+            check.mailbox(None, None, None, None)
+        self.assertEqual(len(ran), 2 * len(check.MAILBOX_TESTS))
+        self.assertEqual(len({name for name, _, _ in ran}), len(ran))
+        cards = {env["NINFER_EXPERT_MAILBOX_HELPER_PCI"] for _, _, env in ran}
+        self.assertEqual(cards, set(check.gate.HELPERS))
+
+    def test_the_speed_comparison_starts_the_right_server_and_finds_a_loss(self):
+        started = []
+
+        @contextlib.contextmanager
+        def server(_step, _limit, binary, _config, rocr):
+            started.append((Path(binary).name, rocr))
+            yield None, 0, {"digests": ["a"], "usable_bytes": [1]}, 0.0
+
+        def cell(*_):
+            # The server with driver memory is 10% slower, with 0.1% of noise.
+            slow = 1.1 if started[-1][1] else 1.0
+            return 0, {"round_forward_ms": slow * (20 + 0.02 * (len(started) % 2))}
+
+        long = {"prefill_tok_s": 6000.0, "mixed_decode_tok_s": 100.0}
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(check.codec, "server", server),
+            mock.patch.object(check.gate, "measure_cell", cell),
+            mock.patch.object(check.balance, "long_cell", lambda *_: long),
+        ):
+            visits = [
+                check.mailbox_visit(Path(directory) / f"{i}-{arm}", None, None, arm)
+                for i, arm in enumerate(check.MAILBOX_ORDER)
+            ]
+        old, new = (f"{path.name}-ninfer-serve" for path in (check.MAILBOX_BASE, check.BUILD))
+        arms = [(old, False), (new, False), (new, True)]
+        self.assertEqual(started, (arms + arms[::-1]) * 2)
+        changes = check.mailbox_changes(visits)
+        self.assertEqual(len(changes), 2 * 5)
+        mean, low, high = changes["mailbox+rocr, code-c8"]
+        self.assertTrue(-9.5 < mean < -8.7 and low < mean < high < 0, changes)
+        self.assertEqual(changes["mailbox+rocr, prefill"], [0.0, 0.0, 0.0])
+        _, low, high = changes["mailbox, code-c1"]
+        self.assertTrue(low <= 0 <= high)
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@ SERVED = ["/build/old/apps/ninfer-serve", "/models/03u4n", "--max-context", "262
 def config():
     return {
         "pack": "c4-test",
+        "rocr_driver_memory": True,
         "image": "sha256:" + "1" * 64,
         "engram": "/ai/engram.bin",
         "files": {
@@ -80,13 +81,15 @@ def test_the_server_parts_run_with_the_memory_limits_of_the_start_script(tmp_pat
 def test_a_marked_pack_needs_the_margin_part_of_the_codec_gate(tmp_path, monkeypatch):
     monkeypatch.setattr(pack, "CODEC_ROOT", tmp_path)
     monkeypatch.setattr(pack.codec, "ROOT", tmp_path)
-    plan = {"binaries": {"codec": {pack.gate.SERVER: "s"}}}
+    plan = {"rocr_driver_memory": True, "binaries": {"codec": {pack.gate.SERVER: "s"}}}
     (tmp_path / "plan.json").write_text(json.dumps(plan))
     for part in (*pack.CODEC_PARTS, "racecheck", "pairs"):
         (tmp_path / f"{part}.json").write_text("{}")
     (tmp_path / "program-logits.json").write_text('{"passed": true}')
     settings = config() | {"release_sha256": "s"}
     assert pack.codec_gate_missing(settings) is None
+    other = settings | {"rocr_driver_memory": False}
+    assert pack.codec_gate_missing(other) == "sealed with the other ROCr setting"
     assert pack.codec_gate_missing(settings | {"helper_margin_mib": 128}) == "unfinished: margin"
     (tmp_path / "margin.json").write_text("{}")
     assert pack.codec_gate_missing(settings | {"helper_margin_mib": 128}) is None
@@ -132,6 +135,11 @@ def test_a_marked_pack_runs_with_its_margin_everywhere(tmp_path, monkeypatch):
 @pytest.mark.parametrize("part", pack.PACK_PARTS)
 def test_each_part_mounts_both_packs_read_only_in_an_isolated_container(part):
     argv = pack.launch_argv(config(), Path("/campaign"), part)
+    # Every program in the container is of this build, so all of them get the tested ROCr setting.
+    variables = {f"{name}={value}" for name, value in pack.codec.ROCR_VARIABLES.items()}
+    assert variables <= set(argv[: argv.index(config()["image"])])
+    without = pack.launch_argv(config() | {"rocr_driver_memory": False}, Path("/campaign"), part)
+    assert not variables & set(without)
     text = " ".join(argv)
     assert "--network none" in text and "/unused" not in text
     for inside in (pack.BASELINE, pack.CANDIDATE):
@@ -222,14 +230,14 @@ def test_start_needs_a_complete_receipt_for_this_pack(tmp_path):
     lines = result.stdout.splitlines()
     assert lines[:3] == ["b" * 64, "sha256:" + "c" * 64, "a" * 64]
     assert lines[5] == "false" and lines[7:11] == ["d" * 40, "layer-balanced", "none", "512"]
-    assert lines[11:] == ["compiled", ""]
+    assert lines[11:] == ["compiled", "", "default"]
     # Only the release that has the option starts with a counts file, and only with the tested one.
     file = tmp_path / "counts.txt"
     file.write_text("3:0 1\n")
     counts = {"path": str(file), "sha256": pack.gate.digest(file)}
     counted = receipt | {"placement_counts": counts}
     result = start(tmp_path, counted, "deepseek-1214-release-next")
-    assert result.stdout.splitlines()[11:] == [counts["sha256"], str(file)], result.stderr
+    assert result.stdout.splitlines()[11:13] == [counts["sha256"], str(file)], result.stderr
     assert start(tmp_path, counted, "deepseek-1214-next-typed").returncode != 0
     changed = receipt | {"placement_counts": counts | {"sha256": "0" * 64}}
     assert start(tmp_path, changed, "deepseek-1214-release-next").returncode != 0
@@ -246,6 +254,15 @@ def test_start_needs_a_complete_receipt_for_this_pack(tmp_path):
     assert start(tmp_path, marked, "deepseek-1214-c4-v8").returncode != 0
     assert start(tmp_path, receipt, "deepseek-1214-c4-v8").returncode == 0
     assert start(tmp_path, receipt | {"helper_margin_mib": 64}).returncode != 0
+    # Only anon-mailbox has a tested ROCr setting, and its receipt must name it.
+    mailbox = "deepseek-1214-anon-mailbox"
+    for setting, line in ((True, "driver"), (False, "default")):
+        result = start(tmp_path, receipt | {"rocr_driver_memory": setting}, mailbox)
+        assert result.stdout.splitlines()[13] == line, result.stderr
+    for value in (None, 1, "on"):
+        assert start(tmp_path, receipt | {"rocr_driver_memory": value}, mailbox).returncode != 0
+    assert start(tmp_path, receipt, mailbox).returncode != 0
+    assert start(tmp_path, receipt | {"rocr_driver_memory": True}).returncode != 0
     # An unknown or bad coding result needs the owner's --accept-gate-status.
     for value in (True, None):
         assert (
@@ -308,16 +325,23 @@ def test_finish_leaves_out_only_named_measured_parts(tmp_path, monkeypatch):
     server = pack.gate.SERVER
     for check in (
         None,
-        {"binaries": {server: "0" * 64}},
-        {"status": "fail", "server_sha256": "b" * 64},
-        {"status": "pass"},
-        {"status": "pass", "server_sha256": "0" * 64},
+        {"binaries": {server: "0" * 64}, "rocr_driver_memory": True},
+        # The same server with the other ROCr setting, or before the setting was recorded.
+        {"binaries": {server: "b" * 64}, "rocr_driver_memory": False},
+        {"binaries": {server: "b" * 64}},
+        {"status": "fail", "server_sha256": "b" * 64, "rocr_driver_memory": True},
+        {"status": "pass", "rocr_driver_memory": True},
+        {"status": "pass", "server_sha256": "0" * 64, "rocr_driver_memory": True},
+        {"status": "pass", "server_sha256": "b" * 64, "rocr_driver_memory": False},
     ):
         if check:
             pack.BUILD_CHECKS["tiers"].write_text(json.dumps(check))
         pack.finish(tmp_path, sealed, ["coding", "starts"], "no time")
     assert not published
-    pack.BUILD_CHECKS["tiers"].write_text(json.dumps({"binaries": {server: "b" * 64}}))
+    for setting in (None, True):
+        value = {"binaries": {server: "b" * 64}, "rocr_driver_memory": setting}
+        pack.BUILD_CHECKS["tiers"].write_text(json.dumps(value))
+        assert pack.checks_missing(sealed, pack.BUILD_CHECKS) == []
     pack.finish(tmp_path, sealed)
     pack.finish(tmp_path, sealed, ["coding"], "no time")
     assert not published
@@ -347,13 +371,16 @@ def test_nothing_runs_before_the_pack_is_correct(tmp_path, monkeypatch):
 
 def test_the_message_check_counts_only_for_the_server_that_is_built(tmp_path, monkeypatch):
     receipt, built = tmp_path / "result.json", "b" * 64
+    setting = pack.codec.ROCR_DRIVER_MEMORY
     monkeypatch.setattr(messages.gate, "run", lambda *_: f"{built}  server\n")
     assert not messages.passed(receipt)
     for value, expected in (
         ({"status": "pass"}, False),
         ({"status": "fail", "server_sha256": built}, False),
         ({"status": "pass", "server_sha256": "a" * 64}, False),
-        ({"status": "pass", "server_sha256": built}, True),
+        ({"status": "pass", "server_sha256": built}, False),
+        ({"status": "pass", "server_sha256": built, "rocr_driver_memory": not setting}, False),
+        ({"status": "pass", "server_sha256": built, "rocr_driver_memory": setting}, True),
     ):
         receipt.write_text(json.dumps(value))
         assert messages.passed(receipt) is expected
@@ -533,12 +560,18 @@ def test_a_campaign_on_the_earlier_build_is_taken_over_where_it_holds(tmp_path, 
 def test_only_the_sealed_and_tested_programs_are_qualified(tmp_path, monkeypatch):
     monkeypatch.setattr(pack, "CODEC_ROOT", tmp_path)
     sealed, tested = {"a": "1", "b": "2"}, []
+    setting = pack.codec.ROCR_DRIVER_MEMORY
     now = SimpleNamespace(text="1 /a\n2 /b")
     monkeypatch.setattr(pack.gate, "run", lambda *_, **__: now.text)
     monkeypatch.setattr(pack.codec, "require_helper_check", tested.append)
     with pytest.raises(RuntimeError, match="seal the codec gate first"):
         pack.tested_build()
-    (tmp_path / "plan.json").write_text(json.dumps({"binaries": {"codec": sealed}}))
+    plan = {"rocr_driver_memory": not setting, "binaries": {"codec": sealed}}
+    (tmp_path / "plan.json").write_text(json.dumps(plan))
+    with pytest.raises(RuntimeError, match="the other ROCr setting"):
+        pack.tested_build()
+    plan["rocr_driver_memory"] = setting
+    (tmp_path / "plan.json").write_text(json.dumps(plan))
     with pytest.raises(RuntimeError, match="no race check"):
         pack.tested_build()
     (tmp_path / "racecheck.json").write_text("{}")
@@ -634,7 +667,7 @@ def at(day, hour, minute=0):
 @pytest.fixture
 def host(tmp_path, monkeypatch):
     """An evening of both packs on a simulated clock: each part takes its estimate."""
-    settings = {"release_sha256": "r", "helper_margin_mib": 512}
+    settings = {"release_sha256": "r", "helper_margin_mib": 512, "rocr_driver_memory": True}
     sides = [(tmp_path / name, {"pack": name} | settings) for name in ("b", "a")]
     for root, _ in sides:
         root.mkdir()
@@ -643,7 +676,7 @@ def host(tmp_path, monkeypatch):
     monkeypatch.setattr(pack, "PLAY", tmp_path / "play.json")
     monkeypatch.setattr(pack, "CODEC_ROOT", tmp_path)
     monkeypatch.setattr(pack, "FAILED", tmp_path / "evening-FAILED")
-    plan = {"binaries": {"codec": {pack.gate.SERVER: "r"}}}
+    plan = {"rocr_driver_memory": True, "binaries": {"codec": {pack.gate.SERVER: "r"}}}
     (tmp_path / "plan.json").write_text(json.dumps(plan))
 
     class Clock(datetime):
