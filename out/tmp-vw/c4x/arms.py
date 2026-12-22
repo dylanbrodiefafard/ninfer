@@ -14,8 +14,12 @@ usage: arms.py report  [--routes DIR]...           tables; numbers only
        arms.py compare A.json B.json [--routes DIR]...
                                                    two outputs of `final`: what changes, and the cost
        arms.py price   ARMS.json --results DIR...  --drop-error for `final`, from the scores of the mix
-       arms.py reencode OUT.json --donor NAME=DIR  03u4n with the same experts and codecs, encoded anew,
-                                                   alone and under the mixes
+       arms.py reencode OUT.json --donor NAME=DIR [--mixes]
+                                                   03u4n with the same experts and codecs, encoded anew;
+                                                   with --mixes also under two of the mixes
+       arms.py listed  FINAL.json OUT.json --donor CODEC=DIR...
+                                                   the output of `final` as one test arm, from one
+                                                   directory of encoded experts for each 1-2-bit codec
        arms.py planes  OUT.json [--routes DIR]...  the bytes of the smallest mix on one plane pair
        arms.py mix     OUT.json [--routes DIR]...  how many experts at 3 bits: each arm raises more of
                                                    the most used ones and drops the least used to pay
@@ -489,7 +493,7 @@ def price(pack, shares, spec, results):
               {a: round(v, 4) for a, v in residual.items()})  # fmt: skip
 
 
-def reencode(pack, shares, weights, entry):
+def reencode(pack, shares, weights, entry, mixes):
     """Every compressed record that the donor directory covers, in whole layers."""
     name, donor = donor_entry(entry)
     have = mask(read_json(donor["ids"]))
@@ -502,7 +506,7 @@ def reencode(pack, shares, weights, entry):
     print(f"{int(covered.sum())} layers re-encoded: {np.flatnonzero(covered).tolist()}")
     fresh = compressed & covered[:, None]
     arms = {"reencoded": {"donor": dict.fromkeys(names(fresh), name)}}
-    for count in MIX[:2]:
+    for count in MIX[:2] if mixes else ():
         raised, lowered, dropped = mix(pack, shares, weights, count)
         low_bit = fresh & ~raised & ~dropped
         arms[f"book-{count}-reencoded"] = {
@@ -510,7 +514,36 @@ def reencode(pack, shares, weights, entry):
             | dict.fromkeys(names(raised | lowered), "mxb3"),
             "drop": names(dropped),
         }
-    return {"donors": {name: donor}, "weights": weights, "arms": arms}
+    return {"donors": {name: donor}, "weights": weights, "null": False, "arms": arms}
+
+
+def listed(pack, plan, entries):
+    """The arm `final`: `plan`'s keep list, with every record in the codec that the plan gives it."""
+    donors = dict(map(donor_entry, entries))
+    have = {codec: mask(read_json(d["ids"])) for codec, d in donors.items()}
+    kept, donor = np.zeros_like(pack.kept), {}
+    for record in plan["mxfp4"]:
+        kept[tuple(map(int, record.split(":")))] = True
+    if (kept & ~pack.native).any():
+        raise ValueError("the plan keeps an expert at MXFP4 that 03u4n does not")
+    for record, (gate, down) in plan["codecs"].items():
+        at = tuple(map(int, record.split(":")))
+        if gate != down:
+            raise ValueError(f"{record}: a test arm takes one codec for a whole expert")
+        if gate != "mxb3" and not (gate in have and have[gate][at]):
+            raise ValueError(f"{record}: no {gate} encoding")
+        kept[at], donor[record] = True, gate
+    return {
+        "donors": donors,
+        "null": False,
+        "arms": {
+            "final": {
+                "add": names(kept & ~pack.kept),
+                "drop": names(pack.kept & ~kept),
+                "donor": donor,
+            }
+        },
+    }
 
 
 def compare(shares, first, second):
@@ -593,6 +626,7 @@ def main():
             "compare",
             "price",
             "reencode",
+            "listed",
             "planes",
             "demote",
             "swap",
@@ -604,6 +638,7 @@ def main():
     parser.add_argument("other", type=Path, nargs="?")
     parser.add_argument("--routes", type=Path, nargs="+", default=[])
     parser.add_argument("--weights", type=json.loads, default=WEIGHTS)
+    parser.add_argument("--mixes", action="store_true")
     parser.add_argument("--errors", type=json.loads, default={})
     parser.add_argument("--results", type=Path, nargs="+", default=[])
     parser.add_argument("--drop-error", type=float)
@@ -613,8 +648,8 @@ def main():
     args = parser.parse_args()
     if (args.out is None) != (args.command == "report"):
         parser.error("every command except report writes one arms file")
-    if (args.other is None) != (args.command != "compare"):
-        parser.error("only compare takes two files")
+    if (args.other is None) != (args.command not in ("compare", "listed")):
+        parser.error("only compare and listed take two files")
     if (args.band is None) != (args.command not in ("layers", "encode")):
         parser.error("--band belongs to layers and encode")
     if args.command == "layers":
@@ -625,6 +660,9 @@ def main():
         parser.error(f"--errors knows only {list(ERROR)}")
     ERROR.update(args.errors)
     pack = Pack()
+    if args.command == "listed":
+        args.other.write_text(json.dumps(listed(pack, read_json(args.out), args.donor)))
+        return
     if args.command == "encode":
         args.out.write_text(json.dumps(band_arms(pack, args.band, args.donor)))
         return
@@ -651,7 +689,7 @@ def main():
         return
     if args.command == "reencode":
         known = {k: v for k, v in args.weights.items() if k in shares}
-        args.out.write_text(json.dumps(reencode(pack, shares, known, args.donor[0])))
+        args.out.write_text(json.dumps(reencode(pack, shares, known, args.donor[0], args.mixes)))
         return
     if args.command in ("mix", "planes"):
         # A workload without routes has no say in the choice of experts, only in the verdict.

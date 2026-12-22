@@ -171,6 +171,28 @@ class Price(unittest.TestCase):
 
 
 class Reencode(unittest.TestCase):
+    def test_a_listed_pack_becomes_one_arm(self):
+        pack, shares = arms.Pack(), arms.v4_shares()
+        with contextlib.redirect_stdout(io.StringIO()):
+            plan = arms.final(pack, shares, {"code": 1.0}, 0.8, 1.0)
+        with tempfile.TemporaryDirectory() as name:
+            entries = []
+            for codec in ("iq1_m", "iq2_xxs", "iq2_xs"):
+                ids = [[] for _ in range(40)]
+                for record, (gate, _) in plan["codecs"].items():
+                    if gate == codec:
+                        layer, expert = map(int, record.split(":"))
+                        ids[layer].append(expert)
+                (Path(name) / codec).mkdir()
+                (Path(name) / codec / "ids.json").write_text(json.dumps(ids))
+                entries.append(f"{codec}={name}/{codec}")
+            arm = arms.listed(pack, plan, entries)["arms"]["final"]
+            with self.assertRaises(ValueError):
+                arms.listed(pack, plan, entries[:2])
+        kept = (set(arms.names(pack.kept)) | set(arm["add"])) - set(arm["drop"])
+        self.assertEqual(kept, set(plan["codecs"]) | set(plan["mxfp4"]))
+        self.assertEqual(set(arm["donor"]), set(plan["codecs"]))
+
     def test_whole_layers_only(self):
         pack = arms.Pack()
         shares = arms.v4_shares()
@@ -181,7 +203,7 @@ class Reencode(unittest.TestCase):
             path = Path(name) / "ids.json"
             path.write_text(json.dumps(ids))
             with contextlib.redirect_stdout(io.StringIO()):
-                spec = arms.reencode(pack, shares, {"code": 1.0}, f"new={name}")
+                spec = arms.reencode(pack, shares, {"code": 1.0}, f"new={name}", True)
             self.assertEqual(set(spec["arms"]["reencoded"]["donor"]), {f"5:{e}" for e in ids[5]})
             mixed = spec["arms"]["book-1000-reencoded"]
             self.assertFalse(set(mixed["donor"]) & set(mixed["drop"]))
@@ -191,7 +213,7 @@ class Reencode(unittest.TestCase):
                 json.dumps([[], *[[] for _ in range(4)], ids[5][1:], *[[] for _ in range(34)]])
             )
             with self.assertRaises(ValueError):
-                arms.reencode(pack, shares, {"code": 1.0}, f"new={name}")
+                arms.reencode(pack, shares, {"code": 1.0}, f"new={name}", True)
 
 
 class Merge(unittest.TestCase):
