@@ -99,6 +99,7 @@ constexpr std::string_view kUsage =
   --expert-helper-pci ADDRESS  select an R9700 by PCI address
   --expert-profile NAME        select cal1, code or decomp on the 1214 superset
   --expert-primary-pins auto|none|FILE  the decomp records the 5090 must own (default auto)
+  --expert-helper-margin MIB   64 to 512 (default) of two helpers' record budgets stay unallocated
   --pair-placement MODE        band (default), interleaved, symmetric-mirrors, ranked-mirrors,
                                or layer-balanced
   --expert-flex-mirrors        seed primary KV-backed mirrors of helper records
@@ -147,6 +148,7 @@ struct Options {
     bool content_identity = false;
     std::string expert_profile;
     std::string expert_primary_pins;
+    std::optional<std::uint32_t> helper_margin_mib;
     bool check_stocked_copies        = false;
     bool resident_only               = false;
     std::int32_t lanes               = kBaselineLanes;
@@ -185,6 +187,8 @@ Options parse(int argc, char** argv) {
             o.expert_profile = take();
         } else if (a == "--expert-primary-pins") {
             o.expert_primary_pins = take();
+        } else if (a == "--expert-helper-margin") {
+            o.helper_margin_mib = ninfer::parse_expert_helper_margin_flag(take());
         } else if (a == "--out") {
             o.out = take();
         } else if (a == "--logit-output") {
@@ -283,6 +287,9 @@ Options parse(int argc, char** argv) {
     const bool use_pair = o.helper_pcis.size() == 2;
     if (!use_pair && o.pair_placement != ds::ExpertPairPlacementMode::RankedBand) {
         throw std::invalid_argument("pair placement requires two helpers");
+    }
+    if (o.helper_margin_mib && (!use_pair || o.adaptive)) {
+        throw std::invalid_argument("P5 --expert-helper-margin requires a static helper pair");
     }
     if (o.adaptive && ds::stocks_ranked_mirrors(o.pair_placement)) {
         throw std::invalid_argument("ranked mirrors require static residency");
@@ -1273,6 +1280,9 @@ int run(const Options& o) {
                                .pair_placement      = o.pair_placement,
                                .expert_flex_mirrors = o.flex_mirrors,
                                .mirror_dispatch     = o.mirror_dispatch};
+    if (o.helper_margin_mib) {
+        options.helper_margin_bytes = std::uint64_t{*o.helper_margin_mib} << 20;
+    }
     if (o.adaptive) {
         options.expert_residency = eo::ExpertResidencyMode::Adaptive;
         if (o.half_life) {
