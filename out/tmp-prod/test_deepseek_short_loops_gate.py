@@ -96,6 +96,10 @@ class ShortLoopGateTest(unittest.TestCase):
         control = case["control-messages-count"]
         cut = loops.summarize(control, messages("1, 2", recovery=recovery))
         self.assertIn("cut as a loop", loops.problem(control, cut))
+        for name, table in case.items():
+            if table.kind == "data" and table.thinking:
+                drafted = loops.summarize(table, reply(table)) | {"reasoning_cuts": 1}
+                self.assertIsNone(loops.problem(table, drafted), name)
         note = case["control-messages-note"]
         self.assertIn("not delivered", loops.problem(note, loops.summarize(note, messages())))
         failed = good | {"error": "server_error"}
