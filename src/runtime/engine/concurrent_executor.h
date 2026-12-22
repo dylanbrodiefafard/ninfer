@@ -685,6 +685,8 @@ private:
         OutputDelivery delivery = OutputDelivery::TerminalOnly;
         Clock::time_point deadline;
         bool cache_fallback = false;
+        // GenerationResult::longest_kept_prefix_tokens, measured at the first admission attempt.
+        std::optional<std::uint32_t> longest_kept_prefix;
         Clock::time_point submitted;
         double queued_seconds    = 0;
         double copy_hold_seconds = 0;
@@ -1420,9 +1422,10 @@ private:
         }
         result.reasoning_tokens =
             request->previous_reasoning_tokens + request->output.reasoning_tokens();
-        result.finish_reason           = reason;
-        result.stop_token_kind         = stop_token_kind;
-        result.timings.prepare_seconds = request->prepare_seconds;
+        result.finish_reason              = reason;
+        result.stop_token_kind            = stop_token_kind;
+        result.timings.prepare_seconds    = request->prepare_seconds;
+        result.longest_kept_prefix_tokens = request->longest_kept_prefix;
         if (request->begin) {
             result.reused_prompt_tokens           = request->begin->reused_prompt_tokens;
             result.system_prompt_cache_hit_tokens = request->begin->system_prompt_cache_hit_tokens;
@@ -4894,6 +4897,13 @@ private:
             clear_protection_if_head(request);
             complete_cancelled(request);
             return AdmissionProgress::ControlProgress;
+        }
+        // Before this admission evicts or consumes a kept chat.
+        if constexpr (requires { instance_.program->longest_kept_prefix(request->prompt); }) {
+            if (!request->longest_kept_prefix) {
+                request->longest_kept_prefix =
+                    instance_.program->longest_kept_prefix(request->prompt);
+            }
         }
 
         const std::uint32_t lane = choice.lane;

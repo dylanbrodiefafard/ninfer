@@ -473,6 +473,14 @@ int test_system_prompt_retention(ninfer::DeviceContext& ctx, ninfer::PagedKVPool
                                  q36::detail::prefix_hash_at(first.token_ids, identity, 6))) {
         return fail("system duplicate detection depended on user content");
     }
+    // Both entries keep six tokens; a prompt that parts inside them shares only its own part.
+    auto parted      = first.token_ids;
+    parted[4]        = 900003;
+    const auto other = std::array<TokenId, 2>{900004, 2};
+    if (cache.longest_shared_prefix(different_user.token_ids) != 6 ||
+        cache.longest_shared_prefix(parted) != 4 || cache.longest_shared_prefix(other) != 0) {
+        return fail("the longest shared prefix differs from the stored tokens");
+    }
     auto destination = pool.reserve(1);
     destination.materialize_pages(1, ctx.stream);
     ninfer::DeviceBuffer hidden(32);

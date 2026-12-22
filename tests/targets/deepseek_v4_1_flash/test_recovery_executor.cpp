@@ -128,7 +128,8 @@ public:
     std::vector<std::uint32_t> prefill_lanes;
     // Returns the first step of a prompt at Shared pace without tokens, and records the decode
     // rounds that ran before the next one.
-    bool first_step_waits = false;
+    bool first_step_waits                  = false;
+    std::uint32_t kept_prefix_measurements = 0;
     std::optional<std::uint32_t> waiting_since;
     std::vector<std::uint32_t> rounds_waited;
     // Decode rounds since a prompt began to wait, when another prompt completed its prefill.
@@ -254,6 +255,11 @@ public:
         plan.fields.reuse_source           = ninfer::PrefixReuseSource::VramResident;
         plan.fields.disk_reuse_path        = path;
         return plan;
+    }
+
+    // Stands for the target's measurement: 100 plus the times it has run.
+    [[nodiscard]] std::uint32_t longest_kept_prefix(const ds::PreparedPrompt&) {
+        return 100 + ++kept_prefix_measurements;
     }
 
     [[nodiscard]] ScriptPlan plan_ram_reuse(const ds::PreparedPrompt& prompt,
@@ -3973,9 +3979,11 @@ void first_step_waits(const ds::Frontend& frontend) {
         check(program.rounds_waited == expected,
               "a prompt of " + std::to_string(prompt_tokens) +
                   " tokens waited for the wrong number of decode rounds");
-        check(submit(5000, 2).wait(nullptr, {}).generated_token_ids.front() == 42 &&
-                  program.rounds_waited == expected,
+        const auto last = submit(5000, 2).wait(nullptr, {});
+        check(last.generated_token_ids.front() == 42 && program.rounds_waited == expected,
               "a prompt with nothing beside it must not wait");
+        check(last.longest_kept_prefix_tokens == 103 && program.kept_prefix_measurements == 3,
+              "a request must report the kept prefix measured once at its admission");
     }
 }
 

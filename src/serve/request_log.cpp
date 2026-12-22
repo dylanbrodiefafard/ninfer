@@ -85,6 +85,22 @@ std::string tool_choice_name(const ToolChoice& choice) {
     return "unknown";
 }
 
+const char* reasoning_effort_name(ReasoningEffort effort) {
+    switch (effort) {
+    case ReasoningEffort::Low:
+        return "low";
+    case ReasoningEffort::Medium:
+        return "medium";
+    case ReasoningEffort::High:
+        return "high";
+    case ReasoningEffort::XHigh:
+        return "xhigh";
+    case ReasoningEffort::Max:
+        return "max";
+    }
+    return "unknown";
+}
+
 Json context_checkpoint_json(std::uint32_t restored, std::uint32_t captured) {
     return Json{{"restored_tokens", restored}, {"captured_tokens", captured}};
 }
@@ -294,6 +310,9 @@ Json request_json(const RequestLogContext& context) {
                                               : Json(nullptr)},
                 {"thinking_token_budget_param", context.thinking_token_budget_param},
                 {"enable_thinking", context.enable_thinking},
+                {"reasoning_effort", context.reasoning_effort
+                                         ? Json(reasoning_effort_name(*context.reasoning_effort))
+                                         : Json(nullptr)},
                 {"preserve_thinking", context.preserve_thinking},
                 {"preserve_thinking_semantic_change", context.preserve_thinking_semantic_change},
                 {"sampling", sampler_json(context.sampling)}};
@@ -583,6 +602,7 @@ RequestLogContext make_request_log_context(std::uint64_t id, std::string respons
     context.thinking_token_budget                = prepared.thinking_token_budget;
     context.thinking_token_budget_param          = request.thinking_token_budget_param;
     context.enable_thinking                      = prepared.enable_thinking;
+    context.reasoning_effort                     = prepared.reasoning_effort;
     context.preserve_thinking                    = prepared.preserve_thinking;
     context.preserve_thinking_semantic_change    = prepared.preserve_thinking_semantic_change;
     context.sampling                             = prepared.sampling;
@@ -1164,6 +1184,9 @@ std::string format_request_done_json(const std::string& server_instance_id,
                                   static_cast<int>(outcome.metrics.prefix_cache_hit_tokens))},
              {"prefix_cache_hit_tokens", outcome.metrics.prefix_cache_hit_tokens},
              {"system_prompt_cache_hit_tokens", outcome.metrics.system_prompt_cache_hit_tokens},
+             {"longest_kept_prefix_tokens", outcome.metrics.longest_kept_prefix_tokens
+                                                ? Json(*outcome.metrics.longest_kept_prefix_tokens)
+                                                : Json(nullptr)},
              {"prefix_reuse_path", prefix_reuse_path_name(outcome.metrics.prefix_reuse_path)},
              {"reuse_source", prefix_reuse_source_name(outcome.metrics.prefix_reuse_source)},
              {"context_checkpoint",

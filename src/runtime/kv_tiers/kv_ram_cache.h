@@ -258,6 +258,9 @@ public:
     // Whether a system-prompt entry holds exactly the query's first `frontier` positions.
     [[nodiscard]] bool has_system_prompt(const PrefixQuery& query, std::uint32_t frontier,
                                          PrefixHash128 hash) const;
+    // The longest prefix the query's tokens share with any entry, whether or not it can be
+    // resumed from there.
+    [[nodiscard]] std::uint32_t longest_shared_prefix(std::span<const TokenId> tokens) const;
     bool evict_system_prompt();
     // Ordinary conversations only; system snapshots never enter disk spill enumeration.
     [[nodiscard]] std::vector<std::uint64_t> fifo_ids() const;

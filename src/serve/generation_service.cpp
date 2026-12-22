@@ -483,6 +483,7 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& request,
     prepared.tool_name_max_length              = request.tool_name_max_length;
     prepared.thinking_token_budget             = semantics.thinking_token_budget;
     prepared.enable_thinking                   = semantics.enable_thinking;
+    prepared.reasoning_effort                  = semantics.reasoning_effort;
     prepared.preserve_thinking                 = semantics.preserve_thinking;
     prepared.preserve_thinking_semantic_change = request.preserve_thinking_semantic_change;
     const std::size_t media_items              = request.media_item_count();
@@ -624,6 +625,7 @@ GenerationService::run(PreparedRequest& prepared, const StreamSink* sink,
         std::max(0.0, result.timings.total_seconds - result.timings.prepare_seconds);
     outcome.metrics.prefix_cache_hit_tokens            = result.reused_prompt_tokens;
     outcome.metrics.system_prompt_cache_hit_tokens     = result.system_prompt_cache_hit_tokens;
+    outcome.metrics.longest_kept_prefix_tokens         = result.longest_kept_prefix_tokens;
     outcome.metrics.prefix_reuse_path                  = result.prefix_reuse_path;
     outcome.metrics.prefix_reuse_source                = result.prefix_reuse_source;
     outcome.metrics.captured_context_checkpoint_tokens = result.captured_context_checkpoint_tokens;

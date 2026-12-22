@@ -1147,8 +1147,13 @@ struct GenerationResult {
     std::uint32_t reused_prompt_tokens = 0;
     // Tokens restored from a retained system-prefix RAM entry.
     std::uint32_t system_prompt_cache_hit_tokens = 0;
-    PrefixReusePath prefix_reuse_path            = PrefixReusePath::FullReset;
-    PrefixReuseSource prefix_reuse_source        = PrefixReuseSource::None;
+    // The longest prefix, in tokens, that the prompt shared at its admission with any chat kept in
+    // VRAM or RAM. It exceeds reused_prompt_tokens where the shared part ends between the
+    // positions a chat can resume from. Empty for a target that does not measure it and for a
+    // request that was never admitted.
+    std::optional<std::uint32_t> longest_kept_prefix_tokens;
+    PrefixReusePath prefix_reuse_path     = PrefixReusePath::FullReset;
+    PrefixReuseSource prefix_reuse_source = PrefixReuseSource::None;
     // Absolute staged-checkpoint head frontiers this request restored or wrote;
     // 0 if none. restored is the matching ladder or turn-rollback F (the same
     // length as reused_prompt_tokens on those paths). captured is the advertised

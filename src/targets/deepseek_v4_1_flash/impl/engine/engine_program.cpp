@@ -1255,6 +1255,17 @@ EngineProgram::plan_request_base(const PreparedPrompt& prompt,
     return base;
 }
 
+std::uint32_t EngineProgram::longest_kept_prefix(const PreparedPrompt& prompt) const {
+    const std::span<const TokenId> tokens = prompt.token_ids();
+    std::uint32_t longest = impl_->tiers ? impl_->tiers->ram().longest_shared_prefix(tokens) : 0;
+    for (const Impl::LaneRecord& entry : impl_->records) {
+        if (entry.phase != Impl::Phase::Retained) { continue; }
+        const auto shared = std::ranges::mismatch(tokens, entry.tokens).in1 - tokens.begin();
+        longest           = std::max(longest, static_cast<std::uint32_t>(shared));
+    }
+    return longest;
+}
+
 RequestPlan EngineProgram::plan_request_for_lane(std::uint32_t lane, const PreparedPrompt& prompt,
                                                  const RequestBasePlan& base) const {
     RequestPlan plan;

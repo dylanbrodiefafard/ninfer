@@ -198,6 +198,9 @@ public:
     [[nodiscard]] RequestBasePlan
     plan_request_base(const PreparedPrompt& prompt,
                       const runtime::ResolvedExecutionOptions& options) const;
+    // The longest prefix that `prompt` shares with a retained lane or a RAM tier entry, resumable
+    // or not (GenerationResult::longest_kept_prefix_tokens).
+    [[nodiscard]] std::uint32_t longest_kept_prefix(const PreparedPrompt& prompt) const;
     [[nodiscard]] RequestPlan plan_request_for_lane(std::uint32_t lane,
                                                     const PreparedPrompt& prompt,
                                                     const RequestBasePlan& base) const;

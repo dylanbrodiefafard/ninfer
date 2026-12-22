@@ -837,6 +837,15 @@ void dropped_reply(ninfer::Engine& engine, bool same_placement) {
         require_equal(next.generated_token_ids, forked.generated_token_ids,
                       "dropped reply, next message against its disposable fork");
     }
+    // An edit of the last message resumes no kept chat, but the shared part is reported.
+    ninfer::PromptInput edited = asked;
+    edited.messages            = user(text + "Which step passed?", true).messages;
+    const auto changed         = engine.generate(engine.prepare(edited), greedy(kShortOutputs));
+    require(changed.longest_kept_prefix_tokens &&
+                *changed.longest_kept_prefix_tokens + 10 > prompt_size &&
+                *changed.longest_kept_prefix_tokens < prompt_size - 2 &&
+                changed.reused_prompt_tokens < *changed.longest_kept_prefix_tokens,
+            "edited message: the shared part of the kept chat was not reported");
     // The checkpoint lies inside a sub-chunk of the cold prompt, whose other shapes may round
     // differently.
     const auto parted = std::ranges::mismatch(next.generated_token_ids, reference).in1;

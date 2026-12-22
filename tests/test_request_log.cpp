@@ -409,7 +409,7 @@ int main() {
                       "server record artifact type mismatch");
     failures += check(server.at("schema_version") == kRequestLogSchemaVersion,
                       "server record schema mismatch");
-    failures += check(kRequestLogSchemaVersion == 25, "request-log schema is not version 25");
+    failures += check(kRequestLogSchemaVersion == 26, "request-log schema is not version 26");
     failures += check(server.at("event") == "server_start", "server event mismatch");
     failures += check(server.at("server").at("public_model_id") == "deployment-alias",
                       "resolved public model id missing");
@@ -561,6 +561,7 @@ int main() {
     const auto effective = resolve_request_semantics(inherited, capped_server, {});
     PreparedRequest capped_prepared;
     capped_prepared.enable_thinking       = effective.enable_thinking;
+    capped_prepared.reasoning_effort      = ninfer::ReasoningEffort::High;
     capped_prepared.thinking_token_budget = effective.thinking_token_budget;
     const auto capped_context             = make_request_log_context(
         8, "chatcmpl-capped", "openai_chat_completions", inherited, capped_prepared, 0.0);
@@ -571,6 +572,9 @@ int main() {
                       "request log did not retain the effective inherited reasoning cap");
     failures += check(started.at("request").at("thinking_token_budget").is_null(),
                       "unlimited reasoning cap missing from resolved request diagnostics");
+    failures += check(inherited_log.at("request").at("reasoning_effort") == "high" &&
+                          started.at("request").at("reasoning_effort").is_null(),
+                      "requested reasoning effort missing or invented");
     failures += check(started.at("request").at("enable_thinking") == false,
                       "resolved thinking mode missing");
     failures += check(started.at("request").at("preserve_thinking") == true &&
@@ -637,7 +641,13 @@ int main() {
     outcome.metrics.speculative_p_less_draft_temperature = 0.5F;
     outcome.metrics.speculative_rounds_per_draft         = {0, 0, 0, 300};
 
+    const Json unmeasured =
+        Json::parse(format_request_done_json("serve-test", 3000, context, outcome));
+    outcome.metrics.longest_kept_prefix_tokens = 398;
     const Json done = Json::parse(format_request_done_json("serve-test", 3000, context, outcome));
+    failures += check(done.at("result").at("longest_kept_prefix_tokens") == 398 &&
+                          unmeasured.at("result").at("longest_kept_prefix_tokens").is_null(),
+                      "longest kept prefix missing from request_done");
     failures += check(done.at("result").at("system_prompt_cache_hit_tokens") == 101 &&
                           format_request_done(context, outcome).find("system_cached=101tok") !=
                               std::string::npos,

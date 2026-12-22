@@ -882,6 +882,18 @@ bool KVRamCache::has_system_prompt(const PrefixQuery& query, std::uint32_t front
     return false;
 }
 
+std::uint32_t KVRamCache::longest_shared_prefix(std::span<const TokenId> tokens) const {
+    std::lock_guard lock(io_mutex_);
+    std::ptrdiff_t longest = 0;
+    for (const auto id : fifo_) {
+        const auto& record = require(id);
+        const std::span<const TokenId> stored =
+            stored_prefix(record.block, read_header(record.block, record.bytes)).tokens;
+        longest = std::max(longest, std::ranges::mismatch(tokens, stored).in1 - tokens.begin());
+    }
+    return static_cast<std::uint32_t>(longest);
+}
+
 bool KVRamCache::evict_system_prompt_locked() {
     std::optional<std::uint64_t> victim;
     for (const auto id : fifo_) {

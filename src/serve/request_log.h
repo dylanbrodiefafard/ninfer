@@ -26,7 +26,7 @@ struct Request;
 
 namespace ninfer::serve {
 
-inline constexpr int kRequestLogSchemaVersion        = 25;
+inline constexpr int kRequestLogSchemaVersion        = 26;
 inline constexpr const char* kRequestLogArtifactType = "ninfer_serve_request_log";
 
 [[nodiscard]] inline const char* finish_reason_name(ninfer::FinishReason reason) {
@@ -141,7 +141,9 @@ struct RequestLogContext {
     std::size_t history_reasoning_longer_loser_count = 0;
     std::optional<std::uint32_t> thinking_token_budget;
     std::string thinking_token_budget_param;
-    bool enable_thinking                   = true;
+    bool enable_thinking = true;
+    // The effort the client requested; empty when the target's default applies.
+    std::optional<ninfer::ReasoningEffort> reasoning_effort;
     bool preserve_thinking                 = false;
     bool preserve_thinking_semantic_change = false;
     ninfer::ResolvedSamplingParameters sampling;

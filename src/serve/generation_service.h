@@ -46,8 +46,9 @@ struct GenerationMetrics {
     std::uint32_t speculative_live_draft_tokens = 0;
     float speculative_p_less_draft_temperature  = 0.0F;
     std::vector<std::uint64_t> speculative_rounds_per_draft;
-    std::uint32_t prefix_cache_hit_tokens            = 0;
-    std::uint32_t system_prompt_cache_hit_tokens     = 0;
+    std::uint32_t prefix_cache_hit_tokens        = 0;
+    std::uint32_t system_prompt_cache_hit_tokens = 0;
+    std::optional<std::uint32_t> longest_kept_prefix_tokens;
     ninfer::PrefixReusePath prefix_reuse_path        = ninfer::PrefixReusePath::FullReset;
     ninfer::PrefixReuseSource prefix_reuse_source    = ninfer::PrefixReuseSource::None;
     std::uint32_t captured_context_checkpoint_tokens = 0;
@@ -125,7 +126,8 @@ struct PreparedRequest {
     bool tool_capable                = false;
     std::size_t tool_name_max_length = 64;
     std::optional<std::uint32_t> thinking_token_budget;
-    bool enable_thinking                   = true;
+    bool enable_thinking = true;
+    std::optional<ninfer::ReasoningEffort> reasoning_effort;
     bool preserve_thinking                 = false;
     bool preserve_thinking_semantic_change = false;
     std::shared_ptr<RequestLifetime> lifetime;

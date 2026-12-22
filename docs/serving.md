@@ -1577,7 +1577,8 @@ DeepSeek-V4.1-Flash exposes Engram demand from both prefill and decode:
 `disk_read`), while `ninfer_engram_disk_read_bytes_total` counts whole pages issued (including
 failed reads, but not the startup hot-section load). `ninfer_engram_disk_read_batch_seconds`
 records one wall-time sample per parallel batch of missing pages, including dispatch and the wait
-for the last page.
+for the last page. The last bounds, from 2.5 to 60 seconds, show disk stalls: with expert helpers a
+decode round survives a stall of up to about 60 seconds, and a longer one stops the Engine.
 
 `ninfer_engram_decode_gather_seconds` records the combined host service time of the two Engram
 store gathers per decode or verification round. It excludes hashing, callback scheduling and H2D
@@ -1699,7 +1700,7 @@ is also rejected if it resolves to the model artifact.
 ```
 
 Every line is one `ninfer_serve_request_log` JSON event. `schema_version` applies to each event;
-this server writes v25. Appending to an older file mixes versions without rewriting its existing
+this server writes v26. Appending to an older file mixes versions without rewriting its existing
 events. Use a new file if a consumer requires a uniform version. All events carry
 `timestamp_unix_ms` and a process-unique `server_instance_id`; request IDs are monotonic only within
 that server instance.
@@ -1708,9 +1709,9 @@ that server instance.
 |---|---|
 | `server_start` | target/weights identity and artifact, resolved Engine, registered thinking/non-thinking sampler defaults plus process overrides, thinking-history defaults, weights/sequence/workspace/request-transient arenas, KV sizing ledger, pinned-host KV RAM capacity/occupancy, CUDA Graph observed/allowance bytes, CUDA/GPU environment, and redacted argv |
 | `request_prepare` | parsed request ID/protocol, body size, message/tool counts, and handler parse/context-assembly time; emitted before synchronous preparation begins |
-| `request_start` | completed synchronous `timings_seconds.synchronous_prepare`, protocol, resolved sampler and seed (including `p_less`), thinking modes, Responses semantic-change flag, output budget, stream/message/tool shape and `request.client` |
+| `request_start` | completed synchronous `timings_seconds.synchronous_prepare`, protocol, resolved sampler and seed (including `p_less`), thinking modes, the requested `reasoning_effort` (`null` when the target's default applies), Responses semantic-change flag, output budget, stream/message/tool shape and `request.client` |
 | `request_rejected` | parsed request shape, media-item count, `phase: "prepare"`, and the exact HTTP status/type/code/parameter/message for a synchronous preparation rejection |
-| `request_done` | finish reason, prompt/completion/cache/computed-prefill tokens, prefix reuse path, `reuse_source` (`none` / `vram_resident` / `host_ram` / `host_disk`), `context_checkpoint` (`restored_tokens` / `captured_tokens`), this request's phase clocks, `recovery` (including `cycle_exclusions`), complete speculative-decoding counters, `tool_call_count`, and `ignored_qwen_tool_call_names` (empty unless a tools-off completion contained parseable Qwen `<tool_call>` markup). Process KV occupancy and lifetime counters are not on this event |
+| `request_done` | finish reason, prompt/completion/cache/computed-prefill tokens, `longest_kept_prefix_tokens` (below), prefix reuse path, `reuse_source` (`none` / `vram_resident` / `host_ram` / `host_disk`), `context_checkpoint` (`restored_tokens` / `captured_tokens`), this request's phase clocks, `recovery` (including `cycle_exclusions`), complete speculative-decoding counters, `tool_call_count`, and `ignored_qwen_tool_call_names` (empty unless a tools-off completion contained parseable Qwen `<tool_call>` markup). Process KV occupancy and lifetime counters are not on this event |
 | `recovery` | one line per published engine recovery event: `request.id`, `kind`, raw `cause` (including exhausted detail), attempts, cycle exclusions, discarded tool calls and reasoning tokens, generated tokens, remaining tokens |
 | `tool_grammar` | one line per rejected or truncated DeepSeek tool block: `request.id`, failure cause, tool and parameter, error, byte and excerpt offsets, bounded block excerpt and token window, mask verdict, token source, attempt, outcome and retry disposition |
 | `request_error` | the resolved request configuration, error message, and `error.stop_cause` (`error` or `client_disconnect`) |
@@ -1726,6 +1727,12 @@ non-EOS stop token). `result.tool_call_count` describes the output independently
 generation. HTTP finish and stop-reason mappings are unchanged, including their tool-call overrides.
 A `request_error` includes the response ID only if an ID-bearing stream event was written. These
 fields are local telemetry, not additions to either HTTP API.
+
+`result.longest_kept_prefix_tokens` is the longest prefix the prompt shared, at its admission, with
+any chat kept in VRAM or RAM, a stored system prompt included; `null` where the target does not
+measure it (only DeepSeek does) and when the request was never admitted. A value well above
+`prefix_cache_hit_tokens` means that the prompt parts from a kept chat between the positions it can
+resume from, for example inside an edited last message.
 
 `request_done.timings_seconds` contains `prepare`, `prepare_cpu`, `media_wait`, `media_fetch`,
 `queued`, `copy_hold`, `ttft`, `vision`, `prefill`, `decode`, `total`, `recovery_prepare`,
