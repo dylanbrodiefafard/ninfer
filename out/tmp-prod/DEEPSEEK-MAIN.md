@@ -88,6 +88,32 @@ nothink-close branch was not merged.
   binary's missing S30, not a flag change, explains K0 at C4+. Startup rehashes affect readiness,
   not warmed decode.
 
+## The deepseek-1214-short-loops check
+
+`deepseek-1214-short-loops` extends `deepseek-main-next` at `6dd2bfea8` and builds into
+`/build/deepseek-1214-short-loops`. `deepseek_short_loops_gate.py` on that branch checks only its two
+loop rules (docs/serving.md) and has its own pins, container name and receipts under
+`out/tmp-prod/deepseek-1214-short-loops-gate/`; it does not replace the gate below, whose pins it
+leaves alone.
+
+```sh
+python3.11 -B out/tmp-prod/deepseek_short_loops_gate.py --dry-run
+python3.11 -B out/tmp-prod/deepseek_short_loops_gate.py --execute
+```
+
+It needs both GPU locks and a stopped production, takes about 7 minutes (cap 10, one hash pass of the
+inputs included) and starts the server twice:
+
+- **Forced loops:** a frequency penalty of -2 rewards repetition, so sampling itself falls into loops.
+  Chat sends it, and Messages takes it from the server's default. The part fails unless at least one
+  reasoning loop was cut on each protocol, or if a cut loop shows the client more than 32 copies.
+- **Production sampling:** requests to write 700 zeros into a tool argument, which must be drawn
+  again once and then delivered at least once, and ordinary questions, count-ups and a small tool
+  call on both protocols, which must never be cut.
+
+Whether a prompt loops is sampled, so a run that exercised too little fails as such and names the
+missing case. All prompts are synthetic.
+
 ## Run after production is stopped
 
 ```sh
