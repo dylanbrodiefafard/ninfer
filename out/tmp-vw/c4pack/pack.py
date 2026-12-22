@@ -108,14 +108,14 @@ def start_worker(audit, snapshot, shards, importance, plugin):
 
 def encode_plane(job):
     layer, source, part, codec, path, offset = job
-    begin = time.monotonic()
+    begin = time.process_time()
     data = encode(worker, layer, source, part, codec)
     if len(data) != td.plane_bytes(codec, part):
         raise ValueError(f"{layer}:{source}:{part}:{codec}: wrong plane size")
     with open(path, "r+b", buffering=0) as stream:
         if os.pwrite(stream.fileno(), data, offset) != len(data):
             raise OSError(f"{path}: short write")
-    return hashlib.sha256(data).hexdigest(), time.monotonic() - begin
+    return hashlib.sha256(data).hexdigest(), time.process_time() - begin
 
 
 def layer_planes(selection):
@@ -320,16 +320,20 @@ def encode_layers(campaign):
                 },
             )
             done_bytes += plan.size
-            elapsed = time.monotonic() - start
+            elapsed, cpu = time.monotonic() - start, sum(map(sum, seconds.values()))
             print(
-                f"layer {layer:02d}: {len(plan.planes)} planes, {elapsed / 60:.1f} min in all, about"
+                f"layer {layer:02d}: {len(plan.planes)} planes, {elapsed / 60:.1f} min and"
+                f" {cpu:,.0f} CPU seconds in all, about"
                 f" {elapsed * (all_bytes / done_bytes - 1) / 60:.0f} min left by bytes",
                 flush=True,
             )
         check_source(SOURCE, metadata | shards)
     for (codec, part), values in sorted(seconds.items()):
-        print(f"  {codec:8s} {part:8s} {len(values):5d} planes, {np.mean(values):6.2f} s each")
-    print(f"encoded in {(time.monotonic() - start) / 60:.1f} min at {args.threads} processes")
+        print(f"  {codec:8s} {part:8s} {len(values):5d} planes, {np.mean(values):6.2f} CPU s each")
+    print(
+        f"encoded in {(time.monotonic() - start) / 60:.1f} min at {args.threads} processes,"
+        f" {sum(map(sum, seconds.values())):,.0f} CPU seconds"
+    )
     return inputs
 
 
@@ -598,6 +602,8 @@ def main():
     parser.add_argument("--layers", type=layer_list, help="only these, for a rehearsal")
     parser.add_argument("--iq-encoder", type=Path, help="replacement 1-2-bit encoder")
     args = parser.parse_args()
+    # Production and GPU runs come first: this process and its workers use only idle CPU time.
+    os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
     os.umask(0o077)
     args.work.mkdir(mode=0o700, parents=True, exist_ok=True)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
