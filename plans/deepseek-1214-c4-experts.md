@@ -142,24 +142,27 @@ turns are scored. News topics that are partly about the known-wrong story are le
 
 ## 4. Tonight: how much precision (R9700 pair)
 
-    ARMS=mix ./run.sh --until '2026-12-22 08:55' start start2 coding offdec turns     # running
-    ARMS=mix ./run.sh --until '2026-12-22 08:55' news
-    C4X_ROOT=…/offdec2/part-1 ARMS=mix ./run.sh --until '2026-12-22 08:55' offdec     # then part-2
-    ARMS=planes ./run.sh --until '2026-12-22 08:55' start start2 coding               # if time is left
+    ARMS=mix ./run.sh --until '2026-12-22 08:55' start start2 coding turns
+    ARMS=core ./run.sh --5090 --until '2026-12-22 08:55' news
+    C4X_ROOT=…/offdec2/part-1 ARMS=core ./run.sh --until '2026-12-22 08:55' offdec       # then part-2
+    ARMS=planes ./run.sh --until '2026-12-22 08:55' start start2 coding                  # if time is left
 
-| Part | Rows it scores | Time |
+| Part | Rows it scores | Expected on the pair |
 |---|---|---:|
-| `start`, `start2` | four first turns of thinking-off decompiling each | 45 min each |
-| `coding` | five coding sessions | 46 min |
-| `offdec` | two thinking-off decompiling tries; the known-wrong story | 46 min |
-| `turns` | two decompiling sessions; eight turn-control contexts | 65 min |
-| `news` | 19 held-out requests; eight about the known-wrong story, reported apart | 59 min |
-| `offdec2`, two parts | eight more thinking-off decompiling functions, 1,024 rows | about 1 h each |
-| `planes` | three parts again, two arms | about 95 min |
+| `start`, `start2` | four first turns of thinking-off decompiling each | 65–80 min each |
+| `coding` | five coding sessions | about 75 min |
+| `turns` | two decompiling sessions; eight turn-control contexts | about 100 min |
+| `offdec2`, two parts | eight thinking-off decompiling functions, 1,024 rows | about 80 min each |
+| `news` | 19 held-out requests; eight about the known-wrong story, reported apart | about 80 min |
+| `planes` | three parts again, two arms | about 150 min |
 
-These are estimates. The first layer of `start` took 190–200 s, not 110, so the parts may take longer.
-`offdec` alone has 50 scored rows from two texts: passing there is weak evidence of no harm.
-No separate conclusion is possible for the News kinds: each has one or two held-out requests.
+The first two layers took 190–200 s and 389 s, against an estimate of about 110 s. The times above are the
+launcher's estimates times about 1.6. Replace them with the finished parts' real times. On the 5090 the launcher
+estimates about a quarter more than on the pair; these arms have not run there yet.
+
+`ARMS=core` leaves out `book-0` and `drop-2000`, which add little outside coding and turn control. The verdict then
+covers `book-1000` to `book-4000`. No separate conclusion is possible for the News kinds: each has one or two
+held-out requests. The exact known-wrong request gets a served check on Tuesday.
 
 `book-1000` to `book-4000` have the size of `03u4n`; `book-0` is 0.73 GB smaller:
 
@@ -186,7 +189,7 @@ contexts are part of that calibration set, so they are a guardrail and not held-
    or if the paired interval contains zero.
 3. That arm replaces `03u4n` only if a paired 95% interval is clear of zero in its favour, in weighted KL or in
    prose at turn starts. Otherwise `03u4n` stays.
-4. Without News scores the result is provisional.
+4. Without scores for every weighted workload, turn starts and turn control, the result is provisional.
 
 With fewer than four texts the interval comes from blocks of 32 rows. It then says nothing about other texts.
 
@@ -207,13 +210,13 @@ errors or the scores of the arms.
 
 | When | Where | Step | Time |
 |---|---|---|---|
-| Mon 21:18 – Tue about 02:30 | R9700 pair | Precision test, with News | about 5.1 h |
-| Mon evening, then about 3–3.5 h | 5090 | Collection, then News | when memory allows |
-| Tue 02:30 – 08:55 | all | Tonight's production gate; plane test if time is left | |
+| Mon 21:18 – Tue about 05:00 | R9700 pair | Precision test | until the production gate; what is left waits |
+| Mon about 22:00 – Tue 05:00 | 5090 | Three collections, then the News part of the test | about 4 h, then 1.5 h |
+| Tue 05:00 – 08:55 | all | Tonight's production gate | |
 | Tue 05:00 – 07:00 | CPU | Verdict; `merge.py`; `arms.py final`; review of the list | about 1 h |
 | Tue 07:00 – 14:00 | CPU, beside production | Encode all records, build, check bytes | see below |
-| Tue 17:30 – Wed about 03:00 | all | Gates | about 8–10 h |
-| Wed 03:00 – 08:55 | | One retry, or the return to `03u4n` | up to 6 h |
+| Tue 17:30 – Wed about 05:00 | all | Gates | about 10–12 h; 8–10 h with the short score |
+| Wed until 08:55 | | One retry, or the return to `03u4n` | 4–6 h |
 
 **Encoding.** A new importance file means a full re-encode.
 
@@ -235,11 +238,12 @@ the 2-bit figure is the existing encoder. The better same-size encoder that is b
 | Leaks, broken calls and loops (4b), then judging | about 30 min plus judging | Fewer contexts | Rare loops stay unseen |
 | Turn starts, thinking off, and the known-wrong story, served | about 30 min (estimate) | Turn starts only | News errors found by users |
 | Speed at 1–12 requests | about 45 min | 1, 4 and 8 only | Slow at high load; balance may need a second fit |
-| **Score the final list** against `03u4n` on tonight's panels | about 3 h on the pair | `start`, `coding` and `news` only, about 1.7 h | A weaker workload is seen by users first |
+| **Score the final list** against `03u4n` on tonight's panels, with the hard limit on coding | about 4–5 h on the pair, at tonight's rate | `coding`, `start` and `turns` only, about 2.5 h | A weaker workload is seen by users first |
 
 The last gate replaces the usual KL comparison (4a, 2–4 h): it answers the same question on rows that nothing
 was fitted to. It uses the same rule, with the hard limit on coding. The final list is a new pack that no test tonight covers, so do not skip it. All gates in a row
-take about 8–10 h with judging.
+take about 10–12 h with judging. That is too tight for one retry, so start scoring first on the R9700s wherever the
+other gates leave them free, or use the short version.
 
 The kernel gate is the critical one. If the 3-bit kernels are not reviewed by Tuesday 17:30, build with the
 2-bit codecs only, or stay on `03u4n`.
