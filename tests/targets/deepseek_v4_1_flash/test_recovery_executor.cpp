@@ -135,6 +135,8 @@ public:
     std::atomic<bool> settling_rejected_retry{false};
     // Holds `rejected_retry_gate` at this settled script/cursor instead of at a rejected retry.
     std::optional<std::pair<std::size_t, std::size_t>> settlement_gate_at;
+    // Holds it inside the round that decodes at this script/cursor.
+    std::optional<std::pair<std::size_t, std::size_t>> round_gate_at;
     // At this script/cursor, sample up to four tokens per row.
     std::optional<std::pair<std::size_t, std::size_t>> verification;
     bool peer_settled_with_aborted_row = false;
@@ -465,6 +467,10 @@ public:
             auto& state = states_.at(lanes[row]);
             if (!state.open || state.retained) {
                 throw std::logic_error("scripted program: decode of a lane that is not decoding");
+            }
+            if (round_gate_at == std::pair{state.script, state.cursor}) {
+                settling_rejected_retry.store(true, std::memory_order_release);
+                rejected_retry_gate->wait();
             }
             if (first_reasoning_gate && state.script == 0 && state.cursor == 1 &&
                 !first_reasoning_gate->try_acquire_for(std::chrono::seconds(5))) {
@@ -3598,31 +3604,36 @@ void hidden_content_closes(const ds::Frontend& frontend, const fi::Tokenizer& to
               std::string(thinking ? "a thinking turn" : "a chat without tools") +
                   " ends at the close: " + outcome.error);
     }
-    // A cancellation drops the withheld text at every token before the call completes. The end
-    // token follows the call, so a cancellation between them ends a turn whose text is already
-    // released. The lane then serves another request.
+    // A cancellation drops the withheld text at every token before the call completes, between two
+    // rounds or while one runs, whose token is then dropped too. The end token follows the call, so
+    // a cancellation between them ends a turn whose text is already released. The lane then serves
+    // another request.
     const auto script = concat({before, close, after, call("ok"), eos});
-    for (std::size_t settled = before.size() + 1; settled < script.size(); ++settled) {
-        ScriptProgram program;
-        program.attempts           = {script, concat({before, eos})};
-        program.settlement_gate_at = {0, settled};
-        const auto outcome  = run(frontend, program, input, rt::ReasoningLimitAction::Close, {},
-                                  &input, {}, 20000, CancelRetry::Settlement, Streaming);
-        const auto& result  = outcome.result;
-        const auto events   = close_events(outcome);
-        const bool released = settled + 1 == script.size();
-        check(outcome.error.empty() && result.finish_reason == FinishReason::Cancelled &&
-                  result.generated_token_ids.size() == settled && events.size() == 2 &&
-                  events[1].kind == (released ? RecoveryEventKind::CloseReleased
-                                              : RecoveryEventKind::CloseDropped) &&
-                  events[1].cause == (released ? "tool_calls" : "cancelled") &&
-                  result.content ==
-                      text_of(tokenizer, released ? concat({before, after}) : before) &&
-                  result.tool_calls.empty() && program.prefilled.size() == 2 &&
-                  streamed(outcome, ninfer::OutputChannel::Content) == result.content,
-              "a cancellation after token " + std::to_string(settled) + " of " +
-                  std::to_string(script.size()) +
-                  " drops exactly the withheld text: " + outcome.error);
+    for (const bool in_round : {false, true}) {
+        for (std::size_t settled = before.size() + 1; settled < script.size(); ++settled) {
+            ScriptProgram program;
+            program.attempts = {script, concat({before, eos})};
+            (in_round ? program.round_gate_at : program.settlement_gate_at) = {0, settled};
+            const auto outcome  = run(frontend, program, input, rt::ReasoningLimitAction::Close, {},
+                                      &input, {}, 20000, CancelRetry::Settlement, Streaming);
+            const auto& result  = outcome.result;
+            const auto events   = close_events(outcome);
+            const bool released = settled + 1 == script.size();
+            check(outcome.error.empty() && result.finish_reason == FinishReason::Cancelled &&
+                      result.generated_token_ids.size() == settled && events.size() == 2 &&
+                      events[1].kind == (released ? RecoveryEventKind::CloseReleased
+                                                  : RecoveryEventKind::CloseDropped) &&
+                      events[1].cause == (released ? "tool_calls" : "cancelled") &&
+                      events[1].hidden_close->following_tokens == settled - before.size() - 1 &&
+                      result.content ==
+                          text_of(tokenizer, released ? concat({before, after}) : before) &&
+                      result.tool_calls.empty() && program.prefilled.size() == 2 &&
+                      streamed(outcome, ninfer::OutputChannel::Content) == result.content,
+                  "a cancellation " + std::string(in_round ? "in the round " : "") +
+                      "after token " + std::to_string(settled) + " of " +
+                      std::to_string(script.size()) +
+                      " drops exactly the withheld text: " + outcome.error);
+        }
     }
     {
         // A looping argument after a hidden close is drawn again; the withheld text survives.
