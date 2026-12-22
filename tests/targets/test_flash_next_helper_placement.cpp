@@ -422,6 +422,17 @@ int main() {
                                                 kSampleReserveBytes - record, kUnboundedFlex);
         require(trimmed.budget_bytes == record && trimmed.helper_counts[1] == 1 &&
                 trimmed.tail_counts[1] + 1 == zero.tail_counts[1]);
+        // A bank that fills its budget survives a graph rebuild that loses the allowance, but
+        // not one byte more.
+        constexpr std::size_t free    = std::size_t{31} << 30;
+        constexpr std::size_t pending = kGraphRebuildReserveBytes + (std::size_t{32} << 20);
+        constexpr std::size_t bank    = free - pending;
+        static_assert(graph_rebuild_fits(free, free, pending, bank));
+        static_assert(graph_rebuild_fits(free, free + 4096, pending, bank));
+        static_assert(graph_rebuild_fits(free, free - kGraphRebuildReserveBytes, pending, bank));
+        static_assert(!graph_rebuild_fits(free, free - kGraphRebuildReserveBytes - 1, pending, 0));
+        static_assert(!graph_rebuild_fits(free, free, pending, bank + 1));
+        static_assert(!graph_rebuild_fits(free, free, kGraphRebuildReserveBytes - 1, 0));
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

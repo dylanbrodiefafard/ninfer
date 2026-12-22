@@ -17,9 +17,11 @@
 //   conformance  against the same oracle evaluating the A8 profile in FP64 (h quantized by the
 //                same rule, r_q): ||y - r_q|| <= (u + delta) ||r_q|| and, per element,
 //                |y_k - r_q,k| <= u |r_q,k| + delta max_k |r_q,k|, where u = 2^-8 is the BF16
-//                output rounding and delta = 2e-3 a margin (not derived) over the Op's FP32 sums
-//                and rare rounding-boundary flips (a code one step off where the FP32 h lies within
-//                its FP32 error of a midpoint), each worth about 6e-4 of ||y||.
+//                output rounding and delta = 2e-3 a margin (not derived) over the Op's FP32 sums.
+//                Where h / scale lies within kTieWindow of a midpoint, FP32 and FP64 may round to
+//                different codes, both correct. One step there is worth w |D| scale in a row, which
+//                for a large weight exceeds these limits, so r_q takes at each such tie whichever
+//                of the two codes fits y better over all 5120 rows (resolve_ties).
 // plus exact checks: rows of tokens without an active entry are +0, rows at or past N are not
 // written, a repeated call is bit-identical, a token's row is bit-identical whatever the other
 // tokens of the call (solo calls against prefill calls), the token count is clamped to
@@ -52,6 +54,7 @@
 #include <exception>
 #include <filesystem>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -82,6 +85,10 @@ constexpr int kThreads  = 8; // oracle threads
 constexpr double kUnitRoundoff = 0x1p-8; // BF16 round to nearest even, relative
 constexpr double kDelta        = 2.0e-3;
 constexpr double kSemantic     = 2.0e-2;
+// The distance of h / scale from a rounding midpoint, in codes, below which the Op's FP32 h may
+// round the other way: above the largest FP32 deviation of h / scale measured in a CPU model of the
+// Op's arithmetic over the --mxfp4 pairs (5.5e-4).
+constexpr double kTieWindow = 0x1p-10;
 
 // An extent above the last item cap of 8 (max_tokens 96), whose calls take Wb items.
 constexpr int kWideTokens = 128;
@@ -411,10 +418,18 @@ std::vector<std::uint16_t> run(const Bank& bank, DeviceCall& dev, const Call& ca
 // --- Oracle
 // ---------------------------------------------------------------------------------------
 
-// r and r_q of the checked tokens, [checked][5120].
+// One A8 code at a rounding tie: what the other admissible code adds to r_q of checked token
+// `token`.
+struct Tie {
+    std::size_t token;
+    std::vector<double> delta; // [5120]
+};
+
+// r and r_q of the checked tokens, [checked][5120], and the ties of r_q.
 struct Reference {
     std::vector<double> r;
     std::vector<double> rq;
+    std::vector<Tie> ties;
 };
 
 double dot(const float* w, const double* x, int k) {
@@ -441,6 +456,42 @@ void quantize_a8(const std::vector<double>& h, std::vector<double>& hq) {
     }
 }
 
+// The indices of h whose A8 code is at a tie, with the change of hq that the other code makes.
+std::vector<std::pair<int, double>> find_ties(const std::vector<double>& h) {
+    std::vector<std::pair<int, double>> ties;
+    for (std::size_t g = 0; g < h.size(); g += 32) {
+        double amax = 0.0;
+        for (std::size_t i = g; i < g + 32; ++i) { amax = std::max(amax, std::fabs(h[i])); }
+        const double scale = amax / 127.0;
+        for (std::size_t i = g; i < g + 32 && scale > 0.0; ++i) {
+            const double q    = h[i] / scale;
+            const double low  = std::floor(q);
+            const double code = std::nearbyint(q);
+            if (std::fabs(q - low - 0.5) < kTieWindow) {
+                ties.emplace_back(static_cast<int>(i), (2.0 * low + 1.0 - 2.0 * code) * scale);
+            }
+        }
+    }
+    return ties;
+}
+
+// Moves r_q of checked token i to the other code at every tie where that lowers ||y - r_q||. Each
+// tie is one decision for all 5120 rows, so an error that is not a one-step code change stays.
+void resolve_ties(Reference& ref, std::size_t i, const std::uint16_t* y) {
+    double* const rq = ref.rq.data() + i * kHidden;
+    for (const Tie& tie : ref.ties) {
+        if (tie.token != i) { continue; }
+        double fit  = 0.0;
+        double size = 0.0;
+        for (std::size_t k = 0; k < tie.delta.size(); ++k) {
+            fit += (bf16_value(y[k]) - rq[k]) * tie.delta[k];
+            size += tie.delta[k] * tie.delta[k];
+        }
+        if (2.0 * fit <= size) { continue; }
+        for (std::size_t k = 0; k < tie.delta.size(); ++k) { rq[k] += tie.delta[k]; }
+    }
+}
+
 Reference oracle(const Bank& bank, const Call& call, const std::vector<int>& checked) {
     const std::size_t c = checked.size();
     // Work units: (checked token index, slot) pairs grouped by distinct record.
@@ -454,7 +505,8 @@ Reference oracle(const Bank& bank, const Call& call, const std::vector<int>& che
         }
     }
     std::vector<Reference> partial(kThreads, Reference{std::vector<double>(c * kHidden, 0.0),
-                                                       std::vector<double>(c * kHidden, 0.0)});
+                                                       std::vector<double>(c * kHidden, 0.0),
+                                                       {}});
     std::vector<std::thread> workers;
     for (int w = 0; w < kThreads; ++w) {
         workers.emplace_back([&, w] {
@@ -482,6 +534,19 @@ Reference oracle(const Bank& bank, const Call& call, const std::vector<int>& che
                     quantize_a8(h, hq);
                     hs[u]  = h;
                     hqs[u] = hq;
+                    const double weight =
+                        call.weights[t * kRoutes + static_cast<std::size_t>(units[u].second)];
+                    for (const auto& [k, change] : find_ties(h)) {
+                        Tie tie{static_cast<std::size_t>(units[u].first),
+                                std::vector<double>(kHidden)};
+                        for (std::size_t row = 0; row < tie.delta.size(); ++row) {
+                            tie.delta[row] =
+                                weight * change *
+                                static_cast<double>(
+                                    bank.down[d][row * kInter + static_cast<std::size_t>(k)]);
+                        }
+                        partial[w].ties.push_back(std::move(tie));
+                    }
                 }
                 for (int row = 0; row < kHidden; ++row) {
                     const float* dr = bank.down[d].data() + static_cast<std::size_t>(row) * kInter;
@@ -497,8 +562,9 @@ Reference oracle(const Bank& bank, const Call& call, const std::vector<int>& che
         });
     }
     for (auto& w : workers) { w.join(); }
-    Reference ref{std::vector<double>(c * kHidden, 0.0), std::vector<double>(c * kHidden, 0.0)};
-    for (const Reference& p : partial) {
+    Reference ref{std::vector<double>(c * kHidden, 0.0), std::vector<double>(c * kHidden, 0.0), {}};
+    for (Reference& p : partial) {
+        std::ranges::move(p.ties, std::back_inserter(ref.ties));
         for (std::size_t i = 0; i < ref.r.size(); ++i) {
             ref.r[i] += p.r[i];
             ref.rq[i] += p.rq[i];
@@ -534,10 +600,11 @@ bool token_active(const Call& call, int t) {
 
 void check_numeric(const Bank& bank, const Call& call, const std::vector<std::uint16_t>& y,
                    const std::vector<int>& checked, Verdict& v) {
-    const Reference ref = oracle(bank, call, checked);
+    Reference ref = oracle(bank, call, checked);
     for (std::size_t i = 0; i < checked.size(); ++i) {
         const auto t = static_cast<std::size_t>(checked[i]);
         if (!token_active(call, checked[i])) { continue; }
+        resolve_ties(ref, i, y.data() + t * kHidden);
         double err2 = 0, conform2 = 0, eq2 = 0, r2 = 0, rq2 = 0, rq_max = 0;
         for (int k = 0; k < kHidden; ++k) {
             const double got = bf16_value(y[t * kHidden + k]);

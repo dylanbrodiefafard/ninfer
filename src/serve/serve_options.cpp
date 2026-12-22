@@ -212,7 +212,7 @@ std::string serve_usage_text(const char* argv0) {
            "       keeps contiguous hit-ranked bands.\n"
            "       --expert-primary-pins auto|none|FILE keeps DeepSeek decomp records on\n"
            "       the 5090; FILE lists layer:source lines, and auto (default) pins every record\n"
-           "       with an MXFP4 or MXB3 plane.\n"
+           "       with an MXFP4 plane.\n"
            "       --expert-residency adaptive moves expert records while serving; static\n"
            "       (default) keeps the startup placement. Adaptive requires the HIP-enabled\n"
            "       build. Flash-Next requires --expert-helper-pci; DeepSeek exchanges host\n"

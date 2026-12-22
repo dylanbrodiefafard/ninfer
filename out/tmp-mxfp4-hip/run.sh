@@ -80,6 +80,15 @@ step() {
 # A failed correctness step does not cost the other codecs their results; the script fails at the end.
 failed=()
 test=$build/tests/ninfer_iq_clamped_experts_helper_test
+# ONLY=mxfp4 or ONLY=mxb3 repeats that codec's correctness alone and keeps every other result.
+if [[ -n ${ONLY:-} ]]; then
+  sum=$(docker exec "$container" sha256sum "$test" | cut -d' ' -f1)
+  step 540 "$ONLY-rerun.log" "$test" "--$ONLY"
+  # Written only after a pass: deepseek_codec_gate.py accepts the log for this binary alone.
+  echo "$sum" >"$results/$ONLY-rerun.sha256"
+  echo "PASSED: $ONLY correctness; log in $results/$ONLY-rerun.log"
+  exit 0
+fi
 step 180 mxb3.log "$test" --mxb3 || failed+=(mxb3)
 step 180 mxfp4.log "$test" --mxfp4 || failed+=(mxfp4)
 step 150 iq.log "$test" || failed+=(iq)

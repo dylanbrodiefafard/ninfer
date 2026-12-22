@@ -15,7 +15,7 @@ than 2 GB and for 30 GB of host memory. Stopping the script at any point also en
 container, and the lock is released only after that. RTX 5090 kernel tests may run beside it. It times
 kernels, so the caller sets `out/tmp-prod/TIMED-RUN` once the first log, `results-codec-branch/mxb3.log`,
 appears. `CARD`, `BUILD` and `RESULTS` override the card UUID, the build directory and the output
-directory.
+directory. `ONLY=mxfp4` repeats only that codec's correctness step.
 
 1. **Correctness** (`mxb3.log`, `mxfp4.log`, `iq.log`): for MXB3 and MXFP4, every weight and scale
    decoded on the card, exact against the format; the Op against the FP64 oracle at 1 to 4,096 columns;

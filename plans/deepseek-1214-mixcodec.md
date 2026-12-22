@@ -93,8 +93,9 @@ including fused import and completion. Measure peak with all resident geometry g
 warm-up resources; destroy provisional graphs before exact capture. Solve with the measured
 reserve, including immutable device tables. Capture and warm the exact final side/layer/phase
 schedules with empty banks, then re-sample bank capacity before allocating/uploading banks.
-Reject cleanly if the final peak exceeds the funded envelope or the exact ledger no longer
-fits. Do not recapture a larger graph after allocating banks or charge legacy profiles for
+The driver may release freed provisional graphs late, so a mixed helper's reserve includes
+16 MiB (`kGraphRebuildReserveBytes`) that only this difference may use. Reject cleanly, with
+both free-memory values, if the shortfall is larger or the exact ledger no longer fits. Do not recapture a larger graph after allocating banks or charge legacy profiles for
 mixed resources.
 
 Charge each newly open projection class and the helper epilogue transition in both the owner
