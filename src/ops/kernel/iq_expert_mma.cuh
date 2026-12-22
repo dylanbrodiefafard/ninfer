@@ -503,12 +503,11 @@ struct IqLaneMxb3 {
 
 // VQ4B6_BOOK32 chunk: [0, 768) the code words, lane L's u32 (u, r) at 16 L + 4 (2 u + r) for u < 2
 // and at 512 + 8 L + 4 r for u = 2. Row g + 8 r's sixteen 6-bit codes n = 2 ib + h (h: weights 8 t
-// + 4 h
-// .. + 3) are bits 6 (n % 5) .. + 5 of word n / 5, and code 15 the top two bits of words 0, 1, 2;
-// [768, 896) the descriptors (book in bits 0..4, gain in 5..7), quad g's 16 bytes at 768 + 16 g
-// (byte 8 r + ib), which the quad's four lanes read alike; [896, 912) the base bytes of rows g, g +
-// 8 as the halfword at 896 + 2 g. A code is an entry of the book (bits 0..4) and a complement bit.
-// Level per 32 K.
+// + 4 h .. + 3) are bits 6 (n % 5) .. + 5 of word n / 5, and code 15 the top two bits of words 0,
+// 1, 2; [768, 896) the descriptors (book in bits 0..4, gain in 5..7), quad g's 16 bytes at 768 + 16
+// g (byte 8 r + ib), which the quad's four lanes read alike; [896, 912) the base bytes of rows g, g
+// + 8 as the halfword at 896 + 2 g. A code is an entry of the book (bits 0..4) and a complement
+// bit. Level per 32 K.
 struct IqLaneVq4b6 {
     using Layout                          = ops::iq::Vq4b6Chunk;
     static constexpr int kChunkBytes      = Layout::kBytes;
@@ -669,13 +668,13 @@ __device__ __forceinline__ void iq_stage_grid(typename Codec::GridWord* grid) {
     }
 }
 
-// Stages the grid table that follows the `Chunks` chunks of `plane`; nothing for other codecs.
+// Stages the grid table that follows the `Chunks` chunks of `plane`, for a codec without a device
+// table.
 template <class Codec, int Chunks>
 __device__ __forceinline__ void iq_stage_plane_grid(typename Codec::GridWord* grid,
                                                     const std::uint8_t* plane) {
-    if constexpr (!IqDeviceGrid<Codec>) {
-        iq_copy_grid<Codec>(grid, plane + std::int64_t{Chunks} * Codec::kChunkBytes);
-    }
+    static_assert(!IqDeviceGrid<Codec>);
+    iq_copy_grid<Codec>(grid, plane + std::int64_t{Chunks} * Codec::kChunkBytes);
 }
 
 // The quad's scales of the lane's chunk, gathered from its four lanes (every lane must call it).
