@@ -44,8 +44,6 @@ PAUSES = [
     Path("/ssdpool2nvme/local_llm/ninfer-dylan/out/tmp-prod") / name
     for name in ("TIMED-RUN", "ENCODE-PAUSE")
 ]
-RAM_FLOOR_KIB = 45 * 2**20
-WRITE_RATE = 200e6  # Bytes a second, of all processes together.
 LAYERS, PARTS = td.LAYERS, td.PARTS
 ROWS = {"gate_up": td.p.INTERMEDIATE, "down": td.p.HIDDEN}  # Of one matrix.
 COLUMNS = {"gate_up": td.p.HIDDEN, "down": td.p.INTERMEDIATE}
@@ -149,8 +147,8 @@ def segments(place, part, codec):
     return split(rows, part), None if books is None else books.view(np.int8).reshape(32, 32, 4)
 
 
-def wait():
-    while any(path.exists() for path in PAUSES) or available_kib() < RAM_FLOOR_KIB:
+def wait(ram_floor):
+    while any(path.exists() for path in PAUSES) or available_kib() < ram_floor * 2**20:
         time.sleep(5)
 
 
@@ -191,15 +189,15 @@ def gguf_group(layer, target, planes):
     writer.close()
 
 
-def run_job(processes, job):
+def run_job(processes, rate, ram_floor, job):
     """Write one file, at this process's part of the write rate."""
     make, target, planes = job
-    wait()
+    wait(ram_floor)
     start = time.monotonic()
     make(target, planes)
     size = target.with_suffix(".part").stat().st_size
     publish(target.with_suffix(".part"), target)
-    time.sleep(max(0.0, size * processes / WRITE_RATE - (time.monotonic() - start)))
+    time.sleep(max(0.0, size * processes / rate - (time.monotonic() - start)))
     return planes
 
 
@@ -226,7 +224,7 @@ def convert_layer(pool, args, layer, donors):
         for expert, part, *_ in planes:
             done.pop(f"{expert}:{part}", None)
     write_json(state, done)
-    for planes in pool.map(partial(run_job, args.threads), jobs):
+    for planes in pool.map(partial(run_job, args.threads, args.rate * 1e6, args.ram_floor), jobs):
         done.update({f"{e}:{part}": [codec, place[2]] for e, part, codec, place in planes})
     write_json(state, done)
     return sum(len(planes) for *_, planes in jobs), missing
@@ -347,6 +345,10 @@ def main():
     parser.add_argument("arms", type=Path, nargs="?")
     parser.add_argument("--work", type=Path, nargs="+")
     parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument(
+        "--rate", type=float, default=200, help="MB written per second, all processes"
+    )
+    parser.add_argument("--ram-floor", type=float, default=45, help="GiB of memory to leave free")
     parser.add_argument("--only", metavar="DONOR", help="convert: this donor directory alone")
     parser.add_argument(
         "--base", type=Path, help="arms: OUT folder of a list with the same other planes"
