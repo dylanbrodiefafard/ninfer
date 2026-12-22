@@ -8,7 +8,7 @@ start with thinking off. With one request it is about 3 to 4% slower than today'
 ## What you decide
 
 1. **Which pack goes first?** I suggest B. Every new pack is about 3 to 4% slower with one request.
-2. **May B, smaller B and A be assembled as they are now?** All three differ from what you approved at 01:50. B's file is about two thirds assembled and
+2. **May B, smaller B and A be assembled as they are now?** All three differ from what you were told at 01:50. B's file is about two thirds assembled and
    stopped until you say yes.
 
 **If something fails on Tuesday evening:** smaller B replaces B if B does not fit into memory. A replaces both if B's new
