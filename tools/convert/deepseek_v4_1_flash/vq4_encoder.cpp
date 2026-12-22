@@ -28,9 +28,9 @@
 // the later segments fix P_j = sum(L_kj e_k), and with L' the segment's own block of L and
 // L'^T t = P the segment's error is |D^(1/2) L'^T (e + t)|^2. Its search keeps the diagonal of that
 // form: the target is x - t / s and the weight of column k is s_k^2 (D_k + sum of L_kj^2 D_j over
-// the segment's columns j < k). A segment's values are fed back after stretching them to
-// sum(w x x') = sum(w x^2), since the row's stretch removes that part of the error later. The
-// stretch and the bases use the original x and the importance alone.
+// the segment's columns j < k). A segment gets its base at once, with a stretch of its own to
+// sum(w x x') = sum(w x^2) for the original x and the importance alone, so that the error fed back
+// is that of the stored values.
 //
 // The result does not depend on the thread count or the instruction set: threads share no
 // floating-point state, only correctly rounded IEEE operations are used, and the file must be
@@ -74,7 +74,7 @@ constexpr std::int64_t kRowsPerTask = 64; // They share a segment's tables in th
 constexpr float kInfinity           = std::numeric_limits<float>::infinity();
 // Relative to a sub-block's energy; far above the rounding errors of the sums compared.
 constexpr float kBoundSlack = 1e-4F;
-// Bounds of the stretch of one segment whose error is fed back.
+// Bounds of the stretch of one segment, with error feedback.
 constexpr double kLeastStretch = 0.5;
 constexpr double kMostStretch  = 2;
 
@@ -155,12 +155,13 @@ struct Codebook {
     std::array<BookTable, kGroupWeights> squares;
 };
 
-// The descriptors, codes and scale of one segment before its base is rounded.
+// One encoded segment. The base is the rounded product of `scale` and a stretch.
 struct Segment {
     std::array<std::uint8_t, kSubBlocks> descriptor{};
     std::array<std::uint8_t, kGroups> code{};
     float scale    = 0;
     double overlap = 0; // sum(w x x') at `scale`.
+    int base       = 0;
 };
 
 class Encoder {
@@ -216,6 +217,7 @@ public:
         if (problem_.factor != nullptr) {
             feedback.pull.resize(static_cast<std::size_t>((end - begin) * problem_.columns));
             feedback.error.resize(static_cast<std::size_t>(end - begin));
+            feedback.missing.resize(static_cast<std::size_t>(end - begin));
         }
         for (std::int64_t step = 0; step < count; ++step) {
             const std::int64_t s = problem_.factor != nullptr ? count - 1 - step : step;
@@ -230,8 +232,7 @@ public:
                                  shifted);
                     x = shifted.data();
                 }
-                const double energy = scale_segment(x, s, segment(row), targets[row - begin]);
-                if (problem_.factor == nullptr) source[row - begin] += energy;
+                source[row - begin] += scale_segment(x, s, segment(row), targets[row - begin]);
             }
             // The rows share the tables of a sub-block, which stay in the cache.
             for (int ib = 0; ib < kSubBlocks; ++ib) {
@@ -243,17 +244,22 @@ public:
             }
             if (problem_.factor == nullptr) continue;
             for (std::int64_t row = begin; row < end; ++row) {
-                source[row - begin] +=
-                    segment_error(problem_.rows + row * problem_.columns + s * kSegmentWeights, s,
-                                  segment(row), feedback.error[row - begin]);
+                if (!finish_segment(problem_.rows + row * problem_.columns + s * kSegmentWeights, s,
+                                    segment(row), feedback.missing[row - begin],
+                                    feedback.error[row - begin])) {
+                    return false;
+                }
             }
             feed_back(s, feedback);
         }
         for (std::int64_t row = begin; row < end; ++row) {
-            const std::span<const Segment> own(segments.data() + (row - begin) * count,
-                                               static_cast<std::size_t>(count));
-            if (!store_row(own, source[row - begin], problem_.out + row * count * kSegmentBytes)) {
-                return false;
+            const std::span<Segment> own(segments.data() + (row - begin) * count,
+                                         static_cast<std::size_t>(count));
+            if (problem_.factor == nullptr && !choose_bases(own, source[row - begin])) return false;
+            std::uint8_t* out = problem_.out + row * count * kSegmentBytes;
+            for (const Segment& segment : own) {
+                pack(segment, out);
+                out += kSegmentBytes;
             }
         }
         return true;
@@ -263,9 +269,11 @@ private:
     // 2 w x of a segment, x in units of its scale, which keeps the errors far from the FP32 limits.
     using Targets = std::array<float, kSegmentWeights>;
 
+    // Per row of a task: P, [rows][columns]; e of its last segment; and `missing` of choose_base.
     struct Feedback {
-        std::vector<float> pull;                               // P of each row, [rows][columns]
-        std::vector<std::array<float, kSegmentWeights>> error; // e of each row's last segment
+        std::vector<float> pull;
+        std::vector<std::array<float, kSegmentWeights>> error;
+        std::vector<double> missing;
     };
 
     // The search target x - t / s of a row's segment `index`; `pull` is the row's P.
@@ -281,10 +289,10 @@ private:
         for (int k = 0; k < kSegmentWeights; ++k) target[k] = x[k] - t[k] / root_[first + k];
     }
 
-    // Sets e of an encoded segment and its sum(w x x') for the importance and the original x, and
-    // returns sum(w x^2).
-    double segment_error(const float* x, std::int64_t index, Segment& segment,
-                         std::array<float, kSegmentWeights>& error) const {
+    // Chooses the base of an encoded segment with the original source `x` and sets e. Returns false
+    // when its scale has no base byte.
+    bool finish_segment(const float* x, std::int64_t index, Segment& segment, double& missing,
+                        std::array<float, kSegmentWeights>& error) const {
         const float* w = importance_.data() + index * kSegmentWeights;
         std::array<float, kSegmentWeights> value{};
         if (segment.scale > 0) {
@@ -307,14 +315,16 @@ private:
             energy += weighted * x[k];
             segment.overlap += weighted * value[k];
         }
-        const auto stretch = static_cast<float>(
+        const double stretch =
             segment.overlap > 0 ? std::clamp(energy / segment.overlap, kLeastStretch, kMostStretch)
-                                : 1.0);
-        const float* root = root_.data() + index * kSegmentWeights;
+                                : 1;
+        if (!choose_base(segment, stretch, missing)) return false;
+        const float stored = segment.scale > 0 ? row_scale(segment.base) / segment.scale : 0.0F;
+        const float* root  = root_.data() + index * kSegmentWeights;
         for (int k = 0; k < kSegmentWeights; ++k) {
-            error[k] = root[k] * std::fma(stretch, value[k], -x[k]);
+            error[k] = root[k] * std::fma(stored, value[k], -x[k]);
         }
-        return energy;
+        return true;
     }
 
     // Adds the errors of every row's segment `index` to P of the columns before it.
@@ -333,28 +343,31 @@ private:
         }
     }
 
-    // Chooses the bases of a row's segments and packs them; `source` is the row's sum(w x^2).
-    static bool store_row(std::span<const Segment> segments, double source, std::uint8_t* out) {
+    // Chooses the bases of a row's segments; `source` is the row's sum(w x^2). Returns false when a
+    // scale has no base byte.
+    static bool choose_bases(std::span<Segment> segments, double source) {
         double overlap = 0;
         for (const Segment& segment : segments) overlap += segment.overlap;
         const double stretch = overlap > 0 ? source / overlap : 1;
-        double missing       = 0; // What the segments so far fall short of in sum(w x x').
-        for (const Segment& segment : segments) {
-            const double target = segment.scale * stretch;
-            int base            = 0;
-            if (target > 0) {
-                const double wanted =
-                    segment.overlap > 0
-                        ? target + std::clamp(missing / segment.overlap * segment.scale,
-                                              -target / 16, target / 16)
-                        : target;
-                base = nearest_base(wanted);
-                if (base == kBases) return false;
-                missing += segment.overlap * (stretch - row_scale(base) / segment.scale);
-            }
-            pack(segment, base, out);
-            out += kSegmentBytes;
+        double missing       = 0;
+        for (Segment& segment : segments) {
+            if (!choose_base(segment, stretch, missing)) return false;
         }
+        return true;
+    }
+
+    // Sets the base for `stretch` times the segment's scale. `missing` is what the row's segments
+    // so far fall short of in sum(w x x'), which this one makes up for within limits.
+    static bool choose_base(Segment& segment, double stretch, double& missing) {
+        const double target = segment.scale * stretch;
+        if (!(target > 0)) return true;
+        const double wanted = segment.overlap > 0
+                                  ? target + std::clamp(missing / segment.overlap * segment.scale,
+                                                        -target / 16, target / 16)
+                                  : target;
+        segment.base        = nearest_base(wanted);
+        if (segment.base == kBases) return false;
+        missing += segment.overlap * (stretch - row_scale(segment.base) / segment.scale);
         return true;
     }
 
@@ -534,8 +547,8 @@ private:
         }
     };
 
-    static void pack(const Segment& segment, int base, std::uint8_t* out) {
-        out[0] = static_cast<std::uint8_t>(base);
+    static void pack(const Segment& segment, std::uint8_t* out) {
+        out[0] = static_cast<std::uint8_t>(segment.base);
         std::copy(segment.descriptor.begin(), segment.descriptor.end(), out + 1);
         for (int ib = 0; ib < kSubBlocks; ++ib) {
             std::uint64_t field = 0;

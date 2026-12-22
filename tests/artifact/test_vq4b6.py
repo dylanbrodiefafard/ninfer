@@ -171,7 +171,6 @@ def test_error_feedback_takes_the_best_descriptor_for_its_target():
             search = weight[own] * (block**2 @ pivots[own])
             _, books, gains, codes = segment_fields(segments[index].tobytes())
             scale = np.sqrt((search * target**2).sum() / search.sum()) * SCALE_PER_RMS
-            decoded = np.empty((8, 8, 4))
             for ib in range(8):
                 x = target[32 * ib : 32 * ib + 32].reshape(8, 1, 1, 1, 4)
                 w = search[32 * ib : 32 * ib + 32].reshape(8, 1, 1, 1, 4)
@@ -179,12 +178,11 @@ def test_error_feedback_takes_the_best_descriptor_for_its_target():
                 cost = (w * (values * level * scale - x) ** 2).sum(-1)  # [m, gain, book, code]
                 total = cost.min(-1).sum(0)
                 assert total[gains[ib], books[ib]] <= total.min() * (1 + 1e-4)
-                decoded[ib] = values[books[ib], codes[ib]] * (5 + gains[ib]) * scale
-            decoded = decoded.reshape(256)
-            overlap = (weight[own] * row[own] * decoded).sum()
-            energy = (weight[own] * row[own] ** 2).sum()
-            stretch = np.clip(energy / overlap, 0.5, 2) if overlap > 0 else 1
-            error[own] = root[own] * (stretch * decoded - row[own])
+                chosen = cost[np.arange(8), gains[ib], books[ib], codes[ib]]
+                best = cost[:, gains[ib], books[ib]].min(-1)
+                assert (chosen <= best + 1e-4 * total.min()).all()
+            stored = np.array([float(v) for v in segment_values(segments[index].tobytes())])
+            error[own] = root[own] * (stored - row[own])
 
 
 def test_error_feedback_lowers_the_output_error_and_keeps_each_rows_length():
