@@ -13,7 +13,7 @@ import pytest
 
 HERE = Path(__file__).resolve().parent
 SERVED = ["/build/old/apps/ninfer-serve", "/models/03u4n", "--max-context", "262144",
-          "--port", "8002", "--max-concurrency", "16"]  # fmt: skip
+          "--port", "8002", "--max-concurrency", "16", "--kv-ram-system-prompts", "16"]  # fmt: skip
 
 
 def config():
@@ -38,6 +38,8 @@ def test_the_arms_differ_only_in_pack_split_and_pins():
     old, new = config()["argv"].values()
     assert old[:1] + old[2:-1] == new[:1] + new[2 : len(old) - 1]
     assert old[-2:] == ["--expert-pair-split", "ranked"]
+    entries = old[old.index("--kv-ram-system-prompts") + 1]
+    assert f"--kv-ram-system-prompts {entries}\n" in (HERE / "start-deepseek-1214.sh").read_text()
     assert new[-4:] == ["--expert-pair-split", "layer-balanced", "--expert-primary-pins", "none"]
     assert pack.option(new, "--max-context") == "409600"
 
@@ -343,6 +345,101 @@ def test_a_backup_pack_takes_over_only_finished_work_of_the_same_session(tmp_pat
         pack.take_shared(own, backup, "leaks")
 
 
+def test_a_campaign_on_the_earlier_build_is_taken_over_where_it_holds(tmp_path, monkeypatch):
+    runs, earlier, codec_root = (tmp_path / name for name in ("runs", "earlier", "codec"))
+    earlier_codec = tmp_path / "earlier-codec"
+    for name, value in {
+        "RUNS": runs,
+        "EARLIER_RUNS": earlier,
+        "REPLIES": tmp_path / "replies",
+        "EARLIER_REPLIES": tmp_path / "earlier-replies",
+        "CODEC_ROOT": codec_root,
+    }.items():
+        monkeypatch.setattr(pack, name, value)
+    monkeypatch.setattr(pack.codec, "results_root", lambda _: earlier_codec)
+    argv = config()["argv"]
+    prompts = argv["new"].index("--kv-ram-system-prompts") + 1
+    plan = dict.fromkeys(pack.EARLIER_SAME, "x") | {"pack": "a", "argv": argv}
+    plan["gate_sha256"] = pack.gate_sources()
+    other = plan | {
+        "argv": {
+            arm: ["/build/old", *words[1:prompts], "16", *words[prompts + 1 :]]
+            for arm, words in argv.items()
+        }
+    }
+    # The scripts of the earlier build's gate that name a build.
+    ported = dict.fromkeys(pack.PORTED_SCRIPTS, "old")
+    assert ported.keys() <= plan["gate_sha256"].keys()
+    other["gate_sha256"] = plan["gate_sha256"] | ported
+    root, done = runs / "a", earlier / "a"
+    for path in (root, done, codec_root, earlier_codec):
+        path.mkdir(parents=True)
+
+    def take(*parts):
+        for part in parts:
+            pack.take_earlier(root, plan, part)
+        return sorted(path.name for path in root.iterdir())
+
+    def passed(place):
+        (place / "program.json").write_text("{}")
+        (place / "program-logits.json").write_text('{"passed": true}')
+
+    assert take(*pack.PARTS) == []  # No campaign on the earlier build.
+    for part in pack.PARTS:
+        (done / f"{part}.json").write_text('{"status": "pass", "arm": "final", "backup": "b"}')
+    for changed in (
+        {"image": "y"},
+        {"argv": argv | {"new": [*argv["new"], "--more"]}},
+        {"gate_sha256": other["gate_sha256"] | {"deepseek_main_gate.py": "changed"}},
+    ):
+        (done / "plan.json").write_text(json.dumps(other | changed))
+        assert take(*pack.PARTS) == []
+    (done / "plan.json").write_text(json.dumps(other))
+    scores = ["coding.json", "starts.json"]
+    # The earlier build must have shown that its logits are the base build's, and so must this one.
+    assert take(*pack.PARTS) == scores
+    value = json.loads((root / "coding.json").read_text())
+    assert value["arm"] == "final" and value["from_build"] == pack.EARLIER_BUILD
+    assert "backup" not in value
+    passed(earlier_codec)
+    with pytest.raises(RuntimeError, match="program first"):
+        take("turns")
+    passed(codec_root)
+    (root / f"step-{next(iter(pack.STEPS['leaks']))}.json").write_text("{}")  # Already begun here.
+    assert set(take(*pack.PARTS)) - set(scores) == {
+        "turns.json",
+        "replies.json",
+        f"step-{next(iter(pack.STEPS['leaks']))}.json",
+    }
+    # The replies stay where they were drawn, 03u4n's perhaps in the campaign of the first pack.
+    assert pack.arm_replies(root, plan, "turns", "new") == tmp_path / "earlier-replies/a/turns/new"
+    assert pack.arm_replies(root, plan, "leaks", "new") == tmp_path / "replies/a/leaks/new"
+    (done / "plan.json").write_text(json.dumps(other | {"shared": "b"}))
+    (done / "shared-replies.json").write_text("{}")
+    assert pack.arm_replies(root, plan, "holdout", "03u4n") == (
+        tmp_path / "earlier-replies/b/holdout/03u4n"
+    )
+
+
+def test_only_the_sealed_and_tested_programs_are_qualified(tmp_path, monkeypatch):
+    monkeypatch.setattr(pack, "CODEC_ROOT", tmp_path)
+    sealed, tested = {"a": "1", "b": "2"}, []
+    now = SimpleNamespace(text="1 /a\n2 /b")
+    monkeypatch.setattr(pack.gate, "run", lambda *_, **__: now.text)
+    monkeypatch.setattr(pack.codec, "require_helper_check", tested.append)
+    with pytest.raises(RuntimeError, match="seal the codec gate first"):
+        pack.tested_build()
+    (tmp_path / "plan.json").write_text(json.dumps({"binaries": {"codec": sealed}}))
+    with pytest.raises(RuntimeError, match="no race check"):
+        pack.tested_build()
+    (tmp_path / "racecheck.json").write_text("{}")
+    pack.tested_build()
+    assert len(tested) == 1
+    now.text = "1 /a\n3 /b"
+    with pytest.raises(RuntimeError, match="changed after"):
+        pack.tested_build()
+
+
 def test_packs_are_compared_on_the_same_draws(tmp_path, monkeypatch):
     middle, low, high = pack.paired_difference([1, 1, 0, 0] * 25, [1, 1, 0, 1] * 25)
     assert middle == pytest.approx(25 / 102) and 0.15 < low < middle < high < 0.34
@@ -374,30 +471,6 @@ def test_packs_are_compared_on_the_same_draws(tmp_path, monkeypatch):
     text = "\n".join(pack.compare_packs(side("a", 95, 4), side("b", 90, 1)))
     assert "b against a" in text and "C12 speed" in text and "-5.3%" in text
     assert "turns, loop: 4 and 1 of 20, -13.6 [" in text
-
-
-def test_seal_refuses_kernels_that_the_codec_gate_did_not_test(tmp_path, monkeypatch):
-    monkeypatch.setattr(pack.codec, "ROOT", tmp_path)
-    with pytest.raises(RuntimeError, match="seal the codec gate first"):
-        pack.tested_kernels()
-    plan = {
-        "r9700": {"kernels_sha256": "tested"},
-        "binaries": {"codec": {pack.codec.CUDA_TEST: "sha"}},
-    }
-    (tmp_path / "plan.json").write_text(json.dumps(plan))
-    answers = {"sha256sum": "sha  path", "python3": "tested"}
-    monkeypatch.setattr(pack.gate, "run", lambda *argv, **_: answers[argv[3]])
-    compared = []
-    monkeypatch.setattr(pack.subprocess, "run", lambda argv, **_: compared.append(argv[-2:]))
-    with pytest.raises(RuntimeError, match="passed no race check"):
-        pack.tested_kernels()
-    (tmp_path / "racecheck.json").write_text("{}")
-    assert pack.tested_kernels() == "tested"
-    assert compared == [[str(pack.codec.BUILDS["codec"]), str(pack.BUILD)]]
-    for name, message in (("python3", "not the tested ones"), ("sha256sum", "changed after")):
-        answers[name] = "other"
-        with pytest.raises(RuntimeError, match=message):
-            pack.tested_kernels()
 
 
 def test_intervals_treat_a_context_as_one_cluster():
@@ -514,7 +587,7 @@ def host(tmp_path, monkeypatch):
 
 
 def test_replies_of_another_build_are_refused(tmp_path, monkeypatch):
-    monkeypatch.setattr(pack, "PRIVATE", tmp_path)
+    monkeypatch.setattr(pack, "REPLIES", tmp_path)
     plan = dict.fromkeys(pack.REPLY_SOURCE, "x") | {"pack": "b"}
     pack.claim_replies(plan)
     pack.claim_replies(plan | {"max_context": 1})  # The same source: a repeated command goes on.
@@ -523,7 +596,7 @@ def test_replies_of_another_build_are_refused(tmp_path, monkeypatch):
             pack.claim_replies(plan | {key: "y"})
     pack.claim_replies(plan | {"pack": "a", "release_sha256": "y"})
     # Replies without a record are of unknown origin.
-    (tmp_path / "pack-gate/c/turns").mkdir(parents=True)
+    (tmp_path / "c/turns").mkdir(parents=True)
     with pytest.raises(RuntimeError, match="another build or pack"):
         pack.claim_replies(plan | {"pack": "c"})
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify one new 1214 expert pack against 03u4n, on one build of deepseek-1214-c4-v9k.
+"""Qualify one new 1214 expert pack against 03u4n on the build deepseek-1214-next-typed.
 
 Both packs run on the same build in the same session. Parts, in running order:
   correct  whole-model logits in three placements, one with every record moved to another card, then
@@ -27,7 +27,15 @@ given as a command of its own at any moment, says that they have stopped: the ti
 next. --play-on takes it back, or says that people play again; with --play-from since when. If nobody says
 anything, the timed parts run from --speed-latest on. --report decides on the quiet pairs alone and shows
 the others apart. The evening also runs the codec gate of this build (seal it first: deepseek_codec_gate.py
---build deepseek-1214-c4-v9k --seal); without its pass there is no receipt.
+--build deepseek-1214-next-typed --seal); without its pass there is no receipt. The codec gate sealed in
+the worktree deepseek-1214-next-fault-type runs only from there: finish all its parts, `margin` too, before
+an evening from another worktree.
+
+What a finished campaign of the same pack on deepseek-1214-c4-v9k measured is taken over where it holds for
+this build too, if both campaigns have the same files, settings and helper scripts. `coding` and `starts`
+score the pack's own bytes without the server. `leaks`, `turns` and `replies` need the part `program` of the
+codec gates of both builds: it shows that this build computes the base build's logits bit for bit. Speed,
+start-up, memory, long contexts, loop recovery and the correctness of the pack run on this build.
 
 --backup ID seals a second pack for the same session. The first pack's scoring runs score it too. When
 it runs, it takes over what the first pack's campaign finished on the same build and settings: those
@@ -77,16 +85,22 @@ from deepseek_codec_gate import Limit
 from deepseek_main_lineage import verify as verify_lineage
 from engram_ab_worker import atomic_json, connection
 
-BUILD = Path("/build/deepseek-1214-c4-v9k")
-RUNS = gate.CHECKOUT / "out/tmp-prod/deepseek-pack-gate"
+BUILD = Path("/build/deepseek-1214-next-typed")
+RUNS = gate.CHECKOUT / f"out/tmp-prod/{BUILD.name}-packs"
+# The build whose campaigns take_earlier() reads.
+EARLIER_BUILD = "deepseek-1214-c4-v9k"
+EARLIER_RUNS = gate.CHECKOUT / "out/tmp-prod/deepseek-pack-gate"
 PACKS = gate.CHECKOUT / "models/deepseek-1214-packs"
 NAME = "ninfer-deepseek-pack-gate"
 PINS = ("auto", "none")
 # The server's default --expert-helper-margin, MiB. pack.py marks a pack that needs a smaller one.
 DEFAULT_MARGIN = 512
-MARGIN_BUILDS = ("deepseek-1214-c4-v9k",)
+MARGIN_BUILDS = ("deepseek-1214-c4-v9k", "deepseek-1214-next-typed")
 BINARIES = (gate.SERVER, gate.ENGINE_TEST, codec.P5)
 PRIVATE = Path("/home/battlefront/ai/deepseek-1214-calib/private")
+# Replies to recorded requests, by pack, of this build's campaigns and of the earlier build's.
+REPLIES = PRIVATE / f"pack-gate-{BUILD.name}"
+EARLIER_REPLIES = PRIVATE / "pack-gate"
 CONTEXTS = PRIVATE / "multictx-20261219T2350Z"
 HOLDOUT = PRIVATE / "hosted-off-set-20261221"
 CASE = gate.CHECKOUT / "out/sol/quality-cases"
@@ -162,6 +176,15 @@ REQUIRED = ("correct", "startup", "speed", "longctx", "server", "coding", "leaks
             "starts")  # fmt: skip
 PARTS = (*REQUIRED, *EXTRA_SPEED)
 REPLY_PARTS = ("leaks", "turns", "replies")
+# What two builds' plans of a pack must share before one takes over measurements of the other, and
+# the scripts that may differ: each names its build.
+EARLIER_SAME = ("artifact_sha256", "expert_list_sha256", "inventory", "expert_pair_split",
+                "expert_primary_pins", "helper_margin_mib", "baseline_split", "engram_sha256", "image",
+                "max_context", "contexts_sha256", "case_sha256")  # fmt: skip
+# How many system prompts the RAM tier keeps decides what is computed again, not any reply.
+EARLIER_IGNORED = "--kv-ram-system-prompts"
+PORTED_SCRIPTS = ("deepseek_pack_gate.py", "deepseek_codec_gate.py", "deepseek_main_lineage.py",
+                  "start-deepseek-1214.sh")  # fmt: skip
 # The parts of a plan that decide the replies.
 REPLY_SOURCE = ("release_sha256", "artifact_sha256", "argv", "contexts_sha256", "case_sha256")
 BLOCKING = ("correct", "startup", "longctx", "server")
@@ -256,9 +279,11 @@ def verified_pack(path, pins):
 
 
 def settings(argv, artifact, split, pins, margin=DEFAULT_MARGIN):
-    """The served command for one pack. Only the artifact, the split, the pins and the margin differ."""
+    """The served command for one pack. Only the artifact, the split, the pins and the margin differ.
+    The context limit and the system-prompt entries are start-deepseek-1214.sh's, not the served ones."""
     argv = [str(BUILD / gate.SERVER), artifact, *argv[2:]]
     argv[argv.index("--max-context") + 1] = str(cand.MAX_CONTEXT)
+    argv[argv.index("--kv-ram-system-prompts") + 1] = "48"
     argv += ["--expert-pair-split", split]
     if pins != "auto":
         argv += ["--expert-primary-pins", pins]
@@ -284,27 +309,20 @@ def pinned_codecs(pins):
     return [slug for slug, default in rows if default == "false"]
 
 
-def tested_kernels():
-    """Require the expert kernels of the build that the codec gate sealed: a header that changed during
-    a compile leaves old kernels in a build that looks complete. Returns the R9700 kernels' digest."""
-    plan = codec.ROOT / "plan.json"
+def tested_build():
+    """Require that the codec gate sealed exactly these programs and that their kernels were tested."""
+    plan = CODEC_ROOT / "plan.json"
     if not plan.is_file():
         raise RuntimeError(f"no {plan}: seal the codec gate first")
-    config, tested = json.loads(plan.read_text()), codec.BUILDS["codec"]
-    in_builder = ("docker", "exec", gate.BUILDER)
-    test = gate.run(*in_builder, "sha256sum", str(tested / codec.CUDA_TEST)).split()[0]
-    if test != config["binaries"]["codec"][codec.CUDA_TEST]:
-        raise RuntimeError(f"{tested} changed after the codec gate sealed it")
-    if not (codec.ROOT / "racecheck.json").is_file():
-        raise RuntimeError(f"no racecheck.json in {codec.ROOT}: these kernels passed no race check")
-    script = str(BUILD / "source/out/tmp-prod/uniform_kernels.py")
-    digest = gate.run(*in_builder, "python3", script, "--r9700-digest", str(BUILD), timeout=300)
-    if digest != config["r9700"]["kernels_sha256"]:
-        raise RuntimeError("this build's R9700 kernels are not the tested ones; compile them again")
-    # Prints what differs on the 5090 and fails on a changed kernel.
-    compare = [*in_builder, "python3", script, str(tested), str(BUILD)]
-    subprocess.run(compare, check=True, timeout=600)
-    return digest
+    config = json.loads(plan.read_text())
+    sealed = config["binaries"]["codec"]
+    paths = [str(BUILD / name) for name in sealed]
+    now = gate.run("docker", "exec", gate.BUILDER, "sha256sum", *paths).split()[::2]
+    if now != list(sealed.values()):
+        raise RuntimeError(f"{BUILD} changed after the codec gate sealed it")
+    if not (CODEC_ROOT / "racecheck.json").is_file():
+        raise RuntimeError(f"no racecheck.json in {CODEC_ROOT}: these kernels passed no race check")
+    codec.require_helper_check(config)
 
 
 def seal(pack, split, pins, baseline_split, allow_rollback=False):
@@ -319,9 +337,12 @@ def seal(pack, split, pins, baseline_split, allow_rollback=False):
     if inventory == "shared" and pins != "auto":
         # The Engine tests load this pack's cal1 profile too, which accepts no pins.
         raise RuntimeError("a pack with cal1's planes needs --pins auto")
-    revision, server = gate.run(
+    identity = gate.run(
         "docker", "exec", gate.BUILDER, "cat", str(BUILD / "source-revision")
     ).split()
+    if len(identity) != 2:
+        raise RuntimeError(f"{BUILD}/source-revision needs the commit and the server's SHA-256")
+    revision, server = identity
     revision = verify_lineage(str(gate.CHECKOUT), gate.INCIDENTS, revision, allow_rollback)
     hashes = gate.run(
         *("docker", "exec", gate.BUILDER, "sha256sum"),
@@ -329,6 +350,7 @@ def seal(pack, split, pins, baseline_split, allow_rollback=False):
     ).split()[::2]
     if hashes[0] != server:
         raise RuntimeError("the build's server is not the one it published")
+    tested_build()
     pinned = pinned_codecs(pins)
     receipt = json.loads(path.with_name("receipt.json").read_text())
     layers = receipt["layers"]
@@ -351,10 +373,8 @@ def seal(pack, split, pins, baseline_split, allow_rollback=False):
     }
     # pack.py verify hashed the pack, and the codec gates production's files. Others are hashed again.
     hashed = [[digest, codec.stamp(path)]]
-    for plan in (codec.ROOT / "plan.json", CODEC_ROOT / "plan.json"):
-        if plan.is_file():
-            known = json.loads(plan.read_text())["files"].values()
-            hashed += [[value["sha256"], value["stamp"]] for value in known]
+    known = json.loads((CODEC_ROOT / "plan.json").read_text())["files"].values()
+    hashed += [[value["sha256"], value["stamp"]] for value in known]
     return {
         "version": 1,
         "pack": pack,
@@ -367,7 +387,6 @@ def seal(pack, split, pins, baseline_split, allow_rollback=False):
         "baseline_split": baseline_split,
         "source_revision": revision,
         "release_sha256": server,
-        "r9700_kernels_sha256": tested_kernels(),
         "binaries": dict(zip(BINARIES, hashes, strict=True)),
         "artifact_sha256": digest,
         "engram_sha256": checks["engram_sha256"],
@@ -453,9 +472,61 @@ def take_shared(root, config, part):
     print(f"{part}: took over the finished work of {config['shared']}", flush=True)
 
 
+def earlier_campaign(config):
+    """The same pack's campaign on the earlier build, or None without a comparable one."""
+    root = EARLIER_RUNS / config["pack"]
+    if not (root / "plan.json").is_file():
+        return None
+    other = json.loads((root / "plan.json").read_text())
+    differs = [key for key in EARLIER_SAME if other[key] != config[key]]
+
+    def served(argv):
+        at = argv.index(EARLIER_IGNORED) if EARLIER_IGNORED in argv else len(argv)
+        return argv[1:at] + argv[at + 2 :]  # Without the build's server.
+
+    differs += [
+        f"argv {arm}" for arm in ARMS if served(other["argv"][arm]) != served(config["argv"][arm])
+    ]
+    names = (other["gate_sha256"].keys() | config["gate_sha256"].keys()) - set(PORTED_SCRIPTS)
+    differs += [
+        name
+        for name in sorted(names)
+        if other["gate_sha256"].get(name) != config["gate_sha256"].get(name)
+    ]
+    if differs:
+        print(f"nothing is taken over from {root}: other {', '.join(differs)}", flush=True)
+        return None
+    return root
+
+
+def take_earlier(root, config, part):
+    """Take over what this pack's campaign on the earlier build measured, where it holds here too."""
+    begun = any((root / f"step-{name}.json").is_file() for name in STEPS.get(part, ()))
+    if part not in (*SCORING, *REPLY_PARTS) or begun or (root / f"{part}.json").is_file():
+        return
+    other = earlier_campaign(config)
+    if other is None or not (other / f"{part}.json").is_file():
+        return
+    if part in REPLY_PARTS:
+        if not codec_part_done("program", codec.results_root(EARLIER_BUILD)):
+            print(f"{part}: not taken over, {EARLIER_BUILD} has not passed `program`", flush=True)
+            return
+        if not codec_part_done("program"):
+            raise RuntimeError(
+                f"run the codec gate's part program first: it decides whether {part} can be taken over"
+            )
+    done = other / f"{part}.json"
+    origin = {"from_build": EARLIER_BUILD, "from_sha256": gate.digest(done)}
+    value = json.loads(done.read_text())
+    # This campaign cannot vouch for the bytes of the backup that those runs scored too.
+    value.pop("backup", None)
+    atomic_json(root / f"{part}.json", value | origin)
+    print(f"{part}: took over the finished work on {EARLIER_BUILD}", flush=True)
+
+
 def private_root(config):
     """Replies to recorded requests stay in the private store."""
-    return PRIVATE / "pack-gate" / config["pack"]
+    return REPLIES / config["pack"]
 
 
 def claim_replies(config):
@@ -482,9 +553,26 @@ def arm_pack(root, config, part, arm):
     return config["shared"] if arm == "03u4n" and marker.is_file() else config["pack"]
 
 
+def taken_over(root, part):
+    """Whether the part's result is the earlier build's."""
+    path = root / f"{part}.json"
+    return path.is_file() and "from_build" in json.loads(path.read_text())
+
+
+def reply_source(root, config, part, arm):
+    """Where the campaign that drew this arm's replies keeps its results and its private replies."""
+    runs, private = RUNS, REPLIES
+    if taken_over(root, part):
+        runs, private = EARLIER_RUNS, EARLIER_REPLIES
+        root = runs / config["pack"]
+        config = json.loads((root / "plan.json").read_text())
+    pack = arm_pack(root, config, part, arm)
+    return runs / pack, private / pack
+
+
 def arm_replies(root, config, kind, arm):
     part = "replies" if kind == "holdout" else kind
-    return PRIVATE / "pack-gate" / arm_pack(root, config, part, arm) / kind / arm
+    return reply_source(root, config, part, arm)[1] / kind / arm
 
 
 def arm_config(config, arm):
@@ -1245,9 +1333,11 @@ def play_lines(pairs):
     return lines
 
 
-def codec_part_done(part):
-    logits = CODEC_ROOT / "program-logits.json"
-    return (CODEC_ROOT / f"{part}.json").is_file() and (
+def codec_part_done(part, root=None):
+    """Whether a part of this build's codec gate has passed, or of the one with its results in `root`."""
+    root = root or CODEC_ROOT
+    logits = root / "program-logits.json"
+    return (root / f"{part}.json").is_file() and (
         part != "program" or (logits.is_file() and json.loads(logits.read_text())["passed"])
     )
 
@@ -1326,7 +1416,7 @@ def water_table(root, config):
     lines = ["\nwater-cannon request (a test only): " + ", ".join(LABELS)]
     for arm in ARMS:
         for directory in sorted(
-            (RUNS / arm_pack(root, config, "replies", arm) / "water" / arm).glob("*")
+            (reply_source(root, config, "replies", arm)[0] / "water" / arm).glob("*")
         ):
             counts = tally(directory)
             lines.append(
@@ -1450,12 +1540,12 @@ def report(root, config):
         lines.append(f"  Read the flagged replies in {private_root(config)} before deciding.")
     if partner := config.get("shared") or config.get("backup", {}).get("pack"):
         other = RUNS / partner
-        partner_replies = PRIVATE / "pack-gate" / partner
+        partner_replies = REPLIES / partner
         if (other / "plan.json").is_file() and partner_replies.is_dir():
             sides = [(root, config), (other, json.loads((other / "plan.json").read_text()))]
             # Always the first pack minus its backup.
             lines += compare_packs(*(sides if "shared" in config else sides[::-1]))
-    if (root / "water").is_dir():
+    if (root / "water").is_dir() or taken_over(root, "replies"):
         lines += water_table(root, config)
     print("\n".join(lines))
     for arm in ARMS:
@@ -1607,13 +1697,14 @@ def attempt(root, config, part, until, may_start=lambda: None):
     """Run one part unless it is done. Returns the reason of a failure, or None. `may_start` raises
     Postponed when the part must not start at this moment."""
     cand.ROOT, cand.NAME, cand.TIMED = root, NAME, TIMED
-    take_shared(root, config, part)
-    if (root / f"{part}.json").is_file():
-        print(f"{config['pack']} {part}: done", flush=True)
-        return None
-    print(f"{config['pack']} {part}", flush=True)
     reason, failure = "no time before --until", None
     try:
+        take_earlier(root, config, part)
+        take_shared(root, config, part)
+        if (root / f"{part}.json").is_file():
+            print(f"{config['pack']} {part}: done", flush=True)
+            return None
+        print(f"{config['pack']} {part}", flush=True)
         run_part(root, config, part, until, may_start)
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         failure = str(error)
