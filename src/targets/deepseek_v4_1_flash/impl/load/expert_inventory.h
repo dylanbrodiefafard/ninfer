@@ -22,6 +22,16 @@ inline constexpr std::string_view kDecompMirrorFloor =
 inline constexpr std::string_view kDecompCodecInventoryVersion =
     "text/routed_experts/decomp_codec_inventory_version";
 
+// How a marked decomp profile stores its records: the value of its marker.
+enum class DecompInventory : std::int32_t {
+    // The profile extends the packed cal1 core. Codec buckets hold the extras and the core records
+    // whose codecs differ from the layer's; the others are the core's own planes.
+    SharedCore = 1,
+    // The profile is the artifact's only one and names any 6 to 320 experts of a layer. Every
+    // record lies in a codec bucket, and the artifact stores no core planes.
+    Separate = 2,
+};
+
 // The codec pairs a marked decomp record may use: every pair of kIqExpertCodecs, ordered by gate|up
 // and then down codec.
 inline constexpr auto kDecompCodecPairs = [] {
@@ -73,7 +83,8 @@ inline constexpr std::array<std::int32_t, 181> kCodeExtraIds{
 
 struct ExpertReference {
     std::int32_t source_id;
-    std::int32_t physical_slot; // Core planes first; extra planes start at kExperts.
+    std::int32_t physical_slot; // Core planes first; extra planes start at kExperts. The router
+                                // row in a separate inventory, which has no core.
     std::int32_t router_row;
     std::int32_t native_slot = -1; // Selected source MXFP4 overlay, if any.
 };
@@ -127,6 +138,33 @@ struct LayerExperts {
                 "DeepSeek 1214 expert inventory: invalid profile router reference");
         }
         result.records.push_back({id, slot, row});
+        last = id;
+    }
+    return result;
+}
+
+// The rows of a separate inventory: (source ID, router row, router row) in ascending ID order.
+[[nodiscard]] inline LayerExperts bind_separate_layer(std::span<const std::int32_t> rows,
+                                                      std::int32_t active_offset) {
+    const auto width = static_cast<std::int32_t>(rows.size() / 3);
+    if (rows.size() % 3 != 0 || width < ops::kIqMinExpertsPerLayer || width > kWideRouterStride) {
+        throw std::invalid_argument("DeepSeek 1214 expert inventory: invalid separate extent");
+    }
+    LayerExperts result{.active_offset = active_offset,
+                        .router_stride =
+                            width <= kCodeRouterStride ? kCodeRouterStride : kWideRouterStride,
+                        .records = {}};
+    result.records.reserve(static_cast<std::size_t>(width));
+    std::int32_t last = -1;
+    for (std::int32_t row = 0; row < width; ++row) {
+        const auto index = 3 * static_cast<std::size_t>(row);
+        const auto id    = rows[index];
+        if (id <= last || id >= kCheckpointExperts || rows[index + 1] != row ||
+            rows[index + 2] != row) {
+            throw std::invalid_argument(
+                "DeepSeek 1214 expert inventory: invalid separate router reference");
+        }
+        result.records.push_back({id, row, row});
         last = id;
     }
     return result;

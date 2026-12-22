@@ -46,7 +46,8 @@ SMALL_OBJECT_BYTES = 64 << 20
 COPY_BYTES = 8 << 20
 ENCODER_THREADS = 6
 THREE_BIT = "vq4b7"
-LOW_BIT_LAYERS = (13, 36)
+# Layer 27 has a small share of planes to encode: only its down planes are in IQ1_M.
+LOW_BIT_LAYERS = (27,)
 LOW_BIT_CODECS = ("iq1_m", "iq2_xxs")
 
 

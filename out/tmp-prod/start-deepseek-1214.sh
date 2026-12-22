@@ -3,7 +3,7 @@
 set -euo pipefail
 
 usage() {
-  printf 'Usage: %s --pack <campaign-id> (--dry-run|--execute) [--build deepseek-main-next|deepseek-main|deepseek-1214-max-c2] [--allow-rollback] [--accept-gate-status] [--yes]\n' "$0"
+  printf 'Usage: %s --pack <campaign-id> (--dry-run|--execute) [--build deepseek-1214-c4-vq4|deepseek-1214-c4-server|deepseek-main-cand1222|deepseek-main-next|deepseek-main|deepseek-1214-max-c2] [--allow-rollback] [--accept-gate-status] [--yes]\n' "$0"
   printf '       %s --rollback-network (--dry-run|--execute)\n' "$0"
   cat <<'HELP'
 
@@ -12,10 +12,21 @@ active and queued GPU jobs. If the old builder still owns the ninfer alias,
 execute shows the exact disconnect command and asks before removing its entire
 proxy endpoint. --yes skips only that confirmation; dry run never disconnects.
 
-Production defaults to the deepseek-main-next build; each main build needs its own
-completed gate. --allow-rollback permits a
+Production defaults to the deepseek-main-cand1222 build; each main build needs its own
+completed gate. The expert pair split comes from that gate's receipt alone: complete.json of
+deepseek_candidate_gate.py names layer-balanced only after its A/B passed. To undo a balanced
+split, run that gate with --keep-ranked and its unfinished parts, or start an older build. --allow-rollback permits a
 lineage exception after printing the missing commits; it does not waive build or gate pins.
 A dry run can preview a pending main gate or an occupied proxy without changing either.
+
+A pack qualified by deepseek_pack_gate.py starts with the build it was tested on, --build deepseek-1214-c4-vq4 or deepseek-1214-c4-server. Its receipt
+out/tmp-prod/deepseek-pack-gate/<pack>/complete.json supplies every pin, the pair split and
+--expert-primary-pins, all as tested; without it, or with another pack or server, nothing starts.
+A receipt that leaves out a measured part, or whose coding score is clearly worse or unknown, also needs
+--accept-gate-status; the reason goes into the manifest.
+Back to 03u4n on its previous build, after stopping the container:
+     out/tmp-prod/start-deepseek-1214.sh --pack max-1214-protected-03u4n --execute \
+       --allow-rollback --accept-gate-status --yes
 
 Stop/restart, or recover after a reboot (manual):
   1. If present: docker stop --time 60 ninfer-serve-1214-prod
@@ -99,7 +110,7 @@ case ${1-} in
         --yes) [[ $yes == false ]] || usage_error; yes=true ;;
         --allow-rollback) ((${#allow_rollback[@]} == 0)) || usage_error; allow_rollback=("$1") ;;
         --build)
-          [[ -z $build_choice && ${2-} =~ ^(deepseek-main-next|deepseek-main|deepseek-1214-max-c2)$ ]] || usage_error
+          [[ -z $build_choice && ${2-} =~ ^(deepseek-1214-c4-vq4|deepseek-1214-c4-server|deepseek-main-cand1222|deepseek-main-next|deepseek-main|deepseek-1214-max-c2)$ ]] || usage_error
           build_choice=$2; shift ;;
         *) usage_error ;;
       esac
@@ -119,7 +130,15 @@ legacy_proxy_ip=172.20.0.19
 build_reader=ninfer-builder-dylan
 port=8002
 build_volume=ninfer-dylan-varwidth-build
-build_subpath=${build_choice:-deepseek-main-next}
+build_subpath=${build_choice:-deepseek-main-cand1222}
+# The served context limit, and the one that the build's gate must have run with. They differ only
+# for deepseek-main-next: its gate ran at 262144, and the owner accepted the larger limit for it on
+# 2026-12-21, because its server code already served 1M-token prompts on 2026-12-17.
+case $build_subpath in
+  deepseek-1214-c4-vq4 | deepseek-1214-c4-server | deepseek-main-cand1222) max_context=409600 gate_context=409600 ;;
+  deepseek-main-next) max_context=409600 gate_context=262144 ;;
+  *) max_context=262144 gate_context=262144 ;;
+esac
 pack_gate_build=/build/deepseek-1214-max-c2
 build="/build/$build_subpath"
 server="$build/apps/ninfer-serve"
@@ -264,7 +283,72 @@ pack_dir="deepseek-1214-packs/$pack/step2"
 artifact="/models/$pack_dir/superset.ninfer"
 artifact_host="$checkout$artifact"
 run="$checkout/out/worktrees/deepseek-1214-max-c2/out/tmp-vw/runs/max-$pack"
+primary_pins=()
 
+# A pack of deepseek_pack_gate.py: one receipt pins the pack, server, image, split and pins together.
+pack_receipt="$checkout/out/tmp-prod/deepseek-pack-gate/$pack/complete.json"
+read_pack_receipt() {
+  [[ -f $pack_receipt ]] || fail "no complete pack gate receipt: $pack_receipt"
+  python3.11 - "$pack_receipt" "$pack" "$engram_sha" "$max_context" <<'PY'
+import hashlib
+import json
+import re
+import sys
+from pathlib import Path
+
+path, pack, engram, context = sys.argv[1:]
+raw = Path(path).read_bytes()
+receipt = json.loads(raw)
+expected = {"status": "complete", "pack": pack, "engram_sha256": engram, "max_context": int(context)}
+wrong = [key for key, value in expected.items() if receipt.get(key) != value]
+wrong += [
+    key
+    for key, pattern in {
+        "artifact_sha256": "[0-9a-f]{64}",
+        "release_sha256": "[0-9a-f]{64}",
+        "image": "sha256:[0-9a-f]{64}",
+        "source_revision": "[0-9a-f]{40}",
+        "expert_pair_split": "ranked|layer-balanced",
+        "expert_primary_pins": "auto|none",
+    }.items()
+    if not re.fullmatch(pattern, str(receipt.get(key)))
+]
+parts = Path(path).parent
+blocking = {"correct", "startup", "longctx", "server"}
+measured = {"speed", "coding", "turns", "leaks", "replies", "starts"}
+present, missing = set(receipt.get("parts") or {}), set(receipt.get("missing_parts") or [])
+if not blocking <= present or present | missing != blocking | measured or present & missing:
+    wrong.append("the list of parts")
+if missing and not receipt.get("missing_reason"):
+    wrong.append("missing_reason")
+wrong += [
+    f"part {name}"
+    for name, digest in (receipt.get("parts") or {"": None}).items()
+    if not (parts / f"{name}.json").is_file()
+    or hashlib.sha256((parts / f"{name}.json").read_bytes()).hexdigest() != digest
+]
+if wrong:
+    sys.exit(f"Pack gate receipt {path} does not match: {', '.join(wrong)}")
+decision = {"pack_gate": path, "coding_clearly_worse": receipt.get("coding_clearly_worse"),
+            "missing_parts": sorted(missing), "missing_reason": receipt.get("missing_reason")}
+flagged = bool(missing) or receipt.get("coding_clearly_worse") is not False
+if missing:
+    print(f"The gate receipt leaves out: {', '.join(sorted(missing))}"
+          f" ({receipt['missing_reason']})", file=sys.stderr)
+print(receipt["release_sha256"], receipt["image"], receipt["artifact_sha256"], path,
+      hashlib.sha256(raw).hexdigest(), "true" if flagged else "false", json.dumps(decision),
+      receipt["source_revision"], receipt["expert_pair_split"], receipt["expert_primary_pins"],
+      sep="\n")
+PY
+}
+
+if [[ $build_subpath == deepseek-1214-c4-@(vq4|server) ]]; then
+  bindings=$(read_pack_receipt) || fail 'the pack gate receipt does not admit this start'
+  if [[ ! -f $artifact_host ]]; then
+    artifact="/models/deepseek-1214-packs/$pack/superset.ninfer"
+    artifact_host="$checkout$artifact"
+  fi
+else
 bindings=$(python3.11 - "$run" "$artifact_host" "$pack_gate_build" "$accept" <<'PY'
 import fcntl
 import hashlib
@@ -433,6 +517,7 @@ except (OSError, ValueError) as exc:
     sys.exit(f"Receipt preflight: {exc}")
 PY
 ) || fail 'could not select step 3 pins'
+fi
 mapfile -t pins <<< "$bindings"
 server_sha=${pins[0]}
 pinned_image=${pins[1]}
@@ -459,6 +544,8 @@ lineage=(python3.11 "$(dirname -- "$0")/deepseek_main_lineage.py" "$checkout" "$
 source_revision=$("${lineage[@]}") || fail 'source lineage preflight failed'
 printf 'Source revision: %s\n' "$source_revision"
 
+# Older builds do not know the split option, and their receipts do not name a split.
+pair_split=()
 if [[ $mode == --dry-run || $build != "$pack_gate_build" ]]; then
   docker inspect -f '{{range .Mounts}}{{if and (eq .Destination "/build") (eq .Type "volume")}}{{println .Name}}{{end}}{{end}}' \
     "$build_reader" | grep -Fxq "$build_volume" || fail "$build_reader does not expose $build_volume at /build"
@@ -469,17 +556,34 @@ if [[ $mode == --dry-run || $build != "$pack_gate_build" ]]; then
   else
     server_sha=${actual%% *}
     [[ $server_sha == "$revision_server_sha" ]] || fail 'main server SHA-256 differs from its build identity'
+  fi
+  if [[ $build_subpath == deepseek-1214-c4-@(vq4|server) ]]; then
+    [[ $server_sha == "${pins[0]}" && $source_revision == "${pins[7]}" ]] ||
+      fail 'the pack gate ran another server than this build'
+    pair_split=(--expert-pair-split "${pins[8]}")
+    [[ ${pins[9]} == auto ]] || primary_pins=(--expert-primary-pins "${pins[9]}")
+    printf 'Pack gate receipt: %s\nExpert pair split: %s\nPrimary pins: %s\n' "$pack_receipt" "${pins[8]}" "${pins[9]}"
+  elif [[ $build != "$pack_gate_build" ]]; then
     release_gate="$checkout/out/tmp-prod/$build_subpath-gate/complete.json"
     if [[ ! -f $release_gate && $mode == --dry-run ]]; then
       printf 'Main release gate pending: %s (execute will refuse).\n' "$release_gate"
     else
       jq -e --arg revision "$source_revision" --arg server "$server_sha" \
         --arg old "$legacy_server_sha" --arg pack "$artifact_sha" --arg engram "$engram_sha" \
-        --arg image "$pinned_image" \
+        --arg image "$pinned_image" --arg context "$gate_context" \
         '.status == "complete" and .source_revision == $revision and .release_sha256 == $server
          and .production_sha256 == $old and .artifact_sha256 == $pack and .engram_sha256 == $engram
-         and .image == $image' "$release_gate" >/dev/null || fail 'no matching completed main release gate'
+         and .image == $image and .argv[(.argv | index("--max-context")) + 1] == $context' "$release_gate" >/dev/null || fail 'no matching completed main release gate'
       printf 'Main release gate receipt: %s\n' "$release_gate"
+      split=$(jq -r '.expert_pair_split // "ranked"' "$release_gate") || fail 'cannot read the gate receipt'
+      case $split in
+        ranked) ;;
+        layer-balanced) pair_split=(--expert-pair-split layer-balanced) ;;
+        *) fail "unknown expert pair split in the gate receipt: $split" ;;
+      esac
+      printf 'Expert pair split: %s\n' "$split"
+      [[ $max_context == "$gate_context" ]] ||
+        printf 'Context limit: serving %s; the gate ran at %s (accepted by the owner).\n' "$max_context" "$gate_context"
     fi
   fi
   printf 'Server SHA-256: %s\n' "$server_sha"
@@ -513,11 +617,12 @@ server_argv=(
   "$server" "$artifact" --expert-profile decomp
   --ngram-table "$engram" --ngram-ram-capacity 4096
   --expert-helper-pci 0000:03:00.0 --expert-helper-pci 0000:16:00.0 --expert-residency static
+  "${pair_split[@]}" "${primary_pins[@]}"
   --spec dspark --adaptive-draft --prefill-mode replay
   --expert-route-profile "/src/$telemetry/deepseek-expert-route-profile.json"
   --speculation-log "/src/$telemetry/deepseek-speculation.jsonl"
   --host 0.0.0.0 --port "$port" --model-id deepseek
-  --max-concurrency 16 --max-context 262144 --kv-capacity 2970000
+  --max-concurrency 16 --max-context "$max_context" --kv-capacity 2970000
   --kv-ram-capacity 6144 --kv-ram-system-prompts 16
   --default-thinking-token-budget 8192 --pending-timeout-ms 900000 --default-max-tokens 32768
   --temperature 1.0 --top-p 1.0 --no-p-less-sampling

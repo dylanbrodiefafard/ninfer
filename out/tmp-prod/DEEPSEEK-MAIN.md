@@ -88,6 +88,149 @@ nothink-close branch was not merged.
   binary's missing S30, not a flag change, explains K0 at C4+. Startup rehashes affect readiness,
   not warmed decode.
 
+## The deepseek-main-cand1222 candidate
+
+`deepseek-main-cand1222` merges four branches into `deepseek-main-next` (`6dd2bfea8`) and builds into
+`/build/deepseek-main-cand1222`: `deepseek-1214-short-loops` (short-loop rules, no inserted
+`strict`), `deepseek-1214-close-continue` (hidden close), `deepseek-1214-balance`
+(`--expert-pair-split`) and the ledger documents of `deepseek-1214-ledger`. `deepseek_candidate_gate.py` qualifies it. That script runs the measuring code of
+the gate scripts below with one set of pins, one container name and receipts under
+`out/tmp-prod/deepseek-main-cand1222-gate/`; the other scripts keep the pins of their own builds.
+
+```sh
+python3.11 -B out/tmp-prod/deepseek_candidate_gate.py --dry-run
+python3.11 -B out/tmp-prod/deepseek_candidate_gate.py --execute --until 08:40 --only parity
+```
+
+Run the parts in this order, each as its own `--only` step. Repeat a command to resume it.
+
+| Part | Estimate | Cap | Resumes by | What it decides |
+|---|---:|---:|---|---|
+| `parity` | 7 min | 12 min | whole part | P5 logits of `ranked` against `layer-balanced` |
+| `timing` | 8 min | 10 min | split | nothing; shows which GPU is late in each layer |
+| `ab` | 46 min | 60 min | restart pair | the split |
+| `engine` | 16 min | 22 min | test case | correctness, selected split |
+| `recovery` | 8 min | 10 min | whole part | answer-loop recovery, selected split |
+| `loops` | 7 min | 10 min | whole part | short-loop rules, selected split |
+| `close` | 6 min | 10 min | whole part | hidden-close rule under forced closes, selected split |
+| `c16` | 9 min | 13 min | mode | graph residency, selected split |
+| `longctx` | 8 min | 12 min | whole part | the 409,600-token context limit, selected split |
+| all | 115 min | 159 min | | |
+| `private`, optional | 11 min | 15 min | whole part | nothing; recorded prompts drawn again |
+| `ab`, extra pairs | +29 min | +36 min | restart pair | only after an inconclusive C4, see below |
+
+- **One switch.** The split comes only from `complete.json`: `layer-balanced` if `parity` passed and the
+  `ab` verdict is `pass`, otherwise `ranked`. The start script adds `--expert-pair-split layer-balanced`
+  only when the receipt of the build it starts says so, so older builds never see the option.
+- **`--keep-ranked`** skips the first three parts, or overrules them: the other six then qualify `ranked`.
+  Their receipts live in one directory per split, so nothing qualified with one split counts for the other.
+- **`--until HH:MM`** refuses a part whose estimate does not fit before that local time, and stops a
+  running part then: servers end, receipts of finished pairs, cases and modes stay, and the command
+  resumes the rest later. It is the nearest such time, so a command repeated after it fails.
+- **Extra pairs.** If the A/B misses its bound at C4 with a positive estimate, and every other missed
+  width has an estimate above its bound, four more pairs run in the same launch and the verdict uses all
+  ten. With `--until` they run only if their cap and the caps of the six later parts (36 + 77 min)
+  still fit. Otherwise, or if they do not finish, `ranked` stays. A second look raises the chance of a
+  false pass slightly.
+- **Timed parts.** `timing` and `ab` first take `/tmp/ninfer-build.lock` and hold it to the end. Only then
+  do they create `out/tmp-prod/TIMED-RUN` in the main checkout: builders wait for that file while they
+  hold the lock, so the other order would deadlock. Small compiles that take no lock are waited for.
+  Both waits together last at most 25 minutes. The file moves into the receipts at the end, also after a
+  failure or a stop signal; only a killed (`SIGKILL`) gate process leaves it behind.
+- **`timing` is optional.** Without its receipt the split and `complete.json` do not change.
+- **Close.** The server ends the first sentence of each answer by force. The part fails on faults of the
+  rule: leaked text, a missing outcome, a broken call, a lost cache hit or a touched control. Two things
+  are the model's choice and are only reported. If a protocol released no call, the part draws once more
+  and then lists it under `not_exercised`. For each of twelve finished tasks (four prompts on three
+  protocols), `finished_tasks` in the receipt says whether a call followed and which one; read them
+  before the start, because a client would run such a call.
+- **Private.** `--only private` draws the twelve recorded prompts for about five minutes on the ordinary
+  server. Replies and logs stay in the private directory; the receipt holds counts and labels. No close
+  at all is a valid result. The forced variant of that part is not used.
+- **Context limit.** This build serves `--max-context 409600`. All parts that start a server use that
+  limit, and the start script refuses a receipt with another one. The fallback `deepseek-main-next` also
+  serves 409,600 by the owner's decision of 2026-12-21, although its gate ran at 262,144: its server code
+  already served 1M-token prompts on 2026-12-17. The start script still requires that build's receipt to
+  show 262,144. Older builds keep 262,144.
+  `longctx` sends about 390,000 tokens of synthetic records with three needles, short requests during its
+  prefill, a prompt of about 411,000 tokens that must be refused with `context_length_exceeded`, and a
+  next turn that must reuse the whole prompt. It fails on wrong answers, a wrong error or lost cache.
+  Waiting times are only reported. The limit reserves almost no memory: a request reserves its prompt
+  plus its output allowance, which shrinks above 376,833 prompt tokens for the default 32,768.
+  The pool of 2,970,000 tokens holds seven conversations of full length.
+- **Parity.** Twelve lanes of random tokens, prefilled in replay mode and decoded with the same inputs
+  under both splits. Graph and eager logits must be identical within each run. Between the splits, the
+  mean KL must stay within 0.025. The top token must agree on 95% of the rows, or on as many as batching
+  alone leaves equal in the `ranked` run, less 3 points: on random tokens decomp reaches only about 93%
+  there. The gate prints INSPECT for a top-1 result within 3 points below the limit, or a mean KL above
+  0.018. After a failure the logits stay in the attempt's directory.
+- **Comparison with `deepseek-main-next`.** The `ranked` arm stands for it, so no A/B of the two binaries
+  is planned: no kernel, Op or GPU schedule differs, `ranked` places every record as before, and the loop
+  guard costs about 25 ns per token on the CPU. After `ab`, the gate also prints the `ranked` visits
+  against that build's own visits of 2026-12-21 for the same prompts and seeds, and flags a placement that
+  differs from that build's. The visits ran hours apart, so
+  only a clear loss there (an interval wholly below zero at C4 or C6) calls for a direct A/B.
+
+## The deepseek-1214-short-loops check
+
+`deepseek-1214-short-loops` extends `deepseek-main-next` at `6dd2bfea8` and builds into
+`/build/deepseek-1214-short-loops`. `deepseek_short_loops_gate.py` on that branch checks only its two
+loop rules (docs/serving.md) and has its own pins, container name and receipts under
+`out/tmp-prod/deepseek-1214-short-loops-gate/`; it does not replace the gate below, whose pins it
+leaves alone.
+
+```sh
+python3.11 -B out/tmp-prod/deepseek_short_loops_gate.py --dry-run
+python3.11 -B out/tmp-prod/deepseek_short_loops_gate.py --execute
+```
+
+It needs both GPU locks and a stopped production, takes about 7 minutes (cap 10, one hash pass of the
+inputs included) and starts the server twice:
+
+- **Forced loops:** a frequency penalty of -2 rewards repetition, so sampling itself falls into loops.
+  Chat sends it, and Messages takes it from the server's default. The part fails unless at least one
+  reasoning loop was cut on each protocol, or if a cut loop shows the client more than 32 copies.
+- **Production sampling:** requests to write 700 zeros into a tool argument, which must be drawn
+  again once and then delivered at least once, and ordinary questions, count-ups and a small tool
+  call on both protocols, which must never be cut.
+
+Whether a prompt loops is sampled, so a run that exercised too little fails as such and names the
+missing case. All prompts are synthetic.
+
+## The deepseek-1214-close-continue check
+
+`deepseek-1214-close-continue` extends `deepseek-1214-short-loops` with the hidden-close rule
+(docs/serving.md) and builds into `/build/deepseek-1214-close-continue`.
+`deepseek_close_continue_gate.py` has its own pins, container name and receipts under
+`out/tmp-prod/deepseek-1214-close-continue-gate/`, and reuses the short-loop gate's code without
+changing its pins.
+
+```sh
+python3.11 -B out/tmp-prod/deepseek_close_continue_gate.py --dry-run
+python3.11 -B out/tmp-prod/deepseek_close_continue_gate.py --execute
+python3.11 -B out/tmp-prod/deepseek_close_continue_gate.py --execute --only private
+```
+
+It needs both GPU locks and a stopped production. Parts, with estimated and maximum minutes; each
+launch verifies its inputs once, which takes about 3 of them:
+
+- **loops** (7, cap 10; default): the short-loop checks above, on this build.
+- **close** (5, cap 10; default): one server with `NINFER_DEEPSEEK_FORCE_CONTENT_CLOSE=1`, a
+  qualification switch that makes the close the only eligible token after the first sentence of the
+  answer. Synthetic requests on Chat, Responses and Messages: tasks that still need a call, tasks the
+  tool already answered, chats without tools, and thinking requests. It fails if text from after a
+  dropped close reaches the client, if a hidden close lacks one outcome, or if the rule touches the last two groups. A finished task that goes on to another call, and a
+  protocol on which no call followed a hidden close, are the model's choice: they are listed, not failed. A next turn after each released call must reuse exactly the previous prompt less its last
+  token.
+- **private** (11, cap 15): the twelve recorded prompts that production ended on a close, drawn for
+  about five minutes with production sampling, the recorded seed first. A close is rare (about one
+  draw in twenty), so a run may show none.
+- **private-forced** (9, cap 13): each of those prompts once with the forced close.
+
+Replies and server logs of the private parts stay under
+`/home/battlefront/ai/deepseek-1214-calib/private/nothink-close-ab/close-continue-runs/`; receipts
+hold counts and labels only.
+
 ## Run after production is stopped
 
 ```sh

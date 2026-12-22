@@ -31,6 +31,8 @@ constexpr ninfer::TokenLogprob kAnswer{.token = 3, .logprob = -0.25F};
 constexpr char kPollReasoning[]  = "Check whether the result changed.";
 constexpr char kPollProse[]      = "I'll check again. ";
 constexpr char kToolFreeAnswer[] = "The result is still pending.";
+constexpr char kShownText[]      = "The file is short.";
+constexpr char kReleasedText[]   = " Reading it now.";
 std::atomic<int> held_byte_resolutions{0};
 std::binary_semaphore client_closed{0};
 
@@ -90,6 +92,20 @@ GenerationResult GenerationHandle::wait(OutputSink* sink, const CancellationView
             }
             // Leave more data than the socket can buffer, so terminal delivery notices the close.
             result.content = std::string(4 * 1024 * 1024, 'x');
+        } else if (stop == "withheld") {
+            // The executor tests decide what is withheld. This is what they hand over when a call
+            // releases it: text, a long silence, the withheld text, and the call with the result.
+            result.content = std::string(kShownText) + kReleasedText;
+            result.tool_calls.push_back({"call-1", "read_file", "{}"});
+            if (sink != nullptr && script->delivery == OutputDelivery::Streaming) {
+                sink->publish({OutputChannel::Content, kShownText, {}});
+                sink->output_withheld();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1050));
+                sink->output_withheld();
+                sink->output_withheld();
+                sink->publish({OutputChannel::Content, kReleasedText, {}});
+            }
+            return result;
         } else {
             result.content = "scripted answer";
         }
@@ -388,6 +404,65 @@ std::string check_anthropic_tool_free_stream(int port) {
     return events.front().at("message").at("id").get<std::string>();
 }
 
+// Withheld text reaches each protocol once, after one keepalive and before the call.
+void check_withheld_stream(int port, const char* path, std::string_view keepalive,
+                           std::string_view call, std::string_view finish) {
+    Json body                       = {{"model", "scripted"}, {"stream", true}};
+    const Json schema               = {{"type", "object"}};
+    const std::string_view protocol = path;
+    if (protocol == "/v1/responses") {
+        body["input"] = "log:withheld";
+        body["store"] = false;
+        body["tools"] = {{{"type", "function"}, {"name", "read_file"}, {"parameters", schema}}};
+    } else {
+        body["messages"] = {{{"role", "user"}, {"content", "log:withheld"}}};
+        if (protocol == "/v1/messages") {
+            body["max_tokens"] = 128;
+            body["tools"]      = {{{"name", "read_file"}, {"input_schema", schema}}};
+        } else {
+            body["tools"] = {{{"type", "function"},
+                              {"function", {{"name", "read_file"}, {"parameters", schema}}}}};
+        }
+    }
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(std::chrono::seconds(5));
+    const auto response = client.Post(path, body.dump(), "application/json");
+    require(response && response->status == 200, "withheld stream request failed");
+    const std::string& wire = response->body;
+    // Text deltas only: Responses repeats the whole text in its done events.
+    std::string text;
+    std::istringstream events(wire);
+    for (std::string line; std::getline(events, line);) {
+        if (!line.starts_with("data: ") || line == "data: [DONE]") { continue; }
+        const auto event = Json::parse(line.substr(6));
+        if (event.contains("choices")) {
+            for (const auto& choice : event.at("choices")) {
+                const auto& delta = choice.at("delta");
+                if (delta.contains("content") && delta.at("content").is_string()) {
+                    text += delta.at("content").get<std::string>();
+                }
+            }
+        } else if (event.at("type") == "response.output_text.delta") {
+            text += event.at("delta").get<std::string>();
+        } else if (event.at("type") == "content_block_delta" &&
+                   event.at("delta").at("type") == "text_delta") {
+            text += event.at("delta").at("text").get<std::string>();
+        }
+    }
+    require(text == std::string(kShownText) + kReleasedText,
+            "withheld text was lost or sent twice");
+    const auto shown    = wire.find(kShownText);
+    const auto alive    = wire.find(keepalive);
+    const auto released = wire.find(kReleasedText);
+    const auto called   = wire.find(call);
+    const auto finished = wire.rfind(finish);
+    require(shown < alive && alive < released && released < called && called < finished &&
+                finished != std::string::npos,
+            "withheld text, keepalive and call left their order");
+    require(wire.find(keepalive, alive + 1) == std::string::npos,
+            "keepalives ignored their interval");
+}
+
 Json chat_body(std::string_view stop, bool stream) {
     Json body = {
         {"model", "scripted"},
@@ -550,6 +625,12 @@ int main() try {
             {check_responses_tool_free_stream(port), "openai_responses", "stop_token", "eos"});
         expected.push_back(
             {check_anthropic_tool_free_stream(port), "anthropic_messages", "stop_token", "eos"});
+        check_withheld_stream(port, "/v1/chat/completions", ": keepalive\n\n", "\"tool_calls\":[",
+                              "\"finish_reason\":\"tool_calls\"");
+        check_withheld_stream(port, "/v1/responses", ": keepalive\n\n",
+                              "\"type\":\"function_call\"", "event: response.completed");
+        check_withheld_stream(port, "/v1/messages", "event: ping\n", "\"type\":\"tool_use\"",
+                              "\"stop_reason\":\"tool_use\"");
         struct StopCase {
             std::string_view script;
             std::string_view wire_finish;

@@ -322,14 +322,30 @@ public:
         bool terminal                    = false;
         // Retry: the token that used up the budget requested a clean retry.
         bool limit_retry_pending = false;
+
+        // A content close hidden from the client. The executor withholds everything published
+        // after it until a call completes or the turn ends.
+        struct HiddenClose {
+            // Text tokens since the close, before a tool block opened.
+            std::uint32_t text_tokens = 0;
+            // What ending the turn at the close would still have published: text that was held
+            // because it could begin a stop string or a tool block.
+            runtime::PublishedOutput ending;
+        };
+
+        std::optional<HiddenClose> hidden_close;
+        // The request hides one close; a retry inherits this.
+        bool close_spent = false;
+        // force_content_close: the next token is the close where the output may end.
+        bool close_forced = false;
     };
 
     Impl(std::shared_ptr<const fi::Tokenizer> tokenizer_, StopPolicy policy_, bool raw_,
          State initial, std::shared_ptr<const fi::TokenGrammarData> grammar_,
          std::shared_ptr<const runtime::GenerationRecoveryContext> recovery_,
          runtime::ReasoningLimitAction limit_action_)
-        : tokenizer(std::move(tokenizer_)), policy(std::move(policy_)), raw(raw_), state(initial),
-          preview_state(std::move(initial)), grammar(std::move(grammar_)),
+        : tokenizer(std::move(tokenizer_)), policy(std::move(policy_)), raw(raw_), start(initial),
+          state(initial), preview_state(std::move(initial)), grammar(std::move(grammar_)),
           recovery(std::move(recovery_)), limit_action(limit_action_) {
         if (grammar) {
             // A model stop the caller disabled continues generation; the grammar must not treat
@@ -456,8 +472,56 @@ public:
                policy.token_ids.end();
     }
 
+    // Longest text after a hidden close that waits for a tool block. In 13 of 13 observed cases a
+    // call followed, after at most 307 bytes (about 100 tokens) of text; twice that leaves room for
+    // a longer transition, and the text is at most a few seconds late when the turn was over.
+    static constexpr std::uint32_t kMaximumWithheldTextTokens = 256;
+
+    // Whether a close sampled in `s`, where it would end the turn, is hidden instead: the request
+    // opened with thinking off, a tool can be called, no call was made, and no close was hidden.
+    [[nodiscard]] bool hides_content_close(const State& s) const {
+        return !raw && !thinking_request && policy.include_model_defaults &&
+               !stop_token(fi::kThinkCloseToken) && grammar_state &&
+               grammar->mask->kind == runtime::grammar::TokenGrammarKind::Tools &&
+               s.calls.empty() && !s.close_spent;
+    }
+
+    // Starts withholding at a sampled close. The parser, stop strings and grammar continue as if
+    // it had not been sampled. False if ending the turn here completes a stop string or cuts a tool
+    // block; the turn then ends.
+    [[nodiscard]] bool hide_content_close(State& s) {
+        State ended = s;
+        State::HiddenClose hidden;
+        if (close(ended, hidden.ending, Flush::Yes) || preview_tool_issue) {
+            preview_tool_issue.reset();
+            return false;
+        }
+        s.hidden_close       = std::move(hidden);
+        s.close_spent        = true;
+        preview_close_update = {.action = runtime::ContentCloseAction::Hidden, .cause = {}};
+        return true;
+    }
+
+    // Ends the turn as if at the hidden close: the preview publishes only that ending.
+    void drop_withheld(State& s, std::string_view cause) {
+        preview_output = std::move(s.hidden_close.value().ending);
+        std::ranges::fill(preview_channels, std::nullopt);
+        s.hidden_close.reset();
+        s.held               = {};
+        s.terminal           = true;
+        preview_close_update = {.action = runtime::ContentCloseAction::Dropped, .cause = cause};
+    }
+
     [[nodiscard]] bool content_close_is_stop() const {
         return policy.include_model_defaults || stop_token(fi::kThinkCloseToken);
+    }
+
+    // force_content_close: `token` ended the first sentence of the answer text.
+    [[nodiscard]] bool at_forced_close(const State& s, TokenId token) const {
+        const auto bytes = tokenizer->token_bytes(token);
+        return !raw && !s.in_reasoning && !s.close_spent && s.has_content && s.calls.empty() &&
+               s.parser.channel() == OutputChannel::Content && !bytes.empty() &&
+               std::string_view(".!?").find(bytes.back()) != std::string_view::npos;
     }
 
     [[nodiscard]] static bool at_limit(const State& s) noexcept {
@@ -468,12 +532,17 @@ public:
     std::shared_ptr<const fi::Tokenizer> tokenizer;
     StopPolicy policy;
     bool raw = false;
+    // The attempt's state before its first token, from which a continuation replays.
+    State start;
     State state;
     State preview_state;
     runtime::PublishedOutput preview_output;
     std::vector<std::optional<OutputChannel>> preview_channels;
     bool preview_ready     = false;
     bool track_publication = false;
+    // Set by a round that hid a close, released its text or dropped it.
+    std::optional<runtime::ContentCloseUpdate> preview_close_update;
+    std::optional<runtime::ContentCloseUpdate> close_update;
     std::unique_ptr<ToolGrammarDiagnostic> preview_tool_issue;
     std::shared_ptr<const fi::TokenGrammarData> grammar;
     // The grammar's matcher over committed tokens, with its own pending preview.
@@ -483,6 +552,10 @@ public:
     std::vector<TokenId> forced_opener;
     // The original prompt of the request opened in reasoning; its replacements inherit this.
     bool thinking_request = false;
+    // Frontend::force_content_close.
+    bool force_close = false;
+    // PreparedPrompt::system_prompt_frontier of the attempt's prompt.
+    std::optional<std::uint32_t> system_prompt_frontier;
 };
 
 OutputSession::OutputSession() noexcept                           = default;
@@ -508,21 +581,39 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
     m.preview_state = m.state;
     m.preview_output.clear();
     m.preview_channels.clear();
+    m.preview_close_update.reset();
     Impl::State& s = m.preview_state;
 
+    // How the grammar reads the last token: as sampled, as EOS, or not at all (a hidden close).
+    enum class LastToken : std::uint8_t { AsSampled, AsEos, Hidden };
     const auto complete = [&](std::uint32_t count, FinishReason reason,
-                              std::optional<TokenId> grammar_stop = {},
-                              StopTokenKind stop_token_kind       = StopTokenKind::Other) {
+                              LastToken last_token          = LastToken::AsSampled,
+                              StopTokenKind stop_token_kind = StopTokenKind::Other,
+                              std::string_view drop_cause   = {}) {
         m.preview_channels.resize(count);
+        if (s.hidden_close && reason != FinishReason::None) {
+            // Without a completed call, every ending is the one at the hidden close.
+            m.drop_withheld(
+                s, !drop_cause.empty() ? drop_cause
+                   : stop_token_kind == StopTokenKind::ContentClose
+                       ? std::string_view{"content_close"}
+                   : reason == FinishReason::OutputLimit     ? std::string_view{"output_limit"}
+                   : reason == FinishReason::ContextCapacity ? std::string_view{"context_capacity"}
+                                                             : std::string_view{"stop"});
+            reason          = FinishReason::StopToken;
+            stop_token_kind = StopTokenKind::ContentClose;
+        }
         // Every accepted token was sampled under the grammar's mask; a violation is a broken
         // invariant (std::logic_error).
         if (m.grammar_state) {
             auto prefix = tokens.first(count);
             std::vector<TokenId> canonical;
-            if (grammar_stop) {
+            if (last_token == LastToken::AsEos) {
                 canonical.assign(prefix.begin(), prefix.end());
-                canonical.back() = *grammar_stop;
+                canonical.back() = fi::kEosToken;
                 prefix           = canonical;
+            } else if (last_token == LastToken::Hidden) {
+                prefix = prefix.first(count - 1);
             }
             if (reason != FinishReason::None && m.preview_tool_issue) {
                 m.preview_tool_issue->mask_admitted = m.grammar_state->admits_prefix(prefix);
@@ -560,10 +651,18 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
         if (Impl::at_limit(s) && token != fi::kThinkCloseToken && !stop) {
             throw std::logic_error("sampler crossed the reasoning-token budget without a close");
         }
+        s.close_forced = false;
+        if (stop && content_close && count < budget_remaining && m.hides_content_close(s) &&
+            m.hide_content_close(s)) {
+            // The round settles here, so everything after the close arrives in rounds that are
+            // withheld whole, and drafts beyond it are discarded.
+            m.preview_channels.push_back(std::nullopt);
+            return complete(count, FinishReason::None, LastToken::Hidden);
+        }
         if (stop) {
             // The parsed content close uses EOS framing but is never published, even when
             // caller stops are publishable. Only the matcher sees EOS in place of the sampled ID.
-            const auto grammar_stop  = content_close ? std::optional(fi::kEosToken) : std::nullopt;
+            const auto last_token    = content_close ? LastToken::AsEos : LastToken::AsSampled;
             const auto stopped_bytes = token == fi::kEosToken || content_close
                                            ? std::string_view{}
                                            : m.tokenizer->token_bytes(token);
@@ -572,7 +671,7 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
                 !content_close && (m.policy.publish_stop_token || m.raw) && !m.preview_tool_issue;
             m.preview_channels.push_back(published ? std::optional(OutputChannel::Content)
                                                    : std::nullopt);
-            if (matched_stop) { return complete(count, FinishReason::StopString, grammar_stop); }
+            if (matched_stop) { return complete(count, FinishReason::StopString, last_token); }
             if (published) {
                 runtime::AttributedText text;
                 text.append(m.tokenizer->token_bytes(token), position);
@@ -582,7 +681,7 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
             const auto kind = content_close            ? StopTokenKind::ContentClose
                               : token == fi::kEosToken ? StopTokenKind::Eos
                                                        : StopTokenKind::Other;
-            return complete(count, FinishReason::StopToken, grammar_stop, kind);
+            return complete(count, FinishReason::StopToken, last_token, kind);
         }
         const bool forced_framing = s.forced_opener_cursor < m.forced_opener.size();
         if (forced_framing) {
@@ -634,6 +733,11 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
                     m.close(s, m.preview_output, Impl::Flush::No);
                     return complete(count, FinishReason::StopString);
                 }
+                if (s.hidden_close) {
+                    // The turn was over at the close; an invalid call does not fail it.
+                    return complete(count, FinishReason::StopToken, LastToken::AsSampled,
+                                    StopTokenKind::ContentClose, "invalid_tool_call");
+                }
                 s.terminal      = true;
                 m.preview_ready = true;
                 // No grammar state from this rejected prefix will survive settlement.
@@ -643,6 +747,11 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
                         .invalid_tool_output = true};
             }
             matched = m.feed(s, std::move(publication), m.preview_output);
+            if (s.hidden_close && !s.calls.empty()) {
+                s.hidden_close.reset();
+                m.preview_close_update = {.action = runtime::ContentCloseAction::Released,
+                                          .cause  = {}};
+            }
         }
         if (matched) {
             m.close(s, m.preview_output, Impl::Flush::No);
@@ -653,6 +762,16 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
                 return complete(count, FinishReason::StopString);
             }
             return complete(count, limit_reason);
+        }
+        if (s.hidden_close && s.parser.channel() == OutputChannel::Content &&
+            ++s.hidden_close->text_tokens >= Impl::kMaximumWithheldTextTokens &&
+            !s.parser.opening_block()) {
+            return complete(count, FinishReason::StopToken, LastToken::AsSampled,
+                            StopTokenKind::ContentClose, "close_token_bound");
+        }
+        if (m.force_close && m.at_forced_close(s, token)) {
+            s.close_forced = true;
+            return complete(count, FinishReason::None);
         }
         // Retry: the first time the budget is used up, the round ends here and the executor
         // retries without reasoning instead of sampling the forced close.
@@ -682,14 +801,30 @@ runtime::OutputDecision OutputSession::preview_terminal(FinishReason reason) {
     impl_->preview_state = impl_->state;
     impl_->preview_output.clear();
     impl_->preview_channels.clear();
-    // The caller's reason stands even when the flushed text completes a stop string.
-    static_cast<void>(impl_->close(impl_->preview_state, impl_->preview_output, Impl::Flush::Yes));
+    impl_->preview_close_update.reset();
+    auto stop_token_kind = StopTokenKind::Other;
+    if (impl_->preview_state.hidden_close) {
+        const bool cancelled = reason == FinishReason::Cancelled;
+        impl_->drop_withheld(impl_->preview_state, cancelled ? "cancelled"
+                                                   : reason == FinishReason::OutputLimit
+                                                       ? "output_limit"
+                                                       : "context_capacity");
+        if (!cancelled) {
+            reason          = FinishReason::StopToken;
+            stop_token_kind = StopTokenKind::ContentClose;
+        }
+    } else {
+        // The caller's reason stands even when the flushed text completes a stop string.
+        static_cast<void>(
+            impl_->close(impl_->preview_state, impl_->preview_output, Impl::Flush::Yes));
+    }
     if (impl_->grammar_state) {
         if (impl_->preview_tool_issue) { impl_->preview_tool_issue->mask_admitted = true; }
         impl_->grammar_state->preview({});
     }
     impl_->preview_ready = true;
-    return runtime::OutputDecision{.accepted_tokens = 0, .finish_reason = reason};
+    return runtime::OutputDecision{
+        .accepted_tokens = 0, .finish_reason = reason, .stop_token_kind = stop_token_kind};
 }
 
 std::span<const std::optional<OutputChannel>>
@@ -706,7 +841,8 @@ std::unique_ptr<ToolGrammarDiagnostic> OutputSession::take_tool_grammar_diagnost
 
 runtime::PublishedOutput OutputSession::commit_preview() noexcept {
     if (impl_ == nullptr || !impl_->preview_ready) { return {}; }
-    impl_->state = std::move(impl_->preview_state);
+    impl_->state        = std::move(impl_->preview_state);
+    impl_->close_update = std::exchange(impl_->preview_close_update, std::nullopt);
     if (impl_->grammar_state) { impl_->grammar_state->commit_preview(); }
     impl_->preview_ready = false;
     impl_->preview_channels.clear();
@@ -723,6 +859,7 @@ void OutputSession::discard_preview() noexcept {
     if (impl_ == nullptr) { return; }
     if (impl_->grammar_state) { impl_->grammar_state->discard_preview(); }
     impl_->preview_tool_issue.reset();
+    impl_->preview_close_update.reset();
     impl_->preview_ready = false;
     impl_->preview_output.clear();
     impl_->preview_channels.clear();
@@ -779,6 +916,14 @@ bool OutputSession::arm_content_loop_tool_call(std::uint32_t remaining_tokens) {
     return true;
 }
 
+std::optional<runtime::ContentCloseUpdate> OutputSession::take_content_close_update() noexcept {
+    return impl_ ? std::exchange(impl_->close_update, std::nullopt) : std::nullopt;
+}
+
+bool OutputSession::withholds_content() const noexcept {
+    return impl_ != nullptr && impl_->state.hidden_close.has_value();
+}
+
 bool OutputSession::has_answer_content() const noexcept {
     return impl_ != nullptr && (impl_->state.has_content || !impl_->state.calls.empty());
 }
@@ -796,6 +941,12 @@ bool OutputSession::preview_content_loop_tools_enabled() const noexcept {
            impl_->grammar_state &&
            impl_->grammar->mask->kind == runtime::grammar::TokenGrammarKind::Tools &&
            impl_->preview_state.calls.empty();
+}
+
+bool OutputSession::preview_in_tool_block() const noexcept {
+    return impl_ != nullptr && impl_->preview_ready && !impl_->raw &&
+           !impl_->preview_state.terminal && !impl_->preview_state.in_reasoning &&
+           !impl_->preview_state.parser.channel();
 }
 
 bool OutputSession::model_stop_tokens_allowed() const noexcept {
@@ -822,7 +973,7 @@ bool OutputSession::has_token_grammar() const noexcept {
 
 bool OutputSession::has_token_masks() const noexcept {
     return impl_ != nullptr && !impl_->state.terminal &&
-           (impl_->grammar_state || Impl::at_limit(impl_->state) ||
+           (impl_->grammar_state || Impl::at_limit(impl_->state) || impl_->state.close_forced ||
             (!impl_->raw && !impl_->state.in_reasoning && !impl_->state.has_content &&
              impl_->content_close_is_stop()));
 }
@@ -941,6 +1092,7 @@ void OutputSession::fill_token_masks(std::span<const TokenId> tokens,
             // terminator cannot commit.
             if (stop_on_close && n.has_content &&
                 (row[eos / 32] & (std::uint32_t{1} << (eos % 32))) != 0) {
+                if (node == 0 && m.state.close_forced) { std::ranges::fill(row, 0U); }
                 row[close / 32] |= c;
             } else {
                 row[close / 32] &= ~c;
@@ -1088,6 +1240,65 @@ std::optional<PreparedPrompt> Frontend::splice_recovery_prompt(
     } catch (const std::out_of_range&) { return std::nullopt; }
 }
 
+std::optional<Frontend::Continuation> Frontend::continue_generation(std::vector<TokenId> prompt,
+                                                                    std::vector<TokenId> kept,
+                                                                    const OutputSession& source,
+                                                                    bool close_reasoning) const {
+    if (source.impl_ == nullptr) { throw std::logic_error("output session is empty"); }
+    const OutputSession::Impl& from = *source.impl_;
+    if (from.preview_ready) { throw std::logic_error("cannot continue during a preview"); }
+    if (close_reasoning) { kept.push_back(fi::kThinkCloseToken); }
+
+    auto impl =
+        std::make_unique<OutputSession::Impl>(from.tokenizer, from.policy, from.raw, from.start,
+                                              from.grammar, from.recovery, from.limit_action);
+    impl->start                  = from.start;
+    impl->track_publication      = from.track_publication;
+    impl->thinking_request       = from.thinking_request;
+    impl->force_close            = from.force_close;
+    impl->system_prompt_frontier = from.system_prompt_frontier;
+    if (!from.forced_opener.empty()) {
+        // The opener was forced once and lies in the kept tokens; it is not forced again.
+        impl->forced_opener              = from.forced_opener;
+        impl->state.forced_opener_cursor = impl->forced_opener.size();
+    }
+    Continuation result{.prompt = {}, .session = OutputSession(std::move(impl)), .reasoning = {}};
+    // The session may split a round where the next token's eligible domain changes.
+    for (std::span<const TokenId> rest(kept); !rest.empty();) {
+        const auto decision = result.session.preview(rest, checked_token_count(rest.size() + 1),
+                                                     FinishReason::OutputLimit);
+        if (decision.finished() || decision.invalid_tool_output) { return std::nullopt; }
+        if (decision.accepted_tokens == 0) {
+            throw std::logic_error("a continuation kept a token that its attempt rejected");
+        }
+        for (const auto& delta : result.session.commit_preview()) {
+            if (delta.channel == OutputChannel::Reasoning) { result.reasoning += delta.text; }
+        }
+        rest = rest.subspan(decision.accepted_tokens);
+    }
+    // `source` already reported what the replayed rounds did to a content close.
+    static_cast<void>(result.session.take_content_close_update());
+    // The replay rebuilt this attempt's allowance; interventions of the whole request stand.
+    auto& limit                = result.session.impl_->state.limit;
+    const auto& prior          = from.state.limit;
+    limit.prior_attempt_tokens = prior.total_used_tokens() - limit.used_tokens;
+    limit.forced_closes        = prior.forced_closes;
+    limit.retries              = prior.retries;
+    limit.limit_reached |= prior.forced_closes != 0 || prior.retries != 0;
+
+    auto data                 = std::make_unique<PreparedPromptData>();
+    data->starts_in_reasoning = from.start.in_reasoning;
+    data->token_ids           = std::move(prompt);
+    data->token_ids.insert(data->token_ids.end(), kept.begin(), kept.end());
+    static_cast<void>(checked_token_count(data->token_ids.size()));
+    data->grammar                = from.grammar;
+    data->recovery               = from.recovery;
+    data->recovery_splice        = true;
+    data->system_prompt_frontier = from.system_prompt_frontier;
+    result.prompt                = PreparedPrompt(std::move(data));
+    return result;
+}
+
 std::uint32_t Frontend::recovery_prompt_token_bound(const PreparedPrompt& prompt,
                                                     const RecoveryContext& context,
                                                     std::uint32_t maximum_attempts) const {
@@ -1209,11 +1420,14 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         const OutputSession::Impl::State& source = recovery_source->impl_->state;
         initial.limit                            = source.limit;
         runtime::replace_reasoning_attempt(initial.limit, source.limit_retry_pending);
+        initial.close_spent = source.close_spent;
     }
     auto impl = std::make_unique<OutputSession::Impl>(tokenizer_, std::move(policy), output.raw,
                                                       std::move(initial), data.grammar,
                                                       data.recovery, action);
-    impl->thinking_request = continued ? recovery_source->impl_->thinking_request : reasoning;
+    impl->thinking_request       = continued ? recovery_source->impl_->thinking_request : reasoning;
+    impl->force_close            = force_content_close_;
+    impl->system_prompt_frontier = data.system_prompt_frontier;
     return OutputSession(std::move(impl));
 }
 

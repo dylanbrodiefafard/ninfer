@@ -10,6 +10,7 @@
 // retry's feedback in the native format. Text only.
 
 #include "ninfer/types.h"
+#include "runtime/contract/content_close.h"
 #include "runtime/contract/generation_recovery.h"
 #include "runtime/contract/published_output.h"
 #include "runtime/contract/types.h"
@@ -99,6 +100,14 @@ struct ReasoningReplayPublication {
  * close as a stop. A request with declared tools or an output constraint has a token grammar that
  * masks every sampled token; its committed matcher advances with commit_preview only.
  *
+ * One content close per request is hidden instead when the request opened with thinking off, a tool
+ * can be called and no call was made: the turn goes on, and withholds_content holds until a call
+ * completes, which releases the text after the close, or the turn ends in any other way, a second
+ * close comes, or 256 text tokens pass without a tool block. Those endings publish exactly what
+ * ending at the hidden close would have, and finish as StopToken with StopTokenKind::ContentClose
+ * (a cancellation stays Cancelled). The caller withholds the commits between, which this session
+ * returns as usual.
+ *
  * Under ReasoningLimitAction::Retry the token that uses up the budget ends its round (finish None)
  * with reasoning_limit_retry_required set, once per request: the executor retries without
  * reasoning instead of forcing the close. A retry's session continues its source's budget ledger.
@@ -161,8 +170,14 @@ public:
     // During a preview: the request opened without reasoning, a tool grammar is active and no call
     // has been produced, even in this round. A replacement attempt keeps the request's mode.
     [[nodiscard]] bool preview_content_loop_tools_enabled() const noexcept;
+    // During a preview: the round ended inside an open DSML block.
+    [[nodiscard]] bool preview_in_tool_block() const noexcept;
     [[nodiscard]] bool model_stop_tokens_allowed() const noexcept;
     [[nodiscard]] std::optional<TokenId> suppressed_reasoning_end_token() const noexcept;
+    // What the last committed round did to a content close, once.
+    [[nodiscard]] std::optional<runtime::ContentCloseUpdate> take_content_close_update() noexcept;
+    // Whether the committed text after a hidden close still waits for a tool call.
+    [[nodiscard]] bool withholds_content() const noexcept;
     // Whether the cycle exit may exclude `token` as the next reasoning token: in reasoning (not
     // raw), any vocabulary token except the dedicated reasoning close and the model's and caller's
     // stop tokens, so the exclusion never blocks leaving reasoning or ending the turn.
@@ -273,6 +288,28 @@ public:
                            std::span<const ChatMessage> prior_feedback = {},
                            runtime::RecoveryOutputMode mode = runtime::RecoveryOutputMode::Native,
                            runtime::ToolCycleMask edits     = {}) const;
+
+    // An attempt resumed after its first `kept` generated tokens.
+    struct Continuation {
+        PreparedPrompt prompt;
+        OutputSession session;
+        // All reasoning text the kept tokens publish.
+        std::string reasoning;
+    };
+
+    /**
+     * Resumes `source`'s attempt as if it had generated only `kept` so far: the prompt is `prompt`
+     * (the attempt's own, ending in its generation header) followed by those tokens, and the
+     * session has their exact parser, stop, grammar and reasoning-budget state. The limit's
+     * interventions stay, and the dropped reasoning counts as prior work instead of against the
+     * budget. `close_reasoning` appends the reasoning close, which `kept` must not contain. The
+     * prompt is a recovery_splice(). Returns nullopt when the kept tokens end the turn, which only
+     * a caller stop on the appended close can cause.
+     */
+    [[nodiscard]] std::optional<Continuation> continue_generation(std::vector<TokenId> prompt,
+                                                                  std::vector<TokenId> kept,
+                                                                  const OutputSession& source,
+                                                                  bool close_reasoning) const;
     // An upper bound of the prompt tokens of `prompt` after `maximum_attempts` splices with the
     // context's feedback variants (the generated tokens a splice drops are not counted).
     // std::invalid_argument for more attempts than the context allows or a prompt without an open
@@ -285,6 +322,12 @@ public:
     // std::invalid_argument for an empty prompt or a token outside the vocabulary.
     [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids) const;
     [[nodiscard]] PromptCapabilities prompt_capabilities() const noexcept;
+
+    // Qualification only: sessions made later take the content close as the token after the first
+    // sentence of their answer text (a token ending in '.', '!' or '?') if the output may end there
+    // and no close was hidden, so that a run reaches the rules for it on any prompt.
+    void force_content_close() noexcept { force_content_close_ = true; }
+
     // `recovery_source`: the failed attempt's session. A replacement retains its reasoning-limit
     // intervention provenance and starts with a fresh allowance. A limit retry runs
     // without reasoning. The generation-recovery flag has no session policy in this identity (it
@@ -312,6 +355,7 @@ private:
     std::shared_ptr<frontend_internal::TokenGrammarCompiler> grammar_;
     std::vector<std::uint8_t> digit_tokens_;
     StopPolicy default_stop_;
+    bool force_content_close_ = false;
 };
 
 } // namespace ninfer::targets::deepseek_v4_1_flash

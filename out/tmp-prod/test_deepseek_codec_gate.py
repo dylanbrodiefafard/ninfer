@@ -50,6 +50,23 @@ class CodecGateTest(unittest.TestCase):
             self.assertEqual([str(lock) in text for lock in gate.LOCKS], [nvidia, amd])
         self.assertEqual(len({value[value.index("--name") + 1] for value in argv.values()}), 5)
 
+    def test_racecheck_steps_check_every_kernel_once(self):
+        filters = codec.racecheck_filters()
+        self.assertEqual(filters.keys(), codec.STEPS["racecheck"].keys())
+        kernels = ("iq_gate_up_decode", "iq_gate_up_wide", "iq_down_decode", "iq_down_wide", "join")
+
+        def checked(options, kernel):
+            flags = options[::2]
+            hits = [option.removeprefix("kernel_substring=") in kernel for option in options[1::2]]
+            self.assertEqual(len(set(flags)), 1)
+            return any(hits) if flags[0] == "--kernel-name" else not any(hits)
+
+        for kernel in kernels:
+            steps = [
+                name for name in filters if checked(filters[name], f"_ZN3ops{kernel}_kernelIE")
+            ]
+            self.assertEqual(len(steps), 1, kernel)
+
     def test_uniform_pack_must_keep_its_placement_and_speed(self):
         order = codec.ARM_ORDER
         change = codec.compare([visit(arm, 10.1 if arm == "codec" else 10) for arm in order])
@@ -104,18 +121,18 @@ class CodecGateTest(unittest.TestCase):
 
     def test_added_codecs_must_be_on_the_required_cards(self):
         line = "deepseek decomp codec {} records=3/30B primary=1 hot={} cold={}\n"
-        console = line.format("mxfp4-iq2_xs", 1, 1) + line.format("vq4b6-vq4b7", 2, 0)
+        console = line.format("mxfp4-iq2_xs", 1, 1) + line.format("vq4b6-mxb3", 2, 0)
         with mock.patch.object(codec.balance, "owner_map", return_value={}):
             values = codec.placement(console)
         self.assertEqual(
             codec.added_codec_records(values),
-            {"mxfp4": [1, 1, 1], "vq4b6": [1, 2, 0], "vq4b7": [1, 2, 0]},
+            {"mxfp4": [1, 1, 1], "mxb3": [1, 2, 0], "vq4b6": [1, 2, 0]},
         )
-        with self.assertRaisesRegex(RuntimeError, "vq4b6"):
+        with self.assertRaisesRegex(RuntimeError, "mxb3"):
             codec.require_added_codecs(values, on_primary=None, on_helpers=True)
 
     def test_pins_list_the_added_codec_records(self):
-        records = {"3": {"new": ["vq4b7", "iq1_m"]}, "7": {"new": ["iq1_m", "iq1_m"]}}
+        records = {"3": {"new": ["mxb3", "iq1_m"]}, "7": {"new": ["iq1_m", "iq1_m"]}}
         layers = [{"records": records}, {"records": {"5": {"new": ["iq2_xs", "mxfp4"]}}}]
         self.assertEqual(codec.added_codec_pins({"layers": layers}), "0:3\n1:5\n")
 

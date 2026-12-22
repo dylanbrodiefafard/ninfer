@@ -10,7 +10,10 @@
 //   - reasoning limit (ReasoningLimitAction::Retry): the first attempt uses up a three-token budget
 //     and the retry runs without reasoning;
 //   - invalid DSML arguments: a deferred rejection retries from an exact continuation; repeated
-//     invalid arguments exhaust the allowance, but a framing mismatch never retries.
+//     invalid arguments exhaust the allowance, but a framing mismatch never retries;
+//   - content close: with thinking off and tools, the first reasoning close in the answer text is
+//     hidden, and the text after it is published only with a call. The next turn, whose history
+//     lacks the close, resumes at the turn checkpoint.
 //
 // Each retry prompt must equal Frontend::splice_recovery_prompt of the original prompt with the
 // cause's feedback, resume at the turn checkpoint (prompt tokens minus one), and the cycle exit
@@ -74,11 +77,18 @@ void check(bool condition, const std::string& message) {
     }
 }
 
+Tokens concat(std::initializer_list<Tokens> parts) {
+    Tokens out;
+    for (const Tokens& part : parts) { out.insert(out.end(), part.begin(), part.end()); }
+    return out;
+}
+
 struct ScriptPlan {
     rt::RequestPlanSummary fields;
     bool reuse       = false;
     bool cache_write = true;
     Tokens suppressed;
+    std::uint64_t seed = 0;
 
     [[nodiscard]] const rt::RequestPlanSummary& summary() const noexcept { return fields; }
 };
@@ -91,7 +101,9 @@ struct ScriptPlan {
  * Lanes that publish attempt k's scripted tokens (the k-th prefill's first sampled token, then
  * one per decode round except at a scheduled verification). It retains the prompt and every
  * published token but the last, with a turn checkpoint at the last prompt's final position minus
- * one; a prompt extending the frontier or the checkpoint continues the lane there.
+ * one; a prompt extending the frontier or the checkpoint continues the lane there. Sampling is
+ * keyed by seed and position: a prompt that ends inside an earlier attempt of the same seed draws
+ * the rest of that attempt again instead of its own script.
  */
 class ScriptProgram {
 public:
@@ -117,13 +129,22 @@ public:
     std::uint32_t resolved_prefill_samples   = 0;
     std::latch* rejected_retry_gate          = nullptr;
     std::atomic<bool> settling_rejected_retry{false};
+    // Holds `rejected_retry_gate` at this settled script/cursor instead of at a rejected retry.
+    std::optional<std::pair<std::size_t, std::size_t>> settlement_gate_at;
     // At this script/cursor, sample up to four tokens per row.
     std::optional<std::pair<std::size_t, std::size_t>> verification;
     bool peer_settled_with_aborted_row = false;
 
     // Every prefilled prompt, its reused prefix length and its output allowance.
     std::vector<Tokens> prefilled;
-    bool scored = false;
+    std::vector<Tokens> prefill_suppressed;
+    std::vector<std::uint64_t> prefill_seeds;
+    bool scored           = false;
+    bool scored_reasoning = false;
+    bool allow_reuse      = true;
+    bool disposable       = false;
+    // Verify every round at full width, as a drafting lane does.
+    bool speculative = false;
     std::vector<std::uint32_t> reused;
     std::vector<std::uint32_t> prefill_output_tokens;
     std::vector<bool> prefill_cache_writes;
@@ -189,6 +210,7 @@ public:
         const auto suppressed =
             std::span(options.suppressed_token_ids).first(options.suppressed_token_count);
         plan.suppressed.assign(suppressed.begin(), suppressed.end());
+        plan.seed = options.sampling.seed;
         return plan;
     }
 
@@ -346,10 +368,24 @@ public:
         state.prompt.assign(prompt.token_ids().begin(), prompt.token_ids().end());
         state.script = prefilled.size();
         if (state.script == 1 && retry_prefill_gate) { retry_prefill_gate->wait(); }
+        for (std::size_t earlier = 0; earlier < prefilled.size(); ++earlier) {
+            if (prefill_seeds[earlier] != plan.seed ||
+                state.prompt.size() <= prefilled[earlier].size()) {
+                continue;
+            }
+            const auto drawn = concat({prefilled[earlier], attempts[earlier]});
+            if (drawn.size() > state.prompt.size() &&
+                std::equal(state.prompt.begin(), state.prompt.end(), drawn.begin())) {
+                attempts[state.script].assign(
+                    drawn.begin() + static_cast<std::ptrdiff_t>(state.prompt.size()), drawn.end());
+            }
+        }
+        prefill_seeds.push_back(plan.seed);
         prefilled.push_back(state.prompt);
         reused.push_back(reuse);
         prefill_output_tokens.push_back(plan.fields.effective_output_tokens);
         prefill_cache_writes.push_back(plan.cache_write);
+        prefill_suppressed.push_back(plan.suppressed);
         prefill_lanes.push_back(lane);
         if (ram && lane == ram->capture_lane && !ram->capture_ready.load()) {
             ram->released_while_reading.store(true);
@@ -406,10 +442,10 @@ public:
     [[nodiscard]] rt::BatchedGeneratedRound decode_batch(std::span<const std::uint32_t> lanes,
                                                          std::span<const rt::RoundBudget> budgets) {
         rt::BatchedGeneratedRound round;
-        const bool verify = std::ranges::any_of(lanes, [&](std::uint32_t lane) {
-            const auto& state = states_.at(lane);
-            return verification == std::pair{state.script, state.cursor};
-        });
+        const bool verify = speculative || std::ranges::any_of(lanes, [&](std::uint32_t lane) {
+                                const auto& state = states_.at(lane);
+                                return verification == std::pair{state.script, state.cursor};
+                            });
         round.row_stride  = verify ? kVerifyWidth : 1;
         round.tokens      = std::span(sampled_).first(lanes.size() * round.row_stride);
         if (scored) { round.logprobs = scores(round.tokens.size()); }
@@ -487,8 +523,11 @@ public:
             }
         }
         for (std::size_t row = 0; row < lanes.size(); ++row) {
-            if (rejected_retry_gate && states_[lanes[row]].script == 1 && accepted[row] == 0 &&
-                !terminal[row]) {
+            const auto& state = states_[lanes[row]];
+            const bool gated  = settlement_gate_at
+                                    ? settlement_gate_at == std::pair{state.script, state.cursor}
+                                    : state.script == 1 && accepted[row] == 0;
+            if (rejected_retry_gate && gated && !terminal[row]) {
                 settling_rejected_retry.store(true, std::memory_order_release);
                 rejected_retry_gate->wait();
             }
@@ -852,12 +891,6 @@ ninfer::ChatMessage text_message(ninfer::ChatRole role, std::string text) {
     return message;
 }
 
-Tokens concat(std::initializer_list<Tokens> parts) {
-    Tokens out;
-    for (const Tokens& part : parts) { out.insert(out.end(), part.begin(), part.end()); }
-    return out;
-}
-
 struct Outcome {
     ninfer::GenerationResult result;
     std::string error;
@@ -920,7 +953,12 @@ Outcome run(const ds::Frontend& frontend, ScriptProgram& program, const ninfer::
     if (program.scored) {
         request.execution.token_logprobs = true;
         request.output.top_logprobs      = 0;
+        if (program.scored_reasoning) {
+            request.output.logprob_channels = ninfer::LogprobChannels::ContentAndReasoning;
+        }
     }
+    request.execution.allow_prefix_reuse = program.allow_reuse;
+    request.execution.cache_write        = !program.disposable;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     Outcome outcome;
     bool cancellation_sent = false;
@@ -928,8 +966,12 @@ Outcome run(const ds::Frontend& frontend, ScriptProgram& program, const ninfer::
         const bool requested =
             std::chrono::steady_clock::now() >= deadline ||
             (cancel_retry == CancelRetry::Prefill &&
-             std::ranges::find(outcome.events, ninfer::RecoveryEventKind::RetryTriggered,
-                               &ninfer::RecoveryEvent::kind) != outcome.events.end()) ||
+             std::ranges::any_of(outcome.events,
+                                 [](const auto& event) {
+                                     return event.kind ==
+                                                ninfer::RecoveryEventKind::RetryTriggered ||
+                                            event.kind == ninfer::RecoveryEventKind::LoopCut;
+                                 })) ||
             (cancel_retry == CancelRetry::Settlement &&
              program.settling_rejected_retry.load(std::memory_order_acquire));
         if (requested && cancel_retry != CancelRetry::No &&
@@ -941,6 +983,10 @@ Outcome run(const ds::Frontend& frontend, ScriptProgram& program, const ninfer::
         return requested;
     });
 
+    // A cancelled first turn must not cancel its follow-up.
+    const ninfer::CancellationView timed_out(
+        [&] { return std::chrono::steady_clock::now() >= deadline; });
+
     RecoverySink sink(outcome, program.first_reasoning_gate);
 
     const auto submit = [&](const ninfer::PromptInput& chat, ninfer::OutputSink* output) {
@@ -949,7 +995,7 @@ Outcome run(const ds::Frontend& frontend, ScriptProgram& program, const ninfer::
         return executor
             .submit(std::move(prompt), summary, 0.0, request,
                     output ? delivery : ninfer::OutputDelivery::TerminalOnly)
-            .wait(output, cancel);
+            .wait(output, output ? cancel : timed_out);
     };
     try {
         outcome.result                     = submit(input, &sink);
@@ -2964,6 +3010,658 @@ void reasoning_limit(const ds::Frontend& frontend, const fi::Tokenizer& tokenize
                                       growth, thinking_limit);
 }
 
+std::string text_of(const fi::Tokenizer& tokenizer, std::span<const TokenId> tokens) {
+    std::string text;
+    for (const TokenId token : tokens) { text += tokenizer.token_bytes(token); }
+    return text;
+}
+
+std::string streamed(const Outcome& outcome, ninfer::OutputChannel channel) {
+    std::string text;
+    for (const auto& delta : outcome.deltas) {
+        if (delta.channel == channel) { text += delta.text; }
+    }
+    return text;
+}
+
+std::vector<ninfer::RecoveryEvent> loop_events(const Outcome& outcome) {
+    std::vector<ninfer::RecoveryEvent> events;
+    std::ranges::copy_if(outcome.events, std::back_inserter(events),
+                         [](const auto& event) { return event.loop.has_value(); });
+    return events;
+}
+
+Tokens repeat(const Tokens& unit, std::size_t copies) {
+    Tokens tokens;
+    for (std::size_t copy = 0; copy < copies; ++copy) {
+        tokens.insert(tokens.end(), unit.begin(), unit.end());
+    }
+    return tokens;
+}
+
+void reasoning_loop_cuts(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {
+    using enum ninfer::OutputDelivery;
+    const auto input   = thinking_question();
+    const auto prompt  = frontend.prepare(input);
+    const auto thought = tokenizer.encode_trusted("Compare the two numbers first.");
+    const auto rest    = tokenizer.encode_trusted(". Four is larger.");
+    const auto answer  = concat(
+        {Tokens{fi::kThinkCloseToken}, tokenizer.encode_trusted("4"), Tokens{fi::kEosToken}});
+    const Tokens unit = tokenizer.encode_trusted(" check the sum again");
+    check(unit.size() >= 3 && unit.size() <= 8, "the loop unit must fit the short period");
+
+    for (const std::size_t period : {std::size_t{1}, unit.size()}) {
+        for (const bool speculative : {false, true}) {
+            for (const auto delivery : {TerminalOnly, Streaming}) {
+                const Tokens word(unit.begin(), unit.begin() + static_cast<std::ptrdiff_t>(period));
+                ScriptProgram program;
+                program.speculative      = speculative;
+                program.scored           = true;
+                program.scored_reasoning = true;
+                // A scripted wide round can reach EOS past the close, which a real one would mask.
+                program.enforce_suppression = !speculative;
+                // The excluded token is available again right after the first sample.
+                program.attempts   = {concat({thought, repeat(word, 400)}),
+                                      concat({rest, word, rest, answer})};
+                const auto outcome = run(frontend, program, input, rt::ReasoningLimitAction::Close,
+                                         8192, nullptr, {}, 20000, CancelRetry::No, delivery);
+                const auto& result = outcome.result;
+                const auto label   = "reasoning loop of period " + std::to_string(period) +
+                                     (speculative ? ", speculative: " : ": ") + outcome.error;
+                check(outcome.error.empty() && program.prefilled.size() == 2, label);
+                if (program.prefilled.size() != 2) { continue; }
+                const std::size_t kept = program.prefilled[1].size() - prompt.token_ids().size();
+                const auto first_copy  = thought.size() + period;
+                // The hold starts with the round whose tail has repeated for eight tokens.
+                check(kept >= first_copy && kept <= first_copy + 8 &&
+                          program.prefilled[1] ==
+                              concat({program.prefilled[0],
+                                      Tokens(program.attempts[0].begin(),
+                                             program.attempts[0].begin() +
+                                                 static_cast<std::ptrdiff_t>(kept))}) &&
+                          program.reused[1] == program.prefilled[0].size() - 1,
+                      label +
+                          ": the prompt keeps the reasoning before the loop and its checkpoint");
+                check(std::ranges::find(program.prefill_suppressed[1], program.attempts[0][kept]) !=
+                              program.prefill_suppressed[1].end() &&
+                          program.prefill_output_tokens[1] == 20000 - kept,
+                      label + ": the next copy is excluded once and kept tokens stay charged");
+                const auto expected =
+                    concat({Tokens(program.attempts[0].begin(),
+                                   program.attempts[0].begin() + static_cast<std::ptrdiff_t>(kept)),
+                            rest, word, rest});
+                check(result.content == "4" && result.reasoning == text_of(tokenizer, expected) &&
+                          std::ranges::equal(result.reasoning_logprobs, expected, {},
+                                             &ninfer::TokenLogprob::token) &&
+                          (delivery == TerminalOnly ||
+                           streamed(outcome, ninfer::OutputChannel::Reasoning) == result.reasoning),
+                      label + ": one continuous reasoning text with exact scores");
+                const auto& stats = result.recovery;
+                const auto events = loop_events(outcome);
+                check(stats.attempts == 0 && stats.outcome == ninfer::RecoveryOutcome::None &&
+                          stats.reasoning_loop_cuts == 1 && stats.prefill_samples == 1 &&
+                          stats.discarded_output_tokens == stats.discarded_reasoning_tokens &&
+                          kept + stats.discarded_output_tokens + program.attempts[1].size() ==
+                              result.generated_token_ids.size() &&
+                          result.reasoning_limit.used_tokens == expected.size() &&
+                          result.reasoning_limit.prior_attempt_tokens ==
+                              stats.discarded_reasoning_tokens &&
+                          result.reasoning_tokens ==
+                              expected.size() + stats.discarded_reasoning_tokens,
+                      label + ": the dropped tokens are refunded without using an attempt");
+                check(events.size() == 1 && events[0].kind == ninfer::RecoveryEventKind::LoopCut &&
+                          events[0].cause == "reasoning_loop" &&
+                          events[0].loop->position == first_copy + 1 &&
+                          events[0].loop->period == period && events[0].loop->repeated == 128 &&
+                          events[0].loop->kept_tokens == kept &&
+                          events[0].generated_tokens <= first_copy + 128 + 3,
+                      label + ": the event names the cause and position");
+            }
+        }
+    }
+
+    const Tokens word{unit.front()};
+    {
+        // Three cuts continue the reasoning; the fourth loop closes it and keeps all of it.
+        ScriptProgram program;
+        const auto loop    = concat({rest, repeat(word, 400)});
+        program.attempts   = {loop, loop, loop, loop, Tokens(answer.begin() + 1, answer.end())};
+        const auto outcome = run(frontend, program, input, rt::ReasoningLimitAction::Close, 8192,
+                                 nullptr, {}, 20000, CancelRetry::No, Streaming);
+        const auto& stats  = outcome.result.recovery;
+        const auto events  = loop_events(outcome);
+        check(outcome.error.empty() && outcome.result.content == "4" && stats.attempts == 0 &&
+                  stats.reasoning_loop_cuts == 3 && stats.reasoning_loop_closes == 1 &&
+                  outcome.result.reasoning_limit.forced_closes == 0 && events.size() == 4 &&
+                  events.back().cause == "reasoning_loop_closed" &&
+                  program.prefilled.back().back() == fi::kThinkCloseToken &&
+                  program.prefill_suppressed.back().size() < program.prefill_suppressed[1].size() &&
+                  streamed(outcome, ninfer::OutputChannel::Reasoning) == outcome.result.reasoning,
+              "a persistent loop closes the reasoning instead of failing: " + outcome.error);
+        std::size_t generated = 0;
+        for (const auto& event : events) { generated += event.loop->kept_tokens; }
+        check(generated > 0 &&
+                  outcome.result.reasoning.size() < 4 * text_of(tokenizer, rest).size() +
+                                                        4 * 10 * text_of(tokenizer, word).size(),
+              "each cut leaves only the first copies of its loop");
+    }
+    {
+        // A repetition that ends by itself is delayed, never changed.
+        ScriptProgram program;
+        program.speculative = true;
+        const auto thinking = concat({thought, repeat(word, 100), rest});
+        program.attempts    = {concat({thinking, answer})};
+        const auto outcome  = run(frontend, program, input, rt::ReasoningLimitAction::Close, 8192,
+                                  nullptr, {}, 20000, CancelRetry::No, Streaming);
+        check(outcome.error.empty() && outcome.events.empty() && program.prefilled.size() == 1 &&
+                  streamed(outcome, ninfer::OutputChannel::Reasoning) ==
+                      text_of(tokenizer, thinking) &&
+                  outcome.result.content == "4",
+              "a repetition below the threshold publishes in full: " + outcome.error);
+    }
+    {
+        // The limit releases withheld text.
+        ScriptProgram program;
+        program.attempts    = {concat({thought, repeat(word, 400)})};
+        const auto limit    = static_cast<std::uint32_t>(thought.size() + 60);
+        const auto outcome  = run(frontend, program, input, rt::ReasoningLimitAction::Close, {},
+                                  nullptr, {}, limit, CancelRetry::No, Streaming);
+        const auto expected = text_of(
+            tokenizer, std::span(program.attempts[0]).first(static_cast<std::size_t>(limit)));
+        check(outcome.error.empty() &&
+                  outcome.result.finish_reason == ninfer::FinishReason::OutputLimit &&
+                  streamed(outcome, ninfer::OutputChannel::Reasoning) == expected,
+              "the output limit publishes the withheld repetition: " + outcome.error);
+    }
+    {
+        // Without prefix reuse the reply finishes exactly as it would without the rule.
+        ScriptProgram program;
+        program.allow_reuse = false;
+        const auto thinking = concat({thought, repeat(word, 300), rest});
+        program.attempts    = {concat({thinking, answer})};
+        const auto outcome  = run(frontend, program, input, rt::ReasoningLimitAction::Close, 8192,
+                                  nullptr, {}, 20000, CancelRetry::No, Streaming);
+        const auto events   = loop_events(outcome);
+        check(outcome.error.empty() && outcome.result.content == "4" && events.size() == 1 &&
+                  events[0].kind == ninfer::RecoveryEventKind::LoopKept &&
+                  events[0].cause == "reasoning_loop" && outcome.result.recovery.loop_cuts() == 0 &&
+                  streamed(outcome, ninfer::OutputChannel::Reasoning) ==
+                      text_of(tokenizer, thinking),
+              "a loop that cannot be cut runs on to its natural end: " + outcome.error);
+    }
+    for (const bool long_prompt : {false, true}) {
+        // A disposable turn has no checkpoint: only a short prompt is worth prefilling again.
+        auto disposable = input;
+        if (long_prompt) {
+            std::string text;
+            for (int line = 0; line < 4000; ++line) {
+                text += "item " + std::to_string(line) + "\n";
+            }
+            disposable.messages.front().parts.front().text = std::move(text);
+        }
+        ScriptProgram program;
+        program.disposable = true;
+        program.attempts   = {concat({thought, repeat(word, 300), rest, answer}),
+                              concat({rest, answer})};
+        const auto outcome = run(frontend, program, disposable, rt::ReasoningLimitAction::Close,
+                                 8192, nullptr, {}, 4000);
+        check((program.prefilled[0].size() > 16384) == long_prompt, "the long prompt is too short");
+        check(outcome.error.empty() && outcome.result.content == "4" &&
+                  program.prefilled.size() == (long_prompt ? 1U : 2U) &&
+                  program.reused.back() == 0 &&
+                  outcome.result.recovery.reasoning_loop_cuts == (long_prompt ? 0U : 1U) &&
+                  loop_events(outcome).size() == 1,
+              "a disposable turn is cut only when its prompt is short: " + outcome.error);
+    }
+    {
+        ScriptProgram program;
+        program.attempts   = {concat({thought, repeat(word, 400)}), concat({rest, answer})};
+        const auto outcome = run(frontend, program, input, rt::ReasoningLimitAction::Close, {},
+                                 nullptr, {}, 20000, CancelRetry::Prefill, Streaming);
+        check(outcome.error.empty() &&
+                  outcome.result.finish_reason == ninfer::FinishReason::Cancelled &&
+                  outcome.result.content.empty() && outcome.events.back().cause == "cancelled",
+              "cancellation wins over a continuation's prefill: " + outcome.error);
+    }
+    {
+        // The cancellation arrives while the round that proves the loop settles, so the next
+        // boundary finds the cut still queued.
+        ScriptProgram program;
+        program.attempts           = {concat({thought, repeat(word, 400)}), answer};
+        program.settlement_gate_at = {0, thought.size() + 129};
+        const auto outcome = run(frontend, program, input, rt::ReasoningLimitAction::Close, {},
+                                 &input, {}, 20000, CancelRetry::Settlement);
+        check(outcome.error.empty() &&
+                  outcome.result.finish_reason == ninfer::FinishReason::Cancelled &&
+                  outcome.result.generated_token_ids.size() == thought.size() + 129 &&
+                  loop_events(outcome).empty() && program.prefilled.size() == 2 &&
+                  program.reused[1] == program.prefilled[0].size() - 1,
+              "cancelling a queued cut keeps the conversation's checkpoint for the next turn: " +
+                  outcome.error);
+    }
+}
+
+void tool_argument_loops(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {
+    using enum ninfer::OutputDelivery;
+    ninfer::PromptInput input;
+    input.messages           = {text_message(ninfer::ChatRole::User, "Write the table.")};
+    input.options.tool_jsons = {
+        R"({"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"text":{"type":"string","minLength":2}},"required":["text"],"additionalProperties":false}}})"};
+    const auto head =
+        tokenizer.encode_trusted("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write\">\n"
+                                 "<｜DSML｜ parameter name=\"text\" string=\"true\">");
+    const auto tail =
+        tokenizer.encode_trusted("</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>");
+    const auto prose         = tokenizer.encode_trusted("Writing it now.");
+    const auto thought       = tokenizer.encode_trusted("The table is short.");
+    const auto text_argument = [](const std::string& text) {
+        return "{\"text\": " + nlohmann::json(text).dump() + "}";
+    };
+
+    // Legitimate repetitive data a model may write: zeros, padding, a separator, encoded bytes.
+    for (const std::string_view unit_text : {" 0,", "\n\n", "=-", "AAAAAAAAAAAAAAAA", "00 "}) {
+        const Tokens unit = tokenizer.encode_trusted(std::string(unit_text));
+        check(!unit.empty() && unit.size() <= 4, "the repeated unit must fit the short period");
+        for (const bool thinking : {false, true}) {
+            for (const bool repeats_again : {false, true}) {
+                input.options.enable_thinking = thinking;
+                const auto before =
+                    thinking ? concat({thought, Tokens{fi::kThinkCloseToken}, prose}) : prose;
+                const auto body =
+                    repeats_again ? repeat(unit, 900) : tokenizer.encode_trusted("ok");
+                const auto redraw = concat({head, body, tail, Tokens{fi::kEosToken}});
+                ScriptProgram program;
+                program.speculative = thinking;
+                program.attempts    = {concat({before, head, repeat(unit, 2000)}), redraw};
+                // The continuation starts after the round that opened the block.
+                const auto prompt       = frontend.prepare(input);
+                auto session            = frontend.make_output_session(prompt, {}, {});
+                std::size_t open        = 0;
+                const std::size_t width = program.speculative ? 4 : 1;
+                for (bool first = true;; first = false) {
+                    const auto round =
+                        std::span(program.attempts[0]).subspan(open, first ? 1 : width);
+                    const auto decision =
+                        session.preview(round, 100000, ninfer::FinishReason::OutputLimit);
+                    open += decision.accepted_tokens;
+                    const bool in_block = session.preview_in_tool_block();
+                    static_cast<void>(session.commit_preview());
+                    if (in_block) { break; }
+                }
+                program.attempts[1].erase(program.attempts[1].begin(),
+                                          program.attempts[1].begin() +
+                                              static_cast<std::ptrdiff_t>(open - before.size()));
+                const auto outcome =
+                    run(frontend, program, input, rt::ReasoningLimitAction::Close, {}, nullptr, {},
+                        20000, CancelRetry::No, thinking ? Streaming : TerminalOnly);
+                const auto& result = outcome.result;
+                const auto label   = "argument loop of '" + std::string(unit_text) + "'" +
+                                     (thinking ? ", thinking" : "") +
+                                     (repeats_again ? ", repeated: " : ": ") + outcome.error;
+                check(outcome.error.empty() && program.prefilled.size() == 2 &&
+                          result.finish_reason == ninfer::FinishReason::StopToken,
+                      label);
+                if (program.prefilled.size() != 2) { continue; }
+                check(program.prefilled[1] ==
+                              concat({program.prefilled[0],
+                                      Tokens(program.attempts[0].begin(),
+                                             program.attempts[0].begin() +
+                                                 static_cast<std::ptrdiff_t>(open))}) &&
+                          program.reused[1] == program.prefilled[0].size() - 1 &&
+                          program.prefill_output_tokens[1] == 20000 - open &&
+                          std::ranges::find_first_of(program.prefill_suppressed[1], unit) ==
+                              program.prefill_suppressed[1].end(),
+                      label + ": the call is drawn again from its opener without an exclusion");
+                check(result.content == text_of(tokenizer, prose) &&
+                          result.reasoning == (thinking ? text_of(tokenizer, thought) : "") &&
+                          (!thinking ||
+                           streamed(outcome, ninfer::OutputChannel::Content) == result.content) &&
+                          result.tool_calls.size() == 1 &&
+                          result.tool_calls.front().arguments_json ==
+                              text_argument(text_of(tokenizer, body)),
+                      label + ": text before the call stays and the second draw publishes whole");
+                const auto events = loop_events(outcome);
+                check(result.recovery.attempts == 0 && result.recovery.tool_loop_redraws == 1 &&
+                          result.recovery.reasoning_loop_cuts == 0 &&
+                          events.size() == (repeats_again ? 2U : 1U) &&
+                          events[0].kind == ninfer::RecoveryEventKind::LoopCut &&
+                          events[0].cause == "tool_argument_loop" &&
+                          events[0].loop->position ==
+                              before.size() + head.size() + events[0].loop->period + 1 &&
+                          events[0].loop->repeated == 512 &&
+                          (!repeats_again || events[1].kind == ninfer::RecoveryEventKind::LoopKept),
+                      label + ": one cut and, when the data repeats, one pass");
+            }
+        }
+    }
+
+    // A cut does not weaken the ordinary retries: an invalid call after a reasoning cut still
+    // retries from the original prompt.
+    input.options.enable_thinking = true;
+    const auto call               = [&](std::string_view text) {
+        return concat({Tokens{fi::kThinkCloseToken}, head,
+                       tokenizer.encode_trusted(std::string(text)), tail, Tokens{fi::kEosToken}});
+    };
+    input.options.tool_jsons = {
+        R"({"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"text":{"type":"string","pattern":"^ready$"}},"required":["text"],"additionalProperties":false}}})"};
+    ScriptProgram program;
+    program.attempts   = {concat({thought, Tokens(400, thought.front())}),
+                          concat({prose, call("wait")}), call("ready")};
+    const auto outcome = run(frontend, program, input, rt::ReasoningLimitAction::Close);
+    const auto& stats  = outcome.result.recovery;
+    check(outcome.error.empty() && stats.reasoning_loop_cuts == 1 && stats.attempts == 1 &&
+              stats.cause == "tool_schema_invalid" && outcome.result.tool_calls.size() == 1 &&
+              program.prefilled.size() == 3 &&
+              program.prefilled.back() ==
+                  expected_retry(frontend, input, {},
+                                 rt::GenerationRecoveryNotice::ToolSchemaRejected, true) &&
+              program.prefill_output_tokens ==
+                  std::vector{20000U, program.prefill_output_tokens[1], 20000U},
+          "a later retry starts from the original prompt with the full allowance: " +
+              outcome.error);
+}
+
+std::vector<ninfer::RecoveryEvent> close_events(const Outcome& outcome) {
+    std::vector<ninfer::RecoveryEvent> events;
+    std::ranges::copy_if(outcome.events, std::back_inserter(events),
+                         [](const auto& event) { return event.hidden_close.has_value(); });
+    return events;
+}
+
+// Token IDs of the content scores a client received, in order.
+Tokens scored_content(const Outcome& outcome) {
+    Tokens tokens;
+    for (const auto& delta : outcome.deltas) {
+        if (delta.channel != ninfer::OutputChannel::Content) { continue; }
+        for (const auto& score : delta.logprobs) { tokens.push_back(score.token); }
+    }
+    return tokens;
+}
+
+void hidden_content_closes(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {
+    using enum ninfer::OutputDelivery;
+    using ninfer::FinishReason;
+    using ninfer::RecoveryEventKind;
+    using ninfer::StopTokenKind;
+    ninfer::PromptInput input;
+    input.messages           = {text_message(ninfer::ChatRole::User, "Write the table.")};
+    input.options.tool_jsons = {
+        R"({"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"text":{"type":"string","pattern":"^[^z]*$"}},"required":["text"],"additionalProperties":false}}})"};
+    input.options.enable_thinking = false;
+    const auto head =
+        tokenizer.encode_trusted("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write\">\n"
+                                 "<｜DSML｜ parameter name=\"text\" string=\"true\">");
+    const auto tail =
+        tokenizer.encode_trusted("</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>");
+    const auto call = [&](std::string_view text) {
+        return concat({head, tokenizer.encode_trusted(std::string(text)), tail});
+    };
+    const Tokens close{fi::kThinkCloseToken};
+    const Tokens eos{fi::kEosToken};
+    const auto before = tokenizer.encode_trusted("The table needs two rows.");
+    const auto after  = tokenizer.encode_trusted(" Writing it now.");
+    const auto word   = tokenizer.encode_trusted(" Proceed").front();
+    const auto stream = [&](ScriptProgram& program, const ninfer::PromptInput& chat,
+                            const ninfer::StopPolicy& stop = {}, std::uint32_t limit = 20000,
+                            const ninfer::PromptInput* follow_up = nullptr) {
+        return run(frontend, program, chat, rt::ReasoningLimitAction::Close, {}, follow_up, stop,
+                   limit, CancelRetry::No, Streaming);
+    };
+
+    for (const bool speculative : {false, true}) {
+        for (const auto delivery : {TerminalOnly, Streaming}) {
+            // The client sends back what it saw: the text and the call, without the close.
+            auto next      = input;
+            auto assistant = text_message(ninfer::ChatRole::Assistant,
+                                          text_of(tokenizer, concat({before, after})));
+            assistant.tool_calls.push_back(
+                {.id = "call_1", .name = "write", .arguments_json = R"({"text": "ok"})"});
+            auto written         = text_message(ninfer::ChatRole::Tool, "written");
+            written.tool_call_id = "call_1";
+            next.messages.push_back(std::move(assistant));
+            next.messages.push_back(std::move(written));
+
+            ScriptProgram program;
+            program.speculative = speculative;
+            program.scored      = true;
+            program.attempts    = {concat({before, close, after, call("ok"), eos}),
+                                   concat({before, eos})};
+            const auto outcome  = run(frontend, program, input, rt::ReasoningLimitAction::Close, {},
+                                      &next, {}, 20000, CancelRetry::No, delivery);
+            const auto& result  = outcome.result;
+            const auto visible  = concat({before, after});
+            // The same turn without a close. Its scores also cover the framing that opens a call.
+            ScriptProgram plain;
+            plain.speculative  = speculative;
+            plain.scored       = true;
+            plain.attempts     = {concat({visible, call("ok"), eos})};
+            const auto control = run(frontend, plain, input, rt::ReasoningLimitAction::Close, {},
+                                     nullptr, {}, 20000, CancelRetry::No, delivery);
+            const auto label   = std::string("a call after a hidden close") +
+                                 (speculative ? ", speculative: " : ": ") + outcome.error;
+            check(outcome.error.empty() && result.finish_reason == FinishReason::StopToken &&
+                      result.stop_token_kind == StopTokenKind::Eos &&
+                      result.content == text_of(tokenizer, visible) &&
+                      result.tool_calls.size() == 1 &&
+                      result.tool_calls.front().arguments_json == R"({"text": "ok"})",
+                  label);
+            check(std::ranges::equal(result.content_logprobs, control.result.content_logprobs, {},
+                                     &ninfer::TokenLogprob::token, &ninfer::TokenLogprob::token) &&
+                      result.content_logprobs.size() >= visible.size() &&
+                      result.generated_token_ids == program.attempts.front() &&
+                      result.reasoning_tokens == 0,
+                  label + " scores the same tokens as without the close and counts every token");
+            const auto events = close_events(outcome);
+            check(events.size() == 2 && events[0].kind == RecoveryEventKind::CloseHidden &&
+                      events[0].hidden_close->position == before.size() + 1 &&
+                      events[0].hidden_close->following_tokens == 0 &&
+                      events[1].kind == RecoveryEventKind::CloseReleased &&
+                      events[1].cause == "tool_calls" &&
+                      events[1].hidden_close->position == before.size() + 1 &&
+                      result.recovery.content_closes_hidden == 1 &&
+                      result.recovery.content_closes_released == 1 && result.recovery.attempts == 0,
+                  label + " reports the close and its release");
+            if (delivery == Streaming) {
+                check(streamed(outcome, ninfer::OutputChannel::Content) == result.content &&
+                          scored_content(outcome) == scored_content(control),
+                      label + " streams each text and score once, in order");
+            }
+            // The retained lane holds the hidden close, so the next turn must not match it past the
+            // text before the close; it resumes at the turn checkpoint at the end of the prompt.
+            check(program.prefilled.size() == 2, label + " admits the next turn");
+            if (program.prefilled.size() != 2) { continue; }
+            const auto& prompt   = program.prefilled[0];
+            const auto& followed = program.prefilled[1];
+            const auto shared    = concat({prompt, before});
+            check(followed.size() > shared.size() &&
+                      std::equal(shared.begin(), shared.end(), followed.begin()) &&
+                      followed[shared.size()] != fi::kThinkCloseToken &&
+                      program.reused ==
+                          std::vector{0U, static_cast<std::uint32_t>(prompt.size() - 1)},
+                  label + " leaves the turn checkpoint for the next turn");
+        }
+    }
+
+    struct Ending {
+        const char* name;
+        Tokens tokens;
+        std::string_view cause;
+        std::uint32_t limit = 20000;
+    };
+
+    const auto shown = static_cast<std::uint32_t>(before.size() + close.size());
+    for (const auto& ending : {
+             Ending{"second close", concat({after, close}), "content_close"},
+             Ending{"end of turn", concat({after, eos}), "stop"},
+             Ending{"stop string", concat({after, tokenizer.encode_trusted(" HALT"), eos}), "stop"},
+             Ending{"token bound", Tokens(400, word), "close_token_bound"},
+             Ending{"output limit", after, "output_limit",
+                    shown + static_cast<std::uint32_t>(after.size())},
+             Ending{"truncated call", concat({after, call("ok")}), "output_limit",
+                    shown + static_cast<std::uint32_t>(after.size() + head.size() + 1)},
+             Ending{"invalid call", concat({after, call("size"), eos}), "invalid_tool_call"},
+         }) {
+        for (const bool speculative : {false, true}) {
+            ninfer::StopPolicy stop;
+            stop.strings.push_back({.text = "HALT"});
+            ScriptProgram program;
+            program.speculative = speculative;
+            program.scored      = true;
+            program.attempts    = {concat({before, close, ending.tokens})};
+            const auto outcome  = stream(program, input, stop, ending.limit);
+            const auto& result  = outcome.result;
+            const auto label    = std::string(ending.name) + " after a hidden close" +
+                                  (speculative ? ", speculative: " : ": ") + outcome.error;
+            check(outcome.error.empty() && result.finish_reason == FinishReason::StopToken &&
+                      result.stop_token_kind == StopTokenKind::ContentClose &&
+                      result.tool_calls.empty() && result.content == text_of(tokenizer, before) &&
+                      streamed(outcome, ninfer::OutputChannel::Content) == result.content &&
+                      scored_content(outcome) == before && program.prefilled.size() == 1,
+                  label + " ends the turn as at the close");
+            const auto events = close_events(outcome);
+            check(events.size() == 2 && events[1].kind == RecoveryEventKind::CloseDropped &&
+                      events[1].cause == ending.cause &&
+                      events[1].hidden_close->following_tokens + shown ==
+                          result.generated_token_ids.size() &&
+                      result.recovery.content_closes_hidden == 1 &&
+                      result.recovery.content_closes_released == 0 &&
+                      !result.recovery.forced_tool_call,
+                  label + " reports " +
+                      (events.size() == 2 ? events[1].cause : std::string("no outcome")));
+        }
+    }
+
+    // Without the conditions, the same tokens stop at the close.
+    for (const bool thinking : {false, true}) {
+        auto control = input;
+        if (thinking) {
+            control.options.enable_thinking = true;
+        } else {
+            control.options.tool_jsons.clear();
+        }
+        ScriptProgram program;
+        program.speculative = true;
+        program.attempts    = {concat(
+            {thinking ? concat({after, close}) : Tokens{}, before, close, after, call("ok"), eos})};
+        const auto outcome  = stream(program, control);
+        check(outcome.error.empty() && outcome.events.empty() &&
+                  outcome.result.stop_token_kind == StopTokenKind::ContentClose &&
+                  outcome.result.content == text_of(tokenizer, before) &&
+                  outcome.result.tool_calls.empty() &&
+                  outcome.result.recovery.content_closes_hidden == 0,
+              std::string(thinking ? "a thinking turn" : "a chat without tools") +
+                  " ends at the close: " + outcome.error);
+    }
+    {
+        // Cancellation drops withheld text. The script may finish before the worker sees it.
+        ScriptProgram program;
+        program.attempts = {concat({before, close, Tokens(200, word), call("ok"), eos})};
+        ScriptLoaded loaded{frontend};
+        ScriptInstance instance;
+        instance.program = &program;
+        instance.loaded  = &loaded;
+        ninfer::EngineOptions options;
+        options.max_concurrency = 1;
+        options.max_context     = program.context_capacity;
+        rt::ConcurrentExecutor<ScriptInstance> executor(instance, options);
+        Outcome outcome;
+        RecoverySink sink(outcome);
+
+        auto prompt        = frontend.prepare(input);
+        const auto summary = prompt.summary();
+        rt::ResolvedRequestOptions request;
+        request.execution.requested_output_tokens = 20000;
+        const ninfer::CancellationView cancel([&] { return !close_events(outcome).empty(); });
+        const auto result    = executor.submit(std::move(prompt), summary, 0.0, request, Streaming)
+                                   .wait(&sink, cancel);
+        const auto events    = close_events(outcome);
+        const bool cancelled = result.finish_reason == FinishReason::Cancelled;
+        check(events.size() == 2 &&
+                  (cancelled ? result.content == text_of(tokenizer, before) &&
+                                   result.tool_calls.empty() && events[1].cause == "cancelled"
+                             : events[1].kind == RecoveryEventKind::CloseReleased),
+              "a cancellation while text is withheld drops it");
+    }
+    {
+        // A looping argument after a hidden close is drawn again; the withheld text survives.
+        ScriptProgram program;
+        const auto unit    = tokenizer.encode_trusted(" 0,");
+        program.attempts   = {concat({before, close, after, head, repeat(unit, 2000)}), Tokens{}};
+        auto session       = frontend.make_output_session(frontend.prepare(input), {}, {});
+        std::size_t opened = 0;
+        for (const auto token : program.attempts[0]) {
+            static_cast<void>(
+                session.preview(std::span(&token, 1), 100000, FinishReason::OutputLimit));
+            const bool in_block = session.preview_in_tool_block();
+            static_cast<void>(session.commit_preview());
+            ++opened;
+            if (in_block) { break; }
+        }
+        const auto redraw = concat({before, close, after, call("ok"), eos});
+        program.attempts[1].assign(redraw.begin() + static_cast<std::ptrdiff_t>(opened),
+                                   redraw.end());
+        const auto outcome = stream(program, input);
+        check(outcome.error.empty() && outcome.result.tool_calls.size() == 1 &&
+                  outcome.result.recovery.tool_loop_redraws == 1 &&
+                  outcome.result.recovery.content_closes_hidden == 1 &&
+                  outcome.result.recovery.content_closes_released == 1 &&
+                  close_events(outcome).size() == 2 &&
+                  streamed(outcome, ninfer::OutputChannel::Content) ==
+                      text_of(tokenizer, concat({before, after})) &&
+                  program.prefilled.size() == 2 &&
+                  std::ranges::count(program.prefilled[1], fi::kThinkCloseToken) ==
+                      std::ranges::count(program.prefilled[0], fi::kThinkCloseToken) + 1,
+              "a redrawn call keeps the hidden close and its withheld text: " + outcome.error);
+    }
+    {
+        // A failure of the request while text is withheld still reports an outcome.
+        ScriptProgram program;
+        program.attempts         = {concat({before, close, after, eos})};
+        program.sampling_failure = std::pair<std::size_t, std::size_t>{0, shown + 2};
+        const auto outcome       = stream(program, input);
+        const auto events        = close_events(outcome);
+        check(outcome.error_kind == ninfer::RequestErrorKind::InvalidOutputConstraint &&
+                  events.size() == 2 && events[1].kind == RecoveryEventKind::CloseDropped &&
+                  events[1].cause == "request_error" &&
+                  streamed(outcome, ninfer::OutputChannel::Content) == text_of(tokenizer, before),
+              "a request failure reports the unresolved close: " + outcome.error);
+    }
+    {
+        // Text after the close is no evidence of an answer loop, whatever preceded it.
+        ScriptProgram program;
+        program.attempts   = {concat({Tokens(200, word), close, Tokens(200, word), eos})};
+        const auto outcome = stream(program, input);
+        check(outcome.error.empty() && !outcome.result.recovery.forced_tool_call &&
+                  outcome.result.stop_token_kind == StopTokenKind::ContentClose &&
+                  outcome.result.content == text_of(tokenizer, Tokens(200, word)),
+              "withheld repetition neither forces a call nor fails the turn: " + outcome.error);
+    }
+    {
+        // A nudged retry of the same request may not hide another close.
+        auto repeated = input;
+        for (unsigned i = 0; i < 3; ++i) {
+            auto turn     = text_message(ninfer::ChatRole::Assistant, "");
+            const auto id = "write_" + std::to_string(i);
+            turn.tool_calls.push_back(
+                {.id = id, .name = "write", .arguments_json = R"({"text": "ok"})"});
+            auto reply         = text_message(ninfer::ChatRole::Tool, "pending");
+            reply.tool_call_id = id;
+            repeated.messages.push_back(std::move(turn));
+            repeated.messages.push_back(std::move(reply));
+        }
+        ScriptProgram program;
+        program.attempts   = {concat({before, close, call("ok"), eos}),
+                              concat({after, close, after, eos})};
+        const auto outcome = stream(program, repeated);
+        check(outcome.error.empty() && outcome.result.recovery.attempts == 1 &&
+                  outcome.result.recovery.content_closes_hidden == 1 &&
+                  outcome.result.stop_token_kind == StopTokenKind::ContentClose &&
+                  outcome.result.content == text_of(tokenizer, concat({before, after})) &&
+                  outcome.result.tool_calls.empty(),
+              "a request hides one close across its attempts: " + outcome.error);
+    }
+}
+
 void cancel_completing_prefill(const ds::Frontend& frontend) {
     ScriptProgram program;
     program.attempts.assign(3, Tokens{41, fi::kEosToken});
@@ -3032,6 +3730,9 @@ int main() {
     reasoning_limit(frontend, *tokenizer);
     invalid_tool_output(frontend, *tokenizer);
     forced_content_tool_call(frontend, *tokenizer);
+    reasoning_loop_cuts(frontend, *tokenizer);
+    tool_argument_loops(frontend, *tokenizer);
+    hidden_content_closes(frontend, *tokenizer);
     answer_cycle_recheck_probes(*tokenizer);
     cancel_completing_prefill(frontend);
     if (failures == 0) { std::cout << "PASS\n"; }

@@ -317,6 +317,61 @@ void check_grouped_anchor_admission(const ds::Frontend& frontend) {
                   "Responses");
 }
 
+// The fixture prompt is encoding.py's rendering of a declaration without `strict`. Every serving
+// protocol must reach the same tokens from its own form of that request.
+void check_reference_tool_prompt(const ds::Frontend& frontend) {
+    using namespace ninfer::serve;
+    std::ifstream stream(NINFER_SOURCE_DIR
+                         "/tests/fixtures/deepseek_v4_1_flash/chat_encoding.json");
+    const Json fixtures   = Json::parse(stream);
+    const auto& cases     = fixtures.at("cases");
+    const auto item       = std::ranges::find_if(cases, [](const Json& entry) {
+        return entry.at("name").get<std::string>() == "tool_declaration";
+    });
+    const Json& reference = item->at("request");
+    const Json& tool      = reference.at("tools").at(0);
+    const Json& function  = tool.at("function");
+    const std::string system(reference.at("messages").at(0).at("content").get<std::string>());
+    const Json user = reference.at("messages").at(1);
+    const auto same = [&](const GenerationRequest& request) {
+        auto input = to_prompt_input(request, {}, {});
+        // encoding.py renders its own default effort.
+        input.options.enable_thinking  = true;
+        input.options.reasoning_effort = ninfer::ReasoningEffort::High;
+        const auto prompt              = frontend.prepare(std::move(input));
+        return std::ranges::equal(prompt.token_ids(), item->at("token_ids").get<Tokens>());
+    };
+    Json chat{{"model", "deepseek"},
+              {"messages", reference.at("messages")},
+              {"tools", Json::array({tool})}};
+    check(same(parse_chat_completion_request(chat, {})),
+          "a Chat tool declaration renders the reference tokens");
+    chat["tools"][0]["function"]["strict"] = nullptr;
+    check(same(parse_chat_completion_request(chat, {})),
+          "a null strict renders the reference tokens");
+    chat["tools"][0]["function"]["strict"] = false;
+    check(!same(parse_chat_completion_request(chat, {})), "an explicit strict stays in the prompt");
+    check(same(parse_messages_request(
+              Json{{"model", "deepseek"},
+                   {"max_tokens", 32},
+                   {"system", system},
+                   {"messages", Json::array({user})},
+                   {"tools", Json::array({Json{{"name", function.at("name")},
+                                               {"description", function.at("description")},
+                                               {"input_schema", function.at("parameters")}}})}},
+              {})),
+          "a Messages tool declaration renders the reference tokens");
+    Json flat                    = function;
+    flat["type"]                 = "function";
+    const auto responses         = parse_responses_request(Json{{"model", "deepseek"},
+                                                                {"input", reference.at("messages")},
+                                                                {"tools", Json::array({flat})}},
+                                                           {});
+    GenerationRequest generation = responses.generation;
+    generation.messages          = responses.input_turns;
+    check(same(generation), "a Responses tool declaration renders the reference tokens");
+}
+
 void check_numeric_echo(const ds::Frontend& frontend, const ninfer::ToolCall& generated,
                         const Json& expected) {
     using namespace ninfer::serve;
@@ -1102,6 +1157,7 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
                   anchored_result.tool_issue->cause == ninfer::ToolGrammarIssue::SchemaInvalid,
               "search does not strip the anchors of individual regex alternatives");
         check_grouped_anchor_admission(frontend);
+        check_reference_tool_prompt(frontend);
         const auto reject_schema = [&](const Json& argument_schema) {
             try {
                 (void)make_session(argument_schema.dump());
@@ -1490,6 +1546,257 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
     }
 }
 
+// A close that a thinking-off request with tools samples in its answer text is hidden once, and the
+// text after it waits for a call. Every other ending publishes what ending at the close would have.
+void hidden_content_close(const ds::Frontend& frontend, const fi::Tokenizer& tokenizer) {
+    using Action = ninfer::runtime::ContentCloseAction;
+    using ninfer::FinishReason;
+    using ninfer::StopTokenKind;
+    const std::string check_tool =
+        R"({"type":"function","function":{"name":"check","parameters":{"type":"object","properties":{"action":{"type":"string","pattern":"^ready$"}},"required":["action"],"additionalProperties":false}}})";
+    const auto make = [&](const ninfer::StopPolicy& stop = {}, bool thinking = false,
+                          bool tools = true) {
+        ninfer::PromptInput input = user_prompt("Check status.", thinking);
+        if (tools) { input.options.tool_jsons = {check_tool}; }
+        return frontend.make_output_session(frontend.prepare(std::move(input)), stop, {});
+    };
+    const auto call = [&](std::string_view action) {
+        return tokenizer.encode_trusted(
+            "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"check\">\n"
+            "<｜DSML｜ parameter name=\"action\" string=\"true\">" +
+            std::string(action) + "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>");
+    };
+    const Tokens close{fi::kThinkCloseToken};
+    const Tokens eos{fi::kEosToken};
+    const Tokens before = tokenizer.encode_trusted("I will check it.");
+    const Tokens after  = tokenizer.encode_trusted(" Checking now.");
+    const auto text     = [](const ninfer::runtime::PublishedOutput& output) {
+        std::string content;
+        for (const auto& delta : output) { content += delta.text; }
+        return content;
+    };
+    const auto preview = [](ds::OutputSession& session, std::span<const ninfer::TokenId> tokens,
+                            std::uint32_t budget = 1000) {
+        return session.preview(tokens, budget, FinishReason::OutputLimit);
+    };
+    // Runs `before` and the close, and returns the session withholding what follows.
+    const auto hidden = [&](const ninfer::StopPolicy& stop = {}, std::string_view prose = {}) {
+        auto session = make(stop);
+        static_cast<void>(run_masked(
+            session, prose.empty() ? before : tokenizer.encode_trusted(std::string(prose))));
+        check(admits(root_mask(session), fi::kThinkCloseToken),
+              "the close keeps its ordinary eligibility");
+        const auto decision = preview(session, close);
+        const auto shown    = text(session.commit_preview());
+        const auto update   = session.take_content_close_update();
+        check(decision.accepted_tokens == 1 && !decision.finished() && shown.empty() &&
+                  session.withholds_content() && update && update->action == Action::Hidden &&
+                  !session.take_content_close_update(),
+              "the first close is hidden and reported once");
+        return session;
+    };
+
+    {
+        // A close inside a verified draft window settles the round there.
+        auto session        = make();
+        const Tokens drafts = concat({before, close, after});
+        const Tokens nodes  = concat({Tokens{0}, drafts});
+        std::vector<std::int32_t> parents(nodes.size());
+        std::iota(parents.begin(), parents.end(), -1);
+        const std::size_t width = root_mask(session).size();
+        std::vector<std::uint32_t> masks(nodes.size() * width);
+        session.fill_token_masks(nodes, parents, masks);
+        check(admits(std::span(masks).subspan(before.size() * width, width), fi::kThinkCloseToken),
+              "the close is eligible after drafted answer text");
+        const auto decision = preview(session, drafts);
+        const auto channels = session.preview_token_channels();
+        check(decision.accepted_tokens == before.size() + 1 && !decision.finished() &&
+                  channels.size() == before.size() + 1 && !channels.back(),
+              "drafts after a hidden close are discarded and the close has no channel");
+        check(text(session.commit_preview()) == "I will check it.",
+              "text before the close publishes as usual");
+        const Published more = run_masked(session, concat({after, call("ready")}));
+        const auto update    = session.take_content_close_update();
+        check(more.content == " Checking now." && session.tool_calls().size() == 1 && update &&
+                  update->action == Action::Released && !session.withholds_content(),
+              "a completed call releases the text after the close");
+        check(admits(root_mask(session), fi::kThinkCloseToken), "the call ends the turn as before");
+        const auto end = preview(session, close);
+        static_cast<void>(session.commit_preview());
+        check(end.finish_reason == FinishReason::StopToken &&
+                  end.stop_token_kind == StopTokenKind::ContentClose &&
+                  !session.take_content_close_update(),
+              "a close after the call ends the turn");
+    }
+    {
+        // The parser and grammar read the text around the close as one text: here it
+        // separates the two line feeds of the block opener.
+        auto session    = hidden({}, "I will check it.\n");
+        auto rest       = call("ready");
+        const auto line = tokenizer.encode_trusted("\n");
+        const auto pair = tokenizer.encode_trusted("\n\n");
+        check(rest.front() == pair.front() && pair.size() == 1 && line.size() == 1,
+              "the test needs single line-feed tokens");
+        rest.front()   = line.front();
+        const auto out = run_masked(session, rest);
+        check(out.content.empty() && session.tool_calls().size() == 1,
+              "a block opener may span the hidden close");
+    }
+
+    struct Ending {
+        const char* name;
+        Tokens tokens;
+        std::string_view cause;
+        std::uint32_t budget = 1000;
+    };
+
+    const Tokens word = tokenizer.encode_trusted(" status");
+    for (const auto& ending : {
+             Ending{"second close", concat({after, close}), "content_close"},
+             Ending{"immediate second close", close, "content_close"},
+             Ending{"end of turn", concat({after, eos}), "stop"},
+             Ending{"stop string", concat({after, tokenizer.encode_trusted(" HALT"), after}),
+                    "stop"},
+             Ending{"output limit", after, "output_limit",
+                    static_cast<std::uint32_t>(after.size())},
+             Ending{"invalid call", concat({after, call("wait")}), "invalid_tool_call"},
+             Ending{"truncated call", call("ready"), "output_limit", 6},
+             Ending{"token bound", Tokens(300, word.front()), "close_token_bound"},
+         }) {
+        for (const bool one_round : {false, true}) {
+            ninfer::StopPolicy stop;
+            stop.strings.push_back({.text = "HALT"});
+            // "HA" may begin the stop string, so it is still held when the close comes.
+            auto session = hidden(stop, "I will check it. HA");
+            std::span<const ninfer::TokenId> rest(ending.tokens);
+            std::uint32_t budget = ending.budget;
+            ninfer::runtime::OutputDecision decision;
+            std::string shown;
+            while (!rest.empty() && !decision.finished()) {
+                const auto width =
+                    std::min<std::size_t>(one_round ? rest.size() : 1, std::size_t{budget});
+                decision = preview(session, rest.first(width), budget);
+                if (decision.finished()) {
+                    check(std::ranges::none_of(
+                              session.preview_token_channels(),
+                              [](const auto& channel) { return channel.has_value(); }),
+                          std::string(ending.name) + ": a dropped round scores no text");
+                    shown = text(session.commit_preview());
+                } else {
+                    static_cast<void>(session.commit_preview());
+                    check(session.withholds_content(), "text stays withheld until the turn ends");
+                }
+                budget -= decision.accepted_tokens;
+                rest = rest.subspan(decision.accepted_tokens);
+            }
+            const auto update = session.take_content_close_update();
+            check(decision.finish_reason == FinishReason::StopToken &&
+                      decision.stop_token_kind == StopTokenKind::ContentClose &&
+                      session.terminal() && session.tool_calls().empty() && shown == "HA",
+                  std::string(ending.name) + " must end exactly as at the close: '" + shown + "'");
+            check(update && update->action == Action::Dropped && update->cause == ending.cause &&
+                      !session.withholds_content(),
+                  std::string(ending.name) + ": reported cause " +
+                      std::string(update ? update->cause : "none"));
+            if (std::string_view(ending.name) == "token bound") {
+                check(ending.tokens.size() - rest.size() == 256, "the bound is 256 text tokens");
+            }
+        }
+    }
+    {
+        // An opener that began inside the bound may finish past it.
+        auto session   = hidden();
+        const auto out = run_masked(session, concat({Tokens(253, word.front()), call("ready")}));
+        check(out.finish == FinishReason::None && session.tool_calls().size() == 1,
+              "the bound does not cut a block opener");
+    }
+    for (const auto reason : {FinishReason::Cancelled, FinishReason::ContextCapacity}) {
+        auto session = hidden();
+        static_cast<void>(run_masked(session, after));
+        const auto decision  = session.preview_terminal(reason);
+        const bool cancelled = reason == FinishReason::Cancelled;
+        check(decision.finish_reason == (cancelled ? reason : FinishReason::StopToken) &&
+                  text(session.commit_preview()).empty() && session.terminal(),
+              "a terminal boundary drops withheld text");
+        const auto update = session.take_content_close_update();
+        check(update && update->cause == (cancelled ? "cancelled" : "context_capacity"),
+              "a terminal boundary reports the drop");
+    }
+
+    // Everywhere else the close ends the turn as before.
+    ninfer::StopPolicy listed;
+    listed.token_ids           = {fi::kThinkCloseToken};
+    ninfer::PromptInput object = user_prompt("Fill it.", false);
+    object.options.output_constraint =
+        ninfer::OutputConstraint{ninfer::OutputConstraintKind::JsonObject, {}};
+    const auto thought = concat({after, close});
+
+    struct Control {
+        const char* name;
+        ds::OutputSession session;
+        Tokens tokens;
+        bool last_token = false;
+    };
+
+    std::vector<Control> controls;
+    controls.push_back({"thinking on", make({}, true), concat({thought, before})});
+    controls.push_back({"no tools", make({}, false, false), before});
+    controls.push_back({"caller stop", make(listed), before});
+    controls.push_back({"response format",
+                        frontend.make_output_session(frontend.prepare(std::move(object)), {}, {}),
+                        tokenizer.encode_trusted("{\"a\": 1}")});
+    controls.push_back({"after a call", make(), concat({before, call("ready")})});
+    controls.push_back({"last budgeted token", make(), before, true});
+    ninfer::StopPolicy flushed;
+    flushed.strings.push_back({.text = "it.\n"});
+    controls.push_back({"stop string", make(flushed), tokenizer.encode_trusted("Check it.\n")});
+    for (auto& control : controls) {
+        if (std::string_view(control.name) == "no tools") {
+            // Without a grammar no mask applies once the answer has text.
+            static_cast<void>(preview(control.session, control.tokens));
+            static_cast<void>(control.session.commit_preview());
+        } else {
+            static_cast<void>(run_masked(control.session, control.tokens));
+        }
+        const auto decision = preview(control.session, close, control.last_token ? 1 : 1000);
+        static_cast<void>(control.session.commit_preview());
+        const bool string = std::string_view(control.name) == "stop string";
+        check(decision.finish_reason ==
+                      (string ? FinishReason::StopString : FinishReason::StopToken) &&
+                  (string || decision.stop_token_kind == StopTokenKind::ContentClose) &&
+                  !control.session.take_content_close_update(),
+              std::string(control.name) + ": the close must end the turn at once");
+    }
+    {
+        ninfer::StopPolicy ignored;
+        ignored.include_model_defaults = false;
+        auto session                   = make(ignored);
+        static_cast<void>(run_masked(session, before));
+        check(session.suppressed_reasoning_end_token() == fi::kThinkCloseToken,
+              "without model stops the close stays suppressed");
+    }
+    {
+        // The qualification switch makes the close the only token after the first sentence.
+        auto forcing = frontend;
+        forcing.force_content_close();
+        ninfer::PromptInput input = user_prompt("Check status.", false);
+        input.options.tool_jsons  = {check_tool};
+        auto session = forcing.make_output_session(forcing.prepare(std::move(input)), {}, {});
+        const auto decision = preview(session, concat({before, after}));
+        static_cast<void>(session.commit_preview());
+        int set = 0;
+        for (const std::uint32_t mask : root_mask(session)) { set += std::popcount(mask); }
+        check(decision.accepted_tokens == before.size() && set == 1 &&
+                  admits(root_mask(session), fi::kThinkCloseToken),
+              "the switch forces the close at the end of the first sentence");
+        static_cast<void>(run_masked(session, close));
+        const auto more = run_masked(session, after);
+        check(session.withholds_content() && more.finish == FinishReason::None &&
+                  admits(root_mask(session), fi::kEosToken),
+              "the switch forces one close");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1501,6 +1808,8 @@ int main() {
     const auto checkpoint = ds::artifact_checkpoint(reader);
     const ds::Frontend frontend(vocabulary, checkpoint);
     check_chat_profiles(vocabulary, *tokenizer);
+
+    hidden_content_close(frontend, *tokenizer);
 
     const Tokens thinking_prompt{fi::kBosToken, fi::kUserToken, 100, fi::kAssistantToken,
                                  fi::kThinkOpenToken};

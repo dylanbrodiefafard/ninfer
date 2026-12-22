@@ -51,5 +51,6 @@ functio = "functio"
 [default.extend-identifiers]
 countr_zero = "countr_zero" # C++20 <bit>
 # ROCr environment variable names.
+HSA_OVERRIDE_GFX_VERSION = "HSA_OVERRIDE_GFX_VERSION"
 HSA_USERPTR_FOR_PAGED_MEM = "HSA_USERPTR_FOR_PAGED_MEM"
 HSA_USE_SVM = "HSA_USE_SVM"

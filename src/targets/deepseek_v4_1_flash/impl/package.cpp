@@ -8,9 +8,11 @@
 #include "artifact/reader.h"
 #include "targets/startup_options.h"
 
+#include <cstdlib>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace ninfer::targets::deepseek_v4_1_flash {
 namespace {
@@ -182,7 +184,14 @@ std::unique_ptr<LoadedModel> Package::load(const artifact::Reader& reader, Devic
 }
 
 Package::Frontend Package::make_frontend(const LoadedModel& model) {
-    return Frontend(model.bpe_vocabulary_json(), model.checkpoint());
+    Frontend frontend(model.bpe_vocabulary_json(), model.checkpoint());
+    if (const char* force = std::getenv("NINFER_DEEPSEEK_FORCE_CONTENT_CLOSE")) {
+        if (std::string_view(force) != "1") {
+            throw std::invalid_argument("NINFER_DEEPSEEK_FORCE_CONTENT_CLOSE must be 1 or unset");
+        }
+        frontend.force_content_close();
+    }
+    return frontend;
 }
 
 std::unique_ptr<Package::Program> Package::create_program(const LoadedModel& model,

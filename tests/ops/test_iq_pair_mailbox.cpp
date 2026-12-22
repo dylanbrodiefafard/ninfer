@@ -783,6 +783,25 @@ void check_mixed(const DeviceContext& device) {
     }
 }
 
+// Layers with fewer experts than the cal1 core, in the smaller router bucket.
+void check_narrow(const DeviceContext* device) {
+    for (const int width : {129, 173, 191}) {
+        for (const int tokens : {4, ops::kIqPairRouteMaxTokens}) {
+            Input in(tokens, Routes::Both, Copy::None);
+            const auto router = rank_fixture(in, width);
+            const std::array packets{expected_packet(in, 0), expected_packet(in, 1)};
+            require(std::ranges::all_of(in.ids, [&](int id) { return id < width; }),
+                    "a padding row must never win a route");
+            if (device == nullptr) {
+                check_cpu(in, packets);
+            } else {
+                check_device(*device, in, packets, Publish::Separate, Fault::None, &router);
+                check_device(*device, in, packets, Publish::RankedPair, Fault::None, &router);
+            }
+        }
+    }
+}
+
 void run(bool cpu) {
     struct Case {
         int tokens;
@@ -860,9 +879,11 @@ void run(bool cpu) {
     };
     if (cpu) {
         check(nullptr);
+        check_narrow(nullptr);
     } else {
         const DeviceContext device;
         check(&device);
+        check_narrow(&device);
         check_mixed(device);
     }
 }
@@ -872,9 +893,13 @@ int main(int argc, char** argv) {
     try {
         const bool cpu       = argc == 2 && std::string_view(argv[1]) == "--cpu";
         const bool sanitizer = argc == 2 && std::string_view(argv[1]) == "--sanitizer";
-        require(argc == 1 || cpu || sanitizer,
-                "usage: ninfer_iq_pair_mailbox_test [--cpu | --sanitizer]");
-        if (sanitizer) {
+        const bool narrow    = argc == 2 && std::string_view(argv[1]) == "--narrow";
+        require(argc == 1 || cpu || sanitizer || narrow,
+                "usage: ninfer_iq_pair_mailbox_test [--cpu | --sanitizer | --narrow]");
+        if (narrow) {
+            const DeviceContext device;
+            check_narrow(&device);
+        } else if (sanitizer) {
             const DeviceContext device;
             check_mixed(device);
         } else {

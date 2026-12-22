@@ -124,7 +124,7 @@ enum class InputStorage { Staged, Mapped };
     if (args.tokens == nullptr || args.x.codes == nullptr ||
         (storage == InputStorage::Staged && args.x.scales == nullptr) ||
         args.routes.experts == nullptr || args.routes.weights == nullptr ||
-        args.bank.records == nullptr || args.bank.width < kIqCoreExpertsPerLayer ||
+        args.bank.records == nullptr || args.bank.width < kIqMinExpertsPerLayer ||
         args.bank.width > kExperts || args.y == nullptr) {
         reject("null operand");
     }

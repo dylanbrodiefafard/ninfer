@@ -967,9 +967,10 @@ constexpr MixedPairs kVq4b7MixedPairs{{
 }};
 
 void run_projection_buckets(Totals& totals, bool sanitizer, const MixedPairs& pairs,
-                            const std::string& label) {
+                            const std::string& label,
+                            const std::vector<int>& widths = {ops::kIqCodeExpertsPerLayer,
+                                                              ops::kIqExpertsPerLayer}) {
     constexpr std::uint64_t seed = 6138;
-    constexpr std::array widths{ops::kIqCodeExpertsPerLayer, ops::kIqExpertsPerLayer};
     const auto extents =
         sanitizer ? std::vector{5, 49} : std::vector{1, 4, 5, 8, 9, 16, 47, 48, 49, 96, 97, 4096};
     for (const auto width : widths) {
@@ -1415,6 +1416,12 @@ int main(int argc, char** argv) {
             run_projection_buckets(totals, sanitizer, kMxb3.mixed, "MXB3");
             run_projection_buckets(totals, sanitizer, kVq4b6.mixed, "VQ4B6");
             run_projection_buckets(totals, sanitizer, kVq4b7.mixed, "VQ4B7");
+        } else if (mode == "--narrow") {
+            // Tables with fewer experts than the cal1 core.
+            run_projection_buckets(totals, false, kIqMixedPairs, "IQ", {14, 129, 191});
+            run_projection_buckets(totals, false, kMxb3.mixed, "MXB3", {14, 129, 191});
+            run_projection_buckets(totals, false, kVq4b6.mixed, "VQ4B6", {14, 129, 191});
+            run_projection_buckets(totals, false, kVq4b7.mixed, "VQ4B7", {14, 129, 191});
         } else if (mode.starts_with("--mxb3") || mode.starts_with("--vq4b")) {
             const BookCodec& book = mode.starts_with("--mxb3")    ? kMxb3
                                     : mode.starts_with("--vq4b6") ? kVq4b6

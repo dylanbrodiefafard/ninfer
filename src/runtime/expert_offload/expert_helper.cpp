@@ -120,7 +120,7 @@ void check_model(const ExpertOffloadModel& model) {
             "expert helper needs 1 to 48 IQ expert layers with matching prefixes");
     }
     for (std::size_t layer = 0; layer < layers; ++layer) {
-        if (iq.width(layer) < ops::kIqCoreExpertsPerLayer ||
+        if (iq.width(layer) < ops::kIqMinExpertsPerLayer ||
             iq.width(layer) > ops::kIqExpertsPerLayer) {
             throw std::invalid_argument("expert helper: invalid IQ expert layer width");
         }

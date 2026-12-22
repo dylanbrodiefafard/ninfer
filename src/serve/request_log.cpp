@@ -688,6 +688,16 @@ const char* recovery_stage_name(ninfer::RecoveryEventKind kind) noexcept {
         return "forced_tool_call";
     case ninfer::RecoveryEventKind::ToolGrammar:
         return "tool_grammar";
+    case ninfer::RecoveryEventKind::LoopCut:
+        return "loop_cut";
+    case ninfer::RecoveryEventKind::LoopKept:
+        return "loop_kept";
+    case ninfer::RecoveryEventKind::CloseHidden:
+        return "close_hidden";
+    case ninfer::RecoveryEventKind::CloseReleased:
+        return "close_released";
+    case ninfer::RecoveryEventKind::CloseDropped:
+        return "close_dropped";
     }
     return "unknown";
 }
@@ -777,6 +787,14 @@ std::string format_recovery_event(std::uint64_t request_id, const ninfer::Recove
         << " discarded_output_tokens=" << event.discarded_output_tokens
         << " discarded_content_tokens=" << event.discarded_content_tokens
         << " gen=" << event.generated_tokens << " remaining=" << event.remaining_tokens;
+    if (event.loop) {
+        out << " loop_position=" << event.loop->position << " loop_period=" << event.loop->period
+            << " loop_repeated=" << event.loop->repeated << " kept=" << event.loop->kept_tokens;
+    }
+    if (event.hidden_close) {
+        out << " close_position=" << event.hidden_close->position
+            << " following=" << event.hidden_close->following_tokens;
+    }
     if (event.sampling) {
         const auto& sampling = *event.sampling;
         out << " p_less=" << sampling.p_less << " temperature=" << sampling.temperature
@@ -1162,6 +1180,11 @@ std::string format_request_done_json(const std::string& server_instance_id,
                               {"framing_repairs", recovery.framing_repairs},
                               {"discarded_content_tokens", recovery.discarded_content_tokens},
                               {"tool_free_retry", recovery.tool_free_retry},
+                              {"reasoning_loop_cuts", recovery.reasoning_loop_cuts},
+                              {"reasoning_loop_closes", recovery.reasoning_loop_closes},
+                              {"tool_loop_redraws", recovery.tool_loop_redraws},
+                              {"content_closes_hidden", recovery.content_closes_hidden},
+                              {"content_closes_released", recovery.content_closes_released},
                               {"prefill_samples", recovery.prefill_samples},
                               {"prefill_tokens", recovery.prefill_tokens},
                               {"prepare_seconds", recovery.prepare_seconds},
@@ -1223,6 +1246,16 @@ std::string format_recovery_event_json(const std::string& server_instance_id,
     record["discarded_output_tokens"]    = event.discarded_output_tokens;
     record["generated_tokens"]           = event.generated_tokens;
     record["remaining_tokens"]           = event.remaining_tokens;
+    if (event.loop) {
+        record["loop"] = Json{{"position", event.loop->position},
+                              {"period", event.loop->period},
+                              {"repeated", event.loop->repeated},
+                              {"kept_tokens", event.loop->kept_tokens}};
+    }
+    if (event.hidden_close) {
+        record["hidden_close"] = Json{{"position", event.hidden_close->position},
+                                      {"following_tokens", event.hidden_close->following_tokens}};
+    }
     if (event.sampling) { record["sampling"] = sampler_json(*event.sampling); }
     if (event.enable_thinking.has_value()) { record["enable_thinking"] = *event.enable_thinking; }
     return record.dump();

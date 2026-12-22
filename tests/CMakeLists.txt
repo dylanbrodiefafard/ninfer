@@ -793,6 +793,11 @@ add_test(NAME ninfer_iq_clamped_experts_real_test
   COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_iq_clamped_experts_test> --real)
 set_tests_properties(ninfer_iq_clamped_experts_real_test PROPERTIES
   LABELS "kernel;slow" SKIP_RETURN_CODE 77)
+# Record tables with fewer experts than the cal1 core.
+add_test(NAME ninfer_iq_clamped_experts_narrow_test
+  COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_iq_clamped_experts_test> --narrow)
+set_tests_properties(ninfer_iq_clamped_experts_narrow_test PROPERTIES
+  LABELS kernel SKIP_RETURN_CODE 77)
 ninfer_add_op_test(ninfer_iq_lane_decode_test SOURCES ops/test_iq_lane_decode.cu)
 ninfer_add_test(ninfer_mxb3_record_reference_test SOURCES ops/test_mxb3_record_reference.cpp)
 set_property(TEST ninfer_mxb3_record_reference_test APPEND PROPERTY LABELS cpu)
@@ -1226,6 +1231,10 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
   add_test(NAME ninfer_iq_clamped_experts_helper_mxb3_test
     COMMAND $<TARGET_FILE:ninfer_iq_clamped_experts_helper_test> --mxb3)
   set_tests_properties(ninfer_iq_clamped_experts_helper_mxb3_test PROPERTIES
+    LABELS "kernel;hip" TIMEOUT 900 SKIP_RETURN_CODE 77)
+  add_test(NAME ninfer_iq_clamped_experts_helper_narrow_test
+    COMMAND $<TARGET_FILE:ninfer_iq_clamped_experts_helper_test> --narrow)
+  set_tests_properties(ninfer_iq_clamped_experts_helper_narrow_test PROPERTIES
     LABELS "kernel;hip" TIMEOUT 900 SKIP_RETURN_CODE 77)
   add_test(NAME ninfer_iq_clamped_experts_helper_vq4b6_test
     COMMAND $<TARGET_FILE:ninfer_iq_clamped_experts_helper_test> --vq4b6)

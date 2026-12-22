@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify per-plane expert codecs on every card, for one deepseek-1214-codec-v7 build.
+"""Qualify per-plane expert codecs on every card, for one deepseek-1214-c4-v7 build.
 
 Five parts, each under only the GPU locks it needs, so the first three can run beside work on the
 other cards:
@@ -16,9 +16,9 @@ three times its estimate. A failed step does not stop the later ones. Running a 
 only the steps that have not passed, and does nothing when the part has passed. The TIMED-RUN mark
 exists while `served` runs; a mark that a killed run of this script left is replaced.
 
-MXFP4, VQ4B6 and VQ4B7 may own R9700 memory only once their correctness tests have passed there, so --seal,
-and with it every GPU part, is refused until all have passed on an R9700 in one build that has the
-R9700 kernels of the build under test.
+MXFP4, VQ4B6 and VQ4B7 may own R9700 memory only once their correctness tests have passed there, so
+--seal, and with it every GPU part, is refused until all have passed on an R9700 in one build that
+has the R9700 kernels of the build under test.
 
 --seal runs on the CPU and hashes the build and packs once; the GPU parts then only compare file
 stamps.
@@ -26,8 +26,8 @@ stamps.
 Logit criteria of `program`, fixed before any run:
   - Production pack, base build against this build: the files must be identical. Both builds must
     print the same placement, so every record runs the same arithmetic on the same card.
-  - Synthetic pack, `pinned` against `swapped`: `pinned` keeps every record with an MXFP4, VQ4B6
-    or VQ4B7 plane on the 5090; `swapped` moves every record that `pinned` has on the 5090 to an R9700. An
+  - Synthetic pack, `pinned` against `swapped`: `pinned` keeps every record with an MXFP4, MXB3
+    or VQ4B6 plane on the 5090; `swapped` moves every record that `pinned` has on the 5090 to an R9700. An
     R9700 rounds its partial sum to BF16 and adds in another order, so the logits cannot be identical.
     Over all rows the mean KL must be at most 0.025 and the top-1 agreement at least 0.95: P5's
     envelope for two routes of one model (kRouteFloorKl, kRouteFloorTop1). Neither run has mirrors, so
@@ -55,11 +55,12 @@ import deepseek_main_gate as gate
 from deepseek_main_gate import Cell
 from engram_ab_worker import atomic_json
 
-ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-codec-v7-gate"
+ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-c4-v7-gate"
 WORKTREES = gate.CHECKOUT / "out/worktrees"
-WORKTREE = WORKTREES / "deepseek-1214-codec-v7"
-# mixcodec_synthetic.py wrote it; the runs do not stream weights from this disk.
-MIXED = Path("/home/battlefront/ai/deepseek-1214-codec-v7/full/mixed.ninfer")
+WORKTREE = WORKTREES / "deepseek-1214-c4-v7"
+# mixcodec_synthetic.py of deepseek-1214-codec-vq4 wrote it, without VQ4B7: a pack holds at most six
+# codecs. The Op tests cover VQ4B7. The runs do not stream weights from this disk.
+MIXED = Path("/home/battlefront/ai/deepseek-1214-codec-vq4/full/mixed.ninfer")
 RECEIPT = MIXED.with_name("receipt.json")
 # An interpreter with NumPy, for the logit comparison on the host.
 NUMPY_PYTHON = gate.CHECKOUT / "out/tmp-1214/pipeline/.venv/bin/python"
@@ -67,7 +68,11 @@ TIMED_RUN = gate.CHECKOUT / "out/tmp-prod/TIMED-RUN"
 PANELS = gate.CHECKOUT / "out/sol/deepseek-v41/s7b/panels"
 BUILDS = {
     "base": Path("/build/deepseek-1214-balance"),
-    "codec": Path("/build/deepseek-1214-codec-v7"),
+    "codec": Path("/build/deepseek-1214-c4-v7"),
+}
+# The builds under test and their worktrees; each has its own plan and receipts.
+CODEC_BUILDS = {
+    "deepseek-1214-c4-v7": "deepseek-1214-c4-v7",
 }
 CUDA_TEST = "tests/ninfer_iq_clamped_experts_test"
 HIP_TEST = "tests/ninfer_iq_clamped_experts_helper_test"
@@ -104,11 +109,22 @@ PROGRAM = Limit(3, 6, 10)
 # Reads about 81 GB back from the cards without printing, and has not been timed.
 RESIDENT = Limit(3, 15, 20)
 VISIT = Limit(2.5, 3, 8)
+# No racecheck run has been timed, and compute-sanitizer may hold its output to the end.
+RACECHECK = Limit(3, 60, 60)
+# Each step runs all cases and has these kernels checked, by a part of their names. The last step
+# checks every kernel that the others do not, so together they check what one unfiltered run would.
+RACECHECK_KERNELS = {
+    "cuda-racecheck-gate-up": "iq_gate_up_decode_kernel",
+    "cuda-racecheck-down": "iq_down_decode_kernel",
+    "cuda-racecheck-gate-up-wide": "iq_gate_up_wide_kernel",
+}
+RACECHECK_REST = "cuda-racecheck-rest"
 STEPS = {
     "primary": {"cuda-oracle": ORACLE, "cuda-vq4b6": ORACLE, "cuda-vq4b7": ORACLE},
-    # No run of this test has been timed, and compute-sanitizer may hold its output to the end.
-    "racecheck": {"cuda-racecheck": Limit(10, 60, 60)},
-    "helper": {"hip-mixed-0": ORACLE, "hip-mixed-1": ORACLE, "hip-homogeneous": ORACLE},
+    "racecheck": dict.fromkeys((*RACECHECK_KERNELS, RACECHECK_REST), RACECHECK),
+    "helper": dict.fromkeys(
+        ("hip-mixed-0", "hip-mixed-1", "hip-homogeneous", "hip-vq4b7-1"), ORACLE
+    ),
     "program": dict.fromkeys(("resident-pinned", "resident-swapped"), RESIDENT)
     | dict.fromkeys(
         ("uniform-base", "uniform-codec", "mixed-pinned", "mixed-swapped", "replay"), PROGRAM
@@ -140,7 +156,7 @@ CODEC_LINE = re.compile(
     re.MULTILINE,
 )
 # The codecs of the synthetic pack that no layer uses by default.
-ADDED_CODECS = ("mxfp4", "vq4b6", "vq4b7")
+ADDED_CODECS = ("mxfp4", "mxb3", "vq4b6")
 # block_bytes and table_bytes of kIqExpertCodecs. A gate|up plane has 5,760 chunks of 16 blocks, a
 # down plane 2,880, and each ends with the codec's table.
 BLOCK_BYTES = {
@@ -163,6 +179,17 @@ shift
 exec timeout --foreground --kill-after=20s "$cap" \
   python3 -B /gate/deepseek_codec_gate.py --worker "$@"
 """
+
+
+def results_root(build):
+    return gate.CHECKOUT / f"out/tmp-prod/{build}-gate"
+
+
+def select_build(build):
+    """Test this build instead of the default one."""
+    global ROOT, WORKTREE
+    ROOT, WORKTREE = results_root(build), WORKTREES / CODEC_BUILDS[build]
+    BUILDS["codec"] = Path("/build") / build
 
 
 def gate_sources():
@@ -225,9 +252,10 @@ def seal():
     argv = checks["server_argv"]
     if checks["pack"] != gate.PACK or argv[1] != checks["artifact_path"]:
         raise RuntimeError("unexpected production manifest")
-    revision = gate.run(
+    # The commit alone, or the commit and the server's SHA-256.
+    revision, *_ = gate.run(
         "docker", "exec", gate.BUILDER, "cat", str(BUILDS["codec"] / "source-revision")
-    )
+    ).split()
     # Scripts under out/ are not compiled; gate_sha256 pins this gate's own.
     changed = gate.run(
         *("git", "-C", WORKTREE, "diff", "--name-only", revision, "HEAD", "--", ".", ":!out")
@@ -316,7 +344,16 @@ def launch_argv(config, part):
             *bind(PANELS, "/panels"),
         ]
     image = config["image"] if whole_model else TOOL_IMAGE
-    return [*argv, image, "-ec", ENTRY, "sh", str(round(60 * minutes(part)[1])), f"--only={part}"]
+    return [
+        *argv,
+        image,
+        "-ec",
+        ENTRY,
+        "sh",
+        str(round(60 * minutes(part)[1])),
+        f"--only={part}",
+        f"--build={BUILDS['codec'].name}",
+    ]
 
 
 def locks_free(part):
@@ -404,7 +441,8 @@ def execute(part):
     print(f"{part} passed: {receipt}")
     if part == "program":
         # On the host: this needs NumPy and no GPU, so the locks are free again.
-        subprocess.run([NUMPY_PYTHON, "-B", Path(__file__).resolve(), "--compare"], check=True)
+        compare = ["--compare", f"--build={BUILDS['codec'].name}"]
+        subprocess.run([NUMPY_PYTHON, "-B", Path(__file__).resolve(), *compare], check=True)
 
 
 def verify_inputs(config, part):
@@ -551,12 +589,27 @@ def primary_part(steps, _config):
     }
 
 
+def racecheck_filters():
+    """compute-sanitizer's kernel filter of each racecheck step."""
+    selected = {name: f"kernel_substring={part}" for name, part in RACECHECK_KERNELS.items()}
+    filters = {name: ("--kernel-name", value) for name, value in selected.items()}
+    rest = [word for value in selected.values() for word in ("--kernel-name-exclude", value)]
+    return filters | {RACECHECK_REST: tuple(rest)}
+
+
 def racecheck_part(steps, _config):
     test = gate.VERIFIED / f"codec-{Path(CUDA_TEST).name}"
-    argv = [*LINES, "compute-sanitizer", "--tool", "racecheck", "--error-exitcode", "1", test]
-    return steps.run(
-        "cuda-racecheck", lambda *a: op_cases(command([*argv, "--mixed-sanitizer"], *a))
-    )
+    program = test.read_bytes()
+    for name, part in RACECHECK_KERNELS.items():
+        if part.encode() not in program:
+            raise RuntimeError(f"{name}: the test has no kernel named {part}")
+    sanitizer = [*LINES, "compute-sanitizer", "--tool", "racecheck", "--error-exitcode", "1"]
+
+    def check(name, options):
+        argv = [*sanitizer, *options, test, "--mixed-sanitizer"]
+        return steps.run(name, lambda *a: op_cases(command(argv, *a)))
+
+    return {name: check(name, options) for name, options in racecheck_filters().items()}
 
 
 def helper_part(steps, _config):
@@ -571,6 +624,8 @@ def helper_part(steps, _config):
     return {
         "mixed": [oracle(f"hip-mixed-{card}", card, "--mixed") for card in (0, 1)],
         "homogeneous": oracle("hip-homogeneous", 0),
+        # Card 0 ran this test for R9700_RESULTS.
+        "vq4b7": oracle("hip-vq4b7-1", 1, "--vq4b7"),
     }
 
 
@@ -927,7 +982,10 @@ def main():
         help="CPU only: judge the logits of a finished program part",
     )
     parser.add_argument("--only", choices=PARTS)
+    parser.add_argument("--build", choices=tuple(CODEC_BUILDS), default=BUILDS["codec"].name)
     args = parser.parse_args()
+    if args.build != BUILDS["codec"].name:
+        select_build(args.build)
     if (args.execute or args.worker) and args.only is None:
         parser.error("--only is required")
 

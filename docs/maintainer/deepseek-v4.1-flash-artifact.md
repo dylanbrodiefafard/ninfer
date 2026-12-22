@@ -232,6 +232,15 @@ marked decomp SSD identity. Cal1 and code validate the extension but exclude it 
 identities and execution paths. Mixed device qualification remains pending; see the
 [qualification commands](../../plans/deepseek-1214-mixcodec-qual.md).
 
+Marker value 2 is a separate inventory. Decomp is then the artifact's only expert profile, and the
+default one: the artifact has no `routed_experts/{gate_up,down}`, no `code` objects and no
+`decomp_extra/source_ids`. A layer names any 6 to 320 experts, in or outside the cal1 core, and every
+one has a record in a codec bucket, also in the layer's default codecs. Rows of
+`router/decomp/rows` are (source ID, row, row) in ascending ID order; the router uses the 224-row
+bucket up to 224 experts and the 320-row bucket above. `kept_experts` and the 192-row router stay
+as the checkpoint's canonical cal1 identity; router rows of cal1 experts must equal them.
+`tools.convert.deepseek_v4_1_flash.typed_decomp` builds both marked inventories from an expert list.
+
 The code and decomp encodings are independent. A profile may be appended to a canonical cal1
 artifact or one already containing the other profile.
 

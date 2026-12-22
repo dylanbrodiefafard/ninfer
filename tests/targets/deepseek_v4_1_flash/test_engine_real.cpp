@@ -104,7 +104,8 @@
 // movement with a short half-life. With both enabled, earlier traffic can change the GPU that
 // runs an expert, so repeat runs check lifecycle and output limits rather than identical tokens.
 // Adding NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI runs the ordered pair on a qualification build.
-// NINFER_DEEPSEEK_V4_1_FLASH_PAIR_SPLIT=layer-balanced (or ranked) sets the pair's record split.
+// NINFER_DEEPSEEK_V4_1_FLASH_PAIR_SPLIT=layer-balanced (or ranked) sets the pair's record split,
+// and NINFER_DEEPSEEK_V4_1_FLASH_PRIMARY_PINS=auto|none the decomp records that stay on the 5090.
 
 #include "ninfer/engine.h"
 #include "targets/deepseek_v4_1_flash/impl/load/expert_inventory.h"
@@ -262,6 +263,10 @@ ninfer::EngineOptions engine_options(const char* artifact, const char* engram,
     if (const char* split = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_PAIR_SPLIT");
         split != nullptr && *split != '\0') {
         options.expert_pair_split = ninfer::parse_expert_pair_split_flag(split);
+    }
+    if (const char* pins = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_PRIMARY_PINS");
+        pins != nullptr && *pins != '\0') {
+        options.expert_primary_pins = pins;
     }
     if (const char* adaptive = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_ADAPTIVE");
         adaptive != nullptr && std::string_view(adaptive) == "1") {
@@ -1495,7 +1500,7 @@ ProfileSnapshot profile_snapshot(const std::filesystem::path& stem, std::string_
     for (std::size_t layer = 0; layer < counts.size(); ++layer) {
         const auto width = ids[layer].size();
         require(
-            counts[layer].size() == width && width >= ds::kExperts &&
+            counts[layer].size() == width && width >= ninfer::ops::kIqMinExpertsPerLayer &&
                 width <= ds::kWideRouterStride && (profile != "cal1" || width == ds::kExperts) &&
                 (profile != "code" || width == static_cast<std::size_t>(ds::kCodeWidths[layer])),
             "route snapshot includes padding or drops live experts");
@@ -1536,9 +1541,11 @@ void expert_profile_tiers(const char* artifact, const char* engram, ninfer::Pref
     namespace ds = ninfer::targets::deepseek_v4_1_flash;
     std::vector<std::pair<std::string, TierPrompts>> profiles;
     std::vector<Tokens> decomp_ids;
-    profiles.emplace_back("cal1", TierPrompts(1100));
+    bool separate = false; // A separate inventory has only the decomp profile.
     {
         const ninfer::artifact::Reader reader(artifact);
+        separate = reader.find("text/layers/0/routed_experts/gate_up") == nullptr;
+        if (!separate) { profiles.emplace_back("cal1", TierPrompts(1100)); }
         if (foreign == ForeignNamespaces::All &&
             reader.find("text/layers/0/router/code/rows") != nullptr) {
             profiles.emplace_back("code", TierPrompts(1110));
@@ -1559,7 +1566,7 @@ void expert_profile_tiers(const char* artifact, const char* engram, ninfer::Pref
             }
         }
     }
-    require(profiles.size() > 1, "expert profile test needs a 1214 superset");
+    require(profiles.size() > (separate ? 0U : 1U), "expert profile test needs a 1214 superset");
     auto options = tier_options(artifact, engram, directory.path, mode);
     require(options.expert_helper_pcis.size() == 2 && stable_arithmetic(options),
             "expert profile test requires a static ordered pair");

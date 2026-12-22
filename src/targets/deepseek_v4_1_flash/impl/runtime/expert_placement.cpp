@@ -409,22 +409,23 @@ struct CodecService {
     double helper  = 1.0;
 };
 
-// In IqExpertCodec order. The 5090 values of MXFP4 and MXB3 are from the time per expert at one
-// token (IQ2_XS 9.5 us, MXFP4 14.2, MXB3 11.6); at eight tokens they are about a tenth lower.
-// IQ1_M, IQ2_XXS, VQ4B6 and VQ4B7 were not timed there.
+// In IqExpertCodec order. The 5090 values are the mean at 1 and 4 tokens (2026-12-22): IQ1_M 1.02
+// and 1.01, IQ2_XXS 1.08 and 1.09, MXFP4 0.81 and 0.79, VQ4B6 1.08 and 1.10, VQ4B7 1.03 and 1.02.
+// MXB3's is from its time per expert at one token (11.6 us, IQ2_XS 9.5). At eight tokens the values
+// differ by less than a tenth.
 //
 // The R9700 values are the mean at 4 and 12 tokens of routed calls with 40 owned experts per layer
 // (2026-12-21, VQ4B7 2026-12-22): IQ1_M 1.02 and 1.00, IQ2_XXS 1.01 and 1.08, MXFP4 0.80 and 0.81,
 // MXB3 0.83 and 0.83, VQ4B6 0.89 and 0.94, VQ4B7 0.91 and 0.92. One value serves both planes, so a
 // lone MXFP4 down plane, 0.74 alone, is charged about 8% too much.
 constexpr std::array<CodecService, ops::kIqExpertCodecCount> kCodecService{{
-    {1.0, 1.01},  // IQ1_M
-    {1.0, 1.05},  // IQ2_XXS
+    {1.02, 1.01}, // IQ1_M
+    {1.09, 1.05}, // IQ2_XXS
     {1.0, 1.0},   // IQ2_XS
-    {0.81, 0.80}, // MXFP4
+    {0.80, 0.80}, // MXFP4
     {0.86, 0.83}, // MXB3
-    {1.0, 0.92},  // VQ4B6
-    {1.0, 0.91},  // VQ4B7
+    {1.09, 0.92}, // VQ4B6
+    {1.03, 0.91}, // VQ4B7
 }};
 // A codec without values here would be free.
 static_assert(std::ranges::all_of(kCodecService, [](const CodecService& service) {

@@ -173,6 +173,10 @@ void check_receipt(const ninfer::artifact::Reader& reader, const ds::ExpertInven
         const auto& active  = inventory.files.active[layer];
         const auto& records = layers.at(layer).at("records");
         const auto selected = inventory.files.layer_records(layer);
+        const auto kept     = std::ranges::count_if(
+            records, [](const auto& record) { return record.at("new") != "dropped"; });
+        require(static_cast<std::size_t>(kept) == active.records.size(),
+                "the server binds another number of experts than the pack tool wrote");
         for (const auto& ref : active.records) {
             const auto& record = records.at(std::to_string(ref.source_id));
             const auto row     = static_cast<std::size_t>(ref.router_row);

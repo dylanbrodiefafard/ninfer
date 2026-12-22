@@ -205,6 +205,30 @@ token but no reasoning token. It is not matched as a caller stop string; a stop 
 in preceding text keeps its usual behavior. A reasoning-budget close still only transitions to
 the answer phase.
 
+There is one exception, for requests that open with thinking off and can call a tool (tools are
+declared and `tool_choice` is not `none`). With thinking off, a compressed model sometimes emits the
+close in the middle of a turn, just before the call it was about to make. NInfer therefore hides the
+first such close of a request if no call precedes it, and withholds the text that follows:
+
+- When a complete, valid call follows, the withheld text and the call are published, and the turn
+  ends as usual.
+- When the turn ends in any other way, a second close arrives, the call is invalid or cut off, or 256
+  text tokens pass without a tool block, the withheld text is discarded. The reply is exactly the one
+  that ending at the first close would have given: `finish_reason: "stop"`, even at an output limit
+  or a caller stop string in the withheld text. A cancelled request stays cancelled.
+
+The sampler's law is unchanged up to the close. The model keeps the close in its context, and the
+tool grammar, stop strings and parser continue as if it were absent. `logprobs.content` covers
+published text only. `usage` counts every generated token, the close and discarded text included, as
+it does for other discarded work. While text is withheld, a stream that has been silent for one
+second gets a line without output: an SSE comment on Chat Completions and Responses, a `ping` event
+on Messages.
+The next request does not contain the close, so it cannot match the cached reply past that point; it
+resumes at the turn checkpoint at the end of the previous prompt and prefills that reply again. No
+cache entry is ever stored under tokens other than the generated ones.
+Answer-loop detection ignores withheld text, which its own bound ends. A looping tool argument after
+a hidden close is still drawn again once.
+
 Declared tools always constrain the answer to free text followed by at most one DSML block
 (`\n\n<｜DSML｜ calls>`, one or more `invoke` elements,
 `</｜DSML｜ calls>`) and then the end of the turn; each invoke names a declared tool, its
@@ -640,6 +664,10 @@ Responses function definitions are flat rather than Chat Completions' nested `fu
 }
 ```
 
+On every protocol the prompt shows a tool declaration as the client sent it: `strict` appears
+there only when the client sent a boolean. The Responses object always reports the resolved
+`strict` value.
+
 NInfer renders these definitions in the Qwen prompt. The Engine constrains Qwen tool envelopes
 and supported argument schemas during ordinary and speculative target sampling, validates
 completed calls, and returns typed values for separate `function_call` output Items. This runs
@@ -817,6 +845,32 @@ from the newest matching continuation still available. If funding is rejected in
 original stays available for the unedited next turn. The cycle exit never excludes `</think>`
 or a stop token. DeepSeek has no reasoning replay, so framing repair never triggers.
 
+DeepSeek also cuts short exact loops, with thinking on or off. Token IDs compare literally, so
+counting is not a loop, and a cut neither uses one of the replacements above nor adds a notice.
+
+- **Reasoning:** a unit of one to eight tokens that repeats for 128 tokens. NInfer drops the
+  repetition, keeps the reasoning up to the start of the second copy, and continues from there with
+  the token that would start the next copy excluded for one sample. Reasoning is withheld from the
+  stream after eight repeated tokens and released if the repetition ends by itself, so a cut loop
+  leaves at most its first few copies in the published reasoning. After three such cuts in a
+  request, the next loop closes the reasoning at the same point, and the model answers from it.
+- **Tool arguments:** a unit of one to four tokens that repeats for 512 tokens inside an open tool
+  block. The unpublished block is discarded and drawn again from its opener, once per request;
+  text and reasoning before it stay. NInfer does not judge the data: legitimate repetition, such as
+  a table of zeros, padding, separators or encoded data, is written again by the second draw, which
+  then runs untouched. A second loop therefore also runs until the model or the output limit ends
+  it.
+
+Each cut advances the request's sampling seed by one, so the continuation does not repeat the random
+draws of the loop; a request with a fixed seed stays reproducible. At temperature 0 a redrawn tool
+block repeats itself.
+The cut prompt resumes at the turn checkpoint and prefills only the kept tokens. Dropped tokens are
+refunded to the output and thinking allowances; kept tokens stay charged. The
+loop runs on, and the earlier rules still apply, if the continuation cannot be funded, if prefix
+reuse is disabled, or if a disposable turn (`cache_write: false`) without a checkpoint would have to
+prefill a prompt of more than 16,384 tokens again.
+A loop in the last round before a stop or limit is left alone.
+
 Explicit caller string/token stops and cancellation terminate without a recovery retry.
 A natural model end-of-turn can still expose a confirmed duplicate call and trigger recovery.
 
@@ -868,6 +922,8 @@ errors. `outcome` is `nudged` (a nudge ran), `affirmed_repeat` (a nudged repeat 
 `tool_free_answer` (terminal escalation completed a text answer), `forced_tool_call` (the forced
 opener completed a call), `retried` (another replacement ran), or `exhausted`.
 `forced_tool_call: true` records that the opener was selected, even if generation later failed.
+`loops` appears when a short loop was cut and counts `reasoning_cuts`, `reasoning_closes` and
+`tool_redraws`; without another outcome it appears beside `discarded_output_tokens` alone.
 The accompanying `cause` identifies the intervention, `period` and `count`
 identify the selected proof (zero without a tool proof; count saturates at six), and `attempts`
 counts started replacements. An unrelated exhaustion clears an earlier tool proof. If the
@@ -906,7 +962,15 @@ requests on all three HTTP surfaces. `retry_triggered` identifies causes such as
 `repeated_reasoning`, `duplicate_tool_call`, `tool_loop_nudge`, and `tool_loop_escalation`;
 `retry_started` marks the retry prefill, and `retry_prefill_complete` marks its completion.
 `forced_tool_call` with cause `repeated_content` marks the committed frontier where the next
-sample was restricted to the DSML opener. `exhausted` is a warning before the request
+sample was restricted to the DSML opener. `loop_cut` marks a cut short loop with cause
+`reasoning_loop`, `reasoning_loop_closed` or `tool_argument_loop`, and `loop_kept` one that runs on.
+Both carry the loop's first repeated token as a one-based position in the attempt
+(`loop_position`), its period, the repeated tokens when it was proved, and the attempt's kept
+tokens. `close_hidden` marks a hidden content close; `close_released` or `close_dropped` follows with
+its outcome. All three carry the close's one-based position in the attempt (`close_position`) and the
+number of tokens after it. The cause of a drop is `content_close` (a second close), `stop`,
+`output_limit`, `context_capacity`, `close_token_bound`, `invalid_tool_call`, `cancelled`,
+`request_error` or `engine_error`. `exhausted` is a warning before the request
 error. `finished` reports other terminal outcomes (including cancellation, output limits,
 `request_error` for a request-local failure, or `engine_error` for an engine failure), not a
 claim that the task succeeded. Records include started attempt count,
@@ -1574,6 +1638,10 @@ rate(ninfer_speculative_accepted_tokens_total[5m])
 `ninfer_generation_output_tokens_per_second` is the inverse and matches NInfer's tok/s reports.
 `ninfer_recovery_events_total{kind="retry_triggered",cause="tool_loop_escalation"}` counts
 escalation triggers; `cause="tool_loop_nudge"` counts polling nudges.
+`kind="loop_cut"` and `kind="loop_kept"` count short loops with causes `reasoning_loop`,
+`reasoning_loop_closed` and `tool_argument_loop`; their positions are in the recovery log.
+`kind="close_hidden"` counts hidden content closes, and `close_released` and `close_dropped` their
+outcomes, the latter by cause.
 `ninfer_recovery_events_total{kind="cycle_exclusion"}` counts published events. The true exclusion
 count is `ninfer_recovery_cycle_exclusions_total`. Exhaustion labels include `retry_budget`,
 `output_budget` (the replacement cannot preserve the refunded allowance within its context, or a
