@@ -29,9 +29,14 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <span>
 #include <system_error>
 #include <thread>
 #include <vector>
+
+#ifdef __AVX512F__
+#    include <immintrin.h>
+#endif
 
 namespace {
 
@@ -48,7 +53,8 @@ constexpr int kMinLevel             = 7;
 constexpr int kLanes                = 16;
 constexpr int kBookVectors          = kBooks / kLanes;
 constexpr int kBases                = 256;
-constexpr std::int64_t kRowsPerTask = 16;
+constexpr std::int64_t kRowsPerTask = 64; // They share a segment's tables in the cache.
+constexpr int kGainsPerPass         = 4;  // The passes' running minima stay in registers.
 constexpr float kInfinity           = std::numeric_limits<float>::infinity();
 
 using Vec = float __attribute__((vector_size(64)));
@@ -58,6 +64,29 @@ using Table = std::array<std::array<Vec, kBookVectors>, kCodes>;
 float at(const Table& table, int code, int book) {
     return table[code][book / kLanes][book % kLanes];
 }
+
+// x y - z and x y + z with one rounding, and the lower of x and y.
+#ifdef __AVX512F__
+Vec multiply_subtract(Vec x, Vec y, Vec z) {
+    return reinterpret_cast<Vec>(_mm512_fmsub_ps(x, y, z));
+}
+
+Vec multiply_add(Vec x, Vec y, Vec z) { return reinterpret_cast<Vec>(_mm512_fmadd_ps(x, y, z)); }
+
+Vec lower(Vec x, Vec y) { return reinterpret_cast<Vec>(_mm512_min_ps(x, y)); }
+#else
+Vec multiply_subtract(Vec x, Vec y, Vec z) {
+    for (int i = 0; i < kLanes; ++i) x[i] = std::fma(x[i], y[i], -z[i]);
+    return x;
+}
+
+Vec multiply_add(Vec x, Vec y, Vec z) {
+    for (int i = 0; i < kLanes; ++i) x[i] = std::fma(x[i], y[i], z[i]);
+    return x;
+}
+
+Vec lower(Vec x, Vec y) { return x < y ? x : y; }
+#endif
 
 float row_scale(int base) {
     return std::ldexp(1.0F + static_cast<float>(base % 8) / 8, base / 8 - 32);
@@ -128,21 +157,36 @@ public:
         }
     }
 
-    // Returns false when a row's scale has no base byte.
-    bool encode_row(std::int64_t row, std::vector<Segment>& segments) const {
-        const float* x = problem_.rows + row * problem_.columns;
-        double source  = 0;
-        double overlap = 0;
-        for (std::int64_t s = 0; s < problem_.columns / kSegmentWeights; ++s) {
-            source += encode_segment(x, s, segments[s]);
-            overlap += segments[s].overlap;
+    // Encodes rows [begin, end), at most kRowsPerTask. Returns false when a scale has no base byte.
+    bool encode_rows(std::int64_t begin, std::int64_t end, std::vector<Segment>& segments) const {
+        const std::int64_t count = problem_.columns / kSegmentWeights;
+        std::array<double, kRowsPerTask> source{};
+        for (std::int64_t s = 0; s < count; ++s) {
+            for (std::int64_t row = begin; row < end; ++row) {
+                source[row - begin] += encode_segment(problem_.rows + row * problem_.columns, s,
+                                                      segments[(row - begin) * count + s]);
+            }
         }
+        for (std::int64_t row = begin; row < end; ++row) {
+            const std::span<const Segment> own(segments.data() + (row - begin) * count,
+                                               static_cast<std::size_t>(count));
+            if (!store_row(own, source[row - begin], problem_.out + row * count * kSegmentBytes)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+private:
+    // Chooses the bases of a row's segments and packs them; `source` is the row's sum(w x^2).
+    static bool store_row(std::span<const Segment> segments, double source, std::uint8_t* out) {
+        double overlap = 0;
+        for (const Segment& segment : segments) overlap += segment.overlap;
         const double stretch = overlap > 0 ? source / overlap : 1;
         double missing       = 0; // What the segments so far fall short of in sum(w x x').
-        for (std::int64_t s = 0; s < problem_.columns / kSegmentWeights; ++s) {
-            const Segment& segment = segments[s];
-            const double target    = segment.scale * stretch;
-            int base               = 0;
+        for (const Segment& segment : segments) {
+            const double target = segment.scale * stretch;
+            int base            = 0;
             if (target > 0) {
                 const double wanted =
                     segment.overlap > 0
@@ -153,13 +197,12 @@ public:
                 if (base == kBases) return false;
                 missing += segment.overlap * (stretch - row_scale(base) / segment.scale);
             }
-            pack(segment, base,
-                 problem_.out + (row * (problem_.columns / kSegmentWeights) + s) * kSegmentBytes);
+            pack(segment, base, out);
+            out += kSegmentBytes;
         }
         return true;
     }
 
-private:
     // The base with the nearest scale, the lower on a tie, or kBases above the largest scale.
     static int nearest_base(double scale) {
         if (!(scale <= row_scale(kBases - 1))) return kBases;
@@ -185,70 +228,98 @@ private:
         segment.scale = static_cast<float>(std::sqrt(energy / weight)) * problem_.unit;
         if (!(segment.scale > 0)) return 0;
         // Errors are compared in units of the scale, which keeps them far from the FP32 limits.
-        std::array<Table, kSubBlockGroups> overlaps;
+        std::array<float, kSegmentWeights> wx; // 2 w x
+        for (int k = 0; k < kSegmentWeights; ++k) wx[k] = 2.0F * w[k] * (x[k] / segment.scale);
         for (int ib = 0; ib < kSubBlocks; ++ib) {
-            std::array<std::array<Vec, kBookVectors>, kGains> cost{};
-            for (int m = 0; m < kSubBlockGroups; ++m) {
-                const int first     = (ib * kSubBlockGroups + m) * kGroupWeights;
-                Table& overlap      = overlaps[m];
-                const Table& square = energy_[(index * kSegmentWeights + first) / kGroupWeights];
-                overlap             = {};
-                for (int j = 0; j < kGroupWeights; ++j) {
-                    const float wx = w[first + j] * (x[first + j] / segment.scale);
-                    for (int code = 0; code < kCodes; ++code) {
-                        for (int v = 0; v < kBookVectors; ++v) {
-                            overlap[code][v] += wx * codebook_.values[j][code][v];
-                        }
-                    }
-                }
-                for (int gain = 0; gain < kGains; ++gain) {
-                    const auto level = static_cast<float>(kMinLevel + gain);
-                    std::array<Vec, kBookVectors> least{};
-                    for (Vec& lane : least) lane += kInfinity;
-                    for (int code = 0; code < kCodes; ++code) {
-                        for (int v = 0; v < kBookVectors; ++v) {
-                            const Vec error =
-                                level * (level * square[code][v] - 2.0F * overlap[code][v]);
-                            least[v] = error < least[v] ? error : least[v];
-                        }
-                    }
-                    for (int v = 0; v < kBookVectors; ++v) cost[gain][v] += least[v];
-                }
-            }
-            int descriptor = 0;
-            float best     = kInfinity;
-            for (int d = 0; d < kGains * kBooks; ++d) {
-                const float error = cost[d / kBooks][d % kBooks / kLanes][d % kLanes];
-                if (error < best) {
-                    best       = error;
-                    descriptor = d;
-                }
-            }
-            segment.descriptor[ib] = static_cast<std::uint8_t>(descriptor);
-            const int book         = descriptor % kBooks;
-            const auto level       = static_cast<float>(kMinLevel + descriptor / kBooks);
-            for (int m = 0; m < kSubBlockGroups; ++m) {
-                const int group     = ib * kSubBlockGroups + m;
+            const int first = ib * kSubBlockGroups;
+            const int choice =
+                search_descriptor(index * kGroups + first, wx.data() + first * kGroupWeights);
+            const int book         = choice % kBooks;
+            const auto level       = static_cast<float>(kMinLevel + choice / kBooks);
+            segment.descriptor[ib] = static_cast<std::uint8_t>(choice);
+            for (int group = first; group < first + kSubBlockGroups; ++group) {
+                const float* target =
+                    wx.data() + static_cast<std::ptrdiff_t>(group) * kGroupWeights;
                 const Table& square = energy_[index * kGroups + group];
                 float least         = kInfinity;
                 int chosen          = 0;
                 for (int code = 0; code < kCodes; ++code) {
-                    const float error = level * (level * at(square, code, book) -
-                                                 2.0F * at(overlaps[m], code, book));
+                    const float error =
+                        std::fma(level, at(square, code, book), -overlap(target, code, book));
                     if (error < least) {
                         least  = error;
                         chosen = code;
                     }
                 }
                 segment.code[group] = static_cast<std::uint8_t>(chosen);
-                for (int j = 0; j < kGroupWeights; ++j) {
-                    const int k = group * kGroupWeights + j;
-                    segment.overlap += static_cast<double>(w[k]) * x[k] * segment.scale * level *
-                                       at(codebook_.values[j], chosen, book);
-                }
+                segment.overlap += 0.5 * static_cast<double>(overlap(target, chosen, book)) *
+                                   level * segment.scale * segment.scale;
             }
         }
         return energy;
+    }
+
+    // 2 A of one code from its group's 2 w x, with the roundings of `search_descriptor`.
+    float overlap(const float* wx, int code, int book) const {
+        float sum = 0;
+        for (int j = 0; j < kGroupWeights; ++j) {
+            sum = std::fma(wx[j], at(codebook_.values[j], code, book), sum);
+        }
+        return sum;
+    }
+
+    // The descriptor of the sub-block whose groups start at `first` in the matrix; `wx` holds 2 w
+    // x. A group's error less sum(w x^2) is s (s B - 2 A), so its least code at a gain is that of
+    // s B - 2 A, and the product with s follows after the minimum.
+    int search_descriptor(std::int64_t first, const float* wx) const {
+        std::array<std::array<Vec, kBookVectors>, kGains> cost{};
+        Table overlaps;
+        for (int m = 0; m < kSubBlockGroups; ++m) {
+            const Table& square = energy_[first + m];
+            std::array<Vec, kGroupWeights> target{};
+            for (int j = 0; j < kGroupWeights; ++j) target[j] += wx[m * kGroupWeights + j];
+            for (int code = 0; code < kCodes; ++code) {
+                for (int v = 0; v < kBookVectors; ++v) {
+                    Vec sum{};
+                    for (int j = 0; j < kGroupWeights; ++j) {
+                        sum = multiply_add(target[j], codebook_.values[j][code][v], sum);
+                    }
+                    overlaps[code][v] = sum;
+                }
+            }
+            for (int pass = 0; pass < kGains; pass += kGainsPerPass) {
+                std::array<Vec, kGainsPerPass> level{};
+                std::array<std::array<Vec, kBookVectors>, kGainsPerPass> least{};
+                for (int gain = 0; gain < kGainsPerPass; ++gain) {
+                    level[gain] += static_cast<float>(kMinLevel + pass + gain);
+                    for (Vec& lanes : least[gain]) lanes += kInfinity;
+                }
+                for (int code = 0; code < kCodes; ++code) {
+                    for (int v = 0; v < kBookVectors; ++v) {
+                        for (int gain = 0; gain < kGainsPerPass; ++gain) {
+                            const Vec error =
+                                multiply_subtract(level[gain], square[code][v], overlaps[code][v]);
+                            least[gain][v] = lower(error, least[gain][v]);
+                        }
+                    }
+                }
+                for (int gain = 0; gain < kGainsPerPass; ++gain) {
+                    for (int v = 0; v < kBookVectors; ++v) {
+                        cost[pass + gain][v] += level[gain] * least[gain][v];
+                    }
+                }
+            }
+        }
+        int descriptor = 0;
+        float best     = kInfinity;
+        for (int d = 0; d < kGains * kBooks; ++d) {
+            const float error = cost[d / kBooks][d % kBooks / kLanes][d % kLanes];
+            if (error < best) {
+                best       = error;
+                descriptor = d;
+            }
+        }
+        return descriptor;
     }
 
     static void pack(const Segment& segment, int base, std::uint8_t* out) {
@@ -282,13 +353,11 @@ bool encode(const Problem& problem, int threads) {
     const auto work = [&] {
         try {
             std::vector<Segment> segments(
-                static_cast<std::size_t>(problem.columns / kSegmentWeights));
+                static_cast<std::size_t>(kRowsPerTask * (problem.columns / kSegmentWeights)));
             for (std::int64_t begin;
                  in_range && (begin = next.fetch_add(kRowsPerTask)) < problem.row_count;) {
                 const std::int64_t end = std::min(begin + kRowsPerTask, problem.row_count);
-                for (std::int64_t row = begin; row < end; ++row) {
-                    if (!encoder.encode_row(row, segments)) in_range = false;
-                }
+                if (!encoder.encode_rows(begin, end, segments)) in_range = false;
             }
         } catch (const std::bad_alloc&) { allocated = false; }
     };
