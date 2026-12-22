@@ -559,6 +559,7 @@ def precision(pack, changes):
 
 
 def cover(pack, files, directories, shares):
+    whole = v4_shares() | new_shares(directories, 0)
     mass = turn_mass(directories)
     groups = {}
     for (workload, kind, _), values in sorted(mass.items()):
@@ -595,6 +596,13 @@ def cover(pack, files, directories, shares):
                 )
             tail = "" if part else f"  {(code * (level == 0)).sum(1).mean():.2%}"
             print(f"{(part or name):20s}", "  ".join(f"{c:>18s}" for c in cells), tail)
+    print("\nmissed share of all served rows, layers 0-19 / 20-39 / all, in %")
+    print(f"{'':20s}", "  ".join(f"{g:>18s}" for g in whole))
+    for name, changes in lists.items():
+        gone = precision(pack, changes) == 0
+        cells = [" / ".join("   -" if x is None else f"{x:4.1f}" for x in missed(~gone, np.nanmean(v, axis=0)))
+                 for v in whole.values()]  # fmt: skip
+        print(f"{name:20s}", "  ".join(f"{c:>18s}" for c in cells))
 
 
 def ladder(pack, shares, weights, gate_factor, core, out):
