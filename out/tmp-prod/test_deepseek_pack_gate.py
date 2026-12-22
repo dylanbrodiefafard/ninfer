@@ -42,6 +42,21 @@ def test_the_arms_differ_only_in_pack_split_and_pins():
     assert pack.option(new, "--max-context") == "409600"
 
 
+def test_a_marked_pack_needs_the_margin_part_of_the_codec_gate(tmp_path, monkeypatch):
+    monkeypatch.setattr(pack, "CODEC_ROOT", tmp_path)
+    monkeypatch.setattr(pack.codec, "ROOT", tmp_path)
+    plan = {"binaries": {"codec": {pack.gate.SERVER: "s"}}}
+    (tmp_path / "plan.json").write_text(json.dumps(plan))
+    for part in (*pack.CODEC_PARTS, "racecheck"):
+        (tmp_path / f"{part}.json").write_text("{}")
+    (tmp_path / "program-logits.json").write_text('{"passed": true}')
+    settings = config() | {"release_sha256": "s"}
+    assert pack.codec_gate_missing(settings) is None
+    assert pack.codec_gate_missing(settings | {"helper_margin_mib": 128}) == "unfinished: margin"
+    (tmp_path / "margin.json").write_text("{}")
+    assert pack.codec_gate_missing(settings | {"helper_margin_mib": 128}) is None
+
+
 def test_a_marked_pack_runs_with_its_margin_everywhere(tmp_path, monkeypatch):
     base = pack.settings(SERVED, pack.CANDIDATE, "layer-balanced", "auto")
     marked = pack.settings(SERVED, pack.CANDIDATE, "layer-balanced", "auto", 128)
@@ -436,7 +451,8 @@ def at(day, hour, minute=0):
 @pytest.fixture
 def host(tmp_path, monkeypatch):
     """An evening of both packs on a simulated clock: each part takes its estimate."""
-    sides = [(tmp_path / name, {"pack": name, "release_sha256": "r"}) for name in ("b", "a")]
+    settings = {"release_sha256": "r", "helper_margin_mib": 512}
+    sides = [(tmp_path / name, {"pack": name} | settings) for name in ("b", "a")]
     for root, _ in sides:
         root.mkdir()
     state = SimpleNamespace(sides=sides, order=[], broken={}, now=at(22, 17, 30).timestamp())

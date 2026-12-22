@@ -1260,7 +1260,10 @@ def codec_gate_missing(config):
         return f"not sealed ({plan})"
     if json.loads(plan.read_text())["binaries"]["codec"][gate.SERVER] != config["release_sha256"]:
         return "sealed for another build"
-    if missing := [part for part in CODEC_PARTS if not codec_part_done(part)]:
+    # Only a marked pack runs with the smaller margin. The evening does not run this part.
+    marked = config["helper_margin_mib"] != DEFAULT_MARGIN
+    needed = [*CODEC_PARTS, *(["margin"] if marked else [])]
+    if missing := [part for part in needed if not codec_part_done(part)]:
         return f"unfinished: {', '.join(missing)}"
     if not (codec.ROOT / "racecheck.json").is_file():
         return f"unfinished: racecheck, in {codec.ROOT}"
