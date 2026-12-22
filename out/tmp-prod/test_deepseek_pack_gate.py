@@ -13,7 +13,7 @@ import pytest
 
 HERE = Path(__file__).resolve().parent
 SERVED = ["/build/old/apps/ninfer-serve", "/models/03u4n", "--max-context", "262144",
-          "--port", "8002", "--max-concurrency", "16"]  # fmt: skip
+          "--port", "8002", "--max-concurrency", "16", "--kv-ram-system-prompts", "16"]  # fmt: skip
 
 
 def config():
@@ -38,6 +38,8 @@ def test_the_arms_differ_only_in_pack_split_and_pins():
     old, new = config()["argv"].values()
     assert old[:1] + old[2:-1] == new[:1] + new[2 : len(old) - 1]
     assert old[-2:] == ["--expert-pair-split", "ranked"]
+    entries = old[old.index("--kv-ram-system-prompts") + 1]
+    assert f"--kv-ram-system-prompts {entries}\n" in (HERE / "start-deepseek-1214.sh").read_text()
     assert new[-4:] == ["--expert-pair-split", "layer-balanced", "--expert-primary-pins", "none"]
     assert pack.option(new, "--max-context") == "409600"
 
