@@ -8,7 +8,7 @@ Ledger location (since 2026-12-21): this decision log, the
 [damage record](deepseek-1214-quantization-damage.md) and the
 [generic guide](../docs/maintainer/quantization-damage.md) live on the `deepseek-main` line, the one
 main DeepSeek branch. Updates are made on a ledger branch (now `deepseek-1214-ledgers`) and merge there. The copies on
-`deepseek-1214-max-c2` are frozen. **Last sweep: queue entries up to and including 2026-12-22 01:54.** The next
+`deepseek-1214-max-c2` are frozen. **Last sweep: queue entries up to and including 2026-12-22 06:28.** The next
 sweep starts after that.
 
 ## Inputs
@@ -898,3 +898,96 @@ prefix cache, without a fallback (22:22), and accepts GPL-3.0 (23:02). "Ask befo
   `start-deepseek-pair-serve.sh`; single-file DSpark storage (D5); remove old scripts.
 - Start script: record the target and check health from the client side.
 - The slow decode at C6 on 2026-12-21 from 11:50: cause unknown.
+
+### Decisions (2026-12-22 01:56 to 06:28)
+
+Conventions as above. A row here that replaces an earlier decision says so in its status. Measurements:
+[damage record](deepseek-1214-quantization-damage.md#candidate-4-experiments-2026-12-22-0237-to-0628). Speeds are **calculated** from
+measured call times unless a row says otherwise; no pack with 3-bit or VQ4 experts has run as a whole model.
+
+**Release and production**
+
+| Time | Decision | Reason | By | Status |
+|---|---|---|---|---|
+| 02:14 | Production gate and the 09:00 start run from `deepseek-main-cand1222-loop` `a465e9784` (server `2b158878…`; scripts `ae13a00c2`). Replaces the frozen `1d020f39f` of 22:14 and the 01:48 "open" | The loop build was ready (30/30 CPU tests, 18 kernels as expected) and the gate needs no seal | Coord. | Stands. Fallbacks: frozen `1d020f39f` with its own gate; `deepseek-main-next` with `--allow-rollback` and a long-context check |
+| 02:14, 02:24 | Production gate first, from about 03:05; the pack-server gate afterwards | Production needs its result by 08:40; the server gate only by Tuesday evening. The ValCraft test copy went down at 02:23 | Coord. | Done: gate ran 03:35–04:27 |
+| 03:49 | Qualify the **ranked** split (Monday's) with `--keep-ranked`; the layer-balanced split is not qualified for production; skip the `ab` part (about 50 min) | Parity failure at 03:41 was rounding (damage record). Layer-balanced failed the gate with a diagnosis; the owner may accept it later | Coord. | Stands. Speed against `deepseek-main-next` is therefore **not measured** |
+| 04:27 | **Production gate passed**: `a465e9784`, server `2b158878…`, ranked split, `complete.json` written. Start dry run passed 04:28 | Engine, recovery, loops, close, c16 (k0/k5/adaptive) and a 389,944-token long-context request passed. 12 finished-task controls read: 10 answered correctly without a call, 2 made one needless read | Coord. | **This morning's production** (start about 09:00, pack `max-1214-protected-03u4n`). Close-continue did not trigger in two runs and is "not exercised", which is allowed |
+| 02:21, 02:42 | Tonight's pack-server build is `deepseek-1214-c4-v9` (v8 plus a start option for a smaller R9700 margin), not v8 | The margin frees 384 MiB per card, enough for the +1 GB list | Coord. | v8's seal was stopped 02:42; v9 is fallback only |
+| 02:24 | R9700 kernels go into a separate build `c4-v9k`, beside plain v9 | They must be bit-identical and clearly faster, and need correctness runs on exactly those kernels | Coord. | Done: kernels passed the 6-receipt suite 02:55 (bit-identical, card 03:00.0) |
+| 05:58 | **`c4-v9k` (HEAD `126fb0336`, server `57a9e9c2…`, plan `9f237139…`) is the server for Wednesday's packs**; v9 (`ffc483363`, server `c9bb2cd5…`, plan `25660623…`) is the fallback (only its helper, program and served parts are missing). All seven codec-gate parts of v9k passed | Gate complete | Coord. | Stands |
+| 02:54, 04:03 | `c4-v7` is **not** a usable fallback: its gates keep the old placement limits. Its racecheck runs only if v9/v9k show a problem | Old limits fail on rounding (see 03:58) | Coord. | Stands |
+| 03:58 | Placement rule for both gates (codec `program`, pack `correct`): three placements, 96 rows, each lane/step counted once. Fail if the largest pair KL is proven above 1.5 times the smallest, or lane correlation exceeds 0.05; top-1 is reported, not judged | Both gates had limits like the one that failed at 03:41 and were never calibrated for two placements | Coord. (reviewed) | In v9k `c2cd6407f`/`6f0b44739`, in v9 `72d9cc65f`/`61c3c1d36`. The thresholds 1.5 and 0.05 are chosen, not derived. Set after the 03:41 failure and before any pack was measured |
+| 05:51 | New packs are tested and started on the **layer-balanced** split; 03u4n keeps ranked in production. The pack gate and speed pairs use the default (both on layer-balanced), so the 5% speed limit isolates the pack | Isolates the pack from the split | Coord. | Stands. The page states separately that layer-balanced is calculated +6% / +11% (1 / 4 requests) over today's production, on top |
+| 06:12–06:14 | The R9700 NaN rounding fix and a combined branch with the one-launch kernels (`deepseek-1214-r9700-next` `d3e7676b4`) wait for the first server after Wednesday | Not a reason to hold today's start | Coord. | Open; reviews GO |
+
+**Candidate 4: lists and precision**
+
+| Time | Decision | Reason | By | Status |
+|---|---|---|---|---|
+| 02:09 | Lists stay `final-1`; the memory-bound B variant `bm.json` is the owner's option | New 5090 kernels gave almost no whole-model gain (A −4.2/−2.3%, B −0.9/+2.9%) because the 5090 waits for the R9700s | Coord. | Replaced 02:46 and 03:35 |
+| 02:16 | R9700 margin 512 → 128 MiB as a **start option** (default 512, so 03u4n stays bit-identical) so that `bm +1 GB` fits | Frees 384 MiB per card | Coord. | Proven by the margin part at 05:14; the pack counts only after that |
+| 02:26 | Error feedback for VQ4B6 gate and up is **allowed**; down stays plain; 53 records stay plain | Thinking-on check, rule fixed before | Coord. | Replaces the 01:18 condition |
+| 02:46, 02:47 | New list A `final-2/a.json` (`32f1921e…`), encoded last; the old A is dropped | Old A was over the 5% decode limit once per-format costs were measured | Coord. | Stands. Assembly waits for list review |
+| 02:49 | Independent list review: A final-2 GO; B, bm and `+1 GB` NO-GO until the pooled coding result; spare lists need a fixed removal ranking | The owner's pre-approval does not cover lists the review rejects | Review | Replaced 03:02 (spare-2 GO) |
+| 02:52, 03:02 | Spare-2 lists replace spare-1: `bm-plus-1gb-downs` `e2da72e9…`, `b-downs` `e430f022…`, `bm-downs` `735f8541…` (IQ1_M/IQ2_XXS downs instead of VQ4B6 downs, about 8,050 new planes each) | Prepared while the VQ4B6 down result was open | Coord. | Review GO for all three |
+| 03:08 | Moving 3-bit bytes from down to gate/up is **not for Wednesday**; use the sensitivity factor from the first next pack | Rebuilt list gains about 0.0006 KL and costs 4–5 points of turn control; the fixed 2% rule says no | Coord. | Stands |
+| 03:09 | The 56 MXFP4 experts stay MXFP4 on Wednesday | CPU check at 3 bits: whole-model outliers of +25–27% in the last thinking-prefix token (layers 29–32), one row +54% (layer 39), 35:364 keeps 74% of its critical weights. Possible gain 0.24 GB, about 0.5% speed | Coord. | Replaces the open 22:39/22:52 request; a `native56` GPU test decides for the next pack |
+| 03:35 | **VQ4B6 downs are out; the Wednesday lists are the spare-2 lists.** `final-1` B/bm and the "more memory" lists are out | Rule 4g (fixed 03:02:34 and 03:09:00 before the new panel's scores): the down arm is negative in all three tests | Coord. | Stands; main candidate `bm-plus-1gb-downs` `e2da72e9…` on v9k |
+| 04:52, 05:51, 05:56 | Keep the lists although the mix of feedback gate/up with 03u4n's downs ("gate-only") shows no proven gain on coding and a small loss on News | Owner wording: "no measurable loss, no proven gain" on coding. News coverage (10% against 27% missed router share) is not in that arm | Coord. | Stands; open on the real list |
+| 05:15 | The `bm +1 GB` list fits the measured room: needs 83,197,935,616 bytes, room 83,312,976,988, 115 MB spare (100 MB with the packer's 5090 limit) | The 5090 side is the weak point (needs at least 17.49 GB; start measured 17,607,149,148 at 05:27) | Coord. | Stands; the real pack's own start in the evening is the last check |
+| 05:51 | All 19,086 planes of `bm +1 GB` (spare-2) were encoded at 05:50; assembly and verification start under the owner's 01:50 approval ("list as described, review GO") | List matches the description and the review is GO | Coord. | Stands. The assembly is still running |
+| 03:19 | Helper check on invalid results: count, do not poison on a single bad value; poison after three per card | Second read decides | Coord. | For the first server after Wednesday |
+
+**Formats and encoder**
+
+| Time | Decision | Reason | By | Status |
+|---|---|---|---|---|
+| 02:38 | Drop VQ4B6 downs if the pooled coding mean of `vq4-down` is below `packed`, unless News or an encoder error explains it | Rule fixed before the new rows were scored (the first panel's −0.0041 was already known) | Coord. | Applied 03:35 |
+| 02:53, 03:15 | Encoder error does not explain the down loss: lower output error in all 148 experts of layers 14, 20 and 36 | See the damage record | Coord. | The loss is real and unexplained |
+| 03:24, 03:53, 05:28 | Output-length fit ("down scale") for the next pack: `501117ef9`, then `80909765a` (review GO) | IQ1_M shortens outputs by 3–4%; 03u4n's outputs average length 0.916 | Coord. | Next pack, Tuesday night |
+| 04:31 | VQ4B6 books prefetch dropped | All variants within ±1.7% | Coord. | Closed. `trim` (−1.2/−1.7% at 13/48 tokens) is a small item after Wednesday |
+| 04:30, 05:02, 05:32, 06:09 | One launch for all formats of a projection (`separate_join` `e73ab4aa8`) stays out of Wednesday's server. First read: single formats 3–9% slower, rule not met. The rule was then changed to judge only whole-model values (single-format calls never occur in the server) and fixed **before** the widths run; under it spare-2 +1.4% at one request and +0.9% at four, bit-identical | The server never makes single-format calls | Coord. | After Wednesday: combined branch with the NaN fix, one R9700 correctness run, then a served gate |
+
+**Tests and reading rules** (each fixed before the scores it reads)
+
+- 02:38: coding rows for VQ4B6 (see above). 03:02:34: the new coding panel is averaged by prompt (8 sessions are only 3 prompts), 5 old sessions
+  plus 3 new prompts as 8 units, t interval; "not shown" if unit and row means differ in sign. 03:08: unclear case, VQ4B6 downs stay only if the 8-unit mean is at least +0.001 and the row mean is not negative.
+- 04:29 (plan 4i): gate-only passes as support if the mean over 3 prompts is at least +0.001 and the row mean at least 0, fails if both are below 0. The
+  first result, +0.00099, was **not rounded up**. 05:27: the repeat counts as one unit mean of both runs, thresholds unchanged.
+- 05:56: **no News rule had been fixed** when gate-only News scored worse; the News rule (`b60b41d42`) and the real-list rules (`a1511c641`, 06:21) were written afterwards
+  and before any real-list score. Turn starts: "clearly better" only if the whole 90% interval over 8 prompts shows less prose.
+- 02:54 (plan 4f, `42e2878dc`): the unseen-session test reads only the root `unseen-chats`; the full-model routes of the owner's first 10,400 tokens per session; it can show losses above about 0.35 points of missed share.
+- 02:48 (coord.): the six-arm News run was stopped (it needed about 3 h: time goes per block of up to 4,096 rows, not per row) and replaced by a 9-story version with four arms.
+- 03:07: no sign of damaged coding scores; the integrity checks (`92fa072d4`, review GO) first run on Tuesday night's units; finished units are not restarted.
+
+**Host and working rules**
+
+- 02:00 (user): use as many agents as needed so the GPUs are not idle. 02:34: do not widen the encode CPUs while GPU runs stream weights (it slowed planes from 63 to 80 s per layer). 04:14: the Fantasy Life build took CPUs 14, 15, 30 and 31; the encode runs on 8–13 and 24–29.
+- 02:09, 02:24: the ValCraft test copy was pinned to CPUs 8–15 and 24–31 with a 24 GB heap and went down at 02:23. Its next copy waits for the coordinating agent's message (memory check at 07:00, else after 08:45).
+
+### State at 2026-12-22 06:28
+
+| Build or branch | Contents | Status |
+|---|---|---|
+| `deepseek-main-cand1222-loop` `a465e9784` (server `2b158878…`) | Candidate plus shorter 5090 decode loop, ranked split | **This morning's production.** Gate passed 04:27; start about 09:00 |
+| `deepseek-main-cand1222` `1d020f39f` | Frozen candidate | First fallback; needs its own gate |
+| `deepseek-main-next` `6dd2bfea8` | Old fallback | Gate complete at the old context limit; `--allow-rollback` after the loop build served |
+| `deepseek-1214-c4-v9k` `126fb0336` (server `57a9e9c2…`) | v9 plus R9700 grouped-read kernels `2c2f36006` and pair tests | **Wednesday's server for the packs.** All seven codec-gate parts passed |
+| `deepseek-1214-c4-v9` `ffc483363` (server `c9bb2cd5…`) | Seven codecs, margin option, shorter 5090 loop | Fallback; primary, racecheck and margin passed |
+| `deepseek-1214-c4-v8`, `-c4-v7`, `-c4-vq4` | Earlier pack servers | v8 unsealed (stopped); v7 has the old placement limits; vq4 old |
+| `deepseek-1214-r9700-next` `d3e7676b4`, `deepseek-1214-helper-check` | One-launch kernels with the NaN fix; server check for invalid helper results | For the first server after Wednesday |
+| `deepseek-1214-c4-packb` | Pack tool, evening runner (`21c59c469`), pack-gate rule (`6f0b44739` / `61c3c1d36`) | Reviewed; merged into v9 and v9k |
+
+- **Packs.** The lists are the spare-2 set (`bm-plus-1gb-downs` as main candidate) and A `final-2/a`. Calculated speeds against 03u4n on the same server, new R9700 kernels, at 1 / 4 requests:
+  A −3.4/−0.3%, B −3.5/+1.1%, bm +1 GB −3.8/+0.7%, B spare-2 −3.1/+1.4%, **bm +1 GB spare-2 −3.4/+1.0%**; all within the 5% limit including ranges. Against today's production
+  server, spare-2 of bm +1 GB is −0.5/+2.7% (03u4n itself +3.1/+1.7%).
+- **Open, running at the cut-off:** the scoring of the real list `bm +1 GB` (spare-2) and the assembly and verification of that pack. Their results are not recorded here.
+
+### Deferred and open items: changes since 01:54
+
+- Closed: VQ4B6 behaviour test (down out, gate/up with feedback in); feedback check on thinking-on replies; `planes`; capture 2; the narrow Op test on the 5090 (144/144); helper-check disk test (the failure was a use-after-free in the test, fixed `9ec57f718`); production gate.
+- New, after Wednesday: R9700 NaN rounding fix and one-launch kernels (`r9700-next`), then the helper check's decode, engine, recheck and speed parts; `trim` for VQ4B6; a single R9700 program that takes 38.8 or 43.4 µs at one token depending on the process start (cause unknown, possibly about 10% there); copies between the two R9700s are not worth it for spare-2 (0.1–0.2%); the planner's time estimate (blocks, not rows); the pack gate's `--baseline-split` help text.
+- New, next pack: gate/up sensitivity factor, output-length fit, `native56`, `raises` on `start2`, the downgrade arm, repeat of the first coding panel on the real list; the swapped-pair test is still in no run order.
+- Gate fix: count each lane/step once, use a third split as yardstick, top-1 on real text and lane correlation in the candidate gate's parity step.
+- Still without a recorded end: all items under "Older items" at 01:54.
