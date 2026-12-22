@@ -43,6 +43,7 @@ BUILD = Path("/build/deepseek-1214-helper-check")
 BASE = Path("/build/deepseek-1214-c4-v9k")
 # The build whose R9700 kernels deepseek-1214-c4-v9k has, with its benchmark.
 BASE_KERNELS = Path("/build/deepseek-1214-hip-decode")
+BASE_BENCH_SHA256 = "ab6c4f7de68dd8c3ecfad4a7a505fc9c3dfe609efb8f9f70280a15a69f4dc7cc"
 ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-helper-check"
 # Any sealed plan of the production pack: it holds the server's arguments, image and file paths.
 PLAN = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-c4-v7-gate/plan.json"
@@ -220,20 +221,28 @@ def bench(directory, limit, build, *options):
 
 
 def compare_kernels(directory, limit):
-    """Require bit-identical outputs of both builds; print the change of every time per call."""
+    """Require bit-identical outputs of both builds; print the change of every time per call.
+
+    The times are only indicative: CPU work beside this part can disturb them.
+    """
+    if gate.digest(BASE_KERNELS / KERNEL_BENCH) != BASE_BENCH_SHA256:
+        raise RuntimeError(f"{BASE_KERNELS} no longer has the kernels of deepseek-1214-c4-v9k")
 
     def tokens(*counts):
         return [word for count in counts for word in ("--tokens", count)]
 
-    every_width = tokens(1, 2, 3, 4, 5, 6, 7, 8, 13, 16, 17, 48, 96, 129)
+    widths = (1, 2, 3, 4, 5, 6, 7, 8, 13, 16, 17, 48, 96, 129)
     for schedule in ((), ("--mixed",)):
         name = "digest-mixed" if schedule else "digest-homogeneous"
-        options = ("--digest", "--owned", 50, *schedule, *every_width)
+        options = ("--digest", "--owned", 50, *schedule, *tokens(*widths))
         old, new = (
             bench(directory / f"{name}-{arm}", limit, build, *options)
             for arm, build in (("base", BASE_KERNELS), ("new", BUILD))
         )
-        if old != new or not old.strip():
+        lines = sum(line.startswith("  T=") for line in old.splitlines())
+        if lines != len(KERNEL_FORMATS) * len(widths):
+            raise RuntimeError(f"{name}: {lines} outputs in the base build's log")
+        if old != new:
             raise RuntimeError(f"{name}: the builds' outputs differ")
         print(f"{name}: equal to the base build", flush=True)
     # 20% of the experts owned is about what a card of the server sees: 5 tokens are a round of one
@@ -249,8 +258,10 @@ def compare_kernels(directory, limit):
             elif found := re.search(r"T=(\d+) .*chained\s+([\d.]+) us", line):
                 cell = times.setdefault((name, int(found[1])), {"base": [], "new": []})
                 cell[arm].append(float(found[2]))
-    if len(times) != 4 * len(KERNEL_FORMATS):
+    counts = {len(values) for cell in times.values() for values in cell.values()}
+    if len(times) != 4 * len(KERNEL_FORMATS) or counts != {4}:
         raise RuntimeError("the benchmark did not print every time")
+    print("times per call, only indicative:")
     for (name, count), cell in times.items():
         old, new = (statistics.mean(cell[arm]) for arm in ("base", "new"))
         spread = {
