@@ -308,6 +308,27 @@ def test_packs_are_compared_on_the_same_draws(tmp_path, monkeypatch):
     assert "turns, loop: 4 and 1 of 20, -13.6 [" in text
 
 
+def test_seal_refuses_kernels_that_the_codec_gate_did_not_test(tmp_path, monkeypatch):
+    monkeypatch.setattr(pack.codec, "ROOT", tmp_path)
+    with pytest.raises(RuntimeError, match="seal the codec gate first"):
+        pack.tested_kernels()
+    plan = {
+        "r9700": {"kernels_sha256": "tested"},
+        "binaries": {"codec": {pack.codec.CUDA_TEST: "sha"}},
+    }
+    (tmp_path / "plan.json").write_text(json.dumps(plan))
+    answers = {"sha256sum": "sha  path", "python3": "tested"}
+    monkeypatch.setattr(pack.gate, "run", lambda *argv, **_: answers[argv[3]])
+    compared = []
+    monkeypatch.setattr(pack.subprocess, "run", lambda argv, **_: compared.append(argv[-2:]))
+    assert pack.tested_kernels() == "tested"
+    assert compared == [[str(pack.codec.BUILDS["codec"]), str(pack.BUILD)]]
+    for name, message in (("python3", "not the tested ones"), ("sha256sum", "changed after")):
+        answers[name] = "other"
+        with pytest.raises(RuntimeError, match=message):
+            pack.tested_kernels()
+
+
 def test_swapped_placement_keeps_the_pinned_records():
     names = ["mxfp4", "iq1_m", "iq2_xxs", "mxb3", "iq1_m", "iq1_m"]
     records = {str(i): {"new": [name, name]} for i, name in enumerate(names)}

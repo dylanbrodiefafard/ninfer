@@ -229,6 +229,27 @@ def pinned_codecs(pins):
     return [slug for slug, default in rows if default == "false"]
 
 
+def tested_kernels():
+    """Require the expert kernels of the build that the codec gate sealed: a header that changed during
+    a compile leaves old kernels in a build that looks complete. Returns the R9700 kernels' digest."""
+    plan = codec.ROOT / "plan.json"
+    if not plan.is_file():
+        raise RuntimeError(f"no {plan}: seal the codec gate first")
+    config, tested = json.loads(plan.read_text()), codec.BUILDS["codec"]
+    in_builder = ("docker", "exec", gate.BUILDER)
+    test = gate.run(*in_builder, "sha256sum", str(tested / codec.CUDA_TEST)).split()[0]
+    if test != config["binaries"]["codec"][codec.CUDA_TEST]:
+        raise RuntimeError(f"{tested} changed after the codec gate sealed it")
+    script = str(BUILD / "source/out/tmp-prod/uniform_kernels.py")
+    digest = gate.run(*in_builder, "python3", script, "--r9700-digest", str(BUILD), timeout=300)
+    if digest != config["r9700"]["kernels_sha256"]:
+        raise RuntimeError("this build's R9700 kernels are not the tested ones; compile them again")
+    # Prints what differs on the 5090 and fails on a changed kernel.
+    compare = [*in_builder, "python3", script, str(tested), str(BUILD)]
+    subprocess.run(compare, check=True, timeout=600)
+    return digest
+
+
 def seal(pack, split, pins, baseline_split):
     checks = json.loads(gate.MANIFEST.read_text())
     argv = checks["server_argv"]
@@ -273,6 +294,7 @@ def seal(pack, split, pins, baseline_split):
         "baseline_split": baseline_split,
         "source_revision": revision,
         "release_sha256": server,
+        "r9700_kernels_sha256": tested_kernels(),
         "binaries": dict(zip(BINARIES, hashes, strict=True)),
         "artifact_sha256": digest,
         "engram_sha256": checks["engram_sha256"],
