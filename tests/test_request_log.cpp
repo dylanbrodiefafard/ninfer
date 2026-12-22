@@ -283,6 +283,9 @@ int main() {
              {ninfer::RecoveryEventKind::ForcedToolCall, "forced_tool_call"},
              {ninfer::RecoveryEventKind::LoopCut, "loop_cut"},
              {ninfer::RecoveryEventKind::LoopKept, "loop_kept"},
+             {ninfer::RecoveryEventKind::CloseHidden, "close_hidden"},
+             {ninfer::RecoveryEventKind::CloseReleased, "close_released"},
+             {ninfer::RecoveryEventKind::CloseDropped, "close_dropped"},
              {ninfer::RecoveryEventKind::Finished, "finished"},
              {ninfer::RecoveryEventKind::Exhausted, "exhausted"}}) {
         recovery_event.kind                 = kind;
@@ -308,6 +311,18 @@ int main() {
                 nlohmann::json{
                     {"position", 183}, {"period", 2}, {"repeated", 128}, {"kept_tokens", 190}},
         "a cut loop's position is missing from a recovery log");
+
+    ninfer::RecoveryEvent close_event{.kind = ninfer::RecoveryEventKind::CloseDropped};
+    close_event.cause        = "close_token_bound";
+    close_event.hidden_close = ninfer::HiddenCloseEvidence{.position = 41, .following_tokens = 256};
+    const auto close_json    = nlohmann::json::parse(
+        ninfer::serve::format_recovery_event_json("server", 1, 106, close_event));
+    failures += check(
+        format_recovery_event(106, close_event).ends_with(" close_position=41 following=256") &&
+            close_json.at("kind") == "close_dropped" &&
+            close_json.at("hidden_close") ==
+                nlohmann::json{{"position", 41}, {"following_tokens", 256}},
+        "a hidden close's outcome is missing from a recovery log");
 
     bool protected_artifact_rejected = false;
     try {

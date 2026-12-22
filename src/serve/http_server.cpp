@@ -664,6 +664,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
                         make_chat_chunk_reasoning(id, model, created, text, include_usage,
                                                   logprobs ? std::optional{tokens} : std::nullopt));
                 };
+                output.on_keepalive = [&] { write_stream_item(sink, *stream, sse_keepalive()); };
                 output.is_cancelled = [&] {
                     return stream->cancelled.load(std::memory_order_acquire) ||
                            (sink.is_writable && !sink.is_writable());
@@ -944,6 +945,9 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                     }
                     write_stream_item(sink, *stream,
                                       make_content_block_delta_text(text_index, text));
+                };
+                output.on_keepalive = [&] {
+                    write_stream_item(sink, *stream, make_messages_ping());
                 };
                 output.is_cancelled = [&] {
                     return stream->cancelled.load(std::memory_order_acquire) ||

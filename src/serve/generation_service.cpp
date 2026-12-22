@@ -282,6 +282,7 @@ public:
 
     void recovery_event(const ninfer::RecoveryEvent& event) override;
     void publish(ninfer::OutputDelta delta) override;
+    void output_withheld() override;
     void finish_logprobs(const ninfer::GenerationResult& result, GenerationOutcome& outcome) const;
 
     [[nodiscard]] std::size_t content_bytes() const noexcept { return content_bytes_; }
@@ -290,7 +291,8 @@ private:
     const ninfer::Engine& engine_;
     const StreamSink* sink_;
     ReasoningLogprobs reasoning_logprobs_;
-    std::size_t content_bytes_ = 0;
+    std::size_t content_bytes_      = 0;
+    Clock::time_point last_written_ = Clock::now();
     std::function<void(const ninfer::RecoveryEvent&)> on_recovery_;
 };
 
@@ -298,8 +300,19 @@ void GenerationOutputHandoff::recovery_event(const ninfer::RecoveryEvent& event)
     if (on_recovery_) { on_recovery_(event); }
 }
 
+void GenerationOutputHandoff::output_withheld() {
+    // Far below the idle timeouts of clients and proxies, and rare beside ordinary deltas.
+    constexpr std::chrono::seconds kKeepaliveInterval{1};
+    if (sink_ == nullptr || !sink_->on_keepalive) { return; }
+    const auto now = Clock::now();
+    if (now - last_written_ < kKeepaliveInterval) { return; }
+    last_written_ = now;
+    sink_->on_keepalive();
+}
+
 void GenerationOutputHandoff::publish(ninfer::OutputDelta delta) {
     if (sink_ == nullptr) { return; }
+    last_written_        = Clock::now();
     const bool reasoning = delta.channel == ninfer::OutputChannel::Reasoning;
     const auto& callback = reasoning ? sink_->on_reasoning : sink_->on_content;
     if (!callback) { return; }

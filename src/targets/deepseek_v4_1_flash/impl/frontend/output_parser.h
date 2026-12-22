@@ -68,6 +68,12 @@ public:
     // block and after the turn has ended.
     [[nodiscard]] std::optional<OutputChannel> channel() const noexcept;
 
+    // The content ends with the reserved trigger of a DSML block whose opener is still incomplete.
+    [[nodiscard]] bool opening_block() const noexcept {
+        return phase_ == Phase::Content && !tool_names_.empty() &&
+               pending_.bytes.starts_with(kBlockTrigger);
+    }
+
 private:
     enum class Phase : std::uint8_t { Reasoning, Content, Block, Terminal };
     // The DSML block grammar of parse_tool_calls: each state reads up to the next of its stop

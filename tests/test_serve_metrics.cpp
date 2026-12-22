@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 
 namespace {
 
@@ -337,6 +338,21 @@ int main() {
             contains(loops, "ninfer_recovery_events_total{cause=\"tool_argument_loop\",kind=\"loop_"
                             "kept\"} 1\n"),
         "short loop events lost their metric labels");
+    for (const auto& [kind, cause, label] :
+         {std::tuple{ninfer::RecoveryEventKind::CloseHidden, "content_close", "close_hidden"},
+          std::tuple{ninfer::RecoveryEventKind::CloseReleased, "tool_calls", "close_released"},
+          std::tuple{ninfer::RecoveryEventKind::CloseDropped, "close_token_bound", "close_dropped"},
+          std::tuple{ninfer::RecoveryEventKind::CloseDropped, "invalid_tool_call",
+                     "close_dropped"}}) {
+        ninfer::RecoveryEvent close_event;
+        close_event.kind  = kind;
+        close_event.cause = cause;
+        metrics.observe_recovery_event(close_event);
+        failures += check(contains(metrics.snapshot(inputs).prometheus_text(),
+                                   "ninfer_recovery_events_total{cause=\"" + std::string(cause) +
+                                       "\",kind=\"" + label + "\"} 1\n"),
+                          "a hidden close event lost its metric labels");
+    }
     for (const auto detail :
          {ninfer::runtime::kRecoveryBudgetExhausted, ninfer::runtime::kRecoveryKvExhausted,
           ninfer::runtime::kRecoveryOutputSpent}) {
