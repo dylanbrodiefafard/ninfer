@@ -8,7 +8,6 @@
 #include "ops/kernel/iq_grids.h"
 
 #include <cmath>
-#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <random>
@@ -72,8 +71,7 @@ inline void mxb3_pack_chunk(const std::uint8_t* const (&rows)[16], std::uint8_t*
                     const bool last  = ib % 4 == 3;
                     const int stream = last ? b : ib % 4;
                     const int bit    = 4 * nibble + (last ? 3 : b);
-                    const std::ptrdiff_t byte =
-                        std::ptrdiff_t{512} * stream + 16 * lane + 4 * (2 * (ib / 4) + r) + bit / 8;
+                    const int byte   = 512 * stream + 16 * lane + 4 * (2 * (ib / 4) + r) + bit / 8;
                     out[byte] =
                         static_cast<std::uint8_t>(out[byte] | (((code >> b) & 1U) << (bit % 8)));
                 }

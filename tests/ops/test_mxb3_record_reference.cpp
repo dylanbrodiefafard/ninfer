@@ -45,13 +45,12 @@ bool chunk_fields_give(const std::vector<std::uint8_t>& chunk, const std::vector
         const int r       = rho / 8;
         const float scale = ninfer::ops::iq::mxb3_row_scale(chunk[Chunk::kBaseOffset + 2 * g + r]);
         for (int k = 0; k < 256; ++k) {
-            const int ib              = k / 32;
-            const int nibble          = k % 8;
-            const std::ptrdiff_t word = 16 * (4 * g + k % 32 / 8) + 4 * (2 * (ib / 4) + r);
-            const auto field          = [&](int stream) {
-                return static_cast<unsigned>(
-                           chunk[Chunk::kCodeStreamBytes * stream + word + nibble / 2]) >>
-                       (4 * (nibble % 2));
+            const int ib     = k / 32;
+            const int nibble = k % 8;
+            const int word   = 16 * (4 * g + k % 32 / 8) + 4 * (2 * (ib / 4) + r);
+            const auto field = [&](int stream) {
+                const int byte = Chunk::kCodeStreamBytes * stream + word + nibble / 2;
+                return static_cast<unsigned>(chunk[byte]) >> (4 * (nibble % 2));
             };
             const unsigned code = ib % 4 < 3 ? field(ib % 4) & 7U
                                              : ((field(0) >> 3) & 1U) | ((field(1) >> 2) & 2U) |

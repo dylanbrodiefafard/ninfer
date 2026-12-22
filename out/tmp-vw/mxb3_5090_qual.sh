@@ -5,6 +5,9 @@
 #
 #   out/tmp-vw/mxb3_5090_qual.sh BUILD_DIR RECORDS RESULTS_DIR
 #
+# MXB3_RACECHECK=1 runs racecheck instead of the other steps, for at most 30 minutes. It is too slow to
+# share their budget, and a step that is cut off restarts from zero.
+#
 # BUILD_DIR is the build directory inside the ninfer-dylan-varwidth-build volume (/build/...), RECORDS
 # the output of tools/parity/deepseek_v4_1_flash/mxb3_records.py.
 set -euo pipefail
@@ -19,10 +22,15 @@ results=$(realpath -e -- "$3")
 gpu=GPU-2c11f547-4542-3c8e-19b2-2ed0ce6fc810
 timed=/ssdpool2nvme/local_llm/ninfer-dylan/out/tmp-prod/TIMED-RUN
 image=local/ninfer-builder:dual-gpu
-readonly BUDGET_SECONDS=$((15 * 60))
+racecheck=${MXB3_RACECHECK:-0}
+readonly BUDGET_SECONDS=$(((racecheck ? 30 : 15) * 60))
 
 available_gib() { awk '/MemAvailable/{print int($2 / 1048576)}' /proc/meminfo; }
 
+records_sum=$(sha256sum "$records" | cut -d' ' -f1)
+exec 9>/tmp/ninfer-gpu-queue.lock
+flock 9
+# Checked under the lock: the wait for it can be long.
 if [[ -e $timed ]]; then
     echo "a timed GPU run is active: $timed" >&2
     exit 75
@@ -31,10 +39,6 @@ if (($(available_gib) < 30)); then
     echo "needs 30 GiB MemAvailable (its own peak is below 20 GiB)" >&2
     exit 75
 fi
-
-records_sum=$(sha256sum "$records" | cut -d' ' -f1)
-exec 9>/tmp/ninfer-gpu-queue.lock
-flock 9
 idle=0
 for ((i = 0; i < 60 && idle < 5; ++i)); do
     if [[ -z $(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader) ]]; then
@@ -67,7 +71,7 @@ step() {
     fi
     local began=$SECONDS left=$((BUDGET_SECONDS - (SECONDS - start))) status=0
     if ((left < 30)); then
-        echo "STOP before $step_name: 15 minutes used; run again to resume"
+        echo "STOP before $step_name: $((BUDGET_SECONDS / 60)) minutes used; run again to resume"
         exit 3
     fi
     ((limit <= left)) || limit=$left
@@ -80,7 +84,7 @@ step() {
         echo "$id" >"$mark"
         echo "PASS $step_name $((SECONDS - began)) s"
     elif ((status == 124 && limit == left)); then
-        echo "STOP in $step_name: 15 minutes used; run again to resume with this step"
+        echo "STOP in $step_name: $((BUDGET_SECONDS / 60)) minutes used; run again to resume with this step"
         exit 3
     else
         echo "FAIL $step_name (status $status) $((SECONDS - began)) s: $log"
@@ -102,6 +106,10 @@ sanitizer=(compute-sanitizer --error-exitcode 1 --tool)
 pairs=iq2_xs/iq2_xs,mxb3/mxb3,mxfp4/mxfp4
 reverse=mxfp4/mxfp4,mxb3/mxb3,iq2_xs/iq2_xs
 
+if ((racecheck)); then
+    step racecheck 1800 "${sanitizer[@]}" racecheck "$experts" --mxb3-sanitizer
+    exit
+fi
 # Expected 5 s, 60 s, 240 s.
 step decode 120 "$decode"
 step records 400 "$experts" --mxb3-records /records.bin
@@ -111,8 +119,7 @@ step speed-1 300 "$bench" --mixed --pairs "$pairs" --per-expert 1,2,3,4,6,8
 step speed-2 300 "$bench" --mixed --pairs "$reverse" --per-expert 1,2,3,4,6,8
 step prefill-1 300 "$bench" --mixed --pairs "$pairs" --prefill 4096
 step prefill-2 300 "$bench" --mixed --pairs "$reverse" --prefill 4096
-# Expected 120 s each.
+# Expected 120 s.
 step memcheck 900 "${sanitizer[@]}" memcheck "$experts" --mxb3-sanitizer
-step racecheck 900 "${sanitizer[@]}" racecheck "$experts" --mxb3-sanitizer
 grep -hE "per-expert|prefill" "$results"/speed-*.log "$results"/prefill-*.log
 echo "ALL PASS in $((SECONDS - start)) s"

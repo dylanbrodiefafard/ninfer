@@ -161,9 +161,9 @@ __global__ void decode_mxb3_chunks(const std::uint8_t* chunks, int count, float*
                                     256 * ((lane >> 2) + 8 * r) + 32 * ib + 8 * (lane & 3);
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    const int code =
-                        static_cast<std::int8_t>((words[r][j >> 2] >> (8 * (j & 3))) & 0xFFU);
-                    out[j] = static_cast<float>(code * level) * scale;
+                    // The arithmetic shift sign-extends byte j & 3.
+                    const int code = static_cast<int>(words[r][j >> 2] << (24 - 8 * (j & 3))) >> 24;
+                    out[j]         = static_cast<float>(code * level) * scale;
                 }
             }
         }
