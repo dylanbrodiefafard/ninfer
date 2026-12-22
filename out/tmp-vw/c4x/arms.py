@@ -32,6 +32,8 @@ usage: arms.py report  [--routes DIR]...           tables; numbers only
        arms.py listed  FINAL.json OUT.json --donor CODEC=DIR...
                                                    the output of `final` as one test arm, from one
                                                    directory of encoded experts for each 1-2-bit codec
+       arms.py raises  OUT.json --also LIST...     for each output of `final` an arm with only its 3-bit
+                                                   experts and its removals; needs no encoded experts
        arms.py fallback OUT.json [--routes DIR]... the first two mixes without removing any of cal1's experts
        arms.py planes  OUT.json [--routes DIR]...  the bytes of the smallest mix on one plane pair
        arms.py mix     OUT.json [--routes DIR]...  how many experts at 3 bits: each arm raises more of
@@ -50,6 +52,9 @@ A list (the output of `final`) is JSON. `mxfp4` holds the experts kept at source
 other kept experts, as "LAYER:EXPERT" in the checkpoint's own numbering: [codec of gate and up, codec of
 down], each iq1_m, iq2_xxs, iq2_xs or mxb3. An expert in neither is removed. The two sets are disjoint.
 
+`cover` and `ladder` also show the modelled decode speed against 03u4n. `--speed-loss 0.05` makes `final` and
+`ladder` lose at most 5% of it, and `--cost FILE` replaces entries of the cost model.
+
 --errors '{"iq1_m": 0.11, ...}' replaces the codec errors in every command, for a better encoder.
 """
 
@@ -57,6 +62,7 @@ import argparse
 import contextlib
 import csv
 import io
+import itertools
 import json
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -92,9 +98,45 @@ RESTORE = (31, 189)
 BOOK_BYTES = 14_515_200  # One expert in MXB3_BOOK64.
 # Importance-weighted squared error relative to the source, by codec (held-out planes, 2026-12-21).
 ERROR = {"iq1_m": 0.182, "iq2_xxs": 0.110, "iq2_xs": 0.082, "mxb3": 0.0124}
-SEGMENT = {"iq1_m": 56, "iq2_xxs": 66, "iq2_xs": 74, "mxb3": 105}  # Bytes per 256 weights.
+SEGMENT = {
+    "iq1_m": 56,
+    "iq2_xxs": 66,
+    "iq2_xs": 74,
+    "mxb3": 105,
+    "mxfp4": 136,
+}  # Bytes per 256 weights.
+CODECS = list(SEGMENT)
 PLANE_SEGMENTS = 2304 * 5120 // 256
 PRICES = (0.45, 0.6, 0.8, 1.0, 1.15, 1.25, 1.6, 2.0, 3.0)
+# The pack's placement model of a decode or verification round, in microseconds. `--cost FILE` replaces any of
+# these entries. The R9700 times of iq2_xs, mxb3 and mxfp4 were measured on 2026-12-21; its iq1_m and iq2_xxs, and
+# those of the 5090, are scaled from a prototype by their ratio to iq2_xs.
+COST = {
+    # One read of an expert, [gate and up, down].
+    "primary": {
+        "iq1_m": [4.608, 2.797],
+        "iq2_xxs": [5.958, 3.664],
+        "iq2_xs": [5.918, 3.567],
+        "mxb3": [7.709, 3.854],
+        "mxfp4": [9.456, 4.728],
+    },
+    "helper": {
+        "iq1_m": [9.597, 6.168],
+        "iq2_xxs": [14.602, 7.993],
+        "iq2_xs": [14.802, 8.098],
+        "mxb3": [17.467, 8.733],
+        "mxfp4": [22.267, 11.133],
+    },
+    "pinned": ["mxfp4"],  # Only the 5090 may hold these.
+    "primary_bytes": 17_592_673_884,
+    "fixed": [17.0, 30.0],  # A layer: shared experts on the 5090, the exchange with an R9700.
+    "link": 1.85,  # A token column, mean of the two R9700s.
+    "launch": [1.0, 2.5],  # One projection kernel; a codec in use needs two.
+    "mixed": 5.0,  # More launches on an R9700 whose layer has several codecs.
+    # Token columns with drafting for one and for four requests, and 03u4n's whole round. The rounds follow from
+    # the packer's estimates of whole decode speed for draft-turn.
+    "rounds": {"5": 13_700.0, "13": 24_400.0},
+}
 MIX = (1000, 2000, 3000, 4000)
 MEASURED = {(38, 215), (37, 16), (38, 319), (19, 130)}  # Gains measured on held-out decisions.
 CLIPPED = {(8, 237), (10, 102), (10, 278), (39, 182)}  # Peak weights that IQ2 clips.
@@ -180,6 +222,108 @@ def v4_shares():
     }
 
 
+def traffic(weights, directories=()):
+    """Router share on the reply rows that decode rounds run, over the weighted workloads."""
+    split = read_json(V4 / "full/summary.json")["split_routing_mass"]
+    replies = {
+        name: sum(
+            np.array(split[f"{h}/{domain}/{r}"]["mass_by_source_expert"])
+            for h in "AB"
+            for r in ("reasoning", "text", "tool_call")
+        )
+        for name, domain in (("code", "work"), ("dec", "decomp"))
+    }
+    for sweep in (s for d in directories for s in sorted(d.glob("sweep-*"))):
+        for layer in range(LAYERS):
+            saved = np.load(sweep / f"layer-{layer:02d}.npz")
+            for name, values in zip(saved["classes"].tolist(), saved["mass"], strict=True):
+                workload, kind, _ = name.split("/")
+                if kind in REPLY_KINDS and workload not in ("code", "dec"):
+                    replies.setdefault(workload, np.zeros((LAYERS, N)))[layer] += values
+    parts = {n: x for n, x in replies.items() if n in weights and x.sum(1).all()}
+    share = sum(weights[n] * x / x.sum(1, keepdims=True) for n, x in parts.items())
+    return share / share.sum(1, keepdims=True)
+
+
+def hits(share, columns):
+    """Chance that a round of `columns` tokens reads an expert; top-6 routing."""
+    return 1 - (1 - np.minimum(1, 6 * share)) ** columns
+
+
+def layout(pack, changes):
+    """Codec index of [gate and up, down] for every expert of a list or of 03u4n; -1 where removed."""
+    out = np.full((2, LAYERS, N), -1)
+    if "codecs" in changes:
+        for record in changes["mxfp4"]:
+            out[(slice(None), *map(int, record.split(":")))] = CODECS.index("mxfp4")
+        for record, pair in changes["codecs"].items():
+            out[(slice(None), *map(int, record.split(":")))] = [CODECS.index(c) for c in pair]
+        return out
+    for layer, pair in pack.pairs.items():
+        out[:, layer, pack.kept[layer]] = [[CODECS.index(c)] for c in pair]
+    out[:, pack.native] = CODECS.index("mxfp4")
+    return out
+
+
+def round_times(pack, changes, share):
+    """Modelled microseconds that a round spends on experts, for each round size.
+
+    The traffic of removed experts moves to the kept ones in proportion. The 5090 holds the experts that
+    save the most R9700 time for each byte, the two R9700s share the others evenly, and a layer takes as
+    long as its slowest GPU. The host tail is left out. The packer's own tool has the server's placement.
+    """
+    codecs = layout(pack, changes)
+    kept = codecs[0] >= 0
+    share = np.where(kept, share, 0)
+    share = share / share.sum(1, keepdims=True)
+    cost = np.array([[COST[gpu][c] for c in CODECS] for gpu in ("primary", "helper")])
+    read = cost[:, codecs[0], 0] + cost[:, codecs[1], 1]
+    size = np.array([SEGMENT[c] for c in CODECS])
+    size = np.where(kept, PLANE_SEGMENTS * (2 * size[codecs[0]] + size[codecs[1]]), 0)
+    mean = sum(hits(share, int(c)) / whole for c, whole in COST["rounds"].items())
+    density = np.where(kept, mean * read[1] / np.maximum(size, 1), -1)
+    density[np.isin(codecs[0], [CODECS.index(c) for c in COST["pinned"]])] = np.inf
+    density = density.ravel()
+    order = np.argsort(-density, kind="stable")
+    primary = np.zeros(kept.size, bool)
+    primary[order] = np.cumsum(size.ravel()[order]) <= COST["primary_bytes"]
+    sides = [primary.reshape(kept.shape) & kept, ~primary.reshape(kept.shape) & kept]
+    used = np.array(
+        [[((codecs == c) & side).any(2).sum(0) for c in range(len(CODECS))] for side in sides]
+    )
+    launches = used.sum(1) * np.array(COST["launch"])[:, None]
+    launches[1] += COST["mixed"] * ((used[1] > 0).sum(0) > 1)
+    out = []
+    for columns in map(int, COST["rounds"]):
+        h = hits(share, columns)
+        first, second = ((h * read[k] * sides[k]).sum(1) for k in (0, 1))
+        first += COST["fixed"][0] + launches[0]
+        second = second / 2 + COST["fixed"][1] + columns * COST["link"] + launches[1]
+        out.append(float(np.maximum(first, second).sum()))
+    return out
+
+
+def speed(pack, changes, share):
+    """Modelled change of whole decode speed against 03u4n, for each round size."""
+    today = round_times(pack, {}, share)
+    return [
+        whole / (whole + t - t0) - 1
+        for t, t0, whole in zip(
+            round_times(pack, changes, share), today, COST["rounds"].values(), strict=True
+        )
+    ]
+
+
+def all_shares(directories, boost):
+    """The v4 workloads and the collected ones. A collection replaces a v4 workload only once both of its
+    halves have enough reply rows, so an unfinished one does not blur it."""
+    shares = v4_shares()
+    for name, halves in new_shares(directories, boost).items():
+        if name not in shares or np.isfinite(halves).all():
+            shares[name] = halves
+    return shares
+
+
 def control_parts(control, start):
     """How the control share is split over what was measured; both arguments say whether it was."""
     if control and start:
@@ -205,7 +349,7 @@ def new_shares(directories, boost=CONTROL_SHARE):
     for workload in sorted({name.split("/")[0] for name in mass}):
         halves = []
         for half in "AB":
-            total = {k: mass.get(f"{workload}/{k}/{half}", 0) for k in KINDS}
+            total = {k: mass.get(f"{workload}/{k}/{half}", np.zeros((LAYERS, N))) for k in KINDS}
             measured = {k: rows[f"{workload}/{k}/{half}"] for k in KINDS}
             reply = sum(total[k] for k in REPLY_KINDS if not (boost and k == "control"))
             share = served(total["context"] + total["first"] + total["tail"], reply)
@@ -432,13 +576,45 @@ def planes(pack, shares, weights):
     return {"donors": {}, "weights": weights, "arms": arms}
 
 
-def final(pack, shares, weights, drop_error, gate_factor, core="free"):
+def within_speed(pack, limit, share, build):
+    """`build(time_price)` at the lowest price that loses at most `limit` of decode speed, by the model."""
+
+    def fits(price):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return min(speed(pack, build(price), share)) >= -limit
+
+    if fits(0.0):
+        return build(0.0)
+    low, high = 0.0, 2.0
+    while not fits(high):  # Too high a price widens a layer past the limit, and `build` raises.
+        low, high = high, 1.4 * high
+    for _ in range(8):
+        middle = (low + high) / 2
+        low, high = (low, middle) if fits(middle) else (middle, high)
+    print(f"  price of time {high:.3f}")
+    return build(high)
+
+
+def final(pack, shares, weights, drop_error, gate_factor, core="free", reads=None, limit=None):
+    """`allocate`, losing at most `limit` of 03u4n's modelled decode speed if one is given."""
+
+    def build(time_price):
+        return allocate(pack, shares, weights, drop_error, gate_factor, core, reads, time_price)
+
+    return build(0.0) if limit is None else within_speed(pack, limit, reads, build)
+
+
+def allocate(pack, shares, weights, drop_error, gate_factor, core, reads, time_price):
     """Choose removal or a codec per plane for all 384 experts at the pack's byte total.
 
     Damage is an expert's share times its weight error, twice for gate and up; a removed expert
     counts as `drop_error` on all three planes. Both that and `gate_factor`, the extra harm of an
     error in gate and up, come from the mix and plane tests. For a price per byte every expert takes
     its cheapest option, and the price is the one that fills the pack.
+
+    `time_price` also charges for the time of a decode round, `reads` being the router share on its rows: the
+    read of each plane, the 5090 bytes of the experts it holds, and the launches of every codec that a
+    layer uses. The traffic of a removed expert is charged as reads of iq2_xs on the 5090.
     """
     share = combine(shares, weights, lambda a, b: (a + b) / 2)
     kinds = pack.classes()
@@ -461,22 +637,61 @@ def final(pack, shares, weights, drop_error, gate_factor, core="free"):
     # The other records that 03u4n keeps at source precision protect turn control and rare extremes.
     # Router share understates them, so they stay, at 3 bits and no lower.
     protected = pack.native & ~fixed
+    must = pack.core if core != "free" else np.zeros_like(fixed)
     barred[:, protected] = [c != "mxb3" for c in codecs]
 
+    # A plane's time, as the part of a round it takes, with the three GPUs weighted alike. The experts that
+    # the 5090 holds also pay for their bytes: at the last one that fits, both places cost the same.
+    clock = np.zeros((2, LAYERS, N, len(codecs)))
+    launch, moved = 0.0, np.zeros((LAYERS, N))
+    if time_price:
+        busy = sum(hits(reads, int(c)) / whole for c, whole in COST["rounds"].items()) / 2
+        cost = {g: np.array([COST[g][c] for c in codecs]).T / 3 for g in ("primary", "helper")}
+        xs = codecs.index("iq2_xs")
+        order = np.sort(busy, axis=None)[::-1]
+        last = order[int(COST["primary_bytes"] / (3 * PLANE_SEGMENTS * SEGMENT["iq2_xs"]))]
+        byte = last * (cost["helper"] - cost["primary"])[:, xs].sum() / (3 * size[xs])
+        for plane, planes in enumerate((2, 1)):
+            held = busy[..., None] * cost["primary"][plane] + byte * planes * size
+            clock[plane] = np.where(
+                (busy >= last)[..., None], held, busy[..., None] * cost["helper"][plane]
+            )
+        moved = time_price * busy * cost["primary"][:, xs].sum()
+        whole = np.mean([1 / x for x in COST["rounds"].values()])
+        launch = time_price * whole * 2 * (COST["launch"][0] + 2 * COST["launch"][1]) / 3
+    # Codec sets that a layer may use; mxb3 always, for the protected records.
+    sets = [
+        [codecs.index(c) for c in (*low, "mxb3")]
+        for n in (3, 2, 1, 0)
+        for low in itertools.combinations([c for c in codecs if c != "mxb3"], n)
+    ]
+
     def choose(price):
-        cost, spent, picks = 0, 0, []
+        planes_cost = []
         for plane, (factor, planes) in enumerate(((2 * gate_factor, 2), (1, 1))):
             options = share[..., None] * factor * error + price * planes * size
-            options = np.where(barred[plane], np.inf, options)
-            pick = options.argmin(-1)
-            picks.append(pick)
+            options = options + time_price * clock[plane]
+            planes_cost.append(np.where(barred[plane], np.inf, options))
+        gone = share * drop_error * (2 * gate_factor + 1) + moved
+        totals = []
+        for members in sets:
+            cost = sum(options[..., members].min(-1) for options in planes_cost)
+            floor = np.where(protected | (must & ~fixed), cost, np.minimum(cost, gone))
+            totals.append(np.where(fixed, 0, floor).sum(1) + launch * len(members))
+        chosen = np.argmin(totals, axis=0)
+        closed = np.ones((LAYERS, 1, len(codecs)), bool)
+        for layer, pick in enumerate(chosen):
+            closed[layer, 0, sets[pick]] = False
+        cost, spent, picks = 0, 0, []
+        for priced, planes in zip(planes_cost, (2, 1), strict=True):
+            options = np.where(closed, np.inf, priced)
+            picks.append(options.argmin(-1))
             cost = cost + options.min(-1)
-            spent = spent + planes * size[pick]
-        keep = (cost < share * drop_error * (2 * gate_factor + 1)) & ~fixed
+            spent = spent + planes * size[picks[-1]]
+        keep = (cost < gone) & ~fixed
         for record in LOOP_PROTECTED:
             keep[record] = True
-        if core != "free":
-            keep |= pack.core & ~fixed
+        keep |= must & ~fixed
         keep |= protected
         return keep, picks, float((spent * keep).sum())
 
@@ -558,8 +773,8 @@ def precision(pack, changes):
     return level
 
 
-def cover(pack, files, directories, shares):
-    whole = v4_shares() | new_shares(directories, 0)
+def cover(pack, files, directories, shares, reads):
+    whole = all_shares(directories, 0)
     mass = turn_mass(directories)
     groups = {}
     for (workload, kind, _), values in sorted(mass.items()):
@@ -596,6 +811,18 @@ def cover(pack, files, directories, shares):
                 )
             tail = "" if part else f"  {(code * (level == 0)).sum(1).mean():.2%}"
             print(f"{(part or name):20s}", "  ".join(f"{c:>18s}" for c in cells), tail)
+    print(
+        "\nmodelled expert time of a round of",
+        " / ".join(COST["rounds"]),
+        "tokens, and whole decode speed",
+    )
+    for name, changes in lists.items():
+        if not changes or "codecs" in changes:  # An arm's experts are not in the pack's codecs.
+            times = " / ".join(f"{t / 1e3:5.2f}" for t in round_times(pack, changes, reads))
+            print(
+                f"{name:20s} {times} ms",
+                " / ".join(f"{x:+6.1%}" for x in speed(pack, changes, reads)),
+            )
     print("\nmissed share of all served rows, layers 0-19 / 20-39 / all, in %")
     print(f"{'':20s}", "  ".join(f"{g:>18s}" for g in whole))
     for name, changes in lists.items():
@@ -605,7 +832,7 @@ def cover(pack, files, directories, shares):
         print(f"{name:20s}", "  ".join(f"{c:>18s}" for c in cells))
 
 
-def ladder(pack, shares, weights, gate_factor, core, out):
+def ladder(pack, shares, weights, gate_factor, core, out, reads, limit=None):
     """Lists for PRICES, and for each the coding damage and the price at which it equals 03u4n's.
 
     Damage is weight error + price * missed share. A list is better than 03u4n on coding, by this model,
@@ -616,16 +843,16 @@ def ladder(pack, shares, weights, gate_factor, core, out):
         name: arm_costs(pack, halves, {"arms": {}})["packed"] for name, halves in shares.items()
     }
 
-    def show(label, kept, raised, costs, even):
+    def show(label, kept, raised, time, costs, even):
         cells = (f"{costs[n][1]:7.2%} {costs[n][0]:.4f}" for n in shares)
-        print(f"{label:7s} {kept:5d} {raised:5d}  ", "   ".join(cells), f"  {even}")
+        print(f"{label:7s} {kept:5d} {raised:5d} {time:+7.1%}  ", "   ".join(cells), f"  {even}")
 
-    print("price    kept  mxb3  ", "   ".join(f"{n + ' missed, error':>14s}" for n in shares),
+    print("price    kept  mxb3   speed  ", "   ".join(f"{n + ' missed, error':>14s}" for n in shares),
           "  coding breaks even at")  # fmt: skip
-    show("03u4n", int(pack.kept.sum()), 0, today, "")
+    show("03u4n", int(pack.kept.sum()), 0, 0, today, "")
     for price in PRICES:
         with contextlib.redirect_stdout(io.StringIO()):
-            plan = final(pack, shares, weights, price, gate_factor, core)
+            plan = final(pack, shares, weights, price, gate_factor, core, reads, limit)
         (out / f"price-{price:.2f}.json").write_text(list_text(plan))
         kept, damage = np.zeros_like(pack.kept), np.zeros((LAYERS, N))
         for record in plan["mxfp4"]:
@@ -646,6 +873,7 @@ def ladder(pack, shares, weights, gate_factor, core, out):
             f"{price:.2f}",
             int(kept.sum()),
             raised,
+            min(speed(pack, plan, reads)),
             costs,
             f"{less / more:.1f}" if more > 0 else "never",
         )
@@ -778,6 +1006,27 @@ def listed(pack, plan, entries):
     }
 
 
+def raises(pack, plans):
+    """Test arms that show what the 3-bit experts of each list do, without encoding anything: they are raised,
+    and the experts that the list removes are removed. Its other changes are left out: experts that it adds
+    at 1-2 bits stay removed, and the rest keep 03u4n's codecs."""
+    arms = {}
+    for name, plan in plans.items():
+        kept = np.zeros_like(pack.kept)
+        for record in (*plan["mxfp4"], *plan["codecs"]):
+            kept[tuple(map(int, record.split(":")))] = True
+        donor = {r: "mxb3" for r, pair in plan["codecs"].items() if set(pair) == {"mxb3"}}
+        raised = np.zeros_like(kept)
+        for record in donor:
+            raised[tuple(map(int, record.split(":")))] = True
+        arms[f"raise-{name}"] = {
+            "add": names(raised & ~pack.kept),
+            "drop": names(pack.kept & ~kept),
+            "donor": donor,
+        }
+    return {"donors": {}, "null": False, "arms": arms}
+
+
 def compare(shares, first, second):
     """What differs between two outputs of `final`, and what each costs every workload."""
     plans = [read_json(p) for p in (first, second)]
@@ -878,6 +1127,7 @@ def main():
             "price",
             "reencode",
             "listed",
+            "raises",
             "fallback",
             "planes",
             "demote",
@@ -889,7 +1139,13 @@ def main():
     parser.add_argument("out", type=Path, nargs="?")
     parser.add_argument("other", type=Path, nargs="?")
     parser.add_argument("--routes", type=Path, nargs="+", default=[])
-    parser.add_argument("--also", type=Path, nargs="+", default=[], help="more files for cover")
+    parser.add_argument(
+        "--also",
+        type=Path,
+        nargs="+",
+        default=[],
+        help="more files for cover, or the lists of raises",
+    )
     parser.add_argument("--turn", type=float, default=0)
     parser.add_argument("--control", type=float, default=CONTROL_SHARE)
     parser.add_argument("--weights", type=json.loads, default=WEIGHTS)
@@ -898,6 +1154,8 @@ def main():
     parser.add_argument("--errors", type=json.loads, default={})
     parser.add_argument("--results", type=Path, nargs="+", default=[])
     parser.add_argument("--drop-error", type=float)
+    parser.add_argument("--speed-loss", type=float, help="at most this part of decode speed")
+    parser.add_argument("--cost", type=read_json, default={}, help="a file that replaces COST")
     parser.add_argument("--gate-factor", type=float, default=1.0)
     parser.add_argument("--band", type=layer_range)
     parser.add_argument("--donor", action="append", default=[])
@@ -915,9 +1173,16 @@ def main():
     if args.errors.keys() - ERROR.keys():
         parser.error(f"--errors knows only {list(ERROR)}")
     ERROR.update(args.errors)
+    if args.cost.keys() - COST.keys():
+        parser.error(f"--cost knows only {list(COST)}")
+    COST.update(args.cost)
     pack = Pack()
     if args.command == "listed":
         args.other.write_text(json.dumps(listed(pack, read_json(args.out), args.donor)))
+        return
+    if args.command == "raises":
+        plans = {path.stem: read_json(path) for path in args.also}
+        args.out.write_text(json.dumps(raises(pack, plans)))
         return
     if args.command == "encode":
         args.out.write_text(json.dumps(band_arms(pack, args.band, args.donor)))
@@ -926,12 +1191,13 @@ def main():
         donor = donor_entry(args.donor[0]) if args.donor else None
         args.out.write_text(json.dumps(demotions(pack, donor)))
         return
-    shares = v4_shares() | new_shares(args.routes, args.control)
+    shares = all_shares(args.routes, args.control)
     if args.turn:
         shares["turn"] = turn_shares(args.routes)
         args.weights = args.weights | {"turn": args.turn}
+    reads = traffic(args.weights, args.routes)
     if args.command == "cover":
-        cover(pack, [args.out, *args.also], args.routes, v4_shares())
+        cover(pack, [args.out, *args.also], args.routes, v4_shares(), reads)
         return
     if args.command == "report":
         report(pack, shares, args.weights)
@@ -943,13 +1209,15 @@ def main():
         known = {k: v for k, v in args.weights.items() if k in shares}
         if absent := sorted(args.weights.keys() - shares.keys()):
             print("no routes yet, so without a say in these lists:", " ".join(absent))
-        ladder(pack, shares, known, args.gate_factor, args.core, args.out)
+        ladder(pack, shares, known, args.gate_factor, args.core, args.out,
+               reads, args.speed_loss)  # fmt: skip
         return
     if args.command == "final":
         if args.drop_error is None:
             parser.error("final needs --drop-error")
         known = {k: v for k, v in args.weights.items() if k in shares}
-        plan = final(pack, shares, known, args.drop_error, args.gate_factor, args.core)
+        plan = final(pack, shares, known, args.drop_error, args.gate_factor, args.core,
+                     reads, args.speed_loss)  # fmt: skip
         args.out.write_text(list_text(plan))
         return
     if args.command == "price":

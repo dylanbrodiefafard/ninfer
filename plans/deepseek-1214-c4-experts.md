@@ -25,7 +25,8 @@ the [record-selection draft](deepseek-1214-c4-selection.md) (branch `deepseek-12
 3. **Keep 56 experts at MXFP4:** the 52 with massive activations and the four measured decision experts.
    The other 171 go to 3 bits and no lower, 127 of them for turn control. Router share understates them, so
    the allocation may not trade them away.
-4. **Default for Wednesday: the list for a removal price of 1.6,** 8,918 experts with 1,101 at 3 bits, encoded with
+4. **Section 4a now has the leading candidates,** which also protect turn starts and limit the loss of decode speed.
+   The text below describes the earlier default, **the list for a removal price of 1.6,** 8,918 experts with 1,101 at 3 bits, encoded with
    today's encoder and tonight's importance data. It misses less of the coding router share than `03u4n` (4.1%
    against 4.3%) and has about half the weight error (0.071 against 0.135), so coding makes no trade. A list that
    removes more, such as the middle row, needs proof from tonight's coding part (section 4).
@@ -320,6 +321,40 @@ remaining parts: the same experts and codecs, encoded anew, with nothing dropped
 **Speed of the reference, for later.** The cards are only 40–65% busy. From reading the code, not from a profile:
 every arm decodes its own experts again for every tile, one expert at a time, waiting for the card each time,
 and all states pass through host memory. Decode once for all arms and in batches.
+
+## 4a. Lists that protect turn starts and limit the speed loss
+
+All of this is calculation, except the measured codec times and the four scored turn starts. The router shares
+come from the v4 routes and the first two collection sweeps. The lists use weights of coding 0.60, decompiling
+0.15 and thinking-off decompiling 0.10, with turn control beside them at 0.4 (`speed-0`), 0.3 (`speed-3`, `speed-5`)
+or 0.15 (`speed-8`). Thinking-off decompiling has only about 4,000 reply rows so far.
+
+| List | Kept | Both planes at 3 bits | Coding missed / weight error | Thinking-off decompiling missed | Turn control at 3 bits or better / removed | Decode speed, 1 / 4 requests |
+|---|---:|---:|---:|---:|---:|---:|
+| `03u4n` | 9,358 | 0 (227 MXFP4) | 4.33% / 0.135 | 4.9% | 8% / 8% | 0 |
+| `speed-0` | 9,635 | 1,009 | 3.40% / 0.120 | 3.1% | 75% / 1.5% | -1.6% / +1.9% |
+| `speed-3` | 9,465 | 995 | 3.62% / 0.104 | 3.3% | 72% / 1.7% | -3.5% / -0.2% |
+| `speed-5` | 9,247 | 980 | 3.99% / 0.092 | 3.6% | 71% / 1.9% | -5.1% / -1.9% |
+| `speed-8` | 9,089 | 1,062 | 4.11% / 0.081 | 3.8% | 64% / 2.6% | -8.1% / -6.0% |
+| `fallback-turn` | 9,275 | 865 | 4.30% / 0.082 | 5.1% | 50% / 3.3% | -7.2% / -5.2% |
+| `draft-turn` | 8,926 | 1,121 | 4.25% / 0.073 | 5.8% | 59% / 3.1% | -10.0% / -8.6% |
+
+- **Speed** is the packer's model with its balanced split, MXB3 allowed on the R9700s and MXFP4 on the 5090. With
+  the measured codec times in the placement as well, each list gains up to 2 points. If MXB3 had to stay on the 5090,
+  each would lose 3 to 7 more.
+- **The limit costs coding precision, not coverage.** Turn control is concentrated: 600 experts, 15 a layer on average, carry 69%
+  of its router weight. They are rare elsewhere, so raising them costs little time. Busy coding experts are what costs.
+- **Lowering the 56 MXFP4 experts to 3 bits brings under one point of speed.** Allowing them on the R9700s brings the
+  same without touching them. The 52 with massive activations stay as they are.
+- **One plane at 3 bits is no cheaper way in:** it brings half the gain for half the bytes and time.
+
+**What the turn-start scores say.** Four rows, so a lead only. The prose log-odds fall from +3.3 (`03u4n`) through +0.9,
++0.1 and -1.7 to -2.3 as 1,000 to 4,000 experts are raised; the full model has -2.9. They follow the share of
+turn-control weight at 3 bits closely, but just as closely the share of all thinking-off rows, or of coding rows. The
+arms raise all of these together, so they cannot tell which one matters. For the speed lists the readings disagree:
+about -2 if turn-control rows decide, about +1 to +2 if all rows do. **The `start` unit with `ARMS=raises` separates them**
+(about 35 minutes on the R9700 pair). Its arms hold the 3-bit experts and removals of `speed-0`, `speed-5` and `draft-turn`.
+No speed list should replace `draft-turn` before that.
 
 ## 5. Path to Wednesday
 

@@ -285,7 +285,7 @@ class Ladder(unittest.TestCase):
         pack, shares = arms.Pack(), arms.v4_shares()
         with tempfile.TemporaryDirectory() as name, contextlib.redirect_stdout(io.StringIO()):
             with mock.patch.object(arms, "PRICES", (0.8, 1.6)):
-                arms.ladder(pack, shares, {"code": 1.0}, 1.0, "free", Path(name))
+                arms.ladder(pack, shares, {"code": 1.0}, 1.0, "free", Path(name), shares["code"][0])
             few, many = (
                 json.loads((Path(name) / f"price-{x}.json").read_text()) for x in ("0.80", "1.60")
             )
@@ -293,6 +293,28 @@ class Ladder(unittest.TestCase):
 
 
 class Cover(unittest.TestCase):
+    def test_a_speed_limit_holds(self):
+        pack, shares, weights = arms.Pack(), arms.v4_shares(), {"code": 0.6, "dec": 0.15}
+        reads = arms.traffic(weights)
+        with contextlib.redirect_stdout(io.StringIO()):
+            free = arms.final(pack, shares, weights, 1.6, 1.0, "free", reads)
+            held = arms.final(pack, shares, weights, 1.6, 1.0, "free", reads, 0.05)
+        self.assertLess(min(arms.speed(pack, free, reads)), -0.05)
+        self.assertGreaterEqual(min(arms.speed(pack, held, reads)), -0.05)
+
+    def test_a_round_of_equal_experts(self):
+        # Uniform routing over equal records, all on the R9700s, which share the reads evenly.
+        plan = {
+            "mxfp4": [],
+            "codecs": {f"{x}:{e}": ("mxb3",) * 2 for x in range(40) for e in range(384)},
+        }
+        cost = arms.COST | {"primary_bytes": 0, "rounds": {"5": 1.0}}
+        with mock.patch.dict(arms.COST, cost, clear=True):
+            (found,) = arms.round_times(arms.Pack(), plan, np.full((40, 384), 1 / 384))
+        reads = 384 * (1 - (1 - 6 / 384) ** 5)
+        layer = reads * (17.467 + 8.733) / 2 + 30 + 5 * 1.85 + 2 * 2.5
+        self.assertAlmostEqual(found, 40 * layer, places=6)
+
     def test_levels_of_a_list_and_an_arm(self):
         pack = arms.Pack()
         kept = arms.names(pack.kept & ~pack.native)
