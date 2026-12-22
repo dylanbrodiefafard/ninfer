@@ -24,6 +24,9 @@
   ahead      all cards: prompts of 1,001 to 20,001 tokens with and without the Engram read-ahead,
              ABBA, and once more with two disk reads that take 40 s: state and logits must be
              identical; prints the prefill times
+  replay     all cards: the Engine's replay-prefill tests: a short prompt that interrupts a long
+             prefill, cancelled prefills, turn checkpoints, system prompts, constrained output and
+             continued chats
   speed      all cards: decode round time against deepseek-1214-c4-v9k, ABBA server visits
 
 Each part takes only the GPU locks it needs, without waiting for them, and ends early only when its
@@ -76,6 +79,8 @@ DISK_TESTS = {
     "tests/ninfer_flash_next_kv_tiers_test": (),
 }
 SANITIZERS = ("memcheck", "racecheck")
+ENGINE_TEST = "tests/ninfer_deepseek_v4_1_flash_engine_real_test"
+REPLAY_TESTS = {"interrupted": ("--prefill",), "engine": ()}
 FEEDER_TEST = "tests/ninfer_deepseek_v4_1_flash_engram_feeder_test"
 PARITY = "src/targets/deepseek_v4_1_flash/ninfer_deepseek_v4_1_flash_parity"
 # Token ids of this repository's sources and documentation at 18a5eda65, in ROOT/prompts. The first
@@ -125,6 +130,8 @@ LIMITS = {
     "disk": Limit(1, 3, 6),
     "feeder": Limit(0.5, 2, 4),
     "ahead": Limit(3, 6, 10),
+    # Several Engine starts each; silent between their cases.
+    "replay": Limit(7, 10, 20),
     "kernels": Limit(1, 4, 8),
     # Every program: about 5 s.
     "causes": Limit(0.1, 1, 2),
@@ -184,6 +191,7 @@ def backstop_minutes(part, visits):
         "kernels": kernels,
         "causes": 2,
         "ahead": len(codec.ARM_ORDER) + 1,
+        "replay": len(REPLAY_TESTS),
     }
     steps = visits if part == "speed" else steps.get(part, 1)
     return LIMITS[part].cap * steps + 2
@@ -419,23 +427,37 @@ def bench_times(console):
     return times
 
 
+def model_environment(directory, config):
+    temporary = directory / "tmp"
+    temporary.mkdir()
+    return {
+        "NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS": config["argv"][1],
+        "NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM": config["engram"],
+        "NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI": gate.HELPERS[0],
+        "NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI": gate.HELPERS[1],
+        "NINFER_DEEPSEEK_V4_1_FLASH_PROFILE": argument(config, "--expert-profile"),
+        "NINFER_DEEPSEEK_V4_1_FLASH_PAIR_SPLIT": argument(config, "--expert-pair-split"),
+        "NINFER_DEEPSEEK_V4_1_FLASH_PRIMARY_PINS": argument(config, "--expert-primary-pins"),
+        "TMPDIR": str(temporary),
+    }
+
+
 def model_test(mode):
     def run(directory, limit, config, _visits):
-        temporary = directory / "tmp"
-        temporary.mkdir()
-        env = {
-            "NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS": config["argv"][1],
-            "NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM": config["engram"],
-            "NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI": gate.HELPERS[0],
-            "NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI": gate.HELPERS[1],
-            "NINFER_DEEPSEEK_V4_1_FLASH_PROFILE": argument(config, "--expert-profile"),
-            "NINFER_DEEPSEEK_V4_1_FLASH_PAIR_SPLIT": argument(config, "--expert-pair-split"),
-            "NINFER_DEEPSEEK_V4_1_FLASH_PRIMARY_PINS": argument(config, "--expert-primary-pins"),
-            "TMPDIR": str(temporary),
-        }
+        env = model_environment(directory, config)
         codec.command([*codec.LINES, BUILD / HELPER_TEST, mode], directory, limit, **env)
 
     return run
+
+
+def replay(directory, limit, config, _visits):
+    env = model_environment(directory, config)
+    for name, options in REPLAY_TESTS.items():
+        step = directory / name
+        step.mkdir()
+        argv = [*codec.LINES, BUILD / ENGINE_TEST, *options, "--prefill-mode", "replay"]
+        codec.command(argv, step, limit, **env)
+        print(f"{name}: passed", flush=True)
 
 
 def feeder(directory, limit, _config, _visits):
@@ -563,6 +585,7 @@ PARTS = {
     "causes": causes,
     "feeder": feeder,
     "ahead": ahead,
+    "replay": replay,
     **{part: model_test(mode) for part, mode in MODES.items()},
     "speed": speed,
 }
