@@ -591,6 +591,20 @@ panel and, if time allows, on the 9 News stories.
 The mean over the prompts is just below the bar of 0.001, and no larger than the noise of `packed-again`. Against `vq4f`, over the 8 sessions,
 the gain is +0.0026 (-0.0085 to +0.0137). The test therefore shows neither a gain nor a loss, and the lists stay as they are.
 
+**Repeats differ more than `packed-again` shows.** `vq4f` was scored twice on the same 1,024 rows of the second panel, first on the 5090 and
+now on the R9700s. The gain by row has a correlation of only 0.56 between the runs.
+
+| `vq4f` over `packed` | 5090 | R9700s |
+|---|---:|---:|
+| Row-weighted, second panel | +0.0057 | -0.0023 |
+| Prompt pi1 | +0.0037 | -0.0068 |
+| Prompt pi2 | +0.0085 | -0.0020 |
+| Prompt v4a | +0.0102 | +0.0197 |
+| 8 units of 4g, with this run as the second panel | +0.0063 (+0.0018 to +0.0108) | +0.0049 (-0.0018 to +0.0116) |
+
+The mean of both runs gives +0.0056 (+0.0004 to +0.0109). `packed-again` compares two equal arms inside one run, on one card, and so
+understates the noise. Differences below about 0.005 on this panel are not reliable from one run.
+
 **2. The real list** `bm-plus-1gb-downs` with its encoded planes, against `packed`, on both coding panels and the 9 News stories.
 
 - **Units** as in 4g: the 5 sessions of the first panel and the 3 prompts of the second, with a 90% t interval.
@@ -598,6 +612,7 @@ the gain is +0.0026 (-0.0085 to +0.0137). The test therefore shows neither a gai
   difference", with the mean and the interval.
 - **News** is read over the 9 stories in the same way and does not change the reading of coding.
 - The first panel is also shown without sessions 0020 and 0026.
+- If a panel is scored more than once, all complete runs count: the gain of a unit is the mean of its runs. Each run is also shown alone.
 
 ## 4h. For the next pack: a factor on down weights (2026-12-22, 03:48, before any score)
 
