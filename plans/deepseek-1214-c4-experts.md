@@ -405,6 +405,8 @@ experts as `book-1000`. The lists assume that an error in any plane harms alike 
   error plus 1.6 x missed share by at least 2% at the measured factor, and still misses at most 4.33% on coding.
 - **Only coding decides.** Turn starts are shown beside it.
 
+**These scores come from the v4 holdout** (first coding panel). Values without it and the effect on decisions: section 4l.
+
 **Result (2026-12-22, 03:07): the lists stay.** On the 640 coding rows `gate_up-1500` gains 0.0180 KL and `down-3000` 0.0066. The
 difference is 0.0113, with a 90% t interval over sessions of 0.0036 to 0.0191.
 
@@ -413,10 +415,12 @@ difference is 0.0113, with a 90% t interval over sessions of 0.0036 to 0.0191.
 - **Rebuilt with factor 2,** B with 1 GB more has 1.0% less error plus missed share, below the 2% that the rule asks for. The fitted KL
   gain is 0.0006, and turn control falls from 63 / 67% to 59 / 62%.
 - **Noise:** `null` alone has a KL of 0.0060, and `packed` had 0.0568, 0.0583 and 0.0613 in three runs.
-- **Next pack:** start with a factor of 2.4 (`--gate-factor 2.4`), the fit of the plane and dose arms. The rule's cap of 2 was for
+- **Next pack:** the factor of 2.4 (`--gate-factor 2.4`), the fit of the plane and dose arms, may be used only after it is measured again on sessions outside the holdout (4l). The rule's cap of 2 was for
   Wednesday's lists only.
 
 ## 4c. The test of VQ4B6, and what the coding part showed
+
+**These scores come from the v4 holdout** (first coding panel). Values without it and the effect on decisions: section 4l.
 
 **The coding part (640 rows of 5 sessions, 2026-12-21).** KL to the full model on coding:
 
@@ -530,6 +534,8 @@ The panel has 8 sessions with 3 different prompts (5, 2 and 1 sessions). The coo
 - **Limits:** early turns only. `03u4n` wrote seven of the replies, which favours `packed`. These sessions are not unseen: today's lists
   used seven of them.
 - The first panel is also shown without sessions 0020 and 0026, which overlap with the fitted text.
+
+**The old five units come from the v4 holdout** (first coding panel). Values without it and the effect on decisions: section 4l.
 
 **Result (2026-12-22, 03:35): VQ4B6 downs are dropped,** and `lists/spare/bm-plus-1gb-downs.json` is used. Gain over `packed` in KL, with
 90% t intervals over units:
@@ -701,6 +707,8 @@ for the owner stays "no measurable loss, no proven gain".
 The one story that is worse loses 0.014 and is close to the full model in both (0.008 and 0.022). The gain is about 19 times the loss that
 the format alone showed in the test above. No story is in the fitted text, but the lists were fitted to requests of the same kinds.
 
+**The first panel comes from the v4 holdout** (first coding panel). Values without it and the effect on decisions: section 4l.
+
 **Coding, first reading (06:54, first panel, first run on the 5090).** 5 sessions, 640 rows, exit 0, all values finite. The verdict needs the 8 units
 of both panels.
 
@@ -852,6 +860,66 @@ ways to pay for it (calculated, 08:44):
 
 **Second step, if there is time:** both versions with their downs corrected to full length, each with factors fitted to its own planes. It compares four arms in
 one run with the program of 4h, and gets its own rule before its scores.
+
+## 4k. The clean coding test of B (2026-12-22, 11:49, before any score)
+
+The list `real` (B with 1 GB more, as in 4i) against `packed` (`03u4n`) on 17 recent sessions of the owner, 128 scored rows each. It runs right after
+the gate of B's pack.
+
+- **Units:** each of the 17 sessions. The gain is the KL of `packed` minus that of `real`, with a 90% t interval over the 17 (t = 1.746).
+- **Clearly worse:** the whole interval lies below zero. **Clearly better:** the whole interval lies above zero.
+- **Not shown:** the interval contains zero. The report then gives the size of the mean gain and the interval, and says neither "equal" nor "no harm".
+- **What follows:** "clearly worse" means that B is no longer recommended for Wednesday because of this test, and the owner decides with the numbers. In the other two
+  cases the recommendation stays, and the page gets the result as it is.
+- **Shown beside it, without a verdict:** the mean over the 8 prompts, the number of sessions that are worse, and the 12 sessions without those that share much text (below).
+- One run on each set of sessions. If a set is repeated, a session counts with the mean of its complete runs.
+
+**How clean the 17 are** (checked at 11:45 by stretches of 24 tokens and by common starts, against all 278 sessions of the main collection, 188 of
+News, 10 of turn starts, 7 of thinking-off decompiling and the 192 calibration sessions of `03u4n`):
+
+| Used for | The 17 sessions themselves | Text that they share with sessions that were used |
+|---|---|---|
+| Choice of experts and codecs, use counts in the lists | no | yes, see below |
+| Importance values | no | yes, the same collections |
+| Error feedback of VQ4B6 (`stats-1`, 15 sessions) | no | only common text; none of its sessions is from this group |
+| Down factors and later captures | no | up to 4 sessions of the same day |
+| Calibration of `03u4n` | no | system prompts and other common text |
+| A count of expert use, 05:08 | **yes, all 17** (among 25) | |
+
+- **No scored row** of the 2,176 ends in a stretch that is in any of these texts, and none of the 17 is a session that was used.
+- **The count at 05:08** read which experts these sessions use. It came after the lists were final (02:49) and changed no list. By its missed share alone, A was best
+  (3.99% against 4.09% for B), and B stayed first. It was named on the page as support for B. So the 17 are unseen by the lists, but their expert use is known.
+- **They are not a different kind of work.** Ten other sessions of the same owner from the same days, with 10 of coding's 60 points, helped choose the lists. The 17 were left out
+  only because of a limit on rows.
+- **Shared text before the scored rows:** after the first 2,048 tokens, 12% to 92% of a session is also in the fitted text, mostly in one or two of those ten sessions. It is more than half in
+  five: 0013 (92%), 0018 (78%), 0006 (74%), 0012 (68%) and 0014 (59%). The result is therefore also given **without these five**, for 12 sessions (t = 1.796).
+- **The replies were written by `03u4n`,** which favours `packed`.
+
+## 4l. Results that used the locked holdout (2026-12-22, 11:49)
+
+The first coding panel (`code-0006`, `-0012`, `-0020`, `-0026`, `-0027`) consists of starts of v4 holdout sessions. Five runs scored it. Each run folder has a note,
+`HOLDOUT-PANEL.txt`. Gains are in KL over `packed`, with 90% t intervals.
+
+| Test | With the first panel | Without it | Decision, and what it would have been |
+|---|---|---|---|
+| Dose (4c) | `book-1000` +0.0138, `book-2000` +0.0157, `book-4000` +0.0123, `drop-2000` -0.0030 | no coding value | The removal price stays at 1.6. **Same:** 1.6 was the default, and the test could only have lowered it. |
+| Planes (4b) | `gate_up-1500` +0.0180, `down-3000` +0.0066 | no coding value | The lists stay. **Same:** without a result, the factor stays 1. |
+| VQ4B6 on gate, up and down, `vq4` (4c) | +0.0033 (-0.0049 to +0.0116) | no coding value | "Open", B stays a candidate. **Same:** without a result it is also open. |
+| VQ4B6 downs, `vq4-down` (4g) | -0.0035 (-0.0071 to +0.0001), 8 units | -0.0024 (-0.0134 to +0.0086), 3 prompts; -0.0039 (-0.0127 to +0.0049), 8 sessions | Downs dropped. **Same:** the bar was +0.001. |
+| VQ4B6 on gate and up, `vq4-gate_up` (4g) | +0.0037 (-0.0040 to +0.0115), 8 units | -0.0022 (-0.0219 to +0.0175), 3 prompts; +0.0006 (-0.0068 to +0.0080), 8 sessions | Kept. **Same, with less support:** no loss is shown, and no gain. |
+| The same with feedback, and downs, `vq4f` (4g) | +0.0063 (+0.0018 to +0.0108), 8 units | +0.0074 (+0.0017 to +0.0132), 3 prompts; +0.0057 (-0.0009 to +0.0122), 8 sessions; in two later runs together +0.0042 (-0.0065 to +0.0149) and +0.0017 (-0.0096 to +0.0129) | No rule rested on it. |
+| Real list, B (4i) | +0.0229 (+0.0130 to +0.0329), 8 units: "clearly better" | +0.0241 (-0.0017 to +0.0498), 3 prompts; +0.0170 (+0.0077 to +0.0263), 8 sessions, worse in none | B recommended. **Same recommendation, but the coding verdict falls.** |
+
+- **Choice of B.** The lists and their order were fixed by calculation at 02:49 and rest on routes from the fitted text, not on this panel. Without the first panel, B is still clearly better on
+  News and on turn starts, and nothing points to harm on coding. But by the rule of 4i, with the 3 prompts as units, coding would read **"no clear difference"** and not "clearly better".
+  Over the 8 sessions the gain is clear, but that unit was not the rule, and all 8 are in the fitted text. Section 4k gives the clean answer.
+- **VQ4B6 for gate and up,** two of the three planes of an expert. The gate-only test of 4i never used the first panel. It gives +0.0019 (-0.0055 to +0.0092) over the 3 prompts
+  and "supports B" by its rule, without proof. The plan to use VQ4B6 there would not have changed.
+- **What does fall away:** the gate factor of 2.4 for the next pack, and the conversion of errors into KL (0.247 per unit of weight error, 0.0025 per point missed). Both were
+  fitted to this panel only. They must be measured again on other sessions before a list or a rule uses them. In 4h to 4j they served only to say what size of effect to expect.
+- **Not affected:** News, turn starts, the count on unseen sessions, the gate-only test, and all calculated values of the lists.
+- **The program refuses such panels** (commit `751453478`, `news-score/holdout.py`, called by `run.sh` and `gpu.sh`): any selected sequence that equals a holdout session or starts like one.
+  It does not find holdout text in the middle of a sequence. The other 49 sessions stay locked. Whether the five count as spent is the owner's decision; until then nobody uses them.
 
 ## 5. Path to Wednesday
 
