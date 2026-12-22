@@ -794,7 +794,8 @@ inside `03u4n`. Later runs showed that one run moves by about as much. In every 
 .182). So the question is open. Wednesday's lists do not change.
 
 **Arms:** `iq1m`, the first pack's list; `vq`, the same list with VQ4B6 in all its 6,627 IQ1_M downs (`private/.../down-format/list.json`, SHA-256 `bd563b54...`);
-`iq1m-again`, the first list once more, for the noise. `full` and `packed` run as always. About four times as many planes change as in 4g.
+`iq1m-again`, the first list once more, for the noise. `full` and `packed` run as always. More planes change than in 4g, but they carry about the same share of coding
+(44%), so no larger effect is to be expected. The gain calculated from the weight error is about +0.0025 KL on coding and +0.003 on News.
 
 **Units and measures.** The gain is KL(`iq1m`) minus KL(`vq`), paired by row; positive favours VQ4B6. 90% t intervals.
 
@@ -803,22 +804,27 @@ inside `03u4n`. Later runs showed that one run moves by about as much. In every 
 - **News, 9 stories. Turn starts, 8 prompts,** as log-odds of prose. **Other work with thinking off, 10 tasks** (unit `off`): it had no weight in the choice of experts, so it is
   the one other kind of text that was not used for choosing. It is shown and decides nothing.
 
-**Reading**
+**Reading** (changed at 08:47 after the review, before any plane is encoded or scored: two runs instead of one, and a least size for "better" and "worse")
 
-| Coding | Then |
+**Every coding panel runs twice, once on each card type.** Each unit counts with the mean of its two runs, and each run is also shown alone. One run is not enough:
+`vq4f` moved by 0.008 between two runs of the second panel. By the reviewer's simulation, one run of 20 units would give "better" or "worse" by chance in about half
+of all cases if runs differ by 0.0025.
+
+| Coding, mean of both runs | Then |
 |---|---|
-| **Better:** the whole interval lies above zero | VQ4B6, unless News or turn starts are clearly worse. Then the owner decides. |
-| **Worse:** the whole interval lies below zero | IQ1_M |
-| **Equal:** the interval contains zero and its lower end is at or above -0.005 | The lower weight error decides: VQ4B6, unless News or turn starts are clearly worse. Then IQ1_M. |
-| **Open:** the interval contains zero and its lower end is below -0.005 | One more run of the coding panels, and the mean of both. If it is still open, IQ1_M stays, because it is the tested one. |
+| **Better:** the mean is at least +0.003, the whole interval lies above zero, and both runs are positive | VQ4B6, unless News or turn starts are clearly worse. Then the owner decides. |
+| **Worse:** the mean is at most -0.003, the whole interval lies below zero, and both runs are negative | IQ1_M |
+| **Equal:** neither, and the lower end of the interval is at or above -0.005 | The lower weight error decides: VQ4B6, unless News or turn starts are clearly worse. Then IQ1_M. |
+| **Open:** neither, and the lower end is below -0.005 | IQ1_M stays, because it is the tested one, until a further run settles it. |
 
-- **Clearly worse** on News or turn starts: the whole interval lies on the bad side of zero.
-- -0.005 is about a fifth of what the first pack gained on coding, and about what one run moves.
-- **Noise:** `iq1m-again` is read like `vq`. If its mean on coding is at least as far from zero as that of `vq`, "better" and "worse" count as open.
-- **Repeats** count with the mean of all complete runs, as in 4i.
+- **"Equal" can accept a small loss:** up to about 0.003 KL, an eighth of what the first pack gained on coding and about the size of the loss seen in 4g.
+- **Clearly worse** on News or turn starts: the whole interval lies on the bad side of zero. With 9 stories this is a weak test; the -0.0114 of 4g did not count as
+  clearly worse. The results of 4g are therefore shown beside the new ones.
+- **Noise:** `iq1m-again` is read like `vq`. If its mean on coding is at least as far from zero as that of `vq`, "better" and "worse" do not count. It shows only
+  the noise inside a run, not between runs.
 
 **The size is not equal.** VQ4B6 needs 332,516,352 bytes more for these planes, and the first pack leaves only about 100 MB free. The test leaves that out. There are two
-ways to pay for it (calculated, 08:50):
+ways to pay for it (calculated, 08:44):
 
 | | Experts | Coding missed | Recent private chats missed | News missed | 25 unseen sessions |
 |---|---:|---:|---:|---:|---:|
