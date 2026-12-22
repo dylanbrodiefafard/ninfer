@@ -501,6 +501,8 @@ B `1b4f9eff…6213`, `bm` (B at turn weight 0.45) `094701b8…9678`, importance 
   would trade 1,265 planes for no gain.
 - **Memory alone limits B; speed and memory limit A.** With 1 GB more, B at turn weight 0.45 would have 63 / 67% turn control
   and miss 4.04% on coding. A cannot have two thirds turn control within the coding limit.
+- **Lists for more memory** are ready, both at turn weight 0.45: `lists/b-turn-0.45-plus-0.5gb.json` (82.70 GB, 4.13% coding missed,
+  40 planes that neither B nor `bm` has) and `lists/b-turn-0.45-plus-1gb.json` (83.20 GB, 4.04%, 90 planes).
 
 ## 5. Path to Wednesday
 

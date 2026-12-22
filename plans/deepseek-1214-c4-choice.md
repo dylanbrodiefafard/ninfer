@@ -14,8 +14,23 @@ Draft of 2026-12-22, 02:20, for the owner. Production starts on Wednesday, about
 ## What you decide
 
 1. **Are the final lists fine as they are?** I recommend yes.
-2. **Which version of B?** The normal one is better at coding, and the other one has more turn control. I recommend the normal one. Take the
-   other if two thirds matters to you. It needs only 326 more pieces encoded, out of about 19,000.
+2. **Which version of B?** Both are encoded, so either can go into the pack at once.
+
+## The two versions of B
+
+| | Today's pack | B, normal | B, more turn control |
+|---|---:|---:|---:|
+| Turn control: other tool use, at 3 bits or better | 8% | 58% | 62% |
+| Turn control: decompiling with thinking off, at 3 bits or better | 8% | 60% | 66% |
+| Turn starts alone, at 3 bits or better | 11% | 79% | 84% |
+| Coding: missed | 4.34% | 4.06% | 4.23% |
+| Your recent private chats: missed | 4.87% | 4.66% | 4.82% |
+| News: missed | 27.1% | 9.8% | 10.2% |
+| Speed with 1 / 4 requests | 0 / 0 | -0.9 / +2.9% | -1.0 / +2.8% |
+
+I recommend the normal version. It is better at coding and at your recent private chats, and the turn starts tested so far can't show a
+difference between 79 and 84%. Choose the other one if a turn control of about two thirds matters more to you. It still misses less than
+today's pack everywhere, though on recent private chats only just.
 
 ## Calculated figures
 
@@ -43,7 +58,11 @@ Lower is better for "missed" and for "coding error".
 
 **B is faster than you were told** because the new format's reading speed has now been measured on all three cards, instead of assumed.
 
-**More turn control and more coding together** would need about 1 GB more memory for experts. Whether the cards have it is not checked.
+**The faster 5090 kernels hardly show in the speed of the whole model.** They read the new and the 2-bit formats 7 to 9% faster, but in
+most layers the 5090 then waits for the two R9700s. The gain is about 0.1% of decode speed. Faster R9700 kernels would help more.
+
+**More turn control and more coding together need more memory.** With 1 GB more for experts, the version with more turn control would miss
+4.04% on coding, as little as the normal one. That list is ready. Whether the cards have the space is being checked.
 
 ## A or B
 
