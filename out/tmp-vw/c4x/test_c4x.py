@@ -247,6 +247,23 @@ class Verdict(unittest.TestCase):
             readout.verdict(rows, list(arms_), weights)
         self.assertEqual(out.getvalue().splitlines()[-1], "verdict (complete): packed")
 
+    def test_an_arm_that_a_part_left_out_is_not_judged(self):
+        def cell(kl):
+            return {"kl_full": kl, "target": float(np.log1p(-0.5)), "tc": 0, "eos": 0}
+
+        scores = {
+            "full": cell(0),
+            "packed": cell(0.05),
+            "book-0": cell(0.01),
+            "book-1000": cell(0.03),
+        }
+        rows = {w: {str(g): [scores] for g in range(5)} for w in ("code", "start", "turn")}
+        less = {k: v for k, v in scores.items() if k != "book-0"}
+        rows["news"] = {str(g): [less] for g in range(5)}
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            readout.verdict(rows, list(scores), {"code": 0.7, "news": 0.3})
+        self.assertEqual(out.getvalue().splitlines()[-1], "verdict (complete): book-1000")
+
     def test_few_groups_resample_blocks(self):
         noisy = {"dec": {"a": [{"x": (i // 32) % 2} for i in range(256)]}}
         mean, sample = readout.draws(noisy, "dec", lambda r: r["x"])

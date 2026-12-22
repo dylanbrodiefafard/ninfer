@@ -97,9 +97,14 @@ def above_zero(sample):
 
 
 def verdict(rows, arms, weights):
-    books = [
-        a for a in arms if a.startswith("book-") or a == "final"
-    ]  # By rising number of 3-bit experts.
+    # A part may have scored fewer arms than the others.
+    everywhere = set.intersection(
+        *(set(r) for groups in rows.values() for g in groups.values() for r in g)
+    )
+    named = [a for a in arms if a.startswith("book-") or a == "final"]
+    if partial := [a for a in named if a not in everywhere]:
+        print("  not judged, because some parts did not score them:", " ".join(partial))
+    books = [a for a in named if a in everywhere]  # By rising number of 3-bit experts.
     present = {w: x for w, x in weights.items() if w in rows}
     absent = sorted({*weights, "start", "turn"} - set(rows))
     if "code" not in rows:
@@ -146,7 +151,7 @@ def verdict(rows, arms, weights):
             passed.append(arm)
     for arm in (a for a in arms if a.startswith("drop-")):
         book = arm.replace("drop", "book")
-        if book not in arms:
+        if not {arm, book} <= {k for g in rows["code"].values() for r in g for k in r}:
             continue
         for label, worse, than in (
             (f"{book} - packed", book, "packed"),
@@ -195,6 +200,8 @@ def main():
         clusters = list(groups.values())
         print(f"{workload}: {sum(map(len, clusters))} rows, {len(clusters)} groups")
         for arm in tested:
+            if any(arm not in r for g in clusters for r in g):
+                continue
             print(f"  {arm}")
             line("KL", clusters, lambda r, a=arm: r[a]["kl_full"])
             if arm not in ("packed", "null"):
