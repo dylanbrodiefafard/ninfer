@@ -189,7 +189,24 @@ def test_start_needs_a_complete_receipt_for_this_pack(tmp_path):
     assert result.returncode == 0, result.stderr
     lines = result.stdout.splitlines()
     assert lines[:3] == ["b" * 64, "sha256:" + "c" * 64, "a" * 64]
-    assert lines[5] == "false" and lines[7:] == ["d" * 40, "layer-balanced", "none", "512"]
+    assert lines[5] == "false" and lines[7:11] == ["d" * 40, "layer-balanced", "none", "512"]
+    assert lines[11:] == ["compiled", ""]
+    # Only the release that has the option starts with a counts file, and only with the tested one.
+    file = tmp_path / "counts.txt"
+    file.write_text("3:0 1\n")
+    counts = {"path": str(file), "sha256": pack.gate.digest(file)}
+    counted = receipt | {"placement_counts": counts}
+    result = start(tmp_path, counted, "deepseek-1214-release-next")
+    assert result.stdout.splitlines()[11:] == [counts["sha256"], str(file)], result.stderr
+    assert start(tmp_path, counted, "deepseek-1214-next-typed").returncode != 0
+    changed = receipt | {"placement_counts": counts | {"sha256": "0" * 64}}
+    assert start(tmp_path, changed, "deepseek-1214-release-next").returncode != 0
+    assert (
+        start(
+            tmp_path, receipt | {"placement_counts": None}, "deepseek-1214-release-next"
+        ).returncode
+        == 0
+    )
     # Only c4-v9 and c4-v9k have the smaller margin that a marked pack needs.
     marked = receipt | {"helper_margin_mib": 128}
     assert start(tmp_path, marked).stdout.splitlines()[10] == "128"

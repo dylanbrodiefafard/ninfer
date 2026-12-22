@@ -3,7 +3,7 @@
 set -euo pipefail
 
 usage() {
-  printf 'Usage: %s --pack <campaign-id> (--dry-run|--execute) [--build deepseek-1214-next-typed|deepseek-1214-c4-v9k|deepseek-1214-c4-v9|deepseek-1214-c4-v8|deepseek-1214-c4-v7|deepseek-1214-c4-vq4|deepseek-1214-c4-server|deepseek-main-cand1222|deepseek-main-next|deepseek-main|deepseek-1214-max-c2] [--allow-rollback] [--accept-gate-status] [--yes]\n' "$0"
+  printf 'Usage: %s --pack <campaign-id> (--dry-run|--execute) [--build deepseek-1214-release-next|deepseek-1214-next-typed|deepseek-1214-c4-v9k|deepseek-1214-c4-v9|deepseek-1214-c4-v8|deepseek-1214-c4-v7|deepseek-1214-c4-vq4|deepseek-1214-c4-server|deepseek-main-cand1222|deepseek-main-next|deepseek-main|deepseek-1214-max-c2] [--allow-rollback] [--accept-gate-status] [--yes]\n' "$0"
   printf '       %s --rollback-network (--dry-run|--execute)\n' "$0"
   cat <<'HELP'
 
@@ -19,9 +19,9 @@ split, run that gate with --keep-ranked and its unfinished parts, or start an ol
 lineage exception after printing the missing commits; it does not waive build or gate pins.
 A dry run can preview a pending main gate or an occupied proxy without changing either.
 
-A pack qualified by deepseek_pack_gate.py starts with the build it was tested on, --build deepseek-1214-next-typed, deepseek-1214-c4-v9k, deepseek-1214-c4-v9, deepseek-1214-c4-v8, deepseek-1214-c4-v7 or deepseek-1214-c4-server. Its receipt
+A pack qualified by deepseek_pack_gate.py starts with the build it was tested on, --build deepseek-1214-release-next, deepseek-1214-next-typed, deepseek-1214-c4-v9k, deepseek-1214-c4-v9, deepseek-1214-c4-v8, deepseek-1214-c4-v7 or deepseek-1214-c4-server. Its receipt
 out/tmp-prod/deepseek-pack-gate/<pack>/complete.json supplies every pin, the pair split,
---expert-primary-pins and, for a pack that needs it, --expert-helper-margin (c4-v9, c4-v9k and next-typed only), all as tested; without it, or with another pack or server, nothing starts.
+--expert-primary-pins and, for a pack that needs it, --expert-helper-margin (c4-v9 and later only), and the file of --expert-placement-counts (release-next only), all as tested; without it, or with another pack or server, nothing starts.
 A receipt that leaves out a measured part, or whose coding score is clearly worse or unknown, also needs
 --accept-gate-status; the reason goes into the manifest.
 Back to 03u4n on its previous build, after stopping the container:
@@ -110,7 +110,7 @@ case ${1-} in
         --yes) [[ $yes == false ]] || usage_error; yes=true ;;
         --allow-rollback) ((${#allow_rollback[@]} == 0)) || usage_error; allow_rollback=("$1") ;;
         --build)
-          [[ -z $build_choice && ${2-} =~ ^(deepseek-1214-next-typed|deepseek-1214-c4-v9k|deepseek-1214-c4-v9|deepseek-1214-c4-v8|deepseek-1214-c4-v7|deepseek-1214-c4-vq4|deepseek-1214-c4-server|deepseek-main-cand1222|deepseek-main-next|deepseek-main|deepseek-1214-max-c2)$ ]] || usage_error
+          [[ -z $build_choice && ${2-} =~ ^(deepseek-1214-release-next|deepseek-1214-next-typed|deepseek-1214-c4-v9k|deepseek-1214-c4-v9|deepseek-1214-c4-v8|deepseek-1214-c4-v7|deepseek-1214-c4-vq4|deepseek-1214-c4-server|deepseek-main-cand1222|deepseek-main-next|deepseek-main|deepseek-1214-max-c2)$ ]] || usage_error
           build_choice=$2; shift ;;
         *) usage_error ;;
       esac
@@ -135,7 +135,7 @@ build_subpath=${build_choice:-deepseek-main-cand1222}
 # for deepseek-main-next: its gate ran at 262144, and the owner accepted the larger limit for it on
 # 2026-12-21, because its server code already served 1M-token prompts on 2026-12-17.
 case $build_subpath in
-  deepseek-1214-next-typed | deepseek-1214-c4-v9k | deepseek-1214-c4-v9 | deepseek-1214-c4-v8 | deepseek-1214-c4-v7 | deepseek-1214-c4-vq4 | deepseek-1214-c4-server | deepseek-main-cand1222) max_context=409600 gate_context=409600 ;;
+  deepseek-1214-release-next | deepseek-1214-next-typed | deepseek-1214-c4-v9k | deepseek-1214-c4-v9 | deepseek-1214-c4-v8 | deepseek-1214-c4-v7 | deepseek-1214-c4-vq4 | deepseek-1214-c4-server | deepseek-main-cand1222) max_context=409600 gate_context=409600 ;;
   deepseek-main-next) max_context=409600 gate_context=262144 ;;
   *) max_context=262144 gate_context=262144 ;;
 esac
@@ -285,10 +285,12 @@ artifact_host="$checkout$artifact"
 run="$checkout/out/worktrees/deepseek-1214-max-c2/out/tmp-vw/runs/max-$pack"
 primary_pins=()
 helper_margin=()
+placement_counts=()
+counts_mount=()
 
 # A pack of deepseek_pack_gate.py: one receipt pins the pack, server, image, split and pins together.
 pack_receipt="$checkout/out/tmp-prod/deepseek-pack-gate/$pack/complete.json"
-[[ $build_subpath != deepseek-1214-next-typed ]] ||
+[[ $build_subpath != deepseek-1214-@(release-next|next-typed) ]] ||
   pack_receipt="$checkout/out/tmp-prod/$build_subpath-packs/$pack/complete.json"
 read_pack_receipt() {
   [[ -f $pack_receipt ]] || fail "no complete pack gate receipt: $pack_receipt"
@@ -318,9 +320,17 @@ wrong += [
 ]
 margin = receipt.get("helper_margin_mib", 512)  # Older gates have no other margin.
 if margin not in (128, 512) or margin != 512 and build not in (
-    "deepseek-1214-c4-v9", "deepseek-1214-c4-v9k", "deepseek-1214-next-typed"
+    "deepseek-1214-c4-v9", "deepseek-1214-c4-v9k", "deepseek-1214-next-typed", "deepseek-1214-release-next"
 ):
     wrong.append(f"helper_margin_mib {margin} on {build}")
+counts = receipt.get("placement_counts") or {"path": "", "sha256": "compiled"}
+if counts["path"] and build != "deepseek-1214-release-next":
+    wrong.append(f"placement_counts on {build}")
+elif counts["path"] and (
+    not Path(counts["path"]).is_file()
+    or hashlib.sha256(Path(counts["path"]).read_bytes()).hexdigest() != counts["sha256"]
+):
+    wrong.append(f"placement_counts {counts['path']}")
 parts = Path(path).parent
 blocking = {"correct", "startup", "longctx", "server"}
 measured = {"speed", "coding", "turns", "leaks", "replies", "starts"}
@@ -346,11 +356,11 @@ if missing:
 print(receipt["release_sha256"], receipt["image"], receipt["artifact_sha256"], path,
       hashlib.sha256(raw).hexdigest(), "true" if flagged else "false", json.dumps(decision),
       receipt["source_revision"], receipt["expert_pair_split"], receipt["expert_primary_pins"],
-      margin, sep="\n")
+      margin, counts["sha256"], counts["path"], sep="\n")
 PY
 }
 
-if [[ $build_subpath == deepseek-1214-@(next-typed|c4-v9k|c4-v9|c4-v8|c4-v7|c4-vq4|c4-server) ]]; then
+if [[ $build_subpath == deepseek-1214-@(release-next|next-typed|c4-v9k|c4-v9|c4-v8|c4-v7|c4-vq4|c4-server) ]]; then
   bindings=$(read_pack_receipt) || fail 'the pack gate receipt does not admit this start'
   if [[ ! -f $artifact_host ]]; then
     artifact="/models/deepseek-1214-packs/$pack/superset.ninfer"
@@ -565,13 +575,19 @@ if [[ $mode == --dry-run || $build != "$pack_gate_build" ]]; then
     server_sha=${actual%% *}
     [[ $server_sha == "$revision_server_sha" ]] || fail 'main server SHA-256 differs from its build identity'
   fi
-  if [[ $build_subpath == deepseek-1214-@(next-typed|c4-v9k|c4-v9|c4-v8|c4-v7|c4-vq4|c4-server) ]]; then
+  if [[ $build_subpath == deepseek-1214-@(release-next|next-typed|c4-v9k|c4-v9|c4-v8|c4-v7|c4-vq4|c4-server) ]]; then
     [[ $server_sha == "${pins[0]}" && $source_revision == "${pins[7]}" ]] ||
       fail 'the pack gate ran another server than this build'
     pair_split=(--expert-pair-split "${pins[8]}")
     [[ ${pins[9]} == auto ]] || primary_pins=(--expert-primary-pins "${pins[9]}")
     [[ ${pins[10]} == 512 ]] || helper_margin=(--expert-helper-margin "${pins[10]}")
-    printf 'Pack gate receipt: %s\nExpert pair split: %s\nPrimary pins: %s\nHelper margin: %s MiB\n' "$pack_receipt" "${pins[8]}" "${pins[9]}" "${pins[10]}"
+    if [[ ${pins[11]} != compiled ]]; then
+      # The path that the pack gate used, which the option also names.
+      placement_counts=(--expert-placement-counts "${pins[11]}:/packs/placement-counts.txt")
+      counts_mount=(--mount "type=bind,src=${pins[12]},dst=/packs/placement-counts.txt,readonly")
+    fi
+    printf 'Pack gate receipt: %s\nExpert pair split: %s\nPrimary pins: %s\nHelper margin: %s MiB\nPlacement counts: %s %s\n' \
+      "$pack_receipt" "${pins[8]}" "${pins[9]}" "${pins[10]}" "${pins[11]}" "${pins[12]-}"
   elif [[ $build != "$pack_gate_build" ]]; then
     release_gate="$checkout/out/tmp-prod/$build_subpath-gate/complete.json"
     if [[ ! -f $release_gate && $mode == --dry-run ]]; then
@@ -626,7 +642,7 @@ server_argv=(
   "$server" "$artifact" --expert-profile decomp
   --ngram-table "$engram" --ngram-ram-capacity 4096
   --expert-helper-pci 0000:03:00.0 --expert-helper-pci 0000:16:00.0 --expert-residency static
-  "${pair_split[@]}" "${primary_pins[@]}" "${helper_margin[@]}"
+  "${pair_split[@]}" "${primary_pins[@]}" "${helper_margin[@]}" "${placement_counts[@]}"
   --spec dspark --adaptive-draft --prefill-mode replay
   --expert-route-profile "/src/$telemetry/deepseek-expert-route-profile.json"
   --speculation-log "/src/$telemetry/deepseek-speculation.jsonl"
@@ -684,6 +700,7 @@ docker_argv=(
   --mount "type=volume,src=$build_volume,dst=$build,volume-subpath=$build_subpath,volume-nocopy,readonly"
   --mount "type=bind,src=$artifact_host,dst=$artifact,readonly"
   --mount "type=bind,src=$engram_host,dst=$engram,readonly"
+  "${counts_mount[@]}"
   --mount "type=bind,src=$queue_lock,dst=/locks/gpu-queue,readonly"
   --mount "type=bind,src=$gpu_lock,dst=/locks/gpu,readonly"
   --mount "type=bind,src=$incident/console.log,dst=/incident/console.log"

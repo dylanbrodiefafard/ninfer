@@ -25,10 +25,10 @@ from pathlib import Path
 import deepseek_codec_gate as codec
 import deepseek_main_gate as gate
 
-ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-message-checkpoint"
+ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-release-next-messages"
 BUILDS = {
     "before": Path("/build/deepseek-1214-recheck-load"),
-    "after": Path("/build/deepseek-1214-message-checkpoint"),
+    "after": Path("/build/deepseek-1214-release-next"),
 }
 NAME = "ninfer-deepseek-message-checkpoint"
 PACKS = gate.CHECKOUT / "models/deepseek-1214-packs"

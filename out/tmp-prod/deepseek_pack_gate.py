@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify one new 1214 expert pack against 03u4n on the build deepseek-1214-placement-counts.
+"""Qualify one new 1214 expert pack against 03u4n on the build deepseek-1214-release-next.
 
 Both packs run on the same build in the same session. Parts, in running order:
   correct  whole-model logits in three placements, one with every record moved to another card, then
@@ -27,8 +27,8 @@ given as a command of its own at any moment, says that they have stopped: the ti
 next. --play-on takes it back, or says that people play again; with --play-from since when. If nobody says
 anything, the timed parts run from --speed-latest on. --report decides on the quiet pairs alone and shows
 the others apart. The evening also runs the codec gate of this build (seal it first: deepseek_codec_gate.py
---build deepseek-1214-placement-counts --seal); without its pass there is no receipt. The codec gate sealed in
-the worktree deepseek-1214-placement-counts runs only from there: finish all its parts, `margin` too, before
+--build deepseek-1214-release-next --seal); without its pass there is no receipt. The codec gate sealed in
+the worktree deepseek-1214-release-next runs only from there: finish all its parts, `margin` too, before
 an evening from another worktree.
 
 What a finished campaign of the same pack on deepseek-1214-c4-v9k measured is taken over where it holds for
@@ -85,7 +85,7 @@ from deepseek_codec_gate import Limit
 from deepseek_main_lineage import verify as verify_lineage
 from engram_ab_worker import atomic_json, connection
 
-BUILD = Path("/build/deepseek-1214-placement-counts")
+BUILD = Path("/build/deepseek-1214-release-next")
 RUNS = gate.CHECKOUT / f"out/tmp-prod/{BUILD.name}-packs"
 # The build whose campaigns take_earlier() reads.
 EARLIER_BUILD = "deepseek-1214-c4-v9k"
@@ -95,7 +95,7 @@ NAME = "ninfer-deepseek-pack-gate"
 PINS = ("auto", "none")
 # The server's default --expert-helper-margin, MiB. pack.py marks a pack that needs a smaller one.
 DEFAULT_MARGIN = 512
-MARGIN_BUILDS = ("deepseek-1214-c4-v9k", "deepseek-1214-placement-counts")
+MARGIN_BUILDS = ("deepseek-1214-c4-v9k", "deepseek-1214-release-next")
 BINARIES = (gate.SERVER, gate.ENGINE_TEST, codec.P5)
 PRIVATE = Path("/home/battlefront/ai/deepseek-1214-calib/private")
 # Replies to recorded requests, by pack, of this build's campaigns and of the earlier build's.

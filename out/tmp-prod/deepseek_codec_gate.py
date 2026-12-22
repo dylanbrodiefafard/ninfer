@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify the deepseek-1214-placement-counts build on every card against deepseek-1214-c4-v9k.
+"""Qualify the deepseek-1214-release-next build on every card against deepseek-1214-c4-v9k.
 
 Six parts, each under only the GPU locks it needs, so the first three can run beside work on the other
 cards:
@@ -70,9 +70,9 @@ import deepseek_main_gate as gate
 from deepseek_main_gate import Cell
 from engram_ab_worker import atomic_json
 
-ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-placement-counts-gate"
+ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-release-next-gate"
 WORKTREES = gate.CHECKOUT / "out/worktrees"
-WORKTREE = WORKTREES / "deepseek-1214-placement-counts"
+WORKTREE = WORKTREES / "deepseek-1214-release-next"
 # mixcodec_synthetic.py of deepseek-1214-codec-vq4 wrote it, without VQ4B7: a pack holds at most six
 # codecs. The Op tests cover VQ4B7. The runs do not stream weights from this disk.
 MIXED = Path("/home/battlefront/ai/deepseek-1214-codec-vq4/full/mixed.ninfer")
@@ -84,11 +84,11 @@ TIMED_RUN = gate.CHECKOUT / "out/tmp-prod/TIMED-RUN"
 PANELS = gate.CHECKOUT / "out/sol/deepseek-v41/s7b/panels"
 BUILDS = {
     "base": Path("/build/deepseek-1214-c4-v9k"),
-    "codec": Path("/build/deepseek-1214-placement-counts"),
+    "codec": Path("/build/deepseek-1214-release-next"),
 }
 # The builds under test and their worktrees; each has its own plan and receipts.
 CODEC_BUILDS = {
-    "deepseek-1214-placement-counts": "deepseek-1214-placement-counts",
+    "deepseek-1214-release-next": "deepseek-1214-release-next",
 }
 CUDA_TEST = "tests/ninfer_iq_clamped_experts_test"
 HIP_TEST = "tests/ninfer_iq_clamped_experts_helper_test"
@@ -114,7 +114,7 @@ class Limit:
 
 # The results of deepseek_helper_check.py, and its parts that test the kernels this build changes: those of
 # the R9700s, and the 5090's joins and mHC kernels.
-HELPER_CHECK = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-placement-counts"
+HELPER_CHECK = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-release-next"
 HELPER_CHECK_PARTS = ("kernels", "op", "sanitizer")
 KERNEL_SCRIPT = "uniform_kernels.py"
 # The Op tests print a line per case; P5 is silent while it loads 93 GB and replays packets.
