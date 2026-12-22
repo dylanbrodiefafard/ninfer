@@ -413,7 +413,8 @@ difference is 0.0113, with a 90% t interval over sessions of 0.0036 to 0.0191.
 - **Rebuilt with factor 2,** B with 1 GB more has 1.0% less error plus missed share, below the 2% that the rule asks for. The fitted KL
   gain is 0.0006, and turn control falls from 63 / 67% to 59 / 62%.
 - **Noise:** `null` alone has a KL of 0.0060, and `packed` had 0.0568, 0.0583 and 0.0613 in three runs.
-- **Next pack:** start with the measured factor.
+- **Next pack:** start with a factor of 2.4 (`--gate-factor 2.4`), the fit of the plane and dose arms. The rule's cap of 2 was for
+  Wednesday's lists only.
 
 ## 4c. The test of VQ4B6, and what the coding part showed
 
@@ -543,6 +544,8 @@ The panel has 8 sessions with 3 different prompts (5, 2 and 1 sessions). The coo
   corpus, and 0026 shares 64 scored rows with it.
 - **News** (9 stories, 1,152 rows): `vq4-down` -0.0114 (-0.0261 to +0.0033), `vq4f` +0.0059 (-0.0057 to +0.0174).
 - **Gate and up with error feedback help,** even beside VQ4B6 downs. The list in use, with IQ1_M downs beside them, is not tested directly.
+- **Which list:** B with 1 GB more needs the server test `margin`, which fills both R9700s to the limit. If that fails, `b-downs` takes its
+  place. `bm-downs` stays a spare: at the smaller size it has more turn control, but misses 4.28% on coding and 4.88% on recent private chats.
 - **Noise:** `packed-again` differs from `packed` by -0.0005 on average, by up to 0.0066 in one session and 1.1 in one row. Only 128
   of 1,024 rows are equal.
 
