@@ -210,7 +210,7 @@ class CandidateGateTest(unittest.TestCase):
         argv = candidate.launch_argv(config, ["ab"])
         volumes = [item for item in argv if item.startswith("type=volume")]
         self.assertEqual(len(volumes), 1)
-        self.assertIn("volume-subpath=deepseek-main-cand1222,", volumes[0])
+        self.assertIn("volume-subpath=deepseek-main-cand1222-loop,", volumes[0])
         self.assertIn(f"type=bind,src={candidate.ROOT},dst=/ab", argv)
         self.assertIn(f"type=bind,src={candidate.gate.RECOVERY},dst=/private", argv)
         self.assertEqual(argv[argv.index("--name") + 1], candidate.NAME)
@@ -381,7 +381,8 @@ class CandidateGateTest(unittest.TestCase):
         script = (Path(candidate.__file__).parent / "start-deepseek-1214.sh").read_text()
         limit = candidate.MAX_CONTEXT
         self.assertIn(
-            f"deepseek-main-cand1222) max_context={limit} gate_context={limit} ;;", script
+            f"deepseek-main-cand1222-loop|deepseek-main-cand1222) max_context={limit} gate_context={limit} ;;",
+            script,
         )
         # The fallback's receipt keeps the limit that its gate ran with.
         self.assertIn(f"deepseek-main-next) max_context={limit} gate_context=262144 ;;", script)

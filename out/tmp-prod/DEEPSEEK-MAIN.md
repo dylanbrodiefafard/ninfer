@@ -95,7 +95,16 @@ nothink-close branch was not merged.
 `strict`), `deepseek-1214-close-continue` (hidden close), `deepseek-1214-balance`
 (`--expert-pair-split`) and the ledger documents of `deepseek-1214-ledger`. `deepseek_candidate_gate.py` qualifies it. That script runs the measuring code of
 the gate scripts below with one set of pins, one container name and receipts under
-`out/tmp-prod/deepseek-main-cand1222-gate/`; the other scripts keep the pins of their own builds.
+`out/tmp-prod/deepseek-main-cand1222-loop-gate/`; the other scripts keep the pins of their own builds.
+
+On this branch, `deepseek-main-cand1222-loop`, the script qualifies the build in
+`/build/deepseek-main-cand1222-loop`: the same sources plus one commit, `3b485b92c`, which shortens the
+5090's expert decode loop and changes no result of it. Of the 35 kernels in that object only the 18
+decode kernels differ from the frozen candidate's, and each is identical, instruction for instruction, to
+one that passed the Op comparison and memcheck on the 5090 on 2026-12-22. The R9700 kernels are
+unchanged. The frozen candidate keeps its own worktree, `deepseek-main-cand1222` at `1d020f39f`, with its
+own gate, container name and receipts, so the two never share a result. To fall back to it, run its gate
+and its start script from that worktree.
 
 ```sh
 python3.11 -B out/tmp-prod/deepseek_candidate_gate.py --dry-run
@@ -165,11 +174,11 @@ Run the parts in this order, each as its own `--only` step. Repeat a command to 
   there. The gate prints INSPECT for a top-1 result within 3 points below the limit, or a mean KL above
   0.018. After a failure the logits stay in the attempt's directory.
 - **Comparison with `deepseek-main-next`.** The `ranked` arm stands for it, so no A/B of the two binaries
-  is planned: no kernel, Op or GPU schedule differs, `ranked` places every record as before, and the loop
-  guard costs about 25 ns per token on the CPU. After `ab`, the gate also prints the `ranked` visits
-  against that build's own visits of 2026-12-21 for the same prompts and seeds, and flags a placement that
-  differs from that build's. The visits ran hours apart, so
-  only a clear loss there (an interval wholly below zero at C4 or C6) calls for a direct A/B.
+  is planned: apart from the 5090's faster expert decode loop no kernel, Op or GPU schedule differs,
+  `ranked` places every record as before, and the loop guard costs about 25 ns per token on the CPU.
+  After `ab`, the gate also prints the `ranked` visits against that build's own visits of 2026-12-21 for
+  the same prompts and seeds, and flags a placement that differs from that build's. The visits ran hours
+  apart, so only a clear loss there (an interval wholly below zero at C4 or C6) calls for a direct A/B.
 
 ## The deepseek-1214-short-loops check
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify the deepseek-main-cand1222 build and decide its expert pair split.
+"""Qualify the deepseek-main-cand1222-loop build and decide its expert pair split.
 
 Runs the parts of deepseek_main_gate.py, deepseek_short_loops_gate.py, deepseek_close_continue_gate.py
 and deepseek_balance_gate.py on one build, with one set of pins, receipts and one container name:
@@ -47,9 +47,9 @@ from deepseek_main_lineage import LEGACY_SHA
 from deepseek_main_lineage import verify as verify_lineage
 from engram_ab_worker import atomic_json, connection, get
 
-ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-main-cand1222-gate"
-BUILD = Path("/build/deepseek-main-cand1222")
-NAME = "ninfer-deepseek-main-cand1222-gate"
+ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-main-cand1222-loop-gate"
+BUILD = Path("/build/deepseek-main-cand1222-loop")
+NAME = "ninfer-deepseek-main-cand1222-loop-gate"
 P5 = "src/targets/deepseek_v4_1_flash/ninfer_deepseek_v4_1_flash_p5"
 # The binaries of the build under test; a new build needs new values.
 PINS = {

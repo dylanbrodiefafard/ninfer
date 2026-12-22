@@ -3,7 +3,7 @@
 set -euo pipefail
 
 usage() {
-  printf 'Usage: %s --pack <campaign-id> (--dry-run|--execute) [--build deepseek-main-cand1222|deepseek-main-next|deepseek-main|deepseek-1214-max-c2] [--allow-rollback] [--accept-gate-status] [--yes]\n' "$0"
+  printf 'Usage: %s --pack <campaign-id> (--dry-run|--execute) [--build deepseek-main-cand1222-loop|deepseek-main-cand1222|deepseek-main-next|deepseek-main|deepseek-1214-max-c2] [--allow-rollback] [--accept-gate-status] [--yes]\n' "$0"
   printf '       %s --rollback-network (--dry-run|--execute)\n' "$0"
   cat <<'HELP'
 
@@ -12,7 +12,7 @@ active and queued GPU jobs. If the old builder still owns the ninfer alias,
 execute shows the exact disconnect command and asks before removing its entire
 proxy endpoint. --yes skips only that confirmation; dry run never disconnects.
 
-Production defaults to the deepseek-main-cand1222 build; each main build needs its own
+Production defaults to the deepseek-main-cand1222-loop build; each main build needs its own
 completed gate. The expert pair split comes from that gate's receipt alone: complete.json of
 deepseek_candidate_gate.py names layer-balanced only after its A/B passed. To undo a balanced
 split, run that gate with --keep-ranked and its unfinished parts, or start an older build. --allow-rollback permits a
@@ -101,7 +101,7 @@ case ${1-} in
         --yes) [[ $yes == false ]] || usage_error; yes=true ;;
         --allow-rollback) ((${#allow_rollback[@]} == 0)) || usage_error; allow_rollback=("$1") ;;
         --build)
-          [[ -z $build_choice && ${2-} =~ ^(deepseek-main-cand1222|deepseek-main-next|deepseek-main|deepseek-1214-max-c2)$ ]] || usage_error
+          [[ -z $build_choice && ${2-} =~ ^(deepseek-main-cand1222-loop|deepseek-main-cand1222|deepseek-main-next|deepseek-main|deepseek-1214-max-c2)$ ]] || usage_error
           build_choice=$2; shift ;;
         *) usage_error ;;
       esac
@@ -121,12 +121,12 @@ legacy_proxy_ip=172.20.0.19
 build_reader=ninfer-builder-dylan
 port=8002
 build_volume=ninfer-dylan-varwidth-build
-build_subpath=${build_choice:-deepseek-main-cand1222}
+build_subpath=${build_choice:-deepseek-main-cand1222-loop}
 # The served context limit, and the one that the build's gate must have run with. They differ only
 # for deepseek-main-next: its gate ran at 262144, and the owner accepted the larger limit for it on
 # 2026-12-21, because its server code already served 1M-token prompts on 2026-12-17.
 case $build_subpath in
-  deepseek-main-cand1222) max_context=409600 gate_context=409600 ;;
+  deepseek-main-cand1222-loop|deepseek-main-cand1222) max_context=409600 gate_context=409600 ;;
   deepseek-main-next) max_context=409600 gate_context=262144 ;;
   *) max_context=262144 gate_context=262144 ;;
 esac
