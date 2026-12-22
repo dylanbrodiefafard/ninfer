@@ -220,6 +220,22 @@ codec.main()
             with self.assertRaises(RuntimeError):
                 codec.op_cases(text)
 
+    def test_mxfp4_needs_a_passing_log_of_the_same_test(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.assertRaisesRegex(RuntimeError, "not qualified"):
+                codec.mxfp4_qualified(root, "a")
+            (root / "mxfp4-rerun.log").write_text("173 cases, 0 failed\n")
+            with self.assertRaisesRegex(RuntimeError, "not qualified"):
+                codec.mxfp4_qualified(root, "a")
+            (root / "mxfp4-rerun.sha256").write_text("a\n")
+            self.assertEqual(codec.mxfp4_qualified(root, "a")["cases"], 173)
+            with self.assertRaisesRegex(RuntimeError, "another R9700 test"):
+                codec.mxfp4_qualified(root, "b")
+            (root / "mxfp4-rerun.log").write_text("173 cases, 2 failed\n")
+            with self.assertRaisesRegex(RuntimeError, "passing cases"):
+                codec.mxfp4_qualified(root, "a")
+
     def test_a_changed_pack_stops_the_pair_part(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "pack"
