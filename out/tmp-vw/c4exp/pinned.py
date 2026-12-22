@@ -52,6 +52,11 @@ class Sources:
             raise ImportError(f"C4 project module has no source loader: {origin}")
         return spec
 
+    # importlib.metadata asks the installed finder for distributions. Without this, entry-point
+    # lookups come back empty and Triton finds no backend.
+    find_distributions = staticmethod(PathFinder.find_distributions)
+    invalidate_caches = staticmethod(PathFinder.invalidate_caches)
+
     def digests(self):
         return {
             str(path): hashlib.sha256(data).hexdigest() for path, data in sorted(self.files.items())

@@ -8,6 +8,10 @@ nice -n -5 bash out/tmp-vw/c4exp/launch.sh --check   # CPU only; no GPU probes, 
 nice -n -5 bash out/tmp-vw/c4exp/launch.sh --until 'tomorrow 03:00'
 ```
 
+Before each unit, a separate process compiles and runs the replay's compiled kernels on small
+inputs and compares them with their eager CPU results. It takes seconds, writes to the unit's log,
+and stops the queue on failure. Its compiled graphs never enter the measured replay.
+
 Omitting `--until` leaves the worker without a time-of-day cutoff. `--unit UNIT` selects one unit.
 Apply niceness from the host shell as for PM6; the transient services use the user manager's
 priority, not a negative `Nice=` property. Use cgroup v2 and the existing ATTR/measure worktrees

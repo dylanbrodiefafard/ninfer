@@ -16,6 +16,7 @@ import unittest
 import uuid
 from contextlib import contextmanager
 from importlib.machinery import PathFinder
+from importlib.metadata import entry_points
 from pathlib import Path
 from unittest.mock import patch
 
@@ -537,6 +538,24 @@ class ResumeTest(unittest.TestCase):
                     self.assertEqual(sources.digests(), {str(path): R.sha(current)})
                 finally:
                     sys.modules.pop(name, None)
+
+    def test_pinned_imports_keep_installed_entry_points_visible(self):
+        # Triton discovers its GPU backends through importlib.metadata entry points.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            info = root / "c4_test_backend-1.0.dist-info"
+            info.mkdir()
+            info.joinpath("METADATA").write_text("Name: c4-test-backend\nVersion: 1.0\n")
+            info.joinpath("entry_points.txt").write_text("[c4.test]\nbackend = c4_test_backend\n")
+            sources = Sources((root,))
+            with (
+                patch.object(sys, "path", [str(root), *sys.path]),
+                patch.object(
+                    sys, "meta_path", [sources if f is PathFinder else f for f in sys.meta_path]
+                ),
+            ):
+                names = [entry.name for entry in entry_points(group="c4.test")]
+            self.assertEqual(names, ["backend"])
 
     def test_changed_input_does_not_reuse_raw_or_report(self):
         receipt = {

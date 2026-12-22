@@ -417,13 +417,45 @@ def summary(doc, column, analyze):
     return entry
 
 
+def smoke():
+    """Compile and run the replay's compiled kernels against their eager CPU results.
+
+    This runs in its own process, so its compiled graphs never enter the measured replay.
+    """
+    device = torch.device("cuda")
+    compiled, eager = B.ExpertDecode(device), B.ExpertDecode(torch.device("cpu"))
+    rng = torch.Generator().manual_seed(0)
+    for rows, cols in ((2304, 5120), (5120, 2304)):
+        data = torch.randint(256, (1, rows, cols // 2), dtype=torch.uint8, generator=rng)
+        scales = torch.randint(100, 140, (1, rows, cols // 32), dtype=torch.uint8, generator=rng)
+        actual = compiled.mxfp4(data.to(device), scales.to(device)).cpu()
+        R.require(torch.equal(actual, eager.mxfp4(data, scales)), "compiled MXFP4 decode differs")
+    queries, heads, keys = 32, B.ref.INDEX_HEADS, 4096
+    inputs = (
+        torch.randn((queries, heads, keys), generator=rng),
+        torch.randn((queries, heads), generator=rng),
+        torch.arange(keys)[None],
+        torch.arange(keys - queries, keys)[:, None],
+    )
+    actual = compiled.index_scores(*(value.to(device) for value in inputs)).cpu()
+    expected = eager.index_scores(*inputs)
+    R.require(
+        torch.allclose(actual, expected, rtol=1e-5, atol=1e-5), "compiled index scores differ"
+    )
+    print("smoke: compiled kernels match")
+
+
 def main(commits, sources):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--smoke", action="store_true")
     parser.add_argument("units", nargs="+", choices=tuple(UNITS))
     args = parser.parse_args()
     if not args.check and len(args.units) != 1:
         parser.error("run one unit at a time through launch.sh")
+    if args.smoke:
+        smoke()
+        return
     work = Path(os.environ["PI_WORKER_ROOT"]) / "c4exp"
     helper = work / "inputs/analyze.py"
     spec = importlib.util.spec_from_file_location("analyze", helper)

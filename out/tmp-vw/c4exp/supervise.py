@@ -445,12 +445,14 @@ def queue(py, units, fds):
                 available = min(available, int(limit) - int((group / "memory.current").read_text()))
         if available < 45 * 1024**3:
             raise StopRun("host or worker memory headroom below 45 GiB")
-        with (work / f"{unit}.log").open("ab") as log:
-            run = subprocess.run(
-                replay_command(py, [unit]), stdout=log, stderr=log, pass_fds=fds, check=False
-            )
-        if run.returncode:
-            raise StopRun(f"{unit} failed; see its private log")
+        # The smoke run takes seconds and fails before the replay loads any weights.
+        for name, args in ((f"{unit} smoke", ["--smoke", unit]), (unit, [unit])):
+            with (work / f"{unit}.log").open("ab") as log:
+                run = subprocess.run(
+                    replay_command(py, args), stdout=log, stderr=log, pass_fds=fds, check=False
+                )
+            if run.returncode:
+                raise StopRun(f"{name} failed; see {unit}.log in the private c4exp directory")
     return 0
 
 
