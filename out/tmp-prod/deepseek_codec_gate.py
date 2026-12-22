@@ -125,6 +125,7 @@ STEPS = {
         "cuda-vq4b6": ORACLE,
         "cuda-vq4b7": ORACLE,
         "cuda-uniform": Limit(4, 3, 15),
+        "cuda-narrow": Limit(3, 3, 10),
     },
     "racecheck": dict.fromkeys((*RACECHECK_KERNELS, RACECHECK_REST), RACECHECK),
     "helper": dict.fromkeys(
@@ -595,6 +596,8 @@ def primary_part(steps, _config):
         "vq4b7": oracle("cuda-vq4b7", "--vq4b7"),
         # The uniform decode kernels of today's packs, which uniform_kernels.py does not compare.
         "uniform": oracle("cuda-uniform"),
+        # Layers with fewer than 192 experts, which the new packs have.
+        "narrow": oracle("cuda-narrow", "--narrow"),
     }
 
 
