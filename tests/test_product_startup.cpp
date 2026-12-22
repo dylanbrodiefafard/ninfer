@@ -93,6 +93,9 @@ void check_deepseek_capacity() {
     rejects(options, "--prefill-mode replay needs --prefill-chunk");
     options.prefill_chunk = 128;
     DeepSeek::validate_options(options);
+    options.expert_pair_split = ExpertPairSplit::LayerBalanced;
+    rejects(options, "--expert-pair-split needs two static helpers");
+    options.expert_pair_split.reset();
     options.expert_helper_pcis = {"0000:13:00.0"};
     rejects(options, "--prefill-mode replay with one --expert-helper-pci");
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER

@@ -93,7 +93,8 @@ constexpr std::string_view kUsage =
   --prefill-mode full|replay  run prompt steps in the selected mode (default full)
   --expert-helper-pci ADDRESS  select an R9700 by PCI address
   --expert-profile NAME        select cal1, code or decomp on the 1214 superset
-  --pair-placement MODE        band (default), interleaved, symmetric-mirrors, or ranked-mirrors
+  --pair-placement MODE        band (default), interleaved, symmetric-mirrors, ranked-mirrors,
+                               or layer-balanced
   --expert-flex-mirrors        seed primary KV-backed mirrors of helper records
   --mirror-dispatch MODE       use (default), durable, or partition-only; keeps the seeded copies
   --live-flex-speed            service flex at each timed decode boundary (default holds refill)
@@ -193,9 +194,11 @@ Options parse(int argc, char** argv) {
                 o.pair_placement = ds::ExpertPairPlacementMode::SymmetricMirrors;
             } else if (mode == "ranked-mirrors") {
                 o.pair_placement = ds::ExpertPairPlacementMode::RankedMirrors;
+            } else if (mode == "layer-balanced") {
+                o.pair_placement = ds::ExpertPairPlacementMode::LayerBalanced;
             } else {
                 throw std::invalid_argument("--pair-placement must be band, interleaved, "
-                                            "symmetric-mirrors, or ranked-mirrors");
+                                            "symmetric-mirrors, ranked-mirrors, or layer-balanced");
             }
         } else if (a == "--expert-flex-mirrors") {
             o.flex_mirrors = true;
@@ -238,7 +241,7 @@ Options parse(int argc, char** argv) {
     if (!use_pair && o.pair_placement != ds::ExpertPairPlacementMode::RankedBand) {
         throw std::invalid_argument("pair placement requires two helpers");
     }
-    if (o.adaptive && o.pair_placement == ds::ExpertPairPlacementMode::RankedMirrors) {
+    if (o.adaptive && ds::stocks_ranked_mirrors(o.pair_placement)) {
         throw std::invalid_argument("ranked mirrors require static residency");
     }
     if (use_pair && (o.exchange_test || o.hysteresis)) {
@@ -252,15 +255,15 @@ Options parse(int argc, char** argv) {
     }
     const bool startup_mirrors =
         o.pair_placement == ds::ExpertPairPlacementMode::SymmetricMirrors ||
-        o.pair_placement == ds::ExpertPairPlacementMode::RankedMirrors;
+        ds::stocks_ranked_mirrors(o.pair_placement);
     if (o.mirror_dispatch != ds::MirrorDispatch::UseCopies &&
         ((!startup_mirrors && !o.flex_mirrors) || o.adaptive || o.live_flex_speed)) {
         throw std::invalid_argument("the P5 mirror dispatch controls need held, static copies");
     }
     if (o.check_stocked_copies &&
-        (o.pair_placement != ds::ExpertPairPlacementMode::RankedMirrors || o.adaptive ||
-         o.flex_mirrors || o.mirror_dispatch != ds::MirrorDispatch::UseCopies ||
-         o.speed_rounds != 0 || !o.logit_output.empty())) {
+        (!ds::stocks_ranked_mirrors(o.pair_placement) || o.adaptive || o.flex_mirrors ||
+         o.mirror_dispatch != ds::MirrorDispatch::UseCopies || o.speed_rounds != 0 ||
+         !o.logit_output.empty())) {
         throw std::invalid_argument("the stocked-copy check needs static ranked mirrors, copy "
                                     "dispatch, and no speed or logit dump");
     }

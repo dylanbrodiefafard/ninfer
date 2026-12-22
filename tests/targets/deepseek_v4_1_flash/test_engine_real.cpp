@@ -104,6 +104,7 @@
 // movement with a short half-life. With both enabled, earlier traffic can change the GPU that
 // runs an expert, so repeat runs check lifecycle and output limits rather than identical tokens.
 // Adding NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI runs the ordered pair on a qualification build.
+// NINFER_DEEPSEEK_V4_1_FLASH_PAIR_SPLIT=layer-balanced (or ranked) sets the pair's record split.
 
 #include "ninfer/engine.h"
 #include "targets/deepseek_v4_1_flash/impl/load/expert_inventory.h"
@@ -257,6 +258,10 @@ ninfer::EngineOptions engine_options(const char* artifact, const char* engram,
         require(!options.expert_helper_pcis.empty(), "the cold helper needs a hot helper address");
         options.expert_helper_pcis.emplace_back(pci);
         options.expert_helper_roles = ninfer::ExpertHelperRoles::Ordered;
+    }
+    if (const char* split = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_PAIR_SPLIT");
+        split != nullptr && *split != '\0') {
+        options.expert_pair_split = ninfer::parse_expert_pair_split_flag(split);
     }
     if (const char* adaptive = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_ADAPTIVE");
         adaptive != nullptr && std::string_view(adaptive) == "1") {

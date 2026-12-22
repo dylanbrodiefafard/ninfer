@@ -144,7 +144,7 @@ ProgramOptions validated(const ProgramOptions& options, const LoadedModel& model
         options.expert_helper_pcis.size() != kMaxExpertHelpers) {
         throw std::invalid_argument("DeepSeek program: pair placement requires two helpers");
     }
-    if (options.pair_placement == ExpertPairPlacementMode::RankedMirrors &&
+    if (stocks_ranked_mirrors(options.pair_placement) &&
         options.expert_residency == runtime::expert_offload::ExpertResidencyMode::Adaptive) {
         throw std::invalid_argument("DeepSeek program: ranked mirrors require static residency");
     }

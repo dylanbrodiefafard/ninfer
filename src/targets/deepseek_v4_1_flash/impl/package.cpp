@@ -100,6 +100,11 @@ void Package::validate_options(const EngineOptions& options,
         throw std::invalid_argument("deepseek-v4.1-flash/gsq-rco-coder: --expert-flex-mirrors "
                                     "needs static helpers or an adaptive pair");
     }
+    if (options.expert_pair_split && (options.expert_helper_pcis.size() != kMaxExpertHelpers ||
+                                      options.expert_residency.mode != ExpertResidency::Static)) {
+        throw std::invalid_argument("deepseek-v4.1-flash/gsq-rco-coder: --expert-pair-split "
+                                    "needs two static helpers");
+    }
     // The DeepSeek policies do not use Flash-Next's round-wide criticality gate.
     reject(options.expert_residency.criticality_gate.has_value(), "--expert-residency-gate");
     if (options.expert_helper_pcis.size() == kMaxExpertHelpers) {

@@ -79,6 +79,18 @@ std::uint32_t dspark_ceiling(const EngineOptions& options) {
     return options.speculative.draft_tokens == 0 ? kDsparkBlock : options.speculative.draft_tokens;
 }
 
+ExpertPairPlacementMode pair_placement_mode(const EngineOptions& options) {
+    if (options.expert_helper_pcis.size() != kMaxExpertHelpers) {
+        return ExpertPairPlacementMode::RankedBand;
+    }
+    if (options.expert_residency.mode == ninfer::ExpertResidency::Adaptive) {
+        return ExpertPairPlacementMode::SymmetricMirrors;
+    }
+    return options.expert_pair_split == ExpertPairSplit::LayerBalanced
+               ? ExpertPairPlacementMode::LayerBalanced
+               : ExpertPairPlacementMode::RankedMirrors;
+}
+
 ProgramOptions program_options(const EngineOptions& options) {
     const bool adaptive = options.expert_residency.mode == ninfer::ExpertResidency::Adaptive;
     return ProgramOptions{
@@ -97,10 +109,7 @@ ProgramOptions program_options(const EngineOptions& options) {
         .dspark                 = options.speculative.backend == SpeculativeBackend::DSpark,
         .expert_helper_pcis     = options.expert_helper_pcis,
         .expert_helper_roles    = options.expert_helper_roles,
-        .pair_placement         = options.expert_helper_pcis.size() != kMaxExpertHelpers
-                                      ? ExpertPairPlacementMode::RankedBand
-                                  : adaptive ? ExpertPairPlacementMode::SymmetricMirrors
-                                             : ExpertPairPlacementMode::RankedMirrors,
+        .pair_placement         = pair_placement_mode(options),
         .expert_pair_budget     = options.deepseek_expert_pair_budget,
         .expert_flex_mirrors    = options.expert_flex_mirrors,
         .expert_residency       = adaptive ? runtime::expert_offload::ExpertResidencyMode::Adaptive
