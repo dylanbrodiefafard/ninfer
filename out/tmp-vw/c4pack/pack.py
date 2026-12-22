@@ -100,12 +100,15 @@ def drop_cached(path, offset, size):
 
 class Pace:
     """Keeps the average rate of this process's bulk reads and writes below a limit, so that
-    production, which reads its Engram rows from the same pool, does not wait for them."""
+    production, which reads its Engram rows from the same pool, does not wait for them. It stops
+    them while a timed GPU run marks the host."""
 
     def __init__(self, megabytes):
         self.rate, self.due, self.total = megabytes * 1e6, 0.0, 0
 
     def __call__(self, count):
+        while TIMED_RUN.exists():
+            time.sleep(5)
         self.total += count
         self.due = max(self.due, time.monotonic()) + count / self.rate
         time.sleep(max(0.0, self.due - time.monotonic()))
