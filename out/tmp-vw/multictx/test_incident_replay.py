@@ -1,5 +1,7 @@
 """CPU checks of the incident replay client against a loopback stub. No GPU and no real server."""
 
+import contextlib
+import io
 import json
 import tempfile
 import threading
@@ -7,6 +9,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 import incident_replay as replay
 from signals import cycle
@@ -59,9 +62,12 @@ class Stub:
         handler.send_response(200)
         handler.end_headers()
         if name in self.silent and body["seed"] != 0:
+            delta = {"reasoning_content": "so " + "word " * 90}
+            event = {"id": f"r{number}", "choices": [{"delta": delta}]}
+            handler.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
             self.stop.wait(20)
             return
-        delta, finish, grammar = self.replies[name]
+        delta, finish, notes = self.replies[name]
         record = {
             "event": "request_done",
             "request": {
@@ -71,10 +77,10 @@ class Stub:
                 "sampling": {"seed": body["seed"]},
             },
             "result": {"prompt_tokens": 7, "completion_tokens": 9, "stop_cause": "eos"},
-            "recovery": {"attempts": 0},
+            "recovery": {"attempts": sum(row.get("event") == "recovery" for row in notes)},
             "reasoning_limit": {"forced_closes": 0, "total_used_tokens": 3},
         }
-        rows = [dict(row, event="tool_grammar", request={"id": number}) for row in grammar]
+        rows = [{"event": "tool_grammar"} | row | {"request": {"id": number}} for row in notes]
         with self.lock, self.log.open("a") as stream:
             for row in (*rows, record):
                 stream.write(json.dumps(row) + "\n")
@@ -91,6 +97,10 @@ class Stub:
         self.server.server_close()
 
 
+def recovery(cause):
+    return {"event": "recovery", "kind": "retry_triggered", "cause": cause}
+
+
 def call(arguments, name="run"):
     function = {"name": name, "arguments": arguments}
     return {"tool_calls": [{"index": 0, "function": function}]}
@@ -100,7 +110,7 @@ class ReplayTest(unittest.TestCase):
     def play(self, replies, cases, silent=(), seconds=10):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        root = Path(directory.name)
+        self.root = root = Path(directory.name)
         output = root / "attempt-1/prod"
         output.mkdir(parents=True)
         stub = Stub(output / "requests.jsonl", replies, silent)
@@ -122,7 +132,7 @@ class ReplayTest(unittest.TestCase):
         failures = {row["case"]: row["failures"] for row in rows}
         self.assertEqual(len(rows), 8)
         self.assertEqual(failures["a"], ["reasoning-loop"])
-        self.assertEqual(failures["b"], ["argument-loop", "token-cap"])
+        self.assertEqual(failures["b"], ["argument-loop", "call-open-at-cap", "token-cap"])
         self.assertEqual(failures["c"], ["call-inside-argument"])
         self.assertEqual(failures["d"], [])
         # Each prompt is warmed once, with cache writes, before its own draws and after the last.
@@ -142,11 +152,66 @@ class ReplayTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "another request"):
             self.play({"a": ({"content": "x"}, "stop", [])}, [case("a", prompt_tokens=8)])
 
-    def test_deadline_wakes_silent_draws(self):
+    def test_deadline_wakes_silent_draws_and_keeps_their_partial_output(self):
         started = time.monotonic()
         with self.assertRaises(TimeoutError):
             self.play({"a": ({"content": "x"}, "stop", [])}, [case("a")], silent=("a",), seconds=2)
         self.assertLess(time.monotonic() - started, 6)
+        self.assertFalse((self.root / "draws/prod").exists())  # A rerun must repeat both.
+        cut = [json.loads(p.read_text()) for p in (self.root / "unfinished/prod").iterdir()]
+        self.assertEqual({row["index"] for row in cut}, {0, 1})
+        for row in cut:
+            self.assertEqual(row["failures"], ["reasoning-loop"])
+            self.assertIn(b"word", (self.root / row["stream"]).read_bytes())
+
+    def test_stall_is_a_saved_ending_and_other_draws_continue(self):
+        self.assertGreaterEqual(replay.STALL_SECONDS, 900)
+        replies = {name: ({"content": "x"}, "stop", []) for name in ("a", "b")}
+        with mock.patch.object(replay, "STALL_SECONDS", 1):
+            rows, _ = self.play(replies, [case("a"), case("b")], silent=("a",))
+        failures = [(row["case"], row["failures"]) for row in rows]
+        self.assertEqual(failures, [("a", ["reasoning-loop", "stalled"])] * 2 + [("b", [])] * 2)
+        self.assertFalse((self.root / "unfinished").exists())
+
+    def test_open_call_at_the_cap_fails_only_the_argument_loop_case(self):
+        varied = [{"cause": "truncated", "token_ids": list(range(32))}]
+        replies = {name: ({}, "length", varied) for name in ("a", "b")}
+        rows, _ = self.play(replies, [case("a", kind="argument-loop"), case("b")])
+        failures = {row["case"]: row["failures"] for row in rows}
+        self.assertEqual(failures["a"], ["argument-loop", "call-open-at-cap", "token-cap"])
+        self.assertEqual(failures["b"], ["call-open-at-cap", "token-cap"])
+
+    def test_recovery_label_follows_its_logged_cause(self):
+        causes = {
+            "a": "repeated_reasoning",
+            "b": "duplicate_tool_call",
+            "c": "repeated_content",
+        }
+        replies = {n: ({"content": "x"}, "stop", [recovery(c)]) for n, c in causes.items()}
+        rows, _ = self.play(replies, [case(name) for name in causes])
+        failures = {row["case"]: row["failures"] for row in rows}
+        self.assertEqual(
+            failures, {"a": ["reasoning-loop"], "b": ["other-recovery"], "c": ["content-loop"]}
+        )
+
+    def test_report_separates_the_production_seed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "cases.json").write_text(json.dumps([case("a")]))
+            draws = root / "runs/draws/prod"
+            draws.mkdir(parents=True)
+            for index in range(3):
+                row = {"case": "a", "index": index, "tokens": 1}
+                row["failures"] = [] if index == 1 else ["reasoning-loop"]
+                (draws / f"a-{index:02d}.json").write_text(json.dumps(row))
+            text = io.StringIO()
+            with (
+                mock.patch.multiple(replay, PANEL=root, ROOT=root / "runs"),
+                contextlib.redirect_stdout(text),
+            ):
+                replay.report()
+        self.assertIn("1/1 | 1/2", text.getvalue())
+        self.assertIn("Seeds do not pair", text.getvalue())
 
     def test_cycle(self):
         self.assertEqual(cycle("a b " + "x " * 70), (1, 70, 2))

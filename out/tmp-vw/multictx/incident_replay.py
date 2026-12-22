@@ -20,6 +20,8 @@ Reading the counts: a case repeats if `prod` fails in several of its draws. The 
 logged one, but batching and drafting differ, so even that draw is not a bit-exact replay. The loop
 cases are turns of one conversation, and the later ones carry earlier loops in their prompt, so
 their draws are not independent. Four draws per case show only large differences between arms.
+The report shows draw 0 apart, because its seed was selected for failing on `prod`. Seeds do not pair
+across arms: drafting and batching consume them differently, so compare arms as independent samples.
 """
 
 import argparse
@@ -67,7 +69,9 @@ SOURCES = ("incident_replay.py", "signals.py")
 VERIFY_MIN = (3, 6)
 ARM_MIN = (14, 18)
 LANES = 8  # Half of the server's 16, so the warmed prompts can stay retained beside the draws.
-STALL_SECONDS = 180  # Longest silent wait: a cold prefill behind others, or a withheld tool call.
+# Longest silent wait. The server sends a tool call only when it is complete, so an argument loop is
+# silent until its token cap, behind cold prefills. The arm deadline bounds the wait as well.
+STALL_SECONDS = 900
 VISIBLE_CHARS = 1000  # Text before a tool call; production had 13,632 and 9,957 characters.
 
 
@@ -118,6 +122,12 @@ def launch_argv(config, arms):
 
 def draw_path(root, arm, name, index):
     return root / "draws" / arm / f"{name}-{index:02d}.json"
+
+
+def unfinished_path(output, name, index):
+    """Beside the draws, one file per attempt, so a rerun neither counts nor overwrites it."""
+    root = output.parent.parent
+    return root / "unfinished" / output.name / f"{name}-{index:02d}-{output.parent.name}.json"
 
 
 def missing(root, arm, config):
@@ -218,9 +228,11 @@ def seed_of(case, index):
 LIVE = set()
 
 
-def exchange(port, body, deadline, started=None, sink=None):
-    """Post one streamed request and return its events. Sets `started` at the first output."""
-    events = []
+def exchange(port, body, deadline, events, started=None, sink=None):
+    """Post one streamed request and append its events, which stay with the caller on a failure.
+
+    Sets `started` at the first output.
+    """
     limit = min(STALL_SECONDS, gate.remaining(deadline))
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=limit)
     sock = None
@@ -238,7 +250,7 @@ def exchange(port, body, deadline, started=None, sink=None):
                 if sink:
                     sink.write(line)
                 if line.rstrip() == b"data: [DONE]":
-                    return events
+                    return
                 if not line.startswith(b"data: "):
                     continue
                 events.append(json.loads(line[6:]))
@@ -246,7 +258,7 @@ def exchange(port, body, deadline, started=None, sink=None):
                 if started and any(delta.keys() - {"role"} for delta in deltas):
                     started.set()
         if events and "error" in events[-1]:
-            return events
+            return
         raise RuntimeError("the stream ended without [DONE]")
     finally:
         LIVE.discard(sock)
@@ -254,7 +266,7 @@ def exchange(port, body, deadline, started=None, sink=None):
 
 
 def logged(path, response_id, deadline):
-    """The terminal record of one request, and the records of a tool call that never closed."""
+    """The terminal record of one request, and its recovery and tool-grammar records."""
     until = min(deadline, time.monotonic() + 10)
     while time.monotonic() < until:
         rows = [json.loads(s) for s in path.read_text().splitlines(True) if s.endswith("\n")]
@@ -266,7 +278,9 @@ def logged(path, response_id, deadline):
             ):
                 number = request["request_id"]
                 return row, [
-                    r for r in rows if r["event"] == "tool_grammar" and r["request"]["id"] == number
+                    r
+                    for r in rows
+                    if r["event"] in ("recovery", "tool_grammar") and r["request"]["id"] == number
                 ]
         time.sleep(0.1)
     raise RuntimeError("missing terminal request record")
@@ -282,8 +296,11 @@ def valid_call(name, arguments, tools):
     )
 
 
-def score(case, events, record, grammar):
-    """Numbers and labels of one reply, without its text."""
+def score(case, events, record, notes):
+    """Numbers and labels of one reply, without its text.
+
+    `notes` are the request's recovery and tool-grammar records.
+    """
     text, calls = defaultdict(str), defaultdict(lambda: ["", ""])
     finish = error = None
     for event in events:
@@ -306,12 +323,17 @@ def score(case, events, record, grammar):
     )
     result, limit = record.get("result", {}), record.get("reasoning_limit", {})
     # A call cut by the token cap is not published. The log keeps the last tokens before the cut.
+    truncated = [
+        row for row in notes if row["event"] == "tool_grammar" and row["cause"] == "truncated"
+    ]
     open_loop = any(
-        row["cause"] == "truncated"
-        and len(row["token_ids"]) >= 16
-        and len(set(row["token_ids"])) <= 4
-        for row in grammar
+        len(row["token_ids"]) >= 16 and len(set(row["token_ids"])) <= 4 for row in truncated
     )
+    cut_call = finish == "length" and bool(truncated)
+    causes = sorted(
+        {r["cause"] for r in notes if r["event"] == "recovery" and r["kind"] == "retry_triggered"}
+    )
+    attempts = record.get("recovery", {}).get("attempts")
     row = {
         "finish": finish,
         "error": error,
@@ -324,17 +346,24 @@ def score(case, events, record, grammar):
         "content_cycle": cycle(content),
         "argument_cycle": cycle(arguments),
         "deliberation": text_signals(content, "", "stop", None)["deliberation"],
-        "recovery_attempts": record.get("recovery", {}).get("attempts"),
+        "recovery_attempts": attempts,
+        "recovery_causes": causes,
         "reasoning_limit": bool(limit.get("forced_closes")),
     }
     row["failures"] = [
         name
         for name, failed in {
-            "reasoning-loop": row["reasoning_cycle"]
-            or (case["thinking"] and row["recovery_attempts"]),
-            "content-loop": row["content_cycle"]
-            or (not case["thinking"] and row["recovery_attempts"]),
-            "argument-loop": row["argument_cycle"] or open_loop,
+            "reasoning-loop": row["reasoning_cycle"] or "repeated_reasoning" in causes,
+            "content-loop": row["content_cycle"] or "repeated_content" in causes,
+            "other-recovery": set(causes) - {"repeated_reasoning", "repeated_content"}
+            or (attempts and not causes),
+            # The production loop probably began beyond the cap that fits the time budget. For that
+            # case a call still open at the cap counts, since only 2 of 4,584 production replies
+            # with calls had more non-reasoning tokens than the cap.
+            "argument-loop": row["argument_cycle"]
+            or open_loop
+            or (cut_call and case["kind"] == "argument-loop"),
+            "call-open-at-cap": cut_call,
             "call-inside-argument": "DSML" in arguments
             or not all(valid_call(*call, case["body"]["tools"]) for call in calls.values()),
             "visible-reasoning": row["deliberation"]
@@ -355,14 +384,40 @@ def draw(port, output, arm, case, index, deadline, started):
         "max_completion_tokens": case["cap"],
         "ninfer": {"cache_write": False},
     }
+    stream = output / f"{case['name']}-{index:02d}.sse"
+    identity = {
+        "arm": arm,
+        "case": case["name"],
+        "index": index,
+        "seed": body["seed"],
+        "stream": str(stream.relative_to(output.parent.parent)),
+    }
     clock = time.monotonic()
+    events = []
     try:
-        with (output / f"{case['name']}-{index:02d}.sse").open("wb") as sink:
-            events = exchange(port, body, deadline, started, sink)
+        with stream.open("wb") as sink:
+            exchange(port, body, deadline, events, started, sink)
+    except (OSError, RuntimeError, ValueError, http.client.HTTPException) as error:
+        stalled = isinstance(error, TimeoutError) and time.monotonic() < deadline
+        row = score(case, events, {}, []) | identity
+        row["seconds"] = round(time.monotonic() - clock, 1)
+        if stalled:
+            # A silent request is an ending of its own. Repeating the seed could hide it.
+            row["failures"].append("stalled")
+        else:
+            # The arm ran out of time or stopped. A rerun repeats this draw, so keep what it showed.
+            path = unfinished_path(output, case["name"], index)
+            row["interrupted_by"] = type(error).__name__
+        path.parent.mkdir(parents=True, exist_ok=True)
+        gate.atomic_json(path, row)
+        print(arm, case["name"], index, "stalled" if stalled else "unfinished", flush=True)
+        if stalled:
+            return
+        raise
     finally:
         started.set()  # A failed draw must not hold the next prompt back.
     response_id = next(event["id"] for event in events if event.get("id"))
-    record, grammar = logged(output / "requests.jsonl", response_id, deadline)
+    record, notes = logged(output / "requests.jsonl", response_id, deadline)
     result, request = record.get("result", {}), record["request"]
     if (
         request["sampling"]["seed"] != body["seed"]
@@ -370,17 +425,9 @@ def draw(port, output, arm, case, index, deadline, started):
         or result.get("prompt_tokens", case["prompt_tokens"]) != case["prompt_tokens"]
     ):
         raise RuntimeError(f"{case['name']}: the server saw another request than the panel pins")
-    row = score(case, events, record, grammar) | {
-        "arm": arm,
-        "case": case["name"],
-        "index": index,
-        "seed": body["seed"],
-        "cached_tokens": result.get("prefix_cache_hit_tokens"),
-        "seconds": round(time.monotonic() - clock, 1),
-        "stream": str(
-            (output / f"{case['name']}-{index:02d}.sse").relative_to(output.parent.parent)
-        ),
-    }
+    row = score(case, events, record, notes) | identity
+    row["cached_tokens"] = result.get("prefix_cache_hit_tokens")
+    row["seconds"] = round(time.monotonic() - clock, 1)
     path.parent.mkdir(parents=True, exist_ok=True)
     gate.atomic_json(path, row)
     print(arm, case["name"], index, row["tokens"], row["failures"], flush=True)
@@ -414,7 +461,7 @@ def run(port, output, arm, cases, todo, deadline):
                 lane()
                 try:
                     warm = {"seed": 0, "max_completion_tokens": 1, "ninfer": {"cache_write": True}}
-                    exchange(port, case["body"] | warm, deadline)
+                    exchange(port, case["body"] | warm, deadline, [])
                 finally:
                     lanes.release()
                 events = []
@@ -470,33 +517,52 @@ def worker(arms):
 def report():
     """Failures of each case's production type, then every failure type, by arm. Counts only."""
     cases = json.loads((PANEL / CASES).read_bytes())
-    arms = [arm for arm in ARMS if (ROOT / "draws" / arm).is_dir()]
-    rows = defaultdict(list)
+    arms = [arm for arm in ARMS if any((ROOT / d / arm).is_dir() for d in ("draws", "unfinished"))]
+    rows, unfinished = defaultdict(list), defaultdict(list)
     for arm in arms:
-        for path in sorted((ROOT / "draws" / arm).glob("*.json")):
-            row = json.loads(path.read_text())
-            rows[arm, row["case"]].append(row)
-    print(f"{'case':14}{'type in production':24}" + "".join(f"{arm:>10}" for arm in arms))
+        for folder, target in (("draws", rows), ("unfinished", unfinished)):
+            for path in sorted((ROOT / folder / arm).glob("*.json")):
+                row = json.loads(path.read_text())
+                target[arm, row["case"]].append(row)
+    print("Each arm: draw 0 | the other draws, failed/finished. Draw 0 has the seed that failed in")
+    print("production, so read it apart. Seeds do not pair across arms or builds: compare arms as")
+    print("independent samples.")
+    print(f"\n{'case':14}{'type in production':24}" + "".join(f"{arm:>14}" for arm in arms))
     pooled = Counter()
     for case in cases:
         line = f"{case['name']:14}{case['kind']:24}"
+        # The control has no failure of its own; count any loop in it.
+        kind = "reasoning-loop" if case["kind"] == "control" else case["kind"]
         for arm in arms:
-            draws = rows[arm, case["name"]]
-            # The control has no failure of its own; count any loop in it.
-            kind = "reasoning-loop" if case["kind"] == "control" else case["kind"]
-            hits = sum(kind in row["failures"] for row in draws)
-            pooled[arm, case["kind"], "hits"] += hits
-            pooled[arm, case["kind"], "draws"] += len(draws)
-            line += f"{f'{hits}/{len(draws)}':>10}"
+            cells = []
+            for first in (True, False):
+                draws = [row for row in rows[arm, case["name"]] if (row["index"] == 0) == first]
+                hits = sum(kind in row["failures"] for row in draws)
+                pooled[arm, case["kind"], first, "hits"] += hits
+                pooled[arm, case["kind"], first, "draws"] += len(draws)
+                cells.append(f"{hits}/{len(draws)}")
+            line += f"{' | '.join(cells):>14}"
         print(line)
     print("\nPooled by type:")
     for kind in dict.fromkeys(case["kind"] for case in cases):
-        counts = (f"{pooled[a, kind, 'hits']}/{pooled[a, kind, 'draws']}" for a in arms)
-        print(f"{'':14}{kind:24}" + "".join(f"{count:>10}" for count in counts))
+        line = f"{'':14}{kind:24}"
+        for arm in arms:
+            cells = (
+                f"{pooled[arm, kind, first, 'hits']}/{pooled[arm, kind, first, 'draws']}"
+                for first in (True, False)
+            )
+            line += f"{' | '.join(cells):>14}"
+        print(line)
+    print("\nargument-loop includes calls still open at the token cap (call-open-at-cap below).")
     for arm in arms:
         every = [row for (name, _), draws in rows.items() if name == arm for row in draws]
         print(f"\n{arm}: all failures {dict(Counter(f for row in every for f in row['failures']))}")
         print(f"  tokens {sum(row['tokens'] or 0 for row in every)}, draws {len(every)}")
+        for row in (row for (name, _), cut in unfinished.items() if name == arm for row in cut):
+            print(
+                f"  unfinished: {row['case']} draw {row['index']} after {row['seconds']} s, "
+                f"seen so far {row['failures']}, {row['stream']}"
+            )
 
 
 def main():
