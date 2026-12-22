@@ -79,7 +79,7 @@ has passed.
 | 7 | `$P --execute --only correct` | 28 | 5, d | the pack's records and logits; the Engine's replay test |
 | 8 | `$P --execute --only startup` | 10 | 7 | 16 lanes under the production memory limits; decode graphs |
 | 9 | `$H tiers` | 8 | - | restores from RAM and SSD |
-| 10 | `$H replay` | 7 | - | interrupted and cancelled prefills |
+| 10 | `$H replay` | 12 | - | interrupted and cancelled prefills, with steps of 16,384 and 4,096 tokens |
 | 11 | `$P --execute --only longctx` | 7 | 7 | a prompt near 409,600 tokens under the memory limits |
 | 12 | `$P --execute --only server` | 16 | 7 | loop recovery, short loops, forced closes |
 | 13 | `$H load` | 5 | - | cost of a recheck under load. Timed |
@@ -88,9 +88,9 @@ has passed.
 | 16 | `$M served --execute` | 13 | recheck-load build | cached tokens after a dropped reply. Timed |
 | 17 | `$P --execute --only turns`, `leaks`, `replies` | 133 | 7 | replies differ from c4-v9k's, so nothing is taken over |
 | 18 | `$H full` | 6 | recheck-load build | full prefill mode bit-identical |
-| | **Total** | **353** | | **about 6 h**; 341 without order 6; **473, about 8 h,** without the takeover below |
+| | **Total** | **358** | | **about 6 h**; 346 without order 6; **478, about 8 h,** without the takeover below |
 
-The 353 minutes hold only if the campaign of the same pack on c4-v9k has finished `coding` and `starts`
+The 358 minutes hold only if the campaign of the same pack on c4-v9k has finished `coding` and `starts`
 by then: they are taken over. Otherwise they run here, 120 minutes more. Until then the gate scripts that
 both branches share must not change on either.
 
@@ -99,6 +99,10 @@ gate, the codec gate, and a pass of a to c and of orders 1 to 4, 9 and 10 with e
 its SHA-256. After a rebuild none of the old passes counts; move the old
 `out/tmp-prod/deepseek-1214-release-next` aside first, since `$H --adopt` refuses to replace a receipt.
 Then copy its `prompts/` back into the new folder: `ahead` and `full` read them, and they are not in git.
+
+**Not needed for the release:** `python3 -B out/tmp-prod/deepseek_prefill_step_check.py sweep --execute`
+(68 min, timed) measures shorter prefill steps on this server. The release starts without `--prefill-step`,
+and order 10 already runs that script's `engine` test.
 
 **Memory.** Every server part of the pack gate runs with `--memory 64g --memory-swap 64g`, as the start
 script does. Each step records the peak without page cache, the free memory of the 5090

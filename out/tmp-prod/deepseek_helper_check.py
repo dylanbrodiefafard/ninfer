@@ -140,7 +140,7 @@ LIMITS = {
     "feeder": Limit(0.5, 2, 4),
     "ahead": Limit(3, 6, 10),
     # Several Engine starts each; silent between their cases.
-    "replay": Limit(7, 10, 20),
+    "replay": Limit(12, 10, 30),
     "tiers": Limit(8, 10, 24),
     "full": Limit(3, 6, 10),
     "kernels": Limit(1, 4, 8),

@@ -38,7 +38,7 @@ from typing import NamedTuple
 import deepseek_main_gate as gate
 import deepseek_message_checkpoint_check as base
 
-BUILD = Path("/build/deepseek-1214-prefill-step")
+BUILD = Path("/build/deepseek-1214-release-next")
 # --prefill-step and --mixed-forward-rounds; the first is production's setting.
 SETTINGS = ((16384, 12), (4096, 2), (4096, 12), (4096, 25))
 REPLIES = (1, 2, 4, 8)
@@ -54,7 +54,7 @@ MINIMUM_CYCLES = 3
 UNDECIDED_POINTS = 3
 DECODED = "ninfer_engine_committed_decode_tokens_total"
 
-base.ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-prefill-step"
+base.ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-release-next-prefill-step"
 base.BUILDS = {"after": BUILD}
 base.NAME = "ninfer-deepseek-prefill-step"
 base.MINUTES = {"engine": (12, 30), "sweep": (68, 110)}
