@@ -56,6 +56,16 @@ def test_protected_records_stay_at_three_bits_or_better():
             td.require_protected(selection, [layer, [3]])
 
 
+def test_pinned_records_must_fit_the_primary():
+    selection = td.parse_selection(expert_list(filled([("0:9", ["iq1_m", "mxb3"])]), ["1:9"]))
+    pinned = td.routed_bytes({0: ("iq1_m", "mxb3"), 1: p.NATIVE_PAIR})
+    codecs = ("mxb3", "mxfp4")
+    assert td.require_startable(selection, codecs, pinned) == pinned
+    assert td.require_startable(selection, (), 0) == 0
+    with pytest.raises(ValueError, match="cannot start"):
+        td.require_startable(selection, codecs, pinned - 1)
+
+
 @pytest.fixture
 def base(tmp_path, monkeypatch):
     monkeypatch.setattr(p, "HIDDEN", 256)

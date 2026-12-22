@@ -72,6 +72,10 @@ IMPORTANCE = {"w1": "ffn_gate_exps", "w3": "ffn_up_exps", "w2": "ffn_down_exps"}
 LAYER_ORDER = (*range(20, 40), *range(20))
 MIN_ROWS = 32  # Observed rows below which a record's importance is mostly the layer mean.
 RAM_FLOOR_GIB = 30
+# The RTX 5090's expert bytes at the 1214 pack's production settings, and the codecs that each
+# --expert-primary-pins value of the server keeps there.
+PRIMARY_BYTES = 17_592_673_884
+PINS = {"auto": ("mxb3", "mxfp4"), "none": ()}
 DISK_SPARE_BYTES = 50 * 10**9
 MAX_PLANE_ERROR = 0.6  # Relative squared error; another expert's plane gives about 2.
 TIMED_RUN = Path("/ssdpool2nvme/local_llm/ninfer-dylan/out/tmp-prod/TIMED-RUN")
@@ -265,6 +269,7 @@ class Campaign:
         self.bytes = sum(map(td.routed_bytes, self.selection))
         if self.bytes > args.budget:
             raise ValueError(f"the list needs {self.bytes:,} bytes, the budget is {args.budget:,}")
+        self.pinned = td.require_startable(self.selection, PINS[args.pins], args.primary_bytes)
         self.inventory = INVENTORIES[args.inventory]
         with Artifact.open(args.base) as base:
             core = p.core_keep(base)
@@ -278,6 +283,8 @@ class Campaign:
         print(
             f"{sum(widths)} experts, {min(widths)}-{max(widths)} a layer, {self.bytes:,} bytes,"
             f" {self.args.budget - self.bytes:,} below the budget,"
+            f" {self.pinned:,} of the 5090's {self.args.primary_bytes:,} pinned"
+            f" (--pins {self.args.pins}),"
             f" {sum(map(len, self.stored))} to encode; {dict(pairs.most_common())}",
             flush=True,
         )
@@ -504,6 +511,7 @@ def assemble(campaign):
             "inputs": receipts[0]["inputs"],
             "base": {"path": str(args.base), "stat": file_identity(args.base.stat())},
             "durable_bytes": campaign.bytes,
+            "primary_pins": args.pins,
             "layers": [{"layer": i, "records": r} for i, r in enumerate(records)],
         },
     )
@@ -675,6 +683,13 @@ def main():
     parser.add_argument("--protected", type=Path, required=True, help="03u4n's native.json")
     parser.add_argument("--allow-weak-protected", action="store_true")
     parser.add_argument("--budget", type=int, default=82_385_141_760, help="routed bytes")
+    parser.add_argument(
+        "--pins",
+        choices=tuple(PINS),
+        default="auto",
+        help="the server's --expert-primary-pins: auto keeps MXB3 and MXFP4 records on the 5090",
+    )
+    parser.add_argument("--primary-bytes", type=int, default=PRIMARY_BYTES)
     parser.add_argument("--threads", type=int, choices=range(1, 17), default=16)
     parser.add_argument("--ram-floor", type=float, default=RAM_FLOOR_GIB, help="GiB to leave free")
     parser.add_argument("--inventory", choices=tuple(INVENTORIES), default="separate")

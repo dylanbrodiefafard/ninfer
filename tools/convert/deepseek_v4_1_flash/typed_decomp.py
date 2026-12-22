@@ -77,6 +77,24 @@ def require_protected(selection, protected):
         raise ValueError(f"{len(wrong)} protected records are absent or below 3 bits: {wrong}")
 
 
+def require_startable(selection, pinned_codecs, primary_bytes):
+    """Return the bytes of the records pinned to the primary GPU, those with a plane in
+    ``pinned_codecs``. Refuse a list whose pinned records exceed ``primary_bytes``: the server has no
+    placement for it."""
+    pinned = sum(
+        routed_bytes({source: pair})
+        for layer in selection
+        for source, pair in layer.items()
+        if not set(pinned_codecs).isdisjoint(pair)
+    )
+    if pinned > primary_bytes:
+        raise ValueError(
+            f"{pinned:,} bytes are pinned to the primary GPU, which has {primary_bytes:,}:"
+            " the server cannot start with these pins"
+        )
+    return pinned
+
+
 def stored_records(selection, core, inventory):
     """The records that need codec buckets, by layer: all of them, or in a shared inventory all but
     the cal1 records in the layer's default codecs, which are the artifact's core planes."""

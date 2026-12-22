@@ -16,7 +16,7 @@ export PYTHONPATH=$D/../../..:$repo/out/tmp-1214/llama.cpp:$repo/out/tmp-1214/ll
 export PYTHONDONTWRITEBYTECODE=1 CUDA_VISIBLE_DEVICES='' HIP_VISIBLE_DEVICES=''
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 # The base is 03n, not the pack that production serves; their dense models are the same bytes.
-exec nice -n 5 /ssdpool2nvme/local_llm/.venv-qwen4-py311/bin/python3.11 -u \
+exec nice -n "${C4PACK_NICE:-5}" /ssdpool2nvme/local_llm/.venv-qwen4-py311/bin/python3.11 -u \
     "$D/pack.py" "$command" --work "$work" --list "${LIST:?}" --importance "${IMPORTANCE:?}" \
     --base "$packs/max-1214-protected-03n/step2/superset.ninfer" \
     --protected "$packs/max-1214-protected-03u4n/step1/native.json" "$@"
