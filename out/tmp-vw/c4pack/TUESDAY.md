@@ -30,7 +30,8 @@ TIMES
 
 ```bash
 $G/out/tmp-prod/deepseek_pack_gate.py --pack max-1214-c4 --split layer-balanced --pins auto --seal     # CPU, before 17:30
-$G/out/tmp-prod/deepseek_pack_gate.py --pack max-1214-c4 --execute
+$G/out/tmp-prod/deepseek_pack_gate.py --pack max-1214-c4 --dry-run                   # when each part would end
+$G/out/tmp-prod/deepseek_pack_gate.py --pack max-1214-c4 --execute --until 08:50
 $G/out/tmp-prod/deepseek_pack_gate.py --pack max-1214-c4 --report
 ```
 
@@ -39,22 +40,37 @@ $G/out/tmp-prod/deepseek_pack_gate.py --pack max-1214-c4 --report
 | Order | Part | Estimate, min | Cards | Leave out if short |
 |---:|---|---:|---|---|
 | 0 | codec gate `primary`, `racecheck`; `helper` | 3, 11; 7 | 5090; R9700s | racecheck |
-| 1 | `correct` | 22 | all | never |
+| 1 | `correct` | 25 | all | never |
 | 2 | `startup` | 10 | all | never |
-| 3 | `speed` | 33 | all | never |
-| 4 | `coding` | 40 | R9700s | never |
-| 5 | `turns` | 65 | all | second block |
-| 6 | `leaks` | 41 | all | second block |
-| 7 | `replies` | 27 | all | last |
-| 8 | `longctx` | 7 | all | never |
-| 9 | `server` | 16 | all | never |
-| 10 | `starts` | 80 | R9700s | first |
+| 3 | `speed` (4 pairs, C1 to C12) | 39 | all | with a reason |
+| 4 | `longctx` | 7 | all | never |
+| 5 | `server` | 16 | all | never |
+| 6 | `coding` | 40 | R9700s | with a reason |
+| 7 | `leaks` | 41 | all | with a reason |
+| 8 | `turns` | 65 | all | with a reason |
+| 9 | `replies` | 27 | all | with a reason, second |
+| 10 | `starts` | 80 | R9700s | with a reason, first |
+| 11 | `speed-2`, `speed-3`, `speed-4` (2 pairs each) | 20 each | all | not needed for the receipt |
 
-The parts of the pack gate add up to 5 h 40 min. From 17:30 to 08:30 there are 15 hours, so one complete
-repetition fits. Only `coding` and `starts` leave a card free: the codec gate's 5090 parts can run beside
-them. The codec gate's `helper` part can run beside a job that needs only the 5090.
+The ten parts of the receipt add up to 5 h 50 min, and the extra speed pairs to one hour more. From 17:30 to
+08:50 there are 15 hours, so one complete repetition fits. Four speed pairs resolve about 6%, ten about 3%.
+Only `coding` and `starts` leave a card free: the codec gate's 5090 parts can run beside them. The codec
+gate's `helper` part can run beside a job that needs only the 5090.
 
-Each part ends early only when its output is silent, or at a backstop of three times the estimate.
+`--until` starts no part that is estimated to end later, and never cuts off a part that runs. A step ends early
+only when its output is silent, or at a backstop of three times the estimate. Stopping the command also ends
+its container or its scoring workers; a repeated command skips finished steps.
+
+To start without a measured part, when the owner decides so:
+
+```bash
+$G/out/tmp-prod/deepseek_pack_gate.py --pack max-1214-c4 --finish --without starts --reason "..."
+```
+
+The start script then also needs `--accept-gate-status`, as it does when coding is clearly worse.
+The build has to allow MXB3 on the R9700s (`helper_default` in `iq_expert_record.h`); `--seal` checks it.
+`auto` then keeps only the MXFP4 records on the 5090.
+
 Someone has to read the replies that `--report` counts as leaks, loops or broken calls.
 
 ## 3. Start it (Wednesday)
