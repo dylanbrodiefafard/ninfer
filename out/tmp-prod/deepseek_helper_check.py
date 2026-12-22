@@ -774,11 +774,11 @@ def adopt(part):
 
 
 def check_source():
-    """Require that the build comes from this worktree's sources; `out` does not reach a program."""
+    """Require that the build comes from this worktree's sources; `out` and `plans` reach no program."""
     build = gate.run("docker", "exec", gate.BUILDER, "cat", str(BUILD / "source-revision")).strip()
     build = build.split()[0]
     git = ("git", "-C", str(Path(__file__).resolve().parents[2]))
-    changed = gate.run(*git, "diff", "--name-only", build, "--", ".", ":!out").split()
+    changed = gate.run(*git, "diff", "--name-only", build, "--", ".", ":!out", ":!plans").split()
     if changed:
         raise RuntimeError(f"{BUILD} is commit {build}, but these files differ: {changed}")
     print(f"build: commit {build}", flush=True)

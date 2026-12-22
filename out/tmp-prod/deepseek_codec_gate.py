@@ -330,9 +330,10 @@ def seal():
     revision, *_ = gate.run(
         "docker", "exec", gate.BUILDER, "cat", str(BUILDS["codec"] / "source-revision")
     ).split()
-    # Scripts under out/ are not compiled; gate_sha256 pins this gate's own.
+    # Scripts under out/ and plans are not compiled; gate_sha256 pins this gate's own scripts.
     changed = gate.run(
-        *("git", "-C", WORKTREE, "diff", "--name-only", revision, "HEAD", "--", ".", ":!out")
+        *("git", "-C", WORKTREE, "diff", "--name-only", revision, "HEAD", "--"),
+        *(".", ":!out", ":!plans"),
     )
     if changed or gate.run("git", "-C", WORKTREE, "status", "--porcelain", "-uno"):
         raise RuntimeError("the build is not of the worktree's committed sources")

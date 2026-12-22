@@ -9,7 +9,8 @@
 The sweep's table gives, for each setting and number of replies:
   total    the work done per second as a share of full speed: reply tokens over the rate of the same
            number of replies without prompts (all visits, where the setting has no effect), plus
-           prompt tokens over the rate of prompts without replies (production's setting). Its 95%
+           prompt tokens over the rate of prompts without replies (production's setting). It can
+           exceed 100%, since prompts and replies overlap on the GPUs. Its 95%
            interval resamples whole prompt cycles and the reply rates. It does not cover
            differences between servers, which the two visits show, nor that replies are measured
            alone at their start and beside prompts later in their text, where drafts may be
