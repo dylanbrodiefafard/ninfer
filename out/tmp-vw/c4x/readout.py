@@ -166,6 +166,16 @@ def verdict(rows, arms, weights):
             )
             low, high = np.percentile(sample, [2.5, 97.5])
             print(f"  coding KL, {label:24s} {mean:+.4f} [{low:+.4f}, {high:+.4f}]")
+    if {"final", "backup"} <= set(books):  # Two packs scored on the same rows.
+        for label, (mean, sample) in {
+            "weighted": weighted(lambda r: r["final"]["kl_full"] - r["backup"]["kl_full"]),
+            **{
+                w: draws(rows, w, lambda r: r["final"]["kl_full"] - r["backup"]["kl_full"])
+                for w in present
+            },
+        }.items():
+            low, high = np.percentile(sample, [2.5, 97.5])
+            print(f"  final - backup, {label:9s} KL {mean:+.4f} [{low:+.4f}, {high:+.4f}]")
     if few:
         print("  intervals over blocks of rows, few texts:", " ".join(few))
     better = []

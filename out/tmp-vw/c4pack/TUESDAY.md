@@ -15,16 +15,23 @@ Inputs: the approved lists, and `merge.py`'s importance file of the finished col
 ```bash
 export IMPORTANCE=.../importance.gguf
 M=/ssdpool2nvme/local_llm/ninfer-dylan/models/deepseek-1214-packs
-E=$P/out/tmp-vw/c4pack/run.sh
+F=out/worktrees/deepseek-1214-c4-encode/out/tmp-vw/c4pack/run.sh   # the frozen checkout
 # Before approval, as soon as the importance and the books are final: the likeliest lists
-LIST=.../likely-a.json $E $M/early-a encode
-LIST=.../likely-b.json $E $M/early-b encode --share $M/early-a
+LIST=.../likely-a.json $F $M/early-a encode --pins none --threads 16
+LIST=.../likely-b.json $F $M/early-b encode --pins none --threads 16 --share $M/early-a
 # After approval: only what is still missing
-LIST=.../final-a.json $E $M/max-1214-c4a encode --share $M/early-a --share $M/early-b
-LIST=.../final-b.json $E $M/max-1214-c4b encode --share $M/max-1214-c4a --share $M/early-a --share $M/early-b
+S="--share $M/early-a --share $M/early-b"
+LIST=.../final-a.json $F $M/max-1214-c4a encode --pins none $S
+LIST=.../final-b.json $F $M/max-1214-c4b encode --pins none --share $M/max-1214-c4a $S
 ```
 
-then `assemble` and `verify` for each pack with the same variables.
+then `assemble` and `verify` for each pack with the same variables, from `$P` and without `--pins none`: the pins do
+not change the planes, but the finished pack must fit the pins of the server.
+
+- **Every encode runs from one frozen checkout**, a detached worktree at the commit of the first encode. The files
+  that decide the bytes are part of the reuse key, so one changed comment would make `--share` refuse all early
+  planes. Later merges and fixes go to `$P` only.
+- `--threads 16` keeps the workers on CPUs 8-15 and 24-31; use it whenever GPU runs need the other CPUs.
 
 - `--share` copies every plane that A has in the same codec, after checking its SHA-256. It refuses planes from
   another importance file, checkpoint or encoder, and copies nothing from a layer that is not finished.
@@ -62,9 +69,14 @@ $G --pack max-1214-c4b --backup max-1214-c4a --split layer-balanced --seal     #
 # 1. The parts that can block a pack, B first
 $G --pack max-1214-c4b --execute --until 08:50 --only correct --only startup --only longctx --only server
 $G --pack max-1214-c4a --execute --until 08:50 --only correct --only startup --only longctx --only server
-# 2. Everything else
-$G --pack max-1214-c4b --execute --until 08:50
-$G --pack max-1214-c4a --execute --until 08:50
+# 2. The rest of the receipts
+$G --pack max-1214-c4b --execute --until 08:50 --only speed --only coding --only leaks --only turns \
+   --only replies --only starts
+$G --pack max-1214-c4a --execute --until 08:50 --only speed --only coding --only leaks --only turns \
+   --only replies --only starts
+# 3. The extra speed pairs of both
+$G --pack max-1214-c4b --execute --until 08:50 --only speed-2 --only speed-3 --only speed-4
+$G --pack max-1214-c4a --execute --until 08:50 --only speed-2 --only speed-3 --only speed-4
 ```
 
 `--dry-run` shows when each part would end, `--report` the results. `--baseline-split` must be the split that
@@ -86,18 +98,31 @@ A takes over from B's campaign what does not depend on A, and only finished work
 | A: blocking parts | 44 | 19:15 |
 | B: the rest, with A's scores | 322 | 00:35 |
 | A: the rest | 107 | 02:25 |
-| extra speed pairs of both | 120 | 04:25 |
+| B: extra speed pairs | 60 | 03:25 |
+| A: extra speed pairs | 60 | 04:25 |
 
-When to give up on B:
+The codec gate of the six-codec server comes before the packs. Each hour that it takes moves every time by an hour.
+Tonight's coding run took 62 minutes with four arms, so the scores may take longer than planned.
 
-- **17:30:** B is not verified, or its server or kernels have not passed. A runs alone on `deepseek-1214-c4-server`
-  (5 h 52 min).
-- **About 18:30:** a blocking part of B failed. If A passes the same part, the pack is at fault: A continues on
-  this server and needs 5 h 52 min in all. If A fails too, the server is at fault: A moves to
-  `deepseek-1214-c4-server`. Archive `out/tmp-prod/deepseek-pack-gate/max-1214-c4a` first and seal it there.
-- **01:30:** the last time at which A can still start from nothing, with 1.5 hours to spare.
-- **05:30:** the last time to leave B for A if A has its blocking parts and its scores (107 minutes, 1.5 hours to
-  spare).
+When to give up on B so that A still gets its receipt by 08:50, with 1.5 hours to spare:
+
+| What A can use | A still needs | Leave B by |
+|---|---:|---|
+| nothing: B's server is at fault, A moves to `deepseek-1214-c4-server` | 5 h 52 min | 01:30 |
+| its blocking parts, `server` and the scores, but not 03u4n's replies | 2 h 52 min | 04:20 |
+| the same, and 03u4n's replies in `leaks`, `turns` and `replies` | 1 h 47 min | 05:30 |
+
+- **17:30:** B is not verified, or its server or kernels have not passed: A runs alone on `deepseek-1214-c4-server`.
+- **About 18:30:** a blocking part of B failed. If A passes the same part, the pack is at fault and A continues on
+  this server. If A fails too, the server is at fault: archive
+  `out/tmp-prod/deepseek-pack-gate/max-1214-c4a`, and seal A again on `deepseek-1214-c4-server`.
+
+If time runs short, drop in this order: the extra speed pairs, the `turns` unit of `starts`, `replies`, the second
+block of `turns`. Never drop A's blocking parts. Dropping a part needs `--finish --without`, see below; a part
+cannot be cut to one block or unit, so `turns` and `starts` go as a whole.
+
+`--report` compares B with A directly: replies by the same context and seed, speed as each pack beside its own
+03u4n, and the scores on the same rows (`final - backup`). Do not judge them by whether their intervals overlap.
 
 The parts of one pack alone:
 

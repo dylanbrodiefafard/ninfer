@@ -87,7 +87,9 @@ def read_direct(path, offset, size):
     try:
         with mmap.mmap(-1, span) as aligned:
             count = os.preadv(fd, [aligned], start)
-            return aligned[offset - start : min(count, offset - start + size)]
+            if count < offset - start + size:
+                raise OSError(f"{path}: short read at byte {offset}")
+            return aligned[offset - start : offset - start + size]
     finally:
         os.close(fd)
 
@@ -121,8 +123,9 @@ class Pace:
 
     def sha256(self, path):
         digest = hashlib.sha256()
-        for offset in range(0, path.stat().st_size, 8 << 20):
-            piece = read_direct(path, offset, 8 << 20)
+        size = path.stat().st_size
+        for offset in range(0, size, 8 << 20):
+            piece = read_direct(path, offset, min(8 << 20, size - offset))
             self(len(piece))
             digest.update(piece)
         return digest.hexdigest()
@@ -207,8 +210,14 @@ def pinned_codecs(pins):
 
 
 def encoder_identity(plugin):
+    """Everything that decides the encoded bytes. A changed file makes --share refuse earlier planes, so
+    all encodes of one evening run from one frozen checkout."""
     files = [Path(plane_encoder.__file__), Path(mxb3_encode.__file__)]
-    files += [ROOT / "tools/artifact" / name for name in ("mxb3.py", "ggml_layouts.py")]
+    files += [
+        ROOT / "tools/artifact" / name for name in ("mxb3.py", "ggml_layouts.py", "geometry.py")
+    ]
+    converter = ROOT / "tools/convert/deepseek_v4_1_flash"
+    files += [converter / name for name in ("convert.py", "pack_1214_delta.py")]
     return {
         "code": {path.name: sha256(path) for path in files},
         "ggml": sha256(GGML.resolve(strict=True)),

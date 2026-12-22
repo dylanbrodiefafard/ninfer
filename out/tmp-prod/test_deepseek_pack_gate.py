@@ -275,6 +275,39 @@ def test_a_backup_pack_takes_over_only_finished_work_of_the_same_session(tmp_pat
         pack.take_shared(own, backup, "leaks")
 
 
+def test_packs_are_compared_on_the_same_draws(tmp_path, monkeypatch):
+    middle, low, high = pack.paired_difference([1, 1, 0, 0] * 25, [1, 1, 0, 1] * 25)
+    assert middle == pytest.approx(25 / 102) and 0.15 < low < middle < high < 0.34
+    middle, low, high = pack.paired_difference([0] * 100, [0] * 100)
+    assert middle == 0 and low == pytest.approx(-high) and 0.01 < high < 0.03
+    cells = [cell.name for cell in pack.balance.CELLS]
+
+    def side(name, speed, loops):
+        root = tmp_path / name
+        root.mkdir()
+        for pair in range(4):
+            result = {
+                arm: {"cells": {c: {"full_width_tok_s": rate * (1 + pair / 50)} for c in cells}}
+                for arm, rate in (("03u4n", 100), ("new", speed + pair / 10))
+            }
+            (root / f"step-pair-{pair}.json").write_text(json.dumps({"result": result}))
+        rows = [{"context": "r1", "seed": s, "label": "tool", "loop": s < loops} for s in range(20)]
+        return (root, {"pack": name, "rows": rows})
+
+    fields = {"tool_calls_valid": True, "action": "tool", "broken_call": None, "spike": False,
+              "stop_cause": "eos", "finish": "stop"}  # fmt: skip
+    monkeypatch.setattr(
+        pack,
+        "score_replies",
+        lambda _, config: {
+            f"{kind}/new": [r | fields for r in config["rows"]] for kind in pack.FIRST_SEED
+        },
+    )
+    text = "\n".join(pack.compare_packs(side("a", 95, 4), side("b", 90, 1)))
+    assert "b against a" in text and "C12 speed" in text and "-5.3%" in text
+    assert "turns, loop: 4 and 1 of 20, -13.6 [" in text
+
+
 def test_swapped_placement_keeps_the_pinned_records():
     names = ["mxfp4", "iq1_m", "iq2_xxs", "mxb3", "iq1_m", "iq1_m"]
     records = {str(i): {"new": [name, name]} for i, name in enumerate(names)}

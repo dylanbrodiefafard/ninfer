@@ -251,6 +251,12 @@ def seal(pack, split, pins, baseline_split):
     ).split()[::2]
     if hashes[0] != server:
         raise RuntimeError("the build's server is not the one it published")
+    pinned = pinned_codecs(pins)
+    layers = json.loads(path.with_name("receipt.json").read_text())["layers"]
+    if "vq4b6" in pinned and any(
+        "vq4b6" in record["new"] for layer in layers for record in layer["records"].values()
+    ):
+        raise RuntimeError("this build keeps VQ4B6 on the 5090, where the pack does not fit")
     files = {
         "03u4n": (gate.CHECKOUT / argv[1][1:], checks["artifact_sha256"]),
         "new": (path, digest),
@@ -263,7 +269,7 @@ def seal(pack, split, pins, baseline_split):
         "inventory": inventory,
         "expert_pair_split": split,
         "expert_primary_pins": pins,
-        "pinned_codecs": pinned_codecs(pins),
+        "pinned_codecs": pinned,
         "baseline_split": baseline_split,
         "source_revision": revision,
         "release_sha256": server,
@@ -915,12 +921,73 @@ def reply_table(rows):
     return lines
 
 
+def speed_pairs(root):
+    """The finished restart pairs by number; the number fixes the prompts and the order."""
+    paths = {pair: root / f"step-pair-{pair}.json" for pair in range(PLANNED_PAIRS)}
+    return {
+        pair: json.loads(path.read_text())["result"]
+        for pair, path in paths.items()
+        if path.is_file()
+    }
+
+
+def paired_difference(first, second):
+    """The rate of `second` minus that of `first` over the same draws, with the 95% interval of
+    Agresti and Min, which holds for rare events too."""
+    n = len(first) + 2
+    lost = sum(a and not b for a, b in zip(first, second, strict=True)) + 0.5
+    won = sum(b and not a for a, b in zip(first, second, strict=True)) + 0.5
+    middle = (won - lost) / n
+    half = 1.96 * math.sqrt(won + lost - (won - lost) ** 2 / n) / n
+    return middle, middle - half, middle + half
+
+
+def compare_packs(first, second):
+    """Second pack minus first, each (root, config), from what both campaigns finished."""
+    names = [config["pack"] for _, config in (first, second)]
+    lines = [f"\n{names[1]} against {names[0]}, on the same draws:"]
+    pairs = [speed_pairs(root) for root, _ in (first, second)]
+    common = sorted(pairs[0].keys() & pairs[1].keys())
+    if len(common) >= SPEED_PAIRS:
+
+        def ratio(result, names):
+            return sum(
+                math.log(
+                    result["new"]["cells"][name]["full_width_tok_s"]
+                    / result["03u4n"]["cells"][name]["full_width_tok_s"]
+                )
+                for name in names
+            ) / len(names)
+
+        for c in balance.WIDTHS:
+            cells = [cell.name for cell in balance.CELLS if cell.c == c]
+            gaps = [ratio(pairs[1][k], cells) - ratio(pairs[0][k], cells) for k in common]
+            value = gate.paired_interval(gaps, 0)
+            low, high = value["ci95_pct"]
+            lines.append(
+                f"  C{c} speed, each beside its own 03u4n: {value['delta_pct']:+.1f}%"
+                f" [{low:+.1f}, {high:+.1f}] over {len(common)} pairs"
+            )
+    tables = [score_replies(*side) for side in (first, second)]
+    for kind in FIRST_SEED:
+        rows = [
+            {(r["context"], r["seed"]): r for r in table[f"{kind}/new"] if "invalid" not in r}
+            for table in tables
+        ]
+        for name, (applies, hit) in MEASURES.items():
+            keys = [k for k in sorted(rows[0].keys() & rows[1].keys()) if applies(rows[0][k])]
+            if keys:
+                hits = [[bool(hit(side[k])) for k in keys] for side in rows]
+                middle, low, high = (100 * v for v in paired_difference(*hits))
+                lines.append(
+                    f"  {kind}, {name}: {sum(hits[0])} and {sum(hits[1])} of {len(keys)},"
+                    f" {middle:+.1f} [{low:+.1f}, {high:+.1f}] points"
+                )
+    return [*lines, "  Reference scores: the lines `final - backup` above."]
+
+
 def speed_table(root):
-    pairs = [
-        json.loads((root / f"step-pair-{pair}.json").read_text())["result"]
-        for pair in range(PLANNED_PAIRS)
-        if (root / f"step-pair-{pair}.json").is_file()
-    ]
+    pairs = list(speed_pairs(root).values())
     if len(pairs) < SPEED_PAIRS:
         return [f"speed: {len(pairs)} of {SPEED_PAIRS} pairs"], None
     # balance.ab_report() compares its second split with its first.
@@ -1083,6 +1150,12 @@ def report(root, config):
     if any((private_root(config) / kind).is_dir() for kind in FIRST_SEED):
         lines += reply_table(score_replies(root, config))
         lines.append(f"  Read the flagged replies in {private_root(config)} before deciding.")
+    if partner := config.get("shared") or config.get("backup", {}).get("pack"):
+        other = RUNS / partner
+        if (other / "plan.json").is_file():
+            sides = [(root, config), (other, json.loads((other / "plan.json").read_text()))]
+            # Always the first pack minus its backup.
+            lines += compare_packs(*(sides if "shared" in config else sides[::-1]))
     if (root / "water").is_dir():
         lines += water_table(root, config)
     print("\n".join(lines))
