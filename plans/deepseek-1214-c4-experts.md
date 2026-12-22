@@ -431,7 +431,8 @@ weight error, which `arms.py vq4` prints. The gain is the KL of `packed` minus t
 90% range over sessions.
 
 - **Confirmed:** the gain is at least half of the prediction, and its range is above zero. B stays as it is.
-- **Clear harm:** the whole 90% range lies below zero. Then B is out, whatever its calculated gain.
+- **Clear harm:** the whole 90% range lies below zero. Then A is recommended, whatever B's
+  calculated gain; the owner decides with the numbers.
 - **Open:** anything else, also a small negative gain with a range across zero. It neither confirms nor refutes the format. B
   stays a candidate, the page for the owner says that its gain is calculated only, and Tuesday evening's direct
   comparison of B's pack with `03u4n` decides.
