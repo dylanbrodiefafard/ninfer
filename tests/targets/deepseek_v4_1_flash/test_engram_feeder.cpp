@@ -187,7 +187,8 @@ void run(cudaStream_t compute) {
     };
     const auto prefill = [&](std::size_t i, bool ahead) {
         const auto ready = feeder.enqueue_prefill(segment(i), device, compute);
-        if (ahead) { feeder.read_ahead(segment(i + 1)); }
+        // As in the Program, the whole sub-chunk is the next one's history.
+        if (ahead) { feeder.read_ahead({chunks[i], chunks[i + 1]}); }
         check_upload(ready, device, rows[i], compute, "sub-chunk " + std::to_string(i));
         require(feeder.settle_prefill().count() > 0, "a sub-chunk's host time is missing");
     };

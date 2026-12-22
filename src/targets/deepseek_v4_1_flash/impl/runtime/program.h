@@ -821,6 +821,8 @@ private:
     // ids, positions, lanes and Engram rows) and its commit columns: the last column (the frontier
     // the sub-chunk leaves) and, for a turn-checkpoint capture, the column before it. The Engram
     // rows arrive while the forward runs, at the returned events; settle_prefill_rows() follows.
+    // With helpers, a gather that holds an expert call back longer than kExpertPrefillWaitNs fails
+    // the round.
     [[nodiscard]] EngramFeeder::Ready stage_inputs(Lane lane, std::span<const std::int32_t> tokens);
     // Starts gathering the Engram rows of `next`, the sub-chunk after `tokens` in the same step
     // (empty: none), once the forward of `tokens` is enqueued. Skipped when `tokens` is shorter
