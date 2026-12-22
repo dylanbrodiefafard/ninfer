@@ -663,7 +663,7 @@ void measure_idle_power(const Inputs& inputs, ds::Program& program) {
         }
         std::cout << "idle power, rechecks " << (recheck ? "on" : "off") << ": hot "
                   << sum[0] / samples << " W, cold " << sum[1] / samples << " W (" << samples
-                  << " samples)" << std::endl;
+                  << " samples)\n";
     }
 }
 

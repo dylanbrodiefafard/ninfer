@@ -499,7 +499,7 @@ void ExpertHelperSet::begin_partials(std::string_view phase) {
 void ExpertHelperSet::require_valid_partials() {
     if (!partials_ || !partials_->raised()) { return; }
     record_partial_faults(true);
-    throw ExpertHelperDataFault(*data_fault_);
+    check_failure(); // Throws the fault just recorded.
 }
 
 void ExpertHelperSet::examine_failed_round() noexcept {
