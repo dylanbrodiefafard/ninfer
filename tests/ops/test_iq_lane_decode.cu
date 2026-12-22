@@ -4,6 +4,7 @@
 #include "ops/kernel/iq_grids.h"
 #include "ops/mxb3_record_reference.h"
 #include "ops/vq4b6_record_reference.h"
+#include "ops/vq4b7_record_reference.h"
 
 #include <array>
 #include <bit>
