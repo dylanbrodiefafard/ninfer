@@ -5,6 +5,7 @@ The oracle here reads a row segment field by field from `docs/maintainer/tensor-
 """
 
 from fractions import Fraction
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -13,10 +14,11 @@ import pytest
 from tools.artifact.geometry import VQ4B6_SEGMENT_BYTES as SEGMENT_BYTES
 from tools.artifact.ggml_layouts import encode_iq_lane_tiles_plane
 from tools.artifact.vq4b6 import BOOKS, SCALE_PER_RMS
-from tools.convert.deepseek_v4_1_flash.vq4_encode import encode
+from tools.convert.deepseek_v4_1_flash import vq4_encode
 from tools.reference.deepseek_v4_1_flash.ninfer_decode import decode_vq4b6_book32_plane
 
 ROOT = Path(__file__).resolve().parents[2]
+encode = partial(vq4_encode.encode, format_name="VQ4B6_BOOK32")
 
 
 def row_scale(base: int) -> Fraction:

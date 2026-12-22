@@ -73,6 +73,16 @@ struct Vq4b6Chunk {
     static constexpr int kBaseOffset       = 896;
 };
 
+// VQ4B7_BOOK16: a row's sixteen 7-bit codes are one 112-bit stream, stored as three words and a
+// halfword; then the descriptors and the base bytes. As for VQ4B6_BOOK32, but a level is 7 + gain.
+struct Vq4b7Chunk {
+    static constexpr int kBytes            = 1040;
+    static constexpr int kCodeHighOffset   = 512;
+    static constexpr int kCodeLastOffset   = 768;
+    static constexpr int kDescriptorOffset = 896;
+    static constexpr int kBaseOffset       = 1024;
+};
+
 static_assert(Mxb3Chunk::kBytes == kIqTileRows * 105);
 static_assert(Mxfp4Chunk::kBytes == iq_expert_chunk_bytes(IqExpertCodec::Mxfp4));
 static_assert(Iq2XxsChunk::kBytes == iq_expert_chunk_bytes(IqExpertCodec::Iq2Xxs));

@@ -30,7 +30,15 @@ K_ALIGNMENT = 128
 SUPER_K = 256
 TILE_ROWS = 16
 IQ_TILE_FORMATS = frozenset(
-    ("GGML_IQ1_M", "GGML_IQ2_XXS", "GGML_IQ2_XS", "MXFP4_E2M1", "MXB3_BOOK64", "VQ4B6_BOOK32")
+    (
+        "GGML_IQ1_M",
+        "GGML_IQ2_XXS",
+        "GGML_IQ2_XS",
+        "MXFP4_E2M1",
+        "MXB3_BOOK64",
+        "VQ4B6_BOOK32",
+        "VQ4B7_BOOK16",
+    )
 )
 BLOCK_ROW_FORMATS = frozenset(("GGML_Q5_K",))
 # Bytes of one MXFP4_E2M1 row segment (Section 8.6): eight UE8M0 scales, then 128 code bytes.
@@ -39,12 +47,15 @@ MXFP4_SEGMENT_BYTES = 136
 MXB3_SEGMENT_BYTES = 105
 # Bytes of one VQ4B6_BOOK32 row segment (Section 8.8): a base byte, eight descriptors, 48 code bytes.
 VQ4B6_SEGMENT_BYTES = 57
-# Bytes of the book table that ends each VQ4B6_BOOK32 plane.
-VQ4B6_TABLE_BYTES = 4096
+# Bytes of one VQ4B7_BOOK16 row segment (Section 8.9): the same with 56 code bytes.
+VQ4B7_SEGMENT_BYTES = 65
+# Bytes of the book table that ends each VQ4B6_BOOK32 or VQ4B7_BOOK16 plane.
+VQ4_TABLE_BYTES = 4096
 _SEGMENT_BYTES = {
     "MXFP4_E2M1": MXFP4_SEGMENT_BYTES,
     "MXB3_BOOK64": MXB3_SEGMENT_BYTES,
     "VQ4B6_BOOK32": VQ4B6_SEGMENT_BYTES,
+    "VQ4B7_BOOK16": VQ4B7_SEGMENT_BYTES,
 }
 
 
@@ -402,7 +413,7 @@ def iq_lane_tiles_geometry(
         raise ValueError("iq-lane-tiles-v1 requires rows divisible by 16 and K divisible by 256")
     tiles, k_blocks = rows // TILE_ROWS, k // SUPER_K
     chunk_bytes = TILE_ROWS * block_bytes
-    table_bytes = VQ4B6_TABLE_BYTES if name == "VQ4B6_BOOK32" else 0
+    table_bytes = VQ4_TABLE_BYTES if name in VECTOR_BOOK_FORMATS else 0
     plane_bytes = tiles * k_blocks * chunk_bytes + table_bytes
     return IqLaneTilesGeometry(
         experts=experts,
@@ -474,8 +485,8 @@ def encoded_size(
     if layout_spec is IQ_LANE_TILES_V1:
         if not isinstance(numeric_spec, GgmlBlockFormat | MicroscalingFormat | VectorBookFormat):
             raise ValueError(
-                "iq-lane-tiles-v1 requires a GGML IQ format, MXFP4_E2M1, MXB3_BOOK64 or "
-                "VQ4B6_BOOK32"
+                "iq-lane-tiles-v1 requires a GGML IQ format, MXFP4_E2M1, MXB3_BOOK64, "
+                "VQ4B6_BOOK32 or VQ4B7_BOOK16"
             )
         return iq_lane_tiles_geometry(numeric_spec, shape).payload_bytes
     if layout_spec is GGML_BLOCK_ROWS_V1:

@@ -9,8 +9,6 @@ from __future__ import annotations
 
 import numpy as np
 
-SEGMENT_WEIGHTS = 256
-
 # The producer's starting scale of a segment over the weighted RMS of its source.
 SCALE_PER_RMS = 0.006428163427
 

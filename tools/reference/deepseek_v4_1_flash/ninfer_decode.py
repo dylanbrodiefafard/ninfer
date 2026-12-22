@@ -5,7 +5,7 @@ of `docs/maintainer/tensor-formats.md` (Sections 3.6 to 3.8 and 6.2), not from t
 layout codec: each decoder reads the stored fields where the layout places them and evaluates the
 normative weight formula. They return float32 values, exact for every format here (IQ values in
 FP64 before the exact cast, Q5_K through `codecs.decode_q5_k` on the unchanged GGUF blocks,
-MXFP4_E2M1 as an E2M1 value, MXB3_BOOK64 as a book entry times a power of two and VQ4B6_BOOK32 as an
+MXFP4_E2M1 as an E2M1 value, MXB3_BOOK64 as a book entry times a power of two and the VQ4 formats as an
 int8 value times its integer level and its row scale).
 """
 
@@ -17,7 +17,7 @@ from .codecs import _IQ1S, _IQ2XS, _IQ2XXS, _KSIGNS, decode_q5_k
 
 TILE_ROWS = 16
 LANES = 32
-VQ4B6_TABLE_BYTES = 4096
+VQ4_TABLE_BYTES = 4096
 CHUNK_BYTES = {
     "GGML_IQ2_XXS": 1056,
     "GGML_IQ2_XS": 1184,
@@ -25,6 +25,7 @@ CHUNK_BYTES = {
     "MXFP4_E2M1": 2176,
     "MXB3_BOOK64": 1680,
     "VQ4B6_BOOK32": 912,
+    "VQ4B7_BOOK16": 1040,
 }
 _E2M1 = np.array(
     [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]
@@ -193,7 +194,7 @@ def decode_vq4b6_book32_plane(plane: np.ndarray, rows: int, k: int) -> np.ndarra
     code % 32 of book descriptor % 32 in the int8 table [32, 32, 4] that ends the plane, or -1 - V when bit 5 of the code is set; bit 5 of
     the descriptor does the same to the last two of the four."""
     tiles, k_blocks = rows // TILE_ROWS, k // 256
-    chunks, table = np.split(np.ascontiguousarray(plane).reshape(-1), [-VQ4B6_TABLE_BYTES])
+    chunks, table = np.split(np.ascontiguousarray(plane).reshape(-1), [-VQ4_TABLE_BYTES])
     c = chunks.reshape(tiles, k_blocks, CHUNK_BYTES["VQ4B6_BOOK32"])
     low = c[..., 0:512].copy().view("<u4").reshape(tiles, k_blocks, 8, 4, 2, 2)
     high = c[..., 512:768].copy().view("<u4").reshape(tiles, k_blocks, 8, 4, 1, 2)
@@ -218,6 +219,37 @@ def decode_vq4b6_book32_plane(plane: np.ndarray, rows: int, k: int) -> np.ndarra
     return _assemble(weights.reshape(*codes.shape[:-1], 8), tiles, k_blocks)
 
 
+def decode_vq4b7_book16_plane(plane: np.ndarray, rows: int, k: int) -> np.ndarray:
+    """`iq-lane-tiles-v1` VQ4B7_BOOK16 (storage-layouts.md Section 8.9): lane L = 4 g + t, row g + 8 r
+    has a 112-bit stream, its bits 32 u .. + 31 the u32 at 16 L + 4 (2 u + r) for u < 2 and at
+    512 + 8 L + 4 r for u = 2, its last 16 the u16 at 768 + 4 L + 2 r. Bits 7 n .. + 6 are code
+    n = 2 ib + h, the weights 8 t + 4 h .. + 3 of sub-block ib. Byte 896 + 16 g + 8 r + ib is the
+    descriptor of sub-block ib and byte 1024 + 2 g + r the base byte B;
+    w = V[code] * (7 + (descriptor >> 5)) * (1 + (B % 8) / 8) * 2^(B // 8 - 32), V the four entries
+    code % 64 of book descriptor % 16 in the int8 table [16, 64, 4] that ends the plane, or -1 - V when
+    bit 6 of the code is set; bit 4 of the descriptor does the same to the last two of the four."""
+    tiles, k_blocks = rows // TILE_ROWS, k // 256
+    chunks, table = np.split(np.ascontiguousarray(plane).reshape(-1), [-VQ4_TABLE_BYTES])
+    c = chunks.reshape(tiles, k_blocks, CHUNK_BYTES["VQ4B7_BOOK16"])
+    low = c[..., 0:512].reshape(tiles, k_blocks, 8, 4, 2, 2, 4)  # [..., g, t, u, r, byte]
+    high = c[..., 512:768].reshape(tiles, k_blocks, 8, 4, 2, 4)
+    last = c[..., 768:896].reshape(tiles, k_blocks, 8, 4, 2, 2)
+    stream = np.concatenate((low[..., 0, :, :], low[..., 1, :, :], high, last), axis=-1)
+    bits = np.unpackbits(stream, axis=-1, bitorder="little").reshape(*stream.shape[:-1], 8, 2, 7)
+    codes = (bits.astype(np.int64) << np.arange(7)).sum(-1)  # [..., g, t, r, ib, h]
+    codes = codes.transpose(0, 1, 4, 2, 5, 3, 6)  # [..., r, g, ib, t, h]
+    descriptor = c[..., 896:1024].reshape(tiles, k_blocks, 8, 2, 8).transpose(0, 1, 3, 2, 4)
+    descriptor = descriptor.astype(np.int64)[..., None, None]  # [..., r, g, ib, 1, 1]
+    base = c[..., 1024:1040].reshape(tiles, k_blocks, 8, 2).transpose(0, 1, 3, 2).astype(np.int64)
+    books = table.view(np.int8).reshape(16, 64, 4).astype(np.int64)
+    entry = books[descriptor & 15, codes & 63]  # [..., t, h, 4]
+    twin = (descriptor >> 4 & 1)[..., None] * np.array([0, 0, 1, 1])
+    value = np.where((codes >> 6)[..., None] ^ twin == 1, -1 - entry, entry)
+    scale = np.ldexp(1.0 + (base % 8) / 8.0, base // 8 - 32)[..., None, None, None, None]
+    weights = value * (7 + (descriptor >> 5))[..., None] * scale
+    return _assemble(weights.reshape(*codes.shape[:-1], 8), tiles, k_blocks)
+
+
 PLANE_DECODERS = {
     "GGML_IQ2_XXS": decode_iq2_xxs_plane,
     "GGML_IQ2_XS": decode_iq2_xs_plane,
@@ -225,11 +257,12 @@ PLANE_DECODERS = {
     "MXFP4_E2M1": decode_mxfp4_e2m1_plane,
     "MXB3_BOOK64": decode_mxb3_book64_plane,
     "VQ4B6_BOOK32": decode_vq4b6_book32_plane,
+    "VQ4B7_BOOK16": decode_vq4b7_book16_plane,
 }
 
 
 def iq_plane_bytes(format_name: str, rows: int, k: int) -> int:
-    table = VQ4B6_TABLE_BYTES if format_name == "VQ4B6_BOOK32" else 0
+    table = VQ4_TABLE_BYTES if format_name in ("VQ4B6_BOOK32", "VQ4B7_BOOK16") else 0
     return rows // TILE_ROWS * (k // 256) * CHUNK_BYTES[format_name] + table
 
 

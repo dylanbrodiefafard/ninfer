@@ -34,6 +34,7 @@ StorageLayout storage_layout_for(NumericFormat format) {
     case NumericFormat::MXFP4_E2M1:
     case NumericFormat::MXB3_BOOK64:
     case NumericFormat::VQ4B6_BOOK32:
+    case NumericFormat::VQ4B7_BOOK16:
         return StorageLayout::IqLaneTilesV1;
     case NumericFormat::GGML_Q5_K:
         return StorageLayout::GgmlBlockRowsV1;
@@ -69,6 +70,7 @@ QType qtype_for(NumericFormat format) {
     case NumericFormat::MXFP4_E2M1:
     case NumericFormat::MXB3_BOOK64:
     case NumericFormat::VQ4B6_BOOK32:
+    case NumericFormat::VQ4B7_BOOK16:
         throw std::invalid_argument("routed-expert records are not Weight matrices");
     case NumericFormat::GGML_Q5_K:
         return QType::GGML_Q5_K;

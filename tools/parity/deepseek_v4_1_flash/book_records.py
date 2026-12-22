@@ -20,7 +20,7 @@ from tools.convert.deepseek_v4_1_flash.inventory import HIDDEN, INTERMEDIATE
 from tools.convert.deepseek_v4_1_flash.pack_1214 import Source
 from tools.convert.deepseek_v4_1_flash.pack_1214_delta import (
     encode_mxb3_planes,
-    encode_vq4b6_planes,
+    encode_vq4_planes,
     native_plane,
 )
 from tools.reference.deepseek_v4_1_flash.ninfer_decode import PLANE_DECODERS
@@ -30,7 +30,14 @@ SHAPES = {"gate_up": (2 * INTERMEDIATE, HIDDEN), "down": (HIDDEN, INTERMEDIATE)}
 
 CODECS = {
     "mxb3": ("MXB3_BOOK64", encode_mxb3_planes),
-    "vq4b6": ("VQ4B6_BOOK32", partial(encode_vq4b6_planes, threads=4)),
+    "vq4b6": (
+        "VQ4B6_BOOK32",
+        partial(encode_vq4_planes, format_name="VQ4B6_BOOK32", threads=4),
+    ),
+    "vq4b7": (
+        "VQ4B7_BOOK16",
+        partial(encode_vq4_planes, format_name="VQ4B7_BOOK16", threads=4),
+    ),
 }
 
 

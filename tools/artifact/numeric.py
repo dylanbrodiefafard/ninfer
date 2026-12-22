@@ -120,6 +120,7 @@ GGML_Q5_K = GgmlBlockFormat("GGML_Q5_K", 176, 256)
 MXFP4_E2M1 = MicroscalingFormat("MXFP4_E2M1", 4, 32)
 MXB3_BOOK64 = MicroscalingFormat("MXB3_BOOK64", 3, 32)
 VQ4B6_BOOK32 = VectorBookFormat("VQ4B6_BOOK32", 6, 4, 32)
+VQ4B7_BOOK16 = VectorBookFormat("VQ4B7_BOOK16", 7, 4, 32)
 
 
 DIRECT_FORMATS = MappingProxyType({item.name: item for item in (BF16, FP32, I32)})
@@ -133,7 +134,7 @@ GGML_BLOCK_FORMATS = MappingProxyType(
     {item.name: item for item in (GGML_IQ1_M, GGML_IQ2_XXS, GGML_IQ2_XS, GGML_Q5_K)}
 )
 MICROSCALING_FORMATS = MappingProxyType({item.name: item for item in (MXFP4_E2M1, MXB3_BOOK64)})
-VECTOR_BOOK_FORMATS = MappingProxyType({VQ4B6_BOOK32.name: VQ4B6_BOOK32})
+VECTOR_BOOK_FORMATS = MappingProxyType({item.name: item for item in (VQ4B6_BOOK32, VQ4B7_BOOK16)})
 NUMERIC_FORMATS = MappingProxyType(
     {
         **DIRECT_FORMATS,
@@ -243,6 +244,7 @@ __all__ = [
     "QUANT_FORMATS",
     "VECTOR_BOOK_FORMATS",
     "VQ4B6_BOOK32",
+    "VQ4B7_BOOK16",
     "W8G32_F16S",
     "DirectFormat",
     "ExpertCodeFormat",

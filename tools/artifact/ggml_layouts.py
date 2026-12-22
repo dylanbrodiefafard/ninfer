@@ -1,13 +1,13 @@
-"""Layouts of the admitted GGUF codecs, `MXFP4_E2M1`, `MXB3_BOOK64` and `VQ4B6_BOOK32`: `iq-lane-tiles-v1` and
-`ggml-block-rows-v1`.
+"""Layouts of the admitted GGUF codecs, `MXFP4_E2M1`, `MXB3_BOOK64`, `VQ4B6_BOOK32` and
+`VQ4B7_BOOK16`: `iq-lane-tiles-v1` and `ggml-block-rows-v1`.
 
 `ggml-block-rows-v1` stores GGUF super-blocks unchanged in row-major order. `iq-lane-tiles-v1`
 rearranges the 256-weight row segments of 16 consecutive rows into one chunk of per-lane streams
 (the record contract of `docs/maintainer/storage-layouts.md` Section 8 shared by the sm_120a and
 gfx1201 expert kernels). A row segment is a GGUF super-block, or for `MXFP4_E2M1` the 136-byte
 segment of Section 8.6 (eight UE8M0 scales, then 128 bytes of E2M1 code pairs), or for
-`MXB3_BOOK64` the 105-byte segment of Section 8.7 and for `VQ4B6_BOOK32` the 57-byte segment of
-Section 8.8. A chunk holds
+`MXB3_BOOK64` the 105-byte segment of Section 8.7 and for `VQ4B6_BOOK32` and `VQ4B7_BOOK16`
+the 57-byte and 65-byte segments of Sections 8.8 and 8.9. A chunk holds
 exactly the bits of its 16 segments: every stream field is a copy of one segment bit field, so the
 chunk is a fixed permutation of the segments' bits. This module builds that permutation once per
 format from the field placement rules and applies it with numpy; it never decodes a weight. The
@@ -209,6 +209,30 @@ def _vq4b6_book32_source(p: _Placement) -> None:
             p.field(8 * (896 + 2 * g + r), g + 8 * r, 0, 8)
 
 
+def _vq4b7_book16_source(p: _Placement) -> None:
+    # Segment as for VQ4B6_BOOK32, with group m's 7-bit code at bit 7 m of byte 9 + 7 ib. A lane's row
+    # joins its sixteen codes n = 2 ib + h into one 112-bit stream, code n at bit 7 n, and stores it as
+    # three words and a halfword.
+    for lane, g, t in _lanes():
+        for r in range(2):
+            pieces = [
+                8 * (16 * lane + 4 * r),
+                8 * (16 * lane + 4 * (2 + r)),
+                8 * (512 + 8 * lane + 4 * r),
+                8 * (768 + 4 * lane + 2 * r),
+            ]
+            for n in range(16):
+                code = 8 * (9 + 7 * (n >> 1)) + 7 * (2 * t + (n & 1))
+                for bit in range(7):
+                    at = 7 * n + bit
+                    p.field(pieces[at // 32] + at % 32, g + 8 * r, code + bit, 1)
+    for g in range(8):
+        for r in range(2):
+            for ib in range(SUB_BLOCKS):
+                p.field(8 * (896 + 16 * g + 8 * r + ib), g + 8 * r, 8 * (1 + ib), 8)
+            p.field(8 * (1024 + 2 * g + r), g + 8 * r, 0, 8)
+
+
 _SOURCES = {
     "GGML_IQ2_XXS": _iq2_xxs_source,
     "GGML_IQ2_XS": _iq2_xs_source,
@@ -216,6 +240,7 @@ _SOURCES = {
     "MXFP4_E2M1": _mxfp4_e2m1_source,
     "MXB3_BOOK64": _mxb3_book64_source,
     "VQ4B6_BOOK32": _vq4b6_book32_source,
+    "VQ4B7_BOOK16": _vq4b7_book16_source,
 }
 
 
@@ -254,7 +279,7 @@ def encode_iq_lane_tiles_plane(
     ``blocks`` is uint8 ``[rows, K / 256, block_bytes]``: row n's segments in K order (GGUF
     super-blocks unchanged, or the segments of `mxfp4_e2m1_segments`, `mxb3.pack_segments` or
     `vq4_encode.encode`).
-    ``table`` holds the 4096 bytes of a VQ4B6_BOOK32 plane's books; the other formats take none.
+    ``table`` holds the 4096 bytes of a VQ4B6_BOOK32 or VQ4B7_BOOK16 plane's books; the other formats take none.
     Returns the plane, uint8 ``[plane_bytes]``, with chunk (m, q) (rows 16 m .. 16 m + 15,
     segment q) at byte (m * K / 256 + q) * chunk_bytes and the table after the last chunk.
     """
