@@ -543,7 +543,8 @@ The panel has 8 sessions with 3 different prompts (5, 2 and 1 sessions). The coo
 - **It stays negative** without session 0081 (-0.0027), without 0026 (-0.0038) and without both (-0.0029). 0081 is in the fitted
   corpus, and 0026 shares 64 scored rows with it.
 - **News** (9 stories, 1,152 rows): `vq4-down` -0.0114 (-0.0261 to +0.0033), `vq4f` +0.0059 (-0.0057 to +0.0174).
-- **Gate and up with error feedback help,** even beside VQ4B6 downs. The list in use, with IQ1_M downs beside them, is not tested directly.
+- **Gate and up with error feedback show no loss, and no proven gain on their own.** `vq4f` gained here, but less in a second run. The
+  combination in use, with IQ1_M downs beside them, is tested in 4i.
 - **Which list:** B with 1 GB more needs the server test `margin`, which fills both R9700s to the limit. If that fails, `b-downs` takes its
   place. `bm-downs` stays a spare: at the smaller size it has more turn control, but misses 4.28% on coding and 4.88% on recent private chats.
 - **`margin` passed (05:14), so B with 1 GB more stays first.** The list needs 83,197,935,616 bytes. Each R9700 takes 32,852,784,896 with the
