@@ -254,7 +254,7 @@ def compact(directory):
             host = row["values"]["host"]
             moved = host["pgmigrate_success"] + host["pgmigrate_fail"]
             print(f"   pages moved or refused: {moved}", flush=True)
-            if moved < MOVED_PAGES:
+            if moved < MOVED_PAGES and (name != "e" or row["verdict"] == "as expected"):
                 row["verdict"] = "not valid: too little compaction"
         rows.append(row)
     passed = all(row["verdict"] == "as expected" for row in rows)
