@@ -106,10 +106,10 @@ struct IqExpertCodecTraits {
 
 /** In IqExpertCodec order. */
 inline constexpr IqExpertCodecTraits kIqExpertCodecs[]{
-    {"iq1_m", 56, 0, true, true},     {"iq2_xxs", 66, 0, true, true},
-    {"iq2_xs", 74, 0, true, true},    {"mxfp4", 136, 0, true, true},
-    {"mxb3", 105, 0, true, true},     {"vq4b6", 57, 4096, true, true},
-    {"vq4b7", 65, 4096, true, false},
+    {"iq1_m", 56, 0, true, true},    {"iq2_xxs", 66, 0, true, true},
+    {"iq2_xs", 74, 0, true, true},   {"mxfp4", 136, 0, true, true},
+    {"mxb3", 105, 0, true, true},    {"vq4b6", 57, 4096, true, true},
+    {"vq4b7", 65, 4096, true, true},
 };
 inline constexpr std::size_t kIqExpertCodecCount = std::size(kIqExpertCodecs);
 static_assert(kIqExpertCodecs[static_cast<std::size_t>(IqExpertCodec::Mxfp4)].slug == "mxfp4");
