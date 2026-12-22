@@ -72,6 +72,10 @@ constexpr std::size_t kExpertPrefillScaleBytes  = kGeometry.prefill_a8.scale_byt
 constexpr std::uint32_t kLayers                 = kGeometry.layers;
 // Every panel is sized for the widest round; rounds use a prefix of each layer's slice.
 constexpr std::uint32_t kTokens = kExpertMailboxMaxTokens;
+// The request wait of the cases that let it expire, instead of the default minute.
+constexpr std::chrono::seconds kShortRequestWait{2};
+constexpr auto kShortRoundBound =
+    kShortRequestWait + std::chrono::nanoseconds{kExpertDecodeRoundMarginNs};
 
 void cuda_check(cudaError_t status) {
     if (status != cudaSuccess) { throw std::runtime_error(cudaGetErrorString(status)); }
@@ -324,7 +328,10 @@ void failure_case(const std::string& mode, std::uint32_t t = 1) {
     HipStream hip;
     Panels panels;
     panels.initialize(hip);
-    ExpertMailbox box(kGeometry, t, 0, 0);
+    // The other modes keep the default request wait, which must not hold back their own end.
+    ExpertMailbox box(kGeometry, t, 0, 0, ExpertImportRoute::Split48,
+                      mode == "hip-deadline" ? std::chrono::nanoseconds{kShortRequestWait}
+                                             : std::chrono::nanoseconds{kExpertRequestWaitNs});
     // Above T1, nine compact tokens make three active CTAs (the last partial) of the T20 import's
     // five and of the response acquire's ceil(T / 4), so every failure mode also covers the
     // observing CTAs' exit, those with tokens and those without, without a payload read.
@@ -374,6 +381,12 @@ void failure_case(const std::string& mode, std::uint32_t t = 1) {
             require(box.failure().code == ExpertWireError::Protocol &&
                         box.failure().side == ExpertWireSide::Cuda,
                     "invalid packet lost its CUDA Protocol cause");
+        }
+        if (mode == "hip-deadline" || mode == "cuda-deadline") {
+            require(box.failure().code == ExpertWireError::Deadline &&
+                        box.failure().side ==
+                            (mode == "hip-deadline" ? ExpertWireSide::Hip : ExpertWireSide::Cuda),
+                    "an expired wait lost its cause");
         }
         if (mode == "seal-timeout") {
             require(box.failure().code == ExpertWireError::Deadline,
@@ -549,7 +562,8 @@ void split_failure(const std::string& mode) {
     HipStream hip;
     std::array<Panels, 2> panels;
     for (auto& half : panels) { half.initialize(hip); }
-    ExpertMailbox box(kGeometry, kTokens, kSplitCapacity, 0);
+    ExpertMailbox box(kGeometry, kTokens, kSplitCapacity, 0, ExpertImportRoute::Split48,
+                      kShortRequestWait);
     constexpr std::uint32_t t = 32, first = 16;
     const std::array<std::uint32_t, 2> packet{first, t - first};
     for (std::size_t h = 0; h < 2; ++h) { panels[h].input(packet[h], split_seed(h, 0)); }
@@ -872,12 +886,48 @@ void split_suite() {
     split_host_abort();
 }
 
-void late_finish() {
+// The 5090 publishes layer 1 of a round only after `stall`, as when its forward waits for rows from
+// disk. The helper's import waits, and the round and the one after it complete exactly.
+void slow_request(std::chrono::seconds stall) {
     CudaStream cuda;
     HipStream hip;
     Panels panels;
     panels.initialize(hip);
     ExpertMailbox box(kGeometry, 1, 0, 0);
+    for (const auto seed : {0x27182818U, 0x31415926U}) {
+        panels.input(1, seed);
+        const auto start = std::chrono::steady_clock::now();
+        static_cast<void>(box.begin(1, 0, cuda.value, hip));
+        for (std::uint32_t layer = 0; layer < kLayers; ++layer) {
+            panels.helper(box, layer, 1, hip);
+            if (layer == 1 && stall.count() != 0) {
+                cuda_check(cudaLaunchHostFunc(
+                    cuda.value,
+                    [](void* wait) {
+                        std::this_thread::sleep_for(
+                            *static_cast<const std::chrono::seconds*>(wait));
+                    },
+                    &stall));
+            }
+            panels.primary(box, layer, 1, cuda.value);
+        }
+        box.finish();
+        const std::chrono::duration<double> taken = std::chrono::steady_clock::now() - start;
+        require(taken >= stall, "the stalled round did not wait for its request");
+        require(box.failure().code == ExpertWireError::None, "a stalled request failed its round");
+        panels.output(1, seed, hip, kLayers);
+        std::printf("mailbox slow request stall=%llds seconds=%.3f status=ok\n",
+                    static_cast<long long>(stall.count()), taken.count());
+        stall = {};
+    }
+}
+
+void late_finish() {
+    CudaStream cuda;
+    HipStream hip;
+    Panels panels;
+    panels.initialize(hip);
+    ExpertMailbox box(kGeometry, 1, 0, 0, ExpertImportRoute::Split48, kShortRequestWait);
     panels.input(1, 0x31415926U);
     for (int round = 0; round < 2; ++round) {
         static_cast<void>(box.begin(1, 0, cuda.value, hip));
@@ -887,7 +937,7 @@ void late_finish() {
         }
         cuda_check(cudaStreamSynchronize(cuda.value));
         hip.synchronize();
-        if (round == 0) { std::this_thread::sleep_for(std::chrono::seconds(31)); }
+        if (round == 0) { std::this_thread::sleep_for(kShortRoundBound + std::chrono::seconds(1)); }
         box.finish();
         require(box.failure().code == ExpertWireError::None,
                 "completed round poisoned by host stall");
@@ -931,9 +981,9 @@ void asynchronous_error() {
 void round_deadline() {
     CudaStream cuda;
     HipStream hip;
-    ExpertMailbox box(kGeometry, 1, 0, 0);
+    ExpertMailbox box(kGeometry, 1, 0, 0, ExpertImportRoute::Split48, kShortRequestWait);
     static_cast<void>(box.begin(1, 0, cuda.value, hip));
-    std::this_thread::sleep_for(std::chrono::seconds(31));
+    std::this_thread::sleep_for(kShortRoundBound + std::chrono::seconds(1));
     bool deadline = false;
     try {
         box.finish();
@@ -1485,7 +1535,7 @@ void prefill_cuda_fault() {
 // Two helpers' mailboxes in one 5090 round, on one CUDA stream as ExpertHelperSet runs them. The
 // 5090 publishes layer 0 to mailbox A, whose helper never launched (a failed launch), and waits
 // for its response; mailbox B's whole round is queued behind that wait. The host abort of A
-// (ExpertHostAbort::Runtime) ends the wait at once, far inside the 5 s layer deadline, so B's round
+// (ExpertHostAbort::Runtime) ends the wait at once, far inside its 5 s response wait, so B's round
 // completes exactly; A's finish reports the stated cause on the Host side with both runtimes
 // joined, A stays poisoned and refuses the next round, and B, aborted only at idle (a no-op),
 // runs another round.
@@ -1787,7 +1837,7 @@ void iq_mapped_failures() {
         cuda_check(cudaMemcpy(received_count.data, &n, sizeof(n), cudaMemcpyHostToDevice));
         const auto out_bytes = std::size_t{t} * kIqGeometry.result_bytes;
         for (const auto& test : cases) {
-            ExpertMailbox box(kIqGeometry, t, 0, 0, ExpertImportRoute::Mapped);
+            ExpertMailbox box(kIqGeometry, t, 0, 0, ExpertImportRoute::Mapped, kShortRequestWait);
             const auto& slot = box.host_view(ring).slots[0];
             const std::array sources{slot.activations, expert_slot_scales(slot.activations, t),
                                      slot.ids, slot.weights};
@@ -1915,6 +1965,8 @@ int main(int argc, char** argv) {
         } else if (argc == 2 && std::string_view(argv[1]) == "failed-response") {
             failed_response(true);
             failed_response(false);
+        } else if (argc == 2 && std::string_view(argv[1]) == "slow-request") {
+            slow_request(std::chrono::seconds{40});
         } else if (argc == 2 && std::string(argv[1]) == "late-finish") {
             late_finish();
         } else if (argc == 2 && std::string(argv[1]) == "host-exception-reuse") {

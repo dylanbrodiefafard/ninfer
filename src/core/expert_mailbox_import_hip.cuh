@@ -7,10 +7,15 @@
 #include <optional>
 
 namespace ninfer::mailbox_hip {
-// Validates the packet shape, binds its stream and converts the deadline to that device's ticks.
-[[nodiscard]] std::uint64_t import_deadline_ticks(const ExpertMailboxView& view,
-                                                  std::uint32_t layer, std::uint32_t tokens,
-                                                  const HipStream& stream);
+// The bounds of one decode import's waits in ticks of its device's constant wall clock.
+struct ImportWaitTicks {
+    std::uint64_t request; // for the layer's request (ExpertMailboxView::request_wait_ns)
+    std::uint64_t seal;    // for a claimed writer of a sealed slot (kExpertSealWaitNs)
+};
+
+// Validates the packet shape, binds its stream and converts the waits to that device's ticks.
+[[nodiscard]] ImportWaitTicks import_wait_ticks(const ExpertMailboxView& view, std::uint32_t layer,
+                                                std::uint32_t tokens, const HipStream& stream);
 
 // Polling loads are relaxed, so independent loads are in flight together (one mapped round trip),
 // where each system acquire would wait for its own round trip and cache invalidation. Drain and
@@ -204,9 +209,9 @@ __device__ inline RequestWord classify_request(std::uint64_t word, std::uint32_t
 // the host licenses no cancelled round. The wall clock has the constant frequency queried by the
 // host (not the variable shader clock).
 template <ExpertImportRoute Route>
-__device__ inline std::uint64_t
-acquire_request(const ExpertMailboxView& view, std::uint32_t layer, std::uint32_t* count,
-                std::uint64_t* publication, std::uint32_t tokens, std::uint64_t deadline_ticks) {
+__device__ inline std::uint64_t acquire_request(const ExpertMailboxView& view, std::uint32_t layer,
+                                                std::uint32_t* count, std::uint64_t* publication,
+                                                std::uint32_t tokens, ImportWaitTicks waits) {
     // Taken before the ingress reads, so their mapped round trip counts toward this import's wait
     // (import_start) and its deadline.
     const auto start                 = static_cast<std::uint64_t>(wall_clock64());
@@ -237,7 +242,7 @@ acquire_request(const ExpertMailboxView& view, std::uint32_t layer, std::uint32_
             }
             break;
         }
-        if (static_cast<std::uint64_t>(wall_clock64()) - start >= deadline_ticks) {
+        if (static_cast<std::uint64_t>(wall_clock64()) - start >= waits.request) {
             fail(view, layer, ExpertWireError::Deadline);
             break;
         }
@@ -255,7 +260,7 @@ acquire_request(const ExpertMailboxView& view, std::uint32_t layer, std::uint32_
             const auto seal_start = static_cast<std::uint64_t>(wall_clock64());
             while (__hip_atomic_load(&header->copy_guard, __ATOMIC_SEQ_CST,
                                      __HIP_MEMORY_SCOPE_SYSTEM) != 0) {
-                if (static_cast<std::uint64_t>(wall_clock64()) - seal_start >= deadline_ticks) {
+                if (static_cast<std::uint64_t>(wall_clock64()) - seal_start >= waits.seal) {
                     // The round is poisoned and count stays zero. Never abort the process for a
                     // failed publisher; fixed DMA bytes cannot license any helper jobs.
                     fail(view, layer, ExpertWireError::Deadline);
@@ -333,12 +338,12 @@ __device__ inline std::uint32_t observe_request(const ExpertMailboxView& view, s
 template <ExpertImportRoute Route>
 __device__ inline std::uint32_t import_count(const ExpertMailboxView& view, std::uint32_t layer,
                                              std::uint32_t* count, std::uint64_t* publication,
-                                             std::uint32_t tokens, std::uint64_t deadline_ticks) {
+                                             std::uint32_t tokens, ImportWaitTicks waits) {
     __shared__ std::uint32_t n;
     if (threadIdx.x == 0) {
         if (blockIdx.x == 0) {
             const auto word =
-                acquire_request<Route>(view, layer, count, publication, tokens, deadline_ticks);
+                acquire_request<Route>(view, layer, count, publication, tokens, waits);
             if constexpr (Route == ExpertImportRoute::Mapped) {
                 // Publish after every acquire result, including SKIP and failures. The copy
                 // CTAs rely on this handoff to terminate their waits.

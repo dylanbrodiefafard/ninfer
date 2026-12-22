@@ -142,11 +142,11 @@ __device__ inline void publish_request(const DecodeSlot& view, std::uint32_t lay
 // the expected count. Drained: a drain flag (cancellation or a failure code) was set in the poll
 // that ended the wait, or the word is Failed, whose cause HIP recorded before publishing it.
 // Invalid: this round's word describes another packet than `count` columns of the ring's packet.
-// Expired: the layer deadline passed.
+// Expired: kExpertResponseWaitNs passed.
 enum class ResponseWait : std::uint32_t { Published, Drained, Invalid, Expired };
 
 // Leader only: polls response `layer` until its word carries this round's sequence, a drain flag
-// is set or, when bounded, the layer deadline passes. The ingress loads and the first poll are
+// is set or, when bounded, kExpertResponseWaitNs passes. The ingress loads and the first poll are
 // issued together (the first poll is peeled and the ring's packet width is derived only after a
 // match), and each poll issues the word and drain-flag loads together, one mapped round trip. A
 // drain flag loaded with the matching word still drains, so no payload of a round the host has
@@ -174,7 +174,7 @@ __device__ inline ResponseWait wait_response(const DecodeSlot& view, std::uint32
             }
             break;
         }
-        if (bounded && now_ns() - start >= kExpertLayerDeadlineNs) { return ResponseWait::Expired; }
+        if (bounded && now_ns() - start >= kExpertResponseWaitNs) { return ResponseWait::Expired; }
         __nanosleep(64);
     }
     cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);

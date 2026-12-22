@@ -39,8 +39,8 @@ enum class ExpertHelperInstances : std::uint8_t { PerDevice, SharedDeviceTest };
 
 // Qualification only (SharedDeviceTest): the round case that ends the two-instance round
 // qualification. Each leaves a helper poisoned for good, so one startup runs exactly one of them:
-// a cold launch failure after the round began, a cold-only layer deadline, or a join fault of the
-// hot helper that aborts the cold helper's round.
+// a cold launch failure after the round began, a cold-only expired request wait, or a join fault of
+// the hot helper that aborts the cold helper's round.
 enum class ExpertHelperTwoInstanceEnd : std::uint8_t { ColdLaunch, ColdDeadline, CrossAbort };
 
 // The bank budget of each SharedDeviceTest instance. Two such banks and both instances' reserves

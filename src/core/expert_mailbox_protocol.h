@@ -28,7 +28,16 @@ inline constexpr std::uint32_t kExpertMailboxMaxRoutes = 10;
 inline constexpr std::size_t kExpertMailboxMaxResultBytes = 10240;
 inline constexpr std::size_t kExpertMailboxMaxScaleBytes  = 640;
 using ExpertDecodeResult = std::uint16_t; // BF16 bits on both runtime aliases
-inline constexpr std::uint64_t kExpertLayerDeadlineNs = 5'000'000'000ULL;
+// Bounds of a decode round's waits. The 5090 waits this long for a layer's response, from its own
+// published request on, so a helper that stopped answering is found within it.
+inline constexpr std::uint64_t kExpertResponseWaitNs = 5'000'000'000ULL;
+// A helper waits this long for a layer's request. The 5090 publishes none while its forward waits
+// for rows from disk, so the bound exceeds the 30 s after which Linux resets a stuck NVMe command.
+inline constexpr std::uint64_t kExpertRequestWaitNs = 60'000'000'000ULL;
+// A helper that seals a request slot waits this long for the writer that already claimed it.
+inline constexpr std::uint64_t kExpertSealWaitNs = 5'000'000'000ULL;
+// The host ends a decode round this long after the request wait of its first layer could expire.
+inline constexpr std::uint64_t kExpertDecodeRoundMarginNs = 15'000'000'000ULL;
 
 // The activation form of one prefill ring request: activation bytes and FP32 scale bytes per
 // token (scale bytes 0: no scale plane).
@@ -386,6 +395,8 @@ struct ExpertMailboxView : ExpertWireLines {
     ExpertHipRoundTimes* hip_times;
     // HIP-only VRAM words, one per layer of this ring on the Mapped import route.
     std::uint64_t* import_flags;
+    // How long a decode import waits for its request.
+    std::uint64_t request_wait_ns;
     ExpertMailboxGeometry geometry;
     std::uint32_t capacity;
     ExpertDecodeRing ring;

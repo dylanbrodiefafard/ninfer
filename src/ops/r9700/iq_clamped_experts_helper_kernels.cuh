@@ -1919,12 +1919,12 @@ static_assert(sizeof(int) * (5 * kExperts + kRoutes * kW8CallTokens) +
 template <ExpertImportRoute Route, bool Mixed>
 __global__ void __launch_bounds__(mailbox_hip::kImportThreads)
     import_group_kernel(ExpertMailboxView view, std::uint32_t layer, IqHelperDecodeStaging staging,
-                        std::uint64_t deadline_ticks, const Params p) {
+                        mailbox_hip::ImportWaitTicks waits, const Params p) {
     extern __shared__ float4 scale_rows[];
     constexpr auto kThreads = mailbox_hip::kImportThreads;
     const auto n =
         mailbox_hip::import_count<Route>(view, layer, staging.count, staging.publication,
-                                         static_cast<std::uint32_t>(p.max_tokens), deadline_ticks);
+                                         static_cast<std::uint32_t>(p.max_tokens), waits);
     if (blockIdx.x != 0) {
         constexpr auto kTokens = mailbox_hip::kImportTokens;
         const auto first       = (blockIdx.x - 1) * kTokens;

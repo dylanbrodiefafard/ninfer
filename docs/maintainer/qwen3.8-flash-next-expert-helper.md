@@ -158,7 +158,7 @@ with one helper). A start that throws after another succeeded, or a failed hot l
 drains every started round before graph A, and the round fails. A failed cold launch aborts the
 cold round at once through the mailbox's host abort (`ExpertMailbox::abort`, Host `Runtime`),
 which writes the abort and cancellation lines, so graph A's cold acquires drain instead of waiting
-out their 5 s layer deadline, and the cold helper is poisoned. `finish_round` joins the helpers in
+out their 5 s response wait, and the cold helper is poisoned. `finish_round` joins the helpers in
 role order, each its HIP streams and then the CUDA stream; when one join fails, every helper not
 yet joined has its round aborted (Host `OtherHelper`) before its join if that failure was fatal,
 or cancelled if it was benign. `cancel_and_drain`, the exception and teardown path, cancels every
@@ -528,9 +528,14 @@ sees a drain flag in the poll that matches licenses nothing: the count stays zer
 is staged Failed (observer CTAs, the route-plane CTA included, may still have copied their rows
 or planes into staging, which nothing reads because the Op consumes only the zero count).
 
-All device polling is bounded: a **5-second layer wait deadline**, cancellation checks and a
+All device polling is bounded. The primary waits at most **5 seconds** for a layer's response,
+counted from its own published request, so a helper that stops answering is found within them. A
+helper waits at most **60 seconds** for a layer's request, because the primary publishes none
+while its forward waits for n-gram or Engram rows from disk, and Linux takes 30 seconds to reset a
+stuck NVMe command; a helper that seals a request slot waits at most 5 seconds for the writer that
+claimed it. Every wait also checks cancellation and a
 latched first-fatal-error record containing sequence/layer/side. One persistent host watchdog
-observes response completion and progress at coarse intervals while armed for a round, with a **30-second round deadline**;
+observes response completion and progress at coarse intervals while armed for a round, with a **75-second round deadline**, 15 seconds past the request wait;
 these are failure bounds, not performance targets. All 48 response words of the round's sequence disarm
 it even if the host has not called finish; a host stall after completion is not a deadline error.
 Finish blocks on the HIP stream and then the CUDA stream without a polling sleep. Runtime errors
@@ -562,7 +567,7 @@ A KFD queue eviction can interrupt this wait without a helper protocol fault. In
 `vm.compaction_proactiveness=20`, KFD recorded 523 ms of service eviction alongside
 background compaction, with no reclaim scans in the observed service window. The longest
 observed isolated eviction/restore pair was about 62 ms; all 36 requests completed. Unlike
-the DeepSeek failures, no interruption exceeded the shared 5 s deadline in this replay.
+the DeepSeek failures, no interruption exceeded the 5 s deadline of both waits in this replay.
 Flash-Next is not immune to the same queue pauses. See the
 [DeepSeek helper diagnosis](../../plans/deepseek-v4.1-flash.md#82-stages-after-m0)
 for the limits of the comparison and the host mitigation.

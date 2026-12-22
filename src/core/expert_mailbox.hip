@@ -48,8 +48,8 @@ template <ExpertImportRoute Route>
 __global__ void __launch_bounds__(kImportThreads)
     import_packet(ExpertMailboxView view, std::uint32_t layer, std::byte* x, std::byte* scales,
                   void* ids, void* weights, std::uint32_t* count, std::uint64_t* publication,
-                  std::uint32_t tokens, std::uint64_t deadline_ticks) {
-    const auto n = import_count<Route>(view, layer, count, publication, tokens, deadline_ticks);
+                  std::uint32_t tokens, mailbox_hip::ImportWaitTicks waits) {
+    const auto n = import_count<Route>(view, layer, count, publication, tokens, waits);
     if (expert_request_dma(Route, tokens)) { return; }
     const std::uint32_t first = blockIdx.x * kImportTokens;
     if (first < n) {
@@ -217,32 +217,37 @@ void validate(std::uint32_t layer, std::uint32_t tokens, const ExpertMailboxView
 }
 } // namespace
 
-std::uint64_t mailbox_hip::import_deadline_ticks(const ExpertMailboxView& view, std::uint32_t layer,
-                                                 std::uint32_t tokens, const HipStream& stream) {
+mailbox_hip::ImportWaitTicks mailbox_hip::import_wait_ticks(const ExpertMailboxView& view,
+                                                            std::uint32_t layer,
+                                                            std::uint32_t tokens,
+                                                            const HipStream& stream) {
     stream.bind();
     validate(layer, tokens, view);
     int device = 0, khz = 0;
     check(hipGetDevice(&device), "current device");
     check(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, device), "wall clock rate");
     if (khz <= 0) { throw HipError("expert helper has no constant wall clock"); }
-    return static_cast<std::uint64_t>(khz) * (kExpertLayerDeadlineNs / 1'000'000);
+    const auto ticks = [khz](std::uint64_t ns) {
+        return static_cast<std::uint64_t>(khz) * (ns / 1'000'000);
+    };
+    return {.request = ticks(view.request_wait_ns), .seal = ticks(kExpertSealWaitNs)};
 }
 
 void expert_mailbox_hip_import(ExpertMailboxView view, std::uint32_t layer, void* x, void* scales,
                                void* ids, void* weights, std::uint32_t* count,
                                std::uint64_t* publication, std::uint32_t tokens,
                                const HipStream& stream) {
-    const auto ticks = mailbox_hip::import_deadline_ticks(view, layer, tokens, stream);
+    const auto waits = mailbox_hip::import_wait_ticks(view, layer, tokens, stream);
     const auto grid = import_blocks(view.import_route, tokens);
     const auto queue = static_cast<hipStream_t>(stream.get());
     if (view.import_route == ExpertImportRoute::Mapped) {
         import_packet<ExpertImportRoute::Mapped><<<grid, kImportThreads, 0, queue>>>(
             view, layer, static_cast<std::byte*>(x), static_cast<std::byte*>(scales), ids, weights,
-            count, publication, tokens, ticks);
+            count, publication, tokens, waits);
     } else {
         import_packet<ExpertImportRoute::Split48><<<grid, kImportThreads, 0, queue>>>(
             view, layer, static_cast<std::byte*>(x), static_cast<std::byte*>(scales), ids, weights,
-            count, publication, tokens, ticks);
+            count, publication, tokens, waits);
     }
     check(hipGetLastError(), "import launch");
     if (expert_request_dma(view.import_route, tokens)) {

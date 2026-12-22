@@ -335,7 +335,7 @@ void iq_clamped_experts_mailbox(const ExpertMailboxView& view, std::uint32_t lay
         view.geometry.scale_bytes != kIqScaleBytes || view.geometry.result_bytes != kHidden * 2) {
         reject("invalid mapped IQ mailbox geometry or width");
     }
-    const auto ticks = mailbox_hip::import_deadline_ticks(view, layer, tokens, stream);
+    auto waits       = mailbox_hip::import_wait_ticks(view, layer, tokens, stream);
     const auto& slot = view.slots[layer];
     auto params =
         prepare({.tokens     = reinterpret_cast<const std::int32_t*>(staging.count),
@@ -349,8 +349,7 @@ void iq_clamped_experts_mailbox(const ExpertMailboxView& view, std::uint32_t lay
     const auto queue    = static_cast<hipStream_t>(stream.get());
     auto packet         = view;
     auto buffers        = staging;
-    auto deadline_ticks = ticks;
-    void* kernel_args[] = {&packet, &layer, &buffers, &deadline_ticks, &params};
+    void* kernel_args[] = {&packet, &layer, &buffers, &waits, &params};
     const auto importer = [&]<bool Mixed>() {
         return view.import_route == ExpertImportRoute::Mapped
                    ? reinterpret_cast<const void*>(

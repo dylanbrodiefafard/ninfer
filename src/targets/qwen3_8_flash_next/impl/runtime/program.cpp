@@ -694,7 +694,7 @@ void qualify_two_instance_readbacks(const LoadedModel& model, ExpertHelperSet& h
 //    helper's next-layer response before the cold helper's first, which a 100 ms response hold
 //    delays; the round joins and the last collected row of each helper is zero;
 //  - cancellation mid-wait: the hot requests are published and the cold ones withheld, and a
-//    cancellation 50 ms later ends the cold imports' wait long before their 5 s layer deadline;
+//    cancellation 50 ms later ends the cold imports' wait long before their 60 s request wait;
 //    both helpers stay reusable;
 //  - hot seal mid-copy, when the widest round (lanes x round_width) has kExpertMailboxDmaTokens
 //    or more columns: the hot writer of layer 0 claims its guard and holds 300 ms before its
@@ -703,7 +703,7 @@ void qualify_two_instance_readbacks(const LoadedModel& model, ExpertHelperSet& h
 //    for its deadline; both drain reusably and a clean round of that width follows;
 //  - `end`, which poisons: ColdLaunch, an injected cold launch failure after the round began,
 //    leaves only the cold helper poisoned; ColdDeadline withholds the cold requests until the
-//    cold import's 5 s layer deadline poisons only the cold helper, while the hot round joins
+//    cold import's request wait expires and poisons only the cold helper, while the hot round joins
 //    cleanly; CrossAbort withholds them and injects a hot join fault, whose abort of the cold
 //    round ends the cold waits before that deadline and poisons both. The set then reports the
 //    poisoned helper and refuses every round.
@@ -905,7 +905,9 @@ void qualify_two_instance_rounds(ExpertHelperSet& helpers, std::int32_t lanes,
         require(failed && clean(hot) && cold.round_poisoned() &&
                     failed_with(cold, ExpertWireSide::Hip, ExpertWireError::Deadline),
                 "a cold-only deadline did not poison the cold helper alone");
-        require(taken >= 4.0 && taken < 8.0, "a cold-only deadline did not end at its deadline");
+        constexpr double kRequestWait = static_cast<double>(kExpertRequestWaitNs) * 1e-9;
+        require(taken >= kRequestWait - 1.0 && taken < kRequestWait + 3.0,
+                "a cold-only deadline did not end at its deadline");
         break;
     }
     case ExpertHelperTwoInstanceEnd::CrossAbort: {

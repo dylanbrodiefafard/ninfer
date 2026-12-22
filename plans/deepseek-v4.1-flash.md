@@ -801,7 +801,9 @@ Estimated full-forward prefill (model, unmeasured):
 - **Exposed latency.** Layer 0, including its helper publish, has no dependency on either gather.
   Layer 1 has one layer of slack; layer 14 has thirteen layers of intervening work.
   Decode and verify gather inside the helper round: SSD latency beyond the slack delays the next
-  publish and can hit the helper's 5 s mailbox import deadline. A gather or mailbox failure is
+  publish. The helpers wait 60 s for a request and a round may take 75 s (`kExpertRequestWaitNs`,
+  `kExpertDecodeRoundMarginNs`), so a shorter disk stall only pauses the replies; the 5090 still
+  finds a hung helper after 5 s (`kExpertResponseWaitNs`). A gather or mailbox failure is
   fatal to Engine execution; the forward cannot roll back device state. The RAM tier and module-0
   ranking reduce reads on the critical path.
 - **RAM budget** (shared host, 124 GiB, about 30 GB used by other services): the 4 GiB tier

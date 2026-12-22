@@ -199,6 +199,7 @@ struct CudaMappedMemory {
 struct ExpertMailbox::Impl {
     ExpertMailboxGeometry geometry;
     std::uint32_t capacity, split_capacity, prefill_capacity;
+    std::chrono::nanoseconds decode_round_bound; // from its begin
     std::size_t bytes;
     CudaMappedMemory storage;
     HipHostRegistration registration;
@@ -232,8 +233,9 @@ struct ExpertMailbox::Impl {
     std::uint64_t sequence = std::uint64_t{1} << 32;
 
     Impl(const ExpertMailboxGeometry& shape, std::uint32_t cap, std::uint32_t split,
-         std::uint32_t prefill, ExpertImportRoute route)
+         std::uint32_t prefill, ExpertImportRoute route, std::chrono::nanoseconds request_wait)
         : geometry(shape), capacity(cap), split_capacity(split), prefill_capacity(prefill),
+          decode_round_bound(request_wait + std::chrono::nanoseconds{kExpertDecodeRoundMarginNs}),
           bytes(allocation_bytes(shape, cap, split, prefill)), storage(bytes),
           registration(storage.host, bytes),
           host_prefill(
@@ -256,6 +258,9 @@ struct ExpertMailbox::Impl {
             cuda[r].hip_times    = nullptr;
             hip[r]               = view_at(registration.alias(), shape, cap, split, prefill, ring);
             host[r].import_route = cuda[r].import_route = hip[r].import_route = route;
+            for (auto* view : {&host[r], &cuda[r], &hip[r]}) {
+                view->request_wait_ns = static_cast<std::uint64_t>(request_wait.count());
+            }
             if (import_flags) {
                 hip[r].import_flags =
                     static_cast<std::uint64_t*>(import_flags->data()) + r * shape.layers;
@@ -471,9 +476,9 @@ std::size_t ExpertMailbox::allocation_bytes(const ExpertMailboxGeometry& geometr
 
 ExpertMailbox::ExpertMailbox(const ExpertMailboxGeometry& geometry, std::uint32_t capacity,
                              std::uint32_t split_capacity, std::uint32_t prefill_capacity,
-                             ExpertImportRoute import_route)
+                             ExpertImportRoute import_route, std::chrono::nanoseconds request_wait)
     : impl_(std::make_unique<Impl>(geometry, capacity, split_capacity, prefill_capacity,
-                                   import_route)) {}
+                                   import_route, request_wait)) {}
 
 const ExpertMailboxGeometry& ExpertMailbox::geometry() const noexcept { return impl_->geometry; }
 
@@ -558,7 +563,7 @@ std::uint64_t ExpertMailbox::begin(std::uint32_t tokens, std::uint32_t first_tok
         throw std::invalid_argument("expert mailbox round shape exceeds its rings' capacity");
     }
     if (failure().code != ExpertWireError::None) { throw HipError("expert mailbox is poisoned"); }
-    return impl_->start_round(tokens, first_tokens, 0, std::chrono::seconds(30), cuda_stream,
+    return impl_->start_round(tokens, first_tokens, 0, impl_->decode_round_bound, cuda_stream,
                               hip_stream, nullptr);
 }
 
