@@ -680,7 +680,9 @@ for the owner stays "no measurable loss, no proven gain".
   with prose, as in `readout.py`, for the real list minus `packed`, paired over the 8 prompts, 90% t interval.
   - **Clearly better:** the whole interval lies below zero (less prose). **Clearly worse:** it lies above zero. Otherwise "no clear difference".
   - Shown beside it: the difference to `full`, the KL to `full`, and in how many prompts the likeliest first token is the one of `full`.
-  - The prompts are all of one kind and from one project. The result does not carry over to other work with thinking off. No list was fitted to these rows.
+  - The prompts are all of one kind and from one project. The result does not carry over to other work with thinking off.
+  - None of the 8 prompts is in a text that a list was fitted to. But the scores of the 4 `start` prompts helped choose the recipe of the
+    lists (4a). The 4 of `start2` were never scored, so their mean is also shown alone. If it points the other way, the result is called open.
 
 ## 4h. For the next pack: a factor on down weights (2026-12-22, 03:48, before any score)
 
