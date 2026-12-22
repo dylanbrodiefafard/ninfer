@@ -1,0 +1,141 @@
+import json
+import subprocess
+from pathlib import Path
+
+import deepseek_pack_gate as pack
+import pytest
+
+HERE = Path(__file__).resolve().parent
+SERVED = ["/build/old/apps/ninfer-serve", "/models/03u4n", "--max-context", "262144",
+          "--port", "8002", "--max-concurrency", "16"]  # fmt: skip
+
+
+def config():
+    return {
+        "pack": "c4-test",
+        "image": "sha256:" + "1" * 64,
+        "engram": "/ai/engram.bin",
+        "files": {
+            "03u4n": {"path": "/packs/old/superset.ninfer"},
+            "new": {"path": "/packs/new/superset.ninfer"},
+        },
+        "argv": {
+            "03u4n": pack.settings(SERVED, pack.BASELINE, "ranked", "auto"),
+            "new": pack.settings(SERVED, pack.CANDIDATE, "layer-balanced", "none"),
+        },
+    }
+
+
+def test_the_arms_differ_only_in_pack_split_and_pins():
+    old, new = config()["argv"].values()
+    assert old[:1] + old[2:-1] == new[:1] + new[2 : len(old) - 1]
+    assert old[-2:] == ["--expert-pair-split", "ranked"]
+    assert new[-4:] == ["--expert-pair-split", "layer-balanced", "--expert-primary-pins", "none"]
+    assert pack.option(new, "--max-context") == "409600"
+
+
+@pytest.mark.parametrize("part", pack.PACK_PARTS)
+def test_each_part_mounts_both_packs_read_only_in_an_isolated_container(part):
+    argv = pack.launch_argv(config(), Path("/campaign"), part)
+    text = " ".join(argv)
+    assert "--network none" in text and "/unused" not in text
+    for inside in (pack.BASELINE, pack.CANDIDATE):
+        assert sum(item.endswith(f"dst={inside},readonly") for item in argv) == 1
+    assert argv[-1] == f"--only={part}" and argv[-2] == str(60 * pack.minutes(part)[1])
+    assert f"dst={pack.BUILD}," in text
+    assert "deepseek_pack_gate.py --worker" in text
+    # Recorded prompts reach only the parts that replay them.
+    assert ("/contexts" in text) == (part in ("turns", "leaks", "replies"))
+
+
+def test_every_step_has_a_runner_and_both_arms_see_the_same_seeds(monkeypatch):
+    for part, steps in pack.STEPS.items():
+        for name in steps:
+            assert name in pack.RUN or name.split("-")[0] in pack.KINDS, (part, name)
+    contexts = [{"key": key, "index": i} for i, key in enumerate(("ctxa", "panel0", "ctxb"))]
+    monkeypatch.setattr(pack.Path, "read_text", lambda _: json.dumps({"contexts": contexts}))
+    plans = {}
+    for part in ("turns", "leaks"):
+        for name in pack.STEPS[part]:
+            _, index, arm = name.split("-", 2)
+            block = int(index) // len(pack.ARMS)
+            plans.setdefault((part, arm), []).append(pack.reply_plan(part, block))
+    for part in ("turns", "leaks"):
+        old, new = (plans[part, arm] for arm in pack.ARMS)
+        assert old == new
+        rows = [row for block in old for row in block]
+        assert len(rows) == len(set(rows))
+    assert sum(map(len, plans["leaks", "new"])) == 48 + 8
+
+
+def test_coding_is_a_stop_only_when_the_readout_fails_it():
+    passed = "  packed     weighted KL 0.0435 \n  final      weighted KL 0.0410 \n"
+    failed = "  final      weighted KL 0.0510 fails: code prose\n"
+    prose = "  final      weighted KL 0.0510 fails: prose\n"
+    assert pack.coding_stop(passed) is False
+    assert pack.coding_stop(failed) is True
+    assert pack.coding_stop(prose) is False
+    assert pack.coding_stop("verdict: none without coding scores\n") is None
+
+
+def test_difference_interval():
+    change, low, high = pack.difference(10, 100, 30, 100)
+    assert change == pytest.approx(0.2)
+    # Newcombe's hybrid score interval for 30/100 against 10/100.
+    assert (low, high) == (pytest.approx(0.0912, abs=2e-3), pytest.approx(0.3040, abs=2e-3))
+    assert pack.difference(0, 0, 1, 2) is None
+
+
+def start(checkout, receipt):
+    """Run only the receipt reader of the start script."""
+    text = (HERE / "start-deepseek-1214.sh").read_text()
+    begin = text.index("read_pack_receipt() {")
+    reader = text[begin : text.index("\n}\n", begin) + 3]
+    path = checkout / "complete.json"
+    path.write_text(json.dumps(receipt))
+    script = (
+        f'set -euo pipefail\nfail() {{ echo "$*" >&2; exit 1; }}\npack_receipt={path} pack=c4\n'
+        f"engram_sha={'e' * 64} max_context=409600\n{reader}\nread_pack_receipt\n"
+    )
+    return subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+
+
+def test_start_needs_a_complete_receipt_for_this_pack(tmp_path):
+    (tmp_path / "correct.json").write_text("{}")
+    receipt = {
+        "status": "complete",
+        "pack": "c4",
+        "engram_sha256": "e" * 64,
+        "max_context": 409600,
+        "artifact_sha256": "a" * 64,
+        "release_sha256": "b" * 64,
+        "image": "sha256:" + "c" * 64,
+        "source_revision": "d" * 40,
+        "expert_pair_split": "layer-balanced",
+        "expert_primary_pins": "none",
+        "coding_clearly_worse": False,
+        "parts": {"correct": pack.gate.digest(tmp_path / "correct.json")},
+    }
+    result = start(tmp_path, receipt)
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert lines[:3] == ["b" * 64, "sha256:" + "c" * 64, "a" * 64]
+    assert lines[5] == "false" and lines[7:] == ["d" * 40, "layer-balanced", "none"]
+    # An unknown or bad coding result needs the owner's --accept-gate-status.
+    for value in (True, None):
+        assert (
+            start(tmp_path, receipt | {"coding_clearly_worse": value}).stdout.splitlines()[5]
+            == "true"
+        )
+    for change in (
+        {"pack": "other"},
+        {"status": "running"},
+        {"expert_primary_pins": None},
+        {"expert_pair_split": "band"},
+        {"max_context": 262144},
+        {"engram_sha256": "f" * 64},
+        {"parts": {}},
+        {"parts": {"correct": "0" * 64}},
+        {"parts": {"speed": "0" * 64}},
+    ):
+        assert start(tmp_path, receipt | change).returncode != 0, change

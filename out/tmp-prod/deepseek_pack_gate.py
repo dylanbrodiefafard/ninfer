@@ -1,0 +1,1014 @@
+#!/usr/bin/env python3
+"""Qualify one new 1214 expert pack against 03u4n, on one build of deepseek-1214-c4-server.
+
+Both packs run on the same build in the same session. Parts, in running order:
+  correct  whole-model logits with every record moved to another card, then the Engine tests
+  startup  16 lanes with each draft setting: start-up, memory, graph residency
+  speed    restart pairs of the two packs at C1, C4, C6 and C8, and long prompts
+  coding   reference scoring of recorded coding turns, every plane read from the pack
+  turns    twelve recorded agent decisions with new seeds: tool calls, leaks, loops, broken calls
+  leaks    more seeds of the decisions that leaked or looped before
+  replies  thinking off (hosted holdout set) and the water-cannon request
+  longctx  a needle test near the 409,600-token limit
+  server   loop recovery, short loops and forced closes of this build
+  starts   reference scoring of first turns with thinking off, and of turn control
+
+`correct`, `startup`, `longctx` and `server` must pass. The others are measured: --report shows them
+beside 03u4n with 95% intervals, and the owner decides. Coding clearly worse than 03u4n is reported as
+STOP. The receipt complete.json needs every part, and start-deepseek-1214.sh starts the pack only from
+it, with the split and pins that ran here.
+
+Steps end early only when their output is silent for the stall time, or at a backstop of about three
+times the estimate. A repeated command skips finished steps. No part starts while production is up.
+
+usage: deepseek_pack_gate.py --pack ID [--split S] [--pins P] --seal          CPU, hashes the build
+       deepseek_pack_gate.py --pack ID --dry-run | --execute [--only PART]... | --report
+The water-cannon story is a test only: never fit a pack to it.
+"""
+
+import argparse
+import fcntl
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from pathlib import Path
+
+import deepseek_balance_gate as balance
+import deepseek_candidate_gate as cand
+import deepseek_codec_gate as codec
+import deepseek_main_gate as gate
+from deepseek_codec_gate import Limit
+from deepseek_main_lineage import verify as verify_lineage
+from engram_ab_worker import atomic_json, connection
+
+BUILD = Path("/build/deepseek-1214-c4-server")
+RUNS = gate.CHECKOUT / "out/tmp-prod/deepseek-pack-gate"
+PACKS = gate.CHECKOUT / "models/deepseek-1214-packs"
+NAME = "ninfer-deepseek-pack-gate"
+PINS = ("auto", "none")
+BINARIES = (gate.SERVER, gate.ENGINE_TEST, codec.P5)
+PRIVATE = Path("/home/battlefront/ai/deepseek-1214-calib/private")
+CONTEXTS = PRIVATE / "multictx-20261219T2350Z"
+HOLDOUT = PRIVATE / "hosted-off-set-20261221"
+CASE = gate.CHECKOUT / "out/sol/quality-cases"
+C4 = Path(__file__).resolve().parents[1] / "tmp-vw"
+SCORES = PRIVATE / "c4x-20261221"
+# deliberation and repetition rules of the 4b leak gate, and their Python packages
+SCORER_PATH = (
+    gate.CHECKOUT / "out/worktrees/deepseek-1214-turnctl",
+    C4 / "multictx",
+    C4,
+    gate.CHECKOUT
+    / "out/worktrees/deepseek-1214-measure/out/tmp-measure/.venv/lib/python3.11/site-packages",
+)
+ARMS = ("03u4n", "new")
+BASELINE = "/packs/03u4n.ninfer"
+CANDIDATE = "/packs/new.ninfer"
+P5_LANES = codec.LANES
+# Enough for a clear slowdown at C1 and C4: deepseek-main-next's six pairs gave about +/-4%.
+SPEED_PAIRS = 4
+SEEDS_PER_BLOCK = 5
+TURN_BLOCKS = 2
+# ctxa is the request of the 4b leak screen; the panels are its recorded loops.
+LEAK_SEEDS = {"ctxa": 48, "panel0": 8, "panel1": 8, "panel2": 8}
+# Disjoint from the seeds of the earlier screens, 875 << 24 and 876 << 24.
+FIRST_SEED = {"turns": 877 << 24, "leaks": 878 << 24}
+REPLY_TOKENS = 12288
+REPLY_LANES = 8
+WATER_DRAWS = 24
+HOLDOUT_SAMPLES = 2
+
+
+def in_order(name, limit):
+    """The two arms of every block, in ABBA order."""
+    order = [arm for block in range(TURN_BLOCKS) for arm in ARMS[:: 1 if block % 2 == 0 else -1]]
+    return {f"{name}-{index}-{arm}": limit for index, arm in enumerate(order)}
+
+
+# Minutes. Silence is long only where a program prints nothing: P5 while it loads, Engine tests, and
+# the scoring runs, which watch their own log.
+STEPS = {
+    "correct": {
+        "p5-served": Limit(3, 6, 10),
+        "p5-swapped": Limit(3, 6, 10),
+        "logits": Limit(2, 6, 8),
+        "engine-replay": Limit(7, 8, 21),
+        "engine-profile": Limit(6, 8, 18),
+    },
+    "startup": {"c16": Limit(9, 4, 27)},
+    "speed": {f"pair-{pair}": Limit(balance.PAIR_MINUTES, 4, 24) for pair in range(SPEED_PAIRS)},
+    "turns": in_order("turns", Limit(16, 5, 48)),
+    "leaks": in_order("leaks", Limit(10, 5, 30)),
+    "replies": {f"replies-{arm}": Limit(13, 5, 40) for arm in ARMS},
+    "longctx": {"longctx": Limit(6, 5, 18)},
+    "server": {
+        "recovery": Limit(6, 5, 18),
+        "loops": Limit(5, 5, 15),
+        "close": Limit(4, 5, 12),
+    },
+}
+# Reference scoring runs on the host through c4x/run.sh, which has its own container, locks, stall
+# watch and resume. Minutes for two arms at the rate of 2026-12-21.
+SCORING = {"coding": (("coding",), 40), "starts": (("start", "turns"), 80)}
+PARTS = ("correct", "startup", "speed", "coding", "turns", "leaks", "replies", "longctx", "server",
+         "starts")  # fmt: skip
+VERIFY_MINUTES = (1, 5)
+PACK_PARTS = tuple(part for part in PARTS if part in STEPS)
+
+# These modules read their settings from their own globals.
+codec.STEPS = STEPS
+balance.BUILD, balance.NAME = BUILD, NAME
+balance.ENTRY = gate.ENTRY.replace("deepseek_main_gate.py", Path(__file__).name)
+
+
+def minutes(part):
+    if part in SCORING:
+        return SCORING[part][1], 3 * SCORING[part][1]
+    limits = STEPS[part].values()
+    return (
+        VERIFY_MINUTES[0] + sum(limit.estimate for limit in limits),
+        VERIFY_MINUTES[1] + sum(limit.cap for limit in limits),
+    )
+
+
+balance.PARTS = {part: minutes(part) for part in PACK_PARTS}
+
+
+def gate_sources():
+    here = Path(__file__).resolve().parent
+    names = {*cand.gate_sources(), "deepseek_codec_gate.py", Path(__file__).name}
+    return {name: gate.digest(here / name) for name in sorted(names)}
+
+
+def case_sources():
+    names = ("news_local.py", "news_classify.py", "news_holdout.py", "news-attribution-20261221.json",
+             "holdout-rendered-tokens.json")  # fmt: skip
+    return {name: gate.digest(CASE / name) for name in names}
+
+
+def pack_file(pack):
+    return next(
+        path
+        for path in (PACKS / pack / "superset.ninfer", PACKS / pack / "step2/superset.ninfer")
+        if path.is_file()
+    )
+
+
+def verified_pack(path, pins):
+    """The checksum that pack.py verify gave this exact file, built for these pins."""
+    verified = json.loads(path.with_name("verified.json").read_text())
+    receipt = json.loads(path.with_name("receipt.json").read_text())
+    _, inode, size, modified, _ = verified["artifact"]
+    if codec.stamp(path) != [size, modified, inode]:
+        raise RuntimeError(f"{path} changed after pack.py verify")
+    if receipt["list_sha256"] != verified["list_sha256"]:
+        raise RuntimeError("the pack's receipt and its verification name different expert lists")
+    if receipt["primary_pins"] == "none" and pins != "none":
+        raise RuntimeError("the pack was built for released pins; use --pins none")
+    return verified["sha256"], receipt["list_sha256"], receipt["inventory"]
+
+
+def settings(argv, artifact, split, pins):
+    """The served command for one pack. Only the artifact, the split and the pins differ."""
+    argv = [str(BUILD / gate.SERVER), artifact, *argv[2:]]
+    argv[argv.index("--max-context") + 1] = str(cand.MAX_CONTEXT)
+    argv += ["--expert-pair-split", split]
+    return argv if pins == "auto" else [*argv, "--expert-primary-pins", pins]
+
+
+def seal(pack, split, pins, baseline_split):
+    checks = json.loads(gate.MANIFEST.read_text())
+    argv = checks["server_argv"]
+    if checks["pack"] != gate.PACK or argv[1] != checks["artifact_path"]:
+        raise RuntimeError("unexpected production manifest")
+    if {"--expert-pair-split", "--expert-primary-pins"} & set(argv):
+        raise RuntimeError("the production command already sets the split or the pins")
+    path = pack_file(pack)
+    digest, expert_list, inventory = verified_pack(path, pins)
+    revision, server = gate.run(
+        "docker", "exec", gate.BUILDER, "cat", str(BUILD / "source-revision")
+    ).split()
+    revision = verify_lineage(str(gate.CHECKOUT), gate.INCIDENTS, revision, False)
+    hashes = gate.run(
+        *("docker", "exec", gate.BUILDER, "sha256sum"),
+        *(str(BUILD / name) for name in BINARIES),
+    ).split()[::2]
+    if hashes[0] != server:
+        raise RuntimeError("the build's server is not the one it published")
+    files = {
+        "03u4n": (gate.CHECKOUT / argv[1][1:], checks["artifact_sha256"]),
+        "new": (path, digest),
+        "engram": (Path("/home/battlefront" + checks["engram_path"]), checks["engram_sha256"]),
+    }
+    return {
+        "version": 1,
+        "pack": pack,
+        "expert_list_sha256": expert_list,
+        "inventory": inventory,
+        "expert_pair_split": split,
+        "expert_primary_pins": pins,
+        "baseline_split": baseline_split,
+        "source_revision": revision,
+        "release_sha256": server,
+        "binaries": dict(zip(BINARIES, hashes, strict=True)),
+        "artifact_sha256": digest,
+        "engram_sha256": checks["engram_sha256"],
+        "image": checks["image_id"],
+        "engram": checks["engram_path"],
+        "max_context": cand.MAX_CONTEXT,
+        "argv": {
+            "03u4n": settings(argv, BASELINE, baseline_split, "auto"),
+            "new": settings(argv, CANDIDATE, split, pins),
+        },
+        "files": {
+            name: {"path": str(file), "sha256": value, "stamp": codec.stamp(file)}
+            for name, (file, value) in files.items()
+        },
+        "recovery_cases_sha256": gate.digest(gate.RECOVERY / gate.RECOVERY_CASES),
+        "contexts_sha256": gate.digest(CONTEXTS / "manifest.json"),
+        "case_sha256": case_sources(),
+        "gate_sha256": gate_sources(),
+    }
+
+
+def private_root(config):
+    """Replies to recorded requests stay in the private store."""
+    return PRIVATE / "pack-gate" / config["pack"]
+
+
+def arm_config(config, arm):
+    """One arm in the form that the imported gates use: the served command is config["argv"]."""
+    return config | {"argv": config["argv"][arm]}
+
+
+def launch_argv(config, root, part):
+    balance.ROOT = root
+    base = {"argv": ["", "/unused"], "engram": config["engram"], "image": config["image"]}
+    argv = balance.launch_argv(base, [part])
+
+    def bind(host, inside, mode=",readonly"):
+        return ["--mount", f"type=bind,src={host},dst={inside}{mode}"]
+
+    unused = bind(gate.CHECKOUT / "unused", "/unused")
+    at = argv.index(unused[1]) - 1
+    argv[at : at + 2] = [
+        *bind(config["files"]["03u4n"]["path"], BASELINE),
+        *bind(config["files"]["new"]["path"], CANDIDATE),
+    ]
+    extra = []
+    if part == "correct":
+        extra += bind(codec.PANELS, "/panels")
+        extra += bind(
+            Path(config["files"]["new"]["path"]).with_name("receipt.json"), "/receipt.json"
+        )
+    if part == "server":
+        extra += bind(gate.RECOVERY, gate.PRIVATE, "")
+    if part in ("turns", "leaks", "replies"):
+        extra += bind(private_root(config), "/replies", "")
+        extra += bind(CONTEXTS, "/contexts")
+        extra += [*bind(CASE, "/case"), *bind(HOLDOUT, "/holdout")]
+    at = argv.index(config["image"])
+    return argv[:at] + extra + argv[at:]
+
+
+# --- inside the container
+
+
+def copy_binaries(config):
+    if config["gate_sha256"] != gate_sources():
+        raise RuntimeError("the gate scripts changed after sealing")
+    for source, expected in config["binaries"].items():
+        copy = gate.VERIFIED / Path(source).name
+        shutil.copyfile(BUILD / source, copy)
+        copy.chmod(0o555)
+        if gate.digest(copy) != expected:
+            raise RuntimeError(f"SHA-256 mismatch: {source}")
+    # deepseek_main_gate.py starts its servers under an arm's name.
+    os.link(gate.VERIFIED / "ninfer-serve", gate.VERIFIED / "main-ninfer-serve")
+    gate.VERIFIED.chmod(0o555)
+
+
+def check_files(config, root):
+    """Hash the packs and the Engram table once per file version; later parts compare stamps."""
+    inside = {"03u4n": BASELINE, "new": CANDIDATE, "engram": config["engram"]}
+    for name, path in inside.items():
+        if codec.stamp(path) != config["files"][name]["stamp"]:
+            raise RuntimeError(f"{name} changed after sealing")
+    receipt = root / "inputs.json"
+    if receipt.is_file():
+        return
+    print("Hashing both packs and the Engram table", flush=True)
+    with ThreadPoolExecutor(len(inside)) as pool:
+        found = dict(zip(inside, pool.map(gate.digest, inside.values()), strict=True))
+    for name, value in found.items():
+        if value != config["files"][name]["sha256"]:
+            raise RuntimeError(f"SHA-256 mismatch: {name}")
+    atomic_json(receipt, found)
+
+
+def option(argv, name, default=None):
+    return argv[argv.index(name) + 1] if name in argv else default
+
+
+def p5(directory, config, placement, *extra):
+    """P5's own checks on the new pack: graph against eager, sampling, and its logits to a file."""
+    report, logits = directory / "report.json", directory / "logits.bin"
+    argv = [
+        gate.VERIFIED / Path(codec.P5).name,
+        *("--weights", CANDIDATE, "--engram-tier", config["engram"], "--expert-profile", "decomp"),
+        *("--expert-helper-pci", gate.HELPERS[0], "--expert-helper-pci", gate.HELPERS[1]),
+        *("--pair-placement", placement),
+        *("--prefill-mode", "replay", "--kv-capacity", codec.KV_TOKENS, "--lanes", P5_LANES),
+        *("--prompt", cand.P5_PROMPT, "--steps", cand.P5_STEPS, "--speed-rounds", 0),
+        *("--logit-output", logits, "--expert-map-out", directory / "map.json", "--out", report),
+        *extra,
+        *(f"/panels/p{lane:02}.json" for lane in range(P5_LANES)),
+    ]
+    log = directory / "p5.log"
+    with gate.workload([str(item) for item in argv], log) as process:
+        # P5 returns 2 when batching alone exceeds its route floor, which this pack may do.
+        if process.wait() not in (0, 2):
+            raise RuntimeError(f"P5 failed ({process.returncode}): {log}")
+    summary = json.loads(report.read_text())
+    if problem := cand.p5_problem(summary):
+        raise RuntimeError(f"P5: {problem}; see {log}")
+    if summary.get("mixed_inventory") is not True:
+        raise RuntimeError("the pack was not loaded as a typed inventory")
+    return {"placement": codec.placement(log.read_text()), "summary": summary}
+
+
+def p5_served(directory, config, _root):
+    placement = cand.P5_SPLITS[config["expert_pair_split"]]
+    return p5(directory, config, placement, "--expert-primary-pins", config["expert_primary_pins"])
+
+
+def finished(root, name):
+    """The directory and the result of a finished step."""
+    value = json.loads((root / f"step-{name}.json").read_text())["result"]
+    return root / value["directory"], value
+
+
+def p5_swapped(directory, config, root):
+    """The same tokens with every record of the 5090 on an R9700, and as many the other way."""
+    source, served = finished(root, "p5-served")
+    receipt = json.loads(Path("/receipt.json").read_text())
+    target = codec.swapped_map(
+        json.loads((source / "map.json").read_text()), receipt, served["placement"]["usable_bytes"]
+    )
+    path = directory / "swapped.json"
+    path.write_text(json.dumps(target))
+    # As the codec gate: `interleaved` plans no copies, and the map fixes every owner.
+    extra = ("--expert-primary-pins", "none", "--expert-map-in", path)
+    return p5(directory, config, "interleaved", *extra)
+
+
+def logits_part(_directory, _config, root):
+    """Two placements of one pack must give the same distribution, within what batching changes."""
+    places = [finished(root, name) for name in ("p5-served", "p5-swapped")]
+    paths = tuple(place / "logits.bin" for place, _ in places)
+    accepted = cand.p5_rows()
+    if any(path.stat().st_size != 4 * cand.P5_VOCAB * len(accepted) for path in paths):
+        raise RuntimeError("P5 wrote an unexpected number of logit rows")
+    jobs = [(paths, row) for row, used in enumerate(accepted) if used]
+    with ProcessPoolExecutor(8) as pool:
+        distances = list(pool.map(cand.row_distance, jobs, chunksize=8))
+    verdict = cand.parity_verdict(distances, {cand.RANKED: places[0][1]["summary"]})
+    print(json.dumps(verdict, indent=1), flush=True)
+    if not verdict["ok"]:
+        raise RuntimeError("the pack's logits depend on which card holds an expert")
+    return verdict
+
+
+def engine(*options):
+    def run(directory, config, _root):
+        env = os.environ | {
+            "NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS": CANDIDATE,
+            "NINFER_DEEPSEEK_V4_1_FLASH_ENGRAM": config["engram"],
+            "NINFER_DEEPSEEK_V4_1_FLASH_HELPER_PCI": gate.HELPERS[0],
+            "NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI": gate.HELPERS[1],
+            "NINFER_DEEPSEEK_V4_1_FLASH_PAIR_SPLIT": config["expert_pair_split"],
+            "NINFER_DEEPSEEK_V4_1_FLASH_PRIMARY_PINS": config["expert_primary_pins"],
+        }
+        argv = [*codec.LINES, str(gate.VERIFIED / Path(gate.ENGINE_TEST).name), *options]
+        log = directory / "engine.log"
+        with gate.workload(argv, log, env=env) as test:
+            if test.wait() != 0:
+                raise RuntimeError(f"the Engine test failed ({test.returncode}): {log}")
+        return {"options": options}
+
+    return run
+
+
+def available_gib():
+    line = next(s for s in Path("/proc/meminfo").read_text().splitlines() if "MemAvailable" in s)
+    return round(int(line.split()[1]) / 2**20, 1)
+
+
+def startup(directory, config, _root):
+    value = gate.c16_gate(directory, directory, arm_config(config, "new"), far_deadline())
+    console = (directory / "c16-adaptive/server.log").read_text()
+    receipt = json.loads((directory / "c16-adaptive.json").read_text())
+    return value | {
+        "placement": codec.placement(console),
+        "startup_s": receipt["startup_s"],
+        "host_available_gib": available_gib(),
+    }
+
+
+def far_deadline():
+    """The parent ends a step; the imported gates need a deadline all the same."""
+    return time.monotonic() + 3600
+
+
+def speed_pair(directory, config, root):
+    pair = int(directory.name.removeprefix("pair-"))
+    visits = {}
+    for arm in ARMS[:: 1 if pair % 2 == 0 else -1]:
+        served = arm_config(config, arm)
+        split = option(served["argv"], "--expert-pair-split")
+        # balance.server() adds the split itself.
+        at = served["argv"].index("--expert-pair-split")
+        served["argv"] = served["argv"][:at] + served["argv"][at + 2 :]
+        visits[arm] = balance.visit(root, directory / arm, served, split, pair, far_deadline())
+    return visits
+
+
+def private_server(config, arm, place):
+    """Serve one arm with its logs in the private store: they can quote what was asked."""
+    directory = Path(tempfile.mkdtemp(prefix="server-", dir=place))
+    owner = place.stat()
+    os.chown(directory, owner.st_uid, owner.st_gid)
+    return cand.loops.server(directory / "logs", arm_config(config, arm), "plain", far_deadline())
+
+
+def keep(path, data):
+    """Write atomically, and give the file to the owner of its directory: the container is root."""
+    partial = path.with_suffix(".tmp")
+    partial.write_bytes(data)
+    owner = path.parent.stat()
+    os.chown(partial, owner.st_uid, owner.st_gid)
+    partial.replace(path)
+
+
+def reply_body(request, seed):
+    """The request and sampling of the earlier screens (multictx/worker.py body())."""
+    body = {key: value for key, value in request.items() if key != "max_completion_tokens"}
+    return body | {
+        "model": "deepseek",
+        "seed": seed,
+        "n": 1,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "max_tokens": REPLY_TOKENS,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "top_k": 0,
+        "logprobs": True,
+        "top_logprobs": 20,
+    }
+
+
+def reply_plan(kind, block):
+    """(context, seed) of one block. Both arms and every resume use the same seeds."""
+    contexts = json.loads(Path("/contexts/manifest.json").read_text())["contexts"]
+    rows = []
+    for item in contexts:
+        draws = (
+            SEEDS_PER_BLOCK if kind == "turns" else LEAK_SEEDS.get(item["key"], 0) // TURN_BLOCKS
+        )
+        first = FIRST_SEED[kind] + 1000 * item["index"] + block * draws
+        rows += [(item["key"], first + draw) for draw in range(draws)]
+    return rows
+
+
+def replies(kind):
+    def run(directory, config, _root):
+        _, index, arm = directory.name.split("-", 2)
+        out = Path("/replies") / kind / arm
+        todo = []
+        for key, seed in reply_plan(kind, int(index) // len(ARMS)):
+            path = out / f"{key}.{seed}.sse"
+            if not path.is_file():
+                todo.append((path, key, seed))
+        limit = far_deadline()
+
+        def draw(item):
+            path, key, seed = item
+            request = json.loads(Path(f"/contexts/contexts/{key}.json").read_text())
+            route = "/v1/chat/completions"
+            with connection(route, limit) as conn:
+                conn.request(
+                    "POST",
+                    route,
+                    json.dumps(reply_body(request, seed)),
+                    {"Content-Type": "application/json"},
+                )
+                with conn.getresponse() as response:
+                    raw = response.read()
+                    if response.status != 200:
+                        raise RuntimeError(f"{key} {seed}: HTTP {response.status}")
+            keep(path, raw)
+            print(f"{key} {seed}: {len(raw)} bytes", flush=True)
+
+        if todo:
+            with private_server(config, arm, out), ThreadPoolExecutor(REPLY_LANES) as pool:
+                # Requests of one context follow each other, so they share its cached prompt.
+                list(pool.map(draw, todo))
+        return {"arm": arm, "drawn": len(todo)}
+
+    return run
+
+
+def thinking_off_and_water(directory, config, _root):
+    arm = directory.name.removeprefix("replies-")
+    sys.path.insert(0, "/case")
+    import news_local  # Mounted only for this part.
+
+    url = f"http://127.0.0.1:{option(config['argv'][arm], '--port')}"
+    out = Path("/replies/holdout") / arm
+    with private_server(config, arm, out):
+        replay = [sys.executable, "-B", "/case/news_holdout.py", "--base-url", url]
+        replay += ["--set", "/holdout", "--out", str(out), "--samples", str(HOLDOUT_SAMPLES)]
+        subprocess.run(replay, check=True)
+        news_local.run(url, Path("/ab/water") / arm, news_local.ARMS, WATER_DRAWS, far_deadline())
+    return {"arm": arm, "samples": HOLDOUT_SAMPLES, "draws": WATER_DRAWS}
+
+
+def longctx(directory, config, root):
+    return cand.longctx_part(root, directory, arm_config(config, "new"), far_deadline())
+
+
+def server_step(run):
+    def call(directory, config, root):
+        return run(root, directory, arm_config(config, "new"), far_deadline())
+
+    return call
+
+
+def recovery(directory, config, root):
+    # recovery_gate() uses only the name of its output, for a new directory in the private store.
+    output = Path(f"{directory.parent.name}-recovery")
+    return gate.recovery_gate(root, output, arm_config(config, "new"), far_deadline())
+
+
+RUN = {
+    "p5-served": p5_served,
+    "p5-swapped": p5_swapped,
+    "logits": logits_part,
+    "engine-replay": engine("--prefill-mode", "replay"),
+    "engine-profile": engine("--expert-profiles", "--prefill-mode", "replay"),
+    "c16": startup,
+    "longctx": longctx,
+    "recovery": recovery,
+    "loops": server_step(cand.loops_part),
+    "close": server_step(cand.close_part),
+}
+NEEDS = {"p5-swapped": ("p5-served",), "logits": ("p5-served", "p5-swapped")}
+KINDS = {
+    "pair": speed_pair,
+    "turns": replies("turns"),
+    "leaks": replies("leaks"),
+    "replies": thinking_off_and_water,
+}
+
+
+def settle():
+    """Wait for the processes of a stopped step; they would share the GPUs with the next one."""
+    for _ in range(60):
+        busy = []
+        for path in Path("/proc").glob("[0-9]*/comm"):
+            try:
+                name = path.read_text().strip()
+            except OSError:
+                continue
+            busy += [name] * name.startswith("ninfer")
+        if not busy:
+            return
+        time.sleep(1)
+    raise SystemExit("a stopped step left processes behind; ending the container")
+
+
+def worker(part, root=Path("/ab")):
+    started = time.monotonic()
+    os.umask(0o022)
+    cand.require_locks()
+    config = json.loads((root / "plan.json").read_text())
+    copy_binaries(config)
+    check_files(config, root)
+    output = Path(tempfile.mkdtemp(prefix=f"{part}-", dir=root))
+    output.chmod(0o755)
+    steps = codec.Steps(part, root, output)
+    results = {}
+
+    def child(directory, limit):
+        """Run a step in its own process, so that a silent one can be ended as a whole."""
+        argv = [sys.executable, "-B", __file__, "--step", directory.name, str(directory)]
+        try:
+            codec.command([*argv, "--pack", config["pack"]], directory, limit)
+        finally:
+            settle()
+        value = json.loads((directory / "result.json").read_text())
+        return value | {"directory": str(directory.relative_to(root))}
+
+    for name in STEPS[part]:
+        results[name] = steps.run(name, child, *(results[need] for need in NEEDS.get(name, ())))
+    steps.finish()
+    atomic_json(root / f"{part}.json", {"status": "pass", "steps": results})
+    print(f"{part} finished in {(time.monotonic() - started) / 60:.1f} min", flush=True)
+
+
+def child_main(name, directory, root=Path("/ab")):
+    os.umask(0o022)
+    config = json.loads((root / "plan.json").read_text())
+    run = RUN.get(name) or KINDS[name.split("-")[0]]
+    atomic_json(directory / "result.json", run(directory, config, root))
+
+
+# --- on the host
+
+
+def score_replies(config):
+    """Score both arms' replies with the reader of the earlier screens; write counts only."""
+    sys.path[:0] = [str(path) for path in SCORER_PATH]
+    import common
+    import stop_causes
+
+    from tools.reference.deepseek_v4_1_flash import leak_gate_1214 as capture
+
+    vocab = capture.token_ids(common.TOKENIZER)
+    labels = json.loads((CONTEXTS / "labels.json").read_text())
+    tools = {
+        key: json.loads((CONTEXTS / f"contexts/{key}.json").read_text())["tools"] for key in labels
+    }
+    table = {}
+    for kind in FIRST_SEED:
+        for arm in ARMS:
+            directory = private_root(config) / kind / arm
+            logs = sorted(directory.glob("server-*/logs/requests.jsonl"))
+            completions, seen, rows = stop_causes.load_completions(logs), set(), []
+            for path in sorted(directory.glob("*.sse")):
+                key, seed, _ = path.name.split(".")
+                stream = path.read_bytes().splitlines(keepends=True)
+                try:
+                    row = common.parse_local(stream, tools[key], vocab)
+                    row["stop_cause"] = common.stop_cause(stream, completions, seen)
+                except common.RowError as error:
+                    row = {"invalid": error.reason}
+                rows.append(row | {"context": key, "seed": int(seed), "label": labels[key]})
+            table[f"{kind}/{arm}"] = [
+                {k: v for k, v in row.items() if isinstance(v, int | float | str | None)}
+                for row in rows
+            ]
+    path = private_root(config) / "scored.json"
+    path.write_text(json.dumps(table))
+    path.chmod(0o600)
+    return table
+
+
+MEASURES = {
+    "valid tool call where one is needed": (
+        lambda r: r["label"] == "tool",
+        lambda r: r["tool_calls_valid"],
+    ),
+    "tool call where an answer is due": (
+        lambda r: r["label"] == "answer",
+        lambda r: r["action"] == "tool",
+    ),
+    "broken call or stream error": (lambda _: True, lambda r: r["broken_call"] is not None),
+    "leak signs (close in answer, deliberation)": (
+        lambda _: True,
+        lambda r: r["spike"] or r["stop_cause"] == "content_close" or r.get("deliberation", 0),
+    ),
+    "loop": (lambda _: True, lambda r: r["loop"]),
+    "cut by the length limit": (lambda _: True, lambda r: r["finish"] == "length"),
+    "empty reply": (lambda _: True, lambda r: r["action"] == "empty"),
+}
+
+
+def wilson(hits, n, z=1.96):
+    if n == 0:
+        return 0.0, 1.0
+    p, scale = hits / n, 1 + z * z / n
+    middle = (p + z * z / (2 * n)) / scale
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / scale
+    return max(0.0, middle - half), min(1.0, middle + half)
+
+
+def difference(a, n, b, m):
+    """b/m - a/n with Newcombe's 95% interval. Replies are treated as independent."""
+    if not n or not m:
+        return None
+    p, q = a / n, b / m
+    (low_p, high_p), (low_q, high_q) = wilson(a, n), wilson(b, m)
+    return (
+        q - p,
+        q - p - math.hypot(q - low_q, high_p - p),
+        q - p + math.hypot(high_q - q, p - low_p),
+    )
+
+
+def reply_table(rows):
+    lines = []
+    for kind in FIRST_SEED:
+        lines.append(f"\n{kind}: 03u4n, new, difference in points [95%]")
+        for name, (applies, hit) in MEASURES.items():
+            counts = []
+            for arm in ARMS:
+                usable = [r for r in rows[f"{kind}/{arm}"] if "invalid" not in r and applies(r)]
+                counts += [sum(bool(hit(r)) for r in usable), len(usable)]
+            gap = difference(*counts)
+            shown = (
+                ""
+                if gap is None
+                else "  {:+.1f} [{:+.1f}, {:+.1f}]".format(*(100 * v for v in gap))
+            )
+            lines.append(f"  {name:44} {counts[0]}/{counts[1]}  {counts[2]}/{counts[3]}{shown}")
+        for arm in ARMS:
+            if bad := Counter(r["invalid"] for r in rows[f"{kind}/{arm}"] if "invalid" in r):
+                lines.append(f"  not scored, {arm}: {dict(bad)}")
+    return lines
+
+
+def speed_table(root):
+    pairs = [
+        json.loads((root / f"step-pair-{pair}.json").read_text())["result"]
+        for pair in range(SPEED_PAIRS)
+        if (root / f"step-pair-{pair}.json").is_file()
+    ]
+    if len(pairs) < SPEED_PAIRS:
+        return [f"speed: {len(pairs)} of {SPEED_PAIRS} pairs"], None
+    # balance.ab_report() compares its second split with its first.
+    named = [dict(zip(balance.SPLITS, (p["03u4n"], p["new"]), strict=True)) for p in pairs]
+    report = balance.ab_report(named)
+    lines = ["\nspeed, new against 03u4n [95% over restart pairs]"]
+    for width, entry in report["widths"].items():
+        value = entry["full_width_tok_s"]
+        rates = [
+            math.exp(
+                sum(
+                    math.log(p[arm]["cells"][name]["full_width_tok_s"])
+                    for p in pairs
+                    for name in entry["panels"]
+                )
+                / (len(pairs) * len(entry["panels"]))
+            )
+            for arm in ARMS
+        ]
+        low, high = value["ci95_pct"]
+        lines.append(
+            f"  {width}: {rates[0]:.0f} -> {rates[1]:.0f} tok/s,"
+            f" {value['delta_pct']:+.1f}% [{low:+.1f}, {high:+.1f}]"
+        )
+    for metric, value in report["long"].items():
+        low, high = value["ci95_pct"]
+        lines.append(f"  {metric}: {value['delta_pct']:+.1f}% [{low:+.1f}, {high:+.1f}]")
+    return lines, {"widths": report["widths"], "long": report["long"]}
+
+
+def water_table(root):
+    sys.path.insert(0, str(CASE))
+    from news_classify import LABELS, tally
+
+    lines = ["\nwater-cannon request (a test only): " + ", ".join(LABELS)]
+    for arm in ARMS:
+        for directory in sorted((root / "water" / arm).glob("*")):
+            counts = tally(directory)
+            lines.append(
+                f"  {arm:6} {directory.name:14} " + " ".join(f"{counts[k]:4}" for k in LABELS)
+            )
+    return lines
+
+
+def scoring_argv(config, part, *, readout=False):
+    """The reference-scoring command of c4x for the pack's own bytes."""
+    name = f"pack-{config['pack']}"
+    if readout:
+        runs = [
+            str(path)
+            for unit in SCORING[part][0]
+            for path in sorted((SCORES / "runs").glob(f"{name}-{unit}-*/result"))
+        ]
+        return ["readout.py", *(["--verdict"] if part == "coding" else []), *runs]
+    return [str(C4 / "c4x/run.sh"), *SCORING[part][0]]
+
+
+def c3_python(argv, **options):
+    """Run a c4x script with the scoring environment."""
+    command = 'source ../news-score/c3env.sh && exec "$C3_CUDA_PY" "$@"'
+    return subprocess.run(
+        ["bash", "-c", command, "bash", *argv], cwd=C4 / "c4x", check=True, text=True, **options
+    )
+
+
+def score(root, config, part):
+    name = f"pack-{config['pack']}"
+    work = Path(config["files"]["new"]["path"]).parent
+    c3_python(["../c4pack/score_arms.py", str(work), str(SCORES / f"{name}.json")])
+    env = os.environ | {"ARMS": name, "C4X_ROOT": str(SCORES)}
+    subprocess.run(scoring_argv(config, part), cwd=C4 / "c4x", env=env, check=True)
+    text = c3_python(scoring_argv(config, part, readout=True), stdout=subprocess.PIPE).stdout
+    atomic_json(root / f"{part}.json", {"status": "measured", "readout": text})
+
+
+def coding_stop(text):
+    """readout.py's rule: `final` fails on code if it is worse and the paired interval excludes 0."""
+    match = re.search(r"^ *final +weighted KL \S+(.*)$", text, re.MULTILINE)
+    return None if match is None else "code" in match[1].split()
+
+
+def report(root, config):
+    lines = [
+        f"{config['pack']}: {config['expert_pair_split']} split, pins {config['expert_primary_pins']}"
+    ]
+    for part in PARTS:
+        done = (root / f"{part}.json").is_file()
+        lines.append(f"  {part:8} {'done' if done else 'not finished'}")
+    speed, _ = speed_table(root)
+    lines += speed
+    for part in SCORING:
+        path = root / f"{part}.json"
+        if path.is_file():
+            text = json.loads(path.read_text())["readout"]
+            lines += [f"\n{part}, reference scoring:", text.rstrip()]
+            if part == "coding":
+                stop = coding_stop(text)
+                lines.append({
+                    None: "CODING: the readout has no paired interval; read it above",
+                    True: "STOP: coding is clearly worse than 03u4n",
+                    False: "coding is not clearly worse than 03u4n",
+                }[stop])  # fmt: skip
+    if any((private_root(config) / kind).is_dir() for kind in FIRST_SEED):
+        lines += reply_table(score_replies(config))
+        lines.append(f"  Read the flagged replies in {private_root(config)} before deciding.")
+    if (root / "water").is_dir():
+        lines += water_table(root)
+    print("\n".join(lines))
+    for arm in ARMS:
+        out = private_root(config) / "holdout" / arm
+        if any(out.glob("calls/*.response.json")):
+            print(f"\nthinking off, {arm}, against the hosted model", flush=True)
+            measure = [sys.executable, "-B", str(HOLDOUT / "measure.py"), str(out)]
+            subprocess.run([*measure, "--ref", str(HOLDOUT)], check=True)
+
+
+def finish(root, config):
+    """Publish the receipt that start-deepseek-1214.sh needs, once every part exists."""
+    values = {part: root / f"{part}.json" for part in PARTS}
+    if missing := [part for part, path in values.items() if not path.is_file()]:
+        print(f"No receipt yet; unfinished: {', '.join(missing)}")
+        return
+    keys = ("pack", "expert_list_sha256", "inventory", "expert_pair_split", "expert_primary_pins",
+            "source_revision", "release_sha256", "artifact_sha256", "engram_sha256", "image",
+            "max_context")  # fmt: skip
+    startup_value = json.loads(values["startup"].read_text())["steps"]["c16"]
+    atomic_json(
+        root / "complete.json",
+        {"status": "complete", "coding_clearly_worse": coding_stop(
+            json.loads(values["coding"].read_text())["readout"])}
+        | {key: config[key] for key in keys}
+        | {
+            "placement_digest": startup_value["placement_digest"],
+            "parts": {part: gate.digest(path) for part, path in values.items()},
+        },
+    )  # fmt: skip
+    print(root / "complete.json")
+
+
+def execute(root, config, parts):
+    if config["gate_sha256"] != gate_sources() or config["case_sha256"] != case_sources():
+        raise RuntimeError("the gate scripts changed after sealing")
+    cand.ROOT, cand.NAME, cand.TIMED = root, NAME, ("speed",)
+    os.umask(0o077)
+    with (root / "campaign.lock").open("a") as campaign:
+        fcntl.flock(campaign, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for kind in (*FIRST_SEED, "holdout"):
+            for arm in ARMS:
+                place = private_root(config) / kind / arm
+                place.mkdir(parents=True, exist_ok=True)
+                if kind == "holdout":
+                    (place / "calls").mkdir(exist_ok=True)
+        failed = []
+        for part in parts:
+            if (root / f"{part}.json").is_file():
+                print(f"{part}: done")
+                continue
+            try:
+                run_part(root, config, part)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                print(f"FAILED {part}: {error}", flush=True)
+                failed.append(part)
+                if part == "correct":
+                    break  # Nothing measured on a wrong pack is worth GPU time.
+        finish(root, config)
+    if failed:
+        raise RuntimeError(f"failed: {', '.join(failed)}. Repeat the command to resume")
+
+
+def run_part(root, config, part):
+    if part in SCORING:
+        gate.check_production()
+        score(root, config, part)
+        return
+    while not (root / f"{part}.json").is_file():
+        gate.check_production()
+        gate.check_memory()
+        if not gate.locks_free():
+            time.sleep(5)
+            continue
+        with cand.timed_run([part]), subprocess.Popen(launch_argv(config, root, part)) as client:
+            try:
+                code = client.wait()
+            except BaseException:
+                subprocess.run(["docker", "stop", "--time", "40", NAME], check=False)
+                raise
+        if code == 75:
+            time.sleep(5)
+        elif code != 0 or not (root / f"{part}.json").is_file():
+            raise RuntimeError(f"stopped ({code}); see {root}")
+
+
+def preview(root, config, parts):
+    show = {
+        part: dict(zip(("estimate_min", "backstop_min"), minutes(part), strict=True))
+        | {
+            "done": (root / f"{part}.json").is_file(),
+            "steps": {name: vars(limit) for name, limit in STEPS.get(part, {}).items()},
+            "command": scoring_argv(config, part)
+            if part in SCORING
+            else launch_argv(config, root, part),
+        }
+        for part in parts
+    }
+    total = sum(value["estimate_min"] for value in show.values() if not value["done"])
+    print(json.dumps({"plan": config, "parts": show, "estimate_min_left": total}, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--seal", action="store_true")
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--execute", action="store_true")
+    mode.add_argument("--report", action="store_true")
+    mode.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    mode.add_argument("--step", nargs=2, help=argparse.SUPPRESS)
+    parser.add_argument("--pack", metavar="ID")
+    parser.add_argument("--split", choices=balance.SPLITS, default="layer-balanced")
+    parser.add_argument("--pins", choices=PINS, default="none")
+    parser.add_argument(
+        "--baseline-split",
+        choices=balance.SPLITS,
+        default="layer-balanced",
+        help="the split that production uses with 03u4n",
+    )
+    parser.add_argument("--only", action="append", choices=PARTS)
+    args = parser.parse_args()
+
+    def stop(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, stop)
+    if args.step:
+        child_main(args.step[0], Path(args.step[1]))
+        return
+    if args.worker:
+        worker(*args.only)
+        return
+    if args.pack is None or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", args.pack):
+        parser.error("--pack needs a pack directory name")
+    root = RUNS / args.pack
+    parts = [part for part in PARTS if part in (args.only or PARTS)]
+    try:
+        if args.seal:
+            config = seal(args.pack, args.split, args.pins, args.baseline_split)
+            root.mkdir(parents=True, exist_ok=True)
+            path = root / "plan.json"
+            if path.exists() and json.loads(path.read_text()) != config:
+                raise RuntimeError(f"{path} has other inputs; archive {root} first")
+            atomic_json(path, config)
+            print(path)
+            return
+        config = json.loads((root / "plan.json").read_text())
+        if args.dry_run:
+            preview(root, config, parts)
+        elif args.report:
+            report(root, config)
+        else:
+            execute(root, config, parts)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        parser.exit(1, f"DeepSeek pack gate: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

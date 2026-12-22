@@ -11,7 +11,12 @@ from pathlib import Path
 LEGACY_REVISION = "5bda55aba93f0ae1134a6a2dfb6a8e5cb7c51301"
 LEGACY_SHA = "50f515b7624b66af6febc906827fb9f0c7bc7e9801ccd29096261ad7469df097"
 # Production lines: deepseek-main, and the candidates that extend it until the line advances.
-RELEASE_LINES = ("deepseek-main", "deepseek-main-next", "deepseek-main-cand1222")
+RELEASE_LINES = (
+    "deepseek-main",
+    "deepseek-main-next",
+    "deepseek-main-cand1222",
+    "deepseek-1214-c4-server",
+)
 FIRST_RELEASE = (LEGACY_REVISION, "839e7ab0fe68cc067ed3d8bfe969026759245396")
 LEGACY_INCIDENT = Path(
     "max-1214-protected-03u4n/2026-12-21T145527.358993574Z-9ed34711781c/manifest.json"
