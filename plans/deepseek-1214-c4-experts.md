@@ -822,7 +822,9 @@ inside `03u4n`. Later runs showed that one run moves by about as much. In every 
   worse. The results of 4g are shown beside the new ones.
 - **Noise:** `iq1m-again` is read like `vq`. If its mean on coding is at least as far from zero as that of `vq`, "better" and "worse" count as open. It shows only the
   noise inside a run, not between runs.
-- **If time is short,** `off` is left out first, then `start`. Time for the second run is planned from the start.
+- **Turn starts need all 8 prompts** (added 08:48, before any score). The format is decided only when both `start2` and `start` are in. If `start` does not fit tonight, it runs in
+  the next free slot. Until then the result is "coding decided, turn starts open", and 4 prompts show a direction only, as in 4i.
+- **If time is short,** `off` is left out first, then `start` moves to the next slot. Time for the second run is planned from the start.
 
 **The size is not equal.** VQ4B6 needs 332,516,352 bytes more for these planes, and the first pack leaves only about 100 MB free. The test leaves that out. There are two
 ways to pay for it (calculated, 08:44):
