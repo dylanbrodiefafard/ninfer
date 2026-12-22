@@ -234,9 +234,10 @@ def seal():
     argv = checks["server_argv"]
     if checks["pack"] != gate.PACK or argv[1] != checks["artifact_path"]:
         raise RuntimeError("unexpected production manifest")
-    revision = gate.run(
+    # The commit alone, or the commit and the server's SHA-256.
+    revision, *_ = gate.run(
         "docker", "exec", gate.BUILDER, "cat", str(BUILDS["codec"] / "source-revision")
-    )
+    ).split()
     # Scripts under out/ are not compiled; gate_sha256 pins this gate's own.
     changed = gate.run(
         *("git", "-C", WORKTREE, "diff", "--name-only", revision, "HEAD", "--", ".", ":!out")
