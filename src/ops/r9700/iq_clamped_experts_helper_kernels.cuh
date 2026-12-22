@@ -1640,15 +1640,65 @@ struct Params {
     std::int32_t bucket;
 };
 
-// Two lists of one bucket per codec slot. A mixed call uses stream-ordered projection and merge,
-// so these controls do not need the legacy completion counter.
+// The control block's word that counts finished down workgroups, zero between calls.
+constexpr int kFinishedCount = 1;
+
+// The words of a mixed call, for gate|up and then down, one per codec slot (bucket): the items of
+// each bucket, at kMixedCounts its first item in the projection's list, and at kMixedSlots the
+// slots of a combined launch that take its items (deal_slots).
 constexpr int kIqBuckets    = static_cast<int>(kIqPackCodecs);
 constexpr int kMixedCounts  = 2 * kIqBuckets;
-constexpr int kMixedControl = 2 * kMixedCounts;
-// A mixed-capable workspace can alternate schedules. Preserve the legacy completion counter
-// at control[1] when writing mixed counts or clearing them on a skipped packet.
+constexpr int kMixedSlots   = 2 * kMixedCounts;
+constexpr int kMixedControl = 3 * kMixedCounts;
+// They start here in the control block, clear of kFinishedCount: a workspace can alternate
+// schedules, and the combined down launch counts its workgroups there too.
 constexpr int kMixedOffset = 4;
+static_assert(kMixedOffset > kFinishedCount);
 static_assert((kMixedOffset + kMixedControl) * sizeof(std::uint32_t) <= 256);
+
+// The slots S per row block of a combined launch (iq_clamped_experts_helper_combined.hip).
+constexpr int combined_slots(int max_tokens) { return std::min(kItemSlots, max_items(max_tokens)); }
+
+// The codec of a bucket in the combined kernels. Packs whose codec slots differ, which are those
+// with a codec at or above kIqPackCodecs, keep one launch per codec.
+constexpr IqExpertCodec combined_codec(std::size_t bucket) {
+    return static_cast<IqExpertCodec>(bucket);
+}
+
+// The slots of a combined launch that take bucket `bucket`'s items, given the items of every
+// bucket: one slot per item when all items fit into `slots`. Otherwise every bucket with items gets
+// one slot and its share, rounded down, of the slots beyond those, and the longest list also gets
+// what the rounding leaves. The buckets then fill `slots` exactly, because slots >= kIqBuckets
+// whenever the items can exceed it (max_items bounds the items of a narrower launch).
+struct BucketItems {
+    int items[kIqBuckets];
+};
+
+__host__ __device__ constexpr int deal_slots(const BucketItems& all, int bucket, int slots) {
+    int total = 0, used = 0, longest = 0;
+#pragma unroll
+    for (int b = 0; b < kIqBuckets; ++b) {
+        total += all.items[b];
+        used += all.items[b] > 0 ? 1 : 0;
+        if (all.items[b] > all.items[longest]) { longest = b; }
+    }
+    if (total <= slots) { return all.items[bucket]; }
+    int dealt = 0, own = 0;
+#pragma unroll
+    for (int b = 0; b < kIqBuckets; ++b) {
+        const int share = all.items[b] > 0 ? 1 + (slots - used) * all.items[b] / total : 0;
+        dealt += share;
+        if (b == bucket) { own = share; }
+    }
+    return bucket == longest ? own + slots - dealt : own;
+}
+
+static_assert(kItemSlots >= kIqBuckets);
+static_assert(deal_slots({{3, 0, 2, 0, 0, 1}}, 2, 8) == 2);
+static_assert(deal_slots({{13, 0, 1, 0, 1, 0}}, 0, 8) == 6 &&
+              deal_slots({{13, 0, 1, 0, 1, 0}}, 4, 8) == 1);
+static_assert(deal_slots({{1, 1, 1, 1, 1, 20}}, 5, 8) == 3 &&
+              deal_slots({{1, 1, 1, 1, 1, 20}}, 0, 8) == 1);
 
 __device__ __forceinline__ int call_tokens(const Params& p) {
     return min(max(*constant(p.tokens), 0), p.max_tokens);
@@ -1691,15 +1741,13 @@ __device__ __forceinline__ void group_items(const Params& p, int n, const float*
         const std::int32_t expert = p.experts[e];
         if (entry_active(expert, p.width)) { atomicAdd(&s_count[expert], 1); }
     }
-    if constexpr (!Mixed) {
-        for (int t = tid; t < n; t += Threads) {
-            std::uint32_t active = 0;
+    for (int t = tid; t < n; t += Threads) {
+        std::uint32_t active = 0;
 #pragma unroll
-            for (int j = 0; j < kRoutes; ++j) {
-                active += entry_active(p.experts[kRoutes * t + j], p.width) ? 1U : 0U;
-            }
-            p.active[t] = active;
+        for (int j = 0; j < kRoutes; ++j) {
+            active += entry_active(p.experts[kRoutes * t + j], p.width) ? 1U : 0U;
         }
+        p.active[t] = active;
     }
     __syncthreads();
     if (tid < kWave) {
@@ -1784,6 +1832,17 @@ __device__ __forceinline__ void group_items(const Params& p, int n, const float*
                     static_cast<std::uint32_t>(Counts::before(gate_total, tid));
                 p.control[tid + kMixedCounts + kIqBuckets] =
                     static_cast<std::uint32_t>(Counts::before(down_total, tid));
+                BucketItems gate_items, down_items;
+#pragma unroll
+                for (int b = 0; b < kIqBuckets; ++b) {
+                    gate_items.items[b] = Counts::count(gate_total, b);
+                    down_items.items[b] = Counts::count(down_total, b);
+                }
+                const int slots = combined_slots(p.max_tokens);
+                p.control[tid + kMixedSlots] =
+                    static_cast<std::uint32_t>(deal_slots(gate_items, tid, slots));
+                p.control[tid + kMixedSlots + kIqBuckets] =
+                    static_cast<std::uint32_t>(deal_slots(down_items, tid, slots));
             }
         } else if (tid == kWave - 1) {
             p.control[0] = static_cast<std::uint32_t>(items_scan);
@@ -2432,6 +2491,44 @@ down_w8(DownLds<Codec<CodecId>, Cap>& lds, const Params& p, int row_block, int f
                                                       follow, tables, store_tables);
 }
 
+// Zero rows of tokens without an active entry: token t by slot t mod S of a down grid (row blocks,
+// S).
+__device__ __forceinline__ void write_zero_rows(const Params& p, int tid, int row_block) {
+    constexpr int kRows = DownShape::kTiles * kTileRows;
+    const int n         = call_tokens(p);
+    for (int t = static_cast<int>(blockIdx.y); t < n; t += static_cast<int>(gridDim.y)) {
+        if (p.active[t] == 0 && tid < kRows / 4) {
+            *reinterpret_cast<uint2*>(p.y + static_cast<std::size_t>(t) * kHidden +
+                                      kRows * row_block + 4 * tid) = make_uint2(0U, 0U);
+        }
+    }
+}
+
+// Exit of a down workgroup: the last one of the grid to count itself on `finished` publishes the
+// completion signal and resets the count. `last` is a workgroup-shared flag. The barrier orders
+// every thread's stores of this workgroup, y included, before thread 0's agent-scope acq_rel count;
+// the counter's release sequence carries every workgroup's stores to the last one, whose
+// system-scope release store of the signal then follows all of them and every store that preceded
+// the call in stream order. In the gfx1201 lowering the release store is global_wb scope:SCOPE_SYS,
+// s_wait_storecnt 0, then the store, so the writeback of the device L2 that mapped y stores may
+// occupy precedes the flag.
+__device__ __forceinline__ void finish_down(const Params& p, int tid, std::uint32_t* finished,
+                                            int& last) {
+    __syncthreads();
+    if (tid == 0) {
+        const std::uint32_t done = atomic_add_agent(finished, __ATOMIC_ACQ_REL) + 1U;
+        last                     = done == gridDim.x * gridDim.y ? 1 : 0;
+    }
+    __syncthreads();
+    if (last != 0 && tid == 0) {
+        __hip_atomic_store(finished, 0U, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        if (p.signal_flag != nullptr) {
+            __hip_atomic_store(p.signal_flag, *p.signal_value, __ATOMIC_RELEASE,
+                               __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+    }
+}
+
 template <IqExpertCodec CodecId, int Cap>
 inline constexpr int kDownWaves = std::min(
     down_waves(CodecId, Cap), lds_waves(sizeof(DownLds<Codec<CodecId>, Cap>), DownShape::kWaves));
@@ -2503,37 +2600,8 @@ __global__ void __launch_bounds__(DownShape::kThreads)
     }
 
     if constexpr (!Mixed) {
-        // Zero rows of tokens without an active entry: token t by slot t mod S.
-        constexpr int kRows = DownShape::kTiles * kTileRows;
-        const int n         = call_tokens(p);
-        for (int t = static_cast<int>(blockIdx.y); t < n; t += static_cast<int>(gridDim.y)) {
-            if (p.active[t] == 0 && tid < kRows / 4) {
-                *reinterpret_cast<uint2*>(p.y + static_cast<std::size_t>(t) * kHidden +
-                                          kRows * row_block + 4 * tid) = make_uint2(0U, 0U);
-            }
-        }
-
-        // Exit: the last workgroup to count itself publishes the completion signal and resets the
-        // count. The barrier orders every thread's stores of this workgroup, y included, before
-        // thread 0's agent-scope acq_rel count; the counter's release sequence carries every
-        // workgroup's stores to the last one, whose system-scope release store of the signal then
-        // follows all of them and every store that preceded the call in stream order. In the
-        // gfx1201 lowering the release store is global_wb scope:SCOPE_SYS, s_wait_storecnt 0, then
-        // the store, so the writeback of the device L2 that mapped y stores may occupy precedes the
-        // flag.
-        __syncthreads();
-        if (tid == 0) {
-            const std::uint32_t done = atomic_add_agent(p.control + 1, __ATOMIC_ACQ_REL) + 1U;
-            lds.last                 = done == gridDim.x * gridDim.y ? 1 : 0;
-        }
-        __syncthreads();
-        if (lds.last != 0 && tid == 0) {
-            __hip_atomic_store(p.control + 1, 0U, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            if (p.signal_flag != nullptr) {
-                __hip_atomic_store(p.signal_flag, *p.signal_value, __ATOMIC_RELEASE,
-                                   __HIP_MEMORY_SCOPE_SYSTEM);
-            }
-        }
+        write_zero_rows(p, tid, row_block);
+        finish_down(p, tid, p.control + kFinishedCount, lds.last);
     }
 }
 
@@ -2601,6 +2669,10 @@ const void* projection_kernel_for(IqExpertCodec codec, int cap) {
 }
 
 } // namespace
+
+// The combined gate|up or down kernel of the mixed schedule for an item cap up to kW8MaxTokens;
+// nullptr for wider items. Defined in iq_clamped_experts_helper_combined.hip.
+[[nodiscard]] const void* iq_combined_kernel(bool down, int item_cap);
 
 // The gate/up and down kernels of the mixed schedule for a helper codec and an item cap; nullptr
 // for a codec without gfx1201 kernels. Defined in iq_clamped_experts_helper_mixed.hip.

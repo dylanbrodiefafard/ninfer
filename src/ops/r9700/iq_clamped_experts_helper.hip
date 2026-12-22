@@ -227,10 +227,31 @@ enum class InputStorage { Staged, Mapped };
     return params;
 }
 
+// Whether a mixed call takes the combined kernels, which have no Wb items and fix each bucket's codec.
+bool combined_call(const IqHelperExpertBank& bank, int item_tokens) {
+    if (item_tokens > kW8MaxTokens) { return false; }
+    for (std::size_t bucket = 0; bucket < kIqPackCodecs; ++bucket) {
+        if (bank.slots.codecs[bucket] != combined_codec(bucket)) { return false; }
+    }
+    return true;
+}
+
 void launch_projections(Params params, const IqHelperExpertBank& bank, hipStream_t stream) {
     // hipLaunchKernel returns this launch's status, not an earlier error still latched in the
     // runtime's last-error state.
     void* kernel_args[] = {&params};
+    if (bank.row_codecs != nullptr && combined_call(bank, params.item_tokens)) {
+        const auto slots = static_cast<unsigned>(combined_slots(params.max_tokens));
+        check(hipLaunchKernel(iq_combined_kernel(false, params.item_tokens),
+                              dim3(kGateUpRowBlocks, slots), dim3(GateUpShape::kThreads),
+                              kernel_args, 0, stream),
+              "combined gate|up launch");
+        check(hipLaunchKernel(iq_combined_kernel(true, params.item_tokens),
+                              dim3(kDownRowBlocks, slots), dim3(DownShape::kThreads), kernel_args,
+                              0, stream),
+              "combined down launch");
+        return;
+    }
     if (bank.row_codecs != nullptr) {
         const auto project = [&](const auto& eligible, int projection, auto kernel, int rows,
                                  int threads) {

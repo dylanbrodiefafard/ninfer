@@ -1387,6 +1387,29 @@ void check_mixed_staged(Totals& totals, const MappedFlag& flag,
             }
         }
         if (width < kExperts) { continue; }
+        // Calls that route one record, so that every other eligible codec has no item: the call must
+        // still write the zero rows of the columns without an expert, and signal once.
+        for (const int extent : {1, 5, 8, 48}) {
+            for (int routed = 0; routed < kDistinct; ++routed) {
+                Call call;
+                call.tokens = extent;
+                fill_activations(call, rng);
+                fill_uniform_routes(call, rng, {width - kDistinct + routed, 0, 0, 0, 0, 0});
+                for (int t = 0; t < extent; ++t) {
+                    const int first = t % 3 == 1 ? 0 : 1;
+                    std::fill_n(call.experts.begin() + t * kRoutes + first, kRoutes - first,
+                                ops::kIqHelperInactiveExpert);
+                }
+                const auto y = run(bank, dev, call, extent, &flag);
+                Verdict v;
+                check_rows(call, y, extent, v);
+                check_numeric(bank, call, y, sample_tokens(extent, 3), v);
+                report(totals,
+                       "mixed one record k=" + std::to_string(routed) +
+                           " T=" + std::to_string(extent),
+                       v);
+            }
+        }
         // Random routes over the whole bank: a bucket has more items than the launch has slots, so
         // its workgroups pass from one record to the next, at one column per item and at more.
         std::array<bool, kExperts> owned{};

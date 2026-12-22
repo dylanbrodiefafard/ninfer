@@ -16,6 +16,9 @@ if [[ ${PLAN:-} == vq4b6 ]]; then
 elif [[ ${PLAN:-} == vq4b7 ]]; then
   branch=deepseek-1214-vq4b7-hip
   default_results=$repo/out/worktrees/deepseek-1214-vq4b7-hip/out/tmp-mxfp4-hip/results-vq4b7
+elif [[ ${PLAN:-} == one-launch ]]; then
+  branch=deepseek-1214-one-launch
+  default_results=$repo/out/worktrees/deepseek-1214-one-launch/out/tmp-mxfp4-hip/results-one-launch
 elif [[ -n ${PLAN:-} ]]; then
   echo "unknown PLAN=$PLAN" >&2
   exit 2
@@ -25,13 +28,16 @@ card=${CARD:-GPU-61cf1f37e8b26ed6}
 results=${RESULTS:-$default_results}
 
 if [[ ${1:-} != --locked ]]; then
-  for program in tests/ninfer_iq_clamped_experts_helper_test bench/ninfer_iq_clamped_experts_helper_bench; do
+  programs=(tests/ninfer_iq_clamped_experts_helper_test bench/ninfer_iq_clamped_experts_helper_bench)
+  if [[ ${PLAN:-} == one-launch ]]; then programs=(bench/today bench/one_launch); fi
+  for program in "${programs[@]}"; do
     docker exec "$container" test -x "$build/$program" || { echo "missing $build/$program" >&2; exit 1; }
   done
   exec flock --exclusive "$lock" "$0" --locked
 fi
 
 deadline=$((SECONDS + 900))
+if [[ ${PLAN:-} == one-launch ]]; then deadline=$((SECONDS + 420)); fi
 
 # The lock serializes, but the previous holder's processes may still be freeing memory, and a server
 # started outside the lock shows only as used VRAM.
@@ -90,6 +96,40 @@ step() {
     tee "$results/$log" {hold}>&-
 }
 
+# PLAN=one-launch: one launch per projection for all codecs of a call against one launch per codec, with the
+# decode of 2c2f36006 in both. Outputs first: a single different bit ends the run. Then times: today, new, new,
+# today.
+if [[ ${PLAN:-} == one-launch ]]; then
+  small=vq4b6/vq4b6,mxb3/mxb3,iq2_xs/iq2_xs
+  downs=vq4b6/iq1_m,mxfp4/mxfp4,iq2_xxs/iq2_xxs
+  all=vq4b6/vq4b6,iq1_m/iq1_m,iq2_xxs/iq2_xxs,iq2_xs/iq2_xs,mxb3/mxb3
+  widths=(--tokens 3 --tokens 4 --tokens 5 --tokens 6 --tokens 7 --tokens 8 --tokens 13 --tokens 96)
+  for kernels in today one_launch; do
+    bench=$build/bench/$kernels
+    step 60 "digest-small-$kernels.log" "$bench" --format-cost --digest --pairs "$small" "${widths[@]}"
+    step 60 "digest-downs-$kernels.log" "$bench" --format-cost --digest --pairs "$downs" "${widths[@]}"
+    step 60 "digest-single-$kernels.log" "$bench" --mixed --digest --mode routed --owned 40 --pairs "$all" \
+      --tokens 1 --tokens 2 --tokens 5 --tokens 48
+  done
+  for calls in small downs single; do
+    cmp "$results/digest-$calls-today.log" "$results/digest-$calls-one_launch.log" ||
+      { echo "FAILED: the outputs of $calls differ" >&2; exit 1; }
+  done
+  echo "outputs are bit-identical"
+  round() {
+    local leg=$1 kernels=$2
+    local bench=$build/bench/$kernels
+    step 60 "time-$leg-single-$kernels.log" "$bench" --mixed --mode routed --owned 40 --pairs "$all" \
+      --tokens 1 --tokens 5 --tokens 13 --tokens 48
+    step 60 "time-$leg-small-$kernels.log" "$bench" --format-cost-uneven --tokens 5 --tokens 13 --pairs "$small"
+  }
+  round a today
+  round a one_launch
+  round b one_launch
+  round b today
+  echo "PASSED: bit-identical outputs; times in $results"
+  exit 0
+fi
 # A failed correctness step does not cost the other codecs their results; the script fails at the end.
 failed=()
 test=$build/tests/ninfer_iq_clamped_experts_helper_test
