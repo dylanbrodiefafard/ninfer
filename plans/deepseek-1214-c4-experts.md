@@ -24,14 +24,11 @@ the [record-selection draft](deepseek-1214-c4-selection.md) (branch `deepseek-12
    experts to give up for precision is the open question, and tonight's mix test answers it.
 3. **Keep 56 experts at MXFP4:** the 52 with massive activations and the four measured decision experts.
    The other 171 go to 3 bits.
-4. **A better 1–2-bit encoder would shift this toward keeping more experts.** Early numbers (one layer, 2–3 experts
-   per format) show 34–40% less output error at the same bytes. With 37% lower codec errors, assumed for all
-   layers, and the removal price of the middle row:
-
-   | Middle row | Kept | At 3 bits | Missed, coding / decompiling | Weight error |
-   |---|---:|---:|---:|---:|
-   | Today's encoder | 7,886 | 1,948 | 6.1% / 6.2% | 0.045 |
-   | Better encoder | 8,716 | 1,108 | 4.4% / 4.4% | 0.042 |
+4. **Default for Wednesday: the middle row,** 7,886 experts with 1,948 at 3 bits, encoded with today's encoder and
+   tonight's importance data. Its size rests on an assumed removal price of 0.8, which tonight's test replaces.
+   Do not count on a better 1–2-bit encoder: on an unseen reply session, error feedback was only about 5% better,
+   with lower output gain. The large early gains came from prompt text. **Option only:** if tonight's reply-rich
+   capture shows about 37% lower errors after all, the same price gives 8,716 experts with 1,108 at 3 bits.
 
 5. **Coding is a hard limit.** No list may be clearly worse than `03u4n` on coding, whatever its other gains.
 6. **Fallback:** if the new codecs do not qualify on Tuesday evening, Wednesday runs `03u4n`.
@@ -86,6 +83,22 @@ price of 0.0045 nats a point, the extra removals cost coding about:
 The price comes from smaller changes than these, and two archived swaps of core experts cost more than it
 predicts. What the codecs give back is not known yet. In the parts `start` and `coding`, `drop-2000` against
 `03u4n` measures the removal part, and `book-2000` against `drop-2000` the codec part.
+
+**Which numbers rest mostly on prompt rows**
+
+- **The v4 importance: 89%.** It counts 984,894 rows equally in every layer, and 876,285 of them are prompt rows.
+  Serving never runs most of those in layers 20–39. The codec errors above, all weighted errors in this plan and
+  the 3-bit encoding in tonight's test use this importance. Rankings between experts are less exposed, because
+  the shares are weighted properly (next point). The 3-bit error is fairly robust: 0.015 without any importance,
+  against 0.012. The same check on reply rows is missing for the 1–2-bit codecs.
+- **The missed shares: no.** In layers 0–19 a reply row counts four times; in layers 20–39 only reply rows count.
+- **The turn-start and turn-control findings: no.** They were scored on the decision rows themselves.
+- **Tonight's precision test: no** for its scores, which are KL on reply rows and turn starts. Yes for its 3-bit
+  records, as said above. New importance can therefore only change how well a list is encoded, and a bad
+  effect of the old data would show in the scores.
+
+After the collection, compute each codec's error again with reply rows only, for some experts per format, and
+pass the result to `arms.py final --errors`. If the ratios between codecs move, the list moves too.
 
 ## 3. Tonight: collection (RTX 5090)
 
@@ -144,8 +157,21 @@ turns are scored. News topics that are partly about the known-wrong story are le
 - Every workload gets its weight from section 6, whatever its row count.
 - Layers 0–19 use all rows, with reply rows counted four times. Layers 20–39 use replies and the last 128
   prompt rows, because serving runs nothing else there.
+- What that gives, over the four weighted workloads:
+
+  | Layers | Prompt | Last 128 of a prompt | Reply | Control |
+  |---|---:|---:|---:|---:|
+  | 0–19 | 58% | 3% | 34% | 5% |
+  | 20–39 | 0% | 8% | 87% | 5% |
+
+  For coding alone, layers 0–19 are 60% prompt and 32% reply. Reply rows are 96,932 for coding, 11,948 for
+  decompiling with thinking, 20,763 without, and 130,292 for News.
 - `control` gets **5%** of each workload. That is a proposal: about 6,000 rows can raise the columns that
-  turn control needs, but are too few to stand alone.
+  turn control needs, but are too few to stand alone. It covers turn starts, think-close, end of turn and the
+  opening of a tool call. Turn starts have no weight of their own.
+- The **choice of experts** has no such boost yet: control rows count like other reply rows, under about 1% of a
+  workload in layers 0–19 and 1–4% in layers 20–39. Turn-control experts are therefore checked against the
+  12-18 list by hand before the list is final: any of them that falls below 3 bits needs a reason.
 - The turn-control sums of 12-18 are not added: they come from the same rows. Their expert list is a
   cross-check only.
 
@@ -204,8 +230,8 @@ contexts are part of that calibration set, so they are a guardrail and not held-
 With fewer than four texts the interval comes from blocks of 32 rows. It then says nothing about other texts.
 
 **How to read it.** The drop lists never saw News or thinking-off decompiling, so arms with many removals may look
-worse there than a list that knows them. A better 1–2-bit encoder and new importance help the experts that are
-not raised. Both argue for the smaller of two close numbers.
+worse there than a list that knows them. New importance helps the experts that are not raised, which
+argues for the smaller of two close numbers.
 
 **From the test to the pack.** The result fixes one number, how harmful a removal is compared with weight
 error (`arms.py price`), and that number drives `arms.py final`. New codec errors go in with `--errors`, so a
@@ -218,8 +244,8 @@ back, most of all for News and thinking off, which the current choice has never 
 spread over more experts, the best number of 3-bit experts moves down. They do not change the codec
 errors or the scores of the arms.
 
-**`03u4n` re-encoded goes first as soon as its files exist.** It may be the most useful test: the same experts and
-codecs, encoded anew, with nothing dropped. It needs one GGUF per finished layer with all compressed experts of
+**`03u4n` re-encoded waits** for the reply-rich capture. If the better encoder holds there, score it before the
+remaining parts: the same experts and codecs, encoded anew, with nothing dropped. It needs one GGUF per finished layer with all compressed experts of
 `03u4n` in that layer, and a list of their IDs. Unfinished layers stay as today. The arms are `full`, `packed` and
 `reencoded`; `start` and `coding` take 24 min each by the launcher's estimate, about 40 min each at tonight's rate.
 
@@ -229,7 +255,7 @@ codecs, encoded anew, with nothing dropped. It needs one GGUF per finished layer
     # then from deepseek-1214-c4-fast:
     ARMS=reencoded ./run.sh --until '2026-12-22 05:00' start coding
 
-**Then the list for the better encoder** (8,716 experts, 1,108 at 3 bits). `arms.py listed` turns an output of
+**The list for the better encoder** (8,716 experts, 1,108 at 3 bits) depends on the same result. `arms.py listed` turns an output of
 `arms.py final` into one arm. Its low-bit codecs differ by expert from today's, so it needs its own encoding: about
 7,550 experts, one directory for each 1–2-bit codec. That fits Tuesday, not tonight.
 
@@ -257,13 +283,12 @@ and all states pass through host memory. Decode once for all arms and in batches
 | 3,300–7,300 at 1–2 bits | 15–20 s | 14–41 h | 1–2.5 h | 2–5 h |
 
 Add about 12 min for the container and an hour for checks. The 3-bit figure is one timed synthetic plane;
-the 2-bit figure is the existing encoder. **With the better encoder,** re-encoding all kept low-bit records is estimated at 3.5–5 h at 16 threads, still to be
-measured on more layers. Order, so that a stop leaves something usable:
+the 2-bit figure is the existing encoder. **The plan uses the existing encoder.** Only if the better one
+holds on replies does it replace it, at an estimated 3.5–5 h with 16 threads. Encode in this order, so that a stop
+leaves something usable:
 
 1. The 3-bit records, in minutes.
-2. Whole layers of low-bit records, with the layers that matter most for turn starts first if that is known by
-   then, otherwise decoder layers 20–39 first.
-3. Any layer that is not finished by 14:00 is encoded with the existing encoder.
+2. Low-bit records in whole layers, decoder layers 20–39 first: there the old importance data fits serving least.
 
 A pack may mix both encoders, because the formats do not change. Keep 30 GiB available, and stop if production slows down.
 
