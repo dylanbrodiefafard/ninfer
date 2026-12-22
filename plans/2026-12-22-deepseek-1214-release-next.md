@@ -42,26 +42,81 @@ Tried on 0b5056491: server code and tests did not conflict in any of these, only
 
 ## 2. Qualification on the GPUs
 
-Minutes are estimates once the cards are free. All scripts are in `out/tmp-prod` of this branch's worktree.
+All commands run from this branch's worktree, with production stopped:
 
-| Order | Part | Minutes | Covers |
-|---:|---|---:|---|
-| 1 | `deepseek_helper_check.py feeder` | 1 | Engram rows byte for byte, failed reads |
-| 2 | `deepseek_helper_check.py ahead` | 15 | replay prefill bit-identical to recheck-load, prefill times, two 40 s disk stalls |
-| 3 | `deepseek_helper_check.py full` | 6 | the same in full prefill mode, without the stalls |
-| 4 | `deepseek_helper_check.py replay` | 14 | interrupted and cancelled prefills, turn checkpoints, system prompts, constrained output |
-| 5 | `deepseek_helper_check.py tiers` | 8 | restores from RAM and SSD (`--kv-tiers`) |
-| 6 | `deepseek_helper_check.py decode`, `failed`, `engine`, `recheck`, `load` | 20 | damaged and lost results of the R9700s, rechecks idle and under load |
-| 7 | `deepseek_message_checkpoint_check.py program`, `served` | 17 | checkpoints bit-identical to a prefill that ends there, cached tokens after a dropped reply |
-| 8 | `deepseek_codec_gate.py program`, `served`, `margin` | 51 | logits and placement identical to c4-v9k, decode speed, full R9700s |
-| 9 | `deepseek_pack_gate.py correct`, `startup`, `speed`, `longctx`, `server` | 100 | the pack on this build |
-| 10 | `deepseek_pack_gate.py leaks`, `replies`, `turns` | 133 | only with a counts file: another placement gives other replies |
+```
+H="python3 -B out/tmp-prod/deepseek_helper_check.py"
+M="python3 -B out/tmp-prod/deepseek_message_checkpoint_check.py"
+C="python3 -B out/tmp-prod/deepseek_codec_gate.py --build deepseek-1214-release-next"
+P="python3 -B out/tmp-prod/deepseek_pack_gate.py --pack PACK"
+```
 
-- **Without a counts file: about 4 h** (232 min). `leaks`, `replies` and `turns` are then taken over from c4-v9k.
-- **With one: about 6 h** (365 min).
-- `coding` and `starts` (120 min) are taken over in both cases.
-- The part `engine` of the message check is the same test as the second half of `replay`, so it is left out.
-- `deepseek_helper_check.py speed` (20 min) repeats what `served` screens; run it only if that result is unclear.
-- `op`, `sanitizer`, `disk` and `kernels`, and `primary`, `pairs` and `racecheck` of the codec gate, are
-  taken over with `--adopt` if no kernel changed. Otherwise they add about 60 min.
-- `--prefill-step` adds its own check.
+### Before the evening, without a GPU
+
+| Order | Command | Needs |
+|---:|---|---|
+| a | `$H op --adopt`, then the same for `sanitizer`, `disk`, `kernels` | the finished build |
+| b | `$C --seal` | a |
+| c | `$C --adopt --only primary`, then the same for `pairs`, `racecheck` | b |
+| d | `$P --seal`, with the split and pins of the pack's own campaign and, if used, `--counts FILE` | b, c |
+
+### On the cards
+
+Minutes are estimates. Parts that can stop the release come first. "Timed" parts hold TIMED-RUN.
+
+| Order | Command | Minutes | Needs | Why |
+|---:|---|---:|---|---|
+| 1 | `$H feeder` | 1 | - | Engram rows byte for byte, failed reads; 5090 only |
+| 2 | `$H engine`, `decode`, `failed`, `recheck` | 8 | - | damaged and lost results of the R9700s |
+| 3 | `$H ahead` | 17 | recheck-load build at 18a5eda65 | replay prefill bit-identical to it; prefill times; three 40 s disk stalls. Timed |
+| 4 | `$M program --execute` | 4 | - | **must run:** the only bit comparison of the turn frontier with the read-ahead across it |
+| 5 | `$C --execute --only program` | 25 | a to c | logits and placement identical to c4-v9k where the prompt is not split |
+| 6 | `$C --execute --only margin` | 12 | a to c | only for a pack with a margin of 128 MiB; then before 7 |
+| 7 | `$P --execute --only correct` | 28 | 5, d | the pack's records and logits; the Engine's replay test |
+| 8 | `$P --execute --only startup` | 10 | 7 | 16 lanes under the production memory limits; decode graphs |
+| 9 | `$H tiers` | 8 | - | restores from RAM and SSD |
+| 10 | `$H replay` | 7 | - | interrupted and cancelled prefills |
+| 11 | `$P --execute --only longctx` | 7 | 7 | a prompt near 409,600 tokens under the memory limits |
+| 12 | `$P --execute --only server` | 16 | 7 | loop recovery, short loops, forced closes |
+| 13 | `$P --execute --only speed` | 39 | 7 | against 03u4n. Timed |
+| 14 | `$C --execute --only served` | 14 | a to c | decode speed against c4-v9k. Timed |
+| 15 | `$P --execute --only turns`, `leaks`, `replies` | 133 | 7 | replies differ from c4-v9k's, so nothing is taken over |
+| 16 | `$M served --execute` | 13 | recheck-load build | cached tokens after a dropped reply. Timed |
+| 17 | `$H full` | 6 | recheck-load build | full prefill mode bit-identical |
+| 18 | `$H load` | 5 | - | cost of a recheck under load. Timed |
+| | **Total** | **353** | | **about 6 h**; 341 without order 6 |
+
+`coding` and `starts` (120 min) are taken over from the pack's finished campaign on c4-v9k. Afterwards,
+without a GPU: `$P --report`, then `$P --finish`.
+
+**Memory.** Every server part of the pack gate runs with `--memory 64g --memory-swap 64g` and the 16 GiB RAM
+tier, as the start script does. Each step records the peak without page cache, the free memory of the 5090
+(not in `speed`) and the swap, and fails if anything was swapped out or ended for its memory.
+Expected: about 25 GiB at the peak, 0 bytes of swap.
+
+**At the same time.** Orders 2 to 18 need all three cards. Only if the kernel tests cannot be taken over do
+they add work that can overlap: `kernels` on the R9700s (14 min) beside `op`, `sanitizer`, `disk`,
+`primary`, `pairs` and `racecheck` on the 5090 (44 min).
+
+### What can be dropped
+
+| Part | Minutes | When |
+|---|---:|---|
+| 18 `load` | 5 | if it passed on recheck-load; its code is the same here |
+| 16 `served` of the message check | 13 | if it passed on message-checkpoint |
+| 17 `full` | 6 | production never uses full prefill mode |
+| 14 `served` | 14 | if 13 is clear; it screens for losses above 5% only |
+| 15 `turns`, `leaks`, `replies` | 133 | only the owner: `$P --finish --without PART --reason TEXT` |
+
+### What earlier single-branch results change
+
+| Result | Change |
+|---|---|
+| `feeder` or `ahead` fails on engram-ahead | leave out the read-ahead; orders 1, 3 and 17 fall away (24 min) |
+| `load` fails on recheck-load | leave out the recheck; order 18 falls away |
+| The message check fails | leave out the message checkpoint; 4 and 16 fall away, and without a counts file 15 is taken over (150 min) |
+| `engine`, `decode`, `failed` or `recheck` fails on placement-counts | the fault is probably in the common base: no release before it is fixed |
+| The counts comparison shows no gain | seal without `--counts`; the minutes stay the same |
+| The pack fails its campaign on c4-v9k | use another pack; `coding` and `starts` need its own campaign |
+
+Leaving a part out makes another server: build, seal and start again at order 1.
