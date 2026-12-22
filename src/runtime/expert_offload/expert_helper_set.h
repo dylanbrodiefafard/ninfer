@@ -274,14 +274,14 @@ public:
     // Whether damaged helper data poisoned the set.
     [[nodiscard]] bool data_faulted() const noexcept { return data_fault_.has_value(); }
 
-    // One step of the resident recheck, at an idle boundary: for every helper with a bank_check it
-    // takes the outcome of the part its last step queued and queues the next, without waiting. A
-    // part that no longer matches its upload checksum is read once more from memory, which waits
-    // for a few dozen checksum kernels. If the bytes are wrong again it is handled as a damaged
-    // partial is: logged with card, layer and record, counted, and poisoning the set through an
-    // ExpertHelperDataFault. If they are intact the read is logged and counted as transient, and
-    // the card's kMaxTransientReads-th such read poisons the set too. Returns whether any helper
-    // has a bank to recheck.
+    // One step of the resident recheck, at a boundary without a round: for every helper with a
+    // bank_check it takes the outcome of the part its last step queued and queues the next, without
+    // waiting. A part that no longer matches its upload checksum is read once more from memory,
+    // which waits for a few dozen checksum kernels. If the bytes are wrong again it is handled as a
+    // damaged partial is: logged with card, layer and record, counted, and poisoning the set
+    // through an ExpertHelperDataFault. If they are intact the read is logged and counted as
+    // transient, and the card's kMaxTransientReads-th such read poisons the set too. Returns
+    // whether any helper has a bank to recheck.
     bool recheck_records();
 
     // Per helper in role order: its address, the rounds in which its partial was damaged at the

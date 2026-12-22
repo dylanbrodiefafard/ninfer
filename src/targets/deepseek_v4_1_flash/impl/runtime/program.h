@@ -284,9 +284,9 @@ enum class TurnCheckpoint : std::uint8_t { Capture, KeepExisting, Skip };
  */
 class Program {
 public:
-    // One step rechecks one part of about 6,000 on each card, so a whole pass over the banks takes
-    // about 25 idle minutes, and a request that arrives during a step waits for one checksum
-    // kernel.
+    // One step rechecks one part of about 7,700 on each card, so a whole pass over the banks takes
+    // about 32 minutes. A round that starts during a step waits for one checksum kernel, 0.7 ms on
+    // average and at most 1.3 ms: under load at most 0.3% of the time on average.
     static constexpr std::chrono::milliseconds kRecheckInterval{250};
     // Prompt tokens one prefill_step appends at most: the unit at which the Engine may run other
     // lanes' decode rounds between two steps of a long prompt.
@@ -670,11 +670,11 @@ public:
     // Throws on a failed move; the Engine poisons execution rather than retrying it.
     [[nodiscard]] bool poll_idle_expert_movement();
 
-    // At a settled idle boundary: takes one step of the helpers' resident recheck
-    // (ExpertHelperSet::recheck_records) when kRecheckInterval has passed since the last, and
-    // returns the time until the next; nullopt when no helper bank can be rechecked. A damaged
+    // At a settled boundary, idle or between rounds: takes one step of the helpers' resident
+    // recheck (ExpertHelperSet::recheck_records) when kRecheckInterval has passed since the last,
+    // and returns the time until the next; nullopt when no helper bank can be rechecked. A damaged
     // record throws runtime::ExpertHelperDataFault and poisons execution.
-    [[nodiscard]] std::optional<std::chrono::milliseconds> recheck_idle_experts();
+    [[nodiscard]] std::optional<std::chrono::milliseconds> recheck_experts();
 
     [[nodiscard]] bool has_primary_flex() const noexcept {
         return experts_->primary_mirrors() != nullptr;

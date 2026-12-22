@@ -1669,8 +1669,9 @@ finite for every stored byte, and nearly any in gate or up weights, whose produc
 8 bits. Only the recheck below finds it, and that runs only with static residency.
 The series is present only with expert helpers, and any value above zero deserves an alert.
 `kind="resident_record"` counts expert records in a card's memory that no longer match the checksum
-their upload verified. While the engine is idle it rechecks one of the two parts of one record on
-each card every 250 ms (static residency only), about 25 minutes for a whole pass. A part that fails
+their upload verified. The engine rechecks one of the two parts of one record on each card every
+250 ms, while idle and between decode rounds (static residency only), about 32 minutes for a whole
+pass. A long prefill without decode rounds beside it pauses the rechecks. A part that fails
 is read again from memory. If it fails again, the engine stops in the same way. If it matches,
 `kind="transient_read"` counts the wrong read and the engine continues; the third one on a card stops
 it. `ninfer_expert_helper_rechecked_parts_total{card}` shows the progress.

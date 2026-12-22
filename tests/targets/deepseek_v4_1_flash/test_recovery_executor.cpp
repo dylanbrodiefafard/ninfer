@@ -449,6 +449,9 @@ public:
     [[nodiscard]] rt::BatchedGeneratedRound decode_batch(std::span<const std::uint32_t> lanes,
                                                          std::span<const rt::RoundBudget> budgets) {
         rt::BatchedGeneratedRound round;
+        const std::uint32_t steps = recheck_steps;
+        if (steps != std::exchange(steps_at_last_round, steps)) { ++rechecked_rounds; }
+        ++decode_rounds;
         const bool verify = speculative || std::ranges::any_of(lanes, [&](std::uint32_t lane) {
                                 const auto& state = states_.at(lane);
                                 return verification == std::pair{state.script, state.cursor};
@@ -725,14 +728,29 @@ public:
 
     void shutdown_kv_tiers(const ninfer::LoadProgress& = {}) { ++tier_shutdowns; }
 
-    // Idle rechecks of expert records: off, on, or finding a damaged one.
-    enum class Recheck { Off, Clean, Damaged };
+    // Rechecks of expert records: off, on, or finding a damaged one, at once or after two decode
+    // rounds.
+    enum class Recheck { Off, Clean, Damaged, DamagedUnderLoad };
     std::atomic<Recheck> recheck{Recheck::Off};
     std::atomic<std::uint32_t> recheck_steps{0};
+    std::atomic<std::uint32_t> decode_rounds{0};
+    // Decode rounds that started after a recheck since the round before.
+    std::atomic<std::uint32_t> rechecked_rounds{0};
+    std::uint32_t steps_at_last_round = 0;
 
-    [[nodiscard]] std::optional<std::chrono::milliseconds> recheck_idle_experts() {
+    [[noreturn]] static ninfer::ScoreResult score(const ds::PreparedPrompt&, const ScriptPlan&,
+                                                  rt::TransientRegion,
+                                                  const ninfer::ScoreOptions& options) {
+        if (options.schedule == ninfer::ScoreSchedule::Decode) {
+            throw std::invalid_argument("scripted unsupported schedule");
+        }
+        throw rt::ExpertHelperDataFault("scripted damaged partial");
+    }
+
+    [[nodiscard]] std::optional<std::chrono::milliseconds> recheck_experts() {
         if (recheck == Recheck::Off) { return std::nullopt; }
-        if (recheck == Recheck::Damaged) {
+        if (recheck == Recheck::Damaged ||
+            (recheck == Recheck::DamagedUnderLoad && decode_rounds >= 2)) {
             throw rt::ExpertHelperDataFault("scripted damaged record");
         }
         ++recheck_steps;
@@ -3780,10 +3798,12 @@ void helper_data_fault(const ds::Frontend& frontend, std::size_t cursor) {
     auto first  = start({0, 31, 32});
     auto second = start({0, 51, 52, 53});
     submitted.count_down();
-    for (auto* const request : {&first, &second}) {
+    // The second request's step fails, so its error is published first.
+    for (auto* const request : {&second, &first}) {
         check(kind_of([&] { static_cast<void>(request->wait(nullptr, {})); }) ==
                   ninfer::RequestErrorKind::ExpertHelperFault,
               "damaged helper data must fail every active request with its typed error");
+        check(!executor.available(), "the Engine must be unavailable once a request reports it");
     }
     check(!executor.available() && program.tier_shutdowns == 1,
           "damaged helper data must stop the Engine and settle its tiers once");
@@ -3831,7 +3851,7 @@ void idle_record_recheck(const ds::Frontend& frontend) {
     check(await([&] { return program.recheck_steps >= before + 3; }),
           "rechecks must resume after a request");
     program.recheck = ScriptProgram::Recheck::Damaged;
-    check(await([&] { return !executor.available(); }) && program.tier_shutdowns == 1,
+    check(await([&] { return !executor.available() && program.tier_shutdowns == 1; }),
           "a damaged record must stop an idle Engine");
     bool refused = false;
     try {
@@ -3840,6 +3860,69 @@ void idle_record_recheck(const ds::Frontend& frontend) {
         refused = error.kind() == ninfer::RequestErrorKind::Unavailable;
     }
     check(refused, "an Engine stopped by a damaged record must refuse new requests");
+}
+
+// Record rechecks also run between the decode rounds of a busy Engine, and damage they find there
+// fails the active request with the typed error.
+void recheck_under_load(const ds::Frontend& frontend, ScriptProgram::Recheck mode) {
+    ScriptProgram program;
+    program.attempts.assign(1, Tokens{41, 42, 43, 44, 45, 46, fi::kEosToken});
+    program.recheck = mode;
+    ScriptLoaded loaded{frontend};
+    ScriptInstance instance;
+    instance.program = &program;
+    instance.loaded  = &loaded;
+    ninfer::EngineOptions options;
+    options.max_concurrency = 1;
+    rt::ConcurrentExecutor<ScriptInstance> executor(instance, options);
+    auto prompt        = frontend.prepare_tokens(Tokens{0, 31, 32});
+    const auto summary = prompt.summary();
+    rt::ResolvedRequestOptions request;
+    request.execution.requested_output_tokens = 64;
+    auto running = executor.submit(std::move(prompt), summary, 0.0, std::move(request),
+                                   ninfer::OutputDelivery::TerminalOnly);
+    std::optional<ninfer::RequestErrorKind> failure;
+    try {
+        static_cast<void>(running.wait(nullptr, {}));
+    } catch (const ninfer::RequestError& error) { failure = error.kind(); }
+    if (mode == ScriptProgram::Recheck::Clean) {
+        check(!failure && program.decode_rounds >= 4 &&
+                  program.rechecked_rounds + 1 >= program.decode_rounds,
+              "records must be rechecked between the rounds of a busy Engine");
+        return;
+    }
+    check(failure == ninfer::RequestErrorKind::ExpertHelperFault && !executor.available() &&
+              program.decode_rounds == 2,
+          "a record found damaged under load must stop the Engine with the typed error");
+}
+
+// A score that the target refuses leaves the Engine running; one that fails in execution stops it.
+void failed_score(const ds::Frontend& frontend) {
+    ScriptProgram program;
+    ScriptLoaded loaded{frontend};
+    ScriptInstance instance;
+    instance.program = &program;
+    instance.loaded  = &loaded;
+    ninfer::EngineOptions options;
+    options.max_concurrency = 1;
+    rt::ConcurrentExecutor<ScriptInstance> executor(instance, options);
+    bool refused = false;
+    try {
+        static_cast<void>(executor.score(frontend.prepare_tokens(Tokens{0, 31, 32}),
+                                         {.schedule = ninfer::ScoreSchedule::Decode}));
+    } catch (const std::invalid_argument&) { refused = true; }
+    check(refused && executor.available(), "a refused score must leave the Engine running");
+    std::optional<ninfer::RequestErrorKind> failure;
+    try {
+        static_cast<void>(executor.score(frontend.prepare_tokens(Tokens{0, 31, 32})));
+    } catch (const ninfer::RequestError& error) { failure = error.kind(); }
+    check(failure == ninfer::RequestErrorKind::ExpertHelperFault && !executor.available(),
+          "a damaged score must stop the Engine with the typed error");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (program.tier_shutdowns == 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    check(program.tier_shutdowns == 1, "a damaged score must settle the tiers");
 }
 
 } // namespace
@@ -3870,6 +3953,9 @@ int main() {
     helper_data_fault(frontend, 2);
     helper_data_fault(frontend, 0);
     idle_record_recheck(frontend);
+    recheck_under_load(frontend, ScriptProgram::Recheck::Clean);
+    recheck_under_load(frontend, ScriptProgram::Recheck::DamagedUnderLoad);
+    failed_score(frontend);
     if (failures == 0) { std::cout << "PASS\n"; }
     return failures == 0 ? 0 : 1;
 }
