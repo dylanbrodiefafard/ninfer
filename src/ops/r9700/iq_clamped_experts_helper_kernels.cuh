@@ -263,20 +263,20 @@ using V2          = std::uint32_t __attribute__((ext_vector_type(2)));
 using WmmaI8      = int __attribute__((ext_vector_type(2)));
 using WmmaI32     = int __attribute__((ext_vector_type(8)));
 
-// Requests `bytes` from the wave-uniform address `p` from memory into the L2. A scalar prefetch
-// takes no register, nothing waits for it, and it stays outside the order in which vector loads
-// return.
+// One s_prefetch_data requests up to kPrefetchLines lines of kPrefetchLineBytes, from the line that
+// holds its address. A scalar prefetch takes no register, nothing waits for it, and it stays
+// outside the order in which vector loads return. It may fault on an unmapped address like a load,
+// so every requested line has to hold bytes of the object.
+constexpr int kPrefetchLineBytes = 128;
+constexpr int kPrefetchLines     = 32;
+
+// Requests the `bytes` at the wave-uniform and 16-byte aligned address `p` from memory into the L2.
 __device__ __forceinline__ void prefetch(GlobalBytes p, int bytes) {
-    constexpr int kLineBytes = 64;
-    constexpr int kCallLines = 32; // the most lines of one s_prefetch_data
-    // `p` may start inside a line, so one more line than `bytes` holds.
-#pragma unroll
-    for (int line = 0; line < bytes / kLineBytes + 1; line += kCallLines) {
-        __builtin_amdgcn_s_prefetch_data(
-            reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(p) +
-                                          static_cast<std::size_t>(line) * kLineBytes),
-            min(kCallLines, bytes / kLineBytes + 1 - line) - 1);
-    }
+    // The bytes start up to 112 bytes into their first line.
+    const int lines = (bytes + kPrefetchLineBytes - 16 - 1) / kPrefetchLineBytes + 1;
+    __builtin_amdgcn_s_prefetch_data(
+        reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(p)),
+        min(lines, kPrefetchLines) - 1);
 }
 
 struct alignas(16) U32x4 {
@@ -1686,10 +1686,20 @@ __device__ __forceinline__ bool entry_active(std::int32_t expert, std::int32_t w
 }
 
 // Requests the kIqPlaneTableBytes bytes at `table`, which may differ between lanes, from memory
-// into the L2. Scalar prefetches take no register and nothing waits for them.
+// into the L2. A plane's table starts on a line boundary.
+static_assert(kIqPlaneTableBytes == kPrefetchLines * kPrefetchLineBytes);
+
 __device__ __forceinline__ void prefetch_table(std::uint64_t table) {
-    constexpr int kCallLines = 32; // the most 64-byte lines of one s_prefetch_data
-    constexpr int kCallBytes = 64 * kCallLines;
+#ifdef VECTOR_TABLES
+    std::uint32_t seen = 0;
+#    pragma unroll
+    for (int line = 0; line < kPrefetchLines; ++line) {
+        seen ^= DeviceLoader{global_bytes(
+                                 reinterpret_cast<const void*>(static_cast<std::uintptr_t>(table)))}
+                    .word(line * kPrefetchLineBytes);
+    }
+    asm volatile("" ::"v"(seen));
+#else
     // The instruction takes one address per wave: each pass serves the lanes that share the first
     // waiting lane's.
     for (bool waiting = true; waiting;) {
@@ -1699,16 +1709,14 @@ __device__ __forceinline__ void prefetch_table(std::uint64_t table) {
             __builtin_amdgcn_readfirstlane(static_cast<int>(table >> 32)));
         const std::uint64_t first = low | (static_cast<std::uint64_t>(high) << 32);
         if (first == table) {
-            for (int offset = 0; offset < kIqPlaneTableBytes; offset += kCallBytes) {
-                __builtin_amdgcn_s_prefetch_data(
-                    // NOLINTNEXTLINE(performance-no-int-to-ptr): a device address
-                    reinterpret_cast<const void*>(
-                        static_cast<std::uintptr_t>(first + static_cast<std::uint64_t>(offset))),
-                    kCallLines - 1);
-            }
+            __builtin_amdgcn_s_prefetch_data(
+                // NOLINTNEXTLINE(performance-no-int-to-ptr): a device address
+                reinterpret_cast<const void*>(static_cast<std::uintptr_t>(first)),
+                kPrefetchLines - 1);
             waiting = false;
         }
     }
+#endif
 }
 
 // --- group
