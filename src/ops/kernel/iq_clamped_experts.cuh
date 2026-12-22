@@ -20,7 +20,8 @@
 // times d / 8. Both per-16 decode mappings of a TMax = 8 kernel form the same int32 values and FP32
 // chain, so a column's result does not depend on which one its job took.
 // MXB3_BOOK64 takes the same arithmetic with the level 8 >> o (below 32 * 96 * 127 * 8 < 2^22) and
-// the row factor 2^(B - 134) in place of d / 8.
+// the row factor 2^(B - 134) in place of d / 8, and VQ4B6_BOOK32 with the level 7 + g (below
+// 32 * 128 * 128 * 14 < 2^23) and the row factor vq4_row_scale(B).
 // For MXFP4 the sum (below 32 * 12 * 127 < 2^16, exact in FP32) is multiplied by the FP32 product
 // of its sub-block scale 2^(s - 128) and the activation group scale; the decode route accumulates
 // these in FP32 in ascending K, the wide route sums a super-block's eight sub-blocks first and adds
@@ -48,10 +49,10 @@
 //   down:    grid (80, jobs), 384 threads: 4 tiles (64 output rows) x K split 3 (three
 //            super-blocks per warp).
 // A lane reads 80 bytes of an MXFP4 chunk and 66 of an MXB3_BOOK64 chunk against 28 to 37 for the
-// IQ codecs, so a prefetched pair takes 34 to 40 registers: these two keep two gate|up and one down
-// CTA per SM (large_chunk). MXB3_BOOK64 then has 34 KB gate|up and 25 KB down in flight per SM,
-// against at most 28 KB in each for the IQ codecs. Partials go through shared memory
-// partial[ks][tile][16 rows][8 columns].
+// IQ codecs and 42 for VQ4B6_BOOK32, so a prefetched pair takes 34 to 40 registers: these two keep
+// two gate|up and one down CTA per SM (large_chunk). MXB3_BOOK64 then has 34 KB gate|up and 25 KB
+// down in flight per SM, against at most 28 KB in each for the IQ codecs. Partials go through
+// shared memory partial[ks][tile][16 rows][8 columns].
 //
 // Wide route (jobs of at most 64 columns). A CTA of 16 warps covers 16 tiles; warp w owns tile w
 // over the whole K, for the job's columns rounded up to a power-of-two count of eight-column
@@ -394,6 +395,25 @@ __device__ __forceinline__ std::int64_t down_offset(const IqKernelParams& p, int
     return p.down_offset;
 }
 
+// Stage the table of the job's plane, for a codec whose planes hold one.
+template <class Codec>
+__device__ __forceinline__ void stage_gate_up_grid(const IqKernelParams& p, int expert,
+                                                   typename Codec::GridWord* grid) {
+    if constexpr (!iq_mma::IqDeviceGrid<Codec>) {
+        iq_mma::iq_stage_plane_grid<Codec, kIqGateUpTiles * kIqGateUpKb>(grid,
+                                                                         record_of(p, expert));
+    }
+}
+
+template <class Codec, bool Mixed>
+__device__ __forceinline__ void stage_down_grid(const IqKernelParams& p, int expert,
+                                                typename Codec::GridWord* grid) {
+    if constexpr (!iq_mma::IqDeviceGrid<Codec>) {
+        iq_mma::iq_stage_plane_grid<Codec, kIqDownTiles * kIqDownKb>(
+            grid, record_of(p, expert) + down_offset<Mixed>(p, expert));
+    }
+}
+
 template <bool Mixed>
 __device__ __forceinline__ int job_count(const IqKernelParams& p) {
     if constexpr (Mixed) { return *p.bucket_count; }
@@ -424,19 +444,19 @@ __global__ void __launch_bounds__(kDecodeGateUpThreads, decode_gate_up_blocks<Co
         pdl::trigger_dependents();
         if (job_index >= job_count<Mixed>(p)) { return; }
     }
-    const MoeJob job          = load_job<Mixed>(p, job_index);
-    const int warp            = static_cast<int>(threadIdx.x) >> 5;
-    const int lane            = static_cast<int>(threadIdx.x) & 31;
-    const int local           = warp % kDecodeTiles;
-    const int ks              = warp / kDecodeTiles;
-    const int tile            = static_cast<int>(blockIdx.x) * kDecodeTiles + local;
-    const int kb0             = ks * kIqGateUpKb / kDecodeGateUpSplit;
-    const int kb1             = (ks + 1) * kIqGateUpKb / kDecodeGateUpSplit;
-    const std::uint8_t* plane = record_of(p, job.expert);
+    const MoeJob job = load_job<Mixed>(p, job_index);
+    const int warp   = static_cast<int>(threadIdx.x) >> 5;
+    const int lane   = static_cast<int>(threadIdx.x) & 31;
+    const int local  = warp % kDecodeTiles;
+    const int ks     = warp / kDecodeTiles;
+    const int tile   = static_cast<int>(blockIdx.x) * kDecodeTiles + local;
+    const int kb0    = ks * kIqGateUpKb / kDecodeGateUpSplit;
+    const int kb1    = (ks + 1) * kIqGateUpKb / kDecodeGateUpSplit;
     const std::uint8_t* chunks =
-        plane + (static_cast<std::int64_t>(tile) * kIqGateUpKb + kb0) * Codec::kChunkBytes;
+        record_of(p, job.expert) +
+        (static_cast<std::int64_t>(tile) * kIqGateUpKb + kb0) * Codec::kChunkBytes;
     const typename Codec::Raw first = Codec::template load<true>(chunks, lane);
-    iq_mma::iq_stage_plane_grid<Codec, kIqGateUpTiles * kIqGateUpKb>(grid, plane);
+    stage_gate_up_grid<Codec>(p, job.expert, grid);
     if (threadIdx.x < static_cast<unsigned>(job.count)) {
         cols[threadIdx.x] = p.sorted[job.begin + static_cast<int>(threadIdx.x)] / G::kSlots;
     }
@@ -487,20 +507,20 @@ __global__ void __launch_bounds__(kDecodeDownThreads, decode_down_blocks<Codec>(
     __shared__ int cols[8];
     __shared__ int assignment[8];
     __shared__ float weight[8];
-    const MoeJob job          = load_job<Mixed>(p, job_index);
-    const int warp            = static_cast<int>(threadIdx.x) >> 5;
-    const int lane            = static_cast<int>(threadIdx.x) & 31;
-    const int local           = warp % kDecodeTiles;
-    const int ks              = warp / kDecodeTiles;
-    const int tile            = static_cast<int>(blockIdx.x) * kDecodeTiles + local;
-    const int kb0             = ks * kIqDownKb / kDecodeDownSplit;
-    const int kb1             = (ks + 1) * kIqDownKb / kDecodeDownSplit;
-    const std::uint8_t* plane = record_of(p, job.expert) + down_offset<Mixed>(p, job.expert);
+    const MoeJob job = load_job<Mixed>(p, job_index);
+    const int warp   = static_cast<int>(threadIdx.x) >> 5;
+    const int lane   = static_cast<int>(threadIdx.x) & 31;
+    const int local  = warp % kDecodeTiles;
+    const int ks     = warp / kDecodeTiles;
+    const int tile   = static_cast<int>(blockIdx.x) * kDecodeTiles + local;
+    const int kb0    = ks * kIqDownKb / kDecodeDownSplit;
+    const int kb1    = (ks + 1) * kIqDownKb / kDecodeDownSplit;
     const std::uint8_t* chunks =
-        plane + (static_cast<std::int64_t>(tile) * kIqDownKb + kb0) * Codec::kChunkBytes;
+        record_of(p, job.expert) + down_offset<Mixed>(p, job.expert) +
+        (static_cast<std::int64_t>(tile) * kIqDownKb + kb0) * Codec::kChunkBytes;
     const typename Codec::Raw first = Codec::template load<true>(chunks, lane);
     iq_mma::iq_stage_grid<Codec>(grid);
-    iq_mma::iq_stage_plane_grid<Codec, kIqDownTiles * kIqDownKb>(grid, plane);
+    stage_down_grid<Codec, Mixed>(p, job.expert, grid);
     if (threadIdx.x < static_cast<unsigned>(job.count)) {
         const int n   = static_cast<int>(threadIdx.x);
         const int a   = p.sorted[job.begin + n];
@@ -758,9 +778,8 @@ __global__ void __launch_bounds__(kWideThreads, 1)
         pdl::trigger_dependents();
         if (job_index >= job_count<Mixed>(p)) { return; }
     }
-    const MoeJob job          = load_job<Mixed>(p, job_index);
-    const std::uint8_t* plane = record_of(p, job.expert);
-    iq_mma::iq_stage_plane_grid<Codec, kIqGateUpTiles * kIqGateUpKb>(grid, plane);
+    const MoeJob job = load_job<Mixed>(p, job_index);
+    stage_gate_up_grid<Codec>(p, job.expert, grid);
     if (threadIdx.x < static_cast<unsigned>(job.count)) {
         cols[threadIdx.x] = p.sorted[job.begin + static_cast<int>(threadIdx.x)] / G::kSlots;
     }
@@ -768,9 +787,9 @@ __global__ void __launch_bounds__(kWideThreads, 1)
 
     float acc[kWideTilesWarp][kWideBlocks][2][2];
     with_blocks(job.count, [&]<int Blocks>() {
-        wide_k_loop<Codec, kIqGateUpKb, Blocks>(plane, static_cast<int>(blockIdx.x) * kWideTiles,
-                                                p.x_codes, p.x_code_stride, p.x_params,
-                                                p.x_param_stride, cols, job.count, grid, ring, acc);
+        wide_k_loop<Codec, kIqGateUpKb, Blocks>(
+            record_of(p, job.expert), static_cast<int>(blockIdx.x) * kWideTiles, p.x_codes,
+            p.x_code_stride, p.x_params, p.x_param_stride, cols, job.count, grid, ring, acc);
     });
 
     // The ring is retired (the loop ends with a barrier): it holds gate and up of the CTA's 128
@@ -828,12 +847,11 @@ __global__ void __launch_bounds__(kWideThreads, 1)
     __shared__ int cols[kWideColumns];
     __shared__ int assignment[kWideColumns];
     __shared__ float weight[kWideColumns];
-    auto* grid                = reinterpret_cast<typename Codec::GridWord*>(wide_shared);
-    std::uint8_t* ring        = wide_shared + grid_bytes<Codec>();
-    const MoeJob job          = load_job<Mixed>(p, job_index);
-    const std::uint8_t* plane = record_of(p, job.expert) + down_offset<Mixed>(p, job.expert);
+    auto* grid         = reinterpret_cast<typename Codec::GridWord*>(wide_shared);
+    std::uint8_t* ring = wide_shared + grid_bytes<Codec>();
+    const MoeJob job   = load_job<Mixed>(p, job_index);
     iq_mma::iq_stage_grid<Codec>(grid);
-    iq_mma::iq_stage_plane_grid<Codec, kIqDownTiles * kIqDownKb>(grid, plane);
+    stage_down_grid<Codec, Mixed>(p, job.expert, grid);
     if (threadIdx.x < static_cast<unsigned>(job.count)) {
         const int n   = static_cast<int>(threadIdx.x);
         const int a   = p.sorted[job.begin + n];
@@ -846,9 +864,10 @@ __global__ void __launch_bounds__(kWideThreads, 1)
 
     float acc[kWideTilesWarp][kWideBlocks][2][2];
     with_blocks(job.count, [&]<int Blocks>() {
-        wide_k_loop<Codec, kIqDownKb, Blocks>(plane, static_cast<int>(blockIdx.x) * kWideTiles,
-                                              p.h_codes, p.h_code_stride, p.h_params,
-                                              p.h_param_stride, cols, job.count, grid, ring, acc);
+        wide_k_loop<Codec, kIqDownKb, Blocks>(
+            record_of(p, job.expert) + down_offset<Mixed>(p, job.expert),
+            static_cast<int>(blockIdx.x) * kWideTiles, p.h_codes, p.h_code_stride, p.h_params,
+            p.h_param_stride, cols, job.count, grid, ring, acc);
     });
 
     const int warp = static_cast<int>(threadIdx.x) >> 5;

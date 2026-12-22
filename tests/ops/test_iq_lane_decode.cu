@@ -143,7 +143,9 @@ template <class Codec, bool Stream, int Chunks>
 __global__ void decode_book_chunks(const std::uint8_t* chunks, float* weights) {
     __shared__ __align__(16) typename Codec::GridWord grid[Codec::kGridWords];
     mma::iq_stage_grid<Codec>(grid);
-    mma::iq_stage_plane_grid<Codec, Chunks>(grid, chunks);
+    if constexpr (!mma::IqDeviceGrid<Codec>) {
+        mma::iq_stage_plane_grid<Codec, Chunks>(grid, chunks);
+    }
     __syncthreads();
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
