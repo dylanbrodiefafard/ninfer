@@ -131,6 +131,13 @@ class CodecGateTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "mxb3"):
             codec.require_added_codecs(values, on_primary=None, on_helpers=True)
 
+    def test_the_server_needs_every_added_codec_on_an_r9700(self):
+        codec.require_on_helpers({"mxfp4": [9, 1, 0], "mxb3": [0, 0, 5]})
+        with self.assertRaisesRegex(RuntimeError, "no R9700 has mxb3"):
+            codec.require_on_helpers({"mxfp4": [9, 1, 1], "mxb3": [5, 0, 0]})
+        with self.assertRaisesRegex(RuntimeError, "an R9700 has no added codec"):
+            codec.require_on_helpers({"mxfp4": [9, 0, 1], "mxb3": [0, 0, 5]})
+
     def test_pins_list_the_added_codec_records(self):
         records = {"3": {"new": ["mxb3", "iq1_m"]}, "7": {"new": ["iq1_m", "iq1_m"]}}
         layers = [{"records": records}, {"records": {"5": {"new": ["iq2_xs", "mxfp4"]}}}]

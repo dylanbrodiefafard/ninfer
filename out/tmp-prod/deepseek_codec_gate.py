@@ -673,6 +673,15 @@ def require_added_codecs(values, on_primary, on_helpers):
     return records
 
 
+def require_on_helpers(records):
+    """Require records of every added codec on the R9700s, and some on each of the two."""
+    for codec, (_, hot, cold) in records.items():
+        if hot + cold == 0:
+            raise RuntimeError(f"no R9700 has {codec} records")
+    if any(sum(counts[side] for counts in records.values()) == 0 for side in (1, 2)):
+        raise RuntimeError(f"an R9700 has no added codec: {records}")
+
+
 def added_codec_pins(receipt):
     """The --expert-primary-pins list of every record with a plane of an added codec."""
     return "".join(
@@ -872,8 +881,9 @@ def server(directory, limit, binary, config, artifact=None, extra=()):
 
 def served_mixed(directory, limit, config):
     binary = gate.VERIFIED / "codec-ninfer-serve"
-    # The ranked split puts every added codec on both R9700s; layer-balanced uses one card per layer
-    # and releases few layers of this pack.
+    # The ranked split releases most added codecs of this pack; layer-balanced releases few layers.
+    # It puts nearly all MXB3 records on one R9700, so the server must have every added codec on the
+    # R9700s together. `mixed-swapped` ran each of them on each card.
     extra = ("--expert-pair-split", "ranked", "--expert-primary-pins", "none")
     with server(directory, limit, binary, config, "/mixed.ninfer", extra) as (
         log,
@@ -882,7 +892,8 @@ def served_mixed(directory, limit, config):
         deadline,
     ):
         offset = ready
-        records = require_added_codecs(owners, on_primary=None, on_helpers=True)
+        records = added_codec_records(owners)
+        require_on_helpers(records)
         for panel in ("code", "prose"):
             results = gate.wave(panel, 4, 256, "codec-mixed", deadline)
             offset, _ = gate.records(log, offset, len(results), deadline)
