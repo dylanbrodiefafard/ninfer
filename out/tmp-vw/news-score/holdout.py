@@ -3,10 +3,12 @@
 usage: holdout.py --manifest MANIFEST [--groups PREFIXES] [any other arguments of a scoring run]
        holdout.py lock NAME --sessions MANIFEST --known MANIFEST...
        holdout.py list
+       holdout.py scan DIR...   every refusal in the panels and corpora below the folders
 
 LOCKS/sets.json lists the locked sets with the SHA-256 of their files. A set's file holds hashes, not
 tokens. They hide the text only from someone who does not already know most of it, so they stay
-private. `--known` names corpora whose text may be used, such as calibration sessions: what a locked
+private. A session that could be recognised neither by its start nor by its text cannot be locked.
+`--known` names corpora whose text may be used, such as calibration sessions: what a locked
 session shares with them, for example a system prompt, does not count.
 
 A sequence is refused if
@@ -73,14 +75,21 @@ def read_list(locks):
     entries = json.loads((locks / "sets.json").read_text())
     if not entries:
         raise ValueError(f"no locked sets in {locks}")
+    if stray := {path.stem for path in locks.glob("*.npz")} - set(entries):
+        raise ValueError(f"locked sets missing from {locks / 'sets.json'}: {sorted(stray)}")
     return entries
 
 
 def lock(name, manifest, known, locks=LOCKS):
-    """Add the sessions of a manifest to the list. A locked set is never replaced."""
+    """Add the sessions of a manifest to the list. A locked set is never replaced.
+
+    Returns the entry and, for each session, its length, the start that identifies it, its share of
+    windows that no known session has, and its longest run of such text. Low values can mean that
+    `known` holds an earlier part of the same session, so read them before relying on the set.
+    """
     locks.mkdir(mode=0o700, parents=True, exist_ok=True)
     listing = locks / "sets.json"
-    entries = read_list(locks) if listing.exists() else {}
+    entries = read_list(locks) if listing.exists() or any(locks.glob("*.npz")) else {}
     path = locks / f"{name}.npz"
     if name in entries or path.exists():
         raise ValueError(f"{name} is already locked")
@@ -88,6 +97,14 @@ def lock(name, manifest, known, locks=LOCKS):
     common = np.unique(np.concatenate([windows(s) for s in free]))
     found = np.unique(np.concatenate([windows(s) for s in locked]))
     starts = [max(common_start(s, f) for f in free) + MARGIN + 1 for s in locked]
+    report = []
+    for i, (s, n) in enumerate(zip(locked, starts, strict=True)):
+        own = ~np.isin(windows(s), common)
+        run = longest_run(own) + WINDOW - 1 if own.any() else 0
+        if n > len(s) and run < RUN:
+            raise ValueError(f"session {i} has no text of its own: is it in a known corpus?")
+        share = round(float(own.mean()), 3) if len(own) else 0.0
+        report.append({"tokens": len(s), "start": n, "own_share": share, "own_run": run})
     starts = [(n, digest(s[:n])) for s, n in zip(locked, starts, strict=True) if n <= len(s)]
     np.savez(
         path,
@@ -100,15 +117,13 @@ def lock(name, manifest, known, locks=LOCKS):
     entries[name] = {
         "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
         "sessions": len(locked),
-        "recognised_by_text": sum(
-            longest_run(~np.isin(windows(s), common)) > RUN - WINDOW for s in locked
-        ),
+        "recognised_by_text": sum(row["own_run"] >= RUN for row in report),
     }
     staged = locks / "sets.json.new"
     staged.write_text(json.dumps(entries, indent=1) + "\n")
     staged.chmod(0o600)
     staged.replace(listing)
-    return entries[name]
+    return entries[name], report
 
 
 class Locked:
@@ -152,12 +167,30 @@ def check(manifest, prefixes, locks=LOCKS):
     stop(manifest, refused(manifest, prefixes, Locked(locks)))
 
 
+def refused_sessions(manifest, locked):
+    names = [row["tokens"] for row in json.loads(manifest.read_text())["sessions"]]
+    return [n for n in names if locked.contains(np.fromfile(manifest.parent / n, "<u4"))]
+
+
 def check_corpus(manifest, locks=LOCKS):
     """The same check for the sessions of a corpus that is collected or fitted."""
+    stop(manifest, refused_sessions(manifest, Locked(locks)))
+
+
+def scan(folders, locks=LOCKS):
+    """Yield every panel or corpus manifest below the folders with its refused sequences."""
     locked = Locked(locks)
-    rows = json.loads(manifest.read_text())["sessions"]
-    names = [row["tokens"] for row in rows]
-    stop(manifest, [n for n in names if locked.contains(np.fromfile(manifest.parent / n, "<u4"))])
+    for manifest in sorted(m for f in folders for m in f.rglob("manifest.json")):
+        content = json.loads(manifest.read_text())
+        if not isinstance(content, dict):
+            continue
+        try:
+            if "groups" in content:
+                yield manifest, refused(manifest, "", locked)
+            elif any("tokens" in row for row in content.get("sessions", [])):
+                yield manifest, refused_sessions(manifest, locked)
+        except FileNotFoundError as error:
+            yield manifest, [f"not checked, missing {error.filename}"]
 
 
 def main():
@@ -165,13 +198,25 @@ def main():
     if sys.argv[1:2] == ["list"]:
         Locked()  # Checks every file against the list.
         print(json.dumps(read_list(LOCKS), indent=1))
+    elif sys.argv[1:2] == ["scan"]:
+        checked = 0
+        for manifest, names in scan([Path(f) for f in sys.argv[2:]]):
+            checked += 1
+            if names:
+                print(manifest, " ".join(names))
+        if not checked:
+            sys.exit("no panel or corpus found")
+        print(f"{checked} panels and corpora checked")
     elif sys.argv[1:2] == ["lock"]:
         parser = argparse.ArgumentParser(prog="holdout.py lock")
         parser.add_argument("name")
         parser.add_argument("--sessions", type=Path, required=True)
         parser.add_argument("--known", type=Path, nargs="+", required=True)
         args = parser.parse_args(sys.argv[2:])
-        print(json.dumps(lock(args.name, args.sessions, args.known)))
+        entry, report = lock(args.name, args.sessions, args.known)
+        for i, row in enumerate(report):
+            print(i, json.dumps(row))
+        print(json.dumps(entry))
     else:
         parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
         parser.add_argument("--manifest", type=Path, required=True)

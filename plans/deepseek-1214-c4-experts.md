@@ -921,6 +921,8 @@ The first coding panel (`code-0006`, `-0012`, `-0020`, `-0026`, `-0027`) consist
 - **The programs refuse such panels** (`news-score/holdout.py`). Tonight's runs use its first version, which knows only exact copies and equal starts. The version after it reads a list of locked
   sets, stored as hashes in `private/locked-sets`, and also refuses 256 tokens in a row of locked text anywhere in a sequence. `c3fwd.py` (and so `forward.py`), `collect.py`, `run.sh` and `gpu.sh` call it.
   Eight holdout sessions (0002, 0008, 0011, 0026, 0028, 0030, 0032, 0034) have no 256 tokens of their own in a row, so they are only found by an exact copy or an equal start.
+  `holdout.py lock` stops if a session has neither a start nor text of its own, and the check stops if a set's file is missing from the list. **Not covered:** copies of the programs in other worktrees, older
+  programs that read sessions themselves (`stage1_kl.py`, `max_screen.py`, `max_quality_readouts.py`, `attr/`), and anything sent to a server. `inputs.py` no longer reads the v4 evaluation folder.
   Because of session 0083, `collect.py` no longer accepts the main collection. A new collection must be built without it. The owner has declared the five spent (11:46). The other 49 stay locked.
 
 **The other 49 were not untouched either** (found at 11:53, from the scored rows of every run on record). On 2026-12-18, before they were locked, three runs of the reference program scored **all 54 sessions** with the

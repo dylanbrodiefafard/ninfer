@@ -78,8 +78,17 @@ class LockedSets(unittest.TestCase):
         manifest = self.panel({"own": [self.shared]})
         with self.assertRaises(ValueError):
             holdout.lock("first", manifest, [manifest], self.locks)
+        known = self.root / "a/manifest.json"
+        with self.assertRaises(ValueError):
+            holdout.lock("known-session", known, [known], self.locks)
         with self.assertRaises(FileNotFoundError):
             holdout.check(manifest, "", self.root / "missing")
+        listing = self.locks / "sets.json"
+        entries = listing.read_text()
+        listing.write_text(json.dumps({"first": json.loads(entries)["first"]}))
+        with self.assertRaises(ValueError):
+            holdout.check(manifest, "", self.locks)
+        listing.write_text(entries)
         (self.locks / "second.npz").write_bytes(b"")
         with self.assertRaises(ValueError):
             holdout.check(manifest, "", self.locks)

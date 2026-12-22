@@ -16,7 +16,6 @@ Workloads
   offdec   hosted thinking-off decompilation tries, three for fit and two held out
   start    the first token of a turn, thinking off, on our exact first decompilation prompts
            (held-out only): the target is "\\n\\n", which opens a tool call; anything else is prose
-  code, dec  the audited v4 holdout sessions (held-out only: v4 routes already cover the fit)
   turn     turn-control decision rows of the ATTR/c3 calibration contexts (held-out guardrail)
 
 Everything written here holds private text and stays under the private directory.
@@ -55,7 +54,6 @@ NEWS = PRIVATE / "news-sample-20261221"
 NEWS_SET = PRIVATE / "hosted-news-set-20261221"
 OFF = PRIVATE / "hosted-off-set-20261221"
 OFF_PANEL = PRIVATE / "fl-thinking-off-20261221/panel-served/manifest.json"
-V4 = PRIVATE / "corrected-calib-1214-v4/evaluation"
 V4_FIT = PRIVATE / "corrected-calib-1214-v4/calibration/manifest.json"
 TURN_PANEL = PRIVATE / "c3-tests-20261219-173141/panel/manifest.json"
 CASES = Path("/ssdpool2nvme/local_llm/ninfer-dylan/out/sol/quality-cases")
@@ -72,8 +70,6 @@ ASSISTANT, THINK, THINK_END, DSML = 128804, 128821, 128822, 128825
 TAIL = 128  # Prompt rows that the served decoder layers still run before a reply.
 CONTEXT_COHORTS = {"chat_context", "valcraft_context"}  # v4 sessions without a native reply.
 PROBES = 128  # Scored rows per group.
-CODE = (6, 12, 20, 26, 27)
-DEC = (42, 50)
 OFFDEC_FIT = ("fn_00325204", "fn_001B8628", "fn_004006E0")
 OFFDEC_TEST = ("fn_002A5AC8", "fn_0020AFC8")
 # The functions whose first turns the start tests use, so none of them may enter a fit.
@@ -777,20 +773,6 @@ def add_start(test):
         test.groups[-1]["probes"] = [{"pos": len(prompt) - 1, "target": CALL_BREAK}]
 
 
-def add_v4(test):
-    sessions = json.loads((V4 / "manifest.json").read_text())["sessions"]
-    for workload, picked in (("code", CODE), ("dec", DEC)):
-        for i in picked:
-            session = sessions[i]
-            ids = np.fromfile(V4 / session["tokens"], "<u4")[: session["length"]]
-            roles, models = (
-                np.fromfile(V4 / f"evidence/{i:04d}.{kind}.u8", np.uint8)
-                for kind in ("roles", "models")
-            )
-            native = (roles != 0) & (models == NATIVE_MODEL)
-            test.whole(workload, f"{i:04d}", ids, native[1 : len(ids)])
-
-
 def add_turn(test):
     groups = [
         g for g in json.loads(TURN_PANEL.read_text())["groups"] if g["name"].startswith("cal")
@@ -834,7 +816,6 @@ def main():
         summary["off_skipped"] = add_off(encoder, fit, test)
         add_offdec(fit, test)
         add_start(test)
-        add_v4(test)
         add_turn(test)
         corpus.panel(fit, ("off", "offdec"))
         summary["work_left_out"] = add_work(encoder, corpus)
