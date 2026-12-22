@@ -22,9 +22,12 @@ Workloads
 Everything written here holds private text and stays under the private directory.
 usage: inputs.py OUT_DIR          every workload but News
        inputs.py OUT_DIR --news   News only, from the calls saved so far
+       inputs.py OUT_DIR --offdec thinking-off decompiling only: hosted conversations about functions
+                                  that no other fit text names, in OUT_DIR/{part-1,part-2,fit}
 """
 
 import argparse
+import csv
 import hashlib
 import json
 import os
@@ -70,6 +73,21 @@ CODE = (6, 12, 20, 26, 27)
 DEC = (42, 50)
 OFFDEC_FIT = ("fn_00325204", "fn_001B8628", "fn_004006E0")
 OFFDEC_TEST = ("fn_002A5AC8", "fn_0020AFC8")
+# The functions whose first turns the start tests use, so none of them may enter a fit.
+OFFDEC_MORE_TEST = (
+    "_ZN25cAppUIStatusFramePageMarkD0Ev",
+    "_ZN31cAppUILicenseInspectorFrameInfoD0Ev",
+    "fn_001E0EB0",
+    "fn_002E4FD0",
+    "fn_00453E3C",
+    "fn_00120B48",
+    "fn_001CD2A8",
+    "fn_002F0C7C",
+)
+OFFDEC_TAIL, OFFDEC_FIT_ROWS = 4_500, 28_000
+FL = Path("/ssdpool2nvme/game_ports/fantasy_life_3ds_decomp")
+TRIES = FL / "logs/trials/deepseek-local-ab/ninfer-off-tries.tsv"
+MAIN_CORPUS = PRIVATE / "c4x-20261221/panel/corpus"
 START_TEST = "served-b-"  # The `served-a-` prompts localised the failure; these did not.
 START = 4
 CALL_BREAK = 271  # "\n\n"
@@ -631,6 +649,92 @@ def add_offdec(fit, test):
         panel.groups[-1]["continuations"][0]["probes"] = scored
 
 
+def hosted_tries():
+    """func -> the messages of the full model's thinking-off try, up to any edit of its context."""
+    out = {}
+    with TRIES.open() as stream:
+        for row in csv.DictReader(stream, delimiter="\t"):
+            if row["side"] != "hosted":
+                continue
+            messages = []
+            for line in (FL / row["transcript"]).read_text().split("\n"):
+                # The transcript also holds the runner's own output, which is not JSON.
+                if line.startswith('{"type":"entry_appended"'):
+                    if json.loads(line)["entry"]["type"] in ("context_edit", "custom_message"):
+                        break
+                elif line.startswith('{"type":"message_end"'):
+                    message = json.loads(line)["message"]
+                    if message["role"] != "system" or not messages:
+                        messages.append(message)
+            out[row["func"]] = messages
+    return out
+
+
+def offdec_sequence(encoder, bodies, messages, name, limit):
+    """The longest run of whole turns with at most `limit(prompt)` tokens, as (prompt size, ids)."""
+    turns = [i for i, m in enumerate(messages) if m["role"] == "assistant"]
+    best = None
+    for turn in turns:
+        body = bodies[f"{name}|{turn}"]
+        rendered = off_messages(body)
+        ids = encoder.ids(rendered, False)
+        last = max(i for i, m in enumerate(rendered) if m["role"] == "assistant")
+        prompt = encoder.ids(rendered[:last], False)
+        usage = messages[turn]["usage"]
+        if len(prompt) != usage["input"] + usage["cacheRead"] + usage["cacheWrite"]:
+            raise ValueError(f"{name}: turn {turn} does not render to the API's prompt size")
+        if turn == turns[0]:
+            size = len(prompt)
+        if len(ids) > limit(size) and best:
+            break
+        best = size, ids
+    return best
+
+
+def build_offdec(encoder, out):
+    tries = hosted_tries()
+    fit_ids = "".join(
+        encoder.tokenizer.backend_tokenizer.decode(np.fromfile(path, "<u4").tolist())
+        for path in sorted(MAIN_CORPUS.glob("*.u32"))
+    ).casefold()
+    named = {f for f in tries if f.removeprefix("fn_").casefold() in fit_ids}
+    if clash := named & set(OFFDEC_TEST + OFFDEC_MORE_TEST):
+        raise ValueError(f"a test function occurs in the fit corpus: {sorted(clash)}")
+    fit = sorted(set(tries) - named - set(OFFDEC_TEST + OFFDEC_MORE_TEST))
+    chosen = (*OFFDEC_MORE_TEST, *fit)
+    histories = {
+        f"{name}|{turn}": {
+            "messages": tries[name][: turn + 1],
+            "selected": {k: m[k] for k in ("model", "provider", "api")},
+        }
+        for name in chosen
+        for turn, m in enumerate(tries[name])
+        if m["role"] == "assistant"
+    }
+    done = subprocess.run(
+        ["node", str(BODIES)], input=json.dumps(histories), text=True, stdout=subprocess.PIPE,
+        check=True,
+    )  # fmt: skip
+    bodies, summary = json.loads(done.stdout), {}
+    for part, names in enumerate((OFFDEC_MORE_TEST[::2], OFFDEC_MORE_TEST[1::2]), 1):
+        (out / f"part-{part}/panel/test").mkdir(parents=True)
+        test = Panel(out / f"part-{part}/panel/test")
+        for name in names:
+            size, ids = offdec_sequence(
+                encoder, bodies, tries[name], name, lambda size: size + OFFDEC_TAIL
+            )
+            test.replay("offdec", name, ids[:size], [ids[size:]])
+            scored = np.flatnonzero(reply_rows(ids))
+            test.groups[-1]["continuations"][0]["probes"] = probes_at(scored[scored >= size], ids)
+        summary[f"part-{part}"] = test.write()
+    (out / "fit/panel/corpus").mkdir(parents=True)
+    corpus = Corpus(out / "fit/panel/corpus")
+    for name in fit:
+        _, ids = offdec_sequence(encoder, bodies, tries[name], name, lambda _: OFFDEC_FIT_ROWS)
+        corpus.add("offdec", ids, row_kinds(ids, reply_rows(ids)), name)
+    return summary | {"fit functions": len(fit), "fit": corpus.write()}
+
+
 def add_start(test):
     groups = [
         g
@@ -670,12 +774,17 @@ def add_turn(test):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("out", type=Path)
-    parser.add_argument("--news", action="store_true")
+    only = parser.add_mutually_exclusive_group()
+    only.add_argument("--news", action="store_true")
+    only.add_argument("--offdec", action="store_true")
     args = parser.parse_args()
     os.umask(0o077)
     out = args.out.resolve()
     if not out.is_relative_to(PRIVATE.resolve()):
         parser.error(f"the panel must stay under {PRIVATE}")
+    if args.offdec:
+        print(json.dumps(build_offdec(Encoder(), out), indent=1))
+        return
     for name in ("fit", "test", "corpus"):
         (out / name).mkdir(parents=True)
     fit, test, corpus = Panel(out / "fit"), Panel(out / "test"), Corpus(out / "corpus")
