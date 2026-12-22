@@ -697,6 +697,16 @@ for the owner stays "no measurable loss, no proven gain".
 The one story that is worse loses 0.014 and is close to the full model in both (0.008 and 0.022). The gain is about 19 times the loss that
 the format alone showed in the test above. No story is in the fitted text, but the lists were fitted to requests of the same kinds.
 
+**Coding, preliminary (06:54, first panel, first run on the 5090).** 5 sessions, 640 rows, exit 0, all values finite. The verdict needs the 8 units
+of both panels.
+
+| Rows | Gain over `packed` (90% t interval) | Worse in |
+|---|---:|---:|
+| 5 sessions | +0.0216 (+0.0051 to +0.0381) | 0 of 5 |
+| Without 0020 and 0026 | +0.0296 (+0.0015 to +0.0576) | 0 of 3 |
+
+The KL to `full` falls from 0.061 to 0.039. The gain is 5 to 10 times what `vq4f` and `packed-again` moved between runs.
+
 ## 4h. For the next pack: a factor on down weights (2026-12-22, 03:48, before any score)
 
 The outputs of `03u4n`'s experts seem too short, by about 11% in the first fits. A factor on each expert's down weights can correct that. The
