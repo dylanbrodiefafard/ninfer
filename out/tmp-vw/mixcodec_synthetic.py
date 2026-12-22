@@ -1,9 +1,9 @@
 """Build a marked decomp pack with every codec pair family from planes that already exist.
 
 The base is a sealed unmarked decomp pack with its IQ2_XS control: the llama.cpp IQ2_XS encoding of
-every source MXFP4 record. Each such record then has up to three encodings of the same expert per
-plane (MXFP4, IQ2_XS and, for a cal1 core record, the inherited layer codec), so a mixed record
-needs no new quantization and stays a valid expert. The pack qualifies loading, placement and
+every source MXFP4 record. Each such record then has up to four encodings of the same expert per
+plane (MXFP4, IQ2_XS, MXB3 made from its MXFP4 words with equal importances and, for a cal1 core
+record, the inherited layer codec), so a mixed record stays a valid expert. The pack qualifies loading, placement and
 numerics; it is not a quality candidate.
 
 With --hollow the base's large objects become file holes except for the planes the map changes, so
@@ -19,10 +19,14 @@ import sys
 from pathlib import Path
 
 import gguf
+import numpy as np
 
 from tools.artifact.container import Artifact
+from tools.artifact.ggml_layouts import decode_iq_lane_tiles_plane, encode_iq_lane_tiles_plane
 from tools.convert.deepseek_v4_1_flash import mixed_decomp as mix
+from tools.convert.deepseek_v4_1_flash import mxb3_encode
 from tools.convert.deepseek_v4_1_flash import profiles as p
+from tools.convert.deepseek_v4_1_flash.inventory import HIDDEN, INTERMEDIATE
 from tools.convert.deepseek_v4_1_flash.pack_1214_delta import iq_plane_payloads
 
 CONTROL = "iq2_xs"
@@ -33,11 +37,19 @@ COPY_BYTES = 8 << 20
 def choose(native, core, default):
     """Cycle through the pair families of one layer's MXFP4 records, in source ID order."""
     gate, down = default
-    families = (
+    anywhere = (
         (CONTROL, CONTROL),
         ("mxfp4", CONTROL),
+        ("mxb3", "mxb3"),
         (CONTROL, "mxfp4"),
+        ("mxb3", CONTROL),
         "native",
+        ("mxfp4", "mxb3"),
+        (CONTROL, "mxb3"),
+        ("mxb3", "mxfp4"),
+    )
+    families = (
+        *anywhere,
         ("mxfp4", down),
         (gate, "mxfp4"),
         (CONTROL, down),
@@ -48,7 +60,7 @@ def choose(native, core, default):
     for source in native:
         inherited = source in core
         # A record outside the core has no plane in the layer codec to reuse.
-        family = families[turn % (len(families) if inherited else 4)]
+        family = families[turn % len(families if inherited else anywhere)]
         turn += 1
         if family == "native":
             continue
@@ -64,6 +76,16 @@ def pair_map(base):
         for source, choice in choose(native, ids, p.default_pair(layer)).items():
             changes[layer, source] = choice
     return changes
+
+
+def mxb3_plane(plane, part):
+    """Encode a stored MXFP4 plane as MXB3 in place, row for row."""
+    rows, k = (2 * INTERMEDIATE, HIDDEN) if part == "gate_up" else (HIDDEN, INTERMEDIATE)
+    segments = decode_iq_lane_tiles_plane(np.frombuffer(plane, np.uint8), "MXFP4_E2M1", rows, k)
+    scales = segments[..., :8].reshape(rows, -1)
+    codes = segments[..., 8:].reshape(rows, -1)
+    blocks = mxb3_encode.encode(codes, scales, np.ones(k))
+    return encode_iq_lane_tiles_plane(blocks, "MXB3_BOOK64").tobytes()
 
 
 def supplier(base, control):
@@ -82,6 +104,11 @@ def supplier(base, control):
                 core[layer].index(source),
             )
             return mix._read_plane(base, record, part, mix.plane_bytes(codec, part))
+        if codec == "mxb3":
+            _, records = mix._w0_records(base, layer, core[layer])
+            native_bytes = mix.plane_bytes("mxfp4", part)
+            plane, origin = mix._read_plane(base, records[source], part, native_bytes)
+            return mxb3_plane(plane, part), origin | {"encoder": "equal importances"}
         if codec != CONTROL:
             raise ValueError(f"layer {layer}: no existing {codec} {part} plane for {source}")
         native = p.native_ids(base, layer, p.DECOMP)
