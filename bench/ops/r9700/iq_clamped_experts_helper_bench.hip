@@ -26,9 +26,12 @@
 // second, never routed bucket (another codec) per projection. The records read are the same, so
 // the differences are what a layer pays for the mixed schedule and for an extra codec.
 //
+// --format-cost times calls whose experts have one, two and three of the codecs of --pairs
+// (format_cost).
+//
 //   ninfer_iq_clamped_experts_helper_bench [--pairs iq1_m/iq1_m,iq2_xxs/iq2_xxs,...]
 //       [--mode uniform|routed] [--experts E] [--owned P] [--tokens T ...]
-//       [--mailbox|--mailbox-repeat|--launch-cost]
+//       [--mailbox|--mailbox-repeat|--launch-cost|--format-cost]
 #include "ninfer/ops/iq_clamped_experts_helper.h"
 
 #include "core/expert_mailbox.h"
@@ -171,6 +174,36 @@ const char* codec_name(IqExpertCodec codec) {
     case IqExpertCodec::Vq4b7: return "VQ4B7";
     }
     return "?";
+}
+
+// The kIqExpertsPerLayer records of `pair` in `records`, `stride` bytes apart: pseudorandom bytes with
+// finite scales.
+void fill_records(const DeviceBuffer& records, std::size_t stride, IqExpertCodecPair pair,
+                  std::uint64_t seed, hipStream_t stream) {
+    fill_random<<<1024, 256, 0, stream>>>(records.as<std::uint64_t>(),
+                                         stride * kIqExpertsPerLayer / 8, seed);
+    hip_check(hipGetLastError(), "fill_random");
+    const auto bound_scales = [&](IqExpertCodec codec, std::size_t plane, std::size_t chunks) {
+        constexpr auto kThreads = 256U;
+        const auto blocks =
+            static_cast<unsigned>((chunks * kIqExpertsPerLayer + kThreads - 1) / kThreads);
+        const auto chunk_bytes = static_cast<std::size_t>(iq_expert_chunk_bytes(codec));
+        const auto offset      = scale_offset(codec);
+        if (codec == IqExpertCodec::Mxfp4 || codec == IqExpertCodec::Mxb3 ||
+            codec == IqExpertCodec::Vq4b6 || codec == IqExpertCodec::Vq4b7) {
+            bound_exponent_words<<<blocks, kThreads, 0, stream>>>(
+                records.as<std::uint8_t>(), stride, plane, chunks, chunk_bytes, offset,
+                static_cast<int>((chunk_bytes - offset) / sizeof(std::uint64_t)));
+            hip_check(hipGetLastError(), "bound exponent words");
+            return;
+        }
+        bound_record_scales<<<blocks, kThreads, 0, stream>>>(
+            records.as<std::uint8_t>(), stride, plane, chunks, chunk_bytes, offset);
+        hip_check(hipGetLastError(), "bound record scales");
+    };
+    bound_scales(pair.gate_up, 0, kIqGateUpTiles * kIqGateUpKb);
+    bound_scales(pair.down, static_cast<std::size_t>(iq_gate_up_plane_bytes(pair.gate_up)),
+                 kIqDownTiles * kIqDownKb);
 }
 
 struct RouteSet {
@@ -534,6 +567,171 @@ void launch_cost(const LaunchCostOperands& operands, const HipStream& stream, hi
                 mean(1) - mean(0), mean(2) - mean(1));
 }
 
+// The cost of having several codecs in one call. A call routes kColumns tokens to `experts` distinct
+// records, one token each, as a decode round with drafting does. It runs with every nonempty subset
+// of `pairs`, expert k taking pair k mod n of the subset, and with the first pair alone while the
+// others are eligible but not routed. All of them use the mixed schedule. A call of several codecs is
+// compared with the mean of its codecs' own calls, weighted by their experts: for times linear in the
+// experts both read the same bytes, so the difference is what the additional codecs cost.
+void format_cost(const std::vector<IqExpertCodecPair>& pairs, const HipStream& stream,
+                 hipEvent_t start, hipEvent_t stop) {
+    constexpr int kColumns = 5;
+    if (pairs.size() < 2 || pairs.size() > 3) {
+        throw std::invalid_argument("--format-cost takes two or three pairs");
+    }
+    const auto queue   = static_cast<hipStream_t>(stream.get());
+    const int subsets  = 1 << pairs.size();
+    const auto slots   = iq_codec_slots(pairs);
+    const auto columns = static_cast<std::size_t>(kColumns);
+
+    std::mt19937_64 rng(20261222);
+    std::vector<std::unique_ptr<DeviceBuffer>> banks;
+    std::vector<std::size_t> strides;
+    for (const IqExpertCodecPair& pair : pairs) {
+        const auto bytes = static_cast<std::size_t>(iq_expert_record_bytes(pair));
+        strides.push_back((bytes + kIqRecordAlignment - 1) / kIqRecordAlignment *
+                          kIqRecordAlignment);
+        banks.push_back(std::make_unique<DeviceBuffer>(strides.back() * kIqExpertsPerLayer));
+        fill_records(*banks.back(), strides.back(), pair, rng(), queue);
+    }
+    const DeviceBuffer tokens(sizeof(std::int32_t));
+    const std::int32_t count = kColumns;
+    tokens.upload(&count, sizeof(count));
+    const DeviceBuffer codes(columns * kIqExpertHidden);
+    const DeviceBuffer scales(columns * kIqActivationGroups * sizeof(float));
+    fill_random<<<64, 256, 0, queue>>>(codes.as<std::uint64_t>(), columns * kIqExpertHidden / 8,
+                                      rng());
+    hip_check(hipGetLastError(), "fill_random");
+    const std::vector<float> scale_host(columns * kIqActivationGroups, 1.0F / 127.0F);
+    scales.upload(scale_host.data(), scale_host.size() * sizeof(float));
+    const DeviceBuffer y(columns * kIqExpertHidden * sizeof(std::uint16_t));
+    const DeviceBuffer flag(sizeof(std::uint64_t));
+    const DeviceBuffer value(sizeof(std::uint64_t));
+    const std::uint64_t done = 1;
+    value.upload(&done, sizeof(done));
+    IqClampedExpertsHelperWorkspace workspace(kColumns, IqExpertSchedule::Mixed);
+
+    // One timed table: `used` names the routed pairs by bit; the others are eligible if `open`.
+    struct Case {
+        int used;
+        bool open;
+        std::unique_ptr<DeviceBuffer> records, tags;
+        IqHelperExpertBank bank;
+        std::vector<int> routed; // routed experts of each pair
+        std::unique_ptr<HipGraph> graph;
+        std::array<double, 2> us{};
+    };
+    for (const int experts : {6, 15}) {
+        const int routed = kRouteSets * experts;
+        std::vector<std::unique_ptr<DeviceBuffer>> ids, weights;
+        const std::size_t entries = columns * kIqExpertRoutesPerToken;
+        for (int set = 0; set < kRouteSets; ++set) {
+            std::vector<std::int32_t> experts_host(entries, kIqHelperInactiveExpert);
+            for (int k = 0; k < experts; ++k) {
+                experts_host.at(static_cast<std::size_t>(k % kColumns) * kIqExpertRoutesPerToken +
+                                static_cast<std::size_t>(k / kColumns)) = set * experts + k;
+            }
+            const std::vector<float> weights_host(entries, 0.25F);
+            ids.push_back(std::make_unique<DeviceBuffer>(entries * sizeof(std::int32_t)));
+            weights.push_back(std::make_unique<DeviceBuffer>(entries * sizeof(float)));
+            ids.back()->upload(experts_host.data(), entries * sizeof(std::int32_t));
+            weights.back()->upload(weights_host.data(), entries * sizeof(float));
+        }
+        std::vector<Case> cases;
+        const auto add = [&](int used, bool open) {
+            Case c{.used = used, .open = open};
+            std::vector<std::size_t> own;
+            for (std::size_t p = 0; p < pairs.size(); ++p) {
+                if ((used >> p & 1) != 0) { own.push_back(p); }
+            }
+            c.routed.assign(pairs.size(), 0);
+            std::vector<std::uint64_t> table(kIqExpertsPerLayer);
+            std::vector<std::int32_t> tags(kIqExpertsPerLayer);
+            for (int e = 0; e < kIqExpertsPerLayer; ++e) {
+                // Experts past the routed ones hold the pairs that are only eligible.
+                const bool spare    = open && e >= routed;
+                const std::size_t p = spare
+                                          ? static_cast<std::size_t>(e) % pairs.size()
+                                          : own[static_cast<std::size_t>(e % experts) % own.size()];
+                const auto row      = static_cast<std::size_t>(e);
+                table[row] = reinterpret_cast<std::uint64_t>(banks[p]->as<std::uint8_t>()) +
+                             strides[p] * row;
+                tags[row]  = iq_expert_codec_tag(pairs[p], slots);
+                ++c.bank.gate_up_eligible.at(static_cast<std::size_t>(pairs[p].gate_up));
+                ++c.bank.down_eligible.at(static_cast<std::size_t>(pairs[p].down));
+                if (e < experts) { ++c.routed[p]; }
+            }
+            c.records = std::make_unique<DeviceBuffer>(table.size() * sizeof(std::uint64_t));
+            c.records->upload(table.data(), table.size() * sizeof(std::uint64_t));
+            c.tags = std::make_unique<DeviceBuffer>(tags.size() * sizeof(std::int32_t));
+            c.tags->upload(tags.data(), tags.size() * sizeof(std::int32_t));
+            c.bank.records    = c.records->as<std::uint64_t>();
+            c.bank.codecs     = pairs[own.front()];
+            c.bank.slots      = slots;
+            c.bank.row_codecs = c.tags->as<std::int32_t>();
+            c.graph           = std::make_unique<HipGraph>(stream);
+            for (int i = 0; i < kIterations; ++i) {
+                const auto set = static_cast<std::size_t>(i % kRouteSets);
+                iq_clamped_experts_helper(
+                    {.tokens     = tokens.as<std::int32_t>(),
+                     .max_tokens = kColumns,
+                     .x          = {.codes = codes.as<std::int8_t>(), .scales = scales.as<float>()},
+                     .routes     = {.experts = ids[set]->as<std::int32_t>(),
+                                    .weights = weights[set]->as<float>()},
+                     .bank       = c.bank,
+                     .y          = y.as<std::uint16_t>(),
+                     .completion = {.flag  = flag.as<std::uint64_t>(),
+                                    .value = value.as<std::uint64_t>()}},
+                    workspace, queue);
+            }
+            c.graph->instantiate();
+            stream.synchronize();
+            cases.push_back(std::move(c));
+        };
+        for (int used = 1; used < subsets; ++used) { add(used, false); }
+        add(1, true);
+
+        const auto time_case = [&](Case& c, std::size_t leg) {
+            for (int w = 0; w < kWarmupRounds; ++w) { c.graph->launch(stream); }
+            std::array<double, 4 * kRepeats + 1> samples{};
+            for (double& sample : samples) {
+                hip_check(hipEventRecord(start, queue), "record");
+                c.graph->launch(stream);
+                hip_check(hipEventRecord(stop, queue), "record");
+                hip_check(hipEventSynchronize(stop), "synchronize");
+                float ms = 0.0F;
+                hip_check(hipEventElapsedTime(&ms, start, stop), "elapsed");
+                sample = 1000.0 * ms / kIterations;
+            }
+            std::ranges::sort(samples);
+            c.us[leg] = samples[samples.size() / 2];
+        };
+        for (Case& c : cases) { time_case(c, 0); }
+        for (auto c = cases.rbegin(); c != cases.rend(); ++c) { time_case(*c, 1); }
+
+        std::printf("\n%d experts, one token each, %d columns, chained us per call\n", experts,
+                    kColumns);
+        const auto mean = [](const Case& c) { return (c.us[0] + c.us[1]) / 2; };
+        for (const Case& c : cases) {
+            std::string name;
+            double own  = 0.0;
+            double megabytes = 0.0;
+            for (std::size_t p = 0; p < pairs.size(); ++p) {
+                if (c.routed[p] == 0) { continue; }
+                name += (name.empty() ? "" : "+") + std::string(codec_name(pairs[p].gate_up)) +
+                        "/" + codec_name(pairs[p].down);
+                // cases[(1 << p) - 1] routes pair p alone.
+                own += mean(cases[(std::size_t{1} << p) - 1]) * c.routed[p] / experts;
+                megabytes += 1e-6 * c.routed[p] *
+                             static_cast<double>(iq_expert_record_bytes(pairs[p]));
+            }
+            if (c.open) { name += " (others eligible)"; }
+            std::printf("  %-52s %8.2f %8.2f  %6.1f MB  against own calls %+7.2f us\n",
+                        name.c_str(), c.us[0], c.us[1], megabytes, mean(c) - own);
+        }
+    }
+}
+
 int main_impl(int argc, char** argv) {
     std::vector<IqExpertCodecPair> pairs;
     std::string mode  = "uniform";
@@ -541,6 +739,7 @@ int main_impl(int argc, char** argv) {
     int owned_percent = 100;
     MailboxTiming mailbox = MailboxTiming::Off;
     bool launches         = false;
+    bool formats          = false;
     std::vector<int> extents;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -566,10 +765,13 @@ int main_impl(int argc, char** argv) {
             mailbox = MailboxTiming::Counterbalanced;
         } else if (arg == "--launch-cost") {
             launches = true;
+        } else if (arg == "--format-cost") {
+            formats = true;
         } else {
             std::cerr << "usage: " << argv[0]
                       << " [--pairs iq1_m/iq1_m,...] [--mode uniform|routed] [--experts E]"
-                         " [--owned P] [--tokens T ...] [--mailbox|--mailbox-repeat|--launch-cost]\n";
+                         " [--owned P] [--tokens T ...]"
+                         " [--mailbox|--mailbox-repeat|--launch-cost|--format-cost]\n";
             return 2;
         }
     }
@@ -606,6 +808,10 @@ int main_impl(int argc, char** argv) {
     hip_check(hipEventCreate(&start), "hipEventCreate");
     hip_check(hipEventCreate(&stop), "hipEventCreate");
 
+    if (formats) {
+        format_cost(pairs, owned_stream, start, stop);
+        pairs.clear();
+    }
     for (const IqExpertCodecPair& pair : pairs) {
         // Reseeded, so that every pair times the same routes and activations.
         std::mt19937_64 rng(20261129);
@@ -613,31 +819,7 @@ int main_impl(int argc, char** argv) {
         const std::size_t stride =
             (record_bytes + kIqRecordAlignment - 1) / kIqRecordAlignment * kIqRecordAlignment;
         DeviceBuffer records(stride * kIqExpertsPerLayer);
-        fill_random<<<1024, 256, 0, stream>>>(records.as<std::uint64_t>(),
-                                             stride * kIqExpertsPerLayer / 8, rng());
-        hip_check(hipGetLastError(), "fill_random");
-        const auto bound_scales = [&](IqExpertCodec codec, std::size_t plane, std::size_t chunks) {
-            constexpr auto kThreads = 256U;
-            const auto blocks =
-                static_cast<unsigned>((chunks * kIqExpertsPerLayer + kThreads - 1) / kThreads);
-            if (codec == IqExpertCodec::Mxfp4 || codec == IqExpertCodec::Mxb3 ||
-                codec == IqExpertCodec::Vq4b6 || codec == IqExpertCodec::Vq4b7) {
-                const auto chunk_bytes = static_cast<std::size_t>(iq_expert_chunk_bytes(codec));
-                const auto offset      = scale_offset(codec);
-                bound_exponent_words<<<blocks, kThreads, 0, stream>>>(
-                    records.as<std::uint8_t>(), stride, plane, chunks, chunk_bytes, offset,
-                    static_cast<int>((chunk_bytes - offset) / sizeof(std::uint64_t)));
-                hip_check(hipGetLastError(), "bound exponent words");
-                return;
-            }
-            bound_record_scales<<<blocks, kThreads, 0, stream>>>(
-                records.as<std::uint8_t>(), stride, plane, chunks,
-                static_cast<std::size_t>(iq_expert_chunk_bytes(codec)), scale_offset(codec));
-            hip_check(hipGetLastError(), "bound record scales");
-        };
-        bound_scales(pair.gate_up, 0, kIqGateUpTiles * kIqGateUpKb);
-        bound_scales(pair.down, static_cast<std::size_t>(iq_gate_up_plane_bytes(pair.gate_up)),
-                     kIqDownTiles * kIqDownKb);
+        fill_records(records, stride, pair, rng(), stream);
         std::vector<std::uint64_t> table(kIqExpertsPerLayer);
         for (int e = 0; e < kIqExpertsPerLayer; ++e) {
             table[e] = reinterpret_cast<std::uint64_t>(records.as<std::uint8_t>()) + stride * e;

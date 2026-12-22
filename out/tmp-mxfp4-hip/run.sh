@@ -16,6 +16,9 @@ if [[ ${PLAN:-} == vq4b6 ]]; then
 elif [[ ${PLAN:-} == vq4b7 ]]; then
   branch=deepseek-1214-vq4b7-hip
   default_results=$repo/out/worktrees/deepseek-1214-vq4b7-hip/out/tmp-mxfp4-hip/results-vq4b7
+elif [[ ${PLAN:-} == formats ]]; then
+  branch=deepseek-1214-mixed-cost
+  default_results=$repo/out/worktrees/deepseek-1214-mixed-cost/out/tmp-mxfp4-hip/results-formats
 elif [[ -n ${PLAN:-} ]]; then
   echo "unknown PLAN=$PLAN" >&2
   exit 2
@@ -25,13 +28,16 @@ card=${CARD:-GPU-61cf1f37e8b26ed6}
 results=${RESULTS:-$default_results}
 
 if [[ ${1:-} != --locked ]]; then
-  for program in tests/ninfer_iq_clamped_experts_helper_test bench/ninfer_iq_clamped_experts_helper_bench; do
+  programs=(bench/ninfer_iq_clamped_experts_helper_bench)
+  [[ ${PLAN:-} == formats ]] || programs+=(tests/ninfer_iq_clamped_experts_helper_test)
+  for program in "${programs[@]}"; do
     docker exec "$container" test -x "$build/$program" || { echo "missing $build/$program" >&2; exit 1; }
   done
   exec flock --exclusive "$lock" "$0" --locked
 fi
 
 deadline=$((SECONDS + 900))
+if [[ ${PLAN:-} == formats ]]; then deadline=$((SECONDS + 300)); fi
 
 # The lock serializes, but the previous holder's processes may still be freeing memory, and a server
 # started outside the lock shows only as used VRAM.
@@ -90,6 +96,14 @@ step() {
     tee "$results/$log" {hold}>&-
 }
 
+# PLAN=formats: what further codecs in one call cost, for the codecs of pack B, in at most five minutes.
+if [[ ${PLAN:-} == formats ]]; then
+  bench=$build/bench/ninfer_iq_clamped_experts_helper_bench
+  step 100 formats-a.log "$bench" --format-cost --pairs vq4b6/vq4b6,iq2_xs/iq2_xs,mxb3/mxb3
+  step 100 formats-b.log "$bench" --format-cost --pairs mxb3/mxb3,iq2_xxs/iq2_xxs,vq4b6/vq4b6
+  echo "PASSED: times in $results"
+  exit 0
+fi
 # A failed correctness step does not cost the other codecs their results; the script fails at the end.
 failed=()
 test=$build/tests/ninfer_iq_clamped_experts_helper_test
