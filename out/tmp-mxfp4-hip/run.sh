@@ -17,7 +17,7 @@ elif [[ ${PLAN:-} == vq4b7 ]]; then
   branch=deepseek-1214-vq4b7-hip
   default_results=$repo/out/worktrees/deepseek-1214-vq4b7-hip/out/tmp-mxfp4-hip/results-vq4b7
 elif [[ ${PLAN:-} == compare ]]; then
-  branch=deepseek-1214-hip-decode
+  branch=deepseek-1214-hip-books
   default_results=$repo/out/worktrees/$branch/out/tmp-mxfp4-hip/results-compare
 elif [[ ${PLAN:-} == suite ]]; then
   branch=deepseek-1214-hip-decode
@@ -124,6 +124,7 @@ compare_outputs() {
     flags=(--digest --mode routed --owned 50 --pairs "$(pairs_of "${all[@]}")" "${widths[@]}")
     if [[ $schedule == mixed ]]; then flags+=(--mixed); fi
     for program in "${programs[@]}"; do
+      if [[ ${program##*/} == "${NO_DIGEST:-}" ]]; then continue; fi
       name=digest-$schedule-${program##*/}
       step 90 "$name.log" "$program" "${flags[@]}" >/dev/null &&
         cmp "$results/digest-$schedule-${old##*/}.log" "$results/$name.log" &&
@@ -150,6 +151,7 @@ time_builds() {
   python3 -I "$(dirname "$0")/compare.py" "$results" "${programs[@]##*/}" | tee "$results/summary.txt"
 }
 
+# NO_DIGEST names a measuring build whose outputs differ on purpose.
 if [[ ${PLAN:-} == compare ]]; then
   time_builds a b c d
   compare_outputs
