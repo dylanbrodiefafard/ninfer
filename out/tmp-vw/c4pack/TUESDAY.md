@@ -18,22 +18,25 @@ M=/ssdpool2nvme/local_llm/ninfer-dylan/models/deepseek-1214-packs
 C=/ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-1214-c4-encode/out/tmp-vw/c4pack   # the frozen checkout
 L=/ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-1214-c4-experts/out/tmp-vw/c4x/lists
 # Before approval, as soon as the importance is final and VQ4B6 has passed on the 5090
-# (a third list, B with VQ4B7, goes last on the line while that format is undecided)
 cp $C/early-limits.json /home/battlefront/ai/deepseek-1214-packs-early/limits.json      # rates and memory by the clock
 $C/early.sh today $L/a.json $L/b.json      # 3-bit planes and today's codecs; runs through the gates
 # Phase 2 from the second frozen checkout, with error feedback. FACTORS and PLAIN are final before it starts:
 # a change encodes all VQ4B6 planes again.
 C2=/ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-1214-c4-encode-vq4/out/tmp-vw/c4pack
 export FACTORS=.../vq4-factors-d80 PLAIN=.../plain.json    # private; the pack holds checksums and records only
-$C2/early.sh vq4b6 $L/a.json $L/b.json
+$C2/early.sh vq4b6-first $L/a.json $L/b.json      # down planes and plain records, which never have feedback
+$C2/early.sh vq4b6 $L/a.json $L/b.json            # the rest; if the verdict on feedback is no: FEEDBACK=no $C2/early.sh ...
 touch /ssdpool2nvme/local_llm/ninfer-dylan/out/tmp-prod/ENCODE-PAUSE                    # stops it within seconds; delete it to go on
 # After approval: only what is still missing
 E=/home/battlefront/ai/deepseek-1214-packs-early
-S=(--pins none --threads 16 --max-mbps 150 --share $E/common --share $E/a --share $E/b-today --share $E/b)   # and b-sure, if there were two B lists
+S=(--pins none --threads 16 --max-mbps 150 --share $E/common --share $E/a --share $E/b-today --share $E/b-first --share $E/b)
 LIST=.../final-a.json $C/run.sh $M/max-1214-c4a encode "${S[@]}"
 LIST=.../final-b.json $C2/run.sh $M/max-1214-c4b encode "${S[@]}" --share $M/max-1214-c4a \
     --vq4b6-factors $FACTORS --vq4b6-plain $PLAIN      # the same as in phase 2, or the packer stops
 ```
+
+If the verdict on error feedback is no, B's encode takes `--vq4b6-no-feedback` in place of `--vq4b6-factors` and
+`--vq4b6-plain`, and B's `assemble` needs `--vq4b6-no-feedback` too: without it, it refuses a pack without feedback.
 
 (Run these lines with bash.) Do not move, clean or change the early folder before both packs are verified. Then (B from `$C2`)
 `assemble` and `verify` for each pack with the same variables, from `$P` and without `--pins none`: the pins do
