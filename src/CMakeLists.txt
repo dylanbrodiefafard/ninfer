@@ -370,6 +370,7 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
     ops/r9700/iq_clamped_experts_helper.hip
     ops/r9700/iq_clamped_experts_helper_mixed.hip
     ops/r9700/iq_clamped_experts_helper_vq4b6.hip
+    ops/r9700/iq_clamped_experts_helper_vq4b7.hip
     ops/r9700/moe_helper_experts.hip
     ops/r9700/moe_helper_experts_grouped.hip)
   ninfer_hip_target(ninfer_hip_ops)

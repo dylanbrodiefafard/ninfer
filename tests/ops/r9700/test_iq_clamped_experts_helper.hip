@@ -41,7 +41,7 @@
 #include "ops/r9700/iq_clamped_experts_mailbox.h"
 #include "ops/r9700/mxb3_lane.h"
 #include "ops/r9700/mxfp4_lane.h"
-#include "ops/r9700/vq4b6_lane.h"
+#include "ops/r9700/vq4_lane.h"
 
 #include <hip/hip_runtime.h>
 
@@ -1043,6 +1043,7 @@ constexpr auto i3 = IqExpertCodec::Iq2Xs;
 constexpr auto m4 = IqExpertCodec::Mxfp4;
 constexpr auto b3 = IqExpertCodec::Mxb3;
 constexpr auto v4 = IqExpertCodec::Vq4b6;
+constexpr auto v7 = IqExpertCodec::Vq4b7;
 
 // MXFP4 in either plane beside every GGUF codec in the other.
 constexpr std::array<IqExpertCodecPair, kDistinct> kMxfp4MixedPairs{{
@@ -1081,10 +1082,22 @@ constexpr std::array<IqExpertCodecPair, kDistinct> kVq4b6MixedPairs{{
     {i2, i2},
 }};
 
+// VQ4B7 beside the five other codecs of a pack that has it in place of IQ2_XXS.
+constexpr std::array<IqExpertCodecPair, kDistinct> kVq4b7MixedPairs{{
+    {v7, i3},
+    {i3, v7},
+    {m4, v7},
+    {v7, b3},
+    {v7, v4},
+    {i1, v7},
+    {v7, v7},
+    {v4, i1},
+}};
+
 // --- Lane decode ---------------------------------------------------------------------------
 
 // What the Op's Column of a register-decoded codec holds of one chunk: weight[ib][s][0..1] are the
-// lane's int8 weights of group 2 s + kh, bytes in the order 0, 2, 4, 6, 1, 3, 5, 7 (VQ4B6: in
+// lane's int8 weights of group 2 s + kh, bytes in the order 0, 2, 4, 6, 1, 3, 5, 7 (VQ4: in
 // natural order), and scale[ib] their scale in the row.
 struct LaneDecode {
     std::uint32_t weight[8][2][2];
@@ -1154,7 +1167,7 @@ __global__ void decode_mxb3_lanes(const std::uint8_t* chunks, LaneDecode* out) {
     }
 }
 
-// The books of the VQ4B6 lane check: random words, the same on both sides.
+// The books of the VQ4 lane checks: random words, the same on both sides.
 __host__ __device__ std::uint32_t check_book_word(std::uint32_t i) {
     std::uint32_t z = (i + 1) * 0x9E3779B9U;
     z               = (z ^ (z >> 16)) * 0x85EBCA6BU;
@@ -1162,46 +1175,53 @@ __host__ __device__ std::uint32_t check_book_word(std::uint32_t i) {
 }
 
 // One wave per chunk.
-__global__ void decode_vq4b6_lanes(const std::uint8_t* chunks, LaneDecode* out) {
-    namespace vq4b6 = ops::iq::vq4b6;
-    __shared__ std::uint32_t table[vq4b6::kTableWords];
+template <int Bits>
+__global__ void decode_vq4_lanes(const std::uint8_t* chunks, LaneDecode* out) {
+    namespace vq4 = ops::iq::vq4;
+    __shared__ std::uint32_t table[vq4::kTableWords];
     const int lane = static_cast<int>(threadIdx.x);
-    for (int i = lane; i < vq4b6::kBookWords; i += 32) {
-        vq4b6::store_entry(table, i, check_book_word(static_cast<std::uint32_t>(i)));
+    for (int i = lane; i < vq4::kBookWords; i += 32) {
+        vq4::store_entry<Bits>(table, i, check_book_word(static_cast<std::uint32_t>(i)));
     }
     __syncthreads();
-    const int g       = lane & 7;
-    const int r       = (lane >> 3) & 1;
-    const int kh      = lane >> 4;
-    const auto* chunk = chunks + static_cast<std::size_t>(blockIdx.x) * ops::iq::Vq4b6Chunk::kBytes;
+    const int g  = lane & 7;
+    const int r  = (lane >> 3) & 1;
+    const int kh = lane >> 4;
+    const auto* chunk =
+        chunks + static_cast<std::size_t>(blockIdx.x) * vq4::Format<Bits>::Chunk::kBytes;
     const auto* low =
-        reinterpret_cast<const std::uint32_t*>(chunk + vq4b6::code_low_offset(g, r, kh));
+        reinterpret_cast<const std::uint32_t*>(chunk + vq4::code_low_offset(g, r, kh));
     const auto* high =
-        reinterpret_cast<const std::uint32_t*>(chunk + vq4b6::code_high_offset(g, r, kh));
+        reinterpret_cast<const std::uint32_t*>(chunk + vq4::code_high_offset<Bits>(g, r, kh));
     const auto* descriptors =
-        reinterpret_cast<const std::uint32_t*>(chunk + vq4b6::descriptor_offset(g, r));
-    vq4b6::Raw raw;
+        reinterpret_cast<const std::uint32_t*>(chunk + vq4::descriptor_offset<Bits>(g, r));
+    vq4::Raw<Bits> raw;
     for (int i = 0; i < 2; ++i) {
         raw.code[0][i]     = low[i];
         raw.code[1][i]     = low[2 + i];
         raw.code[2][i]     = high[i];
         raw.descriptors[i] = descriptors[i];
     }
-    raw.bases       = *reinterpret_cast<const std::uint16_t*>(chunk + vq4b6::base_offset(g));
-    const auto rows = vq4b6::exchange(raw, r);
+    raw.tail = 0;
+    if constexpr (Bits == 7) {
+        raw.tail =
+            *reinterpret_cast<const std::uint32_t*>(chunk + vq4::code_tail_offset<Bits>(g, r, kh));
+    }
+    raw.bases       = *reinterpret_cast<const std::uint16_t*>(chunk + vq4::base_offset<Bits>(g));
+    const auto rows = vq4::exchange(raw, r);
     auto& result    = out[32 * static_cast<std::size_t>(blockIdx.x) + lane];
     for (int ib = 0; ib < 8; ++ib) {
-        const auto book = vq4b6::book_offset(rows.descriptors, ib);
+        const auto book = vq4::book_offset<Bits>(rows.descriptors, ib);
         for (int i = 0; i < 4; ++i) {
             result.weight[ib][i / 2][i % 2] =
-                table[vq4b6::entry_offset(rows.code[i / 2], 2 * ib + i % 2, book) / 4];
+                table[vq4::entry_offset<Bits>(rows.code[i / 2], 2 * ib + i % 2, book) / 4];
         }
-        result.scale[ib] = static_cast<float>(vq4b6::level(rows.descriptors, ib)) * rows.d8;
+        result.scale[ib] = static_cast<float>(vq4::level<Bits>(rows.descriptors, ib)) * rows.d8;
     }
 }
 
 // Every weight of random chunks with scale words over the codec's whole admitted range (MXFP4:
-// eight per segment in [0, 252]; MXB3: one base word in [8, 252]; VQ4B6: any base byte), decoded by
+// eight per segment in [0, 252]; MXB3: one base word in [8, 252]; VQ4: any base byte), decoded by
 // the gfx1201 instructions the Op uses, against the format's reference: exact.
 void check_lanes(Totals& totals, IqExpertCodec codec,
                  void (*kernel)(const std::uint8_t*, LaneDecode*)) {
@@ -1214,9 +1234,10 @@ void check_lanes(Totals& totals, IqExpertCodec codec,
     const auto chunk_bytes = static_cast<std::size_t>(ops::iq_expert_chunk_bytes(codec));
     std::vector<std::uint8_t> chunks(kChunks * chunk_bytes);
     std::vector<double> weights(std::size_t{kChunks} * kRows * kK);
-    std::uniform_int_distribution<int> any_scale(codec == b3 ? 8 : 0, codec == v4 ? 255 : 252);
+    std::uniform_int_distribution<int> any_scale(codec == b3 ? 8 : 0,
+                                                 codec == v4 || codec == v7 ? 255 : 252);
     const int scale_words = codec == m4 ? 8 : 1;
-    std::array<std::uint32_t, ops::iq::vq4b6::kBookWords> books{};
+    std::array<std::uint32_t, ops::iq::vq4::kBookWords> books{};
     for (std::uint32_t i = 0; i < books.size(); ++i) { books[i] = check_book_word(i); }
     for (int q = 0; q < kChunks; ++q) {
         const std::uint8_t* rows[kRows];
@@ -1253,7 +1274,7 @@ void check_lanes(Totals& totals, IqExpertCodec codec,
         const auto ib        = i / 16 % 8;
         const auto s         = i / 8 % 2;
         const auto byte      = i % 8;
-        const auto in_group  = codec == v4 ? byte : 2 * (byte % 4) + byte / 4;
+        const auto in_group  = codec == v4 || codec == v7 ? byte : 2 * (byte % 4) + byte / 4;
         const auto k         = 32 * ib + 8 * (2 * s + lane / 16) + in_group;
         const auto word      = lanes[wave_lane].weight[ib][s][byte / 4];
         const auto code =
@@ -1600,18 +1621,24 @@ int main(int argc, char** argv) {
             check_mixed_staged(totals, flag, kMxfp4MixedPairs);
             check_compact_mailbox(totals, ops::IqExpertSchedule::Mixed, kMxfp4MixedPairs);
         } else if (argc > 1 && (std::string_view(argv[1]) == "--mxb3" ||
-                                std::string_view(argv[1]) == "--vq4b6")) {
-            // MXB3 or VQ4B6 in one or both planes, homogeneous and in mixed packets with other
-            // codecs; a second argument runs one part. Every VQ4B6 plane has its own books.
-            const bool vq4b6            = std::string_view(argv[1]) == "--vq4b6";
-            const auto codec            = vq4b6 ? v4 : b3;
-            const auto& mixed_pairs     = vq4b6 ? kVq4b6MixedPairs : kMxb3MixedPairs;
+                                std::string_view(argv[1]) == "--vq4b6" ||
+                                std::string_view(argv[1]) == "--vq4b7")) {
+            // MXB3, VQ4B6 or VQ4B7 in one or both planes, homogeneous and in mixed packets with
+            // other codecs; a second argument runs one part. Every VQ4 plane has its own books.
+            const std::string_view name = argv[1];
+            const auto codec            = name == "--vq4b7" ? v7 : name == "--vq4b6" ? v4 : b3;
+            const auto& mixed_pairs     = codec == v7   ? kVq4b7MixedPairs
+                                          : codec == v4 ? kVq4b6MixedPairs
+                                                        : kMxb3MixedPairs;
             const std::string_view part = argc > 2 ? argv[2] : "all";
             if (part != "all" && part != "lanes" && part != "pairs" && part != "mixed") {
-                throw std::invalid_argument("--mxb3|--vq4b6 [lanes|pairs|mixed]");
+                throw std::invalid_argument("--mxb3|--vq4b6|--vq4b7 [lanes|pairs|mixed]");
             }
             if (part == "all" || part == "lanes") {
-                check_lanes(totals, codec, vq4b6 ? &decode_vq4b6_lanes : &decode_mxb3_lanes);
+                check_lanes(totals, codec,
+                            codec == v7   ? &decode_vq4_lanes<7>
+                            : codec == v4 ? &decode_vq4_lanes<6>
+                                          : &decode_mxb3_lanes);
             }
             if (part == "all" || part == "mixed") {
                 check_mixed_staged(totals, flag, mixed_pairs);
