@@ -43,12 +43,45 @@ class CodecGateTest(unittest.TestCase):
             "helper": (False, True),
             "program": (True, True),
             "served": (True, True),
+            "margin": (True, True),
         }
         for part, (nvidia, amd) in expected.items():
             text = " ".join(argv[part])
             self.assertEqual((gate.GPU in text, "/dev/kfd" in text), (nvidia, amd))
             self.assertEqual([str(lock) in text for lock in gate.LOCKS], [nvidia, amd])
-        self.assertEqual(len({value[value.index("--name") + 1] for value in argv.values()}), 5)
+        self.assertEqual(len({value[value.index("--name") + 1] for value in argv.values()}), 6)
+
+    def test_margin_needs_the_option_and_full_helpers(self):
+        line = f"deepseek helper margin bytes={128 << 20}\n"
+        owners = {
+            "usable_bytes": [9, 100 << 20, 90 << 20],
+            "durable_and_mirror_bytes": [9, 60 << 20, 80 << 20, 30 << 20, 10 << 20],
+        }
+        self.assertEqual(codec.require_full_helpers(line, owners), [10 << 20, 0])
+        for console in ("", f"deepseek helper margin bytes={512 << 20}\n"):
+            with self.assertRaises(RuntimeError):
+                codec.require_full_helpers(console, owners)
+        owners["durable_and_mirror_bytes"][3] = 0
+        with self.assertRaises(RuntimeError):
+            codec.require_full_helpers(line, owners)
+
+    def test_service_memory_fails_beyond_the_reserve(self):
+        row = (
+            "expert-helper service-vram round=decode tokens={} free={} growth-since-upload={} "
+            "headroom=33554432\n"
+        )
+        console = row.format(12, 170_000_000, -4096) + row.format(96, 168_000_000, 2_097_152)
+        self.assertEqual(
+            codec.service_memory(console),
+            {
+                "lowest_free_bytes": 168_000_000,
+                "largest_growth_bytes": 2_097_152,
+                "widest_round_tokens": 96,
+            },
+        )
+        for bad in ("", row.format(96, 1, 33_554_433)):
+            with self.assertRaises(RuntimeError):
+                codec.service_memory(bad)
 
     def test_racecheck_steps_check_every_kernel_once(self):
         filters = codec.racecheck_filters()
