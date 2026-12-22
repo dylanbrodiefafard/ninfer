@@ -787,6 +787,42 @@ few rows and keep 1. The program is `80909765a`, reviewed with GO. Run it in its
 - **Overlap with the fit:** none of the scored rows of the 12 sessions, 0006, 0012, 0020 and 0026 is in it; 0027 shares 4 of 128 rows. Some prompts share
   text with fit sessions, mostly text that many sessions have. 0006 shares 14% of its prompt with only two, so the result is also shown without 0006.
 
+## 4j. For the next pack: VQ4B6 or IQ1_M for the down planes (2026-12-22, 08:41, before any plane is encoded or scored)
+
+**Why again.** 4g dropped VQ4B6 downs because they showed no gain: -0.0035 (-0.0071 to +0.0001) on coding and -0.0114 (-0.0261 to +0.0033) on News, one run,
+inside `03u4n`. Later runs showed that one run moves by about as much. In every expert checked, VQ4B6 has the lower weight error (.115 against
+.182). So the question is open. Wednesday's lists do not change.
+
+**Arms:** `iq1m`, the first pack's list; `vq`, the same list with VQ4B6 in all its 6,627 IQ1_M downs (`private/.../down-format/list.json`, SHA-256 `bd563b54...`);
+`iq1m-again`, the first list once more, for the noise. `full` and `packed` run as always. About four times as many planes change as in 4g.
+
+**Units and measures.** The gain is KL(`iq1m`) minus KL(`vq`), paired by row; positive favours VQ4B6. 90% t intervals.
+
+- **Coding, 20 units:** the 5 sessions of the first panel, the 3 prompts of the second and 12 recent sessions of the owner that no list was chosen on (the panel of
+  4h). The 12 are also shown alone, and so is the mean over the 11 prompts.
+- **News, 9 stories. Turn starts, 8 prompts,** as log-odds of prose. **Other work with thinking off, 10 tasks** (unit `off`): it had no weight in the choice of experts, so it is
+  the one other kind of text that was not used for choosing. It is shown and decides nothing.
+
+**Reading**
+
+| Coding | Then |
+|---|---|
+| **Better:** the whole interval lies above zero | VQ4B6, unless News or turn starts are clearly worse. Then the owner decides. |
+| **Worse:** the whole interval lies below zero | IQ1_M |
+| **Equal:** the interval contains zero and its lower end is at or above -0.005 | The lower weight error decides: VQ4B6, unless News or turn starts are clearly worse. Then IQ1_M. |
+| **Open:** the interval contains zero and its lower end is below -0.005 | One more run of the coding panels, and the mean of both. If it is still open, IQ1_M stays, because it is the tested one. |
+
+- **Clearly worse** on News or turn starts: the whole interval lies on the bad side of zero.
+- -0.005 is about a fifth of what the first pack gained on coding, and about what one run moves.
+- **Noise:** `iq1m-again` is read like `vq`. If its mean on coding is at least as far from zero as that of `vq`, "better" and "worse" count as open.
+- **Repeats** count with the mean of all complete runs, as in 4i.
+
+**The size is not equal.** VQ4B6 needs 332,516,352 bytes more for these planes, and the first pack leaves only about 100 MB free. A pack with VQ4B6 downs would have
+to give up about 30 of its 9,543 experts. The test leaves that out. It is worth well under 0.001 KL by the fit of the dose test.
+
+**Second step, if there is time:** both versions with their downs corrected to full length, each with factors fitted to its own planes. It compares four arms in
+one run with the program of 4h, and gets its own rule before its scores.
+
 ## 5. Path to Wednesday
 
 | When | Where | Step | Time |

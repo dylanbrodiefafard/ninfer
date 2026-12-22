@@ -8,8 +8,13 @@ format, so these planes become Q8_0, which holds their values exactly; that is c
 A converted plane is kept until the packer has another one, so the command can run while the packer still encodes.
 `arms` accepts only planes that are the same in the finished WORK folder.
 
+For two lists that share most planes, `--only DONOR` converts one donor directory of the second list, and `arms --base OUT` takes
+the other directories from the first list's folder. `join` puts both lists into one arms file, with the first list once more as
+`NAME-again` to show the noise.
+
 usage: real_list.py convert LIST.json OUT --work WORK... [--threads N]
-       real_list.py arms    LIST.json OUT ARMS.json --work WORK
+       real_list.py arms    LIST.json OUT ARMS.json --work WORK [--base OUT]
+       real_list.py join    FIRST.json SECOND.json ARMS.json --names FIRST SECOND
 
 `tools` must come from the packer's checkout, and gguf from llama.cpp.
 """
@@ -68,7 +73,7 @@ def donor_name(pair, part):
     decoded planes by donor and expert; the name `mxb3` itself is forward.py's own encoder."""
     codec = pair[PARTS.index(part)]
     if codec == "vq4b6":
-        return codec
+        return codec if part == "gate_up" else "vq4b6-down"
     return "mxb3-all" if pair == ["mxb3", "mxb3"] else f"{codec}-{part}"
 
 
@@ -78,8 +83,6 @@ def wanted(plan):
     for record, pair in plan["codecs"].items():
         layer, expert = map(int, record.split(":"))
         for part, codec in zip(PARTS, pair, strict=True):
-            if codec == "vq4b6" and part == "down":
-                raise ValueError(f"{record}: VQ4B6 down planes are not supported here")
             layers[layer][donor_name(pair, part)][expert, part] = codec
     return layers
 
@@ -165,7 +168,7 @@ def publish(part, path):
 
 
 def vq4b6_expert(target, planes):
-    """One expert's npz file. `planes` has its gate and up plane."""
+    """One expert's npz file. `planes` has its gate and up plane or its down plane."""
     ((_, part, codec, place),) = planes
     matrices, books = segments(place, part, codec)
     with target.with_suffix(".part").open("wb") as stream:
@@ -210,7 +213,7 @@ def convert_layer(pool, args, layer, donors):
         ]
         missing += sum(place is None for *_, place in planes)
         fresh = [p for p in planes if p[3] and done.get(f"{p[0]}:{p[1]}") != [p[2], p[3][2]]]
-        if name == "vq4b6":
+        if name.startswith("vq4b6"):
             for plane in fresh:
                 target = args.out / name / f"{layer:02d}-{plane[0]:03d}.npz"
                 jobs.append((vq4b6_expert, target, [plane]))
@@ -231,6 +234,12 @@ def convert_layer(pool, args, layer, donors):
 
 def convert(args):
     layers = wanted(read_json(args.list))
+    if args.only:
+        layers = [
+            {n: experts for n, experts in donors.items() if n == args.only} for donors in layers
+        ]
+        if not any(layers):
+            raise ValueError(f"the list has no planes for {args.only}")
     ids = defaultdict(lambda: [[] for _ in range(LAYERS)])
     for layer, donors in enumerate(layers):
         for name, experts in donors.items():
@@ -239,7 +248,9 @@ def convert(args):
         (args.out / name).mkdir(mode=0o700, parents=True, exist_ok=True)
     for name, experts in ids.items():
         # vq4.py's directory has no list: forward.py tells the two kinds apart by it.
-        path = args.out / ("done" if name == "vq4b6" else name) / "ids.json"
+        folder = {"vq4b6": "done", "vq4b6-down": "done/down"}.get(name, name)
+        path = args.out / folder / "ids.json"
+        path.parent.mkdir(mode=0o700, exist_ok=True)
         if path.is_file() and read_json(path) != experts:
             raise ValueError(f"{args.out} belongs to another list")
         write_json(path, experts)
@@ -261,15 +272,29 @@ def arms(args):
     plan = read_json(args.list)
     if len(args.work) != 1:
         raise ValueError("`arms` takes the one finished WORK folder")
-    for layer, donors in enumerate(wanted(plan)):
+    layers = wanted(plan)
+    names = {name for donors in layers for name in donors}
+    # Each donor directory comes whole from one folder: this list's own if it has it, else the shared one.
+    home = {
+        n: args.out if args.base is None or (args.out / n).is_dir() else args.base for n in names
+    }
+    for name, folder in home.items():
+        experts = [sorted({e for e, _ in donors.get(name, {})}) for donors in layers]
+        if not name.startswith("vq4b6") and read_json(folder / name / "ids.json") != experts:
+            raise ValueError(f"{folder / name} belongs to another list")
+    for layer, donors in enumerate(layers):
         packed = packed_planes(args.work, layer)
-        done = read_json(args.out / f"done/layer-{layer:02d}.json")
-        for (expert, part), codec in (item for d in donors.values() for item in d.items()):
-            place = packed.get((expert, part, codec))
-            if place is None or done.get(f"{expert}:{part}") != [codec, place[2]]:
-                raise ValueError(
-                    f"{layer}:{expert} {part}: {codec} is not converted from this folder"
-                )
+        done = {
+            folder: read_json(folder / f"done/layer-{layer:02d}.json")
+            for folder in set(home.values())
+        }
+        for name, planes in donors.items():
+            for (expert, part), codec in planes.items():
+                place = packed.get((expert, part, codec))
+                if place is None or done[home[name]].get(f"{expert}:{part}") != [codec, place[2]]:
+                    raise ValueError(
+                        f"{layer}:{expert} {part}: {codec} is not converted from this folder"
+                    )
     keep = read_json(PACK / "keep.json")["kept_experts"]
     before = {f"{layer}:{expert}" for layer in range(LAYERS) for expert in keep[str(layer)]}
     native = {
@@ -285,10 +310,10 @@ def arms(args):
         names = [donor_name(pair, part) for part in PARTS]
         donor[record] = names[0] if names[0] == names[1] else "+".join(names)
     used = {name for value in donor.values() for name in value.split("+")}
-    donors = {name: {"dir": str(args.out / name)} for name in sorted(used)}
+    donors = {name: {"dir": str(home[name] / name)} for name in sorted(used)}
     for name, entry in donors.items():
-        if name != "vq4b6":
-            entry["ids"] = str(args.out / name / "ids.json")
+        if not name.startswith("vq4b6"):
+            entry["ids"] = str(home[name] / name / "ids.json")
 
     def ordered(records):
         return sorted(records, key=lambda r: tuple(map(int, r.split(":"))))
@@ -300,22 +325,43 @@ def arms(args):
     )
 
 
+def join(args):
+    first, second = read_json(args.list), read_json(args.out)
+    donors = dict(first["donors"])
+    for name, entry in second["donors"].items():
+        if donors.setdefault(name, entry) != entry:
+            raise ValueError(f"the two files have different donors {name}")
+    one, two = args.names
+    real = first["arms"]["real"]
+    joined = {one: real, two: second["arms"]["real"], f"{one}-again": real}
+    write_json(args.arms, {"donors": donors, "null": False, "arms": joined})
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawTextHelpFormatter
     )
-    parser.add_argument("command", choices=("convert", "arms"))
+    parser.add_argument("command", choices=("convert", "arms", "join"))
     parser.add_argument("list", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("arms", type=Path, nargs="?")
-    parser.add_argument("--work", type=Path, nargs="+", required=True)
+    parser.add_argument("--work", type=Path, nargs="+")
     parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--only", metavar="DONOR", help="convert: this donor directory alone")
+    parser.add_argument(
+        "--base", type=Path, help="arms: OUT folder of a list with the same other planes"
+    )
+    parser.add_argument("--names", nargs=2, help="join: the arms' names")
     parser.add_argument("--layers", type=int, nargs="+", help="convert only these layers")
     args = parser.parse_args()
-    if (args.command == "arms") != (args.arms is not None):
-        parser.error("`arms`, and only it, needs ARMS.json")
+    if (args.command != "convert") != (args.arms is not None):
+        parser.error("`arms` and `join`, and only they, need ARMS.json")
+    if (args.command == "join") != (args.names is not None) or (args.command == "join") == (
+        args.work is not None
+    ):
+        parser.error("`join` needs --names, the others need --work")
     os.umask(0o077)
-    convert(args) if args.command == "convert" else arms(args)
+    {"convert": convert, "arms": arms, "join": join}[args.command](args)
 
 
 if __name__ == "__main__":
