@@ -684,6 +684,19 @@ for the owner stays "no measurable loss, no proven gain".
   - None of the 8 prompts is in a text that a list was fitted to. But the scores of the 4 `start` prompts helped choose the recipe of the
     lists (4a). The 4 of `start2` were never scored, so their mean is also shown alone. If it points the other way, the result is called open.
 
+### Results of the real list
+
+**News (06:47, first run): better.** 9 held-out stories, 1,152 rows, exit 0, all values finite.
+
+| Arm | Gain over `packed` (90% t interval) | Worse in | KL to `full` |
+|---|---:|---:|---:|
+| `packed` | | | 0.240 |
+| `packed-again` (noise) | -0.0008 (-0.0100 to +0.0084) | 5 of 9 | 0.241 |
+| real list | **+0.1209** (+0.0409 to +0.2009) | 1 of 9 | 0.119 |
+
+The one story that is worse loses 0.014 and is close to the full model in both (0.008 and 0.022). The gain is about 19 times the loss that
+the format alone showed in the test above. No story is in the fitted text, but the lists were fitted to requests of the same kinds.
+
 ## 4h. For the next pack: a factor on down weights (2026-12-22, 03:48, before any score)
 
 The outputs of `03u4n`'s experts seem too short, by about 11% in the first fits. A factor on each expert's down weights can correct that. The
