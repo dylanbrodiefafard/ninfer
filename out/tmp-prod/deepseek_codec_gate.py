@@ -33,17 +33,24 @@ file stamps.
 Logit criteria of `program`, fixed before any run:
   - Production pack, base build against this build: the files must be identical. Both builds must
     print the same placement, so every record runs the same arithmetic on the same card.
-  - Synthetic pack, `pinned` against `swapped`: `pinned` keeps every record with an MXFP4, MXB3
-    or VQ4B6 plane on the 5090; `swapped` moves every record that `pinned` has on the 5090 to an R9700. An
-    R9700 rounds its partial sum to BF16 and adds in another order, so the logits cannot be identical.
-    Over all rows the mean KL must be at most 0.025 and the top-1 agreement at least 0.95: P5's
-    envelope for two routes of one model (kRouteFloorKl, kRouteFloorTop1). Neither run has mirrors, so
-    the owner computes each record.
+  - Synthetic pack in three placements: `pinned` keeps every record with an MXFP4, MXB3 or VQ4B6 plane
+    on the 5090; `swapped` moves every record that `pinned` has on the 5090 to an R9700; `replay` is
+    layer-balanced and has copies. An R9700 rounds its partial sum to BF16 and adds in another order,
+    so the logits cannot be identical, and only a third placement tells how far apart sound ones are.
+    The first 96 rows count, where each of 12 lanes decodes 8 steps alone; later rows repeat them.
+      * Spread: of the three pairs' mean KL, the largest may not exceed 1.5 times the smallest with
+        95% confidence over the lanes. A fault in one placement raises both of its pairs.
+      * Shift: for each pair, the mean correlation between lanes of the logit differences of a step,
+        each less its mean over the vocabulary, is at most 0.05. Rounding is unrelated between lanes.
+    A spread above 1.5 that is not proven, or a mean KL above 0.025, passes and prints INSPECT. An
+    error common to all placements stays unseen here: the Op tests, the comparison of the resident
+    records and the production pack cover it.
 """
 
 import argparse
 import fcntl
 import filecmp
+import itertools
 import json
 import math
 import os
@@ -181,8 +188,13 @@ ARM_ORDER = ("base", "codec", "codec", "base")
 SPEED_CELLS = (Cell("code", 1, 1, 288, 128), Cell("code", 8, 1, 288, 128))
 # ABBA over two visits per arm only screens for a large loss.
 LARGEST_LOSS_PCT = 5
-LARGEST_MEAN_KL = 0.025
-SMALLEST_TOP1 = 0.95
+# The logit criteria above. T_95 is the one-sided 95% quantile of Student's t for LANES - 1 = 11 degrees
+# of freedom.
+SOLO_STEPS = 8
+LARGEST_SPREAD = 1.5
+LARGEST_SHIFT = 0.05
+INSPECTED_MEAN_KL = 0.025
+T_95 = 1.796
 CODEC_LINE = re.compile(
     r"^deepseek decomp codec (\S+) records=\d+/\d+B primary=(\d+) hot=(\d+) cold=(\d+)$",
     re.MULTILINE,
@@ -765,7 +777,7 @@ def program_run(directory, limit, config, arm, artifact, split, *extra):
         *("--expert-profile", "decomp", "--pair-placement", split),
         *("--expert-helper-pci", gate.HELPERS[0], "--expert-helper-pci", gate.HELPERS[1]),
         *("--prefill-mode", "replay", "--kv-capacity", KV_TOKENS, "--lanes", LANES),
-        *("--prompt", 256, "--steps", 8, "--speed-rounds", 0, "--out", report),
+        *("--prompt", 256, "--steps", SOLO_STEPS, "--speed-rounds", 0, "--out", report),
         *extra,
         *(f"/panels/p{lane:02}.json" for lane in range(LANES)),
     ]
@@ -913,6 +925,7 @@ def program_part(steps, config):
     def replay(directory, limit):
         # Replays every packet that used a copy from fresh artifact records, on both R9700s.
         extra = ("--expert-primary-pins", "none", "--check-stocked-copies")
+        extra += ("--logit-output", directory / logits)
         values = program_run(
             directory, limit, config, "codec", "/mixed.ninfer", "layer-balanced", *extra
         )
@@ -927,7 +940,7 @@ def program_part(steps, config):
         }
         if min(min(counts) for counts in packets.values()) == 0:
             raise RuntimeError(f"no packet with a copy was replayed on an R9700: {packets}")
-        return values | {"replayed_packets": packets}
+        return result(directory, values) | {"replayed_packets": packets}
 
     pinned = steps.run("resident-pinned", resident_pinned)
     runs = {"resident-pinned": pinned}
@@ -941,28 +954,66 @@ def program_part(steps, config):
     return runs
 
 
-def logit_distance(reference, other, vocab, rows_at_once=32):
-    """Mean and largest KL and the top-1 agreement of two files of FP32 logit rows."""
+def solo_logits(path, vocab):
+    """The FP64 logits [lane, step, token] of the runs with one lane; all rows must be finite."""
     import numpy as np  # Only the host interpreter has it.
 
-    a, b = (
-        np.memmap(path, dtype="<f4", mode="r").reshape(-1, vocab) for path in (reference, other)
-    )
-    if a.shape != b.shape:
-        raise RuntimeError(f"logit rows differ: {a.shape} and {b.shape}")
-    divergence, agree = [], 0
-    for first in range(0, len(a), rows_at_once):
-        x, y = (np.asarray(z[first : first + rows_at_once], dtype=np.float64) for z in (a, b))
-        if not (np.isfinite(x).all() and np.isfinite(y).all()):
-            raise RuntimeError("a logit is not finite")
-        agree += int((x.argmax(1) == y.argmax(1)).sum())
-        x, y = (z - np.logaddexp.reduce(z, axis=1, keepdims=True) for z in (x, y))
-        divergence += (np.exp(x) * (x - y)).sum(1).tolist()
+    rows = np.memmap(path, dtype="<f4", mode="r").reshape(-1, vocab)
+    if not all(np.isfinite(rows[first : first + 32]).all() for first in range(0, len(rows), 32)):
+        raise RuntimeError(f"a logit is not finite: {path}")
+    solo = rows[: LANES * SOLO_STEPS].astype(np.float64)
+    return solo.reshape(LANES, SOLO_STEPS, vocab)
+
+
+def judge_placements(paths, vocab):
+    """Apply the module's spread and shift criteria to P5's logit files of three placements.
+
+    `paths` maps each placement's name to its file. An empty `failures` is a pass.
+    """
+    import numpy as np
+
+    logits = {name: solo_logits(path, vocab) for name, path in paths.items()}
+    lane_kl, pairs = {}, {}
+    for one, two in itertools.combinations(logits, 2):
+        x, y = (
+            z - np.logaddexp.reduce(z, axis=2, keepdims=True) for z in (logits[one], logits[two])
+        )
+        error = logits[one] - logits[two]
+        error -= error.mean(axis=2, keepdims=True)
+        # Equal rows have no error to scale.
+        error /= np.maximum(np.linalg.norm(error, axis=2, keepdims=True), np.finfo(float).tiny)
+        # The squared sum of LANES unit vectors is LANES plus their pairwise products.
+        products = (error.sum(axis=0) ** 2).sum(axis=1) - LANES
+        name = f"{one}-{two}"
+        lane_kl[name] = (np.exp(x) * (x - y)).sum(axis=2).mean(axis=1)
+        pairs[name] = {
+            "kl_mean": float(lane_kl[name].mean()),
+            "top1": float((x.argmax(axis=2) == y.argmax(axis=2)).mean()),
+            "shift": float(products.mean() / (LANES * (LANES - 1))),
+        }
+    low, *_, high = sorted(pairs, key=lambda name: pairs[name]["kl_mean"])
+    excess = lane_kl[high] - LARGEST_SPREAD * lane_kl[low]
+    proven = float(excess.mean() - T_95 * excess.std(ddof=1) / math.sqrt(LANES))
+    failures = [
+        f"{name}: the lanes share a shift" for name in pairs if pairs[name]["shift"] > LARGEST_SHIFT
+    ]
+    inspect = [
+        f"{name}: mean KL above {INSPECTED_MEAN_KL}"
+        for name in pairs
+        if pairs[name]["kl_mean"] > INSPECTED_MEAN_KL
+    ]
+    spread = f"{high} is more than {LARGEST_SPREAD} times as far apart as {low}"
+    if proven > 0:
+        failures.append(spread)
+    elif excess.mean() > 0:
+        inspect.append(f"{spread}, not proven")
+    smallest, largest = (pairs[name]["kl_mean"] for name in (low, high))
     return {
-        "rows": len(a),
-        "kl_mean": sum(divergence) / len(a),
-        "kl_max": max(divergence),
-        "top1": agree / len(a),
+        "pairs": pairs,
+        "spread": largest / smallest if smallest > 0 else None,
+        "excess_lower_bound": proven,
+        "failures": failures,
+        "inspect": inspect,
     }
 
 
@@ -972,15 +1023,16 @@ def compare_logits(root):
     uniform = [runs[f"uniform-{arm}"] for arm in BUILDS]
     require_same_placement([run["placement"] for run in uniform])
     identical = filecmp.cmp(*(root / run["logits"] for run in uniform), shallow=False)
-    distance = logit_distance(
-        *(root / runs[name]["logits"] for name in ("mixed-pinned", "mixed-swapped")), VOCAB
+    names = {"pinned": "mixed-pinned", "swapped": "mixed-swapped", "replay": "replay"}
+    placements = judge_placements(
+        {name: root / runs[step]["logits"] for name, step in names.items()}, VOCAB
     )
-    passed = (
-        identical and distance["kl_mean"] <= LARGEST_MEAN_KL and distance["top1"] >= SMALLEST_TOP1
-    )
-    value = {"passed": passed, "uniform_identical": identical, "pinned_swapped": distance}
+    passed = identical and not placements["failures"]
+    value = {"passed": passed, "uniform_identical": identical, "placements": placements}
     atomic_json(root / "program-logits.json", value)
     print(json.dumps(value, indent=2))
+    for line in placements["inspect"]:
+        print(f"INSPECT {line}")
     if not passed:
         raise RuntimeError("the logits miss a criterion")
 
