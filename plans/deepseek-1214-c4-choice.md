@@ -3,7 +3,7 @@
 As of Tuesday, 2026-12-22, early morning. Production starts on Wednesday, about 09:00.
 
 **I recommend pack B.** It stores the experts that coding uses about twice as precisely as today's pack, covers News far better and gives turn
-control much more precision. With one request it is about 3 to 4% slower. How much of coding it covers is about the same as today.
+control much more precision. With one request it is about 3 to 4% slower than today's pack on the same new server. How much of coding it covers is about the same as today.
 
 **What you decide:** which pack goes first, and whether 3 to 4% less speed with one request is fine. Every new pack costs about that much.
 
@@ -28,7 +28,8 @@ control much more precision. With one request it is about 3 to 4% slower. How mu
 - **Missed:** the share of the model's expert use that falls on experts left out of the pack. **Read coding and Recent private chats as "about equal", not as
   better:** the same texts were used to choose the packs.
 - **Turn control:** how the model starts and ends a turn with thinking off, for example with a tool call instead of prose.
-- **Speed:** all packs on the same new server. It can be off by about half a point.
+- **Speed here compares pack with pack:** all four on the same new server, with the experts spread over the cards in the same new, more even
+  way. It can be off by about half a point. Tuesday evening's speed test measures this same comparison.
 - **A** uses only known storage formats. It is the safe choice if B's new format fails in the finished pack.
 
 **On 25 of your recent coding sessions that no pack was chosen on,** every new pack misses slightly less than today's. The gain is consistent,
@@ -71,8 +72,11 @@ pack was chosen with all coding tasks, though not with recent private chats.
 - **recent private chats** was told as 4.2% missed. It is 4.6 to 4.7%.
 - **B's storage error on coding** was told as .060. It is .072, because its second parts use today's formats.
 - **A was rebuilt** to stay under your 5% limit.
-- **New R9700 programs** make every pack faster, today's most. Against today's pack on today's programs, B would be about 0.5% slower with one
-  request and 2.7% faster with four.
+- **Against this morning's production,** two other things change, and both speed up every pack. Both are calculated and won't be measured on
+  Tuesday evening:
+  - *New R9700 programs.* With them, B would be about 0.5% slower than today's production with one request and 2.7% faster with four.
+  - *A more even spread of the experts over the cards.* It would add about 6% with one request and 11% with four. That was calculated for
+    today's pack.
 
 ## Risks
 
