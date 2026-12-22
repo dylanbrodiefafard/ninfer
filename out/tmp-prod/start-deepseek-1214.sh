@@ -628,7 +628,7 @@ server_argv=(
   --speculation-log "/src/$telemetry/deepseek-speculation.jsonl"
   --host 0.0.0.0 --port "$port" --model-id deepseek
   --max-concurrency 16 --max-context "$max_context" --kv-capacity 2970000
-  --kv-ram-capacity 6144 --kv-ram-system-prompts 16
+  --kv-ram-capacity 6144 --kv-ram-system-prompts 48
   --default-thinking-token-budget 8192 --pending-timeout-ms 900000 --default-max-tokens 32768
   --temperature 1.0 --top-p 1.0 --no-p-less-sampling
   --request-log-jsonl /dev/fd/3
