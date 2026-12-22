@@ -99,6 +99,7 @@ constexpr std::string_view kUsage =
   --expert-helper-pci ADDRESS  select an R9700 by PCI address
   --expert-profile NAME        select cal1, code or decomp on the 1214 superset
   --expert-primary-pins auto|none|FILE  the decomp records the 5090 must own (default auto)
+  --expert-placement-counts SHA256:FILE  route counts that place the decomp records
   --expert-helper-margin MIB   64 to 512 (default) of two helpers' record budgets stay unallocated
   --pair-placement MODE        band (default), interleaved, symmetric-mirrors, ranked-mirrors,
                                or layer-balanced
@@ -148,6 +149,7 @@ struct Options {
     bool content_identity = false;
     std::string expert_profile;
     std::string expert_primary_pins;
+    std::string expert_placement_counts;
     std::optional<std::uint32_t> helper_margin_mib;
     bool check_stocked_copies        = false;
     bool resident_only               = false;
@@ -187,6 +189,8 @@ Options parse(int argc, char** argv) {
             o.expert_profile = take();
         } else if (a == "--expert-primary-pins") {
             o.expert_primary_pins = take();
+        } else if (a == "--expert-placement-counts") {
+            o.expert_placement_counts = take();
         } else if (a == "--expert-helper-margin") {
             o.helper_margin_mib = ninfer::parse_expert_helper_margin_flag(take());
         } else if (a == "--out") {
@@ -1260,7 +1264,8 @@ int run(const Options& o) {
     const std::vector<Stream> streams = read_streams(o);
     ninfer::DeviceContext device(0);
     const ninfer::artifact::Reader reader(o.weights);
-    const ds::LoadedModel model(reader, device, nullptr, o.expert_profile, o.expert_primary_pins);
+    const ds::LoadedModel model(reader, device, nullptr, o.expert_profile, o.expert_primary_pins,
+                                o.expert_placement_counts);
     // Without --kv-capacity, 4,096 tokens per lane (flex: 196,608 tokens, three extents).
     const auto capacity =
         o.kv_capacity.value_or(o.flex_mirrors ? 196608 : std::int64_t{o.lanes} * 4096);

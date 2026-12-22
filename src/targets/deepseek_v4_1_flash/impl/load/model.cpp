@@ -8,16 +8,21 @@
 #include "artifact/binder.h"
 #include "artifact/typed_binding.h"
 
+#include <openssl/evp.h>
+
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <initializer_list>
+#include <iterator>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -803,9 +808,10 @@ std::vector<ExpertRecordFile> ExpertRecordFiles::layer_records(std::size_t layer
 
 LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
                          artifact::LoadProgress* progress, std::string_view expert_profile,
-                         std::string_view expert_primary_pins)
-    : LoadedModel(reader, device, progress,
-                  bind_model(reader, expert_profile, expert_primary_pins)) {}
+                         std::string_view expert_primary_pins,
+                         std::string_view expert_placement_counts)
+    : LoadedModel(reader, device, progress, bind_model(reader, expert_profile, expert_primary_pins),
+                  expert_placement_counts) {}
 
 std::string LoadedModel::continuation_content_identity(const artifact::Reader& reader,
                                                        bool dspark) const {
@@ -843,7 +849,99 @@ std::string LoadedModel::continuation_content_identity(const artifact::Reader& r
 
 namespace {
 
-std::vector<std::uint64_t> selected_route_prior(Checkpoint checkpoint, const BoundModel& bound) {
+[[noreturn]] void reject_counts(const std::string& what) {
+    throw std::invalid_argument("--expert-placement-counts: " + what);
+}
+
+std::string sha256_hex(std::string_view content) {
+    std::array<unsigned char, 32> digest{};
+    unsigned bytes = 0;
+    if (EVP_Digest(content.data(), content.size(), digest.data(), &bytes, EVP_sha256(), nullptr) !=
+            1 ||
+        bytes != digest.size()) {
+        throw std::runtime_error("cannot compute the SHA-256 of the placement counts");
+    }
+    constexpr std::string_view hex = "0123456789abcdef";
+    std::string text;
+    for (const auto value : digest) {
+        text += hex[value >> 4U];
+        text += hex[value & 15U];
+    }
+    return text;
+}
+
+} // namespace
+
+std::vector<std::uint64_t> read_placement_counts(const ExpertRecordFiles& experts,
+                                                 std::string_view pinned_file) {
+    const std::size_t colon = pinned_file.find(':');
+    if (colon != 64 || colon + 1 == pinned_file.size()) { reject_counts("expected SHA256:FILE"); }
+    const std::string name(pinned_file.substr(colon + 1));
+    std::ifstream file(name, std::ios::binary);
+    if (!file) { reject_counts("cannot read " + name); }
+    const std::string content{std::istreambuf_iterator<char>(file), {}};
+    if (sha256_hex(content) != pinned_file.substr(0, colon)) {
+        reject_counts(name + " does not have the given SHA-256");
+    }
+
+    constexpr std::size_t source_width = kCheckpointExperts;
+    // The slot of each active expert, by layer and source ID.
+    std::vector<std::optional<std::size_t>> slots(experts.active.size() * source_width);
+    std::size_t records = 0;
+    for (std::size_t layer = 0; layer < experts.active.size(); ++layer) {
+        for (const auto& record : experts.active[layer].records) {
+            slots.at(layer * source_width + static_cast<std::size_t>(record.source_id)) = records++;
+        }
+    }
+    std::vector<std::optional<std::uint64_t>> given(records);
+    std::istringstream lines(content);
+    std::string line;
+    while (std::getline(lines, line)) {
+        if (line.empty() || line.front() == '#') { continue; }
+        std::size_t layer   = 0;
+        std::size_t source  = 0;
+        std::uint64_t count = 0;
+        const char* end     = line.data() + line.size();
+        // Each number must be followed by `separator`, or by the end of the line after the last.
+        const auto number = [end](const char* at, char separator, auto& value) -> const char* {
+            if (at == nullptr) { return nullptr; }
+            const auto [next, error] = std::from_chars(at, end, value);
+            if (error != std::errc{}) { return nullptr; }
+            if (separator == '\0') { return next == end ? next : nullptr; }
+            return next != end && *next == separator ? next + 1 : nullptr;
+        };
+        const char* at = number(line.data(), ':', layer);
+        at             = number(at, ' ', source);
+        at             = number(at, '\0', count);
+        if (at == nullptr) { reject_counts("expected layer:source count, got " + line); }
+        if (layer >= experts.active.size() || source >= source_width ||
+            !slots[layer * source_width + source]) {
+            reject_counts("the pack has no expert for " + line);
+        }
+        auto& slot = given[*slots[layer * source_width + source]];
+        if (slot) { reject_counts("a second count: " + line); }
+        slot = count;
+    }
+    const auto missing = std::ranges::count(given, false, &std::optional<std::uint64_t>::has_value);
+    if (missing != 0) {
+        reject_counts("no count for " + std::to_string(missing) + " of the pack's experts");
+    }
+    std::vector<std::uint64_t> counts(records);
+    std::ranges::transform(given, counts.begin(), [](const auto& count) { return count.value(); });
+    return counts;
+}
+
+namespace {
+
+std::vector<std::uint64_t> selected_route_prior(Checkpoint checkpoint, const BoundModel& bound,
+                                                std::string_view pinned_counts) {
+    if (!pinned_counts.empty()) {
+        if (bound.experts.profile != "decomp") {
+            throw std::invalid_argument(
+                "--expert-placement-counts requires the decomp expert profile");
+        }
+        return read_placement_counts(bound.experts, pinned_counts);
+    }
     if (bound.experts.profile != "decomp") {
         const auto counts =
             expert_route_prior(checkpoint, bound.expert_keep, bound.experts.profile);
@@ -866,16 +964,18 @@ std::vector<std::uint64_t> selected_route_prior(Checkpoint checkpoint, const Bou
 } // namespace
 
 ExpertInventory bind_expert_inventory(const artifact::Reader& reader, std::string_view profile,
-                                      std::string_view primary_pins) {
+                                      std::string_view primary_pins,
+                                      std::string_view placement_counts) {
     auto bound  = bind_model(reader, profile, primary_pins);
-    auto counts = selected_route_prior(artifact_checkpoint(reader), bound);
+    auto counts = selected_route_prior(artifact_checkpoint(reader), bound, placement_counts);
     return {.files = std::move(bound.experts), .counts = std::move(counts)};
 }
 
 LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
-                         artifact::LoadProgress* progress, BoundModel bound)
+                         artifact::LoadProgress* progress, BoundModel bound,
+                         std::string_view expert_placement_counts)
     : checkpoint_(artifact_checkpoint(reader)),
-      expert_counts_(selected_route_prior(checkpoint_, bound)),
+      expert_counts_(selected_route_prior(checkpoint_, bound, expert_placement_counts)),
       dense_(artifact::materialize(reader, bound.plan, device, progress)),
       engram_hash_(std::move(bound.token_map), bound.multipliers, bound.head_sizes,
                    bound.head_offsets),
@@ -886,6 +986,11 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
         {kHeadSizes, std::nullopt},
         {kTokenMap, std::nullopt},
     }};
+    // The first 64 characters are the counts' SHA-256.
+    const std::string counts_id(expert_placement_counts.empty()
+                                    ? std::string_view("compiled")
+                                    : expert_placement_counts.substr(0, 64));
+    std::fprintf(stderr, "deepseek expert placement counts=%s\n", counts_id.c_str());
     engram_binding_                         = reader.tensor_content_identity(binding);
     const std::vector<std::byte> vocabulary = dense_.take_resource_bytes(bound.vocabulary);
     vocabulary_.assign(reinterpret_cast<const char*>(vocabulary.data()), vocabulary.size());

@@ -386,6 +386,7 @@ GenerationService::GenerationService(ServeOptions options, LoadProgress load_pro
     engine_options.expert_pair_split         = options_.expert_pair_split;
     engine_options.expert_helper_margin_mib  = options_.expert_helper_margin_mib;
     engine_options.expert_primary_pins       = options_.expert_primary_pins;
+    engine_options.expert_placement_counts   = options_.expert_placement_counts;
     engine_options.qsa_select_budget         = options_.qsa_select_budget;
     engine_options.expert_prefill_activation = options_.expert_prefill_activation;
     engine_options.prefill_mode              = options_.prefill_mode;

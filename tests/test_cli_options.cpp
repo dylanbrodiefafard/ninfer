@@ -64,6 +64,10 @@ int main() {
         parse({"ninfer", "model.ninfer", "--prompt", "hi", "--expert-primary-pins", "pins.txt"})
                 .expert_primary_pins == "pins.txt",
         "CLI did not forward the primary's pinned records");
+    failures += check(
+        parse({"ninfer", "model.ninfer", "--prompt", "hi", "--expert-placement-counts", "c.txt"})
+                .expert_placement_counts == "c.txt",
+        "CLI did not forward the placement counts file");
     {
         const auto two = parse({"ninfer", "model.ninfer", "--prompt", "hi", "--expert-helper-pci",
                                 "0000:13:00.0", "--expert-helper-pci", "0000:2A:00.0",

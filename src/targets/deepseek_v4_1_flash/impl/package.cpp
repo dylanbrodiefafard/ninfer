@@ -190,9 +190,10 @@ void Package::validate_options(const EngineOptions& options,
 std::unique_ptr<LoadedModel> Package::load(const artifact::Reader& reader, DeviceContext& device,
                                            artifact::LoadProgress* progress,
                                            std::string_view expert_profile,
-                                           std::string_view expert_primary_pins) {
+                                           std::string_view expert_primary_pins,
+                                           std::string_view expert_placement_counts) {
     return std::make_unique<LoadedModel>(reader, device, progress, expert_profile,
-                                         expert_primary_pins);
+                                         expert_primary_pins, expert_placement_counts);
 }
 
 Package::Frontend Package::make_frontend(const LoadedModel& model) {

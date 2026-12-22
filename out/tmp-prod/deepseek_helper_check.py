@@ -25,8 +25,8 @@ Running `op`, `sanitizer`, `disk` or `kernels` again skips the steps that passed
 binary.
 
 --adopt runs on the CPU. It takes over a pass of `op`, `sanitizer`, `disk` or `kernels` from the
-build before the last change to the server, if the part's programs and every compiled object but the
-Engine's own are byte-identical. The other parts run on every build.
+earlier build, if the part's programs and every compiled object but CHANGED_OBJECTS are
+byte-identical. The other parts run on every build.
 """
 
 import argparse
@@ -46,15 +46,15 @@ import deepseek_codec_gate as codec
 import deepseek_main_gate as gate
 from deepseek_codec_gate import Limit
 
-BUILD = Path("/build/deepseek-1214-next-typed")
-# The build before the last change to the server, and its results. --adopt takes over its passes.
+BUILD = Path("/build/deepseek-1214-placement-counts")
+# The build whose own runs passed. --adopt takes them over.
 EARLIER_BUILD = Path("/build/deepseek-1214-next")
 EARLIER_ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-next"
 BASE = Path("/build/deepseek-1214-c4-v9k")
 # The benchmark with the kernels of 2c2f36006, which deepseek-1214-c4-v9k has.
 BASE_BENCH = BUILD / "bench-base/today"
 BASE_BENCH_SHA256 = "979276bcada3111496daae915084f62fe8d7ee6a3761348b016c5e4932215fbc"
-ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-next-typed"
+ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-placement-counts"
 # Any sealed plan of the production pack: it holds the server's arguments, image and file paths.
 PLAN = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-c4-v7-gate/plan.json"
 HELPER_TEST = "tests/ninfer_deepseek_v4_1_flash_helper_real_test"
@@ -118,8 +118,38 @@ ADOPTED_PROGRAMS = {
     "disk": tuple(DISK_TESTS),
     "kernels": (codec.HIP_TEST, KERNEL_BENCH, "bench-base/today"),
 }
-# The one object that the change to the server may alter.
-CHANGED_OBJECT = "src/CMakeFiles/ninfer_engine.dir/runtime/engine/engine.cpp.o"
+# The objects that the changes to the server since the earlier build alter: host code that knows its
+# options and errors, and the parity programs. None holds a kernel.
+ENGINE = "src/CMakeFiles/ninfer_engine.dir"
+DEEPSEEK = "src/targets/deepseek_v4_1_flash/CMakeFiles/ninfer_deepseek_v4_1_flash"
+FLASH_NEXT = "src/targets/qwen3_8_flash_next/CMakeFiles/ninfer_qwen3_8_flash_next"
+CHANGED_OBJECTS = (
+    f"{ENGINE}/runtime/engine/engine.cpp.o",
+    f"{ENGINE}/targets/registry.cpp.o",
+    *(
+        f"{ENGINE}/targets/{target}/impl/{name}.cpp.o"
+        for target in ("deepseek_v4_1_flash", "qwen3_8_flash_next")
+        for name in ("package", "engine/engine_program")
+    ),
+    *(
+        f"src/CMakeFiles/ninfer_serve.dir/serve/{name}.cpp.o"
+        for name in (
+            "generation_service",
+            "http_server",
+            "metrics",
+            "request_log",
+            "responses_http",
+            "serve_options",
+            "translate",
+        )
+    ),
+    f"{DEEPSEEK}.dir/impl/load/model.cpp.o",
+    *(
+        f"{DEEPSEEK}_{name}.dir/__/__/__/tools/parity/deepseek_v4_1_flash/{name}.cpp.o"
+        for name in ("dspark", "p5", "parity")
+    ),
+    f"{FLASH_NEXT}_parity.dir/__/__/__/tools/parity/qwen3_8_flash_next/parity.cpp.o",
+)
 ENTRY = codec.ENTRY.replace("deepseek_codec_gate.py --worker", Path(__file__).name)
 
 
@@ -466,7 +496,7 @@ def builder_digests(build, paths):
 def adopt(part):
     """Take over the earlier build's pass of a part.
 
-    Its programs, and every object of the server but CHANGED_OBJECT, must be byte-identical.
+    Its programs, and every object of the server but CHANGED_OBJECTS, must be byte-identical.
     """
     if any(ROOT.glob(f"{part}*")):
         raise RuntimeError(f"{part} has already run on this build or been taken over")
@@ -476,7 +506,8 @@ def adopt(part):
     if builder_digests(EARLIER_BUILD, tested) != value["binaries"]:
         raise RuntimeError(f"{earlier} is not of {EARLIER_BUILD} as it is now")
     programs = ADOPTED_PROGRAMS[part]
-    find = ("find", "src", "-name", "*.o", "-not", "-path", CHANGED_OBJECT)
+    changed_objects = [word for path in CHANGED_OBJECTS for word in ("-not", "-path", path)]
+    find = ("find", "src", "-name", "*.o", *changed_objects)
     objects = [
         sorted(gate.run("docker", "exec", "-w", str(build), gate.BUILDER, *find).split())
         for build in (EARLIER_BUILD, BUILD)

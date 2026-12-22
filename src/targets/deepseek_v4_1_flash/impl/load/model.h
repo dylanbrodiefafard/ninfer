@@ -118,13 +118,25 @@ struct ExpertInventory {
  *                  with a plane whose codec is not IqExpertCodecTraits::helper_default
  *   none           no record
  *   a file         one `layer:source` per line; blank lines and lines starting with # are skipped
- * Every value but auto needs the decomp profile. Throws artifact::ArtifactError as LoadedModel
- * does and std::invalid_argument for an unusable pin list or a pack with more codecs than the
- * mixed schedule has slots.
+ * Every value but auto needs the decomp profile. `placement_counts` (--expert-placement-counts,
+ * SHA256:FILE) replaces the compiled route counts of the decomp profile: one `layer:source count`
+ * per line, comments as above, for exactly the experts of the pack. Throws
+ * artifact::ArtifactError as LoadedModel does and std::invalid_argument for an unusable pin or
+ * count list or a pack with more codecs than the mixed schedule has slots.
  */
 [[nodiscard]] ExpertInventory bind_expert_inventory(const artifact::Reader& reader,
-                                                    std::string_view profile      = {},
-                                                    std::string_view primary_pins = {});
+                                                    std::string_view profile          = {},
+                                                    std::string_view primary_pins     = {},
+                                                    std::string_view placement_counts = {});
+
+/**
+ * Reads the counts that `pinned_file`, the value SHA256:FILE of --expert-placement-counts, gives
+ * the active rows of a bound decomp pack, in slot order. Throws std::invalid_argument for an
+ * unreadable file, contents without the given lowercase hexadecimal SHA-256, a malformed line, an
+ * expert that the pack lacks or that has two counts, and an expert of the pack without a count.
+ */
+[[nodiscard]] std::vector<std::uint64_t> read_placement_counts(const ExpertRecordFiles& experts,
+                                                               std::string_view pinned_file);
 
 /**
  * The resident dense model: every tensor of Sections 5 and 6 in device memory, except the token
@@ -147,7 +159,8 @@ class LoadedModel {
 public:
     LoadedModel(const artifact::Reader& reader, DeviceContext& device,
                 artifact::LoadProgress* progress = nullptr, std::string_view expert_profile = {},
-                std::string_view expert_primary_pins = {});
+                std::string_view expert_primary_pins     = {},
+                std::string_view expert_placement_counts = {});
 
     LoadedModel(const LoadedModel&)            = delete;
     LoadedModel& operator=(const LoadedModel&) = delete;
@@ -156,7 +169,7 @@ public:
 
     [[nodiscard]] Checkpoint checkpoint() const noexcept { return checkpoint_; }
 
-    // Compiled placement policy for this checkpoint and packed expert inventory.
+    // The route counts that place the packed experts: compiled, or of the given counts file.
     [[nodiscard]] std::span<const std::uint64_t> expert_counts() const noexcept {
         return expert_counts_;
     }
@@ -181,7 +194,8 @@ public:
 
 private:
     LoadedModel(const artifact::Reader& reader, DeviceContext& device,
-                artifact::LoadProgress* progress, BoundModel bound);
+                artifact::LoadProgress* progress, BoundModel bound,
+                std::string_view expert_placement_counts);
 
     Checkpoint checkpoint_;
     std::vector<std::uint64_t> expert_counts_;

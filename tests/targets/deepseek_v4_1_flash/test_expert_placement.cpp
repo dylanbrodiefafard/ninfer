@@ -1,10 +1,13 @@
 // Exact DeepSeek-V4.1-Flash expert placement on the compiled counts and real record inventory.
 // The optional artifact check reads its directory only, not any tensor payload.
 
+#include "targets/deepseek_v4_1_flash/impl/load/model.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/expert_placement.h"
 #include "targets/deepseek_v4_1_flash/impl/runtime/expert_route_prior.h"
 
 #include "artifact/reader.h"
+
+#include <openssl/evp.h>
 
 #include <algorithm>
 #include <array>
@@ -13,10 +16,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <numeric>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -1342,6 +1348,73 @@ void check_legacy_replay_file_ranges() {
             "legacy IQ extra offsets must skip native overrides");
 }
 
+// Writes a counts file and returns the option value that pins it.
+std::string pinned(const std::filesystem::path& path, std::string_view content) {
+    std::ofstream(path, std::ios::binary) << content;
+    std::array<unsigned char, 32> digest{};
+    require(EVP_Digest(content.data(), content.size(), digest.data(), nullptr, EVP_sha256(),
+                       nullptr) == 1,
+            "cannot compute a SHA-256");
+    std::string value;
+    for (const auto byte : digest) {
+        std::array<char, 3> hex{};
+        std::snprintf(hex.data(), hex.size(), "%02x", static_cast<unsigned>(byte));
+        value += hex.data();
+    }
+    return value + ":" + path.string();
+}
+
+// A counts file is read by source ID in any order, and only with its own SHA-256 and pack.
+void check_placement_counts() {
+    TypedInventory inventory;
+    // The pack lacks the first `layer` experts of each layer, so a source ID is not its row.
+    for (std::size_t layer = 0; layer < inventory.files.active.size(); ++layer) {
+        for (auto& record : inventory.files.active[layer].records) {
+            record.source_id += static_cast<std::int32_t>(layer);
+        }
+    }
+    const auto path  = std::filesystem::temp_directory_path() / "ninfer-placement-counts-test.txt";
+    const auto lines = [&](const std::string& skipped) {
+        std::string text = "# comment\n\n";
+        for (std::size_t layer = inventory.files.active.size(); layer-- > 0;) {
+            for (std::size_t row = TypedInventory::kWidth; row-- > 0;) {
+                const auto source = layer + row;
+                const auto key    = std::to_string(layer) + ":" + std::to_string(source);
+                if (key != skipped) {
+                    text += key + " " + std::to_string(1000 * layer + source) + "\n";
+                }
+            }
+        }
+        return text;
+    };
+    const auto counts = ds::read_placement_counts(inventory.files, pinned(path, lines("")));
+    require(counts.size() == inventory.counts.size(), "a counts file must cover every record");
+    for (std::size_t slot = 0; slot < counts.size(); ++slot) {
+        const auto layer = slot / TypedInventory::kWidth;
+        require(counts[slot] == 1000 * layer + layer + slot % TypedInventory::kWidth,
+                "a count must belong to its layer and source ID");
+    }
+    const auto rejects = [&](const std::string& value, const char* what) {
+        try {
+            static_cast<void>(ds::read_placement_counts(inventory.files, value));
+        } catch (const std::invalid_argument&) { return; }
+        throw std::runtime_error(what);
+    };
+    rejects(pinned(path, lines("7:9")), "an expert without a count must be rejected");
+    for (const char* line : {"7:9 1\n", "7:5 1\n", "7:300 1\n", "40:0 1\n", "0:384 1\n", "0:0\n",
+                             "0:0 1 \n", "0:0 -1\n", "0 0 1\n", "0:0 1x\n"}) {
+        rejects(pinned(path, lines("") + line),
+                "a second, foreign or malformed count must be rejected");
+    }
+    const auto value = pinned(path, lines(""));
+    rejects(value.substr(65), "a file without its SHA-256 must be rejected");
+    rejects(value.substr(0, 65), "a SHA-256 without a file must be rejected");
+    std::ofstream(path, std::ios::app) << "\n";
+    rejects(value, "a changed file must be rejected");
+    std::filesystem::remove(path);
+    rejects(value, "a missing file must be rejected");
+}
+
 } // namespace
 
 int main() {
@@ -1358,6 +1431,7 @@ int main() {
         check_codecs_on_every_card();
         check_low_bit_codec_in_bulk();
         check_codec_slots();
+        check_placement_counts();
         check_typed_upload();
         check_legacy_replay_file_ranges();
         // The bring-up plan: no helper records.

@@ -75,6 +75,7 @@ struct ServeOptions {
     std::optional<ExpertPairSplit> expert_pair_split;
     std::optional<std::uint32_t> expert_helper_margin_mib;
     std::string expert_primary_pins;
+    std::string expert_placement_counts;
     std::optional<QsaSelectBudget> qsa_select_budget;
     std::optional<ExpertPrefillActivation> expert_prefill_activation;
     std::optional<PrefillMode> prefill_mode;

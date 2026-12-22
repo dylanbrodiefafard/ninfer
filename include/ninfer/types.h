@@ -432,6 +432,10 @@ struct EngineOptions {
     // or the path of a layer:source list. Empty is auto, which pins the source MXFP4 records
     // of a pack without per-record codecs. Other targets reject a value.
     std::string expert_primary_pins;
+    // DeepSeek decomp only: SHA256:FILE of the `layer:source count` lines, one for each expert of
+    // the pack, that replace the compiled route counts of the startup placement. Empty keeps the
+    // compiled ones. Other targets reject a value.
+    std::string expert_placement_counts;
     // DeepSeek with two static helpers only; unset selects ExpertPairSplit::Ranked. Other targets
     // and layouts reject a value.
     std::optional<ExpertPairSplit> expert_pair_split;

@@ -541,10 +541,11 @@ struct Package {
     static void validate_options(const EngineOptions& options,
                                  const std::filesystem::path& sysfs_root = "/sys");
     // Binds and materializes the dense model; the reader must outlive the call only.
-    // `expert_primary_pins` is EngineOptions::expert_primary_pins.
+    // `expert_primary_pins` and `expert_placement_counts` are the EngineOptions of these names.
     [[nodiscard]] static std::unique_ptr<LoadedModel>
     load(const artifact::Reader& reader, DeviceContext& device, artifact::LoadProgress* progress,
-         std::string_view expert_profile = {}, std::string_view expert_primary_pins = {});
+         std::string_view expert_profile = {}, std::string_view expert_primary_pins = {},
+         std::string_view expert_placement_counts = {});
     [[nodiscard]] static Frontend make_frontend(const LoadedModel& model);
     [[nodiscard]] static std::unique_ptr<Program>
     create_program(const LoadedModel& model, const EngineOptions& options, DeviceContext& device);
