@@ -113,9 +113,9 @@ __global__ void bound_record_scales(std::uint8_t* records, std::size_t stride, s
     for (int i = 0; i < 4; ++i) { d[i] = (d[i] & 0x83FF83FF83FF83FFULL) | 0x2400240024002400ULL; }
 }
 
-// The same for the codecs with power-of-two scales, whose chunks end in one-byte exponent words (128
-// UE8M0 scales of MXFP4, 16 base words of MXB3): `words` U64s of them, set to 121 .. 124, which also
-// keeps out the words the formats do not admit.
+// The same for the codecs with power-of-two scales, whose chunks end in one-byte exponent words
+// (128 UE8M0 scales of MXFP4, 16 base words of MXB3): `words` U64s of them, set to 121 .. 124,
+// which also keeps out the words the formats do not admit.
 __global__ void bound_exponent_words(std::uint8_t* records, std::size_t stride, std::size_t plane,
                                      std::size_t chunks, std::size_t chunk_bytes,
                                      std::size_t offset, int words) {

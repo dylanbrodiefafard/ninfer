@@ -1000,9 +1000,9 @@ constexpr std::array<IqExpertCodecPair, kDistinct> kMxb3MixedPairs{{
 
 // --- Lane decode ---------------------------------------------------------------------------
 
-// What the Op's Column<Mxfp4> or Column<Mxb3> holds of one chunk: weight[ib][s][0..1] are the lane's
-// int8 weights of group 2 s + kh, bytes in the order 0, 2, 4, 6, 1, 3, 5, 7, and scale[ib] their
-// scale in the row.
+// What the Op's Column<Mxfp4> or Column<Mxb3> holds of one chunk: weight[ib][s][0..1] are the
+// lane's int8 weights of group 2 s + kh, bytes in the order 0, 2, 4, 6, 1, 3, 5, 7, and scale[ib]
+// their scale in the row.
 struct LaneDecode {
     std::uint32_t weight[8][2][2];
     float scale[8];
@@ -1041,8 +1041,7 @@ __global__ void decode_mxb3_lanes(const std::uint8_t* chunks, LaneDecode* out) {
     const int lane = static_cast<int>(threadIdx.x);
     for (int b = lane; b < 64; b += 32) {
         const std::uint64_t entries = ops::iq::kMxb3Books[b];
-        books[b]                    = {static_cast<std::uint32_t>(entries),
-                                       static_cast<std::uint32_t>(entries >> 32)};
+        books[b] = {static_cast<std::uint32_t>(entries), static_cast<std::uint32_t>(entries >> 32)};
     }
     __syncthreads();
     const int g       = lane & 7;
@@ -1058,9 +1057,9 @@ __global__ void decode_mxb3_lanes(const std::uint8_t* chunks, LaneDecode* out) {
         reinterpret_cast<const std::uint32_t*>(chunk + mxb3::descriptor_offset(g, r));
     raw.descriptors[0] = descriptors[0];
     raw.descriptors[1] = descriptors[1];
-    raw.bases = *reinterpret_cast<const std::uint16_t*>(chunk + mxb3::base_offset(g));
-    const auto rows = mxb3::exchange(raw, r);
-    auto& result    = out[32 * static_cast<std::size_t>(blockIdx.x) + lane];
+    raw.bases          = *reinterpret_cast<const std::uint16_t*>(chunk + mxb3::base_offset(g));
+    const auto rows    = mxb3::exchange(raw, r);
+    auto& result       = out[32 * static_cast<std::size_t>(blockIdx.x) + lane];
     for (int ib = 0; ib < 8; ++ib) {
         const auto book = books[mxb3::book_index(rows.descriptors, ib)];
         for (int s = 0; s < 2; ++s) {
@@ -1072,9 +1071,9 @@ __global__ void decode_mxb3_lanes(const std::uint8_t* chunks, LaneDecode* out) {
     }
 }
 
-// Every weight of random chunks with scale words over the codec's whole admitted range (MXFP4: eight
-// per segment in [0, 252]; MXB3: one base word in [8, 252]), decoded by the gfx1201 instructions the
-// Op uses, against the format's reference: exact.
+// Every weight of random chunks with scale words over the codec's whole admitted range (MXFP4:
+// eight per segment in [0, 252]; MXB3: one base word in [8, 252]), decoded by the gfx1201
+// instructions the Op uses, against the format's reference: exact.
 void check_lanes(Totals& totals, IqExpertCodec codec,
                  void (*kernel)(const std::uint8_t*, LaneDecode*)) {
     constexpr int kChunks = 256;

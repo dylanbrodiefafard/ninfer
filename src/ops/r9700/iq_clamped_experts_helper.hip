@@ -47,9 +47,9 @@
 // inputs, so the order assigned by the LDS cursors within an expert does not affect the output
 // bits. For MXFP4, whose scales are powers of two, e is the plain integer sum and the range sum is
 // acc = fma(e, 2^(s - 128) xs, acc) over all of the range's sub-blocks. MXB3's levels are powers of
-// two, e = d0 << level, and its row factor takes the place of d / 8. |e| <= 32 x 43 x 128 x 31 < 2^23
-// (MXB3: 32 x 96 x 128 x 8): the integer products are exact 24-bit multiplies and e is exact in
-// FP32.
+// two, e = d0 << level, and its row factor takes the place of d / 8. |e| <= 32 x 43 x 128 x 31 <
+// 2^23 (MXB3: 32 x 96 x 128 x 8): the integer products are exact 24-bit multiplies and e is exact
+// in FP32.
 //
 // --- Column ownership -------------------------------------------------------------------------
 //
@@ -330,8 +330,8 @@ __device__ __forceinline__ int other_row(int value) {
 
 // Hides a register's value from the optimizer at this point: work feeding it cannot move below
 // the point (volatile asm keeps program order). The WMMA paths place one after every
-// kLaunderInterval sub-blocks' accumulation; without them the compiler issues all eight sub-blocks' WMMAs first and
-// holds their results.
+// kLaunderInterval sub-blocks' accumulation; without them the compiler issues all eight
+// sub-blocks' WMMAs first and holds their results.
 __device__ __forceinline__ void launder(float& value) {
     // NOLINTNEXTLINE(portability-no-assembler): an empty asm with a read-write VGPR operand
     asm volatile("" : "+v"(value));
@@ -348,8 +348,8 @@ __device__ __forceinline__ void launder(float& value) {
 // in .x and 4..7 in .y, so a group decodes with one subtraction and one XOR per word. Compact
 // (4 bytes per entry, the Simt-only kernels of max_tokens = 1, bound by DRAM: half the LDS and
 // staging, and one 4-byte LDS read per group): byte b holds 8 (g + 1) of weight b in bits 3..4 and
-// (g + 1) of weight b + 4 in bits 0..1. MXB3's table is its 64 books unchanged (512 bytes), read once
-// per sub-block.
+// (g + 1) of weight b + 4 in bits 0..1. MXB3's table is its 64 books unchanged (512 bytes), read
+// once per sub-block.
 
 template <std::size_t N>
 struct GridTable {
@@ -380,7 +380,7 @@ constexpr GridTable<2048> iq1m_biased_grid() {
 __constant__ GridTable<256> kIq2XxsGrid = copy_grid(iq::kIq2xxsGrid);
 __constant__ GridTable<512> kIq2XsGrid  = copy_grid(iq::kIq2xsGrid);
 
-__constant__ GridTable<64> kMxb3Books   = copy_grid(iq::kMxb3Books);
+__constant__ GridTable<64> kMxb3Books = copy_grid(iq::kMxb3Books);
 
 constexpr GridTable<1024> iq1m_compact_grid() {
     GridTable<1024> table{}; // two 32-bit entries per word, entry i in word i / 2
@@ -467,8 +467,8 @@ struct Codec<IqExpertCodec::Mxb3> : iq::Mxb3Chunk {
 template <class C>
 inline constexpr bool kFloatScales = std::is_same_v<C, Codec<IqExpertCodec::Mxfp4>>;
 template <class C>
-inline constexpr bool kEvenOddWeights = std::is_same_v<C, Codec<IqExpertCodec::Mxfp4>> ||
-                                        std::is_same_v<C, Codec<IqExpertCodec::Mxb3>>;
+inline constexpr bool kEvenOddWeights =
+    std::is_same_v<C, Codec<IqExpertCodec::Mxfp4>> || std::is_same_v<C, Codec<IqExpertCodec::Mxb3>>;
 template <class C>
 inline constexpr bool kShiftLevels = std::is_same_v<C, Codec<IqExpertCodec::Mxb3>>;
 
@@ -925,8 +925,8 @@ __device__ __forceinline__ float close_super_block(float sum, const typename Col
 // sub-block swapped: byte 32 j + 16 (t % 2) + 8 (t / 2) + i holds activation k = 32 j + 8 t + i,
 // so a column lane's two groups t = kh and 2 + kh of sub-block j are one 16-byte read at
 // 32 j + 16 kh. For MXFP4 and MXB3 each eight-byte word also holds its codes in the order of the
-// decoded weights (kEvenOddWeights). A row stride of K + 16 keeps those reads 16-byte aligned and puts the
-// columns of a WMMA A read in different banks.
+// decoded weights (kEvenOddWeights). A row stride of K + 16 keeps those reads 16-byte aligned and
+// puts the columns of a WMMA A read in different banks.
 
 __device__ __forceinline__ void load_sub_block(GlobalBytes p, uint4& lo_pair, uint4& hi_pair) {
     const auto* v = reinterpret_cast<const __attribute__((address_space(1))) V4*>(p);
@@ -1071,8 +1071,8 @@ __device__ __forceinline__ void wmma_sub_block(const uint4& a, const std::uint32
     }
 }
 
-// An exact partial sum times its level (Column::level): a 24-bit product, or for a kShiftLevels codec
-// a left shift, which needs no sign extension of the sum's low 24 bits.
+// An exact partial sum times its level (Column::level): a 24-bit product, or for a kShiftLevels
+// codec a left shift, which needs no sign extension of the sum's low 24 bits.
 template <class C>
 __device__ __forceinline__ int apply_level(int sum, int level) {
     if constexpr (kShiftLevels<C>) {
@@ -1087,7 +1087,9 @@ __device__ __forceinline__ int apply_level(int sum, int level) {
 template <class C>
 __device__ __forceinline__ int sub_block_sum(const WmmaI32& d0, const WmmaI32& d1, int v,
                                              int level0, int level1) {
-    if constexpr (C::kScalePer16) { return apply_level<C>(d0[v], level0) + apply_level<C>(d1[v], level1); }
+    if constexpr (C::kScalePer16) {
+        return apply_level<C>(d0[v], level0) + apply_level<C>(d1[v], level1);
+    }
     if constexpr (kFloatScales<C>) { return d0[v]; }
     return apply_level<C>(d0[v], level0);
 }
