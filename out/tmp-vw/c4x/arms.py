@@ -168,10 +168,10 @@ def new_shares(directories):
 
 
 def combine(shares, weights, reduce):
-    """Weighted value of each expert. A layer uses only the workloads measured there."""
+    """Weighted value of each expert. A layer uses only the weighted workloads measured there."""
     total, used = np.zeros((LAYERS, N)), np.zeros((LAYERS, 1))
-    for name, halves in shares.items():
-        value = reduce(halves[0], halves[1])
+    for name in sorted(weights.keys() & shares.keys()):
+        value = reduce(*shares[name])
         known = ~np.isnan(value).any(1, keepdims=True)
         total += np.where(known, weights[name] * np.nan_to_num(value), 0)
         used += known * weights[name]

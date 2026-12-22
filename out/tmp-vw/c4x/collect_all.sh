@@ -13,12 +13,10 @@ news=$root/news
 if [[ ${1:-} == --build-news ]]; then
     measure=/ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-1214-measure
     [[ ! -e $news/panel ]] || { echo "$news/panel exists; move it away to rebuild" >&2; exit 2; }
-    # Built aside and renamed, so the collection never sees half a corpus.
-    staged=$root/news-build-$(date +%s)
+    # The test manifest names files by absolute path, so the panel is built in place. The corpus
+    # manifest is written last: the collection never sees half a corpus.
     PYTHONPATH=$measure CUDA_VISIBLE_DEVICES='' OMP_NUM_THREADS=2 PYTHONDONTWRITEBYTECODE=1 \
-        chrt --idle 0 "$measure/out/tmp-measure/.venv/bin/python3.11" "$D/inputs.py" "$staged" --news
-    mkdir -p "$news"
-    mv "$staged" "$news/panel"
+        chrt --idle 0 "$measure/out/tmp-measure/.venv/bin/python3.11" "$D/inputs.py" "$news/panel" --news
     C4X_ROOT=$news exec "$D/collect.sh" --check
 fi
 [[ ${1:-} == --until && $# == 2 ]] || { sed -n '5,7p' "$0"; exit 2; }

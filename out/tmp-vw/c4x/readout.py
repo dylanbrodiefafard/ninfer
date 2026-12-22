@@ -5,11 +5,18 @@ the full model). `turn` rows also report the mean distance of log P(think-close)
 turn) from the full model, and `start` rows the log-odds of starting with prose. Intervals are 95%
 bootstraps over clusters (task, story, function or session), two clusters or fewer have none.
 
-With --verdict it also applies the rule fixed before the run (plans/deepseek-1214-c4-experts.md):
-  1. An arm fails if the paired KL of any workload is worse than `packed` by more than 0.002 nats on
-     average, if its prose log-odds are not lower, or if a turn distance grows by more than 0.1.
-  2. Among the others, the lowest weighted mean KL wins; an arm with fewer 3-bit experts wins if it
-     is within 0.002 nats of that.
+With --verdict it also applies the rule fixed before any score was read:
+
+  1. An arm fails on a workload if its paired KL against `packed` is worse by more than 0.002 nats on
+     average and the 95% interval of the difference lies above zero. It fails on turn starts if prose
+     is more likely than in `packed`, and on turn control if a distance grows by more than 0.1, in both
+     cases with the same condition on the interval.
+  2. Among the arms that pass, the lowest weighted mean KL wins. If a 3-bit arm with fewer 3-bit
+     experts is within 0.002 nats of it, or their paired 95% interval contains zero, that arm wins.
+  3. `packed` wins only if no 3-bit arm passes with a lower weighted KL.
+
+Intervals resample groups. A workload with one group has none, and cannot fail an arm: it is named as
+such. Without all weighted workloads the verdict is provisional, on the weights of those present.
 
 usage: readout.py [--verdict ARMS.json] RESULT_DIR...    (each is runs/NAME-SEAL/result)
 """
@@ -62,43 +69,78 @@ def line(label, clusters, value):
     print(f"    {label:22s} {mean:+.4f}{interval(values)}")
 
 
+def draws(rows, workload, value, count=4000):
+    """Mean of `value` over the rows of a workload, and its bootstrap over groups."""
+    sums = np.array([(sum(map(value, g)), len(g)) for g in rows[workload].values()], float)
+    mean = float(sums[:, 0].sum() / sums[:, 1].sum())
+    if len(sums) < 2:
+        return mean, None
+    # The same groups are drawn for every arm, so differences between arms stay paired.
+    seed = np.random.default_rng([len(sums), *workload.encode()])
+    picked = sums[seed.integers(len(sums), size=(count, len(sums)))].sum(1)
+    return mean, picked[:, 0] / picked[:, 1]
+
+
+def above_zero(sample):
+    return sample is not None and np.percentile(sample, 2.5) > 0
+
+
 def verdict(rows, arms, weights):
-    """Weighted KL and the fixed rule. A workload's value is the mean over all of its rows."""
-    packed, tested = "packed", [a for a in arms if a.startswith("book-") or a == "packed"]
+    books = [a for a in arms if a.startswith("book-")]  # By rising number of 3-bit experts.
+    present = {w: x for w, x in weights.items() if w in rows}
+    absent = sorted({*weights, "start", "turn"} - set(rows))
+    alone = sorted(w for w in {*present, "start", "turn"} & set(rows) if len(rows[w]) < 2)
+    if not present:
+        raise SystemExit("no weighted workload has scores")
+    total = sum(present.values())
 
-    def mean(workload, value):
-        return float(np.mean([value(r) for group in rows[workload].values() for r in group]))
-
-    absent = sorted(set(weights) - set(rows))
-    if absent or not {"start", "turn"} <= set(rows):
-        print(f"verdict: incomplete, no scores for {absent or 'start or turn'}")
-        return
-    scored, passed = {}, []
-    for arm in tested:
-        kl = {w: mean(w, lambda r, a=arm: r[a]["kl_full"]) for w in weights}
-        base = {w: mean(w, lambda r: r[packed]["kl_full"]) for w in weights}
-        scored[arm] = sum(weights[w] * kl[w] for w in weights) / sum(weights.values())
-        reasons = [w for w in weights if kl[w] - base[w] > KL_MARGIN]
-        if arm != packed:
-            if mean("start", lambda r, a=arm: prose(r[a]) - prose(r[packed])) >= 0:
-                reasons.append("prose")
-            for f in ("tc", "eos"):
-                growth = mean(
-                    "turn",
-                    lambda r, a=arm, f=f: (
-                        abs(r[a][f] - r["full"][f]) - abs(r[packed][f] - r["full"][f])
-                    ),
-                )
-                if growth > TURN_MARGIN:
-                    reasons.append(f)
-        print(
-            f"  {arm:12s} weighted KL {scored[arm]:.4f}  {'fails: ' + ' '.join(reasons) if reasons else 'passes'}"
+    def weighted(value):
+        """The weighted mean of a per-row value and its joint bootstrap."""
+        parts = [(x / total, *draws(rows, w, value)) for w, x in present.items()]
+        return (
+            sum(x * mean for x, mean, _ in parts),
+            sum(x * (mean if sample is None else sample) for x, mean, sample in parts),
         )
-        if not reasons:
+
+    def failures(arm):
+        tests = [(w, w, KL_MARGIN, lambda r: r[arm]["kl_full"] - r["packed"]["kl_full"])
+                 for w in present]  # fmt: skip
+        if "start" in rows:
+            tests.append(("prose", "start", 0, lambda r: prose(r[arm]) - prose(r["packed"])))
+        if "turn" in rows:
+            for f in ("tc", "eos"):
+                tests.append(
+                    (f, "turn", TURN_MARGIN, lambda r, f=f: abs(r[arm][f] - r["full"][f])
+                     - abs(r["packed"][f] - r["full"][f]))
+                )  # fmt: skip
+        for label, workload, margin, value in tests:
+            mean, sample = draws(rows, workload, value)
+            if mean > margin and above_zero(sample):
+                yield label
+
+    scored, passed = {}, []
+    for arm in ("packed", *books):
+        scored[arm], _ = weighted(lambda r, a=arm: r[a]["kl_full"])
+        failed = [] if arm == "packed" else list(failures(arm))
+        print(
+            f"  {arm:10s} weighted KL {scored[arm]:.4f}",
+            " ".join(["fails:", *failed] if failed else []),
+        )
+        if arm != "packed" and not failed:
             passed.append(arm)
-    least = min(scored[a] for a in passed)
-    # `arms` lists the mixes by rising number of 3-bit experts, after `packed`.
-    print("verdict:", next(a for a in passed if scored[a] <= least + KL_MARGIN))
+    if alone:
+        print("  one group only, so no interval:", " ".join(alone))
+    better = [a for a in passed if scored[a] < scored["packed"]]
+    choice = "packed"
+    if better:
+        best = min(better, key=scored.get)
+        for arm in better:  # The first that ties with the best has the fewest 3-bit experts.
+            _, gap = weighted(lambda r, a=arm: r[a]["kl_full"] - r[best]["kl_full"])
+            if scored[arm] <= scored[best] + KL_MARGIN or not above_zero(np.asarray(gap)):
+                choice = arm
+                break
+    state = f"provisional, without {' '.join(absent)}" if absent else "complete"
+    print(f"verdict ({state}): {choice}")
 
 
 def main():

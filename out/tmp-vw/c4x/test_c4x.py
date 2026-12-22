@@ -183,27 +183,50 @@ class Merge(unittest.TestCase):
         self.assertEqual(decoder["counts"][0], 0)
 
 
-class Verdict(unittest.TestCase):
-    def run_rule(self, scores):
-        """`scores`: arm -> (KL, prose probability)."""
+class Combine(unittest.TestCase):
+    def test_workloads_without_a_weight_have_no_say(self):
+        code, work = np.full((40, 384), 1 / 384), np.zeros((40, 384))
+        shares = {"code": [code, code], "work": [work, work]}
+        np.testing.assert_allclose(arms.combine(shares, {"code": 0.5}, np.minimum), code)
 
-        def row(arm):
-            kl, visible = scores[arm]
+
+BASE = {"full": (0, 0.1, 0), "packed": (0.05, 0.9, 0)}
+
+
+class Verdict(unittest.TestCase):
+    """Three groups a workload; `spread` moves an arm's KL up and down between them."""
+
+    def run_rule(self, scores, weights=None, missing=()):
+        def row(arm, group):
+            kl, visible, spread = scores[arm]
+            kl += spread * (group - 1)
             return {"kl_full": kl, "target": float(np.log1p(-visible)), "tc": -1.0, "eos": -2.0}
 
-        rows = {w: {"g": [{a: row(a) for a in scores}]} for w in ("code", "start", "turn")}
+        weights = weights or {"code": 0.7, "news": 0.3}
+        rows = {
+            w: {str(g): [{a: row(a, g) for a in scores}] for g in range(3)}
+            for w in ("code", "news", "start", "turn")
+            if w not in missing
+        }
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            readout.verdict(rows, list(scores), {"code": 1.0})
-        return out.getvalue().split()[-1]
+            readout.verdict(rows, list(scores), weights)
+        return out.getvalue().splitlines()[-1]
 
-    def test_fewer_raises_win_within_the_margin(self):
-        full, packed = {"full": (0, 0.1)}, {"packed": (0.05, 0.9)}
-        close = {"book-1000": (0.031, 0.5), "book-2000": (0.030, 0.4)}
-        self.assertEqual(self.run_rule(full | packed | close), "book-1000")
-        clear = {"book-1000": (0.040, 0.5), "book-2000": (0.030, 0.4)}
-        self.assertEqual(self.run_rule(full | packed | clear), "book-2000")
-        prose = {"book-1000": (0.040, 0.5), "book-2000": (0.030, 0.95)}
-        self.assertEqual(self.run_rule(full | packed | prose), "book-1000")
+    def test_choice(self):
+        for one, two, expected in (
+            ((0.031, 0.5, 0), (0.030, 0.4, 0), "book-1000"),  # Within the margin.
+            ((0.040, 0.5, 0), (0.030, 0.4, 0), "book-2000"),  # Clearly better.
+            ((0.040, 0.5, 0.03), (0.030, 0.4, 0), "book-1000"),  # The interval contains zero.
+            ((0.040, 0.5, 0), (0.030, 0.95, 0), "book-1000"),  # More prose at turn starts.
+            ((0.060, 0.5, 0), (0.070, 0.4, 0), "packed"),
+        ):
+            with self.subTest(expected=expected, one=one, two=two):
+                line = self.run_rule(BASE | {"book-1000": one, "book-2000": two})
+                self.assertEqual(line, f"verdict (complete): {expected}")
+
+    def test_missing_news_is_provisional(self):
+        line = self.run_rule(BASE | {"book-1000": (0.03, 0.5, 0)}, missing=("news",))
+        self.assertEqual(line, "verdict (provisional, without news): book-1000")
 
 
 if __name__ == "__main__":
