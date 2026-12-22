@@ -258,24 +258,50 @@ class CodecGateTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "swapped placement needs"):
             codec.swapped_map(assignment, {"layers": layers}, [10 * size, 98 * size, 98 * size])
 
-    def test_logit_distance(self):
+    def test_judge_placements(self):
         try:
             import numpy as np
         except ImportError:
             self.skipTest("NumPy is not installed")
-        with tempfile.TemporaryDirectory() as directory:
-            one, two = Path(directory) / "one", Path(directory) / "two"
-            rows = np.random.default_rng(1).normal(size=(70, 11)).astype("<f4")
-            rows.tofile(one)
-            (rows + 3).astype("<f4").tofile(two)
-            same = codec.logit_distance(one, two, 11)
-            self.assertEqual((same["rows"], same["top1"]), (70, 1.0))
-            self.assertLess(abs(same["kl_max"]), 1e-6)
-            rows[:7] = -rows[:7]
-            rows.tofile(two)
-            other = codec.logit_distance(one, two, 11)
-            self.assertGreater(other["kl_mean"], 0.01)
-            self.assertAlmostEqual(other["top1"], 0.9)
+        random = np.random.default_rng(1)
+        vocab, rows = 4096, codec.LANES * codec.SOLO_STEPS
+        model = random.normal(size=(rows, vocab))
+        noise = {name: 0.1 * random.normal(size=model.shape) for name in ("a", "b", "c")}
+        # Later rows are not judged, but must be finite.
+        later = random.normal(size=(5, vocab))
+
+        def judge(later=later, **changed):
+            with tempfile.TemporaryDirectory() as directory:
+                paths = {name: Path(directory) / name for name in noise}
+                for name, path in paths.items():
+                    solo = model + changed.get(name, noise[name])
+                    np.concatenate((solo, later)).astype("<f4").tofile(path)
+                return codec.judge_placements(paths, vocab)
+
+        sound = judge()
+        self.assertEqual((sound["failures"], sound["inspect"]), ([], []))
+        # The KL of a small logit error is half its variance.
+        self.assertAlmostEqual(sound["pairs"]["a-b"]["kl_mean"], 0.01, delta=0.001)
+        self.assertLess(abs(sound["pairs"]["a-b"]["shift"]), 0.01)
+
+        self.assertRegex(judge(c=2 * noise["c"])["failures"][0], "times as far apart as a-b")
+        # One lane alone proves no spread.
+        one_lane = noise["c"].copy()
+        one_lane[: codec.SOLO_STEPS] *= 5
+        unproven = judge(c=one_lane)
+        self.assertEqual(unproven["failures"], [])
+        self.assertIn("not proven", unproven["inspect"][-1])
+
+        shifted = judge(c=noise["c"] + 0.05 * random.normal(size=vocab))
+        self.assertEqual(
+            shifted["failures"], [f"{pair}: the lanes share a shift" for pair in ("a-c", "b-c")]
+        )
+        far = judge(**{name: 2 * value for name, value in noise.items()})
+        self.assertEqual((far["failures"], len(far["inspect"])), ([], 3))
+        self.assertEqual(judge(**dict.fromkeys(noise, 0))["failures"], [])
+        for bad in ({"later": later * np.nan}, {"b": noise["b"] + np.inf}):
+            with self.assertRaisesRegex(RuntimeError, "not finite"):
+                judge(**bad)
 
     def test_timed_run_mark_covers_only_the_served_part(self):
         with tempfile.TemporaryDirectory() as directory:
