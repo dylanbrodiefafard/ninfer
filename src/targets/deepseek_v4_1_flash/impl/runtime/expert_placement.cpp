@@ -402,12 +402,36 @@ struct BankPrefix {
     std::int32_t certain = 0;
 };
 
+// Seconds per encoded byte of a codec's planes over those of IQ2_XS, on the 5090 and on an R9700.
+// The model's read rates are IQ2_XS's.
+struct CodecService {
+    double primary = 1.0;
+    double helper  = 1.0;
+};
+
+// In IqExpertCodec order. The 5090 values of MXFP4 and MXB3 are from the time per expert at one
+// token (IQ2_XS 9.5 us, MXFP4 14.2, MXB3 11.6); at eight tokens they are about a tenth lower.
+// IQ1_M, IQ2_XXS and VQ4B6 were not timed there.
+//
+// The R9700 values are the mean at 4 and 12 tokens of routed calls with 40 owned experts per layer
+// (2026-12-21): IQ1_M 1.02 and 1.00, IQ2_XXS 1.01 and 1.08, MXFP4 0.80 and 0.81, MXB3 0.83 and
+// 0.83, VQ4B6 0.89 and 0.94. One value serves both planes, so a lone MXFP4 down plane, 0.74 alone,
+// is charged about 8% too much.
+constexpr std::array<CodecService, ops::kIqExpertCodecCount> kCodecService{{
+    {1.0, 1.01},  // IQ1_M
+    {1.0, 1.05},  // IQ2_XXS
+    {1.0, 1.0},   // IQ2_XS
+    {0.81, 0.80}, // MXFP4
+    {0.86, 0.83}, // MXB3
+    {1.0, 0.92},  // VQ4B6
+}};
+
 // The bytes `side` (0 Primary, 1 Hot, 2 Cold) would read at its rate in the time it serves one
 // record: the encoded planes, each scaled by its codec's service factor on that GPU.
 double service_bytes(ops::IqExpertCodecPair pair, std::size_t side) {
     const auto factor = [side](ops::IqExpertCodec codec) {
-        const auto& traits = ops::iq_codec_traits(codec);
-        return side == 0 ? traits.primary_service : traits.helper_service;
+        const auto& service = kCodecService.at(static_cast<std::size_t>(codec));
+        return side == 0 ? service.primary : service.helper;
     };
     return static_cast<double>(ops::iq_gate_up_plane_bytes(pair.gate_up)) * factor(pair.gate_up) +
            static_cast<double>(ops::iq_down_plane_bytes(pair.down)) * factor(pair.down);

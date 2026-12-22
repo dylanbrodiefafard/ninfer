@@ -1251,16 +1251,25 @@ ExpertSource artifact_experts(const LayerPlanes& planes) {
     };
 }
 
-// The kDistinct records of codec pair `pair` stored back to back in `path`.
-ExpertSource file_experts(const std::filesystem::path& path, IqExpertCodecPair pair) {
-    const auto bytes = static_cast<std::size_t>(ops::iq_expert_record_bytes(pair));
-    if (std::filesystem::file_size(path) != bytes * kDistinct) {
-        throw std::runtime_error(path.string() + ": not eight records of the codec pair");
+// The kDistinct records of codec pair `pair` that tools/parity/deepseek_v4_1_flash/book_records.py
+// stored in `path`: `title` padded with zeros to the header's size, then the records back to back.
+ExpertSource file_experts(const std::filesystem::path& path, IqExpertCodecPair pair,
+                          const std::string& title) {
+    constexpr std::size_t kHeaderBytes = 32;
+    const auto bytes     = static_cast<std::size_t>(ops::iq_expert_record_bytes(pair));
+    std::string expected = title;
+    expected.resize(kHeaderBytes, '\0');
+    std::string header(kHeaderBytes, '\0');
+    std::ifstream stored(path, std::ios::binary);
+    if (!stored.read(header.data(), static_cast<std::streamsize>(kHeaderBytes)) ||
+        header != expected ||
+        std::filesystem::file_size(path) != kHeaderBytes + bytes * kDistinct) {
+        throw std::runtime_error(path.string() + ": not eight records with the header " + title);
     }
     return [=](int d, test::iq_record::Expert& expert, std::vector<std::uint8_t>& record) {
         record.resize(bytes);
         std::ifstream file(path, std::ios::binary);
-        file.seekg(static_cast<std::streamoff>(bytes) * d);
+        file.seekg(static_cast<std::streamoff>(kHeaderBytes + bytes * static_cast<std::size_t>(d)));
         if (!file.read(reinterpret_cast<char*>(record.data()),
                        static_cast<std::streamsize>(bytes))) {
             throw std::runtime_error(path.string() + ": read failed");
@@ -1341,13 +1350,15 @@ void run_sanitizer_pair(IqExpertCodecPair pair, IqExpertRouting routing, std::ui
 // mixed launches with it beside every other codec.
 struct BookCodec {
     IqExpertCodec codec;
+    // The definition of its stored bytes, as in book_records.py.
+    int revision;
     const MixedPairs& mixed;
 
     [[nodiscard]] IqExpertCodecPair pair() const { return {codec, codec}; }
 };
 
-constexpr BookCodec kMxb3{IqExpertCodec::Mxb3, kMxb3MixedPairs};
-constexpr BookCodec kVq4b6{IqExpertCodec::Vq4b6, kVq4b6MixedPairs};
+constexpr BookCodec kMxb3{IqExpertCodec::Mxb3, 1, kMxb3MixedPairs};
+constexpr BookCodec kVq4b6{IqExpertCodec::Vq4b6, 2, kVq4b6MixedPairs};
 
 void run_book_codec(const BookCodec& book, Totals& totals, SpecialScope scope) {
     std::uint64_t seed = 20261221;
@@ -1393,8 +1404,12 @@ int main(int argc, char** argv) {
             const BookCodec& book = mxb3 ? kMxb3 : kVq4b6;
             const auto cases      = mode.substr(mxb3 ? 6 : 7);
             if (cases == "-records" && argc == 3) {
-                run_stored_records(book.pair(), IqExpertRouting::Target,
-                                   file_experts(argv[2], book.pair()), "encoded", 11, totals);
+                const std::string title{ops::iq_codec_traits(book.codec).slug};
+                run_stored_records(
+                    book.pair(), IqExpertRouting::Target,
+                    file_experts(argv[2], book.pair(),
+                                 title + " records " + std::to_string(book.revision) + "\n"),
+                    "encoded", 11, totals);
             } else if (cases.empty() || cases == "-sanitizer") {
                 run_book_codec(book, totals,
                                cases.empty() ? SpecialScope::Full : SpecialScope::Sanitizer);

@@ -28,8 +28,8 @@ build and results directories.
    mixed packets at every narrow width, staged and through the mailbox. For IQ, the eight codec pairs
    of the GGUF. A failure is reported at the end and does not stop the other steps.
 2. **Speed** (`uniform-*.log`, `routed-*.log`, `summary.txt`): both formats against IQ2_XS in forward
-   and reverse order. The summary's time per byte is `helper_service` in
-   `include/ninfer/ops/iq_expert_record.h`.
+   and reverse order. The summary's time per byte is the R9700 value of `kCodecService` in
+   `src/targets/deepseek_v4_1_flash/impl/runtime/expert_placement.cpp`.
 3. **If time remains:** mixed packets of all five codecs (`mixed.log`), the launch cost of the mixed
    schedule and of an unrouted codec (`launch-cost.log`), and 4,096-column prefill (`prefill.log`).
 

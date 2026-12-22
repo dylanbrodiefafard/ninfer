@@ -1,7 +1,8 @@
 """Encode eight real experts in one book-coded format, `mxb3` or `vq4b6` in both planes, for
 `ninfer_iq_clamped_experts_test --mxb3-records` or `--vq4b6-records`.
 
-The output is the records back to back, each its gate|up plane, then its down plane. Each
+The output is a header of 32 bytes, "CODEC records REVISION" and a line feed padded with zeros, then the
+records back to back, each its gate|up plane, then its down plane. Each
 stored plane is decoded again and its relative squared error against the source printed, so a wrong
 source tensor, importance row or layout shows before any device run. CPU only.
 """
@@ -28,10 +29,13 @@ from tools.reference.deepseek_v4_1_flash.ninfer_decode import PLANE_DECODERS
 SHAPES = {"gate_up": (2 * INTERMEDIATE, HIDDEN), "down": (HIDDEN, INTERMEDIATE)}
 
 
+# Format, revision and encoder. The revision, equal to the test's, rises when the meaning of stored bytes
+# changes, so the test refuses records of an older definition.
 CODECS = {
-    "mxb3": ("MXB3_BOOK64", encode_mxb3_planes),
-    "vq4b6": ("VQ4B6_BOOK32", partial(encode_vq4b6_planes, threads=4)),
+    "mxb3": ("MXB3_BOOK64", 1, encode_mxb3_planes),
+    "vq4b6": ("VQ4B6_BOOK32", 2, partial(encode_vq4b6_planes, threads=4)),
 }
+HEADER_BYTES = 32
 
 
 def relative_error(plane, native, part, format_name):
@@ -58,11 +62,12 @@ def main():
         metavar="LAYER:ID",
     )
     args = parser.parse_args()
-    format_name, encode = CODECS[args.codec]
+    format_name, revision, encode = CODECS[args.codec]
     source = Source(args.source)
     reader = gguf.GGUFReader(args.collection / "imatrix-llama-collector.gguf")
     keep = json.loads((args.collection / "extras.receipt.json").read_text())["kept_experts"]
     with args.output.open("xb") as output:
+        output.write(f"{args.codec} records {revision}\n".encode().ljust(HEADER_BYTES, b"\0"))
         for name in args.experts:
             layer, expert = map(int, name.split(":"))
             for part in SHAPES:

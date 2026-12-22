@@ -94,8 +94,6 @@ enum class IqExpertCodec : std::uint8_t { Iq1M, Iq2Xxs, Iq2Xs, Mxfp4, Mxb3, Vq4b
  *                    a codec without them lives on the 5090
  *   helper_default   those kernels passed their GPU qualification; until then a record with a plane
  *                    of the codec leaves the 5090 only on request (--expert-primary-pins)
- *   primary_service  5090 and R9700 seconds per encoded byte, relative to the read rate the
- *   helper_service   placement model gives that device
  */
 struct IqExpertCodecTraits {
     std::string_view slug;
@@ -103,25 +101,12 @@ struct IqExpertCodecTraits {
     std::int64_t table_bytes;
     bool helper;
     bool helper_default;
-    double primary_service;
-    double helper_service;
 };
 
-/**
- * In IqExpertCodec order. The MXFP4 and MXB3 primary factors are their measured 5090 time per
- * expert at one token (IQ2_XS 9.5 us, MXFP4 14.2, MXB3 11.6) over their bytes, relative to IQ2_XS;
- * at eight tokens they are about a tenth lower.
- *
- * Their helper factors are the R9700 Op's time per record byte over IQ2_XS's in routed calls with
- * 40 owned experts per layer (2026-12-21, two legs within 3.1%): MXB3   0.830 at 4 tokens, 0.828 at
- * 12 MXFP4  0.796 at 4 tokens, 0.809 at 12; alone in gate|up 0.801 and 0.817, in down 0.738 and
- * 0.746 One factor serves both planes, so a lone MXFP4 down plane is charged about 8% too much.
- * IQ1_M and IQ2_XXS were not timed against IQ2_XS.
- */
+/** In IqExpertCodec order. */
 inline constexpr IqExpertCodecTraits kIqExpertCodecs[]{
-    {"iq1_m", 56, 0, true, true, 1.0, 1.0},   {"iq2_xxs", 66, 0, true, true, 1.0, 1.0},
-    {"iq2_xs", 74, 0, true, true, 1.0, 1.0},  {"mxfp4", 136, 0, true, false, 0.81, 0.80},
-    {"mxb3", 105, 0, true, true, 0.86, 0.83}, {"vq4b6", 57, 4096, true, false, 1.0, 1.0},
+    {"iq1_m", 56, 0, true, true},  {"iq2_xxs", 66, 0, true, true}, {"iq2_xs", 74, 0, true, true},
+    {"mxfp4", 136, 0, true, true}, {"mxb3", 105, 0, true, true},   {"vq4b6", 57, 4096, true, true},
 };
 inline constexpr std::size_t kIqExpertCodecCount = std::size(kIqExpertCodecs);
 static_assert(kIqExpertCodecs[static_cast<std::size_t>(IqExpertCodec::Mxfp4)].slug == "mxfp4");
