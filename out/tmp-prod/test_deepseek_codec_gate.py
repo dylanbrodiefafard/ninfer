@@ -93,7 +93,7 @@ class CodecGateTest(unittest.TestCase):
                     return changed
                 if "sha256sum" in argv:
                     return f"{sha}  test"
-                return digests[0] if argv[-1].endswith(base) else digests[1]
+                raise AssertionError(argv)
 
             with tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
@@ -108,6 +108,7 @@ class CodecGateTest(unittest.TestCase):
                     mock.patch.object(codec, "results_root", lambda build: root / build),
                     mock.patch.object(codec, "ROOT", target),
                     mock.patch.object(gate, "run", run),
+                    mock.patch.object(codec, "compare_kernels", mock.Mock(side_effect=digests)),
                 ):
                     codec.adopt(part)
                 return json.loads((target / "racecheck.json").read_text())
@@ -441,7 +442,7 @@ root = Path(sys.argv[1])
 codec.ROOT, codec.TIMED_RUN = root, root / "TIMED-RUN"
 codec.gate.check_production = codec.gate.check_memory = lambda: None
 codec.locks_free = lambda part: True
-codec.require_kernels = lambda config: None
+codec.require_helper_check = lambda config: None
 codec.launch_argv = lambda config, part: ["docker", "run"]
 sys.argv = ["gate", "--execute", "--only", "served"]
 codec.main()
@@ -476,29 +477,31 @@ codec.main()
             with self.assertRaises(RuntimeError):
                 codec.op_cases(text)
 
-    def test_the_r9700_parts_need_a_pass_of_the_same_kernels(self):
-        config = {"binaries": {"codec": {codec.HIP_TEST: "a"}}}
+    def test_the_r9700_parts_need_the_helper_check_of_the_same_build(self):
+        built = {gate.SERVER: "s", codec.HIP_TEST: "a"}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            receipt = root / "kernels.json"
-            (root / "plan.json").write_text(json.dumps(config))
+            (root / "plan.json").write_text(json.dumps({"binaries": {"codec": built}}))
             started = mock.Mock(side_effect=InterruptedError)
             with (
-                mock.patch.object(codec, "KERNELS_RECEIPT", receipt),
+                mock.patch.object(codec, "HELPER_CHECK", root / "check"),
                 mock.patch.object(codec, "ROOT", root),
                 mock.patch.object(gate, "check_production", started),
             ):
-                for part in ("program", "served", "margin"):
-                    with self.assertRaisesRegex(RuntimeError, "kernels first"):
-                        codec.execute(part)
-                receipt.write_text('{"sha256": "b"}')
-                with self.assertRaisesRegex(RuntimeError, "another R9700 test"):
-                    codec.execute("program")
+                (root / "check").mkdir()
+                for passed in codec.HELPER_CHECK_PARTS:
+                    receipt = root / f"check/{passed}.json"
+                    for part in ("program", "served", "margin"):
+                        with self.assertRaisesRegex(RuntimeError, f"{passed} first"):
+                            codec.execute(part)
+                    receipt.write_text(json.dumps({"binaries": built | {gate.SERVER: "other"}}))
+                    with self.assertRaisesRegex(RuntimeError, "another build"):
+                        codec.execute("program")
+                    receipt.write_text(json.dumps({"binaries": built}))
                 started.assert_not_called()
-                receipt.write_text('{"sha256": "a"}')
                 with self.assertRaises(InterruptedError):
                     codec.execute("program")
-                receipt.unlink()
+                (root / "check/op.json").unlink()
                 with self.assertRaises(InterruptedError):
                     codec.execute("primary")
 

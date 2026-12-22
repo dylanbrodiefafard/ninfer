@@ -664,12 +664,12 @@ def test_failures_end_the_output(host):
 
 
 def test_a_failed_codec_gate_ends_the_evening_unless_told_to_go_on(host):
-    host.broken = {"primary": "x"}
-    with pytest.raises(RuntimeError, match="FAILED codec gate primary"):
+    host.broken = {"program": "x"}
+    with pytest.raises(RuntimeError, match="FAILED codec gate program"):
         host.run()
     assert host.order[-1][:2] == ("codec", "primary")
-    assert "codec gate primary: stopped (1)" in pack.FAILED.read_text()
-    with pytest.raises(RuntimeError, match="FAILED codec gate primary"):
+    assert "codec gate program: stopped (1)" in pack.FAILED.read_text()
+    with pytest.raises(RuntimeError, match="FAILED codec gate program"):
         host.run(go_on=True)
     assert ("a", "starts") in [row[:2] for row in host.order]
 

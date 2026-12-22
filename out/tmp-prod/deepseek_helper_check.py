@@ -211,10 +211,6 @@ def kernels(directory, limit, _config, _visits):
                 directory, limit, f"{mode}-{card}", test, [test, *options], codec.op_cases, **env
             )
     compare_kernels(directory, limit)
-    # deepseek_codec_gate.py starts no part on the R9700s without this receipt.
-    codec.atomic_json(
-        Path("/ab/kernels.json"), {"sha256": gate.digest(test), "run": str(directory)}
-    )
 
 
 def bench(directory, limit, arm, pairs, *options):
@@ -353,14 +349,20 @@ def worker(part, visits):
     config = json.loads(Path("/plan.json").read_text())
     directory = Path(tempfile.mkdtemp(prefix=f"{part}-", dir="/ab"))
     directory.chmod(0o755)
-    print(f"server: SHA-256 {gate.digest(BUILD / gate.SERVER)}", flush=True)
+    # deepseek_codec_gate.py requires some of these receipts. A failed repetition leaves none.
+    receipt = Path("/ab") / f"{part}.json"
+    receipt.unlink(missing_ok=True)
+    binaries = {path: gate.digest(BUILD / path) for path in (gate.SERVER, codec.HIP_TEST)}
+    print(f"server: SHA-256 {binaries[gate.SERVER]}", flush=True)
     PARTS[part](directory, LIMITS[part], config, visits)
+    codec.atomic_json(receipt, {"binaries": binaries, "run": str(directory)})
     print(f"{part}: passed, {ROOT / directory.name}", flush=True)
 
 
 def check_source():
     """Require that the build comes from this worktree's sources; `out` does not reach a program."""
     build = gate.run("docker", "exec", gate.BUILDER, "cat", str(BUILD / "source-revision")).strip()
+    build = build.split()[0]
     git = ("git", "-C", str(Path(__file__).resolve().parents[2]))
     changed = gate.run(*git, "diff", "--name-only", build, "--", ".", ":!out").split()
     if changed:

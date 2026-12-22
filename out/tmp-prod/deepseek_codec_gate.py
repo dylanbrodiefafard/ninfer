@@ -18,8 +18,8 @@ three times its estimate. A failed step does not stop the later ones. Running a 
 only the steps that have not passed, and does nothing when the part has passed. The TIMED-RUN mark
 exists while `served` runs; a mark that a killed run of this script left is replaced.
 
-The last three run the R9700 kernels, so they are refused until `deepseek_helper_check.py kernels` has
-passed for this build. It tests every codec against the CPU oracle on both cards.
+The last three are refused until deepseek_helper_check.py's `kernels`, `op` and `sanitizer` have passed
+for this build. They test every kernel that it changes; `kernels` runs every codec on the R9700s.
 
 --adopt takes over one of the first three parts from the base build, whose 5090 expert kernels this build
 has, after comparing the two plans, the sources and those kernels.
@@ -112,8 +112,11 @@ class Limit:
     cap: float
 
 
-# Written by deepseek_helper_check.py when the R9700 kernels of this build have passed on both cards.
-KERNELS_RECEIPT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-next/kernels.json"
+# The results of deepseek_helper_check.py, and its parts that test the kernels this build changes: those of
+# the R9700s, and the 5090's joins and mHC kernels.
+HELPER_CHECK = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-next"
+HELPER_CHECK_PARTS = ("kernels", "op", "sanitizer")
+KERNEL_SCRIPT = "uniform_kernels.py"
 # The Op tests print a line per case; P5 is silent while it loads 93 GB and replays packets.
 ORACLE = Limit(2, 3, 6)
 PROGRAM = Limit(3, 6, 10)
@@ -258,7 +261,7 @@ OP_SOURCES = (
 
 def gate_sources():
     here = Path(__file__).resolve().parent
-    return {name: gate.digest(here / name) for name in SCRIPTS}
+    return {name: gate.digest(here / name) for name in (*SCRIPTS, KERNEL_SCRIPT)}
 
 
 def known_digest(path):
@@ -292,15 +295,30 @@ def stamp(path):
     return [value.st_size, value.st_mtime_ns, value.st_ino]
 
 
-def require_kernels(config):
-    """Require a pass of deepseek_helper_check.py's `kernels` with this plan's R9700 test.
+def require_helper_check(config):
+    """Require passes of deepseek_helper_check.py's Op parts with this plan's build.
 
-    The test and the server of one build link the same kernels.
+    The build's Op tests and its server link the same kernels.
     """
-    if not KERNELS_RECEIPT.is_file():
-        raise RuntimeError(f"run deepseek_helper_check.py kernels first: no {KERNELS_RECEIPT}")
-    if json.loads(KERNELS_RECEIPT.read_text())["sha256"] != config["binaries"]["codec"][HIP_TEST]:
-        raise RuntimeError(f"{KERNELS_RECEIPT} is of another R9700 test")
+    built = {path: config["binaries"]["codec"][path] for path in (gate.SERVER, HIP_TEST)}
+    for part in HELPER_CHECK_PARTS:
+        receipt = HELPER_CHECK / f"{part}.json"
+        if not receipt.is_file():
+            raise RuntimeError(f"run deepseek_helper_check.py {part} first: no {receipt}")
+        if json.loads(receipt.read_text())["binaries"] != built:
+            raise RuntimeError(f"{receipt} is of another build")
+
+
+def compare_kernels(*args):
+    """The output of uniform_kernels.py, run in the builder from this script's folder."""
+    script = Path(__file__).with_name(KERNEL_SCRIPT).read_text()
+    argv = ["docker", "exec", "-i", gate.BUILDER, "python3", "-", *map(str, args)]
+    run = subprocess.run(
+        argv, input=script, text=True, capture_output=True, timeout=300, check=False
+    )
+    if run.returncode != 0:
+        raise RuntimeError(f"{KERNEL_SCRIPT} failed:\n{run.stdout}{run.stderr}")
+    return run.stdout.strip()
 
 
 def seal():
@@ -326,15 +344,7 @@ def seal():
         ).split()[::2]
         binaries[arm] = dict(zip(paths, hashes, strict=True))
     # Every kernel but the ones that this build is to change must have the base build's instructions.
-    subprocess.run(
-        [
-            *("docker", "exec", gate.BUILDER, "python3"),
-            str(BUILDS["codec"] / "source/out/tmp-prod/uniform_kernels.py"),
-            *(str(BUILDS[arm]) for arm in ("base", "codec")),
-        ],
-        check=True,
-        timeout=300,
-    )
+    print(compare_kernels(BUILDS["base"], BUILDS["codec"]), flush=True)
     qualified = json.loads((results_root(BUILDS["base"].name) / "plan.json").read_text())
     if any(qualified["binaries"]["codec"][path] != sha for path, sha in binaries["base"].items()):
         raise RuntimeError("the base build is not the one that passed its own gate")
@@ -382,14 +392,7 @@ def adopt(part):
         now = gate.run("docker", "exec", gate.BUILDER, "sha256sum", path).split()[0]
         if now != plan["binaries"]["codec"][CUDA_TEST]:
             raise RuntimeError(f"{path} changed after sealing")
-    script = str(BUILDS["codec"] / "source/out/tmp-prod/uniform_kernels.py")
-    digests = {
-        gate.run(
-            *("docker", "exec", gate.BUILDER, "python3", script, "--5090-digest", str(build)),
-            timeout=300,
-        )
-        for build in BUILDS.values()
-    }
+    digests = {compare_kernels("--5090-digest", build) for build in BUILDS.values()}
     if len(digests) != 1:
         raise RuntimeError("the two builds have different 5090 expert kernels")
     target = ROOT / f"{part}.json"
@@ -524,7 +527,7 @@ def execute(part):
     receipt = ROOT / f"{part}.json"
     config = json.loads((ROOT / "plan.json").read_text())
     if 1 in PART_LOCKS[part]:
-        require_kernels(config)
+        require_helper_check(config)
     with (ROOT / f"{part}.lock").open("a") as campaign:
         fcntl.flock(campaign, fcntl.LOCK_EX | fcntl.LOCK_NB)
         while not receipt.is_file():
