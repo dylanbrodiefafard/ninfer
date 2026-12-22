@@ -115,6 +115,31 @@ check, which also keeps 16 system prompts instead of 48.
 they add work that can overlap: `kernels` on the R9700s (14 min) beside `op`, `sanitizer`, `disk`,
 `primary`, `pairs` and `racecheck` on the 5090 (44 min).
 
+### When to seal the pack gate, and what to seal again
+
+Steps a to c belong to the server, not to the pack: they stay valid as long as the build does. Step d waits
+for the c4-v9k campaign of the night of 2026-12-22 and for the decision on the counts file. It takes the
+settings of the pack's campaign there: `--split layer-balanced --pins auto` for `max-1214-c4p` ("B",
+margin 128) and `max-1214-c4b` ("b-downs", margin 512).
+
+| What happens | Step d |
+|---|---|
+| B passes | `--pack max-1214-c4p`; with `--counts` if the counts comparison shows a gain |
+| B fails, b-downs goes into production | `--pack max-1214-c4b`; order 6 falls away (12 min). `coding` and `starts` come from its own campaign beside B |
+| A goes into production | `--pack max-1214-c4a` (margin 512), after its own campaign on c4-v9k with the same split and pins; order 6 falls away |
+| 03u4n stays because the packs fail | none: this gate needs a new pack |
+
+| What changes later | Again |
+|---|---|
+| The server or a kernel | everything: build, compare the objects, then a to d |
+| `deepseek_codec_gate.py` or a script it pins | b to d |
+| Another script that the pack gate pins, the pack, its settings or the counts file | d |
+
+Another pack has a folder of its own under `out/tmp-prod/deepseek-1214-release-next-packs`. To seal the same
+pack with other settings, first move its folder there aside, and its replies in
+`private/pack-gate-deepseek-1214-release-next` if any were drawn. The counts files are in
+`private/placement-counts-20261222`, one for each of the three packs.
+
 ### What can be dropped
 
 | Part | Minutes | When |
