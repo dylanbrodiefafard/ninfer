@@ -1593,7 +1593,8 @@ int main(int argc, char** argv) {
         } else if (argc > 1 && std::string_view(argv[1]) == "--narrow") {
             // Banks with fewer experts than the cal1 core, every codec in both planes.
             for (const auto mixed_pairs : {std::span{kMixedPairs}, std::span{kMxfp4MixedPairs},
-                                           std::span{kMxb3MixedPairs}}) {
+                                           std::span{kMxb3MixedPairs},
+                                           std::span{kVq4b6MixedPairs}}) {
                 check_mixed_staged(totals, flag, mixed_pairs, {14, 129, 191});
             }
             check_compact_mailbox(totals, ops::IqExpertSchedule::Mixed, kMxb3MixedPairs,

@@ -21,6 +21,7 @@ encode(layer, source, projection, codec, weight, importance) -> uint8 [rows, K /
 import argparse
 import hashlib
 import json
+import mmap
 import multiprocessing as mp
 import os
 import re
@@ -78,6 +79,25 @@ MAX_PLANE_ERROR = 0.6  # Relative squared error; another expert's plane gives ab
 TIMED_RUN = Path("/ssdpool2nvme/local_llm/ninfer-dylan/out/tmp-prod/TIMED-RUN")
 
 
+def read_direct(path, offset, size):
+    """Bytes of a file read past the page cache, which holds other programs' data."""
+    start = offset // mmap.PAGESIZE * mmap.PAGESIZE
+    span = -(-(offset + size - start) // mmap.PAGESIZE) * mmap.PAGESIZE
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+    try:
+        with mmap.mmap(-1, span) as aligned:
+            count = os.preadv(fd, [aligned], start)
+            return aligned[offset - start : min(count, offset - start + size)]
+    finally:
+        os.close(fd)
+
+
+def drop_cached(path, offset, size):
+    """Drop the cached pages of bytes that were read through a mapping."""
+    with open(path, "rb") as stream:
+        os.posix_fadvise(stream.fileno(), offset, size, os.POSIX_FADV_DONTNEED)
+
+
 class Pace:
     """Keeps the average rate of this process's bulk reads and writes below a limit, so that
     production, which reads its Engram rows from the same pool, does not wait for them."""
@@ -98,10 +118,10 @@ class Pace:
 
     def sha256(self, path):
         digest = hashlib.sha256()
-        with path.open("rb", buffering=0) as stream:
-            while piece := stream.read(8 << 20):
-                self(len(piece))
-                digest.update(piece)
+        for offset in range(0, path.stat().st_size, 8 << 20):
+            piece = read_direct(path, offset, 8 << 20)
+            self(len(piece))
+            digest.update(piece)
         return digest.hexdigest()
 
     def report(self):
@@ -147,8 +167,7 @@ def encode_plane(job):
     begin = time.process_time()
     if shared:
         path_shared, offset_shared, digest = shared
-        with open(path_shared, "rb", buffering=0) as stream:
-            data = os.pread(stream.fileno(), td.plane_bytes(codec, part), offset_shared)
+        data = read_direct(path_shared, offset_shared, td.plane_bytes(codec, part))
         if hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(f"{layer}:{source}:{part}: the shared plane changed on disk")
     else:
@@ -178,7 +197,7 @@ def pinned_codecs(pins):
     if pins == "none":
         return ()
     table = CODEC_TABLE.read_text().split("kIqExpertCodecs[]{", 1)[1].split("};", 1)[0]
-    rows = re.findall(r'\{"(\w+)", \d+, (?:true|false), (true|false),', table)
+    rows = re.findall(r'\{"(\w+)", \d+, \d+, (?:true|false), (true|false),', table)
     if [slug for slug, _ in rows] != list(p.CODECS):
         raise ValueError(f"{CODEC_TABLE}: the codec table does not list {list(p.CODECS)}")
     return tuple(slug for slug, default in rows if default == "false")
@@ -516,8 +535,7 @@ def assemble(campaign):
 def verify_plane(job):
     layer, source, part, codec, path, offset, digest = job
     size = td.plane_bytes(codec, part)
-    with open(path, "rb", buffering=0) as stream:
-        data = os.pread(stream.fileno(), size, offset)
+    data = read_direct(path, offset, size)
     if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
         raise ValueError(f"{layer}:{source}:{part}: stored bytes differ from the encoded plane")
     if codec == "vq4b6" and data[-VQ4B6_BOOKS.nbytes :] != VQ4B6_BOOKS.tobytes():
@@ -560,9 +578,10 @@ def same_base(artifact, base, inventory, pace):
         with artifact.payload(name) as left, base.payload(name) as right:
             if any(a != b for a, b in zip(pace.pieces(left, 2), td.pieces(right), strict=True)):
                 raise ValueError(f"{name}: bytes differ from the base")
-            total += len(left)
-        artifact.release(name)
-        base.release(name)
+            total += (spec_bytes := len(left))
+        for file in (artifact, base):
+            file.release(name)
+            drop_cached(file.path, file.payload_offset + file.find(name).offset, spec_bytes)
     return total
 
 

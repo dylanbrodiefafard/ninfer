@@ -220,7 +220,7 @@ def pinned_codecs(pins):
         return []
     header = BUILD / "source/include/ninfer/ops/iq_expert_record.h"
     table = gate.run("docker", "exec", gate.BUILDER, "cat", str(header))
-    rows = re.findall(r'\{"(\w+)", \d+, (?:true|false), (true|false),', table)
+    rows = re.findall(r'\{"(\w+)", \d+, \d+, (?:true|false), (true|false),', table)
     codecs = dict(rows)
     if set(codecs) != set(codec.BLOCK_BYTES):
         raise RuntimeError(f"unexpected codec table in {header}")
@@ -504,7 +504,12 @@ def swapped_map(assignment, receipt, usable, pinned):
             stays.append(not set(pinned).isdisjoint(codecs))
             if stays[-1]:
                 sizes = zip(codec.PLANE_BLOCKS, codecs, strict=True)
-                kept.append(sum(blocks * codec.BLOCK_BYTES[name] for blocks, name in sizes))
+                kept.append(
+                    sum(
+                        blocks * codec.BLOCK_BYTES[name] + codec.TABLE_BYTES.get(name, 0)
+                        for blocks, name in sizes
+                    )
+                )
             else:
                 layers[-1]["records"][str(source)] = records[str(source)]
         row += len(records)
