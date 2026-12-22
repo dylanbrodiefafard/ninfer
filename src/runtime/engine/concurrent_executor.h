@@ -1252,6 +1252,7 @@ private:
             retire_request(request);
         } catch (...) {
             // Removed ingress requests are no longer discoverable by fail_all().
+            refuse_requests();
             publish_error_result(request, error);
             throw;
         }
@@ -1498,6 +1499,7 @@ private:
             request->done              = true;
         } catch (...) {
             // Retirement may already have removed the request from the scheduler.
+            refuse_requests();
             publish_error_result(request, std::current_exception());
             throw;
         }
@@ -5810,6 +5812,13 @@ private:
         return std::exchange(score_failure_, nullptr);
     }
 
+    // Called with the execution lock, which a failing score() held: no unit may follow it.
+    void rethrow_score_failure() {
+        if (const std::exception_ptr error = take_score_failure()) {
+            std::rethrow_exception(error);
+        }
+    }
+
     void worker_loop() noexcept {
         // Once a decode-ready donor exists, successful binds spend frozen free-lane debt without
         // refund. A maximal decode is the only operation that refreshes it.
@@ -5857,6 +5866,7 @@ private:
             if (stable_decode_epoch && !control_changed && recovery_queue_.empty()) {
                 try {
                     std::scoped_lock execution_lock(execution_mutex_);
+                    rethrow_score_failure();
                     refresh_execution_windows();
                     const RoundMembership membership = build_round_membership();
                     const bool blocked =
@@ -5916,7 +5926,7 @@ private:
                 std::unique_lock lock(queue_mutex_);
                 if (idle && copies_ready) {
                     const auto wake = [&] {
-                        return stopping_ || !pending_.empty() ||
+                        return stopping_ || score_failure_ != nullptr || !pending_.empty() ||
                                control_dirty_.load(std::memory_order_acquire);
                     };
                     try {
@@ -5962,6 +5972,7 @@ private:
             try {
                 instance_.program->set_cache_idle(false);
                 std::scoped_lock execution_lock(execution_mutex_);
+                rethrow_score_failure();
                 const bool have_pending          = expire_pending_requests();
                 const auto cancelled_at_boundary = snapshot_cancellations();
                 cancel_active_requests(cancelled_at_boundary);

@@ -45,12 +45,12 @@
 //                         decode continues; after one cold record is damaged, the next pass throws
 //                         ExpertHelperDataFault naming the card, layer and record, and decode is
 //                         refused.
-//   --recheck-load        Program level, the pair with DSpark: the time that one recheck step
-//   before a
-//                         round adds to it, for one lane at five columns and four lanes at three.
-//                         Rounds with and without a step alternate in ABBA blocks; the step comes
-//                         directly before the round, so nothing the server does between them hides
-//                         a part of the wait.
+//   --recheck-load        Program level, the pair with DSpark: the time that one recheck step adds
+//                         to the round after it, for one lane without drafts and at five columns
+//                         and for four lanes at three. Rounds with and without a step alternate
+//                         in ABBA blocks, and each measurement spreads over a whole pass of the
+//                         banks. The step comes directly before the round, so no work of the
+//                         server between them hides a part of the wait.
 //   --residency-fault     Program level, adaptive residency: with the H->RAM copy of a scripted
 //                         helper <-> RAM exchange held in flight on the x4 stream, an injected
 //                         deadline expiry fails the next boundary with HipError and commits
@@ -1052,10 +1052,14 @@ void record_recheck(const Inputs& inputs) {
     std::cout << "record recheck: damage found, decode refused, teardown completed\n";
 }
 
-// Times rounds of `lanes` requests with `drafts` drafts each; every round commits one token.
+// Times rounds of `lanes` requests with `drafts` drafts each, plain decode rounds without any;
+// every round commits one token.
 void measure_recheck_load(ds::Program& program, std::uint32_t lanes, std::int32_t drafts) {
     constexpr int kWarmup = 64;
     constexpr int kBlocks = 500;
+    // Untimed steps of each block, so that the timed ones sample the parts of every layer: a card
+    // has about 7,700.
+    constexpr std::uint64_t kSkippedParts = 13;
     std::vector<ds::Lane> open;
     std::vector<std::int32_t> next;
     for (std::uint32_t row = 0; row < lanes; ++row) {
@@ -1068,21 +1072,41 @@ void measure_recheck_load(ds::Program& program, std::uint32_t lanes, std::int32_
     const std::vector<std::int32_t> extents(lanes, drafts);
     const std::vector<float> temperatures(lanes, 0.0F);
     const std::vector<std::int32_t> one(lanes, 1);
-    const auto timed_round = [&](bool recheck) {
-        const auto begin = std::chrono::steady_clock::now();
-        if (recheck) { static_cast<void>(program.expert_helpers()->recheck_records()); }
+    const auto run_round = [&] {
+        if (drafts == 0) {
+            std::vector<ds::SampledToken> sampled(lanes);
+            program.decode(open, next, sampled);
+            for (std::size_t row = 0; row < next.size(); ++row) { next[row] = sampled[row].token; }
+            return;
+        }
         const ds::SpeculativeRound round = program.speculate(open, next, extents, temperatures);
         for (std::size_t row = 0; row < next.size(); ++row) {
             next[row] = round.tokens[row * static_cast<std::size_t>(round.width)];
         }
         program.resolve_speculation(one);
+    };
+    const auto timed_round = [&](bool recheck) {
+        const auto begin = std::chrono::steady_clock::now();
+        if (recheck) { static_cast<void>(program.expert_helpers()->recheck_records()); }
+        run_round();
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin)
             .count();
+    };
+    const auto skip_parts = [&] {
+        const auto start = program.expert_helper_faults();
+        const auto ready = [&] {
+            const auto now = program.expert_helper_faults();
+            return now[0].rechecked_parts >= start[0].rechecked_parts + kSkippedParts &&
+                   now[1].rechecked_parts >= start[1].rechecked_parts + kSkippedParts;
+        };
+        while (!ready()) { static_cast<void>(program.expert_helpers()->recheck_records()); }
+        run_round(); // Waits for the part that the last step left queued.
     };
     for (int round = 0; round < kWarmup; ++round) { static_cast<void>(timed_round(false)); }
     const auto before = program.expert_helper_faults();
     double plain = 0.0, sum = 0.0, squares = 0.0;
     for (int block = 0; block < kBlocks; ++block) {
+        skip_parts();
         const double first  = timed_round(false);
         const double second = timed_round(true);
         const double third  = timed_round(true);
@@ -1095,7 +1119,8 @@ void measure_recheck_load(ds::Program& program, std::uint32_t lanes, std::int32_
     const auto after = program.expert_helper_faults();
     for (std::size_t card = 0; card < after.size(); ++card) {
         // The outcome of the last part is still to be taken.
-        require(after[card].rechecked_parts >= before[card].rechecked_parts + 2 * kBlocks - 1,
+        require(after[card].rechecked_parts >=
+                    before[card].rechecked_parts + kBlocks * (kSkippedParts + 2) - 1,
                 "a round started before the part of an earlier step had finished");
     }
     const double mean     = sum / kBlocks;
@@ -1119,6 +1144,7 @@ void recheck_load(const Inputs& inputs) {
     ninfer::DeviceContext device(0);
     auto instance        = construct_pair(options, device);
     ds::Program& program = instance->program->program();
+    measure_recheck_load(program, 1, 0);
     measure_recheck_load(program, 1, 4);
     measure_recheck_load(program, 4, 2);
     require(!program.helper_data_faulted(), "a recheck found damage");
