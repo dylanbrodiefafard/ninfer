@@ -472,6 +472,36 @@ result of `raises` changes it.
 times the missed share) and level on turn control, with 3 points less of turn control at 3 bits. With error feedback of its own
 it would be about 4% and 2% better, if feedback helps it as much as VQ4B6. It is the first candidate for the next pack.
 
+## 4e. The final lists (2026-12-22, 01:52)
+
+Built from all collections (main, News, turn starts) at commit `8e8978e81`:
+
+    STAY=0 ERRORS='{"vq4b6":[0.086,0.115]}' ./build_final.sh .../c4x-20261221/final-1
+
+The error pair is the measured VQ4B6 output error, with error feedback on gate/up only. SHA-256 of the lists: A `252cb078…a3c1`,
+B `1b4f9eff…6213`, `bm` (B at turn weight 0.45) `094701b8…9678`, importance `aff7be2d…a169`. The lists are also in
+`out/tmp-vw/c4x/lists/`: `a.json`, `b.json` and `b-turn-0.45.json`.
+
+| Calculated | `03u4n` | A | B | `bm` |
+|---|---:|---:|---:|---:|
+| Decode speed, 1 / 4 requests, server with the faster 5090 kernels | 0 / 0 | -4.2 / -2.3% | -0.9 / +2.9% | -1.0 / +2.8% |
+| Coding missed (v4 and tonight's rows, mean) | 4.34% | 4.31% | 4.06% | 4.23% |
+| recent private chats missed | 4.87% | 4.84% | 4.66% | 4.82% |
+| News missed | 27.1% | 10.4% | 9.8% | 10.2% |
+| Coding weight error | 0.135 | 0.101 | 0.062 | 0.062 |
+| Turn control at 3 bits or better: other tool use / thinking-off decompiling | 7.9 / 7.6% | 58.9 / 61.5% | 57.6 / 60.2% | 62.2 / 65.7% |
+| Turn starts at 3 bits or better | 11.1% | 80.4% | 79.3% | 83.8% |
+| Experts kept / both planes at 3 bits | 9,358 / 0 | 9,390 / 700 | 9,517 / 795 | 9,468 / 844 |
+| Experts in a worse codec than today | 0 | 2,158 | 0 | 0 |
+
+- **News changed the lists.** `03u4n` misses 27% of what News uses, on both halves of its stories. The drafts had no News
+  rows. Keeping its experts costs 3-bit experts and some coding.
+- **A misses about as much as `03u4n`** on coding and on recent private chats. Its gain there is precision.
+- **The faster 5090 kernels change nothing** (`cost-faster.json`): most layers wait for the R9700s. B comes out the same, and A
+  would trade 1,265 planes for no gain.
+- **Memory alone limits B; speed and memory limit A.** With 1 GB more, B at turn weight 0.45 would have 63 / 67% turn control
+  and miss 4.04% on coding. A cannot have two thirds turn control within the coding limit.
+
 ## 5. Path to Wednesday
 
 | When | Where | Step | Time |

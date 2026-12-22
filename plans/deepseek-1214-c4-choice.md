@@ -1,56 +1,74 @@
-# DeepSeek 1214 candidate 4: the choice between today's pack, A and B
+# DeepSeek 1214 for Wednesday: pack A or pack B
 
-Draft of 2026-12-21, 23:40. The figures for A and B change when News is collected and the lists are rebuilt.
+Draft of 2026-12-22, 02:20, for the owner. Production starts on Wednesday, about 09:00.
 
-**Decisions:** approve A by 10:00 and B by 12:00 on Tuesday. Both are for production from Wednesday, about 09:00.
+## In short
 
-**Recommendation so far:** approve A as the pack for Wednesday. Approve B as well if its format passes on both GPU types, because by
-calculation it is clearly better at the same speed. If neither qualifies on Tuesday evening, Wednesday runs today's pack.
+- **Both lists are final and are being encoded.** You approved that in advance.
+- **Two things came out differently from what you were told.** Turn control is a little under two thirds, and A's lead on coding is almost
+  gone. The packs are not put together until you have seen this.
+- **B looks better than A in every calculated figure except turn control, where they are level.** It depends on a new storage format,
+  which is still being tested on the model.
+- **No score of A or B exists yet.** The real packs are measured on Tuesday evening, and that decides.
 
-| | Today (`03u4n`) | A (`speed-5`) | B (`speed-5-vq4b6`) |
-|---|---:|---:|---:|
-| Size of the experts | 82.4 GB | 82.4 GB | 82.4 GB |
-| Experts kept, of 15,360 | 9,358 | 9,190 | 9,131 |
-| Stored at 3 bits or better | 227 | 953 | 1,219 |
-| Smallest format | 1-bit, IQ1_M | 1-bit, IQ1_M | new 1-bit, VQ4B6 |
+## What you decide
 
-## Calculated, not measured
+1. **Are the final lists fine as they are?** I recommend yes.
+2. **Which version of B?** The normal one is better at coding, and the other one has more turn control. I recommend the normal one. Take the
+   other if two thirds matters to you. It needs only 326 more pieces encoded, out of about 19,000.
 
-| | Today | A | B |
-|---|---:|---:|---:|
-| Coding: use that falls on removed experts | 4.3% | 4.1% | 4.2% |
-| Coding on recent private chats, not used for choosing | 4.9% | 5.2% | 5.3% |
-| Coding: average weight error of the experts used | 0.135 | 0.094 | 0.070 |
-| Thinking-off decompiling: use on removed experts | 4.9% | 3.7% | 3.8% |
-| News: use on removed experts | open | open | open |
-| Turn starts and ends, thinking off: use at 3 bits or better | 8% | 69% | 74% |
-| The same: use on removed experts | 8% | 2% | 2% |
-| Coding use on experts in a worse format than today | 0% | 10% | 10% |
-| Decode speed, 1 request / 4 requests | 0 | -5% / -2% | -4% / 0% |
+## Calculated figures
 
-A and B gain precision where it is used most, and remove about as much as today. Lower weight error is expected to mean better answers,
-but no score of A or B exists yet.
+Lower is better for "missed" and for "coding error".
 
-## Measured
+| | Today's pack | A: told | A: final | B: told | B: final | B with more turn control |
+|---|---:|---:|---:|---:|---:|---:|
+| Speed with 1 request | 0 | -4.3% | -4.2% | -2.9% | -0.9% | -1.0% |
+| Speed with 4 requests | 0 | -1.9% | -2.3% | +0.8% | +2.9% | +2.8% |
+| Coding error | .135 | .100 | .101 | .060 | .062 | .062 |
+| Coding: missed | 4.3% | 4.1% | 4.3% | 4.0% | 4.1% | 4.2% |
+| Your recent private chats: missed | 4.9% | 4.2% | 4.8% | 4.2% | 4.7% | 4.8% |
+| News: missed | **27%** | not known | **10%** | not known | **10%** | 10% |
+| Turn control at 3 bits or better | 8% | about 2/3 or more | 59 to 62% | about 2/3 or more | 58 to 60% | 62 to 66% |
 
-| What | Result | Status |
+- **Missed** is the share of the model's expert use that falls on experts left out of the pack. The model then uses others instead.
+- **Coding error** is how far the stored weights are from the original ones, for the experts that coding uses.
+- **Turn control** is how the model starts and ends a turn with thinking off, for example by calling a tool instead of writing prose. It
+  works better when the experts it uses are stored at 3 bits.
+
+## Why the figures moved
+
+**News.** Its expert use was measured last night for the first time. Today's pack lacks 27% of the experts that News uses. News has
+15% of your weighting, so both lists now keep more of its experts. That takes space from 3-bit experts and from coding.
+
+**B is faster than you were told** because the new format's reading speed has now been measured on all three cards, instead of assumed.
+
+**More turn control and more coding together** would need about 1 GB more memory for experts. Whether the cards have it is not checked.
+
+## A or B
+
+| | A | B |
 |---|---|---|
-| Turn starts with thinking off, four cases: more experts at 3 bits make a turn open with prose less often | log-odds +3.3 today, -1.7 with 3,000 experts raised, -2.9 for the full model | done; four cases are few |
-| The same with the 3-bit experts of the first version of A | open | tonight |
-| Coding with more experts at 3 bits and fewer experts | open | tonight |
-| Coding with only A's worse formats | open | tonight |
-| Reading time of each format on each GPU | 3-bit done; VQ4B6 open | tonight |
-| Real packs A and B: coding, turn starts, News, speed | open | Tuesday evening; decides |
+| For it | known formats | half the error on coding, and faster |
+| Against it | 2,158 experts are stored less precisely than today; they carry 10% of coding use | depends on the new format |
+| Compared with today | misses about as much on coding, is more precise, is much better for News | misses less, is much more precise, is much better for News |
+
+**The plan:** B, if its format shows no clear harm in the running test and the finished pack does well on Tuesday evening. If the test does
+show clear harm, I recommend A and you decide. If neither qualifies, today's pack stays in production.
+
+## Measured so far
+
+| What | Result |
+|---|---|
+| Turn starts with thinking off, four cases | The more is stored at 3 bits, the closer to the full model. Today's pack leans to prose; versions with 69 to 83% at 3 bits lean to a tool call, as the full model does. Four cases are few; four more follow. |
+| Coding with more 3-bit experts | Closer to the full model, even with somewhat more missed. Beyond a point, leaving out more experts makes it worse again. A second run on the 5090 is checking this. |
+| The new format on coding and News | *running* |
+| Packs A and B: coding, turn starts, News, speed | *Tuesday evening* |
 
 ## Risks
 
-- **Coding is the hard limit.** Neither list may be clearly worse than today's pack in Tuesday evening's score.
-- **About 2,300 experts in A and 1,800 in B get a worse format than today.** None of them is in the last two layers.
-- **B depends on a new format.** Its kernels must pass on both GPU types, and its speed is still assumed.
-- **News** has 15% of the agreed weight, but no say in these drafts.
-- **Thinking-off tool use outside decompiling** has no weight, by the owner's choice. About 14% of its use falls on removed experts, as today.
-
-## Weights to approve with the list
-
-Coding 60, decompiling 15 with thinking and 10 without, News 15. Turn control counts 30 beside these 100, so that coding is a bit under half
-of the total.
+- **The figures above are calculated.** They come from counting which experts are used, and they do not show the quality of answers.
+- **Only a few turn starts are measured** so far.
+- **One run stopped on an invalid number on an R9700.** The cause is not known. Repeated tests of the cards found no fault, and extra checks
+  are being added before Tuesday evening.
+- **Thinking-off tool use outside decompiling** has no weight of its own, by your choice. About 13% of its use is missed, against 15% today.
