@@ -959,19 +959,42 @@ of their own, `reply_pack`, with weight 0. Two questions decide whether that may
 - **Does it favour `03u4n`'s experts (question 2):** the router share on kept experts, on replies minus on the same units' context. The favour is this difference for `03u4n`'s text minus that for the full
   model's, in points, with a 90% interval over units.
 
-**Rule.** The replies of the review may count only if all three hold for the eight units together:
+**Rule for the review** (changed at 12:29 after the reviewer's report, before any count). Its replies may count only if all three hold:
 
-1. The shift on replies is at most 0.5, so the group differs from the full model's replies by no more than one of its units typically differs from their mean.
-2. The upper end of the interval of the favour is at most +0.7 points.
+1. The shift of the review's two halves **alone** is at most 0.5: they differ from the full model's replies by no more than one of its units typically differs from their mean. Over all eight units together, even a
+   very different review would pass, because the other six dilute it.
+2. The upper end of the interval of the favour, over all eight units, is at most +0.7 points.
 3. For the review's two halves alone, the favour is at most +0.7 points on average. Two units give no useful interval.
 
-If they count, they do so inside the 0.025 that is already fixed, as ordinary reply rows. Otherwise, or if the result is unclear, their weight stays 0. No list is built or compared before the result is written down here.
+If they count, they do so inside the 0.025 that is already fixed, as ordinary reply rows. **Unclear means weight 0:** any point missed, or a collection that is incomplete. No list is built or compared before the
+result is written down here.
 
+**Rule for the recent private coding chats.** Their replies, also written by `03u4n`, already count in Wednesday's lists as reply rows of `work`, weight 0.10. Those lists stay. For the next pack, only the favour decides: if the upper end
+of its interval over their six units is above +0.7 points, `work` counts as context only. Their shift is shown beside that of the context, but does not decide. A new topic is the reason to have these sessions, so it must
+not remove them.
+
+- **Not fully blind:** Wednesday's lists already used these replies, and it is known that `03u4n` misses 4.87% on these sessions, against 4.34% on coding.
 - **Why 0.7:** the comparison hides part of a favour, because `03u4n`'s experts were chosen on these same sessions of the full model. A list of the same size, chosen on one half of coding, misses 1.27 points more on the other
   half than on its own. `03u4n` used both halves, so 1.27 is a rough upper estimate. With it, the true favour would be at most about 2 points, less than half of the 4.8 points that `03u4n` misses there.
-- **The same question for the recent private coding chats.** Their replies, also written by `03u4n`, already have a say in Wednesday's lists: they are reply rows of `work`, weight 0.10. Wednesday's lists stay. If the six units
-  of these sessions fail points 1 or 2 on their own, `work` should count as context only in the next pack.
-- **Limits:** the tasks differ between the groups, the review is a single one, and expert use says nothing about whether a reply is good.
+- **The mix of reply kinds** alone gives about +0.31 points for the private coding chats and +0.14 for the review (the reviewer's calculation from the full model's coding replies). It makes passing harder.
+- **A difference does not prove that the author is the cause.** The groups also differ in topic, length and thinking:
+
+| Median per session | Full model | `03u4n`, 12-21 | `03u4n`, review |
+|---|---:|---:|---:|
+| Sessions | 36 | 9 | 3 |
+| Tokens | 4,414 | 16,000 | 40,613 |
+| Counted replies | 1 | 4 | 5 |
+| Thinking tokens per reply | 2 | 42 | 94 |
+
+- **Fixed inputs:** `reply_source.py` at `51b371106` (SHA-256 `6d5140abad1050ba...`), which prints pass or fail for every point and stops on an incomplete collection. Manifests: comparison `49f3fa87fa380f5c...`, review `740294f0c03f324e...`. Hash over the
+  hashes of all files (`sha256sum manifest.json *.u32 *.u8 | sha256sum`): `80a3462156730195...` and `f2d6d1ddb5070211...`.
+- **Other limits:** the review is a single one. Units share some text, so the intervals are a little too narrow. Expert use says nothing about whether a reply is good.
+
+**A cleaner test, not built:** let `03u4n` answer the same prompts that the full model answered in its 36 private coding chats, and count both. Topic, context and length of the conversation are then equal, and only the author differs.
+
+- **Cost:** `03u4n` reads about 200,000 prompt tokens and writes about 20,000 for each round of answers; two rounds are better, because one answer varies by chance. It needs a server with `03u4n` outside production, and then one count of about
+  12 min for each round on the 5090. No text leaves this machine. Only the first reply of each session can be compared strictly.
+- **What stays:** the bias from `03u4n` having been chosen on the full model's replies.
 
 ## 5. Path to Wednesday
 
