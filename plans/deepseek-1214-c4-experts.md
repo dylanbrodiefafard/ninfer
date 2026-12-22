@@ -570,6 +570,24 @@ tokens that also occur in the fitted text are not counted in the verdict; they h
 - The test can only show large losses: the interval is about 0.35 points to each side. It is reported with the result.
 - The v4 holdout is not measured here. It stays locked.
 
+## 4i. Two tests of B's combination (2026-12-22, 04:29, before any score)
+
+**1. The mix on the experts of the VQ4B6 test.** `vq4f-gate_up` has the gate and up planes of `vq4f` (954 experts, 731 of them with error
+feedback) and leaves every down plane in `03u4n`'s own codec, as B does. It runs beside `packed`, `packed-again` and `vq4f` on the second coding
+panel and, if time allows, on the 9 News stories.
+
+- **It supports B** if its mean gain over `packed` on coding is at least 0.001 KL over the 3 prompts, and the row-weighted mean is not
+  negative. **It speaks against B** if both means are below zero. Anything else is open.
+- The paired difference to `vq4f` is shown with the 8 sessions as units, because 3 prompts give almost no interval.
+
+**2. The real list** `bm-plus-1gb-downs` with its encoded planes, against `packed`, on both coding panels and the 9 News stories.
+
+- **Units** as in 4g: the 5 sessions of the first panel and the 3 prompts of the second, with a 90% t interval.
+- **Clearly worse on coding:** the whole interval of the gain lies below zero. **Clearly better:** it lies above zero. Otherwise "no clear
+  difference", with the mean and the interval.
+- **News** is read over the 9 stories in the same way and does not change the reading of coding.
+- The first panel is also shown without sessions 0020 and 0026.
+
 ## 4h. For the next pack: a factor on down weights (2026-12-22, 03:48, before any score)
 
 The outputs of `03u4n`'s experts seem too short, by about 11% in the first fits. A factor on each expert's down weights can correct that. The
