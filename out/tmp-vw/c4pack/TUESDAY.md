@@ -19,6 +19,8 @@ $P/out/tmp-vw/c4pack/run.sh $W verify
   a list over 82,385,141,760 routed bytes, and one that weakens a protected record.
 - `--inventory shared` builds the fallback in the older format. That file is 146 GB instead of 94 GB, because
   the loader binds all cal1 planes; start-up hashing then takes about half a minute more.
+- The packer and its workers run at idle priority, so production always goes first. A busy host makes the
+  encode slower; its CPU seconds do not depend on that.
 - The packer pauses below 30 GiB of free memory and while `out/tmp-prod/TIMED-RUN` exists.
 - `verify` reads 94 GB from the pack and 70 GB from the checkpoint, neither of them production's files.
 
