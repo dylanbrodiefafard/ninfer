@@ -6,9 +6,9 @@ Both packs run on the same build in the same session. Parts, in running order:
   startup  16 lanes with each draft setting: start-up, memory, graph residency
   speed    restart pairs of the two packs at C1, C4, C6 and C8, and long prompts
   coding   reference scoring of recorded coding turns, every plane read from the pack
-  turns    twelve recorded agent decisions with new seeds: tool calls, leaks, loops, broken calls
   leaks    more seeds of the decisions that leaked or looped before
   replies  thinking off (hosted holdout set) and the water-cannon request
+  turns    twelve recorded agent decisions with new seeds: tool calls, leaks, loops, broken calls
   longctx  a needle test near the 409,600-token limit
   server   loop recovery, short loops and forced closes of this build
   starts   reference scoring of first turns with thinking off, and of turn control
@@ -154,10 +154,12 @@ STEPS = {
 # Reference scoring runs on the host through c4x/run.sh, which has its own container, locks, stall
 # watch and resume. Minutes for two arms at the rate of 2026-12-21.
 SCORING = {"coding": (("coding",), 40), "starts": (("start", "turns"), 80)}
-REQUIRED = ("correct", "startup", "speed", "longctx", "server", "coding", "leaks", "turns", "replies",
+REQUIRED = ("correct", "startup", "speed", "longctx", "server", "coding", "leaks", "replies", "turns",
             "starts")  # fmt: skip
 PARTS = (*REQUIRED, *EXTRA_SPEED)
 REPLY_PARTS = ("leaks", "turns", "replies")
+# The parts of a plan that decide the replies.
+REPLY_SOURCE = ("release_sha256", "artifact_sha256", "argv", "contexts_sha256", "case_sha256")
 BLOCKING = ("correct", "startup", "longctx", "server")
 VERIFY_MINUTES = (1, 5)
 TIMED = ("speed", *EXTRA_SPEED)
@@ -173,8 +175,8 @@ EVENING = (
     *((False, part) for part in ("startup", "longctx", "server")),
     *(("codec", part) for part in ("primary", "helper", "program")),
     *((True, part) for part in ("correct", "startup", "longctx", "server")),
-    *((False, part) for part in ("coding", "leaks", "turns", "replies", "starts")),
-    *((True, part) for part in ("coding", "leaks", "turns", "replies", "starts")),
+    *((False, part) for part in ("coding", "leaks", "replies", "turns", "starts")),
+    *((True, part) for part in ("coding", "leaks", "replies", "turns", "starts")),
 )
 # The codec gate of this very build. Its race check is not repeated: the one of the build whose kernels
 # tested_kernels() requires counts.
@@ -292,7 +294,7 @@ def tested_kernels():
     return digest
 
 
-def seal(pack, split, pins, baseline_split):
+def seal(pack, split, pins, baseline_split, allow_rollback=False):
     checks = json.loads(gate.MANIFEST.read_text())
     argv = checks["server_argv"]
     if checks["pack"] != gate.PACK or argv[1] != checks["artifact_path"]:
@@ -307,7 +309,7 @@ def seal(pack, split, pins, baseline_split):
     revision, server = gate.run(
         "docker", "exec", gate.BUILDER, "cat", str(BUILD / "source-revision")
     ).split()
-    revision = verify_lineage(str(gate.CHECKOUT), gate.INCIDENTS, revision, False)
+    revision = verify_lineage(str(gate.CHECKOUT), gate.INCIDENTS, revision, allow_rollback)
     hashes = gate.run(
         *("docker", "exec", gate.BUILDER, "sha256sum"),
         *(str(BUILD / name) for name in BINARIES),
@@ -435,6 +437,24 @@ def take_shared(root, config, part):
 def private_root(config):
     """Replies to recorded requests stay in the private store."""
     return PRIVATE / "pack-gate" / config["pack"]
+
+
+def claim_replies(config):
+    """Bind the pack's private replies to what draws them. Only missing replies are drawn, so those of
+    another server or pack would otherwise count as this campaign's."""
+    place = private_root(config)
+    source = {key: config[key] for key in REPLY_SOURCE}
+    record = place / "source.json"
+    if record.is_file():
+        same = json.loads(record.read_text()) == source
+    else:
+        same = not place.is_dir() or not any(place.iterdir())
+    if not same:
+        raise RuntimeError(
+            f"{place} has replies of another build or pack; move it within {PRIVATE}"
+        )
+    place.mkdir(parents=True, exist_ok=True)
+    atomic_json(record, source)
 
 
 def arm_pack(root, config, part, arm):
@@ -1542,6 +1562,7 @@ def open_campaign(root, config):
     os.umask(0o077)
     with (root / "campaign.lock").open("a") as campaign:
         fcntl.flock(campaign, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        claim_replies(config)
         for kind in (*FIRST_SEED, "holdout"):
             for arm in ARMS:
                 place = private_root(config) / kind / arm
@@ -1719,17 +1740,19 @@ def run_part(root, config, part, until, may_start):
         if not fits(root, config, part, until):
             return
         gate.check_production()
-        gate.check_memory()
         if not gate.locks_free():
             await_locks()
             continue
+        gate.check_memory()  # Only now: a run that held the cards also held memory.
         if part in SCORING:
             score(root, config, part)
             return
         with cand.timed_run([part]):
-            # The wait for a build can be long.
+            # The wait for a build can be long, and another run may have taken the cards.
             may_start()
             gate.check_production()
+            if not gate.locks_free():
+                continue
             gate.check_memory()
             if not fits(root, config, part, until):
                 return
@@ -1804,6 +1827,11 @@ def main():
     parser.add_argument(
         "--go-on", action="store_true", help="run the evening's rest although the codec gate failed"
     )
+    parser.add_argument(
+        "--allow-rollback",
+        action="store_true",
+        help="with --seal: accept a build without every commit that production has served",
+    )
     parser.add_argument("--only", action="append", choices=PARTS)
     parser.add_argument(
         "--until", metavar="HH:MM", help="start no part estimated to end after the next such time"
@@ -1835,11 +1863,13 @@ def main():
         parser.error("--pack needs a pack directory name")
     if args.only and 0 < len(EXTRA_SPEED.keys() & set(args.only)) < len(EXTRA_SPEED):
         parser.error(f"the extra speed pairs run together: {', '.join(EXTRA_SPEED)}")
+    if args.allow_rollback and not args.seal:
+        parser.error("--allow-rollback belongs to --seal")
     root = RUNS / args.pack
     parts = [part for part in PARTS if part in (args.only or PARTS)]
     try:
         if args.seal:
-            settings = (args.split, args.pins, args.baseline_split)
+            settings = (args.split, args.pins, args.baseline_split, args.allow_rollback)
             if args.backup in (None, args.pack):
                 plans = {args.pack: seal(args.pack, *settings)}
             else:

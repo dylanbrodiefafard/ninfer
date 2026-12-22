@@ -8,6 +8,20 @@ Everything here is resumable: repeat a stopped command. Paths are below the main
 `P` = `out/worktrees/deepseek-1214-c4-v8`; the server for 03u4n, A and B is `deepseek-1214-c4-v8`.
 Without that server, A alone runs from `out/worktrees/deepseek-1214-c4-merge` on `deepseek-1214-c4-server`.
 
+**Which checkout:** if the codec gate of `deepseek-1214-c4-v8` passes in the night to Tuesday, everything after the encode
+runs from `out/worktrees/deepseek-1214-c4-v8`, by the copy of this file there. `deepseek-1214-c4-packb` with
+`deepseek-1214-c4-v7` is then the way back. Never mix the two: each gate knows only its own build. They share
+`out/tmp-prod/deepseek-pack-gate/` in the main checkout, so seal the packs from only one of them. Before a change to the other,
+move the folders of both packs there to `out/archive/`, move `pack-gate/` in the private store to another name there (the
+gate refuses replies of another build), and seal again. That also holds when A moves to `deepseek-1214-c4-server`,
+whose older gate does **not** refuse them: there, only moving the folder keeps the old server's replies out.
+
+If production has meanwhile served a commit that the build lacks, `--seal` stops. After the shorter decode loop
+(3b485b92c) has served, `deepseek-1214-c4-v7` lacks it: add `--allow-rollback` to `--seal` and to the start script.
+`deepseek-1214-c4-v8` must contain that commit, so it needs no such option.
+
+**Times on Wednesday:** GPU work may run until about 09:10, and production starts by 09:30.
+
 ## 1. Build the packs (CPU, beside production)
 
 Inputs: the approved lists, and `merge.py`'s importance file of the finished collections.
@@ -92,7 +106,7 @@ G="$P/out/tmp-prod/deepseek_pack_gate.py"
 "$P/out/tmp-prod/deepseek_codec_gate.py" --build deepseek-1214-c4-v8 --seal    # only if tonight's gate of this build is not sealed
 $G --pack max-1214-c4b --backup max-1214-c4a --split layer-balanced --seal     # CPU, before 17:30; both plans
 # 17:30, one command for the whole night; repeat it after any stop
-$G --pack max-1214-c4b --backup max-1214-c4a --execute --until 08:50 --play-from 19:00
+$G --pack max-1214-c4b --backup max-1214-c4a --execute --until 09:10 --play-from 19:00
 # The moment people stop playing (the ValCraft session or the owner says so), from any shell
 $G --play-over
 # They play again. With --play-from HH:MM: since then, also when --play-over was a mistake
@@ -143,6 +157,29 @@ A takes over from B's campaign what does not depend on A, and only finished work
   is no receipt, and `--without` cannot excuse it. The race check comes from tonight's codec gate of the six-codec
   server: `--seal` needs its plan and its `racecheck.json`.
 
+**The water-cannon request (promised to the owner)** is part of `replies`, untimed, and needs no command of its own. Its
+arm `think-schema` sends the recorded News request to A, to B and to 03u4n, 24 draws each, with only the model name
+changed and a fixed seed per draw. Two more arms send it without the schema and with thinking off. The request stays in
+`out/sol/quality-cases/news-attribution-20261221.json`; `--seal` pins its checksum. `--report` counts for each pack how
+often the reply credits the protesters. Read the replies labelled unclear. To run only this part, with production stopped and
+the evening command not running, B first:
+
+```bash
+$G --pack max-1214-c4b --execute --only replies     # and max-1214-c4a
+```
+
+**Leftover scoring runs** (`planes`, `native56`, `raises` on start2, the downgrade arm; 30 to 40 minutes each on the
+R9700s, untimed) have no part in the evening command, but there is room for them. Start them by hand, one at a time:
+
+- when the command prints `only timed parts are left: waiting for --play-over` (about 02:40 until play ends or 04:30). It
+  holds no card while it waits. If play ends meanwhile, the timed parts wait for the running score;
+- after the command has ended (about 05:15, or 07:05 if nobody reports the end of play). Start the last one by 08:30,
+  and only if it ends by about 09:10.
+
+Together that is almost 4 hours if nothing overruns or is repeated, enough for all four. Time that is left after them
+goes to speed work. Do not queue one earlier: it would
+take the cards between two parts and could push the speed pairs past 19:00. Repeats of failed parts come first.
+
 The runner records the host's busy CPUs for every leg. `--report` shows them and names legs far above the median. The
 speed intervals and the comparison of B with A use the quiet pairs alone; the pairs under play stand apart.
 
@@ -159,21 +196,21 @@ Memory, with the ValCraft server at 34 GB from about 15:00 (124 GB in the host; 
 
 Never run two reference-scoring jobs at once: two would need up to 80 GB.
 
-When to give up on B so that A still gets its receipt by 08:50, with 1.5 hours to spare:
+When to give up on B so that A still gets its receipt by 09:10, with 1.5 hours to spare:
 
 | What A can use | A still needs | Leave B by |
 |---|---:|---|
-| nothing: B's server is at fault, A moves to `deepseek-1214-c4-server` | 5 h 52 min | 01:30 |
-| its blocking parts, `server` and the scores, but not 03u4n's replies | 2 h 52 min | 04:20 |
-| the same, and 03u4n's replies in `leaks`, `turns` and `replies` | 1 h 47 min | 05:30 |
+| nothing: B's server is at fault, A moves to `deepseek-1214-c4-server` | 5 h 52 min | 01:50 |
+| its blocking parts, `server` and the scores, but not 03u4n's replies | 2 h 52 min | 04:40 |
+| the same, and 03u4n's replies in `leaks`, `turns` and `replies` | 1 h 47 min | 05:50 |
 
 - **17:30:** B is not verified, or its server or kernels have not passed: A runs alone on `deepseek-1214-c4-server`.
 - **By about 19:30:** a blocking part of B failed. If A passes the same part, the pack is at fault and A continues on
   this server. If A fails too, the server is at fault: archive
   `out/tmp-prod/deepseek-pack-gate/max-1214-c4a`, and seal A again on `deepseek-1214-c4-server`.
 
-If time runs short, drop in this order: the extra speed pairs, the `turns` unit of `starts`, `replies`, the second
-block of `turns`. Never drop A's blocking parts. Dropping a part needs `--finish --without`, see below; a part
+If time runs short, drop in this order: the extra speed pairs, `starts`, `turns`, `replies`. `replies` goes last because it
+holds the promised water-cannon check and takes only 27 minutes. Never drop A's blocking parts. Dropping a part needs `--finish --without`, see below; a part
 cannot be cut to one block or unit, so `turns` and `starts` go as a whole.
 
 `--report` compares B with A directly: replies by the same context and seed, speed as each pack beside its own
@@ -191,20 +228,20 @@ The parts of one pack alone:
 | 5 | `server` | 16 | all | never |
 | 6 | `coding` | 40 | R9700s | with a reason |
 | 7 | `leaks` | 41 | all | with a reason |
-| 8 | `turns` | 65 | all | with a reason |
-| 9 | `replies` | 27 | all | with a reason, second |
+| 8 | `replies` | 27 | all | with a reason, last |
+| 9 | `turns` | 65 | all | with a reason, second |
 | 10 | `starts` | 80 | R9700s | with a reason, first |
 | 11 | `speed-2`, `speed-3`, `speed-4` (2 pairs each) | 20 each | all | only by time |
 
 The ten parts of the receipt add up to 5 h 52 min, and the extra speed pairs to one hour more. From 17:30 to
-08:50 there are 15 hours, so one complete repetition fits. Four speed pairs resolve about 6%, ten about 3%.
+09:10 there are more than 15 hours, so one complete repetition fits. Four speed pairs resolve about 6%, ten about 3%.
 The extra pairs are part of the plan: they run whenever they fit before `--until`, whatever the first four
 showed. Otherwise the interval would be too narrow. `--report` says how many ran, and why the others did not.
 Only `coding` and `starts` leave a card free, the 5090. They wait until both locks are free, so start `coding`
 before any other 5090 work, and then the codec gate's 5090 parts beside it. The codec gate's `helper` part
 can run beside a job that needs only the 5090.
 
-`--until 08:50` means the next 08:50; the command prints the full date. It starts no part that is estimated to
+`--until 09:10` means the next 09:10; the command prints the full date. It starts no part that is estimated to
 end later, and never cuts off a part that runs. A step ends early
 only when its output is silent, or at a backstop of three times the estimate. Stopping the command also ends
 its container or its scoring workers; a repeated command skips finished steps.
