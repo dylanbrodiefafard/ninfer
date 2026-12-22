@@ -217,10 +217,20 @@ back, most of all for News and thinking off, which the current choice has never 
 spread over more experts, the best number of 3-bit experts moves down. They do not change the codec
 errors or the scores of the arms.
 
-**`03u4n` re-encoded.** If the better encoder holds, this may be the most useful test: the same experts and
-codecs, encoded anew, alone and under `book-1000` and `book-2000` (`arms.py reencode`). It needs one GGUF per layer
-with all compressed experts of `03u4n` in that layer, and a list of their IDs. A subset of layers also works; the
-rest then stays as today. Score `start` and `coding` first. The files do not exist yet.
+**`03u4n` re-encoded goes first as soon as its files exist.** It may be the most useful test: the same experts and
+codecs, encoded anew, with nothing dropped. It needs one GGUF per finished layer with all compressed experts of
+`03u4n` in that layer, and a list of their IDs. Unfinished layers stay as today. The arms are `full`, `packed` and
+`reencoded`; `start` and `coding` take 24 min each by the launcher's estimate, about 40 min each at tonight's rate.
+
+    # DIR holds the encoded layers; R is the private c4x folder. First from deepseek-1214-c4-experts:
+    source ../news-score/c3env.sh
+    $C3_CUDA_PY arms.py reencode $R/reencoded.json --donor new=DIR
+    # then from deepseek-1214-c4-fast:
+    ARMS=reencoded ./run.sh --until '2026-12-22 05:00' start coding
+
+**Then the list for the better encoder** (8,716 experts, 1,108 at 3 bits). `arms.py listed` turns an output of
+`arms.py final` into one arm. Its low-bit codecs differ by expert from today's, so it needs its own encoding: about
+7,550 experts, one directory for each 1–2-bit codec. That fits Tuesday, not tonight.
 
 **Speed of the reference, for later.** The cards are only 40–65% busy. From reading the code, not from a profile:
 every arm decodes its own experts again for every tile, one expert at a time, waiting for the card each time,
