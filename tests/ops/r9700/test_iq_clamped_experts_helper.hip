@@ -1441,8 +1441,6 @@ void check_mixed_staged(Totals& totals, const MappedFlag& flag,
     }
 }
 
-// Publish a settled request from the host, then exercise the actual HIP import and compute
-// paths on either side of the Split48 DMA boundary. No padded record pointers are allocated.
 // Grid (65536), 256 threads, 256 patterns each: together every FP32 pattern once. Counts the ones
 // whose rounding is not that of the integer formula, which is exact for every non-NaN (tested on
 // the CPU, test_bf16_round.cpp), and the NaNs that do not stay one.
@@ -1513,7 +1511,7 @@ void check_damaged_bank(Totals& totals, const std::string& name, IqExpertCodecPa
     // An expert id of each distinct record.
     std::array<int, kDistinct> id{};
     for (int e = 0; e < kWidth; ++e) { id[bank.map[e]] = e; }
-    for (const int n : {1, 8, 48, 72, 4096}) {
+    for (const int n : {1, 2, 3, 4, 5, 6, 7, 8, 48, 72, 4096}) {
         std::mt19937_64 rng(static_cast<std::uint64_t>(n));
         DeviceCall dev(n, mixed.empty() ? ops::IqExpertSchedule::Homogeneous
                                         : ops::IqExpertSchedule::Mixed);
@@ -1583,12 +1581,12 @@ void check_damaged(Totals& totals) {
     for (const auto codec : {i1, i2, i3, m4, b3, v4, v7}) {
         check_damaged_bank(totals, codec_name(codec), {codec, codec}, {});
     }
-    for (const auto& pairs : {std::span<const IqExpertCodecPair>{kMixedPairs},
-                              std::span<const IqExpertCodecPair>{kVq4b6DownPairs}}) {
-        check_damaged_bank(totals, "mixed", pairs.front(), pairs);
-    }
+    check_damaged_bank(totals, "mixed", kMixedPairs.front(), kMixedPairs);
+    check_damaged_bank(totals, "mixed VQ4B6 downs", kVq4b6DownPairs.front(), kVq4b6DownPairs);
 }
 
+// Publish a settled request from the host, then exercise the actual HIP import and compute
+// paths on either side of the Split48 DMA boundary. No padded record pointers are allocated.
 void check_compact_mailbox(Totals& totals,
                            ops::IqExpertSchedule schedule = ops::IqExpertSchedule::Homogeneous,
                            std::span<const IqExpertCodecPair, kDistinct> pairs = kMixedPairs,
