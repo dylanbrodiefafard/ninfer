@@ -110,12 +110,32 @@ class HelperCheckTest(unittest.TestCase):
         arms = [(old, False), (new, False), (new, True)]
         self.assertEqual(started, (arms + arms[::-1]) * 2)
         changes = check.mailbox_changes(visits)
-        self.assertEqual(len(changes), 2 * 5)
-        mean, low, high = changes["mailbox+rocr, code-c8"]
+        self.assertEqual(len(changes), 3 * 5)
+        mean, low, high = changes["mailbox+rocr against mailbox, code-c8"]
         self.assertTrue(-9.5 < mean < -8.7 and low < mean < high < 0, changes)
-        self.assertEqual(changes["mailbox+rocr, prefill"], [0.0, 0.0, 0.0])
-        _, low, high = changes["mailbox, code-c1"]
+        self.assertEqual(changes["mailbox+rocr against before, prefill"], [0.0, 0.0, 0.0])
+        _, low, high = changes["mailbox against before, code-c1"]
         self.assertTrue(low <= 0 <= high)
+
+    def test_another_placement_ends_the_speed_comparison_at_once(self):
+        ran = []
+
+        def visit(_step, _limit, _config, arm):
+            ran.append(arm)
+            usable = 2 if arm == "mailbox+rocr" else 1
+            return {"arm": arm, "placement": {"digests": [usable], "usable_bytes": [usable]}}
+
+        copy = mock.Mock(read_bytes=lambda: b"")
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(check, "mailbox_visit", visit),
+            mock.patch.object(check.gate, "VERIFIED", Path(directory)),
+            mock.patch.object(check.gate, "digest", lambda _: check.MAILBOX_BASE_SHA256),
+            mock.patch.object(Path, "read_bytes", copy.read_bytes),
+            self.assertRaisesRegex(RuntimeError, "usable bytes differ"),
+        ):
+            check.mailbox_speed(Path(directory), None, None, None)
+        self.assertEqual(ran, ["before", "mailbox", "mailbox+rocr"])
 
 
 if __name__ == "__main__":

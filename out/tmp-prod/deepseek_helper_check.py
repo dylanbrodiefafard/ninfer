@@ -144,6 +144,12 @@ MAILBOX_ARMS = {
     "mailbox": (BUILD, False),
     "mailbox+rocr": (BUILD, True),
 }
+# Both changes together, each alone. The last one decides whether the ROCr setting is worth its price.
+MAILBOX_COMPARISONS = (
+    ("mailbox+rocr", "before"),
+    ("mailbox", "before"),
+    ("mailbox+rocr", "mailbox"),
+)
 MAILBOX_ORDER = (*MAILBOX_ARMS, *reversed(MAILBOX_ARMS)) * 2
 MAILBOX_CELLS = tuple(gate.Cell("code", lanes, 1, 288, 128) for lanes in (1, 4, 8))
 # Two-sided 95% quantile of Student's t with the six degrees of freedom of two times four visits.
@@ -774,7 +780,7 @@ def mailbox_visit(step, limit, config, arm):
 
 
 def mailbox_changes(visits):
-    """The change of every rate against `before`, in percent, with its 95% interval."""
+    """The change of every rate between two arms, in percent, with its 95% interval."""
     logs = {
         arm: {
             name: [math.log(visit["rates"][name]) for visit in visits if visit["arm"] == arm]
@@ -783,15 +789,15 @@ def mailbox_changes(visits):
         for arm in MAILBOX_ARMS
     }
     changes = {}
-    for arm in (name for name in MAILBOX_ARMS if name != "before"):
+    for arm, base in MAILBOX_COMPARISONS:
         for name, values in logs[arm].items():
-            old = logs["before"][name]
+            old = logs[base][name]
             if len(old) != 4 or len(values) != 4:
                 raise RuntimeError("every arm needs four visits")
             mean = statistics.mean(values) - statistics.mean(old)
             pooled = (statistics.variance(values) + statistics.variance(old)) / 2
             half = T95_SIX * math.sqrt(pooled / 2)
-            changes[f"{arm}, {name}"] = [
+            changes[f"{arm} against {base}, {name}"] = [
                 100 * math.expm1(value) for value in (mean, mean - half, mean + half)
             ]
     return changes
@@ -810,10 +816,13 @@ def mailbox_speed(directory, limit, config, _visits):
     for index, arm in enumerate(MAILBOX_ORDER):
         visits.append(mailbox_visit(directory / f"visit-{index}-{arm}", limit, config, arm))
         (directory / "visits.json").write_text(json.dumps(visits))
-    codec.require_same_placement([visit["placement"] for visit in visits])
+        # At once: the R9700s' free memory decides the placement, and the ROCr setting may change it.
+        codec.require_same_placement([visit["placement"] for visit in visits])
     changes = mailbox_changes(visits)
     codec.atomic_json(directory / "changes.json", changes)
-    print("change of the rate against the release without the new mailbox, 95% interval:")
+    print(
+        "change of the rates, 95% interval. Of this many intervals, one may well miss zero by chance:"
+    )
     for name, (mean, low, high) in changes.items():
         note = "  CLEARLY SLOWER" if high < 0 else ""
         print(f"  {name}: {mean:+.1f}% [{low:+.1f}, {high:+.1f}]{note}")

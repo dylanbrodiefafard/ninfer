@@ -16,7 +16,7 @@ Base: `deepseek-1214-next-fault-type` at 15d97fecb. Each part is one merge commi
 | Message checkpoint | `deepseek-1214-message-checkpoint` 2dbcff038 | a dropped reply keeps the chat's cache |
 | Engram read-ahead | `deepseek-1214-engram-ahead` 85b4adaed | a prefill reads its rows while the GPUs work |
 | `--prefill-step` | `deepseek-1214-prefill-step` 472e89d6f | a shorter prefill step on request; the server starts without it |
-| Mailbox | `deepseek-1214-anon-mailbox` aeb9376ca | pinned anonymous memory for the mailbox; the start script can put ROCr's own host buffers into driver memory |
+| Mailbox | `deepseek-1214-anon-mailbox` aeb9376ca | pinned anonymous memory for the mailbox; ROCr's own host buffers in driver memory, if the release is qualified with it |
 
 ### Where the parts meet
 
@@ -43,6 +43,25 @@ Programs of older builds, which some checks compare with, run without it, as the
 To switch it off, before step b: change that line, commit, and repeat the parts that already ran on all
 cards (their receipts name the setting). `mailbox-speed` and the parts on the 5090 or the R9700s alone
 stay valid.
+
+### When this release replaces release-next
+
+The probe of a93f2914d775e6861 (`out/tmp-prod/deepseek-queue-pause-check`, runs a to d) decides. No gate
+part tests that the ROCr setting has an effect: a setting without one would pass them all.
+
+| The probe shows | Then |
+|---|---|
+| pauses with the old memory (a), none with the new (b), pauses of ROCr's areas (c), none with the setting (d) | this release, setting on |
+| pauses in d too | setting off, or stay with release-next; the new mailbox alone does not end the pauses |
+| no pauses in a, or pauses in b | stay with release-next: the new mailbox is not justified |
+
+If only the control of `reclaim` fails ("did not stop the queues"), that says nothing against the mailbox:
+with the setting, the driver registers memory on another path. Look at it before deciding anything.
+
+If a part reports that the builds place the pack differently and only the usable bytes differ, the setting has
+changed the free memory of the R9700s. That is no broken build, but `ahead`, `full`, `program` and `served`
+would then fail too, since their comparison builds run without the setting. It needs a decision.
+`mailbox-speed` shows it after its third server, about 10 minutes.
 
 ### Leaving a part out
 
@@ -109,7 +128,9 @@ has passed.
 | | **Total** | **421** | | **about 7 h**; 409 without order 6; **541, about 9 h,** without the takeover below |
 
 Orders 0a to 0c need no seal and can run on an earlier night: then 358 minutes are left. Read the changes
-of 0b before step b. It judges nothing itself, but marks an interval that lies wholly below zero.
+of 0b before step b; its last comparison gives the price of the setting alone. It judges nothing itself, but
+marks an interval that lies wholly below zero. With 15 intervals, one such mark can well be chance.
+Run 0b before the other parts on all cards.
 
 The 421 minutes hold only if the campaign of the same pack on c4-v9k has finished `coding` and `starts`
 by then: they are taken over. Otherwise they run here, 120 minutes more. Until then the gate scripts that
