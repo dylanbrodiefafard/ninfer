@@ -1,7 +1,7 @@
 # DeepSeek 1214: speed work after pack B (2026-12-22)
 
 B is `spare-2/bm-plus-1gb-downs.json`: 9,543 experts, VQ4B6 or MXB3 gate/up, IQ1_M, IQ2_XXS or MXB3 down.
-The baseline is the layer-balanced split on the v9k kernels. Status: plan only. No GPU ran for it.
+The baseline is the layer-balanced split on the v9k kernels. Status: plan. The counts option (3.1) and the round timing script (section 5) are written; no GPU ran for any of it.
 
 Labels: **[M]** measured, **[C]** calculated. All gains are whole decode throughput and do not add up.
 "Queue n" is line n of `out/sol/deepseek-queue.md`.
@@ -9,8 +9,9 @@ Labels: **[M]** measured, **[C]** calculated. All gains are whole decode through
 ## 1. Answer
 
 1. **The largest gain is not a kernel.** The server places experts with route counts made from whole
-   transcripts, 89% of them prompt rows. Decode routes differently. Counts from reply rows give
-   **+3 to +6% [C]** at one to four requests, with the same pack and the same kernels.
+   transcripts, 89% of them prompt rows. Decode routes differently. Production's own counts of 12-21 and 12-22 confirm it:
+   half real counts and half the five kinds of work give **+9% at one to four requests, +7% at eight [C]** on this morning's traffic,
+   with the same pack and the same kernels (section 3.1).
 2. One launch per projection (already in the next server) adds +0.8 to +1.5% [C, from measured calls].
 3. After that the R9700 kernels are the lever: 5% less time per expert is worth +1.6 to +2.4% [C].
 4. Prefill takes 17% of busy time in the 12-21 traffic [C from M]. Hiding a fifth of it under decode is worth about
@@ -67,7 +68,7 @@ reading them took over 12 minutes of CPU time without a result, and the 5090's e
 
 | # | Change | 1 / 4 / 12 requests | Answers | Effort | Queue entry |
 |---|---|---|---|---|---|
-| 1 | Placement counts from reply rows | +3.5..+5.8 / +3.2..+6.0 / +1.5..+3.5% [C] | Same pack; rounding only | Small | 395, 404, 508, 514; dropped 567 |
+| 1 | Placement counts from real decode rounds and reply rows | about +9 / +9 / +5.6% [C] | Same pack; rounding only | Built, not tested on a GPU | 395, 404, 508, 514; dropped 567 |
 | 2 | One launch per projection | +1.5 / +0.8 / +0.2% [C] | Bit-identical [M] | Built, tonight's tests | 1616 onward |
 | 3 | Lend idle KV memory to 5090 expert copies | +1.3 / +1.8 / +2.0% per 1.3 GB [C] | Rounding only | Port + gate | 26 (S34) |
 | 4 | VQ4B6 gate/up kernel, 5% faster | +0.9 / +1.3 / +1.5% [C] | Bit-identical | Medium, uncertain | DEFERRED "VQ4B6 one-token" |
@@ -95,13 +96,39 @@ reading them took over 12 minutes of CPU time without a result, and the 5090's e
 | News | +8.9 | +8.4 | +6.8 | +4.9 | +3.9 |
 | Mix, half old and half new counts | +4.4 | +4.8 | +4.2 | +3.1 | +2.3 |
 
-- If traffic really followed the old counts, the new ones would lose 4 to 6% and the half blend 1 to 1.5%. Older served traffic
-  also missed the forecast: 42% of lookups on the 5090 instead of 60% (queue 404).
-- **Cheapest refutation, no GPU:** compare both sets of counts with the hits that production already records per start
-  (`deepseek-expert-route-profile`). Those files are root-only; I did not read them. *Needs the owner's OK.*
-  Stop if the served hits are closer to the old counts.
-- **Then:** new header, planner tests, new placement digest, and speed pairs on real session text. The gate's synthetic text cannot
-  show this gain. Whole test about 50 minutes on all cards.
+- **Real traffic [M]**, read with the owner's OK: 1.05 million decode rounds of 12-21 and 84,000 of 12-22, 09:28 to 09:53, after our own tests. Hits per round
+  were turned into router shares. Correlation with the present counts is 0.44 and 0.32, with the five kinds 0.84 and 0.70. The best blend for 12-21
+  is coding .42, decompiling .24 and .08 without thinking, News .18, other work without thinking .08, and **nothing** of the present counts.
+- The served planner on real traffic, percent of whole decode throughput over the present counts [C]:
+
+| Counts | 12-22 morning, 1 / 2 / 4 / 8 / 12 | 12-21, 1 / 2 / 4 / 8 / 12 |
+|---|---|---|
+| Five kinds of work (coding 60, News 15, decompiling 15 + 10) | +6.9 / +7.1 / +6.1 / +4.7 / +3.9 | +6.6 / +7.1 / +6.4 / +5.0 / +4.2 |
+| Real counts of 12-21 alone | +10.9 / +11.9 / +10.9 / +8.7 / +7.2 | own data |
+| **Half real 12-21, half five kinds** | **+9.2 / +9.8 / +8.8 / +6.8 / +5.6** | own data |
+
+  Within 12-21, counts from before 14:00 gave +7.7 / +8.6 / +8.2 / +6.7% on the afternoon, and blended half +7.9 / +8.8 / +8.1 / +6.5%.
+- **Cost of a wrong guess**, if all traffic were one kind (1 / 4 / 8 requests). The five kinds' column has seen this data; the real counts have not:
+
+| All traffic is | Five kinds | Half real, half five kinds | Real 12-21 alone |
+|---|---|---|---|
+| Coding | +4.9 / +5.0 / +3.8 | +4.3 / +4.5 / +3.5 | +1.6 / +1.8 / +1.6 |
+| The last days' work | +4.2 / +4.3 / +3.3 | +3.1 / +3.1 / +2.4 | -1.5 / -1.2 / -0.8 |
+| News | +9.5 / +7.4 / +5.4 | +8.6 / +7.0 / +5.4 | +7.7 / +6.8 / +5.3 |
+| Decompiling | +6.8 / +7.3 / +5.7 | +6.3 / +6.9 / +5.5 | +3.2 / +3.9 / +3.5 |
+| Other work without thinking (in no list) | +3.6 / +3.2 / +2.6 | +2.7 / +2.4 / +2.0 | 0.0 / +0.3 / +0.4 |
+| What the present counts describe | -5.1 / -5.9 / -5.0 | -5.7 / -6.4 / -5.4 | -8.5 / -8.6 / -6.9 |
+
+- **Choice: half and half.** It is near the best on real days and gains on every kind of work. Real counts alone lose on some work.
+- Limits: two days of traffic; 1,136 of B's experts are not in today's pack, so their share comes from the collections; the round model is not yet
+  checked for B (section 5).
+- **Built:** `--expert-placement-counts FILE`, branch `deepseek-1214-placement-counts`, on top of the next server. Files, private:
+  `placement-counts-20261222/real-and-five.txt` (both real days, 871d2181...) and `five-kinds.txt` (dbd8d756...). The first moves 4,968 of 9,543 experts.
+  `out/tmp-prod/deepseek_counts_ab.py` compares both placements on one server with recorded agent turns and one News request: 4 pairs, about 52 min, all cards.
+  It needs a build of that branch (`/build/deepseek-1214-placement-counts`), a review, and B sealed for it.
+- **To qualify again:** the placement changes which card rounds what, so answers can differ. Needed: the pack gate's `correct` (records, three placements,
+  Engine tests), `startup` (memory) and `speed`, about 75 min. The gate must first pass the counts file to its servers and P5. The pack, the kernels, the codec gate and saved
+  conversations are unaffected. Repeating the quality parts is not needed if `correct` shows the usual distance between placements.
 - This also applies to `03u4n` and to the way packs are priced. The planner's lists assumed reply routes at placement, so B's
   forecast against `03u4n` with the served counts is **-2.1 / +2.0%** at 1 / 4 requests, not -3.4 / +1.0%.
 
@@ -178,8 +205,8 @@ Replay of the real arrivals through a scheduler model. "Hidden" is the share of 
 
 | Way | Score over time sharing | Whole traffic | Effort | Answers | Cheapest test |
 |---|---:|---:|---|---|---|
-| A. Gather Engram rows of the next chunk, and of waiting prompts, while GPUs work | 1.03 to 1.15 during prefill | +0.4..+1.2% | Days | Bit-identical | CPU: replay row reads beside decode's own reads |
-| B. Decode in the R9700 waits of a prefill step, layer by layer | 1.03 to 1.10 | +0.5..+1.5% | Weeks: two mailbox classes, two work areas | Rounding, if owners are kept | Stamp both sides of a prefill step (10 min), then replay |
+| A. Gather Engram rows of the next chunk, and of waiting prompts, while GPUs work | 1.03 to 1.15 during prefill | +0.4..+1.2% | 4 to 6 agent hours | Bit-identical | CPU: replay row reads |
+| B. Decode rounds beside a running prefill chunk, on streams of their own | 1.03 to 1.10 | +0.5..+1.5%, and decode never stops | 24 to 32 agent hours (section 4.5) | Bit-identical by design | Stamp both sides of a prefill step (10 min), then replay |
 | C. One forward with prompt and decode columns | at most 1.01 | at most +0.4% | Weeks | Rounding | Probe 214dd2b9d, 30 min, ready |
 | D. Separate GPU partitions on the 5090 | below 1.03 | about 0 | Weeks | - | Not proposed: shared memory, and both need the R9700s |
 
@@ -221,14 +248,75 @@ for 3.6 s at a time. With 4,096-token steps that also wait their turn:
 **Order:** (1) make the chunk and "first step waits" selectable, one server for all points; (2) served sweep at 1, 2, 4 and 8 decoding requests over four points,
 about 60 minutes on all cards; (3) replay of real arrivals over the best two, about 40 minutes; (4) the owner chooses. Way A can go first and helps every point.
 
+### 4.5 Real overlap: this week's design
+
+**Order: both start at once.** They touch different files except the Engram feeder. Way A is safe and small; way B first needs a probe, not way A.
+
+**A. Engram behind the GPUs.** Today `Program::upload_columns` gathers all rows of a chunk before its first kernel. Layers 1 and 14 use them.
+
+- Gather layer 14's rows while layers 0 to 13 run. This helps every chunk, also short prompts. Gather the next chunk's rows while this chunk runs.
+- On 12-21 gathering took 560 of 3,832 s of prefill; two thirds of it belongs to first chunks. Layer 14 alone hides 7%, both together 10% of prefill time [C from M]; this
+  morning 5 and 8%.
+- Code: `engram_feeder.{h,cpp}` (second staging area, a job per module), `program.cpp` `upload_columns` and `prefill_step`, one wait in `forward.cpp`.
+
+**B. Decode beside a prefill chunk.** Not one mixed forward, and no hand-made interleaving by layer. The encoder part of a chunk (layers 0 to 19) is queued as today. While it runs,
+the worker thread runs ordinary decode rounds on high-priority streams of both kinds of cards; the hardware fills the gaps. The 128-token tail and
+the first sample stay exclusive. Each side keeps its kernels, shapes and expert owners, so its results should not change by a bit.
+
+| Part | What it needs | Code |
+|---|---|---|
+| B1. R9700 side | One mailbox and one stream for decode, one for prefill; today one round of either kind owns both. Failure, cancel and NaN counters per side | `expert_helper.{h,cpp,hip}`, `expert_helper_set.cpp`, `expert_mailbox.cpp`, `partial_fault.cpp` |
+| B2. Program | A second, small `Forward` for decode (96 columns, a few 10 MB); own input staging; begin, poll and finish for an encoder chunk; lock on the Engram row store | `program.{h,cpp}`, `forward.cpp`, `engram_feeder.cpp`, `engine_program.cpp` |
+| B3. Scheduler | Rounds while a chunk runs; cancel, failure and KV copies at the chunk's end; draft timing ignores overlapped rounds; a limit on overlapped rounds, so the owner can choose the share | `concurrent_executor.h`, options |
+| B4. Tests | Bit comparison of both sides with separate runs, faults on either side, race and memory checks, served frontier | tests, gate |
+
+**Main risks.** (1) A layer of a decode round waits behind long prefill kernels: a 4,096-token call holds a card for milliseconds, a decode call needs 0.1 ms. Priority
+only acts when running blocks finish. (2) Streams that share a hardware queue can block each other for good, because both sides wait in kernels. The number of
+hardware queues must be set and checked (`CUDA_DEVICE_MAX_CONNECTIONS`, `GPU_MAX_HW_QUEUES`). (3) Both need the R9700s, so the gain cannot exceed the idle time.
+
+**Cheapest test that stops B: a probe, 3 agent hours, 15 min on all cards.** A small program runs the existing kernels at real sizes: on an R9700 the 4,096-column expert calls on
+one stream and B's 3- and 12-column calls on a high-priority stream; on the 5090 the prefill kernels beside a recorded decode-like graph. Measure both
+alone and together. Score = prefill speed kept + decode speed kept. **Stop below 1.05 on either kind of card**, or if a decode call takes more than three times as long. The stamps of one
+prefill step (section 5) can run in the same slot and give the idle time of the R9700s.
+
+**Hours** (estimates; no comparable change has been timed):
+
+| Work | Agent hours | GPU |
+|---|---:|---:|
+| A with tests and review | 4 to 6 | 20 min |
+| Probe for B | 3 | 15 min |
+| B1, B2 in parallel | 5 to 6 each | 20 min |
+| B3 | 3 to 4 | - |
+| B4, two reviews, fixes | 8 to 13 | 2 h: correctness 40 min, races 20 min, served frontier 60 min |
+
+A: one evening. B: 24 to 32 agent hours with the probe, spread over three agents about two days, because GPU tests wait for the nights. If the probe runs tonight, B could be
+measured in the night from Thursday to Friday at the earliest. The user's "hours, not weeks" is right; my earlier "weeks" was wrong.
+
+### 4.6 Steps of 4,096 tokens with decode between them
+
+**No flag can do it, on v9k or on the next server.** The scheduler code is the same in both.
+
+- `--mixed-forward-rounds N` (now 12) sets the decode rounds between steps. It works on both servers, but the steps stay at 16,384 tokens.
+- `--prefill-chunk` sets only the forwards inside a step. It does not let decode in.
+- `--mixed-forward-min-tokens 4096`: with less than this left, the rest of a prompt runs without decode between.
+
+Code, the same small patch for either server, 3 to 4 agent hours with tests and review:
+
+1. `--prefill-step N`, 4,096 to 16,384, a multiple of the chunk: replaces `Program::kSuperChunkTokens` in `Program::prefill_step`, and in `prefill_steps()` of
+   `engine_program.cpp`, which predicts the number of steps. The rule that keeps the 128-token tail in the last step stays.
+2. The first step waits its turn: `start_prefill_lane` prepares the lane and returns without tokens when other requests are decoding and the pace is Shared. It ignores
+   the pace today. The scheduler already accepts an empty step, but counts it as one unit of work; the prediction must include it.
+3. Tests: `test_prefill_replay_real.cpp` with steps of 4,096 (same state and first token as one step), and scheduler tests for cancel and short prompts.
+
+v9k is sealed, so there it would mean a new build and a new gate. Put it into the next server. It also serves way B, whose chunks are the same steps.
+
 ## 5. Small measurements for gaps
 
 | What | Cards | Time | Ready? |
 |---|---|---:|---|
 | `causes`: IQ pairs with one launch | R9700s | 3 min | Yes, already tonight |
 | Next server's `speed` part: one launch in a whole server | all | 20 min | Yes, already tonight |
-| Served hits against both sets of counts | none | 2 min CPU | Script small; needs the owner's OK to read root-only counters |
-| Round stamps for B at 1, 4 and 8 requests: checks section 2 | all | 8 to 10 min | `timing` part exists in the balance gate; must be pointed at B and v9k |
+| Round stamps for B at 1, 4 and 8 requests: checks section 2 | all | 8 min estimated | `out/tmp-prod/deepseek_pack_timing.py`, branch `deepseek-1214-pack-timing`; reviewed, runs after B's `correct` and `speed` |
 | The same stamps over one 16,384-token prefill: R9700 idle time | all | 5 min | Needs a small addition |
 | VQ4B6 one token, 12 process starts with addresses | one R9700 | 4 min | Bench exists; loop script to write |
 | R9700 counters for VQ4B6 gate/up | one R9700 | 5 min | To prepare |
