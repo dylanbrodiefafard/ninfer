@@ -1751,7 +1751,13 @@ void hidden_content_close(const ds::Frontend& frontend, const fi::Tokenizer& tok
     flushed.strings.push_back({.text = "it.\n"});
     controls.push_back({"stop string", make(flushed), tokenizer.encode_trusted("Check it.\n")});
     for (auto& control : controls) {
-        static_cast<void>(run_masked(control.session, control.tokens));
+        if (std::string_view(control.name) == "no tools") {
+            // Without a grammar no mask applies once the answer has text.
+            static_cast<void>(preview(control.session, control.tokens));
+            static_cast<void>(control.session.commit_preview());
+        } else {
+            static_cast<void>(run_masked(control.session, control.tokens));
+        }
         const auto decision = preview(control.session, close, control.last_token ? 1 : 1000);
         static_cast<void>(control.session.commit_preview());
         const bool string = std::string_view(control.name) == "stop string";
