@@ -13,7 +13,8 @@ runs from `out/worktrees/deepseek-1214-c4-v8`, by the copy of this file there. `
 `deepseek-1214-c4-v7` is then the way back. Never mix the two: each gate knows only its own build. They share
 `out/tmp-prod/deepseek-pack-gate/` in the main checkout, so seal the packs from only one of them. Before a change to the other,
 move the folders of both packs there to `out/archive/`, move `pack-gate/` in the private store to another name there (the
-gate refuses replies of another build), and seal again. That also holds when A moves to `deepseek-1214-c4-server`.
+gate refuses replies of another build), and seal again. That also holds when A moves to `deepseek-1214-c4-server`,
+whose older gate does **not** refuse them: there, only moving the folder keeps the old server's replies out.
 
 If production has meanwhile served a commit that the build lacks, `--seal` stops. After the shorter decode loop
 (3b485b92c) has served, `deepseek-1214-c4-v7` lacks it: add `--allow-rollback` to `--seal` and to the start script.
