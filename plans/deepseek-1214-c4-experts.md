@@ -672,6 +672,16 @@ for the owner stays "no measurable loss, no proven gain".
 - The first panel is also shown without sessions 0020 and 0026.
 - If a panel is scored more than once, all complete runs count: the gain of a unit is the mean of its runs. Each run is also shown alone.
 
+**More runs of the real list** (written 06:20, before any score of the real list was read). They run whatever the first runs show.
+
+- **Both coding panels once more,** on the 5090. Every unit counts with the mean of its complete runs, and each run is also shown alone. A run
+  counts as complete if it ended with exit 0 and has every row.
+- **Turn starts with thinking off** (`start` and `start2`, 8 first turns of decompiling), on the R9700s. Measure: the log-odds that the turn opens
+  with prose, as in `readout.py`, for the real list minus `packed`, paired over the 8 prompts, 90% t interval.
+  - **Clearly better:** the whole interval lies below zero (less prose). **Clearly worse:** it lies above zero. Otherwise "no clear difference".
+  - Shown beside it: the difference to `full`, the KL to `full`, and in how many prompts the likeliest first token is the one of `full`.
+  - The prompts are all of one kind and from one project. The result does not carry over to other work with thinking off. No list was fitted to these rows.
+
 ## 4h. For the next pack: a factor on down weights (2026-12-22, 03:48, before any score)
 
 The outputs of `03u4n`'s experts seem too short, by about 11% in the first fits. A factor on each expert's down weights can correct that. The
