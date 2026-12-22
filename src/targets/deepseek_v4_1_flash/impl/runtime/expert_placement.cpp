@@ -1222,11 +1222,23 @@ ExpertPlacementPlan make_expert_placement_plan(const PairExpertPlacement& pair) 
 
 namespace {
 
-bool has_mxfp4_plane(ops::IqExpertCodecPair pair) {
-    return pair.gate_up == ops::IqExpertCodec::Mxfp4 || pair.down == ops::IqExpertCodec::Mxfp4;
+// Whether a plane has a codec that no layer uses by default (MXFP4 and MXB3).
+bool has_added_codec(ops::IqExpertCodecPair pair) {
+    constexpr auto kAdded = [] {
+        ops::IqCodecSet added{};
+        added.fill(true);
+        for (const auto layer_pair : kExpertClassPairs) {
+            added[static_cast<std::size_t>(layer_pair.gate_up)] = false;
+            added[static_cast<std::size_t>(layer_pair.down)]    = false;
+        }
+        return added;
+    }();
+    return kAdded[static_cast<std::size_t>(pair.gate_up)] ||
+           kAdded[static_cast<std::size_t>(pair.down)];
 }
 
-// Whether each layer's MXFP4 records may leave the primary, where ExpertRecordFiles allows it.
+// Whether each layer's records with an added codec may leave the primary, where ExpertRecordFiles
+// allows it.
 using ReleasedLayers = std::array<bool, kLayers>;
 
 // Plans one choice of released layers (plan_decomp_placement).
@@ -1239,7 +1251,7 @@ ExpertPlacementPlan plan_released_layers(const ExpertRecordFiles& files,
     const auto primary_only = [&](std::size_t layer, std::size_t expert) {
         return files.primary_only(layer, expert) ||
                (files.mixed_layers && !released[layer] &&
-                has_mxfp4_plane(files.mixed_layers->at(layer).at(expert).codecs));
+                has_added_codec(files.mixed_layers->at(layer).at(expert).codecs));
     };
     LayerWidths widths{}, iq_widths{};
     for (std::size_t layer = 0; layer < widths.size(); ++layer) {
@@ -1313,8 +1325,8 @@ ExpertPlacementPlan plan_decomp_placement(const ExpertRecordFiles& files,
                                           const std::array<std::uint64_t, 3>& budgets,
                                           const PairExpertPlacementModel& model,
                                           ExpertPairPlacementMode mode) {
-    // The MXFP4 bytes each layer could move to a helper, weighted by how seldom a column reads
-    // them.
+    // The bytes of such records each layer could move to a helper, weighted by how seldom a column
+    // reads them.
     std::array<double, kLayers> idle_bytes{};
     if (files.mixed_layers) {
         LayerWidths widths{};
@@ -1330,7 +1342,7 @@ ExpertPlacementPlan plan_decomp_placement(const ExpertRecordFiles& files,
         for (std::size_t layer = 0; layer < widths.size(); ++layer) {
             for (std::size_t expert = 0; expert < widths[layer]; ++expert, ++row) {
                 const auto& file = files.mixed_layers->at(layer).at(expert);
-                if (has_mxfp4_plane(file.codecs) && !files.primary_only(layer, expert)) {
+                if (has_added_codec(file.codecs) && !files.primary_only(layer, expert)) {
                     idle_bytes[layer] += static_cast<double>(file.gate_up.bytes + file.down.bytes) *
                                          std::exp(-hits.weighted[row]);
                 }

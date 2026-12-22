@@ -465,15 +465,13 @@ namespace {
 
 // Applies --expert-primary-pins (bind_expert_inventory) to the bound decomp inventory.
 void apply_primary_pins(ExpertRecordFiles& experts, std::string_view pins) {
-    // MXFP4 stays on the 5090 by default until its gfx1201 kernels are qualified on the GPU.
     const bool automatic = pins.empty() || pins == "auto";
-    if (automatic) { pins = "mxfp4"; }
     if (experts.profile != "decomp") {
         if (automatic) { return; }
         throw std::invalid_argument("--expert-primary-pins requires the decomp expert profile");
     }
     const bool marked = experts.mixed_layers.has_value();
-    if (pins == "mxfp4" && !marked) { return; }
+    if (automatic && !marked) { return; }
     if (!marked) {
         std::array<std::vector<ExpertRecordFile>, kLayers> typed;
         for (std::size_t layer = 0; layer < typed.size(); ++layer) {
@@ -489,13 +487,13 @@ void apply_primary_pins(ExpertRecordFiles& experts, std::string_view pins) {
         return static_cast<std::size_t>(experts.active[layer].active_offset) +
                static_cast<std::size_t>(ref.router_row);
     };
-    if (pins == "mxfp4") {
+    if (automatic) {
         for (std::size_t layer = 0; layer < experts.active.size(); ++layer) {
             for (const auto& ref : experts.active[layer].records) {
                 const auto pair = experts.mixed_layers->at(layer).at(ref.router_row).codecs;
                 experts.primary_pins.at(slot_of(layer, ref)) =
-                    pair.gate_up == ops::IqExpertCodec::Mxfp4 ||
-                    pair.down == ops::IqExpertCodec::Mxfp4;
+                    !ops::iq_codec_traits(pair.gate_up).helper_default ||
+                    !ops::iq_codec_traits(pair.down).helper_default;
             }
         }
         return;

@@ -298,10 +298,10 @@ struct PrefillSchedule {
 // final pass applies each layer's best move or exchange: between the helpers only for
 // LayerBalanced, which keeps the primary's records.
 //
-// A helper pays the launches of an MXFP4 plane in every round once it holds one in a layer, which
-// costs more than a rarely routed record or two save. When MXFP4 records may leave the primary, the
-// plan therefore releases them in the few layers with the most idle MXFP4 bytes, as many layers as
-// make the modelled decode round shortest.
+// A helper pays an added codec's launches in every round once a layer has one of its planes there,
+// which costs more than a rarely routed record or two save. Records with a codec that no layer uses
+// by default (MXFP4, MXB3) therefore leave the primary only in the layers with the most idle bytes
+// of them, in as many layers as make the modelled decode round shortest.
 [[nodiscard]] ExpertPlacementPlan
 plan_decomp_placement(const ExpertRecordFiles& files, std::span<const std::uint64_t> counts,
                       const std::array<std::uint64_t, 3>& budgets,

@@ -384,7 +384,7 @@ def compare(visits):
 def pair_part(root, output, config, deadline):
     programs = {
         pins: step(root, f"program-{pins}", lambda p=pins: program_run(output, config, p, deadline))
-        for pins in ("none", "mxfp4")
+        for pins in ("none", "auto")
     }
     mixed = step(root, "served-mixed", lambda: served_mixed(output, config, deadline))
     visits = [

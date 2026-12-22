@@ -87,6 +87,8 @@ enum class IqExpertCodec : std::uint8_t { Iq1M, Iq2Xxs, Iq2Xs, Mxfp4, Mxb3 };
  *   block_bytes      bytes of one 256-weight row segment; a chunk is sixteen of them
  *   helper           the gfx1201 Op has gate|up and down kernels for it; a record with a plane of
  *                    a codec without them lives on the 5090
+ *   helper_default   those kernels passed their GPU qualification; until then a record with a plane
+ *                    of the codec leaves the 5090 only on request (--expert-primary-pins)
  *   primary_service  5090 and R9700 seconds per encoded byte, relative to the read rate the
  *   helper_service   placement model gives that device
  */
@@ -94,14 +96,20 @@ struct IqExpertCodecTraits {
     std::string_view slug;
     std::int64_t block_bytes;
     bool helper;
+    bool helper_default;
     double primary_service;
     double helper_service;
 };
 
-/** In IqExpertCodec order. */
+/**
+ * In IqExpertCodec order. The MXFP4 and MXB3 primary factors are their measured 5090 time per
+ * expert at one token (IQ2_XS 9.5 us, MXFP4 14.2, MXB3 11.6) over their bytes, relative to IQ2_XS;
+ * at eight tokens they are about a tenth lower. The helper factors are unmeasured.
+ */
 inline constexpr IqExpertCodecTraits kIqExpertCodecs[]{
-    {"iq1_m", 56, true, 1.0, 1.0},  {"iq2_xxs", 66, true, 1.0, 1.0}, {"iq2_xs", 74, true, 1.0, 1.0},
-    {"mxfp4", 136, true, 1.0, 1.0}, {"mxb3", 105, true, 1.0, 1.0},
+    {"iq1_m", 56, true, true, 1.0, 1.0},   {"iq2_xxs", 66, true, true, 1.0, 1.0},
+    {"iq2_xs", 74, true, true, 1.0, 1.0},  {"mxfp4", 136, true, false, 0.81, 1.0},
+    {"mxb3", 105, true, false, 0.86, 1.0},
 };
 inline constexpr std::size_t kIqExpertCodecCount = std::size(kIqExpertCodecs);
 static_assert(kIqExpertCodecs[static_cast<std::size_t>(IqExpertCodec::Mxfp4)].slug == "mxfp4");

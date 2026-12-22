@@ -97,7 +97,7 @@ constexpr std::string_view kUsage =
   --prefill-mode full|replay  run prompt steps in the selected mode (default full)
   --expert-helper-pci ADDRESS  select an R9700 by PCI address
   --expert-profile NAME        select cal1, code or decomp on the 1214 superset
-  --expert-primary-pins auto|none|mxfp4|FILE  the decomp records the 5090 must own (default auto)
+  --expert-primary-pins auto|none|FILE  the decomp records the 5090 must own (default auto)
   --pair-placement MODE        band (default), interleaved, symmetric-mirrors, ranked-mirrors,
                                or layer-balanced
   --expert-flex-mirrors        seed primary KV-backed mirrors of helper records

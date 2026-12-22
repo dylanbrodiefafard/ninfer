@@ -806,7 +806,7 @@ void check_mixed_placement() {
     constexpr std::size_t alternate = width - 2;
     ds::ExpertRecordFiles files;
     files.profile       = "decomp";
-    files.helper_codecs = {true, true, true, false};
+    files.helper_codecs = {true, true, true, false, false};
     files.mixed_layers.emplace();
     auto& active         = files.active.front();
     active.router_stride = width;
@@ -1014,7 +1014,7 @@ void check_codecs_on_every_card() {
     };
     for (const auto mode : {Mode::RankedMirrors, Mode::LayerBalanced}) {
         files.primary_pins.clear();
-        files.helper_codecs = {true, true, true, false};
+        files.helper_codecs = {true, true, true, false, false};
         const auto fixed = ds::plan_decomp_placement(files, inventory.counts, budgets, model, mode);
         check_typed_ownership(inventory, fixed, budgets);
         require(remote_mxfp4(fixed) == 0,
