@@ -96,6 +96,7 @@ Afterwards, without a GPU: `$P --report`, then `$P --finish`. The receipt needs 
 gate, the codec gate, and a pass of a to c and of orders 1 to 4, 9 and 10 with exactly this server, by
 its SHA-256. After a rebuild none of the old passes counts; move the old
 `out/tmp-prod/deepseek-1214-release-next` aside first, since `$H --adopt` refuses to replace a receipt.
+Then copy its `prompts/` back into the new folder: `ahead` and `full` read them, and they are not in git.
 
 **Memory.** Every server part of the pack gate runs with `--memory 64g --memory-swap 64g`, as the start
 script does. Each step records the peak without page cache, the free memory of the 5090
