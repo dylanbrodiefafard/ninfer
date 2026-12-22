@@ -1,19 +1,21 @@
 """Join Pi turns to a private 1214 production capture and prepare CPU attribution inputs."""
 
 import argparse
+import functools
 import importlib.util
 import json
 import os
 import re
 import struct
 import subprocess
+import tempfile
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
 from common import broken_call, tool_call_valid
-from signals import text_signals
+from signals import cycle, text_signals
 
 CHAT = "openai_chat_completions"
 TERMINALS = {"request_done", "request_error", "request_rejected"}
@@ -237,6 +239,7 @@ def observe(request, turn, tokenizer):
         ),
         cycle_exclusions=recovery.get("cycle_exclusions"),
         content_close=result.get("stop_cause") == "content_close",
+        reasoning_limit=bool(request.terminal.get("reasoning_limit", {}).get("forced_closes")),
         tool_observation="unobserved",
         length_channel=None,
     )
@@ -264,6 +267,15 @@ def observe(request, turn, tokenizer):
         )
     elif finish in {"stop", "length", "tool_calls"}:
         flags = text_signals(content, reasoning, finish, None)
+        row["cycle"] = {
+            channel: found
+            for channel, text in (
+                ("reasoning", reasoning),
+                ("content", content),
+                ("arguments", "\n".join(call["arguments"] for call in calls)),
+            )
+            if (found := cycle(text))
+        }
         row.update(flags, leak=finish == "length" or flags["deliberation"])
         if length:
             row["length_channel"] = (
@@ -359,6 +371,39 @@ def replay_input(request, turn, server, effort_mode):
     )
 
 
+@functools.cache
+def fnv1a64(text):
+    value = 14695981039346656037
+    for byte in text.encode():
+        value = (value ^ byte) * 1099511628211 & 0xFFFFFFFFFFFFFFFF
+    return f"{value:016x}"
+
+
+def restore_system(request, turn, suffixes):
+    """Append the extension text that Pi sent but did not save, if one suffix gives the logged hash.
+
+    A `before_agent_start` handler can replace the system prompt of a run without recording it.
+    """
+    logged = ((request.meta.get("client") or {}).get("system_instruction") or {}).get("hash64")
+    head = turn["messages"][0] if turn["messages"] else {}
+    if logged in (None, turn["system_hash"]) or not isinstance(head.get("content"), str):
+        return
+    for suffix in suffixes:
+        if fnv1a64(head["content"] + suffix) == logged:
+            head["content"] += suffix
+            turn["system_hash"] = logged
+            return
+
+
+def wire_body(turn, options):
+    """The Chat body as the proxy forwarded it: null contents dropped, plus the fixed options."""
+    messages = [
+        {k: v for k, v in message.items() if k != "content" or v is not None}
+        for message in turn["messages"]
+    ]
+    return dict(messages=messages, tools=turn["tools"], **options)
+
+
 def write_json(path, data):
     with path.open("x", encoding="utf-8") as stream:
         json.dump(data, stream, ensure_ascii=False, indent=2)
@@ -380,10 +425,18 @@ def first_segment(assistant, thinking):
     return "".join(parts)
 
 
-def export_replay(base, request, turn, server, tokenizer, row, effort_mode):
+def export_replay(base, request, turn, server, tokenizer, row, args):
     if not shape_matches(request, turn):
         return "prompt_metadata_mismatch", []
-    inputs = replay_input(request, turn, server, effort_mode)
+    exact = False
+    if args.wire_options:
+        # Build the body before replay_input() adds server-side defaults to the shared tool objects.
+        body = json.dumps(
+            wire_body(turn, args.wire_options), ensure_ascii=False, separators=(",", ":")
+        ).encode()
+        exact = row["wire_bytes_match"] = len(body) == request.meta.get("body_bytes")
+        (base / "request.json").write_bytes(body)
+    inputs = replay_input(request, turn, server, args.effort_mode)
     if inputs is None:
         return "unsupported_prompt", []
     sampling = request.meta.get("sampling")
@@ -399,8 +452,12 @@ def export_replay(base, request, turn, server, tokenizer, row, effort_mode):
     result = request.terminal.get("result", {})
     row["reconstructed_prompt_tokens"] = len(ids)
     # After retry, the terminal count may describe a different prompt. Do not certify the
-    # original prompt against it or attach the final answer to the original prompt.
-    if row["recovery_retried"] or len(ids) != result.get("prompt_tokens") or not ids:
+    # original prompt against it, unless the request also has the logged body size.
+    if (
+        (row["recovery_retried"] and not exact)
+        or len(ids) != result.get("prompt_tokens")
+        or not ids
+    ):
         write_ids(base / "candidate-prompt.u32", ids)
         return "unverified_prompt_count", []
     prompt = base / "prompt.u32"
@@ -476,21 +533,25 @@ def session_files(root, arguments):
 
 def project(args, options):
     if not options["files"]:
-        return []
+        return
     if args.pi_packages is None:
         raise InputError("--pi-packages is required when reading sessions")
     tool = Path(__file__).with_name("incident_pi.mjs")
-    result = subprocess.run(
-        ["node", str(tool), str(args.pi_packages.resolve())],
-        input=json.dumps(options),
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
-    if result.returncode:
-        raise InputError("Pi projection failed; check --pi-packages and Node version")
-    return [json.loads(line) for line in result.stdout.splitlines()]
+    # A day of hydrated turns is over a gigabyte of repeated histories, so stream them.
+    with tempfile.TemporaryFile("w+") as stdin:
+        json.dump(options, stdin)
+        stdin.seek(0)
+        with subprocess.Popen(
+            ["node", str(tool), str(args.pi_packages.resolve())],
+            stdin=stdin,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        ) as process:
+            for line in process.stdout:
+                yield json.loads(line)
+        if process.returncode:
+            raise InputError("Pi projection failed; check --pi-packages and Node version")
 
 
 def analyze(args, root):
@@ -509,44 +570,34 @@ def analyze(args, root):
         compat=dict(
             supportsMidConvoSystemMessages=args.mid_conversation_system,
             supportsDeveloperRole=args.developer_role,
+            supportsStrictMode=not args.no_strict_tools,
         ),
     )
-    projected = project(args, opts)
+    projected = list(project(args, opts))
     turns = [t for t in projected if not t.get("invalid_session")]
     matches, status = pair(requests, turns, window)
+    # Number before selecting, so a request keeps its incident name in every pass.
+    numbered = list(enumerate(requests, 1))
+    if args.only:
+        numbered = [(i, request) for i, request in numbered if request.key[1] in args.only]
+        matches = {r.key: matches[r.key] for _, r in numbered if r.key in matches}
     selected = defaultdict(list)
     for index, _ in matches.values():
         selected[str(turns[index]["file"])].append(turns[index]["entry"])
     opts["files"] = [(i, path) for i, path in opts["files"] if str(i) in selected]
-    hydrated = {
-        (turn["file"], turn["entry"]): turn
-        for turn in project(args, opts | {"selected": selected})
-        if "assistant" in turn
-    }
     tokenizer = ReplayTokenizer(args.checkpoint) if args.checkpoint else None
     out = private_path(root, args.output)
     out.mkdir(parents=True)  # A fresh directory prevents mixing outputs from different snapshots.
-    rows, groups = [], []
-    for index, request in enumerate(requests, 1):
-        matched = matches.get(request.key)
-        turn, reference = None, None
-        method = status.get(request.key, "unsupported_protocol")
-        if matched:
-            turn_index, method = matched
-            descriptor = turns[turn_index]
-            key = descriptor["file"], descriptor["entry"]
-            reference = dict(path=str(sessions[key[0]].relative_to(root)), entry=key[1])
-            turn = hydrated.get(key)
-            if turn is None or any(
-                turn[k] != descriptor[k] for k in ("count", "system_hash", "tool_names")
-            ):
-                turn = None
-                method = "projection_unavailable"
+
+    def describe(index, request, turn, reference, method):
+        if turn:
+            restore_system(request, turn, args.system_suffixes)
         row = observe(request, turn, tokenizer)
         reasons = [
             k
             for k in (
                 "loop",
+                "cycle",
                 "loop_retokenized",
                 "leak",
                 "broken_call",
@@ -555,12 +606,13 @@ def analyze(args, root):
                 "tool_schema_invalid",
                 "tool_count_mismatch",
                 "content_close",
+                "reasoning_limit",
             )
             if row.get(k)
         ]
         name = f"incident-{index:05d}"
         replay = None
-        if reasons:
+        if reasons or args.only:
             if turn is None:
                 replay = "no_matched_transcript"
             else:
@@ -573,30 +625,64 @@ def analyze(args, root):
                     servers.get(request.key[0], {}),
                     tokenizer,
                     row,
-                    args.effort_mode,
+                    args,
                 )
                 groups.extend(panel)
-        rows.append(
-            dict(
-                row,
-                name=name,
-                server_instance_id=request.key[0],
-                request_id=request.key[1],
-                response_id=request.response_id,
-                submitted_ms=request.submitted,
-                pair=method,
-                transcript=reference,
-                terminal=request.terminal.get("event"),
-                stop_cause=request.terminal.get("result", request.terminal.get("error", {})).get(
-                    "stop_cause"
-                ),
-                recovery=request.recovery,
-                recovery_totals=request.terminal.get("recovery"),
-                tool_grammar_events=request.grammar_events,
-                incident_reasons=reasons,
-                replay=replay,
-            )
+        return dict(
+            row,
+            name=name,
+            server_instance_id=request.key[0],
+            request_id=request.key[1],
+            response_id=request.response_id,
+            submitted_ms=request.submitted,
+            pair=method,
+            transcript=reference,
+            terminal=request.terminal.get("event"),
+            stop_cause=request.terminal.get("result", request.terminal.get("error", {})).get(
+                "stop_cause"
+            ),
+            recovery=request.recovery,
+            recovery_totals=request.terminal.get("recovery"),
+            tool_grammar_events=request.grammar_events,
+            incident_reasons=reasons,
+            replay=replay,
         )
+
+    rows, groups = {}, []
+    owners = {}
+    for index, request in numbered:
+        if request.key in matches:
+            turn_index, method = matches[request.key]
+            descriptor = turns[turn_index]
+            owners[descriptor["file"], descriptor["entry"]] = index, request, method, descriptor
+        else:
+            method = status.get(request.key, "unsupported_protocol")
+            rows[index] = describe(index, request, None, None, method)
+
+    def finish(index, request, turn, method, descriptor):
+        reference = dict(
+            path=str(sessions[descriptor["file"]].relative_to(root)), entry=descriptor["entry"]
+        )
+        rows[index] = describe(index, request, turn, reference, method)
+
+    for turn in project(args, opts | {"selected": selected}) if selected else ():
+        owner = owners.pop((turn.get("file"), turn.get("entry")), None)
+        if owner is None:
+            continue
+        index, request, method, descriptor = owner
+        same = "assistant" in turn and all(
+            turn[k] == descriptor.get(k) for k in ("count", "system_hash", "tool_names")
+        )
+        finish(
+            index,
+            request,
+            turn if same else None,
+            method if same else "projection_unavailable",
+            descriptor,
+        )
+    for index, request, _, descriptor in owners.values():
+        finish(index, request, None, "projection_unavailable", descriptor)
+    rows = [rows[index] for index in sorted(rows)]
     write_json(out / "panel.json", dict(groups=groups, prompt_mode="approximate-pi-transcript"))
     write_json(
         out / "report.json",
@@ -640,6 +726,28 @@ def main():
         type=int,
         default=15000,
         help="Maximum start-time difference without a response ID",
+    )
+    parser.add_argument(
+        "--system-suffixes",
+        type=json.loads,
+        default=[],
+        help="JSON list of extension texts to try after the saved system prompt",
+    )
+    parser.add_argument(
+        "--wire-options",
+        type=json.loads,
+        help="JSON object of the remaining body fields; also writes and size-checks request.json",
+    )
+    parser.add_argument(
+        "--no-strict-tools",
+        action="store_true",
+        help="The collecting model's compat had supportsStrictMode false",
+    )
+    parser.add_argument(
+        "--only",
+        type=int,
+        nargs="+",
+        help="Describe only these request IDs, and export each one even without an incident reason",
     )
     parser.add_argument("--effort-mode", choices=("default", "pi"), default="default")
     parser.add_argument("--mid-conversation-system", action="store_true")

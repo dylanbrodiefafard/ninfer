@@ -103,6 +103,28 @@ def uniq8(keys):
     return len(set(grams)) / len(grams) if grams else 1.0
 
 
+def cycle(text, longest_period=40, least_words=60, least_repeats=5):
+    """Longest exact word cycle as (period, repeats, first word index), or None.
+
+    S37 compares whole lines and paragraphs, so it cannot see a word or phrase repeated inside one
+    line, which is how these reasoning loops look.
+    """
+    words = text.split()
+    best = None
+    for period in range(1, min(longest_period, len(words) // least_repeats) + 1):
+        run = 0
+        for i in range(period, len(words)):
+            run = run + 1 if words[i] == words[i - period] else 0
+            size = run + period
+            if (
+                run
+                and size >= max(least_words, least_repeats * period)
+                and (best is None or size > best[0])
+            ):
+                best = size, period, i - run - period + 1
+    return best and (best[1], best[0] // best[1], best[2])
+
+
 def text_signals(content, reasoning, finish, content_keys):
     """Return gate signals; a missing published-token ledger leaves a negative loop unknown."""
     deliberation = bool(content.strip()) and flagged(content)

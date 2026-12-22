@@ -104,6 +104,10 @@ class IncidentsTest(unittest.TestCase):
                 window_ms=100,
                 mid_conversation_system=False,
                 developer_role=False,
+                only=None,
+                system_suffixes=[],
+                wire_options=None,
+                no_strict_tools=False,
             )
             analyze(args, root)
             (row,) = json.loads((root / "out/report.json").read_text())["rows"]
@@ -200,6 +204,10 @@ class IncidentsTest(unittest.TestCase):
                 window_ms=100,
                 mid_conversation_system=False,
                 developer_role=False,
+                only=None,
+                system_suffixes=[],
+                wire_options=None,
+                no_strict_tools=False,
                 effort_mode="default",
                 pi_packages=Path(os.environ["INCIDENT_TEST_PI"]),
             )

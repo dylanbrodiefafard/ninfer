@@ -67,6 +67,29 @@ not an incident runner. Panel probes cover up to the last 128 positions of that 
 channel, not necessarily the incident onset. No boundary marker, unpublished token or retry splice
 is invented. Use the instructions below for manual continuation reconstruction when needed.
 
+## Recover the exact request body
+
+Pass `--system-suffixes`, `--no-strict-tools` and `--wire-options` to check a rebuilt turn against
+three logged values: the system-prompt hash, the body size and the prompt token count. All three can match for a private client.
+
+- Extensions that return `systemPrompt` from `before_agent_start` change the request without saving
+  the text. Private clients can have several. `--system-suffixes` tries each text against the hash.
+- A client's model entry can change the body size without changing the prompt token count. Use `--effort-mode pi`.
+
+`--only ID...` exports chosen requests, flagged or not. Gateway re-serializes bodies, so for its
+clients only the hash, message count and token count can be checked.
+
+## Rates and replay
+
+`multictx/incident_rates.py` counts failures over all served replies, by thinking mode and period.
+Its `cycle` signal finds a word or phrase repeated inside one line, which the S37 line and paragraph
+rule cannot see.
+
+`multictx/incident_replay.py` replays a pinned private panel with fixed seeds on isolated servers:
+the build that failed, the same build with cal1's experts, and the next build. It takes its locks,
+hash checks and teardown from the deepseek-main-next gate. `--dry-run` prints the plan;
+`--execute` needs production down and a reviewed launcher; `--report` prints counts only.
+
 ## Reconstruct one approximate group per matched turn
 
 1. Recover the exact submitted turn, not the client's latest edited conversation. Include the

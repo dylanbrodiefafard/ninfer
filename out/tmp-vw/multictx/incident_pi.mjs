@@ -1,5 +1,5 @@
 // CPU-only projection of saved Pi v3 sessions. Never instantiate an agent or provider client.
-import { readFileSync } from "node:fs";
+import { readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -26,8 +26,10 @@ function readSession(path) {
     return rows;
 }
 
+// Write synchronously: one day of hydrated turns overflows the asynchronous stdout queue.
 function emit(row) {
-    process.stdout.write(`${JSON.stringify(row)}\n`);
+    const bytes = Buffer.from(`${JSON.stringify(row)}\n`);
+    for (let done = 0; done < bytes.length;) done += writeSync(1, bytes, done);
 }
 
 function instructionHash(messages) {
