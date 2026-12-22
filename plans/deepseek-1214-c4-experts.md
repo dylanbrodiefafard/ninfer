@@ -946,6 +946,33 @@ full model, `cal1` and candidate expert lists, in `corrected-calib-1214-v4/v4-ca
 - **Copies:** 19 holdout sessions are in `c4x-20261221/unseen`, which was never collected or scored. Older corpora (`corrected-calib-1214` to `-v3`) hold 48 to 54 of the same files as their evaluation part. What
   was scored from those before 2026-12-18 was not traced one by one.
 
+## 4m. Text that our own pack wrote: may it help choose experts? (2026-12-22, 12:25, before any count)
+
+For the pack after Wednesday. A further set of private replies (`extra_review`) is counted as context, with weight 0.025 taken from coding. The replies of its DeepSeek run were written by `03u4n`. They get a class
+of their own, `reply_pack`, with weight 0. Two questions decide whether that may change. The full model computes the expert use in all cases; only the text differs.
+
+- **What is compared:** layers 20 to 39, where only replies run in serving. The main collection keeps the replies of the full model on private coding tasks only mixed with those of ValCraft. So
+  `reply_source.py` counts them again, apart (`private/c4x-20261221/reply-source`, 363,462 tokens, about 18 min on the 5090). None of its classes can enter a list or the importance.
+- **Units:** eight of the full model (19,707 reply rows) and eight of `03u4n`: six from nine recent private coding chats (10,356 rows) and the two halves of the review (9,628 rows).
+- **How different (question 1):** the shift between the two groups, in units of the mean distance between two units of the full model. Sampling noise cancels. The same number for the context shows how
+  much comes from other topics.
+- **Does it favour `03u4n`'s experts (question 2):** the router share on kept experts, on replies minus on the same units' context. The favour is this difference for `03u4n`'s text minus that for the full
+  model's, in points, with a 90% interval over units.
+
+**Rule.** The replies of the review may count only if all three hold for the eight units together:
+
+1. The shift on replies is at most 0.5, so the group differs from the full model's replies by no more than one of its units typically differs from their mean.
+2. The upper end of the interval of the favour is at most +0.7 points.
+3. For the review's two halves alone, the favour is at most +0.7 points on average. Two units give no useful interval.
+
+If they count, they do so inside the 0.025 that is already fixed, as ordinary reply rows. Otherwise, or if the result is unclear, their weight stays 0. No list is built or compared before the result is written down here.
+
+- **Why 0.7:** the comparison hides part of a favour, because `03u4n`'s experts were chosen on these same sessions of the full model. A list of the same size, chosen on one half of coding, misses 1.27 points more on the other
+  half than on its own. `03u4n` used both halves, so 1.27 is a rough upper estimate. With it, the true favour would be at most about 2 points, less than half of the 4.8 points that `03u4n` misses there.
+- **The same question for the recent private coding chats.** Their replies, also written by `03u4n`, already have a say in Wednesday's lists: they are reply rows of `work`, weight 0.10. Wednesday's lists stay. If the six units
+  of these sessions fail points 1 or 2 on their own, `work` should count as context only in the next pack.
+- **Limits:** the tasks differ between the groups, the review is a single one, and expert use says nothing about whether a reply is good.
+
 ## 5. Path to Wednesday
 
 | When | Where | Step | Time |

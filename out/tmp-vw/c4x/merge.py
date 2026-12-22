@@ -10,6 +10,9 @@ Each workload gets its weight from arms.WEIGHTS, whatever its number of rows. In
   first          left out: one row's activations would outweigh all others. The experts that carry
                  them stay at source precision
   overlong       left out: News reasoning past the app's thinking budget, which the server cuts off
+  reply_pack     left out: replies that our own pack wrote, collected only to be examined
+
+Any other kind of row is an error.
 
 The file has the names and layout of the llama.cpp importance format, with all 384 experts in ID
 order: `in_sum2` [384, columns] and `counts` [384], both in weighted rows that sum to the number of
@@ -39,6 +42,7 @@ from arms import (
 )
 
 MIN_WORKLOAD_ROWS = 1000  # Below this a workload has no say in a layer.
+LEFT_OUT = ("first", "control", "start", "overlong", "reply_pack")  # Or pooled apart from the rest.
 PARTS = {
     "gate_up": ("ffn_gate_exps.weight", "ffn_up_exps.weight"),
     "down": ("ffn_down_exps.weight",),
@@ -46,11 +50,13 @@ PARTS = {
 
 
 def kind_weight(kind, layer):
-    if kind in ("first", "control", "start", "overlong") or (
-        kind == "context" and layer >= DECODER
-    ):
+    if kind in LEFT_OUT or (kind == "context" and layer >= DECODER):
         return 0
-    return REPLY_WEIGHT if kind in REPLY_KINDS else 1
+    if kind in REPLY_KINDS:
+        return REPLY_WEIGHT
+    if kind in ("context", "tail"):
+        return 1
+    raise ValueError(f"no weight for rows of the kind {kind}")
 
 
 def read_layer(directories, layer, halves="AB"):
@@ -60,6 +66,9 @@ def read_layer(directories, layer, halves="AB"):
         saved = np.load(sweep / f"layer-{layer:02d}.npz")
         arrays = {part: saved[part] for part in ("counts", *PARTS)}
         for i, name in enumerate(saved["classes"].tolist()):
+            kind_weight(
+                name.split("/")[1], layer
+            )  # Stops at a kind without a weight, whatever its workload.
             if name.split("/")[2] not in halves:
                 continue
             cell = total[tuple(name.split("/")[:2])]

@@ -17,6 +17,7 @@ import gguf
 import merge
 import numpy as np
 import readout
+import reply_source
 import torch
 import vq4
 from tools.reference.deepseek_v4_1_flash.measure_math import ExpertDecode
@@ -350,6 +351,48 @@ class Merge(unittest.TestCase):
         np.testing.assert_allclose((share / share.sum())[[2, 5]], [0.0225, 0.015])
         decoder, _ = merge.pool(total, 25, weights)
         self.assertEqual(decoder["counts"][0], 0)
+
+        # Our own pack's replies change nothing, and a kind without a weight is an error.
+        own = total | {("code", "reply_pack"): cell(6, 90_000, 90_000)}
+        for layer in (5, 25):
+            (values, rows), (same, same_rows) = (
+                merge.pool(t, layer, weights) for t in (own, total)
+            )
+            np.testing.assert_array_equal(rows, same_rows)
+            for part, x in values.items():
+                np.testing.assert_array_equal(x, same[part])
+            with self.assertRaises(ValueError):
+                merge.pool(total | {("code", "reply_new"): cell(6, 6, 6)}, layer, weights)
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "sweep-00").mkdir()
+            zeros = {part: np.zeros((1, 384, 2)) for part in ("gate_up", "down")}
+            np.savez(
+                Path(folder) / "sweep-00/layer-05.npz",
+                classes=np.array(["unused/reply_new/A"]),
+                counts=np.zeros((1, 384)),
+                **zeros,
+            )
+            with self.assertRaises(ValueError):
+                merge.read_layer([Path(folder)], 5)
+
+
+class ReplySource(unittest.TestCase):
+    def test_shift_leaves_out_the_noise_of_the_units(self):
+        rng = np.random.default_rng(0)
+        base = rng.dirichlet(np.ones(384))
+        moved = rng.dirichlet(np.ones(384))
+
+        def units(p, rows):
+            return [rng.multinomial(n, p, size=20) / n for n in rows]
+
+        full, small = units(base, [9000] * 8), units(base, [1500] * 8)
+        shift, inside = reply_source.shift(full, small)
+        self.assertLess(abs(shift), 0.2 * inside)
+        shift, _ = reply_source.shift(full, units(moved, [1500] * 8))
+        np.testing.assert_allclose(shift, ((moved - base) ** 2).sum(), rtol=0.02)
+        np.testing.assert_allclose(
+            reply_source.welch([1, 2, 3], [2, 3, 4]), [1, -0.7406, 2.7406], atol=1e-3
+        )
 
 
 class Core(unittest.TestCase):
