@@ -120,8 +120,8 @@ if [[ ${PLAN:-} == vq4b6 ]]; then
   check 60 vq4b6-lanes --vq4b6 lanes
   # A wrong decode makes everything after it meaningless.
   (( ${#failed[@]} == 0 )) || { echo "FAILED: ${failed[*]}" >&2; exit 1; }
-  check 180 vq4b6-mixed --vq4b6 mixed
-  check 240 vq4b6-pairs --vq4b6 pairs
+  # The names that ONLY=vq4b6 writes and the codec gate reads.
+  check 540 vq4b6-rerun --vq4b6
   check 120 mixed --mixed
   bench=$build/bench/ninfer_iq_clamped_experts_helper_bench
   forward=iq2_xs/iq2_xs,iq1_m/iq1_m,vq4b6/vq4b6,iq2_xxs/iq2_xxs,mxb3/mxb3
