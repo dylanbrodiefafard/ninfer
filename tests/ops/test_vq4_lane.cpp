@@ -54,7 +54,7 @@ template <>
 struct Reference<7> {
     static constexpr int kSegmentBytes = record::kVq4b7SegmentBytes;
     static constexpr int kBookBits     = 4;
-    static constexpr int kFirstLevel   = 7;
+    static constexpr int kFirstLevel   = 5;
     static constexpr auto kRandom      = record::vq4b7_random_segment;
     static constexpr auto kDequantize  = record::vq4b7_dequantize_segment;
     static constexpr auto kPack        = record::vq4b7_pack_chunk;
@@ -94,6 +94,14 @@ std::uint32_t read_table(const Table& table, std::uint32_t offset) {
     return table[offset / 4];
 }
 
+// Column::decode of one code.
+template <int Bits>
+std::uint32_t read_word(const Table& table, std::uint32_t offset,
+                        const std::uint32_t (&descriptors)[2], int ib) {
+    const std::uint32_t word = read_table(table, offset);
+    return Bits == 7 ? word ^ lane_decode::second_twin_mask(descriptors, ib) : word;
+}
+
 // Every book and code at every one of the sixteen positions of a row's words, whose other bits are
 // random.
 template <int Bits>
@@ -101,7 +109,8 @@ void check_codes(const Books& books, const Table& table) {
     using Ref                   = Reference<Bits>;
     constexpr int kWords        = lane_decode::Format<Bits>::kWords;
     constexpr unsigned kEntries = 1U << (Bits - 1);
-    constexpr int kGainBits     = 7 - Ref::kBookBits;
+    constexpr int kTwinBits     = Bits - 5; // one for 6-bit codes, two for 7-bit codes
+    constexpr int kGainBits     = 8 - Ref::kBookBits - kTwinBits;
     std::mt19937 rng(1214);
     for (unsigned book = 0; book < (1U << Ref::kBookBits); ++book) {
         for (unsigned code = 0; code < 2 * kEntries; ++code) {
@@ -115,17 +124,19 @@ void check_codes(const Books& books, const Table& table) {
                 const int ib                 = n / 2;
                 std::uint32_t descriptors[2] = {static_cast<std::uint32_t>(rng()),
                                                 static_cast<std::uint32_t>(rng())};
-                const unsigned twin          = static_cast<unsigned>(rng()) & 1U;
+                const unsigned twin = static_cast<unsigned>(rng()) & ((1U << kTwinBits) - 1);
                 const unsigned gain = static_cast<unsigned>(rng()) & ((1U << kGainBits) - 1);
                 descriptors[ib / 4] &= ~(0xFFU << (8 * (ib % 4)));
                 descriptors[ib / 4] |=
-                    (book | twin << Ref::kBookBits | gain << (Ref::kBookBits + 1))
+                    (book | twin << Ref::kBookBits | gain << (Ref::kBookBits + kTwinBits))
                     << (8 * (ib % 4));
-                const std::uint32_t entry =
-                    books[kEntries * book + code % kEntries] ^ (twin != 0 ? 0xFFFF0000U : 0U);
-                const auto offset = lane_decode::entry_offset<Bits>(
+                const std::uint32_t entry = books[kEntries * book + code % kEntries] ^
+                                            ((twin & 1U) != 0 ? 0xFFFF0000U : 0U) ^
+                                            ((twin & 2U) != 0 ? 0xFF00FF00U : 0U);
+                const auto offset         = lane_decode::entry_offset<Bits>(
                     words, n, lane_decode::book_offset<Bits>(descriptors, ib));
-                require(read_table(table, offset) == (code >= kEntries ? ~entry : entry),
+                require(read_word<Bits>(table, offset, descriptors, ib) ==
+                            (code >= kEntries ? ~entry : entry),
                         std::to_string(Bits) + "-bit book " + std::to_string(book) + " code " +
                             std::to_string(code) + " at position " + std::to_string(n));
                 require(lane_decode::level<Bits>(descriptors, ib) ==
@@ -248,10 +259,11 @@ void check_chunks(const Books& books, const Table& table) {
                     const auto book = lane_decode::book_offset<Bits>(lane.descriptors, ib);
                     int partial     = 0;
                     for (int i = 0; i < 16; ++i) {
-                        const int s = i / 8;
-                        const auto word =
-                            read_table(table, lane_decode::entry_offset<Bits>(
-                                                  lane.code[s], 2 * ib + i % 8 / 4, book));
+                        const int s     = i / 8;
+                        const auto word = read_word<Bits>(
+                            table,
+                            lane_decode::entry_offset<Bits>(lane.code[s], 2 * ib + i % 8 / 4, book),
+                            lane.descriptors, ib);
                         const int k     = 8 * (2 * s + kh) + i % 8;
                         const int value = signed_byte(word, i % 4);
                         require(static_cast<double>(static_cast<float>(value * level) *

@@ -20,7 +20,9 @@
 // bit of the sub-block's descriptor complements its weights 2 and 3. The staged table holds every
 // entry in all four forms, indexed by the twin bit, the book and the whole code, the first two
 // being the low descriptor bits as stored: decoding four weights is one shift, one masked insert
-// and one 4-byte read. The table takes 16 KiB for the 4 KiB of books.
+// and one 4-byte read. The table takes 16 KiB for the 4 KiB of books. The 7-bit format has a second
+// twin bit above the first, which complements weights 1 and 3; its forms would double the table, so
+// it is an XOR after the read.
 
 #include "ops/kernel/iq_expert_common.h"
 
@@ -47,8 +49,8 @@ template <>
 struct Format<7> {
     using Chunk                    = Vq4b7Chunk;
     static constexpr int kWords    = 4; // the last holds 16 bits of each row
-    static constexpr int kLevel    = 7;
-    static constexpr int kGainBits = 3;
+    static constexpr int kLevel    = 5;
+    static constexpr int kGainBits = 2;
 };
 
 /** Entries of a book: a code without its complement bit. */
@@ -174,13 +176,18 @@ NINFER_IQ_HD std::uint32_t entry_offset(const std::uint32_t (&code)[Format<Bits>
         if (first < 0) { return ((code[0] << 2) & 0x1FCU) | book; }
         const int u     = first / 32;
         const int shift = first % 32;
+        // The two-shift form is that instruction; as one 64-bit value, the compiler reads both
+        // words from memory at once and keeps the array on the stack.
         const std::uint32_t bits =
-            shift + 9 <= 32
-                ? code[u] >> shift
-                : static_cast<std::uint32_t>(
-                      ((static_cast<std::uint64_t>(code[u + 1]) << 32) | code[u]) >> shift);
+            shift + 9 <= 32 ? code[u] >> shift : (code[u] >> shift) | (code[u + 1] << (32 - shift));
         return (bits & 0x1FCU) | book;
     }
+}
+
+/** The 7-bit format's second twin bit of sub-block ib, descriptor bit 5, as a complement mask. */
+NINFER_IQ_HD std::uint32_t second_twin_mask(const std::uint32_t (&descriptors)[2], int ib) {
+    const std::uint32_t top = descriptors[ib >> 2] << (26 - 8 * (ib & 3));
+    return static_cast<std::uint32_t>(static_cast<std::int32_t>(top) >> 31) & 0xFF00FF00U;
 }
 
 /** Sub-block ib's level. */

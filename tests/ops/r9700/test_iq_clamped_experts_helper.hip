@@ -1215,6 +1215,9 @@ __global__ void decode_vq4_lanes(const std::uint8_t* chunks, LaneDecode* out) {
         for (int i = 0; i < 4; ++i) {
             result.weight[ib][i / 2][i % 2] =
                 table[vq4::entry_offset<Bits>(rows.code[i / 2], 2 * ib + i % 2, book) / 4];
+            if constexpr (Bits == 7) {
+                result.weight[ib][i / 2][i % 2] ^= vq4::second_twin_mask(rows.descriptors, ib);
+            }
         }
         result.scale[ib] = static_cast<float>(vq4::level<Bits>(rows.descriptors, ib)) * rows.d8;
     }

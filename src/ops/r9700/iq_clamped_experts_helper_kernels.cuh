@@ -51,7 +51,7 @@
 // acc = fma(e, 2^(s - 128) xs, acc) over all of the range's sub-blocks. MXB3's levels are powers of
 // two, e = d0 << level, and its row factor takes the place of d / 8, as VQ4B6's does. |e| <= 32 x
 // 43 x 128 x 31 < 2^23 (MXB3: 32 x 96 x 128 x 8; VQ4B6: 32 x 128 x 128 x 8; VQ4B7: 32 x 128 x 128 x
-// 14): the integer products are exact 24-bit multiplies and e is exact in FP32.
+// 8): the integer products are exact 24-bit multiplies and e is exact in FP32.
 //
 // --- Column ownership -------------------------------------------------------------------------
 //
@@ -160,7 +160,7 @@ constexpr int kGateUpWavesTable[][kWaveCaps] = {
     {16, 16, 16, 16, 16, 16, 16, 16, 8}, // MXFP4
     {16, 16, 16, 16, 12, 12, 16, 16, 8}, // MXB3
     {16, 16, 16, 16, 16, 16, 16, 16, 8}, // VQ4B6
-    {16, 16, 16, 16, 16, 16, 16, 16, 8}, // VQ4B7
+    {16, 12, 12, 16, 16, 16, 16, 16, 8}, // VQ4B7
 };
 constexpr int kDownWavesTable[][kWaveCaps] = {
     {12, 12, 12, 12, 12, 10, 10, 12, 6}, // IQ1_M
@@ -1017,6 +1017,9 @@ struct Vq4Column {
             for (int h = 0; h < 2; ++h) {
                 w[s][h] = *reinterpret_cast<const std::uint32_t*>(
                     table + iq::vq4::entry_offset<kBits>(rows.code[s], 2 * ib + h, book));
+                if constexpr (kBits == 7) {
+                    w[s][h] ^= iq::vq4::second_twin_mask(rows.descriptors, ib);
+                }
             }
         }
     }
