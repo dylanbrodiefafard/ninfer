@@ -663,7 +663,12 @@ for the owner stays "no measurable loss, no proven gain".
 - **Units** as in 4g: the 5 sessions of the first panel and the 3 prompts of the second, with a 90% t interval.
 - **Clearly worse on coding:** the whole interval of the gain lies below zero. **Clearly better:** it lies above zero. Otherwise "no clear
   difference", with the mean and the interval.
-- **News** is read over the 9 stories in the same way and does not change the reading of coding.
+- **News** (05:56, before any score of the real list): the same 9 stories, the gain over `packed` paired by story, 90% t interval. **Better** or **worse**
+  only if the whole interval is on one side of zero; otherwise "no clear difference". It does not change the reading of coding.
+- **Noise:** `packed-again` runs beside the real list on News and on the second coding panel, and is read in the same way. The first
+  panel has no such arm, to save time.
+- **Order:** the R9700s score News first, then the second coding panel; the 5090 scores the first panel.
+- **A repeat of News on the 5090** runs only if there is time. Each story then counts with the mean of both runs, and each run is also shown alone.
 - The first panel is also shown without sessions 0020 and 0026.
 - If a panel is scored more than once, all complete runs count: the gain of a unit is the mean of its runs. Each run is also shown alone.
 
