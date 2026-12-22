@@ -47,7 +47,7 @@ def test_a_marked_pack_needs_the_margin_part_of_the_codec_gate(tmp_path, monkeyp
     monkeypatch.setattr(pack.codec, "ROOT", tmp_path)
     plan = {"binaries": {"codec": {pack.gate.SERVER: "s"}}}
     (tmp_path / "plan.json").write_text(json.dumps(plan))
-    for part in (*pack.CODEC_PARTS, "racecheck"):
+    for part in (*pack.CODEC_PARTS, "racecheck", "pairs"):
         (tmp_path / f"{part}.json").write_text("{}")
     (tmp_path / "program-logits.json").write_text('{"passed": true}')
     settings = config() | {"release_sha256": "s"}
@@ -581,6 +581,8 @@ def test_an_evening_without_an_end_of_play_times_nothing_during_it(host, monkeyp
     monkeypatch.setattr(pack.codec, "ROOT", host.sides[0][0])
     assert "racecheck" in pack.codec_gate_missing(host.sides[0][1])
     (pack.codec.ROOT / "racecheck.json").write_text("{}")
+    assert pack.codec_gate_missing(host.sides[0][1]).startswith("unfinished: pairs, in ")
+    (pack.codec.ROOT / "pairs.json").write_text("{}")
     assert pack.codec_gate_missing(host.sides[0][1]) is None
 
 

@@ -1269,8 +1269,11 @@ def codec_gate_missing(config):
     missing += ["margin"] if lacks_margin_part(config) else []
     if missing:
         return f"unfinished: {', '.join(missing)}"
-    if not (codec.ROOT / "racecheck.json").is_file():
-        return f"unfinished: racecheck, in {codec.ROOT}"
+    # The parts of the 5090's kernels that the evening does not run.
+    if missing := [
+        part for part in ("racecheck", "pairs") if not (codec.ROOT / f"{part}.json").is_file()
+    ]:
+        return f"unfinished: {', '.join(missing)}, in {codec.ROOT}"
     return None
 
 
