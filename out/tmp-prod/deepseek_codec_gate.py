@@ -17,7 +17,8 @@ only the steps that have not passed, and does nothing when the part has passed. 
 exists while `served` runs; a mark that a killed run of this script left is replaced.
 
 MXFP4 and VQ4B6 may own R9700 memory only once their correctness tests have passed there, so --seal,
-and with it every GPU part, is refused until both have passed on an R9700, in one build with this build's R9700 kernels.
+and with it every GPU part, is refused until both have passed on an R9700 in one build that has the
+R9700 kernels of the build under test.
 
 --seal runs on the CPU and hashes the build and packs once; the GPU parts then only compare file
 stamps.
@@ -91,12 +92,12 @@ class Limit:
 
 # The separate R9700 build whose correctness runs qualify these codecs. Both need a pass of one test
 # binary with all six codecs, because they share the grouping kernels of mixed packets:
-#   PLAN=vq4b6 out/tmp-mxfp4-hip/run.sh
+#   PLAN=vq4b6 BUILD=R9700_BUILD RESULTS=R9700_RESULTS out/tmp-mxfp4-hip/run.sh
 #   ONLY=mxfp4 BUILD=R9700_BUILD RESULTS=R9700_RESULTS out/tmp-mxfp4-hip/run.sh
 R9700_CODECS = ("mxfp4", "vq4b6")
-R9700_BUILD = Path("/build/deepseek-1214-vq4-hip")
+R9700_BUILD = Path("/build/deepseek-1214-vq4-hip-g4")
 R9700_BUILDER = "ninfer-builder-dual-gpu"
-R9700_RESULTS = WORKTREES / "deepseek-1214-vq4-hip/out/tmp-mxfp4-hip/results-vq4b6"
+R9700_RESULTS = WORKTREES / "deepseek-1214-vq4-hip/out/tmp-mxfp4-hip/results-vq4b6-g4"
 # The Op tests print a line per case; P5 is silent while it loads 93 GB and replays packets.
 ORACLE = Limit(2, 3, 6)
 PROGRAM = Limit(3, 6, 10)
