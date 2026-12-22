@@ -161,8 +161,9 @@ std::size_t record_stride(IqExpertCodecPair pair) {
 class ExpertTables {
 public:
     ExpertTables(IqExpertCodecPair pair, bool mixed)
-        : pair_(pair), mixed_(mixed), tags_(kExperts * sizeof(std::int32_t)) {
-        const std::vector<std::int32_t> tags(kExperts, ops::iq_expert_codec_tag(pair));
+        : pair_(pair), mixed_(mixed), slots_(ops::iq_codec_slots(std::array{pair})),
+          tags_(kExperts * sizeof(std::int32_t)) {
+        const std::vector<std::int32_t> tags(kExperts, ops::iq_expert_codec_tag(pair, slots_));
         tags_.copy_from_host(tags.data(), tags_.bytes);
     }
 
@@ -171,6 +172,7 @@ public:
         ops::IqExpertTable table{Tensor(records, DType::I64, {kExperts}), pair_};
         if (mixed_) {
             table.row_codecs = Tensor(tags_.p, DType::I32, {kExperts});
+            table.slots      = slots_;
             table.gate_up_eligible.at(static_cast<std::size_t>(pair_.gate_up)) = kExperts;
             table.down_eligible.at(static_cast<std::size_t>(pair_.down))       = kExperts;
         }
@@ -184,6 +186,7 @@ public:
 private:
     IqExpertCodecPair pair_;
     bool mixed_;
+    ops::IqCodecSlots slots_;
     DeviceBuffer tags_;
 };
 

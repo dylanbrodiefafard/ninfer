@@ -473,6 +473,7 @@ void apply_primary_pins(ExpertRecordFiles& experts, std::string_view pins) {
         throw std::invalid_argument("--expert-primary-pins requires the decomp expert profile");
     }
     const bool marked = experts.mixed_layers.has_value();
+    static_cast<void>(experts.codec_slots()); // refuses a pack with too many codecs
     if (automatic && !marked) { return; }
     if (!marked) {
         std::array<std::vector<ExpertRecordFile>, kLayers> typed;

@@ -1064,7 +1064,8 @@ void check_codecs_on_every_card() {
         for (std::size_t row = 0; row < TypedInventory::kWidth; ++row) {
             const auto slot = layer * TypedInventory::kWidth + row;
             const auto pair = inventory.layers().at(layer).at(row).codecs;
-            require(dispatch.tags[layer * 320 + row] == ninfer::ops::iq_expert_codec_tag(pair),
+            require(dispatch.tags[layer * 320 + row] ==
+                        ninfer::ops::iq_expert_codec_tag(pair, dispatch.slots),
                     "every row needs its codec tag");
             if (plan.tiers[slot] != ds::ExpertTier::Device) { continue; }
             ++gate[static_cast<std::size_t>(pair.gate_up)];

@@ -34,6 +34,14 @@ std::vector<T> cuda_values(const Tensor& tensor, std::size_t count) {
     return host;
 }
 
+// The tag of a homogeneous schedule's pair. A layer without records on a card keeps its default
+// pair, whose codecs may have no slot; it gets 0, which is no record's tag.
+std::int32_t pair_tag(ops::IqExpertCodecPair pair, const ops::IqCodecSlots& slots) {
+    const bool known =
+        slots.find(pair.gate_up) < ops::kIqPackCodecs && slots.find(pair.down) < ops::kIqPackCodecs;
+    return known ? ops::iq_expert_codec_tag(pair, slots) : 0;
+}
+
 // The codec tag of each row's record as the 5090's schedule of this layer decodes it: per row in a
 // mixed layer; otherwise one pair, with whole MXFP4 records in the rows of the native mask.
 std::vector<std::int32_t> primary_tags(const ops::IqExpertTable& table, std::size_t width,
@@ -41,7 +49,7 @@ std::vector<std::int32_t> primary_tags(const ops::IqExpertTable& table, std::siz
     if (table.row_codecs.data != nullptr) {
         return cuda_values<std::int32_t>(table.row_codecs, width);
     }
-    std::vector<std::int32_t> tags(width, ops::iq_expert_codec_tag(table.codecs, slots));
+    std::vector<std::int32_t> tags(width, pair_tag(table.codecs, slots));
     if (table.native.data != nullptr) {
         constexpr ops::IqExpertCodecPair kNative{ops::IqExpertCodec::Mxfp4,
                                                  ops::IqExpertCodec::Mxfp4};
@@ -57,8 +65,7 @@ std::vector<std::int32_t> primary_tags(const ops::IqExpertTable& table, std::siz
 
 std::vector<std::int32_t> helper_tags(const eo::IqHelperBank::Schedule& schedule, std::size_t width,
                                       const HipStream& stream) {
-    std::vector<std::int32_t> tags(width,
-                                   ops::iq_expert_codec_tag(schedule.codecs, schedule.slots));
+    std::vector<std::int32_t> tags(width, pair_tag(schedule.codecs, schedule.slots));
     if (schedule.row_codecs != nullptr) {
         hip_copy_to_host(tags.data(), schedule.row_codecs, width * sizeof(tags[0]), stream);
         stream.synchronize();

@@ -463,10 +463,11 @@ void launch_cost(const LaunchCostOperands& operands, const HipStream& stream, hi
     const auto other  = operands.codecs.gate_up == IqExpertCodec::Mxfp4 ? IqExpertCodec::Iq2Xs
                                                                         : IqExpertCodec::Mxfp4;
     const IqExpertCodecPair unrouted{other, other};
-    std::vector<std::int32_t> tags(kIqExpertsPerLayer, iq_expert_codec_tag(operands.codecs));
+    const auto slots = iq_codec_slots(std::array{operands.codecs, unrouted});
+    std::vector<std::int32_t> tags(kIqExpertsPerLayer, iq_expert_codec_tag(operands.codecs, slots));
     const DeviceBuffer one_codec(tags.size() * sizeof(std::int32_t));
     one_codec.upload(tags.data(), tags.size() * sizeof(std::int32_t));
-    tags[kUnrouted] = iq_expert_codec_tag(unrouted);
+    tags[kUnrouted] = iq_expert_codec_tag(unrouted, slots);
     const DeviceBuffer two_codecs(tags.size() * sizeof(std::int32_t));
     two_codecs.upload(tags.data(), tags.size() * sizeof(std::int32_t));
     const DeviceBuffer flag(sizeof(std::uint64_t));
@@ -477,6 +478,7 @@ void launch_cost(const LaunchCostOperands& operands, const HipStream& stream, hi
     const IqHelperExpertBank homogeneous{.records = operands.records, .codecs = operands.codecs};
     auto mixed       = homogeneous;
     mixed.row_codecs = one_codec.as<std::int32_t>();
+    mixed.slots      = slots;
     mixed.gate_up_eligible.at(static_cast<std::size_t>(operands.codecs.gate_up)) =
         kIqExpertsPerLayer;
     mixed.down_eligible.at(static_cast<std::size_t>(operands.codecs.down)) = kIqExpertsPerLayer;
