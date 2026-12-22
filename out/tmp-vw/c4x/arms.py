@@ -960,8 +960,15 @@ def cover(pack, files, directories, shares, reads, gate_factor=1.0):
                 if set(c.get("donor", {}).values()) <= {"mxb3"}
             }
     print("share of the router weight at 3 bits or better / at 1-2 bits / removed, in %")
-    print(f"{'':20s}", "  ".join(f"{g:>18s}" for g in groups), "  coding missed")
-    code = np.nanmean(shares["code"], axis=0)
+    print(
+        f"{'':20s}",
+        "  ".join(f"{g:>18s}" for g in groups),
+        "  coding missed: v4 rows / new rows / mean; recent private chats",
+    )
+    coding = [np.nanmean(v["code"], axis=0) for v in (shares, whole)]
+    coding.append(np.mean(coding, axis=0))
+    if "work" in whole:  # Neither 03u4n nor a new list was chosen on these rows.
+        coding.append(np.nanmean(whole["work"], axis=0))
     for name, changes in lists.items():
         level = precision(pack, changes)
         for part, layers in (
@@ -978,7 +985,8 @@ def cover(pack, files, directories, shares, reads, gate_factor=1.0):
                         for k in (2, 1, 0)
                     )
                 )
-            tail = "" if part else f"  {(code * (level == 0)).sum(1).mean():.2%}"
+            gone = " / ".join(f"{(x * (level == 0)).sum(1).mean():.2%}" for x in coding)
+            tail = "" if part else f"  {gone}"
             print(f"{(part or name):20s}", "  ".join(f"{c:>18s}" for c in cells), tail)
     print(
         "\nmodelled expert time of a round of",
@@ -1010,7 +1018,7 @@ def cover(pack, files, directories, shares, reads, gate_factor=1.0):
             f"{np.nanmean((np.nanmean(v, axis=0) * damage).sum(1)):7.4f}" for v in whole.values()
         ]
         print(f"{name:20s}", "  ".join(cells), f"  {int(lower.sum()):5d} {share:6.1%}")
-    print("\nmissed share of all served rows, layers 0-19 / 20-39 / all, in %")
+    print("\nmissed share of all served rows, all layers / 0-19 / 20-39, in %")
     print(f"{'':20s}", "  ".join(f"{g:>18s}" for g in whole))
     for name, changes in lists.items():
         gone = precision(pack, changes) == 0

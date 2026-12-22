@@ -942,7 +942,13 @@ def run_group(L, g, arms, blocks, state, source, constants, pages, device, recor
                 st = state[(arm.name, names[si], si)]
                 X = ref.hc_post(routes.out[off : off + b - a], h, post, mix).bfloat16()
                 if not bool(X.isfinite().all()):
-                    raise FloatingPointError(f"non-finite residual {arm.name} L{L}")
+                    bad = ~X.isfinite().flatten(1).all(1)
+                    ffn = ~routes.out[off : off + b - a].isfinite().flatten(1).all(1)
+                    raise FloatingPointError(
+                        f"non-finite residual {arm.name} L{L}: {int(bad.sum())} of {b - a} rows, the first "
+                        f"{a + int(bad.int().argmax())} of stream {names[si]}; {int(ffn.sum())} of them "
+                        f"in the FFN output, {int((~h.isfinite()).flatten(1).any(1).sum())} in its input"
+                    )
                 st.X[a - st.lo : b - st.lo] = X.cpu()
                 st.pre[a - st.lo : b - st.lo] = before.cpu()
                 for pos, key in st.probes.items():

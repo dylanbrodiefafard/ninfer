@@ -1,11 +1,10 @@
 #!/bin/bash
 # Pool the importance and build lists A, B, B with the highest weight on turn control that coding
-# allows (bt), and B with VQ4B7 (b7) from the finished collections (CPU only, idle priority).
+# allows (bt), and the same with VQ4B7 (b7) from the finished collections (CPU only, idle priority).
 #
 # usage: build_final.sh OUT [FINAL_ARGS...]
 #   COLLECTIONS   the collections to use, default all three: main, News and turn starts
 #   A, B, B7      the lists whose planes the new ones keep, default lists/a, lists/b and the new bt
-#   TURN          the weight of turn control in b7, default 0.5
 #   STAY          how much better a change of a plane must be, default 0.1; 0 while nothing is encoded yet
 # FINAL_ARGS go to all lists and can replace a default, such as --drop-error, --gate-factor, --cost or --turn.
 # Fails before any work when a planned row is missing.
@@ -39,7 +38,7 @@ wait "$second"
 "${python[@]}" arms.py final "$out/bt.json" "${common[@]}" --stay-near "$out/b.json" --most-turn 0.8 \
     --total 82200000000 --codecs vq4b6 iq2_xxs iq2_xs mxb3 > "$out/bt.log" 2>&1
 "${python[@]}" arms.py final "$out/b7.json" "${common[@]}" --stay-near "${B7:-$out/bt.json}" \
-    --turn "${TURN:-0.5}" --total 82200000000 --codecs vq4b6 vq4b7 iq2_xxs iq2_xs mxb3 > "$out/b7.log" 2>&1
+    --most-turn 0.8 --total 82200000000 --codecs vq4b6 vq4b7 iq2_xxs iq2_xs mxb3 > "$out/b7.log" 2>&1
 "${python[@]}" arms.py common "$out/b.json" "$out/common-b.json" --also "$out/b7.json"
 "${python[@]}" arms.py common "$out/bt.json" "$out/common-bt.json" --also "$out/b7.json"
 wait "$first"

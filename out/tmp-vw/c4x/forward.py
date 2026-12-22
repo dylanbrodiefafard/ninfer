@@ -34,6 +34,7 @@ import gguf
 import numpy as np
 import torch
 import vq4
+from iq_bank_decode import decode_bank
 from tools.reference.deepseek_v4_1_flash.measure_forward import EXPERTS
 from tools.reference.deepseek_v4_1_flash.measure_stats import Importance
 
@@ -339,7 +340,55 @@ class Recorder(c3fwd.Recorder):
         pass
 
 
+def checksum(data):
+    return int(data.view(torch.int32).sum(dtype=torch.int64))
+
+
+def checked_upload(host, device, label):
+    """A blocking copy whose sum is compared with the host's, repeated once if they differ."""
+    want = checksum(host)
+    for _ in range(2):
+        out = host.to(device)
+        if checksum(out) == want:
+            return out
+        print(f"{label}: the copy on {device} differs from the host's", flush=True)
+    raise OSError(f"{label}: two copies to {device} differ from the host's")
+
+
+STAGED_BYTES = 1 << 16  # Copies up to this size are staged before the call returns.
+
+
+def wait_for_large_copies():
+    """Make a large copy from ordinary host memory wait, also where `non_blocking` is asked for.
+
+    For such a copy, ROCm pins the caller's memory and returns before the card has read it (DmaBlitManager in its
+    clr/rocclr/device/rocm/rocblit.cpp). The reference frees that memory at once, so the card could read something else.
+    """
+    move = torch.Tensor.to
+
+    def to(tensor, *args, **options):
+        if (
+            options.get("non_blocking")
+            and tensor.device.type == "cpu"
+            and tensor.nbytes > STAGED_BYTES
+        ):
+            options["non_blocking"] = tensor.is_pinned()
+        return move(tensor, *args, **options)
+
+    torch.Tensor.to = to
+
+
+def packed_bank(self, obj, device):
+    """PackedWeights._decode_bank with a checked copy."""
+    count, rows, columns = obj.shape
+    with self.artifact.payload(obj) as raw:
+        host = torch.from_numpy(np.frombuffer(raw, np.uint8).copy()).view(count, -1)
+    return decode_bank(checked_upload(host, device, obj.name), obj.format, rows, columns)
+
+
 def install(arms, donors, collector):
+    wait_for_large_copies()
+    c3fwd.PackedWeights._decode_bank = packed_bank
     base_parse, base_added = c3fwd.parse_arm, c3fwd.added_at
     base_window = c3fwd.window
 

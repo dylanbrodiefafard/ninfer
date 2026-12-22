@@ -126,31 +126,44 @@ watch_stall() {
 }
 
 echo "start $(date +%T) MemAvailable $avail_kib KiB"
-pids=() logs=() watchers=()
-for i in "${!targets[@]}"; do
+pids=() logs=() watchers=() tries=()
+start_worker() {
+    local i=$1 shard
     if ((count == 1)); then
-        file=${log%.log}.worker.log
-        worker "${targets[i]}" "${args[@]}" > "$file" 2>&1 &
+        logs[i]=${log%.log}.worker.log
+        worker "${targets[i]}" "${args[@]}" > "${logs[i]}" 2>&1 &
     else
         shard=${out%.json}.shard-$i.json
-        file=${shard%.json}.log
-        worker "${targets[i]}" "${args[@]}" --shard "$i/$count" --out "$shard" > "$file" 2>&1 &
+        logs[i]=${shard%.json}.log
+        worker "${targets[i]}" "${args[@]}" --shard "$i/$count" --out "$shard" > "${logs[i]}" 2>&1 &
     fi
-    pids+=("$!")
-    logs+=("$file")
-    watch_stall "$!" "$file" &
-    watchers+=("$!")
-done
+    pids[i]=$!
+    watch_stall "${pids[i]}" "${logs[i]}" &
+    watchers[i]=$!
+    tries[i]=$((${tries[i]:-0} + 1))
+}
+for i in "${!targets[@]}"; do start_worker "$i"; done
 # flock descriptors are inherited by the workers, including on interruption of this shell.
+# A worker that ends with a Python error starts again once on its card, while the other one goes on: its half is
+# then repeated alone. One that was stopped, or that ran out of time, does not.
 rc=0
-for i in "${!pids[@]}"; do
-    if wait "${pids[i]}"; then
-        echo "worker $i finished (${targets[i]})"
-    else
-        status=$?
-        echo "worker $i failed (${targets[i]}), exit $status; see ${logs[i]}"
-        rc=$status
-    fi
+while ((${#pids[@]})); do
+    status=0
+    wait -n -p ended "${pids[@]}" || status=$?
+    for i in "${!pids[@]}"; do
+        [[ ${pids[i]} == "$ended" ]] || continue
+        kill "${watchers[i]}" 2>/dev/null || true
+        unset "pids[$i]"
+        if ((status == 0)); then
+            echo "worker $i finished (${targets[i]}) $(date +%T)"
+        elif ((status == 1 && tries[i] == 1)); then
+            echo "worker $i failed (${targets[i]}) $(date +%T); starting it again once"
+            mv -- "${logs[i]}" "${logs[i]%.log}.failed.log"
+            start_worker "$i"
+        else
+            echo "worker $i failed (${targets[i]}) $(date +%T), exit $status; see ${logs[i]}"
+            rc=$status
+        fi
+    done
 done
-kill "${watchers[@]}" 2>/dev/null || true
 exit "$rc"
