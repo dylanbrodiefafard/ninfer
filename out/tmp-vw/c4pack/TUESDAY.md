@@ -97,9 +97,9 @@ run from 04:30 on (`--speed-latest`). Before play has begun, a repeated command 
 an earlier time counts. `--play-over` before 19:00 is undone when the command is repeated with `--play-from 19:00`. Say
 `--play-over` by Wednesday morning in any case: an open end marks the pairs of the next evening as well.
 
-**Watch the output for lines that begin with `FAILED`.** They appear at once and again at the very end, which can be
-hours later. A failed codec gate part shows at about 20:00. `--report` works at any time, `--dry-run` shows the parts of one pack.
-`--baseline-split` must be the split that production uses with 03u4n on Tuesday.
+**Watch `out/tmp-prod/evening-FAILED`** in the main checkout: every failed part adds a line at once. The command goes on
+after most failures and repeats them at its very end. If a part of the codec gate fails (about 20:00), it ends at once,
+because a fix of the build would void everything after it; repeat it with `--go-on` to run the rest all the same.
 
 A takes over from B's campaign what does not depend on A, and only finished work of the same build and settings:
 
@@ -132,7 +132,7 @@ A takes over from B's campaign what does not depend on A, and only finished work
 - **The codec gate decides about everything.** B's first pairs run before it. If it fails and the fix changes the
   build, all results of the evening are void, and the packs need a new seal. Without its pass, `served` included, there
   is no receipt, and `--without` cannot excuse it. The race check comes from tonight's codec gate of the six-codec
-  server: `--seal` needs its plan, and the receipt needs its `racecheck.json`.
+  server: `--seal` needs its plan and its `racecheck.json`.
 
 The runner records the host's busy CPUs for every leg. `--report` shows them and names legs far above the median. The
 speed intervals and the comparison of B with A use the quiet pairs alone; the pairs under play stand apart.

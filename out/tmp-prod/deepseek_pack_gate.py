@@ -184,6 +184,7 @@ CODEC_MINUTES = {
 }  # Before STEPS is replaced below.
 CODEC_ROOT = codec.results_root(BUILD.name)
 PLAY = RUNS / "play.json"
+FAILED = gate.CHECKOUT / "out/tmp-prod/evening-FAILED"  # A line for each failed part, at once.
 PACK_PARTS = tuple(part for part in PARTS if part in STEPS)
 
 # These modules read their settings from their own globals.
@@ -279,6 +280,8 @@ def tested_kernels():
     test = gate.run(*in_builder, "sha256sum", str(tested / codec.CUDA_TEST)).split()[0]
     if test != config["binaries"]["codec"][codec.CUDA_TEST]:
         raise RuntimeError(f"{tested} changed after the codec gate sealed it")
+    if not (codec.ROOT / "racecheck.json").is_file():
+        raise RuntimeError(f"no racecheck.json in {codec.ROOT}: these kernels passed no race check")
     script = str(BUILD / "source/out/tmp-prod/uniform_kernels.py")
     digest = gate.run(*in_builder, "python3", script, "--r9700-digest", str(BUILD), timeout=300)
     if digest != config["r9700"]["kernels_sha256"]:
@@ -1645,9 +1648,10 @@ def codec_part(part, until, may_start):
     return f"stopped ({code}); see {CODEC_ROOT}. If the fix changes the build, all results are void"
 
 
-def evening(sides, until, play_from, latest):
+def evening(sides, until, play_from, latest, go_on=False):
     """Run both packs and the codec gate of their build; `sides` are (root, config) of the first pack and
-    of its backup. `latest` is the HH:MM from which timed parts no longer wait."""
+    of its backup. `latest` is the HH:MM from which timed parts no longer wait. A failed part of the codec gate ends
+    the evening unless `go_on`: a fix of the build would void whatever follows."""
     gap = codec_gate_missing(sides[0][1])
     if gap and not gap.startswith("unfinished"):
         raise RuntimeError(f"the codec gate of this build is {gap}: seal it before the evening")
@@ -1659,6 +1663,7 @@ def evening(sides, until, play_from, latest):
     base = datetime.fromtimestamp(times[-1][0]).astimezone() if playing else now
     latest = parse_until(latest, base)
     failures, waiting, queue = {}, False, list(EVENING)
+    FAILED.unlink(missing_ok=True)
 
     def may_start(entry):
         def check():
@@ -1690,6 +1695,11 @@ def evening(sides, until, play_from, latest):
             queue.remove(entry)
             if failure:
                 failures[name] = failure
+                with FAILED.open("a") as stream:
+                    stream.write(f"{time.ctime()} {name}: {failure}\n")
+                if owner == "codec" and not go_on:
+                    print("the evening ends here; repeat the command with --go-on to run the rest")
+                    break
             if part == "correct" and not (sides[owner][0] / "correct.json").is_file():
                 # It failed or came too late: nothing else of this pack can run.
                 queue = [other for other in queue if other[0] != owner]
@@ -1787,6 +1797,9 @@ def main():
         default="layer-balanced",
         help="the split that production uses with 03u4n",
     )
+    parser.add_argument(
+        "--go-on", action="store_true", help="run the evening's rest although the codec gate failed"
+    )
     parser.add_argument("--only", action="append", choices=PARTS)
     parser.add_argument(
         "--until", metavar="HH:MM", help="start no part estimated to end after the next such time"
@@ -1849,7 +1862,7 @@ def main():
             other = RUNS / args.backup
             sides = [(root, config), (other, json.loads((other / "plan.json").read_text()))]
             until = parse_until(args.until) if args.until else None
-            evening(sides, until, args.play_from, args.speed_latest)
+            evening(sides, until, args.play_from, args.speed_latest, args.go_on)
         else:
             execute(root, config, parts, parse_until(args.until) if args.until else None)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:

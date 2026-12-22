@@ -394,6 +394,7 @@ def host(tmp_path, monkeypatch):
     state.at_time = []
     monkeypatch.setattr(pack, "PLAY", tmp_path / "play.json")
     monkeypatch.setattr(pack, "CODEC_ROOT", tmp_path)
+    monkeypatch.setattr(pack, "FAILED", tmp_path / "evening-FAILED")
     plan = {"binaries": {"codec": {pack.gate.SERVER: "r"}}}
     (tmp_path / "plan.json").write_text(json.dumps(plan))
 
@@ -421,6 +422,8 @@ def host(tmp_path, monkeypatch):
             run(root, config["pack"], part, pack.minutes_left(root, config, part))
 
     def codec_gate(argv, **_):
+        if argv[-1] in state.broken:
+            return contextlib.nullcontext(SimpleNamespace(wait=lambda: 1))
         run(tmp_path, "codec", argv[-1], pack.CODEC_MINUTES[argv[-1]])
         if argv[-1] == "program":
             (tmp_path / "program-logits.json").write_text('{"passed": true}')
@@ -437,7 +440,7 @@ def host(tmp_path, monkeypatch):
     monkeypatch.setattr(pack, "take_shared", lambda *_: None)
     monkeypatch.setattr(pack, "finish", lambda *_: None)
     until = at(23, 8, 50).timestamp()
-    state.run = lambda: pack.evening(sides, until, "19:00", "04:30")
+    state.run = lambda **options: pack.evening(sides, until, "19:00", "04:30", **options)
     state.timed = lambda: [
         row for row in state.order if row[1] in (*pack.TIMED, "served")
     ]  # fmt: skip
@@ -490,6 +493,17 @@ def test_failures_end_the_output(host):
         "FAILED b longctx: stopped (1)",
         "FAILED a longctx: stopped (1)",
     ]
+
+
+def test_a_failed_codec_gate_ends_the_evening_unless_told_to_go_on(host):
+    host.broken = {"helper": "x"}
+    with pytest.raises(RuntimeError, match="FAILED codec gate helper"):
+        host.run()
+    assert host.order[-1][:2] == ("codec", "primary")
+    assert "codec gate helper: stopped (1)" in pack.FAILED.read_text()
+    with pytest.raises(RuntimeError, match="FAILED codec gate helper"):
+        host.run(go_on=True)
+    assert ("a", "starts") in [row[:2] for row in host.order]
 
 
 def test_an_evening_needs_the_codec_gate_of_its_build(host):
