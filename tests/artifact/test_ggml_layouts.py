@@ -135,15 +135,23 @@ def _chunk_fields(fmt: str, chunk: bytes, lane: int, ib: int, r: int) -> dict[st
     }
 
 
+def _table(rng, geometry):
+    """Random bytes for the decode table of a plane that holds one."""
+    size = geometry.table_bytes
+    return rng.integers(0, 256, size, dtype=np.uint8) if size else None
+
+
 @pytest.mark.parametrize("fmt", sorted(BLOCK))
 def test_every_stream_field_is_its_gguf_field(fmt):
     rng = np.random.default_rng(29)
     blocks = rng.integers(0, 256, size=(32, 2, BLOCK[fmt]), dtype=np.uint8)
     if fmt == "MXFP4_E2M1":
         blocks[..., :8] %= 253  # scale words above 252 are not admitted
-    plane = encode_iq_lane_tiles_plane(blocks, fmt)
     geometry = iq_lane_tiles_geometry(fmt, (1, 32, 512))
-    assert plane.size == geometry.plane_bytes == blocks.size
+    table = _table(rng, geometry)
+    plane = encode_iq_lane_tiles_plane(blocks, fmt, table)
+    assert plane.size == geometry.plane_bytes == blocks.size + geometry.table_bytes
+    assert table is None or np.array_equal(plane[blocks.size :], table)
     for m in range(2):
         for q in range(2):
             at = (m * 2 + q) * geometry.chunk_bytes
@@ -163,9 +171,10 @@ def test_every_stream_field_is_its_gguf_field(fmt):
 def test_delta_gate_up_lanes_keep_projection_and_rows(fmt):
     from tools.convert.deepseek_v4_1_flash.convert import gate_up_lane_plane
 
-    g, u = np.random.default_rng(614).integers(0, 256, (2, 16, 2, BLOCK[fmt]), dtype=np.uint8)
-    plane = gate_up_lane_plane(g, u, fmt)
+    rng = np.random.default_rng(614)
+    g, u = rng.integers(0, 256, (2, 16, 2, BLOCK[fmt]), dtype=np.uint8)
     geometry = iq_lane_tiles_geometry(fmt, (1, 32, 512))
+    plane = gate_up_lane_plane(g, u, fmt, _table(rng, geometry))
     for tile_y in range(2):
         for tile_x in range(2):
             offset = (tile_y * 2 + tile_x) * geometry.chunk_bytes
@@ -188,8 +197,8 @@ def test_geometry_and_registry():
     assert encoded_size("iq-lane-tiles-v1", "MXFP4_E2M1", (64, 5120, 2304)) == 64 * 6266880
     assert encoded_size("iq-lane-tiles-v1", "MXB3_BOOK64", (3, 4608, 5120)) == 3 * 9676800
     assert encoded_size("iq-lane-tiles-v1", "MXB3_BOOK64", (3, 5120, 2304)) == 3 * 4838400
-    assert encoded_size("iq-lane-tiles-v1", "VQ4B6_BOOK32", (3, 4608, 5120)) == 3 * 5253120
-    assert encoded_size("iq-lane-tiles-v1", "VQ4B6_BOOK32", (3, 5120, 2304)) == 3 * 2626560
+    assert encoded_size("iq-lane-tiles-v1", "VQ4B6_BOOK32", (3, 4608, 5120)) == 3 * 5257216
+    assert encoded_size("iq-lane-tiles-v1", "VQ4B6_BOOK32", (3, 5120, 2304)) == 3 * 2630656
     assert encoded_size("ggml-block-rows-v1", "GGML_Q5_K", (8, 1024, 4096)) == 23068672
     assert ggml_block_rows_geometry("GGML_Q5_K", (129280, 5120)).row_bytes == 3520
     with pytest.raises(ValueError):

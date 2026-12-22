@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from tools.artifact.vq4b6 import BOOKS
 from tools.convert.deepseek_v4_1_flash import pack_1214_delta as delta
 from tools.convert.deepseek_v4_1_flash import vq4_encode
 from tools.convert.deepseek_v4_1_flash.mxb3_encode import encode as encode_mxb3
@@ -67,7 +68,7 @@ def encode_vq4b6(codes, scales, importance):
             "VQ4B6_BOOK32",
             partial(delta.encode_vq4b6_planes, threads=2),
             encode_vq4b6,
-            (5_253_120, 2_626_560),
+            (5_257_216, 2_630_656),
             0.75,  # Nearly all importance is on a few columns; the others pay for it.
         ),
     ],
@@ -88,6 +89,7 @@ def test_planes_hold_each_matrix_encoded_with_its_own_importance(
         words = (source.planes[stem + "weight"], source.planes[stem + "scale"])
         return encode(*words, importance.astype(np.float32))
 
+    table = BOOKS if format_name == "VQ4B6_BOOK32" else None
     encoded = {
         part: list(encode_planes(source, reader, 7, KEEP, IDS, part))
         for part in ("gate_up", "down")
@@ -97,10 +99,10 @@ def test_planes_hold_each_matrix_encoded_with_its_own_importance(
         down = np.frombuffer(encoded["down"][row], np.uint8)
         assert (gate_up.size, down.size) == plane_bytes
         expected = delta.gate_up_lane_plane(
-            want(expert, "gate", "w1"), want(expert, "up", "w3"), format_name
+            want(expert, "gate", "w1"), want(expert, "up", "w3"), format_name, table
         )
         assert np.array_equal(gate_up, np.frombuffer(memoryview(expected), np.uint8).ravel())
-        expected = delta.encode_iq_lane_tiles_plane(want(expert, "down", "w2"), format_name)
+        expected = delta.encode_iq_lane_tiles_plane(want(expert, "down", "w2"), format_name, table)
         assert np.array_equal(down, np.frombuffer(memoryview(expected), np.uint8).ravel())
         # The values stay near the source's in the same rows and columns.
         for part, plane, shape in (

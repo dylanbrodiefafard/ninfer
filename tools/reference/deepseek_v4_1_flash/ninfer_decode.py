@@ -11,13 +11,13 @@ int8 value times its integer level and its row scale).
 
 import numpy as np
 
-from tools.artifact import vq4b6
 from tools.artifact.mxb3 import BOOKS
 
 from .codecs import _IQ1S, _IQ2XS, _IQ2XXS, _KSIGNS, decode_q5_k
 
 TILE_ROWS = 16
 LANES = 32
+VQ4B6_TABLE_BYTES = 4096
 CHUNK_BYTES = {
     "GGML_IQ2_XXS": 1056,
     "GGML_IQ2_XS": 1184,
@@ -190,9 +190,10 @@ def decode_vq4b6_book32_plane(plane: np.ndarray, rows: int, k: int) -> np.ndarra
     for n < 15; code 15 has bits 2 u, 2 u + 1 in the top bits of word u. Byte 768 + 16 g + 8 r + ib
     is the descriptor of sub-block ib and byte 896 + 2 g + r the base byte B;
     w = V[code] * (7 + (descriptor >> 5)) * (1 + (B % 8) / 8) * 2^(B // 8 - 32), V the four entries
-    code % 32 of book descriptor % 32, or -1 - V when bit 5 of the code is set."""
+    code % 32 of book descriptor % 32 in the int8 table [32, 32, 4] that ends the plane, or -1 - V when bit 5 of the code is set."""
     tiles, k_blocks = rows // TILE_ROWS, k // 256
-    c = np.ascontiguousarray(plane).reshape(tiles, k_blocks, CHUNK_BYTES["VQ4B6_BOOK32"])
+    chunks, table = np.split(np.ascontiguousarray(plane).reshape(-1), [-VQ4B6_TABLE_BYTES])
+    c = chunks.reshape(tiles, k_blocks, CHUNK_BYTES["VQ4B6_BOOK32"])
     low = c[..., 0:512].copy().view("<u4").reshape(tiles, k_blocks, 8, 4, 2, 2)
     high = c[..., 512:768].copy().view("<u4").reshape(tiles, k_blocks, 8, 4, 1, 2)
     words = np.concatenate((low, high), axis=4).astype(np.int64)  # [..., g, t, u, r]
@@ -207,7 +208,8 @@ def decode_vq4b6_book32_plane(plane: np.ndarray, rows: int, k: int) -> np.ndarra
     descriptor = c[..., 768:896].reshape(tiles, k_blocks, 8, 2, 8).transpose(0, 1, 3, 2, 4)
     descriptor = descriptor.astype(np.int64)[..., None, None]  # [..., r, g, ib, 1, 1]
     base = c[..., 896:912].reshape(tiles, k_blocks, 8, 2).transpose(0, 1, 3, 2).astype(np.int64)
-    entry = vq4b6.BOOKS.astype(np.int64)[descriptor & 31, codes & 31]  # [..., t, h, 4]
+    books = table.view(np.int8).reshape(32, 32, 4).astype(np.int64)
+    entry = books[descriptor & 31, codes & 31]  # [..., t, h, 4]
     value = np.where((codes >> 5)[..., None] == 1, -1 - entry, entry)
     scale = np.ldexp(1.0 + (base % 8) / 8.0, base // 8 - 32)[..., None, None, None, None]
     weights = value * (7 + (descriptor >> 5))[..., None] * scale
@@ -225,7 +227,8 @@ PLANE_DECODERS = {
 
 
 def iq_plane_bytes(format_name: str, rows: int, k: int) -> int:
-    return rows // TILE_ROWS * (k // 256) * CHUNK_BYTES[format_name]
+    table = VQ4B6_TABLE_BYTES if format_name == "VQ4B6_BOOK32" else 0
+    return rows // TILE_ROWS * (k // 256) * CHUNK_BYTES[format_name] + table
 
 
 def decode_q5k_rows(payload: np.ndarray, rows: int, k: int) -> np.ndarray:

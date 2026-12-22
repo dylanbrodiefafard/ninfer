@@ -1592,9 +1592,8 @@ __device__ __forceinline__ void group_items(const Params& p, int n, const float*
         const auto record = p.records[expert];
         auto down_plane   = record;
         if constexpr (Mixed) {
-            constexpr auto chunks = iq::kCodecChunks<kIqExpertCodecCount>;
-            down_plane += std::uint64_t{kIqGateUpTiles} * kIqGateUpKb *
-                          chunks.bytes[iq::tag_codec(p.row_codecs[expert], 0)];
+            constexpr auto planes = iq::kGateUpPlanes<kIqExpertCodecCount>;
+            down_plane += planes.bytes[iq::tag_codec(p.row_codecs[expert], 0)];
         }
         for (int k = 0; k < items; ++k) {
             const int size                   = count / items + (k < count % items ? 1 : 0);

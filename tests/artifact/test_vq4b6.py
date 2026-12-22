@@ -4,7 +4,6 @@ The oracle here reads a row segment field by field from `docs/maintainer/tensor-
 3.9 in exact rational arithmetic.
 """
 
-import re
 from fractions import Fraction
 from pathlib import Path
 
@@ -24,8 +23,8 @@ def row_scale(base: int) -> Fraction:
     return Fraction(8 + base % 8, 8) * Fraction(2) ** (base // 8 - 32)
 
 
-def code_values(book: int, code: int) -> list[int]:
-    entry = BOOKS[book, code % 32].tolist()
+def code_values(book: int, code: int, books: np.ndarray = BOOKS) -> list[int]:
+    entry = books[book, code % 32].tolist()
     return [-1 - v for v in entry] if code >= 32 else entry
 
 
@@ -40,25 +39,21 @@ def segment_fields(segment: bytes):
     return segment[0], [d % 32 for d in segment[1:9]], [d >> 5 for d in segment[1:9]], codes
 
 
-def segment_values(segment: bytes) -> list[Fraction]:
+def segment_values(segment: bytes, table: np.ndarray = BOOKS) -> list[Fraction]:
     base, books, gains, codes = segment_fields(segment)
     return [
         v * (7 + gains[ib]) * row_scale(base)
         for ib in range(8)
         for code in codes[ib]
-        for v in code_values(books[ib], code)
+        for v in code_values(books[ib], code, table)
     ]
 
 
-def test_books_are_distinct_and_equal_the_kernel_table():
+def test_books_are_distinct():
     assert BOOKS.shape == (32, 32, 4) and BOOKS.dtype == np.int8
     for book in range(32):
         codes = {tuple(code_values(book, code)) for code in range(64)}
         assert len(codes) == 64
-    header = (ROOT / "src/ops/kernel/iq_grids.h").read_text()
-    table = header[header.index("kVq4b6Books[1024] = {") :]
-    words = [int(w, 16) for w in re.findall(r"0x([0-9a-f]{8})U", table[: table.index("};")])]
-    assert np.array_equal(np.array(words, "<u4"), BOOKS.reshape(-1, 4).copy().view("<u4")[:, 0])
 
 
 def test_every_descriptor_and_code_decodes_through_the_tiles():
@@ -66,10 +61,11 @@ def test_every_descriptor_and_code_decodes_through_the_tiles():
     segments = rng.integers(0, 256, (32, 8, SEGMENT_BYTES), dtype=np.uint8)
     segments[..., 0] = np.arange(256).reshape(32, 8)
     segments[..., 1:9] = np.arange(2048).reshape(32, 8, 8) % 256
-    plane = encode_iq_lane_tiles_plane(segments, "VQ4B6_BOOK32")
+    books = rng.integers(-128, 128, (32, 32, 4), dtype=np.int8)
+    plane = encode_iq_lane_tiles_plane(segments, "VQ4B6_BOOK32", books)
     got = decode_vq4b6_book32_plane(plane, 32, 2048)
     for row in range(32):
-        want = [v for q in range(8) for v in segment_values(segments[row, q].tobytes())]
+        want = [v for q in range(8) for v in segment_values(segments[row, q].tobytes(), books)]
         assert [Fraction(float(v)) for v in got[row]] == want
 
 
@@ -148,8 +144,13 @@ def test_golden_chunk_matches_the_cpp_reference():
     rho, i = np.arange(16)[:, None], np.arange(SEGMENT_BYTES)[None, :]
     segments = ((37 * rho + 101 * i + i * i // 7) % 256).astype(np.uint8)
     segments[:, 0] = 1 + 17 * np.arange(16)
-    plane = encode_iq_lane_tiles_plane(segments[:, None, :], "VQ4B6_BOOK32")
+    n = np.arange(4096)
+    table = ((73 * n + n * n // 11) % 256).astype(np.uint8)
+    plane = encode_iq_lane_tiles_plane(segments[:, None, :], "VQ4B6_BOOK32", table)
     values = decode_vq4b6_book32_plane(plane, 16, 256)
     source = (ROOT / "tests/ops/test_vq4b6_record_reference.cpp").read_text()
-    for name, data in (("Chunk", plane.tobytes()), ("Value", values.astype("<f4").tobytes())):
+    for name, data in (
+        ("Chunk", plane[:-4096].tobytes()),
+        ("Value", values.astype("<f4").tobytes()),
+    ):
         assert f"k{name}Digest = 0x{fnv1a(data):016x}ULL" in source, f"{name} {fnv1a(data):016x}"

@@ -4,7 +4,8 @@
 // Python readings of the format to each other. Host only.
 //
 // Input: row rho's segment has base byte 1 + 17 rho and byte i >= 1 equal to
-// (37 rho + 101 i + i i / 7) mod 256. Digests are 64-bit FNV-1a over the chunk's bytes and over the
+// (37 rho + 101 i + i i / 7) mod 256, and byte n of the book table is (73 n + n n / 11) mod 256.
+// Digests are 64-bit FNV-1a over the chunk's bytes and over the
 // little-endian FP32 values of rows 0 .. 15.
 
 #include "ops/kernel/iq_expert_common.h"
@@ -26,7 +27,7 @@ using namespace ninfer::test::iq_record;
 using Chunk = ninfer::ops::iq::Vq4b6Chunk;
 
 constexpr std::uint64_t kChunkDigest = 0x1243ad641d597d2bULL;
-constexpr std::uint64_t kValueDigest = 0x636af19d1a0a4a32ULL;
+constexpr std::uint64_t kValueDigest = 0xc2e633f34a14773eULL;
 
 std::uint64_t fnv1a(std::span<const std::uint8_t> bytes) {
     std::uint64_t hash = 0xcbf29ce484222325ULL;
@@ -40,7 +41,8 @@ bool expect(bool ok, const char* what) {
 }
 
 // Every weight read back from the chunk through the kernels' constants: value * level * row factor.
-bool chunk_fields_give(const std::vector<std::uint8_t>& chunk, const std::vector<float>& values) {
+bool chunk_fields_give(const std::vector<std::uint8_t>& chunk,
+                       const std::vector<std::uint8_t>& table, const std::vector<float>& values) {
     const auto word = [&](int byte) {
         std::uint32_t value;
         std::memcpy(&value, chunk.data() + byte, sizeof(value));
@@ -60,8 +62,8 @@ bool chunk_fields_give(const std::vector<std::uint8_t>& chunk, const std::vector
                 n < 15 ? (words[n / 5] >> (6 * (n % 5))) & 63U
                        : (words[0] >> 30) | (words[1] >> 30 << 2) | (words[2] >> 30 << 4);
             const unsigned descriptor = chunk[Chunk::kDescriptorOffset + 16 * g + 8 * r + ib];
-            const int product =
-                vq4b6_value(descriptor % 32, code, k % 4) * static_cast<int>(7 + descriptor / 32);
+            const int product         = vq4b6_value(table.data(), descriptor % 32, code, k % 4) *
+                                        static_cast<int>(7 + descriptor / 32);
             if (static_cast<float>(product) * scale != values[std::size_t{256} * rho + k]) {
                 return false;
             }
@@ -74,6 +76,10 @@ bool chunk_fields_give(const std::vector<std::uint8_t>& chunk, const std::vector
 
 int main() {
     std::vector<std::uint8_t> segments(kVq4b6ChunkBytes);
+    std::vector<std::uint8_t> table(kVq4b6TableBytes);
+    for (int n = 0; n < kVq4b6TableBytes; ++n) {
+        table[static_cast<std::size_t>(n)] = static_cast<std::uint8_t>(73 * n + n * n / 11);
+    }
     std::array<double, 256> decoded{};
     std::vector<float> values;
     const std::uint8_t* rows[16];
@@ -85,7 +91,7 @@ int main() {
             segment[i] = static_cast<std::uint8_t>(37 * rho + 101 * i + i * i / 7);
         }
         rows[rho] = segment;
-        vq4b6_dequantize_segment(segment, decoded.data());
+        vq4b6_dequantize_segment(segment, table.data(), decoded.data());
         for (const double value : decoded) {
             ok = ok && static_cast<double>(static_cast<float>(value)) == value;
             values.push_back(static_cast<float>(value));
@@ -103,6 +109,8 @@ int main() {
         }
     }
     ok = expect(fnv1a(value_bytes) == kValueDigest, "decoded values") && ok;
-    ok = expect(chunk_fields_give(chunk, values), "chunk fields give entry * level * factor") && ok;
+    ok = expect(chunk_fields_give(chunk, table, values),
+                "chunk fields give entry * level * factor") &&
+         ok;
     return ok ? 0 : 1;
 }

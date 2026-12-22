@@ -388,9 +388,8 @@ __device__ __forceinline__ void store_contribution(const IqKernelParams& p, int 
 template <bool Mixed>
 __device__ __forceinline__ std::int64_t down_offset(const IqKernelParams& p, int expert) {
     if constexpr (Mixed) {
-        constexpr auto chunks = iq::kCodecChunks<kIqExpertCodecCount>;
-        return std::int64_t{kIqGateUpTiles} * kIqGateUpKb *
-               chunks.bytes[iq::tag_codec(p.row_codecs[expert], 0)];
+        constexpr auto planes = iq::kGateUpPlanes<kIqExpertCodecCount>;
+        return planes.bytes[iq::tag_codec(p.row_codecs[expert], 0)];
     }
     return p.down_offset;
 }
@@ -425,18 +424,19 @@ __global__ void __launch_bounds__(kDecodeGateUpThreads, decode_gate_up_blocks<Co
         pdl::trigger_dependents();
         if (job_index >= job_count<Mixed>(p)) { return; }
     }
-    const MoeJob job = load_job<Mixed>(p, job_index);
-    const int warp   = static_cast<int>(threadIdx.x) >> 5;
-    const int lane   = static_cast<int>(threadIdx.x) & 31;
-    const int local  = warp % kDecodeTiles;
-    const int ks     = warp / kDecodeTiles;
-    const int tile   = static_cast<int>(blockIdx.x) * kDecodeTiles + local;
-    const int kb0    = ks * kIqGateUpKb / kDecodeGateUpSplit;
-    const int kb1    = (ks + 1) * kIqGateUpKb / kDecodeGateUpSplit;
+    const MoeJob job          = load_job<Mixed>(p, job_index);
+    const int warp            = static_cast<int>(threadIdx.x) >> 5;
+    const int lane            = static_cast<int>(threadIdx.x) & 31;
+    const int local           = warp % kDecodeTiles;
+    const int ks              = warp / kDecodeTiles;
+    const int tile            = static_cast<int>(blockIdx.x) * kDecodeTiles + local;
+    const int kb0             = ks * kIqGateUpKb / kDecodeGateUpSplit;
+    const int kb1             = (ks + 1) * kIqGateUpKb / kDecodeGateUpSplit;
+    const std::uint8_t* plane = record_of(p, job.expert);
     const std::uint8_t* chunks =
-        record_of(p, job.expert) +
-        (static_cast<std::int64_t>(tile) * kIqGateUpKb + kb0) * Codec::kChunkBytes;
+        plane + (static_cast<std::int64_t>(tile) * kIqGateUpKb + kb0) * Codec::kChunkBytes;
     const typename Codec::Raw first = Codec::template load<true>(chunks, lane);
+    iq_mma::iq_stage_plane_grid<Codec, kIqGateUpTiles * kIqGateUpKb>(grid, plane);
     if (threadIdx.x < static_cast<unsigned>(job.count)) {
         cols[threadIdx.x] = p.sorted[job.begin + static_cast<int>(threadIdx.x)] / G::kSlots;
     }
@@ -487,19 +487,20 @@ __global__ void __launch_bounds__(kDecodeDownThreads, decode_down_blocks<Codec>(
     __shared__ int cols[8];
     __shared__ int assignment[8];
     __shared__ float weight[8];
-    const MoeJob job = load_job<Mixed>(p, job_index);
-    const int warp   = static_cast<int>(threadIdx.x) >> 5;
-    const int lane   = static_cast<int>(threadIdx.x) & 31;
-    const int local  = warp % kDecodeTiles;
-    const int ks     = warp / kDecodeTiles;
-    const int tile   = static_cast<int>(blockIdx.x) * kDecodeTiles + local;
-    const int kb0    = ks * kIqDownKb / kDecodeDownSplit;
-    const int kb1    = (ks + 1) * kIqDownKb / kDecodeDownSplit;
+    const MoeJob job          = load_job<Mixed>(p, job_index);
+    const int warp            = static_cast<int>(threadIdx.x) >> 5;
+    const int lane            = static_cast<int>(threadIdx.x) & 31;
+    const int local           = warp % kDecodeTiles;
+    const int ks              = warp / kDecodeTiles;
+    const int tile            = static_cast<int>(blockIdx.x) * kDecodeTiles + local;
+    const int kb0             = ks * kIqDownKb / kDecodeDownSplit;
+    const int kb1             = (ks + 1) * kIqDownKb / kDecodeDownSplit;
+    const std::uint8_t* plane = record_of(p, job.expert) + down_offset<Mixed>(p, job.expert);
     const std::uint8_t* chunks =
-        record_of(p, job.expert) + down_offset<Mixed>(p, job.expert) +
-        (static_cast<std::int64_t>(tile) * kIqDownKb + kb0) * Codec::kChunkBytes;
+        plane + (static_cast<std::int64_t>(tile) * kIqDownKb + kb0) * Codec::kChunkBytes;
     const typename Codec::Raw first = Codec::template load<true>(chunks, lane);
     iq_mma::iq_stage_grid<Codec>(grid);
+    iq_mma::iq_stage_plane_grid<Codec, kIqDownTiles * kIqDownKb>(grid, plane);
     if (threadIdx.x < static_cast<unsigned>(job.count)) {
         const int n   = static_cast<int>(threadIdx.x);
         const int a   = p.sorted[job.begin + n];
@@ -757,7 +758,9 @@ __global__ void __launch_bounds__(kWideThreads, 1)
         pdl::trigger_dependents();
         if (job_index >= job_count<Mixed>(p)) { return; }
     }
-    const MoeJob job = load_job<Mixed>(p, job_index);
+    const MoeJob job          = load_job<Mixed>(p, job_index);
+    const std::uint8_t* plane = record_of(p, job.expert);
+    iq_mma::iq_stage_plane_grid<Codec, kIqGateUpTiles * kIqGateUpKb>(grid, plane);
     if (threadIdx.x < static_cast<unsigned>(job.count)) {
         cols[threadIdx.x] = p.sorted[job.begin + static_cast<int>(threadIdx.x)] / G::kSlots;
     }
@@ -765,9 +768,9 @@ __global__ void __launch_bounds__(kWideThreads, 1)
 
     float acc[kWideTilesWarp][kWideBlocks][2][2];
     with_blocks(job.count, [&]<int Blocks>() {
-        wide_k_loop<Codec, kIqGateUpKb, Blocks>(
-            record_of(p, job.expert), static_cast<int>(blockIdx.x) * kWideTiles, p.x_codes,
-            p.x_code_stride, p.x_params, p.x_param_stride, cols, job.count, grid, ring, acc);
+        wide_k_loop<Codec, kIqGateUpKb, Blocks>(plane, static_cast<int>(blockIdx.x) * kWideTiles,
+                                                p.x_codes, p.x_code_stride, p.x_params,
+                                                p.x_param_stride, cols, job.count, grid, ring, acc);
     });
 
     // The ring is retired (the loop ends with a barrier): it holds gate and up of the CTA's 128
@@ -825,10 +828,12 @@ __global__ void __launch_bounds__(kWideThreads, 1)
     __shared__ int cols[kWideColumns];
     __shared__ int assignment[kWideColumns];
     __shared__ float weight[kWideColumns];
-    auto* grid         = reinterpret_cast<typename Codec::GridWord*>(wide_shared);
-    std::uint8_t* ring = wide_shared + grid_bytes<Codec>();
-    const MoeJob job   = load_job<Mixed>(p, job_index);
+    auto* grid                = reinterpret_cast<typename Codec::GridWord*>(wide_shared);
+    std::uint8_t* ring        = wide_shared + grid_bytes<Codec>();
+    const MoeJob job          = load_job<Mixed>(p, job_index);
+    const std::uint8_t* plane = record_of(p, job.expert) + down_offset<Mixed>(p, job.expert);
     iq_mma::iq_stage_grid<Codec>(grid);
+    iq_mma::iq_stage_plane_grid<Codec, kIqDownTiles * kIqDownKb>(grid, plane);
     if (threadIdx.x < static_cast<unsigned>(job.count)) {
         const int n   = static_cast<int>(threadIdx.x);
         const int a   = p.sorted[job.begin + n];
@@ -841,10 +846,9 @@ __global__ void __launch_bounds__(kWideThreads, 1)
 
     float acc[kWideTilesWarp][kWideBlocks][2][2];
     with_blocks(job.count, [&]<int Blocks>() {
-        wide_k_loop<Codec, kIqDownKb, Blocks>(
-            record_of(p, job.expert) + down_offset<Mixed>(p, job.expert),
-            static_cast<int>(blockIdx.x) * kWideTiles, p.h_codes, p.h_code_stride, p.h_params,
-            p.h_param_stride, cols, job.count, grid, ring, acc);
+        wide_k_loop<Codec, kIqDownKb, Blocks>(plane, static_cast<int>(blockIdx.x) * kWideTiles,
+                                              p.h_codes, p.h_code_stride, p.h_params,
+                                              p.h_param_stride, cols, job.count, grid, ring, acc);
     });
 
     const int warp = static_cast<int>(threadIdx.x) >> 5;

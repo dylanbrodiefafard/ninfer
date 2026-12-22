@@ -246,14 +246,17 @@ def _permute_bits(rows: np.ndarray, index: np.ndarray) -> np.ndarray:
     return np.packbits(np.take(bits, index, axis=1), axis=1, bitorder="little")
 
 
-def encode_iq_lane_tiles_plane(blocks: np.ndarray, format_name: str) -> np.ndarray:
+def encode_iq_lane_tiles_plane(
+    blocks: np.ndarray, format_name: str, table: np.ndarray | None = None
+) -> np.ndarray:
     """One expert's `iq-lane-tiles-v1` plane from its row segments.
 
     ``blocks`` is uint8 ``[rows, K / 256, block_bytes]``: row n's segments in K order (GGUF
     super-blocks unchanged, or the segments of `mxfp4_e2m1_segments`, `mxb3.pack_segments` or
     `vq4_encode.encode`).
-    Returns the plane, uint8 ``[tiles * K / 256 * chunk_bytes]``, with chunk (m, q) (rows 16 m .. 16 m + 15,
-    segment q) at byte (m * K / 256 + q) * chunk_bytes.
+    ``table`` holds the 4096 bytes of a VQ4B6_BOOK32 plane's books; the other formats take none.
+    Returns the plane, uint8 ``[plane_bytes]``, with chunk (m, q) (rows 16 m .. 16 m + 15,
+    segment q) at byte (m * K / 256 + q) * chunk_bytes and the table after the last chunk.
     """
     name, block_bytes = _tile_format(format_name)
     if blocks.dtype != np.uint8 or blocks.ndim != 3 or blocks.shape[2] != block_bytes:
@@ -261,24 +264,31 @@ def encode_iq_lane_tiles_plane(blocks: np.ndarray, format_name: str) -> np.ndarr
     rows, k_blocks, _ = blocks.shape
     if rows % TILE_ROWS:
         raise ValueError("iq-lane-tiles-v1 requires rows divisible by 16")
+    table_bytes = iq_lane_tiles_geometry(name, (1, rows, k_blocks * SUPER_K)).table_bytes
+    end = np.zeros(0, np.uint8) if table is None else np.ascontiguousarray(table).view(np.uint8)
+    if end.size != table_bytes:
+        raise ValueError(f"a {name} plane needs a table of {table_bytes} bytes")
     chunks = (
         blocks.reshape(rows // TILE_ROWS, TILE_ROWS, k_blocks, block_bytes)
         .transpose(0, 2, 1, 3)
         .reshape(-1, TILE_ROWS * block_bytes)
     )
-    return _permute_bits(chunks, chunk_bit_source(name)).reshape(-1)
+    tiles = _permute_bits(chunks, chunk_bit_source(name)).reshape(-1)
+    return np.concatenate((tiles, end.reshape(-1))) if table_bytes else tiles
 
 
 def decode_iq_lane_tiles_plane(
     plane: np.ndarray, format_name: str, rows: int, k: int
 ) -> np.ndarray:
-    """The row segments ``[rows, K / 256, block_bytes]`` of one `iq-lane-tiles-v1` plane."""
+    """The row segments ``[rows, K / 256, block_bytes]`` of one `iq-lane-tiles-v1` plane, without
+    its table."""
     name, block_bytes = _tile_format(format_name)
     geometry = iq_lane_tiles_geometry(name, (1, rows, k))
     plane = np.ascontiguousarray(plane, dtype=np.uint8).reshape(-1)
     if plane.size != geometry.plane_bytes:
         raise ValueError(f"plane has {plane.size} bytes, expected {geometry.plane_bytes}")
-    chunks = _permute_bits(plane.reshape(-1, geometry.chunk_bytes), chunk_bit_inverse(name))
+    tiles = plane[: plane.size - geometry.table_bytes]
+    chunks = _permute_bits(tiles.reshape(-1, geometry.chunk_bytes), chunk_bit_inverse(name))
     return (
         chunks.reshape(geometry.tiles, geometry.k_blocks, TILE_ROWS, block_bytes)
         .transpose(0, 2, 1, 3)

@@ -15,6 +15,7 @@ import gguf
 import numpy as np
 import torch
 
+from tools.artifact import vq4b6
 from tools.artifact.container import Artifact, ArtifactWriter, TensorSpec
 from tools.artifact.ggml_layouts import encode_iq_lane_tiles_plane, mxfp4_e2m1_segments
 from tools.artifact.numeric import decode_e2m1_word
@@ -322,9 +323,9 @@ def mxfp4_values(codes, scales):
     return rows.reshape(len(codes), -1)
 
 
-def encode_book_planes(source, reader, layer, keep, ids, part, format_name, encode):
+def encode_book_planes(source, reader, layer, keep, ids, part, format_name, encode, table=None):
     """Yield one plane per ID in a book-coded format: ``encode(codes, scales, importance)`` gives a
-    matrix's row segments from the checkpoint's MXFP4 words, with the importance rows and prior of
+    matrix's row segments from the checkpoint's MXFP4 words, ``table`` ends each plane, with the importance rows and prior of
     the sealed max-profile recipe (those of `encode_iq_planes`)."""
     tensors = collected_tensors(reader, layer)
     projections = PLANE_PROJECTIONS[part]
@@ -349,9 +350,9 @@ def encode_book_planes(source, reader, layer, keep, ids, part, format_name, enco
             for projection in projections
         ]
         if part == "gate_up":
-            yield memoryview(gate_up_lane_plane(*segments, format_name))
+            yield memoryview(gate_up_lane_plane(*segments, format_name, table))
         else:
-            yield memoryview(encode_iq_lane_tiles_plane(*segments, format_name))
+            yield memoryview(encode_iq_lane_tiles_plane(*segments, format_name, table))
 
 
 def encode_mxb3_planes(source, reader, layer, keep, ids, part):
@@ -364,7 +365,9 @@ def encode_vq4b6_planes(source, reader, layer, keep, ids, part, *, threads):
     def encode(codes, scales, importance):
         return vq4_encode.encode(mxfp4_values(codes, scales), importance, threads=threads)
 
-    return encode_book_planes(source, reader, layer, keep, ids, part, "VQ4B6_BOOK32", encode)
+    return encode_book_planes(
+        source, reader, layer, keep, ids, part, "VQ4B6_BOOK32", encode, vq4b6.BOOKS
+    )
 
 
 def native_plane(source, layer, expert, part):

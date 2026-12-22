@@ -336,14 +336,17 @@ IqLaneTilesGeometry iq_lane_tiles_geometry(NumericFormat format,
             "iq-lane-tiles-v1 requires rows divisible by 16 and K divisible by 256");
     }
     IqLaneTilesGeometry out;
-    out.experts       = shape[0];
-    out.rows          = shape[1];
-    out.columns       = shape[2];
-    out.tiles         = out.rows / kTileRows;
-    out.k_blocks      = out.columns / kSuperBlockK;
-    out.chunk_bytes   = kTileRows * block_bytes;
-    out.plane_bytes   = checked_mul(checked_mul(out.tiles, out.k_blocks, "IQ plane chunks"),
-                                    out.chunk_bytes, "IQ plane bytes");
+    out.experts     = shape[0];
+    out.rows        = shape[1];
+    out.columns     = shape[2];
+    out.tiles       = out.rows / kTileRows;
+    out.k_blocks    = out.columns / kSuperBlockK;
+    out.chunk_bytes = kTileRows * block_bytes;
+    out.table_bytes = format == NumericFormat::VQ4B6_BOOK32 ? 4096 : 0;
+    out.plane_bytes =
+        checked_add(checked_mul(checked_mul(out.tiles, out.k_blocks, "IQ plane chunks"),
+                                out.chunk_bytes, "IQ plane bytes"),
+                    out.table_bytes, "IQ plane bytes");
     out.encoded_bytes = checked_mul(out.experts, out.plane_bytes, "IQ tensor encoded size");
     return out;
 }
