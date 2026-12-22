@@ -25,27 +25,22 @@ the [record-selection draft](deepseek-1214-c4-selection.md) (branch `deepseek-12
 3. **Keep 56 experts at MXFP4:** the 52 with massive activations and the four measured decision experts.
    The other 171 go to 3 bits and no lower, 127 of them for turn control. Router share understates them, so
    the allocation may not trade them away.
-4. **Default for Wednesday: the middle row,** 7,850 experts with 2,020 at 3 bits, encoded with today's encoder and
-   tonight's importance data. Its size rests on an assumed removal price of 0.8. Tonight's coding part replaces it, by the lookup
-   table in section 4.
+4. **Default for Wednesday: the list for a removal price of 1.6,** 8,918 experts with 1,101 at 3 bits, encoded with
+   today's encoder and tonight's importance data. It misses less of the coding router share than `03u4n` (4.1%
+   against 4.3%) and has about half the weight error (0.071 against 0.135), so coding makes no trade. A list that
+   removes more, such as the middle row, needs proof from tonight's coding part (section 4).
    Do not count on a better 1–2-bit encoder: on an unseen reply session, error feedback was only about 5% better,
    with lower output gain. The large early gains came from prompt text. **Option only:** if tonight's reply-rich
-   capture shows about 37% lower errors after all, the same price gives 8,659 experts with 1,206 at 3 bits.
+   capture shows about 37% lower errors after all, the lists are rebuilt with them.
 
-   **What the removals cost.** Experts are chosen on evidence, whether or not `cal1` kept them; the default removes
-   1,198 of its 7,680. At the archived price of 0.0045 nats a point, before any gain from better codecs:
+   **What the removals cost.** Experts are chosen on evidence, whether or not `cal1` kept them. The default misses
+   4.1% on coding and 4.0% on decompiling with thinking, less than today on both, so the removals cost nothing by
+   this measure. For News and thinking-off decompiling the routes are not known until tonight's collections finish.
 
-   | Workload | Missed today | Missed by the default | Expected cost of the removals |
-   |---|---:|---:|---:|
-   | Coding | 4.3% | 6.3% | 0.009 nats |
-   | Decompiling, thinking on | 4.5% | 6.4% | 0.009 nats |
-   | Decompiling, thinking off; News | not known | not known | after tonight's collection |
-
-   Tonight's coding part measures this directly with `drop-2000`, which removes as much.
-
-   **Technical fallback** if the packer's new inventory version is not ready: `lists/draft-b1.json` keeps all of
-   `cal1`'s experts, which today's format requires. It has 8,531 experts with 1,403 at 3 bits, misses 6.2% / 6.3%, and
-   has a weight error of 0.058 / 0.057 instead of 0.045. In today's format, `cal1`'s experts that stay in the
+   **Technical fallback** if the packer's new inventory version is not ready: a list that keeps all of
+   `cal1`'s experts, which today's format requires (`ladder --core kept`). At a price of 1.6 it has 9,269 experts with 851
+   at 3 bits, misses 4.2% on both, and has a weight error of 0.081 on coding. `lists/draft-b1.json` is the 0.8 version, for
+   rehearsal. In today's format, `cal1`'s experts that stay in the
    layer's default codecs keep their old bytes, without the new importance.
 
 5. **Coding is a hard limit.** No list may be clearly worse than `03u4n` on coding, whatever its other gains.
@@ -281,13 +276,25 @@ The price says how harmful a missed point of router share is, compared with the 
 column is the measured price above which a list would be worse than `03u4n` on coding, by this linear model. From a
 price of 1.6 on, a list misses less than today **and** has about half the weight error, so it needs no trade.
 
-1. Run `arms.py price` on the `coding` scores. It prints the price and a 90% range.
-2. Take the list for the **upper end** of that range, because coding is the hard limit.
-3. Without a usable range, take 1.6. It gives up little: if the true price is 0.8, it keeps about 90% of the gain
-   on coding that the best list would bring.
-4. Run `ladder` again with the new router statistics first. The prices stay valid, the lists change.
+**The default is 1.6.** The coding part must justify a lower price, not the other way round:
 
-The 0.8 list stays the packer's rehearsal list. For the fallback format, `ladder --core kept` does the same: at 1.15 it
+1. Rebuild the ladder with the new router statistics and the reply-row codec errors:
+
+       source ../news-score/c3env.sh; C=$R/collection; N=$R/news/collection; S=$R/starts/collection
+       $C3_CUDA_PY codec_error.py --collection $C $N $S          # its last line gives --errors
+       $C3_CUDA_PY arms.py ladder $R/ladder --routes $C $N $S --errors '…'
+
+   It then shows missed share and error for coding, News and both kinds of decompiling.
+2. Take the 1.6 list as the first candidate, unless it then misses more than `03u4n` on coding. In that case take the
+   lowest price at which it does not.
+3. Run `arms.py price` on the `coding` scores. Move to a lower price only if the **upper end** of its 90% range is at or
+   below that price. If the range is wide or lies higher, stay at 1.6.
+4. The encode starts when these numbers are in and the owner has approved the list.
+
+If the true price is 0.8, the 1.6 list still brings about 90% of the coding gain of the best list. Prices stay valid
+when the lists change.
+
+The 1.6 list from the v4 routes is `lists/draft-coding4.json`; the packer can rehearse with it or with the 0.8 list. For the fallback format, `ladder --core kept` does the same: at 1.15 it
 keeps 8,940 experts with 1,088 at 3 bits, misses 5.0% on coding, and has an error of 0.070.
 
 **What tonight's router statistics can change:** which experts are raised, lowered, removed or brought
@@ -321,7 +328,7 @@ and all states pass through host memory. Decode once for all arms and in batches
 | Mon 21:18 – Tue about 05:00 | R9700 pair | Precision test | until the production gate; what is left waits |
 | Mon about 22:00 – Tue 05:00 | 5090 | Three collections, then the News part of the test | about 4 h, then 1.5 h |
 | Tue 05:00 – 08:55 | all | Tonight's production gate | |
-| Tue 05:00 – 07:00 | CPU | Verdict; `merge.py`; `arms.py final`; review of the list | about 1 h |
+| Tue 05:00 – 07:00 | CPU | `merge.py`; ladder with the new data; price from `coding`; review and the owner's OK | about 1 h |
 | Tue 07:00 – 14:00 | CPU, beside production | Encode all records, build, check bytes | see below |
 | Tue 17:30 – Wed about 05:00 | all | Gates | about 10–12 h; 8–10 h with the short score |
 | Wed until 08:55 | | One retry, or the return to `03u4n` | 4–6 h |

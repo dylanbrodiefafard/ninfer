@@ -516,13 +516,17 @@ def ladder(pack, shares, weights, gate_factor, core, out):
     as long as the measured price stays below its break-even price.
     """
     out.mkdir(exist_ok=True)
-    halves = shares["code"]
-    share = np.nanmean(halves, axis=0)
-    error, missing = arm_costs(pack, halves, {"arms": {}})["packed"]
-    print(f"03u4n: coding missed {missing:.2%}, weight error {error:.4f}")
-    print(
-        "price  kept  mxb3  missed:", *(f"{n:>7s}" for n in shares), " error  coding breaks even at"
-    )
+    today = {
+        name: arm_costs(pack, halves, {"arms": {}})["packed"] for name, halves in shares.items()
+    }
+
+    def show(label, kept, raised, costs, even):
+        cells = (f"{costs[n][1]:7.2%} {costs[n][0]:.4f}" for n in shares)
+        print(f"{label:7s} {kept:5d} {raised:5d}  ", "   ".join(cells), f"  {even}")
+
+    print("price    kept  mxb3  ", "   ".join(f"{n + ' missed, error':>14s}" for n in shares),
+          "  coding breaks even at")  # fmt: skip
+    show("03u4n", int(pack.kept.sum()), 0, today, "")
     for price in PRICES:
         with contextlib.redirect_stdout(io.StringIO()):
             plan = final(pack, shares, weights, price, gate_factor, core)
@@ -533,13 +537,22 @@ def ladder(pack, shares, weights, gate_factor, core, out):
         for record, (gate, down) in plan["codecs"].items():
             at = tuple(map(int, record.split(":")))
             kept[at], damage[at] = True, (2 * ERROR[gate] + ERROR[down]) / 3
-        lost = [np.nanmean((np.nanmean(x, axis=0) * ~kept).sum(1)) for x in shares.values()]
-        own = float(np.nanmean((share * ~kept).sum(1)))
-        left = float(np.nanmean((share * damage).sum(1)))
-        even = (error - left) / (own - missing) if own > missing else float("inf")
+        costs = {}
+        for name, halves in shares.items():
+            share = np.nanmean(halves, axis=0)
+            costs[name] = (
+                float(np.nanmean((share * damage).sum(1))),
+                float(np.nanmean((share * ~kept).sum(1))),
+            )
+        less, more = today["code"][0] - costs["code"][0], costs["code"][1] - today["code"][1]
         raised = sum(pair == ("mxb3", "mxb3") for pair in map(tuple, plan["codecs"].values()))
-        print(f"{price:5.2f} {int(kept.sum()):5d} {raised:5d}         ",
-              *(f"{x:7.2%}" for x in lost), f"{left:.4f}  {even:.1f}")  # fmt: skip
+        show(
+            f"{price:.2f}",
+            int(kept.sum()),
+            raised,
+            costs,
+            f"{less / more:.1f}" if more > 0 else "never",
+        )
 
 
 def list_text(plan):
@@ -823,6 +836,8 @@ def main():
         return
     if args.command == "ladder":
         known = {k: v for k, v in args.weights.items() if k in shares}
+        if absent := sorted(args.weights.keys() - shares.keys()):
+            print("no routes yet, so without a say in these lists:", " ".join(absent))
         ladder(pack, shares, known, args.gate_factor, args.core, args.out)
         return
     if args.command == "final":

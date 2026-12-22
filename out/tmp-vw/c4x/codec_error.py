@@ -7,6 +7,9 @@ its rows of one kind:
 
   error(kind) = sum_j a_j |dw_j|^2 / sum_j a_j |w_j|^2,   a_j from the held-out half
 
+MXB3 is encoded with the new importance for the same planes. The last line gives the errors on reply rows
+as the --errors argument of arms.py, so that all codecs are measured the same way.
+
 This keeps the columns' energies and leaves out their correlations and the gating, so it is an
 approximation of the output error, not a measurement of it.
 
@@ -88,7 +91,7 @@ def main():
     args = parser.parse_args()
     torch.set_num_threads(1)
     cpu, pack, ggml = torch.device("cpu"), arms.Pack(), Ggml()
-    decode = c3fwd.base.ExpertDecode(cpu)
+    decode, books = c3fwd.base.ExpertDecode(cpu), forward.BookCodec(cpu)
     c3fwd.RUN = c3fwd.TMPVW / "runs" / forward.RUN
     keep = {
         int(k): v for k, v in arms.read_json(arms.PACK / "step1/keep.json")["kept_experts"].items()
@@ -96,11 +99,12 @@ def main():
     table = defaultdict(list)
 
     def measure(job):
-        layer, expert, projection, kind, source, packed, old, new, held = job
+        layer, expert, projection, kind, source, packed, raw, old, new, held = job
         encoded = {
             "03u4n": packed,
             "v4": ggml.encode(kind, source, old),
             "new": ggml.encode(kind, source, new),
+            "mxb3": books.decode(*books.encode(*raw, new.astype(np.float32))).float().numpy(),
         }
         rows = []
         for label, energy in held.items():
@@ -135,6 +139,7 @@ def main():
                         packed = bank.experts(projection, slot, True)[0].float().numpy()
                         jobs.append((
                             layer, expert, projection, bank.quant_bank[projection][1].type_name, exact, packed,
+                            tuple(x[0] for x in bank.lazy[projection].get(slot)),
                             old.columns(projection, expert), new[part][expert] + prior[part],
                             {k: held[k, part][expert] for k in KINDS
                              if (k, part) in held and held[k, "counts"][expert] >= 8},
@@ -145,15 +150,26 @@ def main():
                         table[label, row[3], PLANE[row[2]]].append((layer, errors))
             print(f"layer {layer}: {len(jobs)} planes", flush=True)
     print(
-        "kind     codec    plane    planes   03u4n      v4     new   new/03u4n (range)   layers 0-19  20-39"
+        "kind     codec    plane    planes   03u4n      v4     new    mxb3   new/03u4n (range)   layers 0-19  20-39"
     )
     for key, rows in sorted(table.items(), key=lambda x: (KINDS.index(x[0][0]), x[0][1:])):
-        value = {n: np.array([r[1][n] for r in rows]) for n in ("03u4n", "v4", "new")}
+        value = {n: np.array([r[1][n] for r in rows]) for n in ("03u4n", "v4", "new", "mxb3")}
         ratio, layer = value["new"] / value["03u4n"], np.array([r[0] for r in rows])
         halves = [f"{ratio[m].mean():.2f}" if m.any() else "-" for m in (layer < 20, layer >= 20)]
         print(f"{key[0]:8s} {key[1]:8s} {key[2]:8s} {len(rows):5d}  ",
               "  ".join(f"{v.mean():.4f}" for v in value.values()),
               f"  {ratio.mean():.2f} ({ratio.min():.2f}-{ratio.max():.2f})   {halves[0]:>8s} {halves[1]:>8s}")  # fmt: skip
+    # Gate and up count twice, as in arms.py.
+    reply = defaultdict(list)
+    for (kind, codec, plane), rows in table.items():
+        if kind == "reply":
+            weight = {"gate_up": 2, "down": 1}[plane]
+            reply[codec.lower()].append((weight, np.mean([r[1]["new"] for r in rows])))
+            reply["mxb3"].append((weight * len(rows), np.mean([r[1]["mxb3"] for r in rows])))
+    errors = {
+        c: round(sum(w * x for w, x in v) / sum(w for w, _ in v), 4) for c, v in reply.items()
+    }
+    print("--errors", json.dumps(errors))
 
 
 if __name__ == "__main__":
