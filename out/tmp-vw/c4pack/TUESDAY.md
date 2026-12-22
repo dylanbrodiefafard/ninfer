@@ -10,7 +10,9 @@ Without that server, A alone runs from `out/worktrees/deepseek-1214-c4-merge` on
 
 **Which checkout:** if the codec gate of `deepseek-1214-c4-v8` passes in the night to Tuesday, everything after the encode
 runs from `out/worktrees/deepseek-1214-c4-v8`, by the copy of this file there. `deepseek-1214-c4-packb` with
-`deepseek-1214-c4-v7` is then the way back. Never mix the two: each gate knows only its own build.
+`deepseek-1214-c4-v7` is then the way back. Never mix the two: each gate knows only its own build. They share
+`out/tmp-prod/deepseek-pack-gate/` in the main checkout, so seal the packs from only one of them. Before a change to the other,
+move the folders of both packs there to `out/archive/`, and seal again.
 
 **Times on Wednesday:** GPU work may run until about 09:10, and production starts by 09:30.
 
@@ -153,7 +155,8 @@ A takes over from B's campaign what does not depend on A, and only finished work
 arm `think-schema` sends the recorded News request to A, to B and to 03u4n, 24 draws each, with only the model name
 changed and a fixed seed per draw. Two more arms send it without the schema and with thinking off. The request stays in
 `out/sol/quality-cases/news-attribution-20261221.json`; `--seal` pins its checksum. `--report` counts for each pack how
-often the reply credits the protesters. Read the replies labelled unclear. To run only this part early:
+often the reply credits the protesters. Read the replies labelled unclear. To run only this part, with production stopped and
+the evening command not running, B first:
 
 ```bash
 $G --pack max-1214-c4b --execute --only replies     # and max-1214-c4a
@@ -219,8 +222,8 @@ The parts of one pack alone:
 | 5 | `server` | 16 | all | never |
 | 6 | `coding` | 40 | R9700s | with a reason |
 | 7 | `leaks` | 41 | all | with a reason |
-| 8 | `turns` | 65 | all | with a reason, second |
-| 9 | `replies` | 27 | all | with a reason, last |
+| 8 | `replies` | 27 | all | with a reason, last |
+| 9 | `turns` | 65 | all | with a reason, second |
 | 10 | `starts` | 80 | R9700s | with a reason, first |
 | 11 | `speed-2`, `speed-3`, `speed-4` (2 pairs each) | 20 each | all | only by time |
 

@@ -354,6 +354,7 @@ def test_intervals_treat_a_context_as_one_cluster():
 def test_report_before_the_partner_has_run(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(pack, "RUNS", tmp_path / "runs")
     monkeypatch.setattr(pack, "PRIVATE", tmp_path / "private")
+    monkeypatch.setattr(pack, "CODEC_ROOT", tmp_path / "codec")
     monkeypatch.setattr(pack, "score_replies", lambda *_: pytest.fail("no replies to score"))
     for name in ("a", "b"):
         (pack.RUNS / name).mkdir(parents=True)
@@ -448,6 +449,41 @@ def host(tmp_path, monkeypatch):
         row for row in state.order if row[1] in (*pack.TIMED, "served")
     ]  # fmt: skip
     return state
+
+
+def test_a_part_waits_for_the_cards_before_it_needs_memory(tmp_path, monkeypatch):
+    # Another run holds the cards and the memory: before the part starts, and again after the wait for a build.
+    busy, started = [2], []
+
+    def locks_free():
+        busy[0] -= busy[0] > 0
+        return busy[0] == 0
+
+    def check_memory():
+        if busy[0]:
+            raise RuntimeError("host MemAvailable is below 30 GiB")
+
+    @contextlib.contextmanager
+    def timed_run(_parts):
+        if not started:
+            busy[0] = 3
+        started.append("build lock")
+        yield
+
+    def launch(*_):
+        (tmp_path / "speed.json").write_text("{}")
+        return contextlib.nullcontext(SimpleNamespace(wait=lambda: 0))
+
+    monkeypatch.setattr(pack.gate, "locks_free", locks_free)
+    monkeypatch.setattr(pack.gate, "check_memory", check_memory)
+    monkeypatch.setattr(pack.gate, "check_production", lambda: None)
+    monkeypatch.setattr(pack.cand, "timed_run", timed_run)
+    monkeypatch.setattr(pack, "fits", lambda *_: True)
+    monkeypatch.setattr(pack, "launch_argv", lambda *_: [])
+    monkeypatch.setattr(pack, "time", SimpleNamespace(sleep=lambda _: None))
+    monkeypatch.setattr(pack.subprocess, "Popen", launch)
+    pack.run_part(tmp_path, {}, "speed", None, lambda: None)
+    assert started == ["build lock", "build lock"]
 
 
 def test_an_evening_without_an_end_of_play_times_nothing_during_it(host, monkeypatch):

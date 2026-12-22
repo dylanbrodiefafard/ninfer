@@ -6,9 +6,9 @@ Both packs run on the same build in the same session. Parts, in running order:
   startup  16 lanes with each draft setting: start-up, memory, graph residency
   speed    restart pairs of the two packs at C1, C4, C6 and C8, and long prompts
   coding   reference scoring of recorded coding turns, every plane read from the pack
-  turns    twelve recorded agent decisions with new seeds: tool calls, leaks, loops, broken calls
   leaks    more seeds of the decisions that leaked or looped before
   replies  thinking off (hosted holdout set) and the water-cannon request
+  turns    twelve recorded agent decisions with new seeds: tool calls, leaks, loops, broken calls
   longctx  a needle test near the 409,600-token limit
   server   loop recovery, short loops and forced closes of this build
   starts   reference scoring of first turns with thinking off, and of turn control
@@ -154,7 +154,7 @@ STEPS = {
 # Reference scoring runs on the host through c4x/run.sh, which has its own container, locks, stall
 # watch and resume. Minutes for two arms at the rate of 2026-12-21.
 SCORING = {"coding": (("coding",), 40), "starts": (("start", "turns"), 80)}
-REQUIRED = ("correct", "startup", "speed", "longctx", "server", "coding", "leaks", "turns", "replies",
+REQUIRED = ("correct", "startup", "speed", "longctx", "server", "coding", "leaks", "replies", "turns",
             "starts")  # fmt: skip
 PARTS = (*REQUIRED, *EXTRA_SPEED)
 REPLY_PARTS = ("leaks", "turns", "replies")
@@ -173,8 +173,8 @@ EVENING = (
     *((False, part) for part in ("startup", "longctx", "server")),
     *(("codec", part) for part in ("primary", "helper", "program")),
     *((True, part) for part in ("correct", "startup", "longctx", "server")),
-    *((False, part) for part in ("coding", "leaks", "turns", "replies", "starts")),
-    *((True, part) for part in ("coding", "leaks", "turns", "replies", "starts")),
+    *((False, part) for part in ("coding", "leaks", "replies", "turns", "starts")),
+    *((True, part) for part in ("coding", "leaks", "replies", "turns", "starts")),
 )
 # The codec gate of this very build. Its race check is not repeated: the one of the build whose kernels
 # tested_kernels() requires counts.
@@ -1719,17 +1719,19 @@ def run_part(root, config, part, until, may_start):
         if not fits(root, config, part, until):
             return
         gate.check_production()
-        gate.check_memory()
         if not gate.locks_free():
             await_locks()
             continue
+        gate.check_memory()  # Only now: a run that held the cards also held memory.
         if part in SCORING:
             score(root, config, part)
             return
         with cand.timed_run([part]):
-            # The wait for a build can be long.
+            # The wait for a build can be long, and another run may have taken the cards.
             may_start()
             gate.check_production()
+            if not gate.locks_free():
+                continue
             gate.check_memory()
             if not fits(root, config, part, until):
                 return
