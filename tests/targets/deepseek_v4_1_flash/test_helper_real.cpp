@@ -18,18 +18,16 @@
 //                         join fault in the next one throws HipError and commits nothing; the
 //                         poisoned helper then refuses the next decode round and a prefill on
 //                         another lane, and teardown completes.
-//   --program-partial-fault  Program level, the pair: every record the cold bank holds for one
-//                         layer gets NaN scales, so its kernels return non-finite partials. The
-//                         first decode round that uses one throws ExpertHelperDataFault naming
-//                         that card and layer, returns no token and leaves the position; the
-//                         card's counter shows the round, and later decode and prefill rounds are
-//                         refused with the same error.
-//   --engine-partial-fault  Engine level, the pair with the RAM and SSD tiers: after one request
-//                         has finished and its lane is retained, the hot bank's records of layer
-//                         0 get infinite scales at the start of the next prefill. The request
-//                         fails with RequestErrorKind::ExpertHelperFault, the Engine becomes
-//                         unavailable, the counter names the card, and no state reaches a tier,
-//                         not even the retained lane an ordinary failure would save.
+//   --program-partial-fault  Program level, the pair with DSpark: for each card, on each path (one
+//                         lane's decode, two lanes' verification at six columns, prefill, and
+//                         decode and verification of the copies a card holds of other owners'
+//                         records), the records of one layer that the path really uses get NaN
+//                         scales of ones, default NaN scales and infinite ones in turn. The packets
+//                         of every round count the routes to damaged records: a round without one
+//                         must pass, and the first round with one must throw
+//                         ExpertHelperDataFault naming the phase, card and layer, commit nothing
+//                         and refuse further rounds. The bytes are then restored; at the end the
+//                         first requests' tokens and logits repeat exactly.
 //   --failed-round-fault  Program level, the pair: a decode round whose cold partials are damaged
 //                         also loses the hot helper's join. The round reports the helper failure,
 //                         and the damage found in it still marks the Program's data as faulted,
@@ -490,26 +488,11 @@ std::size_t damage_layer(const ds::ExpertPlacement& placement, eo::ExpertHelper&
     const auto addresses = helper.bank_addresses();
     std::size_t damaged  = 0;
     for (std::size_t record = first; record < end; ++record) {
-        if (addresses.at(record) == 0) { continue; }
-        helper.damage_iq_record(record, pattern);
+        if (addresses.at(record) == 0 || !helper.damageable_iq_record(record)) { continue; }
+        static_cast<void>(helper.damage_iq_record(record, pattern));
         ++damaged;
     }
     return damaged;
-}
-
-// Whether `call` throws ExpertHelperDataFault naming the card and layer; the message goes to
-// stdout.
-template <class Call>
-bool throws_data_fault(const char* what, const std::string& card, std::int32_t layer, Call&& call) {
-    try {
-        std::forward<Call>(call)();
-    } catch (const ninfer::runtime::ExpertHelperDataFault& error) {
-        const std::string_view text(error.what());
-        std::cout << what << ": " << text << '\n';
-        return text.find("card " + card) != std::string_view::npos &&
-               text.find("first at layer " + std::to_string(layer) + ";") != std::string_view::npos;
-    }
-    return false;
 }
 
 std::string environment(const char* name) {
@@ -548,50 +531,306 @@ std::unique_ptr<Instance> construct_pair(const ninfer::EngineOptions& options,
     return std::move(*owned);
 }
 
-void program_partial_fault(const Inputs& inputs) {
-    constexpr std::int32_t kDamagedLayer = 21;
-    constexpr int kMostRounds            = 64;
-    ninfer::DeviceContext device(0);
-    auto instance        = construct_pair(pair_options(inputs), device);
-    ds::Program& program = instance->program->program();
-    const ds::Lane lane  = program.open_lane(1024, ds::LaneSampling{}).value();
-    const auto prefilled =
-        program.prefill_step(lane, prompt_tokens(300, 11), ds::TurnCheckpoint::Skip);
-    require(prefilled.complete, "the prompt did not complete in one step");
-    std::int32_t token = decode_one(program, lane, prefilled.next.token);
-    auto& cold         = program.expert_helpers()->helper(eo::ExpertHelperRole::Cold);
-    const auto damaged = damage_layer(program.experts(), cold, kDamagedLayer, 0xFFFF);
-    require(damaged != 0, "the cold bank holds no record of the damaged layer");
-    // A round is clean until one of its routes runs on a damaged record.
-    std::int64_t position = 0;
-    int clean             = 0;
-    const bool faulted = throws_data_fault("faulted decode", inputs.cold_pci, kDamagedLayer, [&] {
-        for (; clean < kMostRounds; ++clean) {
-            position = program.position(lane);
-            token    = decode_one(program, lane, token);
+enum class FaultPhase : std::uint8_t { Decode, Verify, Prefill };
+
+const char* phase_name(FaultPhase phase) {
+    return phase == FaultPhase::Decode   ? "decode"
+           : phase == FaultPhase::Verify ? "verify"
+                                         : "prefill";
+}
+
+// Which of a card's records a case damages: those it owns, or its copies of other owners' records.
+enum class FaultRecords : std::uint8_t { Owned, Copies };
+
+// Injects damage into one card's records of one layer, runs rounds of one phase over it and undoes
+// it, on one Program with two lanes and DSpark.
+class PartialFaultCases {
+public:
+    PartialFaultCases(const Inputs& inputs, ds::Program& program)
+        : inputs_(inputs), program_(program), helpers_(*program.expert_helpers()) {
+        for (std::int32_t layer = 0; layer < ds::kLayers; ++layer) {
+            begins_.push_back(begins_.back() + static_cast<std::size_t>(
+                                                   program.experts().table(layer).records.ne[0]));
         }
-    });
-    require(faulted, "no decode round reported the damaged card and layer");
-    require(program.position(lane) == position, "the damaged round advanced its lane");
-    const auto faults = program.expert_helper_faults();
-    require(faults.size() == 2 && faults[0].card == inputs.pci && faults[0].nonfinite_rounds == 0 &&
-                faults[1].card == inputs.cold_pci && faults[1].nonfinite_rounds == 1,
-            "the counters do not show one non-finite round of the cold card alone");
-    require(throws_data_fault("next decode", inputs.cold_pci, kDamagedLayer,
-                              [&] { decode_one(program, lane, token); }),
-            "a decode round ran after damaged partials");
-    const ds::Lane other = program.open_lane(1024, ds::LaneSampling{}).value();
-    require(throws_data_fault("prefill", inputs.cold_pci, kDamagedLayer,
-                              [&] {
-                                  static_cast<void>(program.prefill_step(
-                                      other, prompt_tokens(300, 12), ds::TurnCheckpoint::Skip));
-                              }),
-            "a prefill round ran after damaged partials");
-    require(program.position(other) == 0, "a refused prefill appended its prompt");
+        for (std::size_t role = 0; role < kRoles; ++role) {
+            for (const FaultPhase phase : {FaultPhase::Decode, FaultPhase::Verify}) {
+                count_uses(role, phase);
+            }
+        }
+    }
+
+    // Runs the three patterns; false when the card holds no copies and `records` asks for them.
+    bool run(std::size_t role, FaultPhase phase, FaultRecords records) {
+        if (records == FaultRecords::Copies && copies(role).empty()) { return false; }
+        const std::int32_t layer = pick_layer(role, phase, records);
+        for (const std::uint16_t pattern : {0xFFFF, 0x7E00, 0x7C00}) {
+            run(role, phase, records, layer, pattern);
+        }
+        return true;
+    }
+
+    // The tokens of a decode, a verification and their prefills on undamaged records, and the
+    // logits of the last round.
+    struct Reference {
+        std::vector<std::int32_t> tokens;
+        std::vector<float> logits;
+
+        bool operator==(const Reference&) const = default;
+    };
+
+    Reference reference() {
+        Reference result;
+        for (const FaultPhase phase : {FaultPhase::Decode, FaultPhase::Verify}) {
+            Requests requests = start(phase);
+            for (int round = 0; round < 8; ++round) {
+                step(requests, phase);
+                result.tokens.insert(result.tokens.end(), requests.next.begin(),
+                                     requests.next.end());
+            }
+            result.logits.resize(static_cast<std::size_t>(ds::kVocab));
+            program_.copy_logits(1, result.logits);
+            finish();
+        }
+        return result;
+    }
+
+private:
+    static constexpr std::size_t kRoles   = 2;
+    static constexpr int kRounds          = 32;
+    static constexpr std::int32_t kDrafts = 5;
+
+    struct Requests {
+        std::vector<ds::Lane> lanes;
+        std::vector<std::int32_t> next;
+    };
+
+    [[nodiscard]] eo::ExpertHelper& helper(std::size_t role) {
+        return helpers_.helper(static_cast<eo::ExpertHelperRole>(role));
+    }
+
+    [[nodiscard]] const std::string& pci(std::size_t role) const {
+        return role == 0 ? inputs_.pci : inputs_.cold_pci;
+    }
+
+    [[nodiscard]] const std::vector<bool>& copies(std::size_t role) const {
+        return program_.experts().plan().mirrors.at(role);
+    }
+
+    // Whether a case may damage the record on this card.
+    [[nodiscard]] bool eligible(std::size_t role, FaultRecords records, std::size_t record) {
+        const auto& mirrors = copies(role);
+        const bool copy     = !mirrors.empty() && mirrors[record];
+        return copy == (records == FaultRecords::Copies) &&
+               helper(role).damageable_iq_record(record);
+    }
+
+    Requests start(FaultPhase phase) {
+        Requests requests;
+        for (std::uint32_t row = 0; row < (phase == FaultPhase::Verify ? 2U : 1U); ++row) {
+            const ds::Lane lane = program_.open_lane(1024, ds::LaneSampling{}).value();
+            open_.push_back(lane);
+            const auto prefilled =
+                program_.prefill_step(lane, prompt_tokens(300, 11 + row), ds::TurnCheckpoint::Skip);
+            require(prefilled.complete, "the prompt did not complete in one step");
+            requests.lanes.push_back(lane);
+            requests.next.push_back(prefilled.next.token);
+        }
+        return requests;
+    }
+
+    // Closes the lanes of every request, faulted ones included.
+    void finish() {
+        for (const ds::Lane lane : open_) { program_.close_lane(lane); }
+        open_.clear();
+    }
+
+    void step(Requests& requests, FaultPhase phase) {
+        if (phase == FaultPhase::Decode) {
+            requests.next[0] = decode_one(program_, requests.lanes[0], requests.next[0]);
+            return;
+        }
+        const std::vector<std::int32_t> extents(requests.lanes.size(), kDrafts);
+        const std::vector<float> temperatures(requests.lanes.size(), 0.0F);
+        const ds::SpeculativeRound round =
+            program_.speculate(requests.lanes, requests.next, extents, temperatures);
+        const std::vector<std::int32_t> counts(round.counts.begin(), round.counts.end());
+        const std::vector<std::int32_t> tokens(round.tokens.begin(), round.tokens.end());
+        const auto width = static_cast<std::size_t>(round.width);
+        program_.resolve_speculation(counts);
+        for (std::size_t row = 0; row < counts.size(); ++row) {
+            requests.next[row] = tokens[row * width + static_cast<std::size_t>(counts[row]) - 1];
+        }
+    }
+
+    // The last round's routes that ran on this card, by layer and expert row.
+    template <class Visit>
+    void visit_routes(std::size_t role, std::int32_t layer, Visit&& visit) {
+        for (const std::int32_t row :
+             helper(role).joined_a8_packet(static_cast<std::uint32_t>(layer)).ids) {
+            if (row >= 0) { visit(begins_[static_cast<std::size_t>(layer)] + row); }
+        }
+    }
+
+    void count_uses(std::size_t role, FaultPhase phase) {
+        Requests requests = start(phase);
+        for (int round = 0; round < kRounds; ++round) {
+            step(requests, phase);
+            for (std::int32_t layer = 0; layer < ds::kLayers; ++layer) {
+                visit_routes(role, layer, [&](std::size_t record) {
+                    for (const FaultRecords records : {FaultRecords::Owned, FaultRecords::Copies}) {
+                        uses(role, phase, records)[static_cast<std::size_t>(layer)] +=
+                            eligible(role, records, record) ? 1 : 0;
+                    }
+                });
+            }
+        }
+        finish();
+    }
+
+    std::array<std::int64_t, ds::kLayers>& uses(std::size_t role, FaultPhase phase,
+                                                FaultRecords records) {
+        return uses_[role][static_cast<std::size_t>(phase)][static_cast<std::size_t>(records)];
+    }
+
+    // The layer whose eligible records the undamaged rounds used most; for prefill, whose packets
+    // stay on the card, the first layer with at least eight.
+    std::int32_t pick_layer(std::size_t role, FaultPhase phase, FaultRecords records) {
+        if (phase == FaultPhase::Prefill) {
+            for (std::int32_t layer = 0; layer < ds::kLayers; ++layer) {
+                if (layer_records(role, records, layer).size() >= 8) { return layer; }
+            }
+            throw std::runtime_error("no layer has eight records that prefill damage can use");
+        }
+        const auto& counts = uses(role, phase, records);
+        const auto most    = std::ranges::max_element(counts);
+        require(*most != 0, std::string("no ") + phase_name(phase) + " round used " +
+                                (records == FaultRecords::Copies ? "a copy" : "an owned record") +
+                                " on card " + pci(role) + ": this placement cannot test the path");
+        return static_cast<std::int32_t>(most - counts.begin());
+    }
+
+    std::vector<std::size_t> layer_records(std::size_t role, FaultRecords records,
+                                           std::int32_t layer) {
+        std::vector<std::size_t> result;
+        const auto l = static_cast<std::size_t>(layer);
+        for (std::size_t record = begins_[l]; record < begins_[l + 1]; ++record) {
+            if (eligible(role, records, record)) { result.push_back(record); }
+        }
+        return result;
+    }
+
+    void run(std::size_t role, FaultPhase phase, FaultRecords records, std::int32_t layer,
+             std::uint16_t pattern) {
+        const std::vector<std::size_t> damaged = layer_records(role, records, layer);
+        const auto before                      = program_.expert_helper_faults();
+        Requests requests;
+        if (phase != FaultPhase::Prefill) { requests = start(phase); }
+        std::vector<std::vector<std::byte>> saved;
+        saved.reserve(damaged.size());
+        for (const std::size_t record : damaged) {
+            saved.push_back(helper(role).damage_iq_record(record, pattern));
+        }
+
+        int clean           = 0;
+        std::int64_t routes = 0;
+        std::string message;
+        const auto damaged_routes = [&] {
+            std::int64_t count = 0;
+            visit_routes(role, layer, [&](std::size_t record) {
+                count += std::ranges::binary_search(damaged, record) ? 1 : 0;
+            });
+            return count;
+        };
+        try {
+            if (phase == FaultPhase::Prefill) {
+                static_cast<void>(start(FaultPhase::Decode));
+            } else {
+                for (; clean < kRounds; ++clean) {
+                    step(requests, phase);
+                    routes = damaged_routes();
+                    require(routes == 0, "a " + std::string(phase_name(phase)) + " round used " +
+                                             std::to_string(routes) +
+                                             " damaged routes and passed the check: card " +
+                                             pci(role) + " layer " + std::to_string(layer));
+                }
+            }
+        } catch (const ninfer::runtime::ExpertHelperDataFault& error) { message = error.what(); }
+        require(!message.empty(), "no " + std::string(phase_name(phase)) +
+                                      " round used the damaged records of card " + pci(role) +
+                                      " layer " + std::to_string(layer));
+        if (phase != FaultPhase::Prefill) {
+            routes = damaged_routes();
+            require(routes > 0, "a round without a damaged route reported a fault: " + message);
+        }
+        const std::string round = phase == FaultPhase::Prefill ? "prefill" : "decode";
+        require(message.find(round + " round, first at layer " + std::to_string(layer) + ";") !=
+                        std::string::npos &&
+                    message.find("card " + pci(role)) != std::string::npos,
+                "the fault does not name the phase, layer and card: " + message);
+        const auto after = program_.expert_helper_faults();
+        require(after[role].nonfinite_rounds == before[role].nonfinite_rounds + 1 &&
+                    after[1 - role].nonfinite_rounds == before[1 - role].nonfinite_rounds,
+                "the counters do not show one non-finite round of this card alone");
+        finish();
+        bool refused = false;
+        try {
+            static_cast<void>(start(FaultPhase::Decode));
+        } catch (const ninfer::runtime::ExpertHelperDataFault&) { refused = true; }
+        finish();
+        require(refused, "a round ran after damaged partials");
+
+        for (std::size_t i = 0; i < damaged.size(); ++i) {
+            helper(role).restore_iq_record(damaged[i], saved[i]);
+        }
+        helpers_.forget_data_fault();
+        std::cout << "case " << (role == 0 ? "hot " : "cold ") << phase_name(phase)
+                  << (records == FaultRecords::Copies ? " copies" : "") << " scale=0x" << std::hex
+                  << pattern << std::dec << ": layer " << layer << ", " << damaged.size()
+                  << " records damaged, " << clean << " rounds without them passed, "
+                  << (phase == FaultPhase::Prefill
+                          ? std::string("the first prefill")
+                          : "the round with " + std::to_string(routes) + " damaged routes")
+                  << " failed\n";
+    }
+
+    const Inputs& inputs_;
+    ds::Program& program_;
+    eo::ExpertHelperSet& helpers_;
+    std::vector<ds::Lane> open_;
+    std::vector<std::size_t> begins_{0};
+    // [role][Decode, Verify][records][layer]: eligible routes of the undamaged rounds.
+    std::array<std::array<std::array<std::array<std::int64_t, ds::kLayers>, 2>, 2>, kRoles> uses_{};
+};
+
+void program_partial_fault(const Inputs& inputs) {
+    ninfer::EngineOptions options    = pair_options(inputs);
+    options.speculative.backend      = ninfer::SpeculativeBackend::DSpark;
+    options.speculative.draft_tokens = 5;
+    ninfer::DeviceContext device(0);
+    auto instance        = construct_pair(options, device);
+    ds::Program& program = instance->program->program();
+    {
+        PartialFaultCases cases(inputs, program);
+        const auto before = cases.reference();
+        for (std::size_t role = 0; role < 2; ++role) {
+            for (const FaultPhase phase :
+                 {FaultPhase::Decode, FaultPhase::Verify, FaultPhase::Prefill}) {
+                require(cases.run(role, phase, FaultRecords::Owned), "a card owns no record");
+            }
+            for (const FaultPhase phase : {FaultPhase::Decode, FaultPhase::Verify}) {
+                if (!cases.run(role, phase, FaultRecords::Copies)) {
+                    std::cout << "case " << (role == 0 ? "hot " : "cold ") << phase_name(phase)
+                              << " copies: the card holds none\n";
+                }
+            }
+        }
+        require(cases.reference() == before,
+                "the requests before and after the restored damage differ");
+    }
     device.synchronize_all();
     instance.reset();
-    std::cout << "program partial fault: " << damaged << " records damaged, found after " << clean
-              << " clean rounds; nothing committed, later rounds refused, teardown completed\n";
+    std::cout << "program partial fault: every damaged round was found, undamaged ones repeat "
+                 "exactly, teardown completed\n";
 }
 
 void failed_round_fault(const Inputs& inputs) {
@@ -740,12 +979,12 @@ void record_recheck(const Inputs& inputs) {
                 !program.helper_data_faulted(),
             "a transient read was treated as damage");
 
-    // The last cold record, so the pass must reach it.
-    const auto last   = std::ranges::find_if(addresses[1].rbegin(), addresses[1].rend(),
-                                             [](std::uint64_t address) { return address != 0; });
-    const auto record = static_cast<std::size_t>(addresses[1].rend() - last) - 1;
-    auto& cold        = helpers.helper(eo::ExpertHelperRole::Cold);
-    cold.damage_iq_record(record, 0xFFFF);
+    // The last cold record that can be damaged, so that the pass covers nearly the whole bank.
+    auto& cold         = helpers.helper(eo::ExpertHelperRole::Cold);
+    std::size_t record = addresses[1].size();
+    while (record != 0 && !cold.damageable_iq_record(record - 1)) { --record; }
+    require(record-- != 0, "the cold bank holds no record that can be damaged");
+    static_cast<void>(cold.damage_iq_record(record, 0xFFFF));
     std::size_t first  = 0;
     std::int32_t layer = 0;
     while (record >=

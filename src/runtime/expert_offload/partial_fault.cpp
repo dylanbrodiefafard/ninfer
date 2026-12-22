@@ -70,8 +70,7 @@ PartialFaultMonitor::PartialFaultMonitor(std::size_t helpers, std::size_t layers
                                          std::uint16_t magnitude_limit)
     : helpers_(helpers), layers_(layers), magnitude_limit_(magnitude_limit),
       counts_(helpers * layers * sizeof(ops::PartialFaultCounts)), raised_(sizeof(std::uint32_t)) {
-    counts_.fill();
-    std::atomic_ref(*raised_word()).store(0, std::memory_order_release);
+    clear();
 }
 
 ops::PartialCheck PartialFaultMonitor::check(std::size_t helper, std::size_t layer) const {
@@ -85,6 +84,11 @@ ops::PartialCheck PartialFaultMonitor::check(std::size_t helper, std::size_t lay
 
 bool PartialFaultMonitor::raised() const noexcept {
     return std::atomic_ref(*raised_word()).load(std::memory_order_acquire) != 0;
+}
+
+void PartialFaultMonitor::clear() {
+    counts_.fill();
+    std::atomic_ref(*raised_word()).store(0, std::memory_order_release);
 }
 
 std::optional<PartialFaultReport> PartialFaultMonitor::report() const {

@@ -1663,6 +1663,8 @@ saved to the SSD tier. Restart the server to continue; startup uploads and check
 State still being written to the SSD tier is dropped too. A round that fails for another reason is
 examined in the same way, so damaged results in it also prevent saving; its requests then report
 that other failure.
+Damage in a record's gate or up weights gives wrong but finite results, because they are quantized
+to 8 bits before the down projection; only the recheck below finds it.
 The series is present only with expert helpers, and any value above zero deserves an alert.
 `kind="resident_record"` counts expert records in a card's memory that no longer match the checksum
 their upload verified. While the engine is idle it rechecks one of the two parts of one record on

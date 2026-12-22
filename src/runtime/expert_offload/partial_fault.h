@@ -73,9 +73,9 @@ enum class RecheckVerdict : std::uint8_t {
 /**
  * The storage behind the PartialCheck of every helper and layer: device counters, which only a
  * finding touches, and one mapped host word, which tells the host of a finding without any device
- * call. Findings accumulate for the monitor's lifetime, since the first one is final for its
- * owner. One host thread calls raised() and report() at a boundary where the stream of every join
- * has been joined, which makes the kernels' stores visible.
+ * call. Findings accumulate until clear(). One host thread calls raised(), report() and clear() at
+ * a boundary where the stream of every join has been joined, which makes the kernels' stores
+ * visible.
  */
 class PartialFaultMonitor {
 public:
@@ -86,8 +86,9 @@ public:
     [[nodiscard]] ops::PartialCheck check(std::size_t helper, std::size_t layer) const;
 
     [[nodiscard]] bool raised() const noexcept;
-    // The report of every finding.
+    // The report of every finding since the last clear.
     [[nodiscard]] std::optional<PartialFaultReport> report() const;
+    void clear();
 
 private:
     [[nodiscard]] std::uint32_t* raised_word() const noexcept {

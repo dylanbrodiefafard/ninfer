@@ -266,6 +266,11 @@ public:
     // real.
     [[nodiscard]] ops::PartialCheck partial_check(ExpertHelperRole role, std::uint32_t layer) const;
 
+    // Qualification only, at a settled boundary after the injected damage has been undone: forgets
+    // the data fault and the findings behind it, so that one process can test several faults. The
+    // counters of data_faults stay.
+    void forget_data_fault();
+
     // Whether damaged helper data poisoned the set.
     [[nodiscard]] bool data_faulted() const noexcept { return data_fault_.has_value(); }
 

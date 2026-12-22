@@ -6,7 +6,10 @@
   sanitizer  RTX 5090: the pair join under compute-sanitizer memcheck and racecheck
   disk       RTX 5090: spills dropped at every stage of an abandoned shutdown publish nothing (and
              the other tier tests of direct spills)
-  decode     all cards: NaN scales in one layer of the cold card; a decode round must fail
+  kernels    R9700s: rounding of all 2^32 inputs and damaged inputs on both cards, every format's
+             correctness, then outputs and times against the kernels of deepseek-1214-c4-v9k
+  decode     all cards: three kinds of damage on each card in decode, verification, prefill and the
+             copies of other owners' records; the first round that uses it must fail
   engine     all cards: infinite scales in layer 0 of the hot card; two requests must fail with the
              typed error, and no state may reach the RAM or SSD tier
   failed     all cards: NaN scales on the cold card in a round that also loses the hot card's join
@@ -16,13 +19,15 @@
 
 Each part takes only the GPU locks it needs, without waiting for them, and ends early only when its
 output stops for the stall time or at about three times its estimate. `speed` holds TIMED-RUN.
-Running `op`, `sanitizer` or `disk` again skips the steps that passed with the same test binary.
+Running `op`, `sanitizer`, `disk` or `kernels` again skips the steps that passed with the same test
+binary.
 """
 
 import argparse
 import json
 import math
 import os
+import re
 import signal
 import statistics
 import subprocess
@@ -36,6 +41,8 @@ from deepseek_codec_gate import Limit
 
 BUILD = Path("/build/deepseek-1214-helper-check")
 BASE = Path("/build/deepseek-1214-c4-v9k")
+# The build whose R9700 kernels deepseek-1214-c4-v9k has, with its benchmark.
+BASE_KERNELS = Path("/build/deepseek-1214-hip-decode")
 ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-helper-check"
 # Any sealed plan of the production pack: it holds the server's arguments, image and file paths.
 PLAN = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-c4-v7-gate/plan.json"
@@ -47,19 +54,34 @@ DISK_TESTS = {
     "tests/ninfer_flash_next_kv_tiers_test": (),
 }
 SANITIZERS = ("memcheck", "racecheck")
-# Per step. Estimates include the model start of about 1.5 minutes. None of these runs has been
-# timed.
+KERNEL_BENCH = "bench/ninfer_iq_clamped_experts_helper_bench"
+# The runs of the kernel test: the options and the R9700s, by index.
+KERNEL_TESTS = (
+    ("damaged", (0, 1)),
+    ("mixed", (0, 1)),
+    ("vq4b6-downs", (0, 1)),
+    ("vq4b7", (0, 1)),
+    ("homogeneous", (0,)),
+    ("mxb3", (0,)),
+    ("mxfp4", (0,)),
+    ("vq4b6", (0,)),
+    ("narrow", (0,)),
+)
+KERNEL_FORMATS = ("vq4b6", "iq1_m", "iq2_xxs", "iq2_xs", "mxb3", "mxfp4", "vq4b7")
+# Per step. Estimates include the model start of about 1.5 minutes.
 LIMITS = {
     "op": Limit(1, 3, 6),
     "sanitizer": Limit(4, 20, 30),
     "disk": Limit(1, 3, 6),
-    "decode": Limit(3, 6, 10),
+    "kernels": Limit(1, 4, 8),
+    "decode": Limit(5, 6, 15),
     "failed": Limit(3, 6, 10),
     "engine": Limit(3, 6, 10),
     "recheck": Limit(7, 6, 21),
     "speed": Limit(2.5, 3, 8),
 }
 PRIMARY_ONLY = ("op", "sanitizer", "disk")
+HELPERS_ONLY = ("kernels",)
 MODES = {
     "decode": "--program-partial-fault",
     "failed": "--failed-round-fault",
@@ -74,13 +96,27 @@ def argument(config, name):
     return argv[argv.index(name) + 1] if name in argv else ""
 
 
+def part_locks(part):
+    """Indices into gate.LOCKS: the 5090's and the R9700s'."""
+    if part in PRIMARY_ONLY:
+        return (0,)
+    return (1,) if part in HELPERS_ONLY else (0, 1)
+
+
 def container(part):
     return f"ninfer-helper-check-{part}"
 
 
 def backstop_minutes(part, visits):
     """The caps of all steps of the part, and two minutes for the container and its copies."""
-    steps = {"op": len(OP_TESTS), "sanitizer": len(SANITIZERS), "disk": len(DISK_TESTS)}
+    # The two digests of each build count as one step, its four timed runs as another.
+    kernels = sum(len(cards) for _, cards in KERNEL_TESTS) + 2
+    steps = {
+        "op": len(OP_TESTS),
+        "sanitizer": len(SANITIZERS),
+        "disk": len(DISK_TESTS),
+        "kernels": kernels,
+    }
     steps = visits if part == "speed" else steps.get(part, 1)
     return LIMITS[part].cap * steps + 2
 
@@ -89,14 +125,15 @@ def launch_argv(config, part, visits):
     def bind(host, inside, mode=",readonly"):
         return ["--mount", f"type=bind,src={host},dst={inside}{mode}"]
 
-    locks = (0,) if part in PRIMARY_ONLY else (0, 1)
+    locks = part_locks(part)
     argv = [
         *("docker", "run", "--rm", "--init", "--name", container(part)),
         *("--network", "none", "--pull=never", "--entrypoint", "/bin/sh", "--cap-add", "SYS_NICE"),
         *("--ulimit", "core=0:0", "--ulimit", "memlock=-1:-1", "--ulimit", "nice=30:30"),
         *("--tmpfs", f"{gate.VERIFIED}:rw,exec,nosuid,mode=0700,size=1g"),
-        *("--device", f"nvidia.com/gpu={gate.GPU}", "-e", f"CUDA_VISIBLE_DEVICES={gate.GPU}"),
     ]
+    if 0 in locks:
+        argv += ["--device", f"nvidia.com/gpu={gate.GPU}", "-e", f"CUDA_VISIBLE_DEVICES={gate.GPU}"]
     if 1 in locks:
         argv += ["--group-add", "993", "--device", "/dev/kfd"]
         for node in codec.RENDER_NODES:
@@ -104,9 +141,10 @@ def launch_argv(config, part, visits):
         argv += ["-e", f"ROCR_VISIBLE_DEVICES={','.join(codec.HELPER_UUIDS)}"]
         # Without it HIP takes CUDA_VISIBLE_DEVICES as its own filter and finds no R9700.
         argv += ["-e", "HIP_VISIBLE_DEVICES=0,1"]
+    if len(locks) == 2:
         argv += bind(config["files"]["artifact"]["path"], config["argv"][1])
         argv += bind(config["files"]["engram"]["path"], config["engram"])
-    for build in (BUILD, BASE):
+    for build in (BUILD, BASE_KERNELS if part in HELPERS_ONLY else BASE):
         volume = f"type=volume,src={gate.VOLUME},dst={build},volume-subpath={build.name}"
         argv += ["--mount", f"{volume},volume-nocopy,readonly"]
     for lock in locks:
@@ -114,7 +152,7 @@ def launch_argv(config, part, visits):
     argv += [*bind(Path(__file__).resolve().parent, "/gate"), *bind(ROOT, "/ab", "")]
     argv += bind(PLAN, "/plan.json")
     cap = 60 * backstop_minutes(part, visits)
-    image = codec.TOOL_IMAGE if part in PRIMARY_ONLY else config["image"]
+    image = config["image"] if len(locks) == 2 else codec.TOOL_IMAGE
     return [*argv, image, "-ec", ENTRY, "sh", str(round(cap)), part, f"--visits={visits}"]
 
 
@@ -124,8 +162,8 @@ def receipt(name, binary, argv):
     return Path("/ab") / f"step-{name}.json", values
 
 
-def run_step(directory, limit, name, binary, argv, **env):
-    """Run one step of a 5090 part unless it has passed with this binary and command."""
+def run_step(directory, limit, name, binary, argv, check=None, **env):
+    """Run one step unless it has passed with this binary and command; `check` reads its output."""
     path, values = receipt(name, binary, argv)
     if path.is_file():
         earlier = json.loads(path.read_text())
@@ -134,7 +172,9 @@ def run_step(directory, limit, name, binary, argv, **env):
             return
     step = directory / name
     step.mkdir()
-    codec.command([*codec.LINES, *argv], step, limit, **env)
+    console = codec.command([*codec.LINES, *argv], step, limit, **env)
+    if check is not None:
+        check(console)
     codec.atomic_json(path, values | {"run": str(step)})
     print(f"{name}: passed", flush=True)
 
@@ -158,6 +198,67 @@ def disk(directory, limit, _config, _visits):
         # of at most 63 characters, its own 22 included.
         with tempfile.TemporaryDirectory(prefix="t-", dir="/ab") as temporary:
             run_step(directory, limit, Path(name).name, BUILD / name, argv, TMPDIR=temporary)
+
+
+def kernels(directory, limit, _config, _visits):
+    test = BUILD / codec.HIP_TEST
+    for mode, cards in KERNEL_TESTS:
+        options = [] if mode == "homogeneous" else [f"--{mode}"]
+        for card in cards:
+            env = {"HIP_VISIBLE_DEVICES": str(card)}
+            run_step(
+                directory, limit, f"{mode}-{card}", test, [test, *options], codec.op_cases, **env
+            )
+    compare_kernels(directory, limit)
+
+
+def bench(directory, limit, build, *options):
+    directory.mkdir()
+    pairs = ",".join(f"{name}/{name}" for name in KERNEL_FORMATS)
+    argv = [*codec.LINES, build / KERNEL_BENCH, "--mode", "routed", "--pairs", pairs, *options]
+    return codec.command(argv, directory, limit, HIP_VISIBLE_DEVICES="0")
+
+
+def compare_kernels(directory, limit):
+    """Require bit-identical outputs of both builds; print the change of every time per call."""
+
+    def tokens(*counts):
+        return [word for count in counts for word in ("--tokens", count)]
+
+    every_width = tokens(1, 2, 3, 4, 5, 6, 7, 8, 13, 16, 17, 48, 96, 129)
+    for schedule in ((), ("--mixed",)):
+        name = "digest-mixed" if schedule else "digest-homogeneous"
+        options = ("--digest", "--owned", 50, *schedule, *every_width)
+        old, new = (
+            bench(directory / f"{name}-{arm}", limit, build, *options)
+            for arm, build in (("base", BASE_KERNELS), ("new", BUILD))
+        )
+        if old != new or not old.strip():
+            raise RuntimeError(f"{name}: the builds' outputs differ")
+        print(f"{name}: equal to the base build", flush=True)
+    # 20% of the experts owned is about what a card of the server sees: 5 tokens are a round of one
+    # request, 13 of four.
+    options = ("--mixed", "--owned", 20, *tokens(1, 5, 13, 48))
+    times = {}
+    for index, arm in enumerate(("base", "new", "new", "base") * 2):
+        build = BUILD if arm == "new" else BASE_KERNELS
+        name = None
+        for line in bench(directory / f"time-{index}-{arm}", limit, build, *options).splitlines():
+            if found := re.match(r"(\w+)/\w+: record", line):
+                name = found[1]
+            elif found := re.search(r"T=(\d+) .*chained\s+([\d.]+) us", line):
+                cell = times.setdefault((name, int(found[1])), {"base": [], "new": []})
+                cell[arm].append(float(found[2]))
+    if len(times) != 4 * len(KERNEL_FORMATS):
+        raise RuntimeError("the benchmark did not print every time")
+    for (name, count), cell in times.items():
+        old, new = (statistics.mean(cell[arm]) for arm in ("base", "new"))
+        spread = {
+            arm: round(100 * (max(v) - min(v)) / statistics.mean(v), 1) for arm, v in cell.items()
+        }
+        print(
+            f"{name} {count} tokens: {old:.1f} to {new:.1f} us, {100 * (new / old - 1):+.1f}%, spread % {spread}"
+        )
 
 
 def model_test(mode):
@@ -207,6 +308,7 @@ PARTS = {
     "op": op,
     "sanitizer": sanitizer,
     "disk": disk,
+    "kernels": kernels,
     **{part: model_test(mode) for part, mode in MODES.items()},
     "speed": speed,
 }
@@ -215,7 +317,7 @@ PARTS = {
 def worker(part, visits):
     os.umask(0o022)
     # Children keep only this part's locks open.
-    gate.FDS = gate.FDS[: 1 if part in PRIMARY_ONLY else 2]
+    gate.FDS = tuple(gate.FDS[lock] for lock in part_locks(part))
     config = json.loads(Path("/plan.json").read_text())
     directory = Path(tempfile.mkdtemp(prefix=f"{part}-", dir="/ab"))
     directory.chmod(0o755)

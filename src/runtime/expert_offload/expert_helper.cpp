@@ -1581,20 +1581,52 @@ void ExpertHelper::read_iq_record(std::size_t record, std::span<std::byte> pinne
     impl_->stream.synchronize();
 }
 
-void ExpertHelper::damage_iq_record(std::size_t record, std::uint16_t pattern) {
+bool ExpertHelper::damageable_iq_record(std::size_t record) const {
     impl_->require_records();
     const auto& slot = impl_->bank_slots.at(record);
-    if (impl_->shape.moe || slot.ordinal < 0) {
-        throw std::invalid_argument("expert helper: only a resident IQ record can be damaged");
+    if (impl_->shape.moe || slot.ordinal < 0) { return false; }
+    // Every codec's down plane has its own size.
+    using ops::IqExpertCodec;
+    const std::size_t bytes = slot.parts.offsets[2] - slot.parts.offsets[1];
+    return std::ranges::any_of(
+        std::array{IqExpertCodec::Iq1M, IqExpertCodec::Iq2Xxs, IqExpertCodec::Iq2Xs},
+        [bytes](IqExpertCodec codec) {
+            return bytes == static_cast<std::size_t>(ops::iq_down_plane_bytes(codec));
+        });
+}
+
+std::vector<std::byte> ExpertHelper::damage_iq_record(std::size_t record, std::uint16_t pattern) {
+    if (!damageable_iq_record(record)) {
+        throw std::invalid_argument("expert helper: the record has no FP16 down scales here");
     }
-    const std::size_t down  = slot.parts.offsets[1];
-    const std::size_t bytes = slot.parts.offsets[2] - down;
+    const auto& slot = impl_->bank_slots[record];
+    const auto* down =
+        static_cast<const std::byte*>(impl_->records->data()) + slot.offset + slot.parts.offsets[1];
+    const std::size_t bytes = slot.parts.offsets[2] - slot.parts.offsets[1];
     impl_->device.bind();
-    const HipPinnedBuffer plane(bytes);
-    std::ranges::fill(std::span(static_cast<std::uint16_t*>(plane.data()), bytes / sizeof(pattern)),
-                      pattern);
-    hip_copy_to_device(static_cast<std::byte*>(impl_->records->data()) + slot.offset + down,
-                       plane.data(), bytes, impl_->stream);
+    const HipPinnedBuffer staging(bytes);
+    hip_copy_to_host(staging.data(), down, bytes, impl_->stream);
+    impl_->stream.synchronize();
+    const std::span plane(static_cast<const std::byte*>(staging.data()), bytes);
+    std::vector<std::byte> previous(plane.begin(), plane.end());
+    const std::vector<std::uint16_t> damaged(bytes / sizeof(pattern), pattern);
+    restore_iq_record(record, std::as_bytes(std::span(damaged)));
+    return previous;
+}
+
+void ExpertHelper::restore_iq_record(std::size_t record, std::span<const std::byte> down) {
+    impl_->require_records();
+    const auto& slot = impl_->bank_slots.at(record);
+    if (impl_->shape.moe || slot.ordinal < 0 ||
+        down.size() != slot.parts.offsets[2] - slot.parts.offsets[1]) {
+        throw std::invalid_argument("expert helper: not the down plane of a resident IQ record");
+    }
+    impl_->device.bind();
+    const HipPinnedBuffer staging(down.size());
+    std::ranges::copy(down, static_cast<std::byte*>(staging.data()));
+    hip_copy_to_device(static_cast<std::byte*>(impl_->records->data()) + slot.offset +
+                           slot.parts.offsets[1],
+                       staging.data(), down.size(), impl_->stream);
     impl_->stream.synchronize();
 }
 

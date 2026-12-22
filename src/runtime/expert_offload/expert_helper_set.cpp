@@ -502,6 +502,11 @@ void ExpertHelperSet::require_valid_partials() {
     check_failure(); // Throws the fault just recorded.
 }
 
+void ExpertHelperSet::forget_data_fault() {
+    if (partials_) { partials_->clear(); }
+    data_fault_.reset();
+}
+
 void ExpertHelperSet::examine_failed_round() noexcept {
     if (data_fault_ || !partials_ || !partials_->raised()) { return; }
     // Without every drain the primary's stream may still wait, and a counter copy would too.
