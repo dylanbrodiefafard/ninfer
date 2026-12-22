@@ -1167,7 +1167,8 @@ void check_mixed_staged(Totals& totals, const MappedFlag& flag,
         const auto seed = static_cast<std::uint64_t>(width);
         auto bank       = make_bank(pairs.front(), seed, {}, width, pairs);
         std::mt19937_64 rng(seed);
-        for (const int extent : {1, 4, 5, 8, 9, 16, 47, 48, 49, 96, 97, 4096}) {
+        // Extents 1 to 8 each select their own kernels (item caps 1 to 8).
+        for (const int extent : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 47, 48, 49, 96, 97, 4096}) {
             Call call;
             call.tokens = extent;
             fill_activations(call, rng);
@@ -1177,7 +1178,9 @@ void check_mixed_staged(Totals& totals, const MappedFlag& flag,
                 if (extent == cap && t != extent - 1) {
                     std::fill_n(call.experts.begin() + t * kRoutes + 1, kRoutes - 1,
                                 ops::kIqHelperInactiveExpert);
-                } else if (t % 4 == 1) {
+                } else if (t % 4 == 1 && (extent > 8 || width == 224)) {
+                    // At the wider bank the narrow extents keep every row, so that their items are
+                    // as wide as the kernels.
                     std::fill_n(call.experts.begin() + t * kRoutes, kRoutes,
                                 ops::kIqHelperInactiveExpert);
                 }

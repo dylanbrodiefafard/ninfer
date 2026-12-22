@@ -20,28 +20,61 @@ fi
 
 deadline=$((SECONDS + 900))
 
-# The lock serializes; a server started outside it still shows as used VRAM on either card.
-for pci in 0000:03:00.0 0000:16:00.0; do
-  used=$(<"/sys/bus/pci/devices/$pci/mem_info_vram_used")
-  if (( used > 2 * 1024 ** 3 )); then
-    echo "R9700 $pci holds $((used >> 20)) MiB: a server or another job is using it" >&2
-    exit 1
+# The lock serializes, but the previous holder's processes may still be freeing memory, and a server
+# started outside the lock shows only as used VRAM.
+blocked() {
+  local pci used available
+  for pci in 0000:03:00.0 0000:16:00.0; do
+    used=$(<"/sys/bus/pci/devices/$pci/mem_info_vram_used")
+    if (( used > 2 * 1024 ** 3 )); then
+      echo "R9700 $pci holds $((used >> 20)) MiB: a server or another job is using it"
+      return 0
+    fi
+  done
+  available=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
+  if (( available < 30 )); then
+    echo "MemAvailable is ${available} GB, need 30"
+    return 0
   fi
+  return 1
+}
+
+wait_until=$((SECONDS + 60))
+while reason=$(blocked); do
+  (( SECONDS < wait_until )) || { echo "gave up after 60 s: $reason" >&2; exit 1; }
+  sleep 2
 done
-available=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
-(( available >= 30 )) || { echo "MemAvailable is ${available} GB, need 30" >&2; exit 1; }
 
 mkdir -p "$results"
 
-# step LIMIT LOG PROGRAM ARGS...: `timeout` runs inside the container, so it ends the program itself.
+# Only this shell keeps the lease pipe open for writing. When it exits, however it is stopped, the
+# program's guard in the container reads end-of-file and ends the program. The docker client holds
+# the inherited GPU lock until the program is gone, so the lock outlives the program.
+lease=$(mktemp -u "$results/lease.XXXXXX")
+mkfifo "$lease"
+exec {hold}<>"$lease"
+
+# shellcheck disable=SC2016 # expanded by the container's shell
+guard='exec 3<&0
+"$@" </dev/null 3<&- &
+program=$!
+( read -r _ <&3; kill "$program" ) >/dev/null 2>&1 &
+watcher=$!
+wait "$program"
+status=$?
+kill "$watcher" 2>/dev/null
+exit "$status"'
+
+# step LIMIT LOG PROGRAM ARGS...
 step() {
   local limit=$1 log=$2
   shift 2
   local left=$((deadline - SECONDS))
   (( left > 10 )) || { echo "out of time before $log" >&2; exit 1; }
   (( limit < left )) || limit=$left
-  docker exec -e CUDA_VISIBLE_DEVICES= -e "ROCR_VISIBLE_DEVICES=$card" -e HIP_VISIBLE_DEVICES=0 \
-    "$container" timeout -k 10 "$limit" "$@" 2>&1 | tee "$results/$log"
+  docker exec -i -e CUDA_VISIBLE_DEVICES= -e "ROCR_VISIBLE_DEVICES=$card" -e HIP_VISIBLE_DEVICES=0 \
+    "$container" sh -c "$guard" guard timeout -k 5 "$limit" "$@" <"$lease" 2>&1 {hold}>&- |
+    tee "$results/$log" {hold}>&-
 }
 
 step 480 correctness.log "$build/tests/ninfer_iq_clamped_experts_helper_test" --mxfp4
@@ -55,5 +88,6 @@ step 100 uniform-a.log "$bench" --pairs "$forward" "${uniform[@]}"
 step 100 routed-a.log "$bench" --pairs "$forward" "${routed[@]}"
 step 100 routed-b.log "$bench" --pairs "$backward" "${routed[@]}"
 step 100 uniform-b.log "$bench" --pairs "$backward" "${uniform[@]}"
+step 60 launch-cost.log "$bench" --launch-cost --pairs iq2_xs/iq2_xs --tokens 1 --tokens 4 --tokens 8
 
 python3 -I "$(dirname "$0")/summarize.py" "$results" | tee "$results/summary.txt"
