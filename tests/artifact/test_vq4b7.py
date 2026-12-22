@@ -17,6 +17,8 @@ from tools.artifact.vq4b7 import BOOKS, SCALE_PER_RMS
 from tools.convert.deepseek_v4_1_flash import vq4_encode
 from tools.reference.deepseek_v4_1_flash.ninfer_decode import decode_vq4b7_book16_plane
 
+from .vq4_feedback_oracle import check_feedback_choices
+
 ROOT = Path(__file__).resolve().parents[2]
 encode = partial(vq4_encode.encode, format_name="VQ4B7_BOOK16")
 
@@ -135,6 +137,13 @@ def test_encoder_input_contract():
         encode(rows * np.inf, ones, threads=1)
     with pytest.raises(ValueError, match="divisible"):
         encode(rows[:, :128], ones[:128], threads=1)
+
+
+def test_error_feedback_takes_the_best_descriptor_for_its_target():
+    values = np.array([[code_values(b, c) for c in range(128)] for b in range(64)], np.float64)
+    check_feedback_choices(
+        encode, source_rows, values, segment_fields, segment_values, SCALE_PER_RMS
+    )
 
 
 def fnv1a(data: bytes) -> int:

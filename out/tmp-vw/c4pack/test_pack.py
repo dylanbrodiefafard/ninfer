@@ -201,8 +201,11 @@ def test_a_changed_vq4b6_encoder_keeps_the_other_planes(tmp_path):
     }
     (work / "planes/layer-00.json").write_text(json.dumps(receipt))
     campaign = SimpleNamespace(args=SimpleNamespace(share=[work]), proved={})
-    found = pack.Campaign.shared_planes(campaign, 0, {"encoder": 1, "vq4b6": "new"})
+    # A pack without VQ4B6 takes the others; one with VQ4B6 must not encode it again unnoticed.
+    found = pack.Campaign.shared_planes(campaign, 0, {"encoder": 1})
     assert found == {(3, "gate_up", "mxb3"): ("f", 9, "e")}
+    with pytest.raises(ValueError, match="another encoder, factors"):
+        pack.Campaign.shared_planes(campaign, 0, {"encoder": 1, "vq4b6": "new"})
     assert len(pack.Campaign.shared_planes(campaign, 0, receipt["inputs"])) == 2
     with pytest.raises(ValueError, match="other importance or encoder"):
         pack.Campaign.shared_planes(campaign, 0, {"encoder": 2})
@@ -213,7 +216,12 @@ def test_older_planes_are_used_only_in_codecs_with_the_same_bytes(tmp_path, monk
     (work / "planes").mkdir(parents=True)
     data = work / "planes/data.bin"
     data.write_bytes(b"x")
-    inputs = {"importance": "i", "encoder": {"code": "old", "ggml": "g"}, "vq4b6": "old"}
+    fed = {"factors": {"0": "f"}, "plain": ["0:1"]}
+    inputs = {
+        "importance": "i",
+        "encoder": {"code": "old", "ggml": "g"},
+        "vq4b6": {"vq4_encoder.cpp": "old", **fed},
+    }
     planes = [
         [expert, part, codec, "f", 0, f"{codec}{expert}"]
         for expert in range(9)
@@ -224,31 +232,102 @@ def test_older_planes_are_used_only_in_codecs_with_the_same_bytes(tmp_path, monk
     (work / "planes/layer-00.json").write_text(
         json.dumps(receipt | {"shared": {}, "planes": planes})
     )
-    # One of the sampled VQ4B6 planes has other bytes now.
-    monkeypatch.setattr(
-        pack,
-        "plane_digest",
-        lambda job: "other" if job[1:] == (2, "down", "vq4b6") else job[3] + str(job[1]),
-    )
-    campaign = pack.Campaign.__new__(pack.Campaign)
-    campaign.args = SimpleNamespace(share=[], share_older=[work])
-    campaign.pace, campaign.proved = lambda _: None, {}
-    now = {"importance": "i", "encoder": {"code": "new", "ggml": "g"}, "vq4b7": "new"}
-    campaign.prove_older(SimpleNamespace(map=map), now)
-    assert campaign.proved == {work: {"mxb3"}}
-    found = campaign.shared_planes(0, now)
-    assert len(found) == 18 and {codec for *_, codec in found} == {"mxb3"}
+    encoded, changed = [], []
+
+    def digest(job):
+        encoded.append(job)
+        return "other" if job[3] in changed else job[3] + str(job[1])
+
+    monkeypatch.setattr(pack, "plane_digest", digest)
+
+    def prove(now):
+        campaign = pack.Campaign.__new__(pack.Campaign)
+        campaign.args = SimpleNamespace(share=[], share_older=[work])
+        campaign.pace, campaign.proved = lambda _: None, {}
+        encoded.clear()
+        campaign.prove_older(SimpleNamespace(map=map), now)
+        return campaign
+
+    without = {"importance": "i", "encoder": {"code": "new", "ggml": "g"}}
+    now = without | {"vq4b6": {"vq4_encoder.cpp": "new", **fed}}
+    assert prove(now).proved == {work: {"mxb3", "vq4b6"}}
+    # The plain record is encoded again beside records with feedback.
+    vq4 = {source for _, source, part, codec in encoded if (part, codec) == ("gate_up", "vq4b6")}
+    assert 1 in vq4 and len(vq4) == 1 + pack.OLDER_SAMPLES
+
+    # One other plane rules MXB3 out, but stops a pack that would have to encode VQ4B6 again.
+    changed.append("mxb3")
+    found = prove(now).shared_planes(0, now)
+    assert len(found) == 18 and {codec for *_, codec in found} == {"vq4b6"}
+    changed[:] = ["vq4b6"]
+    with pytest.raises(ValueError, match="to other bytes"):
+        prove(now)
+    # A pack without VQ4B6 does not look at those planes.
+    assert prove(without).proved == {work: {"mxb3"}}
+    assert {codec for *_, codec in encoded} == {"mxb3"}
+    changed.clear()
+    for other in ({"factors": {"0": "g"}}, {"plain": []}, {"factors": None, "plain": None}):
+        with pytest.raises(ValueError, match="other factors or plain records"):
+            prove(without | {"vq4b6": now["vq4b6"] | other})
     with pytest.raises(ValueError, match="other importance"):
-        campaign.prove_older(None, now | {"importance": "j"})
+        prove(now | {"importance": "j"})
+
+
+def test_feedback_reaches_gate_and_up_of_the_records_that_are_not_plain(tmp_path, monkeypatch):
+    vq4_plane = pack.vq4_plane
+    monkeypatch.setattr(vq4_plane.td, "LAYERS", 2)
+    monkeypatch.setattr(
+        vq4_plane.vq4_encode,
+        "encode",
+        lambda *_, factor, **_options: None if factor is None else factor[0, 0],
+    )
+    rows = []
+    for layer in range(2):
+        path = tmp_path / f"L{layer:02d}.npy"
+        pack.np.save(path, pack.np.full((4, 4), layer + 1, pack.np.float32))
+        rows.append(f"{pack.sha256(path)}  {path.name}\n")
+    (tmp_path / "SHA256SUMS").write_text("".join(rows))
+    plain = tmp_path / "plain.json"
+    plain.write_text('["1:7"]')
+
+    def factor(*record, codec="vq4b6"):
+        return vq4_plane.segments(None, *record, codec, None, None)
+
+    try:
+        assert factor(1, 3, "w1") is None  # Off by default.
+        inputs = vq4_plane.use_factors(tmp_path, plain, [0, 1])
+        assert str(tmp_path) not in json.dumps(inputs) and inputs["plain"] == ["1:7"]
+        assert [factor(0, 7, "w1"), factor(1, 3, "w3")] == [1, 2]
+        assert factor(1, 3, "w2") is None and factor(1, 7, "w1") is None
+        assert factor(1, 3, "w1", codec="vq4b7") == 2 and factor(1, 7, "w1", codec="vq4b7") is None
+        assert vq4_plane.use_factors(tmp_path, None, [0]) != inputs
+        path.write_bytes(b"changed")
+        with pytest.raises(ValueError, match="layer 1 differs"):
+            vq4_plane.use_factors(tmp_path, None, [1])
+    finally:
+        vq4_plane.FACTORS.clear()
+        vq4_plane.PLAIN.clear()
 
 
 def test_vq4b6_planes_are_counted_by_their_encoding():
     selection = [{3: ("vq4b6", "vq4b6"), 7: ("vq4b6", "mxb3")}, {3: ("mxb3", "vq4b6")}]
     fed = {"vq4b6": {"factors": {}, "plain": ["0:7"]}}
-    assert pack.vq4b6_counts(selection, fed) == {
+    assert pack.vq4_counts(selection, fed) == {
         "gate_up_feedback": 1, "gate_up_plain": 1, "down": 2,
     }  # fmt: skip
-    assert pack.vq4b6_counts(selection, {"vq4b6": {}})["gate_up_plain"] == 2
+    assert pack.vq4_counts(selection, {"vq4b6": {}})["gate_up_plain"] == 2
     assert pack.has_feedback("0:3", fed) and not pack.has_feedback("0:7", fed)
     assert not pack.has_feedback("0:3", {"vq4b6": {}}) and not pack.has_feedback("0:3", {})
-    assert not any(pack.vq4b6_counts([{3: ("mxb3", "iq1_m")}], {}).values())
+    assert not any(pack.vq4_counts([{3: ("mxb3", "iq1_m")}], {}).values())
+    other = {"vq4b6": {}, "vq4b7": fed["vq4b6"]}
+    assert pack.vq4_counts([{3: ("vq4b7", "mxb3"), 7: ("vq4b7", "vq4b6")}], other, "vq4b7") == {
+        "gate_up_feedback": 1, "gate_up_plain": 1, "down": 0,
+    }  # fmt: skip
+
+
+def test_records_with_a_block_without_importance_are_named():
+    columns = pack.np.ones((2, 1024), pack.np.float32)
+    columns[1, 256:512] = 0
+    importance = SimpleNamespace(columns=lambda *record: columns[record[-1] % 2])
+    stored = [{2: ("vq4b6", "mxb3"), 3: ("vq4b6", "mxb3"), 5: ("mxb3", "vq4b6")}]
+    assert pack.blank_records(importance, stored) == ["0:3"]

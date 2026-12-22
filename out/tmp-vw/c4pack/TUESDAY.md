@@ -35,7 +35,7 @@ LIST=.../final-b.json $C2/run.sh $M/max-1214-c4b encode "${S[@]}" --share $M/max
     --vq4b6-factors $FACTORS --vq4b6-plain $PLAIN      # the same as in phase 2, or the packer stops
 ```
 
-(Run these lines with bash.) Do not move, clean or change the early folder before both packs are verified. Then
+(Run these lines with bash.) Do not move, clean or change the early folder before both packs are verified. Then (B from `$C2`)
 `assemble` and `verify` for each pack with the same variables, from `$P` and without `--pins none`: the pins do
 not change the planes, but the finished pack must fit the pins of the server.
 

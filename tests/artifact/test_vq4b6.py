@@ -17,6 +17,8 @@ from tools.artifact.vq4b6 import BOOKS, SCALE_PER_RMS
 from tools.convert.deepseek_v4_1_flash import vq4_encode
 from tools.reference.deepseek_v4_1_flash.ninfer_decode import decode_vq4b6_book32_plane
 
+from .vq4_feedback_oracle import check_feedback_choices, correlated_inputs
+
 ROOT = Path(__file__).resolve().parents[2]
 encode = partial(vq4_encode.encode, format_name="VQ4B6_BOOK32")
 
@@ -134,6 +136,46 @@ def test_encoder_input_contract():
         encode(rows * np.inf, ones, threads=1)
     with pytest.raises(ValueError, match="divisible"):
         encode(rows[:, :128], ones[:128], threads=1)
+
+
+def test_error_feedback_takes_the_best_descriptor_for_its_target():
+    values = np.array([[code_values(b, c) for c in range(64)] for b in range(64)], np.float64)
+    check_feedback_choices(
+        encode, source_rows, values, segment_fields, segment_values, SCALE_PER_RMS
+    )
+
+
+def test_error_feedback_lowers_the_output_error_and_keeps_each_rows_length():
+    rng = np.random.default_rng(5)
+    rows = source_rows(rng, 16, 1024)
+    importance = (rng.random(1024) ** 4).astype(np.float32)
+    correlation, factor = correlated_inputs(rng, 1024)
+    root = np.sqrt(importance.astype(np.float64))
+    losses = []
+    for given in (None, factor):
+        segments = encode(rows, importance, threads=2, factor=given)
+        decoded = np.array(
+            [[float(v) for s in row for v in segment_values(s.tobytes())] for row in segments]
+        )
+        # The last of only four bases per row leaves its rounding error in the length.
+        overlap = (importance * decoded * rows).sum(1)
+        assert np.allclose(overlap, (importance * rows.astype(np.float64) ** 2).sum(1), rtol=0.03)
+        error = (decoded - rows) * root
+        losses.append(np.einsum("ij,jk,ik->", error, correlation, error))
+    assert losses[1] < 0.8 * losses[0]
+
+
+def test_error_feedback_without_correlation_keeps_the_codes():
+    rng = np.random.default_rng(6)
+    rows = source_rows(rng, 8, 1024)
+    importance = rng.random(1024).astype(np.float32) + 0.01
+    plain = encode(rows, importance, threads=2)
+    unlinked = encode(rows, importance, threads=2, factor=np.eye(1024, dtype=np.float32))
+    assert np.array_equal(plain[..., 1:], unlinked[..., 1:])
+    with pytest.raises(ValueError, match="FP32"):
+        encode(rows, importance, threads=1, factor=np.eye(512, dtype=np.float32))
+    with pytest.raises(ValueError, match="positive diagonal"):
+        encode(rows, importance, threads=1, factor=np.zeros((1024, 1024), np.float32))
 
 
 def fnv1a(data: bytes) -> int:
