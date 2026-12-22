@@ -247,6 +247,11 @@ def vq4_identity():
 INVENTORIES = {"separate": p.SEPARATE, "shared": p.SHARED_CORE}
 
 
+def unchanged(path, identity):
+    path = Path(path)
+    return path.is_file() and file_identity(path.stat()) == identity
+
+
 class Campaign:
     def __init__(self, args):
         self.args = args
@@ -316,8 +321,8 @@ class Campaign:
             return None
         receipt = json.loads(path.read_text())
         same = receipt["seal"] == self.layer_seal(layer, inputs)
-        data = self.stage / receipt["file"]
-        return receipt if same and file_identity(data.stat()) == receipt["data"] else None
+        files = {str(self.stage / receipt["file"]): receipt["data"], **receipt.get("shared", {})}
+        return receipt if same and all(map(unchanged, files, files.values())) else None
 
 
 def open_source(stack, args):
@@ -422,6 +427,11 @@ def encode_layers(campaign):
                     "inputs": inputs,
                     "file": plan.data.name,
                     "data": file_identity(plan.data.stat()),
+                    # The files of other packs that hold planes of this layer.
+                    "shared": {
+                        path: file_identity(Path(path).stat())
+                        for path in sorted({plane[3] for plane in plan.planes} - {str(plan.data)})
+                    },
                     "under_32_rows": low,
                     "planes": plan.planes,
                 },

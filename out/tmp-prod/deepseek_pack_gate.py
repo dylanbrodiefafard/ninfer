@@ -20,6 +20,11 @@ STOP. start-deepseek-1214.sh starts the pack only from the receipt complete.json
 that ran here. The receipt needs every part but speed-2 to speed-4. When the owner decides to start without a
 measured part, --finish --without PART --reason TEXT names it in the receipt.
 
+An evening runs both packs with one command: --pack ID --backup ID --execute --play-from HH:MM. From then
+on people play on this host and may use every CPU, so no timed part starts that would run into it. --play-over,
+given as a command of its own at any moment, says that they have stopped: the timed parts that are left come
+next. If nobody says so, they run from --speed-latest on, and --report marks their legs.
+
 --backup ID seals a second pack for the same session. The first pack's scoring runs score it too. When
 it runs, it takes over what the first pack's campaign finished on the same build and settings: those
 scores, 03u4n's replies, and `server`, which tests the program and not the pack. The rest is its own:
@@ -33,6 +38,8 @@ on them by the first result.
 
 usage: deepseek_pack_gate.py --pack ID [--backup ID] [--split S] [--pins P] --seal          CPU, hashes the build
        deepseek_pack_gate.py --pack ID --dry-run | --execute [--only PART]... [--until HH:MM]
+       deepseek_pack_gate.py --pack ID --backup ID --execute --play-from HH:MM [--speed-latest HH:MM]
+       deepseek_pack_gate.py --play-over
        deepseek_pack_gate.py --pack ID --report | --finish [--without PART]... [--reason TEXT]
 The water-cannon story is a test only: never fit a pack to it.
 """
@@ -150,6 +157,21 @@ PARTS = (*REQUIRED, *EXTRA_SPEED)
 REPLY_PARTS = ("leaks", "turns", "replies")
 BLOCKING = ("correct", "startup", "longctx", "server")
 VERIFY_MINUTES = (1, 5)
+TIMED = ("speed", *EXTRA_SPEED)
+# Both packs of an evening: (whether it is the backup, part). The first entry that may run is next, so the
+# timed parts stand before everything that can wait for them. None runs before its pack's `correct`.
+EVENING = (
+    (False, "correct"),
+    *((False, part) for part in ("speed", "speed-2")),
+    (True, "speed"),
+    *((False, part) for part in ("speed-3", "speed-4")),
+    *((True, part) for part in EXTRA_SPEED),
+    *((False, part) for part in ("startup", "longctx", "server")),
+    *((True, part) for part in ("correct", "startup", "longctx", "server")),
+    *((False, part) for part in ("coding", "leaks", "turns", "replies", "starts")),
+    *((True, part) for part in ("coding", "leaks", "turns", "replies", "starts")),
+)
+PLAY = RUNS / "play.json"
 PACK_PARTS = tuple(part for part in PARTS if part in STEPS)
 
 # These modules read their settings from their own globals.
@@ -700,10 +722,10 @@ def speed_pair(directory, config, root):
         # balance.server() adds the split itself.
         at = served["argv"].index("--expert-pair-split")
         served["argv"] = served["argv"][:at] + served["argv"][at + 2 :]
-        load = {}
+        load = {"started": time.time()}
         with host_load(load):
             visit = balance.visit(root, directory / arm, served, split, pair, far_deadline())
-        visits[arm] = visit | load
+        visits[arm] = visit | load | {"ended": time.time()}
     return visits
 
 
@@ -1102,6 +1124,46 @@ def compare_packs(first, second):
     return [*lines, "  Reference scores: the lines `final - backup` under coding and starts above."]
 
 
+def play_time():
+    """When people played on the host, (start, end) in seconds since the epoch, or None."""
+    if not PLAY.is_file():
+        return None
+    play = json.loads(PLAY.read_text())
+    return play["from"], play.get("over", math.inf)
+
+
+def quiet_pairs(pairs, play):
+    """The pairs of which no leg ran while people played."""
+    return {
+        pair: result
+        for pair, result in pairs.items()
+        if play is None
+        or all(
+            result[arm].get("ended", 0) <= play[0] or result[arm].get("started", 0) >= play[1]
+            for arm in ARMS
+        )
+    }
+
+
+def without_play(pairs):
+    quiet = quiet_pairs(pairs, play_time())
+    if len(quiet) == len(pairs):
+        return []
+    noisy = ", ".join(str(pair) for pair in sorted(pairs.keys() - quiet.keys()))
+    lines = [f"  pairs {noisy} ran while people played on the host"]
+    if len(quiet) < SPEED_PAIRS:
+        return [*lines, f"  only {len(quiet)} quiet pairs: no interval without the others"]
+    named = [dict(zip(balance.SPLITS, (p["03u4n"], p["new"]), strict=True)) for p in quiet.values()]
+    for width, entry in balance.ab_report(named)["widths"].items():
+        value = entry["full_width_tok_s"]
+        low, high = value["ci95_pct"]
+        lines.append(
+            f"  {width}, the {len(quiet)} quiet pairs: {value['delta_pct']:+.1f}%"
+            f" [{low:+.1f}, {high:+.1f}]"
+        )
+    return lines
+
+
 def speed_table(root):
     finished_pairs = speed_pairs(root)
     pairs = list(finished_pairs.values())
@@ -1141,7 +1203,7 @@ def speed_table(root):
     for metric, value in report["long"].items():
         low, high = value["ci95_pct"]
         lines.append(f"  {metric}: {value['delta_pct']:+.1f}% [{low:+.1f}, {high:+.1f}]")
-    lines += busy_legs(finished_pairs)
+    lines += without_play(finished_pairs) + busy_legs(finished_pairs)
     return lines, {"widths": report["widths"], "long": report["long"]}
 
 
@@ -1345,8 +1407,20 @@ def parse_until(text, now=None):
         until = datetime.fromisoformat(text).astimezone()
         if until <= now:
             raise ValueError(f"--until {text} has already passed")
-    print(f"No part starts that would end after {until:%A %Y-%m-%d %H:%M %Z}", flush=True)
+    print(f"{text} is {until:%A %Y-%m-%d %H:%M %Z}", flush=True)
     return until.timestamp()
+
+
+def play_times(play_from, latest, now=None):
+    """The nearest `play_from` and the first `latest` after it, so that a command repeated during the
+    night means the same evening. Without `play_from` nothing is held back."""
+    if play_from is None:
+        return None, 0.0
+    now = now or datetime.now().astimezone()
+    hour, minute = map(int, play_from.split(":"))
+    start = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    start += timedelta(days=round((now - start) / timedelta(days=1)))
+    return start.timestamp(), parse_until(latest, start)
 
 
 def fits(root, config, part, until, now=None):
@@ -1358,10 +1432,10 @@ def fits(root, config, part, until, now=None):
     return not late
 
 
-def execute(root, config, parts, until=None):
+@contextmanager
+def open_campaign(root, config):
     if config["gate_sha256"] != gate_sources() or config["case_sha256"] != case_sources():
         raise RuntimeError("the gate scripts changed after sealing")
-    cand.ROOT, cand.NAME, cand.TIMED = root, NAME, ("speed", *EXTRA_SPEED)
     os.umask(0o077)
     with (root / "campaign.lock").open("a") as campaign:
         fcntl.flock(campaign, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1371,26 +1445,94 @@ def execute(root, config, parts, until=None):
                 place.mkdir(parents=True, exist_ok=True)
                 if kind == "holdout":
                     (place / "calls").mkdir(exist_ok=True)
-        failed = []
+        yield
+
+
+def attempt(root, config, part, until):
+    """Run one part unless it is done; whether it did not fail."""
+    cand.ROOT, cand.NAME, cand.TIMED = root, NAME, TIMED
+    take_shared(root, config, part)
+    if (root / f"{part}.json").is_file():
+        print(f"{config['pack']} {part}: done", flush=True)
+        return True
+    print(f"{config['pack']} {part}", flush=True)
+    reason = "no time before --until"
+    try:
+        run_part(root, config, part, until)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        reason = f"failed: {error}"
+        print(f"FAILED {config['pack']} {part}: {error}", flush=True)
+    if part in EXTRA_SPEED and not (root / f"{part}.json").is_file():
+        atomic_json(root / f"{part}-not-run.json", {"reason": reason, "at": time.ctime()})
+    return not reason.startswith("failed")
+
+
+def execute(root, config, parts, until=None):
+    failed = []
+    with open_campaign(root, config):
         for part in parts:
-            take_shared(root, config, part)
-            if (root / f"{part}.json").is_file():
-                print(f"{part}: done")
-                continue
-            reason = "no time before --until"
-            try:
-                run_part(root, config, part, until)
-            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-                reason = f"failed: {error}"
-                print(f"FAILED {part}: {error}", flush=True)
+            if not attempt(root, config, part, until):
                 failed.append(part)
-            if part in EXTRA_SPEED and not (root / f"{part}.json").is_file():
-                atomic_json(root / f"{part}-not-run.json", {"reason": reason, "at": time.ctime()})
             if failed == ["correct"]:
                 break  # Nothing measured on a wrong pack is worth GPU time.
         finish(root, config)
     if failed:
         raise RuntimeError(f"failed: {', '.join(failed)}. Repeat the command to resume")
+
+
+def next_entry(queue, sides, play, latest, now):
+    """The first entry of the evening that may run at `now`, or None while only timed parts are left
+    and people play. `play` is play_time(); from `latest` on, timed parts run in any case."""
+    for backup, part in queue:
+        root, config = sides[backup]
+        if part != "correct" and not (root / "correct.json").is_file():
+            continue
+        if part in TIMED and play is not None:
+            end = now + 60 * minutes_left(root, config, part)
+            if end > play[0] and now < min(play[1], latest):
+                continue
+        return backup, part
+    return None
+
+
+def evening(sides, until, play_from, latest):
+    """Run both packs; `sides` are (root, config) of the first pack and of its backup."""
+    if play_from is not None:
+        known = play_time()
+        if known is None or known[0] < play_from:  # Nothing yet, or an earlier evening's.
+            atomic_json(PLAY, {"from": play_from})
+    failed, waiting, queue = [], False, list(EVENING)
+    with open_campaign(*sides[0]), open_campaign(*sides[1]):
+        while queue:
+            entry = next_entry(queue, sides, play_time(), latest, time.time())
+            if entry is None and not any(part in TIMED for _, part in queue):
+                break  # What is left needs a `correct` that did not pass.
+            if entry is None:
+                if not waiting:
+                    print("only timed parts are left: waiting for --play-over", flush=True)
+                waiting = True
+                time.sleep(20)
+                continue
+            waiting = False
+            queue.remove(entry)
+            backup, part = entry
+            if attempt(*sides[backup], part, until):
+                continue
+            failed.append(f"{sides[backup][1]['pack']} {part}")
+            if part == "correct":
+                queue = [other for other in queue if other[0] != backup]
+        for side in sides:
+            finish(*side)
+    if failed:
+        raise RuntimeError(f"failed: {', '.join(failed)}. Repeat the command to resume")
+
+
+def play_over():
+    play = play_time()
+    if play is None:
+        raise RuntimeError("no evening with --play-from has started")
+    atomic_json(PLAY, {"from": play[0], "over": time.time()})
+    print(f"Play is over since {datetime.now().astimezone():%H:%M}; the timed parts come next")
 
 
 def run_part(root, config, part, until):
@@ -1462,10 +1604,15 @@ def main():
     mode.add_argument("--execute", action="store_true")
     mode.add_argument("--report", action="store_true")
     mode.add_argument("--finish", action="store_true", help="CPU: publish the start receipt")
+    mode.add_argument("--play-over", action="store_true", help="people stopped playing: time now")
     mode.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--step", nargs=2, help=argparse.SUPPRESS)
     parser.add_argument("--pack", metavar="ID")
-    parser.add_argument("--backup", metavar="ID", help="with --seal: a second pack for the session")
+    parser.add_argument("--backup", metavar="ID", help="a second pack for the session")
+    parser.add_argument("--play-from", metavar="HH:MM", help="no timed parts from then on")
+    parser.add_argument(
+        "--speed-latest", metavar="HH:MM", default="04:30", help="time the packs then in any case"
+    )
     parser.add_argument("--split", choices=balance.SPLITS, default="layer-balanced")
     parser.add_argument("--pins", choices=PINS, default="auto")
     parser.add_argument(
@@ -1494,6 +1641,12 @@ def main():
         return
     if args.worker:
         worker(*args.only)
+        return
+    if args.play_over:
+        try:
+            play_over()
+        except RuntimeError as error:
+            parser.exit(1, f"DeepSeek pack gate: {error}\n")
         return
     if args.pack is None or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", args.pack):
         parser.error("--pack needs a pack directory name")
@@ -1524,6 +1677,13 @@ def main():
             report(root, config)
         elif args.finish:
             finish(root, config, args.without, args.reason)
+        elif args.backup:
+            if args.only or config.get("backup", {}).get("pack") != args.backup:
+                raise RuntimeError("--backup runs all parts of two packs that were sealed together")
+            other = RUNS / args.backup
+            sides = [(root, config), (other, json.loads((other / "plan.json").read_text()))]
+            until = parse_until(args.until) if args.until else None
+            evening(sides, until, *play_times(args.play_from, args.speed_latest))
         else:
             execute(root, config, parts, parse_until(args.until) if args.until else None)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:

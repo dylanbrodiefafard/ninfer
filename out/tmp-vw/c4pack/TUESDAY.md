@@ -15,26 +15,20 @@ Inputs: the approved lists, and `merge.py`'s importance file of the finished col
 ```bash
 export IMPORTANCE=.../importance.gguf
 M=/ssdpool2nvme/local_llm/ninfer-dylan/models/deepseek-1214-packs
-F=out/worktrees/deepseek-1214-c4-encode/out/tmp-vw/c4pack/run.sh   # the frozen checkout
-EARLY=/home/battlefront/ai/deepseek-1214-packs-early               # the root drive
-T="--pins none --threads 16 --max-mbps 150"
-L=out/worktrees/deepseek-1214-c4-experts/out/tmp-vw/c4x/lists       # the planner's newest a.json and b.json
-# Before approval, as soon as the importance is final and VQ4B6 has passed on the 5090: the likeliest lists
-python3.11 $(dirname $F)/early_lists.py $L/a.json $L/b.json $EARLY/common.json
-# 1. 3-bit planes that both packs have   2. B's other 3-bit and its VQ4B6 planes
-LIST=$EARLY/common.json $F $EARLY/common encode $T --until 04:50 --allow-weak-protected --codecs mxb3,mxfp4
-LIST=$L/b.json $F $EARLY/b-first encode $T --until 04:50 --codecs mxb3,mxfp4,vq4b6 --share $EARLY/common
-# 3. all of A   4. B's own 2-bit planes, last: VQ4B7 may replace them
-S="--share $EARLY/common --share $EARLY/b-first"
-LIST=$L/a.json $F $EARLY/a encode $T --until 04:50 $S
-LIST=$L/b.json $F $EARLY/b encode $T --until 04:50 $S --share $EARLY/a
+C=/ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-1214-c4-encode/out/tmp-vw/c4pack   # the frozen checkout
+L=/ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-1214-c4-experts/out/tmp-vw/c4x/lists
+# Before approval, as soon as the importance is final and VQ4B6 has passed on the 5090
+$C/early.sh $L/a.json $L/b.json 04:50        # at night; again after 08:15 until 09:00 with --max-mbps 300
+$C/early.sh $L/a.json $L/b.json 17:00        # beside production
 # After approval: only what is still missing
-S="$S --share $EARLY/a --share $EARLY/b"
-LIST=.../final-a.json $F $M/max-1214-c4a encode $T $S
-LIST=.../final-b.json $F $M/max-1214-c4b encode $T $S --share $M/max-1214-c4a
+E=/home/battlefront/ai/deepseek-1214-packs-early
+S=(--pins none --threads 16 --max-mbps 150 --share $E/common --share $E/b-first --share $E/a --share $E/b)
+LIST=.../final-a.json $C/run.sh $M/max-1214-c4a encode "${S[@]}"
+LIST=.../final-b.json $C/run.sh $M/max-1214-c4b encode "${S[@]}" --share $M/max-1214-c4a
 ```
 
-then `assemble` and `verify` for each pack with the same variables, from `$P` and without `--pins none`: the pins do
+(Run these lines with bash.) Do not move, clean or change the early folder before both packs are verified. Then
+`assemble` and `verify` for each pack with the same variables, from `$P` and without `--pins none`: the pins do
 not change the planes, but the finished pack must fit the pins of the server.
 
 - **Every encode runs from one frozen checkout**, a detached worktree at the commit of the first encode. The files
@@ -82,21 +76,16 @@ Latest approval: list A by 13:00 and list B by 13:30, if the likely lists are en
 ```bash
 G="$P/out/tmp-prod/deepseek_pack_gate.py"
 $G --pack max-1214-c4b --backup max-1214-c4a --split layer-balanced --seal     # CPU, before 17:30; both plans
-# 1. The parts that can block a pack, B first
-$G --pack max-1214-c4b --execute --until 08:50 --only correct --only startup --only longctx --only server
-$G --pack max-1214-c4a --execute --until 08:50 --only correct --only startup --only longctx --only server
-# 2. The rest of the receipts, without speed
-$G --pack max-1214-c4b --execute --until 08:50 --only coding --only leaks --only turns --only replies --only starts
-$G --pack max-1214-c4a --execute --until 08:50 --only coding --only leaks --only turns --only replies --only starts
-# 3. Speed, when the game server is quiet: the pairs of the receipts, then the extra ones
-$G --pack max-1214-c4b --execute --until 08:50 --only speed
-$G --pack max-1214-c4a --execute --until 08:50 --only speed
-$G --pack max-1214-c4b --execute --until 08:50 --only speed-2 --only speed-3 --only speed-4
-$G --pack max-1214-c4a --execute --until 08:50 --only speed-2 --only speed-3 --only speed-4
+# 17:30, one command for the whole night; repeat it after any stop
+$G --pack max-1214-c4b --backup max-1214-c4a --execute --until 08:50 --play-from 19:00
+# The moment people stop playing (the ValCraft session or the owner says so), from any shell
+$G --play-over
 ```
 
-`--dry-run` shows when each part would end, `--report` the results. `--baseline-split` must be the split that
-production uses with 03u4n on Tuesday.
+From 19:00 the ValCraft server may use every CPU, so no timed part starts that would end after 19:00. After
+`--play-over` the timed parts that are left come next, as soon as the running part ends. Without `--play-over` they
+run from 04:30 on (`--speed-latest`). `--report` works at any time, `--dry-run` shows the parts of one pack.
+`--baseline-split` must be the split that production uses with 03u4n on Tuesday.
 
 A takes over from B's campaign what does not depend on A, and only finished work of the same build and settings:
 
@@ -108,19 +97,29 @@ A takes over from B's campaign what does not depend on A, and only finished work
 | `leaks`, `turns`, `replies` | its replies | 03u4n's replies; the seeds are the same |
 | `speed` | its own pairs beside 03u4n | nothing: only neighbouring starts compare fairly |
 
-| Step | Minutes | Ends, from 17:30 |
+| Step | Minutes | Ends |
 |---|---:|---|
-| codec gate of the server | 60 | 18:30 |
-| B: blocking parts | 60 | 19:30 |
-| A: blocking parts | 44 | 20:15 |
-| B: the rest without speed, with A's scores | 283 | 00:55 |
-| A: the rest without speed | 68 | 02:05 |
-| B: speed | 39 | 02:45 |
-| A: speed | 39 | 03:25 |
-| B, then A: extra speed pairs | 120 | 05:25 |
+| B: `correct` | 27 | 17:57 |
+| B: 4 speed pairs, then 2 more | 39 + 20 | 18:56 |
+| B: `startup`, `longctx`, `server` | 33 | 19:30 |
+| codec gate: `primary`, `helper`, `program` | 45 | 20:15 |
+| A: `correct`, `startup`, `longctx` | 44 | 21:00 |
+| B: the rest without speed, with A's scores | 283 | 01:45 |
+| A: the rest without speed | 68 | 02:50 |
+| after play: A's 4 pairs, B's last 4, A's extra 6 | 39 + 40 + 60 | 2 h 20 min, at whatever time play ends |
 
-People play on the ValCraft server from 19:00, and its CPU load comes in bursts. So the speed pairs run after
-midnight. The runner records the host's busy CPUs for every leg, and `--report` names legs far above the median.
+- Play ends before 02:50: everything is done by about 05:10. The later the timed parts start, the later the others end.
+- Nobody reports the end: the timed parts run from 04:30 to about 06:50, and the report marks their legs.
+- If the first container needs more than a minute to hash both packs, the two extra pairs no longer fit before 19:00
+  and wait. Then B has 4 quiet pairs instead of 6.
+- **If play goes on all night,** we have by 07:00: B with 6 quiet pairs (about +/-4%, or +/-6% with 4), enough to see
+  the expected loss of 5-10% and to decide on B; A with 4 to 10 marked pairs. Pairs under play alternate too, so a mean
+  that agrees with the model is usable, but do not decide on a small difference with them.
+- The codec gate's `served` part is timed, so it belongs after play. Start the codec gate as its own command at about
+  19:00; both runners wait for the locks of the cards.
+
+The runner records the host's busy CPUs for every leg. `--report` shows them, names legs far above the median, and
+gives each speed interval with and without the pairs that ran during play.
 
 Tonight's coding run took 62 minutes with four arms, so the scores may take longer than planned.
 
@@ -145,7 +144,7 @@ When to give up on B so that A still gets its receipt by 08:50, with 1.5 hours t
 | the same, and 03u4n's replies in `leaks`, `turns` and `replies` | 1 h 47 min | 05:30 |
 
 - **17:30:** B is not verified, or its server or kernels have not passed: A runs alone on `deepseek-1214-c4-server`.
-- **About 18:30:** a blocking part of B failed. If A passes the same part, the pack is at fault and A continues on
+- **By about 19:30:** a blocking part of B failed. If A passes the same part, the pack is at fault and A continues on
   this server. If A fails too, the server is at fault: archive
   `out/tmp-prod/deepseek-pack-gate/max-1214-c4a`, and seal A again on `deepseek-1214-c4-server`.
 

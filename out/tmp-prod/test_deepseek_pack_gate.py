@@ -1,4 +1,5 @@
 import json
+import math
 import subprocess
 import sys
 import time
@@ -209,7 +210,7 @@ def test_until_is_the_next_such_time(capsys):
     evening = datetime(2026, 12, 22, 17, 30).astimezone()
     until = datetime.fromtimestamp(pack.parse_until("08:50", evening)).astimezone()
     assert until == datetime(2026, 12, 23, 8, 50).astimezone()
-    assert "Wednesday 2026-12-23 08:50" in capsys.readouterr().out
+    assert "08:50 is Wednesday 2026-12-23 08:50" in capsys.readouterr().out
     with pytest.raises(ValueError, match="already passed"):
         pack.parse_until("2026-12-22 08:50", evening)
 
@@ -371,6 +372,70 @@ def test_busy_legs_are_named():
         "  BUSY HOST: pair 1, new: 14.0 CPUs, at most 16.0; read this pair with care"
     ]
     assert pack.busy_legs({0: {"03u4n": {}, "new": {}}}) == []
+
+
+def test_no_timed_part_runs_while_people_play(tmp_path):
+    sides = [(tmp_path / name, {"pack": name}) for name in ("b", "a")]
+    for root, _ in sides:
+        root.mkdir()
+    start = datetime(2026, 12, 22, 17, 30).astimezone().timestamp()
+    clock, play, latest = start, [start + 90 * 60, math.inf], start + 20 * 3600
+    queue, order = list(pack.EVENING), []
+
+    def run(limit):
+        nonlocal clock
+        while len(order) < limit:
+            entry = pack.next_entry(queue, sides, tuple(play), latest, clock)
+            if entry is None:
+                return
+            queue.remove(entry)
+            root, config = sides[entry[0]]
+            clock += 60 * pack.minutes_left(root, config, entry[1])
+            (root / f"{entry[1]}.json").write_text("{}")
+            order.append((config["pack"], entry[1]))
+
+    run(8)
+    # Six speed pairs end before 19:00; then everything that is not timed goes on.
+    assert order[:4] == [("b", part) for part in ("correct", "speed", "speed-2", "startup")]
+    assert not {part for _, part in order[3:]} & set(pack.TIMED)
+    play[1] = clock  # People stopped: the timed parts come first.
+    assert ("a", "correct") in order
+    run(9)
+    assert order[-1] == ("a", "speed")
+    play[1] = math.inf  # They never stop: the timed parts wait, and run from `latest` on.
+    run(99)
+    assert {part for _, part in queue} <= set(pack.TIMED) and queue
+    clock = latest
+    run(99)
+    assert not queue and len(order) == len(pack.EVENING)
+    # The order holds every part of both packs once.
+    assert sorted(order) == sorted((name, part) for name in "ab" for part in pack.PARTS)
+
+
+def test_a_repeated_command_means_the_same_evening():
+    evening = datetime(2026, 12, 22, 17, 25).astimezone()
+    expected = pack.play_times("19:00", "04:30", evening)
+    assert expected == (
+        datetime(2026, 12, 22, 19, 0).astimezone().timestamp(),
+        datetime(2026, 12, 23, 4, 30).astimezone().timestamp(),
+    )
+    for hour in (3, 6):
+        night = datetime(2026, 12, 23, hour, 0).astimezone()
+        assert pack.play_times("19:00", "04:30", night) == expected
+    assert pack.play_times(None, "04:30", evening) == (None, 0.0)
+
+
+def test_pairs_during_play_are_reported_apart(tmp_path, monkeypatch):
+    monkeypatch.setattr(pack, "PLAY", tmp_path / "play.json")
+    pairs = {
+        n: {arm: {"started": 10 * n, "ended": 10 * n + 9} for arm in pack.ARMS} for n in range(6)
+    }
+    assert pack.without_play(pairs) == []
+    (tmp_path / "play.json").write_text('{"from": 35}')
+    assert sorted(pack.quiet_pairs(pairs, pack.play_time())) == [0, 1, 2]
+    assert "only 3 quiet pairs" in pack.without_play(pairs)[1]
+    pack.play_over()
+    assert pack.play_time()[0] == 35 and pack.play_time()[1] > 1e9
 
 
 def test_swapped_placement_keeps_the_pinned_records():
