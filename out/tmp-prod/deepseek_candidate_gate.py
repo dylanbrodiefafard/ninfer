@@ -11,8 +11,9 @@ on one build, with one set of pins, receipts and one container name:
   recovery  recorded answer loops, normal turns and two synthetic loops
   loops     forced short loops and controls
   c16       graph residency at 16 lanes
+  longctx   a needle test near the context limit, with short requests beside its prefill
 
-The last four run with the selected split, so they need `parity` and `ab`, or `--keep-ranked`.
+The last five run with the selected split, so they need `parity` and `ab`, or `--keep-ranked`.
 """
 
 import argparse
@@ -27,11 +28,13 @@ import signal
 import statistics
 import subprocess
 import tempfile
+import threading
 import time
 from array import array
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
 
 import deepseek_balance_gate as balance
@@ -39,7 +42,7 @@ import deepseek_main_gate as gate
 import deepseek_short_loops_gate as loops
 from deepseek_main_lineage import LEGACY_SHA
 from deepseek_main_lineage import verify as verify_lineage
-from engram_ab_worker import atomic_json
+from engram_ab_worker import atomic_json, connection, get
 
 ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-main-cand1222-gate"
 BUILD = Path("/build/deepseek-main-cand1222")
@@ -62,11 +65,14 @@ PARTS = {
     "recovery": (8, 10),
     "loops": (7, 10),
     "c16": (9, 13),
+    "longctx": (8, 12),
 }
 SPLIT_PARTS = ("parity", "timing", "ab")
 # The receipts that select the split. `timing` only explains the result.
 DECIDING_PARTS = ("parity", "ab")
 TIMED = ("timing", "ab")
+# The later parts that record the placement of their servers.
+LATER_DIGESTS = ("recovery", "loops", "c16", "longctx")
 RANKED, BALANCED = balance.SPLITS
 # Builders and other heavy CPU work wait while this file exists.
 TIMED_RUN = gate.CHECKOUT / "out/tmp-prod/TIMED-RUN"
@@ -82,6 +88,21 @@ EXTRA_PAIRS = 4
 EXTRA_MIN = (29, 36)
 # The deepseek-main-next campaign ran the same prompts and seeds, hours earlier.
 MAIN_NEXT = gate.CHECKOUT / "out/tmp-prod/deepseek-main-next-gate/ab.json"
+
+# Production's limit for this build; the recorded production command still has the older one.
+MAX_CONTEXT = 409_600
+RECORDED_CONTEXT = "262144"
+LONG_TOKENS = 390_000
+LONG_RANGE = (380_000, 400_000)
+LONG_OVER = 411_000
+# Each needle's depot, its phrase, and its place as a fraction of the prompt.
+NEEDLES = (
+    ("Norrland", "copper-heron-4821", 0.03),
+    ("Vestfjord", "amber-lantern-7306", 0.5),
+    ("Ostermark", "silver-thistle-1954", 0.97),
+)
+# Seconds after the long prompt at which a short request arrives.
+SHORT_STARTS = (5, 20, 35, 50, 65)
 
 P5_LANES, P5_PROMPT, P5_STEPS, P5_TOKENS = 12, 256, 8, 360
 P5_VOCAB = 129280
@@ -121,13 +142,14 @@ def plan():
     for flag, value in {
         "--kv-capacity": gate.C16_CAPACITY,
         "--max-concurrency": "16",
-        "--max-context": "262144",
+        "--max-context": RECORDED_CONTEXT,
         "--expert-residency": "static",
     }.items():
         if argv[argv.index(flag) + 1] != value:
             raise RuntimeError(f"unexpected production {flag}")
     if {"--expert-pair-split", "--frequency-penalty", "--no-generation-recovery"} & set(argv):
         raise RuntimeError("the production command changed the split, penalties or recovery")
+    argv[argv.index("--max-context") + 1] = str(MAX_CONTEXT)
     revision, server_sha = gate.run(
         "docker", "exec", gate.BUILDER, "cat", str(BUILD / "source-revision")
     ).split()
@@ -287,7 +309,7 @@ def finish(root, config):
         if not (kept and part in SPLIT_PARTS)
         and (part != "timing" or (root / "timing.json").is_file())
     }
-    digests = {part: values[part]["placement_digest"] for part in ("recovery", "loops", "c16")}
+    digests = {part: values[part]["placement_digest"] for part in LATER_DIGESTS}
     if not kept:
         digests["ab"] = values["ab"]["snapshot_digests"][split]
     for part, value in digests.items():
@@ -689,6 +711,180 @@ def loops_part(_root, output, config, deadline):
     }
 
 
+def log_lines(tag, count):
+    """Synthetic station records: every line differs, and none reads like a needle."""
+    draw = random.Random(tag)
+    stations = ("Alder", "Birch", "Cedar", "Dogwood", "Elm", "Fir", "Gorse", "Hazel")
+    states = ("normal", "under review", "cleaned", "rising slowly", "falling slowly")
+    return [
+        f"Record {i}: station {draw.choice(stations)} reports level {draw.randrange(100, 999)}, "
+        f"flow {draw.randrange(10, 99)} and status {draw.choice(states)}."
+        for i in range(count)
+    ]
+
+
+def long_messages(tag, lines):
+    """One user turn: records with the needles among them, then the question."""
+    text = log_lines(tag, lines)
+    for depot, phrase, place in reversed(NEEDLES):
+        at = int(place * lines)
+        text.insert(at, f"Note: the access phrase of depot {depot} is {phrase}.")
+    depots = ", ".join(depot for depot, _, _ in NEEDLES)
+    question = f"Give the access phrase of each of these depots, one per line: {depots}."
+    return [{"role": "user", "content": "\n".join([*text, "", question])}]
+
+
+def count_tokens(messages, deadline):
+    path = "/v1/messages/count_tokens"
+    body = {"model": "deepseek", "messages": messages, "thinking": {"type": "disabled"}}
+    with connection(path, deadline) as conn:
+        conn.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+        with conn.getresponse() as response:
+            if response.status != 200:
+                raise RuntimeError(f"{path}: HTTP {response.status}: {response.read(512)!r}")
+            return json.load(response)["input_tokens"]
+
+
+def chat(messages, tokens, deadline):
+    """Stream one greedy reply without thinking; return its text, usage and timing."""
+    path = "/v1/chat/completions"
+    body = {
+        "model": "deepseek",
+        "messages": messages,
+        "enable_thinking": False,
+        "temperature": 0,
+        "max_tokens": tokens,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    text, arrivals, usage, finish = "", [], None, None
+    started = time.monotonic()
+    with connection(path, deadline) as conn:
+        conn.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+        with conn.getresponse() as response:
+            if response.status != 200:
+                return {"status": response.status, "error": json.load(response)["error"]}
+            while line := response.readline():
+                if line.rstrip() == b"data: [DONE]":
+                    break
+                if not line.startswith(b"data: "):
+                    continue
+                event = json.loads(line[6:])
+                if "error" in event:
+                    raise RuntimeError(f"stream error: {event['error']}")
+                usage = event.get("usage") or usage
+                for choice in event["choices"]:
+                    finish = choice.get("finish_reason") or finish
+                    if content := (choice.get("delta") or {}).get("content"):
+                        text += content
+                        arrivals.append(time.monotonic())
+            else:
+                raise RuntimeError("missing [DONE]")
+    if not usage or not arrivals:
+        raise RuntimeError("a reply ended without usage or text")
+    gaps = [b - a for a, b in pairwise(arrivals)]
+    return {
+        "status": 200,
+        "text": text,
+        "finish": finish,
+        "prompt_tokens": usage["prompt_tokens"],
+        "cached_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0),
+        "ttft_s": arrivals[0] - started,
+        "total_s": time.monotonic() - started,
+        "max_gap_s": max(gaps, default=0.0),
+    }
+
+
+def longctx_problems(long, over, follow, shorts):
+    """What the long-context replies got wrong. Waiting times are reported, not judged."""
+    problems = []
+    if not LONG_RANGE[0] <= long["prompt_tokens"] <= LONG_RANGE[1]:
+        problems.append(f"the long prompt has {long['prompt_tokens']} tokens")
+    lost = [depot for depot, phrase, _ in NEEDLES if phrase not in long["text"]]
+    if lost:
+        problems.append(f"needles not found: {', '.join(lost)}")
+    error = over.get("error") or {}
+    if (over["status"], error.get("code")) != (400, "context_length_exceeded"):
+        problems.append(f"the oversized prompt got {over['status']} {error.get('code')}")
+    elif f"max_context {MAX_CONTEXT}" not in error["message"]:
+        problems.append(f"the error names another limit: {error['message']}")
+    # The next turn resumes at the turn checkpoint or later: all but the prompt's last token.
+    if follow["cached_tokens"] < long["prompt_tokens"] - 1:
+        problems.append(f"the next turn reused only {follow['cached_tokens']} tokens")
+    if NEEDLES[1][1] not in follow["text"]:
+        problems.append("the next turn lost the middle needle")
+    if any(short["finish"] != "stop" for short in shorts):
+        problems.append("a short request did not end by itself")
+    if not any(short["during_prefill"] for short in shorts):
+        problems.append("no short request arrived during the long prefill")
+    return problems
+
+
+def longctx_part(_root, output, config, deadline):
+    """Read a prompt near the limit while short requests arrive, then reuse it from the cache."""
+    directory = output / "longctx"
+    with loops.server(directory, config, "plain", deadline):
+        # The records differ only in their numbers, so tokens grow linearly with the lines.
+        limit = min(deadline, time.monotonic() + 60)
+        small = count_tokens(long_messages("long", 2000), limit)
+        per_line = (count_tokens(long_messages("long", 12000), limit) - small) / 10000
+        lines = 2000 + round((LONG_TOKENS - small) / per_line)
+        messages = long_messages("long", lines)
+        print(f"{lines} lines, {per_line:.2f} tokens each", flush=True)
+        limit = min(deadline - 20, time.monotonic() + 5 * 60)
+        first_token = threading.Event()
+
+        def short(delay):
+            if first_token.wait(delay):
+                return None
+            started = time.monotonic()
+            ask = [{"role": "user", "content": f"In one sentence, what is {delay} plus 3?"}]
+            return chat(ask, 60, limit) | {"arrived_s": delay, "started": started}
+
+        with ThreadPoolExecutor(len(SHORT_STARTS)) as pool:
+            tasks = [pool.submit(short, delay) for delay in SHORT_STARTS]
+            began = time.monotonic()
+            try:
+                long = chat(messages, 120, limit)
+            finally:
+                first_token.set()
+            shorts = [reply for task in tasks if (reply := task.result())]
+        if long["status"] != 200:
+            raise RuntimeError(f"the long prompt was rejected: {long['error']}")
+        for reply in shorts:
+            reply["during_prefill"] = reply.pop("started") < began + long["ttft_s"]
+        over_lines = lines + round((LONG_OVER - long["prompt_tokens"]) / per_line)
+        over = chat(long_messages("over", over_lines), 8, limit)
+        turns = [
+            *messages,
+            {"role": "assistant", "content": long["text"]},
+            {"role": "user", "content": f"Repeat only the phrase of depot {NEEDLES[1][0]}."},
+        ]
+        follow = chat(turns, 40, min(deadline - 15, time.monotonic() + 60))
+        get("/health", min(deadline, time.monotonic() + 5))
+    result = {
+        "prefill_tok_s": long["prompt_tokens"] / long["ttft_s"],
+        "long": long,
+        "short": shorts,
+        "over_limit": over,
+        "next_turn": follow,
+    }
+    atomic_json(directory / "results.json", result)
+    print(
+        f"long prompt: {long['prompt_tokens']} tokens, first token after {long['ttft_s']:.0f} s; "
+        f"next turn reused {follow['cached_tokens']} and answered after {follow['ttft_s']:.1f} s"
+    )
+    for reply in shorts:
+        print(
+            f"short request at {reply['arrived_s']} s: first token after {reply['ttft_s']:.1f} s, "
+            f"longest gap {reply['max_gap_s']:.1f} s",
+            flush=True,
+        )
+    if problems := longctx_problems(long, over, follow, shorts):
+        raise RuntimeError(f"long-context check failed ({'; '.join(problems)}); see {directory}")
+    return {"status": "pass", "placement_digest": snapshot_digest(directory), **result}
+
+
 RUN = {
     "parity": parity_part,
     "timing": balance.timing_part,
@@ -697,6 +893,7 @@ RUN = {
     "recovery": gate.recovery_gate,
     "loops": loops_part,
     "c16": gate.c16_gate,
+    "longctx": longctx_part,
 }
 
 

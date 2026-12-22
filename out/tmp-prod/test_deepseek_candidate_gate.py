@@ -39,7 +39,7 @@ class CandidateGateTest(unittest.TestCase):
 
     def qualify(self, split, digest):
         write(self.root / split / "engine.json", {"status": "pass"})
-        for part in ("recovery", "loops", "c16"):
+        for part in candidate.LATER_DIGESTS:
             write(self.root / split / f"{part}.json", {"placement_digest": digest})
 
     def finish(self):
@@ -201,7 +201,7 @@ class CandidateGateTest(unittest.TestCase):
         self.assertEqual(seen["ab"], (self.root, self.root, ["server", "pack"]))
         place = self.root / "layer-balanced"
         flags = ["server", "pack", "--expert-pair-split", "layer-balanced"]
-        for name in ("engine", "recovery", "loops", "c16"):
+        for name in ("engine", *candidate.LATER_DIGESTS):
             self.assertEqual(seen[name], (place, place, flags))
             self.assertTrue((place / f"{name}.json").exists())
 
@@ -319,9 +319,9 @@ class CandidateGateTest(unittest.TestCase):
 
         won = report(unmet=())
         self.assertEqual(compare(won, None), ([6, 10], "run", "pass"))
-        # 36 minutes for the pairs, then 55 for the four parts that need the split.
-        self.assertEqual(compare(won, 60 * 91), ([6, 10], "run", "pass"))
-        self.assertEqual(compare(won, 60 * 90), ([6], "no time", "inconclusive"))
+        # 36 minutes for the pairs, then 67 for the five parts that need the split.
+        self.assertEqual(compare(won, 60 * 103), ([6, 10], "run", "pass"))
+        self.assertEqual(compare(won, 60 * 102), ([6], "no time", "inconclusive"))
         late = compare(TimeoutError("late"), None)
         self.assertEqual(late, ([6, 10], "unfinished", "inconclusive"))
 
@@ -333,6 +333,40 @@ class CandidateGateTest(unittest.TestCase):
         self.assertEqual(len(set(zip(firsts, cells, strict=True))), 4)
         interval = candidate.gate.paired_interval([0.05, 0.03] * 5, 4)
         self.assertGreater(interval["ci95_pct"][0], 0)
+
+    def test_gate_and_start_script_use_one_context_limit(self):
+        script = (Path(candidate.__file__).parent / "start-deepseek-1214.sh").read_text()
+        self.assertIn(f"deepseek-main-cand1222) max_context={candidate.MAX_CONTEXT} ;;", script)
+        self.assertIn("*) max_context=262144 ;;", script)
+        self.assertEqual(script.count("--max-context "), 1)
+
+    def test_long_prompt_holds_each_needle_once_in_its_place(self):
+        text = candidate.long_messages("t", 1000)[0]["content"]
+        for _, phrase, place in candidate.NEEDLES:
+            self.assertEqual(text.count(phrase), 1)
+            self.assertAlmostEqual(text.index(phrase) / len(text), place, delta=0.02)
+        self.assertEqual(text, candidate.long_messages("t", 1000)[0]["content"])
+
+    def test_long_context_verdict(self):
+        phrases = " ".join(phrase for _, phrase, _ in candidate.NEEDLES)
+        long = {"prompt_tokens": 390_000, "text": phrases}
+        message = "prepared prompt has 411000 tokens, exceeding Engine max_context 409600"
+        error = {"code": "context_length_exceeded", "message": message}
+        over = {"status": 400, "error": error}
+        follow = {"cached_tokens": 389_999, "text": candidate.NEEDLES[1][1]}
+        shorts = [{"finish": "stop", "during_prefill": True}]
+
+        def problems(**changed):
+            values = {"long": long, "over": over, "follow": follow, "shorts": shorts} | changed
+            return " ".join(candidate.longctx_problems(**values))
+
+        self.assertEqual(problems(), "")
+        self.assertIn("Norrland", problems(long=long | {"text": phrases[20:]}))
+        self.assertIn("got 200", problems(over={"status": 200}))
+        old = error | {"message": message.replace("409600", "262144")}
+        self.assertIn("another limit", problems(over={"status": 400, "error": old}))
+        self.assertIn("reused only 0", problems(follow=follow | {"cached_tokens": 0}))
+        self.assertIn("no short request", problems(shorts=[]))
 
     def test_running_builds_are_recognized_by_their_paths_or_targets(self):
         def build(*words):

@@ -122,6 +122,11 @@ build_reader=ninfer-builder-dylan
 port=8002
 build_volume=ninfer-dylan-varwidth-build
 build_subpath=${build_choice:-deepseek-main-cand1222}
+# Only a build whose gate ran at the larger limit may serve it.
+case $build_subpath in
+  deepseek-main-cand1222) max_context=409600 ;;
+  *) max_context=262144 ;;
+esac
 pack_gate_build=/build/deepseek-1214-max-c2
 build="/build/$build_subpath"
 server="$build/apps/ninfer-serve"
@@ -479,10 +484,10 @@ if [[ $mode == --dry-run || $build != "$pack_gate_build" ]]; then
     else
       jq -e --arg revision "$source_revision" --arg server "$server_sha" \
         --arg old "$legacy_server_sha" --arg pack "$artifact_sha" --arg engram "$engram_sha" \
-        --arg image "$pinned_image" \
+        --arg image "$pinned_image" --arg context "$max_context" \
         '.status == "complete" and .source_revision == $revision and .release_sha256 == $server
          and .production_sha256 == $old and .artifact_sha256 == $pack and .engram_sha256 == $engram
-         and .image == $image' "$release_gate" >/dev/null || fail 'no matching completed main release gate'
+         and .image == $image and .argv[(.argv | index("--max-context")) + 1] == $context' "$release_gate" >/dev/null || fail 'no matching completed main release gate'
       printf 'Main release gate receipt: %s\n' "$release_gate"
       split=$(jq -r '.expert_pair_split // "ranked"' "$release_gate") || fail 'cannot read the gate receipt'
       case $split in
@@ -529,7 +534,7 @@ server_argv=(
   --expert-route-profile "/src/$telemetry/deepseek-expert-route-profile.json"
   --speculation-log "/src/$telemetry/deepseek-speculation.jsonl"
   --host 0.0.0.0 --port "$port" --model-id deepseek
-  --max-concurrency 16 --max-context 262144 --kv-capacity 2970000
+  --max-concurrency 16 --max-context "$max_context" --kv-capacity 2970000
   --kv-ram-capacity 6144 --kv-ram-system-prompts 16
   --default-thinking-token-budget 8192 --pending-timeout-ms 900000 --default-max-tokens 32768
   --temperature 1.0 --top-p 1.0 --no-p-less-sampling

@@ -113,20 +113,21 @@ Run the parts in this order, each as its own `--only` step. Repeat a command to 
 | `recovery` | 8 min | 10 min | whole part | answer-loop recovery, selected split |
 | `loops` | 7 min | 10 min | whole part | short-loop rules, selected split |
 | `c16` | 9 min | 13 min | mode | graph residency, selected split |
-| all | 101 min | 137 min | | |
+| `longctx` | 8 min | 12 min | whole part | the 409,600-token context limit, selected split |
+| all | 109 min | 149 min | | |
 | `ab`, extra pairs | +29 min | +36 min | restart pair | only after an inconclusive C4, see below |
 
 - **One switch.** The split comes only from `complete.json`: `layer-balanced` if `parity` passed and the
   `ab` verdict is `pass`, otherwise `ranked`. The start script adds `--expert-pair-split layer-balanced`
   only when the receipt of the build it starts says so, so older builds never see the option.
-- **`--keep-ranked`** skips the first three parts, or overrules them: the other four then qualify `ranked`.
+- **`--keep-ranked`** skips the first three parts, or overrules them: the other five then qualify `ranked`.
   Their receipts live in one directory per split, so nothing qualified with one split counts for the other.
 - **`--until HH:MM`** refuses a part whose estimate does not fit before that local time, and stops a
   running part then: servers end, receipts of finished pairs, cases and modes stay, and the command
   resumes the rest later. It is the nearest such time, so a command repeated after it fails.
 - **Extra pairs.** If the A/B misses its bound at C4 with a positive estimate, and every other missed
   width has an estimate above its bound, four more pairs run in the same launch and the verdict uses all
-  ten. With `--until` they run only if their cap and the caps of the four later parts (36 + 55 min)
+  ten. With `--until` they run only if their cap and the caps of the five later parts (36 + 67 min)
   still fit. Otherwise, or if they do not finish, `ranked` stays. A second look raises the chance of a
   false pass slightly.
 - **Timed parts.** `timing` and `ab` first take `/tmp/ninfer-build.lock` and hold it to the end. Only then
@@ -135,6 +136,14 @@ Run the parts in this order, each as its own `--only` step. Repeat a command to 
   Both waits together last at most 25 minutes. The file moves into the receipts at the end, also after a
   failure or a stop signal; only a killed (`SIGKILL`) gate process leaves it behind.
 - **`timing` is optional.** Without its receipt the split and `complete.json` do not change.
+- **Context limit.** This build serves `--max-context 409600`; every other build keeps 262,144. All parts
+  that start a server use the new limit, and the start script refuses a receipt with another one.
+  `longctx` sends about 390,000 tokens of synthetic records with three needles, short requests during its
+  prefill, a prompt of about 411,000 tokens that must be refused with `context_length_exceeded`, and a
+  next turn that must reuse the whole prompt. It fails on wrong answers, a wrong error or lost cache.
+  Waiting times are only reported. The limit reserves almost no memory: a request reserves its prompt
+  plus its output allowance, which shrinks above 376,833 prompt tokens for the default 32,768.
+  The pool of 2,970,000 tokens holds seven conversations of full length.
 - **Parity.** Twelve lanes of random tokens, prefilled in replay mode and decoded with the same inputs
   under both splits. Graph and eager logits must be identical within each run. Between the splits, the
   mean KL must stay within 0.025. The top token must agree on 95% of the rows, or on as many as batching
