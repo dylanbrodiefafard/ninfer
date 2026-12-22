@@ -32,8 +32,9 @@ using ExpertDecodeResult = std::uint16_t; // BF16 bits on both runtime aliases
 // published request on, so a helper that stopped answering is found within it.
 inline constexpr std::uint64_t kExpertResponseWaitNs = 5'000'000'000ULL;
 // A helper waits this long for a layer's request. The 5090 publishes none while its forward waits
-// for rows from disk, so the bound exceeds the 30 s after which Linux resets a stuck NVMe command.
-inline constexpr std::uint64_t kExpertRequestWaitNs = 60'000'000'000ULL;
+// for rows from disk. Linux aborts a stuck NVMe command after 30 s and resets the drive after 60 s
+// (nvme_timeout with the default io_timeout), so the bound leaves 30 s for the reset and the retry.
+inline constexpr std::uint64_t kExpertRequestWaitNs = 90'000'000'000ULL;
 // A helper that seals a request slot waits this long for the writer that already claimed it.
 inline constexpr std::uint64_t kExpertSealWaitNs = 5'000'000'000ULL;
 // The host ends a decode round this long after the request wait of its first layer could expire.

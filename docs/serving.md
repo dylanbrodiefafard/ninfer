@@ -1577,8 +1577,9 @@ DeepSeek-V4.1-Flash exposes Engram demand from both prefill and decode:
 `disk_read`), while `ninfer_engram_disk_read_bytes_total` counts whole pages issued (including
 failed reads, but not the startup hot-section load). `ninfer_engram_disk_read_batch_seconds`
 records one wall-time sample per parallel batch of missing pages, including dispatch and the wait
-for the last page. The last bounds, from 2.5 to 60 seconds, show disk stalls: with expert helpers a
-decode round survives a stall of up to about 60 seconds, and a longer one stops the Engine.
+for the last page. The last bounds, from 2.5 to 120 seconds, show disk stalls: with expert helpers a
+decode round survives one stall of up to about 90 seconds, and about 100 seconds of stalls in
+total; more stops the Engine.
 
 `ninfer_engram_decode_gather_seconds` records the combined host service time of the two Engram
 store gathers per decode or verification round. It excludes hashing, callback scheduling and H2D
@@ -1729,7 +1730,8 @@ A `request_error` includes the response ID only if an ID-bearing stream event wa
 fields are local telemetry, not additions to either HTTP API.
 
 `result.longest_kept_prefix_tokens` is the longest prefix the prompt shared, at its admission, with
-any chat kept in VRAM or RAM, a stored system prompt included; `null` where the target does not
+any chat kept in VRAM or RAM, a stored system prompt included, but not with chats that are still
+running or are only on disk; `null` where the target does not
 measure it (only DeepSeek does) and when the request was never admitted. A value well above
 `prefix_cache_hit_tokens` means that the prompt parts from a kept chat between the positions it can
 resume from, for example inside an edited last message.

@@ -110,6 +110,11 @@ public:
     // After a successful decode/verification gather has joined, record its host service time.
     void record_decode_gather() noexcept { decode_gathers_.observe(slots_.front().elapsed); }
 
+    // The host service time of that round's gathers.
+    [[nodiscard]] std::chrono::nanoseconds decode_gather_time() const noexcept {
+        return slots_.front().elapsed;
+    }
+
     // Read from any thread without joining the feeder or reading its working state.
     [[nodiscard]] EngramStats metrics() const noexcept;
 

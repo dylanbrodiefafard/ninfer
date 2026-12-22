@@ -694,7 +694,7 @@ void qualify_two_instance_readbacks(const LoadedModel& model, ExpertHelperSet& h
 //    helper's next-layer response before the cold helper's first, which a 100 ms response hold
 //    delays; the round joins and the last collected row of each helper is zero;
 //  - cancellation mid-wait: the hot requests are published and the cold ones withheld, and a
-//    cancellation 50 ms later ends the cold imports' wait long before their 60 s request wait;
+//    cancellation 50 ms later ends the cold imports' wait long before their 90 s request wait;
 //    both helpers stay reusable;
 //  - hot seal mid-copy, when the widest round (lanes x round_width) has kExpertMailboxDmaTokens
 //    or more columns: the hot writer of layer 0 claims its guard and holds 300 ms before its

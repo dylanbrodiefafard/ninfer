@@ -152,8 +152,9 @@ constexpr std::size_t kRegistrationProbeBytes = std::size_t{256} << 20;
 
 std::size_t units(std::size_t bytes, std::size_t unit) { return (bytes + unit - 1) / unit; }
 
-// Each mirror readback has its own deadline. A readback that completed while a round outlasted it
-// still counts as done. Discarding a reservation does not change the deadline.
+// Each mirror readback and bank copy has its own deadline. One that completed while a round
+// outlasted it still counts as done; one whose stream could not run while the round waited for a
+// disk fails. Discarding a reservation does not change the deadline.
 constexpr std::chrono::seconds kMirrorReadbackDeadline{30};
 // Sleep between completion queries of a waiting readback.
 constexpr std::chrono::microseconds kMirrorReadbackPoll{100};

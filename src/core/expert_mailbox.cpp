@@ -197,6 +197,7 @@ struct CudaMappedMemory {
 } // namespace
 
 struct ExpertMailbox::Impl {
+    static constexpr std::chrono::seconds kFaultCheckInterval{1};
     ExpertMailboxGeometry geometry;
     std::uint32_t capacity, split_capacity, prefill_capacity;
     std::chrono::nanoseconds decode_round_bound; // from its begin
@@ -227,6 +228,8 @@ struct ExpertMailbox::Impl {
     std::condition_variable_any wake;
     bool armed = false;
     std::chrono::steady_clock::time_point round_deadline;
+    // When the watchdog next looks for a fault of the 5090 in a decode round.
+    std::chrono::steady_clock::time_point fault_check;
     std::jthread watchdog;
     // Starting above 2^32 gives every publication word nonzero halves, so the startup exchange
     // transfers complete 64-bit words.
@@ -338,6 +341,18 @@ struct ExpertMailbox::Impl {
                     armed = false;
                     continue;
                 }
+                // A decode round this old waits for something. If the 5090 faulted, no request will
+                // follow, and finish, blocked on the helper, would see the fault only after the
+                // helper's request wait. finish reports the fault from the CUDA join.
+                if (prefill_requests == 0 && now >= fault_check) {
+                    const cudaError_t status = cudaStreamQuery(cuda_stream);
+                    if (status != cudaSuccess && status != cudaErrorNotReady) {
+                        abort_round();
+                        armed = false;
+                        continue;
+                    }
+                    fault_check = now + kFaultCheckInterval;
+                }
                 wake.wait_until(lock, stop,
                                 std::min(round_deadline, now + std::chrono::milliseconds(10)),
                                 [this] { return !armed; });
@@ -373,7 +388,9 @@ struct ExpertMailbox::Impl {
             host_cancel_requested = false;
             prefill_requests      = requests;
             round_rings           = first_tokens == 0 ? 1 : 2;
-            round_deadline        = std::chrono::steady_clock::now() + deadline;
+            const auto now        = std::chrono::steady_clock::now();
+            round_deadline        = now + deadline;
+            fault_check           = now + kFaultCheckInterval;
             armed                 = true;
         }
         wake.notify_all();

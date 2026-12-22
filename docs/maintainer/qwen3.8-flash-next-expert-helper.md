@@ -530,13 +530,16 @@ or planes into staging, which nothing reads because the Op consumes only the zer
 
 All device polling is bounded. The primary waits at most **5 seconds** for a layer's response,
 counted from its own published request, so a helper that stops answering is found within them. A
-helper waits at most **60 seconds** for a layer's request, because the primary publishes none
-while its forward waits for n-gram or Engram rows from disk, and Linux takes 30 seconds to reset a
-stuck NVMe command; a helper that seals a request slot waits at most 5 seconds for the writer that
-claimed it. Every wait also checks cancellation and a
-latched first-fatal-error record containing sequence/layer/side. One persistent host watchdog
-observes response completion and progress at coarse intervals while armed for a round, with a **75-second round deadline**, 15 seconds past the request wait;
-these are failure bounds, not performance targets. All 48 response words of the round's sequence disarm
+helper waits at most **90 seconds** for a layer's request, because the primary publishes none while
+its forward waits for n-gram or Engram rows from disk, and Linux aborts a stuck NVMe command after
+30 seconds and resets the drive after 60; a helper that seals a request slot waits at most 5 seconds
+for the writer that claimed it. Every wait also checks cancellation and a latched first-fatal-error
+record containing sequence/layer/side. One persistent host watchdog observes response completion and
+progress at coarse intervals while armed for a round, with a **105-second round deadline**, 15
+seconds past the request wait. In a decode round older than a second it also queries the CUDA stream
+once a second, so that a fault of the primary ends the helpers' waits. These are failure bounds, not
+performance targets.
+All 48 response words of the round's sequence disarm
 it even if the host has not called finish; a host stall after completion is not a deadline error.
 Finish blocks on the HIP stream and then the CUDA stream without a polling sleep. Runtime errors
 are latched as typed Host failures only after the watchdog is disarmed and the round marked

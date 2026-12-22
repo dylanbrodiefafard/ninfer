@@ -337,6 +337,11 @@ public:
     // Inspect on the Program's host thread.
     [[nodiscard]] const GraphActivity& graph_activity() const noexcept { return graph_activity_; }
 
+    // Host time of the last decode or verification round's Engram gathers, after that round.
+    [[nodiscard]] std::chrono::nanoseconds decode_gather_time() const noexcept {
+        return feeder_->decode_gather_time();
+    }
+
     [[nodiscard]] const ProgramOptions& options() const noexcept { return options_; }
 
     // Tooling: switches later decode and verify forwards between graph replay (graphs not yet

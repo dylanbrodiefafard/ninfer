@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -59,6 +60,10 @@ dspark_kv_timing_sample(std::uint64_t disk_restore_ticket, bool copy_stream_busy
                ? runtime::AdaptiveTimingSample::KvCopyOverlap
                : runtime::AdaptiveTimingSample::Clean;
 }
+
+// A round whose Engram gathers took longer than this measures the disk, not its draft arm. In
+// production no gather of 477,618 rounds exceeded 25 ms.
+inline constexpr std::chrono::milliseconds kDsparkStalledGather{100};
 
 // One Program transaction, not the intervening executor publication decision. Plain decode
 // settles inside its forward call; DSpark settles in a separate call after publication.

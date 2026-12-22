@@ -87,7 +87,7 @@ public:
     // remain sticky; failed runtime joins retain backing until process exit. No output from
     // the discarded round is licensed.
     void cancel_and_drain() noexcept;
-    // Coarse watchdog: past the round deadline (75 s decode, 300 s prefill) it latches a Host
+    // Coarse watchdog: past the round deadline (105 s decode, 300 s prefill) it latches a Host
     // Deadline and aborts the round, which ends every mailbox ticket and response wait; a runtime
     // fault seen while joining aborts it the same way before the other join. Throws HipError with
     // the latched sequence/layer/side after both join attempts, never licenses failed output. A

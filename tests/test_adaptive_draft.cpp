@@ -964,8 +964,8 @@ void test_nonsteady_rounds_do_not_fit_round_time() {
     constexpr std::uint32_t kLength = 512;
     using Sample                    = rt::AdaptiveTimingSample;
     for (const std::uint32_t arm : {0U, 3U}) {
-        for (const auto sample :
-             {Sample::KvCopyOverlap, Sample::GraphPreparation, Sample::Clamped}) {
+        for (const auto sample : {Sample::KvCopyOverlap, Sample::GraphPreparation, Sample::Clamped,
+                                  Sample::DiskStall}) {
             rt::adaptive_observe_round_time(model, kRows, arm, 0.060F, kLength, sample);
             expect(rt::adaptive_round_time(model, kRows, arm, kLength).source ==
                        rt::AdaptiveTimeSource::Unknown,

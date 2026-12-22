@@ -387,6 +387,9 @@ void failure_case(const std::string& mode, std::uint32_t t = 1) {
                         box.failure().side ==
                             (mode == "hip-deadline" ? ExpertWireSide::Hip : ExpertWireSide::Cuda),
                     "an expired wait lost its cause");
+            const std::chrono::duration<double> waited = std::chrono::steady_clock::now() - start;
+            require(waited.count() >= (mode == "hip-deadline" ? 1.9 : 4.9),
+                    "a wait expired before its bound");
         }
         if (mode == "seal-timeout") {
             require(box.failure().code == ExpertWireError::Deadline,
@@ -976,6 +979,43 @@ void asynchronous_error() {
     }
     require(hip.ready(), "asynchronous CUDA error left HIP work pending");
     std::puts("mailbox asynchronous CUDA failure and non-terminating teardown=ok");
+}
+
+// The 5090 faults in a decode round after finish has begun to wait for the helper, whose import
+// waits for a request that cannot come. The watchdog finds the fault within about a second, far
+// inside the request wait. As in asynchronous_error(), the process and the stream are lost.
+void late_cuda_fault() {
+    cudaStream_t cuda = nullptr;
+    cuda_check(cudaStreamCreateWithFlags(&cuda, cudaStreamNonBlocking));
+    HipStream hip;
+    Panels panels;
+    panels.initialize(hip);
+    {
+        ExpertMailbox box(kGeometry, 1, 0, 0);
+        static_cast<void>(box.begin(1, 0, cuda, hip));
+        panels.helper(box, 0, 1, hip);
+        cuda_check(cudaLaunchHostFunc(
+            cuda, [](void*) { std::this_thread::sleep_for(std::chrono::seconds(2)); }, nullptr));
+        const auto launch = mailbox_test_cuda_error(cuda);
+        require(launch == cudaSuccess || launch == cudaErrorIllegalAddress,
+                "unexpected fault-injection launch status");
+        const auto start = std::chrono::steady_clock::now();
+        bool typed       = false;
+        try {
+            box.finish();
+        } catch (const HipError&) { typed = true; }
+        const std::chrono::duration<double> taken = std::chrono::steady_clock::now() - start;
+        require(typed && box.failure().code == ExpertWireError::Runtime &&
+                    box.failure().side == ExpertWireSide::Host && !box.drained(),
+                "a CUDA fault during the helper's wait did not become a Host Runtime failure");
+        require(hip.ready(), "an aborted decode round left HIP work pending");
+        require(taken.count() >= 1.5 && taken.count() < 6.0,
+                "the helper's wait did not end soon after the CUDA fault");
+        std::printf("mailbox late CUDA fault seconds=%.3f status=ok\n", taken.count());
+    }
+    // The buffers of the failed context cannot be freed.
+    std::fflush(stdout);
+    std::_Exit(EXIT_SUCCESS);
 }
 
 void round_deadline() {
@@ -1900,6 +1940,8 @@ void iq_mapped_failures() {
                         failure.side == test.side && failure.sequence == sequence,
                     "Mapped import lost its failure cause or failed to drain");
             const bool timed_out = test.error == Error::Deadline;
+            require(!timed_out || elapsed >= (test.trigger == StalledHelper ? 4.9 : 1.9),
+                    "a Mapped wait expired before its bound");
             require(elapsed < (timed_out ? 8.0 : 2.0),
                     "Mapped import did not drain within its bounded wait");
             require(std::atomic_ref(slot.response->word).load(std::memory_order_acquire) == failed,
@@ -1966,13 +2008,15 @@ int main(int argc, char** argv) {
             failed_response(true);
             failed_response(false);
         } else if (argc == 2 && std::string_view(argv[1]) == "slow-request") {
-            slow_request(std::chrono::seconds{40});
+            slow_request(std::chrono::seconds{70});
         } else if (argc == 2 && std::string(argv[1]) == "late-finish") {
             late_finish();
         } else if (argc == 2 && std::string(argv[1]) == "host-exception-reuse") {
             host_exception_reuse();
         } else if (argc == 2 && std::string(argv[1]) == "async-error") {
             asynchronous_error();
+        } else if (argc == 2 && std::string_view(argv[1]) == "late-cuda-fault") {
+            late_cuda_fault();
         } else if (argc == 2 && std::string(argv[1]) == "split") {
             split_suite();
         } else if (argc == 2 && std::string_view(argv[1]) == "shared-host-alias") {

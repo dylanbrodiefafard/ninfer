@@ -3,10 +3,11 @@
 
   mailbox   the mailbox test: a hung R9700 found after 5 s, expired request waits, sealed slots, the
             round bound
-  slow      the mailbox test's request that arrives 40 s late
+  slow      the mailbox test's request that arrives 70 s late
+  fault     the mailbox test's 5090 fault in the middle of a round, reported within seconds
   mapped    the failure cases of the mapped import that production uses
   stall     one server on the production command with four running replies. One read of the Engram
-            table sleeps 40 s; every reply must pause that long and then finish
+            table sleeps 70 s; every reply must pause that long and then finish
 
 Without --execute this prints the container command. The parts that this server has passed are not
 run again.
@@ -24,7 +25,7 @@ import deepseek_main_gate as gate
 import deepseek_message_checkpoint_check as base
 
 BUILD = Path("/build/deepseek-1214-disk-stall")
-STALL_SECONDS = 40
+STALL_SECONDS = 70
 REPLIES = 4
 REPLY_TOKENS = 3000
 GATHERS = "ninfer_engram_decode_gather_seconds_bucket"
@@ -33,10 +34,17 @@ MAILBOX = "tests/ninfer_expert_mailbox_test"
 base.ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-disk-stall"
 base.BUILDS = {"after": BUILD}
 base.NAME = "ninfer-deepseek-disk-stall"
-base.MINUTES = {"mailbox": (3, 8), "slow": (1, 3), "mapped": (1, 3), "stall": (5, 12)}
+base.MINUTES = {
+    "mailbox": (3, 8),
+    "slow": (2, 4),
+    "fault": (1, 3),
+    "mapped": (1, 3),
+    "stall": (5, 12),
+}
 base.TESTS = {
     "mailbox": [MAILBOX],
     "slow": [MAILBOX, "slow-request"],
+    "fault": [MAILBOX, "late-cuda-fault"],
     "mapped": [MAILBOX, "iq-mapped-failures"],
 }
 base.ENTRY = base.codec.ENTRY.replace("deepseek_codec_gate.py", Path(__file__).name)
@@ -110,10 +118,10 @@ def stall(output):
         time.sleep(2)
         trigger.touch()
         for thread in threads:
-            thread.join(timeout=300)
+            thread.join(timeout=400)
         after = base.measure(base.body([base.message("user", "Name three colours.")]))
         health = get("/health")[0]
-        slow = gathers_up_to(60) - gathers_up_to(30)
+        slow = gathers_up_to(120) - gathers_up_to(60)
     for index, row in enumerate(results):
         if row["error"] or row["finish"] is None:
             problems.append(f"reply {index} did not finish: {row['error']}")
@@ -124,9 +132,9 @@ def stall(output):
     if health != 200:
         problems.append(f"/health answers {health}")
     if slow != 1:
-        problems.append(f"the metrics count {slow} gathers of 30 to 60 s instead of 1")
+        problems.append(f"the metrics count {slow} gathers of 60 to 120 s instead of 1")
     print(json.dumps(results, indent=1), flush=True)
-    return {"replies": results, "after": after, "gathers_30_to_60_s": slow}, problems
+    return {"replies": results, "after": after, "gathers_60_to_120_s": slow}, problems
 
 
 base.SERVED = {"stall": stall}

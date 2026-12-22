@@ -575,7 +575,9 @@ public:
                         .graph_evictions    = graphs.evictions - graphs_before.evictions,
                         .graph_recaptures   = graphs.recaptures - graphs_before.recaptures,
                         .sample = prepared != 0 ? runtime::AdaptiveTimingSample::GraphPreparation
-                                                : sample};
+                                  : program.decode_gather_time() > kDsparkStalledGather
+                                      ? runtime::AdaptiveTimingSample::DiskStall
+                                      : sample};
     }
 
     [[nodiscard]] LaneRecord& record(std::uint32_t lane) {

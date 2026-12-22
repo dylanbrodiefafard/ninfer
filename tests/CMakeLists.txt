@@ -1166,11 +1166,16 @@ if(NINFER_ENABLE_HIP_EXPERT_HELPER)
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> word-atomicity)
   set_tests_properties(ninfer_expert_mailbox_word_atomicity_test PROPERTIES
     LABELS "cuda;hip;slow" TIMEOUT 300)
-  # A request 40 s late, past the 5 s response wait and the 30 s NVMe command timeout.
+  # A request 70 s late, past the 5 s response wait and the 60 s until Linux resets a stuck drive.
   add_test(NAME ninfer_expert_mailbox_slow_request_test
     COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> slow-request)
   set_tests_properties(ninfer_expert_mailbox_slow_request_test PROPERTIES
-    LABELS "cuda;hip;slow" TIMEOUT 90)
+    LABELS "cuda;hip;slow" TIMEOUT 120)
+  # Poisons its CUDA context, so it needs its own process.
+  add_test(NAME ninfer_expert_mailbox_late_cuda_fault_test
+    COMMAND ${NINFER_TEST_LAUNCHER} $<TARGET_FILE:ninfer_expert_mailbox_test> late-cuda-fault)
+  set_tests_properties(ninfer_expert_mailbox_late_cuda_fault_test PROPERTIES
+    LABELS "cuda;hip;slow" TIMEOUT 120)
   # Preloaded into a server by out/tmp-prod/deepseek_disk_stall_check.py.
   add_library(ninfer_slow_pread SHARED slow_pread.cpp)
   add_test(NAME ninfer_expert_mailbox_late_finish_test
