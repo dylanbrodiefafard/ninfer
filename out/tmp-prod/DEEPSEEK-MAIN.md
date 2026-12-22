@@ -99,7 +99,7 @@ the three gate scripts below with one set of pins, one container name and receip
 
 ```sh
 python3.11 -B out/tmp-prod/deepseek_candidate_gate.py --dry-run
-python3.11 -B out/tmp-prod/deepseek_candidate_gate.py --execute --only parity
+python3.11 -B out/tmp-prod/deepseek_candidate_gate.py --execute --until 08:40 --only parity
 ```
 
 Run the parts in this order, each as its own `--only` step. Repeat a command to resume it.
@@ -114,19 +114,33 @@ Run the parts in this order, each as its own `--only` step. Repeat a command to 
 | `loops` | 7 min | 10 min | whole part | short-loop rules, selected split |
 | `c16` | 9 min | 13 min | mode | graph residency, selected split |
 | all | 101 min | 137 min | | |
+| `ab`, extra pairs | +29 min | +36 min | restart pair | only after an inconclusive C4, see below |
 
 - **One switch.** The split comes only from `complete.json`: `layer-balanced` if `parity` passed and the
   `ab` verdict is `pass`, otherwise `ranked`. The start script adds `--expert-pair-split layer-balanced`
   only when the receipt of the build it starts says so, so older builds never see the option.
 - **`--keep-ranked`** skips the first three parts, or overrules them: the other four then qualify `ranked`.
   Their receipts live in one directory per split, so nothing qualified with one split counts for the other.
-- **Timed parts.** `timing` and `ab` create `out/tmp-prod/TIMED-RUN` in the main checkout before they
-  start, wait up to 25 minutes for a running build, and move the file into the receipts at the end, also
-  after a failure or a stop signal. Only a killed (`SIGKILL`) gate process leaves it behind.
+- **`--until HH:MM`** refuses a part whose estimate does not fit before that local time, and stops a
+  running part then: servers end, receipts of finished pairs, cases and modes stay, and the command
+  resumes the rest later. It is the nearest such time, so a command repeated after it fails.
+- **Extra pairs.** If the A/B misses its bound at C4 with a positive estimate, and every other missed
+  width has an estimate above its bound, four more pairs run in the same launch and the verdict uses all
+  ten. With `--until` they run only if their cap and the caps of the four later parts (36 + 55 min)
+  still fit. Otherwise, or if they do not finish, `ranked` stays. A second look raises the chance of a
+  false pass slightly.
+- **Timed parts.** `timing` and `ab` first take `/tmp/ninfer-build.lock` and hold it to the end. Only then
+  do they create `out/tmp-prod/TIMED-RUN` in the main checkout: builders wait for that file while they
+  hold the lock, so the other order would deadlock. Small compiles that take no lock are waited for.
+  Both waits together last at most 25 minutes. The file moves into the receipts at the end, also after a
+  failure or a stop signal; only a killed (`SIGKILL`) gate process leaves it behind.
+- **`timing` is optional.** Without its receipt the split and `complete.json` do not change.
 - **Parity.** Twelve lanes of random tokens, prefilled in replay mode and decoded with the same inputs
   under both splits. Graph and eager logits must be identical within each run. Between the splits, the
   mean KL must stay within 0.025. The top token must agree on 95% of the rows, or on as many as batching
-  alone leaves equal in the same runs, less 3 points: on random tokens decomp reaches only about 92% there.
+  alone leaves equal in the `ranked` run, less 3 points: on random tokens decomp reaches only about 93%
+  there. The gate prints INSPECT for a top-1 result within 3 points below the limit, or a mean KL above
+  0.018. After a failure the logits stay in the attempt's directory.
 - **Comparison with `deepseek-main-next`.** The `ranked` arm stands for it, so no A/B of the two binaries
   is planned: no kernel, Op or GPU schedule differs, `ranked` places every record as before, and the loop
   guard costs about 25 ns per token on the CPU. After `ab`, the gate also prints the `ranked` visits

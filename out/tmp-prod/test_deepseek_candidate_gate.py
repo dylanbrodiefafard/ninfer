@@ -4,9 +4,11 @@ import contextlib
 import io
 import json
 import math
+import subprocess
 import tempfile
 import unittest
 from array import array
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -53,6 +55,9 @@ class CandidateGateTest(unittest.TestCase):
         self.comparison("inconclusive")
         self.assertEqual(candidate.selected_split(self.root), "ranked")
         self.comparison("pass")
+        # The timing report explains the result but does not decide it.
+        (self.root / "timing.json").unlink()
+        self.assertEqual(candidate.selected_split(self.root), "layer-balanced")
         (self.root / "parity.json").unlink()
         self.assertIsNone(candidate.selected_split(self.root))
         write(self.root / "keep-ranked.json", {})
@@ -63,6 +68,7 @@ class CandidateGateTest(unittest.TestCase):
         self.qualify("ranked", "r")
         self.assertIsNone(self.finish())
         self.qualify("layer-balanced", "b")
+        (self.root / "timing.json").unlink()
         done = self.finish()
         self.assertEqual(
             (done["status"], done["expert_pair_split"]), ("complete", "layer-balanced")
@@ -79,18 +85,23 @@ class CandidateGateTest(unittest.TestCase):
         self.assertEqual(candidate.unfinished(self.root, parts), parts)
         candidate.require_order(self.root, parts)
         candidate.require_order(self.root, ["ab"])
-        with self.assertRaisesRegex(RuntimeError, "run parity, timing, ab first"):
+        with self.assertRaisesRegex(RuntimeError, "run parity, ab first"):
             candidate.require_order(self.root, ["engine"])
         with self.assertRaisesRegex(RuntimeError, "run parity first"):
-            candidate.require_order(self.root, ["timing", "ab", "engine"])
+            candidate.require_order(self.root, ["ab", "engine"])
         write(self.root / "keep-ranked.json", {})
         candidate.require_order(self.root, ["engine"])
         self.assertEqual(candidate.unfinished(self.root, parts), parts[3:])
 
     def test_timed_run_marker_is_moved_away_even_after_a_failure(self):
-        marker = self.root / "TIMED-RUN"
+        marker, lock = self.root / "TIMED-RUN", self.root / "build.lock"
+
+        def lock_is_free():
+            return not subprocess.run(["flock", "-n", lock, "true"], check=False).returncode
+
         with (
-            mock.patch.multiple(candidate, TIMED_RUN=marker, ROOT=self.root),
+            mock.patch.multiple(candidate, TIMED_RUN=marker, ROOT=self.root, BUILD_LOCK=lock),
+            contextlib.redirect_stdout(io.StringIO()),
             mock.patch.object(candidate, "builds_running", side_effect=[True, False]),
             mock.patch.object(candidate.time, "sleep"),
         ):
@@ -98,9 +109,22 @@ class CandidateGateTest(unittest.TestCase):
                 self.assertFalse(marker.exists())
             with self.assertRaises(SystemExit), candidate.timed_run(["ab"]):
                 self.assertTrue(marker.exists())
+                self.assertFalse(lock_is_free())
                 raise SystemExit(143)
             self.assertFalse(marker.exists())
             self.assertEqual(len(list(self.root.glob("timed-run-*.json"))), 1)
+            self.assertTrue(lock_is_free())
+            # A builder that waits for the marker holds the lock. Creating the marker first would
+            # leave both waiting, so without the lock there must be no marker.
+            with (
+                lock.open("a") as builder,
+                mock.patch.object(candidate, "BUILD_WAIT_S", 1),
+                self.assertRaisesRegex(RuntimeError, "build lock"),
+            ):
+                candidate.fcntl.flock(builder, candidate.fcntl.LOCK_EX)
+                with candidate.timed_run(["timing"]):
+                    self.fail("a timed run started beside a locked build")
+            self.assertFalse(marker.exists())
             # Another timed run owns the marker, so this one neither starts nor removes it.
             marker.touch()
             with self.assertRaises(FileExistsError), candidate.timed_run(["ab"]):
@@ -125,11 +149,20 @@ class CandidateGateTest(unittest.TestCase):
     def test_parity_limits_follow_the_packs_own_batching_noise(self):
         def verdict(kl, agree):
             rows = [(False, kl, index < agree) for index in range(100)]
-            return candidate.parity_verdict(rows, {"ranked": BATCHED})
+            return candidate.parity_verdict(rows, {"ranked": BATCHED, "layer-balanced": bad})
+
+        # A faulty balanced split must not lower the limit through its own batching noise.
+        bad = {"batched": {"12": {"rows": 100, "top1": 0.5, "kl_mean": 1.0}}}
 
         self.assertTrue(verdict(0.01, 90)["ok"])
         self.assertFalse(verdict(0.01, 85)["ok"])
         self.assertFalse(verdict(0.03, 99)["ok"])
+        self.assertEqual(verdict(0.01, 90)["inspect"], [])
+        # A narrow miss fails but asks for a look; so does a high KL that still passes.
+        self.assertIn("just below the limit", verdict(0.01, 88)["inspect"][0])
+        self.assertEqual(verdict(0.01, 80)["inspect"], [])
+        self.assertTrue(verdict(0.02, 95)["ok"])
+        self.assertIn("mean KL", verdict(0.02, 95)["inspect"][0])
         # Rejected verify columns are written to the file but carry distractor tokens.
         self.assertEqual((len(candidate.p5_rows()), sum(candidate.p5_rows())), (492, 436))
 
@@ -164,7 +197,7 @@ class CandidateGateTest(unittest.TestCase):
             mock.patch.object(candidate, "require_locks"),
             contextlib.redirect_stdout(io.StringIO()),
         ):
-            candidate.worker(list(candidate.PARTS), self.root)
+            candidate.worker(list(candidate.PARTS), None, self.root)
         self.assertEqual(seen["ab"], (self.root, self.root, ["server", "pack"]))
         place = self.root / "layer-balanced"
         flags = ["server", "pack", "--expert-pair-split", "layer-balanced"]
@@ -182,7 +215,11 @@ class CandidateGateTest(unittest.TestCase):
         self.assertIn(f"type=bind,src={candidate.gate.RECOVERY},dst=/private", argv)
         self.assertEqual(argv[argv.index("--name") + 1], candidate.NAME)
         self.assertIn("deepseek_candidate_gate.py --worker", argv[argv.index("-ec") + 1])
-        self.assertEqual(argv[-2:], [str(60 * candidate.PARTS["ab"][1]), "--only=ab"])
+        cap = 60 * (candidate.PARTS["ab"][1] + candidate.EXTRA_MIN[1])
+        self.assertEqual(argv[-2:], [str(cap), "--only=ab"])
+        with mock.patch.object(candidate.time, "time", return_value=1000.0):
+            argv = candidate.launch_argv(config, ["engine"], 1600.0)
+        self.assertEqual(argv[-3:], ["600", "--only=engine", "--stop-at=1600"])
         self.assertLessEqual(
             {
                 "deepseek_candidate_gate.py",
@@ -194,6 +231,121 @@ class CandidateGateTest(unittest.TestCase):
             },
             set(candidate.gate_sources()),
         )
+
+    def test_until_is_the_nearest_such_time_and_never_a_day_away(self):
+        def parse(text, now):
+            return candidate.parse_until(text, datetime.fromisoformat(now).astimezone())
+
+        morning = datetime.fromisoformat("2026-12-22 08:40").timestamp()
+        self.assertEqual(parse("08:40", "2026-12-21 22:50"), morning)
+        self.assertEqual(parse("8:40", "2026-12-22 08:39"), morning)
+        self.assertEqual(parse("2026-12-22 08:40", "2026-12-21 10:00"), morning)
+        with self.assertRaisesRegex(ValueError, "already passed"):
+            parse("08:40", "2026-12-22 08:41")
+
+    def test_no_part_starts_that_cannot_finish_before_the_stop_time(self):
+        with mock.patch.object(candidate.time, "time", return_value=0.0):
+            candidate.require_time(self.root, "engine", None)
+            candidate.require_time(self.root, "engine", 60 * 16)
+            with self.assertRaisesRegex(TimeoutError, "engine needs about 16 min and only 15"):
+                candidate.require_time(self.root, "engine", 60 * 15)
+            with self.assertRaises(TimeoutError):
+                candidate.require_time(self.root, "ab", 60 * 20)
+            # Finished pairs are not repeated.
+            for pair in range(4):
+                write(self.root / "ab" / f"pair-{pair}.json", {})
+            candidate.require_time(self.root, "ab", 60 * 20)
+
+    def test_worker_gives_no_part_time_beyond_the_stop_time(self):
+        limits = []
+
+        def engine(_place, _output, _config, limit):
+            limits.append(limit)
+            return {}
+
+        write(self.root / "plan.json", {"argv": ["server", "pack"]})
+        write(self.root / "keep-ranked.json", {})
+        with (
+            mock.patch.object(candidate, "RUN", {"engine": engine}),
+            mock.patch.object(candidate, "verify_inputs"),
+            mock.patch.object(candidate.gate, "check_memory"),
+            mock.patch.object(candidate, "require_locks"),
+            mock.patch.object(candidate.time, "time", return_value=0.0),
+            mock.patch.object(candidate.time, "monotonic", return_value=500.0),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            candidate.worker(["engine"], 60 * 17.0, self.root)
+        self.assertEqual(limits, [500 + 60 * 17 - 30])
+
+    def test_extra_pairs_follow_only_a_promising_c4_result_with_time_left(self):
+        def report(c1=0.0, c4=3.0, unmet=("C4",)):
+            widths = {
+                name: {
+                    "full_width_tok_s": {"delta_pct": delta},
+                    "lower_bound_must_exceed_pct": bound,
+                }
+                for name, delta, bound in (("C1", c1, -1), ("C4", c4, 0))
+            }
+            result = "inconclusive" if unmet else "pass"
+            return {"verdict": {"result": result, "unmet": list(unmet)}, "widths": widths}
+
+        self.assertTrue(candidate.wants_extra_pairs(report()))
+        self.assertTrue(candidate.wants_extra_pairs(report(unmet=("C1", "C4"))))
+        self.assertFalse(candidate.wants_extra_pairs(report(unmet=())))
+        self.assertFalse(candidate.wants_extra_pairs(report(c4=-1.0)))
+        self.assertFalse(candidate.wants_extra_pairs(report(c1=-3.0, unmet=("C1", "C4"))))
+        self.assertFalse(candidate.wants_extra_pairs(report(unmet=("C1",))))
+
+        def compare(second, stop_at):
+            """Run the comparison; the second call sees the extra pairs."""
+            counts = []
+
+            def ab_part(*_args):
+                counts.append(candidate.balance.PAIRS)
+                if len(counts) == 1:
+                    return report()
+                if isinstance(second, Exception):
+                    raise second
+                return second
+
+            with (
+                mock.patch.object(candidate.balance, "ab_part", ab_part),
+                mock.patch.object(candidate.time, "time", return_value=0.0),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                value = candidate.compared_pairs(self.root, self.root, {}, 0, stop_at)
+            self.assertEqual(candidate.balance.PAIRS, 6)
+            return counts, value["extra_pairs"], value["verdict"]["result"]
+
+        won = report(unmet=())
+        self.assertEqual(compare(won, None), ([6, 10], "run", "pass"))
+        # 36 minutes for the pairs, then 55 for the four parts that need the split.
+        self.assertEqual(compare(won, 60 * 91), ([6, 10], "run", "pass"))
+        self.assertEqual(compare(won, 60 * 90), ([6], "no time", "inconclusive"))
+        late = compare(TimeoutError("late"), None)
+        self.assertEqual(late, ([6, 10], "unfinished", "inconclusive"))
+
+    def test_extra_pairs_stay_balanced_and_have_an_interval(self):
+        extra = range(6, 6 + candidate.EXTRA_PAIRS)
+        firsts = [candidate.balance.pair_order(pair)[0] for pair in extra]
+        cells = [candidate.balance.pair_cells(pair)[0].name for pair in extra]
+        self.assertEqual(firsts.count("ranked"), 2)
+        self.assertEqual(len(set(zip(firsts, cells, strict=True))), 4)
+        interval = candidate.gate.paired_interval([0.05, 0.03] * 5, 4)
+        self.assertGreater(interval["ci95_pct"][0], 0)
+
+    def test_running_builds_are_recognized_by_their_paths_or_targets(self):
+        def build(*words):
+            return candidate.is_build(b"\0".join(word.encode() for word in words) + b"\0")
+
+        self.assertTrue(build("cmake", "--build", "/build/deepseek-1214-iq3", "-j", "16"))
+        self.assertTrue(build("ninja", "-j", "16", "ninfer_iq_expert_partition_test"))
+        self.assertTrue(build("/usr/local/cuda/bin/nvcc", "-I/build/x/source/include", "-c"))
+        self.assertTrue(build("/usr/libexec/gcc/13/cc1plus", "-quiet", "-I", "/build/x/source"))
+        # Another project's build, a client that only names a build, and an ended process.
+        self.assertFalse(build("/usr/bin/ninja", "-j", "8", "all_source", "build/AFLE/code.bin"))
+        self.assertFalse(build("docker", "exec", "x", "cat", "/build/x/source-revision"))
+        self.assertFalse(candidate.is_build(b""))
 
     def test_drift_compares_matching_prompts_only(self):
         def cells(speed, widths):
