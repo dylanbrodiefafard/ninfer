@@ -200,14 +200,15 @@ int main(int argc, char** argv) {
                 inventory = read_list(path, mirror_floor);
             }
             const auto compiled = inventory.files.helper_codecs;
-            for (const bool released : {false, true}) {
-                if (released && !inventory.files.mixed_layers) { continue; }
+            // Which of the MXB3 and MXFP4 records an R9700 may own.
+            enum class Pins { Both, Mxfp4, None };
+            for (const auto pins : {Pins::Both, Pins::Mxfp4, Pins::None}) {
+                if (pins != Pins::Both && !inventory.files.mixed_layers) { continue; }
                 inventory.files.helper_codecs = compiled;
-                if (released) { inventory.files.helper_codecs.fill(true); }
-                if (!released && inventory.files.mixed_layers) {
-                    for (std::size_t c = 0; c < ops::kIqExpertCodecCount; ++c) {
-                        inventory.files.helper_codecs[c] = ops::kIqExpertCodecs[c].helper_default;
-                    }
+                if (inventory.files.mixed_layers) {
+                    auto& helper                 = inventory.files.helper_codecs;
+                    helper[codec_index("mxb3")]  = pins != Pins::Both;
+                    helper[codec_index("mxfp4")] = pins == Pins::None;
                 }
                 for (const auto mode : {ds::ExpertPairPlacementMode::RankedMirrors,
                                         ds::ExpertPairPlacementMode::LayerBalanced}) {
@@ -223,7 +224,10 @@ int main(int argc, char** argv) {
                     std::printf(
                         "%-14s %-8s %-8s n=%zu server-model %.3f | ms at T=1 %.2f T=5 %.2f "
                         "T=13 %.2f | without launches %.2f %.2f",
-                        name.c_str(), released ? "released" : "pinned",
+                        name.c_str(),
+                        pins == Pins::Both    ? "pinned"
+                        : pins == Pins::Mxfp4 ? "mxfp4pin"
+                                              : "released",
                         mode == ds::ExpertPairPlacementMode::RankedMirrors ? "ranked" : "balanced",
                         inventory.counts.size(), server, round_ms(inventory, plan, 1),
                         round_ms(inventory, plan, 5), round_ms(inventory, plan, 13),
