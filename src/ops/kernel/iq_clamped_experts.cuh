@@ -49,8 +49,9 @@
 //            super-blocks per warp).
 // A lane reads 80 bytes of an MXFP4 chunk and 66 of an MXB3_BOOK64 chunk against 28 to 37 for the
 // IQ codecs, so a prefetched pair takes 34 to 40 registers: these two keep two gate|up and one down
-// CTA per SM (large_chunk), at least the IQ codecs' bytes in flight per SM. Partials go through
-// shared memory partial[ks][tile][16 rows][8 columns].
+// CTA per SM (large_chunk). MXB3_BOOK64 then has 34 KB gate|up and 25 KB down in flight per SM,
+// against at most 28 KB in each for the IQ codecs. Partials go through shared memory
+// partial[ks][tile][16 rows][8 columns].
 //
 // Wide route (jobs of at most 64 columns). A CTA of 16 warps covers 16 tiles; warp w owns tile w
 // over the whole K, for the job's columns rounded up to a power-of-two count of eight-column

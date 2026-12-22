@@ -858,9 +858,9 @@ constexpr MixedPairs kIqMixedPairs{{
 // MXB3 in either plane beside every other codec, MXFP4 included.
 constexpr MixedPairs kMxb3MixedPairs{{
     {IqExpertCodec::Mxb3, IqExpertCodec::Iq1M},
-    {IqExpertCodec::Iq2Xxs, IqExpertCodec::Mxb3},
-    {IqExpertCodec::Mxb3, IqExpertCodec::Mxfp4},
     {IqExpertCodec::Mxfp4, IqExpertCodec::Mxb3},
+    {IqExpertCodec::Mxb3, IqExpertCodec::Mxfp4},
+    {IqExpertCodec::Iq2Xxs, IqExpertCodec::Mxb3},
     {IqExpertCodec::Mxb3, IqExpertCodec::Mxb3},
     {IqExpertCodec::Mxb3, IqExpertCodec::Iq2Xs},
     {IqExpertCodec::Iq2Xs, IqExpertCodec::Mxb3},
