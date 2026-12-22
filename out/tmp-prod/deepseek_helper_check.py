@@ -25,8 +25,8 @@ Running `op`, `sanitizer`, `disk` or `kernels` again skips the steps that passed
 binary.
 
 --adopt runs on the CPU. It takes over a pass of `op`, `sanitizer`, `disk` or `kernels` from the
-build before the last change to the server, if the part's programs and every compiled Op are
-byte-identical. The other parts test code that the server shares, so they run on every build.
+build before the last change to the server, if the part's programs and every compiled object but the
+Engine's own are byte-identical. The other parts run on every build.
 """
 
 import argparse
@@ -111,15 +111,15 @@ MODES = {
     "engine": "--engine-partial-fault",
     "recheck": "--record-recheck",
 }
-# The programs of the parts that --adopt accepts. The other parts run code that the server shares.
+# The programs of the parts that --adopt accepts. The others run on every build.
 ADOPTED_PROGRAMS = {
     "op": OP_TESTS,
     "sanitizer": (PAIR_TEST,),
     "disk": tuple(DISK_TESTS),
     "kernels": (codec.HIP_TEST, KERNEL_BENCH, "bench-base/today"),
 }
-# The compiled Ops of both kinds of card, which the tests and the server link.
-OP_OBJECTS = ("src/CMakeFiles/ninfer_ops.dir", "src/CMakeFiles/ninfer_hip_ops.dir")
+# The one object that the change to the server may alter.
+CHANGED_OBJECT = "src/CMakeFiles/ninfer_engine.dir/runtime/engine/engine.cpp.o"
 ENTRY = codec.ENTRY.replace("deepseek_codec_gate.py --worker", Path(__file__).name)
 
 
@@ -464,29 +464,38 @@ def builder_digests(build, paths):
 
 
 def adopt(part):
-    """Take over the earlier build's pass of a part whose programs and Ops are byte-identical."""
+    """Take over the earlier build's pass of a part.
+
+    Its programs, and every object of the server but CHANGED_OBJECT, must be byte-identical.
+    """
+    if any(ROOT.glob(f"{part}*")):
+        raise RuntimeError(f"{part} has already run on this build or been taken over")
     earlier = EARLIER_ROOT / f"{part}.json"
     value = json.loads(earlier.read_text())
     tested = (gate.SERVER, codec.HIP_TEST)
     if builder_digests(EARLIER_BUILD, tested) != value["binaries"]:
         raise RuntimeError(f"{earlier} is not of {EARLIER_BUILD} as it is now")
     programs = ADOPTED_PROGRAMS[part]
-    find = ("find", *OP_OBJECTS, "-name", "*.o")
+    find = ("find", "src", "-name", "*.o", "-not", "-path", CHANGED_OBJECT)
     objects = [
         sorted(gate.run("docker", "exec", "-w", str(build), gate.BUILDER, *find).split())
         for build in (EARLIER_BUILD, BUILD)
     ]
     if not objects[0] or objects[0] != objects[1]:
-        raise RuntimeError("the two builds have different Op objects")
+        raise RuntimeError("the two builds have different objects")
     old, new = (
         builder_digests(build, (*programs, *objects[0])) for build in (EARLIER_BUILD, BUILD)
     )
     if changed := [path for path in old if old[path] != new[path]]:
         raise RuntimeError(f"run {part} on this build, it differs in {changed}")
+    # The programs must also be those that ran. The benchmarks of `kernels` have no step receipt.
+    steps = [json.loads(path.read_text()) for path in EARLIER_ROOT.glob("step-*.json")]
+    for path in programs:
+        ran = {step["sha256"] for step in steps if str(EARLIER_BUILD / path) in step["argv"]}
+        if ran != {old[path]} and not path.startswith("bench"):
+            raise RuntimeError(f"{path} of {EARLIER_BUILD} is not the program that passed")
     ROOT.mkdir(mode=0o700, exist_ok=True)
     target = ROOT / f"{part}.json"
-    if target.exists():
-        raise RuntimeError(f"{target} exists already")
     origin = {"build": EARLIER_BUILD.name, "receipt_sha256": gate.digest(earlier)}
     codec.atomic_json(
         target,
@@ -497,7 +506,7 @@ def adopt(part):
             "adopted_from": origin,
         },
     )
-    print(f"{part}: taken over from {EARLIER_BUILD.name}, {len(objects[0])} Op objects identical")
+    print(f"{part}: taken over from {EARLIER_BUILD.name}, {len(objects[0])} objects identical")
 
 
 def check_source():
