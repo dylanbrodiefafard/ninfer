@@ -408,8 +408,8 @@ struct EngineOptions {
     bool expert_flex_mirrors = false;
     std::string expert_profile; // DeepSeek 1214 superset: empty selects the artifact default.
     // DeepSeek decomp with two static helpers only: the records the 5090 must own, as auto, none
-    // or the path of a layer:source list. Empty is auto, which pins every record with a plane whose
-    // R9700 kernels are not qualified (MXFP4). Other targets reject a value.
+    // or the path of a layer:source list. Empty is auto, which pins the source MXFP4 records
+    // of a pack without per-record codecs. Other targets reject a value.
     std::string expert_primary_pins;
     // DeepSeek with two static helpers only; unset selects ExpertPairSplit::Ranked. Other targets
     // and layouts reject a value.
