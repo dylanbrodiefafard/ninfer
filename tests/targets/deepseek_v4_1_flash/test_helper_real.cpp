@@ -658,6 +658,7 @@ private:
 
     [[nodiscard]] std::vector<std::int64_t> lane_positions() const {
         std::vector<std::int64_t> positions;
+        positions.reserve(open_.size());
         for (const ds::Lane lane : open_) { positions.push_back(program_.position(lane)); }
         return positions;
     }
