@@ -166,8 +166,8 @@ TIMED = ("speed", *EXTRA_SPEED)
 EVENING = (
     (False, "correct"),
     *((False, part) for part in ("speed", "speed-2")),
-    (True, "speed"),
     ("codec", "served"),
+    (True, "speed"),
     *((False, part) for part in ("speed-3", "speed-4")),
     *((True, part) for part in EXTRA_SPEED),
     *((False, part) for part in ("startup", "longctx", "server")),
@@ -176,8 +176,8 @@ EVENING = (
     *((False, part) for part in ("coding", "leaks", "turns", "replies", "starts")),
     *((True, part) for part in ("coding", "leaks", "turns", "replies", "starts")),
 )
-# The codec gate of this very build. Its race check needs no repeat: tested_kernels() requires the kernels
-# of the build that passed it.
+# The codec gate of this very build. Its race check is not repeated: the one of the build whose kernels
+# tested_kernels() requires counts.
 CODEC_PARTS = tuple(part for owner, part in EVENING if owner == "codec")
 CODEC_MINUTES = {
     part: codec.minutes(part)[0] for part in CODEC_PARTS
@@ -1214,6 +1214,8 @@ def codec_gate_missing(config):
         return "sealed for another build"
     if missing := [part for part in CODEC_PARTS if not codec_part_done(part)]:
         return f"unfinished: {', '.join(missing)}"
+    if not (codec.ROOT / "racecheck.json").is_file():
+        return f"unfinished: racecheck, in {codec.ROOT}"
     return None
 
 
@@ -1510,6 +1512,8 @@ def play_changes(over, play_from, now):
         while times and start <= times[-1][1]:
             start = min(start, times.pop()[0])  # Joined: that end was not one.
         times.append([start, math.inf])
+    elif play_from:
+        times[-1][0] = min(times[-1][0], nearest(play_from, now))
     save_play(times)
     state = "over: the timed parts that are left come next" if over else "on: no timed part starts"
     print(f"{now:%H:%M}: play is {state}")
@@ -1628,7 +1632,13 @@ def codec_part(part, until, may_start):
     may_start()
     script = Path(codec.__file__).resolve()
     argv = [sys.executable, "-B", script, "--build", BUILD.name, "--execute", "--only", part]
-    code = subprocess.run(argv, check=False).returncode
+    with subprocess.Popen(argv) as child:
+        try:
+            code = child.wait()
+        except BaseException:
+            child.terminate()  # It stops its container and removes TIMED-RUN.
+            child.wait()
+            raise
     if code == 0:
         return None
     print(f"FAILED codec gate {part}", flush=True)

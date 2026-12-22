@@ -42,7 +42,7 @@ def check_reader(pack, samples):
             elif stored[0] == "book":
                 weights = books.decode(*stored[1]).double()
             elif stored[0] == "vector":
-                weights = forward.vector_weights(*stored[1]).double()
+                weights = forward.vector_weights(*stored[1], torch.float32).double()
             else:
                 weights = decode.gguf(*stored)[0].double()
             error = float(((weights - exact) ** 2).sum() / (exact**2).sum())

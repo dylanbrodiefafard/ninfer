@@ -94,7 +94,11 @@ $G --play-on
 From 19:00 the ValCraft server may use every CPU, so no timed part starts that would end after 19:00. After
 `--play-over` the timed parts that are left come next, as soon as the running part ends. Without `--play-over` they
 run from 04:30 on (`--speed-latest`). Before play has begun, a repeated command may change `--play-from`; later only
-an earlier time counts. A failed part gives a line `FAILED ...` at the very end of the output. `--report` works at any time, `--dry-run` shows the parts of one pack.
+an earlier time counts. `--play-over` before 19:00 is undone when the command is repeated with `--play-from 19:00`. Say
+`--play-over` by Wednesday morning in any case: an open end marks the pairs of the next evening as well.
+
+**Watch the output for lines that begin with `FAILED`.** They appear at once and again at the very end, which can be
+hours later. A failed codec gate part shows at about 20:00. `--report` works at any time, `--dry-run` shows the parts of one pack.
 `--baseline-split` must be the split that production uses with 03u4n on Tuesday.
 
 A takes over from B's campaign what does not depend on A, and only finished work of the same build and settings:
@@ -116,7 +120,7 @@ A takes over from B's campaign what does not depend on A, and only finished work
 | A: `correct`, `startup`, `longctx` | 44 | 20:48 |
 | B: the rest without speed, with A's scores | 283 | 01:33 |
 | A: the rest without speed | 68 | 02:40 |
-| after play: A's 4 pairs, codec gate `served`, B's last 4, A's extra 6 | 39 + 14 + 40 + 60 | 2 h 35 min, at whatever time play ends |
+| after play: codec gate `served`, A's 4 pairs, B's last 4, A's extra 6 | 14 + 39 + 40 + 60 | 2 h 35 min, at whatever time play ends |
 
 - Play ends before 02:40: everything is done by about 05:15. The later the timed parts start, the later the others end.
 - Nobody reports the end: the timed parts run from 04:30 to about 07:05, and the report marks their legs.
@@ -126,7 +130,9 @@ A takes over from B's campaign what does not depend on A, and only finished work
   accept B if a loss of about 8% at C1 would be tolerable. That is not enough to tell the expected loss of 3-4% from
   zero, or B from A. A has 4 to 10 marked pairs, for information only.
 - **The codec gate decides about everything.** B's first pairs run before it. If it fails and the fix changes the
-  build, all results of the evening are void, and the packs need a new seal. Without its pass there is no receipt.
+  build, all results of the evening are void, and the packs need a new seal. Without its pass, `served` included, there
+  is no receipt, and `--without` cannot excuse it. The race check comes from tonight's codec gate of the six-codec
+  server: `--seal` needs its plan, and the receipt needs its `racecheck.json`.
 
 The runner records the host's busy CPUs for every leg. `--report` shows them and names legs far above the median. The
 speed intervals and the comparison of B with A use the quiet pairs alone; the pairs under play stand apart.

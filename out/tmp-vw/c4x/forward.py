@@ -199,9 +199,10 @@ def vector_rows(plane, rows, columns):
     return *(field.to(torch.uint8) for field in fields), table
 
 
-def vector_weights(codes, described, base, table):
-    """A VQ4B6 matrix as BF16: entry times (5 + gain) times (1 + (B mod 8) / 8) 2^(B // 8 - 32). Bit 5
-    of a code complements the entry's four values, and bit 5 of a descriptor the last two of each."""
+def vector_weights(codes, described, base, table, dtype=torch.bfloat16):
+    """A VQ4B6 matrix, rounded to `dtype` (FP32 holds it exactly): entry times (5 + gain) times
+    (1 + (B mod 8) / 8) 2^(B // 8 - 32). Bit 5 of a code complements the entry's four values, and bit 5 of
+    a descriptor the last two of each."""
     described, base = described.repeat_interleave(8, 1).long(), base.long()
     values = table[described & 31, codes.long() & 31]
     flip = (codes >> 5)[..., None].expand(*codes.shape, 4).clone()
@@ -209,7 +210,7 @@ def vector_weights(codes, described, base, table):
     values = torch.where(flip != 0, ~values, values).float()
     scale = torch.ldexp(1 + (base & 7) / 8, (base >> 3) - 32).repeat_interleave(64, 1)
     weights = values * ((5 + (described >> 6)) * scale)[..., None]
-    return weights.flatten(1).to(torch.bfloat16)
+    return weights.flatten(1).to(dtype)
 
 
 PACK_PARTS = (("gate_up", 4608, 5120), ("down", 5120, 2304))

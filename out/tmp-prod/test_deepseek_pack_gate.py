@@ -424,13 +424,14 @@ def host(tmp_path, monkeypatch):
         run(tmp_path, "codec", argv[-1], pack.CODEC_MINUTES[argv[-1]])
         if argv[-1] == "program":
             (tmp_path / "program-logits.json").write_text('{"passed": true}')
-        return SimpleNamespace(returncode=0)
+        child = SimpleNamespace(wait=lambda: 0)
+        return contextlib.nullcontext(child)
 
     monkeypatch.setattr(pack, "datetime", Clock)
     monkeypatch.setattr(pack, "time", SimpleNamespace(
         time=lambda: state.now, sleep=advance, ctime=lambda: "now"))  # fmt: skip
     monkeypatch.setattr(pack, "run_part", run_part)
-    monkeypatch.setattr(pack.subprocess, "run", codec_gate)
+    monkeypatch.setattr(pack.subprocess, "Popen", codec_gate)
     monkeypatch.setattr(pack.gate, "locks_free", lambda: True)
     monkeypatch.setattr(pack, "open_campaign", lambda *_: contextlib.nullcontext())
     monkeypatch.setattr(pack, "take_shared", lambda *_: None)
@@ -443,7 +444,7 @@ def host(tmp_path, monkeypatch):
     return state
 
 
-def test_an_evening_without_an_end_of_play_times_nothing_during_it(host):
+def test_an_evening_without_an_end_of_play_times_nothing_during_it(host, monkeypatch):
     host.run()
     names = [row[:2] for row in host.order]
     # Six speed pairs end before 19:00; then everything that is not timed goes on.
@@ -458,6 +459,9 @@ def test_an_evening_without_an_end_of_play_times_nothing_during_it(host):
         [(name, part) for name in "ab" for part in pack.PARTS]
         + [("codec", part) for part in pack.CODEC_PARTS]
     )
+    monkeypatch.setattr(pack.codec, "ROOT", host.sides[0][0])
+    assert "racecheck" in pack.codec_gate_missing(host.sides[0][1])
+    (pack.codec.ROOT / "racecheck.json").write_text("{}")
     assert pack.codec_gate_missing(host.sides[0][1]) is None
 
 
@@ -494,6 +498,25 @@ def test_an_evening_needs_the_codec_gate_of_its_build(host):
         host.run()
 
 
+def test_a_stopped_evening_ends_the_codec_gate_in_order(tmp_path, monkeypatch):
+    class Child:
+        code, calls = None, []
+
+        def wait(self):
+            if not self.calls:
+                raise SystemExit(143)
+
+        def terminate(self):
+            self.calls.append("terminate")
+
+    monkeypatch.setattr(pack, "CODEC_ROOT", tmp_path)
+    monkeypatch.setattr(pack.gate, "locks_free", lambda: True)
+    monkeypatch.setattr(pack.subprocess, "Popen", lambda *_: contextlib.nullcontext(Child()))
+    with pytest.raises(SystemExit):
+        pack.codec_part("served", None, lambda: None)
+    assert Child.calls == ["terminate"]
+
+
 def test_repeated_commands_keep_the_hours_of_play(tmp_path, monkeypatch):
     monkeypatch.setattr(pack, "PLAY", tmp_path / "play.json")
     seven = at(22, 19).timestamp()
@@ -512,7 +535,8 @@ def test_repeated_commands_keep_the_hours_of_play(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="nobody plays"):
         pack.play_changes(True, None, at(23, 1))
     pack.play_changes(False, None, at(23, 2))
-    assert pack.play_intervals()[1] == [at(23, 2).timestamp(), math.inf]
+    pack.play_changes(False, "01:50", at(23, 2, 5))
+    assert pack.play_intervals()[1] == [at(23, 1, 50).timestamp(), math.inf]
     pack.play_changes(True, None, at(23, 3))
     pack.play_changes(False, "23:00", at(23, 3, 10))  # Both ends were wrong.
     assert pack.play_intervals() == [[at(22, 18, 30).timestamp(), math.inf]]
