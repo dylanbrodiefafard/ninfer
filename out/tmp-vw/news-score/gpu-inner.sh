@@ -2,7 +2,8 @@
 # Invoked by gpu.sh with the lock of the selected cards already held.
 set -euo pipefail
 D=$(dirname -- "$(realpath -- "$0")")
-# shellcheck source=out/tmp-vw/news-score/c3env.sh
+# c3env.sh is checked on its own.
+# shellcheck source=/dev/null
 source "$D/c3env.sh"
 mode=$1 log=$2; shift 2
 exec > "$log" 2>&1
@@ -92,7 +93,9 @@ fi
 stall_min=$NEWS_STALL_MIN
 [[ $stall_min =~ ^[1-9][0-9]*$ ]] || { echo 'NEWS_STALL_MIN is not a number'; exit 2; }
 
-worker() (
+# Call it only with `&`: the caller's $! is then the process that `exec` replaces, so a signal to it
+# reaches the timeout and the worker.
+worker() {
     local target=$1 python
     shift
     unset HIP_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES GPU_DEVICE_ORDINAL
@@ -108,7 +111,7 @@ worker() (
     # About three times the estimate; the log gains a line per layer.
     exec timeout --kill-after=30s "${NEWS_CAP_MIN}m" \
         nice -n -5 "$python" -u "$D/run_news.py" "$@" --device cuda:0
-)
+}
 
 # A worker logs one line per layer. Stop one whose log has been silent for stall_min minutes.
 watch_stall() {
