@@ -606,11 +606,11 @@ def limited(argv, directory, limit, env, poll_seconds=2.0):
         raise RuntimeError(f"stopped, {stopped[0]}: {log}")
 
 
-def command(argv, directory, limit, **env):
+def command(argv, directory, limit, passing=(0,), **env):
     with limited(argv, directory, limit, os.environ | env) as process:
         code = process.wait()
     log = directory / "console.log"
-    if code != 0:
+    if code not in passing:
         raise RuntimeError(f"exit code {code}: {log}")
     return log.read_text()
 
@@ -685,7 +685,11 @@ def helper_part(steps, _config):
 
 
 def program_run(directory, limit, config, arm, artifact, split, *extra):
-    """Run P5's numerical checks on one pack; return the placement it printed."""
+    """Run P5's numerical checks on one pack; return the placement it printed.
+
+    P5 also ends with code 2 when batching alone changes a few logits more than its route floors
+    allow, which describes the pack. Its exact checks are read from the report instead.
+    """
     report = directory / "report.json"
     argv = [
         gate.VERIFIED / f"{arm}-{Path(P5).name}",
@@ -697,10 +701,13 @@ def program_run(directory, limit, config, arm, artifact, split, *extra):
         *extra,
         *(f"/panels/p{lane:02}.json" for lane in range(LANES)),
     ]
-    values = placement(command(argv, directory, limit))
-    mixed = json.loads(report.read_text()).get("mixed_inventory", False)
-    if mixed != (artifact == "/mixed.ninfer"):
+    resident = "--resident-only" in extra
+    values = placement(command(argv, directory, limit, passing=(0,) if resident else (0, 2)))
+    summary = json.loads(report.read_text())
+    if summary.get("mixed_inventory", False) != (artifact == "/mixed.ninfer"):
         raise RuntimeError("the pack was bound with the wrong kind of inventory")
+    if not resident and (problem := cand.p5_problem(summary)):
+        raise RuntimeError(f"P5: {problem}: {report}")
     return values
 
 
@@ -844,7 +851,15 @@ def program_part(steps, config):
         mirrors = values["durable_and_mirror_bytes"][3:]
         if min(mirrors) == 0:
             raise RuntimeError(f"an R9700 has no copies: {mirrors} bytes on hot and cold")
-        return values
+        # P5 throws on a wrong packet, but only its exit code tells that it replayed none.
+        summary = json.loads((directory / "report.json").read_text())
+        packets = {
+            phase: summary[phase]["mixed_copy_packets_by_bank"]
+            for phase in ("copy_decode", "copy_verify")
+        }
+        if min(min(counts) for counts in packets.values()) == 0:
+            raise RuntimeError(f"no packet with a copy was replayed on an R9700: {packets}")
+        return values | {"replayed_packets": packets}
 
     pinned = steps.run("resident-pinned", resident_pinned)
     runs = {"resident-pinned": pinned}

@@ -78,6 +78,44 @@ class CodecGateTest(unittest.TestCase):
                 pack.write_text("ab")
                 self.assertEqual(codec.known_digest(pack), gate.digest(pack))
 
+    def test_program_judges_the_exact_checks_and_not_the_batching_floors(self):
+        exact = {"b1": {"identical": 16, "rows": 16}}
+        sound = {
+            "eager": exact,
+            "verify_eager": exact,
+            "expert_profile": "decomp",
+            "sampling_mismatches": 0,
+            "mixed_inventory": True,
+            "ok": False,
+        }
+
+        def attempt(code, *extra, **changes):
+            def finish(_argv, directory, _limit, passing=(0,)):
+                (directory / "report.json").write_text(json.dumps(sound | changes))
+                if code not in passing:
+                    raise RuntimeError(f"exit code {code}")
+                return "console"
+
+            with (
+                tempfile.TemporaryDirectory() as folder,
+                mock.patch.object(codec, "command", finish),
+                mock.patch.object(codec, "placement", lambda console: console),
+            ):
+                pack = "/mixed.ninfer"
+                return codec.program_run(Path(folder), None, CONFIG, "codec", pack, "x", *extra)
+
+        self.assertEqual((attempt(0), attempt(2)), ("console", "console"))
+        self.assertEqual(attempt(0, "--resident-only"), "console")
+        for code, extra, changes in (
+            (1, (), {}),
+            (2, ("--resident-only",), {}),
+            (2, (), {"sampling_mismatches": 1}),
+            (0, (), {"eager": {"b1": {"identical": 15, "rows": 16}}}),
+            (0, (), {"mixed_inventory": False}),
+        ):
+            with self.subTest(code=code, changes=changes), self.assertRaises(RuntimeError):
+                attempt(code, *extra, **changes)
+
     def test_margin_needs_the_option_and_full_helpers(self):
         line = f"deepseek helper margin bytes={128 << 20}\n"
         owners = {
