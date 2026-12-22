@@ -914,11 +914,10 @@ std::vector<std::uint64_t> read_placement_counts(const ExpertRecordFiles& expert
         at             = number(at, ' ', source);
         at             = number(at, '\0', count);
         if (at == nullptr) { reject_counts("expected layer:source count, got " + line); }
-        if (layer >= experts.active.size() || source >= source_width ||
-            !slots[layer * source_width + source]) {
-            reject_counts("the pack has no expert for " + line);
-        }
-        auto& slot = given[*slots[layer * source_width + source]];
+        const bool inside = layer < experts.active.size() && source < source_width;
+        const auto record = inside ? slots[layer * source_width + source] : std::nullopt;
+        if (!record) { reject_counts("the pack has no expert for " + line); }
+        auto& slot = given[*record];
         if (slot) { reject_counts("a second count: " + line); }
         slot = count;
     }

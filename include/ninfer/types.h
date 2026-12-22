@@ -335,8 +335,9 @@ inline constexpr std::uint32_t kDefaultExpertHelperMarginMib = 512;
 // kDefaultExpertHelperMarginMib].
 [[nodiscard]] inline std::uint32_t parse_expert_helper_margin_flag(std::string_view raw) {
     std::uint32_t mib       = 0;
-    const char* const end   = raw.data() + raw.size();
-    const auto [rest, code] = std::from_chars(raw.data(), end, mib);
+    const char* const begin = raw.data();
+    const char* const end   = begin + raw.size();
+    const auto [rest, code] = std::from_chars(begin, end, mib);
     if (code != std::errc() || rest != end || mib < kMinExpertHelperMarginMib ||
         mib > kDefaultExpertHelperMarginMib) {
         throw std::invalid_argument("--expert-helper-margin must be " +
