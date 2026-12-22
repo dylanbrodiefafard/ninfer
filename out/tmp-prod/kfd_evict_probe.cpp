@@ -358,7 +358,7 @@ int compact(std::size_t gib, int seconds, long long floor_gib) {
             ++asked;
             made += madvise(reinterpret_cast<void*>(at), kMiB2, MADV_COLLAPSE) == 0;
         }
-        munmap(p, kGiB);
+        // The region stays: freed, it would serve the next one with ready huge pages.
     }
     std::printf("LOAD huge pages made %lld of %lld, available %lld GiB\n", made, asked,
                 available_gib());
