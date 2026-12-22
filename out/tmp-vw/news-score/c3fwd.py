@@ -68,6 +68,7 @@ from index_capture import IndexCapture
 TMPVW = Path("/ssdpool2nvme/local_llm/ninfer-dylan/out/worktrees/deepseek-1214-max-c2/out/tmp-vw")
 sys.path.insert(0, str(TMPVW))
 
+import holdout  # noqa: E402
 import numpy as np  # noqa: E402
 import stage1_kl  # noqa: E402,F401  (puts the measurement reference first on tools.reference)
 import torch  # noqa: E402
@@ -689,6 +690,7 @@ def main():
             )
         ]
     else:
+        holdout.check(args.manifest, args.groups)
         selected = read_groups(args.manifest, args.groups)
     plan = partition(selected, count)
     group_order = [g["name"] for _, g in selected]

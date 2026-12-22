@@ -18,40 +18,71 @@ def tokens(path):
     return np.fromfile(path, dtype="<u4").tolist()
 
 
-class LockedHoldout(unittest.TestCase):
-    def test_refuses_holdout_starts_and_accepts_shared_prompts(self):
+class LockedSets(unittest.TestCase):
+    def setUp(self):
         rng = np.random.default_rng(0)
-        shared, locked, other = (rng.integers(0, 60_000, n).astype("<u4") for n in (200, 300, 300))
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            for part, body in (("evaluation", locked), ("calibration", other)):
-                (root / part).mkdir()
-                np.concatenate([shared, body]).tofile(root / part / "0.u32")
-                (root / part / "manifest.json").write_text('{"sessions": [{"tokens": "0.u32"}]}')
-            whole = np.concatenate([shared, locked])
-            cases = {
-                "own": (np.concatenate([shared, other[::-1]]), 250),
-                "whole": (whole, 450),
-                "cut": (whole[:400], 350),
-                "new-reply": (np.concatenate([whole[:300], other]), 350),
-                "scored-in-start": (np.concatenate([shared, other[::-1]]), 100),
+        self.shared, self.a, self.b, self.other = (
+            rng.integers(0, 60_000, n).astype("<u4") for n in (200, 300, 300, 300)
+        )
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.locks = self.root / "locks"
+        known = self.corpus("known", self.other)
+        holdout.lock("first", self.corpus("a", self.a), [known], self.locks)
+        holdout.lock("second", self.corpus("b", self.b), [known], self.locks)
+
+    def corpus(self, name, body):
+        path = self.root / name
+        path.mkdir()
+        np.concatenate([self.shared, body]).tofile(path / "0.u32")
+        (path / "manifest.json").write_text('{"sessions": [{"tokens": "0.u32"}]}')
+        return path / "manifest.json"
+
+    def panel(self, cases):
+        groups = []
+        for name, parts in cases.items():
+            ids = np.concatenate(parts)
+            ids.tofile(self.root / f"{name}.u32")
+            tail = {"name": name, "path": str(self.root / f"{name}.u32"), "length": len(ids)}
+            tail["probes"] = [{"pos": len(ids) - 1}]
+            prompt = {"prompt": str(self.root / "own.u32"), "prompt_length": 50}
+            groups.append({"name": f"g-{name}", **prompt, "continuations": [tail]})
+        manifest = self.root / "panel.json"
+        manifest.write_text(json.dumps({"groups": groups}))
+        return manifest
+
+    def test_refuses_sessions_of_every_set(self):
+        new = self.other[::-1]
+        manifest = self.panel(
+            {
+                "own": [self.shared, new],
+                "short-piece": [self.shared, new, self.a[:200]],
+                "whole": [self.shared, self.a],
+                "second-set": [self.shared, self.b],
+                "new-reply": [self.shared, self.a[:100], new],
+                "other-start": [new[:8], self.shared[8:], self.a],
+                "middle": [new, self.b[20:290], new],
             }
-            groups = []
-            for name, (ids, first) in cases.items():
-                ids.tofile(root / f"{name}.u32")
-                tail = {"name": name, "path": str(root / f"{name}.u32"), "length": len(ids)}
-                tail["probes"] = [{"pos": first}]
-                prompt = {"prompt": str(root / "own.u32"), "prompt_length": 50}
-                groups.append({"name": f"g-{name}", **prompt, "continuations": [tail]})
-            manifest = root / "panel.json"
-            manifest.write_text(json.dumps({"groups": groups}))
-            found = holdout.refused(manifest, "", holdout.Holdout(root))
-            self.assertEqual(found, ["whole", "cut", "new-reply", "scored-in-start"])
-            holdout.check(manifest, "g-own", root)
-            with self.assertRaises(SystemExit):
-                holdout.check(manifest, "", root)
-            with self.assertRaises(FileNotFoundError):
-                holdout.check(manifest, "g-own", root / "missing")
+        )
+        found = holdout.refused(manifest, "", holdout.Locked(self.locks))
+        self.assertEqual(found, ["whole", "second-set", "new-reply", "other-start", "middle"])
+        holdout.check(manifest, "g-own", self.locks)
+        with self.assertRaises(SystemExit):
+            holdout.check(manifest, "", self.locks)
+        holdout.check_corpus(self.root / "known/manifest.json", self.locks)
+        with self.assertRaises(SystemExit):
+            holdout.check_corpus(self.root / "b/manifest.json", self.locks)
+
+    def test_missing_or_changed_sets_are_errors(self):
+        manifest = self.panel({"own": [self.shared]})
+        with self.assertRaises(ValueError):
+            holdout.lock("first", manifest, [manifest], self.locks)
+        with self.assertRaises(FileNotFoundError):
+            holdout.check(manifest, "", self.root / "missing")
+        (self.locks / "second.npz").write_bytes(b"")
+        with self.assertRaises(ValueError):
+            holdout.check(manifest, "", self.locks)
 
 
 class Cut(unittest.TestCase):

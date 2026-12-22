@@ -918,8 +918,10 @@ The first coding panel (`code-0006`, `-0012`, `-0020`, `-0026`, `-0027`) consist
 - **What does fall away:** the gate factor of 2.4 for the next pack, and the conversion of errors into KL (0.247 per unit of weight error, 0.0025 per point missed). Both were
   fitted to this panel only. They must be measured again on other sessions before a list or a rule uses them. In 4h to 4j they served only to say what size of effect to expect.
 - **Not affected:** News, turn starts, the count on unseen sessions, the gate-only test, and all calculated values of the lists.
-- **The program refuses such panels** (commit `751453478`, `news-score/holdout.py`, called by `run.sh` and `gpu.sh`): any selected sequence that equals a holdout session or starts like one.
-  It does not find holdout text in the middle of a sequence. The owner has declared the five spent (11:46). The other 49 stay locked.
+- **The programs refuse such panels** (`news-score/holdout.py`). Tonight's runs use its first version, which knows only exact copies and equal starts. The version after it reads a list of locked
+  sets, stored as hashes in `private/locked-sets`, and also refuses 256 tokens in a row of locked text anywhere in a sequence. `c3fwd.py` (and so `forward.py`), `collect.py`, `run.sh` and `gpu.sh` call it.
+  Eight holdout sessions (0002, 0008, 0011, 0026, 0028, 0030, 0032, 0034) have no 256 tokens of their own in a row, so they are only found by an exact copy or an equal start.
+  Because of session 0083, `collect.py` no longer accepts the main collection. A new collection must be built without it. The owner has declared the five spent (11:46). The other 49 stay locked.
 
 **The other 49 were not untouched either** (found at 11:53, from the scored rows of every run on record). On 2026-12-18, before they were locked, three runs of the reference program scored **all 54 sessions** with the
 full model, `cal1` and candidate expert lists, in `corrected-calib-1214-v4/v4-candidates`:
@@ -932,8 +934,9 @@ full model, `cal1` and candidate expert lists, in `corrected-calib-1214-v4/v4-ca
 
 - **What they were used for:** choosing how many experts a pack keeps. The largest list, `S-fill`, lost 60% less on work than `cal1` and 79% less on decompiling. That evening
   the owner asked for the largest size, and `03u4n` descends from that list. The lists themselves were built from calibration counts, not from these scores.
-- **What this means for B against `03u4n`:** the 49 did not help choose B's changes, but they helped choose the base that both packs share. They were never used to fit anything:
-  none is in the calibration text or in the fitted text of the lists. They can still serve as a test that B's choices have not seen, but not as an untouched one.
+- **What this means for B against `03u4n`:** the 49 did not help choose B's changes, but they helped choose the base that both packs share. None of the 54 sessions was itself
+  used to fit anything. But one private coding chat of the fitted text (`0083` of the main collection) shares a stretch of 2,333 tokens with holdout session 0023, nearly all of it
+  context. That is 18% of session 0023. A test with it must leave it out. They can still serve as a test that B's choices have not seen, but not as an untouched one.
 - **`dec-0042` and `dec-0050`** are starts of holdout sessions 0042 and 0050. They were in the first panel's folder and its copies, for the unit `turns`, which was planned but never ran. Since Monday no run
   has scored them, and nothing in this plan or on the owner's page rests on them.
 - **All scores since Monday** were checked by the sequences in the score files, 34 files in `c4x-20261221` and `c4pack-20261221`. Only the five runs above scored holdout sessions, and only these five sessions.

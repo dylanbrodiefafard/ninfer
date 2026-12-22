@@ -53,6 +53,10 @@ from tools.reference.deepseek_v4_1_flash import forward as ref
 from tools.reference.deepseek_v4_1_flash import measure_1214 as base
 from tools.reference.deepseek_v4_1_flash.engram import build_compressed_token_map, derive_constants
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "news-score"))
+
+import holdout
+
 SOURCE = Path("/ssdpool2nvme/local_llm/models/deepseek_v4.1_flash_1214")
 # About 330,000 rows a sweep: one lost sweep costs under an hour.
 SPOOL_BYTES = 14 * base.GIB
@@ -192,6 +196,7 @@ def save(path, layer, sums, energy, names):
 
 
 def plan_corpus(directory):
+    holdout.check_corpus(directory / "manifest.json")
     manifest = json.loads((directory / "manifest.json").read_text())
     sessions, labels, offset = [], [], 0
     for row in manifest["sessions"]:
