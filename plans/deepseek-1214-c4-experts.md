@@ -633,7 +633,7 @@ understates the noise. Differences below about 0.005 on this panel are not relia
 with the mean of its two gains; prompts, sessions and the row-weighted mean are formed from that. The bars above stay as they are, and
 both runs are also shown alone. The first run's result was known when this was decided.
 
-**Result of both runs (05:55): supports B, by the rule, but it is no proof.** Gain over `packed`, 90% t intervals; no value is non-finite.
+**Result of both runs (05:51): supports B, by the rule, but it is no proof.** Gain over `packed`, 90% t intervals; no value is non-finite.
 
 | Arm | Mean of 3 prompts | Mean of 8 sessions | Row-weighted | Rows, first / second run |
 |---|---:|---:|---:|---:|
