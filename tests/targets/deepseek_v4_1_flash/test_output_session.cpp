@@ -317,6 +317,61 @@ void check_grouped_anchor_admission(const ds::Frontend& frontend) {
                   "Responses");
 }
 
+// The fixture prompt is encoding.py's rendering of a declaration without `strict`. Every serving
+// protocol must reach the same tokens from its own form of that request.
+void check_reference_tool_prompt(const ds::Frontend& frontend) {
+    using namespace ninfer::serve;
+    std::ifstream stream(NINFER_SOURCE_DIR
+                         "/tests/fixtures/deepseek_v4_1_flash/chat_encoding.json");
+    const Json fixtures   = Json::parse(stream);
+    const auto& cases     = fixtures.at("cases");
+    const auto item       = std::ranges::find_if(cases, [](const Json& entry) {
+        return entry.at("name").get<std::string>() == "tool_declaration";
+    });
+    const Json& reference = item->at("request");
+    const Json& tool      = reference.at("tools").at(0);
+    const Json& function  = tool.at("function");
+    const std::string system(reference.at("messages").at(0).at("content").get<std::string>());
+    const Json user = reference.at("messages").at(1);
+    const auto same = [&](const GenerationRequest& request) {
+        auto input = to_prompt_input(request, {}, {});
+        // encoding.py renders its own default effort.
+        input.options.enable_thinking  = true;
+        input.options.reasoning_effort = ninfer::ReasoningEffort::High;
+        const auto prompt              = frontend.prepare(std::move(input));
+        return std::ranges::equal(prompt.token_ids(), item->at("token_ids").get<Tokens>());
+    };
+    Json chat{{"model", "deepseek"},
+              {"messages", reference.at("messages")},
+              {"tools", Json::array({tool})}};
+    check(same(parse_chat_completion_request(chat, {})),
+          "a Chat tool declaration renders the reference tokens");
+    chat["tools"][0]["function"]["strict"] = nullptr;
+    check(same(parse_chat_completion_request(chat, {})),
+          "a null strict renders the reference tokens");
+    chat["tools"][0]["function"]["strict"] = false;
+    check(!same(parse_chat_completion_request(chat, {})), "an explicit strict stays in the prompt");
+    check(same(parse_messages_request(
+              Json{{"model", "deepseek"},
+                   {"max_tokens", 32},
+                   {"system", system},
+                   {"messages", Json::array({user})},
+                   {"tools", Json::array({Json{{"name", function.at("name")},
+                                               {"description", function.at("description")},
+                                               {"input_schema", function.at("parameters")}}})}},
+              {})),
+          "a Messages tool declaration renders the reference tokens");
+    Json flat                    = function;
+    flat["type"]                 = "function";
+    const auto responses         = parse_responses_request(Json{{"model", "deepseek"},
+                                                                {"input", reference.at("messages")},
+                                                                {"tools", Json::array({flat})}},
+                                                           {});
+    GenerationRequest generation = responses.generation;
+    generation.messages          = responses.input_turns;
+    check(same(generation), "a Responses tool declaration renders the reference tokens");
+}
+
 void check_numeric_echo(const ds::Frontend& frontend, const ninfer::ToolCall& generated,
                         const Json& expected) {
     using namespace ninfer::serve;
@@ -1102,6 +1157,7 @@ void constrained_output(const ds::Frontend& frontend, const fi::Tokenizer& token
                   anchored_result.tool_issue->cause == ninfer::ToolGrammarIssue::SchemaInvalid,
               "search does not strip the anchors of individual regex alternatives");
         check_grouped_anchor_admission(frontend);
+        check_reference_tool_prompt(frontend);
         const auto reject_schema = [&](const Json& argument_schema) {
             try {
                 (void)make_session(argument_schema.dump());

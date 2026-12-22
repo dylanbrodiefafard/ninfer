@@ -640,6 +640,10 @@ Responses function definitions are flat rather than Chat Completions' nested `fu
 }
 ```
 
+On every protocol the prompt shows a tool declaration as the client sent it: `strict` appears
+there only when the client sent a boolean. The Responses object always reports the resolved
+`strict` value.
+
 NInfer renders these definitions in the Qwen prompt. The Engine constrains Qwen tool envelopes
 and supported argument schemas during ordinary and speculative target sampling, validates
 completed calls, and returns typed values for separate `function_call` output Items. This runs

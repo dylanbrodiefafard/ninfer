@@ -942,6 +942,20 @@ int test_parse_function_tools_and_choices() {
                       "tool definition json carried");
     failures += check(req.tool_choice.mode == ToolChoiceMode::Auto, "default tool choice is auto");
     failures += check(req.uses_tools(), "tools enabled by default");
+    const auto declared_function = [&](const Json& strict) {
+        Json body      = base;
+        auto& function = body["tools"][0]["function"];
+        function.erase("strict");
+        if (!strict.is_discarded()) { function["strict"] = strict; }
+        const auto parsed = parse_chat_completion_request(body, default_limits());
+        return Json::parse(parsed.tools.at(0).definition_json).at("function");
+    };
+    failures += check(!declared_function(Json(Json::value_t::discarded)).contains("strict") &&
+                          !declared_function(nullptr).contains("strict"),
+                      "an omitted or null strict stays out of the prompt declaration");
+    failures += check(declared_function(false).at("strict") == false &&
+                          declared_function(true).at("strict") == true,
+                      "an explicit strict stays in the prompt declaration");
     failures += check(test_request_options(req, default_server()).output.preserve_special_tokens,
                       "active tools preserve special tokens in Engine output");
 

@@ -416,7 +416,8 @@ void parse_tools(const Json& body, GenerationRequest& out) {
             }
             tool.strict = fn.at("strict").get<bool>();
         } else {
-            fn["strict"] = false;
+            // Prompts render the declaration verbatim, so only a value the client chose may remain.
+            fn.erase("strict");
         }
         tool.definition_json = normalized.dump();
         out.tools.push_back(std::move(tool));
