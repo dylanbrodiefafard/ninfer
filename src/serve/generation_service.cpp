@@ -677,6 +677,10 @@ void GenerationService::warmup() {
         PreparedRequest prepared = prepare(request);
         run(prepared, nullptr);
     } catch (const std::exception& exception) {
+        // A failure that stopped the Engine would leave a server that refuses every request.
+        if (!available()) {
+            throw std::runtime_error(std::string("warmup stopped the engine: ") + exception.what());
+        }
         write_console_log(ConsoleLogLevel::Warning,
                           std::string("warmup failed (continuing): ") + exception.what());
     }

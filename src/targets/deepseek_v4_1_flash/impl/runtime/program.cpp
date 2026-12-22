@@ -2383,7 +2383,7 @@ bool Program::poll_idle_expert_movement() {
     return service_expert_movement(false);
 }
 
-std::optional<std::chrono::milliseconds> Program::recheck_idle_experts() {
+std::optional<std::chrono::milliseconds> Program::recheck_experts() {
     require_no_pending_verify();
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
     if (helpers_) {

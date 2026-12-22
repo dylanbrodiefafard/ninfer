@@ -399,9 +399,23 @@ public:
                 std::move(prompt), std::move(plan), instance_.request_memory.region(), options);
             instance_.request_memory.deactivate();
             return result;
-        } catch (...) {
+        } catch (const std::invalid_argument&) {
+            // The target refused the options before it ran anything.
             instance_.request_memory.deactivate();
             throw;
+        } catch (...) {
+            instance_.request_memory.deactivate();
+            const std::exception_ptr error = std::current_exception();
+            if (!is_request_local_error(error)) {
+                {
+                    std::lock_guard lock(queue_mutex_);
+                    failed_        = true;
+                    score_failure_ = error;
+                }
+                // The worker owns the shutdown of the tiers and ends itself.
+                signal_control();
+            }
+            std::rethrow_exception(detail::published_engine_failure(error));
         }
     }
 
@@ -1238,6 +1252,7 @@ private:
             retire_request(request);
         } catch (...) {
             // Removed ingress requests are no longer discoverable by fail_all().
+            refuse_requests();
             publish_error_result(request, error);
             throw;
         }
@@ -1484,6 +1499,7 @@ private:
             request->done              = true;
         } catch (...) {
             // Retirement may already have removed the request from the scheduler.
+            refuse_requests();
             publish_error_result(request, std::current_exception());
             throw;
         }
@@ -4551,8 +4567,16 @@ private:
         if (slots_[lane] == request) { remove_completed_slot(lane); }
         request->decode_ready     = false;
         request->recovery_pending = false;
+        const bool request_local  = is_request_local_error(error);
+        // Whoever receives an error that ends the Engine must already find it unavailable.
+        if (!request_local) { refuse_requests(); }
         complete_error(request, error);
-        return is_request_local_error(error);
+        return request_local;
+    }
+
+    void refuse_requests() noexcept {
+        std::lock_guard lock(queue_mutex_);
+        failed_ = true;
     }
 
     static void mark_restore_failure(CopyHold& hold, const std::exception_ptr& error) {
@@ -5147,8 +5171,10 @@ private:
             } else if (erase_pending(request)) {
                 clear_protection_if_head(request);
             }
+            const bool request_local = is_request_local_error(error);
+            if (!request_local) { refuse_requests(); }
             complete_error(request, error);
-            if (!is_request_local_error(error)) { throw; }
+            if (!request_local) { throw; }
             return AdmissionProgress::ControlProgress;
         }
         // The copy-hold owns the admission from here; admit_complete cleans up its own failures.
@@ -5683,13 +5709,15 @@ private:
                 if (allow) { instance_.program->poll_decode_expert_refill(); }
             }
         }
+        // The Program paces the rechecks itself, so that under load they run as often as when idle.
+        // A round that starts while one still runs waits for it on the helper.
+        if constexpr (requires { instance_.program->recheck_experts(); }) {
+            (void)instance_.program->recheck_experts();
+        }
     }
 
     void fail_executor(const std::exception_ptr& error) noexcept {
-        {
-            std::lock_guard lock(queue_mutex_);
-            failed_ = true;
-        }
+        refuse_requests();
         {
             std::scoped_lock execution_lock(execution_mutex_);
             drain_copy_hold_before_abort();
@@ -5757,13 +5785,13 @@ private:
     template <class Wake>
     void wait_idle(std::unique_lock<std::mutex>& lock, const Wake& wake,
                    const std::optional<Clock::time_point>& deadline) {
-        if constexpr (requires { instance_.program->recheck_idle_experts(); }) {
+        if constexpr (requires { instance_.program->recheck_experts(); }) {
             while (!wake()) {
                 lock.unlock();
                 std::optional<std::chrono::milliseconds> interval;
                 {
                     std::scoped_lock execution_lock(execution_mutex_);
-                    interval = instance_.program->recheck_idle_experts();
+                    interval = instance_.program->recheck_experts();
                 }
                 lock.lock();
                 if (!interval) { break; }
@@ -5779,6 +5807,18 @@ private:
         }
     }
 
+    [[nodiscard]] std::exception_ptr take_score_failure() noexcept {
+        std::lock_guard lock(queue_mutex_);
+        return std::exchange(score_failure_, nullptr);
+    }
+
+    // Called with the execution lock, which a failing score() held: no unit may follow it.
+    void rethrow_score_failure() {
+        if (const std::exception_ptr error = take_score_failure()) {
+            std::rethrow_exception(error);
+        }
+    }
+
     void worker_loop() noexcept {
         // Once a decode-ready donor exists, successful binds spend frozen free-lane debt without
         // refund. A maximal decode is the only operation that refreshes it.
@@ -5786,6 +5826,10 @@ private:
         bool stable_decode_epoch = false;
         for (;;) {
             const bool control_changed = control_dirty_.exchange(false, std::memory_order_acquire);
+            if (const std::exception_ptr error = take_score_failure()) {
+                fail_executor(error);
+                return;
+            }
             std::optional<Clock::time_point> maintenance_deadline;
             if constexpr (requires { instance_.program->idle_lane_deadline(); }) {
                 try {
@@ -5822,6 +5866,7 @@ private:
             if (stable_decode_epoch && !control_changed && recovery_queue_.empty()) {
                 try {
                     std::scoped_lock execution_lock(execution_mutex_);
+                    rethrow_score_failure();
                     refresh_execution_windows();
                     const RoundMembership membership = build_round_membership();
                     const bool blocked =
@@ -5881,7 +5926,7 @@ private:
                 std::unique_lock lock(queue_mutex_);
                 if (idle && copies_ready) {
                     const auto wake = [&] {
-                        return stopping_ || !pending_.empty() ||
+                        return stopping_ || score_failure_ != nullptr || !pending_.empty() ||
                                control_dirty_.load(std::memory_order_acquire);
                     };
                     try {
@@ -5927,6 +5972,7 @@ private:
             try {
                 instance_.program->set_cache_idle(false);
                 std::scoped_lock execution_lock(execution_mutex_);
+                rethrow_score_failure();
                 const bool have_pending          = expire_pending_requests();
                 const auto cancelled_at_boundary = snapshot_cancellations();
                 cancel_active_requests(cancelled_at_boundary);
@@ -6152,6 +6198,8 @@ private:
     std::atomic<bool> control_dirty_{true};
     bool stopping_ = false;
     bool failed_   = false;
+    // The failure of a score(), which runs on its caller's thread, until the worker acts on it.
+    std::exception_ptr score_failure_;
     std::thread worker_;
 
     friend int drive_scripted_recovery<Instance>(ConcurrentExecutor& executor);

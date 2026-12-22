@@ -17,10 +17,12 @@
   failed     all cards: NaN scales on the cold card in a round that also loses the hot card's join
   recheck    all cards: one clean pass over both banks with its times, idle power of the R9700s
              with and without rechecks, two tolerated wrong reads, then one damaged record
+  load       all cards: the time that a recheck adds to the round after it, without drafts, at one
+             request and at four
   speed      all cards: decode round time against deepseek-1214-c4-v9k, ABBA server visits
 
 Each part takes only the GPU locks it needs, without waiting for them, and ends early only when its
-output stops for the stall time or at about three times its estimate. `speed` holds TIMED-RUN.
+output stops for the stall time or at about three times its estimate. `speed` and `load` hold TIMED-RUN.
 Running `op`, `sanitizer`, `disk` or `kernels` again skips the steps that passed with the same test
 binary.
 
@@ -100,7 +102,9 @@ LIMITS = {
     "decode": Limit(5, 6, 15),
     "failed": Limit(3, 6, 10),
     "engine": Limit(3, 6, 10),
-    "recheck": Limit(7, 6, 21),
+    "recheck": Limit(4, 6, 21),
+    # 2,564 rounds and a whole pass of both banks for each of three calls; prints after each.
+    "load": Limit(5, 6, 15),
     "speed": Limit(2.5, 3, 8),
 }
 PRIMARY_ONLY = ("op", "sanitizer", "disk")
@@ -110,6 +114,7 @@ MODES = {
     "failed": "--failed-round-fault",
     "engine": "--engine-partial-fault",
     "recheck": "--record-recheck",
+    "load": "--recheck-load",
 }
 # The programs of the parts that --adopt accepts. The others run on every build.
 ADOPTED_PROGRAMS = {
@@ -594,7 +599,7 @@ def main():
         adopt(args.part)
         return 0
     ROOT.mkdir(mode=0o700, exist_ok=True)
-    with codec.timed_run("served" if args.part == "speed" else args.part):
+    with codec.timed_run("served" if args.part in ("speed", "load") else args.part):
         # The wait for another run's mark can be long.
         if args.part not in PRIMARY_ONLY:
             gate.check_production()
