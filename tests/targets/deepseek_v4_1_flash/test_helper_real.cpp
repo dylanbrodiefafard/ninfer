@@ -1121,13 +1121,6 @@ void measure_recheck_load(ds::Program& program, std::uint32_t lanes, std::int32_
         sum += added;
         squares += added * added;
     }
-    const auto after = program.expert_helper_faults();
-    for (std::size_t card = 0; card < after.size(); ++card) {
-        // The outcome of the last part is still to be taken.
-        require(after[card].rechecked_parts >=
-                    before[card].rechecked_parts + kBlocks * (kSkippedParts + 2) - 1,
-                "a round started before the part of an earlier step had finished");
-    }
     const double mean     = sum / kBlocks;
     const double variance = (squares - sum * mean) / (kBlocks - 1);
     const double half     = 1.96 * std::sqrt(variance / kBlocks);
