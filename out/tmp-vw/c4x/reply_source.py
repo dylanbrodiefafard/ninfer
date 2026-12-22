@@ -34,6 +34,8 @@ LEAST = {"chat_regenerated": 200, "work": 0}
 GROUPS = {"chat_regenerated": 4, "work": 1}
 NAMES = {"chat_regenerated": "cmp_full", "work": "cmp_pack"}
 IGNORED = 255
+MOST_SHIFT, MOST_FAVOUR = 0.5, 0.7  # The limits of plan section 4m, fixed before any count.
+REVIEW, WORK = "extra_review", "cmp_pack"
 # By degrees of freedom, from 1 to 12; more count as 12.
 T95 = (6.314, 2.920, 2.353, 2.132, 2.015, 1.943, 1.895, 1.860, 1.833, 1.812, 1.796, 1.782)
 
@@ -85,8 +87,11 @@ def build(root):
 
 def shares(directories):
     """(workload, kind, unit) -> router share [layer, expert] of layers 20-39."""
-    if missing := {d.parent.name for d in directories if not arms.complete([d])}:
-        raise SystemExit(f"incomplete collections: {sorted(missing)}")
+    for d in directories:
+        manifest = json.loads((d.parent / "panel/corpus/manifest.json").read_text())
+        planned = {name.split("/")[0] for name in manifest["classes"]}
+        if missing := planned - arms.complete([d]):
+            raise SystemExit(f"{d}: incomplete, missing rows of {sorted(missing)}")
     mass = defaultdict(lambda: np.zeros((arms.LAYERS - arms.DECODER, arms.N)))
     for sweep in arms.sweeps(directories):
         for layer in range(arms.DECODER, arms.LAYERS):
@@ -126,14 +131,40 @@ def read(directories):
             on = [100 * float((x * kept).sum(1).mean()) for x in units[workload][-1]]
             gain.setdefault(workload, []).append(on[0] - on[1])
             print(f"{workload}/{unit}: kept {on[0]:.2f}% on replies, {on[1]:.2f}% on context")
-    full, own = units.pop("cmp_full"), sorted(units)
-    for title, names in [("all text of 03u4n", own), *((w, [w]) for w in own if len(own) > 1)]:
+    full, own, results = units.pop("cmp_full"), sorted(units), {}
+    for title, names in [("all text of 03u4n", own), *((w, [w]) for w in own)]:
         pack = [u for w in names for u in units[w]]
+        results[title] = []
         for part, text in enumerate(("replies", "context")):
             moved, inside = shift([u[part] for u in full], [u[part] for u in pack])
+            results[title].append(moved / inside)
             print(f"{title}: shift on {text} {moved / inside:.2f} of the distance inside cmp_full")
         favour = welch(gain["cmp_full"], [g for w in names for g in gain[w]])
+        results[title] += favour
         print("{}: favour {:+.2f} points ({:+.2f} to {:+.2f})".format(title, *favour))
+
+    def verdict(what, *points):
+        for text, value, limit in points:
+            print(f"{'pass' if value <= limit else 'FAIL'}: {text} {value:+.2f}, limit {limit}")
+        print(f"{what}: {'passed' if all(v <= limit for _, v, limit in points) else 'NOT passed'}")
+
+    if REVIEW in results:
+        verdict(
+            "replies of the review may count",
+            ("shift of the review's replies", results[REVIEW][0], MOST_SHIFT),
+            (
+                "favour of all text of 03u4n, upper end",
+                results["all text of 03u4n"][4],
+                MOST_FAVOUR,
+            ),
+            ("favour of the review, mean", results[REVIEW][2], MOST_FAVOUR),
+        )
+    else:
+        print("no verdict on the review: its collection was not given")
+    verdict(
+        "replies of the private coding chats may go on counting",
+        ("favour of the private coding chats, upper end", results[WORK][4], MOST_FAVOUR),
+    )
 
 
 def main():
