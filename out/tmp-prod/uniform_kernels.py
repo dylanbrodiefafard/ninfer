@@ -2,15 +2,20 @@
 """Check that uniform packs run the base build's kernel instructions (CPU only, about a minute).
 
     uniform_kernels.py BASE_BUILD NEW_BUILD
+    uniform_kernels.py --r9700-digest BUILD
 
 Runs where both build trees and the GPU toolchains are visible. The kernels of a uniform pack are the
 ones the base build has. On the 5090 each must have a twin with identical instructions, or a
 counterpart that adds at most a few and is then listed. On the R9700 its counterpart (template
 argument `Mixed` false) may differ only by a few scheduling instructions: the larger kernel-argument
 struct reorders some scalar loads.
+
+The second form prints one SHA-256 of every R9700 expert kernel's instructions, with operands, so that
+test results of one build can be tied to another.
 """
 
 import collections
+import hashlib
 import os
 import re
 import subprocess
@@ -24,6 +29,9 @@ CUDA_OBJECTS = (
     "src/CMakeFiles/ninfer_ops.dir/ops/launcher/iq_clamped_experts.cu.o",
     "src/CMakeFiles/ninfer_ops.dir/ops/launcher/iq_expert_partition.cu.o",
     "src/CMakeFiles/ninfer_core.dir/core/expert_mailbox.cu.o",
+)
+HIP_MIXED_OBJECT = (
+    "src/CMakeFiles/ninfer_hip_ops.dir/ops/r9700/iq_clamped_experts_helper_mixed.hip.o"
 )
 HIP_OBJECT = "src/CMakeFiles/ninfer_hip_ops.dir/ops/r9700/iq_clamped_experts_helper.hip.o"
 # The base has 64 gfx1201 kernels here, the largest of about 7,500 instructions.
@@ -56,7 +64,7 @@ def cuda_kernels(path):
     return kernels
 
 
-def hip_kernels(path):
+def hip_disassembly(path):
     with tempfile.TemporaryDirectory() as scratch:
         bundle, code = Path(scratch, "bundle"), Path(scratch, "code")
         output(ROCM / "llvm-objcopy", "--dump-section", f".hip_fatbin={bundle}", path, os.devnull)
@@ -64,6 +72,11 @@ def hip_kernels(path):
         (target,) = (t for t in output(*bundler, "--list").split() if "amdgcn" in t)
         output(*bundler, "--unbundle", f"--targets={target}", f"--output={code}")
         text = output(ROCM / "llvm-objdump", "-d", "--no-show-raw-insn", "--no-leading-addr", code)
+    return text
+
+
+def hip_kernels(path):
+    text = hip_disassembly(path)
     kernels, name = {}, None
     for line in text.splitlines():
         if found := re.match(r"^(?:[0-9a-f]+ )?<(.*)>:", line):
@@ -140,7 +153,23 @@ def check_hip(base, new):
     return failures
 
 
+def r9700_digest(build):
+    """Hash the kernels' instructions; addresses and symbol names depend on the build tree."""
+    kernels = []
+    for path in (HIP_OBJECT, HIP_MIXED_OBJECT):
+        # The text before the first symbol names the temporary file.
+        for line in hip_disassembly(build / path).splitlines():
+            if re.match(r"^(?:[0-9a-f]+ )?<.*>:", line):
+                kernels.append([])
+            elif kernels and line.strip() and "file format" not in line:
+                kernels[-1].append(re.sub(r"<.*?>|//.*", "", line).strip())
+    return hashlib.sha256("\0".join(sorted(map("\n".join, kernels))).encode()).hexdigest()
+
+
 def main():
+    if sys.argv[1] == "--r9700-digest":
+        print(r9700_digest(Path(sys.argv[2])))
+        return 0
     base, new = map(Path, sys.argv[1:3])
     failures = check_cuda(base, new) + check_hip(base, new)
     for failure in failures:
