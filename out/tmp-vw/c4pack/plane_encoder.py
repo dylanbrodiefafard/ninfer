@@ -114,7 +114,9 @@ def encode(worker, layer, source, part, codec):
             continue
         weight = source_values(codes, scales)
         if codec in vq4_plane.BOOKS:
-            segments.append(vq4_plane.segments(codec, weight, importance))
+            segments.append(
+                vq4_plane.segments(worker, layer, source, matrix, codec, weight, importance)
+            )
             continue
         if worker.plugin:
             blocks = worker.plugin.encode(layer, source, matrix, codec, weight, importance)

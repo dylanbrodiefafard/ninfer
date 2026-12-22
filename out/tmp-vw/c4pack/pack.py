@@ -365,6 +365,21 @@ def without_code(inputs):
     return common | {"encoder": encoder}
 
 
+def vq4b6_counts(selection, inputs):
+    """How a pack's VQ4B6 planes were encoded. Error feedback is for gate and up only, and `inputs` names
+    its factors and the records that stay plain."""
+    made = inputs.get("vq4b6", {})
+    plain = set(made.get("plain", ())) if "factors" in made else None
+    counts = {"gate_up_feedback": 0, "gate_up_plain": 0, "down": 0}
+    for layer, chosen in enumerate(selection):
+        for expert, (gate_up, down) in chosen.items():
+            if gate_up == "vq4b6":
+                fed = plain is not None and f"{layer}:{expert}" not in plain
+                counts["gate_up_feedback" if fed else "gate_up_plain"] += 1
+            counts["down"] += down == "vq4b6"
+    return counts
+
+
 INVENTORIES = {"separate": p.SEPARATE, "shared": p.SHARED_CORE}
 
 
@@ -553,12 +568,22 @@ def encode_layers(campaign):
         "encoder": encoder_identity(args.iq_encoder),
         "checkpoint": sha256(AUDIT),
     }
+    if "vq4b6" in campaign.codecs and not args.vq4b6_no_feedback:
+        raise ValueError(
+            "this checkout encodes VQ4B6 without error feedback: use the one for phase vq4b6"
+            " (TUESDAY.md), or pass --vq4b6-no-feedback"
+        )
     for codec in vq4_plane.BOOKS:
         if codec in campaign.codecs:
             inputs[codec] = vq4_identity(codec)
         if codec in campaign.codecs or args.share_older:
             # Compiled once, before the workers fork.
-            vq4_plane.segments(codec, np.zeros((1, 256), np.float32), np.ones(256, np.float32))
+            vq4_encode.encode(
+                np.zeros((1, 256), np.float32),
+                np.ones(256, np.float32),
+                p.CODECS[codec].format,
+                threads=1,
+            )
     layers = [layer for layer in LAYER_ORDER if args.layers is None or layer in args.layers]
     todo = [layer for layer in layers if campaign.finished(layer, inputs) is None]
     need = sum(td.routed_bytes(campaign.stored[layer]) for layer in todo) + DISK_SPARE_BYTES
@@ -689,6 +714,13 @@ def assemble(campaign):
     args = campaign.args
     campaign.summary()
     receipts = stage_receipts(campaign)
+    counts = vq4b6_counts(campaign.selection, receipts[0]["inputs"])
+    if any(counts.values()):
+        print(f"VQ4B6 planes: {counts}", flush=True)
+        if not counts["gate_up_feedback"] and not args.vq4b6_no_feedback:
+            raise ValueError(
+                "no VQ4B6 plane has error feedback; pass --vq4b6-no-feedback if intended"
+            )
     if campaign.artifact.exists():
         raise FileExistsError(f"{campaign.artifact}: move it away to assemble again")
     need = args.base.stat().st_size + campaign.bytes + DISK_SPARE_BYTES
@@ -740,6 +772,7 @@ def assemble(campaign):
             "base": {"path": str(args.base), "stat": file_identity(args.base.stat())},
             "durable_bytes": campaign.bytes,
             "primary_pins": args.pins,
+            "vq4b6_planes": counts,
             "layers": [{"layer": i, "records": r} for i, r in enumerate(records)],
         },
     )
@@ -991,6 +1024,11 @@ def main():
         default=[],
         choices=tuple(p.CODECS),
         help="leave the planes in this codec out, as with --common-with; may be repeated",
+    )
+    parser.add_argument(
+        "--vq4b6-no-feedback",
+        action="store_true",
+        help="allow a pack whose VQ4B6 planes have no error feedback",
     )
     parser.add_argument("--iq-encoder", type=Path, help="replacement 1-2-bit encoder")
     args = parser.parse_args()
