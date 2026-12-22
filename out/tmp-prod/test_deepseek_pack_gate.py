@@ -329,6 +329,31 @@ def test_seal_refuses_kernels_that_the_codec_gate_did_not_test(tmp_path, monkeyp
             pack.tested_kernels()
 
 
+def test_intervals_treat_a_context_as_one_cluster():
+    # Ten replies in each of four contexts; only one context changes.
+    old = [(context, 0) for context in "abcd" for _ in range(10)]
+    new = [(context, context == "a") for context, _ in old]
+    single = pack.difference(0, 40, 10, 40)
+    middle, low, high = pack.widen_by_context(single, old, new)
+    assert single[1] > 0 and low < 0 < middle == single[0] and high > single[2]
+    # Contexts that all agree must not shrink the interval to a point.
+    assert pack.widen_by_context((0.0, -0.1, 0.1), old, old) == (0.0, -0.1, 0.1)
+    assert pack.widen_by_context(single, old[:10], new[:10]) == single
+
+
+def test_report_before_the_partner_has_run(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(pack, "RUNS", tmp_path / "runs")
+    monkeypatch.setattr(pack, "PRIVATE", tmp_path / "private")
+    monkeypatch.setattr(pack, "score_replies", lambda *_: pytest.fail("no replies to score"))
+    for name in ("a", "b"):
+        (pack.RUNS / name).mkdir(parents=True)
+        (pack.RUNS / name / "plan.json").write_text("{}")
+    settings = {"expert_pair_split": "layer-balanced", "expert_primary_pins": "auto"}
+    first = config() | settings | {"pack": "b", "backup": {"pack": "a"}}
+    pack.report(pack.RUNS / "b", first)
+    assert "against" not in capsys.readouterr().out
+
+
 def test_swapped_placement_keeps_the_pinned_records():
     names = ["mxfp4", "iq1_m", "iq2_xxs", "mxb3", "iq1_m", "iq1_m"]
     records = {str(i): {"new": [name, name]} for i, name in enumerate(names)}

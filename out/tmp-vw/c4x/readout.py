@@ -166,16 +166,6 @@ def verdict(rows, arms, weights):
             )
             low, high = np.percentile(sample, [2.5, 97.5])
             print(f"  coding KL, {label:24s} {mean:+.4f} [{low:+.4f}, {high:+.4f}]")
-    if {"final", "backup"} <= set(books):  # Two packs scored on the same rows.
-        for label, (mean, sample) in {
-            "weighted": weighted(lambda r: r["final"]["kl_full"] - r["backup"]["kl_full"]),
-            **{
-                w: draws(rows, w, lambda r: r["final"]["kl_full"] - r["backup"]["kl_full"])
-                for w in present
-            },
-        }.items():
-            low, high = np.percentile(sample, [2.5, 97.5])
-            print(f"  final - backup, {label:9s} KL {mean:+.4f} [{low:+.4f}, {high:+.4f}]")
     if few:
         print("  intervals over blocks of rows, few texts:", " ".join(few))
     better = []
@@ -198,6 +188,23 @@ def verdict(rows, arms, weights):
                 break
     state = f"provisional, without {' '.join(absent)}" if absent else "complete"
     print(f"verdict ({state}): {choice}")
+
+
+def compare_packs(rows):
+    """Print `final` minus `backup`, two packs scored on the same rows; negative: `final` is better."""
+    for workload in sorted(rows):
+        values = {"KL": lambda r: r["final"]["kl_full"] - r["backup"]["kl_full"]}
+        if workload == "start":
+            values["prose log-odds"] = lambda r: prose(r["final"]) - prose(r["backup"])
+        if workload == "turn":
+            for f in ("tc", "eos"):
+                values[f"{f} distance"] = lambda r, f=f: (
+                    abs(r["final"][f] - r["full"][f]) - abs(r["backup"][f] - r["full"][f])
+                )
+        for label, value in values.items():
+            mean, sample = draws(rows, workload, value)
+            low, high = np.percentile(sample, [2.5, 97.5])
+            print(f"  final - backup, {workload} {label}: {mean:+.4f} [{low:+.4f}, {high:+.4f}]")
 
 
 def main():
@@ -237,6 +244,8 @@ def main():
             if workload == "start":
                 line("prose log-odds", clusters, lambda r, a=arm: prose(r[a]))
                 line("minus full", clusters, lambda r, a=arm: prose(r[a]) - prose(r["full"]))
+    if {"final", "backup"} <= set(arms):
+        compare_packs(rows)
     if args.verdict:
         verdict(rows, arms, args.weights)
 

@@ -45,6 +45,7 @@ import os
 import re
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -921,16 +922,42 @@ def difference(a, n, b, m):
     )
 
 
+# Two-sided 95% Student t quantiles for 1 to 14 degrees of freedom.
+CONTEXT_T = (12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179,
+             2.160, 2.145)  # fmt: skip
+
+
+def widen_by_context(gap, first, second):
+    """`gap` (difference, low, high), at least as wide as the t interval over the contexts'
+    differences: replies to one context are not independent. Each side is [(context, hit)]. The
+    interval of single replies stays the lower bound, because contexts that all agree would give
+    none. One common context gives no interval over texts; then `gap` is returned unchanged."""
+    rates = [{}, {}]
+    for side, replies_ in zip(rates, (first, second), strict=True):
+        for context, hit in replies_:
+            side.setdefault(context, []).append(bool(hit))
+    common = sorted(rates[0].keys() & rates[1].keys())
+    if len(common) < 2:
+        return gap
+    changes = [statistics.fmean(rates[1][c]) - statistics.fmean(rates[0][c]) for c in common]
+    half = CONTEXT_T[len(common) - 2] * statistics.stdev(changes) / math.sqrt(len(common))
+    middle, low, high = gap
+    return middle, max(-1.0, min(low, middle - half)), min(1.0, max(high, middle + half))
+
+
 def reply_table(rows):
     lines = []
     for kind in FIRST_SEED:
-        lines.append(f"\n{kind}: 03u4n, new, difference in points [95%]")
+        lines.append(f"\n{kind}: 03u4n, new, difference in points [95%, contexts as clusters]")
         for name, (applies, hit) in MEASURES.items():
-            counts = []
+            counts, hits = [], []
             for arm in ARMS:
                 usable = [r for r in rows[f"{kind}/{arm}"] if "invalid" not in r and applies(r)]
                 counts += [sum(bool(hit(r)) for r in usable), len(usable)]
+                hits.append([(r["context"], hit(r)) for r in usable])
             gap = difference(*counts)
+            if gap is not None:
+                gap = widen_by_context(gap, *hits)
             shown = (
                 ""
                 if gap is None
@@ -1000,12 +1027,14 @@ def compare_packs(first, second):
             keys = [k for k in sorted(rows[0].keys() & rows[1].keys()) if applies(rows[0][k])]
             if keys:
                 hits = [[bool(hit(side[k])) for k in keys] for side in rows]
-                middle, low, high = (100 * v for v in paired_difference(*hits))
+                clusters = [[(k[0], h) for k, h in zip(keys, side, strict=True)] for side in hits]
+                gap = widen_by_context(paired_difference(*hits), *clusters)
+                middle, low, high = (100 * v for v in gap)
                 lines.append(
                     f"  {kind}, {name}: {sum(hits[0])} and {sum(hits[1])} of {len(keys)},"
                     f" {middle:+.1f} [{low:+.1f}, {high:+.1f}] points"
                 )
-    return [*lines, "  Reference scores: the lines `final - backup` above."]
+    return [*lines, "  Reference scores: the lines `final - backup` under coding and starts above."]
 
 
 def speed_table(root):
@@ -1174,7 +1203,8 @@ def report(root, config):
         lines.append(f"  Read the flagged replies in {private_root(config)} before deciding.")
     if partner := config.get("shared") or config.get("backup", {}).get("pack"):
         other = RUNS / partner
-        if (other / "plan.json").is_file():
+        partner_replies = PRIVATE / "pack-gate" / partner
+        if (other / "plan.json").is_file() and partner_replies.is_dir():
             sides = [(root, config), (other, json.loads((other / "plan.json").read_text()))]
             # Always the first pack minus its backup.
             lines += compare_packs(*(sides if "shared" in config else sides[::-1]))
