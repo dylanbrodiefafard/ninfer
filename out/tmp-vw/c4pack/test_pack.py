@@ -206,3 +206,13 @@ def test_a_changed_vq4b6_encoder_keeps_the_other_planes(tmp_path):
     assert len(pack.Campaign.shared_planes(campaign, 0, receipt["inputs"])) == 2
     with pytest.raises(ValueError, match="other importance or encoder"):
         pack.Campaign.shared_planes(campaign, 0, {"encoder": 2})
+
+
+def test_vq4b6_planes_are_counted_by_their_encoding():
+    selection = [{3: ("vq4b6", "vq4b6"), 7: ("vq4b6", "mxb3")}, {3: ("mxb3", "vq4b6")}]
+    fed = {"vq4b6": {"factors": {}, "plain": ["0:7"]}}
+    assert pack.vq4b6_counts(selection, fed) == {
+        "gate_up_feedback": 1, "gate_up_plain": 1, "down": 2,
+    }  # fmt: skip
+    assert pack.vq4b6_counts(selection, {"vq4b6": {}})["gate_up_plain"] == 2
+    assert not any(pack.vq4b6_counts([{3: ("mxb3", "iq1_m")}], {}).values())
