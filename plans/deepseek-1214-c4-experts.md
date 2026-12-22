@@ -405,6 +405,16 @@ experts as `book-1000`. The lists assume that an error in any plane harms alike 
   error plus 1.6 x missed share by at least 2% at the measured factor, and still misses at most 4.33% on coding.
 - **Only coding decides.** Turn starts are shown beside it.
 
+**Result (2026-12-22, 03:07): the lists stay.** On the 640 coding rows `gate_up-1500` gains 0.0180 KL and `down-3000` 0.0066. The
+difference is 0.0113, with a 90% t interval over sessions of 0.0036 to 0.0191.
+
+- **Factor:** 2.4 (2.0 to 4.5) from the plane and dose arms, 3.8 (from 2.7, open upwards) with the VQ4B6 arms. By the rule it becomes 2.
+  The second estimate agrees with the raw scores (2.7), but has the wrong sign if each run is set against its own `packed`.
+- **Rebuilt with factor 2,** B with 1 GB more has 1.0% less error plus missed share, below the 2% that the rule asks for. The fitted KL
+  gain is 0.0006, and turn control falls from 63 / 67% to 59 / 62%.
+- **Noise:** `null` alone has a KL of 0.0060, and `packed` had 0.0568, 0.0583 and 0.0613 in three runs.
+- **Next pack:** start with the measured factor.
+
 ## 4c. The test of VQ4B6, and what the coding part showed
 
 **The coding part (640 rows of 5 sessions, 2026-12-21).** KL to the full model on coding:
