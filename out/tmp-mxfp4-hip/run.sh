@@ -42,6 +42,7 @@ if [[ ${1:-} != --locked ]]; then
 fi
 
 deadline=$((SECONDS + 900))
+if [[ ${PLAN:-} == compare ]]; then deadline=$((SECONDS + 720)); fi
 
 # The lock serializes, but the previous holder's processes may still be freeing memory, and a server
 # started outside the lock shows only as used VRAM.
