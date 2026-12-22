@@ -580,6 +580,17 @@ panel and, if time allows, on the 9 News stories.
   negative. **It speaks against B** if both means are below zero. Anything else is open.
 - The paired difference to `vq4f` is shown with the 8 sessions as units, because 3 prompts give almost no interval.
 
+**Result on coding (04:52): open.** KL gain over `packed`, with 90% t intervals. All scores are finite.
+
+| Arm | Mean of 3 prompts | Mean of 8 sessions | Row-weighted |
+|---|---:|---:|---:|
+| `packed-again` (noise) | +0.0004 (-0.0008 to +0.0016) | +0.0008 (-0.0017 to +0.0032) | +0.0008 |
+| `vq4f-gate_up` | +0.00099 (-0.0016 to +0.0035) | +0.0003 (-0.0043 to +0.0049) | +0.0003 |
+| `vq4f` | +0.0036 (-0.0201 to +0.0274) | -0.0023 (-0.0146 to +0.0101) | -0.0023 |
+
+The mean over the prompts is just below the bar of 0.001, and no larger than the noise of `packed-again`. Against `vq4f`, over the 8 sessions,
+the gain is +0.0026 (-0.0085 to +0.0137). The test therefore shows neither a gain nor a loss, and the lists stay as they are.
+
 **2. The real list** `bm-plus-1gb-downs` with its encoded planes, against `packed`, on both coding panels and the 9 News stories.
 
 - **Units** as in 4g: the 5 sessions of the first panel and the 3 prompts of the second, with a 90% t interval.
