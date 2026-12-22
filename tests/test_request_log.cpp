@@ -281,6 +281,8 @@ int main() {
              {ninfer::RecoveryEventKind::RetryPrefillComplete, "retry_prefill_complete"},
              {ninfer::RecoveryEventKind::ReplayDiscarded, "replay_discarded"},
              {ninfer::RecoveryEventKind::ForcedToolCall, "forced_tool_call"},
+             {ninfer::RecoveryEventKind::LoopCut, "loop_cut"},
+             {ninfer::RecoveryEventKind::LoopKept, "loop_kept"},
              {ninfer::RecoveryEventKind::Finished, "finished"},
              {ninfer::RecoveryEventKind::Exhausted, "exhausted"}}) {
         recovery_event.kind                 = kind;
@@ -292,6 +294,20 @@ int main() {
                               record.find("discarded_tool_calls=1") != std::string::npos,
                           "recovery log stage or duplicate-call accounting missing");
     }
+
+    ninfer::RecoveryEvent loop_event{.kind = ninfer::RecoveryEventKind::LoopCut};
+    loop_event.cause = "reasoning_loop";
+    loop_event.loop  = ninfer::ShortLoopEvidence{
+        .position = 183, .period = 2, .repeated = 128, .kept_tokens = 190};
+    const auto loop_json = nlohmann::json::parse(
+        ninfer::serve::format_recovery_event_json("server", 1, 105, loop_event));
+    failures += check(
+        format_recovery_event(105, loop_event)
+                .ends_with(" loop_position=183 loop_period=2 loop_repeated=128 kept=190") &&
+            loop_json.at("loop") ==
+                nlohmann::json{
+                    {"position", 183}, {"period", 2}, {"repeated", 128}, {"kept_tokens", 190}},
+        "a cut loop's position is missing from a recovery log");
 
     bool protected_artifact_rejected = false;
     try {

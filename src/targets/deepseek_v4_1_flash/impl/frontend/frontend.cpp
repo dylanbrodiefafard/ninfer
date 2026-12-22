@@ -328,8 +328,8 @@ public:
          State initial, std::shared_ptr<const fi::TokenGrammarData> grammar_,
          std::shared_ptr<const runtime::GenerationRecoveryContext> recovery_,
          runtime::ReasoningLimitAction limit_action_)
-        : tokenizer(std::move(tokenizer_)), policy(std::move(policy_)), raw(raw_), state(initial),
-          preview_state(std::move(initial)), grammar(std::move(grammar_)),
+        : tokenizer(std::move(tokenizer_)), policy(std::move(policy_)), raw(raw_), start(initial),
+          state(initial), preview_state(std::move(initial)), grammar(std::move(grammar_)),
           recovery(std::move(recovery_)), limit_action(limit_action_) {
         if (grammar) {
             // A model stop the caller disabled continues generation; the grammar must not treat
@@ -468,6 +468,8 @@ public:
     std::shared_ptr<const fi::Tokenizer> tokenizer;
     StopPolicy policy;
     bool raw = false;
+    // The attempt's state before its first token, from which a continuation replays.
+    State start;
     State state;
     State preview_state;
     runtime::PublishedOutput preview_output;
@@ -483,6 +485,8 @@ public:
     std::vector<TokenId> forced_opener;
     // The original prompt of the request opened in reasoning; its replacements inherit this.
     bool thinking_request = false;
+    // PreparedPrompt::system_prompt_frontier of the attempt's prompt.
+    std::optional<std::uint32_t> system_prompt_frontier;
 };
 
 OutputSession::OutputSession() noexcept                           = default;
@@ -798,6 +802,12 @@ bool OutputSession::preview_content_loop_tools_enabled() const noexcept {
            impl_->preview_state.calls.empty();
 }
 
+bool OutputSession::preview_in_tool_block() const noexcept {
+    return impl_ != nullptr && impl_->preview_ready && !impl_->raw &&
+           !impl_->preview_state.terminal && !impl_->preview_state.in_reasoning &&
+           !impl_->preview_state.parser.channel();
+}
+
 bool OutputSession::model_stop_tokens_allowed() const noexcept {
     return impl_ == nullptr || impl_->raw || !impl_->state.in_reasoning;
 }
@@ -1088,6 +1098,62 @@ std::optional<PreparedPrompt> Frontend::splice_recovery_prompt(
     } catch (const std::out_of_range&) { return std::nullopt; }
 }
 
+std::optional<Frontend::Continuation> Frontend::continue_generation(std::vector<TokenId> prompt,
+                                                                    std::vector<TokenId> kept,
+                                                                    const OutputSession& source,
+                                                                    bool close_reasoning) const {
+    if (source.impl_ == nullptr) { throw std::logic_error("output session is empty"); }
+    const OutputSession::Impl& from = *source.impl_;
+    if (from.preview_ready) { throw std::logic_error("cannot continue during a preview"); }
+    if (close_reasoning) { kept.push_back(fi::kThinkCloseToken); }
+
+    auto impl =
+        std::make_unique<OutputSession::Impl>(from.tokenizer, from.policy, from.raw, from.start,
+                                              from.grammar, from.recovery, from.limit_action);
+    impl->start                  = from.start;
+    impl->track_publication      = from.track_publication;
+    impl->thinking_request       = from.thinking_request;
+    impl->system_prompt_frontier = from.system_prompt_frontier;
+    if (!from.forced_opener.empty()) {
+        // The opener was forced once and lies in the kept tokens; it is not forced again.
+        impl->forced_opener              = from.forced_opener;
+        impl->state.forced_opener_cursor = impl->forced_opener.size();
+    }
+    Continuation result{.prompt = {}, .session = OutputSession(std::move(impl)), .reasoning = {}};
+    // The session may split a round where the next token's eligible domain changes.
+    for (std::span<const TokenId> rest(kept); !rest.empty();) {
+        const auto decision = result.session.preview(rest, checked_token_count(rest.size() + 1),
+                                                     FinishReason::OutputLimit);
+        if (decision.finished() || decision.invalid_tool_output) { return std::nullopt; }
+        if (decision.accepted_tokens == 0) {
+            throw std::logic_error("a continuation kept a token that its attempt rejected");
+        }
+        for (const auto& delta : result.session.commit_preview()) {
+            if (delta.channel == OutputChannel::Reasoning) { result.reasoning += delta.text; }
+        }
+        rest = rest.subspan(decision.accepted_tokens);
+    }
+    // The replay rebuilt this attempt's allowance; interventions of the whole request stand.
+    auto& limit                = result.session.impl_->state.limit;
+    const auto& prior          = from.state.limit;
+    limit.prior_attempt_tokens = prior.total_used_tokens() - limit.used_tokens;
+    limit.forced_closes        = prior.forced_closes;
+    limit.retries              = prior.retries;
+    limit.limit_reached |= prior.forced_closes != 0 || prior.retries != 0;
+
+    auto data                 = std::make_unique<PreparedPromptData>();
+    data->starts_in_reasoning = from.start.in_reasoning;
+    data->token_ids           = std::move(prompt);
+    data->token_ids.insert(data->token_ids.end(), kept.begin(), kept.end());
+    static_cast<void>(checked_token_count(data->token_ids.size()));
+    data->grammar                = from.grammar;
+    data->recovery               = from.recovery;
+    data->recovery_splice        = true;
+    data->system_prompt_frontier = from.system_prompt_frontier;
+    result.prompt                = PreparedPrompt(std::move(data));
+    return result;
+}
+
 std::uint32_t Frontend::recovery_prompt_token_bound(const PreparedPrompt& prompt,
                                                     const RecoveryContext& context,
                                                     std::uint32_t maximum_attempts) const {
@@ -1213,7 +1279,8 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
     auto impl = std::make_unique<OutputSession::Impl>(tokenizer_, std::move(policy), output.raw,
                                                       std::move(initial), data.grammar,
                                                       data.recovery, action);
-    impl->thinking_request = continued ? recovery_source->impl_->thinking_request : reasoning;
+    impl->thinking_request       = continued ? recovery_source->impl_->thinking_request : reasoning;
+    impl->system_prompt_frontier = data.system_prompt_frontier;
     return OutputSession(std::move(impl));
 }
 

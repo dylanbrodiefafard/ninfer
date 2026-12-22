@@ -1050,7 +1050,9 @@ Json recovery_outcome_json(const ninfer::GenerationRecoveryStats& recovery) {
         }
         throw std::logic_error("invalid recovery outcome");
     }();
-    if (outcome.empty() && !recovery.forced_tool_call) { return nullptr; }
+    if (outcome.empty() && !recovery.forced_tool_call && recovery.loop_cuts() == 0) {
+        return nullptr;
+    }
     auto result = Json::object();
     if (!outcome.empty()) {
         result = Json{{"outcome", outcome},
@@ -1061,6 +1063,12 @@ Json recovery_outcome_json(const ninfer::GenerationRecoveryStats& recovery) {
                       {"discarded_output_tokens", recovery.discarded_output_tokens}};
     }
     if (recovery.forced_tool_call) { result["forced_tool_call"] = true; }
+    if (recovery.loop_cuts() != 0) {
+        result["discarded_output_tokens"] = recovery.discarded_output_tokens;
+        result["loops"] = Json{{"reasoning_cuts", recovery.reasoning_loop_cuts},
+                               {"reasoning_closes", recovery.reasoning_loop_closes},
+                               {"tool_redraws", recovery.tool_loop_redraws}};
+    }
     return result;
 }
 

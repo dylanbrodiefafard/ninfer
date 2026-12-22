@@ -7,6 +7,7 @@
 #include "runtime/contract/generation_recovery.h"
 #include "runtime/contract/published_output.h"
 #include "runtime/contract/reasoning_recovery.h"
+#include "runtime/contract/short_loop.h"
 #include "runtime/contract/types.h"
 #include "runtime/engine/admission_policy.h"
 #include "runtime/engine/kv_pressure_policy.h"
@@ -105,6 +106,11 @@ public:
     static constexpr bool kGenerationRecovery = Frontend::supports_generation_recovery;
     static constexpr bool kContentLoopToolCall =
         requires(OutputSession& output) { output.arm_content_loop_tool_call(std::uint32_t{}); };
+    // A frontend that can resume an attempt from a prefix of its tokens lets short loops be cut.
+    static constexpr bool kShortLoopCuts = requires(const Frontend& frontend,
+                                                    const OutputSession& output) {
+        frontend.continue_generation(std::vector<TokenId>{}, std::vector<TokenId>{}, output, false);
+    };
     using RecoveryContext = typename detail::RecoveryVocabulary<Frontend>::Context;
     using RecoveryNotice  = typename detail::RecoveryVocabulary<Frontend>::Notice;
 
@@ -625,6 +631,7 @@ private:
                 }
                 guard_repeated_reasoning = recovery_context != nullptr;
                 guard_repeated_content   = true;
+                guard_short_loops        = kShortLoopCuts;
             }
         }
 
@@ -700,6 +707,22 @@ private:
         RepeatedChannelSpan<> reasoning_cycle;
         RepeatedChannelSpan<> content_cycle;
         std::unique_ptr<RepeatedChannelSpan<RepeatedAnswerSpan>> tool_content_cycle;
+        ShortLoopGuard short_loops;
+        // The loop a queued continuation cuts. Until the continuation is funded, the lane keeps
+        // its whole attempt and can resume decoding it.
+        std::optional<ShortLoop> loop_cut;
+        // Settled reasoning not yet published because it repeats
+        // (ShortLoopGuard::holds_reasoning). Every publication and terminal path releases it first.
+        PublishedOutput held_reasoning;
+        // The attempt token at which the held text begins.
+        std::optional<std::size_t> hold_begin;
+        // The attempt's tokens: the ones a cut moved into the resident prompt, then `generated`
+        // from segment_begin on.
+        std::vector<TokenId> continued_tokens;
+        std::size_t segment_begin = 0;
+        bool guard_short_loops    = false;
+        // What the current replacement or continuation prefill answers, for its events.
+        std::string replacement_cause;
         bool forced_tool_attempt                = false;
         bool guard_repeated_reasoning           = false;
         bool guard_repeated_content             = false;
@@ -953,7 +976,15 @@ private:
         auto published = request->output.commit_preview();
         commit_reasoning_limit_provenance(request, records);
         attach_token_logprobs(published, std::move(records));
-        return published;
+        return release_held_reasoning(*request, std::move(published));
+    }
+
+    [[nodiscard]] static PublishedOutput release_held_reasoning(Request& request,
+                                                                PublishedOutput published = {}) {
+        if (request.held_reasoning.empty()) { return published; }
+        PublishedOutput output = std::exchange(request.held_reasoning, {});
+        for (auto& delta : published) { output.push_back(std::move(delta)); }
+        return output;
     }
 
     static void configure_publication_accounting(const Request& request, OutputSession& output) {
@@ -1009,6 +1040,7 @@ private:
 
     void append_output(const std::shared_ptr<Request>& request, PublishedOutput output,
                        bool notify = true, bool release_replacement = false) {
+        request->hold_begin.reset();
         if (request->nonthinking_recovery && request->recovery.attempts != 0 &&
             !release_replacement) {
             PublishedOutput visible;
@@ -1184,7 +1216,12 @@ private:
 
     [[nodiscard]] static bool has_recovery_activity(const Request& request) noexcept {
         return request.cycle_exclusions != 0 || !request.recovery_cause.empty() ||
-               request.recovery.forced_tool_call;
+               request.recovery.forced_tool_call || request.recovery.loop_cuts() != 0;
+    }
+
+    // Whether the lane runs a retry or a continuation rather than the admitted prompt.
+    [[nodiscard]] static bool replaced_prompt(const Request& request) noexcept {
+        return request.recovery.attempts != 0 || request.recovery.loop_cuts() != 0;
     }
 
     [[nodiscard]] static RecoveryEvent
@@ -1309,7 +1346,7 @@ private:
             result.timings.prepare_seconds = request->prepare_seconds;
             result.speculative             = request->suspended_speculative;
         }
-        if (request->recovery.attempts != 0) {
+        if (replaced_prompt(*request)) {
             result.timings.prefill_seconds       = request->initial_timings.prefill_seconds;
             result.timings.prefill_phases        = request->initial_timings.prefill_phases;
             result.timings.vision_seconds        = request->initial_timings.vision_seconds;
@@ -1541,6 +1578,246 @@ private:
         return {};
     }
 
+    // The prompt and session that resume an attempt whose loop was cut.
+    struct LoopContinuation {
+        PreparedPrompt prompt;
+        OutputSession session;
+        std::string reasoning;
+        // Kept tokens of the attempt, the appended reasoning close included.
+        std::vector<TokenId> kept;
+        // Kept tokens the attempt generated itself.
+        std::size_t generated_kept  = 0;
+        std::uint32_t output_tokens = 0;
+        std::optional<TokenId> excluded_token;
+    };
+
+    // Cuts that let the reasoning continue. A further loop closes the reasoning instead, so no
+    // request can alternate between loops and cuts without end.
+    static constexpr std::uint32_t kMaximumReasoningLoopCuts = 3;
+    // A lane without a checkpoint in its prompt (a disposable turn) prefills the prompt again. Up
+    // to this length that costs less than the loop.
+    static constexpr std::uint32_t kMaximumColdContinuationTokens = 16384;
+
+    [[nodiscard]] static std::string_view short_loop_cause(ShortLoopKind kind) noexcept {
+        return kind == ShortLoopKind::Reasoning ? "reasoning_loop" : "tool_argument_loop";
+    }
+
+    [[nodiscard]] static std::size_t attempt_tokens(const Request& request) noexcept {
+        return request.continued_tokens.size() + request.generated.size() - request.segment_begin;
+    }
+
+    void publish_short_loop(const std::shared_ptr<Request>& request, RecoveryEventKind kind,
+                            std::string_view cause, const ShortLoop& loop, std::size_t kept) {
+        auto event = make_recovery_event(*request, kind, cause);
+        event.loop = ShortLoopEvidence{.position    = loop.cycle.begin + 1,
+                                       .period      = loop.cycle.period,
+                                       .repeated    = loop.cycle.repeated,
+                                       .kept_tokens = kept};
+        {
+            std::lock_guard lock(request->mutex);
+            request->recovery_events.push_back(std::move(event));
+        }
+        request->cv.notify_one();
+    }
+
+    // Lets a proved loop run on: its text is published and its tail is not reported again.
+    void leave_short_loop(const std::shared_ptr<Request>& request) {
+        const ShortLoop loop = request->short_loops.found().value();
+        append_output(request, release_held_reasoning(*request));
+        request->loop_cut.reset();
+        request->short_loops.dismiss();
+        publish_short_loop(request, RecoveryEventKind::LoopKept, short_loop_cause(loop.kind), loop,
+                           attempt_tokens(*request));
+    }
+
+    // Queues a continuation for a loop proved in a settled, nonterminal round. A looping tool call
+    // is drawn again once: legitimate repetitive data repeats in the second draw and then stands.
+    bool cut_short_loop(const std::shared_ptr<Request>& request, PublishedOutput& published,
+                        FinishReason reason, std::size_t round_tokens) {
+        const auto loop = request->short_loops.found();
+        if (!loop || reason != FinishReason::None) { return false; }
+        if (loop->kind == ShortLoopKind::ToolArguments) {
+            append_output(request, std::exchange(published, {}));
+            if (request->recovery.tool_loop_redraws != 0) {
+                leave_short_loop(request);
+                return false;
+            }
+        } else {
+            if (!request->hold_begin) {
+                request->hold_begin = attempt_tokens(*request) - round_tokens;
+            }
+            request->held_reasoning = std::exchange(published, {});
+        }
+        request->loop_cut = loop;
+        queue_recovery(request);
+        return true;
+    }
+
+    // Withholds repeating reasoning, so that a later cut removes it before a client sees it.
+    [[nodiscard]] static bool hold_repeating_reasoning(Request& request, PublishedOutput& published,
+                                                       std::size_t round_tokens) {
+        if (!request.short_loops.holds_reasoning() ||
+            std::ranges::any_of(published, [](const auto& delta) {
+                return delta.channel != OutputChannel::Reasoning;
+            })) {
+            return false;
+        }
+        if (!request.hold_begin) { request.hold_begin = attempt_tokens(request) - round_tokens; }
+        request.held_reasoning = std::exchange(published, {});
+        return true;
+    }
+
+    // Rebuilds the attempt from the tokens before the loop; nullopt when it cannot resume there.
+    [[nodiscard]] std::optional<LoopContinuation> prepare_loop_continuation(Request& request,
+                                                                            std::uint32_t lane) {
+        const auto started    = Clock::now();
+        const ShortLoop& loop = request.loop_cut.value();
+        const bool reasoning  = loop.kind == ShortLoopKind::Reasoning;
+        if (!request.options.execution.allow_prefix_reuse ||
+            request.options.execution.force_cold_prefill) {
+            return std::nullopt;
+        }
+        std::vector<TokenId> prompt;
+        std::uint32_t checkpoint = 0;
+        if (!instance_.program->copy_reusable_prompt(lane, request.resident_prompt_tokens, prompt,
+                                                     checkpoint) ||
+            (checkpoint == 0 && prompt.size() > kMaximumColdContinuationTokens)) {
+            return std::nullopt;
+        }
+        LoopContinuation result;
+        result.kept = request.continued_tokens;
+        result.kept.insert(result.kept.end(),
+                           request.generated.begin() +
+                               static_cast<std::ptrdiff_t>(request.segment_begin),
+                           request.generated.end());
+        const std::uint64_t allowance =
+            std::uint64_t{request.budget.value().remaining()} + result.kept.size();
+        // Published reasoning stays even where it already repeats.
+        result.generated_kept =
+            reasoning ? std::max(loop.keep, request.hold_begin.value()) : loop.keep;
+        const bool close =
+            reasoning && (request.recovery.reasoning_loop_cuts >= kMaximumReasoningLoopCuts ||
+                          !request.output.in_reasoning());
+        if (reasoning && !close) {
+            result.excluded_token = result.kept.at(result.generated_kept - loop.cycle.period);
+        }
+        result.kept.resize(result.generated_kept);
+        auto resumed = instance_.loaded->frontend.continue_generation(
+            std::move(prompt), result.kept, request.output, close);
+        if (!resumed) { return std::nullopt; }
+        const auto continued = resumed->prompt.token_ids().subspan(request.resident_prompt_tokens);
+        result.kept.assign(continued.begin(), continued.end());
+        result.prompt        = std::move(resumed->prompt);
+        result.session       = std::move(resumed->session);
+        result.reasoning     = std::move(resumed->reasoning);
+        result.output_tokens = static_cast<std::uint32_t>(allowance - result.kept.size());
+        request.recovery.prepare_seconds +=
+            std::chrono::duration<double>(Clock::now() - started).count();
+        return result;
+    }
+
+    // Replaces the looping attempt by its funded continuation. The discarded tokens are refunded
+    // to the output allowance; the kept ones stay charged.
+    void commit_loop_cut(const std::shared_ptr<Request>& request, LoopContinuation continuation,
+                         PreparedPrompt prompt, OutputSession session,
+                         const RequestPlanSummary& plan) {
+        const ShortLoop loop        = std::exchange(request->loop_cut, std::nullopt).value();
+        const bool reasoning        = loop.kind == ShortLoopKind::Reasoning;
+        const std::size_t discarded = attempt_tokens(*request) - continuation.generated_kept;
+        const std::uint32_t dropped =
+            request->output.reasoning_tokens() - session.reasoning_tokens();
+        const bool closed        = continuation.kept.size() != continuation.generated_kept;
+        const FinishReason limit = request->budget->limit_reason();
+        auto& stats              = request->recovery;
+        stats.discarded_output_tokens += discarded;
+        stats.discarded_reasoning_tokens += dropped;
+        request->previous_reasoning_tokens += dropped;
+        ++(!reasoning ? stats.tool_loop_redraws
+           : closed   ? stats.reasoning_loop_closes
+                      : stats.reasoning_loop_cuts);
+
+        if (reasoning) {
+            // The kept part of the withheld text, with its scores when they were requested.
+            PublishedDelta delta(OutputDelta{.channel = OutputChannel::Reasoning, .text = {}});
+            const auto published = request->reasoning.size() - request->recovery_reasoning_begin;
+            delta.text           = continuation.reasoning.substr(published);
+            for (auto& held : request->held_reasoning) {
+                const auto scores = std::min(held.logprobs.size(), continuation.generated_kept -
+                                                                       request->hold_begin.value());
+                delta.logprobs.assign(held.logprobs.begin(),
+                                      held.logprobs.begin() + static_cast<std::ptrdiff_t>(scores));
+            }
+            request->held_reasoning.clear();
+            PublishedOutput output;
+            if (!delta.text.empty() || !delta.logprobs.empty()) {
+                output.push_back(std::move(delta));
+            }
+            append_output(request, std::move(output));
+        }
+
+        request->budget.emplace(plan.effective_output_tokens, limit);
+        // Attempt positions keep counting from the attempt's first token across the cut.
+        request->attempt_begin    = request->generated.size() - continuation.kept.size();
+        request->segment_begin    = request->generated.size();
+        request->continued_tokens = std::move(continuation.kept);
+        request->short_loops      = ShortLoopGuard(request->continued_tokens.size());
+        request->reasoning_cycle  = {};
+        request->prompt           = std::move(prompt);
+        request->output           = std::move(session);
+        request->recovery_pending = false;
+        // The rest of the request needs at most the envelope of a fresh one with its allowance.
+        request->remaining_service_work =
+            std::max(request->remaining_service_work, plan.service_work_quanta);
+        request->replacement_cause =
+            closed ? std::string_view{"reasoning_loop_closed"} : short_loop_cause(loop.kind);
+        publish_short_loop(request, RecoveryEventKind::LoopCut, request->replacement_cause, loop,
+                           continuation.generated_kept);
+    }
+
+    // Starts a fresh attempt from a retry prompt.
+    void start_replacement(const std::shared_ptr<Request>& request, PreparedPrompt prompt,
+                           OutputSession session, const RequestPlanSummary& plan,
+                           std::span<const ChatMessage> insert, std::uint32_t attempt,
+                           const ResolvedSamplingParameters& sampling) {
+        const auto prompt_tokens = prompt.summary().prompt_tokens;
+        request->previous_reasoning_tokens += request->output.reasoning_tokens();
+        if (request->recovery_context->has_repeated_tool_history() &&
+            attempt < request->recovery_context->attempt_bound() && !request->tool_escalation) {
+            append_recovery_feedback(request->prior_recovery_feedback, insert);
+        }
+        replace_attempt_budget(*request, plan);
+        request->prompt                   = std::move(prompt);
+        request->output                   = std::move(session);
+        request->resident_prompt_tokens   = prompt_tokens;
+        request->recovery.attempts        = attempt;
+        request->recovery.tool_free_retry = request->tool_escalation;
+        set_recovery_outcome(*request,
+                             request->recovery_tool_cycle.action == ToolCycleAction::Nudge
+                                 ? RecoveryOutcome::Nudged
+                                 : RecoveryOutcome::Retried,
+                             request->recovery_cause, request->recovery_tool_cycle);
+        request->recovery_sampling        = sampling;
+        request->recovery_pending         = false;
+        request->attempt_cycle_exclusions = 0;
+        request->exclusion_positions      = {};
+        request->replacement_cause        = request->recovery_cause;
+        publish_recovery(request, RecoveryEventKind::RetryStarted, request->recovery_cause);
+        if (request->output.in_reasoning() && !request->reasoning.empty()) {
+            PublishedOutput separator;
+            separator.push_back(OutputDelta{OutputChannel::Reasoning, "\n\n"});
+            append_output(request, std::move(separator));
+        }
+        request->recovery_reasoning_begin = request->reasoning.size();
+        request->reasoning_cycle          = {};
+        request->content_cycle            = {};
+        request->tool_content_cycle.reset();
+        request->short_loops = {};
+        request->continued_tokens.clear();
+        request->segment_begin          = request->generated.size();
+        request->guard_repeated_content = generation_recovery_;
+        request->forced_tool_attempt    = false;
+    }
+
     void queue_recovery(const std::shared_ptr<Request>& request) {
         invalidate_lane_plans(*request->lane);
         request->decode_ready     = false;
@@ -1609,11 +1886,18 @@ private:
         }
         const auto attempt      = request->recovery.attempts + 1;
         const bool before_close = request->retry_before_forced_close;
-        const auto cause        = before_close ? std::string_view{"repeated_reasoning"}
-                                               : std::string_view{request->recovery_cause};
-        const auto reject_retry = [&](std::string_view detail) {
-            if (before_close) {
-                // No retry was funded. The still-active lane samples its forced close next.
+        const bool cutting      = request->loop_cut.has_value();
+        // The lane keeps its settled attempt until the replacement is funded, and resumes it if
+        // no funding exists.
+        const bool optional_retry = before_close || cutting;
+        const auto cause          = before_close ? std::string_view{"repeated_reasoning"}
+                                    : cutting    ? short_loop_cause(request->loop_cut->kind)
+                                                 : std::string_view{request->recovery_cause};
+        const auto reject_retry   = [&](std::string_view detail) {
+            if (optional_retry) {
+                // No retry was funded. The still-active lane samples its forced close next, or
+                // keeps decoding the loop.
+                if (cutting) { leave_short_loop(request); }
                 request->retry_before_forced_close  = false;
                 request->recovery_pending           = false;
                 request->recovery_waiting_resources = false;
@@ -1627,9 +1911,21 @@ private:
         };
         // An already isolated history edit stays disposable even when funding cannot retire
         // its active lane until a replacement fits.
-        auto execution                = request->options.execution;
-        execution.cache_write         = execution.cache_write && !request->edited_tool_retry;
-        const auto replacement_tokens = retry_output_tokens(*request);
+        auto execution        = request->options.execution;
+        execution.cache_write = execution.cache_write && !request->edited_tool_retry;
+        [[maybe_unused]] LoopContinuation continuation;
+        if constexpr (kShortLoopCuts) {
+            if (cutting) {
+                auto prepared = prepare_loop_continuation(*request, lane);
+                if (!prepared) {
+                    reject_retry(kRecoveryPrologueExhausted);
+                    return;
+                }
+                continuation = std::move(*prepared);
+            }
+        }
+        const auto replacement_tokens =
+            cutting ? continuation.output_tokens : retry_output_tokens(*request);
         if (replacement_tokens == 0) {
             reject_retry(kRecoveryOutputSpent);
             return;
@@ -1650,53 +1946,61 @@ private:
         }
 
         const bool reuse_enabled = execution.allow_prefix_reuse && !execution.force_cold_prefill;
-        bool lane_retained       = !before_close && !chunked_execution_ && reuse_enabled &&
+        bool lane_retained       = !optional_retry && !chunked_execution_ && reuse_enabled &&
                                    instance_.program->retain_reusable_lane(lane);
         release_planning_state(request);
 
         const auto started = Clock::now();
-        const auto calls =
-            cause == "duplicate_tool_call" || cause == "tool_loop_nudge" || request->tool_escalation
-                ? request->output.tool_calls()
-                : std::span<const ToolCall>{};
-        std::vector<TokenId> prefix;
-        // The frontends re-render rejected batches in their native format. A first nudge
-        // retains the original history, so the normal exact suffix path can reuse its KV.
-        if (calls.empty()) {
-            std::uint32_t ignored_frontier = 0;
-            const bool copied              = instance_.program->copy_reusable_prompt(
-                lane, request->resident_prompt_tokens, prefix, ignored_frontier);
-            std::vector<TokenId> original_prefix;
-            if (!copied) {
-                auto rebuilt =
-                    instance_.loaded->frontend.prepare(request->recovery_context->input());
-                if (!rebuilt) { throw std::logic_error("recovery rebuilt an empty prompt"); }
-                const std::span<const TokenId> rebuilt_ids = rebuilt.token_ids();
-                original_prefix.assign(rebuilt_ids.begin(), rebuilt_ids.end());
+        const auto calls   = cutting ? std::span<const ToolCall>{}
+                             : cause == "duplicate_tool_call" || cause == "tool_loop_nudge" ||
+                                     request->tool_escalation
+                                 ? request->output.tool_calls()
+                                 : std::span<const ToolCall>{};
+        std::vector<ChatMessage> insert;
+        std::optional<PreparedPrompt> spliced;
+        if (cutting) {
+            spliced = std::move(continuation.prompt);
+        } else {
+            std::vector<TokenId> prefix;
+            // The frontends re-render rejected batches in their native format. A first nudge
+            // retains the original history, so the normal exact suffix path can reuse its KV.
+            if (calls.empty()) {
+                std::uint32_t ignored_frontier = 0;
+                const bool copied              = instance_.program->copy_reusable_prompt(
+                    lane, request->resident_prompt_tokens, prefix, ignored_frontier);
+                std::vector<TokenId> original_prefix;
+                if (!copied) {
+                    auto rebuilt =
+                        instance_.loaded->frontend.prepare(request->recovery_context->input());
+                    if (!rebuilt) { throw std::logic_error("recovery rebuilt an empty prompt"); }
+                    const std::span<const TokenId> rebuilt_ids = rebuilt.token_ids();
+                    original_prefix.assign(rebuilt_ids.begin(), rebuilt_ids.end());
+                }
+                const auto selected = recovery_splice_prefix(
+                    copied ? std::span<const TokenId>(prefix) : std::span<const TokenId>{},
+                    original_prefix);
+                if (selected.data() != prefix.data()) { prefix = std::move(original_prefix); }
             }
-            const auto selected = recovery_splice_prefix(copied ? std::span<const TokenId>(prefix)
-                                                                : std::span<const TokenId>{},
-                                                         original_prefix);
-            if (selected.data() != prefix.data()) { prefix = std::move(original_prefix); }
+            insert = request->recovery_context->recovery_insert(
+                calls, attempt,
+                request->tool_escalation         ? RecoveryNotice::ToolLoopEscalation
+                : cause == "tool_loop_nudge"     ? RecoveryNotice::ToolLoopNudge
+                : cause == "reasoning_limit"     ? RecoveryNotice::ReasoningLimit
+                : cause == "reasoning_replay"    ? RecoveryNotice::ReasoningReplay
+                : cause == "repeated_content"    ? RecoveryNotice::RepeatedContent
+                : cause == "tool_schema_invalid" ? RecoveryNotice::ToolSchemaRejected
+                                                 : RecoveryNotice::RepeatedReasoning,
+                before_close ? 0 : request->recovery_tool_cycle.period);
+            spliced = instance_.loaded->frontend.splice_recovery_prompt(
+                std::move(prefix), request->recovery_context->input(), insert,
+                request->recovery_context,
+                request->recovery_context->input().options.enable_thinking &&
+                    !request->nonthinking_recovery && can_reason,
+                request->prior_recovery_feedback,
+                request->tool_escalation ? RecoveryOutputMode::TextOnly
+                                         : RecoveryOutputMode::Native,
+                request->tool_history_edits);
         }
-        const auto insert = request->recovery_context->recovery_insert(
-            calls, attempt,
-            request->tool_escalation         ? RecoveryNotice::ToolLoopEscalation
-            : cause == "tool_loop_nudge"     ? RecoveryNotice::ToolLoopNudge
-            : cause == "reasoning_limit"     ? RecoveryNotice::ReasoningLimit
-            : cause == "reasoning_replay"    ? RecoveryNotice::ReasoningReplay
-            : cause == "repeated_content"    ? RecoveryNotice::RepeatedContent
-            : cause == "tool_schema_invalid" ? RecoveryNotice::ToolSchemaRejected
-                                             : RecoveryNotice::RepeatedReasoning,
-            before_close ? 0 : request->recovery_tool_cycle.period);
-        auto spliced = instance_.loaded->frontend.splice_recovery_prompt(
-            std::move(prefix), request->recovery_context->input(), insert,
-            request->recovery_context,
-            request->recovery_context->input().options.enable_thinking &&
-                !request->nonthinking_recovery && can_reason,
-            request->prior_recovery_feedback,
-            request->tool_escalation ? RecoveryOutputMode::TextOnly : RecoveryOutputMode::Native,
-            request->tool_history_edits);
         request->recovery.prepare_seconds +=
             std::chrono::duration<double>(Clock::now() - started).count();
 
@@ -1729,16 +2033,23 @@ private:
             return;
         }
 
-        auto session = instance_.loaded->frontend.make_output_session(
-            *spliced, request->options.stop, request->options.output, generation_recovery_,
-            &request->output, reasoning_limit_action_);
-        configure_publication_accounting(*request, session);
+        auto session = cutting
+                           ? std::move(continuation.session)
+                           : instance_.loaded->frontend.make_output_session(
+                                 *spliced, request->options.stop, request->options.output,
+                                 generation_recovery_, &request->output, reasoning_limit_action_);
+        // A continuation already published part of its attempt through this session.
+        if (!cutting) { configure_publication_accounting(*request, session); }
         configure_output_suppression(session, execution, !session.model_stop_tokens_allowed());
+        if (continuation.excluded_token) {
+            // Only the first sample leaves the cycle; its settlement clears the exclusion.
+            suppress_token(execution, *continuation.excluded_token);
+        }
         auto base               = instance_.program->plan_request_base(*spliced, execution);
         bool isolate_tool_retry = false;
         std::optional<Plan> lane_plan;
         if constexpr (requires { Program::isolate_edited_tool_retries; }) {
-            if (Program::isolate_edited_tool_retries && !before_close &&
+            if (Program::isolate_edited_tool_retries && !optional_retry &&
                 (request->edited_tool_retry || !calls.empty())) {
                 // A retry with an exact resident suffix can keep the source's turn checkpoint.
                 // Otherwise do not let the edited conversation replace the original cache entry.
@@ -1775,7 +2086,7 @@ private:
             request->recovery_window = {summary.admission, summary.window_output_tokens,
                                         summary.suspension_bytes};
             if (!post_release_fits(summary.admission, request.get(), {})) {
-                if (before_close) {
+                if (optional_retry) {
                     reject_retry(kRecoveryKvExhausted);
                     return;
                 }
@@ -1790,7 +2101,7 @@ private:
             const auto reclaim =
                 reclaim_retained_kv(lane, summary.admission, false, nothing_else_runnable());
             if (reclaim != RetainedReclaim::Fits) {
-                if (before_close) {
+                if (optional_retry) {
                     if (reclaim == RetainedReclaim::Short) {
                         reject_retry(kRecoveryKvExhausted);
                         return;
@@ -1808,7 +2119,7 @@ private:
             }
             if (!request->completion_member && !instance_.program->reserve_suspension_credit(
                                                    request->id, summary.suspension_bytes)) {
-                if (before_close) {
+                if (optional_retry) {
                     reject_retry(kRecoveryKvExhausted);
                     return;
                 }
@@ -1828,7 +2139,7 @@ private:
             request->admission_resources  = summary.admission;
             request->pending_recovery_claim.reset();
             lane_retained =
-                !before_close && reuse_enabled && instance_.program->retain_reusable_lane(lane);
+                !optional_retry && reuse_enabled && instance_.program->retain_reusable_lane(lane);
         }
         if (request->cancelled.load(std::memory_order_acquire)) {
             cancel_lane(lane);
@@ -1912,9 +2223,11 @@ private:
             }
         }
 
-        if (before_close) {
-            // Commit the clean retry only after its replacement has KV and output funding.
+        if (optional_retry) {
+            // Commit the replacement only after it has KV and output funding.
             lane_retained = reuse_enabled && instance_.program->retain_reusable_lane(lane);
+        }
+        if (before_close) {
             request->retry_before_forced_close = false;
             discard_replacement(request);
             request->recovery.discarded_reasoning_tokens += request->output.reasoning_tokens();
@@ -1958,41 +2271,16 @@ private:
                                 host_tokens(disk_plan, PrefixReuseSource::HostDisk, false));
         }
         request->recovery_waiting_resources = false;
-        if (request->recovery.attempts == 0) { request->initial_timings = previous; }
+        if (!replaced_prompt(*request)) { request->initial_timings = previous; }
         request->previous_decode_seconds += previous.decode_seconds;
         add_speculative(request->previous_speculative, speculative);
-        request->previous_reasoning_tokens += request->output.reasoning_tokens();
-        if (request->recovery_context->has_repeated_tool_history() &&
-            attempt < request->recovery_context->attempt_bound() && !request->tool_escalation) {
-            append_recovery_feedback(request->prior_recovery_feedback, insert);
+        if (cutting) {
+            commit_loop_cut(request, std::move(continuation), std::move(*spliced),
+                            std::move(session), base.summary());
+        } else {
+            start_replacement(request, std::move(*spliced), std::move(session), base.summary(),
+                              insert, attempt, execution.sampling);
         }
-        replace_attempt_budget(*request, base.summary());
-        request->prompt                   = std::move(*spliced);
-        request->output                   = std::move(session);
-        request->resident_prompt_tokens   = spliced_tokens;
-        request->recovery.attempts        = attempt;
-        request->recovery.tool_free_retry = request->tool_escalation;
-        set_recovery_outcome(*request,
-                             request->recovery_tool_cycle.action == ToolCycleAction::Nudge
-                                 ? RecoveryOutcome::Nudged
-                                 : RecoveryOutcome::Retried,
-                             request->recovery_cause, request->recovery_tool_cycle);
-        request->recovery_sampling        = execution.sampling;
-        request->recovery_pending         = false;
-        request->attempt_cycle_exclusions = 0;
-        request->exclusion_positions      = {};
-        publish_recovery(request, RecoveryEventKind::RetryStarted, request->recovery_cause);
-        if (request->output.in_reasoning() && !request->reasoning.empty()) {
-            PublishedOutput separator;
-            separator.push_back(OutputDelta{OutputChannel::Reasoning, "\n\n"});
-            append_output(request, std::move(separator));
-        }
-        request->recovery_reasoning_begin = request->reasoning.size();
-        request->reasoning_cycle          = {};
-        request->content_cycle            = {};
-        request->tool_content_cycle.reset();
-        request->guard_repeated_content  = generation_recovery_;
-        request->forced_tool_attempt     = false;
         request->stop_suppression_active = !request->output.model_stop_tokens_allowed();
         // Synchronize against the retry plan's sampler state, not the failed attempt's.
         // The first prefill sample can already close reasoning.
@@ -2175,6 +2463,12 @@ private:
             if (request->guard_repeated_reasoning) {
                 request->reasoning_cycle.observe(tokens, channels, OutputChannel::Reasoning,
                                                  instance_.loaded->frontend.digit_tokens());
+            }
+        }
+        if constexpr (kShortLoopCuts) {
+            if (request->guard_short_loops) {
+                request->short_loops.observe(tokens, channels,
+                                             request->output.preview_in_tool_block());
             }
         }
         if (!request->guard_repeated_content) { return; }
@@ -2494,23 +2788,26 @@ private:
 
     void invalidate_lane_plans(std::uint32_t lane) noexcept { ++lane_plan_versions_[lane]; }
 
+    static void suppress_token(ResolvedExecutionOptions& execution, TokenId token) {
+        auto& count = execution.suppressed_token_count;
+        if (count == execution.suppressed_token_ids.size()) {
+            throw std::logic_error("output policy exceeds sampling exclusion capacity");
+        }
+        execution.suppressed_token_ids[count++] = token;
+    }
+
     void configure_output_suppression(const OutputSession& output,
                                       ResolvedExecutionOptions& execution,
                                       bool suppress_model_stops) const {
         execution.suppressed_token_count = 0;
-        const auto append                = [&](TokenId token) {
-            auto& count = execution.suppressed_token_count;
-            if (count == execution.suppressed_token_ids.size()) {
-                throw std::logic_error("output policy exceeds sampling exclusion capacity");
-            }
-            execution.suppressed_token_ids[count++] = token;
-        };
         if (suppress_model_stops) {
             for (const TokenId token : instance_.loaded->frontend.default_stop_policy().token_ids) {
-                append(token);
+                suppress_token(execution, token);
             }
         }
-        if (const auto token = output.suppressed_reasoning_end_token()) { append(*token); }
+        if (const auto token = output.suppressed_reasoning_end_token()) {
+            suppress_token(execution, *token);
+        }
     }
 
     void enable_stop_suppression(const std::shared_ptr<Request>& request, std::uint32_t lane) {
@@ -3637,7 +3934,7 @@ private:
                                             const PrefillStepResult& step,
                                             bool cancel_at_boundary) {
         cumulative_stats_.computed_prefill_tokens += step.processed_prompt_tokens;
-        if (request->recovery.attempts != 0) {
+        if (replaced_prompt(*request)) {
             request->recovery.prefill_tokens += step.processed_prompt_tokens;
         }
         publish_hot_runtime_counters();
@@ -3671,12 +3968,12 @@ private:
             instance_.request_memory.deactivate();
             prefill_lane_.reset();
         }
-        if (request->recovery.attempts == 0) {
+        if (!replaced_prompt(*request)) {
             request->begin = step.summary;
         } else {
             ++request->recovery.prefill_samples;
             publish_recovery(request, RecoveryEventKind::RetryPrefillComplete,
-                             request->recovery_cause);
+                             request->replacement_cause);
         }
         if (step.round.tokens.size() != 1) {
             throw std::logic_error("prefill did not license exactly one token");
@@ -3704,7 +4001,7 @@ private:
             publish_runtime_stats();
             return;
         }
-        if (request->recovery.attempts != 0) {
+        if (replaced_prompt(*request)) {
             request->recovery.prefill_seconds +=
                 std::chrono::duration<double>(Clock::now() - started).count();
         }
@@ -5224,10 +5521,18 @@ private:
             if (!request->first_token && accepted[row] != 0) {
                 request->first_token = Clock::now();
             }
+            if constexpr (kShortLoopCuts) {
+                if (!cancelled[row] &&
+                    cut_short_loop(request, published, finish_reasons[row], accepted[row])) {
+                    continue;
+                }
+            }
             if (recover_reasoning_limit(request, published, finish_reasons[row])) { continue; }
             if (filter_reasoning_replay(request, published, finish_reasons[row])) { continue; }
             if (recover_persistent_reasoning(request, published, finish_reasons[row])) { continue; }
-            append_output(request, std::move(published), terminal[row] == 0);
+            if (terminal[row] || !hold_repeating_reasoning(*request, published, accepted[row])) {
+                append_output(request, std::move(published), terminal[row] == 0);
+            }
             if (terminal[row]) {
                 finish_generation(request, finish_reasons[row], stop_token_kinds[row]);
             } else {
@@ -5253,7 +5558,7 @@ private:
 
         if (owner_step) {
             const auto request = slots_[*owner];
-            if (request->recovery.attempts != 0) {
+            if (replaced_prompt(*request)) {
                 request->recovery.prefill_seconds +=
                     std::chrono::duration<double>(Clock::now() - started).count();
             }

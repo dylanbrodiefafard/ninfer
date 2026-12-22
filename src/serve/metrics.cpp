@@ -160,6 +160,7 @@ constexpr const char* kPrefixSources[] = {"none", "vram_resident", "host_ram", "
 constexpr const char* kRecoveryKinds[] = {
     "cycle_exclusion",  "retry_triggered", "retry_started", "retry_prefill_complete",
     "replay_discarded", "finished",        "exhausted",     "forced_tool_call",
+    "loop_cut",         "loop_kept",
 };
 // Direct causes carried verbatim by recovery events.
 constexpr const char* kDirectRecoveryCauses[] = {
@@ -171,6 +172,8 @@ constexpr const char* kDirectRecoveryCauses[] = {
     "tool_calls",         "output_limit",
     "context_capacity",   "stop",
     "request_error",      "engine_error",
+    "reasoning_loop",     "reasoning_loop_closed",
+    "tool_argument_loop",
 };
 constexpr const char* kRecoveryCauses[] = {
     "reasoning_limit",
@@ -182,6 +185,9 @@ constexpr const char* kRecoveryCauses[] = {
     "repeated_content",
     "reasoning_replay",
     "tool_schema_invalid",
+    "reasoning_loop",
+    "reasoning_loop_closed",
+    "tool_argument_loop",
 
     "cancelled",
     "tool_calls",
@@ -339,6 +345,10 @@ template <std::size_t N>
         return 6;
     case ninfer::RecoveryEventKind::ForcedToolCall:
         return 7;
+    case ninfer::RecoveryEventKind::LoopCut:
+        return 8;
+    case ninfer::RecoveryEventKind::LoopKept:
+        return 9;
     case ninfer::RecoveryEventKind::ToolGrammar:
         return kKindCount;
     }

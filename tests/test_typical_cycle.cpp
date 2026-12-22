@@ -2,6 +2,7 @@
 #include "runtime/contract/typical_cycle.h"
 #include "runtime/contract/answer_cycle.h"
 #include "runtime/contract/reasoning_recovery.h"
+#include "runtime/contract/short_loop.h"
 
 #include <bit>
 
@@ -510,10 +511,101 @@ int closed_class_stay_leave() {
     return failures;
 }
 
+// Feeds one region in rounds of `width` tokens; returns the committed tokens when a loop is found.
+std::size_t short_loop_hit(ninfer::runtime::ShortLoopGuard& guard, std::span<const TokenId> tokens,
+                           std::optional<ninfer::OutputChannel> channel, std::size_t width) {
+    const std::vector<std::optional<ninfer::OutputChannel>> channels(width, channel);
+    for (std::size_t begin = 0; begin < tokens.size(); begin += width) {
+        const auto round = tokens.subspan(begin, std::min(width, tokens.size() - begin));
+        guard.observe(round, std::span(channels).first(round.size()), !channel);
+        if (guard.found()) { return begin + round.size(); }
+    }
+    return 0;
+}
+
+int short_loops() {
+    using ninfer::OutputChannel;
+    using ninfer::runtime::ShortLoop;
+    using ninfer::runtime::ShortLoopGuard;
+    using ninfer::runtime::ShortLoopKind;
+    int failures = 0;
+    std::vector<TokenId> prose;
+    for (TokenId token = 1000; token < 1050; ++token) { prose.push_back(token); }
+    const auto loop_of = [](int period, std::size_t size) {
+        std::vector<TokenId> tokens(size);
+        for (std::size_t i = 0; i < size; ++i) {
+            tokens[i] = static_cast<TokenId>(7 + i % static_cast<std::size_t>(period));
+        }
+        return tokens;
+    };
+    for (const std::size_t width : {1U, 5U, 8U}) {
+        for (int period = 1; period <= 9; ++period) {
+            for (const std::size_t repeated : {127U, 128U}) {
+                auto tokens     = prose;
+                const auto loop = loop_of(period, static_cast<std::size_t>(period) + repeated);
+                tokens.insert(tokens.end(), loop.begin(), loop.end());
+                ShortLoopGuard guard(10);
+                const auto hit = short_loop_hit(guard, tokens, OutputChannel::Reasoning, width);
+                const bool expected = period <= 8 && repeated == 128;
+                failures += check((hit != 0) == expected, "reasoning loop threshold is not exact");
+                if (!expected || hit == 0) { continue; }
+                const auto found = guard.found().value_or(ShortLoop{});
+                failures += check(found.kind == ShortLoopKind::Reasoning &&
+                                      found.cycle.period == static_cast<std::uint32_t>(period) &&
+                                      found.cycle.repeated == 128 &&
+                                      found.cycle.begin ==
+                                          10 + prose.size() + static_cast<std::size_t>(period) &&
+                                      found.keep == found.cycle.begin && guard.holds_reasoning(),
+                                  "reasoning loop evidence is wrong");
+            }
+            for (const std::size_t repeated : {511U, 512U}) {
+                const auto loop = loop_of(period, static_cast<std::size_t>(period) + repeated);
+                auto tokens     = prose;
+                tokens.insert(tokens.end(), loop.begin(), loop.end());
+                ShortLoopGuard guard;
+                const auto hit      = short_loop_hit(guard, tokens, std::nullopt, width);
+                const bool expected = period <= 4 && repeated == 512;
+                failures += check((hit != 0) == expected, "argument loop threshold is not exact");
+                if (!expected || hit == 0) { continue; }
+                const auto found = guard.found().value_or(ShortLoop{});
+                failures += check(found.kind == ShortLoopKind::ToolArguments &&
+                                      found.keep == width && !guard.holds_reasoning(),
+                                  "an argument loop keeps the tokens through its block opener");
+                guard.dismiss();
+                failures += check(short_loop_hit(guard, loop, std::nullopt, width) == 0,
+                                  "a dismissed argument loop is not reported again");
+            }
+        }
+    }
+    // Counting, answer text and a gap between regions are not evidence.
+    std::vector<TokenId> counting;
+    for (TokenId number = 0; number < 600; ++number) {
+        counting.push_back(20 + number);
+        counting.push_back(5);
+    }
+    ShortLoopGuard literal;
+    failures += check(short_loop_hit(literal, counting, OutputChannel::Reasoning, 1) == 0,
+                      "counting is not a loop");
+    ShortLoopGuard answer;
+    const auto word = loop_of(1, 4000);
+    failures += check(short_loop_hit(answer, word, OutputChannel::Content, 4) == 0,
+                      "short loops in answer text are not cut");
+    ShortLoopGuard split;
+    const auto half = std::span(word).first(100);
+    failures += check(short_loop_hit(split, half, OutputChannel::Reasoning, 1) == 0 &&
+                          split.holds_reasoning() &&
+                          short_loop_hit(split, prose, OutputChannel::Content, 1) == 0 &&
+                          !split.holds_reasoning() &&
+                          short_loop_hit(split, half, OutputChannel::Reasoning, 1) == 0,
+                      "a channel gap must break the evidence and release held reasoning");
+    return failures;
+}
+
 } // namespace
 
 int main() {
     int failures = 0;
+    failures += short_loops();
     failures += detector_empty_and_short();
     failures += detector_min_period_square();
     failures += detector_below_p_min();

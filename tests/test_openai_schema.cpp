@@ -1384,6 +1384,15 @@ int test_response_serialization() {
                           forced_recovery.at("attempts") == 0 &&
                           forced_usage.at("completion_tokens") == 300,
                       "forcing tool framing is visible in final usage without charging a retry");
+    const ninfer::GenerationRecoveryStats cut{
+        .discarded_output_tokens = 130, .reasoning_loop_cuts = 2, .tool_loop_redraws = 1};
+    const auto cut_recovery = recovery_outcome_json(cut);
+    failures +=
+        check(cut_recovery.size() == 2 && cut_recovery.at("discarded_output_tokens") == 130 &&
+                  cut_recovery.at("loops").at("reasoning_cuts") == 2 &&
+                  cut_recovery.at("loops").at("reasoning_closes") == 0 &&
+                  cut_recovery.at("loops").at("tool_redraws") == 1,
+              "cut loops are visible in usage without claiming a retry");
     recovery.outcome                    = ninfer::RecoveryOutcome::Retried;
     recovery.cause                      = "repeated_reasoning";
     recovery.period                     = 0;

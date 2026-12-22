@@ -161,6 +161,8 @@ public:
     // During a preview: the request opened without reasoning, a tool grammar is active and no call
     // has been produced, even in this round. A replacement attempt keeps the request's mode.
     [[nodiscard]] bool preview_content_loop_tools_enabled() const noexcept;
+    // During a preview: the round ended inside an open DSML block.
+    [[nodiscard]] bool preview_in_tool_block() const noexcept;
     [[nodiscard]] bool model_stop_tokens_allowed() const noexcept;
     [[nodiscard]] std::optional<TokenId> suppressed_reasoning_end_token() const noexcept;
     // Whether the cycle exit may exclude `token` as the next reasoning token: in reasoning (not
@@ -273,6 +275,28 @@ public:
                            std::span<const ChatMessage> prior_feedback = {},
                            runtime::RecoveryOutputMode mode = runtime::RecoveryOutputMode::Native,
                            runtime::ToolCycleMask edits     = {}) const;
+
+    // An attempt resumed after its first `kept` generated tokens.
+    struct Continuation {
+        PreparedPrompt prompt;
+        OutputSession session;
+        // All reasoning text the kept tokens publish.
+        std::string reasoning;
+    };
+
+    /**
+     * Resumes `source`'s attempt as if it had generated only `kept` so far: the prompt is `prompt`
+     * (the attempt's own, ending in its generation header) followed by those tokens, and the
+     * session has their exact parser, stop, grammar and reasoning-budget state. The limit's
+     * interventions stay, and the dropped reasoning counts as prior work instead of against the
+     * budget. `close_reasoning` appends the reasoning close, which `kept` must not contain. The
+     * prompt is a recovery_splice(). Returns nullopt when the kept tokens end the turn, which only
+     * a caller stop on the appended close can cause.
+     */
+    [[nodiscard]] std::optional<Continuation> continue_generation(std::vector<TokenId> prompt,
+                                                                  std::vector<TokenId> kept,
+                                                                  const OutputSession& source,
+                                                                  bool close_reasoning) const;
     // An upper bound of the prompt tokens of `prompt` after `maximum_attempts` splices with the
     // context's feedback variants (the generated tokens a splice drops are not counted).
     // std::invalid_argument for more attempts than the context allows or a prompt without an open

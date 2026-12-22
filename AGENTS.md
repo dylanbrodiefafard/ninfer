@@ -259,6 +259,10 @@ grammar and before any tool call; thinking and tool-free requests retain only th
 detector and its existing behavior. An early hit can force the native DSML opener once per request,
 preserving published text within the attempt's remaining output budget; a malformed forced call or
 a recurring loop exhausts recovery.
+Short exact loops are cut in either mode without using a replacement attempt: a reasoning unit of at
+most eight tokens repeated for 128 tokens resumes before its second copy with one exclusion, or
+closes the reasoning after three such cuts; an argument unit of at most four tokens repeated for 512
+tokens redraws its unpublished tool block once, after which repeated data stands.
 `--speculation-log` (DSpark) and `--expert-route-profile` write the Flash-Next formats. JSON-schema, `json_object` and grammar output constraints and declared tool schemas
 constrain decoding with masks built during the forward. DSML string arguments use the native raw
 form; embedded JSON escapes the fullwidth DSML bar. A deferred, decoded argument assertion can
