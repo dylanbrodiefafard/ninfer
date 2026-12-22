@@ -805,7 +805,8 @@ void check_mixed_placement() {
     constexpr std::int32_t width    = 320;
     constexpr std::size_t alternate = width - 2;
     ds::ExpertRecordFiles files;
-    files.profile = "decomp";
+    files.profile       = "decomp";
+    files.helper_codecs = {true, true, true, false};
     files.mixed_layers.emplace();
     auto& active         = files.active.front();
     active.router_stride = width;
@@ -878,11 +879,12 @@ void check_mixed_placement() {
             "moving a native record to a helper cannot fund the primary");
 }
 
-// A typed inventory of 240 records a layer. Every eighth record is whole MXFP4, one has MXFP4 gate
-// and up only, one MXFP4 down only, and the others mix IQ codecs. Planes lie back to back by codec
-// pair, as a pack stores its buckets.
+// A typed inventory of 240 records a layer. The first fifteen have an MXFP4 plane (both planes,
+// gate and up only, or down only, in turn) and the others cycle through IQ pairs. Planes lie back
+// to back by codec pair, as a pack stores its buckets.
 struct TypedInventory {
     static constexpr std::size_t kWidth = 240;
+    static constexpr std::size_t kMxfp4 = 15;
 
     ds::ExpertRecordFiles files;
     std::vector<std::uint64_t> counts;
@@ -891,10 +893,10 @@ struct TypedInventory {
         using Codec = ninfer::ops::IqExpertCodec;
         constexpr std::array<ninfer::ops::IqExpertCodecPair, 8> pairs{{
             {Codec::Mxfp4, Codec::Mxfp4},
-            {Codec::Iq2Xxs, Codec::Iq1M},
             {Codec::Mxfp4, Codec::Iq2Xs},
-            {Codec::Iq1M, Codec::Iq2Xs},
             {Codec::Iq2Xs, Codec::Mxfp4},
+            {Codec::Iq2Xxs, Codec::Iq1M},
+            {Codec::Iq1M, Codec::Iq2Xs},
             {Codec::Iq2Xs, Codec::Iq2Xs},
             {Codec::Iq1M, Codec::Iq1M},
             {Codec::Iq2Xxs, Codec::Iq2Xs},
@@ -914,11 +916,14 @@ struct TypedInventory {
                     ninfer::ops::iq_gate_up_plane_bytes(pairs[p].gate_up));
                 const auto down =
                     static_cast<std::uint64_t>(ninfer::ops::iq_down_plane_bytes(pairs[p].down));
-                constexpr auto members = kWidth / 8;
+                const bool mxfp4       = p < 3;
+                const auto members     = mxfp4 ? kMxfp4 / 3 : (kWidth - kMxfp4) / 5;
+                const std::size_t base = mxfp4 ? p : kMxfp4 + p - 3;
                 for (std::size_t i = 0; i < members; ++i) {
-                    records[p + i * pairs.size()] = {{offset + i * gate, gate},
-                                                     {offset + members * gate + i * down, down},
-                                                     pairs[p]};
+                    records[base + i * (mxfp4 ? 3 : 5)] = {
+                        {offset + i * gate, gate},
+                        {offset + members * gate + i * down, down},
+                        pairs[p]};
                 }
                 offset += members * (gate + down);
             }
@@ -984,8 +989,11 @@ void check_codecs_on_every_card() {
         total += inventory.bytes(slot);
         if (inventory.has_mxfp4(slot)) { mxfp4 += inventory.bytes(slot); }
     }
-    const auto remote = (total - mxfp4 - 2'000'000'000) / 2 + 400'000'000;
-    const std::array<std::uint64_t, 3> budgets{mxfp4 + 2'000'000'000, remote, remote};
+    // The primary holds every MXFP4 record and as many bytes again; the helpers have 0.4 GB each
+    // beyond the rest.
+    const auto primary = 2 * mxfp4;
+    const auto helper  = (total - primary) / 2 + 400'000'000;
+    const std::array<std::uint64_t, 3> budgets{primary, helper, helper};
     ds::PairExpertPlacementModel model;
     model.primary_link_bytes_per_second = 13e9;
     model.hot.link_bytes_per_second     = 13e9;
@@ -1063,7 +1071,7 @@ void check_codecs_on_every_card() {
     // holds all of them; that pass would otherwise read a helper's record address.
     TypedInventory uniform;
     for (auto& records : *uniform.files.mixed_layers) {
-        const auto iq = records[6];
+        const auto iq = records.back();
         for (auto& file : records) {
             if (file.codecs != records.front().codecs) { file = iq; }
         }
