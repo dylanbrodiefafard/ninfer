@@ -51,11 +51,31 @@ struct PartialFaultRound {
 [[nodiscard]] std::string partial_fault_message(const PartialFaultReport& report,
                                                 const PartialFaultRound& round);
 
+// Reads of a resident record that failed its checksum once and passed it when repeated from memory,
+// at which one card's reads are no longer trusted.
+inline constexpr std::uint64_t kMaxTransientReads = 3;
+
+enum class RecheckVerdict : std::uint8_t {
+    Continue,   // one wrong read: count it
+    Unreliable, // the card's kMaxTransientReads-th wrong read: poison
+    Damaged,    // the stored bytes are wrong: poison
+};
+
+// After a mismatch: `second_matches` is the outcome of the repeated read, `transient_reads` the
+// card's earlier transient reads in this process.
+[[nodiscard]] constexpr RecheckVerdict recheck_verdict(bool second_matches,
+                                                       std::uint64_t transient_reads) noexcept {
+    if (!second_matches) { return RecheckVerdict::Damaged; }
+    return transient_reads + 1 >= kMaxTransientReads ? RecheckVerdict::Unreliable
+                                                     : RecheckVerdict::Continue;
+}
+
 /**
  * The storage behind the PartialCheck of every helper and layer: device counters, which only a
  * finding touches, and one mapped host word, which tells the host of a finding without any device
- * call. One host thread owns it and calls raised(), counts() and clear() only at a boundary where
- * the stream of every join has been joined; that join makes the kernels' stores visible.
+ * call. Findings accumulate for the monitor's lifetime, since the first one is final for its
+ * owner. One host thread calls raised() and report() at a boundary where the stream of every join
+ * has been joined, which makes the kernels' stores visible.
  */
 class PartialFaultMonitor {
 public:
@@ -66,9 +86,8 @@ public:
     [[nodiscard]] ops::PartialCheck check(std::size_t helper, std::size_t layer) const;
 
     [[nodiscard]] bool raised() const noexcept;
-    // The report of every finding since the last clear.
+    // The report of every finding.
     [[nodiscard]] std::optional<PartialFaultReport> report() const;
-    void clear();
 
 private:
     [[nodiscard]] std::uint32_t* raised_word() const noexcept {

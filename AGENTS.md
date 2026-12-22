@@ -208,7 +208,8 @@ non-finite one, or a magnitude above 2^30, poisons execution at the end of that 
 helper failure, before anything is published. The requests in progress end with `expert_helper_fault`,
 and shutdown then saves no state held only in VRAM or RAM. With static residency an idle Engine
 also rechecks the helpers' resident records against their upload checksums, one part of one record
-per card every 250 ms; a mismatch poisons execution in the same way. Request state has
+per card every 250 ms; a mismatch that a second read from memory confirms poisons execution in the
+same way, and so does a card's third unconfirmed one. Request state has
 model-defined formats in per-lane slots and a paged pool sized by `--kv-capacity` (at most
 3,000,000 shared tokens; `auto` reserves `max_concurrency × ceil(max_context / 64)` pages and
 rejects totals above 46,875 pages); `--kv-dtype` accepts only its default `nvfp4`, which selects

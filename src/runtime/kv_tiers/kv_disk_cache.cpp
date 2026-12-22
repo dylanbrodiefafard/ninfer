@@ -5251,6 +5251,34 @@ void KVDiskCache::cancel_idle_spill() {
     idle_cancel_all_ = false;
 }
 
+void KVDiskCache::abandon_spills() {
+    std::unique_lock lock(mutex_);
+    // Stays set: the worker then starts no write-behind or reclaim spill.
+    idle_cancel_all_ = true;
+    reclaim_ram_     = 0;
+    if (device_pending_ != 0) {
+        DeviceSpill& pending = device_spills_.at(device_pending_);
+        if (pending.phase == DeviceSpill::Phase::Requested) {
+            settle_device_spill_locked(pending, 0, DeviceSpillState::Failed);
+        }
+    }
+    demote_reclaim_spill_locked();
+    cancel_worker_prepare_locked(0, true);
+    if (worker_prepare_device_) {
+        worker_prepare_cancelled_.store(true, std::memory_order_release);
+    }
+    cancel_idle_locked(lock);
+    // A prepare past its last cancellation point still installs its session.
+    idle_cv_.wait(lock, [&] { return !idle_pinning_; });
+    if (spill_) {
+        // The commit rechecks the cancellation before and after it renames its metadata.
+        spill_->cancelled = true;
+        idle_cv_.wait(lock, [&] { return !spill_ || payload_io_inflight_ == 0; });
+        if (spill_) { discard_spill(lock); }
+    }
+    idle_cv_.notify_all();
+}
+
 void KVDiskCache::abandon_ram_spill(std::uint64_t ram_id) {
     std::unique_lock lock(mutex_);
     ram_notes_.erase(ram_id);

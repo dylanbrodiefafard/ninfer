@@ -1775,6 +1775,8 @@ void ExpertHelper::cancel_round() noexcept { impl_->mailbox.cancel(); }
 
 void ExpertHelper::abort_round(ExpertHostAbort cause) noexcept { impl_->mailbox.abort(cause); }
 
+bool ExpertHelper::drained() const noexcept { return impl_->mailbox.drained(); }
+
 bool ExpertHelper::round_poisoned() const noexcept { return impl_->mailbox.poisoned(); }
 
 void ExpertHelper::cancel_and_drain() noexcept {

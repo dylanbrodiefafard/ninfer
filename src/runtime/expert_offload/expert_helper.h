@@ -457,6 +457,8 @@ public:
     // failure or a failed runtime join). False while a round is active; mirror and bank-copy
     // failures, which check_failure also reports, do not count.
     [[nodiscard]] bool round_poisoned() const noexcept;
+    // Whether the last round's streams, the primary's included, were joined.
+    [[nodiscard]] bool drained() const noexcept;
     // Host abort: joins both runtimes and retires execution tracking. Benign cancellation
     // leaves reusable idle storage; real failures remain visible through check_failure().
     void cancel_and_drain() noexcept;

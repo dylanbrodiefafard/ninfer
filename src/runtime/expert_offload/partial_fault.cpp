@@ -70,7 +70,8 @@ PartialFaultMonitor::PartialFaultMonitor(std::size_t helpers, std::size_t layers
                                          std::uint16_t magnitude_limit)
     : helpers_(helpers), layers_(layers), magnitude_limit_(magnitude_limit),
       counts_(helpers * layers * sizeof(ops::PartialFaultCounts)), raised_(sizeof(std::uint32_t)) {
-    clear();
+    counts_.fill();
+    std::atomic_ref(*raised_word()).store(0, std::memory_order_release);
 }
 
 ops::PartialCheck PartialFaultMonitor::check(std::size_t helper, std::size_t layer) const {
@@ -90,11 +91,6 @@ std::optional<PartialFaultReport> PartialFaultMonitor::report() const {
     std::vector<ops::PartialFaultCounts> counts(helpers_ * layers_);
     counts_.copy_to_host(counts.data(), counts_.bytes);
     return attribute_partial_faults(counts, helpers_);
-}
-
-void PartialFaultMonitor::clear() {
-    counts_.fill();
-    std::atomic_ref(*raised_word()).store(0, std::memory_order_release);
 }
 
 } // namespace ninfer::runtime::expert_offload

@@ -740,6 +740,7 @@ public:
                  .nonfinite_rounds    = helper_data_fault ? 1U : 0U,
                  .out_of_range_rounds = 0,
                  .damaged_records     = 0,
+                 .transient_reads     = 0,
                  .rechecked_parts     = recheck_steps}};
     }
 

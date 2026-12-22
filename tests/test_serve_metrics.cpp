@@ -173,6 +173,7 @@ int main() {
          .nonfinite_rounds    = 1,
          .out_of_range_rounds = 0,
          .damaged_records     = 2,
+         .transient_reads     = 1,
          .rechecked_parts     = 17}};
     auto& engram                   = inputs.stats.engram.emplace();
     engram.resident_rows           = 20;
@@ -226,6 +227,8 @@ int main() {
                                "kind=\"out_of_range\"} 0\n") &&
             contains(deepseek, "ninfer_expert_helper_data_faults_total{card=\"0000:16:00.0\","
                                "kind=\"resident_record\"} 2\n") &&
+            contains(deepseek, "ninfer_expert_helper_data_faults_total{card=\"0000:16:00.0\","
+                               "kind=\"transient_read\"} 1\n") &&
             contains(deepseek,
                      "ninfer_expert_helper_rechecked_parts_total{card=\"0000:16:00.0\"} 17\n"),
         "helper data faults lost their card or kind");

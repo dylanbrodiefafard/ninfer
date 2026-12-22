@@ -89,6 +89,19 @@ void single_helper() {
             "an absent helper was reported");
 }
 
+// One card may read wrongly twice; its third wrong read, or stored damage, stops the server.
+void recheck_verdicts() {
+    using eo::RecheckVerdict;
+    require(eo::recheck_verdict(true, 0) == RecheckVerdict::Continue &&
+                eo::recheck_verdict(true, 1) == RecheckVerdict::Continue,
+            "a tolerated transient read stopped the server");
+    require(eo::recheck_verdict(true, 2) == RecheckVerdict::Unreliable,
+            "a third transient read was tolerated");
+    require(eo::recheck_verdict(false, 0) == RecheckVerdict::Damaged &&
+                eo::recheck_verdict(false, 2) == RecheckVerdict::Damaged,
+            "stored damage was tolerated");
+}
+
 void invalid_table() {
     const std::vector<PartialFaultCounts> counts(3);
     for (const std::size_t helpers : {0U, 2U, 3U}) {
@@ -107,6 +120,7 @@ int main() {
         shared_origin();
         single_helper();
         invalid_table();
+        recheck_verdicts();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "expert_partial_fault: %s\n", error.what());
         return 1;

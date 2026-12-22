@@ -10,6 +10,8 @@
 namespace ninfer::runtime::expert_offload {
 namespace {
 constexpr std::chrono::seconds kPartDeadline{30};
+// Twice the 64 MiB Infinity Cache of a gfx1201 card, its largest cache.
+constexpr std::size_t kCacheTurnoverBytes = std::size_t{128} << 20;
 } // namespace
 
 ExpertBankCheck::ExpertBankCheck(std::span<const std::byte> bank, const HipStream& stream,
@@ -62,7 +64,8 @@ std::optional<ExpertBankCheck::Outcome> ExpertBankCheck::step() {
             return std::nullopt;
         }
         const ExpertBankPart* const part = std::exchange(queued_, nullptr);
-        outcome                          = Outcome{part, result_matches(*part)};
+        const bool wrong                 = std::exchange(wrong_read_, false);
+        outcome                          = Outcome{part, result_matches(*part) && !wrong};
         if (!outcome->matches) { return outcome; }
     }
     queue(parts_[next_]);
@@ -70,8 +73,15 @@ std::optional<ExpertBankCheck::Outcome> ExpertBankCheck::step() {
     return outcome;
 }
 
-bool ExpertBankCheck::matches_now(const ExpertBankPart& part) {
-    if (queued_ != nullptr) { done_.synchronize(); }
+bool ExpertBankCheck::matches_in_memory(const ExpertBankPart& part) {
+    // Only the last queued part's result is read, so one a step left queued is superseded.
+    std::size_t read = 0;
+    for (std::size_t i = 0; i < parts_.size() && read < kCacheTurnoverBytes; ++i) {
+        const ExpertBankPart& other = parts_[(next_ + i) % parts_.size()];
+        if (&other == &part) { continue; }
+        queue(other);
+        read += other.bytes;
+    }
     queue(part);
     done_.synchronize();
     queued_ = nullptr;

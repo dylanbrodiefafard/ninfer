@@ -410,9 +410,46 @@ void oversize_direct_disk(ninfer::DeviceContext& device, ninfer::KvDiskCompress 
     config.fingerprint.continuation_bytes = image_bytes;
     config.fingerprint.target_state =
         tier::TargetStateDescriptor{}.str("fixture-table").u32(512).take();
+    // abandon_spills ends a direct spill while the worker encodes it or after its commit renamed
+    // the metadata; the reopened tier below then has to be empty.
+    for (const bool renamed : {false, true}) {
+        constexpr auto kRenamed = tier::DiskUnlockedIo::CommitMetaRenamed;
+        tier::KVDiskCache disk(config);
+        family::ResidentPrefixIdentity abandoned_identity;
+        const auto abandoned =
+            source_at(rollback_frontier + 8U, abandoned_identity, source_lane, 0);
+        if (renamed) {
+            disk.test_hold_unlocked_io(kRenamed, true);
+        } else {
+            disk.test_hold_spill_encode(true);
+        }
+        const auto ticket   = disk.begin_device_spill(abandoned);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        bool entered        = false;
+        while (!entered && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            entered = renamed ? disk.test_unlocked_io_entered(kRenamed)
+                              : disk.test_spill_encode_entered();
+        }
+        {
+            const std::jthread abandon([&] { disk.abandon_spills(); });
+            // Give the call time to cancel the spill before its commit goes on.
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            disk.test_hold_unlocked_io(kRenamed, false);
+        }
+        disk.test_hold_spill_encode(false);
+        const auto result = disk.wait_device_spill(ticket);
+        disk.end_device_spill(ticket);
+        disk.wait_idle_and_fsync();
+        require(ticket != 0 && entered, "the direct spill to abandon never reached its window");
+        require(result.state != tier::DeviceSpillState::Durable && result.disk_entry_id == 0 &&
+                    disk.snapshot().entry_count == 0,
+                "an abandoned direct spill was published");
+    }
     std::uint64_t entry_id = 0;
     {
         tier::KVDiskCache disk(config);
+        require(disk.snapshot().entry_count == 0, "a reopened tier holds an abandoned spill");
         // A direct spill cancelled while the worker encodes its images stops reading its
         // source and publishes nothing.
         family::ResidentPrefixIdentity cancelled_identity;

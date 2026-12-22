@@ -1052,8 +1052,9 @@ std::string render_text(const MetricsSnapshotData& data) {
     if (!stats.expert_helper_faults.empty()) {
         w.family("ninfer_expert_helper_data_faults_total",
                  "Rounds in which an expert helper card returned damaged partial results, and "
-                 "resident records that no longer match their checksum. The first one makes the "
-                 "Engine unavailable.",
+                 "resident records that failed their checksum. The first one makes the Engine "
+                 "unavailable, except for transient_read (the second read matched): the third of "
+                 "those on one card does.",
                  "counter");
         for (const auto& helper : stats.expert_helper_faults) {
             w.sample(label_text({{"card", helper.card}, {"kind", "nonfinite"}}),
@@ -1062,6 +1063,8 @@ std::string render_text(const MetricsSnapshotData& data) {
                      helper.out_of_range_rounds);
             w.sample(label_text({{"card", helper.card}, {"kind", "resident_record"}}),
                      helper.damaged_records);
+            w.sample(label_text({{"card", helper.card}, {"kind", "transient_read"}}),
+                     helper.transient_reads);
         }
         w.family("ninfer_expert_helper_rechecked_parts_total",
                  "Resident expert record parts rechecked against their checksum while idle; a "
@@ -1320,6 +1323,7 @@ Json render_json(const MetricsSnapshotData& data) {
                               {"nonfinite", helper.nonfinite_rounds},
                               {"out_of_range", helper.out_of_range_rounds},
                               {"resident_record", helper.damaged_records},
+                              {"transient_read", helper.transient_reads},
                               {"rechecked_parts", helper.rechecked_parts}});
         }
     }

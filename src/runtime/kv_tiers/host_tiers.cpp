@@ -124,7 +124,10 @@ void HostTiers::finish_shutdown() {
     disk_->wait_idle_and_fsync();
 }
 
-void HostTiers::abandon_shutdown() { disk_->wait_idle_and_fsync(); }
+void HostTiers::abandon_shutdown() {
+    disk_->abandon_spills();
+    disk_->wait_idle_and_fsync();
+}
 
 KvRamCopySeconds HostTiers::harvest_ram_copy_seconds() { return ram_->harvest_copy_seconds(); }
 

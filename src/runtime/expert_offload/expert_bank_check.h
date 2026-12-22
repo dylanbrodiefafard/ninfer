@@ -50,8 +50,12 @@ public:
     // next part unless one is still running. A mismatch queues nothing.
     [[nodiscard]] std::optional<Outcome> step();
     // Checks `part` again and waits for the result. After a mismatch this tells stored damage
-    // from a single wrong read.
-    [[nodiscard]] bool matches_now(const ExpertBankPart& part);
+    // from a single wrong read. It first reads other parts of twice the card's largest cache, so
+    // that this read comes from memory and not from a cached copy of the wrong bytes.
+    [[nodiscard]] bool matches_in_memory(const ExpertBankPart& part);
+
+    // Qualification only: the next outcome a step takes is a mismatch whatever the bytes are.
+    void inject_wrong_read() noexcept { wrong_read_ = true; }
 
 private:
     void queue(const ExpertBankPart& part);
@@ -65,6 +69,7 @@ private:
     std::unique_ptr<HipPinnedBuffer> host_result_;
     HipEvent done_;
     const ExpertBankPart* queued_ = nullptr;
+    bool wrong_read_              = false;
     std::chrono::steady_clock::time_point deadline_;
 };
 

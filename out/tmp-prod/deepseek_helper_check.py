@@ -4,11 +4,15 @@
   op         RTX 5090: the three join Ops against a scalar classification of injected NaN, infinity
              and implausible values, and unchanged sums
   sanitizer  RTX 5090: the pair join under compute-sanitizer memcheck and racecheck
+  disk       RTX 5090: spills dropped at every stage of an abandoned shutdown publish nothing (and
+             the other tier tests of direct spills)
   decode     all cards: NaN scales in one layer of the cold card; a decode round must fail
   engine     all cards: infinite scales in layer 0 of the hot card; two requests must fail with the
              typed error, and no state may reach the RAM or SSD tier
-  recheck    all cards: one clean pass over both banks with its times, then one damaged record
-  speed      all cards: decode round time against deepseek-1214-c4-v8, ABBA server visits
+  failed     all cards: NaN scales on the cold card in a round that also loses the hot card's join
+  recheck    all cards: one clean pass over both banks with its times, idle power of the R9700s
+             with and without rechecks, two tolerated wrong reads, then one damaged record
+  speed      all cards: decode round time against deepseek-1214-c4-v9k, ABBA server visits
 
 Each part takes only the GPU locks it needs, without waiting for them, and ends early only when its
 output stops for the stall time or at about three times its estimate. `speed` holds TIMED-RUN.
@@ -18,6 +22,7 @@ import argparse
 import json
 import math
 import os
+import signal
 import statistics
 import subprocess
 import sys
@@ -29,24 +34,34 @@ import deepseek_main_gate as gate
 from deepseek_codec_gate import Limit
 
 BUILD = Path("/build/deepseek-1214-helper-check")
-BASE = Path("/build/deepseek-1214-c4-v8")
+BASE = Path("/build/deepseek-1214-c4-v9k")
 ROOT = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-helper-check"
 # Any sealed plan of the production pack: it holds the server's arguments, image and file paths.
 PLAN = gate.CHECKOUT / "out/tmp-prod/deepseek-1214-c4-v7-gate/plan.json"
 HELPER_TEST = "tests/ninfer_deepseek_v4_1_flash_helper_real_test"
 PAIR_TEST = "tests/ninfer_iq_pair_mailbox_test"
-# Estimates include the model start of about 1.5 minutes. None of these runs has been timed.
+OP_TESTS = (PAIR_TEST, "tests/ninfer_iq_expert_partition_test", "tests/ninfer_mhc_test")
+DISK_TESTS = {
+    "tests/ninfer_kv_disk_cache_test": ("--case", "abandon"),
+    "tests/ninfer_flash_next_kv_tiers_test": (),
+}
+SANITIZERS = ("memcheck", "racecheck")
+# Per step. Estimates include the model start of about 1.5 minutes. None of these runs has been
+# timed.
 LIMITS = {
     "op": Limit(1, 3, 6),
     "sanitizer": Limit(4, 20, 30),
+    "disk": Limit(1, 3, 6),
     "decode": Limit(3, 6, 10),
+    "failed": Limit(3, 6, 10),
     "engine": Limit(3, 6, 10),
-    "recheck": Limit(4, 6, 12),
+    "recheck": Limit(7, 6, 21),
     "speed": Limit(2.5, 3, 8),
 }
-PRIMARY_ONLY = ("op", "sanitizer")
+PRIMARY_ONLY = ("op", "sanitizer", "disk")
 MODES = {
     "decode": "--program-partial-fault",
+    "failed": "--failed-round-fault",
     "engine": "--engine-partial-fault",
     "recheck": "--record-recheck",
 }
@@ -58,13 +73,24 @@ def argument(config, name):
     return argv[argv.index(name) + 1] if name in argv else ""
 
 
+def container(part):
+    return f"ninfer-helper-check-{part}"
+
+
+def backstop_minutes(part, visits):
+    """The caps of all steps of the part, and two minutes for the container and its copies."""
+    steps = {"op": len(OP_TESTS), "sanitizer": len(SANITIZERS), "disk": len(DISK_TESTS)}
+    steps = visits if part == "speed" else steps.get(part, 1)
+    return LIMITS[part].cap * steps + 2
+
+
 def launch_argv(config, part, visits):
     def bind(host, inside, mode=",readonly"):
         return ["--mount", f"type=bind,src={host},dst={inside}{mode}"]
 
     locks = (0,) if part in PRIMARY_ONLY else (0, 1)
     argv = [
-        *("docker", "run", "--rm", "--init", "--name", f"ninfer-helper-check-{part}"),
+        *("docker", "run", "--rm", "--init", "--name", container(part)),
         *("--network", "none", "--pull=never", "--entrypoint", "/bin/sh", "--cap-add", "SYS_NICE"),
         *("--ulimit", "core=0:0", "--ulimit", "memlock=-1:-1", "--ulimit", "nice=30:30"),
         *("--tmpfs", f"{gate.VERIFIED}:rw,exec,nosuid,mode=0700,size=1g"),
@@ -84,25 +110,33 @@ def launch_argv(config, part, visits):
         argv += bind(gate.LOCKS[lock], f"/locks/{lock}")
     argv += [*bind(Path(__file__).resolve().parent, "/gate"), *bind(ROOT, "/ab", "")]
     argv += bind(PLAN, "/plan.json")
-    limit = LIMITS[part]
-    cap = 60 * limit.cap * (visits if part == "speed" else 1) + 120
+    cap = 60 * backstop_minutes(part, visits)
     image = codec.TOOL_IMAGE if part in PRIMARY_ONLY else config["image"]
     return [*argv, image, "-ec", ENTRY, "sh", str(round(cap)), part, f"--visits={visits}"]
 
 
 def op(directory, limit, _config, _visits):
-    for name in (PAIR_TEST, "tests/ninfer_iq_expert_partition_test", "tests/ninfer_mhc_test"):
+    for name in OP_TESTS:
         step = directory / Path(name).name
         step.mkdir()
         codec.command([*codec.LINES, BUILD / name], step, limit)
 
 
 def sanitizer(directory, limit, _config, _visits):
-    for tool in ("memcheck", "racecheck"):
+    for tool in SANITIZERS:
         step = directory / tool
         step.mkdir()
         argv = [*codec.LINES, "compute-sanitizer", "--tool", tool, "--error-exitcode", "1"]
         codec.command([*argv, BUILD / PAIR_TEST, "--sanitizer"], step, limit)
+
+
+def disk(directory, limit, _config, _visits):
+    for name, options in DISK_TESTS.items():
+        step = directory / Path(name).name
+        temporary = step / "tmp"
+        temporary.mkdir(parents=True)
+        argv = [*codec.LINES, BUILD / name, *options]
+        codec.command(argv, step, limit, TMPDIR=str(temporary))
 
 
 def model_test(mode):
@@ -151,6 +185,7 @@ def speed(directory, limit, config, visits):
 PARTS = {
     "op": op,
     "sanitizer": sanitizer,
+    "disk": disk,
     **{part: model_test(mode) for part, mode in MODES.items()},
     "speed": speed,
 }
@@ -167,6 +202,18 @@ def worker(part, visits):
     print(f"{part}: passed, {ROOT / directory.name}", flush=True)
 
 
+def launch(argv, part):
+    """Run the part's container; on any interruption stop it before returning."""
+    try:
+        return subprocess.run(argv, check=False).returncode
+    except BaseException:
+        # Killing the docker client leaves the container running.
+        subprocess.run(
+            ["docker", "stop", "--time", "60", container(part)], check=False, capture_output=True
+        )
+        raise
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -177,6 +224,12 @@ def main():
     args = parser.parse_args()
     if args.visits < 4 or args.visits % 4 != 0:
         parser.error("--visits must be a multiple of four")
+
+    def stop(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, stop)
     if Path("/locks").is_dir():
         worker(args.part, args.visits)
         return 0
@@ -186,7 +239,11 @@ def main():
         return 0
     ROOT.mkdir(mode=0o700, exist_ok=True)
     with codec.timed_run("served" if args.part == "speed" else args.part):
-        return subprocess.run(argv, check=False).returncode
+        # The wait for another run's mark can be long.
+        if args.part not in PRIMARY_ONLY:
+            gate.check_production()
+        gate.check_memory()
+        return launch(argv, args.part)
 
 
 if __name__ == "__main__":

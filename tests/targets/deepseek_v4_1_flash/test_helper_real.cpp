@@ -30,12 +30,17 @@
 //                         fails with RequestErrorKind::ExpertHelperFault, the Engine becomes
 //                         unavailable, the counter names the card, and no state reaches a tier,
 //                         not even the retained lane an ordinary failure would save.
+//   --failed-round-fault  Program level, the pair: a decode round whose cold partials are damaged
+//                         also loses the hot helper's join. The round reports the helper failure,
+//                         and the damage found in it still marks the Program's data as faulted,
+//                         which keeps shutdown from saving any state.
 //   --record-recheck      Program level, the pair: one full pass of the resident recheck, with
-//   decode
-//                         rounds in between, finds every record of both banks intact and reports
-//                         the time per step; after one cold record is damaged, the next pass
-//                         throws ExpertHelperDataFault naming the card, layer and record, and
-//                         decode is refused.
+//                         decode rounds in between, finds every record of both banks intact and
+//                         reports the time per step; the cards' idle power is measured with and
+//                         without rechecks every 250 ms; two injected wrong reads are counted and
+//                         decode continues; after one cold record is damaged, the next pass throws
+//                         ExpertHelperDataFault naming the card, layer and record, and decode is
+//                         refused.
 //   --residency-fault     Program level, adaptive residency: with the H->RAM copy of a scripted
 //                         helper <-> RAM exchange held in flight on the x4 stream, an injected
 //                         deadline expiry fails the next boundary with HipError and commits
@@ -52,7 +57,7 @@
 //                         its boundary services them; at the end the device
 //                         tables and every record's bytes at its location are verified.
 //
-// The two partial-fault modes and the recheck start the pair as a server would:
+// The partial-fault modes, the failed round and the recheck start the pair as a server would:
 // NINFER_DEEPSEEK_V4_1_FLASH_PROFILE, _PAIR_SPLIT and _PRIMARY_PINS give the values of
 // --expert-profile, --expert-pair-split and
 // --expert-primary-pins, each optional.
@@ -85,6 +90,7 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -93,6 +99,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -587,6 +594,79 @@ void program_partial_fault(const Inputs& inputs) {
               << " clean rounds; nothing committed, later rounds refused, teardown completed\n";
 }
 
+void failed_round_fault(const Inputs& inputs) {
+    // One token takes six routes in every layer, so a round certainly reads a damaged record.
+    constexpr std::int32_t kDamagedLayers = 10;
+    ninfer::DeviceContext device(0);
+    auto instance        = construct_pair(pair_options(inputs), device);
+    ds::Program& program = instance->program->program();
+    auto& helpers        = *program.expert_helpers();
+    const ds::Lane lane  = program.open_lane(1024, ds::LaneSampling{}).value();
+    const auto prefilled =
+        program.prefill_step(lane, prompt_tokens(300, 11), ds::TurnCheckpoint::Skip);
+    require(prefilled.complete, "the prompt did not complete in one step");
+    const std::int32_t token = decode_one(program, lane, prefilled.next.token);
+    std::size_t damaged      = 0;
+    for (std::int32_t layer = 0; layer < kDamagedLayers; ++layer) {
+        damaged += damage_layer(program.experts(), helpers.helper(eo::ExpertHelperRole::Cold),
+                                layer, 0xFFFF);
+    }
+    require(damaged != 0, "the cold bank holds no record of the damaged layers");
+    helpers.inject_round_fault(eo::ExpertHelperRole::Hot, eo::ExpertHelperSet::RoundFault::Join);
+    std::string failure;
+    try {
+        decode_one(program, lane, token);
+    } catch (const ninfer::HipError& error) { failure = error.what(); }
+    std::cout << "failed round: " << failure << '\n';
+    require(!failure.empty(), "the injected join failure did not surface as a helper failure");
+    require(program.helper_data_faulted(), "damage in a failed round was not recorded");
+    const auto faults = program.expert_helper_faults();
+    require(faults[0].nonfinite_rounds == 0 && faults[1].nonfinite_rounds == 1,
+            "the counters do not show one non-finite round of the cold card alone");
+    device.synchronize_all();
+    instance.reset();
+    std::cout << "failed round: damage recorded beside the helper failure, teardown completed\n";
+}
+
+// The card's average board power in watts, from its hwmon sensor.
+double board_watts(const std::string& pci) {
+    for (const auto& entry :
+         std::filesystem::directory_iterator("/sys/bus/pci/devices/" + pci + "/hwmon")) {
+        std::ifstream sensor(entry.path() / "power1_average");
+        double microwatts = 0.0;
+        if (sensor >> microwatts) { return microwatts * 1e-6; }
+    }
+    throw std::runtime_error("no power sensor for " + pci);
+}
+
+// Mean board power of both cards while the Program is idle, without and with rechecks at the
+// production interval. The order off, on, on, off cancels a linear drift such as cooling.
+void measure_idle_power(const Inputs& inputs, ds::Program& program) {
+    constexpr auto kSettle                    = std::chrono::seconds(15);
+    constexpr auto kMeasure                   = std::chrono::seconds(30);
+    constexpr std::array<bool, 4> kRechecking = {false, true, true, false};
+    using Clock                               = std::chrono::steady_clock;
+    for (const bool recheck : kRechecking) {
+        const auto started = Clock::now();
+        auto next_sample   = started + kSettle;
+        std::array<double, 2> sum{};
+        int samples = 0;
+        while (Clock::now() < started + kSettle + kMeasure) {
+            if (recheck) { static_cast<void>(program.recheck_idle_experts()); }
+            if (Clock::now() >= next_sample) {
+                sum[0] += board_watts(inputs.pci);
+                sum[1] += board_watts(inputs.cold_pci);
+                ++samples;
+                next_sample += std::chrono::seconds(1);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        std::cout << "idle power, rechecks " << (recheck ? "on" : "off") << ": hot "
+                  << sum[0] / samples << " W, cold " << sum[1] / samples << " W (" << samples
+                  << " samples)" << std::endl;
+    }
+}
+
 void record_recheck(const Inputs& inputs) {
     ninfer::DeviceContext device(0);
     auto instance        = construct_pair(pair_options(inputs), device);
@@ -640,6 +720,25 @@ void record_recheck(const Inputs& inputs) {
               << " cold parts intact in " << milliseconds(Clock::now() - started) / 1000.0
               << " s; longest step " << milliseconds(longest_step) << " ms, longest part "
               << milliseconds(longest_part) << " ms\n";
+
+    measure_idle_power(inputs, program);
+
+    // Two wrong reads of a card are tolerated, and the server goes on.
+    for (std::uint64_t reads = 1; reads <= 2; ++reads) {
+        helpers.helper(eo::ExpertHelperRole::Cold).bank_check()->inject_wrong_read();
+        const auto begin = Clock::now();
+        while (program.expert_helper_faults()[1].transient_reads < reads) {
+            require(Clock::now() - begin < std::chrono::seconds(30),
+                    "an injected wrong read was not counted");
+            static_cast<void>(helpers.recheck_records());
+        }
+        std::cout << "wrong read " << reads << ": found and read again in "
+                  << milliseconds(Clock::now() - begin) << " ms\n";
+        token = decode_one(program, lane, token);
+    }
+    require(program.expert_helper_faults()[1].damaged_records == 0 &&
+                !program.helper_data_faulted(),
+            "a transient read was treated as damage");
 
     // The last cold record, so the pass must reach it.
     const auto last   = std::ranges::find_if(addresses[1].rbegin(), addresses[1].rend(),
@@ -951,13 +1050,15 @@ int main(int argc, char** argv) {
     const bool marked =
         argc == 3 && mode == "--pair-replay-fault" && std::string_view(argv[2]) == "decomp";
     if (!marked &&
-        (argc != 2 || (mode != "--pair-replay-fault" && mode != "--engine-fault" &&
-                       mode != "--program-fault" && mode != "--program-partial-fault" &&
-                       mode != "--engine-partial-fault" && mode != "--record-recheck" &&
-                       mode != "--residency-fault" && mode != "--residency-schedule" && !trace))) {
+        (argc != 2 ||
+         (mode != "--pair-replay-fault" && mode != "--engine-fault" && mode != "--program-fault" &&
+          mode != "--program-partial-fault" && mode != "--failed-round-fault" &&
+          mode != "--engine-partial-fault" && mode != "--record-recheck" &&
+          mode != "--residency-fault" && mode != "--residency-schedule" && !trace))) {
         std::cerr << "usage: " << argv[0]
                   << " --engine-fault | --pair-replay-fault [decomp] | --program-fault |"
-                     " --program-partial-fault | --engine-partial-fault | --record-recheck |"
+                     " --program-partial-fault | --failed-round-fault | --engine-partial-fault | "
+                     "--record-recheck |"
                      " --residency-fault | --residency-schedule | --marked-prefill-trace |"
                      " --marked-replay-prefill-trace\n";
         return 2;
@@ -974,7 +1075,8 @@ int main(int argc, char** argv) {
     try {
         const char* cold = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI");
         const bool pair  = mode == "--pair-replay-fault" || mode == "--program-partial-fault" ||
-                           mode == "--engine-partial-fault" || mode == "--record-recheck" || trace;
+                           mode == "--failed-round-fault" || mode == "--engine-partial-fault" ||
+                           mode == "--record-recheck" || trace;
         if (pair && (cold == nullptr || *cold == '\0')) {
             std::cout << "skip: the pair needs NINFER_DEEPSEEK_V4_1_FLASH_HELPER_COLD_PCI\n";
             return 77;
@@ -995,6 +1097,8 @@ int main(int argc, char** argv) {
             program_fault(inputs);
         } else if (mode == "--program-partial-fault") {
             program_partial_fault(inputs);
+        } else if (mode == "--failed-round-fault") {
+            failed_round_fault(inputs);
         } else if (mode == "--engine-partial-fault") {
             engine_partial_fault(inputs);
         } else if (mode == "--record-recheck") {
