@@ -17,7 +17,7 @@ only the steps that have not passed, and does nothing when the part has passed. 
 exists while `served` runs; a mark that a killed run of this script left is replaced.
 
 MXFP4 and VQ4B6 may own R9700 memory only once their correctness tests have passed there, so --seal,
-and with it every GPU part, is refused until both have passed on an R9700 with the same kernels.
+and with it every GPU part, is refused until both have passed on an R9700, in one build with this build's R9700 kernels.
 
 --seal runs on the CPU and hashes the build and packs once; the GPU parts then only compare file
 stamps.
@@ -89,28 +89,14 @@ class Limit:
     cap: float
 
 
-@dataclass(frozen=True)
-class R9700Run:
-    """A codec's correctness run by `ONLY=CODEC out/tmp-mxfp4-hip/run.sh`, on a separate build."""
-
-    codec: int  # The IqExpertCodec value.
-    build: Path
-    results: Path
-
-
+# The separate R9700 build whose correctness runs qualify these codecs. Both need a pass of one test
+# binary with all six codecs, because they share the grouping kernels of mixed packets:
+#   PLAN=vq4b6 out/tmp-mxfp4-hip/run.sh
+#   ONLY=mxfp4 BUILD=R9700_BUILD RESULTS=R9700_RESULTS out/tmp-mxfp4-hip/run.sh
+R9700_CODECS = ("mxfp4", "vq4b6")
+R9700_BUILD = Path("/build/deepseek-1214-vq4-hip")
 R9700_BUILDER = "ninfer-builder-dual-gpu"
-R9700_RUNS = {
-    "mxfp4": R9700Run(
-        3,
-        Path("/build/deepseek-1214-codec-r9700"),
-        WORKTREES / "deepseek-1214-codec/out/tmp-mxfp4-hip/results-codec-branch",
-    ),
-    "vq4b6": R9700Run(
-        5,
-        Path("/build/deepseek-1214-vq4-hip"),
-        WORKTREES / "deepseek-1214-vq4-hip/out/tmp-mxfp4-hip/results-vq4b6",
-    ),
-}
+R9700_RESULTS = WORKTREES / "deepseek-1214-vq4-hip/out/tmp-mxfp4-hip/results-vq4b6"
 # The Op tests print a line per case; P5 is silent while it loads 93 GB and replays packets.
 ORACLE = Limit(2, 3, 6)
 PROGRAM = Limit(3, 6, 10)
@@ -205,29 +191,27 @@ def qualified(codec, results, test_sha):
     return {"cases": op_cases(log.read_text()), "test_sha256": test_sha}
 
 
-def r9700_qualification(codec, run):
-    """The codec's R9700 result, valid only while the build under test has the same kernels."""
-    test = gate.run("docker", "exec", R9700_BUILDER, "sha256sum", str(run.build / HIP_TEST))
-    value = qualified(codec, run.results, test.split()[0])
+def r9700_qualification():
+    """The codecs' R9700 results, valid only while the build under test has the same kernels."""
+    test = gate.run("docker", "exec", R9700_BUILDER, "sha256sum", str(R9700_BUILD / HIP_TEST))
+    value = {codec: qualified(codec, R9700_RESULTS, test.split()[0]) for codec in R9700_CODECS}
     script = "out/tmp-prod/uniform_kernels.py"
     digests = [
         gate.run(
-            *("docker", "exec", builder, "python3", path, "--r9700-digest"),
-            *(str(build), str(run.codec)),
-            timeout=120,
+            "docker", "exec", builder, "python3", path, "--r9700-digest", str(build), timeout=120
         )
         for builder, path, build in (
-            (R9700_BUILDER, f"/src/{WORKTREE.relative_to(gate.CHECKOUT)}/{script}", run.build),
+            (R9700_BUILDER, f"/src/{WORKTREE.relative_to(gate.CHECKOUT)}/{script}", R9700_BUILD),
             (gate.BUILDER, str(BUILDS["codec"] / "source" / script), BUILDS["codec"]),
         )
     ]
     if digests[0] != digests[1]:
-        raise RuntimeError(f"the qualified R9700 kernels of {codec} differ from this build's")
+        raise RuntimeError("the qualified R9700 kernels differ from this build's")
     return value | {"kernels_sha256": digests[0]}
 
 
 def seal():
-    qualification = {codec: r9700_qualification(codec, run) for codec, run in R9700_RUNS.items()}
+    qualification = r9700_qualification()
     checks = json.loads(gate.MANIFEST.read_text())
     argv = checks["server_argv"]
     if checks["pack"] != gate.PACK or argv[1] != checks["artifact_path"]:

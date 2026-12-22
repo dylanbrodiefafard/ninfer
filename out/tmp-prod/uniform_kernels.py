@@ -2,7 +2,7 @@
 """Check that uniform packs run the base build's kernel instructions (CPU only, about a minute).
 
     uniform_kernels.py BASE_BUILD NEW_BUILD
-    uniform_kernels.py --r9700-digest BUILD CODEC
+    uniform_kernels.py --r9700-digest BUILD
 
 Runs where both build trees and the GPU toolchains are visible. The kernels of a uniform pack are the
 ones the base build has. On the 5090 each must have a twin with identical instructions, or a
@@ -10,8 +10,8 @@ counterpart that adds at most a few and is then listed. On the R9700 its counter
 argument `Mixed` false) may differ only by a few scheduling instructions: the larger kernel-argument
 struct reorders some scalar loads.
 
-The second form prints one SHA-256 of the instructions, with operands, of the R9700 projection kernels
-of one codec (its IqExpertCodec value), so that its test results on one build can be tied to another.
+The second form prints one SHA-256 of the instructions, with operands, of every R9700 expert kernel,
+so that test results of one build can be tied to another.
 """
 
 import collections
@@ -31,6 +31,8 @@ CUDA_OBJECTS = (
     "src/CMakeFiles/ninfer_core.dir/core/expert_mailbox.cu.o",
 )
 HIP_OBJECTS = "src/CMakeFiles/ninfer_hip_ops.dir/ops/r9700"
+# The homogeneous, the mixed and the VQ4B6 kernels.
+HIP_OBJECT_COUNT = 3
 HIP_OBJECT = f"{HIP_OBJECTS}/iq_clamped_experts_helper.hip.o"
 # The base has 64 gfx1201 kernels here, the largest of about 7,500 instructions.
 MAX_LENGTH_CHANGE = 6
@@ -151,22 +153,19 @@ def check_hip(base, new):
     return failures
 
 
-def r9700_digest(build, codec):
-    argument = f"IqExpertCodec){codec},"
+def r9700_digest(build):
+    objects = sorted((build / HIP_OBJECTS).glob("iq_clamped_experts_helper*.hip.o"))
+    if len(objects) != HIP_OBJECT_COUNT:
+        raise SystemExit(f"{build} has {len(objects)} R9700 expert objects, not {HIP_OBJECT_COUNT}")
     kernels = [
-        "\n".join([name, *code])
-        for path in sorted((build / HIP_OBJECTS).glob("iq_clamped_experts_helper*.hip.o"))
-        for name, code in hip_kernels(path).items()
-        if argument in name
+        "\n".join([name, *code]) for path in objects for name, code in hip_kernels(path).items()
     ]
-    if not kernels:
-        raise SystemExit(f"{build} has no R9700 kernels of codec {codec}")
     return hashlib.sha256("\0".join(sorted(kernels)).encode()).hexdigest()
 
 
 def main():
     if sys.argv[1] == "--r9700-digest":
-        print(r9700_digest(Path(sys.argv[2]), int(sys.argv[3])))
+        print(r9700_digest(Path(sys.argv[2])))
         return 0
     base, new = map(Path, sys.argv[1:3])
     failures = check_cuda(base, new) + check_hip(base, new)
