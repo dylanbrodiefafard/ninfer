@@ -3,7 +3,7 @@
 set -euo pipefail
 
 usage() {
-  printf 'Usage: %s --pack <campaign-id> (--dry-run|--execute) [--build deepseek-main-next|deepseek-main|deepseek-1214-max-c2] [--allow-rollback] [--accept-gate-status] [--yes]\n' "$0"
+  printf 'Usage: %s --pack <campaign-id> (--dry-run|--execute) [--build deepseek-main-cand1222|deepseek-main-next|deepseek-main|deepseek-1214-max-c2] [--allow-rollback] [--accept-gate-status] [--yes]\n' "$0"
   printf '       %s --rollback-network (--dry-run|--execute)\n' "$0"
   cat <<'HELP'
 
@@ -12,8 +12,10 @@ active and queued GPU jobs. If the old builder still owns the ninfer alias,
 execute shows the exact disconnect command and asks before removing its entire
 proxy endpoint. --yes skips only that confirmation; dry run never disconnects.
 
-Production defaults to the deepseek-main-next build; each main build needs its own
-completed gate. --allow-rollback permits a
+Production defaults to the deepseek-main-cand1222 build; each main build needs its own
+completed gate. The expert pair split comes from that gate's receipt alone: complete.json of
+deepseek_candidate_gate.py names layer-balanced only after its A/B passed. To undo a balanced
+split, run that gate with --keep-ranked and its unfinished parts, or start an older build. --allow-rollback permits a
 lineage exception after printing the missing commits; it does not waive build or gate pins.
 A dry run can preview a pending main gate or an occupied proxy without changing either.
 
@@ -99,7 +101,7 @@ case ${1-} in
         --yes) [[ $yes == false ]] || usage_error; yes=true ;;
         --allow-rollback) ((${#allow_rollback[@]} == 0)) || usage_error; allow_rollback=("$1") ;;
         --build)
-          [[ -z $build_choice && ${2-} =~ ^(deepseek-main-next|deepseek-main|deepseek-1214-max-c2)$ ]] || usage_error
+          [[ -z $build_choice && ${2-} =~ ^(deepseek-main-cand1222|deepseek-main-next|deepseek-main|deepseek-1214-max-c2)$ ]] || usage_error
           build_choice=$2; shift ;;
         *) usage_error ;;
       esac
@@ -119,7 +121,7 @@ legacy_proxy_ip=172.20.0.19
 build_reader=ninfer-builder-dylan
 port=8002
 build_volume=ninfer-dylan-varwidth-build
-build_subpath=${build_choice:-deepseek-main-next}
+build_subpath=${build_choice:-deepseek-main-cand1222}
 pack_gate_build=/build/deepseek-1214-max-c2
 build="/build/$build_subpath"
 server="$build/apps/ninfer-serve"
@@ -459,6 +461,8 @@ lineage=(python3.11 "$(dirname -- "$0")/deepseek_main_lineage.py" "$checkout" "$
 source_revision=$("${lineage[@]}") || fail 'source lineage preflight failed'
 printf 'Source revision: %s\n' "$source_revision"
 
+# Older builds do not know the split option, and their receipts do not name a split.
+pair_split=()
 if [[ $mode == --dry-run || $build != "$pack_gate_build" ]]; then
   docker inspect -f '{{range .Mounts}}{{if and (eq .Destination "/build") (eq .Type "volume")}}{{println .Name}}{{end}}{{end}}' \
     "$build_reader" | grep -Fxq "$build_volume" || fail "$build_reader does not expose $build_volume at /build"
@@ -480,6 +484,13 @@ if [[ $mode == --dry-run || $build != "$pack_gate_build" ]]; then
          and .production_sha256 == $old and .artifact_sha256 == $pack and .engram_sha256 == $engram
          and .image == $image' "$release_gate" >/dev/null || fail 'no matching completed main release gate'
       printf 'Main release gate receipt: %s\n' "$release_gate"
+      split=$(jq -r '.expert_pair_split // "ranked"' "$release_gate") || fail 'cannot read the gate receipt'
+      case $split in
+        ranked) ;;
+        layer-balanced) pair_split=(--expert-pair-split layer-balanced) ;;
+        *) fail "unknown expert pair split in the gate receipt: $split" ;;
+      esac
+      printf 'Expert pair split: %s\n' "$split"
     fi
   fi
   printf 'Server SHA-256: %s\n' "$server_sha"
@@ -513,6 +524,7 @@ server_argv=(
   "$server" "$artifact" --expert-profile decomp
   --ngram-table "$engram" --ngram-ram-capacity 4096
   --expert-helper-pci 0000:03:00.0 --expert-helper-pci 0000:16:00.0 --expert-residency static
+  "${pair_split[@]}"
   --spec dspark --adaptive-draft --prefill-mode replay
   --expert-route-profile "/src/$telemetry/deepseek-expert-route-profile.json"
   --speculation-log "/src/$telemetry/deepseek-speculation.jsonl"

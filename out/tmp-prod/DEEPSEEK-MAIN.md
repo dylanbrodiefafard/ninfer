@@ -88,6 +88,52 @@ nothink-close branch was not merged.
   binary's missing S30, not a flag change, explains K0 at C4+. Startup rehashes affect readiness,
   not warmed decode.
 
+## The deepseek-main-cand1222 candidate
+
+`deepseek-main-cand1222` merges three branches into `deepseek-main-next` (`6dd2bfea8`) and builds into
+`/build/deepseek-main-cand1222`: `deepseek-1214-short-loops` (short-loop rules, no inserted
+`strict`), `deepseek-1214-balance` (`--expert-pair-split`) and the ledger documents of
+`deepseek-1214-ledger`. `deepseek_candidate_gate.py` qualifies it. That script runs the measuring code of
+the three gate scripts below with one set of pins, one container name and receipts under
+`out/tmp-prod/deepseek-main-cand1222-gate/`; the other scripts keep the pins of their own builds.
+
+```sh
+python3.11 -B out/tmp-prod/deepseek_candidate_gate.py --dry-run
+python3.11 -B out/tmp-prod/deepseek_candidate_gate.py --execute --only parity
+```
+
+Run the parts in this order, each as its own `--only` step. Repeat a command to resume it.
+
+| Part | Estimate | Cap | Resumes by | What it decides |
+|---|---:|---:|---|---|
+| `parity` | 7 min | 12 min | whole part | P5 logits of `ranked` against `layer-balanced` |
+| `timing` | 8 min | 10 min | split | nothing; shows which GPU is late in each layer |
+| `ab` | 46 min | 60 min | restart pair | the split |
+| `engine` | 16 min | 22 min | test case | correctness, selected split |
+| `recovery` | 8 min | 10 min | whole part | answer-loop recovery, selected split |
+| `loops` | 7 min | 10 min | whole part | short-loop rules, selected split |
+| `c16` | 9 min | 13 min | mode | graph residency, selected split |
+| all | 101 min | 137 min | | |
+
+- **One switch.** The split comes only from `complete.json`: `layer-balanced` if `parity` passed and the
+  `ab` verdict is `pass`, otherwise `ranked`. The start script adds `--expert-pair-split layer-balanced`
+  only when the receipt of the build it starts says so, so older builds never see the option.
+- **`--keep-ranked`** skips the first three parts, or overrules them: the other four then qualify `ranked`.
+  Their receipts live in one directory per split, so nothing qualified with one split counts for the other.
+- **Timed parts.** `timing` and `ab` create `out/tmp-prod/TIMED-RUN` in the main checkout before they
+  start, wait up to 25 minutes for a running build, and move the file into the receipts at the end, also
+  after a failure or a stop signal. Only a killed (`SIGKILL`) gate process leaves it behind.
+- **Parity.** Twelve lanes of random tokens, prefilled in replay mode and decoded with the same inputs
+  under both splits. Graph and eager logits must be identical within each run. Between the splits, the
+  mean KL must stay within 0.025. The top token must agree on 95% of the rows, or on as many as batching
+  alone leaves equal in the same runs, less 3 points: on random tokens decomp reaches only about 92% there.
+- **Comparison with `deepseek-main-next`.** The `ranked` arm stands for it, so no A/B of the two binaries
+  is planned: no kernel, Op or GPU schedule differs, `ranked` places every record as before, and the loop
+  guard costs about 25 ns per token on the CPU. After `ab`, the gate also prints the `ranked` visits
+  against that build's own visits of 2026-12-21 for the same prompts and seeds, and flags a placement that
+  differs from that build's. The visits ran hours apart, so
+  only a clear loss there (an interval wholly below zero at C4 or C6) calls for a direct A/B.
+
 ## The deepseek-1214-short-loops check
 
 `deepseek-1214-short-loops` extends `deepseek-main-next` at `6dd2bfea8` and builds into
