@@ -11,8 +11,8 @@ container=ninfer-builder-dual-gpu
 branch=deepseek-1214-codec-r9700
 default_results=$repo/out/worktrees/deepseek-1214-codec/out/tmp-mxfp4-hip/results-codec-branch
 if [[ ${PLAN:-} == vq4b6 ]]; then
-  branch=deepseek-1214-vq4-hip
-  default_results=$repo/out/worktrees/deepseek-1214-vq4-hip/out/tmp-mxfp4-hip/results-vq4b6
+  branch=deepseek-1214-vq4-hip-g4
+  default_results=$repo/out/worktrees/deepseek-1214-vq4-hip/out/tmp-mxfp4-hip/results-vq4b6-g4
 elif [[ -n ${PLAN:-} ]]; then
   echo "unknown PLAN=$PLAN" >&2
   exit 2

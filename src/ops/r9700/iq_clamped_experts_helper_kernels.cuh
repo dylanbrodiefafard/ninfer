@@ -50,7 +50,7 @@
 // bits. For MXFP4, whose scales are powers of two, e is the plain integer sum and the range sum is
 // acc = fma(e, 2^(s - 128) xs, acc) over all of the range's sub-blocks. MXB3's levels are powers of
 // two, e = d0 << level, and its row factor takes the place of d / 8, as VQ4B6's does. |e| <= 32 x
-// 43 x 128 x 31 < 2^23 (MXB3: 32 x 96 x 128 x 8; VQ4B6: 32 x 128 x 128 x 14): the integer products
+// 43 x 128 x 31 < 2^23 (MXB3: 32 x 96 x 128 x 8; VQ4B6: 32 x 128 x 128 x 8): the integer products
 // are exact 24-bit multiplies and e is exact in FP32.
 //
 // --- Column ownership -------------------------------------------------------------------------
@@ -366,7 +366,7 @@ __device__ __forceinline__ void hold_loads() {
 // (4 bytes per entry, the Simt-only kernels of max_tokens = 1, bound by DRAM: half the LDS and
 // staging, and one 4-byte LDS read per group): byte b holds 8 (g + 1) of weight b in bits 3..4 and
 // (g + 1) of weight b + 4 in bits 0..1. MXB3's table is its 64 books unchanged (512 bytes), read
-// once per sub-block. VQ4B6's is each of its 32 books followed by the book's complements (8 KiB),
+// once per sub-block. VQ4B6's is its 32 books in four forms (16 KiB, ops/r9700/vq4b6_lane.h),
 // read once per four weights.
 
 template <std::size_t N>
@@ -576,8 +576,8 @@ struct TableStage<C, Threads, Wide> {
     __device__ void store(DecodeTables<C, Wide>& /*tables*/) const {}
 };
 
-// VQ4B6: load(books) reads an item's own book words, each once, and store() writes them with their
-// complements.
+// VQ4B6: load(books) reads an item's own book words, each once, and store() writes the
+// four forms of each.
 template <int Threads, bool Wide>
 struct TableStage<Codec<IqExpertCodec::Vq4b6>, Threads, Wide> {
     using C                     = Codec<IqExpertCodec::Vq4b6>;
@@ -601,9 +601,7 @@ struct TableStage<Codec<IqExpertCodec::Vq4b6>, Threads, Wide> {
 #pragma unroll
         for (int j = 0; j < kIters; ++j) {
             if (tid + j * Threads < kWords) {
-                const int index    = iq::vq4b6::table_index(tid + j * Threads);
-                tables.grid[index] = words[j];
-                tables.grid[index + iq::vq4b6::kBookEntries] = ~words[j];
+                iq::vq4b6::store_entry(tables.grid, tid + j * Threads, words[j]);
             }
         }
     }
