@@ -24,8 +24,17 @@ the [record-selection draft](deepseek-1214-c4-selection.md) (branch `deepseek-12
    experts to give up for precision is the open question, and tonight's mix test answers it.
 3. **Keep 56 experts at MXFP4:** the 52 with massive activations and the four measured decision experts.
    The other 171 go to 3 bits.
-4. **Coding is a hard limit.** No list may be clearly worse than `03u4n` on coding, whatever its other gains.
-5. **Fallback:** if the new codecs do not qualify on Tuesday evening, Wednesday runs `03u4n`.
+4. **A better 1–2-bit encoder would shift this toward keeping more experts.** Early numbers (one layer, 2–3 experts
+   per format) show 34–40% less output error at the same bytes. With 37% lower codec errors, assumed for all
+   layers, and the removal price of the middle row:
+
+   | Middle row | Kept | At 3 bits | Missed, coding / decompiling | Weight error |
+   |---|---:|---:|---:|---:|
+   | Today's encoder | 7,886 | 1,948 | 6.1% / 6.2% | 0.045 |
+   | Better encoder | 8,716 | 1,108 | 4.4% / 4.4% | 0.042 |
+
+5. **Coding is a hard limit.** No list may be clearly worse than `03u4n` on coding, whatever its other gains.
+6. **Fallback:** if the new codecs do not qualify on Tuesday evening, Wednesday runs `03u4n`.
 
 "Missed" is the share of the full model's router weight that falls on removed experts, on rows that
 serving runs. "Weight error" is the squared error relative to the source, weighted by importance and
@@ -75,8 +84,8 @@ price of 0.0045 nats a point, the extra removals cost coding about:
 | `book-4000` | 5.9 points | 0.027 nats |
 
 The price comes from smaller changes than these, and two archived swaps of core experts cost more than it
-predicts. What the codecs give back is not known yet. The readout measures both for `book-2000`: `drop-2000`
-against `03u4n` is the removal part, `book-2000` against `drop-2000` the codec part.
+predicts. What the codecs give back is not known yet. For turn starts, `drop-2000` measures the removal part
+directly. For coding the split comes from a fit over `03u4n` and the three mixes (`arms.py price`).
 
 ## 3. Tonight: collection (RTX 5090)
 
@@ -142,26 +151,27 @@ turns are scored. News topics that are partly about the known-wrong story are le
 
 ## 4. Tonight: how much precision (R9700 pair)
 
-    ARMS=mix ./run.sh --until '2026-12-22 08:55' start start2 coding turns
-    ARMS=core ./run.sh --5090 --until '2026-12-22 08:55' news
-    C4X_ROOT=…/offdec2/part-1 ARMS=core ./run.sh --until '2026-12-22 08:55' offdec       # then part-2
-    ARMS=planes ./run.sh --until '2026-12-22 08:55' start start2 coding                  # if time is left
+    # worktree deepseek-1214-c4-fast, out/tmp-vw/c4x; `start` runs with all nine arms
+    ARMS=dose ./run.sh --until '2026-12-22 05:00' coding
+    C4X_ROOT=…/offdec2/part-1 ARMS=dose ./run.sh --until '2026-12-22 05:00' offdec       # then part-2
+    ARMS=dose ./run.sh --until '2026-12-22 05:00' turns start2
+    ARMS=dose ./run.sh --5090 --until '2026-12-22 05:00' news
 
-| Part | Rows it scores | Expected on the pair |
+| Part, in this order | Rows it scores | Expected |
 |---|---|---:|
-| `start`, `start2` | four first turns of thinking-off decompiling each | 65–80 min each |
-| `coding` | five coding sessions | about 75 min |
-| `turns` | two decompiling sessions; eight turn-control contexts | about 100 min |
-| `offdec2`, two parts | eight thinking-off decompiling functions, 1,024 rows | about 80 min each |
-| `news` | 19 held-out requests; eight about the known-wrong story, reported apart | about 80 min |
-| `planes` | three parts again, two arms | about 150 min |
+| `start`, nine arms | four first turns of thinking-off decompiling | about 75 min |
+| `coding` | five coding sessions | about 55 min |
+| `offdec2`, two parts | eight thinking-off decompiling functions, 1,024 rows | about 68 and 66 min |
+| `turns` | two decompiling sessions; eight turn-control contexts | about 71 min |
+| `start2` | four more first turns | about 53 min |
+| `news`, on the 5090 | 19 held-out requests; eight about the known-wrong story, reported apart | 48 min by estimate; the arms have not run there |
 
-The first two layers took 190–200 s and 389 s, against an estimate of about 110 s. The times above are the
-launcher's estimates times about 1.6. Replace them with the finished parts' real times. On the 5090 the launcher
-estimates about a quarter more than on the pair; these arms have not run there yet.
+Expected times on the pair are the launcher's estimates times 1.7, from the first three layers of `start`.
 
-`ARMS=core` leaves out `book-0` and `drop-2000`, which add little outside coding and turn control. The verdict then
-covers `book-1000` to `book-4000`. No separate conclusion is possible for the News kinds: each has one or two
+`ARMS=dose` holds `book-1000`, `book-2000` and `book-4000`, and the verdict covers those three. The far end stays in
+because it fixes the price of a removal; 3,000 can be interpolated. One function of `offdec2` shares half of
+its reply text with the new fit, so that part is also read without it.
+No separate conclusion is possible for the News kinds: each has one or two
 held-out requests. The exact known-wrong request gets a served check on Tuesday.
 
 `book-1000` to `book-4000` have the size of `03u4n`; `book-0` is 0.73 GB smaller:
@@ -185,10 +195,10 @@ contexts are part of that calibration set, so they are a guardrail and not held-
    paired 95% interval is above zero. The same double condition applies to more prose at turn starts and to
    think-close or end-of-turn distances that grow by more than 0.1. **Coding has no 0.002 allowance:** worse on
    average with the interval above zero is a failure.
-2. Of the rest, the lowest weighted KL wins. An arm with fewer 3-bit experts wins if it is within 0.002 nats
+2. Of the rest, only arms that are clearly better than `03u4n` stay: a paired 95% interval must be clear of zero in
+   their favour, in weighted KL or in prose at turn starts. If none is left, `03u4n` stays.
+3. Among those, the lowest weighted KL wins. An arm with fewer 3-bit experts wins if it is within 0.002 nats
    or if the paired interval contains zero.
-3. That arm replaces `03u4n` only if a paired 95% interval is clear of zero in its favour, in weighted KL or in
-   prose at turn starts. Otherwise `03u4n` stays.
 4. Without scores for every weighted workload, turn starts and turn control, the result is provisional.
 
 With fewer than four texts the interval comes from blocks of 32 rows. It then says nothing about other texts.
@@ -198,13 +208,23 @@ worse there than a list that knows them. A better 1–2-bit encoder and new impo
 not raised. Both argue for the smaller of two close numbers.
 
 **From the test to the pack.** The result fixes one number, how harmful a removal is compared with weight
-error, and that number drives `arms.py final`. The three packs in section 1 are its output for 1.25, 0.8
+error (`arms.py price`), and that number drives `arms.py final`. New codec errors go in with `--errors`, so a
+better encoder changes the list without a new test. The three packs in section 1 are its output for 1.25, 0.8
 and 0.45.
 
 **What tonight's router statistics can change:** which experts are raised, lowered, removed or brought
 back, most of all for News and thinking off, which the current choice has never seen. If those workloads
 spread over more experts, the best number of 3-bit experts moves down. They do not change the codec
 errors or the scores of the arms.
+
+**`03u4n` re-encoded.** If the better encoder holds, this may be the most useful test: the same experts and
+codecs, encoded anew, alone and under `book-1000` and `book-2000` (`arms.py reencode`). It needs one GGUF per layer
+with all compressed experts of `03u4n` in that layer, and a list of their IDs. A subset of layers also works; the
+rest then stays as today. Score `start` and `coding` first. The files do not exist yet.
+
+**Speed of the reference, for later.** The cards are only 40–65% busy. From reading the code, not from a profile:
+every arm decodes its own experts again for every tile, one expert at a time, waiting for the card each time,
+and all states pass through host memory. Decode once for all arms and in batches.
 
 ## 5. Path to Wednesday
 
@@ -226,8 +246,15 @@ errors or the scores of the arms.
 | 3,300–7,300 at 1–2 bits | 15–20 s | 14–41 h | 1–2.5 h | 2–5 h |
 
 Add about 12 min for the container and an hour for checks. The 3-bit figure is one timed synthetic plane;
-the 2-bit figure is the existing encoder. The better same-size encoder that is being tried
-(26–224 s per record) fits only for part of the pack. Keep 30 GiB available, and stop if production slows down.
+the 2-bit figure is the existing encoder. **With the better encoder,** re-encoding all kept low-bit records is estimated at 3.5–5 h at 16 threads, still to be
+measured on more layers. Order, so that a stop leaves something usable:
+
+1. The 3-bit records, in minutes.
+2. Whole layers of low-bit records, with the layers that matter most for turn starts first if that is known by
+   then, otherwise decoder layers 20–39 first.
+3. Any layer that is not finished by 14:00 is encoded with the existing encoder.
+
+A pack may mix both encoders, because the formats do not change. Keep 30 GiB available, and stop if production slows down.
 
 **Gates on Tuesday evening**, in this order:
 
