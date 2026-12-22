@@ -21,7 +21,9 @@
 //                ||y - r_q|| <= u ||a|| + delta ||r_q||, where a_k = sum_j |w_j E_j(x)_k| bounds
 //                the BF16 rounding of the stored contributions (u = 2^-9 for T > 48, 0 for FP32
 //                contributions) and delta = 2e-3 is a margin (not derived) over the Op's FP32
-//                sums and rare rounding-boundary flips of an h code.
+//                sums. Where h / scale lies within kTieWindow of a midpoint, FP32 and FP64 may
+//                round to different codes, both correct; r_q takes at each such tie whichever of
+//                the two codes fits y better over all 5120 rows (resolve_ties).
 // plus exact checks: a repeated call is bit-identical; reversing the tokens of a call reverses
 // its output columns bit for bit (a column depends only on its own inputs at a given T); in a
 // call of eight columns a column's output does not depend on how many columns share its experts'
@@ -77,6 +79,7 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <iterator>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -105,6 +108,9 @@ constexpr int kThreads  = 8; // oracle threads
 constexpr double kBf16Contribution = 0x1p-9; // BF16 round to nearest even, relative
 constexpr double kDelta            = 2.0e-3;
 constexpr double kSemantic         = 2.0e-2;
+// The distance of h / scale from a rounding midpoint, in codes, below which the Op's FP32 h may
+// round the other way.
+constexpr double kTieWindow        = 0x1p-10;
 constexpr int kFp32ContributionMax = 48;
 
 using test::cuda_check;
@@ -514,12 +520,20 @@ std::vector<float> run(const Bank& bank, const Call& call, const DeviceBuffer* r
 
 // --- Oracle -------------------------------------------------------------------------------------
 
+// One A8 code at a rounding tie: what the other admissible code adds to r_q of checked token
+// `token`.
+struct Tie {
+    std::size_t token;
+    std::vector<double> delta; // [5120]
+};
+
 // r, r_q and a (the sum of |contribution| in the A8 profile) of the checked tokens,
-// [checked][5120].
+// [checked][5120], and the ties of r_q.
 struct Reference {
     std::vector<double> r;
     std::vector<double> rq;
     std::vector<double> a;
+    std::vector<Tie> ties;
 };
 
 double dot(const float* w, const double* x, int k) {
@@ -545,6 +559,42 @@ void quantize_a8(const std::vector<double>& h, std::vector<double>& hq) {
     }
 }
 
+// The indices of h whose A8 code is at a tie, with the change of hq that the other code makes.
+std::vector<std::pair<int, double>> find_ties(const std::vector<double>& h) {
+    std::vector<std::pair<int, double>> ties;
+    for (std::size_t g = 0; g < h.size(); g += 32) {
+        double amax = 0.0;
+        for (std::size_t i = g; i < g + 32; ++i) { amax = std::max(amax, std::fabs(h[i])); }
+        const double scale = amax / 127.0;
+        for (std::size_t i = g; i < g + 32 && scale > 0.0; ++i) {
+            const double q    = h[i] / scale;
+            const double low  = std::floor(q);
+            const double code = std::nearbyint(q);
+            if (std::fabs(q - low - 0.5) < kTieWindow) {
+                ties.emplace_back(static_cast<int>(i), (2.0 * low + 1.0 - 2.0 * code) * scale);
+            }
+        }
+    }
+    return ties;
+}
+
+// Moves r_q of checked token i to the other code at every tie where that lowers ||y - r_q||. Each
+// tie is one decision for all 5120 rows, so an error that is not a one-step code change stays.
+void resolve_ties(Reference& ref, std::size_t i, const float* y) {
+    double* const rq = ref.rq.data() + i * kHidden;
+    for (const Tie& tie : ref.ties) {
+        if (tie.token != i) { continue; }
+        double fit  = 0.0;
+        double size = 0.0;
+        for (std::size_t k = 0; k < tie.delta.size(); ++k) {
+            fit += (static_cast<double>(y[k]) - rq[k]) * tie.delta[k];
+            size += tie.delta[k] * tie.delta[k];
+        }
+        if (2.0 * fit <= size) { continue; }
+        for (std::size_t k = 0; k < tie.delta.size(); ++k) { rq[k] += tie.delta[k]; }
+    }
+}
+
 Reference oracle(const Bank& bank, const Call& call, const std::vector<int>& checked) {
     const std::size_t c   = checked.size();
     const int route_count = call.routes;
@@ -558,7 +608,7 @@ Reference oracle(const Bank& bank, const Call& call, const std::vector<int>& che
         }
     }
     const auto zero = [&] { return std::vector<double>(c * kHidden, 0.0); };
-    std::vector<Reference> partial(kThreads, Reference{zero(), zero(), zero()});
+    std::vector<Reference> partial(kThreads, Reference{zero(), zero(), zero(), {}});
     std::vector<std::thread> workers;
     workers.reserve(kThreads);
     for (int w = 0; w < kThreads; ++w) {
@@ -587,6 +637,19 @@ Reference oracle(const Bank& bank, const Call& call, const std::vector<int>& che
                     quantize_a8(h, hq);
                     hs[u]  = h;
                     hqs[u] = hq;
+                    const double weight =
+                        call.weights[t * route_count + static_cast<std::size_t>(units[u].second)];
+                    for (const auto& [k, change] : find_ties(h)) {
+                        Tie tie{static_cast<std::size_t>(units[u].first),
+                                std::vector<double>(kHidden)};
+                        for (std::size_t row = 0; row < tie.delta.size(); ++row) {
+                            tie.delta[row] =
+                                weight * change *
+                                static_cast<double>(
+                                    bank.down[d][row * kInter + static_cast<std::size_t>(k)]);
+                        }
+                        partial[w].ties.push_back(std::move(tie));
+                    }
                 }
                 for (int row = 0; row < kHidden; ++row) {
                     const float* dr = bank.down[d].data() + static_cast<std::size_t>(row) * kInter;
@@ -605,8 +668,9 @@ Reference oracle(const Bank& bank, const Call& call, const std::vector<int>& che
         });
     }
     for (auto& w : workers) { w.join(); }
-    Reference ref{zero(), zero(), zero()};
-    for (const Reference& p : partial) {
+    Reference ref{zero(), zero(), zero(), {}};
+    for (Reference& p : partial) {
+        std::ranges::move(p.ties, std::back_inserter(ref.ties));
         for (std::size_t i = 0; i < ref.r.size(); ++i) {
             ref.r[i] += p.r[i];
             ref.rq[i] += p.rq[i];
@@ -650,7 +714,7 @@ void check_numeric(const Bank& bank, const Call& call, const std::vector<float>&
             return;
         }
     }
-    const Reference ref = oracle(bank, call, checked);
+    Reference ref = oracle(bank, call, checked);
     for (std::size_t i = 0; i < checked.size(); ++i) {
         const auto t = static_cast<std::size_t>(checked[i]);
         if (!token_computed(call, checked[i])) {
@@ -663,6 +727,7 @@ void check_numeric(const Bank& bank, const Call& call, const std::vector<float>&
             }
             continue;
         }
+        resolve_ties(ref, i, y.data() + t * kHidden);
         double err2 = 0, conform2 = 0, eq2 = 0, r2 = 0, rq2 = 0, a2 = 0, rq_max = 0;
         for (int k = 0; k < kHidden; ++k) {
             const double got = y[t * kHidden + k];

@@ -16,6 +16,9 @@ three times its estimate. A failed step does not stop the later ones. Running a 
 only the steps that have not passed, and does nothing when the part has passed. The TIMED-RUN mark
 exists while `served` runs; a mark that a killed run of this script left is replaced.
 
+MXFP4 may leave the 5090 by default, so --seal, and with it every GPU part, is refused until its
+correctness test has passed on an R9700 with the same kernels.
+
 --seal runs on the CPU and hashes the build and packs once; the GPU parts then only compare file
 stamps.
 
@@ -58,6 +61,10 @@ RECEIPT = MIXED.with_name("receipt.json")
 # An interpreter with NumPy, for the logit comparison on the host.
 NUMPY_PYTHON = gate.CHECKOUT / "out/tmp-1214/pipeline/.venv/bin/python"
 TIMED_RUN = gate.CHECKOUT / "out/tmp-prod/TIMED-RUN"
+# The separate R9700 build whose correctness test qualifies MXFP4 (out/tmp-mxfp4-hip/run.sh).
+R9700_BUILD = Path("/build/deepseek-1214-codec-r9700")
+R9700_BUILDER = "ninfer-builder-dual-gpu"
+R9700_RESULTS = WORKTREE / "out/tmp-mxfp4-hip/results-codec-branch"
 PANELS = gate.CHECKOUT / "out/sol/deepseek-v41/s7b/panels"
 BUILDS = {"base": Path("/build/deepseek-1214-balance"), "codec": Path("/build/deepseek-1214-codec")}
 CUDA_TEST = "tests/ninfer_iq_clamped_experts_test"
@@ -85,18 +92,17 @@ class Limit:
 # The Op tests print a line per case; P5 is silent while it loads 93 GB and replays packets.
 ORACLE = Limit(2, 3, 6)
 PROGRAM = Limit(3, 6, 10)
+# Reads about 81 GB back from the cards without printing, and has not been timed.
+RESIDENT = Limit(3, 15, 20)
 VISIT = Limit(2.5, 3, 8)
 STEPS = {
     "primary": {"cuda-oracle": ORACLE},
     # No run of this test has been timed, and compute-sanitizer may hold its output to the end.
     "racecheck": {"cuda-racecheck": Limit(10, 60, 60)},
     "helper": {"hip-mixed-0": ORACLE, "hip-mixed-1": ORACLE, "hip-homogeneous": ORACLE},
-    "program": dict.fromkeys(
-        (
-            *("resident-pinned", "resident-swapped", "uniform-base", "uniform-codec"),
-            *("mixed-pinned", "mixed-swapped", "replay"),
-        ),
-        PROGRAM,
+    "program": dict.fromkeys(("resident-pinned", "resident-swapped"), RESIDENT)
+    | dict.fromkeys(
+        ("uniform-base", "uniform-codec", "mixed-pinned", "mixed-swapped", "replay"), PROGRAM
     ),
     "served": {"served-mixed": Limit(3, 3, 9)} | {f"visit-{index}": VISIT for index in range(4)},
 }
@@ -165,7 +171,37 @@ def stamp(path):
     return [value.st_size, value.st_mtime_ns, value.st_ino]
 
 
+def mxfp4_qualified(results, test_sha):
+    """Require a passing MXFP4 correctness log of the R9700 test with this SHA-256."""
+    log, receipt = results / "mxfp4-rerun.log", results / "mxfp4-rerun.sha256"
+    if not log.is_file() or not receipt.is_file():
+        raise RuntimeError(f"MXFP4 is not qualified on the R9700: no passing {log}")
+    if receipt.read_text().strip() != test_sha:
+        raise RuntimeError(f"{log} is of another R9700 test binary")
+    return {"cases": op_cases(log.read_text()), "test_sha256": test_sha}
+
+
+def r9700_qualification():
+    """MXFP4's R9700 result, valid only while the build under test has the same kernels."""
+    test = gate.run("docker", "exec", R9700_BUILDER, "sha256sum", str(R9700_BUILD / HIP_TEST))
+    value = mxfp4_qualified(R9700_RESULTS, test.split()[0])
+    script = "out/tmp-prod/uniform_kernels.py"
+    digests = [
+        gate.run(
+            "docker", "exec", builder, "python3", path, "--r9700-digest", str(build), timeout=120
+        )
+        for builder, path, build in (
+            (R9700_BUILDER, f"/src/{WORKTREE.relative_to(gate.CHECKOUT)}/{script}", R9700_BUILD),
+            (gate.BUILDER, str(BUILDS["codec"] / "source" / script), BUILDS["codec"]),
+        )
+    ]
+    if digests[0] != digests[1]:
+        raise RuntimeError("the qualified R9700 kernels differ from this build's")
+    return value | {"kernels_sha256": digests[0]}
+
+
 def seal():
+    qualification = r9700_qualification()
     checks = json.loads(gate.MANIFEST.read_text())
     argv = checks["server_argv"]
     if checks["pack"] != gate.PACK or argv[1] != checks["artifact_path"]:
@@ -211,6 +247,7 @@ def seal():
     return {
         "version": 2,
         "source_revision": revision,
+        "mxfp4_r9700": qualification,
         "binaries": binaries,
         "image": checks["image_id"],
         "argv": argv,
