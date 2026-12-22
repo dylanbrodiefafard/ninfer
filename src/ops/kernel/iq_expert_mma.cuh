@@ -501,17 +501,17 @@ struct IqLaneMxb3 {
     }
 };
 
-// VQ4B6_BOOK32 and VQ4B7_BOOK16, CodeBits 6 and 7. A row's sixteen codes n = 2 ib + h (h: weights 8
-// t
-// + 4 h .. + 3) are an entry of the book in the low bits and a complement bit on top. Chunk: lane
-// L's u32 code words (u, r) at 16 L + 4 (2 u + r) for u < 2 and at 512 + 8 L + 4 r for u = 2.
-//   VQ4B6  code n < 15 is bits 6 (n % 5) .. + 5 of word n / 5, code 15 the top two bits of words 0,
-//          1, 2.
-//   VQ4B7  the codes are one stream, code n its bits 7 n .. + 6, and its last 16 bits the u16 at
-//          768 + 4 L + 2 r.
-// Then the descriptors, quad g's 16 bytes (byte 8 r + ib), which the quad's four lanes read alike:
-// the book and its twin bits in bits 0 .. 5, the gain in 6 .. 7; and the base bytes of rows g, g +
-// 8 as one halfword per g. Level per 32 K.
+// VQ4B6_BOOK32 and VQ4B7_BOOK16, CodeBits 6 and 7. Code n = 2 ib + h of a row (h: weights
+// 8 t + 4 h .. + 3) is an entry of the book in the low bits and a complement bit on top.
+// Chunk: lane L's u32 code words (u, r) at 16 L + 4 (2 u + r) for u < 2 and at 512 + 8 L + 4 r
+// for u = 2.
+//   VQ4B6  code n < 15 is bits 6 (n % 5) .. + 5 of word n / 5, code 15 the top two bits of
+//          words 0, 1, 2.
+//   VQ4B7  the codes are one stream, code n its bits 7 n .. + 6, and its last 16 bits the u16
+//          at 768 + 4 L + 2 r.
+// Then the descriptors, quad g's 16 bytes (byte 8 r + ib), which the quad's four lanes read
+// alike: the book and its twin bits in bits 0 .. 5, the gain in 6 .. 7; and the base bytes of
+// rows g, g + 8 as one halfword per g. Level per 32 K.
 template <int CodeBits>
 struct IqLaneVq4 {
     static_assert(CodeBits == 6 || CodeBits == 7);
