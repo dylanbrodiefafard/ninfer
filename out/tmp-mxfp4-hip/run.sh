@@ -29,7 +29,7 @@ results=${RESULTS:-$default_results}
 
 if [[ ${1:-} != --locked ]]; then
   programs=(tests/ninfer_iq_clamped_experts_helper_test bench/ninfer_iq_clamped_experts_helper_bench)
-  if [[ ${PLAN:-} == one-launch-* ]]; then programs=(bench/today bench/short_group bench/late_join); fi
+  if [[ ${PLAN:-} == one-launch-* ]]; then programs=(bench/today bench/late_join bench/late_join_iq1 bench/separate_join); fi
   for program in "${programs[@]}"; do
     docker exec "$container" test -x "$build/$program" || { echo "missing $build/$program" >&2; exit 1; }
   done
@@ -37,8 +37,8 @@ if [[ ${1:-} != --locked ]]; then
 fi
 
 deadline=$((SECONDS + 900))
-if [[ ${PLAN:-} == one-launch-repeat ]]; then deadline=$((SECONDS + 300)); fi
-if [[ ${PLAN:-} == one-launch-widths ]]; then deadline=$((SECONDS + 540)); fi
+if [[ ${PLAN:-} == one-launch-repeat ]]; then deadline=$((SECONDS + 420)); fi
+if [[ ${PLAN:-} == one-launch-widths ]]; then deadline=$((SECONDS + 720)); fi
 
 # The lock serializes, but the previous holder's processes may still be freeing memory, and a server
 # started outside the lock shows only as used VRAM.
@@ -97,18 +97,20 @@ step() {
     tee "$results/$log" {hold}>&-
 }
 
-# One launch per projection for all codecs of a call against one launch per codec, with the decode of 2c2f36006 in
-# both: today, the shorter grouping (short_group), and that with the joins after a workgroup's projections
-# (late_join). Outputs first: a single different bit ends the run. Then two rounds of times, the second in
-# reverse order.
-# PLAN=one-launch-repeat: 5 and 13 columns, the columns of one and of four requests.
-# PLAN=one-launch-widths: the other columns of one request, with the codec pairs of pack b's spare list as well.
+# One launch per projection for all codecs of a call against one launch per codec (today), with the decode of
+# 2c2f36006 in all: joins after a workgroup's projections (late_join, 174f3cd5a), the same without the touch of
+# IQ1_M's next item (late_join_iq1), and that with today's separate join launches (separate_join, branch
+# deepseek-1214-one-launch-separate-join). Outputs first: a single different bit ends the run. Then two rounds
+# of times, the second in reverse order.
+# PLAN=one-launch-repeat: 5 and 13 columns, the columns of one and of four requests, with the codec pairs of the
+# spare list with IQ1_M and IQ2_XXS downs.
+# PLAN=one-launch-widths: the other columns of one request, with VQ4B6 downs as well.
 if [[ ${PLAN:-} == one-launch-* ]]; then
   small=vq4b6/vq4b6,mxb3/mxb3,iq2_xs/iq2_xs
   spare=vq4b6/iq1_m,mxb3/mxb3,vq4b6/iq2_xxs
   downs=vq4b6/iq1_m,mxfp4/mxfp4,iq2_xxs/iq2_xxs
   all=vq4b6/vq4b6,iq1_m/iq1_m,iq2_xxs/iq2_xxs,iq2_xs/iq2_xs,mxb3/mxb3
-  builds=(today short_group late_join)
+  builds=(today late_join late_join_iq1 separate_join)
   widths=(--tokens 3 --tokens 4 --tokens 5 --tokens 6 --tokens 7 --tokens 8 --tokens 13 --tokens 96)
   for kernels in "${builds[@]}"; do
     bench=$build/bench/$kernels
@@ -128,14 +130,15 @@ if [[ ${PLAN:-} == one-launch-* ]]; then
     if [[ $PLAN == one-launch-repeat ]]; then
       step 60 "time-$leg-single-$kernels.log" "$bench" --mixed --mode routed --owned 40 --pairs "$all" \
         --tokens 1 --tokens 5 --tokens 13
-      step 60 "time-$leg-small-$kernels.log" "$bench" --format-cost-uneven --tokens 5 --tokens 13 --pairs "$small"
+      step 60 "time-$leg-spare-$kernels.log" "$bench" --format-cost-uneven --tokens 5 --tokens 13 --pairs "$spare"
       return
     fi
     step 60 "time-$leg-single-$kernels.log" "$bench" --mixed --mode routed --owned 40 --pairs "$all" \
       --tokens 1 --tokens 2 --tokens 3 --tokens 4 --tokens 6 --tokens 8
     step 60 "time-$leg-spare-$kernels.log" "$bench" --format-cost-uneven --pairs "$spare" \
-      --tokens 3 --tokens 5 --tokens 8 --tokens 13
-    step 60 "time-$leg-small-$kernels.log" "$bench" --format-cost-uneven --tokens 3 --tokens 8 --pairs "$small"
+      --tokens 3 --tokens 8
+    step 60 "time-$leg-small-$kernels.log" "$bench" --format-cost-uneven --tokens 3 --tokens 5 --tokens 8 --tokens 13 \
+      --pairs "$small"
   }
   for kernels in "${builds[@]}"; do round a "$kernels"; done
   for ((i = ${#builds[@]} - 1; i >= 0; --i)); do round b "${builds[i]}"; done
