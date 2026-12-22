@@ -28,6 +28,11 @@
 // [0, max_tokens], IDs outside the bank width are inactive, and the completion signal arrives, also
 // on calls without items and on a workspace's later calls.
 //
+// With --damaged, records and route weights hold NaNs and infinities: every output of a token that
+// routes to one must be non-finite, since the RTX 5090 detects a damaged card by it, and every other
+// token's output must stay bit-identical. The mode first checks the output rounding on the card for
+// all 2^32 FP32 patterns.
+//
 // With --real, the experts are instead eight records of one layer per codec pair of the real
 // artifact named by NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS (planes of routed_experts/gate_up and
 // routed_experts/down, storage layout iq-lane-tiles-v1), unpacked by inverting the test packer;
@@ -36,6 +41,7 @@
 #include "artifact/reader.h"
 #include "core/expert_mailbox.h"
 #include "ninfer/ops/iq_clamped_experts_helper.h"
+#include "ops/common/bf16_round.h"
 #include "ops/iq_expert_graph_timing.h"
 #include "ops/iq_expert_record_reference.h"
 #include "ops/r9700/iq_clamped_experts_mailbox.h"
@@ -122,8 +128,10 @@ public:
                   "upload");
     }
 
-    void download(void* host, std::size_t bytes) const {
-        hip_check(hipMemcpy(host, data_, bytes, hipMemcpyDeviceToHost), "download");
+    void download(void* host, std::size_t bytes, std::size_t offset = 0) const {
+        hip_check(hipMemcpy(host, static_cast<const std::uint8_t*>(data_) + offset, bytes,
+                            hipMemcpyDeviceToHost),
+                  "download");
     }
 
 private:
@@ -1430,6 +1438,152 @@ void check_mixed_staged(Totals& totals, const MappedFlag& flag,
 
 // Publish a settled request from the host, then exercise the actual HIP import and compute
 // paths on either side of the Split48 DMA boundary. No padded record pointers are allocated.
+// Grid (65536), 256 threads, 256 patterns each: together every FP32 pattern once. Counts the ones
+// whose rounding is not that of the integer formula, which is exact for every non-NaN (tested on
+// the CPU, test_bf16_round.cpp), and the NaNs that do not stay one.
+__global__ void __launch_bounds__(256) count_rounding_errors(std::uint32_t* wrong) {
+    std::uint32_t errors = 0;
+    for (std::uint32_t i = 0; i < 256U; ++i) {
+        const std::uint32_t bits    = (blockIdx.x << 16) | (threadIdx.x << 8) | i;
+        const std::uint32_t rounded = ops::detail::bf16_round_nan(__uint_as_float(bits));
+        if ((bits & 0x7FFFFFFFU) > 0x7F800000U) {
+            errors += (rounded & 0x7FFFU) <= 0x7F80U ? 1U : 0U;
+        } else {
+            errors += rounded != ((bits + 0x7FFFU + ((bits >> 16) & 1U)) >> 16) ? 1U : 0U;
+        }
+    }
+    if (errors != 0) { atomicAdd(wrong, errors); }
+}
+
+void check_rounding(Totals& totals) {
+    DeviceBuffer wrong(sizeof(std::uint32_t));
+    std::uint32_t errors = 0;
+    wrong.upload(&errors, sizeof(errors));
+    count_rounding_errors<<<65536, 256>>>(wrong.as<std::uint32_t>());
+    hip_check(hipGetLastError(), "rounding launch");
+    hip_check(hipDeviceSynchronize(), "rounding");
+    wrong.download(&errors, sizeof(errors));
+    Verdict v;
+    if (errors != 0) { fail(v, std::to_string(errors) + " patterns round wrongly"); }
+    report(totals, "BF16 rounding of all FP32 patterns", v);
+}
+
+// Every output of the tokens in `damaged` is non-finite, every other row equals `clean`.
+void check_damage(const std::vector<std::uint16_t>& y, const std::vector<std::uint16_t>& clean,
+                  const std::vector<bool>& damaged, Verdict& v) {
+    if (std::ranges::none_of(damaged, [](bool d) { return d; })) {
+        fail(v, "no token uses the damage");
+    }
+    for (std::size_t t = 0; t < damaged.size(); ++t) {
+        const auto row = std::span(y).subspan(t * kHidden, kHidden);
+        if (!damaged[t]) {
+            if (!std::ranges::equal(row, std::span(clean).subspan(t * kHidden, kHidden))) {
+                fail(v, "undamaged token " + std::to_string(t) + " changed");
+            }
+            continue;
+        }
+        const auto finite = std::ranges::count_if(
+            row, [](std::uint16_t bits) { return (bits & 0x7F80U) != 0x7F80U; });
+        if (finite != 0) {
+            fail(v, std::to_string(finite) + " finite outputs of damaged token " +
+                        std::to_string(t));
+        }
+    }
+}
+
+// The IQ codecs, whose rows have an FP16 scale: a down plane of any repeated 16-bit NaN or infinity
+// has only such weights.
+bool half_scales(IqExpertCodec codec) { return codec == i1 || codec == i2 || codec == i3; }
+
+// One bank's damage cases at decode, verification and prefill extents. `mixed` is empty for a
+// homogeneous bank.
+void check_damaged_bank(Totals& totals, const std::string& name, IqExpertCodecPair pair,
+                        std::span<const IqExpertCodecPair> mixed) {
+    constexpr int kWidth = 224;
+    constexpr std::array kSlots{0, 2, 5}; // the active route slots of every token
+    constexpr std::array<std::uint32_t, 6> kWeights{0xFFFFFFFFU, 0x7FFFFFFFU, 0x7FC00000U,
+                                                    0xFFC00000U, 0x7F800000U, 0xFF800000U};
+    constexpr std::array<std::uint16_t, 5> kScales{0xFFFF, 0x7FFF, 0x7E00, 0x7C00, 0xFC00};
+    const Bank bank = make_bank(pair, 7, random_experts(pair, 7), kWidth, mixed);
+    // An expert id of each distinct record.
+    std::array<int, kDistinct> id{};
+    for (int e = 0; e < kWidth; ++e) { id[bank.map[e]] = e; }
+    for (const int n : {1, 8, 48, 72, 4096}) {
+        std::mt19937_64 rng(static_cast<std::uint64_t>(n));
+        DeviceCall dev(n, mixed.empty() ? ops::IqExpertSchedule::Homogeneous
+                                        : ops::IqExpertSchedule::Mixed);
+        Call call;
+        call.tokens = n;
+        fill_activations(call, rng);
+        call.experts.assign(static_cast<std::size_t>(n) * kRoutes, ops::kIqHelperInactiveExpert);
+        call.weights.assign(static_cast<std::size_t>(n) * kRoutes, 0.25F);
+        // Token t routes to the distinct records t, t + 1 and t + 2 (mod 8).
+        for (int t = 0; t < n; ++t) {
+            for (int j = 0; j < static_cast<int>(kSlots.size()); ++j) {
+                call.experts[static_cast<std::size_t>(t) * kRoutes + kSlots[j]] =
+                    id[(t + j) % kDistinct];
+            }
+        }
+        const auto clean = run(bank, dev, call, n, nullptr);
+        std::vector<bool> damaged(static_cast<std::size_t>(n));
+
+        Verdict weights;
+        for (int t = 0; t < n; ++t) { damaged[t] = t % 3 == 0; }
+        for (const std::uint32_t pattern : kWeights) {
+            Call faulty = call;
+            for (int t = 0; t < n; t += 3) {
+                faulty.weights[static_cast<std::size_t>(t) * kRoutes + kSlots[1]] =
+                    std::bit_cast<float>(pattern);
+            }
+            check_damage(run(bank, dev, faulty, n, nullptr), clean, damaged, weights);
+        }
+        report(totals, name + " damaged weights N=" + std::to_string(n), weights);
+
+        // The first three records in turn, which token 0 uses, or all eight at the wider extents.
+        Verdict scales;
+        bool any         = false;
+        std::size_t next = 0;
+        for (int d = 0; d < std::min(kDistinct, n + 2); ++d) {
+            const IqExpertCodecPair codecs = mixed.empty() ? pair : mixed[d];
+            const std::size_t down =
+                next + static_cast<std::size_t>(ops::iq_gate_up_plane_bytes(codecs.gate_up));
+            const auto bytes = static_cast<std::size_t>(ops::iq_down_plane_bytes(codecs.down));
+            next += static_cast<std::size_t>(ops::iq_expert_record_bytes(codecs));
+            if (!half_scales(codecs.down)) { continue; }
+            any = true;
+            for (int t = 0; t < n; ++t) {
+                damaged[t] = (d - t % kDistinct + kDistinct) % kDistinct <
+                             static_cast<int>(kSlots.size());
+            }
+            std::vector<std::uint8_t> original(bytes);
+            bank.records->download(original.data(), bytes, down);
+            for (const std::uint16_t pattern : kScales) {
+                const std::vector<std::uint16_t> plane(bytes / sizeof(pattern), pattern);
+                bank.records->upload(plane.data(), bytes, down);
+                check_damage(run(bank, dev, call, n, nullptr), clean, damaged, scales);
+            }
+            bank.records->upload(original.data(), bytes, down);
+        }
+        if (any) { report(totals, name + " damaged scales N=" + std::to_string(n), scales); }
+        Verdict restored;
+        if (run(bank, dev, call, n, nullptr) != clean) {
+            fail(restored, "a clean call after damaged ones differs");
+        }
+        report(totals, name + " clean after damage N=" + std::to_string(n), restored);
+    }
+}
+
+void check_damaged(Totals& totals) {
+    check_rounding(totals);
+    for (const auto codec : {i1, i2, i3, m4, b3, v4, v7}) {
+        check_damaged_bank(totals, codec_name(codec), {codec, codec}, {});
+    }
+    for (const auto& pairs : {std::span<const IqExpertCodecPair>{kMixedPairs},
+                              std::span<const IqExpertCodecPair>{kVq4b6DownPairs}}) {
+        check_damaged_bank(totals, "mixed", pairs.front(), pairs);
+    }
+}
+
 void check_compact_mailbox(Totals& totals,
                            ops::IqExpertSchedule schedule = ops::IqExpertSchedule::Homogeneous,
                            std::span<const IqExpertCodecPair, kDistinct> pairs = kMixedPairs,
@@ -1656,6 +1810,8 @@ int main(int argc, char** argv) {
         if (argc > 1 && std::string_view(argv[1]) == "--mixed") {
             check_mixed_staged(totals, flag, kMixedPairs);
             check_compact_mailbox(totals, ops::IqExpertSchedule::Mixed);
+        } else if (argc > 1 && std::string_view(argv[1]) == "--damaged") {
+            check_damaged(totals);
         } else if (argc > 1 && std::string_view(argv[1]) == "--narrow") {
             // Banks with fewer experts than the cal1 core, every codec in both planes.
             for (const auto mixed_pairs : {std::span{kMixedPairs}, std::span{kMxfp4MixedPairs},

@@ -79,6 +79,7 @@
 
 #include "core/expert_mailbox_import_hip.cuh"
 #include "ninfer/ops/iq_clamped_experts_helper.h"
+#include "ops/common/bf16_round.h"
 #include "ops/kernel/iq_expert_common.h"
 #include "ops/kernel/iq_grids.h"
 #include "ops/r9700/iq_clamped_experts_mailbox.h"
@@ -97,7 +98,7 @@
 namespace ninfer::ops {
 namespace {
 
-using detail::bf16_round;
+using detail::bf16_round_nan;
 using detail::lds_barrier;
 using iq::a8_code;
 using iq::a8_scale;
@@ -2288,6 +2289,7 @@ __device__ __forceinline__ void down_store(const DownLds<C, Cap>& lds, const Par
 }
 
 // One thread sums four consecutive rows of a compact token in original route slot order.
+// A non-finite sum stays non-finite in BF16: the primary detects damaged records by it.
 __device__ __forceinline__ void merge_rows(const Params& p, int token, int row) {
     float4 sum = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
 #pragma unroll
@@ -2302,9 +2304,9 @@ __device__ __forceinline__ void merge_rows(const Params& p, int token, int row) 
         }
     }
     const std::uint32_t lo =
-        bf16_round(sum.x) | (static_cast<std::uint32_t>(bf16_round(sum.y)) << 16);
+        bf16_round_nan(sum.x) | (static_cast<std::uint32_t>(bf16_round_nan(sum.y)) << 16);
     const std::uint32_t hi =
-        bf16_round(sum.z) | (static_cast<std::uint32_t>(bf16_round(sum.w)) << 16);
+        bf16_round_nan(sum.z) | (static_cast<std::uint32_t>(bf16_round_nan(sum.w)) << 16);
     *reinterpret_cast<uint2*>(p.y + static_cast<std::size_t>(token) * kHidden + row) =
         make_uint2(lo, hi);
 }
