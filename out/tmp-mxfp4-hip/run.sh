@@ -19,6 +19,9 @@ elif [[ ${PLAN:-} == vq4b7 ]]; then
 elif [[ ${PLAN:-} == formats ]]; then
   branch=deepseek-1214-mixed-cost
   default_results=$repo/out/worktrees/deepseek-1214-mixed-cost/out/tmp-mxfp4-hip/results-formats
+elif [[ ${PLAN:-} == formats-uneven ]]; then
+  branch=deepseek-1214-mixed-cost-uneven
+  default_results=$repo/out/worktrees/deepseek-1214-mixed-cost-uneven/out/tmp-mxfp4-hip/results-formats-uneven
 elif [[ -n ${PLAN:-} ]]; then
   echo "unknown PLAN=$PLAN" >&2
   exit 2
@@ -29,7 +32,7 @@ results=${RESULTS:-$default_results}
 
 if [[ ${1:-} != --locked ]]; then
   programs=(bench/ninfer_iq_clamped_experts_helper_bench)
-  [[ ${PLAN:-} == formats ]] || programs+=(tests/ninfer_iq_clamped_experts_helper_test)
+  [[ ${PLAN:-} == formats* ]] || programs+=(tests/ninfer_iq_clamped_experts_helper_test)
   for program in "${programs[@]}"; do
     docker exec "$container" test -x "$build/$program" || { echo "missing $build/$program" >&2; exit 1; }
   done
@@ -37,7 +40,7 @@ if [[ ${1:-} != --locked ]]; then
 fi
 
 deadline=$((SECONDS + 900))
-if [[ ${PLAN:-} == formats ]]; then deadline=$((SECONDS + 300)); fi
+if [[ ${PLAN:-} == formats* ]]; then deadline=$((SECONDS + 300)); fi
 
 # The lock serializes, but the previous holder's processes may still be freeing memory, and a server
 # started outside the lock shows only as used VRAM.
@@ -101,6 +104,14 @@ if [[ ${PLAN:-} == formats ]]; then
   bench=$build/bench/ninfer_iq_clamped_experts_helper_bench
   step 100 formats-a.log "$bench" --format-cost --pairs vq4b6/vq4b6,iq2_xs/iq2_xs,mxb3/mxb3
   step 100 formats-b.log "$bench" --format-cost --pairs mxb3/mxb3,iq2_xxs/iq2_xxs,vq4b6/vq4b6
+  echo "PASSED: times in $results"
+  exit 0
+fi
+# PLAN=formats-uneven: the same with one expert in each further codec, VQ4B6 having the rest.
+if [[ ${PLAN:-} == formats-uneven ]]; then
+  bench=$build/bench/ninfer_iq_clamped_experts_helper_bench
+  step 100 uneven-a.log "$bench" --format-cost-uneven --pairs vq4b6/vq4b6,iq2_xs/iq2_xs,mxb3/mxb3
+  step 100 uneven-b.log "$bench" --format-cost-uneven --pairs vq4b6/vq4b6,iq2_xxs/iq2_xxs,mxb3/mxb3
   echo "PASSED: times in $results"
   exit 0
 fi

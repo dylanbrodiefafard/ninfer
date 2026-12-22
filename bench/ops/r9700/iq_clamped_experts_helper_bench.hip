@@ -27,11 +27,11 @@
 // the differences are what a layer pays for the mixed schedule and for an extra codec.
 //
 // --format-cost times calls whose experts have one, two and three of the codecs of --pairs
-// (format_cost).
+// (format_cost); --format-cost-uneven gives every codec but the first of a call one expert.
 //
 //   ninfer_iq_clamped_experts_helper_bench [--pairs iq1_m/iq1_m,iq2_xxs/iq2_xxs,...]
 //       [--mode uniform|routed] [--experts E] [--owned P] [--tokens T ...]
-//       [--mailbox|--mailbox-repeat|--launch-cost|--format-cost]
+//       [--mailbox|--mailbox-repeat|--launch-cost|--format-cost|--format-cost-uneven]
 #include "ninfer/ops/iq_clamped_experts_helper.h"
 
 #include "core/expert_mailbox.h"
@@ -49,6 +49,7 @@
 #include <iostream>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <set>
 #include <sstream>
@@ -567,17 +568,21 @@ void launch_cost(const LaunchCostOperands& operands, const HipStream& stream, hi
                 mean(1) - mean(0), mean(2) - mean(1));
 }
 
+// How format_cost shares a call's experts among its n pairs: Even gives expert k pair k mod n;
+// Uneven gives each pair after the first one expert and the first pair the rest.
+enum class FormatSplit : std::uint8_t { Even, Uneven };
+
 // The cost of having several codecs in one call. A call routes kColumns tokens to `experts` distinct
 // records, one token each, as a decode round with drafting does. It runs with every nonempty subset
-// of `pairs`, expert k taking pair k mod n of the subset, and with the first pair alone while the
-// others are eligible but not routed. All of them use the mixed schedule. A call of several codecs is
+// of `pairs`, its experts shared by `split`, and with the first pair alone while the others are
+// eligible but not routed. All of them use the mixed schedule. A call of several codecs is
 // compared with the mean of its codecs' own calls, weighted by their experts: for times linear in the
 // experts both read the same bytes, so the difference is what the additional codecs cost.
-void format_cost(const std::vector<IqExpertCodecPair>& pairs, const HipStream& stream,
-                 hipEvent_t start, hipEvent_t stop) {
+void format_cost(const std::vector<IqExpertCodecPair>& pairs, FormatSplit split,
+                 const HipStream& stream, hipEvent_t start, hipEvent_t stop) {
     constexpr int kColumns = 5;
     if (pairs.size() < 2 || pairs.size() > 3) {
-        throw std::invalid_argument("--format-cost takes two or three pairs");
+        throw std::invalid_argument("--format-cost and --format-cost-uneven take two or three pairs");
     }
     const auto queue   = static_cast<hipStream_t>(stream.get());
     const int subsets  = 1 << pairs.size();
@@ -645,14 +650,19 @@ void format_cost(const std::vector<IqExpertCodecPair>& pairs, const HipStream& s
                 if ((used >> p & 1) != 0) { own.push_back(p); }
             }
             c.routed.assign(pairs.size(), 0);
+            const auto own_pair = [&](int expert) {
+                const auto n = static_cast<int>(own.size());
+                const int k  = expert % experts;
+                return own[static_cast<std::size_t>(
+                    split == FormatSplit::Even ? k % n : std::max(0, k - (experts - n)))];
+            };
             std::vector<std::uint64_t> table(kIqExpertsPerLayer);
             std::vector<std::int32_t> tags(kIqExpertsPerLayer);
             for (int e = 0; e < kIqExpertsPerLayer; ++e) {
                 // Experts past the routed ones hold the pairs that are only eligible.
                 const bool spare    = open && e >= routed;
-                const std::size_t p = spare
-                                          ? static_cast<std::size_t>(e) % pairs.size()
-                                          : own[static_cast<std::size_t>(e % experts) % own.size()];
+                const std::size_t p = spare ? static_cast<std::size_t>(e) % pairs.size()
+                                            : own_pair(e);
                 const auto row      = static_cast<std::size_t>(e);
                 table[row] = reinterpret_cast<std::uint64_t>(banks[p]->as<std::uint8_t>()) +
                              strides[p] * row;
@@ -709,8 +719,8 @@ void format_cost(const std::vector<IqExpertCodecPair>& pairs, const HipStream& s
         for (Case& c : cases) { time_case(c, 0); }
         for (auto c = cases.rbegin(); c != cases.rend(); ++c) { time_case(*c, 1); }
 
-        std::printf("\n%d experts, one token each, %d columns, chained us per call\n", experts,
-                    kColumns);
+        std::printf("\n%d experts, one token each, %d columns, %s split, chained us per call\n",
+                    experts, kColumns, split == FormatSplit::Even ? "even" : "uneven");
         const auto mean = [](const Case& c) { return (c.us[0] + c.us[1]) / 2; };
         for (const Case& c : cases) {
             std::string name;
@@ -739,7 +749,7 @@ int main_impl(int argc, char** argv) {
     int owned_percent = 100;
     MailboxTiming mailbox = MailboxTiming::Off;
     bool launches         = false;
-    bool formats          = false;
+    std::optional<FormatSplit> formats;
     std::vector<int> extents;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -766,12 +776,14 @@ int main_impl(int argc, char** argv) {
         } else if (arg == "--launch-cost") {
             launches = true;
         } else if (arg == "--format-cost") {
-            formats = true;
+            formats = FormatSplit::Even;
+        } else if (arg == "--format-cost-uneven") {
+            formats = FormatSplit::Uneven;
         } else {
             std::cerr << "usage: " << argv[0]
                       << " [--pairs iq1_m/iq1_m,...] [--mode uniform|routed] [--experts E]"
                          " [--owned P] [--tokens T ...]"
-                         " [--mailbox|--mailbox-repeat|--launch-cost|--format-cost]\n";
+                         " [--mailbox|--mailbox-repeat|--launch-cost|--format-cost|--format-cost-uneven]\n";
             return 2;
         }
     }
@@ -809,7 +821,7 @@ int main_impl(int argc, char** argv) {
     hip_check(hipEventCreate(&stop), "hipEventCreate");
 
     if (formats) {
-        format_cost(pairs, owned_stream, start, stop);
+        format_cost(pairs, *formats, owned_stream, start, stop);
         pairs.clear();
     }
     for (const IqExpertCodecPair& pair : pairs) {
