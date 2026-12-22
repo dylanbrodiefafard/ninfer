@@ -49,9 +49,9 @@
 // inputs, so the order assigned by the LDS cursors within an expert does not affect the output
 // bits. For MXFP4, whose scales are powers of two, e is the plain integer sum and the range sum is
 // acc = fma(e, 2^(s - 128) xs, acc) over all of the range's sub-blocks. MXB3's levels are powers of
-// two, e = d0 << level, and its row factor takes the place of d / 8. |e| <= 32 x 43 x 128 x 31 <
-// 2^23 (MXB3: 32 x 96 x 128 x 8): the integer products are exact 24-bit multiplies and e is exact
-// in FP32.
+// two, e = d0 << level, and its row factor takes the place of d / 8, as VQ4B6's does. |e| <= 32 x
+// 43 x 128 x 31 < 2^23 (MXB3: 32 x 96 x 128 x 8; VQ4B6: 32 x 128 x 128 x 14): the integer products
+// are exact 24-bit multiplies and e is exact in FP32.
 //
 // --- Column ownership -------------------------------------------------------------------------
 //
@@ -62,9 +62,8 @@
 // decoded registers directly, and a Simt lane holds one row over 16 K. The lane loads the per-lane
 // streams of its two source lanes 4 g + t_s (two 16-byte loads where the quad mapping has one;
 // lanes c and c + 8 load the same addresses) and keeps row r's entries. Per-16-scale codecs: group
-// t_s lies in 16-K half s. The codes of MXFP4 and MXB3 take four and three 16-byte streams per
-// source lane, so their lanes load one source lane each and exchange words instead
-// (ops/r9700/mxfp4_lane.h, ops/r9700/mxb3_lane.h).
+// t_s lies in 16-K half s. The lanes of MXFP4, MXB3 and VQ4B6 load one source lane each and
+// exchange words instead (ops/r9700/mxfp4_lane.h, mxb3_lane.h, vq4b6_lane.h).
 //
 // Record streams use non-temporal loads through global-address-space pointers (flat loads would
 // also count on the LDS wait counter); a call reads each record byte once per item.
@@ -72,9 +71,10 @@
 // --- Translation units ------------------------------------------------------------------------
 //
 // iq_clamped_experts_helper.hip instantiates the homogeneous projections and owns the host side;
-// iq_clamped_experts_helper_mixed.hip instantiates the projections of the mixed schedule. The
-// compiler's inlining and unrolling of a projection depend on the other instantiations in its
-// translation unit, so compiling both schedules together would change the homogeneous code.
+// iq_clamped_experts_helper_mixed.hip instantiates the projections of the mixed schedule, and
+// iq_clamped_experts_helper_vq4b6.hip those of VQ4B6 in both. The compiler's inlining and unrolling
+// of a projection depend on the other instantiations in its translation unit, so compiling the
+// schedules or VQ4B6 with the others would change their code.
 
 #include "core/expert_mailbox_import_hip.cuh"
 #include "ninfer/ops/iq_clamped_experts_helper.h"
@@ -84,6 +84,7 @@
 #include "ops/r9700/moe_helper_common.h"
 #include "ops/r9700/mxb3_lane.h"
 #include "ops/r9700/mxfp4_lane.h"
+#include "ops/r9700/vq4b6_lane.h"
 
 #include <hip/hip_runtime.h>
 
@@ -157,7 +158,7 @@ constexpr int kGateUpWavesTable[][kWaveCaps] = {
     {16, 16, 16, 12, 12, 16, 16, 16, 8}, // IQ2_XS
     {16, 16, 16, 16, 16, 16, 16, 16, 8}, // MXFP4
     {16, 16, 16, 16, 12, 12, 16, 16, 8}, // MXB3
-    {},                                  // VQ4B6
+    {16, 16, 16, 16, 16, 16, 16, 16, 8}, // VQ4B6
 };
 constexpr int kDownWavesTable[][kWaveCaps] = {
     {12, 12, 12, 12, 12, 10, 10, 12, 6}, // IQ1_M
@@ -165,7 +166,7 @@ constexpr int kDownWavesTable[][kWaveCaps] = {
     {12, 12, 12, 12, 12, 12, 12, 12, 6}, // IQ2_XS
     {12, 12, 12, 12, 12, 12, 12, 12, 8}, // MXFP4
     {12, 12, 12, 12, 12, 12, 12, 12, 7}, // MXB3
-    {},                                  // VQ4B6
+    {12, 12, 12, 12, 12, 12, 12, 12, 7}, // VQ4B6
 };
 
 template <std::size_t Rows>
@@ -345,10 +346,18 @@ __device__ __forceinline__ void launder(float& value) {
     asm volatile("" : "+v"(value));
 }
 
+// Keeps the memory accesses before this point ahead of those after it in the instruction stream.
+// Unlike launder it takes no register, so nothing waits for the loads here.
+__device__ __forceinline__ void hold_loads() {
+    // NOLINTNEXTLINE(portability-no-assembler): an empty asm that clobbers memory
+    asm volatile("" ::: "memory");
+}
+
 // --- Codec decode tables
 // --------------------------------------------------------------------------
 //
-// The LDS form of each codec's grid, built on the device from the constant-memory tables below,
+// The LDS form of each codec's grid, built on the device from the constant-memory tables below
+// (VQ4B6: from the book words at the end of each record plane, for every item),
 // and for the IQ2 codecs the byte masks of the 128 GGUF sign indices (byte b = 0xFF where weight b
 // of the group is negative, the parity bit included), which replace sign_mask4's multiplies per
 // group with one 8-byte LDS read. IQ1_M has two forms. Wide (8 bytes per entry, the kernels with
@@ -357,7 +366,8 @@ __device__ __forceinline__ void launder(float& value) {
 // (4 bytes per entry, the Simt-only kernels of max_tokens = 1, bound by DRAM: half the LDS and
 // staging, and one 4-byte LDS read per group): byte b holds 8 (g + 1) of weight b in bits 3..4 and
 // (g + 1) of weight b + 4 in bits 0..1. MXB3's table is its 64 books unchanged (512 bytes), read
-// once per sub-block.
+// once per sub-block. VQ4B6's is each of its 32 books followed by the book's complements (8 KiB),
+// read once per four weights.
 
 template <std::size_t N>
 struct GridTable {
@@ -467,6 +477,17 @@ struct Codec<IqExpertCodec::Mxb3> : iq::Mxb3Chunk {
     static __device__ const void* grid(bool /*wide*/) { return &kMxb3Books; }
 };
 
+// The book words are the last bytes of the record plane, which TableStage copies to LDS.
+template <>
+struct Codec<IqExpertCodec::Vq4b6> : iq::Vq4b6Chunk {
+    static constexpr bool kScalePer16 = false;
+    static constexpr bool kSignTable  = false;
+    static constexpr int kGridWords   = iq::vq4b6::kTableWords;
+    template <bool Wide>
+    using GridWord = std::uint32_t;
+    static_assert(iq_codec_traits(IqExpertCodec::Vq4b6).table_bytes == 4 * iq::vq4b6::kBookWords);
+};
+
 // MXFP4 differs from the GGUF codecs in two ways the shared loops see. Its scale is one power of
 // two per row and sub-block (Column::sub_scale) instead of an integer level per sub-block and a d
 // per row, and its lanes hold a group's weights in the order 0, 2, 4, 6, 1, 3, 5, 7, in which the
@@ -481,9 +502,23 @@ template <class C>
 inline constexpr bool kShiftLevels = std::is_same_v<C, Codec<IqExpertCodec::Mxb3>>;
 
 // The sub-blocks from one launder point of a WMMA path to the next. With the other codecs' four,
-// MXB3's gate|up kernels of caps 4, 8 and 64 spill VGPRs at their occupancy targets.
+// MXB3's gate|up kernels of caps 4, 8 and 64 and VQ4B6's of cap 64 spill VGPRs at their occupancy
+// targets.
 template <class C>
-inline constexpr int kLaunderInterval = std::is_same_v<C, Codec<IqExpertCodec::Mxb3>> ? 2 : 4;
+inline constexpr int kLaunderInterval =
+    std::is_same_v<C, Codec<IqExpertCodec::Mxb3>> || std::is_same_v<C, Codec<IqExpertCodec::Vq4b6>>
+        ? 2
+        : 4;
+
+// Whether each record plane ends with its own table, which every item then stages anew.
+template <class C>
+inline constexpr bool kPlaneBooks = std::is_same_v<C, Codec<IqExpertCodec::Vq4b6>>;
+
+// Whether a Simt super-block issues all of its table reads before its first dot product. VQ4B6
+// reads its table four times per sub-block, and left to its own order the compiler issues a few
+// reads and waits for them, eight times over.
+template <class C>
+inline constexpr bool kDecodeAhead = std::is_same_v<C, Codec<IqExpertCodec::Vq4b6>>;
 
 // Wide selects IQ1_M's grid form (the other codecs have one form).
 template <class C, bool Wide>
@@ -539,6 +574,39 @@ struct TableStage<C, Threads, Wide> {
     __device__ void load() {}
 
     __device__ void store(DecodeTables<C, Wide>& /*tables*/) const {}
+};
+
+// VQ4B6: load(books) reads an item's own book words, each once, and store() writes them with their
+// complements.
+template <int Threads, bool Wide>
+struct TableStage<Codec<IqExpertCodec::Vq4b6>, Threads, Wide> {
+    using C                     = Codec<IqExpertCodec::Vq4b6>;
+    static constexpr int kWords = iq::vq4b6::kBookWords;
+    static constexpr int kIters = (kWords + Threads - 1) / Threads;
+
+    std::uint32_t words[kIters];
+
+    __device__ void load(GlobalBytes books) {
+        const int tid = static_cast<int>(threadIdx.x);
+#pragma unroll
+        for (int j = 0; j < kIters; ++j) {
+            if (tid + j * Threads < kWords) {
+                words[j] = DeviceLoader{books}.word(4 * (tid + j * Threads));
+            }
+        }
+    }
+
+    __device__ void store(DecodeTables<C, Wide>& tables) const {
+        const int tid = static_cast<int>(threadIdx.x);
+#pragma unroll
+        for (int j = 0; j < kIters; ++j) {
+            if (tid + j * Threads < kWords) {
+                const int index    = iq::vq4b6::table_index(tid + j * Threads);
+                tables.grid[index] = words[j];
+                tables.grid[index + iq::vq4b6::kBookEntries] = ~words[j];
+            }
+        }
+    }
 };
 
 // --- Column ownership decode
@@ -890,6 +958,57 @@ struct Column<IqExpertCodec::Mxb3> {
     }
 };
 
+// VQ4B6 (one level per 32 and one row factor): the loads and the exchange of MXFP4 over one 16-byte
+// and one 8-byte code stream (ops/r9700/vq4b6_lane.h), 34 bytes per lane.
+template <>
+struct Column<IqExpertCodec::Vq4b6> {
+    using C    = Codec<IqExpertCodec::Vq4b6>;
+    using Raw  = iq::vq4b6::Raw;
+    using Rows = iq::vq4b6::Rows;
+
+    // The loads depend on the lane's row half r, as MXFP4's do.
+    __device__ static Raw load(const DeviceLoader& loader, int g, int kh) {
+        const int r = (static_cast<int>(threadIdx.x) >> 3) & 1;
+        Raw raw;
+        const U32x4 low         = loader.stream16(iq::vq4b6::code_low_offset(g, r, kh));
+        const U32x2 high        = loader.stream8(iq::vq4b6::code_high_offset(g, r, kh));
+        raw.code[0][0]          = low.x;
+        raw.code[0][1]          = low.y;
+        raw.code[1][0]          = low.z;
+        raw.code[1][1]          = low.w;
+        raw.code[2][0]          = high.x;
+        raw.code[2][1]          = high.y;
+        const U32x2 descriptors = loader.stream8(iq::vq4b6::descriptor_offset(g, r));
+        raw.descriptors[0]      = descriptors.x;
+        raw.descriptors[1]      = descriptors.y;
+        raw.bases               = loader.half(iq::vq4b6::base_offset(g));
+        return raw;
+    }
+
+    __device__ static Rows prepare(const Raw& raw, int r, int /*kh*/) {
+        return iq::vq4b6::exchange(raw, r);
+    }
+
+    template <bool Wide>
+    __device__ static void decode(const Rows& rows, int ib, const DecodeTables<C, Wide>& tables,
+                                  std::uint32_t (&w)[2][2]) {
+        const auto* table        = reinterpret_cast<const std::uint8_t*>(tables.grid);
+        const std::uint32_t book = iq::vq4b6::book_offset(rows.descriptors, ib);
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                w[s][h] = *reinterpret_cast<const std::uint32_t*>(
+                    table + iq::vq4b6::entry_offset(rows.code[s], 2 * ib + h, book));
+            }
+        }
+    }
+
+    __device__ static int level(const Rows& rows, int ib, int /*h*/) {
+        return iq::vq4b6::level(rows.descriptors, ib);
+    }
+};
+
 // --- Sub-block scales
 
 // sum + e x for a sub-block's exact integer sum e, which holds the integer levels of the GGUF
@@ -1164,10 +1283,25 @@ wave_range(const typename Column<CodecId>::Raw& first, GlobalBytes chunks, int k
 #pragma unroll
             for (int n = 0; n < T; ++n) { sb[n] = acc[n]; }
         }
+        constexpr bool kAhead = kDecodeAhead<C> && P == Path::Simt;
+        std::uint32_t ahead[kAhead ? kSubBlocks : 1][2][2];
+        if constexpr (kAhead) {
+#pragma unroll
+            for (int ib = 0; ib < kSubBlocks; ++ib) { Col::decode(rows, ib, tables, ahead[ib]); }
+            hold_loads();
+        }
 #pragma unroll
         for (int ib = 0; ib < kSubBlocks; ++ib) {
             std::uint32_t w[2][2];
-            Col::decode(rows, ib, tables, w);
+            if constexpr (kAhead) {
+#pragma unroll
+                for (int s = 0; s < 2; ++s) {
+                    w[s][0] = ahead[ib][s][0];
+                    w[s][1] = ahead[ib][s][1];
+                }
+            } else {
+                Col::decode(rows, ib, tables, w);
+            }
             const int level0  = Col::level(rows, ib, 0);
             const int level1  = C::kScalePer16 ? Col::level(rows, ib, 1) : 0;
             const float power = sub_block_power<Col>(rows, ib);
@@ -1939,9 +2073,9 @@ __global__ void __launch_bounds__(GateUpShape::kThreads)
         if (blockIdx.y >= static_cast<unsigned>(items)) { return; }
         list += *constant(p.control + kMixedCounts + p.bucket);
         next = load_item(list + blockIdx.y);
-        tables.load();
+        if constexpr (!kPlaneBooks<C>) { tables.load(); }
     } else {
-        tables.load();
+        if constexpr (!kPlaneBooks<C>) { tables.load(); }
         next  = load_item(list + blockIdx.y);
         items = static_cast<int>(*constant(p.control));
     }
@@ -1955,6 +2089,9 @@ __global__ void __launch_bounds__(GateUpShape::kThreads)
         const int tokens = item.tokens;
         const GlobalBytes plane =
             global_bytes(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(item.record)));
+        if constexpr (kPlaneBooks<C>) {
+            tables.load(plane + std::size_t{kIqGateUpTiles} * kIqGateUpKb * C::kBytes);
+        }
         // Grouping caps item sizes at Cap, which bounds the compiled projection paths.
         if (tokens == 1) {
             gate_up_item_ksplit<CodecId, Cap, 1, Path::Simt>(lds, p, row_block, first, 1, plane,
@@ -1967,7 +2104,7 @@ __global__ void __launch_bounds__(GateUpShape::kThreads)
                                                   pending);
             }
         }
-        pending = false;
+        pending = kPlaneBooks<C>;
         lds_barrier(); // the item's LDS reads precede the next item's writes
     }
 }
@@ -2248,9 +2385,9 @@ __global__ void __launch_bounds__(DownShape::kThreads)
         if (blockIdx.y >= static_cast<unsigned>(items)) { return; }
         list += *constant(p.control + kMixedCounts + p.bucket);
         next = load_item(list + blockIdx.y);
-        tables.load();
+        if constexpr (!kPlaneBooks<C>) { tables.load(); }
     } else {
-        tables.load();
+        if constexpr (!kPlaneBooks<C>) { tables.load(); }
         next  = load_item(list + blockIdx.y);
         items = static_cast<int>(*constant(p.control));
     }
@@ -2271,6 +2408,9 @@ __global__ void __launch_bounds__(DownShape::kThreads)
         const int first         = item.first;
         const int tokens        = item.tokens;
         const GlobalBytes plane = down_plane(item, down_offset);
+        if constexpr (kPlaneBooks<C>) {
+            tables.load(plane + std::size_t{kIqDownTiles} * kIqDownKb * C::kBytes);
+        }
         // The wave's first chunk of the slot's next item (down_item_ksplit touches it).
         const GlobalBytes follow =
             more ? down_plane(next, down_offset) + wave_chunk_offset<CodecId>(row_block) : nullptr;
@@ -2287,7 +2427,7 @@ __global__ void __launch_bounds__(DownShape::kThreads)
                                                pending);
             }
         }
-        pending = false;
+        pending = kPlaneBooks<C>;
         if constexpr (!Mixed) { down_merge(lds, p, tokens, row_block); }
         lds_barrier(); // the item's LDS reads precede the next item's writes
     }
@@ -2363,6 +2503,13 @@ const void* projection_for_cap(int cap) {
     }
 }
 
+} // namespace
+
+// VQ4B6's kernels of either schedule, defined in iq_clamped_experts_helper_vq4b6.hip.
+[[nodiscard]] const void* iq_vq4b6_kernel(bool down, bool mixed, int item_cap);
+
+namespace {
+
 // valid_codec() admits only the codecs with kernels here; records of the others stay on the 5090.
 template <bool Down, bool Mixed, std::size_t Index = 0>
 const void* projection_kernel_for(IqExpertCodec codec, int cap) {
@@ -2370,7 +2517,9 @@ const void* projection_kernel_for(IqExpertCodec codec, int cap) {
         return nullptr;
     } else {
         constexpr auto kCodec = static_cast<IqExpertCodec>(Index);
-        if constexpr (iq_codec_traits(kCodec).helper) {
+        if constexpr (kCodec == IqExpertCodec::Vq4b6) {
+            if (codec == kCodec) { return iq_vq4b6_kernel(Down, Mixed, cap); }
+        } else if constexpr (iq_codec_traits(kCodec).helper) {
             if (codec == kCodec) { return projection_for_cap<kCodec, Down, Mixed>(cap); }
         }
         return projection_kernel_for<Down, Mixed, Index + 1>(codec, cap);
