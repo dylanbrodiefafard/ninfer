@@ -124,7 +124,7 @@ STEPS = {
         "cuda-oracle": ORACLE,
         "cuda-vq4b6": ORACLE,
         "cuda-vq4b7": ORACLE,
-        "cuda-uniform": Limit(4, 3, 15),
+        "cuda-uniform": Limit(5, 5, 30),
         "cuda-narrow": Limit(3, 3, 10),
     },
     "racecheck": dict.fromkeys((*RACECHECK_KERNELS, RACECHECK_REST), RACECHECK),

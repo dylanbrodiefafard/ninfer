@@ -251,6 +251,9 @@ start on `deepseek-1214-c4-v8`, every older build needs `--allow-rollback`.
 - `deepseek-1214-c4-vq4`, the fallback: `deepseek-1214-c4-server` plus `deepseek-1214-codec-vq4`. It must load 03u4n, A and B.
   This checkout cannot qualify a pack on it, because both gates name `deepseek-1214-c4-v8`. Use the gates of a8d95c029
   for it, or give up the plan sealed for `deepseek-1214-c4-v8` and change `BUILD` and `CODEC_BUILDS`.
+- **Back to `deepseek-1214-c4-v7`:** run the evening from `out/worktrees/deepseek-1214-c4-packb`, whose gates name it, on
+  the codec gate plan sealed for it at 01:35. Keep that checkout unchanged until then. Seal the packs from only one of
+  the two checkouts.
 - `deepseek-1214-c4-server`: `deepseek-main-cand1222` (1d020f39f), `deepseek-1214-codec` and
   `deepseek-1214-c4-pack`.
 

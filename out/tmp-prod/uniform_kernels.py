@@ -10,7 +10,7 @@ counterpart that adds at most a few and is then listed. On the R9700 its counter
 argument `Mixed` false) may differ only by a few scheduling instructions: the larger kernel-argument
 struct reorders some scalar loads.
 
-The 5090's decode kernels are listed but not judged: their activation loads advance by a stride, which
+The 5090's changed decode kernels are counted but not judged: their activation loads advance by a stride, which
 changes registers and spills in all of them. The Op tests of the new build and whole-model logits
 against the base build cover them.
 
