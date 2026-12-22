@@ -184,10 +184,8 @@ REPLY_PARTS = ("leaks", "turns", "replies")
 EARLIER_SAME = ("artifact_sha256", "expert_list_sha256", "inventory", "expert_pair_split",
                 "expert_primary_pins", "helper_margin_mib", "baseline_split", "engram_sha256", "image",
                 "max_context", "contexts_sha256", "case_sha256")  # fmt: skip
-# The size of the RAM tier and the system prompts it keeps decide what is computed again, not any reply.
-EARLIER_IGNORED = ("--kv-ram-capacity", "--kv-ram-system-prompts")
-# MiB; pinned, so it also takes about 2 MiB of the 5090 per GiB.
-KV_RAM_MIB = "16384"
+# How many system prompts the RAM tier keeps decides what is computed again, not any reply.
+EARLIER_IGNORED = "--kv-ram-system-prompts"
 # The container limits of start-deepseek-1214.sh: with equal values the kernel may not swap. `correct` also
 # runs programs that read the whole pack back, which a server never does.
 MEMORY_LIMIT = ("--memory", "64g", "--memory-swap", "64g")
@@ -290,11 +288,9 @@ def verified_pack(path, pins):
 def settings(argv, artifact, split, pins, margin=DEFAULT_MARGIN, counts=None):
     """The served command for one pack. Only the artifact, the split, the pins, the margin and the
     placement counts differ.
-    The context limit, the RAM tier and its system prompts are start-deepseek-1214.sh's, not the
-    served ones."""
+    The context limit and the system-prompt entries are start-deepseek-1214.sh's, not the served ones."""
     argv = [str(BUILD / gate.SERVER), artifact, *argv[2:]]
     argv[argv.index("--max-context") + 1] = str(cand.MAX_CONTEXT)
-    argv[argv.index("--kv-ram-capacity") + 1] = KV_RAM_MIB
     argv[argv.index("--kv-ram-system-prompts") + 1] = "48"
     argv += ["--expert-pair-split", split]
     if pins != "auto":
@@ -524,10 +520,8 @@ def earlier_campaign(config, part):
         if part in SCORING and "--expert-placement-counts" in argv:
             at = argv.index("--expert-placement-counts")
             argv = argv[:at] + argv[at + 2 :]
-        for option in EARLIER_IGNORED:
-            at = argv.index(option) if option in argv else len(argv)
-            argv = argv[:at] + argv[at + 2 :]
-        return argv[1:]  # Without the build's server.
+        at = argv.index(EARLIER_IGNORED) if EARLIER_IGNORED in argv else len(argv)
+        return argv[1:at] + argv[at + 2 :]  # Without the build's server.
 
     differs += [
         f"argv {arm}" for arm in ARMS if served(other["argv"][arm]) != served(config["argv"][arm])

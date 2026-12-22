@@ -89,10 +89,10 @@ Minutes are estimates. Parts that can stop the release come first. "Timed" parts
 `coding` and `starts` (120 min) are taken over from the pack's finished campaign on c4-v9k. Afterwards,
 without a GPU: `$P --report`, then `$P --finish`.
 
-**Memory.** Every server part of the pack gate runs with `--memory 64g --memory-swap 64g` and the 16 GiB RAM
-tier, as the start script does. Each step records the peak without page cache, the free memory of the 5090
+**Memory.** Every server part of the pack gate runs with `--memory 64g --memory-swap 64g`, as the start
+script does. Each step records the peak without page cache, the free memory of the 5090
 (not in `speed`) and the swap, and fails if anything was swapped out or ended for its memory.
-Expected: about 25 GiB at the peak, 0 bytes of swap.
+Expected: about 15 GiB at the peak, 0 bytes of swap.
 
 **At the same time.** Orders 2 to 18 need all three cards. Only if the kernel tests cannot be taken over do
 they add work that can overlap: `kernels` on the R9700s (14 min) beside `op`, `sanitizer`, `disk`,
