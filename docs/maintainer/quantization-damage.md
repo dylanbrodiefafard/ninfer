@@ -250,10 +250,26 @@ Gate design lessons:
   counts are strong evidence, not proof. Tool declarations, default effort, gateways that drop
   fields, and client-built briefs all differ silently. If prompts differ, score the exact local
   prompt on the reference model instead.
+- **Count rows by kind, not only by workload:** prompt, reasoning, answer, tool call, control. Agent sessions are
+  mostly prompt text, so importance and input captures can describe text that the served model never
+  processes in its later layers. In DeepSeek-V4.1-Flash an encoder change removed more than half of the output error on
+  such a capture and about 5% on unseen replies.
+- **Judge an encoder on whole-expert output error and output length,** on held-out replies. Minimizing weight error alone can shrink
+  the output of an expert.
+- An optimizer that weights workloads must stop when one of them has no data. Dropping it silently
+  gives a list that looks complete.
 - Set every mode explicitly and check the reply for it. A request labelled "thinking off" counts only
   if it used no reasoning tokens.
 - **Fix the reading thresholds before the run:** what counts as high, low and mixed, and what each
-  outcome will mean.
+  outcome will mean. Compare the predicted effect with the expected interval first. If the run may not resolve it,
+  define "unclear" and its consequence too.
+- **Separate the price of removals from the gain in precision.** When bytes move from rare experts to better codecs, score an arm
+  with the removals alone. An interval that contains zero does not show that removals are free.
+- **Test the downgrades too.** A new allocation at equal size lowers the codec of many experts while the
+  average improves. Report how much router weight gets a worse codec; arms that only raise experts do not cover it.
+- Repeat a baseline arm in a second run before using small differences. A copy of a result file is not a repeat.
+- **A finite check is not an integrity check.** Most flipped bits give finite wrong values, and clamps and quantizers can turn a NaN into
+  plausible zeros. Checksum stored state and copies, and record which physical device each test used.
 - State the scope of an interval. Many cut points in one story, or many functions under one agent prompt,
   describe that story or prompt only.
 - Record which model produced each dataset, by date if an alias changed models.
@@ -300,6 +316,10 @@ Gate design lessons:
   Keep sealed gate inputs, including the harness files and server binary, fixed for the campaign.
 - Treat agent session logs and worker event logs as data sinks. Workers reading private data
   must write their own logs inside the private store, with restricted permissions.
+- CPU priority set with `nice` does not act between containers in separate control groups. Use an idle scheduling class
+  and separate cores for background work, and check how long the GPU program waits for the CPU.
+- Bind a kernel qualification to the compiled kernel, and compare digests after every merge. A build can silently keep an old kernel if
+  its sources change while it runs.
 - Assign a single owner to each scan or other CPU job running alongside GPU work to avoid
   duplicate jobs competing for shared resources. In one case, duplicate scans slowed a GPU
   job by about 40%.

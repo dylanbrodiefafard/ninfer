@@ -7,8 +7,9 @@ reasoning/answer loops and no material decode loss.
 Ledger location (since 2026-12-21): this decision log, the
 [damage record](deepseek-1214-quantization-damage.md) and the
 [generic guide](../docs/maintainer/quantization-damage.md) live on the `deepseek-main` line, the one
-main DeepSeek branch. Updates are made on `deepseek-1214-ledger` and merge there. The copies on
-`deepseek-1214-max-c2` are frozen. Last sweep: queue entries up to 2026-12-21 20:42.
+main DeepSeek branch. Updates are made on a ledger branch (now `deepseek-1214-ledgers`) and merge there. The copies on
+`deepseek-1214-max-c2` are frozen. **Last sweep: queue entries up to and including 2026-12-22 01:54.** The next
+sweep starts after that.
 
 ## Inputs
 
@@ -614,7 +615,7 @@ BOS diagnosis result (DIAG-C2-BOS14, 2026-12-19 17:00): the 4a BOS failure comes
   ([evidence](deepseek-1214-quantization-damage.md#thinking-off-prose-cause-2026-12-21)). The News
   request sample gives request types and weights. The water-cannon request and the bias reference
   articles stay out of the fit.
-- **Open:** owner approval of the updated pair map, including the conditional rule for replacing
+- **Open on 2026-12-21; replaced by the [decisions below](#decisions-2026-12-21-2043-to-2026-12-22-0154):** owner approval of the updated pair map, including the conditional rule for replacing
   native raises. The 3-bit codec has a plan (`out/tmp-vw/IQ3-PLAN.md`) and no qualified code; mixed
   codecs are coded and CPU-reviewed, with no GPU qualification.
 
@@ -707,3 +708,193 @@ five hours directly after training and has no full C8 rounds.
 - Production decode fell to 5–25 tok/s per request at C6 for about ten minutes from 11:50 on
   2026-12-21. **Cause unknown.** A CPU job was blamed first; decode recovered before that job was
   stopped, so swap is not shown to be the cause.
+
+### Decisions (2026-12-21 20:43 to 2026-12-22 01:54)
+
+"User" is the owner. "Coord." is the coordinating agent, acting within the owner's standing orders. Times
+are US Central; before 02:00 means 2026-12-22. Withdrawn and replaced decisions stay listed. Measurements:
+[damage record](deepseek-1214-quantization-damage.md#precision-dose-test-2026-12-21).
+
+**Release and production**
+
+| Time | Decision | Reason | By | Status |
+|---|---|---|---|---|
+| 21:13 | One combined candidate for 2026-12-22 09:00, `deepseek-main-cand1222`: `deepseek-main-next` + short loops + balanced split + ledgers, with one combined gate | Replaces two separate gates | Coord. | Stands |
+| 22:03 | Close-continue joins the candidate | Review GO | Coord. | Stands |
+| 22:14 | Candidate frozen at `1d020f39f`. Fallback: `deepseek-main-next` | Final review GO | Coord. | Stands; see 01:48 |
+| 21:43 | Production context limit 409,600 tokens (was 262,144) | Owner's request for 400k | User | Stands |
+| 21:49 | Clients change only after the new build has started | The fallback was thought to keep 262,144 | User | Replaced 21:51 |
+| 21:51 | 409,600 for both builds; clients change now | Older builds already served 1M | User | Done, except the private client (it is off) |
+| 00:09 | CPU work runs beside production-sized GPU models. The encode runs through the gates and pauses only for timed runs, model loads and low memory; the production gate therefore runs part by part | Use the time | User; gate split by coord. | Stands |
+| 01:48 | Port the shorter RTX 5090 decode loop to `deepseek-main-cand1222-loop`. It goes in only with a clear measured gain, review GO, build and pins by about 04:30, and no delay of the 05:00 gate | Possible speed gain | Coord. | Open; otherwise `1d020f39f` runs |
+| 01:50 | On Wednesday 2026-12-23 at about 09:00 the coordinating agent may start the recommended pack (A, B or 03u4n), one start, if the owner is asleep when the tests end | Asked by coord. | User | Stands |
+| 01:52 | Wednesday's start may also be 09:30, which gives Tuesday night's tests 30 more minutes. The 2026-12-22 start stays at about 09:00 | More test time, if it can still change the choice | User | Stands |
+
+**Candidate 4: experts and precision**
+
+| Time | Decision | Reason | By | Status |
+|---|---|---|---|---|
+| 21:10 | Thinking-off tool use other than first-pass decompiling has weight 0; it stays a guardrail | The owner does not work that way | User | Stands |
+| 21:08, 21:10 | Workload weights 45/25/15/10/5, then 50/25/15/10 | Proposals | Coord. | Never approved |
+| 21:22 | Weights: coding 60, News 15, decompiling 15 with thinking and 10 without | Starting point; coding is a hard limit | User | Stands |
+| 22:00 | Default list: 7,886 experts, 1,948 at 3 bits ("middle") | Precision is the larger lever | Coord. | Replaced 22:11 |
+| 22:08 | No attachment to cal1's experts. Experts and codecs are chosen on evidence | cal1's 192 core experts per layer have no special status | User | Stands. Pack inventory version 2 is the route |
+| 22:11 | Default is the list at removal price 1.6 | Fewer coding misses than 03u4n and about half the weight error | Coord. | Price stands; list replaced |
+| 22:16 | If inventory version 2 is not reviewed by Tuesday noon, encode a list that keeps cal1's core | Safety | Coord. | Not needed so far |
+| 22:18 | First candidate `draft-turn`, second `fallback-turn` | Turn-control coverage | Coord. | Replaced 23:32 (modelled 9–10% slower) |
+| 22:39, 22:52 | Try all remaining MXFP4 experts at 3 bits or fewer and spend the space on others | Speed and coverage | User | **Test not run.** 52 of the 56 are super experts; both packs keep all 56 at MXFP4 |
+| 23:12 | Two packs. **A:** today's formats + MXB3, the complete backup. **B:** A with VQ4B6 in place of IQ1_M | Fast-track the 1-bit upgrade without risking Wednesday | User | Stands |
+| 23:32 | A follows the `speed-5` recipe, B `speed-5-vq4b6`; News is added before the final build | List review: precision with a limited speed loss; it rejected the files built without News | Coord. | Stands |
+| 23:56 | Removal price stays 1.6, although the coding test gives 1.02 | Lower prices gain nothing and break the limit on missed coding share | Coord. | Stands |
+| 00:23 | The coding limit is the mean of tonight's and the v4 rows | Two samples disagree slightly | Coord. | Stands |
+| 01:00 | 10 of coding's 60 points go to recent private turns | Lists missed more there than on the older coding rows | Coord. | Stands; a refinement inside the owner's weights |
+| 01:24 | Turn-control weight 0.3, not the maximum | `raises` test, four rows, provisional | Coord. | Stands |
+| 23:17 | Owner approves list A by 10:00, B by 12:00 | Encode time | Coord. | Replaced 23:43 (A 12:00, B 12:30), 00:19 (both 12:30, latest 14:00) and 01:50 |
+| 23:44 | The agents may build the model files, trial packs included | A permission check had refused a repeat of verify | User | Stands |
+| 01:50 | A and B are built without waiting for approval, if the final lists match their description (A about −4.3/−1.9% decode at C1/C4, coding weight error 0.100; B about −2.9/+0.8%, 0.060; both miss less than 03u4n on coding and recent private chats) and the independent list review finds nothing wrong. A clear difference goes back to the owner | Asked by coord. | User | Stands, widened by the next row |
+| 01:52 | A and B may be changed overnight without asking, if evidence shows that they become clearly better. Coding must never be clearly worse than 03u4n; the 409,600-token context, 3 bits for important experts, reviews, tests and schedule stay | The owner is asleep | User | Stands. Each change is recorded with its reason |
+| 01:54 | The first final lists differ from what the owner approved: the encode starts, **assembly waits for the owner** in the morning. The lists are recalculated with the faster 5090 kernels by about 02:45 | A's lead on missed coding share is almost gone; less turn control at 3 bits than described | Coord. | Stands |
+
+**Formats and encoder**
+
+| Time | Decision | Reason | By | Status |
+|---|---|---|---|---|
+| 20:44 | Mixed codecs including 3-bit **and MXFP4 on the R9700s**; rare super and turn-control experts should live there | 5090 memory and speed | User | Built and passed. MXB3 allowed there since 22:42, MXFP4 since 23:47 |
+| 20:46 | RTX 5090 3-bit code first, then the R9700 side, by two agents | Use idle 5090 time | User | Done |
+| 20:52, 21:06 | The 3-bit format is **MXB3** (105 bytes per 256 weights); frozen after independent review | Lowest error on every tested plane | Coord. | Stands. Replaces the IQ3_XXS plan (PM2) |
+| 21:06 | The 75-byte 2-bit sibling is not for Wednesday | Modest gain | Coord. | Superseded by the VQ4 formats |
+| 22:43, 23:03, 23:12 | 1-bit upgrade: urgent (user); "not for Wednesday" (coord.); **fast-tracked for Wednesday** (user) | IQ1_M has the largest error | User | 23:12 stands |
+| 23:23 | VQ4B6 changes before the freeze: 4 gains and a sign-flip bit instead of 8 gains | Review: 7.6% less expert output error at the same size | Coord. | Frozen, both GPU types passed |
+| 23:30 | Try the 2-bit replacement (VQ4B7) for Wednesday too | Owner's question | User | See next rows |
+| 23:35, 23:43 | VQ4B7 dropped for Wednesday: under 5% modelled gain | Risk to B | Coord. | **Withdrawn 23:44:** the 5% cutoff was the agent's, and the owner values 4.5% |
+| 23:51 | VQ4B7 resumed as an option with a bar of 0.80 of IQ2_XXS's error | Free authors | Coord. | Bar relaxed to 0.85 (user, 23:55), then no bar (user, 23:59): in if B is better with measured error and speed |
+| 01:03 | **VQ4B7 is not in Wednesday's pack; first for the next pack** | At equal speed only 2.2% less modelled coding damage, and 3 points less turn control at 3 bits | Coord. | Stands. The server already supports it |
+| 23:51 | Encode VQ4B6 without error feedback | Weak in the tested layer | Coord. | Replaced 00:49 |
+| 00:49, 01:01 | VQ4B6 uses error feedback on gate and up; down and 53 records stay plain | Corrected encoder: 11–25% less expert output error | Coord. | **Conditional** (01:18) on a check with thinking-on replies; until then only down planes and the 53 records are encoded |
+| 23:50, 00:56 | No 8 KB table variant on the R9700s and no large register setting on the 5090 | Not needed; slower at one token | Coord. | Stands |
+| 01:00 | Removing the VQ4B6 register spills waits until after Wednesday | It would void the gate | Coord. | Replaced 01:41: tried tonight as `c4-v8` |
+
+**Server and gates for packs A and B**
+
+| Time | Decision | Reason | By | Status |
+|---|---|---|---|---|
+| 23:47 | Seal the five-codec build `4f5bffda3` as the backup server | Clean build | Coord. | Not sealed so far. A and B load only on `c4-vq4` or `c4-v7` |
+| 00:59 | One server for A, B and the VQ4 formats: `deepseek-1214-c4-v7` | Its kernels run VQ4B6 about 10% faster on the 5090 | Coord. | Sealed 01:35 |
+| 01:11 | 03u4n is not made startable on `c4-v7` | The candidate or `deepseek-main-next` serves it | Coord. | Stands; if 03u4n is recommended for Wednesday it runs on one of those |
+| 01:41 | Build `c4-v8` with the shorter decode loop. Its gate replaces v7's only if it is correct, clearly faster and ready to seal by 02:45 | Speed | Coord. | Open |
+| 23:12, 23:47 | Give up on B if its kernels or server miss their deadlines or its correctness part fails | Wednesday must not slip | Coord. | Kernel and server conditions are met |
+
+**Tests and collection**
+
+- 21:14 (coord.): the 10-layer band test of thinking-off prose was stopped at layer 11 of 40, without output. The
+  dose test replaced it and most of c4exp.
+- 21:59 (coord.): the first encoder claims (0.43–0.46 of llama.cpp's error) were withdrawn, because that capture was
+  mostly prompt text.
+- 23:34 (user): test whether gate/up or down is more sensitive. The `planes` test existed but had never been
+  scheduled. It is queued on the 5090 (coord., 01:00).
+- 01:03 (coord.): the reply-rich capture 2, dropped at 00:37, is back. It decides the feedback condition above.
+- 01:14 (coord.): reading rule for the VQ4B6 behaviour test, fixed before the run. *Confirmed:* at least half of the
+  predicted gain of 0.005 and the whole 90% range above zero. *Clear harm:* the whole range below zero, then A is recommended.
+  Otherwise B against 03u4n on Tuesday evening decides.
+- The dose-test parts `offdec2`, `turns` and `news` were gone from the R9700 order by 23:34. **No decision or reason
+  is recorded.** The dose verdict is therefore provisional.
+
+**Host and working rules**
+
+- 20:49 (coord.): 4 build jobs. Replaced 20:51 (user: 8) and 20:52 (user: as much CPU as needed without starving GPU
+  work; `out/sol/BUILD-RULES.md`). One NInfer build at a time.
+- 21:53 (user): no arbitrary time limits; runs stop on stalls.
+- 22:23 (coord.): lighter CPU use for another session until 23:45. Lifted 22:39 (user: Wednesday comes first).
+- 23:03 (user, standing): low-priority CPU work must never slow GPU work. All our CPU jobs run at idle priority. Since
+  23:20 (coord.) GPU programs and CPU work also use separate halves of the CPU.
+
+**Pi compaction plugin.** The owner wants a high-quality summary (22:10), always through the turn that reuses the
+prefix cache, without a fallback (22:22), and accepts GPL-3.0 (23:02). "Ask before pushing" (23:02) was replaced by
+"push once it is reviewed and the real test passes" (23:09). The test is set for 2026-12-22 09:45.
+
+### State at 2026-12-22 01:54
+
+| Build or branch | Contents | Status |
+|---|---|---|
+| `deepseek-main` `2094268cc` | Main line | **Behind:** `deepseek-main-next` and the candidate are not merged into it |
+| `deepseek-main-next` `6dd2bfea8` | Fallback for 2026-12-22 | Gate complete, at the old context limit |
+| `deepseek-main-cand1222` `1d020f39f` (server `1f437bd0…`) | + short loops, balance, close-continue, 409,600 tokens | Reviewed, frozen. **Gate not run;** starts about 05:00 |
+| `deepseek-main-cand1222-loop` | + shorter 5090 decode loop | In work |
+| `deepseek-1214-c4-v7` `817fde9c0` (server `712c335c…`) | Candidate + inventory version 2 + seven codecs | Reviewed, CPU checks pass, sealed. **Gate not run** |
+| `deepseek-1214-c4-v8` | v7 + shorter decode loop | Building; scripts and kernels reviewed. First 5090 pair faster; repeat and memcheck open |
+| `deepseek-1214-c4-vq4` `ff3e074d8` (server `266a5832…`) | Six codecs | Fallback for A and B; no gate |
+| `deepseek-1214-c4-encode` `bf20fd26e`, `-c4-encode-vq4` `8e5cf9862` | Frozen encoders: today's codecs + MXB3; VQ4B6 | Cleared to start at 01:54; VQ4B6 gate and up wait for the feedback check |
+| `deepseek-1214-c4-packb` `8479f8a48` | Assemble, verify, evening runner | Reviewed; accepts the early planes in a test with real planes |
+| `deepseek-1214-c4-packb-merged` `d6494b3a8` | Pack tool with VQ4B7 and feedback | Next pack only |
+
+- **Packs.** All three collections are done and the first final lists exist (`final-1`,
+  [figures](deepseek-1214-quantization-damage.md#candidate-4-lists-a-and-b-modelled-2026-12-22-0154)). The encode was cleared to start at 01:54.
+  At 01:05 both lists had six layers with fewer than 192 experts, so the narrow Op tests matter: passed on the R9700
+  16:00.0 (212 cases), open on the 5090.
+- **Running or queued on the 5090:** decode-loop comparison (first pair done, repeat and memcheck running), narrow tests, capture 2, `planes`.
+- **On the R9700s:** VQ4B6 behaviour test on coding since about 01:39, then News by hand.
+- **Planned:** server gate for A and B until 04:50; production gate from 05:00; start at 09:00; production stops around
+  17:30. Then B's gate, then A's, then the remaining speed pairs. No speed pairs while another service on the host is in use from 19:00.
+- **Estimates only:** all speeds of A and B come from the placement model. No pack with 3-bit or VQ4 experts has run as a
+  whole model.
+
+### Deferred and open items (compared with the queue's DEFERRED table at 01:54)
+
+**In the table**
+
+| Item | When | Note |
+|---|---|---|
+| VQ4B7, 65 bytes | First pack after Wednesday | The row still says "in progress"; decided 01:03 |
+| 73-byte replacement for IQ2_XS | After VQ4B7 | |
+| Larger tables (4 twins × 2 gains), trellis codes | After Wednesday | |
+| VQ4B6 one-token prefetch on the R9700s | After Wednesday | Work promised for Tuesday daytime on its own branch |
+| Error feedback in the encoder | Decided for VQ4B6, conditional | Row is outdated |
+| 56 MXFP4 experts at 3 bits | Wednesday if it passes | Its test is no longer in any run order |
+| Pi compaction quality comparison, second model | After Wednesday | |
+| News with a higher thinking limit; News test A with the hosted replay | After Wednesday | |
+| Incident replay; default effort 50 or 75 | After Wednesday | Effort: owner decides |
+| Server: picker warm start, S34, Engram re-rank, eager-fallback test, small speedups | First server build after Wednesday | |
+| Scoring speed-up (decode once per layer) | After Wednesday | |
+| Swapped-pair test, MXB3 racecheck on the 5090 | Tonight or Tuesday evening | The server gate has a racecheck part; the swapped-pair test is in no run order |
+| private client: context 409,600 | When it is up | |
+| Ledgers to `deepseek-main` | Tuesday | This sweep, then one before 12:30 |
+| Server: count non-finite helper results, stop the request, recheck records when idle | First server build after Wednesday, high priority | Its row stands apart from the table, among the log lines |
+
+**Missing from the table, from this period**
+
+| Item | When | Owner |
+|---|---|---|
+| Fast-forward `deepseek-main` to the qualified candidate | After its gate | None |
+| Dose-test parts `offdec2`, `turns`, `news`; `raises` on `start2` | Not scheduled | None |
+| Test of the downgraded experts (`worse` arm); its encoding was paused at 00:08 | Not scheduled | None |
+| Absolute KL of 03u4n and 03n | On hold since 22:04 | None |
+| Thinking-off prose by layer band | Only if the dose test leaves the layers open | None |
+| Rest of c4exp: 18:307, 19:237, protected records | Called replaced by the dose test, which does not test single records | None |
+| Served check of the exact known-wrong News request | Tuesday evening | None; absent from the evening plan |
+| Bundle-build signal test (signal 15) fails on `deepseek-1214-iq3` | Reported 21:53 | Codec agent; no result recorded |
+| A damaged MXB3 or MXFP4 base byte is not detected at load | Open since 21:53 | None |
+| Next-pack tool: rate limit and pause files when loading factors; VQ4B7 planes in the pack gate's report; one full assemble and verify | Before first use | None |
+| VQ4B7 documentation and test commits (`d5ab0ffeb`, `910a0143b`) into the server branch | After tonight's gate | None |
+| VQ4B7 encoder feedback, more than one expert | Next pack | None |
+| Decode loop without spills, if `c4-v8` misses its deadline | Then after Wednesday | Loop author |
+| Six clang-tidy findings on `c4-v7`, none a real bug | After Wednesday's start, before `master` | None |
+| ROCm version that matches the reference program's torch | After Wednesday | None |
+| Range check and state checksums in the scoring program | Before Tuesday evening's scoring | List planner |
+| Per-probe comparison of `planes` with `dosedrop` | When `planes` ends | List planner |
+| Wrong comment on large copies in `1ef227b91` | Any time | None |
+| Capture 2 and `planes`, if they miss tonight's gap | Tuesday | None |
+| Production server pinned to one CPU half | Before 09:00 | None; asked at 01:35 |
+
+**Older items, still without a recorded end and not in the table**
+
+- PM3 and PM3b (prefill-only expert tail; MXFP4 in layers 10–19) with their test b4r; PM4 (R9700 reserve, about 569 MB per card).
+- PM7 (daily incident intake), PM8 (standard arms of the multi-context screen), exact incident token capture.
+- PM10: strict release rules return after Monday. Monday has passed, and no entry says which rules apply to A and B.
+- The choice of prefill/decode share, by replayed traces (user: back of the queue).
+- K13 packed prefill; adaptive residency on the current placement (S31).
+- Engine decision calibration; Engram FP8 against IQ4_NL; the W1 collector, parked since 2026-12-20.
+- The frozen Fantasy Life benchmark, version 2: not scheduled, the owner decides.
+- Clean-up: merge `deepseek-1214-gate-tooling`; delete the duplicate cal1 file (76 GB, still present); change the 1017 default in
+  `start-deepseek-pair-serve.sh`; single-file DSpark storage (D5); remove old scripts.
+- Start script: record the target and check health from the client side.
+- The slow decode at C6 on 2026-12-21 from 11:50: cause unknown.
