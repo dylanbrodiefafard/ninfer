@@ -29,9 +29,10 @@ from mixcodec_pack import approval_digest, candidate_changes, code_donor, select
 from mixcodec_qual import file_identity, load, require, sha, write
 from mixcodec_source import AuditedSource, check_source, snapshot_source
 
-from tools.artifact import mxb3, vq4b6
+from tools.artifact import mxb3
 from tools.convert.deepseek_v4_1_flash import mixed_decomp as mix
 from tools.convert.deepseek_v4_1_flash import profiles as p
+from tools.convert.deepseek_v4_1_flash import vq4_encode
 from tools.convert.deepseek_v4_1_flash.pack_1214 import LLAMA, PIN
 from tools.convert.deepseek_v4_1_flash.pack_1214_delta import (
     IMATRIX,
@@ -262,7 +263,7 @@ ENCODERS = {
     "vq4b6": PlaneEncoder(
         "source-vq4b6",
         True,
-        f"vq4b6-{MAX_RECIPE}+{MAX_PRIOR_ROWS}:{hashlib.sha256(vq4b6.BOOKS.tobytes()).hexdigest()}",
+        f"vq4b6-{MAX_RECIPE}+{MAX_PRIOR_ROWS}:{vq4_encode.recipe()}",
         encode_vq4b6,
     ),
 }
@@ -343,8 +344,19 @@ def encoder_identity(args, needs_iq):
         ),
         *(
             root / "tools/convert/deepseek_v4_1_flash" / (module + ".py")
-            for module in ("pack_1214", "pack_1214_delta", "convert", "mixed_decomp", "profiles")
+            for module in (
+                "pack_1214",
+                "pack_1214_delta",
+                "convert",
+                "mixed_decomp",
+                "profiles",
+                "mxb3_encode",
+                "vq4_encode",
+            )
         ),
+        root / "tools/convert/deepseek_v4_1_flash/vq4_encoder.cpp",
+        root / "tools/artifact/mxb3.py",
+        root / "tools/artifact/vq4b6.py",
         root / "tools/artifact/container.py",
         root / "tools/artifact/ggml_layouts.py",
         root / "tools/reference/deepseek_v4_1_flash/extras_audit_1214.py",
