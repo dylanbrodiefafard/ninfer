@@ -570,6 +570,19 @@ tokens that also occur in the fitted text are not counted in the verdict; they h
 - The test can only show large losses: the interval is about 0.35 points to each side. It is reported with the result.
 - The v4 holdout is not measured here. It stays locked.
 
+## 4h. For the next pack: a factor on down weights (2026-12-22, 03:48, before any score)
+
+The outputs of `03u4n`'s experts seem too short, by about 11% in the first fits. A factor on each expert's down weights can correct that. The
+test arms are `packed`, `packed-again`, `down-length-1` (full length), `down-least-error` and, if time allows, `down-length-half`.
+
+- **Rows:** the first coding panel (5 sessions) and 12 recent sessions of the owner that no list or fit used, 128 rows each
+  (`private/c4x-20261221/down-scale`).
+- **Units:** ten of the twelve share one system prompt but have different tasks. Tonight the sessions of one prompt differed from each
+  other as much as the prompts did. So each of the 17 sessions is a unit.
+- **An arm counts as better** if its mean gain over `packed` is at least 0.001 KL, the 90% t interval over the 17 sessions lies above zero, and
+  the mean over the 8 prompts (sessions averaged within a prompt first) is also positive. Anything else is "not shown".
+- **Noise:** `packed-again` is read the same way and shown beside every arm.
+
 ## 5. Path to Wednesday
 
 | When | Where | Step | Time |
