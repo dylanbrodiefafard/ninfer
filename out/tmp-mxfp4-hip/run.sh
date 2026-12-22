@@ -38,7 +38,7 @@ fi
 
 deadline=$((SECONDS + 900))
 if [[ ${PLAN:-} == one-launch-repeat ]]; then deadline=$((SECONDS + 420)); fi
-if [[ ${PLAN:-} == one-launch-widths ]]; then deadline=$((SECONDS + 720)); fi
+if [[ ${PLAN:-} == one-launch-widths ]]; then deadline=$((SECONDS + 840)); fi
 
 # The lock serializes, but the previous holder's processes may still be freeing memory, and a server
 # started outside the lock shows only as used VRAM.
@@ -115,10 +115,11 @@ if [[ ${PLAN:-} == one-launch-* ]]; then
   for kernels in "${builds[@]}"; do
     bench=$build/bench/$kernels
     step 60 "digest-small-$kernels.log" "$bench" --format-cost --digest --pairs "$small" "${widths[@]}"
+    step 60 "digest-spare-$kernels.log" "$bench" --format-cost --digest --pairs "$spare" "${widths[@]}"
     step 60 "digest-downs-$kernels.log" "$bench" --format-cost --digest --pairs "$downs" "${widths[@]}"
     step 60 "digest-single-$kernels.log" "$bench" --mixed --digest --mode routed --owned 40 --pairs "$all" \
       --tokens 1 --tokens 2 --tokens 5 --tokens 48
-    for calls in small downs single; do
+    for calls in small spare downs single; do
       cmp "$results/digest-$calls-today.log" "$results/digest-$calls-$kernels.log" ||
         { echo "FAILED: the outputs of $calls differ in $kernels" >&2; exit 1; }
     done
