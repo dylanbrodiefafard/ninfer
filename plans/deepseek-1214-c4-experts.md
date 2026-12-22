@@ -431,8 +431,16 @@ weight error, which `arms.py vq4` prints. The gain is the KL of `packed` minus t
 90% range over sessions.
 
 - **Confirmed:** the gain is at least half of the prediction, and its range is above zero. B stays as it is.
-- **Refuted:** the gain is zero or negative. B is not recommended; A is.
-- **Open:** anything else. B may stay a candidate, and the page for the owner says that its gain is calculated only.
+- **Clear harm:** the whole 90% range lies below zero. Then B is out, whatever its calculated gain.
+- **Open:** anything else, also a small negative gain with a range across zero. It neither confirms nor refutes the format. B
+  stays a candidate, the page for the owner says that its gain is calculated only, and Tuesday evening's direct
+  comparison of B's pack with `03u4n` decides.
+- **What to expect** (calculated from the paired rows of the coding part, before the scores): with 1,717 experts the
+  predicted gain is about 0.005, and the 90% range about 0.003 to 0.004 to each side. If the prediction is right, the result
+  is "confirmed" with a chance of about 70% to 95%; if VQ4B6 brought nothing, "confirmed" by chance in under 10%. Five
+  sessions are few, so the real range may be wider.
+- **News as a second set:** `packed` and `vq4` on the 27 held-out News stories. Only the range over stories is read there, because the
+  prediction was made for coding. "Confirmed" needs the coding part. Clear harm on News alone makes the result open, not refuted.
 - `start` is a guard: if `vq4` opens with prose more readily than `packed` on most of the four rows, the result is at most
   open.
 - The two single arms only say whether one of the planes falls short. They change no list by themselves.
