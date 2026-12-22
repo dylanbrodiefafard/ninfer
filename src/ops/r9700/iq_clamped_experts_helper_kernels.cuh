@@ -155,8 +155,8 @@ constexpr int item_cap(int max_tokens) {
 constexpr int kWaveCaps                      = kW8MaxTokens + 1;
 constexpr int kGateUpWavesTable[][kWaveCaps] = {
     {16, 12, 12, 12, 12, 16, 16, 16, 8}, // IQ1_M
-    {16, 16, 16, 16, 12, 16, 16, 16, 8}, // IQ2_XXS
-    {16, 16, 16, 12, 12, 16, 16, 16, 8}, // IQ2_XS
+    {16, 12, 16, 12, 12, 16, 16, 16, 8}, // IQ2_XXS
+    {16, 12, 16, 12, 12, 16, 16, 16, 8}, // IQ2_XS
     {16, 16, 16, 16, 16, 16, 16, 16, 8}, // MXFP4
     {16, 16, 16, 16, 12, 12, 16, 16, 8}, // MXB3
     {16, 16, 16, 16, 16, 16, 16, 16, 8}, // VQ4B6
@@ -356,6 +356,15 @@ __device__ __forceinline__ void hold_loads() {
     asm volatile("" ::: "memory");
 }
 
+// The same, with the work that uses the four values kept after this point: hold_loads alone lets
+// the compiler move the point itself past work that does not access memory. The values' loads must
+// have returned here.
+__device__ __forceinline__ void hold_loads(std::uint32_t& a, std::uint32_t& b, std::uint32_t& c,
+                                           std::uint32_t& d) {
+    // NOLINTNEXTLINE(portability-no-assembler): an empty asm with read-write VGPR operands
+    asm volatile("" : "+v"(a), "+v"(b), "+v"(c), "+v"(d)::"memory");
+}
+
 // --- Codec decode tables
 // --------------------------------------------------------------------------
 //
@@ -532,6 +541,16 @@ inline constexpr int kLaunderInterval =
 // reads and waits for them, eight times over.
 template <class C>
 inline constexpr bool kDecodeAhead = kPlaneBooks<C>;
+
+// Whether a Simt super-block of the other table codecs issues its LDS reads, activations included,
+// for kGroupedSubBlocks sub-blocks at a time. In the compiler's order, which assumes a short LDS
+// latency, an IQ2 super-block waits for its reads more than twenty times in a row. These codecs
+// hold up to four registers per group of eight weights, too many for a whole super-block at once.
+// The kernels of one-token calls (not Wide) keep the compiler's order, which waits less there.
+template <class C, bool Wide>
+inline constexpr bool kGroupedReads = Wide && C::kGridWords > 0 && !kDecodeAhead<C>;
+
+constexpr int kGroupedSubBlocks = 4;
 
 // Wide selects IQ1_M's grid form (the other codecs have one form).
 template <class C, bool Wide>
@@ -1316,6 +1335,9 @@ wave_range(const typename Column<CodecId>::Raw& first, GlobalBytes chunks, int k
             for (int ib = 0; ib < kSubBlocks; ++ib) { Col::decode(rows, ib, tables, ahead[ib]); }
             hold_loads();
         }
+        constexpr bool kGrouped = kGroupedReads<C, Wide> && P == Path::Simt;
+        std::uint32_t grouped_w[kGrouped ? kSubBlocks : 1][2][2];
+        uint4 grouped_a[kGrouped ? kSubBlocks : 1];
 #pragma unroll
         for (int ib = 0; ib < kSubBlocks; ++ib) {
             std::uint32_t w[2][2];
@@ -1324,6 +1346,26 @@ wave_range(const typename Column<CodecId>::Raw& first, GlobalBytes chunks, int k
                 for (int s = 0; s < 2; ++s) {
                     w[s][0] = ahead[ib][s][0];
                     w[s][1] = ahead[ib][s][1];
+                }
+            } else if constexpr (kGrouped) {
+                if (ib % kGroupedSubBlocks == 0) {
+#pragma unroll
+                    for (int i = ib; i < ib + kGroupedSubBlocks; ++i) {
+                        Col::decode(rows, i, tables, grouped_w[i]);
+                    }
+#pragma unroll
+                    for (int i = ib; i < ib + kGroupedSubBlocks; ++i) {
+                        grouped_a[i] =
+                            *reinterpret_cast<const uint4*>(xa + kSuperK * kb + kSubK * i);
+                    }
+                    static_assert(kGroupedSubBlocks == 4);
+                    hold_loads(grouped_w[ib][0][1], grouped_w[ib + 1][0][1],
+                               grouped_w[ib + 2][0][1], grouped_w[ib + 3][0][1]);
+                }
+#pragma unroll
+                for (int s = 0; s < 2; ++s) {
+                    w[s][0] = grouped_w[ib][s][0];
+                    w[s][1] = grouped_w[ib][s][1];
                 }
             } else {
                 Col::decode(rows, ib, tables, w);
@@ -1349,8 +1391,13 @@ wave_range(const typename Column<CodecId>::Raw& first, GlobalBytes chunks, int k
                 }
             } else {
                 static_assert(T == 1);
-                const uint4 a = *reinterpret_cast<const uint4*>(x + 16 * kh + koff);
-                int e         = 0;
+                uint4 a;
+                if constexpr (kGrouped) {
+                    a = grouped_a[ib];
+                } else {
+                    a = *reinterpret_cast<const uint4*>(x + 16 * kh + koff);
+                }
+                int e = 0;
                 if constexpr (C::kScalePer16) {
                     const int s0 = dot4(w[0][0], a.x, dot4(w[0][1], a.y, 0));
                     const int s1 = dot4(w[1][0], a.z, dot4(w[1][1], a.w, 0));
