@@ -13,7 +13,7 @@ Base: `deepseek-1214-next-fault-type` at 15d97fecb. Each part is one merge commi
 | Recheck under load | `deepseek-1214-recheck-load` 18a5eda65 | rechecks between decode rounds, stop on warm-up and score faults |
 | Message checkpoint | `deepseek-1214-message-checkpoint` 2dbcff038 | a dropped reply keeps the chat's cache |
 | Engram read-ahead | `deepseek-1214-engram-ahead` 85b4adaed | a prefill reads its rows while the GPUs work |
-| `--prefill-step` | `deepseek-1214-prefill-step` | open: waits for its review |
+| `--prefill-step` | `deepseek-1214-prefill-step` 472e89d6f | a shorter prefill step on request; the server starts without it |
 
 ### Where the parts meet
 
@@ -23,6 +23,8 @@ Base: `deepseek-1214-next-fault-type` at 15d97fecb. Each part is one merge commi
   the first append does not sample. One guard covers the whole step.
 - **Read-ahead and shorter steps.** Nothing is read ahead past a step, so a decode round between two
   steps never meets an open read. A step of one chunk only gains the overlap within that chunk.
+- **Shorter steps and message checkpoint.** `--prefill-step` limits the append up to the turn frontier. The
+  fewer than 128 tokens behind it still belong to the step that reaches it.
 - **Recheck and long steps.** A recheck part may stay open during a prefill step. Its limit of 30 s is
   applied only if its result is not ready, and the checksum itself finishes during a disk stall.
 - **Cancel.** The Engine acts on a cancel between steps and rounds, where no read is open.
@@ -32,7 +34,7 @@ Base: `deepseek-1214-next-fault-type` at 15d97fecb. Each part is one merge commi
 | Part | How |
 |---|---|
 | Placement counts | start without a counts file; the server then uses the compiled counts as today |
-| `--prefill-step` | not merged yet; without the option the steps stay at 16,384 tokens |
+| `--prefill-step` | start without the option: the steps stay at 16,384 tokens and the first runs at once |
 | Engram read-ahead | `git revert -m 1` of its merge |
 | Recheck under load | `git revert -m 1` of its merge |
 | Message checkpoint | start again at the recheck merge, merge the read-ahead, then add the later commits |
