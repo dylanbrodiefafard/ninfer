@@ -290,6 +290,10 @@ counts_mount=()
 # MiB of the pinned RAM tier. Older builds were qualified with 6144.
 kv_ram_mib=6144
 [[ $build_subpath != deepseek-1214-release-next ]] || kv_ram_mib=16384
+# Equal limits forbid the kernel to swap any of the server out, such as the unpinned Engram rows. The
+# server needs about 25 GB of the 64; page cache counts too, but the kernel reclaims it at the limit.
+memory_limit=()
+[[ $build_subpath != deepseek-1214-release-next ]] || memory_limit=(--memory 64g --memory-swap 64g)
 
 # A pack of deepseek_pack_gate.py: one receipt pins the pack, server, image, split and pins together.
 pack_receipt="$checkout/out/tmp-prod/deepseek-pack-gate/$pack/complete.json"
@@ -697,6 +701,7 @@ docker_argv=(
   --network "$proxy_network" --network-alias "$proxy_alias" --entrypoint /bin/sh --workdir /src
   --device "nvidia.com/gpu=$primary_gpu" --device /dev/kfd
   --device /dev/dri/renderD128 --device /dev/dri/renderD129 --group-add 993
+  "${memory_limit[@]}"
   --cap-add SYS_NICE --ulimit core=0:0 --ulimit memlock=-1:-1 --ulimit nice=30:30
   -e "CUDA_VISIBLE_DEVICES=$primary_gpu"
   -e 'ROCR_VISIBLE_DEVICES=GPU-61cf1f37e8b26ed6,GPU-c2146e1b61370523' -e 'HIP_VISIBLE_DEVICES=0,1'
