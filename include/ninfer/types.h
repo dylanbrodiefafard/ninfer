@@ -446,6 +446,11 @@ struct EngineOptions {
     std::optional<ExpertPrefillActivation> expert_prefill_activation;
     // deepseek-v4.1-flash only; unset selects PrefillMode::Full. Other targets reject a value.
     std::optional<PrefillMode> prefill_mode;
+    // deepseek-v4.1-flash only: prompt tokens per prefill step, a multiple of prefill_chunk up to
+    // 16384. Unset selects 16384, whose first step runs as soon as the request has its lane. With
+    // a smaller step the first step also waits for mixed_forward_rounds decode rounds while other
+    // requests decode. Other targets reject a value.
+    std::optional<std::uint32_t> prefill_step;
     // Collect detailed DeepSeek prefill phase and helper-acquire timing.
     bool measure_prefill_phases = false;
     // Diagnostic baseline: disable repetition exclusions and internal regeneration,

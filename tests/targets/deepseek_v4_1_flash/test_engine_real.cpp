@@ -561,7 +561,9 @@ void turn_checkpoint(ninfer::Engine& engine, bool same_placement) {
               << (same_placement ? "; equal to the cold requests\n" : "\n");
 }
 
-void prefill_interruption(const char* artifact, const char* engram, ninfer::PrefillMode mode) {
+// Runs with prefill steps of `step` tokens; returns the long prompt's solo reply.
+Tokens prefill_interruption(const char* artifact, const char* engram, ninfer::PrefillMode mode,
+                            std::uint32_t step) {
     constexpr std::uint32_t kOwnerPrompt  = 100000;
     constexpr std::uint32_t kOwnerOutputs = 16;
     constexpr std::uint32_t kInterContext = 102400;
@@ -570,6 +572,7 @@ void prefill_interruption(const char* artifact, const char* engram, ninfer::Pref
     options.max_context           = kInterContext;
     // Shared pacing: decode rounds and short prefills run between the owner's super-chunks.
     options.mixed_forward = ninfer::EngineOptions{}.mixed_forward;
+    options.prefill_step  = step;
     ninfer::Engine engine(options);
     const bool same_placement = stable_arithmetic(options);
 
@@ -584,7 +587,7 @@ void prefill_interruption(const char* artifact, const char* engram, ninfer::Pref
     const std::uint64_t base = engine.runtime_stats().computed_prefill_tokens;
     auto owner               = wait_for_progress(
         engine.submit(engine.prepare_tokens(owner_prompt, false), cold_greedy(kOwnerOutputs)),
-        [&] { return engine.runtime_stats().computed_prefill_tokens >= base + kPrefillStep; },
+        [&] { return engine.runtime_stats().computed_prefill_tokens >= base + step; },
         std::chrono::seconds(90), "interrupted owner: first prefill step");
     const ninfer::GenerationResult interrupting =
         run(engine, short_prompt, cold_greedy(kShortOutputs), "interrupting request");
@@ -601,13 +604,14 @@ void prefill_interruption(const char* artifact, const char* engram, ninfer::Pref
         require_equal(interrupting.generated_token_ids, short_solo.generated_token_ids,
                       "interrupting request against its solo run");
     }
-    std::cout << "prefill interruption: short request finished after " << computed
-              << " prefill tokens; its time to first token "
+    std::cout << "prefill interruption, steps of " << step << ": short request finished after "
+              << computed << " prefill tokens; its time to first token "
               << interrupting.timings.first_token_seconds << " s (solo "
               << short_solo.timings.first_token_seconds << " s); owner first token "
               << owned.timings.first_token_seconds << " s (solo "
               << owner_solo.timings.first_token_seconds << " s)"
               << (same_placement ? "; both equal to their solo runs\n" : "\n");
+    return owner_solo.generated_token_ids;
 }
 
 // Submits `prompt` and cancels it once its first prefill step has run; the step continues a
@@ -2003,7 +2007,11 @@ int main(int argc, char** argv) {
         if (prefill_mode) {
             const auto prefill =
                 replay_suite ? ninfer::PrefillMode::DecoderReplay : ninfer::PrefillMode::Full;
-            prefill_interruption(artifact, engram, prefill);
+            const Tokens whole = prefill_interruption(artifact, engram, prefill, kPrefillStep);
+            const Tokens split = prefill_interruption(artifact, engram, prefill, 4096);
+            if (stable_arithmetic(engine_options(artifact, engram, kContext, prefill))) {
+                require_equal(split, whole, "4,096-token prefill steps against 16,384-token steps");
+            }
             cancel_revert(artifact, engram, false, prefill);
             cancel_revert(artifact, engram, true, prefill);
             std::cout << "PASS\n";

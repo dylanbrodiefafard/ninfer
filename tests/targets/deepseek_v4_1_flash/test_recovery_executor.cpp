@@ -40,6 +40,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <latch>
+#include <numeric>
 #include <optional>
 #include <semaphore>
 #include <span>
@@ -125,6 +126,11 @@ public:
     enum class CompletionFailure { None, Assembly, Retirement };
     CompletionFailure completion_failure = CompletionFailure::None;
     std::vector<std::uint32_t> prefill_lanes;
+    // Returns the first step of a prompt at Shared pace without tokens, and records the decode
+    // rounds that ran before the next one.
+    bool first_step_waits = false;
+    std::optional<std::uint32_t> waiting_since;
+    std::vector<std::uint32_t> rounds_waited;
     std::latch* submissions             = nullptr;
     std::latch* retry_prefill_gate      = nullptr;
     std::latch* completing_prefill_gate = nullptr;
@@ -357,7 +363,8 @@ public:
 
     [[nodiscard]] rt::PrefillStepResult
     start_prefill_lane(std::uint32_t lane, const ds::PreparedPrompt& prompt, const ScriptPlan& plan,
-                       rt::TransientRegion, rt::PrefillPace, const ds::OutputSession* = nullptr) {
+                       rt::TransientRegion, rt::PrefillPace pace,
+                       const ds::OutputSession* = nullptr) {
         if (submissions != nullptr) { submissions->wait(); }
         auto& state               = states_.at(lane);
         const std::uint32_t reuse = plan.fields.reusable_prompt_tokens;
@@ -419,8 +426,14 @@ public:
         result.processed_prompt_tokens = static_cast<std::uint32_t>(state.prompt.size()) - reuse;
         result.complete                = true;
         result.host_input_consumed     = true;
-        state.sampled.front()          = next(state);
-        result.round.tokens            = std::span(state.sampled).first(1);
+        if (first_step_waits && pace == rt::PrefillPace::Shared) {
+            waiting_since                  = decode_rounds;
+            result.processed_prompt_tokens = 0;
+            result.complete                = false;
+            return result;
+        }
+        state.sampled.front() = next(state);
+        result.round.tokens   = std::span(state.sampled).first(1);
         if (scored) { result.round.logprobs = scores(1); }
         if (state.script == 1 && completing_prefill_gate) {
             cancelled_completion_reuse = reuse;
@@ -430,11 +443,24 @@ public:
         return result;
     }
 
-    [[nodiscard]] rt::PrefillStepResult advance_prefill_lane(std::uint32_t, rt::PrefillPace) {
-        absent("multi-step prefill");
+    // Only the first step can wait; it completes the prompt.
+    [[nodiscard]] rt::PrefillStepResult advance_prefill_lane(std::uint32_t lane, rt::PrefillPace) {
+        if (!waiting_since) { absent("multi-step prefill"); }
+        auto& state = states_.at(lane);
+        rounds_waited.push_back(decode_rounds - *waiting_since);
+        waiting_since.reset();
+        rt::PrefillStepResult result;
+        result.summary.prompt_tokens   = static_cast<std::uint32_t>(state.prompt.size());
+        result.processed_prompt_tokens = result.summary.prompt_tokens;
+        result.complete                = true;
+        state.sampled.front()          = next(state);
+        result.round.tokens            = std::span(state.sampled).first(1);
+        return result;
     }
 
-    [[nodiscard]] std::uint32_t prefill_remaining_tokens(std::uint32_t) const { return 0; }
+    [[nodiscard]] std::uint32_t prefill_remaining_tokens(std::uint32_t lane) const {
+        return waiting_since ? static_cast<std::uint32_t>(states_.at(lane).prompt.size()) : 0;
+    }
 
     [[nodiscard]] bool prefill_suspendable(std::uint32_t) const noexcept { return false; }
 
@@ -3892,6 +3918,53 @@ void recheck_under_load(const ds::Frontend& frontend, ScriptProgram::Recheck mod
           "a record found damaged under load must stop the Engine with the typed error");
 }
 
+// A first prefill step without tokens lets the running replies decode their rounds before the
+// prompt advances. A short prompt, or one with nothing beside it, does not wait.
+void first_step_waits(const ds::Frontend& frontend) {
+    for (const std::size_t prompt_tokens : {std::size_t{5000}, std::size_t{100}}) {
+        ScriptProgram program;
+        Tokens reply(200);
+        std::iota(reply.begin(), reply.end(), 1000);
+        program.attempts         = {reply, Tokens{41, fi::kEosToken}, Tokens{42, fi::kEosToken}};
+        program.lane_count       = 2;
+        program.kv_pages         = 2;
+        program.first_step_waits = true;
+        std::latch submitted(1);
+        program.submissions = &submitted;
+        ScriptLoaded loaded{frontend};
+        ScriptInstance instance;
+        instance.program = &program;
+        instance.loaded  = &loaded;
+        ninfer::EngineOptions options;
+        options.max_concurrency      = 2;
+        options.max_context          = kContextCapacity;
+        options.mixed_forward_rounds = 7;
+        rt::ConcurrentExecutor<ScriptInstance> executor(instance, options);
+        const auto submit = [&](std::size_t tokens, std::uint32_t outputs) {
+            auto prompt        = frontend.prepare_tokens(Tokens(tokens, 31));
+            const auto summary = prompt.summary();
+            rt::ResolvedRequestOptions request;
+            request.execution.requested_output_tokens = outputs;
+            return executor.submit(std::move(prompt), summary, 0.0, std::move(request),
+                                   ninfer::OutputDelivery::TerminalOnly);
+        };
+        auto running = submit(10, 200);
+        auto arrived = submit(prompt_tokens, 2);
+        submitted.count_down();
+        check(running.wait(nullptr, {}).generated_token_ids == reply &&
+                  arrived.wait(nullptr, {}).generated_token_ids.front() == 41,
+              "both requests must publish their scripted replies");
+        const std::vector<std::uint32_t> expected =
+            prompt_tokens == 5000 ? std::vector<std::uint32_t>{7} : std::vector<std::uint32_t>{};
+        check(program.rounds_waited == expected,
+              "a prompt of " + std::to_string(prompt_tokens) +
+                  " tokens waited for the wrong number of decode rounds");
+        check(submit(5000, 2).wait(nullptr, {}).generated_token_ids.front() == 42 &&
+                  program.rounds_waited == expected,
+              "a prompt with nothing beside it must not wait");
+    }
+}
+
 // A score that the target refuses leaves the Engine running; one that fails in execution stops it.
 void failed_score(const ds::Frontend& frontend) {
     ScriptProgram program;
@@ -3951,6 +4024,7 @@ int main() {
     idle_record_recheck(frontend);
     recheck_under_load(frontend, ScriptProgram::Recheck::Clean);
     recheck_under_load(frontend, ScriptProgram::Recheck::DamagedUnderLoad);
+    first_step_waits(frontend);
     failed_score(frontend);
     if (failures == 0) { std::cout << "PASS\n"; }
     return failures == 0 ? 0 : 1;

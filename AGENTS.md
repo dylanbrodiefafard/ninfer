@@ -215,8 +215,8 @@ model-defined formats in per-lane slots and a paged pool sized by `--kv-capacity
 3,000,000 shared tokens; `auto` reserves `max_concurrency × ceil(max_context / 64)` pages and
 rejects totals above 46,875 pages); `--kv-dtype` accepts only its default `nvfp4`, which selects
 nothing for it. Prefill runs the full forward in
-sub-chunks of at most 4,096 tokens, interrupted only at prefill step boundaries (16,384-token
-super-chunks, and the system-prefix frontier with system-prompt entries). `--prefill-mode replay`
+sub-chunks of at most 4,096 tokens, interrupted only at prefill step boundaries (super-chunks
+of `--prefill-step` tokens, 16,384 by default, and the system-prefix frontier with system-prompt entries). `--prefill-mode replay`
 selects DeepSeek's trained-for 8B-active prefill: decoder SWA bounded replay runs layers 20–39 only
 on the last 128 tokens of each prompt append, with their windows truncated there. The system-prefix
 frontier ends one append, and an append shorter than 128 to a held lane runs the full forward.

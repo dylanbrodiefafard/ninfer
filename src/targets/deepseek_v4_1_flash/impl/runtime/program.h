@@ -99,6 +99,9 @@ struct ProgramOptions {
     std::int32_t max_context       = 131072;
     // Columns of one prefill forward (1..4096); at least lanes * max_verify_width.
     std::int32_t prefill_chunk = 4096;
+    // Prompt tokens one prefill_step appends at most, the unit at which the Engine may run other
+    // lanes' decode rounds (valid_prefill_step).
+    std::int32_t prefill_step = kMaxPrefillStep;
     // Columns one prefill head call produces (1..prefill_chunk): 1 serves the last position of
     // every prompt; more let all-logits appends and score() return many positions per call.
     std::int32_t head_columns = 1;
@@ -289,10 +292,6 @@ public:
     // about 32 minutes. A round that starts during a step waits for one checksum kernel, 0.7 ms on
     // average and at most 1.3 ms: under load at most 0.3% of the time on average.
     static constexpr std::chrono::milliseconds kRecheckInterval{250};
-    // Prompt tokens one prefill_step appends at most: the unit at which the Engine may run other
-    // lanes' decode rounds between two steps of a long prompt.
-    static constexpr std::int32_t kSuperChunkTokens = 16384;
-
     // Logits of one position: FP32 [129280] in host memory (the BF16 head output, widened), valid
     // during the call.
     using LogitsSink = std::function<void(std::int64_t position, std::span<const float> logits)>;
@@ -493,17 +492,17 @@ public:
 
     /**
      * Appends the first tokens of `remaining` (the prompt tokens not yet appended, non-empty) to
-     * the lane in prefill sub-chunks that start at the lane's position: at most kSuperChunkTokens,
-     * ending early at `boundary` when given (1..remaining.size(), the tokens before a state
-     * boundary such as a system-prefix frontier, which a sequence of steps passes again until one
-     * ends there). When that completes the prompt, samples the first output token, under `masks`
-     * (one row) when given.
+     * the lane in prefill sub-chunks that start at the lane's position: at most the options'
+     * prefill_step, ending early at `boundary` when given (1..remaining.size(), the tokens before a
+     * state boundary such as a system-prefix frontier, which a sequence of steps passes again until
+     * one ends there). When that completes the prompt, samples the first output token, under
+     * `masks` (one row) when given.
      *
      * `turn_frontier`, when given (the tokens before the prompt's turn frontier, after any
      * boundary and at most kMaxTurnTail before the end), ends an append there too. The step that
      * reaches it takes, keeps or skips the turn checkpoint as `turn_checkpoint` says and then
      * completes the prompt with a second append of the tokens behind it, in addition to its
-     * kSuperChunkTokens. A request that resumes at the checkpoint repeats that second append.
+     * prefill_step. A request that resumes at the checkpoint repeats that second append.
      *
      * Throws std::invalid_argument, before any append, for a closed lane, a boundary or turn
      * frontier outside its range, a token outside the vocabulary or an append beyond the
@@ -527,7 +526,7 @@ public:
      * the held positions a replay of it would read. An append that ends at the boundary or the turn
      * frontier completes its replay there without sampling, so the lane's state is the complete
      * replayed state a later continuation (or a restored image of it) resumes. A step that leaves
-     * a replayed append incomplete appends fewer than kSuperChunkTokens tokens when needed so that
+     * a replayed append incomplete appends fewer than prefill_step tokens when needed so that
      * the completing step holds the whole tail, and leaves the lane mid-replay: its decoder state
      * lags its position, so until the completing step every other operation that reads or copies
      * its live state throws std::logic_error (decode, verify, speculate, append, retain_lane,

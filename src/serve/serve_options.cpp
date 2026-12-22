@@ -143,7 +143,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--context-checkpoints off|on|a,b,c] "
            "[--ngram-table PATH] [--ngram-ram-capacity off|N] "
            "[--qsa-select-budget 512|1024|2048] "
-           "[--expert-prefill-activation a8|a16] [--prefill-mode full|replay] "
+           "[--expert-prefill-activation a8|a16] [--prefill-mode full|replay] [--prefill-step N] "
            "[--expert-route-profile PATH] [--speculation-log PATH] "
            "[--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION]... "
            "[--expert-helper-roles auto|ordered] [--expert-pair-split ranked|layer-balanced] "
@@ -233,6 +233,11 @@ std::string serve_usage_text(const char* argv0) {
            "prompt tokens, with sliding windows truncated at the first of them; experimental, "
            "approximate and about half the prefill work of a long prompt. Supports zero or two "
            "expert helpers; one helper is unsupported.\n"
+           "       --prefill-step N (DeepSeek only; default 16384) sets the prompt tokens per "
+           "prefill "
+           "step, a multiple of --prefill-chunk. Below the default, the first step of a prompt "
+           "also "
+           "waits for --mixed-forward-rounds decode rounds.\n"
            "       --max-concurrency supports 1..16 for DeepSeek and 1..12 for Qwen.\n"
            "       DeepSeek supports up to 1048576 tokens per request and 3000000 shared KV\n"
            "       tokens. Auto reserves --max-context rounded up to 64-token pages per lane.\n"
@@ -483,6 +488,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--expert-prefill-activation") {
             options.expert_prefill_activation =
                 parse_expert_prefill_activation_flag(require_value("--expert-prefill-activation"));
+        } else if (arg == "--prefill-step") {
+            options.prefill_step = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--prefill-step"), "prefill-step"));
         } else if (arg == "--prefill-mode") {
             options.prefill_mode = parse_prefill_mode_flag(require_value("--prefill-mode"));
         } else if (arg == "--context-checkpoints") {

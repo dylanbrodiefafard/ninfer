@@ -78,8 +78,8 @@ using Logits = std::vector<float>;
 
 constexpr std::int32_t kContext   = 20480;
 constexpr std::int32_t kLanes     = 3;
-constexpr std::int32_t kLongSplit = ds::Program::kSuperChunkTokens + 300;
-constexpr std::int32_t kShifted   = ds::Program::kSuperChunkTokens + 50;
+constexpr std::int32_t kLongSplit = ds::kMaxPrefillStep + 300;
+constexpr std::int32_t kShifted   = ds::kMaxPrefillStep + 50;
 
 void require(bool condition, const std::string& message) {
     if (!condition) { throw std::runtime_error(message); }
@@ -537,7 +537,7 @@ void replay_program(const ds::LoadedModel& model, const char* engram, ninfer::De
         const Tokens prompt         = prompt_tokens(kLongSplit, 700U);
         const ds::Lane lane         = open(program);
         const ds::PrefillStep first = program.prefill_step(lane, prompt, ds::TurnCheckpoint::Skip);
-        require(!first.complete && first.consumed == ds::Program::kSuperChunkTokens,
+        require(!first.complete && first.consumed == ds::kMaxPrefillStep,
                 "the first step of a two-step replay prompt did not stop at the super-chunk");
         const std::int32_t token    = prompt[static_cast<std::size_t>(first.consumed)];
         const ds::Lane rows[]       = {lane};
