@@ -23,7 +23,8 @@ measured part, --finish --without PART --reason TEXT names it in the receipt.
 Steps end early only when their output is silent for the stall time, or at a backstop of about three
 times the estimate. A repeated command skips finished steps. No part starts while production is up, and
 with --until none that is estimated to end later; a part that has started is never cut off for it. The
-parts that can block the pack run first, and the extra speed pairs last.
+parts that can block the pack run first. The extra speed pairs run last, whenever they fit: never decide
+on them by the first result.
 
 usage: deepseek_pack_gate.py --pack ID [--split S] [--pins P] --seal          CPU, hashes the build
        deepseek_pack_gate.py --pack ID --dry-run | --execute [--only PART]... [--until HH:MM]
@@ -82,7 +83,10 @@ CANDIDATE = "/packs/new.ninfer"
 P5_LANES = codec.LANES
 # deepseek-main-next's six pairs gave about +/-4% at C4: four give about +/-6%, ten about +/-3%.
 SPEED_PAIRS = 4
+# These run whenever they fit before --until, whatever the first pairs showed: pairs added only after an
+# unclear result would make the 95% interval too narrow.
 EXTRA_SPEED = {"speed-2": (4, 5), "speed-3": (6, 7), "speed-4": (8, 9)}
+PLANNED_PAIRS = SPEED_PAIRS + sum(map(len, EXTRA_SPEED.values()))
 SPEED_PAIR_MINUTES = 9.5
 SEEDS_PER_BLOCK = 5
 TURN_BLOCKS = 2
@@ -107,7 +111,8 @@ SPEED_PAIR = Limit(SPEED_PAIR_MINUTES, 4, 30)
 # the scoring runs, which watch their own log.
 STEPS = {
     "correct": {
-        "resident": Limit(3, 6, 10),
+        # It prints nothing while it reads and compares 82 GB, and has not been timed.
+        "resident": Limit(5, 15, 20),
         "p5-served": Limit(3, 6, 10),
         "p5-swapped": Limit(3, 6, 10),
         "logits": Limit(2, 6, 8),
@@ -832,7 +837,7 @@ def reply_table(rows):
 def speed_table(root):
     pairs = [
         json.loads((root / f"step-pair-{pair}.json").read_text())["result"]
-        for pair in range(SPEED_PAIRS + sum(map(len, EXTRA_SPEED.values())))
+        for pair in range(PLANNED_PAIRS)
         if (root / f"step-pair-{pair}.json").is_file()
     ]
     if len(pairs) < SPEED_PAIRS:
@@ -840,7 +845,16 @@ def speed_table(root):
     # balance.ab_report() compares its second split with its first.
     named = [dict(zip(balance.SPLITS, (p["03u4n"], p["new"]), strict=True)) for p in pairs]
     report = balance.ab_report(named)
-    lines = [f"\nspeed, new against 03u4n [95% over {len(pairs)} restart pairs]"]
+    lines = [
+        f"\nspeed, new against 03u4n [95% over {len(pairs)} of {PLANNED_PAIRS} planned restart pairs]"
+    ]
+    for part in EXTRA_SPEED:
+        if not (root / f"{part}.json").is_file():
+            path = root / f"{part}-not-run.json"
+            reason = (
+                json.loads(path.read_text())["reason"] if path.is_file() else "no attempt has ended"
+            )
+            lines.append(f"  {part} did not finish: {reason}")
     for width, entry in report["widths"].items():
         value = entry["full_width_tok_s"]
         rates = [
@@ -901,32 +915,37 @@ def c3_python(argv, **options):
 
 
 def run_group(argv, **options):
-    """Run a command in its own session, and end all of it if this process is stopped: a scoring
-    worker left behind would keep the lock of the R9700s."""
+    """Run a command in its own session, and end the whole session if this process is stopped: a
+    scoring worker left behind would keep the lock of the R9700s. timeout(1) puts the workers in
+    process groups of their own, so a signal to the command's group would miss them."""
     with subprocess.Popen(argv, start_new_session=True, **options) as process:
         try:
             code = process.wait()
         except BaseException:
-            for number, seconds in ((signal.SIGTERM, 45), (signal.SIGKILL, 10)):
-                try:
-                    os.killpg(process.pid, number)
-                except ProcessLookupError:
-                    break
+            for number, seconds in (("TERM", 45), ("KILL", 10)):
+                subprocess.run(["pkill", f"-{number}", "-s", str(process.pid)], check=False)
                 deadline = time.monotonic() + seconds
-                while time.monotonic() < deadline and group_alive(process):
+                while (alive := session_alive(process)) and time.monotonic() < deadline:
                     time.sleep(0.2)
+                if not alive:
+                    break
+            else:
+                print(
+                    f"session {process.pid} still has processes; check the R9700 lock", flush=True
+                )
             raise
     if code != 0:
         raise RuntimeError(f"{argv[0]} stopped ({code})")
 
 
-def group_alive(process):
-    process.poll()  # Reap the leader, so that only live members keep the group.
-    try:
-        os.killpg(process.pid, 0)
-    except ProcessLookupError:
-        return False
-    return True
+def session_alive(process):
+    process.poll()  # Reap the leader, so that only live members keep the session.
+    found = subprocess.run(
+        ["pgrep", "-s", str(process.pid)], stdout=subprocess.DEVNULL, check=False
+    ).returncode
+    if found not in (0, 1):
+        raise RuntimeError(f"pgrep failed ({found})")
+    return found == 0
 
 
 def score(root, config, part):
@@ -1026,6 +1045,22 @@ def clock(minutes_ahead, now=None):
     return (now or datetime.now().astimezone()) + timedelta(minutes=minutes_ahead)
 
 
+def parse_until(text, now=None):
+    """The next HH:MM, or a full local date and time, as seconds since the epoch."""
+    now = now or datetime.now().astimezone()
+    if re.fullmatch(r"\d{1,2}:\d{2}", text):
+        hour, minute = map(int, text.split(":"))
+        until = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if until <= now:
+            until += timedelta(days=1)
+    else:
+        until = datetime.fromisoformat(text).astimezone()
+        if until <= now:
+            raise ValueError(f"--until {text} has already passed")
+    print(f"No part starts that would end after {until:%A %Y-%m-%d %H:%M %Z}", flush=True)
+    return until.timestamp()
+
+
 def fits(root, part, until, now=None):
     """Announce when a part would end; whether that is before --until (seconds since the epoch)."""
     end = clock(minutes_left(root, part), now)
@@ -1053,13 +1088,17 @@ def execute(root, config, parts, until=None):
             if (root / f"{part}.json").is_file():
                 print(f"{part}: done")
                 continue
+            reason = "no time before --until"
             try:
                 run_part(root, config, part, until)
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                reason = f"failed: {error}"
                 print(f"FAILED {part}: {error}", flush=True)
                 failed.append(part)
-                if part == "correct":
-                    break  # Nothing measured on a wrong pack is worth GPU time.
+            if part in EXTRA_SPEED and not (root / f"{part}.json").is_file():
+                atomic_json(root / f"{part}-not-run.json", {"reason": reason, "at": time.ctime()})
+            if failed == ["correct"]:
+                break  # Nothing measured on a wrong pack is worth GPU time.
         finish(root, config)
     if failed:
         raise RuntimeError(f"failed: {', '.join(failed)}. Repeat the command to resume")
@@ -1146,7 +1185,9 @@ def main():
         help="the split that production uses with 03u4n",
     )
     parser.add_argument("--only", action="append", choices=PARTS)
-    parser.add_argument("--until", metavar="HH:MM", help="start no part estimated to end later")
+    parser.add_argument(
+        "--until", metavar="HH:MM", help="start no part estimated to end after the next such time"
+    )
     parser.add_argument(
         "--without", action="append", default=[], metavar="PART", help="measured part to leave out"
     )
@@ -1166,6 +1207,8 @@ def main():
         return
     if args.pack is None or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", args.pack):
         parser.error("--pack needs a pack directory name")
+    if args.only and 0 < len(EXTRA_SPEED.keys() & set(args.only)) < len(EXTRA_SPEED):
+        parser.error(f"the extra speed pairs run together: {', '.join(EXTRA_SPEED)}")
     root = RUNS / args.pack
     parts = [part for part in PARTS if part in (args.only or PARTS)]
     try:
@@ -1186,7 +1229,7 @@ def main():
         elif args.finish:
             finish(root, config, args.without, args.reason)
         else:
-            execute(root, config, parts, cand.parse_until(args.until) if args.until else None)
+            execute(root, config, parts, parse_until(args.until) if args.until else None)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"DeepSeek pack gate: {error}\n")
 

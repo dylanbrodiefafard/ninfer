@@ -201,11 +201,28 @@ def test_until_never_starts_a_part_that_would_end_later(tmp_path, capsys):
     assert pack.fits(tmp_path, "speed", limit - 60, now)
 
 
+def test_until_is_the_next_such_time(capsys):
+    evening = datetime(2026, 12, 22, 17, 30).astimezone()
+    until = datetime.fromtimestamp(pack.parse_until("08:50", evening)).astimezone()
+    assert until == datetime(2026, 12, 23, 8, 50).astimezone()
+    assert "Wednesday 2026-12-23 08:50" in capsys.readouterr().out
+    with pytest.raises(ValueError, match="already passed"):
+        pack.parse_until("2026-12-22 08:50", evening)
+
+
+def test_the_extra_speed_pairs_run_together():
+    argv = [sys.executable, "-B", "deepseek_pack_gate.py", "--pack", "c4", "--dry-run"]
+    argv += ["--only", "speed-2"]
+    result = subprocess.run(argv, cwd=HERE, capture_output=True, text=True, check=False)
+    assert result.returncode == 2 and "run together" in result.stderr
+
+
 def test_stopping_the_runner_ends_the_scoring_workers(tmp_path):
     lock, ready = tmp_path / "gpu.lock", tmp_path / "ready"
     # The worker is a grandchild that holds the lock, as under c4x/run.sh.
+    # timeout moves it to another process group, as in news-score/gpu-inner.sh.
     inner = f"touch {ready}; sleep 60 & wait"
-    script = f"flock {lock} bash -c '{inner}' & wait"
+    script = f"flock {lock} timeout 60 bash -c '{inner}' & wait"
     code = (
         "import signal, sys\nimport deepseek_pack_gate as pack\n"
         "signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))\n"
