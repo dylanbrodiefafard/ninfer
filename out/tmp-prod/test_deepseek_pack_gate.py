@@ -328,6 +328,9 @@ def test_seal_refuses_kernels_that_the_codec_gate_did_not_test(tmp_path, monkeyp
     monkeypatch.setattr(pack.gate, "run", lambda *argv, **_: answers[argv[3]])
     compared = []
     monkeypatch.setattr(pack.subprocess, "run", lambda argv, **_: compared.append(argv[-2:]))
+    with pytest.raises(RuntimeError, match="passed no race check"):
+        pack.tested_kernels()
+    (tmp_path / "racecheck.json").write_text("{}")
     assert pack.tested_kernels() == "tested"
     assert compared == [[str(pack.codec.BUILDS["codec"]), str(pack.BUILD)]]
     for name, message in (("python3", "not the tested ones"), ("sha256sum", "changed after")):
