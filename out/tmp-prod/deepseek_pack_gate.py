@@ -181,6 +181,8 @@ REPLY_PARTS = ("leaks", "turns", "replies")
 EARLIER_SAME = ("artifact_sha256", "expert_list_sha256", "inventory", "expert_pair_split",
                 "expert_primary_pins", "helper_margin_mib", "baseline_split", "engram_sha256", "image",
                 "max_context", "contexts_sha256", "case_sha256")  # fmt: skip
+# How many system prompts the RAM tier keeps decides what is computed again, not any reply.
+EARLIER_IGNORED = "--kv-ram-system-prompts"
 PORTED_SCRIPTS = ("deepseek_pack_gate.py", "deepseek_codec_gate.py", "deepseek_main_lineage.py",
                   "start-deepseek-1214.sh")  # fmt: skip
 # The parts of a plan that decide the replies.
@@ -475,8 +477,14 @@ def earlier_campaign(config):
         return None
     other = json.loads((root / "plan.json").read_text())
     differs = [key for key in EARLIER_SAME if other[key] != config[key]]
-    # The first word of each command is the build's server.
-    differs += [f"argv {arm}" for arm in ARMS if other["argv"][arm][1:] != config["argv"][arm][1:]]
+
+    def served(argv):
+        at = argv.index(EARLIER_IGNORED) if EARLIER_IGNORED in argv else len(argv)
+        return argv[1:at] + argv[at + 2 :]  # Without the build's server.
+
+    differs += [
+        f"argv {arm}" for arm in ARMS if served(other["argv"][arm]) != served(config["argv"][arm])
+    ]
     names = (other["gate_sha256"].keys() | config["gate_sha256"].keys()) - set(PORTED_SCRIPTS)
     differs += [
         name
