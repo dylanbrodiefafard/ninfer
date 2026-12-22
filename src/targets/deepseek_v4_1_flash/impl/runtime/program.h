@@ -760,11 +760,11 @@ private:
     // retention, a Live continuation or image): also std::logic_error while the lane is mid-replay.
     [[nodiscard]] LaneControl& live_control(Lane lane);
     [[nodiscard]] ops::SamplingConfig sampling_config(Lane lane) const;
-    // Hashes `segments` and uploads the `t` columns of pinned input words filled by the caller.
-    // Stage also gathers and uploads the Engram rows; Append leaves that work to the forward's
-    // transfer branch.
-    void upload_columns(std::span<const EngramFeeder::Segment> segments, std::int32_t t,
-                        WindowWrite window);
+    // Decode and verify: hashes `segments` and uploads the inputs of their `t` columns; the
+    // forward's transfer branch (enqueue_engram) gathers and uploads the Engram rows.
+    void upload_columns(std::span<const EngramFeeder::Segment> segments, std::int32_t t);
+    // Uploads the `t` columns of pinned input words filled by the caller.
+    void upload_inputs(std::int32_t t);
     [[nodiscard]] EngramFeeder::Ready enqueue_engram(std::int32_t t, cudaStream_t s);
     // Uploads the configurations of the next sampling call's rows (the lanes, in row order), row
     // i restricted to the mask exchange's row i where masked[i] is set (masked empty: none), and
@@ -819,8 +819,17 @@ private:
     void project_features(std::int32_t tokens, const Tensor& positions);
     // Fills and uploads the inputs of a Stage forward of `tokens` at the lane's position (token
     // ids, positions, lanes and Engram rows) and its commit columns: the last column (the frontier
-    // the sub-chunk leaves) and, for a turn-checkpoint capture, the column before it.
-    void stage_inputs(Lane lane, std::span<const std::int32_t> tokens);
+    // the sub-chunk leaves) and, for a turn-checkpoint capture, the column before it. The Engram
+    // rows arrive while the forward runs, at the returned events; settle_prefill_rows() follows.
+    [[nodiscard]] EngramFeeder::Ready stage_inputs(Lane lane, std::span<const std::int32_t> tokens);
+    // Starts gathering the Engram rows of `next`, the sub-chunk after `tokens` in the same step
+    // (empty: none), once the forward of `tokens` is enqueued. Skipped when `tokens` is shorter
+    // than the history the hash reads; the next sub-chunk then gathers its own rows.
+    void read_engram_ahead(std::span<const std::int32_t> tokens,
+                           std::span<const std::int32_t> next);
+    // Propagates a failed row gather of the sub-chunk whose forward has finished, before its lane
+    // advances: the lane's live state is then invalid, as after any failed forward.
+    void settle_prefill_rows();
     // Turn-checkpoint capture of a prompt of P positions (P >= 2) whose last sub-chunk is
     // `tokens` (see prefill_step). The pending pairs start as the live pairs; commit column
     // t−2, if present, updates them to P−1. With no old checkpoint, enqueue the new image in
@@ -838,15 +847,17 @@ private:
     // all-position logits to the sinks; samples the next token when `sample` is set, and then
     // takes the turn checkpoint when `turn_checkpoint` is Capture (prefill_step has already
     // resolved KeepExisting).
-    void prefill_forward(Lane lane, std::span<const std::int32_t> tokens, const Append& append,
-                         bool last_logits, SampledToken* sample, TurnCheckpoint turn_checkpoint,
+    void prefill_forward(Lane lane, std::span<const std::int32_t> tokens,
+                         std::span<const std::int32_t> next, const Append& append, bool last_logits,
+                         SampledToken* sample, TurnCheckpoint turn_checkpoint,
                          const RoundMasks* masks = nullptr);
     // Decoder bounded replay: the encoder forward of `tokens` (at most prefill_chunk) of one lane,
     // keeping `keep` for the decoder tail and staging the pending pairs on Capture; and the
     // decoder forward of the last 128 positions, which always projects DSpark features and
     // samples the next token only when `sample` is set.
     void replay_encoder_forward(Lane lane, std::span<const std::int32_t> tokens,
-                                const ReplayKeep& keep, TurnCheckpoint turn_checkpoint);
+                                std::span<const std::int32_t> next, const ReplayKeep& keep,
+                                TurnCheckpoint turn_checkpoint);
     void replay_decoder_forward(Lane lane, SampledToken* sample, const RoundMasks* masks);
     void advance(LaneControl& control, std::span<const std::int32_t> tokens);
     void emit_routes(std::int64_t first, std::int32_t t, const RouteSink& sink);

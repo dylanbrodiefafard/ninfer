@@ -73,8 +73,8 @@ inline constexpr std::int32_t kFeatureColumns = 132;
 struct ForwardBuffers {
     // `inputs` I32 [T, 3] holds token ids, positions and lanes (three I32 [T] views spaced
     // max_tokens apart). `engram_block` U8 [3456, T, 2] holds both modules (the U8 [3456, T]
-    // `engram_rows` views, max_tokens columns apart). Stage uploads both modules on compute;
-    // Append writes them on the feeder's transfer branch.
+    // `engram_rows` views, max_tokens columns apart). The feeder's transfer stream
+    // writes them while the forward runs.
     Tensor inputs;
     Tensor token_ids;
     Tensor positions;
@@ -257,9 +257,9 @@ public:
     /**
      * Enqueues the 40 layers for columns 0..tokens-1. Column t is token token_ids[t] of lane
      * lanes[t] at position positions[t]; the input buffers (token ids, positions, lanes) must
-     * already hold the columns, and every lane's pages must map its positions. Stage requires
-     * uploaded Engram rows. Append takes `rows_ready` from the feeder; each projection waits
-     * for its own upload, on the side stream during capture and on the caller's stream in eager.
+     * already hold the columns, and every lane's pages must map its positions. `rows_ready`
+     * are the feeder's upload events of both Engram modules; each projection waits for its own
+     * upload, on the side stream during capture and on the caller's stream in eager.
      * Append: columns of one lane hold consecutive positions after the lane's frontier, at most
      * 128 per lane (the caller guarantees it). Stage: every column belongs to lane `lane` at
      * positions start..start + tokens - 1. Afterwards the head input of every column, the route
@@ -276,7 +276,7 @@ public:
     /**
      * Decoder bounded replay (PrefillMode::DecoderReplay construction): the encoder half of a
      * Stage forward. Enqueues layers 0..19 for columns 0..tokens-1 of lane `lane` at positions
-     * start..start + tokens - 1 (inputs and Engram rows uploaded as for layers()), then layer
+     * start..start + tokens - 1 (inputs and `rows_ready` as for layers()), then layer
      * 20's compressed rows and index keys of every column, and keeps `keep` (count 0: none; its
      * columns and slots must lie in [0, tokens) and [0, 128)) for decoder_layers. Layers 20..39
      * write no window row, the head input, features and layer 20..39 route ids are not written,
@@ -284,7 +284,8 @@ public:
      * helper pair, the caller's prefill round uses the encoder ticket schedule.
      */
     void encoder_layers(std::int32_t tokens, std::int32_t lane, std::int32_t start,
-                        const ReplayKeep& keep, cudaStream_t stream);
+                        const ReplayKeep& keep, cudaStream_t stream,
+                        const std::array<cudaEvent_t, kEngramLayerIds.size()>& rows_ready);
 
     /**
      * Decoder bounded replay: layers 20..39 over the decoder tail, columns 0..tokens-1 (tokens <=

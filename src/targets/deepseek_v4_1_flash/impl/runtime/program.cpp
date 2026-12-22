@@ -911,36 +911,21 @@ ops::SamplingConfig Program::sampling_config(Lane lane) const {
     return config;
 }
 
-void Program::upload_columns(std::span<const EngramFeeder::Segment> segments, std::int32_t t,
-                             WindowWrite window) {
+void Program::upload_columns(std::span<const EngramFeeder::Segment> segments, std::int32_t t) {
 #ifdef NINFER_ENABLE_HIP_EXPERT_HELPER
-    if (window == WindowWrite::Append && pair_copy_) {
-        pair_copy_->pause(PairResidency::Pause::Decode);
-    }
+    if (pair_copy_) { pair_copy_->pause(PairResidency::Pause::Decode); }
 #endif
-    cudaStream_t s    = device_.stream;
-    ForwardBuffers& b = forward_->buffers();
     // Every caller has settled the previous forward, including the Engram branch.
-    using Clock             = std::chrono::steady_clock;
-    const bool measure      = options_.measure_prefill_phases && window == WindowWrite::Stage;
-    const auto gather_start = measure ? Clock::now() : Clock::time_point{};
     feeder_->prepare(segments, t);
-    const auto rows =
-        window == WindowWrite::Stage ? feeder_->gather_now() : std::span<const std::uint8_t>{};
-    if (measure) {
-        prefill_timings_.host_engram_seconds +=
-            std::chrono::duration<double>(Clock::now() - gather_start).count();
-    }
+    upload_inputs(t);
+}
+
+void Program::upload_inputs(std::int32_t t) {
     const auto max_tokens  = static_cast<std::size_t>(forward_->max_tokens());
     const auto column_size = static_cast<std::size_t>(t) * sizeof(std::int32_t);
-    CUDA_CHECK(cudaMemcpy2DAsync(b.inputs.data, max_tokens * sizeof(std::int32_t), inputs_.data(),
-                                 column_size, column_size, kInputRows, cudaMemcpyHostToDevice, s));
-    if (window == WindowWrite::Stage) {
-        const std::size_t module_bytes = static_cast<std::size_t>(t) * kEngramColumnBytes;
-        CUDA_CHECK(cudaMemcpy2DAsync(b.engram_block.data, max_tokens * kEngramColumnBytes,
-                                     rows.data(), module_bytes, module_bytes,
-                                     kEngramLayerIds.size(), cudaMemcpyHostToDevice, s));
-    }
+    CUDA_CHECK(cudaMemcpy2DAsync(forward_->buffers().inputs.data, max_tokens * sizeof(std::int32_t),
+                                 inputs_.data(), column_size, column_size, kInputRows,
+                                 cudaMemcpyHostToDevice, device_.stream));
 }
 
 EngramFeeder::Ready Program::enqueue_engram(std::int32_t t, cudaStream_t s) {
@@ -1283,7 +1268,8 @@ void Program::run_prefill_round(LayerSpan span, const std::function<void()>& for
     forward();
 }
 
-void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, const Append& append,
+void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens,
+                              std::span<const std::int32_t> next, const Append& append,
                               bool last_logits, SampledToken* sample,
                               TurnCheckpoint turn_checkpoint, const RoundMasks* masks) {
     pause_prefill_copies();
@@ -1299,7 +1285,7 @@ void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, c
     const bool checkpoint =
         sample != nullptr && turn_checkpoint == TurnCheckpoint::Capture && p0 + t >= 2;
     const RoundDrain drain(s, nullptr, masked ? mask_exchange_.get() : nullptr);
-    stage_inputs(lane, tokens);
+    const EngramFeeder::Ready rows_ready = stage_inputs(lane, tokens);
     std::vector<std::int32_t> checkpoint_history;
     if (checkpoint) { checkpoint_history = begin_turn_checkpoint(lane, tokens); }
     ForwardBuffers& b = forward_->buffers();
@@ -1310,8 +1296,9 @@ void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, c
     // round joins only the compute stream, so the host branch keeps running past it.
     cudaEvent_t masks_ready = masked ? mask_exchange_->enqueue(s, 1) : nullptr;
     run_prefill_round(LayerSpan::All, [&] {
-        forward_->layers(t, lane, start, WindowWrite::Stage, s, {});
+        forward_->layers(t, lane, start, WindowWrite::Stage, s, rows_ready);
         forward_->commit(t, b.commit_columns, 1, s);
+        read_engram_ahead(tokens, next);
     });
     {
         const std::int32_t first = Forward::feature_first(t);
@@ -1338,11 +1325,12 @@ void Program::prefill_forward(Lane lane, std::span<const std::int32_t> tokens, c
         prefill_timings_.full_forward_seconds +=
             std::chrono::duration<double>(Clock::now() - started).count();
     }
+    settle_prefill_rows();
     advance(l, tokens);
     if (checkpoint) { l.staged_checkpoint_history = std::move(checkpoint_history); }
 }
 
-void Program::stage_inputs(Lane lane, std::span<const std::int32_t> tokens) {
+EngramFeeder::Ready Program::stage_inputs(Lane lane, std::span<const std::int32_t> tokens) {
     const LaneControl& l = lanes_[static_cast<std::size_t>(lane)];
     const auto t         = static_cast<std::int32_t>(tokens.size());
     const auto start     = static_cast<std::int32_t>(l.position);
@@ -1352,8 +1340,9 @@ void Program::stage_inputs(Lane lane, std::span<const std::int32_t> tokens) {
         words[t + i]                     = start + i;
         words[std::ptrdiff_t{2} * t + i] = lane;
     }
-    const EngramFeeder::Segment segment{l.history, tokens};
-    upload_columns(std::span(&segment, 1), t, WindowWrite::Stage);
+    const EngramFeeder::Ready rows_ready = feeder_->enqueue_prefill(
+        {l.history, tokens}, forward_->buffers().engram_rows, device_.stream);
+    upload_inputs(t);
     // The commit column is the last one: the frontier the sub-chunk leaves. The second entry, the
     // column before, is a turn checkpoint's compressor commit (commit_checkpoint_column).
     std::int32_t* commit = words + std::ptrdiff_t{kInputRows} * t;
@@ -1362,6 +1351,19 @@ void Program::stage_inputs(Lane lane, std::span<const std::int32_t> tokens) {
     CUDA_CHECK(cudaMemcpyAsync(forward_->buffers().commit_columns.data, commit,
                                (t >= 2 ? 2 : 1) * sizeof(std::int32_t), cudaMemcpyHostToDevice,
                                device_.stream));
+    return rows_ready;
+}
+
+void Program::read_engram_ahead(std::span<const std::int32_t> tokens,
+                                std::span<const std::int32_t> next) {
+    // The hash reads this many tokens before `next`; a shorter sub-chunk alone cannot supply them.
+    constexpr std::size_t kHistory = kEngramMaxNgram - 1;
+    if (!next.empty() && tokens.size() >= kHistory) { feeder_->read_ahead({tokens, next}); }
+}
+
+void Program::settle_prefill_rows() {
+    const std::chrono::duration<double> host = feeder_->settle_prefill();
+    if (options_.measure_prefill_phases) { prefill_timings_.host_engram_seconds += host.count(); }
 }
 
 std::vector<std::int32_t> Program::begin_turn_checkpoint(Lane lane,
@@ -1447,13 +1449,14 @@ void Program::sample_prefill(Lane lane, std::int32_t column, bool masked, cudaEv
 }
 
 void Program::replay_encoder_forward(Lane lane, std::span<const std::int32_t> tokens,
-                                     const ReplayKeep& keep, TurnCheckpoint turn_checkpoint) {
+                                     std::span<const std::int32_t> next, const ReplayKeep& keep,
+                                     TurnCheckpoint turn_checkpoint) {
     LaneControl& l   = lanes_[static_cast<std::size_t>(lane)];
     const auto t     = static_cast<std::int32_t>(tokens.size());
     cudaStream_t s   = device_.stream;
     const auto start = static_cast<std::int32_t>(l.position);
     const RoundDrain drain(s, nullptr);
-    stage_inputs(lane, tokens);
+    const EngramFeeder::Ready rows_ready = stage_inputs(lane, tokens);
     // Every ratio-2 compressor lies in the encoder, so the encoder sub-chunk carries the
     // checkpoint's pending pairs; its rings follow the decoder tail (prefill_step).
     std::optional<std::vector<std::int32_t>> checkpoint_history;
@@ -1464,15 +1467,17 @@ void Program::replay_encoder_forward(Lane lane, std::span<const std::int32_t> to
     using Clock        = std::chrono::steady_clock;
     const auto started = options_.measure_prefill_phases ? Clock::now() : Clock::time_point{};
     run_prefill_round(LayerSpan::Encoder, [&] {
-        forward_->encoder_layers(t, lane, start, keep, s);
+        forward_->encoder_layers(t, lane, start, keep, s, rows_ready);
         forward_->commit(t, b.commit_columns, 1, s);
         if (checkpoint_history) { commit_checkpoint_column(lane, t); }
+        read_engram_ahead(tokens, next);
     });
     CUDA_CHECK(cudaStreamSynchronize(s));
     if (options_.measure_prefill_phases) {
         prefill_timings_.encoder_seconds +=
             std::chrono::duration<double>(Clock::now() - started).count();
     }
+    settle_prefill_rows();
     advance(l, tokens);
     if (checkpoint_history) { l.staged_checkpoint_history = std::move(checkpoint_history); }
 }
@@ -1564,12 +1569,20 @@ PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remai
     step.consumed    = static_cast<std::int32_t>(n);
     step.complete    = n == remaining.size();
     const auto chunk = static_cast<std::size_t>(options_.prefill_chunk);
+    // The sub-chunk after the one that ends at `last` within this step; empty after its last one.
+    // Rows are never read ahead past the step, where a decode round may use the feeder.
+    const auto following = [&](std::size_t last) {
+        return remaining.subspan(last, std::min(chunk, n - last));
+    };
+    // The sub-chunks' own guards join the compute stream only; this one also ends a read-ahead.
+    const RoundDrain drain(device_.stream, feeder_.get());
     if (!replay) {
         for (std::size_t first = 0; first < n; first += chunk) {
             const std::size_t count = std::min(chunk, n - first);
             const bool last         = first + count == n;
-            prefill_forward(lane, remaining.subspan(first, count), Append{}, false,
-                            last && step.complete ? &step.next : nullptr, completing, masks);
+            prefill_forward(lane, remaining.subspan(first, count), following(first + count),
+                            Append{}, false, last && step.complete ? &step.next : nullptr,
+                            completing, masks);
         }
     } else {
         // The append completes with this step when it reaches the boundary or the prompt's end.
@@ -1591,8 +1604,8 @@ PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remai
                                   .count  = static_cast<std::int32_t>(first + count - from)};
             }
             const bool last = first + count == n;
-            replay_encoder_forward(lane, remaining.subspan(first, count), keep,
-                                   last && step.complete ? completing : TurnCheckpoint::Skip);
+            replay_encoder_forward(lane, remaining.subspan(first, count), following(first + count),
+                                   keep, last && step.complete ? completing : TurnCheckpoint::Skip);
         }
         if (append_complete) {
             // A step that ends at the boundary completes the replay there without sampling.
@@ -1634,7 +1647,7 @@ void Program::decode(std::span<const Lane> lanes, std::span<const std::int32_t> 
         const auto row                   = static_cast<std::size_t>(i);
         segments[row]                    = {l.history, tokens.subspan(row, 1)};
     }
-    upload_columns(segments, b, WindowWrite::Append);
+    upload_columns(segments, b);
     const bool masked = bind_masks(masks, lanes.size());
     const bool report =
         upload_sampling(lanes, masked ? masks->masked : std::span<const std::uint8_t>{});
@@ -1714,7 +1727,7 @@ void Program::verify(std::span<const Lane> lanes, std::span<const std::int32_t> 
         }
         segments[static_cast<std::size_t>(i)] = {l.history, row};
     }
-    upload_columns(segments, t, WindowWrite::Append);
+    upload_columns(segments, t);
     cudaStream_t s = device_.stream;
     const RoundDrain drain(s, feeder_.get());
     const GraphShape shape              = begin_shape(GraphFamily::Verify, b, width);
@@ -1997,7 +2010,7 @@ SpeculativeRound Program::speculate(std::span<const Lane> lanes,
     }
     verify_tokens_.assign(words, words + t);
     const RoundDrain drain(s, feeder_.get());
-    upload_columns(segments, t, WindowWrite::Append);
+    upload_columns(segments, t);
     CUDA_CHECK(cudaMemcpyAsync(device + SpecLayout::extents, row_extents.data(),
                                (layout.licensed - SpecLayout::extents) * sizeof(std::int32_t),
                                cudaMemcpyHostToDevice, s));
@@ -2192,9 +2205,12 @@ void Program::append(Lane lane, std::span<const std::int32_t> tokens, const Appe
     validate_tokens(tokens);
     if (append.route == AppendRoute::Prefill) {
         const auto chunk = static_cast<std::size_t>(options_.prefill_chunk);
+        const RoundDrain drain(device_.stream, feeder_.get());
         for (std::size_t first = 0; first < tokens.size(); first += chunk) {
             const std::size_t count = std::min(chunk, tokens.size() - first);
-            prefill_forward(lane, tokens.subspan(first, count), append,
+            const auto rest         = tokens.subspan(first + count);
+            prefill_forward(lane, tokens.subspan(first, count),
+                            rest.first(std::min(chunk, rest.size())), append,
                             first + count == tokens.size(), nullptr, TurnCheckpoint::Skip);
         }
         return;

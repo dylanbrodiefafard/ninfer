@@ -1744,11 +1744,12 @@ calibrated or pinned; `0` when it ran none), and `rounds_per_draft`. Rates can b
 derived downstream from raw token counts and seconds instead of rounded stderr strings.
 
 With `--request-log-jsonl`, DeepSeek requests that computed prefill report
-`prefill_phases_seconds`: synchronous host
-Engram hashing/gather (`host_engram`), wall time of `full_forward`, `encoder` and `tail`, exposed
-CUDA response-acquire time (`helper_wait`, excluding result DMA), and host wall time from the end
-of enqueue through settlement (`helper_settle`). Helper timings overlap the forward phases and must not be added
-to them.
+`prefill_phases_seconds`: host time of
+Engram hashing and row gathers (`host_engram`), wall time of `full_forward`, `encoder` and `tail`,
+exposed CUDA response-acquire time (`helper_wait`, excluding result DMA), and host wall time from
+the end of enqueue through settlement (`helper_settle`). The row gathers run while the GPUs work, so
+`host_engram`, like the helper timings, overlaps the forward phases and must not be added to them;
+a forward phase includes any time it waited for its rows.
 
 The JSONL file contains no generated response text. The server API key in `argv` is replaced
 with `<redacted>`. Client metadata uses the exact HTTP header allowlist below, not authorization,
