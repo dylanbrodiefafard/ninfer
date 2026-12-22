@@ -50,7 +50,7 @@ def main():
     settings = inputs.codecs, inputs.total, before, inputs.stay
     pack = BookPack(*settings)
     arms.ERROR.update(inputs.errors)
-    arms.COST.update(inputs.cost)
+    arms.set_cost(inputs.cost)
     routes = [Path(x) for x in inputs.routes]
     shares = arms.all_shares(routes, inputs.control) | {"turn": arms.turn_shares(routes)}
     known = {k: w for k, w in inputs.weights.items() if k in shares} | {"turn": inputs.turn}
@@ -86,8 +86,8 @@ def main():
     for name, plan in plans.items():
         kept = arms.precision(pack, plan) > 0
         codes = arms.layout(pack, plan)
-        error = arms.np.array([arms.ERROR.get(c, 0) for c in arms.CODECS])
-        damage = kept * (2 * error[codes[0]] + error[codes[1]]) / 3
+        error = arms.plane_errors(arms.CODECS)
+        damage = kept * (2 * error[0][codes[0]] + error[1][codes[1]]) / 3
         cells = []
         for work, halves in shares.items():
             x = arms.np.nanmean(halves, axis=0)

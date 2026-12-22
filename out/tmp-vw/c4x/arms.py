@@ -72,7 +72,8 @@ few planes need encoding again. `--total BYTES` sets the size of all experts.
 `cover` and `ladder` also show the modelled decode speed against 03u4n. `--speed-loss 0.05` makes `final` and
 `ladder` lose at most 5% of it, and `--cost FILE` replaces entries of the cost model.
 
---errors '{"iq1_m": 0.11, ...}' replaces the codec errors in every command, for a better encoder.
+--errors '{"iq1_m": 0.11, "vq4b6": [0.09, 0.115], ...}' replaces the codec errors in every command, for a better
+encoder; a pair is for gate and up, and for down.
 """
 
 import argparse
@@ -180,6 +181,28 @@ CLIPPED = {(8, 237), (10, 102), (10, 278), (39, 182)}  # Peak weights that IQ2 c
 LOOP_PROTECTED = {(15, 77), (14, 98), (12, 132)}
 
 
+def set_cost(new):
+    """Replace entries of `COST`; a table by codec keeps the codecs that `new` leaves out."""
+    for name, value in new.items():
+        COST[name] = COST[name] | value if isinstance(value, dict) and name != "rounds" else value
+
+
+def plane_error(codec):
+    """The error of a codec for [gate and up, down]. `ERROR` holds one number, or a pair where they differ."""
+    found = ERROR.get(codec, 0)
+    return tuple(found) if isinstance(found, list | tuple) else (found, found)
+
+
+def plane_errors(codecs):
+    """[gate and up, down] by codec."""
+    return np.array([plane_error(c) for c in codecs]).T
+
+
+def by_plane(values, codes):
+    """`values` [plane, codec] at codec indices [plane, layer, expert]."""
+    return np.stack([v[c] for v, c in zip(values, codes, strict=True)])
+
+
 def read_json(path):
     return json.loads(Path(path).read_text())
 
@@ -224,7 +247,7 @@ class Pack:
                 if self.kept[layer, expert] and not self.native[layer, expert]:
                     size[layer] = float(row["w0_bytes"])
                     first, down = json.loads(row["w0_pair"])
-                    self.error[layer] = 2 * ERROR[first] + ERROR[down]
+                    self.error[layer] = 2 * plane_error(first)[0] + plane_error(down)[1]
                     self.pairs[layer] = first, down
         if not size.all():
             raise ValueError("a layer has no compressed record to price")
@@ -698,16 +721,18 @@ def most_turn(pack, coding, low, high, build):
 def worse(pack, changes):
     """The planes [gate and up, down] that a list stores in a codec with more error than 03u4n does. The 171
     experts that go from source precision to 3 bits are not among them."""
-    error = np.array([ERROR.get(c, 0) for c in CODECS])
+    error = plane_errors(CODECS)
     now, new = layout(pack, {}), layout(pack, changes)
-    return (now >= 0) & (new >= 0) & (error[new] > error[now]) & ~pack.native
+    more = by_plane(error, new) > by_plane(error, now)
+    return (now >= 0) & (new >= 0) & more & ~pack.native
 
 
 def worse_share(pack, changes, share):
     """Router share on experts that a list stores with more weight error than 03u4n does."""
-    error = np.array([ERROR.get(c, 0) for c in CODECS])
+    error = plane_errors(CODECS)
     mean = [
-        2 * error[codes[0]] + error[codes[1]] for codes in (layout(pack, {}), layout(pack, changes))
+        2 * error[0][codes[0]] + error[1][codes[1]]
+        for codes in (layout(pack, {}), layout(pack, changes))
     ]
     both = pack.kept & (layout(pack, changes)[0] >= 0) & ~pack.native
     lower = both & (mean[1] > mean[0])
@@ -780,7 +805,7 @@ def allocate(pack, shares, weights, drop_error, gate_factor, core, reads, time_p
         same = old[..., None] == np.array([CODECS.index(c) for c in codecs])
         dearer = np.where(same, 1, 1 + pack.stay)
         leaving = np.where(old[0] >= 0, 1 + pack.stay, 1)
-    error = np.array([ERROR[c] for c in codecs])
+    error = plane_errors(codecs)
     size = extents(codecs)
     # Codecs that the rule for cal1's experts forbids, by plane pair.
     barred = np.zeros((2, LAYERS, N, len(codecs)), bool)
@@ -792,8 +817,8 @@ def allocate(pack, shares, weights, drop_error, gate_factor, core, reads, time_p
 
     today = layout(pack, {})
     held = pack.kept & ~pack.native
-    now = np.where(held, np.array([ERROR.get(c, 0) for c in CODECS])[today], np.inf)
-    lower = error > now[..., None]  # [plane, layer, expert, codec]
+    now = np.where(held, by_plane(plane_errors(CODECS), today), np.inf)
+    lower = error[:, None, None] > now[..., None]  # [plane, layer, expert, codec]
     for layer in no_worse:
         barred[:, layer] |= lower[:, layer]
 
@@ -832,7 +857,7 @@ def allocate(pack, shares, weights, drop_error, gate_factor, core, reads, time_p
     def choose(price):
         planes_cost = []
         for plane, factor in enumerate((2 * gate_factor, 1)):
-            damage = error + charge * lower[plane]
+            damage = error[plane] + charge * lower[plane]
             options = share[..., None] * factor * damage + price * size[plane]
             options = (options + time_price * clock[plane]) * (
                 dearer if pack.before is None else dearer[plane]
@@ -883,7 +908,7 @@ def allocate(pack, shares, weights, drop_error, gate_factor, core, reads, time_p
     print(f"  of cal1's {int(pack.core.sum())} experts: {int((pack.core & ~kept).sum())} removed,",
           f"{int((pack.core & raised).sum())} at 3 bits; others at 3 bits {int((raised & ~pack.core).sum())}")  # fmt: skip
     print("  gate/up+down:", dict(table.most_common()), f"mxfp4: {int(fixed.sum())}")
-    damage = (2 * error[picks[0]] + error[picks[1]]) * keep / 3
+    damage = (2 * error[0][picks[0]] + error[1][picks[1]]) * keep / 3
     for name in shares:
         x = np.nanmean(shares[name], axis=0)
         print(f"  {name:7s} missed {np.nanmean((x * ~kept).sum(1)) * 100:5.2f}%",
@@ -1006,12 +1031,12 @@ def cover(pack, files, directories, shares, reads, gate_factor=1.0):
         "  ".join(f"{g:>7s}" for g in whole),
         "  experts in a worse codec, coding share on them",
     )
-    error = np.array([ERROR.get(c, 0) for c in CODECS])
+    error = plane_errors(CODECS)
     for name, changes in lists.items():
         if changes and "codecs" not in changes:
             continue
         codes = layout(pack, changes)
-        damage = 2 * gate_factor * error[codes[0]] + error[codes[1]]
+        damage = 2 * gate_factor * error[0][codes[0]] + error[1][codes[1]]
         damage = np.where(codes[0] < 0, 0, damage / (2 * gate_factor + 1))
         lower, share = worse_share(pack, changes, shares["code"])
         cells = [
@@ -1054,7 +1079,7 @@ def ladder(pack, shares, weights, gate_factor, core, out, reads, limit=None, no_
             kept[tuple(map(int, record.split(":")))] = True
         for record, (gate, down) in plan["codecs"].items():
             at = tuple(map(int, record.split(":")))
-            kept[at], damage[at] = True, (2 * ERROR[gate] + ERROR[down]) / 3
+            kept[at], damage[at] = True, (2 * plane_error(gate)[0] + plane_error(down)[1]) / 3
         costs = {}
         for name, halves in shares.items():
             share = np.nanmean(halves, axis=0)
@@ -1155,7 +1180,7 @@ def plane_costs(pack, halves, arms):
     for arm, changes in {"packed": {}, **arms}.items():
         kept, error = pack.kept.copy(), np.zeros((2, LAYERS, N))
         for layer, pair in pack.pairs.items():
-            error[:, layer] = [[ERROR[c]] for c in pair]
+            error[:, layer] = [[plane_error(c)[p]] for p, c in enumerate(pair)]
         error[:, pack.native] = 0
         for record in changes.get("drop", ()):
             kept[tuple(map(int, record.split(":")))] = False
@@ -1368,7 +1393,11 @@ def vq4_arms(pack, folder, shares):
                 grown[f"vq4-{plane}"] += int(more)
                 grown["vq4"] += int(more)
                 gain = (
-                    share[layer, expert] * (ERROR["iq1_m"] - ERROR["vq4b6"]) * (2 - at) / 3 / LAYERS
+                    share[layer, expert]
+                    * (plane_error("iq1_m")[at] - plane_error("vq4b6")[at])
+                    * (2 - at)
+                    / 3
+                    / LAYERS
                 )
                 better[f"vq4-{plane}"] += gain
                 better["vq4"] += gain
@@ -1422,7 +1451,7 @@ def compare(shares, first, second):
             for record, (gate, down) in table.items():
                 at = tuple(map(int, record.split(":")))
                 kept[at] = True
-                damage[at] = (2 * ERROR.get(gate, 0) + ERROR.get(down, 0)) / 3
+                damage[at] = (2 * plane_error(gate)[0] + plane_error(down)[1]) / 3
             cells.append(
                 (np.nanmean((share * ~kept).sum(1)) * 100, np.nanmean((share * damage).sum(1)))
             )
@@ -1574,10 +1603,12 @@ def main():
         return
     if args.errors.keys() - ERROR.keys():
         parser.error(f"--errors knows only {list(ERROR)}")
+    if any(isinstance(x, list) and (c == "mxb3" or len(x) != 2) for c, x in args.errors.items()):
+        parser.error("--errors takes one number or [gate and up, down], and one number for mxb3")
     ERROR.update(args.errors)
     if args.cost.keys() - COST.keys():
         parser.error(f"--cost knows only {list(COST)}")
-    COST.update(args.cost)
+    set_cost(args.cost)
     if "mxb3" not in args.codecs:
         parser.error("the protected experts need mxb3")
     pack = Pack(

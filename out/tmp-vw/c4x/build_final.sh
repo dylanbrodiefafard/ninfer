@@ -5,6 +5,7 @@
 # usage: build_final.sh OUT [FINAL_ARGS...]
 #   COLLECTIONS   the collections to use, default all three: main, News and turn starts
 #   A, B, B7      the lists whose planes the new ones keep, default lists/a, lists/b and the new bt
+#   ERRORS        new codec errors, as '{"vq4b6": [GATE_UP, DOWN], "vq4b7": ERROR}'
 #   STAY          how much better a change of a plane must be, default 0.1; 0 while nothing is encoded yet
 # FINAL_ARGS go to all lists and can replace a default, such as --drop-error, --gate-factor, --cost or --turn.
 # Fails before any work when a planned row is missing.
@@ -17,7 +18,7 @@ source "$D/../news-score/c3env.sh"
 cd "$D"
 root=${C4X_ROOT:-/home/battlefront/ai/deepseek-1214-calib/private/c4x-20261221}
 read -ra collections <<< "${COLLECTIONS:-$root/collection $root/news/collection $root/starts/collection}"
-A=${A:-lists/a.json} B=${B:-lists/b.json}
+errors=${ERRORS:-"{}"} A=${A:-lists/a.json} B=${B:-lists/b.json}
 export CUDA_VISIBLE_DEVICES='' PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1
 python=(chrt --idle 0 "$C3_CUDA_PY")
 "${python[@]}" -c 'import sys, pathlib, arms
@@ -26,7 +27,7 @@ print("complete:", *sorted(whole))
 sys.exit(f"incomplete: {missing}" if (missing := sorted(arms.WEIGHTS.keys() - whole)) else 0)' "${collections[@]}"
 mkdir -p "$out"
 common=(--routes "${collections[@]}" --drop-error 1.6 --turn 0.3 --control 0 --speed-loss 0.043
-    --worse-limit 0.10 --stay "${STAY:-0.1}" --cost cost-measured.json "$@")
+    --worse-limit 0.10 --stay "${STAY:-0.1}" --cost cost-measured.json --errors "$errors" "$@")
 "${python[@]}" merge.py --collection "${collections[@]}" --out "$out/importance.gguf" > "$out/importance.log" 2>&1 &
 merge=$!
 "${python[@]}" arms.py final "$out/a.json" "${common[@]}" --stay-near "$A" > "$out/a.log" 2>&1 &
@@ -44,6 +45,6 @@ wait "$second"
 wait "$first"
 tail -n 12 "$out/a.log" "$out/b.log" "$out/bt.log" "$out/b7.log"
 "${python[@]}" arms.py cover "$A" --also "$out/a.json" "$B" "$out/b.json" "$out/bt.json" "$out/b7.json" --routes "${collections[@]}" \
-    --control 0 --turn 0.3 --cost cost-measured.json | tee "$out/cover.txt"
+    --control 0 --turn 0.3 --cost cost-measured.json --errors "$errors" | tee "$out/cover.txt"
 wait "$merge"; cat "$out/importance.log"
 (cd "$out" && sha256sum importance.gguf a.json b.json bt.json b7.json common-b.json common-bt.json)
