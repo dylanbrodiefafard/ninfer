@@ -315,9 +315,11 @@ def source_mxfp4(source, layer, expert, matrix):
 
 def mxfp4_values(codes, scales):
     """The FP32 values of `source_mxfp4_words`: E2M1 times 2^(scale - 127), exact."""
-    magnitudes = np.array([decode_e2m1_word(word) for word in range(16)], dtype=np.float32)
-    words = np.stack((codes & 15, codes >> 4), axis=-1).reshape(len(codes), -1)
-    return np.ldexp(magnitudes[words], np.repeat(scales.astype(np.int32) - 127, 32, axis=1))
+    values = np.array([decode_e2m1_word(word) for word in range(16)], dtype=np.float32)
+    pairs = np.stack((np.tile(values, 16), np.repeat(values, 16)), axis=-1)  # by code byte
+    power = np.ldexp(np.float32(1), scales.astype(np.int32) - 127)
+    rows = pairs[codes].reshape(*scales.shape, 32) * power[..., None]
+    return rows.reshape(len(codes), -1)
 
 
 def encode_book_planes(source, reader, layer, keep, ids, part, format_name, encode):
