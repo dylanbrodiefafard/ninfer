@@ -6,14 +6,13 @@ settings that deepseek_pack_gate.py sealed for the pack, with a fixed draft of t
 to start before that gate's `correct` and `speed` have finished. Results are in the folder
 round-timing/ of the pack's campaign. A repeated command skips a finished pack.
 
-The server writes for each layer how long each card worked and how long the 5090 waited, and for every
-round the experts that each card ran, so the speed model can be checked on the very same rounds.
+The server writes for each layer how long each card worked and how long the 5090 waited. It does not list
+the experts of a round: that report knows only packs with 192 experts in every layer.
 
 usage: deepseek_pack_timing.py --pack ID --dry-run | --execute [--until HH:MM] | --report
 """
 
 import argparse
-import http.client
 import json
 import os
 import signal
@@ -21,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack
 from pathlib import Path
 
 import deepseek_balance_gate as balance
@@ -97,7 +96,14 @@ def execute(campaign, config, until):
         inputs = campaign / "inputs.json"  # `correct` compared every file's SHA-256.
         if not (root / inputs.name).is_file():
             atomic_json(root / inputs.name, json.loads(inputs.read_text()))
-        with cand.timed_run([PART]):
+        with ExitStack() as timed:
+            try:
+                timed.enter_context(cand.timed_run([PART]))
+            except (FileExistsError, RuntimeError) as error:
+                # Another timed run marked the host first, or a build kept its lock.
+                print(f"waiting: {error}", flush=True)
+                time.sleep(POLL_S)
+                continue
             # The wait for a build can be long.
             if wait_reason(campaign, time.time()):
                 continue
@@ -116,22 +122,7 @@ def execute(campaign, config, until):
     report(root)
 
 
-@contextmanager
-def round_timing(value):
-    """Start servers with this NINFER_DEEPSEEK_ROUND_TIMING. balance.server() asks for "0"."""
-    plain = gate.workload
-
-    def workload(argv, log, env):
-        return plain(argv, log, env=env | {"NINFER_DEEPSEEK_ROUND_TIMING": value})
-
-    gate.workload = workload
-    try:
-        yield
-    finally:
-        gate.workload = plain
-
-
-def measure(directory, config, arm, timing):
+def measure(directory, config, arm):
     served = pack.arm_config(config, arm)
     argv = served["argv"]
     split = pack.option(argv, "--expert-pair-split")
@@ -140,7 +131,6 @@ def measure(directory, config, arm, timing):
     limit = pack.far_deadline()
     load = {}
     with (
-        round_timing(timing),
         pack.host_load(load),
         balance.server(directory, served, split, limit, timing=True) as (log, ready, owners),
     ):
@@ -152,20 +142,8 @@ def measure(directory, config, arm, timing):
                 offset, _ = gate.records(log, offset, len(results), end)
     console = (directory / "server.log").read_text()
     widths = {f"C{c}": balance.timing_report(console, c) for c in WIDTHS}
-    listed = console.count("\nround-attribution ")
     log = str(directory / "server.log")
-    return {"placement": owners, "log": log, "listed_rounds": listed, "widths": widths} | load
-
-
-def measure_arm(output, config, arm):
-    """Ask for the times and the experts of every round. That list has not run on these packs yet: if
-    the server refuses it, take the times alone."""
-    try:
-        return measure(output / arm, config, arm, "attribution")
-    except (OSError, RuntimeError, http.client.HTTPException) as error:
-        print(f"{arm}: no list of rounds ({error}); the times alone", flush=True)
-        pack.settle()
-        return measure(output / f"{arm}-times", config, arm, "0")
+    return {"placement": owners, "log": log, "widths": widths} | load
 
 
 def worker(root=Path("/ab")):
@@ -182,7 +160,7 @@ def worker(root=Path("/ab")):
     for arm in ORDER:
         receipt = root / f"{arm}.json"
         if not receipt.is_file():
-            atomic_json(receipt, measure_arm(output, config, arm))
+            atomic_json(receipt, measure(output / arm, config, arm))
     values = {arm: json.loads((root / f"{arm}.json").read_text()) for arm in ORDER}
     atomic_json(root / f"{PART}.json", {"draft": balance.TIMING_DRAFT, "arms": values})
     print(f"finished in {(time.monotonic() - started) / 60:.1f} min", flush=True)
@@ -191,9 +169,7 @@ def worker(root=Path("/ab")):
 def report(root):
     value = json.loads((root / f"{PART}.json").read_text())
     for arm, result in value["arms"].items():
-        print(
-            f"{arm}: {result['listed_rounds']} rounds listed; host load {result['host_busy_cpus']}"
-        )
+        print(f"{arm}: host load {result['host_busy_cpus']}")
         for width, rounds in result["widths"].items():
             if rounds["per_layer"] is None:
                 print(f"  {width}: too few complete rounds; medians in us {rounds['p50_us']}")

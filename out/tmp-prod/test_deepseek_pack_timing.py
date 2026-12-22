@@ -7,10 +7,15 @@ import pytest
 from test_deepseek_balance_gate import timing_lines
 from test_deepseek_pack_gate import config
 
+WIDTHS = timing.WIDTHS
+
 
 @pytest.fixture(autouse=True)
 def restore_gates(monkeypatch):
-    for module, names in ((timing.balance, ("PARTS", "NAME", "ENTRY", "ROOT")),):
+    for module, names in (
+        (timing.balance, ("PARTS", "NAME", "ENTRY", "ROOT")),
+        (timing.cand, ("ROOT", "NAME", "TIMED")),
+    ):
         for name in names:
             monkeypatch.setattr(module, name, getattr(module, name))
 
@@ -40,39 +45,51 @@ def test_it_waits_for_the_gate_the_players_and_the_cards(tmp_path, monkeypatch):
     assert "locks" in timing.wait_reason(tmp_path, 1000)
 
 
-@pytest.mark.parametrize("lists_rounds", [True, False])
-def test_an_arm_falls_back_to_the_times_alone(tmp_path, monkeypatch, lists_rounds):
-    started, waves = [], []
-
-    @contextlib.contextmanager
-    def workload(_argv, _log, env):
-        yield started.append(env["NINFER_DEEPSEEK_ROUND_TIMING"])
+def test_an_arm_is_timed_with_its_sealed_command(tmp_path, monkeypatch):
+    waves = []
 
     @contextlib.contextmanager
     def server(directory, served, split, _deadline, timing):
         directory.mkdir()
         assert (split, timing) == ("layer-balanced", True)
         assert "--expert-pair-split" not in served["argv"]
-        with timing_module.gate.workload([], None, env={"NINFER_DEEPSEEK_ROUND_TIMING": "0"}):
-            if started[-1] == "attribution" and not lists_rounds:
-                raise RuntimeError("server exited")
-            yield "log", 0, {"map": split}
-        lines = "\n".join(
-            timing_lines(99).replace("rows=4", f"rows={c}") for c in timing_module.WIDTHS
-        )
-        listed = "round-attribution 1 3\n" * (started[-1] == "attribution")
-        (directory / "server.log").write_text(f"{lines}\n{listed}")
+        yield "log", 0, {"map": split}
+        lines = [timing_lines(99).replace("rows=4", f"rows={c}") for c in WIDTHS]
+        (directory / "server.log").write_text("\n".join(lines))
 
-    timing_module = timing
-    monkeypatch.setattr(timing.gate, "workload", workload)
     monkeypatch.setattr(timing.balance, "server", server)
     monkeypatch.setattr(timing.gate, "wave", lambda panel, c, *_: waves.append((panel, c)) or [0])
     monkeypatch.setattr(timing.gate, "records", lambda *_: (0, []))
-    monkeypatch.setattr(timing.pack, "settle", lambda: None)
-    result = timing.measure_arm(tmp_path, config(), "new")
-    assert started == ["attribution"] if lists_rounds else ["attribution", "0"]
-    assert result["listed_rounds"] == int(lists_rounds)
+    result = timing.measure(tmp_path / "new", config(), "new")
     assert set(result["widths"]) == {"C1", "C4", "C8"}
-    assert waves[-1] == ("prose", 8)
-    assert timing.gate.workload is workload
+    assert waves == [(panel, c) for c in WIDTHS for panel in ("code", "prose")]
     json.dumps(result)
+
+
+@pytest.mark.parametrize("error", [FileExistsError("TIMED-RUN"), RuntimeError("build lock")])
+def test_it_waits_again_when_another_run_marks_the_host_first(tmp_path, monkeypatch, error):
+    """The errors of the run itself still end it."""
+    starts = []
+
+    @contextlib.contextmanager
+    def timed_run(_parts):
+        starts.append(1)
+        if len(starts) == 1:
+            raise error
+        yield
+
+    def launch(*_):
+        raise RuntimeError("the run itself")
+
+    for name in ("inputs", "correct", "speed"):
+        (tmp_path / f"{name}.json").write_text("{}")
+    monkeypatch.setattr(timing.cand, "timed_run", timed_run)
+    monkeypatch.setattr(timing.cand, "TIMED_RUN", tmp_path / "TIMED-RUN")
+    monkeypatch.setattr(timing.pack, "play_intervals", list)
+    monkeypatch.setattr(timing, "launch_argv", launch)
+    monkeypatch.setattr(timing.time, "sleep", lambda _: None)
+    for name in ("locks_free", "check_production", "check_memory"):
+        monkeypatch.setattr(timing.gate, name, lambda: True)
+    with pytest.raises(RuntimeError, match="the run itself"):
+        timing.execute(tmp_path, config(), None)
+    assert len(starts) == 2
