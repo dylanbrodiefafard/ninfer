@@ -9,6 +9,8 @@ Every share is measured on two halves with no common task. An expert enters on t
 half values and leaves on the larger one, so a swap must hold in both halves.
 
 usage: arms.py report  [--routes DIR]...           tables; numbers only
+       arms.py final   OUT.json --drop-error X [--gate-factor G] [--routes DIR]...
+                                                   the keep list with a codec for each plane
        arms.py planes  OUT.json [--routes DIR]...  the bytes of the smallest mix on one plane pair
        arms.py mix     OUT.json [--routes DIR]...  how many experts at 3 bits: each arm raises more of
                                                    the most used ones and drops the least used to pay
@@ -50,6 +52,8 @@ RESTORE = (31, 189)
 BOOK_BYTES = 14_515_200  # One expert in MXB3_BOOK64.
 # Importance-weighted squared error relative to the source, by codec (held-out planes, 2026-12-21).
 ERROR = {"iq1_m": 0.182, "iq2_xxs": 0.110, "iq2_xs": 0.082, "mxb3": 0.0124}
+SEGMENT = {"iq1_m": 56, "iq2_xxs": 66, "iq2_xs": 74, "mxb3": 105}  # Bytes per 256 weights.
+PLANE_SEGMENTS = 2304 * 5120 // 256
 MIX = (1000, 2000, 3000, 4000)
 MEASURED = {(38, 215), (37, 16), (38, 319), (19, 130)}  # Gains measured on held-out decisions.
 CLIPPED = {(8, 237), (10, 102), (10, 278), (39, 182)}  # Peak weights that IQ2 clips.
@@ -371,6 +375,64 @@ def planes(pack, shares, weights):
     return {"donors": {}, "weights": weights, "arms": arms}
 
 
+def final(pack, shares, weights, drop_error, gate_factor):
+    """Choose removal or a codec per plane for all 384 experts at the pack's byte total.
+
+    Damage is an expert's share times its weight error, twice for gate and up; a removed expert
+    counts as `drop_error` on all three planes. Both that and `gate_factor`, the extra harm of an
+    error in gate and up, come from the mix and plane tests. For a price per byte every expert takes
+    its cheapest option, and the price is the one that fills the pack.
+    """
+    share = combine(shares, weights, lambda a, b: (a + b) / 2)
+    kinds = pack.classes()
+    fixed = np.zeros_like(pack.kept)
+    for record in kinds["super"] + kinds["measured"]:
+        fixed[record] = True
+    budget = float((pack.bytes[:, None] * (pack.kept & ~pack.native)).sum())
+    budget += float(NATIVE_BYTES) * int((pack.native & ~fixed).sum()) + SPARE_BYTES
+    codecs = list(ERROR)
+    error = np.array([ERROR[c] for c in codecs])
+    size = np.array([SEGMENT[c] for c in codecs]) * PLANE_SEGMENTS
+
+    def choose(price):
+        cost, spent, picks = 0, 0, []
+        for factor, planes in ((2 * gate_factor, 2), (1, 1)):
+            options = share[..., None] * factor * error + price * planes * size
+            pick = options.argmin(-1)
+            picks.append(pick)
+            cost = cost + options.min(-1)
+            spent = spent + planes * size[pick]
+        keep = (cost < share * drop_error * (2 * gate_factor + 1)) & ~fixed
+        for record in LOOP_PROTECTED:
+            keep[record] = True
+        return keep, picks, float((spent * keep).sum())
+
+    low, high = 0.0, 1.0
+    for _ in range(100):
+        middle = (low + high) / 2
+        low, high = (middle, high) if choose(middle)[2] > budget else (low, middle)
+    keep, picks, spent = choose(high)
+    kept = keep | fixed
+    if kept.sum(1).max() > MAX_WIDTH:
+        raise ValueError("a layer is wider than the router allows")
+    pairs = {}
+    table = Counter()
+    for layer, expert in np.argwhere(keep).tolist():
+        pair = [codecs[pick[layer, expert]] for pick in picks]
+        pairs[f"{layer}:{expert}"] = pair
+        table["+".join(pair)] += 1
+    print(f"{int(kept.sum())} kept ({int((kept & ~pack.kept).sum())} new,",
+          f"{int((pack.kept & ~kept).sum())} removed), {spent / budget:.2%} of the bytes")  # fmt: skip
+    print("  gate/up+down:", dict(table.most_common()), f"mxfp4: {int(fixed.sum())}")
+    damage = (2 * error[picks[0]] + error[picks[1]]) * keep / 3
+    for name in shares:
+        x = np.nanmean(shares[name], axis=0)
+        print(f"  {name:7s} missed {np.nanmean((x * ~kept).sum(1)) * 100:5.2f}%",
+              f"  mean weight error {np.nanmean((x * damage).sum(1)):.4f}")  # fmt: skip
+    return {"mxfp4": names(fixed), "codecs": pairs, "weights": weights,
+            "drop_error": drop_error, "gate_factor": gate_factor}  # fmt: skip
+
+
 def swaps(pack, shares, weights):
     lists = levers(pack, shares, weights)
     demoted = demotions(pack)
@@ -414,11 +476,14 @@ def layer_range(text):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
-        "command", choices=("report", "mix", "planes", "demote", "swap", "layers", "encode")
+        "command",
+        choices=("report", "mix", "final", "planes", "demote", "swap", "layers", "encode"),
     )
     parser.add_argument("out", type=Path, nargs="?")
     parser.add_argument("--routes", type=Path, nargs="+", default=[])
     parser.add_argument("--weights", type=json.loads, default=WEIGHTS)
+    parser.add_argument("--drop-error", type=float)
+    parser.add_argument("--gate-factor", type=float, default=1.0)
     parser.add_argument("--band", type=layer_range)
     parser.add_argument("--donor", action="append", default=[])
     args = parser.parse_args()
@@ -441,6 +506,13 @@ def main():
     shares = v4_shares() | new_shares(args.routes)
     if args.command == "report":
         report(pack, shares, args.weights)
+        return
+    if args.command == "final":
+        if args.drop_error is None:
+            parser.error("final needs --drop-error")
+        known = {k: v for k, v in args.weights.items() if k in shares}
+        plan = final(pack, shares, known, args.drop_error, args.gate_factor)
+        args.out.write_text(json.dumps(plan))
         return
     if args.command in ("mix", "planes"):
         # A workload without routes has no say in the choice of experts, only in the verdict.

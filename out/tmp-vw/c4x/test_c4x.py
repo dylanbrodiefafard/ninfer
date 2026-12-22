@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import arms
 import forward
 import gguf
+import merge
 import numpy as np
 import readout
 import torch
@@ -153,6 +154,33 @@ class Collect(unittest.TestCase):
             collector.finish()
             saved = np.load(Path(root) / "c/routes.npz")
             self.assertEqual(json.loads(json.dumps(saved["workloads"].tolist())), ["w"])
+
+
+class Merge(unittest.TestCase):
+    def test_workloads_and_control_get_their_weight(self):
+        def cell(expert, routes, square):
+            counts = np.zeros(384)
+            counts[expert] = routes
+            sums = np.zeros((384, 2))
+            sums[expert] = square
+            return {"counts": counts, "gate_up": sums, "down": sums}
+
+        total = {
+            ("code", "context"): cell(0, 60_000, 60_000),
+            ("code", "text"): cell(1, 15_000, 15_000),
+            ("code", "control"): cell(2, 60, 600),
+            ("news", "text"): cell(3, 6_000, 6_000),
+            ("news", "first"): cell(4, 6, 1e9),
+        }
+        weights = {"code": 0.75, "news": 0.25}
+        values, rows = merge.pool(total, 5, weights)
+        share = values["counts"] / values["counts"].sum()
+        np.testing.assert_allclose(share[:5], [0.35625, 0.35625, 0.0375, 0.25, 0])
+        # The mean square of an expert does not depend on its weight.
+        np.testing.assert_allclose(values["down"][2, 0] / values["counts"][2], 10)
+        self.assertEqual(rows.sum(), 81_060)
+        decoder, _ = merge.pool(total, 25, weights)
+        self.assertEqual(decoder["counts"][0], 0)
 
 
 class Verdict(unittest.TestCase):
