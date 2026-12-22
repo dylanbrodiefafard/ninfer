@@ -132,22 +132,26 @@ compare_outputs() {
   done
 }
 
-# First the times of each build in turns, forwards and backwards, under the mixed schedule with 20% of
-# the experts owned, about what a card of the server sees: 5 tokens are a round of one request, 13 of
-# four. Then the outputs.
-if [[ ${PLAN:-} == compare ]]; then
+# The times of each build in turns, forwards and backwards, for as many rounds as there are arguments,
+# under the mixed schedule with 20% of the experts owned, about what a card of the server sees: 5
+# tokens are a round of one request, 13 of four.
+time_builds() {
+  local timed_codecs order round i
   read -ra timed_codecs <<<"${CODECS:-${all[*]}}"
   order=("${!programs[@]}")
-  for round in a b c d; do
+  for round in "$@"; do
     for i in "${order[@]}"; do
       step 90 "time-$round-${programs[i]##*/}.log" "${programs[i]}" \
         --pairs "$(pairs_of "${timed_codecs[@]}")" --mixed --mode routed --owned 20 \
         --tokens 1 --tokens 5 --tokens 13 --tokens 48
     done
     mapfile -t order < <(printf '%s\n' "${order[@]}" | tac)
-    if [[ $round == "${ROUNDS:-d}" ]]; then break; fi
   done
   python3 -I "$(dirname "$0")/compare.py" "$results" "${programs[@]##*/}" | tee "$results/summary.txt"
+}
+
+if [[ ${PLAN:-} == compare ]]; then
+  time_builds a b c d
   compare_outputs
   (( ${#failed[@]} == 0 )) || { echo "FAILED: ${failed[*]}" >&2; exit 1; }
   echo "PASSED: outputs equal bit for bit; times in $results/summary.txt"
@@ -163,9 +167,10 @@ if [[ -n ${ONLY:-} ]]; then
   echo "PASSED: $ONLY correctness; log in $results/$ONLY-rerun.log"
   exit 0
 fi
-# PLAN=suite: the outputs of the build's benchmark (NEW) against OLD, then the correctness of every
-# format from the build's test, the formats without a decode table last. About nine minutes.
+# PLAN=suite: times and outputs of the build's benchmark (NEW) against OLD, then the correctness of
+# every format from the build's test. About nine minutes.
 if [[ ${PLAN:-} == suite ]]; then
+  time_builds a b c d
   compare_outputs
   sum=$(docker exec "$container" sha256sum "$test" | cut -d' ' -f1)
   for part in iq mxb3 mixed vq4b6 vq4b7 mxfp4; do
