@@ -60,12 +60,14 @@ DeepSeek-V4.1-Flash DSpark drafter (Section 3.7, admission record Section 11.4):
 |---|---|---:|---|
 | `MXFP4_E2M1` | E2M1, 4 bits/weight | 32 | one UE8M0 power of two per group |
 
-`MXB3_BOOK64` is the project's 3-bit encoding of such an MXFP4 matrix, for routed experts of the
-target that do not keep their source codes (Section 3.8, admission record Section 11.5):
+`MXB3_BOOK64` and `VQ4B6_BOOK32` are the project's 3-bit and 1.8-bit encodings of such an MXFP4
+matrix, for routed experts of the target that do not keep their source codes (Sections 3.8 and 3.9,
+admission records Sections 11.5 and 11.6):
 
 | Canonical name | Code | K group | Block scale |
 |---|---|---:|---|
 | `MXB3_BOOK64` | 3-bit index into one of 64 fixed eight-entry books | 32 | one power of two and one book per group |
+| `VQ4B6_BOOK32` | 6-bit index of four weights into one of the plane's 32 stored books (Section 3.9) | 32 | one gain and one book per group, one scale per 256 weights |
 
 This is a closed registry, not a template from which arbitrary scalar types, bit widths, and group
 sizes may be constructed. In particular, `FP16`, `I64`, `Q4G32_F16S`, `Q6G128_F16S`, and
@@ -540,6 +542,48 @@ sub-block, which makes the choice exact. The decode oracle is the formula above
 (`tools/reference/deepseek_v4_1_flash/ninfer_decode.py`); integer-activation (A8) execution is a
 private implementation profile.
 
+### 3.9 Vector-coded weights: `VQ4B6_BOOK32`
+
+`VQ4B6_BOOK32` represents a matrix `[N,K]` (`K % 256 == 0`) as row segments of 256 weights in eight
+32-weight sub-blocks `ib`, each of eight groups `m` of four weights, as 57 bytes:
+
+```text
+byte 0                B, the base byte, any value
+byte 1 + ib           sub-block descriptor: book b in bits 0..4, twin t in bit 5, gain g in
+                      bits 6..7
+bytes 9 + 6 ib .. +5  the 6-bit codes: the code of weights 32 ib + 4 m + j, j in [0,4), in bits
+                      6 m .. 6 m + 5 of this little-endian 48-bit field; its bits 0..4 are the entry
+                      i, bit 5 the complement s
+v = T[128 b + 4 i + j]       if s ^ (t and j >= 2) = 0, an int8
+v = -1 - T[128 b + 4 i + j]  if s ^ (t and j >= 2) = 1
+w = v * (5 + g) * (1 + (B mod 8) / 8) * 2^(floor(B / 8) - 32)
+```
+
+`T` is the book table: 32 books of 32 entries of four int8 values, 4096 bytes. It is data, not part of
+the format: every stored plane ends with its own (`storage-layouts.md` Section 8.8), any byte values are
+valid, and two planes may hold different tables. Better books, or a set per plane type, layer or expert,
+therefore change the artifact only. The complement is the bitwise NOT of an int8 value, so an entry read as
+one little-endian word gives a code's four weights as `word ^ (s ? 0xffffffff : 0) ^ (t ? 0xffff0000 : 0)`,
+in either order: one table of 32 entries serves 64 codes, and the twin of a book is a second book that
+takes no storage. Every bit pattern is valid. Every value is an integer of at most 11
+significant bits times a base scale of four, exact in binary32, and the scale factors into the
+integer level `5 + g` in `[5, 8]` (at most `32 * 128 * 128 * 8 = 2^22` summed with int8 activations
+over a sub-block) and a normal binary32 factor per row segment, whose bits are
+`(B + 760) << 20`. The format has no exact zero: a segment of zeros takes base 0 and values below
+`2^-21`.
+
+The producer (`tools/convert/deepseek_v4_1_flash/vq4_encode.py`, `vq4_encoder.cpp`) encodes from the
+represented source values and a column importance with the books `tools/artifact/vq4b6.py::BOOKS`,
+which it stores in every plane. The starting scale of a segment is its weighted RMS
+times `SCALE_PER_RMS`. For each sub-block it searches every code of every book and twin at every gain and takes
+the descriptor with the least weighted squared error, the lowest on a tie. It then stretches the row's
+scales so that the weighted projection of the encoded row on its source equals the source, and rounds
+them to base bytes, carrying the rounding error of that projection from segment to segment. The decode
+oracle is the formula above (`tools/reference/deepseek_v4_1_flash/ninfer_decode.py`).
+
+Unlike `MXB3_BOOK64` it does not keep the source's exponents: at this size a free scale per segment
+and a gain per sub-block chosen by the encoder take the place of the exponent bits.
+
 ## 4. Grouped signed-integer tensor model
 
 ### 4.1 Shape and group axis
@@ -922,16 +966,16 @@ The registry contains no implicit or reserved support for:
 - asymmetric or affine quantization with zero points, other than the per-32 min term of
   `GGML_Q5_K` (Section 3.6);
 - per-channel schemes disguised as an arbitrary group size;
-- codebook formats such as NF4, other than the three IQ lattice grids of Section 3.6 and the 64
-  books of `MXB3_BOOK64` (Section 3.8);
+- codebook formats such as NF4, other than the three IQ lattice grids of Section 3.6, the 64
+  books of `MXB3_BOOK64` (Section 3.8) and the stored books of `VQ4B6_BOOK32` (Section 3.9);
 - other GGUF K-quant, I-quant, or legacy types, and GGUF block structures as aliases of another
   scheme; the four `GGML_` formats are exact codecs with their own names;
 - GPTQ or AWQ serialization dialects as scheme aliases;
 - any other persistent FP8, FP4, microscaling, or shared-exponent format; `NVFP4` registers only
   the exact E2M1/E4M3FN/divisor contract in Section 3.3, the row-scaled FP8 identity
   registers only the E4M3FN/BF16-multiplier contract in Section 3.4, and `MXFP4_E2M1` only the
-  E2M1/UE8M0-per-32 contract in Section 3.7 (no MXFP6, MXFP8 or MXINT8), and `MXB3_BOOK64` only
-  Section 3.8;
+  E2M1/UE8M0-per-32 contract in Section 3.7 (no MXFP6, MXFP8 or MXINT8), and `MXB3_BOOK64` and
+  `VQ4B6_BOOK32` only Sections 3.8 and 3.9;
 - activation, KV-cache, or recurrent-state quantization.
 
 These are exclusions, not judgments that the methods are poor. They have materially different
@@ -1062,6 +1106,28 @@ checkpoint, one record plane at a time (gate and up together, or down):
 - **Cost.** One table, one encoder, one layout codec and one kernel decode per device; the format
   retires with its target.
 
+### 11.6 Admission record: `VQ4B6_BOOK32` (2026-12-21)
+
+`VQ4B6_BOOK32` is admitted for the routed experts of `deepseek-v4.1-flash` builds from the 1214
+checkpoint, one record plane at a time (gate and up together, or down):
+
+- **Need.** About two thirds of the build's expert planes are `GGML_IQ1_M` (56 bytes per 256 weights),
+  its least exact codec. This one replaces it at 57 bytes plus 4096 bytes per plane.
+- **Quality basis.** Both codecs with their best plain encoder. Importance-weighted squared error over
+  135 matrices of 45 experts that did not train the books: 0.102 against 0.149. Relative squared error
+  of the router-weighted expert output on 2752 captured reply rows of 42 other experts in 14 layers:
+  the ratio to `GGML_IQ1_M` has median 0.654 and maximum 0.701. The reply rows come from few sessions.
+- **Books.** Weighted vector k-means with a book and a gain chosen per 32 weights, over source rows of
+  experts from all 40 layers, rounded to int8.
+- **Representation and oracle.** Section 3.9.
+- **Layout.** `iq-lane-tiles-v1` with a table after each plane's chunks (`storage-layouts.md`
+  Section 8.8).
+- **Kernels.** The existing int8 expert kernels: book entries and their complements are the int8 weight
+  codes, and the gain is an integer level per 32 weights. The books and their twins are staged in shared memory
+  per job and plane.
+- **Cost.** One encoder, one layout codec and one kernel decode per device; the format retires with its
+  target.
+
 ## 12. Required conformance evidence
 
 Implementation of this document is protected at the representation boundary, not by tests that scan
@@ -1103,7 +1169,7 @@ questions open:
 
 - persistent quantized weights use the four grouped signed-integer identities,
   `NVFP4`, `FP8_E4M3FN_ROW_BF16S`, the two routed-expert FP4 formats, the four GGUF block
-  formats, `MXFP4_E2M1`, or `MXB3_BOOK64`; no spelling constructs another scheme;
+  formats, `MXFP4_E2M1`, `MXB3_BOOK64`, or `VQ4B6_BOOK32`; no spelling constructs another scheme;
 - direct persistent tensors use only `BF16`, `FP32`, and `I32`, with the exact logical words in
   Section 3.1;
 - quantization groups run along the final logical dimension and never cross a leading coordinate;

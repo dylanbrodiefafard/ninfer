@@ -119,8 +119,8 @@ __global__ void bound_record_scales(std::uint8_t* records, std::size_t stride, s
 }
 
 // The same for the codecs with power-of-two scales, whose chunks end in one-byte exponent words
-// (128 UE8M0 scales of MXFP4, 16 base words of MXB3): `words` U64s of them, set to 121 .. 124,
-// which also keeps out the words the formats do not admit.
+// (128 UE8M0 scales of MXFP4, 16 base words of MXB3 and VQ4B6): `words` U64s of them, set to 121 ..
+// 124, which also keeps out the words the formats do not admit. VQ4B6's books stay random bytes.
 __global__ void bound_exponent_words(std::uint8_t* records, std::size_t stride, std::size_t plane,
                                      std::size_t chunks, std::size_t chunk_bytes,
                                      std::size_t offset, int words) {
@@ -145,6 +145,8 @@ std::size_t scale_offset(IqExpertCodec codec) {
         return iq::Mxfp4Chunk::kScaleOffset;
     case IqExpertCodec::Mxb3:
         return iq::Mxb3Chunk::kBaseOffset;
+    case IqExpertCodec::Vq4b6:
+        return iq::Vq4b6Chunk::kBaseOffset;
     }
     throw std::invalid_argument("unknown bench codec");
 }
@@ -163,6 +165,7 @@ const char* codec_name(IqExpertCodec codec) {
     case IqExpertCodec::Iq2Xs: return "IQ2_XS";
     case IqExpertCodec::Mxfp4: return "MXFP4";
     case IqExpertCodec::Mxb3: return "MXB3";
+    case IqExpertCodec::Vq4b6: return "VQ4B6";
     }
     return "?";
 }
@@ -612,7 +615,8 @@ int main_impl(int argc, char** argv) {
             constexpr auto kThreads = 256U;
             const auto blocks =
                 static_cast<unsigned>((chunks * kIqExpertsPerLayer + kThreads - 1) / kThreads);
-            if (codec == IqExpertCodec::Mxfp4 || codec == IqExpertCodec::Mxb3) {
+            if (codec == IqExpertCodec::Mxfp4 || codec == IqExpertCodec::Mxb3 ||
+                codec == IqExpertCodec::Vq4b6) {
                 const auto chunk_bytes = static_cast<std::size_t>(iq_expert_chunk_bytes(codec));
                 const auto offset      = scale_offset(codec);
                 bound_exponent_words<<<blocks, kThreads, 0, stream>>>(

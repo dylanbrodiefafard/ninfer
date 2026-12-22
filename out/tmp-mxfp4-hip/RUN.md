@@ -17,6 +17,12 @@ kernels, so the caller sets `out/tmp-prod/TIMED-RUN` once the first log, `result
 appears. `CARD`, `BUILD` and `RESULTS` override the card UUID, the build directory and the output
 directory. `ONLY=mxfp4` repeats only that codec's correctness step.
 
+`PLAN=vq4b6` runs VQ4B6 instead, in an estimated six minutes: its lane decode, mixed packets and codec pairs,
+the mixed packets of all six codecs, then the uniform and routed speed of VQ4B6, IQ1_M and IQ2_XXS
+against IQ2_XS and MXB3, and 4,096-column prefill. A correctness step that passed with the same test
+binary is skipped when the run is repeated. It has its own
+build and results directories.
+
 1. **Correctness** (`mxb3.log`, `mxfp4.log`, `iq.log`): for MXB3 and MXFP4, every weight and scale
    decoded on the card, exact against the format; the Op against the FP64 oracle at 1 to 4,096 columns;
    mixed packets at every narrow width, staged and through the mailbox. For IQ, the eight codec pairs

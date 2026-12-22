@@ -21,7 +21,9 @@
 //                ||y - r_q|| <= u ||a|| + delta ||r_q||, where a_k = sum_j |w_j E_j(x)_k| bounds
 //                the BF16 rounding of the stored contributions (u = 2^-9 for T > 48, 0 for FP32
 //                contributions) and delta = 2e-3 is a margin (not derived) over the Op's FP32
-//                sums and rare rounding-boundary flips of an h code.
+//                sums. Where h / scale lies within kTieWindow of a midpoint, FP32 and FP64 may
+//                round to different codes, both correct; r_q takes at each such tie whichever of
+//                the two codes fits y better over all 5120 rows (resolve_ties).
 // plus exact checks: a repeated call is bit-identical; reversing the tokens of a call reverses
 // its output columns bit for bit (a column depends only on its own inputs at a given T); in a
 // call of eight columns a column's output does not depend on how many columns share its experts'
@@ -42,11 +44,11 @@
 // artifact holds the drafter, unpacked by inverting the test packer; each must repack to its
 // stored bytes exactly, which binds the Op's record layout to the artifact's. The oracle then
 // evaluates the unpacked segments under the same criteria.
-// With --mxb3, only the cases of the 3-bit codec: its own pair at every extent, pairs with it in
-// one plane, special cases and mixed launches with it beside every other codec. --mxb3-sanitizer is
-// the subset for compute-sanitizer. With --mxb3-records FILE, FILE holds eight MXB3/MXB3 records of
-// real experts (tools/parity/deepseek_v4_1_flash/mxb3_records.py), checked as --real checks an
-// artifact's.
+// With --mxb3 or --vq4b6, only the cases of that codec: its own pair at every extent, pairs with it
+// in one plane, special cases and mixed launches with it beside every other codec. The suffix
+// -sanitizer selects the subset for compute-sanitizer. With the suffix -records and a FILE, FILE
+// holds eight records of real experts with that codec in both planes
+// (tools/parity/deepseek_v4_1_flash/book_records.py), checked as --real checks an artifact's.
 // With --sanitizer, one call per kernel route and codec in each projection, with a short check,
 // both per-16 job-width mappings, local-expert bitsets on the decode and wide routes, padded
 // calls with expert 0's record unavailable, mapped host records and a hot expert split over jobs.
@@ -77,6 +79,7 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <iterator>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -105,6 +108,9 @@ constexpr int kThreads  = 8; // oracle threads
 constexpr double kBf16Contribution = 0x1p-9; // BF16 round to nearest even, relative
 constexpr double kDelta            = 2.0e-3;
 constexpr double kSemantic         = 2.0e-2;
+// The distance of h / scale from a rounding midpoint, in codes, below which the Op's FP32 h may
+// round the other way.
+constexpr double kTieWindow        = 0x1p-10;
 constexpr int kFp32ContributionMax = 48;
 
 using test::cuda_check;
@@ -119,6 +125,8 @@ const char* codec_name(IqExpertCodec codec) {
         return "IQ2_XS";
     case IqExpertCodec::Mxb3:
         return "MXB3";
+    case IqExpertCodec::Vq4b6:
+        return "VQ4B6";
     case IqExpertCodec::Mxfp4:
         return "MXFP4";
     }
@@ -514,12 +522,20 @@ std::vector<float> run(const Bank& bank, const Call& call, const DeviceBuffer* r
 
 // --- Oracle -------------------------------------------------------------------------------------
 
+// One A8 code at a rounding tie: what the other admissible code adds to r_q of checked token
+// `token`.
+struct Tie {
+    std::size_t token;
+    std::vector<double> delta; // [5120]
+};
+
 // r, r_q and a (the sum of |contribution| in the A8 profile) of the checked tokens,
-// [checked][5120].
+// [checked][5120], and the ties of r_q.
 struct Reference {
     std::vector<double> r;
     std::vector<double> rq;
     std::vector<double> a;
+    std::vector<Tie> ties;
 };
 
 double dot(const float* w, const double* x, int k) {
@@ -545,6 +561,42 @@ void quantize_a8(const std::vector<double>& h, std::vector<double>& hq) {
     }
 }
 
+// The indices of h whose A8 code is at a tie, with the change of hq that the other code makes.
+std::vector<std::pair<int, double>> find_ties(const std::vector<double>& h) {
+    std::vector<std::pair<int, double>> ties;
+    for (std::size_t g = 0; g < h.size(); g += 32) {
+        double amax = 0.0;
+        for (std::size_t i = g; i < g + 32; ++i) { amax = std::max(amax, std::fabs(h[i])); }
+        const double scale = amax / 127.0;
+        for (std::size_t i = g; i < g + 32 && scale > 0.0; ++i) {
+            const double q    = h[i] / scale;
+            const double low  = std::floor(q);
+            const double code = std::nearbyint(q);
+            if (std::fabs(q - low - 0.5) < kTieWindow) {
+                ties.emplace_back(static_cast<int>(i), (2.0 * low + 1.0 - 2.0 * code) * scale);
+            }
+        }
+    }
+    return ties;
+}
+
+// Moves r_q of checked token i to the other code at every tie where that lowers ||y - r_q||. Each
+// tie is one decision for all 5120 rows, so an error that is not a one-step code change stays.
+void resolve_ties(Reference& ref, std::size_t i, const float* y) {
+    double* const rq = ref.rq.data() + i * kHidden;
+    for (const Tie& tie : ref.ties) {
+        if (tie.token != i) { continue; }
+        double fit  = 0.0;
+        double size = 0.0;
+        for (std::size_t k = 0; k < tie.delta.size(); ++k) {
+            fit += (static_cast<double>(y[k]) - rq[k]) * tie.delta[k];
+            size += tie.delta[k] * tie.delta[k];
+        }
+        if (2.0 * fit <= size) { continue; }
+        for (std::size_t k = 0; k < tie.delta.size(); ++k) { rq[k] += tie.delta[k]; }
+    }
+}
+
 Reference oracle(const Bank& bank, const Call& call, const std::vector<int>& checked) {
     const std::size_t c   = checked.size();
     const int route_count = call.routes;
@@ -558,7 +610,7 @@ Reference oracle(const Bank& bank, const Call& call, const std::vector<int>& che
         }
     }
     const auto zero = [&] { return std::vector<double>(c * kHidden, 0.0); };
-    std::vector<Reference> partial(kThreads, Reference{zero(), zero(), zero()});
+    std::vector<Reference> partial(kThreads, Reference{zero(), zero(), zero(), {}});
     std::vector<std::thread> workers;
     workers.reserve(kThreads);
     for (int w = 0; w < kThreads; ++w) {
@@ -587,6 +639,19 @@ Reference oracle(const Bank& bank, const Call& call, const std::vector<int>& che
                     quantize_a8(h, hq);
                     hs[u]  = h;
                     hqs[u] = hq;
+                    const double weight =
+                        call.weights[t * route_count + static_cast<std::size_t>(units[u].second)];
+                    for (const auto& [k, change] : find_ties(h)) {
+                        Tie tie{static_cast<std::size_t>(units[u].first),
+                                std::vector<double>(kHidden)};
+                        for (std::size_t row = 0; row < tie.delta.size(); ++row) {
+                            tie.delta[row] =
+                                weight * change *
+                                static_cast<double>(
+                                    bank.down[d][row * kInter + static_cast<std::size_t>(k)]);
+                        }
+                        partial[w].ties.push_back(std::move(tie));
+                    }
                 }
                 for (int row = 0; row < kHidden; ++row) {
                     const float* dr = bank.down[d].data() + static_cast<std::size_t>(row) * kInter;
@@ -605,8 +670,9 @@ Reference oracle(const Bank& bank, const Call& call, const std::vector<int>& che
         });
     }
     for (auto& w : workers) { w.join(); }
-    Reference ref{zero(), zero(), zero()};
-    for (const Reference& p : partial) {
+    Reference ref{zero(), zero(), zero(), {}};
+    for (Reference& p : partial) {
+        std::ranges::move(p.ties, std::back_inserter(ref.ties));
         for (std::size_t i = 0; i < ref.r.size(); ++i) {
             ref.r[i] += p.r[i];
             ref.rq[i] += p.rq[i];
@@ -650,7 +716,7 @@ void check_numeric(const Bank& bank, const Call& call, const std::vector<float>&
             return;
         }
     }
-    const Reference ref = oracle(bank, call, checked);
+    Reference ref = oracle(bank, call, checked);
     for (std::size_t i = 0; i < checked.size(); ++i) {
         const auto t = static_cast<std::size_t>(checked[i]);
         if (!token_computed(call, checked[i])) {
@@ -663,6 +729,7 @@ void check_numeric(const Bank& bank, const Call& call, const std::vector<float>&
             }
             continue;
         }
+        resolve_ties(ref, i, y.data() + t * kHidden);
         double err2 = 0, conform2 = 0, eq2 = 0, r2 = 0, rq2 = 0, a2 = 0, rq_max = 0;
         for (int k = 0; k < kHidden; ++k) {
             const double got = y[t * kHidden + k];
@@ -865,6 +932,18 @@ constexpr MixedPairs kMxb3MixedPairs{{
     {IqExpertCodec::Mxb3, IqExpertCodec::Iq2Xs},
     {IqExpertCodec::Iq2Xs, IqExpertCodec::Mxb3},
     {IqExpertCodec::Iq1M, IqExpertCodec::Mxb3},
+}};
+
+// VQ4B6 in either plane beside every other codec.
+constexpr MixedPairs kVq4b6MixedPairs{{
+    {IqExpertCodec::Vq4b6, IqExpertCodec::Iq1M},
+    {IqExpertCodec::Mxb3, IqExpertCodec::Vq4b6},
+    {IqExpertCodec::Vq4b6, IqExpertCodec::Mxfp4},
+    {IqExpertCodec::Iq2Xxs, IqExpertCodec::Vq4b6},
+    {IqExpertCodec::Vq4b6, IqExpertCodec::Vq4b6},
+    {IqExpertCodec::Vq4b6, IqExpertCodec::Iq2Xs},
+    {IqExpertCodec::Iq2Xs, IqExpertCodec::Vq4b6},
+    {IqExpertCodec::Iq1M, IqExpertCodec::Vq4b6},
 }};
 
 void run_projection_buckets(Totals& totals, bool sanitizer, const MixedPairs& pairs,
@@ -1258,23 +1337,33 @@ void run_sanitizer_pair(IqExpertCodecPair pair, IqExpertRouting routing, std::ui
                        " job width T=8");
 }
 
-constexpr IqExpertCodecPair kMxb3Pair{IqExpertCodec::Mxb3, IqExpertCodec::Mxb3};
+// The cases of one book-coded format: its own pair, pairs with it in one plane, special cases and
+// mixed launches with it beside every other codec.
+struct BookCodec {
+    IqExpertCodec codec;
+    const MixedPairs& mixed;
 
-void run_mxb3(Totals& totals, SpecialScope scope) {
+    [[nodiscard]] IqExpertCodecPair pair() const { return {codec, codec}; }
+};
+
+constexpr BookCodec kMxb3{IqExpertCodec::Mxb3, kMxb3MixedPairs};
+constexpr BookCodec kVq4b6{IqExpertCodec::Vq4b6, kVq4b6MixedPairs};
+
+void run_book_codec(const BookCodec& book, Totals& totals, SpecialScope scope) {
     std::uint64_t seed = 20261221;
     if (scope == SpecialScope::Sanitizer) {
-        run_sanitizer_pair(kMxb3Pair, IqExpertRouting::Target, seed++, totals);
-        run_special(kMxb3Pair, IqExpertRouting::Target, seed++, totals, scope);
-        run_projection_buckets(totals, true, kMxb3MixedPairs, "MXB3");
+        run_sanitizer_pair(book.pair(), IqExpertRouting::Target, seed++, totals);
+        run_special(book.pair(), IqExpertRouting::Target, seed++, totals, scope);
+        run_projection_buckets(totals, true, book.mixed, codec_name(book.codec));
         return;
     }
     for (const IqExpertCodecPair& pair :
-         {kMxb3Pair, IqExpertCodecPair{IqExpertCodec::Mxb3, IqExpertCodec::Iq2Xs},
-          IqExpertCodecPair{IqExpertCodec::Iq1M, IqExpertCodec::Mxb3}}) {
+         {book.pair(), IqExpertCodecPair{book.codec, IqExpertCodec::Iq2Xs},
+          IqExpertCodecPair{IqExpertCodec::Iq1M, book.codec}}) {
         run_target_pair(pair, seed++, totals);
     }
-    run_special(kMxb3Pair, IqExpertRouting::Target, seed++, totals);
-    run_projection_buckets(totals, false, kMxb3MixedPairs, "MXB3");
+    run_special(book.pair(), IqExpertRouting::Target, seed++, totals);
+    run_projection_buckets(totals, false, book.mixed, codec_name(book.codec));
 }
 
 } // namespace
@@ -1292,17 +1381,27 @@ int main(int argc, char** argv) {
         if (mode == "--mixed" || mode == "--mixed-sanitizer") {
             const bool sanitizer = mode == "--mixed-sanitizer";
             run_projection_buckets(totals, sanitizer, kIqMixedPairs, "IQ");
-            run_projection_buckets(totals, sanitizer, kMxb3MixedPairs, "MXB3");
+            run_projection_buckets(totals, sanitizer, kMxb3.mixed, "MXB3");
+            run_projection_buckets(totals, sanitizer, kVq4b6.mixed, "VQ4B6");
         } else if (mode == "--narrow") {
             // Tables with fewer experts than the cal1 core.
             run_projection_buckets(totals, false, kIqMixedPairs, "IQ", {14, 129, 191});
-            run_projection_buckets(totals, false, kMxb3MixedPairs, "MXB3", {14, 129, 191});
-        } else if (mode == "--mxb3" || mode == "--mxb3-sanitizer") {
-            run_mxb3(totals, mode == "--mxb3" ? SpecialScope::Full : SpecialScope::Sanitizer);
-        } else if (mode == "--mxb3-records") {
-            if (argc != 3) { throw std::invalid_argument("--mxb3-records FILE"); }
-            run_stored_records(kMxb3Pair, IqExpertRouting::Target, file_experts(argv[2], kMxb3Pair),
-                               "encoded", 11, totals);
+            run_projection_buckets(totals, false, kMxb3.mixed, "MXB3", {14, 129, 191});
+            run_projection_buckets(totals, false, kVq4b6.mixed, "VQ4B6", {14, 129, 191});
+        } else if (mode.starts_with("--mxb3") || mode.starts_with("--vq4b6")) {
+            const bool mxb3       = mode.starts_with("--mxb3");
+            const BookCodec& book = mxb3 ? kMxb3 : kVq4b6;
+            const auto cases      = mode.substr(mxb3 ? 6 : 7);
+            if (cases == "-records" && argc == 3) {
+                run_stored_records(book.pair(), IqExpertRouting::Target,
+                                   file_experts(argv[2], book.pair()), "encoded", 11, totals);
+            } else if (cases.empty() || cases == "-sanitizer") {
+                run_book_codec(book, totals,
+                               cases.empty() ? SpecialScope::Full : SpecialScope::Sanitizer);
+            } else {
+                throw std::invalid_argument("expected --CODEC, --CODEC-sanitizer or "
+                                            "--CODEC-records FILE");
+            }
         } else if (real) {
             const char* weights = std::getenv("NINFER_DEEPSEEK_V4_1_FLASH_WEIGHTS");
             if (weights == nullptr || *weights == '\0') {
@@ -1333,11 +1432,12 @@ int main(int argc, char** argv) {
         } else if (test::sanitizer_scope(argc, argv)) {
             run_mixed(totals);
             // Every codec in both projections, each kernel route once.
-            const std::array<std::pair<IqExpertCodecPair, IqExpertRouting>, 5> pairs = {{
+            const std::array<std::pair<IqExpertCodecPair, IqExpertRouting>, 6> pairs = {{
                 {{IqExpertCodec::Iq1M, IqExpertCodec::Iq2Xxs}, IqExpertRouting::Target},
                 {{IqExpertCodec::Iq2Xxs, IqExpertCodec::Iq2Xs}, IqExpertRouting::Target},
                 {{IqExpertCodec::Iq2Xs, IqExpertCodec::Iq1M}, IqExpertRouting::Target},
-                {kMxb3Pair, IqExpertRouting::Target},
+                {kMxb3.pair(), IqExpertRouting::Target},
+                {kVq4b6.pair(), IqExpertRouting::Target},
                 {kDsparkPair, IqExpertRouting::Dspark},
             }};
             std::uint64_t seed                                                       = 7;
@@ -1352,7 +1452,8 @@ int main(int argc, char** argv) {
             run_mixed(totals);
             std::uint64_t seed = 20261129;
             for (const IqExpertCodecPair& pair : kPairs) { run_target_pair(pair, seed++, totals); }
-            run_mxb3(totals, SpecialScope::Full);
+            run_book_codec(kMxb3, totals, SpecialScope::Full);
+            run_book_codec(kVq4b6, totals, SpecialScope::Full);
             // DSpark: drafts of one to twelve lanes are 5 to 60 columns.
             const std::vector<int> dspark = {1,  2,  3,  4,  5,  6,  8,  10, 15,  20,  25,
                                              30, 40, 45, 48, 49, 50, 55, 60, 128, 4096};

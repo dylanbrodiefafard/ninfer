@@ -1187,6 +1187,66 @@ void check_codecs_on_every_card() {
 #endif
 }
 
+// VQ4B6 in place of IQ1_M gives almost every layer such records, far more than the primary holds.
+void check_low_bit_codec_in_bulk() {
+    using Codec = ninfer::ops::IqExpertCodec;
+    TypedInventory inventory;
+    auto& files = inventory.files;
+    for (auto& layer : *files.mixed_layers) {
+        for (auto& file : layer) {
+            if (file.codecs.gate_up == Codec::Iq1M) {
+                file.codecs.gate_up = Codec::Vq4b6;
+                file.gate_up.bytes =
+                    static_cast<std::uint64_t>(ninfer::ops::iq_gate_up_plane_bytes(Codec::Vq4b6));
+            }
+            if (file.codecs.down == Codec::Iq1M) {
+                file.codecs.down = Codec::Vq4b6;
+                file.down.bytes =
+                    static_cast<std::uint64_t>(ninfer::ops::iq_down_plane_bytes(Codec::Vq4b6));
+            }
+        }
+    }
+    const auto low_bit = [&](std::size_t slot) {
+        const auto pair = inventory.layers()
+                              .at(slot / TypedInventory::kWidth)
+                              .at(slot % TypedInventory::kWidth)
+                              .codecs;
+        return pair.gate_up == Codec::Vq4b6 || pair.down == Codec::Vq4b6;
+    };
+    std::uint64_t total = 0, mxfp4 = 0;
+    for (std::size_t slot = 0; slot < inventory.counts.size(); ++slot) {
+        total += inventory.bytes(slot);
+        if (inventory.has_mxfp4(slot)) { mxfp4 += inventory.bytes(slot); }
+    }
+    const auto helper = (total - 2 * mxfp4) / 2 + 400'000'000;
+    const std::array<std::uint64_t, 3> budgets{2 * mxfp4, helper, helper};
+    ds::PairExpertPlacementModel model;
+    model.primary_link_bytes_per_second = 13e9;
+    model.hot.link_bytes_per_second     = 13e9;
+    for (const auto mode :
+         {ds::ExpertPairPlacementMode::RankedMirrors, ds::ExpertPairPlacementMode::LayerBalanced}) {
+        // Only MXFP4 stays on the primary.
+        files.helper_codecs.fill(true);
+        files.helper_codecs[static_cast<std::size_t>(Codec::Mxfp4)] = false;
+        const auto plan = ds::plan_decomp_placement(files, inventory.counts, budgets, model, mode);
+        check_typed_ownership(inventory, plan, budgets);
+        std::array<std::size_t, 2> owned{};
+        for (std::size_t slot = 0; slot < plan.tiers.size(); ++slot) {
+            if (!low_bit(slot)) { continue; }
+            owned[0] += static_cast<std::size_t>(plan.tiers[slot] == ds::ExpertTier::Helper);
+            owned[1] += static_cast<std::size_t>(plan.tiers[slot] == ds::ExpertTier::ColdHelper);
+        }
+        require(owned[0] > 0 && owned[1] > 0, "both helpers must own VQ4B6 records");
+
+        files.helper_codecs[static_cast<std::size_t>(Codec::Vq4b6)] = false;
+        require(rejects([&] {
+                    static_cast<void>(
+                        ds::plan_decomp_placement(files, inventory.counts, budgets, model, mode));
+                }),
+                "a pack whose VQ4B6 records may not leave the primary must be refused");
+    }
+}
+
 // Startup must stream each plane of each record exactly once, to the slot that owns it.
 void check_typed_upload() {
     const TypedInventory inventory;
@@ -1265,6 +1325,7 @@ int main() {
         check_separate_inventory();
         check_mixed_placement();
         check_codecs_on_every_card();
+        check_low_bit_codec_in_bulk();
         check_typed_upload();
         check_legacy_replay_file_ranges();
         // The bring-up plan: no helper records.

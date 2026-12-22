@@ -1222,14 +1222,19 @@ ExpertPlacementPlan make_expert_placement_plan(const PairExpertPlacement& pair) 
 
 namespace {
 
-// Whether a plane has a codec that no layer uses by default (MXFP4 and MXB3).
+// Whether a plane has a codec of more bits than any layer's default (MXFP4 and MXB3). A pack raises
+// a few records of a layer to such a codec, so each helper that owns one launches an extra
+// projection for it. A smaller codec replaces a default one in most records of a layer instead.
 bool has_added_codec(ops::IqExpertCodecPair pair) {
     constexpr auto kAdded = [] {
-        ops::IqCodecSet added{};
-        added.fill(true);
+        std::int64_t largest = 0;
         for (const auto layer_pair : kExpertClassPairs) {
-            added[static_cast<std::size_t>(layer_pair.gate_up)] = false;
-            added[static_cast<std::size_t>(layer_pair.down)]    = false;
+            largest = std::max({largest, ops::iq_codec_traits(layer_pair.gate_up).block_bytes,
+                                ops::iq_codec_traits(layer_pair.down).block_bytes});
+        }
+        ops::IqCodecSet added{};
+        for (std::size_t c = 0; c < added.size(); ++c) {
+            added[c] = ops::kIqExpertCodecs[c].block_bytes > largest;
         }
         return added;
     }();
@@ -1289,9 +1294,14 @@ ExpertPlacementPlan plan_released_layers(const ExpertRecordFiles& files,
             ++row;
         }
     }
-    if (native_bytes > budgets[0] || iq.hits.size() < 2) {
+    if (iq.hits.size() < 2) {
+        throw std::invalid_argument("expert placement: no records for the helpers");
+    }
+    if (native_bytes > budgets[0]) {
         throw std::invalid_argument(
-            "expert placement: primary cannot fund its primary-only records");
+            "expert placement: the records that may not leave the primary (--expert-primary-pins, "
+            "or codecs the helpers may not own) need " +
+            std::to_string(native_bytes) + " of its " + std::to_string(budgets[0]) + " bytes");
     }
     auto remaining = budgets;
     remaining[0] -= native_bytes;
