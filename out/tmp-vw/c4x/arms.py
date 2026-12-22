@@ -672,6 +672,28 @@ def within_speed(pack, limit, share, build):
     return build(high)
 
 
+def most_turn(pack, coding, low, high, build):
+    """The highest weight of turn control, in steps of 0.05 from `low` to `high`, whose list misses no more of the
+    coding router share than 03u4n does on the same rows. `low` if none does."""
+    share = np.nanmean(coding, axis=0)
+    limit = (share * ~pack.kept).sum(1).mean()
+
+    def fits(turn):
+        with contextlib.redirect_stdout(io.StringIO()):
+            kept = layout(pack, build(turn))[0] >= 0
+        return (share * ~kept).sum(1).mean() <= limit
+
+    first, last = 0, round((high - low) / 0.05)
+    while first < last:
+        middle = (first + last + 1) // 2
+        first, last = (middle, last) if fits(low + 0.05 * middle) else (first, middle - 1)
+    turn = round(low + 0.05 * first, 2)
+    print(
+        f"  turn weight {turn:.2f}, the highest up to {high:.2f} within {limit:.2%} missed on coding"
+    )
+    return turn
+
+
 def worse(pack, changes):
     """The planes [gate and up, down] that a list stores in a codec with more error than 03u4n does. The 171
     experts that go from source precision to 3 bits are not among them."""
@@ -1515,6 +1537,9 @@ def main():
     parser.add_argument(
         "--total", type=int, help="bytes of all experts; default 03u4n's and its spare"
     )
+    parser.add_argument(
+        "--most-turn", type=float, help="raise --turn up to this while coding allows it"
+    )
     parser.add_argument("--stay-near", type=Path, help="an earlier list, to change few codecs")
     parser.add_argument("--stay", type=float, default=0.1, help="how much better a change must be")
     parser.add_argument("--as", dest="as_list", type=Path, help="a list whose saved inputs to use")
@@ -1603,8 +1628,17 @@ def main():
         if args.drop_error is None:
             parser.error("final needs --drop-error")
         known = {k: v for k, v in args.weights.items() if k in shares}
-        plan = final(pack, shares, known, args.drop_error, args.gate_factor, args.core,
-                     reads, args.speed_loss, args.no_worse, args.worse_limit)  # fmt: skip
+
+        def build(turn, weights=known):
+            weights = weights | ({"turn": turn} if turn else {})
+            return final(pack, shares, weights, args.drop_error, args.gate_factor, args.core,
+                         traffic(args.weights | ({"turn": turn} if turn else {}), args.routes),
+                         args.speed_loss, args.no_worse, args.worse_limit)  # fmt: skip
+
+        if args.most_turn:
+            args.turn = most_turn(pack, shares["code"], args.turn, args.most_turn, build)
+            args.weights = args.weights | {"turn": args.turn}
+        plan = build(args.turn)
         plan["inputs"] = {
             "drop_error": args.drop_error,
             "gate_factor": args.gate_factor,
