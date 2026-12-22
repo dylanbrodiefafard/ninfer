@@ -66,7 +66,7 @@ pack was chosen with all coding tasks, though not with recent private chats.
 | Memory for B's extra 1 GB | measured with a synthetic pack | It fits. Both R9700s were full to within 8 MB, during 16 requests at once and one prompt of 390,000 tokens. The lowest free memory was 186 MB and did not shrink. By calculation B leaves about 100 MB free of the space for experts. B's own check follows on Tuesday evening. |
 | B's real contents, News | measured, 9 stories, one run | Clearly closer to the full model: the distance falls from 0.24 to 0.12. Closer in 8 of 9 stories. |
 | B's real contents, coding | **preliminary**, 13 sessions with 8 prompts, one run each | Clearly closer to the full model, for all 8 prompts: the distance falls from about 0.065 to 0.045. *Final about 08:30.* |
-| B's real contents, turn starts with thinking off | **untested** | *About 08:30.* |
+| B's real contents, turn starts with thinking off | **open**, 4 of 8 cases measured | Points to B: in all 4 the model most likely calls a tool, as the full model does. Today's pack most likely starts with prose in all 4. *All 8 cases about 08:30.* |
 | B, smaller B and A as finished packs | **untested** | Tuesday evening: coding, turn starts, News and speed. |
 
 ## What changed since you were told

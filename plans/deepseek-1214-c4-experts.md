@@ -723,6 +723,18 @@ The KL to `full` falls from 0.061 to 0.039. The gain is 5 to 10 times what `vq4f
 `packed-again` is the same pack as `packed`, yet its interval leaves out zero. Intervals over the 3 prompts alone are therefore not reliable. The gain
 of the real list is about 6 to 8 times as large.
 
+**Turn starts, `start2` (07:45): direction "less prose", no verdict yet.** 4 prompts that were never scored before, exit 0, all values finite. `start` is running;
+the verdict comes from all 8 prompts.
+
+| Mean of 4 prompts | `full` | `packed` | Real list |
+|---|---:|---:|---:|
+| Log-odds of prose | -2.26 | +3.00 | -2.35 |
+| Probability that the turn opens with a tool call | 88 to 91% | 1 to 26% | 86 to 95% |
+| Likeliest first token is the one of `full` | | 0 of 4 | 4 of 4 |
+| KL to `full` | | 2.51 | 0.02 |
+
+The difference in log-odds is -5.35 (-6.86 to -3.83), lower in 4 of 4.
+
 ## 4h. For the next pack: a factor on down weights (2026-12-22, 03:48, before any score)
 
 The outputs of `03u4n`'s experts seem too short, by about 11% in the first fits. A factor on each expert's down weights can correct that. The
@@ -737,7 +749,7 @@ test arms are `packed`, `packed-again`, `down-length-1` (full length), `down-lea
 - **Noise:** `packed-again` is read the same way and shown beside every arm. If time allows, so is `down-one`, with all factors at 1.
   If its mean is more than 0.002 KL from zero and its interval leaves out zero, the program is checked before any arm is read.
 
-**Ready for Tuesday night (07:40, before any score).** The factors cover 1,717 experts (SHA-256 `3dfb7bdf...` of `factors.json`, private); 18 of them have too
+**Ready for Tuesday night (07:37, before any score).** The factors cover 1,717 experts (SHA-256 `3dfb7bdf...` of `factors.json`, private); 18 of them have too
 few rows and keep 1. The program is `80909765a`, reviewed with GO. Run it in its own worktree, `deepseek-1214-down-scale`:
 
     C4X_ROOT=.../c4x-20261221 ARMS=down-scale ./run.sh --5090 coding             # first coding panel, 60 to 80 min
