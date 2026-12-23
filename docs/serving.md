@@ -957,7 +957,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--kv-capacity N\|auto` | explicit shared Main Text KV capacity, or automatic sizing from remaining GPU memory | `auto` |
 | `--kv-ram-capacity off\|N` | pinned host capacity in MiB for prefixes and live suspension; enables output windows up to 8192 tokens | `off` |
 | `--kv-idle-timeout SECONDS` | paged-Program identities (Flash-Next, Qwen4-35B-A3B, mistral5-nano) with a RAM tier: timeout retained idle lanes except the most recently idle lane; ordinary state migrates complete to RAM and disposable state is released; `0` disables | `30` with such an identity's RAM tier enabled; otherwise `0` |
-| `--kv-idle-headroom TOKENS` | paged-Program idle expiry continues only while the expert cache's lendable KV extents are fewer than its flex demand (zero except on Flash-Next) plus this headroom (rounded up to extents); `0` evicts only to cover the demand; requires an enabled idle timeout | `200000` |
+| `--kv-idle-headroom TOKENS` | paged-Program idle expiry continues only while the expert cache's lendable KV extents are fewer than its flex demand (zero on Qwen4-35B-A3B; on mistral5-nano normally the whole flex region, so expiry never stops) plus this headroom (rounded up to extents); `0` evicts only to cover the demand; requires an enabled idle timeout | `200000` |
 | `--kv-disk-capacity off\|N` | SSD KV prefix-cache pack-file capacity in MiB; `off` disables the tier | `off` |
 | `--kv-disk-location PATH` | directory for the SSD page store; required iff `--kv-disk-capacity` is enabled | unset |
 | `--kv-disk-compress off\|zstd` | zstd-1 on new GDN/hidden/cyclic writes; KV pages stay uncompressed | `off` |

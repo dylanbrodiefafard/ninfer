@@ -573,7 +573,7 @@ expert helper, a mirror reservation whose copy from the helper was never queued 
 then borrows the slots; there is no host synchronization or whole-copy-stream drain on the
 reclaim path.
 
-With Flash-Next RAM enabled, `--kv-idle-timeout` (default 30 seconds, 0 disables) releases expired
+With RAM enabled on a paged-Program identity, `--kv-idle-timeout` (default 30 seconds, 0 disables) releases expired
 idle retention at a scheduler boundary, saving complete ordinary originals to RAM, or directly
 to SSD when the RAM tier cannot hold them (§10.5), and releasing disposable state. The most recently idle retained lane is exempt; activity cancels its timer and
 becoming idle restarts it. Ordinary expiry captures continuation and pages on the copy stream,
@@ -581,7 +581,7 @@ retaining the source and claiming its RAM image until a later boundary observes 
 direct SSD spill likewise keeps the source until the entry is durable.
 Other decoding lanes never wait on that D2H. A failed capture keeps its source resident and retries
 after a full timeout, without changing idle recency. Expiry starts only while
-the lendable extents (`KvExpertExtents::lendable_extents`) are fewer than the expert cache's flex
+the Program's lendable extents (`lendable_extents()`) are fewer than the expert cache's flex
 demand plus `--kv-idle-headroom` in extents (concurrent-inference-architecture.md, §6.4). Once
 all nonexempt idle originals migrate successfully and disposable state is released, only active lanes and the exempt lane can pin
 pages in the top extent region; failed RAM funding can keep older idle owners resident.

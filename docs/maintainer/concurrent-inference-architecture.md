@@ -1212,22 +1212,35 @@ grant queue priority. It may conservatively shorten the service projection of §
 same protected-head qualification; whether or not it hits, the final active request enters the same
 prefill/decode schedule and compact batch formation.
 
-#### Flash-Next idle retention timeout
+#### Paged-Program idle retention timeout
 
-`--kv-idle-timeout SECONDS` defaults to 30 for Flash-Next with RAM enabled and otherwise to 0;
-0 disables it. Explicit nonzero values require Flash-Next and a RAM tier. The timer starts when
-the request settles and its lane becomes retained-idle, never at admission. Any reattachment or
+`--kv-idle-timeout SECONDS` defaults to 30 for the paged-Program identities (Flash-Next,
+Qwen4-35B-A3B and mistral5-nano) with RAM enabled and otherwise to 0; 0 disables it. Explicit
+nonzero values require one of these identities and a RAM tier. The timer starts when the request settles and its lane becomes retained-idle, never at admission. Any reattachment or
 disposable fork cancels it; becoming idle again starts a fresh timer and recency sequence. The
 most recently idle currently retained lane is always exempt, including equal clock ticks.
 
-Expiry is demand-based, in whole KV extents. `Program::flex_demand()` is static: the F3 records
-the residency may admit (`ExpertResidency::admittable_f3_records`), minus the fixed F3 slots,
-rounded up to extents (NVFP4: 84 slots per 244-page, 15,616-token extent) and bounded by the flex
-region; NVFP4 records cannot use flex slots, and a helper placement changes only the admittable
-set. Helper mirrors (expert-helper plan §11.4) compete for cache-held slots but do not increase
-this demand: the helper can still serve their routes, so mirrors alone do not justify evicting
-retained KV. At every boundary `KvExpertExtents::lendable_extents()` counts the extents the cache can
-hold now: cache-held ones and lent-back ones whose pages are all free. Free pages below the
+Expiry is demand-based, in whole KV extents. `Program::flex_demand()` is static for a Program and
+depends on the identity:
+
+- **Flash-Next:** the F3 records the residency may admit
+  (`ExpertResidency::admittable_f3_records`), minus the fixed F3 slots, rounded up to extents
+  (NVFP4: 84 slots per 244-page, 15,616-token extent) and bounded by the flex region. NVFP4
+  records cannot use flex slots, and a helper placement changes only the admittable set. Helper
+  mirrors (expert-helper plan §11.4) compete for cache-held slots but do not increase this
+  demand: the helper can still serve their routes, so mirrors alone do not justify evicting
+  retained KV.
+- **mistral5-nano:** the routable records outside the VRAM slots
+  (`ExpertResidency::copyable_records`), rounded up to extents (45 copy slots per 408-page,
+  26,112-token extent) and bounded by the flex region. These records normally outnumber the
+  region's copy slots, so the demand is the whole region. With any nonzero headroom the condition
+  below then always holds, and every expired nonexempt lane is evicted; with headroom 0, expiry
+  stops only once every extent is lendable.
+- **Qwen4-35B-A3B:** zero, because its routed experts occupy fixed slots and never use KV extents.
+  Only the headroom drives expiry, which keeps that much KV free for admissions.
+
+At every boundary `lendable_extents()` of the Program's extents (`KvExpertExtents`, or `KvExtents`
+on mistral5-nano) counts the extents the cache can hold now: cache-held ones and lent-back ones whose pages are all free. Free pages below the
 region or in partly mapped extents (`kv_free_tokens` counts them) are not lendable. A lane that
 is not yet capturing starts an expiry only while no lane is capturing and
 `lendable_extents < flex_demand.extents + ceil(--kv-idle-headroom / extent tokens)` (default
@@ -1321,7 +1334,7 @@ remove that lane from the reclaimable victim set or return `Overloaded`: this ap
 to the selected dirty lane and to other free retained lanes needed for shared-pool capacity.
 
 Admission-triggered capture and retained-lane eviction run only after `find_admission_lane` has
-already selected a free lane for that request. Flash-Next's idle timeout is the independent
+already selected a free lane for that request. The paged-Program idle timeout is the independent
 boundary-driven retention eviction described in §6.4. A queued prompt that still cannot fit — because in-flight lanes occupy
 enough shared pool pages that no free lane is feasible even after reclaiming every other free
 retained bundle — waits and does not dump any GPU lane. A later smaller backfill candidate that

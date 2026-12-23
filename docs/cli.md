@@ -183,7 +183,7 @@ The RTX 5090 tree investigation is in
 | `--kv-capacity-headroom MiB` | device memory `--kv-capacity auto` leaves free; requires `auto` | `32` |
 | `--kv-ram-capacity off\|N` | pinned host capacity in MiB for prefixes and live suspension; enables output windows up to 8192 tokens | `off` |
 | `--kv-idle-timeout SECONDS` | paged-Program identities (Flash-Next, Qwen4-35B-A3B, mistral5-nano) with a RAM tier: evict retained idle lanes after this many seconds, except the most recently idle lane; `0` disables | `30` with such an identity's RAM tier enabled; otherwise `0` |
-| `--kv-idle-headroom TOKENS` | paged-Program idle expiry stops once the expert cache can hold its flex demand (zero on Qwen4-35B-A3B) plus this many tokens of KV extents (rounded up to whole extents); `0` evicts only to cover the demand; requires an enabled idle timeout | `200000` |
+| `--kv-idle-headroom TOKENS` | paged-Program idle expiry stops once the expert cache can hold its flex demand (zero on Qwen4-35B-A3B; on mistral5-nano normally the whole flex region, so expiry never stops) plus this many tokens of KV extents (rounded up to whole extents); `0` evicts only to cover the demand; requires an enabled idle timeout | `200000` |
 | `--kv-ram-system-prompts N` | Retain up to N rendered system prefixes inside the RAM budget; nonzero requires RAM capacity | `0` |
 | `--kv-disk-capacity off\|N` | SSD KV prefix-cache pack-file capacity in MiB; `off` disables the tier | `off` |
 | `--kv-disk-location PATH` | directory for the SSD page store; required iff `--kv-disk-capacity` is enabled | unset |
