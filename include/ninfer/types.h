@@ -340,7 +340,8 @@ struct EngineOptions {
     std::uint64_t ngram_ram_capacity_bytes = 0;
     // mistral5-nano only: pinned host RAM for the routed-expert records its VRAM slots do not hold;
     // nullopt pins every one of them, a smaller pool leaves the rest to be read from the artifact
-    // on demand. Other targets reject a value.
+    // on demand, and a larger one, at most the whole bank, also holds copies of VRAM records so
+    // that replacing them needs no transfer. Other targets reject a value.
     std::optional<std::uint64_t> expert_ram_capacity_bytes;
     // Qwen4-family identities only: stem for a private timestamped per-start directory of
     // cumulative routes-<sequence>-<unix seconds>.json snapshots. The stem itself is untouched. A

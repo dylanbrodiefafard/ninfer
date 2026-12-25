@@ -1,9 +1,11 @@
 // The shared chain controller (runtime/generation/adaptive_chain.h): its yield formula against
 // direct prefix enumeration, its evidence updates, the deterministic fixtures of the design, and
 // closed-loop runs over synthetic price and acceptance worlds that check eligibility, coverage,
-// credit bounds and per-point throughput against the best fixed width.
+// credit bounds and per-point throughput against the best fixed width. Also the drafter parking
+// policy (runtime/generation/drafter_parking.h), alone and in a closed loop with the controller.
 
 #include "runtime/generation/adaptive_chain.h"
+#include "runtime/generation/drafter_parking.h"
 
 #include <algorithm>
 #include <array>
@@ -950,6 +952,197 @@ void test_change_detector() {
     expect(lanes[0].common[0].trials <= 1.0F, "the detector cleared the old counts");
 }
 
+// preferred() is the ranking choose() traces, before and after prices exist, and changes nothing:
+// a controller asked for it every round decides exactly like one that never is.
+void test_preferred() {
+    Controller asked(2, 4096);
+    Controller silent(2, 4096);
+    Evidence a;
+    Evidence b;
+    const std::array rows_a{Row{.evidence = &a, .cap = 2}};
+    const std::array rows_b{Row{.evidence = &b, .cap = 2}};
+    expect(asked.preferred(rows_a, 2, 100, false) == rt::kChainNoArm,
+           "a shape without prices has no preferred arm");
+    // K0 costs 1 ms and every draft 2 ms more, and no draft is accepted, so K0 wins.
+    for (int round = 0; round < 400; ++round) {
+        const std::uint32_t preferred = asked.preferred(rows_a, 2, 100, false);
+        const rt::ChainDecision one =
+            asked.choose(rows_a, 2, 100, false, 1, ninfer::runtime::AdaptiveTimingSample::Clean);
+        const rt::ChainDecision two =
+            silent.choose(rows_b, 2, 100, false, 1, ninfer::runtime::AdaptiveTimingSample::Clean);
+        expect(one.arm == two.arm && one.role == two.role, "preferred() changed a decision");
+        expect(preferred == asked.trace().ranked, "preferred() differs from the traced ranking");
+        const double seconds = 1.0e-3 * (1.0 + 2.0 * one.arm);
+        const std::array out_a{
+            Outcome{.evidence = &a, .extent = one.arm, .committed = true, .complete = true}};
+        const std::array out_b{
+            Outcome{.evidence = &b, .extent = two.arm, .committed = true, .complete = true}};
+        asked.resolve(seconds, ninfer::runtime::AdaptiveTimingSample::Clean, out_a);
+        silent.resolve(seconds, ninfer::runtime::AdaptiveTimingSample::Clean, out_b);
+    }
+    expect(asked.preferred(rows_a, 2, 100, false) == 0, "K0 should rank best without acceptance");
+}
+
+void test_drafter_parking() {
+    using rt::DrafterMove;
+    using rt::DraftPreference;
+    constexpr double kRound = 0.03125; // exact in binary, so the intervals end on known rounds
+    const auto rounds       = [](double seconds) { return static_cast<int>(seconds / kRound); };
+    // Feeds up to `limit` rounds and expects `move` on exactly the last one, or never for Keep.
+    const auto expect_move = [](rt::DrafterParking& parking, bool resident,
+                                DraftPreference preference, int limit, DrafterMove move,
+                                std::string_view message) {
+        for (int round = 1; round <= limit; ++round) {
+            const DrafterMove want = round == limit ? move : DrafterMove::Keep;
+            if (parking.observe(resident, preference, kRound) != want) {
+                expect(false, message);
+                return;
+            }
+        }
+    };
+    const int park    = rounds(rt::kDrafterParkSeconds);
+    const int resume  = rounds(rt::kDrafterResumeSeconds);
+    const int review  = rounds(rt::kDrafterFirstReviewSeconds);
+    const int longest = rounds(rt::kDrafterLongestReviewSeconds);
+
+    rt::DrafterParking parking;
+    expect_move(parking, true, DraftPreference::Draft, 10 * park, DrafterMove::Keep,
+                "a used drafter parked");
+    expect_move(parking, true, DraftPreference::Zero, park - 1, DrafterMove::Keep,
+                "the drafter parked early");
+    expect_move(parking, true, DraftPreference::None, park, DrafterMove::Keep,
+                "rounds without room counted toward parking");
+    expect_move(parking, true, DraftPreference::Zero, 1, DrafterMove::Park,
+                "rounds without room broke the K0 interval");
+
+    expect_move(parking, false, DraftPreference::Draft, resume - 1, DrafterMove::Keep,
+                "resumed early");
+    expect_move(parking, false, DraftPreference::Zero, 1, DrafterMove::Keep, "resumed for K0");
+    expect_move(parking, false, DraftPreference::Draft, resume, DrafterMove::Resume,
+                "a K0 round did not restart the resume interval");
+
+    expect_move(parking, true, DraftPreference::Zero, park, DrafterMove::Park,
+                "a move did not restart the park interval");
+    for (int interval = review; interval < 2 * longest; interval *= 2) {
+        expect_move(parking, false, DraftPreference::Zero, interval, DrafterMove::Review,
+                    "reviews that confirm K0 did not double their interval");
+        expect_move(parking, true, DraftPreference::Zero, park, DrafterMove::Park,
+                    "a review did not park again");
+    }
+    expect_move(parking, false, DraftPreference::Zero, longest, DrafterMove::Review,
+                "the review interval outgrew its bound");
+    expect_move(parking, true, DraftPreference::Draft, 2 * park, DrafterMove::Keep,
+                "a used drafter parked after a review");
+    expect_move(parking, true, DraftPreference::Zero, park, DrafterMove::Park,
+                "the drafter did not park after a stretch of drafting");
+    expect_move(parking, false, DraftPreference::Zero, review, DrafterMove::Review,
+                "a review that brought drafting back kept the long interval");
+    expect(parking.observe(true, DraftPreference::Zero, std::nan("")) == DrafterMove::Keep &&
+               parking.observe(true, DraftPreference::Zero, -1.0) == DrafterMove::Keep,
+           "an invalid duration moved the drafter");
+}
+
+// The controller and the parking policy in the loop a Program runs, over a batch of eight whose
+// round times change once. Parked rounds take 5% less and a resume costs 20 ms.
+struct ParkingWorld {
+    std::array<double, 4> before; // round seconds per width until change_at
+    std::array<double, 4> after;
+    double change_at;
+    double end;
+};
+
+struct ParkingRun {
+    double parked_before = 0.0; // the share of service parked before the change
+    double parked_after  = 0.0; // and after it
+    double settled       = 0.0; // the end of the last parked round
+    int parks            = 0;
+};
+
+ParkingRun run_parking(const ParkingWorld& world, std::uint64_t seed) {
+    constexpr std::uint32_t kRows  = 8;
+    constexpr std::uint32_t kLegal = 3;
+    constexpr double kAcceptance   = 0.7;
+    std::mt19937_64 random(seed);
+    std::normal_distribution<double> noise(0.0, 0.08);
+    std::bernoulli_distribution accept(kAcceptance);
+    Controller chain(12, 131072);
+    rt::DrafterParking parking;
+    std::array<Evidence, kRows> evidence{};
+    for (Evidence& row : evidence) { rt::chain_reset(row, rt::AdaptiveDraftLaw::Greedy); }
+    ParkingRun run;
+    bool resident       = true;
+    bool resumed        = false;
+    double now          = 0.0;
+    double parked_early = 0.0;
+    double parked_late  = 0.0;
+    while (now < world.end) {
+        std::array<Row, kRows> rows{};
+        for (std::size_t r = 0; r < kRows; ++r) { rows[r] = {.evidence = &evidence[r], .cap = 3}; }
+        std::uint32_t ranked = rt::kChainNoArm;
+        if (!resident) {
+            ranked = chain.preferred(rows, kLegal, 60000, false);
+            for (Row& row : rows) { row.cap = 0; }
+        }
+        const std::uint32_t arm = chain
+                                      .choose(rows, resident ? kLegal : 0, 60000, false, 1,
+                                              rt::AdaptiveTimingSample::Clean)
+                                      .arm;
+        if (resident) { ranked = chain.trace().ranked; }
+        const bool changed   = now >= world.change_at;
+        const double seconds = (changed ? world.after : world.before).at(arm) *
+                                   std::exp(noise(random)) * (resident ? 1.0 : 0.95) +
+                               (resumed ? 0.02 : 0.0);
+        std::array<Outcome, kRows> outcomes{};
+        for (std::size_t r = 0; r < kRows; ++r) {
+            std::uint32_t depth = 0;
+            while (depth < arm && accept(random)) { ++depth; }
+            outcomes[r] = {.evidence  = &evidence[r],
+                           .extent    = arm,
+                           .depth     = depth,
+                           .committed = true,
+                           .complete  = true};
+        }
+        chain.resolve(seconds, rt::AdaptiveTimingSample::Clean, outcomes);
+        now += seconds;
+        if (!resident) {
+            (changed ? parked_late : parked_early) += seconds;
+            run.settled = now;
+        }
+        const rt::DrafterMove move = parking.observe(
+            resident, ranked == 0 ? rt::DraftPreference::Zero : rt::DraftPreference::Draft,
+            seconds);
+        if (move == rt::DrafterMove::Review) { chain.remeasure(); }
+        resumed = move == rt::DrafterMove::Resume || move == rt::DrafterMove::Review;
+        if (move == rt::DrafterMove::Park) { ++run.parks; }
+        if (move != rt::DrafterMove::Keep) { resident = !resident; }
+    }
+    run.parked_before = parked_early / world.change_at;
+    run.parked_after  = parked_late / (now - world.change_at);
+    return run;
+}
+
+void test_parking_loop() {
+    constexpr std::array kZeroWins{0.016, 0.034, 0.046, 0.060};
+    constexpr std::array kDraftWins{0.016, 0.019, 0.024, 0.031};
+    for (std::uint64_t seed = 1; seed <= 8; ++seed) {
+        const std::string where = " (seed " + std::to_string(seed) + ")";
+        const ParkingRun used   = run_parking(
+            {.before = kDraftWins, .after = kDraftWins, .change_at = 50.0, .end = 100.0}, seed);
+        expect(used.parks == 0, "the drafter parked while drafting clearly led" + where);
+        // The change comes while the drafter is parked, when no round measures the new prices, so
+        // only a review that measures drafting again can find it.
+        const ParkingRun recovered = run_parking(
+            {.before = kZeroWins, .after = kDraftWins, .change_at = 100.0, .end = 300.0}, seed);
+        expect(recovered.parked_before > 0.8, "K0 led and the drafter was not parked" + where);
+        expect(recovered.settled < 100.0 + rt::kDrafterLongestReviewSeconds + 5.0,
+               "the first review after drafting became better did not bring it back" + where);
+        const ParkingRun parked = run_parking(
+            {.before = kDraftWins, .after = kZeroWins, .change_at = 50.0, .end = 300.0}, seed);
+        expect(parked.parked_before == 0.0 && parked.parked_after > 0.85,
+               "the drafter did not stay parked after K0 became better" + where);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -977,6 +1170,9 @@ int main() {
     test_transfer();
     test_churn();
     test_change_detector();
+    test_preferred();
+    test_drafter_parking();
+    test_parking_loop();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";
         return 1;

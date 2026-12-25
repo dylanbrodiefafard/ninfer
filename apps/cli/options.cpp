@@ -244,7 +244,8 @@ std::string usage_text(const char* argv0) {
            "mistral5-nano stores its attention KV as --kv-dtype fp8 only (its default) and\n"
            "accepts --expert-ram-capacity all|N (N MiB of pinned host RAM for the routed-expert\n"
            "records its VRAM slots do not hold; default all; the rest are read from the\n"
-           "artifact). Reasoning effort is low, high (default) or max and cannot be disabled.\n"
+           "artifact, and more keeps second copies of VRAM records). Reasoning effort is low, high "
+           "(default) or max and cannot be disabled.\n"
            "It drafts with --spec mtp --draft-tokens K (K in 0..3, 0 selects 3), fixed or with\n"
            "--adaptive-draft, and rejects DFlash, context checkpoints, --vision, --sage,\n"
            "--keep-frac, --xattn-tau and --grammar.\n";

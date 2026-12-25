@@ -80,13 +80,20 @@ inline void log_program_startup(const Program& program, const ProgramOptions& op
     std::clog << "mistral5 routed experts: " << experts.vram_slots() << " VRAM slots ("
               << ExpertResidency::kSpareSlots << " spares), " << experts.host_slots()
               << " pinned host slots of " << ExpertResidency::kRecords << " records, "
-              << experts.copy_slots() << " copy slots in " << program.extents().extents()
-              << " KV extents of " << program.extents().extent_pages() * kPageTokens << " tokens\n";
+              << program.extents().slot_addresses().size() << " copy slots in "
+              << program.extents().extents() << " KV extents of "
+              << program.extents().extent_pages() * kPageTokens << " tokens\n";
     if (options.draft_tokens > 0) {
         std::clog << "mistral5 MTP drafter: "
                   << (options.draft_selection == DraftSelection::Adaptive ? "adaptive K0-"
                                                                           : "fixed K")
-                  << options.draft_tokens << '\n';
+                  << options.draft_tokens;
+        if (const DraftHead* head = program.draft_head();
+            head != nullptr && options.draft_selection == DraftSelection::Adaptive) {
+            std::clog << ", its head parked for " << head->slot_addresses().size()
+                      << " copy slots while K0 ranks best";
+        }
+        std::clog << '\n';
     }
     if (!idle_eviction) { return; }
     std::clog << "idle KV eviction: headroom " << headroom_tokens

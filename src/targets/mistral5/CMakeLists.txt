@@ -4,6 +4,7 @@
 # src/targets/<leaf> with impl/geometry.h and impl/load/binder.h.
 
 set(NINFER_MISTRAL5_SOURCES
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/draft_head.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/expert_residency.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/forward.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/runtime/kv_extents.cpp

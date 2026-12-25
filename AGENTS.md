@@ -165,15 +165,17 @@ shows that it wins.
 The fourth is `mistral5-nano/mxfp4-mxfp8` (mistralai/NemoChonk-Nano-95B-A7B-Preview), text only
 (artifact in `docs/maintainer/mistral5-nano-artifact.md`, model in
 `docs/maintainer/mistral5-nano-model.md`);
-it runs on the RTX 5090 alone. Each routed expert stays one native MXFP4 record held once: VRAM
-slots taking the device memory left after the weights, KV pool, activations, workspace and a 1 GiB
-reserve form a recency cache over a pinned host pool (`--expert-ram-capacity`, default every record
-outside VRAM) read through mapped memory, with records neither holds read from the artifact on
-demand. Whole 408-page extents of KV pages no request reserves extend that cache as copy slots
-holding copies of host records, which the pool drops when it takes an extent back; VRAM and copy
-slots share one recency order. A decode, verification or draft call promotes a routed host record
-into a free copy slot or in place of the least recently used record: its copy slot, or a spare
-VRAM slot, the evicted record moving into the vacated host slot. Prefill reads host records (or
+it runs on the RTX 5090 alone. Each routed expert stays one native MXFP4 record: VRAM slots taking
+the device memory left after the weights, KV pool, activations, workspace and a 512 MiB reserve form
+a cache over a pinned host pool (`--expert-ram-capacity`, default every record outside VRAM) read
+through mapped memory, with records neither holds read from the artifact on demand. Whole 408-page
+extents of KV pages no request reserves extend that cache as copy slots holding copies of host
+records, which the pool drops when it takes an extent back. A cached record that also has a host
+slot is clean, and replacing it needs no transfer; host slots beyond the default keep VRAM records
+clean. A decode, verification or draft call promotes a routed host record into a free copy slot or
+in place of the record with the lowest use score, a use count that halves every 32 rounds, with one
+use added for a record VRAM alone holds. Such a record is copied to the host slot of the most used
+clean record, which then stays in VRAM alone. Prefill reads host records (or
 their copies) in place or stages the most-used records in the spare slots for one MoE layer of a
 prefill step, whose sub-chunks of at most 4,096 tokens it serves alike. Its GDP and
 latent projections are MXFP8. Its sparse-attention (DSA) KV is FP8 only (`--kv-dtype fp8`, the
@@ -196,7 +198,9 @@ rejected.
 Qwen4-35B-A3B DFlash2 and Mistral 5 Nano MTP share a host controller for adaptive chain width.
 Each compact batch selects a width from K0 through the applicable ceiling using per-request prefix
 acceptance and measured service times for each shape. The controller occasionally rechecks
-alternatives and requires no warm-up. Timing belongs to the Program. Acceptance evidence follows
+alternatives and requires no warm-up. While K0 keeps ranking best, Nano parks its draft head: the head's
+device memory joins the expert copy slots and every round runs K0, until the ranking prefers
+drafting again or a periodic review resumes it. Timing belongs to the Program. Acceptance evidence follows
 the logical request through live suspension and resets on a new turn.
 The workload is one NVIDIA primary, at most that one startup-selected helper, one resident model
 instance, and a startup-fixed one to twelve active
@@ -280,7 +284,7 @@ them, updating the corresponding authorities and implementation together.
 | `src/targets/qwen4` | the Qwen4-family runtime: Program (Forward, State, expert residency: the slot cache, or the resident placement behind the leaf's resident-experts trait, optional gfx1201 helper placement/round scheduling behind the leaf's helper trait, the n-gram row codec, hash and resident-tier policy over the core row store, and the PLE row feeder), the model view, and its side of the shared paged-Program `EngineProgram` (`impl/engine/program_adapter.h`: option mapping, startup, disk-identity and memory hooks); compiled once per leaf into the leaf's namespace at the leaf's compile-time geometry (`impl/leaf.h`); the Qwen3.6 family runtime does not apply to its hyper-connected MoE layers, and it reuses the shared Qwen3.6 frontend | target identity, registry entry, artifact binder, `LoadedModel`, geometry values; Ops remain in `src/ops` |
 | `src/targets/qwen3_8_flash_next` | the Flash-Next identity, binder and `LoadedModel`, its geometry with the expert-helper trait, the package, and its instantiation of the Qwen4-family runtime | a copied Program or any family runtime code, the Engine scheduler; Ops remain in `src/ops` |
 | `src/targets/qwen4_35b_a3b` | the Qwen4-35B-A3B identity, binder and `LoadedModel` (`docs/maintainer/qwen4-35b-a3b-artifact.md`), its geometry (resident experts, no helper) and compiled expert placement prior, the package and its registry entry, and its instantiation of the Qwen4-family runtime | a copied Program or any family runtime code; Ops remain in `src/ops` |
-| `src/targets/mistral5` | the Mistral 5 family runtime: Program, State (GDP slots, the shared paged DSA pool, continuation images), Forward, the two-tier expert residency (VRAM recency cache over a pinned host victim pool, extended by copy slots in lent KV extents), and its side of the shared paged-Program `EngineProgram` (`impl/engine/program_adapter.h`); compiled once per leaf into the leaf's namespace at the leaf's compile-time geometry (`impl/leaf.h`); it reuses the shared Qwen3.6 frontend in its Mistral v15 dialect | target identity, registry entry, artifact binder, `LoadedModel`, geometry values; Ops remain in `src/ops` |
+| `src/targets/mistral5` | the Mistral 5 family runtime: Program, State (GDP slots, the shared paged DSA pool, continuation images), Forward, the two-tier expert residency (VRAM cache over a pinned host pool, extended by copy slots in lent KV extents, replacing records by decayed use and transfer cost), and its side of the shared paged-Program `EngineProgram` (`impl/engine/program_adapter.h`); compiled once per leaf into the leaf's namespace at the leaf's compile-time geometry (`impl/leaf.h`); it reuses the shared Qwen3.6 frontend in its Mistral v15 dialect | target identity, registry entry, artifact binder, `LoadedModel`, geometry values; Ops remain in `src/ops` |
 | `src/targets/mistral5_nano` | the mistral5-nano identity, binder and `LoadedModel`, its geometry and compiled expert placement prior, the package and its registry entry, and its instantiation of the Mistral 5 family runtime | a copied Program or any family runtime code; Ops remain in `src/ops` |
 | `src/runtime` | common contracts, generated-token transaction/publication policy, public Engine PIMPL, and the paged-Program `EngineProgram` (`runtime/engine/paged_program/`): the adapter that maps the ConcurrentExecutor's Program surface onto a family Program whose state is a shared paged KV pool plus per-lane continuation images (request bookkeeping, admission, retention, RAM/SSD tiers, windows, suspension), compiled once per leaf against the Program contract its impl header documents | model mathematics or target state |
 | `src/media/decode` | consuming already-owned bytes | URL/path/data acquisition, which belongs to `src/product/media_acquire`, CLI, or serving and is not linked into a target |

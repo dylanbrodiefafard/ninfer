@@ -7,6 +7,7 @@
 // (runtime/engine/paged_program/engine_program_impl.h documents the contract it serves).
 
 #include "targets/mistral5/impl/config.h"
+#include "targets/mistral5/impl/runtime/draft_head.h"
 #include "targets/mistral5/impl/runtime/expert_residency.h"
 #include "targets/mistral5/impl/runtime/forward.h"
 #include "targets/mistral5/impl/runtime/kv_extents.h"
@@ -18,6 +19,7 @@
 #include "runtime/engine/paged_program/program_types.h"
 #include "runtime/generation/adaptive_chain.h"
 #include "runtime/generation/chain_log.h"
+#include "runtime/generation/drafter_parking.h"
 
 #include <cuda_runtime.h>
 
@@ -94,7 +96,8 @@ struct ProgramOptions {
 
 /** Device bytes of the Program's parts, for memory reporting. */
 struct ProgramMemory {
-    std::size_t state_bytes      = 0; // GDP, paged DSA and sampling state of every lane
+    std::size_t state_bytes = 0; // GDP, paged DSA and sampling state of every lane
+    // Forward activations and, with the drafter, the draft head's region.
     std::size_t activation_bytes = 0;
     std::size_t workspace_bytes  = 0;
     // Routed-expert records: the VRAM slots (spare promotion slots included), the pinned host
@@ -132,7 +135,8 @@ struct RoundRows {
  * Owns the parts of the Program and wires them in dependency order: the State of every lane, the
  * Forward, the KvExtents over the State's DSA pool, then the ExpertResidency, whose VRAM slots
  * take the device memory the first two leave beyond kDeviceReserveBytes and the configured
- * headroom, whose host pool is pinned after them, and whose copy slots are the extents' slots.
+ * headroom, whose host pool is pinned after them, and whose copy slots are the extents' slots and,
+ * with the drafter, the draft head's region.
  * Every lane operation that maps DSA pages first takes back the extents it needs
  * (KvExtents::make_room), and every one that releases pages lends fully free extents back
  * (give_back), so only pages no lane reserves hold expert copies. The model must outlive the
@@ -152,7 +156,7 @@ struct RoundRows {
 class Program {
 public:
     // Device memory left free for the CUDA runtime, allocator slack and transient allocations.
-    static constexpr std::size_t kDeviceReserveBytes = std::size_t{1} << 30;
+    static constexpr std::size_t kDeviceReserveBytes = std::size_t{512} << 20;
 
     Program(const LoadedModel& model, const ProgramOptions& options, DeviceContext& device);
 
@@ -257,6 +261,17 @@ public:
     // selection or for an arm outside that range.
     void force_adaptive_arm(std::optional<std::int32_t> arm);
 
+    // Whether the draft head is in device memory; parked, its region holds expert copies and every
+    // round runs K0. Adaptive selection parks and resumes it by runtime::DrafterParking, a forced
+    // count of 0 parks it, and any other configuration keeps it resident. False without the
+    // drafter. A change takes effect at the start of a decode round.
+    [[nodiscard]] bool drafter_resident() const noexcept { return drafter_resident_; }
+
+    // The draft head's device region; null without the drafter.
+    [[nodiscard]] const DraftHead* draft_head() const noexcept {
+        return draft_head_ ? &*draft_head_ : nullptr;
+    }
+
     // The --speculation-log writer, or null.
     [[nodiscard]] runtime::ChainLog* speculation_log() const noexcept {
         return speculation_log_.get();
@@ -311,6 +326,8 @@ private:
     [[nodiscard]] std::int32_t choose_drafts(std::span<const Lane> lanes,
                                              std::span<const std::int32_t> room, bool exchange,
                                              runtime::AdaptiveTimingSample timing_sample);
+    // Makes the draft head resident or parks it, between rounds; no effect when it already is.
+    void set_drafter_resident(bool resident);
     // A lane or request lifecycle change: advances membership_ and ends the controller's timing
     // block (at the next choice when a round is pending).
     void note_lifecycle();
@@ -341,10 +358,14 @@ private:
     std::int32_t draft_tokens_      = 0;
     DraftSelection draft_selection_ = DraftSelection::Fixed;
     State state_;
+    // Engaged with the drafter. Outlives forward_, whose draft steps read it, and experts_, whose
+    // copies land in it while it is parked.
+    std::optional<DraftHead> draft_head_;
     Forward forward_;
     KvExtents extents_;
     FlexDemand flex_demand_;
-    // Measured after state_ and forward_ allocate, so the slots take the memory they leave.
+    // Measured after state_, draft_head_ and forward_ allocate, so the slots take the memory they
+    // leave.
     std::int32_t vram_slots_ = 0;
     ExpertResidency experts_;
     std::vector<LaneControl> controls_;
@@ -359,6 +380,13 @@ private:
     std::uint64_t membership_  = 0;
     std::size_t previous_rows_ = 0; // the previous round's compact lanes, pending_lanes_ prefix
     std::optional<std::int32_t> forced_arm_;
+    // The draft head's residence, its first copy slot in experts_, the adaptive policy with its
+    // answer for the next round, and the pending round's ranking for it.
+    bool drafter_resident_        = false;
+    std::int32_t draft_copy_slot_ = 0;
+    runtime::DrafterParking parking_;
+    bool drafter_wanted_                         = true;
+    runtime::DraftPreference pending_preference_ = runtime::DraftPreference::None;
     std::unique_ptr<runtime::ChainLog> speculation_log_;
     std::uint64_t logged_batch_ = 0;
     // Decode-class routed records served from host memory (promotions plus mapped reads) when the

@@ -5,7 +5,8 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstring>
+#include <cmath>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -40,57 +41,12 @@ std::array<CudaEvent, sizeof...(I)> make_events(std::index_sequence<I...> /*unus
     return {(static_cast<void>(I), CudaEvent{cudaEventDisableTiming})...};
 }
 
+// The score of an empty cache entry, which no scan selects.
+constexpr float kEmptyScore = std::numeric_limits<float>::infinity();
+// The use increment at which every score is divided by it, far from FP32 overflow.
+constexpr float kMaxUseIncrement = 0x1p60F;
+
 } // namespace
-
-// --- SlotOrder ----------------------------------------------------------------------------------
-
-ExpertResidency::SlotOrder::SlotOrder(std::int32_t slots)
-    : prev_(static_cast<std::size_t>(slots), -1), next_(static_cast<std::size_t>(slots), -1),
-      linked_(static_cast<std::size_t>(slots), false) {}
-
-void ExpertResidency::SlotOrder::push_newest(std::int32_t slot) {
-    const auto s = static_cast<std::size_t>(slot);
-    prev_[s]     = newest_;
-    next_[s]     = -1;
-    if (newest_ >= 0) { next_[static_cast<std::size_t>(newest_)] = slot; }
-    newest_ = slot;
-    if (oldest_ < 0) { oldest_ = slot; }
-    linked_[s] = true;
-}
-
-void ExpertResidency::SlotOrder::remove(std::int32_t slot) {
-    const auto s = static_cast<std::size_t>(slot);
-    if (!linked_[s]) { return; }
-    if (prev_[s] >= 0) {
-        next_[static_cast<std::size_t>(prev_[s])] = next_[s];
-    } else {
-        oldest_ = next_[s];
-    }
-    if (next_[s] >= 0) {
-        prev_[static_cast<std::size_t>(next_[s])] = prev_[s];
-    } else {
-        newest_ = prev_[s];
-    }
-    prev_[s]   = -1;
-    next_[s]   = -1;
-    linked_[s] = false;
-}
-
-void ExpertResidency::SlotOrder::touch(std::int32_t slot) {
-    if (slot == newest_) { return; }
-    remove(slot);
-    push_newest(slot);
-}
-
-template <class Skip>
-std::int32_t ExpertResidency::SlotOrder::oldest(Skip&& skip) const {
-    for (std::int32_t slot = oldest_; slot >= 0; slot = next_[static_cast<std::size_t>(slot)]) {
-        if (!skip(slot)) { return slot; }
-    }
-    return -1;
-}
-
-// --- ExpertResidency ----------------------------------------------------------------------------
 
 ExpertResidency::ExpertResidency(const ExpertRecordFile& file, std::int32_t vram_slots,
                                  std::int32_t host_slots, MtpExecution mtp,
@@ -98,16 +54,15 @@ ExpertResidency::ExpertResidency(const ExpertRecordFile& file, std::int32_t vram
     : reader_(file.path), records_(file.range), vram_slots_(vram_slots), host_slots_(host_slots),
       host_records_(host_pool_bytes(vram_slots, host_slots), artifact::Reader::direct_io_alignment),
       location_(static_cast<std::size_t>(kRecords)),
-      vram_owner_(static_cast<std::size_t>(vram_slots), -1),
+      entry_owner_(static_cast<std::size_t>(vram_slots) + copy_slots.size(), -1),
       host_owner_(static_cast<std::size_t>(host_slots), -1),
+      use_score_(static_cast<std::size_t>(kRecords), 0.0F),
+      entry_score_(entry_owner_.size(), kEmptyScore), entry_exclusive_(entry_owner_.size(), 0.0F),
       host_written_by_(static_cast<std::size_t>(host_slots), 0),
       vram_freed_by_(static_cast<std::size_t>(vram_slots), 0),
-      copy_address_(copy_slots.begin(), copy_slots.end()), copy_owner_(copy_slots.size(), -1),
-      copy_held_(copy_slots.size(), true),
+      copy_address_(copy_slots.begin(), copy_slots.end()), copy_held_(copy_slots.size(), true),
       held_copy_slots_(static_cast<std::int32_t>(copy_slots.size())),
-      vram_order_(vram_slots + static_cast<std::int32_t>(copy_slots.size())),
-      host_order_(host_slots), operands_(2 * sizeof(std::int64_t) * kExperts),
-      staging_(2 * sizeof(std::int64_t) * kExperts),
+      operands_(2 * sizeof(std::int64_t) * kExperts), staging_(2 * sizeof(std::int64_t) * kExperts),
       eviction_events_(make_events(std::make_index_sequence<kEvictionEvents>{})),
       lookup_counts_(static_cast<std::size_t>(kRecords), 0) {
     if (records_.bytes != static_cast<std::uint64_t>(kRecords) * kRecordBytes) {
@@ -131,27 +86,62 @@ ExpertResidency::ExpertResidency(const ExpertRecordFile& file, std::int32_t vram
         return Geometry::expert_placement_prior[static_cast<std::size_t>(a)] >
                Geometry::expert_placement_prior[static_cast<std::size_t>(b)];
     });
+    // A record starts with the score of one use at the highest prior count, scaled by its own
+    // count, so the prior orders the first replacements and fades with the first rounds.
+    const auto highest_prior = static_cast<float>(
+        std::max<std::uint32_t>(1, *std::ranges::max_element(Geometry::expert_placement_prior)));
+    for (std::int64_t record = 0; record < kRecords; ++record) {
+        const auto r = static_cast<std::size_t>(record);
+        switch (record_class(record)) {
+        case 0:
+            use_score_[r] = 1.0F;
+            break;
+        case 1:
+            use_score_[r] = static_cast<float>(Geometry::expert_placement_prior[r]) / highest_prior;
+            break;
+        default:
+            break;
+        }
+    }
+
     const std::int32_t placed_vram = vram_slots - kSpareSlots;
     const auto placed_host =
         static_cast<std::int32_t>(std::min<std::int64_t>(host_slots, kRecords - placed_vram));
     std::vector<std::int64_t> reads;
     std::vector<std::byte*> destinations;
-    reads.reserve(static_cast<std::size_t>(placed_vram) + static_cast<std::size_t>(placed_host));
+    reads.reserve(static_cast<std::size_t>(placed_vram) + static_cast<std::size_t>(host_slots));
     destinations.reserve(reads.capacity());
-    for (std::int32_t slot = 0; slot < placed_vram; ++slot) {
-        const std::int64_t record                   = rank[static_cast<std::size_t>(slot)];
-        location_[static_cast<std::size_t>(record)] = Location{Tier::Vram, slot};
-        vram_owner_[static_cast<std::size_t>(slot)] = record;
-        reads.push_back(record);
-        destinations.push_back(vram_address(slot));
-    }
     for (std::int32_t slot = 0; slot < placed_host; ++slot) {
         const std::int64_t record =
             rank[static_cast<std::size_t>(placed_vram) + static_cast<std::size_t>(slot)];
-        location_[static_cast<std::size_t>(record)] = Location{Tier::Host, slot};
-        host_owner_[static_cast<std::size_t>(slot)] = record;
+        hold_host_slot(record, slot);
         reads.push_back(record);
         destinations.push_back(host_address(slot));
+    }
+    // The surplus host slots go to the lowest-ranked VRAM records, which are filled from there.
+    const std::int32_t clean_vram = std::min(host_slots - placed_host, placed_vram);
+    for (std::int32_t k = 0; k < clean_vram; ++k) {
+        const std::int64_t record = rank[static_cast<std::size_t>(placed_vram - 1 - k)];
+        hold_host_slot(record, placed_host + k);
+        reads.push_back(record);
+        destinations.push_back(host_address(placed_host + k));
+    }
+    for (std::int32_t slot = host_slots - 1; slot >= placed_host + clean_vram; --slot) {
+        free_host_slots_.push_back(slot);
+    }
+    std::vector<std::int32_t> filled_from_host;
+    for (std::int32_t slot = 0; slot < placed_vram; ++slot) {
+        const std::int64_t record = rank[static_cast<std::size_t>(slot)];
+        fill_entry(slot, record);
+        if (slot >= placed_vram - clean_vram) {
+            filled_from_host.push_back(slot);
+            continue;
+        }
+        reads.push_back(record);
+        destinations.push_back(vram_address(slot));
+    }
+    for (std::int32_t slot = placed_vram; slot < vram_slots; ++slot) {
+        spare_slots_.push_back(slot);
     }
     // The MTP layer without the drafter ranks last and is never routed.
     const std::int64_t routable = kRecords - (mtp == MtpExecution::Enabled ? 0 : kExperts);
@@ -162,39 +152,24 @@ ExpertResidency::ExpertResidency(const ExpertRecordFile& file, std::int32_t vram
         {static_cast<std::int64_t>(copy_slots.size()), placed_host, copyable_records_}));
     const auto copies = static_cast<std::int32_t>(copy_slots.size());
     for (std::int32_t k = 0; k < warmed; ++k) {
-        const std::int32_t copy = copies - 1 - k;
-        const std::int64_t record =
-            rank[static_cast<std::size_t>(placed_vram) + static_cast<std::size_t>(k)];
-        location_[static_cast<std::size_t>(record)].copy = copy;
-        copy_owner_[static_cast<std::size_t>(copy)]      = record;
+        const std::int32_t entry = vram_slots + copies - 1 - k;
+        fill_entry(entry,
+                   rank[static_cast<std::size_t>(placed_vram) + static_cast<std::size_t>(k)]);
+        filled_from_host.push_back(entry);
     }
     for (std::int32_t copy = 0; copy < copies - warmed; ++copy) {
         free_copy_slots_.push_back(copy);
     }
-    // The most frequent records start as the most recently used: copies, coldest first, then
-    // the VRAM records.
-    for (std::int32_t copy = copies - warmed; copy < copies; ++copy) {
-        vram_order_.push_newest(vram_slots + copy);
-    }
-    for (std::int32_t slot = placed_vram - 1; slot >= 0; --slot) { vram_order_.push_newest(slot); }
-    for (std::int32_t slot = placed_host - 1; slot >= 0; --slot) { host_order_.push_newest(slot); }
-    for (std::int32_t slot = placed_vram; slot < vram_slots; ++slot) {
-        spare_slots_.push_back(slot);
-    }
-    for (std::int32_t slot = host_slots - 1; slot >= placed_host; --slot) {
-        free_host_slots_.push_back(slot);
-    }
     read_records(reads, destinations);
-    if (warmed > 0) {
+    if (!filled_from_host.empty()) {
         // The copy slots are KV pages whose startup writes (the State zeroing its storage) may
         // still be in flight on another stream.
         CUDA_CHECK(cudaDeviceSynchronize());
         cudaStream_t promotion = promotion_stream_.get();
-        for (std::int32_t copy = copies - warmed; copy < copies; ++copy) {
+        for (const std::int32_t entry : filled_from_host) {
             const Location& where =
-                location_[static_cast<std::size_t>(copy_owner_[static_cast<std::size_t>(copy)])];
-            CUDA_CHECK(cudaMemcpyAsync(copy_address_[static_cast<std::size_t>(copy)],
-                                       host_address(where.slot), kRecordBytes,
+                location_[static_cast<std::size_t>(entry_owner_[static_cast<std::size_t>(entry)])];
+            CUDA_CHECK(cudaMemcpyAsync(entry_address(entry), host_address(where.host), kRecordBytes,
                                        cudaMemcpyHostToDevice, promotion));
         }
         CUDA_CHECK(cudaStreamSynchronize(promotion));
@@ -235,17 +210,86 @@ std::byte* ExpertResidency::entry_address(std::int32_t entry) const {
                                : copy_address_[static_cast<std::size_t>(entry - vram_slots_)];
 }
 
-std::int64_t ExpertResidency::entry_owner(std::int32_t entry) const {
-    return entry < vram_slots_ ? vram_owner_[static_cast<std::size_t>(entry)]
-                               : copy_owner_[static_cast<std::size_t>(entry - vram_slots_)];
+void ExpertResidency::fill_entry(std::int32_t entry, std::int64_t record) {
+    const auto e        = static_cast<std::size_t>(entry);
+    Location& where     = location_[static_cast<std::size_t>(record)];
+    entry_owner_[e]     = record;
+    entry_score_[e]     = use_score_[static_cast<std::size_t>(record)];
+    entry_exclusive_[e] = where.host < 0 ? 1.0F : 0.0F;
+    where.entry         = entry;
 }
 
-void ExpertResidency::drop_copy(std::int32_t copy) {
-    std::int64_t& owner = copy_owner_[static_cast<std::size_t>(copy)];
-    if (owner < 0) { return; }
-    location_[static_cast<std::size_t>(owner)].copy = -1;
-    owner                                           = -1;
-    vram_order_.remove(vram_slots_ + copy);
+std::int64_t ExpertResidency::empty_entry(std::int32_t entry) {
+    const auto e              = static_cast<std::size_t>(entry);
+    const std::int64_t record = entry_owner_[e];
+    entry_owner_[e]           = -1;
+    entry_score_[e]           = kEmptyScore;
+    entry_exclusive_[e]       = 0.0F;
+    if (record >= 0) { location_[static_cast<std::size_t>(record)].entry = -1; }
+    return record;
+}
+
+void ExpertResidency::hold_host_slot(std::int64_t record, std::int32_t host) {
+    Location& where                             = location_[static_cast<std::size_t>(record)];
+    where.host                                  = host;
+    host_owner_[static_cast<std::size_t>(host)] = record;
+    if (where.entry >= 0) { entry_exclusive_[static_cast<std::size_t>(where.entry)] = 0.0F; }
+}
+
+std::int32_t ExpertResidency::release_host_slot(std::int64_t record) {
+    Location& where                             = location_[static_cast<std::size_t>(record)];
+    const std::int32_t host                     = std::exchange(where.host, -1);
+    host_owner_[static_cast<std::size_t>(host)] = -1;
+    if (where.entry >= 0) { entry_exclusive_[static_cast<std::size_t>(where.entry)] = 1.0F; }
+    return host;
+}
+
+void ExpertResidency::age_use_scores() {
+    static const float growth = std::exp2(1.0F / kUseHalfLife);
+    use_increment_ *= growth;
+    if (use_increment_ < kMaxUseIncrement) { return; }
+    const float scale = 1.0F / use_increment_;
+    for (float& score : use_score_) { score *= scale; }
+    for (float& score : entry_score_) { score *= scale; } // an empty entry stays infinite
+    use_increment_ = 1.0F;
+}
+
+void ExpertResidency::count_use(std::int64_t record) {
+    const float score        = use_score_[static_cast<std::size_t>(record)] += use_increment_;
+    const std::int32_t entry = location_[static_cast<std::size_t>(record)].entry;
+    if (entry >= 0) { entry_score_[static_cast<std::size_t>(entry)] = score; }
+}
+
+template <class Routed>
+std::size_t ExpertResidency::find_victims(std::span<Victim> victims, Routed&& routed) const {
+    if (victims.empty()) { return 0; }
+    const float exclusive_cost = kExclusiveUses * use_increment_;
+    std::size_t found          = 0;
+    float limit                = kEmptyScore; // the cost a further victim must stay below
+    for (std::size_t e = 0; e < entry_score_.size(); ++e) {
+        const float cost = entry_score_[e] + entry_exclusive_[e] * exclusive_cost;
+        if (cost >= limit || routed(entry_owner_[e])) { continue; }
+        std::size_t at = found < victims.size() ? found++ : found - 1;
+        for (; at > 0 && victims[at - 1].cost > cost; --at) { victims[at] = victims[at - 1]; }
+        victims[at] = Victim{.cost = cost, .entry = static_cast<std::int32_t>(e)};
+        if (found == victims.size()) { limit = victims[found - 1].cost; }
+    }
+    return found;
+}
+
+template <class Routed>
+std::int32_t ExpertResidency::most_used_clean_entry(Routed&& routed) const {
+    std::int32_t best = -1;
+    float highest     = -1.0F;
+    for (std::size_t e = 0; e < entry_score_.size(); ++e) {
+        if (entry_score_[e] <= highest || entry_exclusive_[e] != 0.0F || entry_owner_[e] < 0 ||
+            routed(entry_owner_[e])) {
+            continue;
+        }
+        highest = entry_score_[e];
+        best    = static_cast<std::int32_t>(e);
+    }
+    return best;
 }
 
 void ExpertResidency::free_copy_slot(std::int32_t copy) {
@@ -270,7 +314,7 @@ void ExpertResidency::borrow_copy_slots(std::int32_t first, std::int32_t count,
         }
     }
     for (std::int32_t copy = first; copy < first + count; ++copy) {
-        drop_copy(copy);
+        static_cast<void>(empty_entry(vram_slots_ + copy));
         copy_held_[static_cast<std::size_t>(copy)] = false;
     }
     held_copy_slots_ -= count;
@@ -293,27 +337,6 @@ void ExpertResidency::return_copy_slots(std::int32_t first, std::int32_t count) 
         free_copy_slot(copy);
     }
     held_copy_slots_ += count;
-}
-
-template <class Routed>
-ExpertResidency::Destination ExpertResidency::take_destination(Routed&& routed) {
-    if (!free_copy_slots_.empty()) {
-        const std::int32_t copy = free_copy_slots_.back();
-        free_copy_slots_.pop_back();
-        return Destination{.entry = vram_slots_ + copy, .victim = -1};
-    }
-    const std::int32_t oldest =
-        vram_order_.oldest([&](std::int32_t entry) { return routed(entry_owner(entry)); });
-    if (oldest < 0) { throw std::logic_error("expert residency: no VRAM record to replace"); }
-    if (oldest >= vram_slots_) {
-        drop_copy(oldest - vram_slots_);
-        return Destination{.entry = oldest, .victim = -1};
-    }
-    if (spare_slots_.empty()) { return Destination{}; }
-    const std::int32_t spare = spare_slots_.front();
-    spare_slots_.pop_front();
-    vram_order_.remove(oldest);
-    return Destination{.entry = spare, .victim = oldest};
 }
 
 void ExpertResidency::read_records(std::span<const std::int64_t> records,
@@ -358,23 +381,28 @@ void ExpertResidency::load_from_file(std::int64_t record, std::span<const bool> 
         slot = free_host_slots_.back();
         free_host_slots_.pop_back();
     } else {
-        slot = host_order_.oldest([&](std::int32_t candidate) {
+        float lowest = kEmptyScore;
+        for (std::int32_t candidate = 0; candidate < host_slots_; ++candidate) {
             const std::int64_t owner = host_owner_[static_cast<std::size_t>(candidate)];
-            return owner / kExperts == layer &&
-                   routed_in_call[static_cast<std::size_t>(owner % kExperts)];
-        });
+            const float score        = use_score_[static_cast<std::size_t>(owner)];
+            if (score >= lowest || (owner / kExperts == layer &&
+                                    routed_in_call[static_cast<std::size_t>(owner % kExperts)])) {
+                continue;
+            }
+            lowest = score;
+            slot   = candidate;
+        }
         if (slot < 0) {
             throw std::logic_error("expert residency: no host slot to drop for a file read");
         }
         const std::int64_t dropped = host_owner_[static_cast<std::size_t>(slot)];
-        // A copy never outlives its host record: the slot is free again.
-        const std::int32_t copy = location_[static_cast<std::size_t>(dropped)].copy;
-        if (copy >= 0) {
-            drop_copy(copy);
-            free_copy_slot(copy);
+        const std::int32_t entry   = location_[static_cast<std::size_t>(dropped)].entry;
+        if (is_copy_slot(entry)) {
+            // A copy slot holds only clean records.
+            static_cast<void>(empty_entry(entry));
+            free_copy_slot(entry - vram_slots_);
         }
-        location_[static_cast<std::size_t>(dropped)] = Location{};
-        host_order_.remove(slot);
+        static_cast<void>(release_host_slot(dropped));
     }
     // The slot may be the destination of an eviction still in flight.
     const std::uint64_t writer = host_written_by_[static_cast<std::size_t>(slot)];
@@ -391,10 +419,8 @@ void ExpertResidency::load_from_file(std::int64_t record, std::span<const bool> 
     stats_.file_seconds +=
         std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     ++stats_.file_reads;
-    host_owner_[static_cast<std::size_t>(slot)]      = record;
     host_written_by_[static_cast<std::size_t>(slot)] = 0;
-    location_[static_cast<std::size_t>(record)]      = Location{Tier::Host, slot};
-    host_order_.push_newest(slot);
+    hold_host_slot(record, slot);
 }
 
 PreparedExperts ExpertResidency::prepare(std::int32_t layer,
@@ -422,19 +448,21 @@ PreparedExperts ExpertResidency::prepare(std::int32_t layer,
     auto* const slots          = table + kExperts;
     ExpertLookupStats& lookups = decode_width ? stats_.decode : stats_.prefill;
 
-    // A promotion copies host slot host_slot into recency-order entry `entry`; for a decode
-    // promotion into a spare VRAM slot, `victim` names the VRAM slot whose record then moves into
-    // that host slot.
+    // A promotion copies host slot `host` into cache entry `entry`. Before it, `move_from` names a
+    // copy slot whose record moves to VRAM slot `move_to`, or is -1; after it, `evict_from` names
+    // a VRAM slot whose record moves to host slot `evict_to`, or is -1.
     struct Promotion {
-        std::int64_t record;
-        std::int32_t host_slot;
-        std::int32_t entry;
-        std::int32_t victim;
+        std::int32_t host       = -1;
+        std::int32_t entry      = -1;
+        std::int32_t move_from  = -1;
+        std::int32_t move_to    = -1;
+        std::int32_t evict_from = -1;
+        std::int32_t evict_to   = -1;
     };
 
     std::array<Promotion, kSpareSlots> promotions{};
-    std::int32_t promoted = 0;
-    std::int32_t evicting = 0;
+    std::size_t promoted = 0;
+    std::size_t evicting = 0;
     // The latest eviction batches whose writes this call's mapped reads and promotions read.
     std::uint64_t mapped_after      = 0;
     std::uint64_t promotion_after   = 0;
@@ -443,74 +471,132 @@ PreparedExperts ExpertResidency::prepare(std::int32_t layer,
         return record >= 0 && record / kExperts == layer &&
                routed[static_cast<std::size_t>(record % kExperts)];
     };
-    std::array<std::int32_t, kExperts> order;
-    if (stage_prefill) {
-        std::iota(order.begin(), order.end(), 0);
-        std::sort(order.begin(), order.end(), [&](std::int32_t a, std::int32_t b) {
-            return route_counts[static_cast<std::size_t>(a)] >
-                   route_counts[static_cast<std::size_t>(b)];
-        });
-    }
-    for (std::int32_t i = 0; i < kExperts; ++i) {
-        const std::int32_t expert = stage_prefill ? order[static_cast<std::size_t>(i)] : i;
-        const auto e              = static_cast<std::size_t>(expert);
-        table[e]                  = 0;
-        slots[e]                  = 0;
+    const auto device_word = [](const std::byte* address) {
+        return static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(address));
+    };
+    // The routed experts that only the host pool holds, in promotion or staging order.
+    std::array<std::int32_t, kExperts> uncached;
+    std::size_t uncached_count = 0;
+    if (decode_width && layer == 0) { age_use_scores(); }
+    for (std::int32_t expert = 0; expert < kExperts; ++expert) {
+        const auto e = static_cast<std::size_t>(expert);
+        table[e]     = 0;
+        slots[e]     = 0;
         if (!routed[e]) { continue; }
         const std::int64_t record = first_record + expert;
-        if (decode_width) { ++lookup_counts_[static_cast<std::size_t>(record)]; }
-        Location& where = location_[static_cast<std::size_t>(record)];
-        if (where.tier == Tier::File) { load_from_file(record, routed, layer); }
-        if (where.tier == Tier::Vram || where.copy >= 0) {
-            const std::int32_t entry =
-                where.tier == Tier::Vram ? where.slot : vram_slots_ + where.copy;
-            table[e] =
-                static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(entry_address(entry)));
-            if (decode_width) { vram_order_.touch(entry); }
-            ++(where.tier == Tier::Host ? lookups.copy_hits : lookups.vram_hits);
-            continue;
-        }
-        table[e] =
-            static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(host_address(where.slot)));
-        if (decode_width) { host_order_.touch(where.slot); }
-        const std::uint64_t writer = host_written_by_[static_cast<std::size_t>(where.slot)];
-        Destination destination;
         if (decode_width) {
-            if (promoted < kDecodePromotions) { destination = take_destination(routed_record); }
-        } else if (stage_prefill && route_counts[e] > kExpertRoutesPerJob &&
-                   static_cast<std::size_t>(promoted) < spare_slots_.size()) {
-            // Prefill borrows a spare only for this pass's calls. The next prepare follows their
-            // completion, so the slot is free again and the host record remains its durable copy.
-            destination.entry = spare_slots_[static_cast<std::size_t>(promoted)];
+            ++lookup_counts_[static_cast<std::size_t>(record)];
+            count_use(record);
         }
-        if (destination.entry < 0) {
-            mapped_after = std::max(mapped_after, writer);
-            ++lookups.mapped_reads;
+        const Location& where = location_[static_cast<std::size_t>(record)];
+        if (where.entry < 0 && where.host < 0) { load_from_file(record, routed, layer); }
+        if (where.entry >= 0) {
+            table[e] = device_word(entry_address(where.entry));
+            ++(is_copy_slot(where.entry) ? lookups.copy_hits : lookups.vram_hits);
             continue;
         }
-        const std::uint64_t freed =
-            destination.entry < vram_slots_
-                ? vram_freed_by_[static_cast<std::size_t>(destination.entry)]
-                : 0;
-        promotion_after = std::max({promotion_after, writer, freed});
-        slots[e]        = static_cast<std::int64_t>(
-            reinterpret_cast<std::uintptr_t>(entry_address(destination.entry)));
-        promotions[static_cast<std::size_t>(promoted++)] = Promotion{.record    = record,
-                                                                     .host_slot = where.slot,
-                                                                     .entry     = destination.entry,
-                                                                     .victim = destination.victim};
-        if (destination.victim >= 0) {
+        table[e]                   = device_word(host_address(where.host));
+        uncached[uncached_count++] = expert;
+    }
+    if (stage_prefill) {
+        std::sort(uncached.begin(), uncached.begin() + static_cast<std::ptrdiff_t>(uncached_count),
+                  [&](std::int32_t a, std::int32_t b) {
+                      return route_counts[static_cast<std::size_t>(a)] >
+                             route_counts[static_cast<std::size_t>(b)];
+                  });
+    }
+
+    // Copies `expert`'s record into `entry` before the call's routed experts run.
+    const auto promote = [&](std::int32_t expert, std::int32_t entry, Promotion promotion) {
+        promotion.host  = location_[static_cast<std::size_t>(first_record + expert)].host;
+        promotion.entry = entry;
+        promotion_after =
+            std::max(promotion_after, host_written_by_[static_cast<std::size_t>(promotion.host)]);
+        for (const std::int32_t written : {promotion.entry, promotion.move_to}) {
+            if (written >= 0 && !is_copy_slot(written)) {
+                promotion_after =
+                    std::max(promotion_after, vram_freed_by_[static_cast<std::size_t>(written)]);
+            }
+        }
+        slots[static_cast<std::size_t>(expert)] = device_word(entry_address(entry));
+        promotions[promoted++]                  = promotion;
+        ++lookups.promotions;
+    };
+    std::size_t next = 0; // the first of `uncached` without a destination
+    if (decode_width) {
+        const std::size_t wanted =
+            std::min(uncached_count, static_cast<std::size_t>(kDecodePromotions));
+        for (; next < wanted && !free_copy_slots_.empty(); ++next) {
+            const std::int32_t entry = vram_slots_ + free_copy_slots_.back();
+            free_copy_slots_.pop_back();
+            fill_entry(entry, first_record + uncached[next]);
+            promote(uncached[next], entry, {});
+        }
+        std::array<Victim, kDecodePromotions> victims;
+        const std::size_t found =
+            find_victims(std::span(victims).first(wanted - next), routed_record);
+        // Clean victims first: a clean record that gives up its host slot below is then never one
+        // of the victims.
+        const auto exclusive = std::stable_partition(
+            victims.begin(), victims.begin() + static_cast<std::ptrdiff_t>(found),
+            [&](const Victim& victim) {
+                return entry_exclusive_[static_cast<std::size_t>(victim.entry)] == 0.0F;
+            });
+        for (auto victim = victims.begin(); victim != exclusive; ++victim, ++next) {
+            // Every earlier reader of the entry has completed (prepare's precondition), so the
+            // promotion overwrites it in place.
+            static_cast<void>(empty_entry(victim->entry));
+            fill_entry(victim->entry, first_record + uncached[next]);
+            promote(uncached[next], victim->entry, {});
+        }
+        const auto last = victims.begin() + static_cast<std::ptrdiff_t>(found);
+        for (auto victim = exclusive; victim != last && !spare_slots_.empty(); ++victim, ++next) {
+            const std::int64_t record = first_record + uncached[next];
+            const std::int32_t spare  = spare_slots_.front();
+            spare_slots_.pop_front();
+            const std::int64_t evicted = empty_entry(victim->entry);
+            Promotion promotion{.evict_from = victim->entry};
+            // The evicted record takes the host slot of a clean record: the most used one, or,
+            // when the call routes every clean record, the promoted record itself.
+            const std::int32_t donor = most_used_clean_entry(routed_record);
+            std::int32_t destination = spare;
+            if (donor < 0) {
+                promote(uncached[next], destination, promotion);
+                fill_entry(destination, record);
+                promotions[promoted - 1].evict_to = release_host_slot(record);
+            } else {
+                if (is_copy_slot(donor)) {
+                    promotion.move_from       = donor;
+                    promotion.move_to         = spare;
+                    destination               = donor;
+                    const std::int64_t moving = empty_entry(donor);
+                    fill_entry(spare, moving);
+                    promotion.evict_to = release_host_slot(moving);
+                } else {
+                    promotion.evict_to =
+                        release_host_slot(entry_owner_[static_cast<std::size_t>(donor)]);
+                }
+                fill_entry(destination, record);
+                promote(uncached[next], destination, promotion);
+            }
+            hold_host_slot(evicted, promotions[promoted - 1].evict_to);
             ++evicting;
             ++stats_.decode_evictions;
         }
-        if (decode_width && destination.entry >= vram_slots_) {
-            // A copy: the host record stays its durable copy.
-            const std::int32_t copy                     = destination.entry - vram_slots_;
-            copy_owner_[static_cast<std::size_t>(copy)] = record;
-            where.copy                                  = copy;
-            vram_order_.push_newest(destination.entry);
+    } else if (stage_prefill) {
+        // Prefill borrows spares only for this pass's calls. The next prepare follows their
+        // completion, so the slots are free again and the host records remain the durable copies.
+        for (; next < uncached_count && next < spare_slots_.size() &&
+               route_counts[static_cast<std::size_t>(uncached[next])] > kExpertRoutesPerJob;
+             ++next) {
+            promote(uncached[next], spare_slots_[next], {});
         }
-        ++lookups.promotions;
+    }
+    for (; next < uncached_count; ++next) {
+        const Location& where = location_[static_cast<std::size_t>(first_record + uncached[next])];
+        mapped_after =
+            std::max(mapped_after, host_written_by_[static_cast<std::size_t>(where.host)]);
+        ++lookups.mapped_reads;
     }
 
     PreparedExperts prepared;
@@ -519,37 +605,35 @@ PreparedExperts ExpertResidency::prepare(std::int32_t layer,
     if (promoted > 0) {
         cudaStream_t promotion = promotion_stream_.get();
         wait_for_eviction(promotion, promotion_after);
-        for (std::int32_t i = 0; i < promoted; ++i) {
-            const Promotion& p = promotions[static_cast<std::size_t>(i)];
-            CUDA_CHECK(cudaMemcpyAsync(entry_address(p.entry), host_address(p.host_slot),
-                                       kRecordBytes, cudaMemcpyHostToDevice, promotion));
+        const std::span<const Promotion> copies(promotions.data(), promoted);
+        for (const Promotion& p : copies) {
+            // The stream runs in order: a moving record leaves its copy slot before the promoted
+            // record overwrites it, and after any earlier promotion that filled it.
+            if (p.move_from >= 0) {
+                CUDA_CHECK(cudaMemcpyAsync(entry_address(p.move_to), entry_address(p.move_from),
+                                           kRecordBytes, cudaMemcpyDeviceToDevice, promotion));
+            }
+            CUDA_CHECK(cudaMemcpyAsync(entry_address(p.entry), host_address(p.host), kRecordBytes,
+                                       cudaMemcpyHostToDevice, promotion));
         }
+        // The deferral makes `stream` wait for this event, so later calls also read the moved
+        // records after their copies.
         CUDA_CHECK(cudaEventRecord(promoted_.get(), promotion));
         if (evicting > 0) {
             cudaStream_t eviction = eviction_stream_.get();
-            // Each promotion into a spare VRAM slot vacates its host slot; the victim
-            // take_destination chose (the least recently used entry the call does not route)
-            // moves into it once the promotions have read it, and its VRAM slot becomes a spare.
-            // Waiting for promoted_ also orders every earlier promotion, so no victim is a
-            // promotion still being written. Every earlier reader of the bank has completed
-            // (prepare's precondition), so nothing reads a victim after the eviction frees it.
+            // An eviction overwrites a host slot once every promotion that reads it, in this call
+            // or an earlier one, has completed. Every earlier reader of the bank has completed
+            // (prepare's precondition), so nothing reads the VRAM slot after the eviction frees
+            // it as a spare.
             CUDA_CHECK(cudaStreamWaitEvent(eviction, promoted_.get(), 0));
             const std::uint64_t batch = eviction_batches_ + 1;
-            for (std::int32_t i = 0; i < promoted; ++i) {
-                const Promotion& p = promotions[static_cast<std::size_t>(i)];
-                if (p.victim < 0) { continue; }
-                const std::int64_t evicted = vram_owner_[static_cast<std::size_t>(p.victim)];
-                CUDA_CHECK(cudaMemcpyAsync(host_address(p.host_slot), vram_address(p.victim),
+            for (const Promotion& p : copies) {
+                if (p.evict_from < 0) { continue; }
+                CUDA_CHECK(cudaMemcpyAsync(host_address(p.evict_to), vram_address(p.evict_from),
                                            kRecordBytes, cudaMemcpyDeviceToHost, eviction));
-                vram_owner_[static_cast<std::size_t>(p.victim)]    = -1;
-                vram_freed_by_[static_cast<std::size_t>(p.victim)] = batch;
-                spare_slots_.push_back(p.victim);
-                location_[static_cast<std::size_t>(evicted)] = Location{Tier::Host, p.host_slot};
-                host_owner_[static_cast<std::size_t>(p.host_slot)]      = evicted;
-                host_written_by_[static_cast<std::size_t>(p.host_slot)] = batch;
-                vram_owner_[static_cast<std::size_t>(p.entry)]          = p.record;
-                location_[static_cast<std::size_t>(p.record)] = Location{Tier::Vram, p.entry};
-                vram_order_.push_newest(p.entry);
+                vram_freed_by_[static_cast<std::size_t>(p.evict_from)] = batch;
+                host_written_by_[static_cast<std::size_t>(p.evict_to)] = batch;
+                spare_slots_.push_back(p.evict_from);
             }
             record_eviction_batch();
         }

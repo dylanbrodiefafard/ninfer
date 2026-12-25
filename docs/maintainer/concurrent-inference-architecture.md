@@ -163,6 +163,19 @@ documents the decision order, credits and change handling. The CPU tests
 [performance](../performance.md#adaptive-chain-controller-against-the-best-fixed-width-2026-12-21).
 Flash-Next keeps its FX1 table and helper picker, and Qwen3.8-27B keeps its chain/tree picker.
 
+Mistral 5 Nano also decides whether its draft head occupies device memory
+(`src/runtime/generation/drafter_parking.h`). The policy parks the head after two seconds of decode
+service in which K0 ranks best without a break. The head's region then serves the routed-expert
+residency as copy slots, and the controller sees rows without draft room, so parked rounds are K0
+rounds outside its timing and credits. The Program still asks the controller for the ranking of each
+parked batch, without changing its state, and resumes after 0.25 s in which drafting ranks best or
+the batch's shape has no price. Because a parked controller measures nothing, that ranking
+rests on the prices that caused the park. A review therefore resumes the head whatever the ranking,
+after 8 s of parked service at first and doubling to 64 s while reviews keep confirming K0, and
+drops the batch shape's drafting prices so its anchors measure them again. Residence changes only at the start of a
+decode round and never changes output, since every draft is verified. Fixed and forced positive
+widths keep the head resident.
+
 ## 2. Core invariants
 
 ### 2.1 Maximal batched decode

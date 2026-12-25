@@ -33,6 +33,9 @@
 //
 // Then, on a Program with the adaptive MTP drafter (K0-3):
 //
+//   park      Forced counts alternate between K0, which parks the draft head, and K3, which resumes
+//             it. While parked, expert copies overwrite the head's region; after a resume it holds
+//             the head byte for byte, drafts are accepted, and the tokens are the solo ones.
 //   adaptive  Greedy decoding under the chain controller publishes the solo greedy continuation.
 //   forced    Forced counts K0, K3, K1 and K0 (one round each, repeated) run their own width
 //             with the drafter enabled (K0 included), switch freely, publish the solo greedy
@@ -504,6 +507,73 @@ int adaptive_case(nano::Program& program, const Trace& solo, cudaStream_t stream
     return failures;
 }
 
+// Whether the draft head's device region holds the model's head.
+bool head_in_place(const nano::Program& program, const nano::LoadedModel& model,
+                   cudaStream_t stream) {
+    const ninfer::Weight& host = model.view().mtp.draft_head;
+    const auto bytes           = static_cast<std::size_t>(host.payload_bytes);
+    std::vector<std::byte> device(bytes);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaMemcpy(device.data(), program.draft_head()->weight().payload, bytes,
+                          cudaMemcpyDeviceToHost));
+    return std::memcmp(device.data(), host.payload, bytes) == 0;
+}
+
+// Runs K0 rounds with the head parked, then drafting rounds, twice over one continuation: parked,
+// the region takes expert copies; resumed, it holds the head again; the tokens are the solo ones.
+int park_case(nano::Program& program, const nano::LoadedModel& model, const Trace& solo,
+              cudaStream_t stream) {
+    int failures      = 0;
+    const auto expect = [&](bool condition, const char* what) {
+        if (condition) { return; }
+        std::cerr << "FAIL: park: " << what << '\n';
+        ++failures;
+    };
+    const auto head_slots =
+        static_cast<std::int32_t>(program.draft_head()->slot_addresses().size());
+    expect(program.drafter_resident() && head_in_place(program, model, stream),
+           "the head is not resident at startup");
+    const std::int32_t resident_slots = program.experts().held_copy_slots();
+    Trace trace;
+    const nano::Lane lane = open_prompt(program, kProse, trace, stream);
+    const std::array lanes{lane};
+    const auto wanted      = static_cast<std::size_t>(kSteps) + 1;
+    const std::size_t span = wanted / 4;
+    std::int32_t drafting  = 0;
+    for (std::size_t phase = 0; phase < 4; ++phase) {
+        const bool parked = phase % 2 == 0;
+        program.force_adaptive_arm(parked ? 0 : nano::kMaxDrafts);
+        const std::size_t end = phase == 3 ? wanted : (phase + 1) * span;
+        while (trace.tokens.size() < end) {
+            const std::array anchors{trace.tokens.back()};
+            const std::array limits{static_cast<std::uint32_t>(end - trace.tokens.size())};
+            const nano::RoundRows packet =
+                program.decode_round(lanes, anchors, limits, nano::RoundLogprobs::Skip);
+            expect(program.drafter_resident() != parked, "the residence does not follow the arm");
+            expect(!parked || packet.width == 1, "a parked round drafted");
+            drafting += packet.width > 1 ? 1 : 0;
+            const std::array counts{packet.counts[0]};
+            trace.tokens.insert(trace.tokens.end(), packet.tokens.begin(),
+                                packet.tokens.begin() + counts[0]);
+            program.resolve_round(counts);
+        }
+        const std::int32_t gained = program.experts().held_copy_slots() - resident_slots;
+        expect(gained == (parked ? head_slots : 0), "the residency holds the wrong slots");
+        expect(head_in_place(program, model, stream) != parked,
+               parked ? "no expert copy reached the parked region"
+                      : "the resumed region does not hold the head");
+    }
+    program.force_adaptive_arm(std::nullopt);
+    const ninfer::SpeculativeStats stats = program.speculative_stats(lane);
+    program.close_lane(lane);
+    failures += expect_tokens("park", trace, solo);
+    expect(drafting > 0 && stats.accepted_tokens > 0, "no draft was accepted after a resume");
+    std::cout << (failures == 0 ? "ok" : "FAIL") << " park: " << head_slots << " slots lent twice, "
+              << stats.accepted_tokens << " of " << stats.drafted_tokens
+              << " drafts accepted after resuming\n";
+    return failures;
+}
+
 int forced_case(nano::Program& program, const Trace& solo, cudaStream_t stream) {
     Trace trace;
     const nano::Lane lane = open_prompt(program, kProse, trace, stream);
@@ -708,6 +778,8 @@ int main() {
             nano::ProgramOptions adaptive = options;
             adaptive.draft_selection      = nano::DraftSelection::Adaptive;
             nano::Program program(model, adaptive, device);
+            // First, while decoding still misses the startup placement and so fills free slots.
+            failures += park_case(program, model, solo, device.stream);
             failures += adaptive_case(program, solo, device.stream);
             failures += forced_case(program, solo, device.stream);
         }

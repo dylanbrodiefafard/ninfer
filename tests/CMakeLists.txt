@@ -185,6 +185,16 @@ ninfer_mistral5_leaf(ninfer_mistral5_nano_program_real_test mistral5_nano)
 target_include_directories(ninfer_mistral5_nano_program_real_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export)
 set_tests_properties(ninfer_mistral5_nano_program_real_test PROPERTIES SKIP_RETURN_CODE 77)
+# mistral5-nano expert residency on a synthetic record bank: every operand address holds its record
+# through promotions, replacements, file reads and lent copy slots
+# (tests/targets/mistral5_nano/test_expert_residency.cpp).
+ninfer_add_test(ninfer_mistral5_nano_expert_residency_test
+  SOURCES targets/mistral5_nano/test_expert_residency.cpp
+  LIBRARIES ninfer_mistral5_nano ninfer_engine)
+ninfer_mistral5_leaf(ninfer_mistral5_nano_expert_residency_test mistral5_nano)
+target_include_directories(ninfer_mistral5_nano_expert_residency_test PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src)
+set_tests_properties(ninfer_mistral5_nano_expert_residency_test PROPERTIES SKIP_RETURN_CODE 77)
 # mistral5-nano through the public Engine on the real artifact: concurrency, retention, RAM/SSD
 # tiers and live suspension, one Engine per mode, each without and with the MTP drafter
 # (tests/targets/mistral5_nano/test_engine_real.cpp).

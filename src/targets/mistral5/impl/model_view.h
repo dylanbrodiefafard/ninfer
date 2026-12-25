@@ -113,8 +113,9 @@ struct MtpWeights {
     Tensor shortcut_norm; // BF16 [H]
     MoeWeights moe;       // shortcut_read null
     Tensor output_norm;   // BF16 [H]
-    // NVFP4 [vocab_rows,H]: a copy of the output head that only the greedy draft steps read; the
-    // verification logits keep the BF16 head.
+    // NVFP4 [vocab_rows,H]: a copy of the output head for the greedy draft steps only; the
+    // verification logits keep the BF16 head. It lies in device-mapped pinned host memory, from
+    // which a Program with the drafter uploads it (runtime/draft_head.h).
     Weight draft_head;
 };
 

@@ -72,8 +72,8 @@ Tensor Forward::allocate(DType dtype, std::initializer_list<std::int32_t> shape)
 }
 
 Forward::Forward(const ModelView& model, State& state, std::int32_t max_chunk_tokens,
-                 cudaStream_t stream)
-    : model_(model), state_(state), stream_(stream),
+                 const Weight& draft_head, cudaStream_t stream)
+    : model_(model), draft_head_(draft_head), state_(state), stream_(stream),
       max_chunk_tokens_(checked_chunk_tokens(max_chunk_tokens)),
       max_columns_(std::max(max_chunk_tokens_, state.lanes() * kVerifyWidth)),
       max_sub_columns_(
@@ -870,7 +870,7 @@ SpeculativeRows Forward::speculate(std::span<const std::int32_t> lanes,
             mtp_stem(inputs, tokens, pass, d);
             mtp_finish(pass, d, experts, inputs);
             Tensor logits = logits_.slice(1, 0, rows);
-            ops::linear(inputs, model_.mtp.draft_head, logits, stream_);
+            ops::linear(inputs, draft_head_, logits, stream_);
             Tensor out(steps + static_cast<std::ptrdiff_t>(step) * rows, DType::I32, {rows});
             ops::argmax(logits, out, kTokenDomain, stream_);
             copy_device_rows_async(static_cast<std::int32_t*>(drafts.data) + step,

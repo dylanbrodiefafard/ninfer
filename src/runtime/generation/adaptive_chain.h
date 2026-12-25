@@ -540,6 +540,46 @@ public:
         publish_events();
     }
 
+    /**
+     * The arm ordinary ranking would run for these rows, with choose's arguments, from the prices
+     * known now: kChainNoArm when the batch's shape has none, its own or a donor's. It changes no
+     * state, so a caller that must run K0 for its own reasons (choose with legal_max = 0) can still
+     * learn whether the batch would rather draft. legal_max is in [1, MaxK]; throws
+     * std::invalid_argument for invalid rows or ceiling.
+     */
+    [[nodiscard]] std::uint32_t preferred(std::span<const ChainRow<MaxK>> rows,
+                                          std::uint32_t legal_max, std::int64_t max_frontier,
+                                          bool exchange) const {
+        if (rows.empty() || rows.size() > max_rows_ || legal_max == 0 || legal_max > MaxK) {
+            throw std::invalid_argument("chain controller ranking has invalid rows or ceiling");
+        }
+        for (const ChainRow<MaxK>& row : rows) {
+            if (row.evidence == nullptr || row.cap > legal_max) {
+                throw std::invalid_argument("chain controller row has no evidence or room");
+            }
+        }
+        const std::uint32_t k =
+            cell_index(static_cast<std::uint32_t>(rows.size()), exchange, max_frontier);
+        return rank(cells_[k], price_panel(k, rows, legal_max), legal_max,
+                    geometric_arm(legal_max));
+    }
+
+    /**
+     * Drops the drafting prices of the shape decided last and its K0 hold, so its next decisions
+     * run the anchors: for a caller that ran K0 for its own reasons (choose with legal_max = 0)
+     * long enough for those prices to have aged without the cell's clock noticing. Acceptance
+     * evidence and credits are unchanged. Not valid with a round pending; no effect before the
+     * first decision.
+     */
+    void remeasure() {
+        if (pending_) { throw std::logic_error("chain controller round is unresolved"); }
+        if (cell_ >= cells_.size()) { return; }
+        if (block_.active) { end_block(false); }
+        previous_arm_ = kChainNoArm;
+        invalidate(cells_[cell_], 0);
+        release_hold(cells_[cell_]);
+    }
+
     // Ends the current block at a scheduling discontinuity (prefill, restore, suspension, lane
     // replacement or an excluded round) and clears the previous arm. Not valid with a round
     // pending.

@@ -142,7 +142,12 @@ under every sampler. Nano rejects `--lm-head-draft` and the DFlash options.
 
 On these two models the [chain controller](maintainer/concurrent-inference-architecture.md#adaptive-chain-width)
 selects one width per compact batch. A K0 round still verifies the root, so the speculative
-allocation stays in place.
+allocation stays in place, with one exception: once K0 has ranked best for two seconds of decoding,
+Nano parks its draft head and lends the head's 432 MiB to its routed-expert cache as 136 copy
+slots. It uploads the head again, from pinned host memory in about 8 ms, when drafting ranks best
+for a quarter of a second. Nothing measures drafting while the head is parked, so a review also
+brings it back after 8 seconds of parked decoding and times the drafting widths again. The interval
+doubles up to 64 seconds while reviews keep confirming K0.
 The companion is text-only internally, but a `--vision` Engine supplies it target hidden
 features after Vision embedding composition and uses target MRoPE positions for verification.
 `--lm-head-draft` selects the optimized proposal head and requires `--spec dflash`.
@@ -206,7 +211,7 @@ The RTX 5090 tree investigation is in
 | `--context-checkpoints off\|on\|a,b,c` | automatic prefill ladder: `off` captures none, `on` uses the standard marks (24576, 36864, 53248, 77824, 102400, 151552), and a comma list sets custom marks. `on` and custom lists require DFlash, selected automatically or with `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark, not the raw named size. Turn-rollback and turn (rewrite) checkpoints do not depend on the ladder. | `off` |
 | `--ngram-table PATH` | Qwen4-family identities (qwen3.8-flash-next and qwen4-35b-a3b) only, and required by them: the target's 8-bit n-gram (PLE) table file (`ngram_table.int8.bin`); other targets reject it | unset |
 | `--ngram-ram-capacity off\|N` | Qwen4-family identities only: N MiB of unlocked host RAM (records plus a 60 MB index for the real table) holding a scale-ranked subset of the n-gram table's rows, chosen and copied by a scan of the whole table during startup (with `--expert-helper-pci`, concurrently with the routed-record pass); resident rows are never read from the SSD. Startup fails when N plus the host regions startup has yet to allocate and 4096 MiB of headroom exceed `MemAvailable` or the cgroup's remaining `memory.max` (its inactive file cache counted as free), or when N exceeds what the whole table needs (49,495 MiB is the largest value Flash-Next's real table accepts; larger values are rejected, not clamped). The region is not locked, so host memory pressure can swap it. On qwen4-35b-a3b a 4 GiB tier shortened prose decode rounds by 5–6% at 8–12 concurrent requests and code or single-request rounds by at most 1%. Other targets reject it | `off` |
-| `--expert-ram-capacity all\|N` | mistral5-nano only: N MiB of pinned host RAM holding routed-expert records its VRAM cache does not, read through mapped memory; the records neither holds are read from the artifact on demand. `all` pins every record outside VRAM (about 23 GiB beside a 23 GiB VRAM placement). Other targets reject it | `all` |
+| `--expert-ram-capacity all\|N` | mistral5-nano only: N MiB of pinned host RAM holding routed-expert records its VRAM cache does not, read through mapped memory; the records neither holds are read from the artifact on demand. `all` pins every record outside VRAM (about 23 GiB beside a 23 GiB VRAM placement). A larger N, up to the whole bank (47,328), also keeps second copies of VRAM records, which speeds up decode when requests fill the KV pool ([below](#context-and-memory)). Other targets reject it | `all` |
 | `--expert-helper-pci DOMAIN:BUS:DEVICE.FUNCTION` | Experimental Flash-Next expert helper for decode, verification and prefill: one startup-selected gfx1201 R9700; requires `NINFER_ENABLE_HIP_EXPERT_HELPER=ON`; no helper by default | unset |
 | `--expert-residency static\|adaptive` | Flash-Next with `--expert-helper-pci` only: `adaptive` moves routed-expert records between the 5090's fixed slots, the helper's bank and pinned host RAM while serving, following decayed decode/verification lookup rates ([design](maintainer/qwen3.8-flash-next-adaptive-residency.md#17-stage-rm-runtime-movement-between-the-5090-the-r9700-and-host-ram)); `static` keeps the startup placement. Adaptive adds 8 empty host slots per codec and registers the host pool with HIP | `static` |
 | `--expert-residency-half-life LOOKUPS` | adaptive only: routed-set lookups over which a record's rate decays by half; the re-move guard is a quarter of it | `33554432` |
@@ -430,21 +435,27 @@ does (at least one request's whole context; startup fails below that), after the
 Program's activations, workspace and drafter, 2 MiB per CUDA Graph it captures, 32 MiB of runtime
 slack and `--kv-capacity-headroom`; at 12 requests of 128K context that is about 964K tokens.
 **mistral5-nano.** `mistral5-nano/mxfp4-mxfp8` holds each of its 14,848 routed-expert records
-(46.2 GiB, native MXFP4, its MTP head's 512 included) once: in VRAM slots that take the device
+(46.2 GiB, native MXFP4, its MTP head's 512 included) in VRAM slots that take the device
 memory left after the weights,
-the KV pool, the Program's activations and workspace, a 1 GiB reserve and
+the KV pool, the Program's activations and workspace, a 512 MiB reserve and
 `--kv-capacity-headroom`; in a pinned host pool of `--expert-ram-capacity` MiB, read through mapped
 memory; or, when the pool is smaller than the remainder, only in the artifact, read on demand.
 Startup places its MTP head's records in VRAM first when it drafts (every draft step routes
-through them) and last when it does not. VRAM is a recency cache: a decode, verification or draft
-call copies a routed host record into one of 20 spare VRAM slots
-while the block's mixer runs and moves the least recently used VRAM record into the vacated host
-slot; prefill reads host records in place. KV pages that no request reserves extend that cache:
+through them) and last when it does not. VRAM is a cache: a decode, verification or draft call
+copies up to 20 routed host records per MoE layer into it while the block's mixer runs, each in
+place of the record with the lowest use score, a use count that halves every 32 rounds. A cached
+record that also has a host slot is overwritten; one that only VRAM holds must first be copied to
+the host, which slows the uploads decode waits for (56 GB/s alone, 32 GB/s beside such copies on
+Gen5 x16), so the choice counts that copy as one more use. Prefill reads host records in place. KV
+pages that no request reserves extend that cache:
 the pool lends whole extents of them (26,112 tokens; five records per sparse-attention layer, 40
 or, with the MTP head, 45 per extent) as copy slots that hold copies of host records, and takes an
 extent back, dropping its copies, before a request maps its pages. A routed host record then fills
-a free copy slot or replaces the least recently used record of either kind, so a large
-`--kv-capacity` costs decode speed only while requests occupy it. Serve reports the startup split as
+a free copy slot or replaces a record of either kind, so a large
+`--kv-capacity` costs decode speed only while requests occupy it. Copy slots are also what lets
+most replacements skip the copy to the host. When requests fill the pool and few remain, an
+`--expert-ram-capacity` about 5,000 MiB above the default host pool takes over that role. Serve
+reports the startup split as
 `experts-resident=<bytes>+host-tail=<bytes>`, the CLI as `gpu routed experts`, including the bytes
 read from the artifact. Its KV pool holds the FP8 state of
 its eight sparse-attention blocks (about 5.2 KiB per token, `--kv-dtype fp8`); `--kv-capacity auto`

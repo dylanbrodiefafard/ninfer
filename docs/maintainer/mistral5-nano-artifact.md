@@ -238,5 +238,6 @@ of every code (Section 3).
 
 The binder (`src/targets/mistral5_nano/impl/load/binder.{h,cpp}`) binds every object of Sections 4
 to 6 by name, format, layout and shape and rejects another identity and any missing, extra or
-mismatched object. The token embedding is bound in device-mapped pinned host memory. The routed
+mismatched object. The token embedding and the MTP draft head are bound in device-mapped pinned host
+memory; a Program that drafts uploads the head to device memory of its own. The routed
 records are not materialized by the binder: the Program reads each record once into its placement.

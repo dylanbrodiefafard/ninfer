@@ -117,7 +117,9 @@ std::int32_t measured_vram_slots(std::size_t headroom_bytes) {
         std::min(slots, ExpertResidency::kRecords + ExpertResidency::kSpareSlots));
 }
 
-// The pinned host slots: the requested bytes, or every record the VRAM slots do not hold.
+// The pinned host slots: the requested bytes, at most one slot per record, or by default every
+// record the VRAM slots do not hold. Slots beyond that default keep VRAM records clean
+// (expert_residency.h).
 std::int32_t host_slots(const ProgramOptions& options, std::int32_t vram_slots) {
     const std::int64_t outside =
         ExpertResidency::kRecords - (vram_slots - ExpertResidency::kSpareSlots);
@@ -127,7 +129,24 @@ std::int32_t host_slots(const ProgramOptions& options, std::int32_t vram_slots) 
             : outside;
     // The residency requires a whole MoE block's experts even when VRAM holds every record.
     return static_cast<std::int32_t>(
-        std::max<std::int64_t>(std::min(requested, outside), ExpertResidency::kExperts));
+        std::clamp<std::int64_t>(requested, ExpertResidency::kExperts, ExpertResidency::kRecords));
+}
+
+// The head draft steps read, empty without the drafter.
+Weight draft_weight(const std::optional<DraftHead>& head) {
+    return head ? head->weight() : Weight{};
+}
+
+// The residency's copy slots: the KV extents' slots, then the draft head's region.
+std::vector<std::byte*> copy_slot_addresses(const KvExtents& extents,
+                                            const std::optional<DraftHead>& head) {
+    const std::span<std::byte* const> lent = extents.slot_addresses();
+    std::vector<std::byte*> addresses(lent.begin(), lent.end());
+    if (head) {
+        const std::span<std::byte* const> parked = head->slot_addresses();
+        addresses.insert(addresses.end(), parked.begin(), parked.end());
+    }
+    return addresses;
 }
 
 } // namespace
@@ -137,11 +156,14 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
       draft_selection_(options.draft_selection),
       state_(options.lanes, options.context_tokens, pool_tokens(options),
              draft_tokens_ > 0 ? MtpExecution::Enabled : MtpExecution::Disabled),
-      forward_(model.view(), state_, options.prefill_chunk_tokens, device.stream),
+      draft_head_(draft_tokens_ > 0 ? std::make_optional<DraftHead>(model.view().mtp.draft_head)
+                                    : std::nullopt),
+      forward_(model.view(), state_, options.prefill_chunk_tokens, draft_weight(draft_head_),
+               device.stream),
       extents_(state_.pool(), device.stream, device.copy_stream),
       vram_slots_(measured_vram_slots(options.kv_capacity_headroom_bytes)),
       experts_(model.expert_records(), vram_slots_, host_slots(options, vram_slots_), state_.mtp(),
-               extents_.slot_addresses()),
+               copy_slot_addresses(extents_, draft_head_)),
       controls_(static_cast<std::size_t>(options.lanes)),
       mask_staging_(sizeof(std::uint32_t) *
                     static_cast<std::size_t>(State::kAllowedTokenWordStride) *
@@ -151,7 +173,9 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
       speculation_log_(options.speculation_log_path.empty()
                            ? nullptr
                            : std::make_unique<runtime::ChainLog>(options.speculation_log_path)) {
-    flex_demand_ = plan_flex_demand(experts_, extents_);
+    flex_demand_     = plan_flex_demand(experts_, extents_);
+    draft_copy_slot_ = static_cast<std::int32_t>(extents_.slot_addresses().size());
+    if (drafter_enabled()) { set_drafter_resident(forced_arm_.value_or(draft_tokens_) > 0); }
     if (speculation_log_) {
         const runtime::ChainLogRecord start =
             runtime::ChainLogStart{.backend        = runtime::ChainLogBackend::Mtp,
@@ -176,7 +200,26 @@ void Program::force_adaptive_arm(std::optional<std::int32_t> arm) {
             "mistral5 forced adaptive arm requires adaptive MTP and K in [0, draft tokens]");
     }
     forced_arm_ = arm;
+    parking_.restart();
+    drafter_wanted_ = true;
     note_lifecycle();
+}
+
+void Program::set_drafter_resident(bool resident) {
+    if (resident == drafter_resident_) { return; }
+    const DraftHead& head = draft_head_.value();
+    const auto slots      = static_cast<std::int32_t>(head.slot_addresses().size());
+    if (resident) {
+        // Every reader of the dropped copies precedes this on the compute stream, which also waits
+        // for the promotions that may still write them.
+        experts_.borrow_copy_slots(draft_copy_slot_, slots, stream_);
+        head.upload(stream_);
+    } else {
+        // The draft steps that read the head are enqueued on the compute stream ahead of the
+        // routed ids the next prepare waits for, so no promotion overwrites a head in use.
+        experts_.return_copy_slots(draft_copy_slot_, slots);
+    }
+    drafter_resident_ = resident;
 }
 
 Program::LaneControl& Program::open_control(Lane lane) {
@@ -496,8 +539,9 @@ void Program::resolve_round(std::span<const std::int32_t> counts,
 
 std::int32_t Program::choose_drafts(std::span<const Lane> lanes, std::span<const std::int32_t> room,
                                     bool exchange, runtime::AdaptiveTimingSample timing_sample) {
-    pending_chain_     = false;
-    pending_legal_max_ = 0;
+    pending_chain_      = false;
+    pending_legal_max_  = 0;
+    pending_preference_ = runtime::DraftPreference::None;
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         pending_caps_.at(row) = static_cast<std::uint32_t>(room[row]);
         pending_legal_max_    = std::max(pending_legal_max_, pending_caps_.at(row));
@@ -505,21 +549,42 @@ std::int32_t Program::choose_drafts(std::span<const Lane> lanes, std::span<const
     if (draft_selection_ == DraftSelection::Fixed || forced_arm_) {
         // Fixed and forced counts keep their width until every row is root-only; output clipping
         // alone must not change a symmetric proposal's width.
-        if (pending_legal_max_ == 0) { return 0; }
-        return forced_arm_.value_or(draft_tokens_);
+        const std::int32_t count = forced_arm_.value_or(draft_tokens_);
+        set_drafter_resident(count > 0);
+        return pending_legal_max_ == 0 ? 0 : count;
     }
+    set_drafter_resident(drafter_wanted_);
     std::array<runtime::ChainRow<static_cast<std::uint32_t>(kMaxDrafts)>, kMaxLanes> rows{};
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         rows.at(row) = {.evidence = &state_.mtp_lane(lanes[row]).adaptive,
                         .cap      = pending_caps_.at(row)};
     }
+    const auto batch =
+        std::span<const runtime::ChainRow<static_cast<std::uint32_t>(kMaxDrafts)>>(rows).first(
+            lanes.size());
+    if (!drafter_resident_ && pending_legal_max_ > 0) {
+        // No row can draft, which the controller sees as rows without room: K0 outside its timing.
+        pending_preference_ =
+            chain_.preferred(batch, pending_legal_max_, pending_length_, exchange) == 0
+                ? runtime::DraftPreference::Zero
+                : runtime::DraftPreference::Draft;
+        pending_legal_max_ = 0;
+        for (std::size_t row = 0; row < lanes.size(); ++row) {
+            rows.at(row).cap      = 0;
+            pending_caps_.at(row) = 0;
+        }
+    }
     pending_chain_ = true;
-    return static_cast<std::int32_t>(
-        chain_
-            .choose(std::span<const runtime::ChainRow<static_cast<std::uint32_t>(kMaxDrafts)>>(rows)
-                        .first(lanes.size()),
-                    pending_legal_max_, pending_length_, exchange, membership_, timing_sample)
-            .arm);
+    const auto arm =
+        static_cast<std::int32_t>(chain_
+                                      .choose(batch, pending_legal_max_, pending_length_, exchange,
+                                              membership_, timing_sample)
+                                      .arm);
+    if (pending_legal_max_ > 0) {
+        pending_preference_ = chain_.trace().ranked == 0 ? runtime::DraftPreference::Zero
+                                                         : runtime::DraftPreference::Draft;
+    }
+    return arm;
 }
 
 RoundRows Program::speculative_round(std::span<const Lane> lanes,
@@ -689,6 +754,19 @@ void Program::resolve_speculative(std::span<const std::int32_t> counts,
                 .first(counts.size());
         if (pending_chain_) {
             chain_.resolve(seconds, pending_timing_sample_, rows);
+            switch (parking_.observe(drafter_resident_, pending_preference_, seconds)) {
+            case runtime::DrafterMove::Keep:
+                break;
+            case runtime::DrafterMove::Park:
+                drafter_wanted_ = false;
+                break;
+            case runtime::DrafterMove::Review:
+                chain_.remeasure();
+                [[fallthrough]];
+            case runtime::DrafterMove::Resume:
+                drafter_wanted_ = true;
+                break;
+            }
         } else {
             chain_.learn(k, rows);
         }
@@ -805,7 +883,7 @@ std::vector<float> Program::score(std::span<const std::int32_t> tokens) {
 ProgramMemory Program::memory() const noexcept {
     return ProgramMemory{
         .state_bytes      = state_.device_bytes(),
-        .activation_bytes = forward_.activation_bytes(),
+        .activation_bytes = forward_.activation_bytes() + (draft_head_ ? draft_head_->bytes() : 0),
         .workspace_bytes  = forward_.workspace_bytes(),
         .resident_expert_bytes =
             static_cast<std::size_t>(experts_.vram_slots()) * ExpertResidency::kRecordBytes,
@@ -816,8 +894,7 @@ ProgramMemory Program::memory() const noexcept {
                                      (experts_.vram_slots() - ExpertResidency::kSpareSlots) -
                                      experts_.host_slots()) *
             ExpertResidency::kRecordBytes,
-        .flex_cache_bytes =
-            static_cast<std::size_t>(experts_.copy_slots()) * ExpertResidency::kRecordBytes,
+        .flex_cache_bytes = extents_.slot_addresses().size() * ExpertResidency::kRecordBytes,
     };
 }
 

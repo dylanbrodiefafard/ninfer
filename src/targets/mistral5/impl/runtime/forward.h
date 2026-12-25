@@ -131,9 +131,11 @@ public:
         "a prefill chunk splits into at most kMaxChunkTokens / kSubChunkTokens sub-chunks");
 
     // max_chunk_tokens in [1, kMaxChunkTokens]; throws std::invalid_argument otherwise. `stream`
-    // is the compute stream every call enqueues on.
+    // is the compute stream every call enqueues on. `draft_head` is the head the draft steps read
+    // in place of the model's host copy; its contents must be in place on `stream` whenever
+    // speculate() runs with k > 0. A State without the drafter takes an empty Weight.
     Forward(const ModelView& model, State& state, std::int32_t max_chunk_tokens,
-            cudaStream_t stream);
+            const Weight& draft_head, cudaStream_t stream);
 
     ~Forward() { drain(); }
 
@@ -430,6 +432,7 @@ private:
     [[nodiscard]] SampledRows sample_uploaded(std::int32_t rows, std::int32_t purpose);
 
     const ModelView& model_;
+    Weight draft_head_;
     State& state_;
     cudaStream_t stream_           = nullptr;
     std::int32_t max_chunk_tokens_ = 0;
