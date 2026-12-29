@@ -2644,8 +2644,11 @@ int test_idle_defrag(ninfer::DeviceContext& ctx, ninfer::PagedKVPool& pool) {
                     return fail("defrag split a contiguous page run despite an adequate hole");
                 }
             }
+            // An ambiguous relocation keeps its target extent charged until reopen, because the
+            // journal may already name it; every other outcome leaves the allocation unchanged.
+            const auto uncertain_bytes = scenario == 10 ? before->extent : 0;
             if (pack_file_bytes(dir.path) > storage_before ||
-                disk.snapshot().storage_bytes != allocated_before) {
+                disk.snapshot().storage_bytes != allocated_before + uncertain_bytes) {
                 source.release();
                 return fail("idle defrag grew pack storage or lost its accounting");
             }
