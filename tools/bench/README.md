@@ -206,6 +206,9 @@ point if the resolved process mode does not match the selected benchmark mode.
 `run_serve_concurrency.py` measures two separate concurrency properties through real loopback
 Chat Completions requests:
 
+- `--saturation-panel FILE` gives every slot its own conversation (`make_concurrency_panel.py` writes
+  one from public text); without it all slots share a prompt, which understates the misses of a
+  routed-expert cache;
 - `decode-saturation` submits one long-decode wave and uses only complete one-second intervals in
   which every decode round has exactly the configured batch size. Ramp-up, prefill, and drain
   intervals are excluded.

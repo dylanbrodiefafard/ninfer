@@ -7,6 +7,7 @@
 
 #include "ninfer/types.h"
 
+#include <algorithm>
 #include <cstdint>
 
 namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS {
@@ -22,6 +23,22 @@ inline constexpr std::int32_t kAllowedTokenWords = (kTokenDomain + 31) / 32;
 // verifies per lane: the anchor, then its drafts.
 inline constexpr std::int32_t kMaxDrafts   = Geometry::mtp_depth;
 inline constexpr std::int32_t kVerifyWidth = kMaxDrafts + 1;
+// Packed columns (rows times width) of one decode or verification round at most. Up to 48 columns
+// every MXFP8 projection reads its weights once and the routed experts sum FP32 contributions;
+// wider calls read them twice and round the contributions to BF16.
+inline constexpr std::int32_t kMaxRoundColumns = 48;
+static_assert(kMaxLanes <= kMaxRoundColumns);
+
+// Drafts per row at most in a round of `rows` active rows, rows in [1, kMaxLanes]: the widest
+// count, up to kMaxDrafts, whose round stays within kMaxRoundColumns.
+[[nodiscard]] constexpr std::int32_t round_draft_limit(std::int32_t rows) noexcept {
+    return std::min(kMaxDrafts, kMaxRoundColumns / rows - 1);
+}
+
+// Packed columns of any round over at most `lanes` rows.
+[[nodiscard]] constexpr std::int32_t max_round_columns(std::int32_t lanes) noexcept {
+    return std::min(lanes * kVerifyWidth, kMaxRoundColumns);
+}
 
 // Whether the Program runs the MTP drafter (startup-fixed): the lanes then carry its state, and
 // its routed layer is the hottest of the record bank.

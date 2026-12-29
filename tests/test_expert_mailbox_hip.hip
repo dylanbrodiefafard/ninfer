@@ -57,6 +57,29 @@ void mailbox_test_nonce(const void* x, const void* ids, const void* weights, voi
     }
 }
 
+// One CTA. Nano's prefill stand-in for the expert Op: FP32-sized word i of answer row r is word
+// i % 384 of the row's BF16 [768] activations XOR one id and one weight of the row, the request seed
+// and i, so a plane of another request or row shows. n is *count (0 after a failure).
+__global__ void nano_answer(const std::uint32_t* x, const std::uint32_t* ids,
+                            const std::uint32_t* weights, std::uint32_t* y,
+                            const std::uint32_t* count, std::uint32_t seed) {
+    constexpr std::uint32_t kX = 384, kRoutes = 10, kY = 768;
+    for (std::uint32_t w = threadIdx.x; w < *count * kY; w += blockDim.x) {
+        const std::uint32_t row = w / kY, i = w % kY;
+        y[w] = x[row * kX + i % kX] ^ ids[row * kRoutes + i % kRoutes] ^
+               weights[row * kRoutes + i / kRoutes % kRoutes] ^ (seed << 20U) ^ i;
+    }
+}
+
+void mailbox_test_nano_answer(const void* x, const void* ids, const void* weights, void* y,
+                              const std::uint32_t* count, std::uint32_t seed,
+                              const ninfer::HipStream& stream) {
+    nano_answer<<<1, 256, 0, static_cast<hipStream_t>(stream.get())>>>(
+        static_cast<const std::uint32_t*>(x), static_cast<const std::uint32_t*>(ids),
+        static_cast<const std::uint32_t*>(weights), static_cast<std::uint32_t*>(y), count, seed);
+    if (hipGetLastError() != hipSuccess) { throw ninfer::HipError("nano answer launch failed"); }
+}
+
 // Single-writer injected runtime failure, before any real packet processing.
 __global__ void inject_failure(ninfer::ExpertMailboxView view) {
     view.failure->side     = ninfer::ExpertWireSide::Hip;

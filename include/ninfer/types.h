@@ -22,7 +22,9 @@ namespace ninfer {
 
 using TokenId = std::int32_t;
 
-inline constexpr std::uint32_t kMaximumConcurrency      = 12;
+// Active requests the Engine's scheduler carries at most. Each target admits its own share: Mistral
+// 5 Nano all twenty-four, the Qwen targets twelve.
+inline constexpr std::uint32_t kMaximumConcurrency      = 24;
 inline constexpr std::size_t kMaxContextCheckpointMarks = 16;
 
 // Prefill ladder selected by `--context-checkpoints on`. Each mark is a 4096-token chunk end,
@@ -207,6 +209,11 @@ parse_expert_prefill_activation_flag(std::string_view raw) {
 // keeps the target's default (docs/cli.md).
 enum class ExpertResidency : std::uint8_t { Static, Adaptive };
 
+// The output head: the artifact's BF16 matrix; an MXFP8 copy made at startup for speculative
+// rounds, whose best logits of every column are computed again with the BF16 matrix; or that copy
+// alone for every logit, without the BF16 matrix in device memory.
+enum class OutputHead : std::uint8_t { Bf16, Mxfp8Rescore, Mxfp8 };
+
 struct ExpertResidencyOptions {
     ExpertResidency mode = ExpertResidency::Static;
     std::optional<double> half_life_lookups;
@@ -291,9 +298,24 @@ struct EngineOptions {
     // The threshold is evaluated after each chunk from the selected lane's actual frontier.
     // Zero threshold applies the configured cadence to every suffix and disables short-job
     // interruption. Eligible short text requests may interrupt a large owner on a spare lane.
+    // Where prefill overlaps decode, prefill_overlap_min_tokens, if set, decides the pace instead.
     std::uint32_t mixed_forward            = 4096;
     std::uint32_t mixed_forward_rounds     = 12;
     std::uint32_t mixed_forward_min_tokens = 4096;
+    // mistral5-nano with expert_helper_pci: shared prefill steps run at the same time as decode
+    // rounds, and the rounds beside a step count towards mixed_forward_rounds. False takes turns.
+    // Other targets always do.
+    bool prefill_overlap = true;
+    // With prefill_overlap: the SMs of the RTX 5090 that prefill steps may occupy, also while
+    // nothing decodes; the device rounds it to what it supports. 0 for all.
+    std::uint32_t prefill_overlap_sms = 0;
+    // With prefill_overlap: remaining suffixes of at least this many tokens run beside decode
+    // rounds; shorter ones run alone. Unset uses mixed_forward_min_tokens, which still decides
+    // which requests may interrupt a long prompt.
+    std::optional<std::uint32_t> prefill_overlap_min_tokens;
+    // With prefill_overlap: prefill makes room for decode rounds on the expert helper, too. The
+    // results do not depend on it.
+    bool prefill_helper_yields = true;
     // Retained-idle eviction to RAM, in seconds, for the paged-Program identities
     // (qwen3.8-flash-next, qwen4-35b-a3b and mistral5-nano). Unset selects 30 for them with RAM
     // enabled, otherwise 0. Explicit nonzero values require such an identity and the RAM tier; 0
@@ -304,6 +326,23 @@ struct EngineOptions {
     // Unset selects 200000; 0 evicts only to cover the demand. An explicit value requires a
     // paged-Program identity and an enabled idle timeout.
     std::optional<std::uint32_t> kv_idle_headroom;
+    // Paged-Program idle expiry with an expert floor. While the KV extents the expert cache can
+    // hold are fewer than kv_expert_floor tokens, rounded up to whole extents, every idle chat but
+    // the newest leaves after kv_idle_floor_timeout seconds, whatever the demand. Otherwise a chat
+    // whose last reply ended with a tool call stays kv_idle_tool_timeout seconds instead of
+    // kv_idle_timeout. Unset selects 522240 tokens, 15 and 60 seconds for mistral5-nano with an
+    // expert helper, and no floor and kv_idle_timeout for every ending elsewhere. Explicit values
+    // require a paged-Program identity and an enabled idle timeout; the times are positive, and the
+    // one below the floor is at most the other two.
+    std::optional<std::uint32_t> kv_expert_floor;
+    std::optional<std::uint32_t> kv_idle_floor_timeout;
+    std::optional<std::uint32_t> kv_idle_tool_timeout;
+    // Paged-Program identities: a local JSON-lines file that records every idle phase and what
+    // fills the KV pool, without text or request ids, for tools/debug/kv_idle/analyze_idle_log.py.
+    // Empty writes none.
+    std::filesystem::path kv_idle_log_path;
+    // Whether an idle log that cannot be opened stops the start; else a warning is printed.
+    bool kv_idle_log_required         = true;
     std::size_t kv_ram_capacity_bytes = 0;
     // Retained system prefixes share the RAM budget; zero disables capture.
     std::uint32_t kv_ram_system_prompts = 0;
@@ -340,7 +379,9 @@ struct EngineOptions {
     std::uint64_t ngram_ram_capacity_bytes = 0;
     // mistral5-nano only: pinned host RAM for the routed-expert records its VRAM slots do not hold;
     // nullopt pins every one of them, a smaller pool leaves the rest to be read from the artifact
-    // on demand. Other targets reject a value.
+    // on demand. With expert_helper_pci it sizes the second copies of the helper's records instead,
+    // 8 GiB when unset, and the experts whose only home is host RAM are pinned besides. Other
+    // targets reject a value.
     std::optional<std::uint64_t> expert_ram_capacity_bytes;
     // Qwen4-family identities only: stem for a private timestamped per-start directory of
     // cumulative routes-<sequence>-<unix seconds>.json snapshots. The stem itself is untouched. A
@@ -350,8 +391,20 @@ struct EngineOptions {
     // speculative-round and request statistics, appended as JSONL (Flash-Next writes the online
     // picker's schema 1, qwen4-35b-a3b and mistral5-nano the chain controller's schema 3).
     std::filesystem::path speculation_log_path;
-    // Flash-Next only: optional startup-selected gfx1201 expert-compute helper. A full PCI
-    // domain:bus:device.function; unset leaves ordinary CUDA-only execution unchanged.
+    // mistral5-nano with expert_helper_pci only: a local file of the server's own decode counts per
+    // expert, read to place the experts and updated while serving; empty uses the compiled counts.
+    std::filesystem::path expert_counts_path;
+    // mistral5-nano with expert_helper_pci only: whether the primary's cache can take a copy of any
+    // expert at home on the helper, read back from the helper while serving, or only of those that
+    // expert_ram_capacity_bytes holds in host RAM.
+    bool expert_mirror_any = false;
+    // mistral5-nano only: the matrix that the logits come from. Mxfp8Rescore needs MTP.
+    OutputHead output_head = OutputHead::Bf16;
+    // mistral5-nano with expert_helper_pci only: a local history of the server's expert use, one
+    // JSON line of counts per ten minutes with decode rounds; empty for none.
+    std::filesystem::path expert_counts_history_path;
+    // Flash-Next and mistral5-nano: optional startup-selected gfx1201 expert-compute helper. A full
+    // PCI domain:bus:device.function; unset leaves ordinary CUDA-only execution unchanged.
     std::optional<std::string> expert_helper_pci;
     // Flash-Next with expert_helper_pci only: static or adaptive expert residency.
     ExpertResidencyOptions expert_residency;
@@ -635,6 +688,8 @@ struct ReasoningEffortCapabilities {
 struct PromptCapabilities {
     bool enable_thinking = false;
     ReasoningEffortCapabilities reasoning_effort;
+    // Decoding enforces a JSON schema only with OutputConstraint::strict; false means always.
+    bool schema_enforcement_optional = false;
 };
 
 enum class OutputConstraintKind : std::uint8_t {
@@ -771,6 +826,21 @@ enum class RecoveryEventKind : std::uint8_t {
     ReplayDiscarded,
     Finished,
     Exhausted,
+    // A loop was cut and the attempt continues before it.
+    LoopCut,
+    // A short exact loop was found but runs on.
+    LoopKept,
+};
+
+// Positions count the attempt's generated tokens.
+struct ShortLoopEvidence {
+    // One-based position of the first repeated token, and the unit's length.
+    std::size_t position = 0;
+    std::uint32_t period = 0;
+    // Repeated tokens when the loop was proved.
+    std::uint32_t repeated = 0;
+    // The attempt's tokens that remain, an appended reasoning close excluded.
+    std::size_t kept_tokens = 0;
 };
 
 // Host-only diagnostics, never model output. Delivered by wait() on its caller thread,
@@ -789,6 +859,8 @@ struct RecoveryEvent {
     // Present on RetryStarted: the actual complete profile for that attempt.
     std::optional<ResolvedSamplingParameters> sampling;
     std::optional<bool> enable_thinking;
+    // Present on LoopKept, and on LoopCut for a short loop.
+    std::optional<ShortLoopEvidence> loop;
 };
 
 class OutputSink {
@@ -879,6 +951,16 @@ struct GenerationRecoveryStats {
     // True exclusion count for the request. RecoveryEvent CycleExclusion lines are
     // powers-of-two samples and are not this total.
     std::uint32_t cycle_exclusions = 0;
+    // Loops cut from reasoning, those that closed it instead, and looping tool calls that were
+    // drawn again. None of them consumes an attempt.
+    std::uint32_t reasoning_loop_cuts   = 0;
+    std::uint32_t reasoning_loop_closes = 0;
+    std::uint32_t tool_loop_redraws     = 0;
+
+    [[nodiscard]] std::uint32_t loop_cuts() const noexcept {
+        return reasoning_loop_cuts + reasoning_loop_closes + tool_loop_redraws;
+    }
+
     // Corroborated reasoning replay omitted from answer publication; tokens remain in usage/KV.
     std::uint32_t framing_repairs          = 0;
     std::uint32_t discarded_content_tokens = 0;

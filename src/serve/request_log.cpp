@@ -156,6 +156,9 @@ Json request_json(const RequestLogContext& context) {
                                               : Json(nullptr)},
                 {"thinking_token_budget_param", context.thinking_token_budget_param},
                 {"enable_thinking", context.enable_thinking},
+                {"thinking_off_replaced", context.hide_reasoning},
+                {"output_token_allowance", context.output_token_allowance},
+                {"json_schema_strict_defaulted", context.schema_strict_defaulted},
                 {"preserve_thinking", context.preserve_thinking},
                 {"preserve_thinking_semantic_change", context.preserve_thinking_semantic_change},
                 {"sampling", sampler_json(context.sampling)}};
@@ -336,6 +339,9 @@ RequestLogContext make_request_log_context(std::uint64_t id, std::string protoco
     context.enable_thinking                    = prepared.enable_thinking;
     context.preserve_thinking                  = prepared.preserve_thinking;
     context.preserve_thinking_semantic_change  = prepared.preserve_thinking_semantic_change;
+    context.hide_reasoning                     = prepared.hide_reasoning;
+    context.output_token_allowance             = prepared.output_token_allowance;
+    context.schema_strict_defaulted            = prepared.schema_strict_defaulted;
     context.sampling                           = prepared.sampling;
     context.synchronous_prepare_seconds        = synchronous_prepare_seconds;
     return context;
@@ -379,8 +385,10 @@ std::string format_request_start(const RequestLogContext& context) {
         << (context.requested_output_tokens_client_set ? "(client)" : "(server default)")
         << " tools=" << context.tool_count
         << " tool_choice=" << tool_choice_name(context.tool_choice)
-        << " tool_history=" << (context.has_tool_history ? "yes" : "no")
-        << " thinking=" << (context.enable_thinking ? "on" : "off")
+        << " tool_history=" << (context.has_tool_history ? "yes" : "no") << " thinking="
+        << (context.hide_reasoning    ? "low (off requested)"
+            : context.enable_thinking ? "on"
+                                      : "off")
         << " preserve_thinking=" << (context.preserve_thinking ? "on" : "off")
         << " preserve_change=" << (context.preserve_thinking_semantic_change ? "yes" : "no")
         << " prepare_sync=" << std::fixed << std::setprecision(0)
@@ -407,6 +415,10 @@ const char* recovery_stage_name(ninfer::RecoveryEventKind kind) noexcept {
         return "finished";
     case ninfer::RecoveryEventKind::Exhausted:
         return "exhausted";
+    case ninfer::RecoveryEventKind::LoopCut:
+        return "loop_cut";
+    case ninfer::RecoveryEventKind::LoopKept:
+        return "loop_kept";
     }
     return "unknown";
 }
@@ -423,6 +435,10 @@ std::string format_recovery_event(std::uint64_t request_id, const ninfer::Recove
         << " framing_repairs=" << event.framing_repairs
         << " discarded_content_tokens=" << event.discarded_content_tokens
         << " gen=" << event.generated_tokens << " remaining=" << event.remaining_tokens;
+    if (event.loop) {
+        out << " loop_position=" << event.loop->position << " loop_period=" << event.loop->period
+            << " loop_repeated=" << event.loop->repeated << " kept=" << event.loop->kept_tokens;
+    }
     if (event.sampling) {
         const auto& sampling = *event.sampling;
         out << " p_less=" << sampling.p_less << " temperature=" << sampling.temperature
@@ -675,6 +691,9 @@ std::string format_server_start_json(const std::string& server_instance_id,
              {"default_thinking_token_budget", options.default_thinking_token_budget
                                                    ? Json(*options.default_thinking_token_budget)
                                                    : Json(nullptr)},
+             {"thinking_off_budget",
+              options.thinking_off_budget ? Json(*options.thinking_off_budget) : Json(nullptr)},
+             {"default_json_schema_strict", options.default_json_schema_strict},
              {"default_preserve_thinking", options.preserve_thinking}};
     record["artifact"] = Json{{"path", options.artifact_path},
                               {"size_bytes", std::move(artifact_size)},
@@ -821,6 +840,9 @@ std::string format_request_done_json(const std::string& server_instance_id,
                               {"discarded_reasoning_tokens", recovery.discarded_reasoning_tokens},
                               {"framing_repairs", recovery.framing_repairs},
                               {"discarded_content_tokens", recovery.discarded_content_tokens},
+                              {"reasoning_loop_cuts", recovery.reasoning_loop_cuts},
+                              {"reasoning_loop_closes", recovery.reasoning_loop_closes},
+                              {"tool_loop_redraws", recovery.tool_loop_redraws},
                               {"prefill_samples", recovery.prefill_samples},
                               {"prefill_tokens", recovery.prefill_tokens},
                               {"prepare_seconds", recovery.prepare_seconds},
@@ -865,6 +887,10 @@ const char* recovery_event_kind_name(ninfer::RecoveryEventKind kind) {
         return "finished";
     case ninfer::RecoveryEventKind::Exhausted:
         return "exhausted";
+    case ninfer::RecoveryEventKind::LoopCut:
+        return "loop_cut";
+    case ninfer::RecoveryEventKind::LoopKept:
+        return "loop_kept";
     }
     return "unknown";
 }
@@ -884,6 +910,12 @@ std::string format_recovery_event_json(const std::string& server_instance_id,
     record["discarded_content_tokens"]   = event.discarded_content_tokens;
     record["generated_tokens"]           = event.generated_tokens;
     record["remaining_tokens"]           = event.remaining_tokens;
+    if (event.loop) {
+        record["loop"] = Json{{"position", event.loop->position},
+                              {"period", event.loop->period},
+                              {"repeated", event.loop->repeated},
+                              {"kept_tokens", event.loop->kept_tokens}};
+    }
     if (event.sampling) { record["sampling"] = sampler_json(*event.sampling); }
     if (event.enable_thinking.has_value()) { record["enable_thinking"] = *event.enable_thinking; }
     return record.dump();

@@ -5,6 +5,7 @@
 #include <ninfer/targets/qwen3_6/frontend.h>
 
 #include <cuda_runtime_api.h>
+#include <cstdint>
 #include <exception>
 #include <span>
 #include <vector>
@@ -28,6 +29,11 @@ fill_token_mask_row(const OutputSession& output, const ops::SamplingConfig& conf
                     std::span<const TokenId> tokens, std::span<const std::int32_t> parents,
                     std::span<std::uint32_t> words, std::size_t token_domain = kTokenDomain);
 
+// How an exchange moves its data. Dma leaves the SMs to the target. Kernel does not wait for other
+// streams' copies: the device runs those of one direction in turn, whatever the streams'
+// priorities, so a round would wait for a whole expert record of a prefill beside it.
+enum class TokenMaskCopies : std::uint8_t { Dma, Kernel };
+
 // Program-owned, startup-sized exchange. Its address and pinned/device buffers
 // remain stable for every captured graph. Host copies are fixed-size 1D copies of
 // device staging: drivers may refuse to update 2D graph copies that touch host
@@ -40,7 +46,8 @@ public:
     // Initializes staging on `compute`; submissions use that stream or wait for
     // its startup work before using the exchange on another compute stream.
     TokenMaskExchange(Tensor masks, Tensor sampling, Tensor nodes, cudaStream_t compute,
-                      std::size_t token_domain = kTokenDomain);
+                      std::size_t token_domain = kTokenDomain,
+                      TokenMaskCopies copies   = TokenMaskCopies::Dma);
     ~TokenMaskExchange();
     TokenMaskExchange(const TokenMaskExchange&)            = delete;
     TokenMaskExchange& operator=(const TokenMaskExchange&) = delete;
@@ -75,6 +82,9 @@ private:
     void fill();
     [[nodiscard]] std::uint32_t* host_mask(std::size_t row) const;
     [[nodiscard]] const std::uint32_t* device_mask(std::size_t row) const;
+    // One contiguous copy between or within host and device memory.
+    void copy(void* destination, const void* source, std::size_t bytes, cudaMemcpyKind kind,
+              cudaStream_t stream) const;
 
     cudaEvent_t candidates_ready_ = nullptr;
     cudaEvent_t masks_ready_      = nullptr;
@@ -82,6 +92,7 @@ private:
     Tensor sampling_;
     Tensor nodes_;
     const std::size_t token_domain_;
+    const TokenMaskCopies copies_;
     const std::size_t words_;
     const std::size_t width_;
     const std::size_t capacity_;

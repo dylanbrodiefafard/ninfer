@@ -51,6 +51,10 @@ SATURATION_SEEDS = (
     1732050807568877293,
     2236067977499789696,
     5772156649015328606,
+    6931471805599453094,
+    2645751311064590590,
+    3316624790355399849,
+    1202056903159594285,
 )
 CORPUS_ORDER_SEED = 20260811
 
@@ -73,6 +77,8 @@ class TargetProfile:
     chain_log: bool = False
     # Whether it runs under CUDA Graphs (mistral5-nano runs without them).
     cuda_graph: bool = True
+    # The most requests ninfer-serve admits at once for it (--max-concurrency).
+    max_concurrency: int = 12
 
 
 TARGETS = {
@@ -98,6 +104,7 @@ TARGETS = {
         kv_dtypes=("fp8",),
         chain_log=True,
         cuda_graph=False,
+        max_concurrency=24,
     ),
 }
 SPECULATIVE_MODES = {
@@ -260,6 +267,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="optional Chat Completions messages JSON used instead of --saturation-fixture",
     )
     parser.add_argument(
+        "--saturation-panel",
+        type=Path,
+        default=None,
+        help="JSON panel of different conversations (tools/bench/make_concurrency_panel.py) used "
+        "instead of --saturation-fixture: slot i sends conversation i, so a smaller C runs a "
+        "prefix of a larger one's",
+    )
+    parser.add_argument(
         "--saturation-thinking",
         action="store_true",
         help="override fixture thinking for decode-saturation (default: fixture/manifest value)",
@@ -364,8 +379,8 @@ def validate_args(args: argparse.Namespace) -> None:
     if len(args.concurrency) != len(set(args.concurrency)):
         raise corpus.CampaignError("duplicate --concurrency value")
     for concurrency in args.concurrency:
-        if concurrency < 1 or concurrency > 12:
-            raise corpus.CampaignError("--concurrency must be in [1, 12]")
+        if concurrency < 1:
+            raise corpus.CampaignError("--concurrency must be positive")
     if len(args.suite) != len(set(args.suite)):
         raise corpus.CampaignError("duplicate --suite value")
 
@@ -397,6 +412,10 @@ def build_points(artifacts: Sequence[tuple[str, Path]], args: argparse.Namespace
     points: list[Point] = []
     for target, artifact in artifacts:
         profile = TARGETS[target]
+        if max(args.concurrency) > profile.max_concurrency:
+            raise corpus.CampaignError(
+                f"--concurrency for {target} must be in [1, {profile.max_concurrency}]"
+            )
         kv_dtype = args.kv_dtype or profile.kv_dtypes[0]
         if kv_dtype not in profile.kv_dtypes:
             raise corpus.CampaignError(
@@ -445,9 +464,43 @@ def build_points(artifacts: Sequence[tuple[str, Path]], args: argparse.Namespace
     return points
 
 
+def panel_fixtures(path: Path, max_new: int, concurrency: int) -> list[corpus.Fixture]:
+    """The first C conversations of a saturation panel, one per slot and all different."""
+    try:
+        slots = json.loads(path.expanduser().read_text(encoding="utf-8"))["slots"]
+        resolved = [
+            corpus.Fixture(
+                name=slot["name"],
+                messages=slot["messages"],
+                thinking=True,
+                max_new=max_new,
+                suite="panel",
+                category=slot["kind"],
+                tools=slot.get("tools"),
+            )
+            for slot in slots[:concurrency]
+        ]
+    except (OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
+        raise corpus.CampaignError(f"failed to read --saturation-panel: {exc!r}") from exc
+    if len(resolved) != concurrency:
+        raise corpus.CampaignError(
+            f"--saturation-panel holds {len(resolved)} conversations, C={concurrency} needs one each"
+        )
+    if len({json.dumps(fixture.messages) for fixture in resolved}) != concurrency:
+        raise corpus.CampaignError("--saturation-panel repeats a conversation")
+    return resolved
+
+
 def saturation_job_fixtures(
     fixtures: dict[str, corpus.Fixture], args: argparse.Namespace, concurrency: int
 ) -> list[corpus.Fixture]:
+    panel = getattr(args, "saturation_panel", None)
+    if panel is not None:
+        if getattr(args, "saturation_fixtures", None) or args.saturation_messages is not None:
+            raise corpus.CampaignError(
+                "--saturation-panel excludes --saturation-fixture and --saturation-messages"
+            )
+        return panel_fixtures(panel, args.decode_tokens, concurrency)
     names = getattr(args, "saturation_fixtures", None)
     if not names:
         legacy = getattr(args, "saturation_fixture", None)
@@ -1408,6 +1461,10 @@ def run_point(
         campaign_end,
     )
     report["seed_block"] = getattr(args, "seed_block", 0)
+    if getattr(args, "saturation_panel", None) is not None:
+        report["saturation_panel_sha256"] = hashlib.sha256(
+            args.saturation_panel.expanduser().read_bytes()
+        ).hexdigest()
     report["workload_order"] = workload_order(point, report["seed_block"])
     log_path = chain_log_path(point, server_log, args)
     if log_path is not None:

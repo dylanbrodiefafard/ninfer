@@ -1,6 +1,7 @@
 #include "ops/r9700/moe_helper_experts_grouped.h"
 
 #include "ops/r9700/moe_helper_common.h"
+#include "ops/r9700/moe_mxfp4_decode.h"
 
 #include <hip/hip_runtime.h>
 
@@ -37,15 +38,23 @@ namespace {
 //   combine  per token t < N: y[t,:] = the FP32 sum of its active entries' BF16 contributions in
 //            route-slot order j = 0..9, starting from +0, then stores FP32 or rounds once to BF16.
 //
+// The extents above are Flash-Next's. Nano (H 768, I 4096, no gate, MXFP4G32, A16 only) runs the
+// same kernels with its own planes: up items (job, g in [0,16)) over K = 768 write
+// gated[p][32 r + rho] = BF16(act(s_u U x)) for record tiles r = 8 g .. +7, and down items
+// (job, g in [0,3)) run over K = 4096.
+//
 // The GEMM kernels are persistent: each workgroup claims items from a counter in order (the next
 // claim is in flight while an item runs), so the largest jobs start first and the partial ones
 // fill the tail. Every contribution is computed by exactly one item and summed by the combine in
 // slot order: no float atomics, and a token's output does not depend on its sorted position or on
-// which workgroup computed it. The contributions round trip through memory: an expert-major down
-// pass is what reads each record once per job, and a token's ten contributions come from ten
-// different items. BF16 storage halves that traffic (measured at N = 16384, mixed codecs: the
-// combine 0.79 to 0.48 ms); merging each token in the down item that completes it instead
-// leaves that item waiting on scattered reads (measured 3x slower at N = 16384).
+// which workgroup computed it. With MoeHelperExpertsArgs::yield_while the workgroups give their
+// places to other streams' work at item boundaries (gemm_kernel).
+//
+// The contributions round trip through memory: an expert-major down pass is what reads each record
+// once per job, and a token's ten contributions come from ten different items. BF16 storage halves
+// that traffic (measured at N = 16384, mixed codecs: the combine 0.79 to 0.48 ms); merging each
+// token in the down item that completes it instead leaves that item waiting on scattered reads
+// (measured 3x slower at N = 16384).
 //
 // Cost model (measured on the R9700 with a WMMA microbenchmark): a BF16 16x16x16 WMMA issues
 // every 16 cycles per SIMD; vector ALU instructions do not overlap it (each adds about one issue
@@ -141,9 +150,9 @@ constexpr float kE4m3Max         = 448.0F;
 static_assert(kQuantizeLaneUnits * 4 * 32 == kMoeIntermediate);
 
 // Combine kernel.
-constexpr int kCombineThreads = 128;
-constexpr int kRowVectors     = kMoeHidden / 4;
-static_assert(kRowVectors % kCombineThreads == 0);
+// Threads of a combine workgroup for rows of `hidden` elements, a divisor of its four-element
+// vectors: 128 of Flash-Next's 640, 96 of Nano's 192.
+constexpr int combine_threads(int hidden) { return hidden == kNanoMoe.hidden ? 96 : 128; }
 
 // Control words of the workspace region.
 constexpr int kClaimGateUp = 0;
@@ -161,6 +170,11 @@ struct alignas(16) Job {
 // 32-bit indices are exact: every product below is at most 10 * 16384 * 2560 < 2^31.
 static_assert(static_cast<std::int64_t>(kRoutes) * kMoeHelperExpertsMaxTokens * kMoeHidden <
               (std::int64_t{1} << 31));
+// Nano's largest product is a gated row's, 10 * 16384 * 4096; its BF16 byte offsets, twice that,
+// also fit (run_item's activation sources).
+static_assert(static_cast<std::int64_t>(kRoutes) * kMoeHelperExpertsMaxTokens *
+                  kNanoMoe.intermediate * 2 <
+              (std::int64_t{1} << 31));
 
 [[nodiscard]] constexpr std::int64_t ceil_div(std::int64_t a, std::int64_t b) {
     return (a + b - 1) / b;
@@ -175,10 +189,10 @@ constexpr std::size_t align256(std::size_t bytes) { return (bytes + 255) / 256 *
 //   token_of       U32 [R]: token of sorted position p
 //   weight_of      FP32 [R]: route weight of sorted position p
 //   position       I32 [R]: sorted position of entry e, -1 when inactive
-//   gated          BF16 [R][640] by sorted position
-//   down_codes     E4M3 [R][640] by sorted position (A8)
-//   down_scales    FP32 [R] by sorted position (A8)
-//   contributions  BF16 [R][2560] by sorted position
+//   gated          BF16 [R][I] by sorted position
+//   down_codes     E4M3 [R][I] by sorted position (A8; empty at Nano)
+//   down_scales    FP32 [R] by sorted position (A8; empty at Nano)
+//   contributions  BF16 [R][H] by sorted position
 struct Layout {
     std::size_t counts;
     std::size_t jobs;
@@ -197,8 +211,11 @@ constexpr std::int64_t max_jobs(std::int64_t routes) {
     return ceil_div(routes, kJobTokens) + kMoeHelperExperts;
 }
 
-constexpr Layout layout_of(std::int32_t capacity) {
+constexpr Layout layout_of(const MoeGeometry& geometry, std::int32_t capacity) {
     const auto routes = static_cast<std::size_t>(kRoutes) * static_cast<std::size_t>(capacity);
+    const auto hidden = static_cast<std::size_t>(geometry.hidden);
+    const auto inner  = static_cast<std::size_t>(geometry.intermediate);
+    const bool a8     = geometry == kFlashNextMoe;
     const auto blocks =
         static_cast<std::size_t>(ceil_div(static_cast<std::int64_t>(routes), kGroupEntries));
     Layout layout{};
@@ -211,10 +228,10 @@ constexpr Layout layout_of(std::int32_t capacity) {
     layout.weight_of     = layout.token_of + align256(routes * 4);
     layout.position      = layout.weight_of + align256(routes * 4);
     layout.gated         = layout.position + align256(routes * 4);
-    layout.down_codes    = layout.gated + align256(routes * kMoeIntermediate * 2);
-    layout.down_scales   = layout.down_codes + align256(routes * kMoeIntermediate);
-    layout.contributions = layout.down_scales + align256(routes * 4);
-    layout.bytes         = layout.contributions + align256(routes * kMoeHidden * 2);
+    layout.down_codes    = layout.gated + align256(routes * inner * 2);
+    layout.down_scales   = layout.down_codes + (a8 ? align256(routes * inner) : 0);
+    layout.contributions = layout.down_scales + (a8 ? align256(routes * 4) : 0);
+    layout.bytes         = layout.contributions + align256(routes * hidden * 2);
     return layout;
 }
 
@@ -235,6 +252,8 @@ struct GroupParams {
 struct GemmParams {
     const std::uint32_t* control;
     std::uint32_t* claims;
+    const std::uint32_t* yield_while; // null: every workgroup stays
+    std::int32_t staying_from;        // the first workgroup that stays although the word is set
     const Job* jobs;
     // A16: BF16 x (gate|up) or gated (down). A8: E4M3 x codes (gate|up) or down_codes (down).
     const std::uint8_t* activations;
@@ -244,7 +263,8 @@ struct GemmParams {
     const float* matrix_scales;
     std::uint16_t* gated;
     std::uint16_t* contributions;
-    std::uint32_t books[3]; // A16, per scaled table: the F3 book, or kE2m1Book for NVFP4
+    // A16, per scaled table: the F3 book, or kE2m1Book for NVFP4 and MXFP4.
+    std::uint32_t books[3];
     // A8, per matrix of a plane (gate and up, or down twice): the F3 book's entries as E4M3
     // bytes, entry v in byte v of {fp8_books[m][1]:fp8_books[m][0]}.
     std::uint32_t fp8_books[2][2];
@@ -476,6 +496,10 @@ __global__ void __launch_bounds__(kGroupThreads) scatter_routes_kernel(const Gro
 
 // --- Planes --------------------------------------------------------------------------------------
 
+// What a plane's item stores per (route entry, row): the BF16 SwiGLU product of its gate and up
+// rows, the BF16 clamped ReLU² of its up row, or the BF16 route contribution of its down row.
+enum class PlaneOutput : std::uint8_t { GatedProduct, ClampedRelu2, Contribution };
+
 // gate|up plane: K = 2560 over 40 stages; A rows are x rows of the entries' tokens. A record tile
 // r holds gate rows 16 r .. +15 (local rows 0..15) and up rows 16 r .. +15 (local rows 16..31).
 struct GateUpPlane {
@@ -486,6 +510,9 @@ struct GateUpPlane {
     static constexpr int kChunkFirst = 0;
     static constexpr int kTileChunks = 20;
     static constexpr int kRowLength  = kMoeHidden;
+
+    static constexpr MoeGeometry kGeometry = kFlashNextMoe;
+    static constexpr PlaneOutput kOutput   = PlaneOutput::GatedProduct;
 
     __device__ __forceinline__ static int a_row(const GemmParams& p, int position) {
         return static_cast<int>(p.token_of[position]);
@@ -503,10 +530,54 @@ struct DownPlane {
     static constexpr int kTileChunks = 5;
     static constexpr int kRowLength  = kMoeIntermediate;
 
+    static constexpr MoeGeometry kGeometry = kFlashNextMoe;
+    static constexpr PlaneOutput kOutput   = PlaneOutput::Contribution;
+
     __device__ __forceinline__ static int a_row(const GemmParams& /*p*/, int position) {
         return position;
     }
 };
+
+// Nano up plane: K = 768 over 12 stages; A rows are x rows of the entries' tokens. A record tile r
+// holds up rows 32 r .. +31.
+struct NanoUpPlane {
+    static constexpr MoeGeometry kGeometry = kNanoMoe;
+    static constexpr PlaneOutput kOutput   = PlaneOutput::ClampedRelu2;
+
+    static constexpr int kStages     = kGeometry.hidden / kStageK;
+    static constexpr int kGroups     = static_cast<int>(kGeometry.gate_up_tiles()) / kItemTiles;
+    static constexpr int kTables     = 1; // E2M1
+    static constexpr int kClaim      = kClaimGateUp;
+    static constexpr int kChunkFirst = 0;
+    static constexpr int kTileChunks = static_cast<int>(kGeometry.gate_up_k_chunks());
+    static constexpr int kRowLength  = kGeometry.hidden;
+
+    __device__ __forceinline__ static int a_row(const GemmParams& p, int position) {
+        return static_cast<int>(p.token_of[position]);
+    }
+};
+
+// Nano down plane: K = 4096 over 64 stages; A rows are the entries' gated rows. A record tile r
+// holds down rows 32 r .. +31.
+struct NanoDownPlane {
+    static constexpr MoeGeometry kGeometry = kNanoMoe;
+    static constexpr PlaneOutput kOutput   = PlaneOutput::Contribution;
+
+    static constexpr int kStages     = kGeometry.intermediate / kStageK;
+    static constexpr int kGroups     = static_cast<int>(kGeometry.down_tiles()) / kItemTiles;
+    static constexpr int kTables     = 1; // E2M1
+    static constexpr int kClaim      = kClaimDown;
+    static constexpr int kChunkFirst = static_cast<int>(kGeometry.gate_up_chunks());
+    static constexpr int kTileChunks = static_cast<int>(kGeometry.down_k_chunks());
+    static constexpr int kRowLength  = kGeometry.intermediate;
+
+    __device__ __forceinline__ static int a_row(const GemmParams& /*p*/, int position) {
+        return position;
+    }
+};
+
+static_assert(NanoUpPlane::kGroups * kItemTiles == kNanoMoe.gate_up_tiles() &&
+              NanoDownPlane::kGroups * kItemTiles == kNanoMoe.down_tiles());
 
 static_assert(GateUpPlane::kGroups * kItemTiles * 20 == kMoeGateUpChunks &&
               DownPlane::kGroups * kItemTiles * 5 == kMoeDownChunks);
@@ -514,10 +585,25 @@ static_assert(GateUpPlane::kGroups * kItemTiles * 20 == kMoeGateUpChunks &&
 template <class Plane>
 inline constexpr bool kGateUp = std::is_same_v<Plane, GateUpPlane>;
 
+// The matrix (0 gate, 1 up, 2 down) of the plane's row r (n-block r of A16).
+template <class Plane>
+constexpr int plane_matrix(int r) {
+    return Plane::kOutput == PlaneOutput::GatedProduct   ? r
+           : Plane::kOutput == PlaneOutput::ClampedRelu2 ? 1
+                                                         : 2;
+}
+
 // SiLU in FP32 with the hardware exp2 and reciprocal (about 1 ulp each): z / (1 + exp(-z)). For
 // z below about -88 the reciprocal of the infinite denominator is +0, giving -0.
 __device__ __forceinline__ float silu_fast(float z) {
     return z * __builtin_amdgcn_rcpf(1.0F + __builtin_amdgcn_exp2f(-z * 1.4426950408889634F));
+}
+
+// act(h) = max(0, 16 tanh(h / 16))^2 in FP32 with the hardware exp2 and reciprocal.
+__device__ __forceinline__ float clamped_relu2_fast(float h) {
+    return clamped_relu2(
+        h, [](float v) { return __builtin_amdgcn_exp2f(v); },
+        [](float v) { return __builtin_amdgcn_rcpf(v); });
 }
 
 // --- Codecs --------------------------------------------------------------------------------------
@@ -652,6 +738,48 @@ struct Nvfp4TileCodec {
     }
 };
 
+struct Mxfp4TileCodec {
+    static constexpr int kChunkBytes = static_cast<int>(kMoeMxfp4ChunkBytes);
+
+    struct Raw {
+        std::uint32_t words[2][4]; // [r][j]
+        std::uint32_t scales;      // bytes k = 0..3 of lane L
+    };
+
+    __device__ __forceinline__ static Raw load(RecordBytes chunk, std::uint32_t unit_lane,
+                                               std::uint32_t k0) {
+        Raw raw;
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                raw.words[r][j] = load_record<std::uint32_t>(
+                    chunk + (mxfp4_words_offset(unit_lane, static_cast<std::uint32_t>(j)) + 4 * k0 +
+                             8 * r));
+            }
+        }
+        raw.scales = load_record<std::uint32_t>(chunk + mxfp4_scales_offset(unit_lane));
+        return raw;
+    }
+
+    // Row r's scaled table: its 32-K UE8M0 scale through the E2M1 table.
+    __device__ __forceinline__ static U32x4 table(const Raw& raw, const std::uint8_t* /*book*/,
+                                                  const std::uint8_t* e2m1, std::uint32_t k0, int r,
+                                                  int /*half*/) {
+        const std::uint32_t scale = (raw.scales >> (8 * (k0 + 2 * r))) & 0xFFU;
+        return *reinterpret_cast<const U32x4*>(e2m1 + 16 * scale);
+    }
+
+    template <int J>
+    __device__ __forceinline__ static WmmaBf16 decode(const Raw& raw, const U32x4& table, int r) {
+        const ScaledE2m1Table scaled{{table.x, table.y}, {table.z, table.w}};
+        std::uint32_t run[4];
+        decode_mxfp4_run(raw.words[r][J], scaled, run);
+        const U32x4 pairs = {run[0], run[1], run[2], run[3]};
+        return __builtin_bit_cast(WmmaBf16, pairs);
+    }
+};
+
 // A8 half-tile codecs: in stage half hc, lane (n, h) reads units u = 0, 1 at record lanes
 // L_u = 4 (n % 8) + 2 hc + u and its row unit k: the code words its WMMAs (u, p) read in its half
 // h (run 2 p + h), and the row's scale bytes.
@@ -751,8 +879,10 @@ struct A16 {
     static constexpr int kRowBytes       = 144;
     static constexpr int kElementBytes   = 2;
 
-    template <bool F3>
-    using Codec = std::conditional_t<F3, F3TileCodec, Nvfp4TileCodec>;
+    template <MoeExpertCodec C>
+    using Codec = std::conditional_t<
+        C == MoeExpertCodec::F3G32, F3TileCodec,
+        std::conditional_t<C == MoeExpertCodec::Mxfp4G32, Mxfp4TileCodec, Nvfp4TileCodec>>;
 
     template <int M>
     struct Acc {
@@ -782,14 +912,13 @@ struct A16 {
             : n(lane % 16), h(lane / 16), tile(kItemTiles * group + wave),
               k0(static_cast<std::uint32_t>(n / 8)) {
             // gate|up: row 0 gate (book 0), row 1 up (book 1); down: both rows the down book.
-            books[0] = lds;
-            books[1] = lds + (kGateUp<Plane> ? kTableBytes : 0);
-            e2m1     = lds + (Plane::kTables - 1) * kTableBytes;
+            books[0]  = lds;
+            books[1]  = lds + (kGateUp<Plane> ? kTableBytes : 0);
+            e2m1      = lds + (Plane::kTables - 1) * kTableBytes;
+            scales[0] = p.matrix_scales[3 * expert + plane_matrix<Plane>(0)];
             if constexpr (kGateUp<Plane>) {
-                scales[0] = p.matrix_scales[3 * expert];
-                scales[1] = p.matrix_scales[3 * expert + 1];
+                scales[1] = p.matrix_scales[3 * expert + plane_matrix<Plane>(1)];
             } else {
-                scales[0] = p.matrix_scales[3 * expert + 2];
                 scales[1] = scales[0];
             }
         }
@@ -835,7 +964,8 @@ struct A16 {
         }
 
         // One m-block: gate|up writes gated row 16 tile + n of each token (gate in n-block 0, up
-        // in n-block 1); down writes contribution rows 32 tile + n and 32 tile + 16 + n.
+        // in n-block 1); Nano up writes gated rows 32 tile + n and 32 tile + 16 + n, and down
+        // contribution rows of the same numbers.
         __device__ __forceinline__ void finish_block(const GemmParams& p, int first, int count,
                                                      int mb, const WmmaF32& acc0,
                                                      const WmmaF32& acc1) const {
@@ -848,10 +978,15 @@ struct A16 {
                     if constexpr (kGateUp<Plane>) {
                         p.gated[position * kMoeIntermediate + 16 * tile + n] =
                             bf16_round(silu_fast(acc0[e] * scales[0]) * (acc1[e] * scales[1]));
+                    } else if constexpr (Plane::kOutput == PlaneOutput::ClampedRelu2) {
+                        std::uint16_t* row =
+                            p.gated + position * Plane::kGeometry.intermediate + 32 * tile + n;
+                        row[0]  = bf16_round(clamped_relu2_fast(acc0[e] * scales[0]));
+                        row[16] = bf16_round(clamped_relu2_fast(acc1[e] * scales[1]));
                     } else {
                         const float weight = p.weight_of[position];
                         std::uint16_t* row =
-                            p.contributions + position * kMoeHidden + 32 * tile + n;
+                            p.contributions + position * Plane::kGeometry.hidden + 32 * tile + n;
                         row[0]  = bf16_round(acc0[e] * scales[0] * weight);
                         row[16] = bf16_round(acc1[e] * scales[1] * weight);
                     }
@@ -890,8 +1025,8 @@ struct A8 {
     static constexpr int kRowBytes       = 80;
     static constexpr int kElementBytes   = 1;
 
-    template <bool F3>
-    using Codec = std::conditional_t<F3, F3HalfCodec, Nvfp4HalfCodec>;
+    template <MoeExpertCodec C>
+    using Codec = std::conditional_t<C == MoeExpertCodec::F3G32, F3HalfCodec, Nvfp4HalfCodec>;
 
     template <int M>
     struct Acc {
@@ -1054,6 +1189,16 @@ struct A8 {
     };
 };
 
+// A16: builds the workgroup's MXFP4 table: entry s is the ScaledE2m1Table of scale byte s, exact
+// for the scale bytes a record may hold and unspecified for the others.
+__device__ __forceinline__ void build_mxfp4_table(std::uint8_t* lds) {
+    for (int scale = static_cast<int>(threadIdx.x); scale < kScaleCodes;
+         scale += static_cast<int>(blockDim.x)) {
+        reinterpret_cast<ScaledE2m1Table*>(lds)[scale] =
+            scaled_e2m1_table(static_cast<std::uint32_t>(scale));
+    }
+}
+
 // A16: builds the workgroup's scaled tables: table i, scale byte s, entry v = BF16(book_i[v] * s).
 template <int Tables>
 __device__ __forceinline__ void build_tables(std::uint8_t* lds, const std::uint32_t (&books)[3]) {
@@ -1098,10 +1243,10 @@ constexpr int gemm_lds_bytes() {
 
 // One item: the job's tokens (M m-blocks) times the wave's record rows over Plane::kStages stages
 // of 64 K (see "Pipeline").
-template <class Profile, class Plane, bool F3, int M>
+template <class Profile, class Plane, MoeExpertCodec C, int M>
 __device__ __forceinline__ void run_item(const GemmParams& p, std::uint8_t* lds, const Job& job,
                                          int group) {
-    using Codec            = typename Profile::template Codec<F3>;
+    using Codec            = typename Profile::template Codec<C>;
     constexpr int kThreads = Profile::kWaves * kWaveSize;
     constexpr int kAhead   = Profile::kRecordAhead;
     constexpr int kSets    = Profile::kActivationSets;
@@ -1228,35 +1373,35 @@ __device__ __forceinline__ void run_item(const GemmParams& p, std::uint8_t* lds,
 
 // One item, specialized on the job's codec and m-block count (both uniform over the workgroup), so
 // a stage's fragment loads and WMMAs are straight-line code the compiler can overlap.
-template <class Profile, class Plane, bool F3>
+template <class Profile, class Plane, MoeExpertCodec C>
 __device__ __forceinline__ void run_job(const GemmParams& p, std::uint8_t* lds, const Job& job,
                                         int group) {
     const int m_blocks =
         (__builtin_amdgcn_readfirstlane(static_cast<int>(job.shape & 0xFFFFU)) + 15) / 16;
     switch (m_blocks) {
     case 1:
-        run_item<Profile, Plane, F3, 1>(p, lds, job, group);
+        run_item<Profile, Plane, C, 1>(p, lds, job, group);
         break;
     case 2:
-        run_item<Profile, Plane, F3, 2>(p, lds, job, group);
+        run_item<Profile, Plane, C, 2>(p, lds, job, group);
         break;
     case 3:
-        run_item<Profile, Plane, F3, 3>(p, lds, job, group);
+        run_item<Profile, Plane, C, 3>(p, lds, job, group);
         break;
     case 4:
-        run_item<Profile, Plane, F3, 4>(p, lds, job, group);
+        run_item<Profile, Plane, C, 4>(p, lds, job, group);
         break;
     case 5:
-        run_item<Profile, Plane, F3, 5>(p, lds, job, group);
+        run_item<Profile, Plane, C, 5>(p, lds, job, group);
         break;
     case 6:
-        run_item<Profile, Plane, F3, 6>(p, lds, job, group);
+        run_item<Profile, Plane, C, 6>(p, lds, job, group);
         break;
     case 7:
-        run_item<Profile, Plane, F3, 7>(p, lds, job, group);
+        run_item<Profile, Plane, C, 7>(p, lds, job, group);
         break;
     default:
-        run_item<Profile, Plane, F3, kMBlocks>(p, lds, job, group);
+        run_item<Profile, Plane, C, kMBlocks>(p, lds, job, group);
         break;
     }
 }
@@ -1265,31 +1410,57 @@ __device__ __forceinline__ void run_job(const GemmParams& p, std::uint8_t* lds, 
 // jobs' items are exhausted. Grid: kGemmBlocksPerUnit per WGP, block Profile::kWaves waves, dynamic
 // LDS gemm_lds_bytes<Profile, Plane>(); compiled for Profile::kWavesPerEu waves per SIMD (A16 four,
 // at most 256 VGPRs; A8 eight, at most 192), so two workgroups share a WGP.
+//
+// With yield_while the grid is kYieldGrids times as large. A workgroup that finds the word set
+// after an item leaves, and one of those still to be dispatched continues once it gets a place.
+// The last kGemmBlocksPerUnit per WGP, from staying_from on, never leave early: each runs until no
+// item is left, so every item is computed however often the others left. Leaving must not lose a
+// claimed item, so a claim then follows its predecessor's item and the read of the word, which
+// costs two round trips per item. The word is only a hint: its read is relaxed, and no data
+// depends on it. Its device-scope load goes to the L2, so it sees the current value.
 template <class Profile, class Plane>
 __global__ void __launch_bounds__(Profile::kWaves* kWaveSize)
     __attribute__((amdgpu_waves_per_eu(Profile::kWavesPerEu))) gemm_kernel(const GemmParams p) {
     extern __shared__ __attribute__((aligned(16))) std::uint8_t lds[];
     __shared__ int s_item;
-    if constexpr (std::is_same_v<Profile, A16>) { build_tables<Plane::kTables>(lds, p.books); }
+    if constexpr (Plane::kGeometry.record_codecs == MoeRecordCodecs::Mxfp4G32) {
+        build_mxfp4_table(lds);
+    } else if constexpr (std::is_same_v<Profile, A16>) {
+        build_tables<Plane::kTables>(lds, p.books);
+    }
     const int items = static_cast<int>(p.control[kJobCount]) * Plane::kGroups;
-    // Thread 0 claims the next item when an item starts, so the claim's round trip overlaps the
-    // item; it publishes the claim in s_item after the item, whose barriers ordered every wave's
-    // read of the previous value before that write.
+    // Only Nano takes the word (moe_helper_experts); the other kernels keep the plain loop.
+    const bool yields = Plane::kGeometry == kNanoMoe && p.yield_while != nullptr;
+    const bool stays  = static_cast<int>(blockIdx.x) >= p.staying_from;
+    // Without yield_while thread 0 claims the next item when an item starts, so the claim's round
+    // trip overlaps the item. It publishes the claim in s_item after the item, whose barriers
+    // ordered every wave's read of the previous value before that write.
     if (threadIdx.x == 0) { s_item = static_cast<int>(atomicAdd(p.claims + Plane::kClaim, 1U)); }
     for (;;) {
         lds_barrier(); // also publishes the A16 tables before the first item
         const int item = s_item;
         if (item >= items) { return; }
         std::uint32_t next = 0;
-        if (threadIdx.x == 0) { next = atomicAdd(p.claims + Plane::kClaim, 1U); }
+        if (threadIdx.x == 0 && !yields) { next = atomicAdd(p.claims + Plane::kClaim, 1U); }
         const Job& job  = p.jobs[item / Plane::kGroups];
         const int group = item % Plane::kGroups;
-        if ((job.entry & 1U) != 0) {
-            run_job<Profile, Plane, true>(p, lds, job, group);
+        if constexpr (Plane::kGeometry.record_codecs == MoeRecordCodecs::Mxfp4G32) {
+            run_job<Profile, Plane, MoeExpertCodec::Mxfp4G32>(p, lds, job, group);
+        } else if ((job.entry & 1U) != 0) {
+            run_job<Profile, Plane, MoeExpertCodec::F3G32>(p, lds, job, group);
         } else {
-            run_job<Profile, Plane, false>(p, lds, job, group);
+            run_job<Profile, Plane, MoeExpertCodec::Nvfp4G16>(p, lds, job, group);
         }
-        if (threadIdx.x == 0) { s_item = static_cast<int>(next); }
+        if (threadIdx.x == 0) {
+            if (yields) {
+                const bool leaves =
+                    !stays && __hip_atomic_load(p.yield_while, __ATOMIC_RELAXED,
+                                                __HIP_MEMORY_SCOPE_AGENT) != 0;
+                next = leaves ? static_cast<std::uint32_t>(items)
+                              : atomicAdd(p.claims + Plane::kClaim, 1U);
+            }
+            s_item = static_cast<int>(next);
+        }
     }
 }
 
@@ -1352,13 +1523,16 @@ std::array<std::uint32_t, 2> fp8_book(std::uint32_t book) {
 
 // --- Combine -------------------------------------------------------------------------------------
 
-// Grid: min(max_tokens, kCombineBlocksPerUnit per WGP), block kCombineThreads; token t by
+// Grid: min(max_tokens, kCombineBlocksPerUnit per WGP), block combine_threads(Hidden); token t by
 // workgroup t mod grid. Each thread reads four columns of each active entry's BF16 contribution
 // (eight bytes), sums them in FP32, then stores 16 FP32 bytes or eight BF16 bytes (one rounding
 // per column). No LDS or barriers. Rows t >= N are not written;
-// y is 16-byte aligned and its row stride is 2560 elements in the selected output dtype.
-template <MoeHelperOutputDtype Dtype>
-__global__ void __launch_bounds__(kCombineThreads) combine_kernel(const CombineParams p) {
+// y is 16-byte aligned and its row stride is Hidden elements in the selected output dtype.
+template <MoeHelperOutputDtype Dtype, int Hidden>
+__global__ void __launch_bounds__(combine_threads(Hidden)) combine_kernel(const CombineParams p) {
+    constexpr int kRowVectors = Hidden / 4;
+    constexpr int kThreads    = combine_threads(Hidden);
+    static_assert(kRowVectors % kThreads == 0);
     const int tokens          = token_count(p.tokens, p.max_tokens);
     const auto* contributions = reinterpret_cast<const U32x2*>(p.contributions);
     for (int t = static_cast<int>(blockIdx.x); t < tokens; t += static_cast<int>(gridDim.x)) {
@@ -1368,8 +1542,8 @@ __global__ void __launch_bounds__(kCombineThreads) combine_kernel(const CombineP
             positions[j] = __builtin_amdgcn_readfirstlane(p.position[t * kRoutes + j]);
         }
 #pragma unroll
-        for (int c = 0; c < kRowVectors / kCombineThreads; ++c) {
-            const int column = static_cast<int>(threadIdx.x) + kCombineThreads * c;
+        for (int c = 0; c < kRowVectors / kThreads; ++c) {
+            const int column = static_cast<int>(threadIdx.x) + kThreads * c;
             float4 sum       = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
 #pragma unroll
             for (int j = 0; j < kRoutes; ++j) {
@@ -1400,6 +1574,10 @@ __global__ void __launch_bounds__(kCombineThreads) combine_kernel(const CombineP
 constexpr int kGemmBlocksPerUnit     = 2;
 constexpr int kCombineBlocksPerUnit  = 16;
 constexpr int kQuantizeBlocksPerUnit = 8;
+// Grids of a GEMM kernel with yield_while, all but one of which may leave early. A round's call
+// displaces about one grid, and about three such calls fall into one kernel of a 4096-token
+// prefill call at Nano. Workgroups that find no item left cost their dispatch only.
+constexpr int kYieldGrids = 6;
 
 template <class Kernel, class Params>
 void launch(Kernel kernel, int grid, int threads, int lds_bytes, const Params& params,
@@ -1417,8 +1595,9 @@ void launch(Kernel kernel, int grid, int threads, int lds_bytes, const Params& p
 
 } // namespace
 
-std::size_t moe_helper_grouped_workspace_bytes(std::int32_t max_tokens) {
-    return layout_of(max_tokens).bytes;
+std::size_t moe_helper_grouped_workspace_bytes(const MoeGeometry& geometry,
+                                               std::int32_t max_tokens) {
+    return layout_of(geometry, max_tokens).bytes;
 }
 
 namespace {
@@ -1453,6 +1632,27 @@ void launch_a16_gemms(const MoeHelperExpertsArgs& args, GemmParams gemm, const s
            gemm_lds_bytes<A16, DownPlane>(), gemm, stream, "down launch");
 }
 
+void launch_nano_gemms(const MoeHelperExpertsArgs& args, GemmParams gemm,
+                       const std::uint16_t* gated, int units, hipStream_t stream) {
+    const int staying = kGemmBlocksPerUnit * units;
+    const int grid    = args.yield_while != nullptr ? kYieldGrids * staying : staying;
+    gemm.yield_while  = args.yield_while;
+    gemm.staying_from = grid - staying;
+    gemm.activations  = reinterpret_cast<const std::uint8_t*>(args.x);
+    launch(&gemm_kernel<A16, NanoUpPlane>, grid, A16::kWaves * kWaveSize,
+           gemm_lds_bytes<A16, NanoUpPlane>(), gemm, stream, "up launch");
+    gemm.activations = reinterpret_cast<const std::uint8_t*>(gated);
+    launch(&gemm_kernel<A16, NanoDownPlane>, grid, A16::kWaves * kWaveSize,
+           gemm_lds_bytes<A16, NanoDownPlane>(), gemm, stream, "down launch");
+}
+
+template <MoeHelperOutputDtype Dtype, int Hidden>
+void launch_combine(const CombineParams& params, int units, hipStream_t stream) {
+    launch(&combine_kernel<Dtype, Hidden>,
+           std::min(params.max_tokens, kCombineBlocksPerUnit * units), combine_threads(Hidden), 0,
+           params, stream, "combine launch");
+}
+
 void launch_a8_gemms(const MoeHelperExpertsArgs& args, GemmParams gemm,
                      const QuantizeParams& quantize, int units, hipStream_t stream) {
     const int grid   = kGemmBlocksPerUnit * units;
@@ -1478,9 +1678,10 @@ void launch_a8_gemms(const MoeHelperExpertsArgs& args, GemmParams gemm,
 
 } // namespace
 
-void moe_helper_experts_grouped(const MoeHelperExpertsArgs& args, std::byte* region,
-                                std::int32_t capacity, int device, hipStream_t stream) {
-    const Layout layout = layout_of(capacity);
+void moe_helper_experts_grouped(const MoeHelperExpertsArgs& args, const MoeGeometry& geometry,
+                                std::byte* region, std::int32_t capacity, int device,
+                                hipStream_t stream) {
+    const Layout layout = layout_of(geometry, capacity);
     auto* control       = reinterpret_cast<std::uint32_t*>(region);
     auto* jobs          = reinterpret_cast<Job*>(region + layout.jobs);
     auto* token_of      = reinterpret_cast<std::uint32_t*>(region + layout.token_of);
@@ -1519,18 +1720,22 @@ void moe_helper_experts_grouped(const MoeHelperExpertsArgs& args, std::byte* reg
     const QuantizeParams quantize{
         gated, control + kEntryCount, reinterpret_cast<std::uint8_t*>(region + layout.down_codes),
         reinterpret_cast<float*>(region + layout.down_scales), kRoutes * args.max_tokens};
-    if (args.activation == MoeHelperActivationProfile::A8) {
+    if (geometry == kNanoMoe) {
+        launch_nano_gemms(args, gemm, gated, units, stream);
+    } else if (args.activation == MoeHelperActivationProfile::A8) {
         launch_a8_gemms(args, gemm, quantize, units, stream);
     } else {
         launch_a16_gemms(args, gemm, gated, units, stream);
     }
 
     const CombineParams combine{args.tokens, position, contributions, args.y, args.max_tokens};
-    const auto combine_kernel_ptr = args.output_dtype == MoeHelperOutputDtype::Bf16
-                                        ? &combine_kernel<MoeHelperOutputDtype::Bf16>
-                                        : &combine_kernel<MoeHelperOutputDtype::Fp32>;
-    launch(combine_kernel_ptr, std::min(args.max_tokens, kCombineBlocksPerUnit * units),
-           kCombineThreads, 0, combine, stream, "combine launch");
+    if (geometry == kNanoMoe) {
+        launch_combine<MoeHelperOutputDtype::Fp32, kNanoMoe.hidden>(combine, units, stream);
+    } else if (args.output_dtype == MoeHelperOutputDtype::Bf16) {
+        launch_combine<MoeHelperOutputDtype::Bf16, kFlashNextMoe.hidden>(combine, units, stream);
+    } else {
+        launch_combine<MoeHelperOutputDtype::Fp32, kFlashNextMoe.hidden>(combine, units, stream);
+    }
 }
 
 void moe_helper_quantize_rows(const std::uint16_t* x, const std::uint32_t* rows,

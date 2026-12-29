@@ -45,16 +45,18 @@ struct Package {
 
     // The checkpoint's published Thinking and Instruct presets.
     [[nodiscard]] static ModelSamplingDefaults sampling_defaults(std::string_view model);
-    // Rejects unsupported draft windows/heads/verify widths, context checkpoints, Vision, INT8 or
-    // FP8 KV, sparse or Sage attention, eager execution, a missing n-gram table, a prefill chunk
-    // above one MoE call and a context beyond the QSA state capacity; std::invalid_argument names
-    // the option. The identity-owned options (validate_identity_options, startup_options.h) are
-    // admitted before this runs.
+    // Rejects more than twelve concurrent requests, unsupported draft windows/heads/verify widths,
+    // context checkpoints, Vision, INT8 or FP8 KV, sparse or Sage attention, eager execution, a
+    // missing n-gram table, a prefill chunk above one MoE call and a context beyond the QSA state
+    // capacity; std::invalid_argument names the option. The identity-owned options
+    // (validate_identity_options, startup_options.h) are admitted before this runs.
     static void validate_options(const EngineOptions& options);
     // Reads the host resources and starts streaming dense tensors at stable addresses. The
     // Reader and device must outlive the LoadedModel, whose destruction joins the stream whether
-    // or not a Program was built; Program construction joins it before the first dense read.
+    // or not a Program was built; Program construction joins it before the first dense read. No
+    // option changes what this target loads.
     [[nodiscard]] static std::unique_ptr<LoadedModel> start_load(const artifact::Reader& reader,
+                                                                 const EngineOptions& options,
                                                                  DeviceContext& device,
                                                                  artifact::LoadProgress* progress);
     [[nodiscard]] static Frontend make_frontend(const LoadedModel& model);

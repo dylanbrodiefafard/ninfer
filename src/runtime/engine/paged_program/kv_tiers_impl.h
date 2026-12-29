@@ -30,6 +30,9 @@ bool EngineProgram::capture_retained_lane(std::uint32_t lane, std::uint64_t* ram
     if (impl_->idle_capture_ids.at(lane) != 0) { return false; }
     // A continuation the RAM tier cannot hold is written straight to disk before the caller
     // releases the lane; until it is durable the capture is deferred (or waited for).
+    if (impl_->idle_log) {
+        impl_->idle_log->decide(Clock::now(), lane, runtime::MoveReason::Pages);
+    }
     const auto outcome =
         impl_->capture(impl_->record(lane), ram_entry_id, may_block, attempt_ram_ids, false, false,
                        0, Impl::CaptureSnapshot::ComputeStream, Impl::OversizeRoute::Disk);
@@ -52,7 +55,11 @@ void EngineProgram::restore_ram_entry(std::uint32_t lane, std::uint64_t entry_id
         if (!entry.lane) {
             throw std::logic_error(leaf_message("RAM restore lost its reservation"));
         }
-        auto& state = impl_->program.state();
+        entry.reserve_tokens  = plan.base_.reserve_tokens_;
+        entry.start_unlogged  = true;
+        entry.restore_started = Clock::now();
+        entry.system_restored = impl_->ram->is_system_prompt(entry_id);
+        auto& state           = impl_->program.state();
         tier::RamRestoreTarget target;
         target.text_dst_pages      = pages_for_tokens(frontier);
         target.text                = &state.pages(*entry.lane);
@@ -118,6 +125,7 @@ void EngineProgram::restore_disk_entry(std::uint32_t lane, std::uint64_t entry_i
     }
     const auto frontier = plan.summary().reusable_prompt_tokens;
     try {
+        const auto restore_started = Clock::now();
         auto host = impl_->disk->load_host(entry_id, plan.summary().disk_committed_generation);
         if (!host) {
             throw runtime::CacheRestoreFailure(leaf_message("disk source is unavailable"));
@@ -126,7 +134,10 @@ void EngineProgram::restore_disk_entry(std::uint32_t lane, std::uint64_t entry_i
         if (!entry.lane) {
             throw std::logic_error(leaf_message("disk restore lost its reservation"));
         }
-        auto& state = impl_->program.state();
+        entry.reserve_tokens  = plan.base_.reserve_tokens_;
+        entry.start_unlogged  = true;
+        entry.restore_started = restore_started;
+        auto& state           = impl_->program.state();
         tier::DiskRestoreTarget target;
         target.text_dst_pages       = pages_for_tokens(frontier);
         target.text                 = &state.pages(*entry.lane);
@@ -275,6 +286,10 @@ bool EngineProgram::copy_hold_cancel_settled() const {
 void EngineProgram::shutdown_kv_tiers(const LoadProgress& progress) {
     if (impl_->tiers_shutdown) { return; }
     impl_->tiers_shutdown = true;
+    if (impl_->idle_log) {
+        impl_->idle_log->stop(impl_->log_moment());
+        impl_->idle_log.reset();
+    }
     for (std::uint32_t lane = 0; lane < static_cast<std::uint32_t>(impl_->program.lanes());
          ++lane) {
         impl_->lane_activity(lane);

@@ -17,6 +17,7 @@
 #include "ops/moe_a8_activation_reference.h"
 #include "ops/moe_expert_record_reference.h"
 #include "ops/op_check.h"
+#include "ops/r9700/hip_test_support.h"
 #include "ops/r9700/moe_helper_experts_grouped.h"
 
 #include <hip/hip_runtime.h>
@@ -47,6 +48,7 @@
 
 using namespace ninfer;
 using namespace ninfer::test::moe_record;
+using namespace ninfer::test::r9700;
 
 namespace {
 
@@ -133,121 +135,8 @@ using Profile     = ops::MoeHelperActivationProfile;
 
 const char* profile_name(Profile profile) { return profile == Profile::A8 ? "A8" : "A16"; }
 
-void hip_check(hipError_t status, const char* what) {
-    if (status != hipSuccess) {
-        throw std::runtime_error(std::string(what) + ": " + hipGetErrorString(status));
-    }
-}
-
-template <class T>
-class DeviceArray {
-public:
-    explicit DeviceArray(std::size_t count) : count_(count) {
-        void* pointer = nullptr;
-        hip_check(hipMalloc(&pointer, count * sizeof(T)), "hipMalloc");
-        data_ = static_cast<T*>(pointer);
-    }
-
-    ~DeviceArray() { (void)hipFree(data_); }
-
-    DeviceArray(const DeviceArray&)            = delete;
-    DeviceArray& operator=(const DeviceArray&) = delete;
-
-    [[nodiscard]] T* data() const noexcept { return data_; }
-
-    void upload(const T* host, std::size_t count, std::size_t offset = 0) {
-        hip_check(hipMemcpy(data_ + offset, host, count * sizeof(T), hipMemcpyHostToDevice),
-                  "upload");
-    }
-
-    void upload(const std::vector<T>& host) { upload(host.data(), host.size()); }
-
-    [[nodiscard]] std::vector<T> download() const {
-        std::vector<T> host(count_);
-        hip_check(hipMemcpy(host.data(), data_, count_ * sizeof(T), hipMemcpyDeviceToHost),
-                  "download");
-        return host;
-    }
-
-    void fill_bytes(int value) {
-        hip_check(hipMemset(data_, value, count_ * sizeof(T)), "hipMemset");
-    }
-
-private:
-    T* data_ = nullptr;
-    std::size_t count_;
-};
-
-// Host memory registered with HIP and mapped into the device, as the expert-helper mailbox's
-// response payload is: data() is the device alias, and the host reads the bytes directly.
-template <class T>
-class MappedHostArray {
-public:
-    explicit MappedHostArray(std::size_t count) : count_(count) {
-        const std::size_t bytes = (count * sizeof(T) + 4095) / 4096 * 4096;
-        host_                   = static_cast<T*>(std::aligned_alloc(4096, bytes));
-        if (host_ == nullptr) { throw std::bad_alloc(); }
-        try {
-            hip_check(hipHostRegister(host_, bytes, hipHostRegisterMapped), "hipHostRegister");
-        } catch (...) {
-            std::free(host_);
-            throw;
-        }
-        void* alias = nullptr;
-        if (hipHostGetDevicePointer(&alias, host_, 0) != hipSuccess) {
-            (void)hipHostUnregister(host_);
-            std::free(host_);
-            throw std::runtime_error("hipHostGetDevicePointer failed");
-        }
-        alias_ = static_cast<T*>(alias);
-    }
-
-    ~MappedHostArray() {
-        (void)hipHostUnregister(host_);
-        std::free(host_);
-    }
-
-    MappedHostArray(const MappedHostArray&)            = delete;
-    MappedHostArray& operator=(const MappedHostArray&) = delete;
-
-    [[nodiscard]] T* data() const noexcept { return alias_; }
-
-    [[nodiscard]] T* host() const noexcept { return host_; }
-
-    [[nodiscard]] std::vector<T> download() const { return std::vector<T>(host_, host_ + count_); }
-
-    void fill_bytes(int value) { std::memset(host_, value, count_ * sizeof(T)); }
-
-private:
-    T* host_  = nullptr;
-    T* alias_ = nullptr;
-    std::size_t count_;
-};
-
 // Where a Run's y lives: device memory, or host memory mapped into the device.
 enum class YMemory : std::uint8_t { Device, MappedHost };
-
-float bf16_round(float value) {
-    std::uint32_t bits = 0;
-    std::memcpy(&bits, &value, 4);
-    bits          = (bits + 0x7FFFU + ((bits >> 16) & 1U)) & 0xFFFF0000U;
-    float rounded = 0.0F;
-    std::memcpy(&rounded, &bits, 4);
-    return rounded;
-}
-
-std::uint16_t bf16_bits(float bf16_value) {
-    std::uint32_t bits = 0;
-    std::memcpy(&bits, &bf16_value, 4);
-    return static_cast<std::uint16_t>(bits >> 16);
-}
-
-float bf16_value(std::uint16_t bits) {
-    const std::uint32_t word = static_cast<std::uint32_t>(bits) << 16;
-    float value              = 0.0F;
-    std::memcpy(&value, &word, 4);
-    return value;
-}
 
 // The shared A8 rule on BF16 rows of `width` (given as floats), by the shared host codec
 // (ops/moe_a8_activation_reference.h), which is independent of the device's conversion
@@ -604,12 +493,6 @@ private:
     std::unique_ptr<MappedHostArray<std::uint16_t>> mapped_y_;
 };
 
-float bits_float(std::uint32_t bits) {
-    float value = 0.0F;
-    std::memcpy(&value, &bits, 4);
-    return value;
-}
-
 // Tokens whose rows the oracle checks: every routed token up to kOracleTokens, else
 // kOracleTokens of them evenly spaced (the FP64 oracle costs about 5M multiply-adds per entry).
 constexpr std::size_t kOracleTokens = 512;
@@ -777,43 +660,6 @@ int verify(const std::string& label, const Fixture& fixture, const BankState& ba
     }
     return failures;
 }
-
-int expect_rejected(const std::string& label, const std::function<void()>& call) {
-    try {
-        call();
-    } catch (const std::invalid_argument&) { return 0; }
-    std::cerr << label << ": invalid call was accepted\n";
-    return 1;
-}
-
-bool select_r9700() {
-    int count = 0;
-    if (hipGetDeviceCount(&count) != hipSuccess) { return false; }
-    for (int device = 0; device < count; ++device) {
-        hipDeviceProp_t properties{};
-        hip_check(hipGetDeviceProperties(&properties, device), "hipGetDeviceProperties");
-        if (std::strncmp(properties.gcnArchName, "gfx1201", 7) == 0) {
-            hip_check(hipSetDevice(device), "hipSetDevice");
-            return true;
-        }
-    }
-    return false;
-}
-
-class Stream {
-public:
-    Stream() { hip_check(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking), "stream"); }
-
-    ~Stream() { (void)hipStreamDestroy(stream_); }
-
-    Stream(const Stream&)            = delete;
-    Stream& operator=(const Stream&) = delete;
-
-    [[nodiscard]] hipStream_t get() const noexcept { return stream_; }
-
-private:
-    hipStream_t stream_ = nullptr;
-};
 
 // Calls of different extents and profiles, decode-round and prefill, sharing one workspace with no
 // host synchronization between them: queued back to back on one stream, then captured into one HIP
@@ -1146,8 +992,9 @@ int run() {
         store.upload(record.data(), record.size(), fixture->offsets[r]);
     }
     // A decode-round workspace, and a prefill workspace that also serves decode-round extents.
-    ops::MoeHelperExpertsWorkspace workspace(ops::kMoeHelperPersistentMaxTokens);
-    ops::MoeHelperExpertsWorkspace prefill(kPrefillCapacity);
+    ops::MoeHelperExpertsWorkspace workspace(ops::kFlashNextMoe,
+                                             ops::kMoeHelperPersistentMaxTokens);
+    ops::MoeHelperExpertsWorkspace prefill(ops::kFlashNextMoe, kPrefillCapacity);
     const BankState wide      = make_bank(RecordSet::Wide, 7U);
     const BankState subnormal = make_bank(RecordSet::Subnormal, 8U);
 
@@ -1226,7 +1073,7 @@ int run() {
         // The production helper's workspace for twelve requests of eight verify columns: the
         // persistent route below 49 tokens and the grouped route up to 96 (whose cases also run
         // the A8 profile and the BF16 return).
-        ops::MoeHelperExpertsWorkspace verify(ops::kMoeHelperMaxTokens);
+        ops::MoeHelperExpertsWorkspace verify(ops::kFlashNextMoe, ops::kMoeHelperMaxTokens);
         check_case(
             {"T20 on the widest verify workspace", &wide, 20, 20, Routing::Skewed, 36U, &verify});
         check_case({"T96 widest verify round", &wide, 96, ops::kMoeHelperMaxTokens,
@@ -1244,7 +1091,7 @@ int run() {
     }
     {
         // The Op's capacity: every token routed, on a workspace of exactly that capacity.
-        ops::MoeHelperExpertsWorkspace full(ops::kMoeHelperExpertsMaxTokens);
+        ops::MoeHelperExpertsWorkspace full(ops::kFlashNextMoe, ops::kMoeHelperExpertsMaxTokens);
         check_case({"T16384 (capacity)", &wide, ops::kMoeHelperExpertsMaxTokens,
                     ops::kMoeHelperExpertsMaxTokens, Routing::Skewed, 32U, &full});
     }
@@ -1253,7 +1100,7 @@ int run() {
     const Inputs inputs = make_inputs(wide, 4, 4, Routing::Skewed, 21U);
     Run valid(*fixture, store, inputs);
     valid.set_bank(wide);
-    ops::MoeHelperExpertsWorkspace small(2);
+    ops::MoeHelperExpertsWorkspace small(ops::kFlashNextMoe, 2);
     failures += expect_rejected("max_tokens 0", [&] {
         auto args       = valid.args();
         args.max_tokens = 0;
@@ -1277,7 +1124,8 @@ int run() {
         ops::moe_helper_experts(args, workspace, nullptr);
     });
     failures += expect_rejected("workspace max_tokens 16385", [&] {
-        ops::MoeHelperExpertsWorkspace too_large(ops::kMoeHelperExpertsMaxTokens + 1);
+        ops::MoeHelperExpertsWorkspace too_large(ops::kFlashNextMoe,
+                                                 ops::kMoeHelperExpertsMaxTokens + 1);
     });
     failures += expect_rejected("misaligned y", [&] {
         auto args = valid.args();

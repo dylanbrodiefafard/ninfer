@@ -21,8 +21,8 @@ void require(bool valid, const char* message) {
 // layout in the protocol header.
 std::uint64_t oracle(std::uint64_t sequence, std::uint64_t layer, std::uint64_t status,
                      std::uint64_t columns, std::uint64_t compact) {
-    return sequence * (std::uint64_t{1} << 22) + (layer % 64) * (std::uint64_t{1} << 16) +
-           (status % 4) * (std::uint64_t{1} << 14) + (columns % 128) * 128 + compact % 128;
+    return sequence * (std::uint64_t{1} << 24) + (layer % 64) * (std::uint64_t{1} << 18) +
+           (status % 4) * (std::uint64_t{1} << 16) + (columns % 256) * 256 + compact % 256;
 }
 
 constexpr std::array<ExpertDecodeStatus, 3> kStatuses{
@@ -31,12 +31,12 @@ constexpr std::array<ExpertDecodeStatus, 3> kStatuses{
 
 int main() {
     const std::array<std::uint64_t, 5> sequences{0, 1, (std::uint64_t{1} << 32) + 1,
-                                                 0x2aaaaaaaaaaULL, kExpertSequenceLimit - 1};
+                                                 0xaaaaaaaaaaULL, kExpertSequenceLimit - 1};
     for (const std::uint64_t sequence : sequences) {
         for (std::uint32_t layer = 0; layer < 64; ++layer) {
             for (const ExpertDecodeStatus status : kStatuses) {
-                for (std::uint32_t columns = 0; columns < 128; ++columns) {
-                    for (std::uint32_t compact = 0; compact < 128; ++compact) {
+                for (std::uint32_t columns = 0; columns < 256; ++columns) {
+                    for (std::uint32_t compact = 0; compact < 256; ++compact) {
                         const auto word =
                             expert_decode_word(sequence, layer, status, columns, compact);
                         require(word == oracle(sequence, layer, static_cast<std::uint32_t>(status),
@@ -55,7 +55,7 @@ int main() {
                         require(expert_decode_packet_valid(word, layer, columns) == expected,
                                 "packet check disagrees with its definition");
                         require(!expert_decode_packet_valid(word, (layer + 1) % 64, columns) &&
-                                    !expert_decode_packet_valid(word, layer, (columns + 1) % 128),
+                                    !expert_decode_packet_valid(word, layer, (columns + 1) % 256),
                                 "packet check accepted another layer or width");
                         require(expert_decode_failed(word) ==
                                     (status == ExpertDecodeStatus::Failed),
@@ -68,14 +68,14 @@ int main() {
     // Out-of-range inputs are masked to their own field.
     const std::uint64_t sequence = (std::uint64_t{1} << 32) + 7;
     const auto reference         = expert_decode_word(sequence, 5, ExpertDecodeStatus::Work, 20, 9);
-    require(expert_decode_word(sequence, 5, ExpertDecodeStatus::Work, 20, 9 + 128) == reference,
-            "count 128 or more bled into another field");
-    require(expert_decode_word(sequence, 5, ExpertDecodeStatus::Work, 20 + 128, 9) == reference,
-            "columns 128 or more bled into another field");
+    require(expert_decode_word(sequence, 5, ExpertDecodeStatus::Work, 20, 9 + 256) == reference,
+            "count 256 or more bled into another field");
+    require(expert_decode_word(sequence, 5, ExpertDecodeStatus::Work, 20 + 256, 9) == reference,
+            "columns 256 or more bled into another field");
     require(expert_decode_word(sequence, 5 + 64, ExpertDecodeStatus::Work, 20, 9) == reference,
             "layer 64 or more bled into another field");
     // Raw status 0 (never published) is not a packet and not Failed.
-    const auto zero_status = reference & ~(std::uint64_t{3} << 14);
+    const auto zero_status = reference & ~(std::uint64_t{3} << 16);
     require(expert_decode_status(zero_status) == 0 &&
                 !expert_decode_packet_valid(zero_status, 5, 20) &&
                 !expert_decode_failed(zero_status),

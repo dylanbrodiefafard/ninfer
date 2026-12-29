@@ -59,7 +59,8 @@ preservation and guards. Its `--sanitizer` case covers B6/W12.
 - `targets/qwen3_6/test_recovery_executor.cpp` — executor cache policy: a resident prefix
   is prefilled in place, the longer host checkpoint wins, a failed admission restore is
   discarded and the requeued request is computed cold, and a failed recovery restore
-  cold-prefills the same lane without sticking that fallback. The live retain, copy,
+  cold-prefills the same lane without sticking that fallback. Prefill schedule cases cover
+  interruption, pacing thresholds, and steps that run beside decode rounds. The live retain, copy,
   abort, and RAM restore sequence is `targets/qwen3_6_27b/test_recovery_kv_real.cpp`. Its
   `--live-allocation all` cases inject suspension, post-DMA resume, and window-growth metadata
   failures, then check exact continuation state and next tokens/logprobs after retry. The
@@ -217,6 +218,28 @@ and decode and mid-prefill cancellation leave a later request unchanged. The sec
 Engine output with the target Program's own prefill and decode on a two-super-chunk prompt.
 In a HIP-enabled build, `ninfer_qwen3_8_flash_next_helper_real_test` runs the same executable's
 `--helper-smoke` mode with both variables and `NINFER_QWEN3_8_FLASH_NEXT_HELPER_PCI`.
+`ninfer_moe_helper_nano_test` runs the helper's expert kernel on the R9700 that
+`NINFER_MISTRAL5_NANO_HELPER_PCI` names, and `ninfer_moe_helper_nano_bench` on the one of its `--pci`;
+neither looks for a card itself, and both print its address.
+For a mistral5-nano expert helper, `ninfer_mistral5_nano_forward_split_real_test` needs only
+`NINFER_MISTRAL5_NANO_WEIGHTS` and the RTX 5090: a stand-in computes the helper's share there.
+`ninfer_mistral5_nano_expert_bank_real_test` also needs the R9700 and
+`NINFER_MISTRAL5_NANO_HELPER_PCI`, and compares every record of the bank with the artifact's; run
+both before the first start with a new helper or artifact.
+`ninfer_mistral5_nano_helper_replay_real_test` then runs the Engine with the helper, without and with
+drafts, through 13 and 16 chats, prefill staging and interruption, cancellation, forks, a full KV pool,
+a return from RAM and the expert floor, and holds every reported log probability to a replay without
+the helper; it also compares the RTX 5090's expert table and cached records with the artifact.
+`ninfer_mistral5_nano_helper_engine_mtp_real_test`, `ninfer_mistral5_nano_helper_live_tiers_mtp_real_test`
+and `ninfer_mistral5_nano_helper_loops_mtp_real_test` repeat those Engine modes with it; the last cuts
+forced loops in four chats at once in a KV pool without a spare page. These tests withhold device memory so that some experts are at
+home in host RAM only. The limits of the comparison, and those that replace them after the first
+measured run, are in `tests/targets/mistral5_nano/helper_replay_cases.h`; a run whose control is itself
+off by more than 3 in one token fails as proving nothing.
+`ninfer_mistral5_nano_helper_replay_one_queue_real_test` is the same run with
+`CUDA_DEVICE_MAX_CONNECTIONS=1`: the RTX 5090's streams of one priority then share a hardware queue, so
+a wait that was queued before the work that ends it hangs. All of these tests need about 39 GiB of available host memory: a start with the helper pins
+about 17 GiB beside the KV RAM tier and is refused unless 20 GiB stay available.
 `ninfer_artifact_direct_stream_real_test` needs only `NINFER_QWEN3_8_FLASH_NEXT_WEIGHTS`: it
 streams every routed record of that artifact and compares each with a direct read, without a GPU.
 The engine executable's `--reuse-parity` mode measures default versus independently shifted cold

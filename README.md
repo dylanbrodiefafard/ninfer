@@ -263,7 +263,8 @@ and repeated reasoning confirm an unproductive loop; legitimate repeats remain p
 Retries preserve the prompt and real tool results, omit the failed attempt from the retry context,
 and add feedback asking for progress. Already streamed text remains visible. If recovery fails after
 two retries, the request returns an error. Long reasoning alone does not trigger recovery; internal
-retries exclude media and raw output. See the [serving guide](docs/serving.md#function-tools) for the full conditions.
+retries exclude media and raw output. Mistral 5 Nano has no retries: a loop in its reasoning or tool
+arguments is cut and the same attempt continues from before it. See the [serving guide](docs/serving.md#function-tools) for the full conditions.
 
 ## Run
 
@@ -429,8 +430,8 @@ build/apps/ninfer-serve models/mistral5-nano-mxfp4-mxfp8.ninfer \
   --host 127.0.0.1 --port 8080 --max-context 131072 --max-concurrency 4
 ```
 
-One to twelve requests share the KV pool with the same retention, RAM/SSD tiers and suspension as
-the other models; prompts are processed in `--prefill-chunk` steps, 16,384 tokens by default.
+One to twenty-four requests share the KV pool with the same retention, RAM/SSD tiers and suspension as
+the other models (more than sixteen has not been measured yet); prompts are processed in `--prefill-chunk` steps, 16,384 tokens by default.
 P-less sampling defaults to temperature 1.0, chosen by the ladder benchmark. Reasoning effort is `low`,
 `high` (the default) or `max`, and reasoning cannot be disabled. Its MTP head drafts up to three
 tokens per round (`--spec mtp`, on by default with an adaptive draft count). Tool calls, forced

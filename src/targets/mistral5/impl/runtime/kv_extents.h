@@ -13,6 +13,7 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <algorithm>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -39,8 +40,8 @@ namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS {
  * and a KvLent extent's slots hold no copy and are never read through an expert table.
  *
  * Ordering. Extent transitions run on the compute stream in call order, between forward calls.
- * make_room enqueues an extent's borrow (ExpertResidency::borrow_copy_slots) before the caller maps
- * its pages: every reader of a dropped copy and every promotion into the extent precede the KV
+ * make_room has the store give the extents up (RoutedExpertStore::reclaim) before the caller maps
+ * their pages: every reader of a dropped copy and every promotion into the extent precede the KV
  * writes that follow on the compute stream. Tier producers record each lane's last submitted copy
  * with record_tier_copy; before closing or shrinking that lane, the adapter calls wait_tier_copy
  * for its fence and drains any disk restore the lane owns. give_back then returns fully free
@@ -74,21 +75,27 @@ public:
     // The S X copy slot addresses in slot order, for ExpertResidency.
     [[nodiscard]] std::span<std::byte* const> slot_addresses() const noexcept { return addresses_; }
 
+    // Extents that the residency holds.
+    [[nodiscard]] std::int32_t held_extents() const noexcept {
+        return static_cast<std::int32_t>(std::ranges::count(lent_, false));
+    }
+
     // Extents the residency can hold now: CacheHeld ones, and KvLent ones whose pages are all
     // free. Free pages below the region and in partly mapped extents are not lendable.
     [[nodiscard]] std::int32_t lendable_extents() const noexcept;
 
-    // Takes CacheHeld extents back, lowest first, until the pool has at least `pages` free pages
-    // or every extent is lent. Free plus withheld pages cover every materialization the pool's
-    // entitlement admits, so a shortfall remains only for growth the pool refuses anyway, which
-    // then fails with the pool's own error.
-    void make_room(std::uint32_t pages, ExpertResidency& experts);
+    // Takes CacheHeld extents back, the lowest ones, until the pool has at least `pages` free pages
+    // or every extent is lent. The store learns of all of them before any page returns, so that it
+    // moves no copy from one into the next. Free plus withheld pages cover every materialization
+    // the pool's entitlement admits, so a shortfall remains only for growth the pool refuses
+    // anyway, which then fails with the pool's own error.
+    void make_room(std::uint32_t pages, RoutedExpertStore& experts);
 
     // Lends fully free KvLent extents back to the residency, highest first, while at least one
     // extent of free pages remains outside them. That spare extent keeps a lane that grows and
     // shrinks across an extent boundary from taking back and lending the same extent every
     // request, which would drop its S copies each time.
-    void give_back(ExpertResidency& experts);
+    void give_back(RoutedExpertStore& experts);
 
     // Joins the event's previous record into the copy stream, then records the copy stream's
     // current work on it: the final use of a lane's pages and images by its tier copies.

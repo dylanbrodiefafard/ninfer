@@ -55,6 +55,8 @@ int main() {
              {ninfer::RecoveryEventKind::RetryPrefillComplete, "retry_prefill_complete"},
              {ninfer::RecoveryEventKind::ReplayDiscarded, "replay_discarded"},
              {ninfer::RecoveryEventKind::Finished, "finished"},
+             {ninfer::RecoveryEventKind::LoopCut, "loop_cut"},
+             {ninfer::RecoveryEventKind::LoopKept, "loop_kept"},
              {ninfer::RecoveryEventKind::Exhausted, "exhausted"}}) {
         recovery_event.kind                 = kind;
         recovery_event.cause                = "duplicate_tool_call";
@@ -65,6 +67,21 @@ int main() {
                               record.find("discarded_tool_calls=1") != std::string::npos,
                           "recovery log stage or duplicate-call accounting missing");
     }
+
+    ninfer::RecoveryEvent loop_event{.kind = ninfer::RecoveryEventKind::LoopCut};
+    loop_event.cause = "reasoning_loop";
+    loop_event.loop  = ninfer::ShortLoopEvidence{
+        .position = 183, .period = 2, .repeated = 128, .kept_tokens = 190};
+    const auto loop_json = nlohmann::json::parse(
+        ninfer::serve::format_recovery_event_json("server", 1, 105, loop_event));
+    failures += check(
+        format_recovery_event(105, loop_event)
+                .ends_with(" loop_position=183 loop_period=2 loop_repeated=128 kept=190") &&
+            loop_json.at("kind") == "loop_cut" &&
+            loop_json.at("loop") ==
+                nlohmann::json{
+                    {"position", 183}, {"period", 2}, {"repeated", 128}, {"kept_tokens", 190}},
+        "a cut loop's position is missing from a recovery log");
 
     bool protected_artifact_rejected = false;
     try {
@@ -159,7 +176,7 @@ int main() {
                       "server record artifact type mismatch");
     failures += check(server.at("schema_version") == kRequestLogSchemaVersion,
                       "server record schema mismatch");
-    failures += check(kRequestLogSchemaVersion == 24, "request-log schema is not version 24");
+    failures += check(kRequestLogSchemaVersion == 25, "request-log schema is not version 25");
     failures += check(server.at("event") == "server_start", "server event mismatch");
     failures += check(server.at("server").at("public_model_id") == "deployment-alias",
                       "resolved public model id missing");
@@ -314,12 +331,16 @@ int main() {
     failures += check(server.at("server").at("default_thinking_token_budget") == 16384,
                       "startup log lost server default reasoning cap");
     GenerationRequest inherited;
+    inherited.max_tokens = 4096;
     ServeOptions capped_server;
     capped_server.default_thinking_token_budget = 16384;
     const auto effective = resolve_request_semantics(inherited, capped_server, {});
     PreparedRequest capped_prepared;
-    capped_prepared.enable_thinking       = effective.enable_thinking;
-    capped_prepared.thinking_token_budget = effective.thinking_token_budget;
+    capped_prepared.enable_thinking         = effective.enable_thinking;
+    capped_prepared.thinking_token_budget   = effective.thinking_token_budget;
+    capped_prepared.hide_reasoning          = true;
+    capped_prepared.output_token_allowance  = 1026;
+    capped_prepared.schema_strict_defaulted = true;
     const auto capped_context =
         make_request_log_context(8, "openai_chat_completions", inherited, capped_prepared, 0.0);
     const auto inherited_log =
@@ -327,6 +348,15 @@ int main() {
     failures += check(inherited_log.at("request").at("thinking_token_budget") == 16384 &&
                           inherited_log.at("request").at("enable_thinking") == true,
                       "request log did not retain the effective inherited reasoning cap");
+    failures += check(inherited_log.at("request").at("thinking_off_replaced") == true &&
+                          inherited_log.at("request").at("output_token_allowance") == 1026 &&
+                          inherited_log.at("request").at("requested_output_tokens") == 4096 &&
+                          started.at("request").at("thinking_off_replaced") == false,
+                      "request log does not separate the client's output limit from the allowance");
+    failures += check(inherited_log.at("request").at("json_schema_strict_defaulted") == true &&
+                          started.at("request").at("json_schema_strict_defaulted") == false &&
+                          server.at("server").at("default_json_schema_strict") == false,
+                      "request log does not say that a schema became strict by default");
     failures += check(started.at("request").at("thinking_token_budget").is_null(),
                       "unlimited reasoning cap missing from resolved request diagnostics");
     failures += check(started.at("request").at("enable_thinking") == false,

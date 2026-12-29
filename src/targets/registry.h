@@ -148,6 +148,13 @@ construct_mistral5_nano(const EngineOptions& options, DeviceContext& device,
                         const artifact::Reader& reader,
                         std::chrono::steady_clock::time_point load_start);
 
+// Mistral 5 Nano with an expert helper keeps more CUDA streams busy than the default 8 hardware
+// queues hold, and streams that share one wait for each other. Sets CUDA_DEVICE_MAX_CONNECTIONS to
+// 32 for it unless the environment has a value. CUDA reads the variable once, so this comes before
+// the process's first CUDA call, while no other thread reads the environment. Opens the artifact
+// for its identity.
+void prepare_cuda_environment(const EngineOptions& options);
+
 [[nodiscard]] ConstructedTarget construct_target(const EngineOptions& options,
                                                  DeviceContext& device);
 

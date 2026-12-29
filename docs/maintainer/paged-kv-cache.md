@@ -22,7 +22,7 @@ algorithm and the CUDA kernel code are not specified here.
 
 ## 1. Requirements
 
-- Active requests with `max_concurrency=1..12` share every kind of growing KV capacity;
+- Active requests (`max_concurrency=1..12`, `1..24` on Mistral 5 Nano) share every kind of growing KV capacity;
 - A single request may use most of the capacity of the main KV pool; capacity is not split evenly
   per slot;
 - The physical KV of different requests need not be contiguous;

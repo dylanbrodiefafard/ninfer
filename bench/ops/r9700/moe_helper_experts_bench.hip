@@ -241,7 +241,7 @@ int main_impl(int argc, char** argv) {
     std::uint64_t* read_addresses = addresses_buffer.get();
     std::uint64_t* read_units     = units_buffer.get();
     std::uint32_t* sink           = sink_buffer.get();
-    MoeHelperExpertsWorkspace workspace(max_extent);
+    MoeHelperExpertsWorkspace workspace(kFlashNextMoe, max_extent);
     const Event start_event;
     const Event stop_event;
     hipEvent_t start = start_event.get();

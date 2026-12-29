@@ -21,6 +21,8 @@ using namespace ninfer;
 using namespace ninfer::targets::qwen3_8_flash_next;
 
 namespace {
+// Twelve requests of eight-column K7 chains.
+constexpr std::uint32_t kWidestRound = 96;
 static_assert(!helper_round_pipelined(HelperPipeline::Enabled, 4, 4));
 static_assert(helper_round_pipelined(HelperPipeline::Enabled, 5, 3));
 static_assert(!helper_round_pipelined(HelperPipeline::Enabled, 5, 2));
@@ -80,18 +82,17 @@ struct CudaBuffer {
 // exchange floor per layer.
 void zero_job_exchange(ExpertMailbox& mailbox, ExpertHelperExecution& execution, Primary& primary,
                        const HipStream& hip) {
-    constexpr std::size_t kCapacity = kExpertMailboxMaxTokens, kLayers = 48;
-    CudaBuffer x(kCapacity * kExpertActivationBytes), ids(kCapacity * 40), weights(kCapacity * 40),
-        partial(kLayers * kCapacity * kExpertDecodeResultBytes);
-    check(cudaMemset(x.data, 0x3c, kCapacity * kExpertActivationBytes));
+    constexpr std::size_t kCapacity = kWidestRound, kLayers = 48;
+    CudaBuffer x(kCapacity * kHelperGeometry.activation_bytes), ids(kCapacity * 40),
+        weights(kCapacity * 40), partial(kLayers * kCapacity * kHelperGeometry.result_bytes);
+    check(cudaMemset(x.data, 0x3c, kCapacity * kHelperGeometry.activation_bytes));
     check(cudaMemset(ids.data, 0xff, kCapacity * 40)); // kMoeHelperInactiveExpert in every entry
     check(cudaMemset(weights.data, 0, kCapacity * 40));
     // T4..24 take the mapped request copy and the Op's completion signal; T64 and T96 the request
     // DMA, the grouped route and the mailbox's publish kernel.
     for (const std::uint32_t t : {4U, 16U, 24U, 64U, 96U}) {
-        const std::size_t layer_bytes = t * kExpertDecodeResultBytes;
-        std::vector<ExpertDecodeResult> response(kLayers * layer_bytes /
-                                                 sizeof(ExpertDecodeResult));
+        const std::size_t layer_bytes = t * kHelperGeometry.result_bytes;
+        std::vector<HelperResult> response(kLayers * layer_bytes / sizeof(HelperResult));
         check(cudaMemcpy(primary.count, &t, sizeof(t), cudaMemcpyHostToDevice));
         std::vector<double> rounds;
         for (unsigned round = 0; round < 21; ++round) {
@@ -109,8 +110,8 @@ void zero_job_exchange(ExpertMailbox& mailbox, ExpertHelperExecution& execution,
                 execution.launch(t, 0);
                 for (std::uint32_t l = 0; l < kLayers; ++l) {
                     expert_mailbox_cuda_publish(mailbox.cuda_view(ExpertDecodeRing::Primary), l,
-                                                x.data, ids.data, weights.data, primary.count, t,
-                                                primary.stream);
+                                                x.data, nullptr, ids.data, weights.data,
+                                                primary.count, t, primary.stream);
                     expert_mailbox_cuda_acquire(
                         mailbox.cuda_view(ExpertDecodeRing::Primary), l, primary.count,
                         static_cast<std::byte*>(partial.data) + l * layer_bytes, primary.stream);
@@ -128,7 +129,7 @@ void zero_job_exchange(ExpertMailbox& mailbox, ExpertHelperExecution& execution,
             check(cudaMemcpy(response.data(), partial.data, kLayers * layer_bytes,
                              cudaMemcpyDeviceToHost));
             if (!std::all_of(response.begin(), response.end(),
-                             [](ExpertDecodeResult value) { return value == 0; })) {
+                             [](HelperResult value) { return value == 0; })) {
                 throw std::runtime_error("zero-job helper response is not exactly zero");
             }
         }
@@ -156,12 +157,14 @@ std::uint16_t bf16_bits(float value) {
 // the BF16 rounding of each response. The transport nonce separately checks the exact bytes.
 void split_payload_exchange(ExpertMailbox& mailbox, ExpertHelperExecution& execution,
                             const Primary& primary, const HipStream& hip) {
-    constexpr std::size_t kLayers = 48, kRoutes = 10, kMaxT = kExpertMailboxMaxTokens;
-    CudaBuffer x(kMaxT * kExpertActivationBytes), ids(kMaxT * kRoutes * sizeof(std::int32_t)),
-        weights(kMaxT * kRoutes * sizeof(float)), counts(3 * sizeof(std::uint32_t)),
-        reference(kLayers * kMaxT * kExpertDecodeResultBytes),
-        partial(kLayers * kMaxT * kExpertDecodeResultBytes);
-    std::vector<std::uint16_t> host_x(kMaxT * kExpertActivationBytes / sizeof(std::uint16_t));
+    constexpr std::size_t kLayers = 48, kRoutes = 10, kMaxT = kWidestRound;
+    CudaBuffer x(kMaxT * kHelperGeometry.activation_bytes),
+        ids(kMaxT * kRoutes * sizeof(std::int32_t)), weights(kMaxT * kRoutes * sizeof(float)),
+        counts(3 * sizeof(std::uint32_t)),
+        reference(kLayers * kMaxT * kHelperGeometry.result_bytes),
+        partial(kLayers * kMaxT * kHelperGeometry.result_bytes);
+    std::vector<std::uint16_t> host_x(kMaxT * kHelperGeometry.activation_bytes /
+                                      sizeof(std::uint16_t));
     for (std::size_t i = 0; i < host_x.size(); ++i) {
         // +-(1 + h mod 127) * 2^-12 with h a per-element hash: seven significant bits, exact.
         const std::uint32_t h = static_cast<std::uint32_t>(i) * 2654435761U;
@@ -174,8 +177,8 @@ void split_payload_exchange(ExpertMailbox& mailbox, ExpertHelperExecution& execu
         host_ids[entry]     = static_cast<std::int32_t>(entry % 512);
         host_weights[entry] = 0.0625F * static_cast<float>(1 + entry % kRoutes);
     }
-    check(
-        cudaMemcpy(x.data, host_x.data(), kMaxT * kExpertActivationBytes, cudaMemcpyHostToDevice));
+    check(cudaMemcpy(x.data, host_x.data(), kMaxT * kHelperGeometry.activation_bytes,
+                     cudaMemcpyHostToDevice));
     check(cudaMemcpy(ids.data, host_ids.data(), host_ids.size() * sizeof(std::int32_t),
                      cudaMemcpyHostToDevice));
     check(cudaMemcpy(weights.data, host_weights.data(), host_weights.size() * sizeof(float),
@@ -193,15 +196,15 @@ void split_payload_exchange(ExpertMailbox& mailbox, ExpertHelperExecution& execu
         const auto first = static_cast<std::uint32_t>(helper_first_half_rows(rows) * width);
         const std::array<std::uint32_t, 3> packet{t, first, t - first};
         check(cudaMemcpy(count_planes, packet.data(), sizeof(packet), cudaMemcpyHostToDevice));
-        const std::size_t layer_bytes = t * kExpertDecodeResultBytes;
+        const std::size_t layer_bytes = t * kHelperGeometry.result_bytes;
         // The unsplit round of the same packets.
         static_cast<void>(mailbox.begin(t, 0, primary.stream, hip));
         try {
             execution.launch(t, 0);
             for (std::uint32_t l = 0; l < kLayers; ++l) {
                 const ExpertMailboxView view = mailbox.cuda_view(ExpertDecodeRing::Primary);
-                expert_mailbox_cuda_publish(view, l, x.data, ids.data, weights.data, count_planes,
-                                            t, primary.stream);
+                expert_mailbox_cuda_publish(view, l, x.data, nullptr, ids.data, weights.data,
+                                            count_planes, t, primary.stream);
                 expert_mailbox_cuda_acquire(view, l, count_planes, at(reference, l * layer_bytes),
                                             primary.stream);
             }
@@ -211,15 +214,14 @@ void split_payload_exchange(ExpertMailbox& mailbox, ExpertHelperExecution& execu
             mailbox.cancel_and_drain();
             throw;
         }
-        std::vector<ExpertDecodeResult> expected(kLayers * layer_bytes /
-                                                 sizeof(ExpertDecodeResult));
+        std::vector<HelperResult> expected(kLayers * layer_bytes / sizeof(HelperResult));
         check(cudaMemcpy(expected.data(), reference.data, kLayers * layer_bytes,
                          cudaMemcpyDeviceToHost));
-        const auto widen = [](ExpertDecodeResult bits) {
+        const auto widen = [](HelperResult bits) {
             return std::bit_cast<float>(std::uint32_t{bits} << 16U);
         };
         // Half a BF16 ULP of the represented output (upper-binade bound at a power of two).
-        const auto half_ulp = [](ExpertDecodeResult bits) {
+        const auto half_ulp = [](HelperResult bits) {
             const auto exponent = static_cast<int>((bits >> 7U) & 0xffU);
             return std::ldexp(1.0, std::max(exponent, 1) - 135);
         };
@@ -237,19 +239,19 @@ void split_payload_exchange(ExpertMailbox& mailbox, ExpertHelperExecution& execu
                                                     ExpertDecodeRing::Split};
         const std::array<std::size_t, 2> offset{0, first};
         const auto publish = [&](std::size_t r, std::uint32_t l) {
-            expert_mailbox_cuda_publish(mailbox.cuda_view(rings[r]), l,
-                                        at(x, offset[r] * kExpertActivationBytes),
-                                        at(ids, offset[r] * kRoutes * sizeof(std::int32_t)),
-                                        at(weights, offset[r] * kRoutes * sizeof(float)),
-                                        count_planes + 1 + r, packet[r + 1], primary.stream);
+            expert_mailbox_cuda_publish(
+                mailbox.cuda_view(rings[r]), l, at(x, offset[r] * kHelperGeometry.activation_bytes),
+                nullptr, at(ids, offset[r] * kRoutes * sizeof(std::int32_t)),
+                at(weights, offset[r] * kRoutes * sizeof(float)), count_planes + 1 + r,
+                packet[r + 1], primary.stream);
         };
         const auto acquire = [&](std::size_t r, std::uint32_t l) {
             expert_mailbox_cuda_acquire(
                 mailbox.cuda_view(rings[r]), l, count_planes + 1 + r,
-                at(partial, l * layer_bytes + offset[r] * kExpertDecodeResultBytes),
+                at(partial, l * layer_bytes + offset[r] * kHelperGeometry.result_bytes),
                 primary.stream);
         };
-        std::vector<ExpertDecodeResult> response(expected.size());
+        std::vector<HelperResult> response(expected.size());
         for (unsigned round = 0; round < 3; ++round) {
             check(cudaMemset(partial.data, 0x7f, kLayers * layer_bytes));
             check(cudaDeviceSynchronize());
@@ -311,11 +313,12 @@ int main() {
         // Twelve requests of eight-column K7 chains: the widest round, whose T49..96 shapes take
         // the DMA request route and the helper Op's grouped route.
         constexpr std::uint32_t kLanes = 12, kWidth = 8, kWidest = kLanes * kWidth;
-        ExpertMailbox mailbox(kWidest,
+        static_assert(kWidest == kWidestRound);
+        ExpertMailbox mailbox(kHelperGeometry, kWidest,
                               ExpertHelper::split_capacity(HelperPipeline::Enabled,
                                                            static_cast<std::int32_t>(kLanes),
                                                            static_cast<std::int32_t>(kWidth)),
-                              64);
+                              {.tokens = 64, .entries = kHelperPrefillEntries});
         std::array<ExpertHelperBank, 48> banks{};
         for (std::size_t l = 0; l < 48; ++l) {
             banks[l] = {.records       = static_cast<const std::uint64_t*>(tables.data()) + l * 512,
@@ -339,8 +342,8 @@ int main() {
                     const auto queued = std::chrono::steady_clock::now();
                     for (std::uint32_t l = 0; l < 48; ++l) {
                         expert_mailbox_cuda_publish(mailbox.cuda_view(ExpertDecodeRing::Primary), l,
-                                                    nullptr, nullptr, nullptr, primary.count, t,
-                                                    primary.stream);
+                                                    nullptr, nullptr, nullptr, nullptr,
+                                                    primary.count, t, primary.stream);
                     }
                     const auto drain_start = std::chrono::steady_clock::now();
                     execution.join();
@@ -386,8 +389,8 @@ int main() {
                     static_cast<void>(mailbox.begin(tokens, 0, primary.stream, hip));
                     execution.launch(tokens, 0);
                     expert_mailbox_cuda_publish(mailbox.cuda_view(ExpertDecodeRing::Primary), 0,
-                                                nullptr, nullptr, nullptr, primary.count, tokens,
-                                                primary.stream);
+                                                nullptr, nullptr, nullptr, nullptr, primary.count,
+                                                tokens, primary.stream);
                     throw std::runtime_error("injected host gather failure");
                 } catch (...) {
                     mailbox.cancel_and_drain();
@@ -406,8 +409,8 @@ int main() {
             execution.launch(tokens, 0);
             for (std::uint32_t layer = 0; layer < 48; ++layer) {
                 expert_mailbox_cuda_publish(mailbox.cuda_view(ExpertDecodeRing::Primary), layer,
-                                            nullptr, nullptr, nullptr, primary.count, tokens,
-                                            primary.stream);
+                                            nullptr, nullptr, nullptr, nullptr, primary.count,
+                                            tokens, primary.stream);
             }
             mailbox.finish();
             execution.retire_joined_round();

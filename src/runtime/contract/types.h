@@ -183,13 +183,18 @@ struct BatchedGeneratedRound {
 
 // Whether other requests are decode-ready while a prefill step runs. An Exclusive step advances
 // up to the startup prefill chunk; a Shared step advances up to the startup mixed-forward width so
-// the decode-ready requests run between steps.
+// the decode-ready requests run between steps. A target that runs decode rounds beside a prefill
+// step only starts a Shared one (PrefillStepResult::in_progress); an Exclusive call then waits for
+// the end of a step that is under way.
 enum class PrefillPace : std::uint8_t {
     Exclusive,
     Shared,
 };
 
 struct PrefillStepResult {
+    // The step runs beside decode rounds and nothing else here is set. Later calls of
+    // advance_prefill_lane return the same until the one that finds the step finished.
+    bool in_progress = false;
     BeginSummary summary;
     GeneratedRound round;
     std::uint32_t processed_prompt_tokens = 0;

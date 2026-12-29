@@ -1202,15 +1202,41 @@ int p_less_tree_batch_flat_support_isolation_case(int physical_rows, int token_d
     return failures;
 }
 
-int batched_sampling_workspace_stride_case() {
-    constexpr int physical_rows = 257;
-    constexpr int token_domain  = 257;
-    constexpr int k             = 3;
-    constexpr int batch         = 2;
-    constexpr int columns       = k + 1;
+// B rows of three drafts, each with its own tokens and accepted length (all of 0..3 from four rows
+// on). Every column's target distribution is one token, so sampling has a single outcome: the
+// accepted drafts, then the column's token. A row that read another row's logits, workspace or
+// operands would publish tokens outside its own eight ids.
+int batched_sampling_workspace_stride_case(int vocabulary, int batch, bool p_less) {
+    constexpr int k         = 3;
+    constexpr int columns   = k + 1;
+    const int physical_rows = vocabulary;
+    const int token_domain  = vocabulary;
+    const std::string label = "speculative sampling V=" + std::to_string(vocabulary) +
+                              " B=" + std::to_string(batch) + (p_less ? " p-less" : "");
 
-    const std::vector<std::int32_t> drafts{10, 11, 12, 30, 31, 32};
-    const std::vector<std::int32_t> winners{10, 20, 21, 22, 30, 31, 32, 33};
+    std::vector<std::int32_t> drafts;
+    std::vector<std::int32_t> winners;
+    std::vector<std::int32_t> initial_lengths;
+    std::vector<std::int32_t> want_licensed;
+    std::vector<std::int32_t> want_counts;
+    std::vector<std::int32_t> want_accepted;
+    std::vector<std::int32_t> want_lengths;
+    std::vector<std::int32_t> want_anchors;
+    for (int row = 0; row < batch; ++row) {
+        const int length = (1 + 2 * row + row / 2) % columns; // accepted drafts
+        const int first  = 8 * row;
+        for (int j = 0; j < k; ++j) { drafts.push_back(first + j); }
+        for (int col = 0; col < columns; ++col) {
+            const int token = col < length ? first + col : first + 4 + col;
+            winners.push_back(token);
+            want_licensed.push_back(col <= length ? token : 0);
+        }
+        initial_lengths.push_back(100 * (row + 1));
+        want_counts.push_back(length + 1);
+        want_accepted.push_back(length);
+        want_lengths.push_back(100 * (row + 1) + length + 1);
+        want_anchors.push_back(first + 4 + length);
+    }
     std::vector<std::uint16_t> logits(static_cast<std::size_t>(physical_rows) * columns * batch,
                                       f32_to_bf16(-20.0f));
     for (int row = 0; row < batch; ++row) {
@@ -1225,17 +1251,21 @@ int batched_sampling_workspace_stride_case() {
     DeviceBuffer d_targets = to_device(winners);
     DeviceBuffer d_logits  = to_device(logits);
     DeviceBuffer d_drafts  = to_device(drafts);
-    DeviceBuffer d_extents = to_device<std::int32_t>({k, k});
-    DeviceBuffer d_lengths = to_device<std::int32_t>({100, 200});
-    DeviceBuffer d_anchors = to_device<std::int32_t>({-1, -1});
+    DeviceBuffer d_extents = to_device(std::vector<std::int32_t>(batch, k));
+    DeviceBuffer d_lengths = to_device(initial_lengths);
+    DeviceBuffer d_anchors = to_device(std::vector<std::int32_t>(batch, -1));
     DeviceBuffer d_licensed(static_cast<std::size_t>(columns) * batch * sizeof(std::int32_t));
     DeviceBuffer d_counts(static_cast<std::size_t>(batch) * sizeof(std::int32_t));
     DeviceBuffer d_accepted(static_cast<std::size_t>(batch) * sizeof(std::int32_t));
 
     ops::SamplingConfig config{};
     config.temperature = 1.0f;
-    config.top_k       = 1;
-    const std::vector<ops::SamplingConfig> configs{config, config};
+    if (p_less) {
+        config.p_less = 1;
+    } else {
+        config.top_k = 1;
+    }
+    const std::vector<ops::SamplingConfig> configs(static_cast<std::size_t>(batch), config);
     DeviceBuffer d_configs = to_device(configs);
 
     Tensor targets(d_targets.p, DType::I32, {columns, batch});
@@ -1257,17 +1287,17 @@ int batched_sampling_workspace_stride_case() {
     cuda_synchronize();
 
     int failures = verify_exact(
-        "speculative sampling B=2 licensed",
+        (label + " licensed").c_str(),
         from_device<std::int32_t>(d_licensed, static_cast<std::size_t>(columns) * batch),
-        {10, 20, 0, 0, 30, 31, 32, 33});
-    failures += verify_exact("speculative sampling B=2 counts",
-                             from_device<std::int32_t>(d_counts, batch), {2, 4});
-    failures += verify_exact("speculative sampling B=2 accepted",
-                             from_device<std::int32_t>(d_accepted, batch), {1, 3});
-    failures += verify_exact("speculative sampling B=2 lengths",
-                             from_device<std::int32_t>(d_lengths, batch), {102, 204});
-    failures += verify_exact("speculative sampling B=2 anchors",
-                             from_device<std::int32_t>(d_anchors, batch), {20, 33});
+        want_licensed);
+    failures += verify_exact((label + " counts").c_str(),
+                             from_device<std::int32_t>(d_counts, batch), want_counts);
+    failures += verify_exact((label + " accepted").c_str(),
+                             from_device<std::int32_t>(d_accepted, batch), want_accepted);
+    failures += verify_exact((label + " lengths").c_str(),
+                             from_device<std::int32_t>(d_lengths, batch), want_lengths);
+    failures += verify_exact((label + " anchors").c_str(),
+                             from_device<std::int32_t>(d_anchors, batch), want_anchors);
     return failures;
 }
 
@@ -3555,7 +3585,12 @@ int run_route_cases() {
     failures += p_less_suppressed_draft_rejection_case(64);
     failures += p_less_suppressed_draft_rejection_case(257);
     failures += p_less_suppressed_distractor_accept_case();
-    failures += batched_sampling_workspace_stride_case();
+    failures += batched_sampling_workspace_stride_case(257, 2, false);
+    // Mistral 5 Nano's vocabulary and lane counts.
+    failures += batched_sampling_workspace_stride_case(262144, 16, false);
+    failures += batched_sampling_workspace_stride_case(262144, 16, true);
+    failures += batched_sampling_workspace_stride_case(262144, 24, false);
+    failures += batched_sampling_workspace_stride_case(262144, 24, true);
     failures += select_hidden_case(5120, 6, 0);
     failures += select_hidden_case(5120, 6, 5);
     failures += select_hidden_case(2048, 16, 7);

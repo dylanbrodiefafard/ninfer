@@ -71,8 +71,7 @@ StateLayout plan_state(std::int32_t lanes, std::int32_t lane_capacity, std::int6
     StateLayout layout;
     layout.gdp = plan_linear_attention_state_pool(builder, gdp_spec(lanes));
     if (enabled(mtp)) {
-        // kVerifyWidth x 12 x 32 fits comfortably in I32 shape entries.
-        const std::int32_t columns = kVerifyWidth * lanes;
+        const std::int32_t columns = max_round_columns(lanes);
         const std::int32_t blocks  = Geometry::gdp_blocks;
         layout.records             = RecordsLayout{
             .input = builder.add_tensor(DType::BF16, {Geometry::gdp_conv_channels, columns, blocks},
@@ -238,6 +237,7 @@ std::optional<std::int32_t> State::open(std::int64_t reserve_tokens, cudaStream_
     PagedKVAllocation allocation = pool_->reserve(pages);
     allocation.materialize_pages(pages, stream);
     allocation.bind_row(lane, stream);
+    join_fold(stream);
     gdp_.zero_slot(lane, stream);
     reset_sampling_counts(lane, stream);
     lane_states_[static_cast<std::size_t>(lane)] = LaneState{.open            = true,
@@ -346,6 +346,7 @@ void State::pack_continuation(std::int32_t lane, void* destination, cudaStream_t
     static_cast<void>(open_lane(lane));
     auto* bytes            = static_cast<std::byte*>(destination);
     const std::size_t conv = gdp_.conv_host_image_bytes();
+    join_fold(stream);
     gdp_.pack_slot_to_host(lane, bytes, bytes + conv, stream);
     bytes += conv + gdp_.recurrent_host_image_bytes();
     const Tensor logits = tail_logits(lane);
@@ -384,6 +385,7 @@ void State::unpack_continuation(std::int32_t lane, const void* source, cudaStrea
             throw std::invalid_argument("mistral5 continuation has invalid MTP drafting evidence");
         }
     }
+    join_fold(stream);
     gdp_.unpack_slot_from_host(lane, bytes, bytes + conv, stream);
     bytes += conv + gdp_.recurrent_host_image_bytes();
     CUDA_CHECK(cudaMemcpyAsync(logits.data, bytes, logits.bytes(), cudaMemcpyHostToDevice, stream));
@@ -404,6 +406,7 @@ void State::copy_prefix(std::int32_t destination, std::int32_t source, std::int3
     LaneState& to = lane_states_[static_cast<std::size_t>(destination)];
     copy_paged_kv_allocation(from.pages, to.pages, *pool_,
                              static_cast<std::uint32_t>(pages_of(frontier)), stream);
+    join_fold(stream);
     gdp_.copy_slot(source, destination, stream);
     const Tensor logits_from = tail_logits(source);
     const Tensor logits_to   = tail_logits(destination);
@@ -433,7 +436,7 @@ State::RoundRecords State::round_records(std::int32_t gdp_block, std::int32_t co
         throw std::out_of_range("mistral5 State: GDP block " + std::to_string(gdp_block) +
                                 " out of range");
     }
-    if (columns < 1 || columns > kVerifyWidth * lanes_) {
+    if (columns < 1 || columns > max_round_columns(lanes_)) {
         throw std::out_of_range("mistral5 State: " + std::to_string(columns) +
                                 " round columns outside the record capacity");
     }
@@ -452,7 +455,14 @@ void State::fold_round(std::int32_t width, std::span<const ops::GdpFoldRow> rows
                        cudaStream_t stream) {
     require_mtp();
     for (const ops::GdpFoldRow& row : rows) { static_cast<void>(open_lane(row.state_slot)); }
+    // The folds of two rounds write the same slots.
+    join_fold(stream);
     ops::gated_delta_product_fold(records_, width, gdp_.all_layers_view(), rows, stream);
+    CUDA_CHECK(cudaEventRecord(folded_.get(), stream));
+}
+
+void State::join_fold(cudaStream_t stream) const {
+    CUDA_CHECK(cudaStreamWaitEvent(stream, folded_.get(), 0));
 }
 
 Tensor State::gdp_convolution_pool(std::int32_t gdp_block) const {

@@ -52,6 +52,9 @@ bool EngineProgram::shrink_window(std::uint32_t lane, const runtime::ExecutionWi
                                extent);
     entry.reserve_tokens       = extent;
     entry.window_output_tokens = window.output_tokens;
+    if (impl_->idle_log) {
+        impl_->idle_log->resize(impl_->log_moment(), lane, pages_for_tokens(extent));
+    }
     return true;
 }
 
@@ -75,6 +78,9 @@ bool EngineProgram::grant_window(std::uint32_t lane, const runtime::ExecutionWin
                                extent);
     entry.reserve_tokens       = extent;
     entry.window_output_tokens = window.output_tokens;
+    if (impl_->idle_log) {
+        impl_->idle_log->resize(impl_->log_moment(), lane, pages_for_tokens(extent));
+    }
     return true;
 }
 
@@ -132,6 +138,7 @@ void EngineProgram::finish_suspend(std::uint32_t lane, std::uint64_t owner) {
     impl_->program.extents().wait_tier_copy(entry.capture_done);
     impl_->program.close_lane(entry.lane.value());
     entry.lane.reset();
+    if (impl_->idle_log) { impl_->idle_log->suspend(impl_->log_moment(), lane, owner); }
     saved.request = std::move(entry);
     entry         = Impl::LaneRecord{};
     impl_->bind_images(entry, lane);
@@ -158,6 +165,9 @@ bool EngineProgram::start_resume(std::uint32_t lane, std::uint64_t owner,
     entry.window_output_tokens = window.output_tokens;
     saved.phase                = Impl::Suspended::Phase::Loading;
     saved.physical_lane        = lane;
+    if (impl_->idle_log) {
+        impl_->idle_log->resume(impl_->log_moment(), lane, owner, pages_for_tokens(extent));
+    }
     try {
         auto& state = impl_->program.state();
         tier::RamRestoreTarget target;
@@ -231,6 +241,8 @@ void EngineProgram::discard_suspended(std::uint64_t owner) {
         auto& entry = impl_->record(saved.physical_lane);
         CUDA_CHECK(cudaEventSynchronize(entry.capture_done));
         impl_->close(entry);
+    } else if (impl_->idle_log) {
+        impl_->idle_log->end_suspended(impl_->log_moment(), owner);
     }
     impl_->ram->wait_live_image(saved.image_id);
     impl_->ram->retire_live_image(saved.image_id);

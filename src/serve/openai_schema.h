@@ -25,10 +25,15 @@ namespace ninfer::serve {
 GenerationRequest parse_chat_completion_request(const nlohmann::ordered_json& body,
                                                 const RequestLimits& limits);
 
+struct OutputFormat {
+    std::optional<ninfer::OutputConstraint> constraint;
+    // A json_schema format whose `strict` is absent or null; the constraint then holds false.
+    bool strict_omitted = false;
+};
+
 // Chat nests JSON Schema under json_schema; Responses uses the flattened format.
-[[nodiscard]] std::optional<ninfer::OutputConstraint>
-parse_output_format(const nlohmann::ordered_json& format, bool nested_schema,
-                    std::string_view param);
+[[nodiscard]] OutputFormat parse_output_format(const nlohmann::ordered_json& format,
+                                               bool nested_schema, std::string_view param);
 
 [[nodiscard]] std::optional<std::uint32_t>
 parse_thinking_token_budget(const nlohmann::ordered_json& value, std::string_view param);

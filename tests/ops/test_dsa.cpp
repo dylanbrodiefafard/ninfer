@@ -12,6 +12,7 @@
 // The state is paged: every lane maps its logical pages to a shuffled set of physical pages, spare
 // pages belong to no lane, and the oracles read a lane's state gathered back into slot order.
 #include "ninfer/ops/dsa.h"
+#include "ops/launcher/dsa.h"
 #include "ops/moe_a8_activation_reference.h"
 #include "ops/op_tester.h"
 #include "ops/sanitizer_scope.h"
@@ -218,12 +219,31 @@ struct State {
         return table[static_cast<std::size_t>(lane) * logical_pages + slot / kPageTokens];
     }
 
-    // Plane p of `lane` gathered into slot order [C][lead], bytes.
+    void unmap(int lane, int logical_page) {
+        table[static_cast<std::size_t>(lane) * logical_pages + logical_page] = -1;
+        device_table.copy_from_host(table.data(), device_table.bytes);
+    }
+
+    // Overwrites slots [0, scales.size()) of the lane's index key: codes [slots][128], one scale
+    // byte per slot.
+    void store_index(int lane, const std::vector<std::uint8_t>& codes,
+                     const std::vector<std::uint8_t>& scales) {
+        for (std::size_t slot = 0; slot < scales.size(); ++slot) {
+            const std::size_t physical =
+                static_cast<std::size_t>(page_of(lane, static_cast<int>(slot))) * kPageTokens +
+                slot % kPageTokens;
+            planes[4].copy_from_host(&codes[slot * kIndexDim], kIndexDim, physical * kIndexDim);
+            planes[5].copy_from_host(&scales[slot], 1, physical);
+        }
+    }
+
+    // Plane p of `lane` gathered into slot order [C][lead], bytes; zero in an unmapped page.
     std::vector<std::uint8_t> logical(int p, int lane) const {
         const auto bytes = from_device<std::uint8_t>(planes[p].data(), planes[p].bytes());
         const auto lead  = static_cast<std::size_t>(kLead[p]);
         std::vector<std::uint8_t> out(lead * capacity);
         for (int slot = 0; slot < capacity; ++slot) {
+            if (page_of(lane, slot) < 0) { continue; }
             const std::size_t physical =
                 static_cast<std::size_t>(page_of(lane, slot)) * kPageTokens + slot % kPageTokens;
             std::copy_n(bytes.begin() + static_cast<std::ptrdiff_t>(physical * lead), lead,
@@ -677,7 +697,12 @@ int verify_select(const std::string& label, const State& state, const QueryInput
         auto& lane_keys = keys[static_cast<std::size_t>(lane)];
         if (lane_keys.empty()) { lane_keys = decoded_index_keys(state, lane); }
         double magnitude = 0.0;
-        const auto score = oracle_scores(in, t, slot, lane_keys, magnitude);
+        auto score       = oracle_scores(in, t, slot, lane_keys, magnitude);
+        for (int p = 0; p < visible; ++p) {
+            if (state.page_of(lane, p) < 0) {
+                score[static_cast<std::size_t>(p)] = -std::numeric_limits<double>::infinity();
+            }
+        }
         std::vector<int> order(static_cast<std::size_t>(visible));
         std::iota(order.begin(), order.end(), 0);
         std::stable_sort(order.begin(), order.end(),
@@ -723,9 +748,24 @@ int verify_select(const std::string& label, const State& state, const QueryInput
     return failures;
 }
 
+// Every query of a call must select exactly what it selects as a row of one column, which is scored
+// in scalar FP32.
+int verify_columns(const std::string& label, State& state, const QueryInputs& in,
+                   const std::vector<std::int32_t>& slots, const std::vector<std::int32_t>& lanes,
+                   int max_visible, const SelectResult& actual) {
+    const std::size_t width = slots.size() / lanes.size();
+    std::vector<std::int32_t> column_lanes(slots.size());
+    for (std::size_t t = 0; t < slots.size(); ++t) { column_lanes[t] = lanes[t / width]; }
+    const SelectResult columns = run_select(state, in, slots, column_lanes, max_visible);
+    return verify_exact((label + " ids against single columns").c_str(), actual.ids, columns.ids) +
+           verify_exact((label + " counts against single columns").c_str(), actual.count,
+                        columns.count);
+}
+
 // A selection over two filled lanes of capacity C: rows read lanes `lanes` (an index outside the
-// table gives empty columns), checked against the oracle and, for several rows, bit for bit
-// against one call per row. With patterns > 0 the boundary falls inside exact tie groups.
+// table gives empty columns), checked against the oracle, exactly against single columns and, for
+// several rows, against one call per row. With patterns > 0 the boundary falls inside exact tie
+// groups.
 int select_case(const std::string& name, int capacity, int max_visible,
                 const std::vector<std::int32_t>& slots, const std::vector<std::int32_t>& lanes,
                 std::uint32_t seed, int patterns = 0) {
@@ -739,6 +779,7 @@ int select_case(const std::string& name, int capacity, int max_visible,
     const QueryInputs in      = make_queries(static_cast<int>(slots.size()), seed + 3);
     const SelectResult actual = run_select(state, in, slots, lanes, max_visible);
     int failures = verify_select(label, state, in, slots, lanes, max_visible, actual, patterns > 0);
+    failures += verify_columns(label, state, in, slots, lanes, max_visible, actual);
     const int rows = static_cast<int>(lanes.size());
     if (rows > 1) {
         const int width = static_cast<int>(slots.size()) / rows;
@@ -964,22 +1005,312 @@ int invalid_argument_cases() {
     return failures;
 }
 
+// The shortest prefix of whole pages, at least 4096 tokens, that a row of `width` columns scores on
+// tensor cores; 4096 for a row that never does.
+int wide_tokens(int width) {
+    for (int tokens = 4096; tokens <= 131072; tokens += kPageTokens) {
+        if (ops::detail::dsa_scores_on_tensor_cores(width, tokens)) { return tokens; }
+    }
+    return 4096;
+}
+
+// Columns per row on both sides of the narrow/wide scoring boundary and of each wide tile width.
+int select_width_cases() {
+    int failures = 0;
+    for (const int width : {15, 16, 17, 24, 25, 33, 127, 128}) {
+        // The scalar route, then the tensor cores where the width has them.
+        for (const int capacity : {4096, wide_tokens(width) + kPageTokens}) {
+            std::vector<std::int32_t> slots(static_cast<std::size_t>(2 * width));
+            for (int i = 0; i < 2 * width; ++i) {
+                slots[static_cast<std::size_t>(i)] = capacity - 7 - 977 * i % (capacity - 2040);
+            }
+            slots[3] = -1;
+            failures += select_case(
+                "width " + std::to_string(width) + " of " + std::to_string(capacity), capacity,
+                capacity - 6, slots, {1, 0}, 601U + static_cast<std::uint32_t>(width));
+        }
+    }
+    // Prefixes ending at every place of a page.
+    const int capacity = wide_tokens(kPageTokens) + kPageTokens;
+    std::vector<std::int32_t> slots(static_cast<std::size_t>(kPageTokens));
+    std::iota(slots.begin(), slots.end(), capacity - 100);
+    return failures + select_case("page ends", capacity, capacity, slots, {0}, 653U);
+}
+
+// Unmapped pages inside the prefix are never selected while enough mapped tokens are visible.
+int select_unmapped_case(int width, int rows, const std::vector<int>& pages = {0, 1, 17, 40}) {
+    const std::string label = "dsa_index_select unmapped pages width " + std::to_string(width) +
+                              " rows " + std::to_string(rows);
+    const int tokens        = wide_tokens(width);
+    State state(tokens, 1, 661U);
+    fill_lane(state, 0, tokens, KeyNorm(659U), 673U);
+    for (const int page : pages) { state.unmap(0, page); }
+    const std::vector<std::int32_t> lanes(static_cast<std::size_t>(rows), 0);
+    std::vector<std::int32_t> slots(static_cast<std::size_t>(width) * rows);
+    for (int i = 0; i < width * rows; ++i) {
+        slots[static_cast<std::size_t>(i)] = tokens - 1 - 9 * (i % width);
+    }
+    const QueryInputs in      = make_queries(width * rows, 677U);
+    const SelectResult actual = run_select(state, in, slots, lanes, tokens);
+    return verify_select(label, state, in, slots, lanes, tokens, actual, false) +
+           verify_columns(label, state, in, slots, lanes, tokens, actual) +
+           state.verify_guards(label);
+}
+
+// Three rows of one full wide tile each, on tensor cores, so that a scoring CTA takes at least
+// three pages (three tiles over 512 pages or more, for about 510 CTAs) and refills its first key
+// stage; once with unmapped pages among them.
+int select_page_run_cases(const std::vector<int>& widths) {
+    constexpr int kRows = 3;
+    int failures        = 0;
+    for (const int width : widths) {
+        const int tokens = wide_tokens(width);
+        std::vector<std::int32_t> slots(static_cast<std::size_t>(width) * kRows);
+        for (int i = 0; i < width * kRows; ++i) {
+            slots[static_cast<std::size_t>(i)] = tokens - 1 - 41 * i;
+        }
+        failures += select_case("page runs width " + std::to_string(width), tokens, tokens, slots,
+                                {0, 1, 0}, 739U + static_cast<std::uint32_t>(width));
+        failures += select_unmapped_case(width, kRows);
+    }
+    return failures;
+}
+
+// Scores that only subnormal codes (magnitude below 2^-6) decide. The query's largest feature
+// meets a zero of the key and the key's largest feature a zero of the query; every other product
+// has a subnormal factor, in the query or in the key. A kernel that flushed subnormal codes would
+// score every token 0 and select the lowest slots.
+int select_subnormal_case(int width, bool query_subnormal) {
+    const int tokens        = wide_tokens(width);
+    const std::string label = "dsa_index_select subnormal " +
+                              std::string(query_subnormal ? "query" : "key") + " width " +
+                              std::to_string(width);
+    std::mt19937 generator(683U);
+    std::uniform_int_distribution<int> subnormal(0, 7);
+    std::uniform_int_distribution<int> normal(0x08, 0x40);
+    const auto code = [&](bool small) {
+        return static_cast<std::uint8_t>(small ? subnormal(generator) : normal(generator));
+    };
+    constexpr std::uint8_t kLargest = 0x7E; // 448, which makes the query's group exponent 0
+    State state(tokens, 1, 691U);
+    std::vector<std::uint8_t> codes(static_cast<std::size_t>(tokens) * kIndexDim);
+    for (std::size_t i = 0; i < codes.size(); ++i) {
+        const std::size_t feature = i % kIndexDim;
+        codes[i] = feature == 0 ? 0 : (feature == 1 ? kLargest : code(!query_subnormal));
+    }
+    state.store_index(0, codes, std::vector<std::uint8_t>(tokens, 120));
+    QueryInputs in = make_queries(width, 701U);
+    for (std::size_t i = 0; i < in.query.size(); ++i) {
+        const std::size_t feature = i % kIndexDim;
+        in.query[i]               = static_cast<float>(moe_a8::e4m3fn_value(
+            feature == 0 ? kLargest : (feature == 1 ? std::uint8_t{0} : code(query_subnormal))));
+    }
+    std::vector<std::int32_t> slots(static_cast<std::size_t>(width));
+    for (int i = 0; i < width; ++i) { slots[static_cast<std::size_t>(i)] = tokens - 1 - 31 * i; }
+    const SelectResult actual = run_select(state, in, slots, {0}, tokens);
+    return verify_select(label, state, in, slots, {0}, tokens, actual, false) +
+           verify_columns(label, state, in, slots, {0}, tokens, actual) +
+           state.verify_guards(label);
+}
+
+// Keys that share their large features and differ in small ones, so many scores lie within FP32
+// error of the 2048th. Copies of one query in one row must select identical lists wherever they
+// stand in the row, and distinct queries must select what they select as single columns: the scores
+// that decide are those the tensor cores' rounding would reorder.
+int select_dense_case(int tokens, int queries) {
+    const std::string label = "dsa_index_select dense " + std::to_string(queries) + " of " +
+                              std::to_string(tokens) + " tokens";
+    const int capacity      = (tokens + kPageTokens - 1) / kPageTokens * kPageTokens;
+    constexpr int kShared   = 96; // features equal in every key
+    std::mt19937 generator(709U);
+    std::uniform_int_distribution<int> large(0x38, 0x47); // [1, 3.75]
+    std::uniform_int_distribution<int> small(0x10, 0x17); // [2^-5, 2^-4)
+    std::uniform_int_distribution<int> sign(0, 1);
+    std::array<std::uint8_t, kShared> shared{};
+    for (auto& value : shared) {
+        value = static_cast<std::uint8_t>(large(generator) | (sign(generator) << 7));
+    }
+    State state(capacity, 1, 719U);
+    std::vector<std::uint8_t> codes(static_cast<std::size_t>(tokens) * kIndexDim);
+    for (std::size_t i = 0; i < codes.size(); ++i) {
+        const std::size_t feature = i % kIndexDim;
+        codes[i] =
+            feature < kShared ? shared[feature] : static_cast<std::uint8_t>(small(generator));
+    }
+    state.store_index(0, codes, std::vector<std::uint8_t>(tokens, 120));
+    const std::vector<std::int32_t> slots(queries, tokens - 1);
+
+    const QueryInputs distinct = make_queries(queries, 727U);
+    const SelectResult wide    = run_select(state, distinct, slots, {0}, tokens);
+    int failures = verify_select(label, state, distinct, slots, {0}, tokens, wide, false) +
+                   verify_columns(label, state, distinct, slots, {0}, tokens, wide);
+
+    constexpr std::size_t kQueryValues = std::size_t{kIndexHeads} * kIndexDim;
+    for (int source = 0; source < 8; ++source) {
+        QueryInputs copies;
+        copies.head_weight = distinct.head_weight;
+        for (int i = 0; i < queries; ++i) {
+            const auto query =
+                distinct.query.begin() + static_cast<std::ptrdiff_t>(kQueryValues) * source;
+            const auto input =
+                distinct.input.begin() + static_cast<std::ptrdiff_t>(kInputDim) * source;
+            copies.query.insert(copies.query.end(), query,
+                                query + static_cast<std::ptrdiff_t>(kQueryValues));
+            copies.input.insert(copies.input.end(), input, input + kInputDim);
+        }
+        const SelectResult actual = run_select(state, copies, slots, {0}, tokens);
+        const std::vector<std::int32_t> first(actual.ids.begin(), actual.ids.begin() + kTopK);
+        for (int i = 1; i < queries; ++i) {
+            const auto begin = actual.ids.begin() + static_cast<std::ptrdiff_t>(i) * kTopK;
+            failures += verify_exact(
+                (label + " query " + std::to_string(source) + " copy " + std::to_string(i)).c_str(),
+                std::vector<std::int32_t>(begin, begin + kTopK), first);
+        }
+    }
+    return failures + state.verify_guards(label);
+}
+
+// Queries whose every head dot is negative score a token 0. About `nonzero` keys, fewer than 2048,
+// have positive dots instead; the cut-off is 0, and the lowest of the tokens that tie there win.
+int select_zero_case(int width, int nonzero) {
+    const int tokens        = wide_tokens(width);
+    const std::string label = "dsa_index_select zero scores width " + std::to_string(width) +
+                              " but " + std::to_string(nonzero);
+    std::mt19937 generator(751U);
+    std::uniform_int_distribution<int> code(0x20, 0x7E);
+    State state(tokens, 1, 757U);
+    std::vector<std::uint8_t> codes(static_cast<std::size_t>(tokens) * kIndexDim);
+    std::bernoulli_distribution positive(static_cast<double>(nonzero) / tokens);
+    for (std::size_t token = 0; token < codes.size() / kIndexDim; ++token) {
+        const int sign = positive(generator) ? 0x80 : 0;
+        for (int i = 0; i < kIndexDim; ++i) {
+            codes[token * kIndexDim + static_cast<std::size_t>(i)] =
+                static_cast<std::uint8_t>(code(generator) | sign);
+        }
+    }
+    state.store_index(0, codes, std::vector<std::uint8_t>(tokens, 120));
+    QueryInputs in = make_queries(width, 761U);
+    for (float& value : in.query) { value = -std::abs(value); }
+    const std::vector<std::int32_t> slots(static_cast<std::size_t>(width), tokens - 1);
+    const SelectResult actual = run_select(state, in, slots, {0}, tokens);
+    return verify_select(label, state, in, slots, {0}, tokens, actual, nonzero == 0) +
+           verify_columns(label, state, in, slots, {0}, tokens, actual) +
+           state.verify_guards(label);
+}
+
+// Dots that cancel to 0 or nearly so: the second half of a query's features is the negative of the
+// first, and the second half of a key repeats the first but for one feature. Many scores are 0 or
+// so small that only the scalar dots tell which are positive, and the cut-off lies among them.
+int select_cancelling_case(int width) {
+    const int tokens        = wide_tokens(width);
+    constexpr int kHalf     = kIndexDim / 2;
+    const std::string label = "dsa_index_select cancelling width " + std::to_string(width);
+    std::mt19937 generator(769U);
+    std::uniform_int_distribution<int> code(0x30, 0x7D);
+    std::uniform_int_distribution<int> small(0x00, 0x0F);
+    std::uniform_int_distribution<int> position(0, kHalf - 1);
+    std::uniform_int_distribution<int> sign(0, 1);
+    State state(tokens, 1, 773U);
+    std::vector<std::uint8_t> codes(static_cast<std::size_t>(tokens) * kIndexDim);
+    for (int token = 0; token < tokens; ++token) {
+        std::uint8_t* key = &codes[static_cast<std::size_t>(token) * kIndexDim];
+        const int changed = position(generator);
+        for (int i = 0; i < kHalf; ++i) {
+            const int magnitude = i == changed ? small(generator) : code(generator);
+            key[i]              = static_cast<std::uint8_t>(magnitude | (sign(generator) << 7));
+            key[kHalf + i]      = key[i];
+        }
+        // A quarter of the keys cancel exactly.
+        if (token % 4 != 0) {
+            key[kHalf + changed] =
+                static_cast<std::uint8_t>(small(generator) | (key[changed] & 0x80));
+        }
+    }
+    state.store_index(0, codes, std::vector<std::uint8_t>(static_cast<std::size_t>(tokens), 120));
+    QueryInputs in = make_queries(width, 787U);
+    for (std::size_t i = 0; i < in.query.size(); ++i) {
+        if (i % kIndexDim >= static_cast<std::size_t>(kHalf)) {
+            in.query[i] = -in.query[i - kHalf];
+        }
+    }
+    const std::vector<std::int32_t> slots(static_cast<std::size_t>(width), tokens - 1);
+    const SelectResult actual = run_select(state, in, slots, {0}, tokens);
+    return verify_columns(label, state, in, slots, {0}, tokens, actual) +
+           state.verify_guards(label);
+}
+
 int run_full() {
     int failures = append_case();
+    failures += select_width_cases();
+    for (const int width : {3, 24, 128}) {
+        failures += select_unmapped_case(width, 1);
+        failures += select_subnormal_case(width, true);
+        failures += select_subnormal_case(width, false);
+    }
+    // Fewer than 2048 mapped tokens: every one of them wins, then the lowest unmapped slots.
+    {
+        std::vector<int> pages(static_cast<std::size_t>(wide_tokens(24) / kPageTokens - 24));
+        std::iota(pages.begin(), pages.end(), 3);
+        failures += select_unmapped_case(24, 1, pages);
+    }
+    // A select CTA cluster per query at 24 columns, one CTA per query at 1024.
+    failures += select_zero_case(24, 0);
+    failures += select_zero_case(24, 1000);
+    failures += select_zero_case(1024, 1000);
+    failures += select_cancelling_case(24);
+    failures += select_cancelling_case(1024);
+    failures += select_page_run_cases({16, 24, 32});
+    // One CTA per query, then a cluster per query.
+    failures += select_dense_case(9000, 1024);
+    failures += select_dense_case(wide_tokens(16), 16);
     // Two rows over both lanes plus padding, a lane outside the table and a slot past
-    // max_visible_tokens; prefixes at and around the 2048 boundary and up to 9001 tokens. Eleven
-    // queries per row past one listing tile: a select CTA cluster per query.
-    failures += select_case("boundary", 9216, 9001,
-                            {-1, 0,    5,    2047, 2048, 2049, 2050, 4000, 8990, 9000, 9100,
-                             3,  2048, 2051, 6000, 7000, 8191, 8192, 8193, 8999, 9000, 9000},
+    // max_visible_tokens; prefixes at and around the 2048 boundary and up to 24001 tokens, more
+    // than 1024 per query: a select CTA cluster per query, also for the queries that rank nothing.
+    failures += select_case("boundary", 24576, 24001,
+                            {-1, 0,    5,    2047, 2048, 2049, 2050, 4000, 23990, 24000, 24100,
+                             3,  2048, 2051, 6000, 7000, 8191, 8192, 8193, 23999, 24000, 24000},
                             {1, 0}, 101U);
     failures += select_case("lane outside the table", 4096, 4096, {4095, 3000}, {7}, 103U);
-    // Twenty queries (one select CTA per query) and single-query decode at the smallest ranked
-    // prefix and the largest unranked one (no workspace).
+    // A hundred queries past one listing tile (one select CTA per query), and single-query decode
+    // at the smallest ranked prefix and the largest unranked one (no workspace).
     {
-        std::vector<std::int32_t> slots(20);
-        for (int i = 0; i < 20; ++i) { slots[static_cast<std::size_t>(i)] = 2200 + 331 * i; }
-        failures += select_case("twenty queries", 9216, 9000, slots, {0}, 107U);
+        std::vector<std::int32_t> slots(100);
+        for (int i = 0; i < 100; ++i) { slots[static_cast<std::size_t>(i)] = 2069 + 70 * i; }
+        failures += select_case("hundred queries", 9216, 9000, slots, {0}, 107U);
+    }
+    // Twenty-four queries on both sides of 1024 tokens per query: one CTA each, then a cluster
+    // each.
+    for (const int visible : {24576, 24577}) {
+        std::vector<std::int32_t> slots(24);
+        for (int i = 0; i < 24; ++i) { slots[static_cast<std::size_t>(i)] = visible - 1 - 811 * i; }
+        failures += select_case("cluster bound " + std::to_string(visible), 24640, visible, slots,
+                                {0}, 151U);
+    }
+    // Sixteen rows of four columns, one of them padding.
+    {
+        std::vector<std::int32_t> slots(64);
+        std::vector<std::int32_t> lanes(16);
+        for (int row = 0; row < 16; ++row) {
+            lanes[static_cast<std::size_t>(row)] = row % 2;
+            for (int column = 0; column < 4; ++column) {
+                slots[static_cast<std::size_t>(4 * row + column)] = 2047 + 430 * row + column;
+            }
+        }
+        slots[63] = -1;
+        failures += select_case("sixteen rows of four", 9216, 9000, slots, lanes, 139U);
+    }
+    // Twenty-four rows of two columns, one of them padding.
+    {
+        std::vector<std::int32_t> slots(48);
+        std::vector<std::int32_t> lanes(24);
+        for (int row = 0; row < 24; ++row) {
+            lanes[static_cast<std::size_t>(row)] = row % 2;
+            for (int column = 0; column < 2; ++column) {
+                slots[static_cast<std::size_t>(2 * row + column)] = 2047 + 290 * row + column;
+            }
+        }
+        slots[47] = -1;
+        failures += select_case("twenty-four rows of two", 9216, 9000, slots, lanes, 149U);
     }
     failures += select_case("decode ranked", 2112, 2049, {2048}, {1}, 109U);
     failures += select_case("decode unranked", 2048, 2048, {2047}, {0}, 113U);
@@ -987,8 +1318,29 @@ int run_full() {
     // tokens) and a cluster over several listing tiles (40000 tokens).
     failures += select_case("ties", 4096, 4096, {2100, 3000, 4095}, {0}, 127U, 6);
     failures += select_case("ties long", 40000, 40000, {39999, 30123, 20000}, {1}, 131U, 7);
-    // 70 decode-like queries at 131,072 visible tokens: two score chunks of 64 and 6 queries,
-    // the first selected with one CTA per query, the second with a CTA cluster per query.
+    // Exact ties across the places of a page in a row on tensor cores: a select CTA cluster per
+    // query at 24 columns, one CTA per query at 40.
+    for (const int width : {24, 40}) {
+        const int tokens = wide_tokens(width);
+        std::vector<std::int32_t> slots(static_cast<std::size_t>(width));
+        for (int i = 0; i < width; ++i) {
+            slots[static_cast<std::size_t>(i)] = tokens - 1 - 23 * i;
+        }
+        failures +=
+            select_case("ties width " + std::to_string(width), tokens, tokens, slots, {0}, 733U, 7);
+    }
+    // One 24-column tile over a long prefix: five pages per scoring CTA.
+    {
+        constexpr int kCapacity = 131072;
+        std::vector<std::int32_t> slots(24);
+        for (int i = 0; i < 24; ++i) {
+            slots[static_cast<std::size_t>(i)] = kCapacity - 1 - 1511 * i;
+        }
+        failures += select_case("long tile", kCapacity, kCapacity, slots, {0}, 743U);
+    }
+    // 70 decode-like queries at 131,072 visible tokens: two score chunks of 64 and 6 queries, both
+    // selected with a CTA cluster per query. One row of 70 columns scores on tensor cores, 70 rows
+    // of one column score in scalar FP32.
     {
         constexpr int kCapacity = 131072;
         std::vector<std::int32_t> slots(70);
@@ -996,6 +1348,8 @@ int run_full() {
             slots[static_cast<std::size_t>(i)] = kCapacity - 1 - 997 * i;
         }
         failures += select_case("two chunks", kCapacity, kCapacity, slots, {0}, 137U);
+        failures += select_case("two chunks of rows", kCapacity, kCapacity, slots,
+                                std::vector<std::int32_t>(70, 0), 137U);
     }
 
     // Few queries split each query's slots across CTAs; 172 queries fill the GPU unsplit.
@@ -1011,6 +1365,7 @@ int run_full() {
         failures += attention_case({kTopK, counts, 2, 433U});
     }
     failures += attention_case({kTopK, random_counts(16, 1, kTopK, 439U), 2, 443U, 6.0F});
+    failures += attention_case({kTopK, random_counts(64, 1, kTopK, 449U), 16, 457U});
     failures += invalid_argument_cases();
     return failures;
 }
@@ -1021,6 +1376,21 @@ int run_sanitizer() {
     failures += select_case("sanitizer", 3072, 3000, {-1, 7, 2999, 2500}, {0, 1}, 501U);
     // Two queries past one listing tile: a select CTA cluster per query.
     failures += select_case("sanitizer cluster", 9216, 9100, {9099, 8500}, {1}, 503U, 5);
+    // On tensor cores: tiles of 16 and 24 columns with runs of pages and one select CTA per query,
+    // a select CTA cluster per query, then tiles of 32 columns with a last partial one and padding.
+    failures += select_page_run_cases({16, 20});
+    {
+        const int tokens = wide_tokens(16);
+        std::vector<std::int32_t> slots(16);
+        for (int i = 0; i < 16; ++i) { slots[static_cast<std::size_t>(i)] = tokens - 1 - 800 * i; }
+        failures += select_case("sanitizer wide cluster", tokens, tokens, slots, {0}, 547U);
+    }
+    {
+        std::vector<std::int32_t> slots(1040);
+        for (int i = 0; i < 1040; ++i) { slots[static_cast<std::size_t>(i)] = 2999 - i % 1000; }
+        slots[5] = -1;
+        failures += select_case("sanitizer width 1040", 3072, 3000, slots, {1}, 541U);
+    }
     failures += attention_case({520, {520, 0, 33}, 1, 509U});
     failures += attention_case({64, random_counts(172, 0, 64, 511U), 2, 521U});
     return failures;

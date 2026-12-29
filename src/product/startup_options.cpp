@@ -68,4 +68,16 @@ std::uint32_t resolve_prefill_chunk_startup(const std::filesystem::path& artifac
                                                          : std::uint32_t{4096};
 }
 
+std::filesystem::path
+resolve_kv_idle_log_startup(const std::filesystem::path& artifact_path,
+                            const std::optional<std::filesystem::path>& requested,
+                            const std::filesystem::path& request_log) {
+    if (requested) { return *requested; }
+    if (request_log.empty()) { return {}; }
+    const artifact::Reader reader(artifact_path);
+    if (reader.identity().model_id != "mistral5-nano") { return {}; }
+    std::filesystem::path path = request_log;
+    return path.replace_extension(".kv-idle.jsonl");
+}
+
 } // namespace ninfer::product

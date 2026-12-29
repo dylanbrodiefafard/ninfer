@@ -121,6 +121,13 @@ int main() {
     } catch (const std::invalid_argument&) { negative_idle_headroom = true; }
     failures += check(negative_idle_headroom, "CLI accepted negative idle headroom");
 
+    const auto idle_rule =
+        parse({"ninfer", "model.ninfer", "--prompt", "hi", "--kv-expert-floor", "0",
+               "--kv-idle-floor-timeout", "12", "--kv-idle-timeout-tool", "45"});
+    failures += check(idle_rule.kv_expert_floor == 0U && idle_rule.kv_idle_floor_timeout == 12U &&
+                          idle_rule.kv_idle_tool_timeout == 45U,
+                      "the expert floor or its idle times were lost");
+
     const auto system_cache = parse({"ninfer", "model.ninfer", "--prompt", "hi",
                                      "--kv-ram-capacity", "1024", "--kv-ram-system-prompts", "3"});
     failures += check(system_cache.kv_ram_system_prompts == 3 &&
@@ -209,6 +216,27 @@ int main() {
             !parse({"ninfer", "model.ninfer", "--prompt", "hi", "--expert-ram-capacity", "all"})
                  .expert_ram_capacity_bytes,
         "--expert-ram-capacity all|N was not parsed");
+    failures +=
+        check(omitted.expert_counts_path.empty() &&
+                  parse({"ninfer", "model.ninfer", "--prompt", "hi", "--expert-counts", "e.counts"})
+                          .expert_counts_path == "e.counts",
+              "--expert-counts was not parsed");
+    failures += check(!omitted.expert_mirror_any && parse({"ninfer", "model.ninfer", "--prompt",
+                                                           "hi", "--expert-mirrors", "any"})
+                                                        .expert_mirror_any,
+                      "--expert-mirrors was not parsed");
+    failures += check(
+        omitted.output_head == ninfer::OutputHead::Bf16 &&
+            parse({"ninfer", "model.ninfer", "--prompt", "hi", "--output-head", "mxfp8-rescore"})
+                    .output_head == ninfer::OutputHead::Mxfp8Rescore &&
+            parse({"ninfer", "model.ninfer", "--prompt", "hi", "--output-head", "mxfp8"})
+                    .output_head == ninfer::OutputHead::Mxfp8,
+        "--output-head was not parsed");
+    failures += check(omitted.expert_counts_history_path.empty() &&
+                          parse({"ninfer", "model.ninfer", "--prompt", "hi",
+                                 "--expert-counts-history", "e.jsonl"})
+                                  .expert_counts_history_path == "e.jsonl",
+                      "--expert-counts-history was not parsed");
     failures += check(nano.reasoning_effort == ninfer::ReasoningEffort::Max,
                       "--reasoning-effort max was not parsed");
     for (const char* invalid : {"0", "-1", "17592186044416"}) {

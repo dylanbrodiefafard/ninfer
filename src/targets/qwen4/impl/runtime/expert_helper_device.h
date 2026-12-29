@@ -5,6 +5,7 @@
 #include "targets/qwen4/impl/leaf_namespace.h"
 
 #include "core/expert_mailbox.h"
+#include "targets/qwen4/impl/runtime/expert_helper_link.h"
 #include "targets/qwen4/impl/runtime/helper_round_split.h"
 
 #include <array>

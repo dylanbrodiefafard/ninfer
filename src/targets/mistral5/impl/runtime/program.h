@@ -1,6 +1,6 @@
 #pragma once
 
-// The Mistral 5 family Program of 1..12 concurrent lanes:
+// The Mistral 5 family Program of 1..24 concurrent lanes:
 // the lane State over one shared paged DSA pool, the routed-expert residency and the Forward over
 // the leaf's LoadedModel (NINFER_MISTRAL5_LEAF_MODEL), sized from the device at construction. It
 // is the family side of the shared paged-Program EngineProgram
@@ -8,10 +8,17 @@
 
 #include "targets/mistral5/impl/config.h"
 #include "targets/mistral5/impl/runtime/expert_residency.h"
+#include "targets/mistral5/impl/runtime/expert_cache_residency.h"
+#include "targets/mistral5/impl/runtime/expert_counts_file.h"
+#include "targets/mistral5/impl/runtime/expert_counts_history.h"
+#include "targets/mistral5/impl/runtime/expert_helpers.h"
+#include "targets/mistral5/impl/runtime/expert_residency.h"
 #include "targets/mistral5/impl/runtime/forward.h"
 #include "targets/mistral5/impl/runtime/kv_extents.h"
+#include "targets/mistral5/impl/runtime/prefill_worker.h"
 #include "targets/mistral5/impl/runtime/state.h"
 
+#include "core/cuda_handles.h"
 #include "core/device.h"
 #include "core/paged_kv_cache.h"
 #include "ninfer/types.h"
@@ -22,6 +29,7 @@
 #include <cuda_runtime.h>
 
 #include <array>
+#include <bitset>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -54,10 +62,12 @@ using runtime::paged_program::RoundLogprobs;
 
 // How a Program with the MTP drafter picks each round's draft count.
 enum class DraftSelection : std::uint8_t {
-    // Every round drafts ProgramOptions::draft_tokens (fewer only where a row has no room).
+    // Every round drafts ProgramOptions::draft_tokens (fewer where a row has no
+    // room, and at most round_draft_limit(rows) in a round of many rows).
     Fixed,
     // The adaptive chain controller (runtime/generation/adaptive_chain.h) chooses each round's
-    // count in [0, draft_tokens] from each request's acceptance evidence and the measured service
+    // count in [0, min(draft_tokens, round_draft_limit(rows))] from each request's acceptance
+    // evidence and the measured service
     // time of each count at the round's batch size, exchange path and length band.
     Adaptive,
 };
@@ -80,12 +90,47 @@ struct ProgramOptions {
     // Pinned host bytes of routed-expert records beyond the VRAM slots. nullopt pins every record
     // the VRAM slots do not hold; fewer leave the remainder to be read from the artifact file on
     // demand. Must hold at least one MoE block's experts.
+    // With an expert helper: pinned host bytes of second copies of the helpers' records, for the
+    // expert cache; nullopt selects kDefaultHelperCopyBytes. The tail is pinned besides them.
     std::optional<std::size_t> expert_host_bytes;
+    // Expert helpers, one normalized PCI address each, at most kMaxExpertHelpers; none for the RTX
+    // 5090 alone. Every trunk record then has a fixed home (expert_placement_planner.h) and the
+    // adaptive ExpertCacheResidency replaces ExpertResidency. HIP-enabled builds only.
+    std::vector<std::string> expert_helper_pci;
+    // With an expert helper: prefill steps on a Forward of their own, so that decode rounds can run
+    // at the same time. It costs the device memory of that Forward's workspace.
+    bool overlap_prefill = true;
+    // The SMs that Forward's kernels may occupy, also while no round runs (core/sm_partition.h);
+    // 0 for all.
+    std::uint32_t overlap_prefill_sms = 0;
+    // Rounds go before prefill steps on the helper, too (ExpertHelperOptions::prefill_yields).
+    bool helper_prefill_yields = true;
+    // Host bytes the caller has already pinned for chats (the RAM tier of the KV cache), named when
+    // the experts' host memory does not fit beside them.
+    std::size_t pinned_chat_bytes = 0;
+    // With an expert helper: whether every one of its experts can have a mirror on the RTX 5090,
+    // read from the helper's memory while serving, or only those with a copy in host memory
+    // (expert_host_bytes).
+    bool mirror_any_expert = false;
+    // The matrix that the logits come from (ForwardHead). Mxfp8Rescore and Mxfp8 need the device
+    // memory of an MXFP8 copy of the output head, which the Program encodes at construction:
+    // Mxfp8Rescore, which also needs the drafter, from the model's BF16 head in device memory,
+    // Mxfp8 from the artifact through a transient device copy of the BF16 matrix that is released
+    // before the lane state is allocated, so the model may be loaded with
+    // OutputHeadPlacement::File.
+    OutputHead output_head = OutputHead::Bf16;
+    // With an expert helper: the server's own decode counts, read for the placement and saved by
+    // the Program (expert_counts_file.h); empty for the compiled counts alone.
+    std::filesystem::path expert_counts_path;
+    // With an expert helper: the history of the server's expert use, one record per
+    // Program::kHistoryInterval with rounds (expert_counts_history.h); empty for none.
+    std::filesystem::path expert_counts_history_path;
     // Draft tokens per round at most with the MTP drafter, in [0, kMaxDrafts]; 0 runs without it.
+    // A round of more rows than kMaxRoundColumns / (draft_tokens + 1) drafts fewer.
     std::int32_t draft_tokens      = 0;
     DraftSelection draft_selection = DraftSelection::Fixed;
     // Qualification only, with adaptive selection: every round drafts this count in
-    // [0, draft_tokens] (force_adaptive_arm).
+    // [0, min(draft_tokens, round_draft_limit(lanes))] (force_adaptive_arm).
     std::optional<std::int32_t> forced_draft_tokens;
     // With the drafter, the numeric speculation log (runtime/generation/chain_log.h); empty for
     // none.
@@ -103,6 +148,8 @@ struct ProgramMemory {
     std::size_t resident_expert_bytes = 0;
     std::size_t tail_expert_bytes     = 0;
     std::size_t file_expert_bytes     = 0;
+    // The records at home in the expert helpers' banks.
+    std::size_t helper_expert_bytes = 0;
     // The copy slots over lent KV extents: pool memory, counted in state_bytes as well.
     std::size_t flex_cache_bytes = 0;
     // The paged-Program contract's slot-cache and CUDA Graph fields, which this family does not
@@ -133,6 +180,15 @@ struct RoundRows {
  * Forward, the KvExtents over the State's DSA pool, then the ExpertResidency, whose VRAM slots
  * take the device memory the first two leave beyond kDeviceReserveBytes and the configured
  * headroom, whose host pool is pinned after them, and whose copy slots are the extents' slots.
+ * With expert helpers the ExpertHelpers come before the Forward, which splits every trunk MoE block
+ * with them, and an ExpertCacheResidency over the planned homes takes the ExpertResidency's place.
+ * A failed helper round ends the Program: every later forward call throws.
+ *
+ * With helpers and overlap_prefill a second Forward, with streams, buffers and a host thread of its
+ * own, runs the prefill steps, so rounds of other lanes run at the same time (start_prefill_step).
+ * It shares the model, the State, whose lanes the two never have in common, and the expert cache.
+ * The rounds' streams have the higher priority: the constructor replaces the device's compute
+ * stream (DeviceContext::raise_compute_priority). Otherwise the one Forward does both in turn.
  * Every lane operation that maps DSA pages first takes back the extents it needs
  * (KvExtents::make_room), and every one that releases pages lends fully free extents back
  * (give_back), so only pages no lane reserves hold expert copies. The model must outlive the
@@ -153,12 +209,19 @@ class Program {
 public:
     // Device memory left free for the CUDA runtime, allocator slack and transient allocations.
     static constexpr std::size_t kDeviceReserveBytes = std::size_t{1} << 30;
+    // How often an idle Engine compares the helpers' banks with what was read from the artifact.
+    static constexpr std::chrono::minutes kBankCheckInterval{10};
+    // Time between two records of the expert counts history, also under load.
+    static constexpr std::chrono::minutes kHistoryInterval{10};
+    // Host memory that a start with a helper leaves available, for the other programs of the host.
+    static constexpr std::uint64_t kHelperHostReserveBytes = std::uint64_t{20} << 30;
+    static constexpr std::size_t kDefaultHelperCopyBytes   = std::size_t{8} << 30;
 
     Program(const LoadedModel& model, const ProgramOptions& options, DeviceContext& device);
 
-    // experts_ is destroyed before forward_, so the Forward's queued work, which reads the
-    // residency's records, is drained before any member is.
-    ~Program() { forward_.drain(); }
+    // The routed-expert store is destroyed before forward_, so the Forward's queued work, which
+    // reads the store's records, is drained before any member is.
+    ~Program();
 
     Program(const Program&)            = delete;
     Program& operator=(const Program&) = delete;
@@ -166,7 +229,7 @@ public:
     [[nodiscard]] std::int32_t lanes() const noexcept { return state_.lanes(); }
 
     [[nodiscard]] std::int32_t prefill_chunk_tokens() const noexcept {
-        return forward_.max_chunk_tokens();
+        return prefill_forward().max_chunk_tokens();
     }
 
     // Shared DSA pool size and the tokens not yet reserved by open lanes.
@@ -219,6 +282,32 @@ public:
     [[nodiscard]] PrefillStep prefill_step(Lane lane, std::span<const std::int32_t> remaining,
                                            std::int32_t token_limit = 0,
                                            PrefillTail tail         = PrefillTail::Skip);
+
+    // Whether rounds can run while a prefill step does.
+    [[nodiscard]] bool overlaps_prefill() const noexcept { return prefill_forward_.has_value(); }
+
+    /**
+     * prefill_step in two halves. start_prefill_step takes its arguments and, when
+     * overlaps_prefill, returns while the step runs; else it returns after it. `remaining` stays
+     * valid and no call names the lane until finish_prefill_step, which waits for the step and
+     * returns or throws what prefill_step does. In between, decode_round, resolve_round,
+     * set_sampling, set_allowed_tokens, close_lane, resize_lane and reuse_lane run beside the step
+     * for other lanes, but a resize_lane or reuse_lane that needs more KV pages than are free waits
+     * for it first, since it takes the memory of expert copies that the step may read. open_lane
+     * and restore_lane always wait. close_lane of its own lane waits for it and drops it. One step
+     * at a time: std::logic_error for a second start, or a finish without a start.
+     */
+    void start_prefill_step(Lane lane, std::span<const std::int32_t> remaining,
+                            std::int32_t token_limit = 0, PrefillTail tail = PrefillTail::Skip);
+    // Whether finish_prefill_step would return without waiting for the step.
+    [[nodiscard]] bool prefill_step_finished() const;
+    [[nodiscard]] PrefillStep finish_prefill_step();
+    // Waits for an open step and forgets it: its lane has the step's tokens, but no result is
+    // reported. The lane is then only good for close_lane or a return to an earlier image.
+    void drop_prefill_step();
+
+    [[nodiscard]] bool prefill_step_open() const noexcept { return open_prefill_.has_value(); }
+
     // Samples the first output token from the lane's retained tail logits.
     [[nodiscard]] PrefillStep finish_prompt(Lane lane);
 
@@ -250,7 +339,8 @@ public:
         return drafter_enabled() && draft_selection_ == DraftSelection::Adaptive;
     }
 
-    // Qualification control: every later adaptive round drafts `arm`, in [0, draft_tokens], in
+    // Qualification control: every later adaptive round drafts `arm`, in
+    // [0, min(draft_tokens, round_draft_limit(lanes))], in
     // place of the controller's choice, until called with nullopt. Rows draft at most their room,
     // and the round narrows to K0 only when no row has room. Its acceptance still trains each
     // request's evidence; its time trains no price. Throws std::invalid_argument without adaptive
@@ -267,9 +357,16 @@ public:
 
     void flush_context(std::span<const Lane> lanes) const;
 
-    [[nodiscard]] std::optional<std::chrono::milliseconds> service_expert_refill(bool allow) const;
+    [[nodiscard]] std::optional<std::chrono::milliseconds> service_expert_refill(bool allow);
 
-    [[nodiscard]] const FlexDemand& flex_demand() const noexcept { return flex_demand_; }
+    // Whether rounds may go on filling the expert cache, at a low rate, while service_expert_refill
+    // is not allowed because prompts wait or are read: not while a restore or another transfer
+    // needs the link. Otherwise the slots that the KV pool gives back would stay empty for as long
+    // as prompts keep coming.
+    void allow_slow_expert_refill(bool allow) noexcept { slow_refill_ = allow; }
+
+    // Fixed without a helper; with one, what the expert cache's policy reports as worth having.
+    [[nodiscard]] FlexDemand flex_demand() const noexcept;
 
     [[nodiscard]] const KvExtents& extents() const noexcept { return extents_; }
 
@@ -282,11 +379,40 @@ public:
 
     [[nodiscard]] State& state() noexcept { return state_; }
 
-    [[nodiscard]] Forward& forward() noexcept { return forward_; }
+    // The Forward that runs the prefill steps, for tools that drive it themselves while no step is
+    // open.
+    [[nodiscard]] Forward& prefill_forward() noexcept {
+        return prefill_forward_ ? *prefill_forward_ : forward_;
+    }
 
-    [[nodiscard]] ExpertResidency& experts() noexcept { return experts_; }
+    [[nodiscard]] const Forward& prefill_forward() const noexcept {
+        return prefill_forward_ ? *prefill_forward_ : forward_;
+    }
 
-    [[nodiscard]] const ExpertResidency& experts() const noexcept { return experts_; }
+    // The routed experts without a helper; std::logic_error with one.
+    [[nodiscard]] const ExpertResidency& experts() const;
+
+    // The expert store Forward's passes read, for callers that drive prefill_forward() themselves.
+    [[nodiscard]] RoutedExpertStore& expert_store() noexcept { return *store_; }
+
+    // The expert cache with a helper, or null.
+    [[nodiscard]] const ExpertCacheResidency* expert_cache() const noexcept { return cache_.get(); }
+
+    [[nodiscard]] ExpertCacheResidency* expert_cache() noexcept { return cache_.get(); }
+
+    // With a helper: every record's home, else null.
+    [[nodiscard]] const mistral5::ExpertPlacement* expert_placement() const noexcept {
+        return cache_ ? &placement_ : nullptr;
+    }
+
+    // Where decode and prefill read routed records on the RTX 5090. With a helper, the records it
+    // computes appear in expert_cache()->uses only.
+    [[nodiscard]] ExpertResidencyStats expert_stats() const noexcept;
+
+    // The --expert-counts file as read at startup, or null without one.
+    [[nodiscard]] const ExpertCountsFile* expert_counts() const noexcept {
+        return counts_file_ ? &*counts_file_ : nullptr;
+    }
 
 private:
     enum class LanePhase : std::uint8_t { Closed, Prompt, Decoding };
@@ -302,12 +428,37 @@ private:
 
     [[nodiscard]] bool drafter_enabled() const noexcept { return draft_tokens_ > 0; }
 
+    // Builds residency_, or with helpers the placement, their banks and cache_, from the device
+    // memory that every other part leaves.
+    void place_experts(const LoadedModel& model, const ProgramOptions& options);
+    // With a helper, before the first work of a round and after every KV change: uploads the
+    // rounds' expert table and the split masks.
+    void publish_experts();
+    // Once a minute with rounds: where they computed their experts, in distinct records.
+    void log_cache_uses();
+
+    // Orders the prefill's stream, if it has one of its own, behind the work queued on stream_,
+    // such as the setup of a lane's pages and state. Comes before the first prefill work on a lane.
+    void order_prefill_stream();
+
+    // Waits for a prefill step on the worker's thread and lets the cache move its copies again. A
+    // failure is kept for finish_prefill_step, and no later round or step can run after it.
+    void join_prefill_work();
+    // Ends the prefill's hold on staging slots if `lane` has it.
+    void release_staging(Lane lane);
+    // Adds this process's lookups to the --expert-counts file.
+    void save_expert_counts() noexcept;
+    // Between rounds: ends the history's interval once it is kHistoryInterval old.
+    void cut_expert_history();
+    [[nodiscard]] ExpertUseTotals expert_use_totals(std::span<const std::uint64_t> prefill) const;
+
     // Starts a request's drafting statistics and evidence on the lane (new request), or keeps
     // them (a live resume, which adopts the cumulative statistics and the image's evidence).
     void initialize_speculative(Lane lane, RestorePhase phase,
                                 const SpeculativeStats* cumulative_stats);
-    // The round's draft count over rows whose room is room[i]: the controller's arm, the forced
-    // arm or the fixed count while any row has room, else 0. Sets pending_chain_.
+    // The round's draft count over rows whose room, at most round_draft_limit(rows), is room[i]:
+    // the controller's arm, the forced arm or the fixed count while any row has room, else 0. Sets
+    // pending_chain_.
     [[nodiscard]] std::int32_t choose_drafts(std::span<const Lane> lanes,
                                              std::span<const std::int32_t> room, bool exchange,
                                              runtime::AdaptiveTimingSample timing_sample);
@@ -333,25 +484,69 @@ private:
     [[nodiscard]] LaneControl& open_control(Lane lane);
     // The device sampling configuration of the lane's next token.
     [[nodiscard]] ops::SamplingConfig sampling_config(Lane lane);
-    // Copies the staged eligibility masks of every lane to the device when any was staged since
-    // the last upload; enqueued before the sampling call that reads them.
+    // Copies the eligibility masks staged since the last upload to the device, those lanes' alone;
+    // enqueued before the sampling call that reads them.
     void upload_masks();
 
     cudaStream_t stream_            = nullptr;
     std::int32_t draft_tokens_      = 0;
     DraftSelection draft_selection_ = DraftSelection::Fixed;
+    // With OutputHead::Mxfp8Rescore and Mxfp8: the MXFP8 copy of the output head, which the
+    // Forwards read. It precedes state_ so that the transient BF16 matrix of its encoding is gone
+    // before the KV pool takes its memory.
+    DeviceBuffer mxfp8_head_storage_;
+    std::optional<Weight> mxfp8_head_;
     State state_;
+    std::unique_ptr<ExpertHelpers> helpers_; // null without a helper; forward_ uses them
     Forward forward_;
+    // With overlap_prefill: the SMs, the compute stream and the Forward of the prefill steps, and
+    // the event by which a step follows everything queued on stream_ before it.
+    std::optional<SmPartition> prefill_sms_;
+    std::optional<CudaStream> prefill_stream_;
+    std::optional<Forward> prefill_forward_;
+    CudaEvent before_prefill_{cudaEventDisableTiming};
     KvExtents extents_;
-    FlexDemand flex_demand_;
-    // Measured after state_ and forward_ allocate, so the slots take the memory they leave.
-    std::int32_t vram_slots_ = 0;
-    ExpertResidency experts_;
+    FlexDemand flex_demand_; // without a helper
+    std::optional<ExpertCountsFile> counts_file_;
+    std::chrono::steady_clock::time_point counts_saved_ = std::chrono::steady_clock::now();
+    std::optional<ExpertCountsHistory> counts_history_;
+    std::chrono::steady_clock::time_point history_cut_ = counts_saved_;
+    mistral5::ExpertPlacement placement_; // with a helper
+    std::int32_t primary_slots_ = 0; // with a helper: Primary records and the cache's fixed part
+    // Exactly one of the two exists, and store_ names it.
+    std::unique_ptr<ExpertResidency> residency_;
+    std::unique_ptr<ExpertCacheResidency> cache_;
+    RoutedExpertStore* store_ = nullptr;
+    // The prefill that holds the cache's staging slots, and its hold.
+    std::optional<Lane> staging_lane_;
+    ExpertStaging staging_;
+    // The Engine's latest word on whether background copies may use the link, and whether a round
+    // was settled since.
+    bool background_copies_ = false;
+    bool slow_refill_       = false;
+    bool mirrors_any_       = false; // ProgramOptions::mirror_any_expert
+    // The rounds' uses and the background copies at the last report of log_cache_uses.
+    ExpertCacheUses uses_logged_;
+
+    // Since that report, the primary's waits for the helper.
+    struct RoundWaits {
+        std::int64_t rounds = 0; // measured ones
+        std::int64_t layers = 0; // with a wait
+        double us           = 0.0;
+    };
+
+    RoundWaits waits_;
+    std::uint64_t fills_logged_ = 0;
+    std::chrono::steady_clock::time_point next_cache_log_{};
+    bool round_settled_ = false;
+    // When the next pass of ExpertHelpers::check_banks is due; load() has just checked the banks.
+    std::chrono::steady_clock::time_point next_bank_check_ =
+        std::chrono::steady_clock::now() + kBankCheckInterval;
     std::vector<LaneControl> controls_;
     // Every lane's staged mask, kAllowedTokenWordStride words per lane, the image of the State's
     // allowed-token storage.
     PinnedHostBuffer mask_staging_;
-    bool masks_staged_ = false;
+    std::bitset<kMaxLanes> masks_staged_; // the lanes whose staged mask is not uploaded yet
     // The adaptive chain controller and the Program's membership generation, which advances on
     // every lifecycle change of a lane or request and when a round's ordered compact lanes differ
     // from the previous round's.
@@ -394,6 +589,18 @@ private:
     std::array<float, kRoundColumns> round_logprobs_                      = {};
     std::array<std::int32_t, kRoundColumns * kTopLogprobs> round_top_ids_ = {};
     std::array<float, kRoundColumns * kTopLogprobs> round_top_logprobs_   = {};
+
+    // The prefill step between its start and its finish.
+    struct OpenPrefill {
+        Lane lane             = -1;
+        std::int32_t consumed = 0;
+        bool complete         = false; // it ends the prompt
+    };
+
+    std::optional<OpenPrefill> open_prefill_;
+    std::exception_ptr prefill_failure_;
+    // Last, so that its thread ends before anything a step uses.
+    std::optional<PrefillWorker> prefill_worker_;
 };
 
 } // namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS

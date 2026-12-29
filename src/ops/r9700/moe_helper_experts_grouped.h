@@ -15,20 +15,23 @@
 namespace ninfer::ops::detail {
 
 /**
- * Bytes of the route's workspace region for every call with max_tokens <= `max_tokens`, where
+ * Bytes of the route's workspace region at `geometry` (kFlashNextMoe or kNanoMoe) for every call
+ * with max_tokens <= `max_tokens`, where
  * kMoeHelperPersistentMaxTokens < max_tokens <= kMoeHelperExpertsMaxTokens. The region needs no
  * initialization: the route's first kernel resets the counters it uses.
  */
-[[nodiscard]] std::size_t moe_helper_grouped_workspace_bytes(std::int32_t max_tokens);
+[[nodiscard]] std::size_t moe_helper_grouped_workspace_bytes(const MoeGeometry& geometry,
+                                                             std::int32_t max_tokens);
 
 /**
- * Enqueues the route on `stream` for validated `args` (kMoeHelperPersistentMaxTokens <
- * args.max_tokens <= capacity). `region` is a 256-byte aligned device region of
- * moe_helper_grouped_workspace_bytes(capacity) bytes on `device`, serving one call at a time in
- * stream order. Throws std::runtime_error when a launch fails.
+ * Enqueues the route on `stream` for `args` validated at `geometry` (kMoeHelperPersistentMaxTokens
+ * < args.max_tokens <= capacity). `region` is a 256-byte aligned device region of
+ * moe_helper_grouped_workspace_bytes(geometry, capacity) bytes on `device`, serving one call at a
+ * time in stream order. Throws std::runtime_error when a launch fails.
  */
-void moe_helper_experts_grouped(const MoeHelperExpertsArgs& args, std::byte* region,
-                                std::int32_t capacity, int device, hipStream_t stream);
+void moe_helper_experts_grouped(const MoeHelperExpertsArgs& args, const MoeGeometry& geometry,
+                                std::byte* region, std::int32_t capacity, int device,
+                                hipStream_t stream);
 
 /**
  * The A8 profile's quantization of the down-projection input, as the route enqueues it: for each

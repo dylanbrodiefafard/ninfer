@@ -623,7 +623,7 @@ __global__ void __launch_bounds__(sparse_topk::kSelectThreads)
     }
     sparse_topk::select_top_items<Ctas, kBlockTokens>(
         scores + static_cast<std::int64_t>(query) * blocks, complete, budget, visible,
-        selected_slots, rank, output, selected_count + token);
+        selected_slots, rank, output, selected_count + token, 0, {0U, 0U, budget});
 }
 
 // --- qsa_selected_attention --------------------------------------------------------------------

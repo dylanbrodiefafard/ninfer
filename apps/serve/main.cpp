@@ -54,6 +54,9 @@ int main(int argc, char** argv) {
             options.artifact_path, options.kv_cache_selection, options.kv_cache);
         options.prefill_chunk = ninfer::product::resolve_prefill_chunk_startup(
             options.artifact_path, options.prefill_chunk_selection, options.prefill_chunk);
+        options.kv_idle_log_required = options.kv_idle_log_path.has_value();
+        options.kv_idle_log_path     = ninfer::product::resolve_kv_idle_log_startup(
+            options.artifact_path, options.kv_idle_log_path, options.request_log_jsonl);
         using Clock = std::chrono::steady_clock;
         ninfer::serve::HttpServer server(options);
         if (!server.bind()) {

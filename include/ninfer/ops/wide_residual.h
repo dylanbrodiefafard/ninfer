@@ -5,6 +5,7 @@
 #include <cuda_runtime.h> // cudaStream_t
 
 #include <cstdint>
+#include <span>
 
 namespace ninfer::ops {
 
@@ -75,5 +76,33 @@ void wide_residual_read(const Tensor& streams, const Tensor& logits, const Tenso
 void wide_residual_write(const Tensor& streams, const Tensor& update, const Tensor& second_update,
                          const Tensor& write_logits, const Tensor& retention_logits,
                          Tensor& streams_out, cudaStream_t stream);
+
+// The most readers one wide_residual_write_read serves.
+inline constexpr std::int32_t kWideResidualMaxReaders = 2;
+
+// One reader's operands, as those of wide_residual_read.
+struct WideResidualReader {
+    Tensor logits; // FP32 [3]
+    Tensor norm;   // BF16 [3072]
+    Tensor x;      // BF16 [3072,T], the reader's output
+};
+
+/**
+ * Op: wide_residual_write_read
+ *
+ * wide_residual_write, then wide_residual_read of streams_out for each of one to
+ * kWideResidualMaxReaders readers, in one kernel. The readers see the BF16 values that
+ * streams_out holds, so every output has the bits that the separate calls give, and the
+ * criteria of those Ops apply.
+ *
+ * Shapes, alignment and aliasing are those of the two Ops; in addition every reader's x is disjoint
+ * from every other operand of the call. No workspace. Invalid arguments throw std::invalid_argument
+ * before any work is queued. Asynchronous on stream and graph-capturable for a fixed T and fixed
+ * addresses.
+ */
+void wide_residual_write_read(const Tensor& streams, const Tensor& update,
+                              const Tensor& second_update, const Tensor& write_logits,
+                              const Tensor& retention_logits, Tensor& streams_out,
+                              std::span<const WideResidualReader> readers, cudaStream_t stream);
 
 } // namespace ninfer::ops

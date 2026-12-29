@@ -12,18 +12,19 @@ namespace ninfer::ops::detail {
 // Mistral 5 Nano (hidden 3072) projections. The GDP and sparse-attention input parents are plain
 // Linear problems whose outputs the mixers read in place: q|k|v [16896] feeds the convolution,
 // z|a|b [1632] the gating and output norm, and k|v [512] the KV append (the indexer query has the
-// same shape).
-using Mxfp8LatentDownGeometry = Fp8Geometry<768, 3072>;   // routed_expert_down_proj
-using Mxfp8LatentUpGeometry   = Fp8Geometry<3072, 768>;   // routed_expert_up_proj
-using Mxfp8SharedUpGeometry   = Fp8Geometry<4096, 3072>;  // shared-expert w1
-using Mxfp8SharedDownGeometry = Fp8Geometry<3072, 4096>;  // shared-expert w2, attention wo
-using Mxfp8DenseUpGeometry    = Fp8Geometry<12288, 3072>; // dense FFN w1
-using Mxfp8DenseDownGeometry  = Fp8Geometry<3072, 12288>; // dense FFN w2
-using Mxfp8GdpOutGeometry     = Fp8Geometry<3072, 1536>;  // GDP wo
-using Mxfp8MtpProjectGeometry = Fp8Geometry<3072, 6144>;  // mtp_linear
-using Mxfp8GdpQkvGeometry     = Fp8Geometry<16896, 3072>; // GDP wq|wk|wv
-using Mxfp8GdpGateGeometry    = Fp8Geometry<1632, 3072>;  // GDP wo_gate|w_decay|w_beta
-using Mxfp8KeyValueGeometry   = Fp8Geometry<512, 3072>;   // attention wk|wv, indexer wq_b
+// same shape). The 805-million-element vocabulary head stays below 2^31 elements.
+using Mxfp8LatentDownGeometry = Fp8Geometry<768, 3072>;    // routed_expert_down_proj
+using Mxfp8LatentUpGeometry   = Fp8Geometry<3072, 768>;    // routed_expert_up_proj
+using Mxfp8SharedUpGeometry   = Fp8Geometry<4096, 3072>;   // shared-expert w1
+using Mxfp8SharedDownGeometry = Fp8Geometry<3072, 4096>;   // shared-expert w2, attention wo
+using Mxfp8DenseUpGeometry    = Fp8Geometry<12288, 3072>;  // dense FFN w1
+using Mxfp8DenseDownGeometry  = Fp8Geometry<3072, 12288>;  // dense FFN w2
+using Mxfp8GdpOutGeometry     = Fp8Geometry<3072, 1536>;   // GDP wo
+using Mxfp8MtpProjectGeometry = Fp8Geometry<3072, 6144>;   // mtp_linear
+using Mxfp8GdpQkvGeometry     = Fp8Geometry<16896, 3072>;  // GDP wq|wk|wv
+using Mxfp8GdpGateGeometry    = Fp8Geometry<1632, 3072>;   // GDP wo_gate|w_decay|w_beta
+using Mxfp8KeyValueGeometry   = Fp8Geometry<512, 3072>;    // attention wk|wv, indexer wq_b
+using Mxfp8VocabularyGeometry = Fp8Geometry<262144, 3072>; // output head
 
 enum class Mxfp8Problem : std::uint8_t {
     LatentDown,
@@ -37,6 +38,7 @@ enum class Mxfp8Problem : std::uint8_t {
     GdpQkv,
     GdpGate,
     KeyValue,
+    Vocabulary,
 };
 
 template <class Geometry>
@@ -56,7 +58,8 @@ template <class Geometry>
            is_mxfp8_geometry<Mxfp8MtpProjectGeometry>(output_rows, input_rows) ||
            is_mxfp8_geometry<Mxfp8GdpQkvGeometry>(output_rows, input_rows) ||
            is_mxfp8_geometry<Mxfp8GdpGateGeometry>(output_rows, input_rows) ||
-           is_mxfp8_geometry<Mxfp8KeyValueGeometry>(output_rows, input_rows);
+           is_mxfp8_geometry<Mxfp8KeyValueGeometry>(output_rows, input_rows) ||
+           is_mxfp8_geometry<Mxfp8VocabularyGeometry>(output_rows, input_rows);
 }
 
 [[nodiscard]] inline Mxfp8Problem resolve_mxfp8_problem(std::int32_t output_rows,
@@ -93,6 +96,9 @@ template <class Geometry>
     }
     if (is_mxfp8_geometry<Mxfp8KeyValueGeometry>(output_rows, input_rows)) {
         return Mxfp8Problem::KeyValue;
+    }
+    if (is_mxfp8_geometry<Mxfp8VocabularyGeometry>(output_rows, input_rows)) {
+        return Mxfp8Problem::Vocabulary;
     }
     throw std::invalid_argument("unsupported MXFP8 problem");
 }

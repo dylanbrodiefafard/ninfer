@@ -9,6 +9,7 @@
 #include "artifact/materializer.h"
 #include "artifact/reader.h"
 
+#include <cstdint>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -56,6 +57,11 @@ ModelSamplingDefaults Package::sampling_defaults(std::string_view model) {
 }
 
 void Package::validate_options(const EngineOptions& options) {
+    if (options.max_concurrency == 0 ||
+        options.max_concurrency > static_cast<std::uint32_t>(kMaxLanes)) {
+        throw std::invalid_argument("qwen3.8-flash-next --max-concurrency must be in [1, " +
+                                    std::to_string(kMaxLanes) + "]");
+    }
     validate_speculative_options(options.speculative);
     reject(!options.context_checkpoint_marks.empty(),
            "context checkpoints (--context-checkpoints)");
@@ -81,6 +87,7 @@ void Package::validate_options(const EngineOptions& options) {
 }
 
 std::unique_ptr<LoadedModel> Package::start_load(const artifact::Reader& reader,
+                                                 const EngineOptions& /*options*/,
                                                  DeviceContext& device,
                                                  artifact::LoadProgress* progress) {
     return std::make_unique<LoadedModel>(reader, device, progress,

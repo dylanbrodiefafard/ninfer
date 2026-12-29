@@ -377,6 +377,154 @@ int test_default_thinking_budget() {
     return failures;
 }
 
+// A template that cannot disable thinking: every protocol's way to disable it is rejected or, with
+// ServeOptions::thinking_off_budget, runs as hidden and capped low-effort thinking.
+int test_thinking_off_budget() {
+    int failures = 0;
+    ninfer::PromptCapabilities always_thinks;
+    always_thinks.reasoning_effort.low            = true;
+    always_thinks.reasoning_effort.high           = true;
+    always_thinks.reasoning_effort.max            = true;
+    always_thinks.reasoning_effort.default_effort = ninfer::ReasoningEffort::High;
+
+    const Json messages = Json::array({Json{{"role", "user"}, {"content", "hello"}}});
+    const Json chat     = {{"model", "m"}, {"max_tokens", 200}, {"messages", messages}};
+    const auto with     = [](Json body, const char* key, Json value) {
+        body[key] = std::move(value);
+        return body;
+    };
+    const auto parse_chat = [](const Json& body) {
+        return parse_chat_completion_request(body, default_limits());
+    };
+    const auto parse_messages = [](const Json& body) {
+        return parse_messages_request(body, default_limits());
+    };
+    const std::vector<GenerationRequest> disabled = {
+        parse_chat(with(chat, "enable_thinking", false)),
+        parse_chat(with(chat, "chat_template_kwargs", Json{{"enable_thinking", false}})),
+        parse_chat(with(chat, "reasoning_effort", "none")),
+        parse_messages(with(chat, "thinking", Json{{"type", "disabled"}})),
+        parse_responses_request(Json{{"model", "m"},
+                                     {"input", "hello"},
+                                     {"max_output_tokens", 200},
+                                     {"reasoning", Json{{"effort", "none"}}}},
+                                default_limits())
+            .generation,
+    };
+    ServeOptions plain;
+    plain.default_thinking_token_budget = 8192;
+    ServeOptions replacing              = plain;
+    replacing.thinking_off_budget       = 1024;
+    for (const GenerationRequest& request : disabled) {
+        const auto semantics = resolve_request_semantics(request, replacing, always_thinks);
+        const auto options   = to_request_options(request, replacing, semantics);
+        failures += check(semantics.enable_thinking && semantics.hide_reasoning &&
+                              semantics.reasoning_effort == ninfer::ReasoningEffort::Low,
+                          "disabled thinking did not become hidden low-effort thinking");
+        failures += check(options.output.thinking_token_budget == 1024 &&
+                              options.execution.requested_output_tokens == 200 + 1024 + 2,
+                          "replaced thinking can use up the answer's tokens");
+        // The template that can disable thinking keeps doing so.
+        failures += check(
+            !resolve_request_semantics(request, replacing, effort_capabilities()).enable_thinking,
+            "--thinking-off-budget changed a template that can disable thinking");
+    }
+    failures += check(api_code([&] {
+                          (void)resolve_request_semantics(disabled[2], plain, always_thinks);
+                      }) == "reasoning_effort_not_supported",
+                      "effort none was accepted without --thinking-off-budget");
+    // Preparation rejects this one: the template renders no prompt without thinking.
+    failures += check(!resolve_request_semantics(disabled[0], plain, always_thinks).enable_thinking,
+                      "disabled thinking was replaced without --thinking-off-budget");
+
+    const auto thinking  = parse_chat(chat);
+    const auto semantics = resolve_request_semantics(thinking, replacing, always_thinks);
+    failures += check(
+        !semantics.hide_reasoning && semantics.thinking_token_budget == 8192 &&
+            to_request_options(thinking, replacing, semantics).execution.requested_output_tokens ==
+                200,
+        "--thinking-off-budget changed a request with thinking");
+    failures += check(
+        api_code([&] {
+            (void)resolve_request_semantics(
+                parse_chat(with(with(chat, "enable_thinking", false), "reasoning_effort", "high")),
+                replacing, always_thinks);
+        }) == "conflicting_template_option",
+        "contradictory thinking controls were accepted");
+    return failures;
+}
+
+// ServeOptions::default_json_schema_strict fills in only an absent or null `strict`, for both
+// protocols with JSON schemas, also when disabled thinking is replaced.
+int test_default_json_schema_strict() {
+    int failures = 0;
+    ninfer::PromptCapabilities always_thinks;
+    always_thinks.reasoning_effort.low            = true;
+    always_thinks.reasoning_effort.high           = true;
+    always_thinks.reasoning_effort.default_effort = ninfer::ReasoningEffort::High;
+    always_thinks.schema_enforcement_optional     = true;
+    const auto parse                              = [](bool responses, const Json* strict) {
+        Json schema{{"name", "result"}, {"schema", {{"type", "object"}}}};
+        if (strict != nullptr) { schema["strict"] = *strict; }
+        if (responses) {
+            schema["type"] = "json_schema";
+            return parse_responses_request(Json{{"model", "m"},
+                                                {"input", "hello"},
+                                                {"max_output_tokens", 32},
+                                                {"reasoning", Json{{"effort", "none"}}},
+                                                {"text", Json{{"format", schema}}}},
+                                           default_limits())
+                .generation;
+        }
+        return parse_chat_completion_request(
+            Json{{"model", "m"},
+                 {"max_tokens", 32},
+                 {"enable_thinking", false},
+                 {"messages", Json::array({Json{{"role", "user"}, {"content", "hello"}}})},
+                 {"response_format", Json{{"type", "json_schema"}, {"json_schema", schema}}}},
+            default_limits());
+    };
+    ServeOptions plain;
+    plain.thinking_off_budget            = 1024;
+    ServeOptions filling                 = plain;
+    filling.default_json_schema_strict   = true;
+    const Json yes                       = true;
+    const Json no                        = false;
+    const Json null                      = nullptr;
+    const std::array<const Json*, 4> all = {nullptr, &null, &no, &yes};
+    for (const bool responses : {false, true}) {
+        for (const Json* strict : all) {
+            const auto request = parse(responses, strict);
+            const bool omitted = strict == nullptr || strict->is_null();
+            for (const ServeOptions& server : {plain, filling}) {
+                const auto semantics = resolve_request_semantics(request, server, always_thinks);
+                const auto input     = to_prompt_input(request, semantics, {});
+                const bool filled    = omitted && server.default_json_schema_strict;
+                failures += check(semantics.schema_strict_defaulted == filled &&
+                                      input.options.output_constraint.value().strict ==
+                                          (strict == &yes || filled),
+                                  "the default for strict changed the wrong json_schema format");
+                const auto options = to_request_options(request, server, semantics);
+                failures +=
+                    check(semantics.hide_reasoning && input.options.enable_thinking &&
+                              input.options.reasoning_effort == ninfer::ReasoningEffort::Low &&
+                              options.output.thinking_token_budget == 1024 &&
+                              options.execution.requested_output_tokens == 32 + 1024 + 2,
+                          "a schema changed how disabled thinking is replaced");
+            }
+        }
+    }
+    const auto object_request = parse_chat_completion_request(
+        Json{{"model", "m"},
+             {"messages", Json::array({Json{{"role", "user"}, {"content", "hello"}}})},
+             {"response_format", Json{{"type", "json_object"}}}},
+        default_limits());
+    failures += check(
+        !resolve_request_semantics(object_request, filling, always_thinks).schema_strict_defaulted,
+        "the default for strict applies to json_object");
+    return failures;
+}
+
 int test_reasoning_effort() {
     const Json base = {
         {"model", "m"},
@@ -1180,6 +1328,17 @@ int test_response_serialization() {
                                   .at("recovery")
                                   .at("discarded_reasoning_tokens") == 5,
                       "reasoning-only recovery lost accounting without a discarded tool");
+    recovery.reasoning_loop_cuts = 2;
+    recovery.tool_loop_redraws   = 1;
+    recovered            = make_completion_timings(10, 8, 0.25, 1.0, 0, 0, 0, 0, 0, recovery);
+    const auto cut_loops = Json::parse(make_chat_completion_response(
+        "loops-cut", "m", 111, "done", "reasoning", "stop", CompletionUsage{10, 8}, &recovered));
+    failures += check(
+        cut_loops.at("usage").at("prompt_tokens_details").at("ninfer").at("recovery").at("loops") ==
+            Json{{"reasoning_cuts", 2}, {"reasoning_closes", 0}, {"tool_redraws", 1}},
+        "cut loops are missing from usage");
+    recovery.reasoning_loop_cuts        = 0;
+    recovery.tool_loop_redraws          = 0;
     recovery.discarded_reasoning_tokens = 0;
     recovery.framing_repairs            = 1;
     recovery.discarded_content_tokens   = 570;
@@ -1786,6 +1945,8 @@ int main() {
     failures += test_preserve_thinking_options();
     failures += test_reasoning_effort();
     failures += test_default_thinking_budget();
+    failures += test_thinking_off_budget();
+    failures += test_default_json_schema_strict();
     failures += test_parse_parts_and_flatten();
     failures += test_instruction_roles_preserved();
     failures += test_parse_media_in_translate();

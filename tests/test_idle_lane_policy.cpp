@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <iostream>
+#include <stdexcept>
 
 int main() {
     using Policy = ninfer::runtime::IdleLanePolicy;
@@ -134,5 +135,107 @@ int main() {
     disabled.idle(0, false, start);
     disabled.idle(1, true, start);
     expect(!disabled.deadline() && !disabled.expired(start + 1000s), "zero must disable eviction");
+    // Below the expert floor idle lanes leave after the shorter time, whatever the demand.
+    using ninfer::runtime::ExpertFloor;
+    expect(ninfer::runtime::expert_floor(19, 20) == ExpertFloor::Below &&
+               ninfer::runtime::expert_floor(20, 20) == ExpertFloor::Met &&
+               ninfer::runtime::expert_floor(0, 0) == ExpertFloor::Met,
+           "the floor is met from its number of extents on, and floor 0 always");
+    using ninfer::runtime::ReplyEnding;
+    Policy floor({.text = 30s, .tool_call = 60s, .below_floor = 15s});
+    floor.idle(0, false, start);
+    floor.idle(1, false, start + 5s);
+    floor.idle(2, false, start + 6s);
+    expect(floor.deadline(ExpertFloor::Met) == start + 30s &&
+               floor.deadline(ExpertFloor::Below) == start + 15s,
+           "the wake follows the floor's state");
+    expect(!floor.due(start + 14s, true, ExpertFloor::Below), "the shorter time must pass too");
+    expect(!floor.due(start + 16s, true, ExpertFloor::Met),
+           "above the floor the normal time applies");
+    // The pool fills up while the lanes are idle: their time so far counts.
+    const auto pressed = floor.due(start + 16s, false, ExpertFloor::Below);
+    expect(pressed && pressed->lane == 0,
+           "below the floor the longest idle lane leaves without demand");
+    // Its chat comes back while the copy runs: the lane stays, and the next one is due.
+    floor.await_capture(0, start + 16s);
+    floor.activity(0);
+    expect(!floor.capturing(0) && !floor.due(start + 17s, false, ExpertFloor::Below),
+           "a returning chat ends its expiry and starts no other early");
+    const auto following = floor.due(start + 20s, false, ExpertFloor::Below);
+    expect(following && following->lane == 1, "the next lane leaves after its own idle time");
+    floor.retry(1, start + 20s);
+    expect(!floor.due(start + 49s, true, ExpertFloor::Below) &&
+               floor.deadline(ExpertFloor::Below) == start + 50s,
+           "a failed copy waits the normal time also below the floor");
+    // The floor is reached again: what is left follows the demand rule.
+    floor.idle(0, false, start + 40s);
+    expect(!floor.due(start + 51s, false, ExpertFloor::Met),
+           "above the floor covered demand keeps a lane");
+    floor.activity(1);
+    floor.activity(2);
+    expect(!floor.due(start + 1000s, true, ExpertFloor::Below),
+           "the newest idle lane stays below the floor as well");
+    // The ending of the last reply counts only above the floor.
+    Policy ending({.text = 30s, .tool_call = 60s, .below_floor = 15s});
+    ending.idle(0, false, start, ReplyEnding::ToolCall);
+    ending.idle(1, false, start + 1s, ReplyEnding::Text);
+    ending.idle(2, false, start + 2s);
+    const auto text = ending.due(start + 31s, true);
+    expect(text && text->lane == 1, "a chat waiting for a tool stays longer above the floor");
+    const auto longest = ending.due(start + 31s, true, ExpertFloor::Below);
+    expect(longest && longest->lane == 0, "below the floor the longest idle lane goes first");
+    ending.activity(1);
+    expect(!ending.due(start + 59s, true) && ending.deadline() == start + 60s,
+           "a tool call's own time applies above the floor");
+    const auto tool = ending.due(start + 60s, true);
+    expect(tool && tool->lane == 0, "a chat waiting for a tool leaves after its own time");
+    ending.retry(0, start + 60s);
+    expect(!ending.due(start + 89s, true) && ending.due(start + 90s, true),
+           "a failed copy waits the time for text endings");
+    // The ending arrives after the lane became idle, and a fork hands it on.
+    Policy late({.text = 30s, .tool_call = 60s, .below_floor = 15s});
+    late.idle(0, false, start);
+    late.idle(1, false, start + 1s);
+    late.set_ending(0, ReplyEnding::ToolCall);
+    expect(late.deadline() == start + 60s, "a late ending counts from the start of the idle time");
+    late.idle(2, false, start + 2s);
+    late.set_ending(1, ReplyEnding::Limit);
+    const auto limit = late.due(start + 31s, true);
+    expect(limit && limit->lane == 1, "a reply cut off by a limit waits like a text");
+    const auto handed_on = late.ending(0);
+    late.activity(0);
+    late.set_ending(0, ReplyEnding::ToolCall);
+    expect(!late.capturing(0) && late.ending(0) == ReplyEnding::Text,
+           "an ending without an idle lane has no effect");
+    late.idle(0, false, start + 5s, handed_on);
+    late.idle(3, false, start + 6s);
+    late.activity(1);
+    late.activity(2);
+    expect(late.deadline() == start + 65s, "a fork restarts the time and keeps the ending");
+    // While one lane is saved another expired one starts nothing and must not wake the engine.
+    Policy saving(30s);
+    saving.idle(0, false, start);
+    saving.idle(1, false, start + 1s);
+    saving.idle(2, false, start + 2s);
+    saving.await_capture(0, start + 40s, 25ms);
+    expect(saving.deadline() == start + 40s + 25ms, "a save's own poll is the only wake-up");
+    saving.activity(0);
+    expect(saving.deadline() == start + 31s, "after the save the next lane is due at once");
+    // The lane being saved becomes the newest idle one when the newest chat returns. Its save must
+    // still finish, or no other lane could ever start one.
+    Policy newest({.text = 30s, .tool_call = 60s, .below_floor = 15s});
+    newest.idle(0, false, start, ReplyEnding::ToolCall);
+    newest.idle(1, false, start + 1s);
+    newest.idle(2, false, start + 2s);
+    newest.await_capture(1, start + 31s, 25ms);
+    newest.activity(2);
+    expect(newest.deadline() == start + 31s + 25ms, "the save of the newest idle lane is polled");
+    const auto finishing = newest.due(start + 32s, false);
+    expect(finishing && finishing->lane == 1, "the save of the newest idle lane finishes");
+    bool refused = false;
+    try {
+        static_cast<void>(Policy({.text = 30s, .tool_call = 10s, .below_floor = 11s}));
+    } catch (const std::invalid_argument&) { refused = true; }
+    expect(refused, "a longer time below the floor must be refused");
     return failures == 0 ? 0 : 1;
 }

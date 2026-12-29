@@ -95,6 +95,9 @@ public:
     [[nodiscard]] bool lent(std::int32_t extent) const;
     [[nodiscard]] std::int32_t lent_extents() const noexcept;
 
+    // Extents that the cache holds.
+    [[nodiscard]] std::int32_t held_extents() const noexcept { return extents() - lent_extents(); }
+
     // Extents the cache can hold now: CacheHeld ones, and KvLent ones whose pages are all free.
     // Free pages below the flex region and in partly mapped extents are not lendable.
     [[nodiscard]] std::int32_t lendable_extents() const noexcept;

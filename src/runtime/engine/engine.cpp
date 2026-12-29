@@ -43,6 +43,7 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
 
 EngineOptions checked_startup_options(EngineOptions options) {
     targets::validate_expert_helper_build(options.expert_helper_pci);
+    targets::prepare_cuda_environment(options);
     return options;
 }
 

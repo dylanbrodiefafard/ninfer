@@ -1454,6 +1454,7 @@ PromptCapabilities CompiledChatTemplate::capabilities() const noexcept {
         result.reasoning_effort.high           = true;
         result.reasoning_effort.max            = true;
         result.reasoning_effort.default_effort = ReasoningEffort::High;
+        result.schema_enforcement_optional     = true;
         return result;
     }
     if (semantics_ == ChatTemplateSemantics::Qwen4) {

@@ -1335,7 +1335,7 @@ void disk_close_before_drain(const Inputs& inputs, const ninfer::EngineOptions& 
         if (close_pending) {
             // No executor wait or cancellation precedes this close. The adapter owns draining
             // the destination's scatter and state transfers before its pages can be reused.
-            program.evict_retained_lane(0);
+            program.evict_retained_lane(0, 0);
             require(program.pending_disk_restore_ticket() == 0 && !program.has_retained_lane(0),
                     "closing an SSD destination left a live restore or lane");
         } else {
@@ -1347,7 +1347,7 @@ void disk_close_before_drain(const Inputs& inputs, const ninfer::EngineOptions& 
                         first.round.tokens.front() == expected.front(),
                     "SSD close/reopen changed the complete-state continuation");
             program.resolve_prefill_lane(0, true);
-            program.evict_retained_lane(0);
+            program.evict_retained_lane(0, 0);
         }
     }
     std::cout << "SSD destination close cancels its own pending restore; source restores exactly\n";

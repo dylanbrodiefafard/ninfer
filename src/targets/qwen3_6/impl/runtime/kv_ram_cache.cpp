@@ -945,6 +945,18 @@ std::vector<std::uint64_t> KVRamCache::fifo_ids() const {
     return ids;
 }
 
+std::vector<std::pair<std::uint32_t, PrefixHash128>> KVRamCache::held_prefixes() const {
+    std::lock_guard lock(io_mutex_);
+    std::vector<std::pair<std::uint32_t, PrefixHash128>> prefixes;
+    for (const auto id : fifo_) {
+        const Record& record = require(id);
+        if (!record.system_prompt) {
+            prefixes.emplace_back(record.execution_frontier, record.hash_f);
+        }
+    }
+    return prefixes;
+}
+
 void KVRamCache::pin_for_io(std::uint64_t entry_id) {
     std::lock_guard lock(io_mutex_);
     Record& record = require(entry_id);

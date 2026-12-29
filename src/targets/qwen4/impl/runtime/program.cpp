@@ -5,6 +5,7 @@
 
 #include "artifact/materializer.h"
 #include "core/device.h"
+#include "core/expert_record_checksum.h"
 #include "core/host_memory.h"
 #include "core/startup_phase.h"
 #ifdef NINFER_QWEN4_EXPERT_HELPER
@@ -844,7 +845,8 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
       expert_route_profile_path_(reserve_expert_route_profile(options.expert_route_profile_path)),
       speculation_log_(options.speculation_log_path.empty()
                            ? nullptr
-                           : std::make_unique<ProgramSpeculationLog>(options.speculation_log_path))
+                           : std::make_unique<ProgramSpeculationLog>(options.speculation_log_path,
+                                                                     "speculation log"))
 #if NINFER_QWEN4_LEAF_RESIDENT_EXPERTS
       ,
       chain_(static_cast<std::uint32_t>(options.lanes), options.context_tokens)

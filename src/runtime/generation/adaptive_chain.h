@@ -97,6 +97,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace ninfer::runtime {
@@ -372,7 +373,8 @@ public:
           bands_(static_cast<std::uint32_t>(std::bit_width(
               static_cast<std::uint64_t>(std::max<std::int64_t>(context_tokens, 1))))) {
         if (max_rows == 0 || max_rows > kMaximumConcurrency) {
-            throw std::invalid_argument("chain controller rows must be in [1, 12]");
+            throw std::invalid_argument("chain controller rows must be in [1, " +
+                                        std::to_string(kMaximumConcurrency) + "]");
         }
         cells_.resize(static_cast<std::size_t>(max_rows_) * kExchanges * bands_);
     }

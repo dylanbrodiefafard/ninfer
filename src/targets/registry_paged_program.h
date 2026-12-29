@@ -84,7 +84,8 @@ ConstructedTarget construct_paged_program_target(const EngineOptions& options,
     auto host_arenas = Package::Program::start_host_arenas(options, device);
     auto progress    = artifact_progress(options.load_progress);
     auto model       = timed_startup_phase("dense-weights-setup", [&] {
-        return Package::start_load(reader, device, progress.callback ? &progress : nullptr);
+        return Package::start_load(reader, options, device,
+                                   progress.callback ? &progress : nullptr);
     });
     // Reported only: dense backing and slots are allocated; host arenas may still be registering.
     const std::size_t available_after_weights = current_free_device_bytes();

@@ -130,7 +130,7 @@ Options parse_options(int argc, char** argv) {
         if (width < 1 || width > 65535) { usage("--width values must be in [1,65535]"); }
     }
     for (const std::int32_t lanes : options.lanes) {
-        if (lanes < 1 || lanes > 12) { usage("--lanes values must be in [1,12]"); }
+        if (lanes < 1 || lanes > 16) { usage("--lanes values must be in [1,16]"); }
     }
     if (options.warmup < 0 || options.repeat < 0) { usage("--warmup/--repeat must be >= 0"); }
     return options;

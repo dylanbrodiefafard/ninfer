@@ -161,6 +161,9 @@ void launch_mxfp8_a8_linear(const Tensor& x, const Weight& weight, Tensor& out,
     case Mxfp8Problem::KeyValue:
         launch_problem<Mxfp8KeyValueGeometry>(x, weight, out, workspace, stream);
         return;
+    case Mxfp8Problem::Vocabulary:
+        launch_problem<Mxfp8VocabularyGeometry>(x, weight, out, workspace, stream);
+        return;
     }
     throw std::logic_error("mxfp8 A8: an admitted problem has no route");
 }

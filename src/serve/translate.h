@@ -21,6 +21,14 @@ struct ResolvedRequestSemantics {
     std::optional<ninfer::ReasoningEffort> reasoning_effort;
     bool preserve_thinking = false;
     std::optional<std::uint32_t> thinking_token_budget;
+    // Set when the request disabled thinking and ServeOptions::thinking_off_budget replaced that
+    // with capped low-effort thinking: the reply omits the reasoning, and the Engine's output limit
+    // exceeds the request's by output_token_allowance.
+    bool hide_reasoning                  = false;
+    std::uint32_t output_token_allowance = 0;
+    // The request's JSON schema is enforced because ServeOptions::default_json_schema_strict fills
+    // in its omitted `strict`.
+    bool schema_strict_defaulted = false;
 };
 
 ResolvedRequestSemantics resolve_request_semantics(const GenerationRequest& request,

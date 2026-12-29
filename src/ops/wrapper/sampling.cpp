@@ -14,7 +14,7 @@ std::size_t sampling_workspace_capacity_bytes(std::int32_t token_domain, std::in
     if (token_domain <= 0 || min_lanes <= 0 || max_lanes < min_lanes) {
         throw std::invalid_argument("sampling workspace: invalid profile or lane interval");
     }
-    if (token_domain <= kSamplerTileItems || min_lanes > kSamplerMaxColumns) { return 0; }
+    if (token_domain <= kSamplerTileItems) { return 0; }
     return detail::sampling_workspace_exact_bytes(token_domain,
                                                   std::min(max_lanes, kSamplerMaxColumns));
 }
@@ -55,8 +55,15 @@ void sample(const Tensor& logits, Tensor& out, std::int32_t token_domain,
     const std::size_t bytes =
         sampling_workspace_capacity_bytes(token_domain, logits.ne[1], logits.ne[1]);
     const DeviceSpan scratch = bytes == 0 ? DeviceSpan{} : workspace.alloc_bytes(bytes);
-    detail::sample_batch_launch(logits, out, token_domain, configs, logical_positions, purpose,
-                                scratch, stream);
+    // One launch of the multi-block route holds kSamplerMaxColumns rows; more rows take consecutive
+    // launches, which reuse the workspace in stream order. A row's draw depends on neither.
+    for (std::int32_t first = 0; first < logits.ne[1]; first += kSamplerMaxColumns) {
+        const std::int32_t rows = std::min(logits.ne[1] - first, kSamplerMaxColumns);
+        Tensor sampled          = out.slice(0, first, rows);
+        detail::sample_batch_launch(logits.slice(1, first, rows), sampled, token_domain,
+                                    configs + first, logical_positions.slice(0, first, rows),
+                                    purpose, scratch, stream);
+    }
 }
 
 } // namespace ninfer::ops

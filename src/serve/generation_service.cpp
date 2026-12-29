@@ -268,9 +268,9 @@ std::vector<TokenLogprobEntry> to_logprob_entries(const ninfer::Engine& engine,
 class ServiceOutputSink final : public ninfer::OutputSink {
 public:
     ServiceOutputSink(const ninfer::Engine& engine, const StreamSink* sink,
-                      std::uint64_t request_id,
+                      std::uint64_t request_id, bool hide_reasoning,
                       std::function<void(const ninfer::RecoveryEvent&)> on_recovery)
-        : engine_(engine), sink_(sink), request_id_(request_id),
+        : engine_(engine), sink_(sink), request_id_(request_id), hide_reasoning_(hide_reasoning),
           on_recovery_(std::move(on_recovery)) {}
 
     void recovery_event(const ninfer::RecoveryEvent& event) override {
@@ -285,7 +285,9 @@ public:
     void publish(ninfer::OutputDelta delta) override {
         if (sink_ == nullptr) { return; }
         if (delta.channel == ninfer::OutputChannel::Reasoning) {
-            if (!delta.text.empty() && sink_->on_reasoning) { sink_->on_reasoning(delta.text); }
+            if (!hide_reasoning_ && !delta.text.empty() && sink_->on_reasoning) {
+                sink_->on_reasoning(delta.text);
+            }
         } else if (!delta.text.empty() || !delta.logprobs.empty()) {
             publish_content(delta.text, to_logprob_entries(engine_, delta.logprobs));
         }
@@ -303,6 +305,7 @@ private:
     const ninfer::Engine& engine_;
     const StreamSink* sink_    = nullptr;
     std::uint64_t request_id_  = 0;
+    bool hide_reasoning_       = false;
     std::size_t content_bytes_ = 0;
     std::function<void(const ninfer::RecoveryEvent&)> on_recovery_;
 };
@@ -312,46 +315,67 @@ private:
 GenerationService::GenerationService(ServeOptions options, LoadProgress load_progress)
     : options_(std::move(options)) {
     ninfer::EngineOptions engine_options;
-    engine_options.artifact_path             = options_.artifact_path;
-    engine_options.device                    = options_.device;
-    engine_options.max_context               = options_.max_context;
-    engine_options.kv_capacity               = options_.kv_capacity;
-    engine_options.kv_idle_timeout           = options_.kv_idle_timeout;
-    engine_options.kv_idle_headroom          = options_.kv_idle_headroom;
-    engine_options.kv_ram_capacity_bytes     = options_.kv_ram_capacity_bytes;
-    engine_options.kv_ram_system_prompts     = options_.kv_ram_system_prompts;
-    engine_options.kv_disk_capacity_bytes    = options_.kv_disk_capacity_bytes;
-    engine_options.kv_disk_location          = options_.kv_disk_location;
-    engine_options.kv_disk_compress          = options_.kv_disk_compress;
-    engine_options.context_checkpoint_marks  = options_.context_checkpoint_marks;
-    engine_options.max_concurrency           = options_.max_concurrency;
-    engine_options.generation_recovery       = options_.generation_recovery;
-    engine_options.max_pending_requests      = options_.max_pending_requests;
-    engine_options.pending_timeout_ms        = options_.pending_timeout_ms;
-    engine_options.prefill_chunk             = options_.prefill_chunk;
-    engine_options.mixed_forward             = options_.mixed_forward;
-    engine_options.mixed_forward_rounds      = options_.mixed_forward_rounds;
-    engine_options.mixed_forward_min_tokens  = options_.mixed_forward_min_tokens;
-    engine_options.kv_cache                  = options_.kv_cache;
-    engine_options.sage_attn                 = options_.sage_attn;
-    engine_options.keep_frac                 = options_.keep_frac;
-    engine_options.xattn_tau                 = options_.xattn_tau;
-    engine_options.enable_vision             = options_.enable_vision;
-    engine_options.use_cuda_graph            = options_.use_cuda_graph;
-    engine_options.speculative               = options_.speculative;
-    engine_options.ngram_table_path          = options_.ngram_table_path;
-    engine_options.ngram_ram_capacity_bytes  = options_.ngram_ram_capacity_bytes;
-    engine_options.expert_ram_capacity_bytes = options_.expert_ram_capacity_bytes;
-    engine_options.expert_route_profile_path = options_.expert_route_profile_path;
-    engine_options.speculation_log_path      = options_.speculation_log_path;
-    engine_options.expert_helper_pci         = options_.expert_helper_pci;
-    engine_options.expert_residency          = options_.expert_residency;
-    engine_options.qsa_select_budget         = options_.qsa_select_budget;
-    engine_options.expert_prefill_activation = options_.expert_prefill_activation;
-    engine_options.load_progress             = std::move(load_progress);
+    engine_options.artifact_path              = options_.artifact_path;
+    engine_options.device                     = options_.device;
+    engine_options.max_context                = options_.max_context;
+    engine_options.kv_capacity                = options_.kv_capacity;
+    engine_options.kv_idle_timeout            = options_.kv_idle_timeout;
+    engine_options.kv_idle_headroom           = options_.kv_idle_headroom;
+    engine_options.kv_expert_floor            = options_.kv_expert_floor;
+    engine_options.kv_idle_floor_timeout      = options_.kv_idle_floor_timeout;
+    engine_options.kv_idle_tool_timeout       = options_.kv_idle_tool_timeout;
+    engine_options.kv_idle_log_path           = options_.kv_idle_log_path.value_or("");
+    engine_options.kv_idle_log_required       = options_.kv_idle_log_required;
+    engine_options.kv_ram_capacity_bytes      = options_.kv_ram_capacity_bytes;
+    engine_options.kv_ram_system_prompts      = options_.kv_ram_system_prompts;
+    engine_options.kv_disk_capacity_bytes     = options_.kv_disk_capacity_bytes;
+    engine_options.kv_disk_location           = options_.kv_disk_location;
+    engine_options.kv_disk_compress           = options_.kv_disk_compress;
+    engine_options.context_checkpoint_marks   = options_.context_checkpoint_marks;
+    engine_options.max_concurrency            = options_.max_concurrency;
+    engine_options.generation_recovery        = options_.generation_recovery;
+    engine_options.max_pending_requests       = options_.max_pending_requests;
+    engine_options.pending_timeout_ms         = options_.pending_timeout_ms;
+    engine_options.prefill_chunk              = options_.prefill_chunk;
+    engine_options.mixed_forward              = options_.mixed_forward;
+    engine_options.prefill_overlap            = options_.prefill_overlap;
+    engine_options.prefill_overlap_sms        = options_.prefill_overlap_sms;
+    engine_options.prefill_overlap_min_tokens = options_.prefill_overlap_min_tokens;
+    engine_options.prefill_helper_yields      = options_.prefill_helper_yields;
+    engine_options.mixed_forward_rounds       = options_.mixed_forward_rounds;
+    engine_options.mixed_forward_min_tokens   = options_.mixed_forward_min_tokens;
+    engine_options.kv_cache                   = options_.kv_cache;
+    engine_options.sage_attn                  = options_.sage_attn;
+    engine_options.keep_frac                  = options_.keep_frac;
+    engine_options.xattn_tau                  = options_.xattn_tau;
+    engine_options.enable_vision              = options_.enable_vision;
+    engine_options.use_cuda_graph             = options_.use_cuda_graph;
+    engine_options.speculative                = options_.speculative;
+    engine_options.ngram_table_path           = options_.ngram_table_path;
+    engine_options.ngram_ram_capacity_bytes   = options_.ngram_ram_capacity_bytes;
+    engine_options.expert_ram_capacity_bytes  = options_.expert_ram_capacity_bytes;
+    engine_options.expert_route_profile_path  = options_.expert_route_profile_path;
+    engine_options.speculation_log_path       = options_.speculation_log_path;
+    engine_options.expert_helper_pci          = options_.expert_helper_pci;
+    engine_options.expert_counts_path         = options_.expert_counts_path;
+    engine_options.expert_mirror_any          = options_.expert_mirror_any;
+    engine_options.output_head                = options_.output_head;
+    engine_options.expert_counts_history_path = options_.expert_counts_history_path;
+    engine_options.expert_residency           = options_.expert_residency;
+    engine_options.qsa_select_budget          = options_.qsa_select_budget;
+    engine_options.expert_prefill_activation  = options_.expert_prefill_activation;
+    engine_options.load_progress              = std::move(load_progress);
     engine_              = std::make_unique<ninfer::Engine>(std::move(engine_options));
     prompt_capabilities_ = engine_->prompt_capabilities();
-    request_capacity_    = std::make_shared<RequestCapacity>(
+    if (options_.thinking_off_budget && prompt_capabilities_.enable_thinking) {
+        throw std::invalid_argument(
+            "--thinking-off-budget requires a model whose chat template cannot disable thinking");
+    }
+    if (options_.default_json_schema_strict && !prompt_capabilities_.schema_enforcement_optional) {
+        throw std::invalid_argument("--default-json-schema-strict requires a model that enforces a "
+                                    "JSON schema only when it is strict");
+    }
+    request_capacity_ = std::make_shared<RequestCapacity>(
         static_cast<std::size_t>(options_.max_concurrency) + options_.max_pending_requests);
     media_input_capacity_ = std::make_shared<MediaInputCapacity>();
 }
@@ -440,6 +464,9 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& request,
     prepared.thinking_token_budget             = semantics.thinking_token_budget;
     prepared.enable_thinking                   = semantics.enable_thinking;
     prepared.preserve_thinking                 = semantics.preserve_thinking;
+    prepared.hide_reasoning                    = semantics.hide_reasoning;
+    prepared.output_token_allowance            = semantics.output_token_allowance;
+    prepared.schema_strict_defaulted           = semantics.schema_strict_defaulted;
     prepared.preserve_thinking_semantic_change = request.preserve_thinking_semantic_change;
     const std::size_t media_items              = request.media_item_count();
     const bool request_has_media               = media_items != 0;
@@ -534,7 +561,8 @@ GenerationOutcome
 GenerationService::run(PreparedRequest& prepared, std::uint64_t request_id, const StreamSink* sink,
                        std::function<bool()> is_cancelled,
                        std::function<void(const ninfer::RecoveryEvent&)> on_recovery) {
-    ServiceOutputSink output_sink(*engine_, sink, request_id, std::move(on_recovery));
+    ServiceOutputSink output_sink(*engine_, sink, request_id, prepared.hide_reasoning,
+                                  std::move(on_recovery));
     ninfer::OutputSink* public_sink = &output_sink;
     ninfer::CancellationView cancellation;
     if (is_cancelled || (sink != nullptr && sink->is_cancelled)) {
@@ -549,8 +577,8 @@ GenerationService::run(PreparedRequest& prepared, std::uint64_t request_id, cons
         result = prepared.generation.wait(public_sink, cancellation);
     } catch (const ninfer::RequestError& exception) { throw_request_error(exception); }
     GenerationOutcome outcome;
-    outcome.text                    = std::move(result.content);
-    outcome.reasoning               = std::move(result.reasoning);
+    outcome.text = std::move(result.content);
+    if (!prepared.hide_reasoning) { outcome.reasoning = std::move(result.reasoning); }
     outcome.content_logprobs        = to_logprob_entries(*engine_, result.content_logprobs);
     outcome.prompt_tokens           = static_cast<int>(result.prompt.prompt_tokens);
     outcome.completion_tokens       = static_cast<int>(result.generated_token_ids.size());

@@ -37,13 +37,33 @@ inline constexpr std::int32_t kMistral5NanoDraftCeiling = 3;
 inline constexpr std::uint32_t kMistral5NanoPrefillChunk = 16384;
 
 // Resolves the KV tokens of lendable extents beyond the expert cache's flex demand below which
-// idle expiry continues (default 200000; 0 evicts only to cover the demand). An explicit value
-// requires a paged-Program identity and an effective idle timeout (resolve_kv_idle_timeout of the
-// same arguments is nonzero); throws std::invalid_argument without device work.
-[[nodiscard]] std::int64_t resolve_kv_idle_headroom(std::optional<std::uint32_t> headroom,
-                                                    std::optional<std::uint32_t> timeout,
-                                                    std::size_t ram_bytes,
-                                                    std::string_view model_id);
+// idle expiry continues (default 200000, or 0 for mistral5-nano with an expert helper, whose cache
+// measures its demand; 0 evicts only to cover it). An explicit value requires a paged-Program
+// identity and an effective idle timeout (resolve_kv_idle_timeout of the same arguments is
+// nonzero); throws std::invalid_argument without device work.
+[[nodiscard]] std::int64_t
+resolve_kv_idle_headroom(std::optional<std::uint32_t> headroom,
+                         std::optional<std::uint32_t> timeout, std::size_t ram_bytes,
+                         std::string_view model_id,
+                         const std::optional<std::string>& expert_helper_pci = std::nullopt);
+
+// The idle times in seconds and the expert floor in tokens (EngineOptions::kv_expert_floor).
+struct KvIdleRule {
+    std::uint32_t text_seconds        = 0; // zero disables expiry
+    std::uint32_t tool_seconds        = 0;
+    std::uint32_t below_floor_seconds = 0;
+    std::int64_t floor_tokens         = 0;
+};
+
+inline constexpr std::uint32_t kMistral5NanoExpertFloorTokens = 522240;
+inline constexpr std::uint32_t kKvIdleToolSeconds             = 60;
+inline constexpr std::uint32_t kKvIdleBelowFloorSeconds       = 15;
+
+// Resolves kv_idle_timeout, kv_idle_tool_timeout, kv_idle_floor_timeout and kv_expert_floor. The
+// defaults adapt to an explicit neighbour, so that only two explicit values can contradict each
+// other. Throws std::invalid_argument naming the option; does no device work.
+[[nodiscard]] KvIdleRule resolve_kv_idle_rule(const EngineOptions& options,
+                                              std::string_view model_id);
 
 // Checks lexical PCI and build capability before Engine creates any device context.
 void validate_expert_helper_build(const std::optional<std::string>& pci);
@@ -61,11 +81,12 @@ void validate_expert_ram_capacity_option(const std::optional<std::uint64_t>& byt
                                          std::string_view model_id);
 
 // Host-only registry admission of the Engine options that belong to particular identities, for
-// the artifact identity `model_id`: --expert-helper-pci and --expert-residency
-// (qwen3.8-flash-next), --expert-ram-capacity (mistral5-nano), the Qwen4-family options
+// the artifact identity `model_id`: --expert-helper-pci (qwen3.8-flash-next, mistral5-nano),
+// --expert-residency (qwen3.8-flash-next), --expert-ram-capacity, --expert-counts and
+// --expert-counts-history (mistral5-nano), the Qwen4-family options
 // (--ngram-table, --ngram-ram-capacity, --qsa-select-budget, --expert-prefill-activation,
 // --expert-route-profile, --speculation-log) and the paged-Program idle retention options
-// (resolve_kv_idle_timeout, resolve_kv_idle_headroom). Each identity's own limits stay with its
+// (resolve_kv_idle_rule, resolve_kv_idle_headroom). Each identity's own limits stay with its
 // package. Throws std::invalid_argument naming the option; does no device work.
 void validate_identity_options(const EngineOptions& options, std::string_view model_id);
 } // namespace ninfer::targets

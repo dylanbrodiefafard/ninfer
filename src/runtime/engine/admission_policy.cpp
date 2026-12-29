@@ -78,6 +78,8 @@ void DecodeAdmissionBurst::consume_admission() {
     ++admissions_;
 }
 
+void DecodeAdmissionBurst::require_decode() noexcept { remaining_budget_ = 0; }
+
 void DecodeAdmissionBurst::complete_decode() noexcept {
     remaining_budget_.reset();
     admissions_ = 0;

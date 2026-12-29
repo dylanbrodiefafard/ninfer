@@ -4,8 +4,7 @@
 // ninfer/ops/moe_experts.h): canonical codes and block scales, a packer that walks the physical
 // layout, an independent reader that locates every (matrix, row, K) value from the header's byte
 // formulas, and the exact decoded values, at a registered MoeGeometry. The geometry parameters
-// default to Flash-Next, the only geometry of the R9700 helper's tests. Pure host code, shared by
-// CUDA and HIP Op tests.
+// default to Flash-Next. Pure host code, shared by CUDA and HIP Op tests.
 
 #include "ninfer/ops/moe_expert_record.h"
 
@@ -286,12 +285,12 @@ struct Expert {
     std::array<std::vector<float>, 3> values;
 };
 
-// Builds an expert from canonical codes; `round_trip` is cleared when the reader does not recover
-// every packed code and scale.
-inline Expert make_expert(MoeExpertCodec codec, ScaleMode mode, std::uint32_t seed,
-                          const std::array<std::uint32_t, 3>& books, bool& round_trip,
-                          const MoeGeometry& geometry = ops::kFlashNextMoe) {
-    const Canonical canonical            = make_canonical(codec, mode, seed, geometry);
+// Packs canonical codes and decodes their values; `round_trip` is cleared when the reader does not
+// recover every packed code and scale.
+inline Expert pack_expert(const Canonical& canonical, const std::array<std::uint32_t, 3>& books,
+                          bool& round_trip) {
+    const MoeExpertCodec codec           = canonical.codec;
+    const MoeGeometry& geometry          = canonical.geometry;
     const std::array<MatrixDims, 3> dims = matrix_dims(geometry);
     Expert expert{codec, pack_record(canonical), {}};
     for (int m = 0; m < 3; ++m) {
@@ -316,6 +315,13 @@ inline Expert make_expert(MoeExpertCodec codec, ScaleMode mode, std::uint32_t se
         }
     }
     return expert;
+}
+
+// Builds an expert from random canonical codes and scales of `mode` (pack_expert).
+inline Expert make_expert(MoeExpertCodec codec, ScaleMode mode, std::uint32_t seed,
+                          const std::array<std::uint32_t, 3>& books, bool& round_trip,
+                          const MoeGeometry& geometry = ops::kFlashNextMoe) {
+    return pack_expert(make_canonical(codec, mode, seed, geometry), books, round_trip);
 }
 
 } // namespace ninfer::test::moe_record

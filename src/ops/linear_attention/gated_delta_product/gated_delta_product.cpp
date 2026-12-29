@@ -104,7 +104,7 @@ void gated_delta_product_snapshot(const Tensor& q, const Tensor& k, const Tensor
         (batch > 1 && width > kGdpSnapshotMaxWidth)) {
         reject("unsupported snapshot H/W/B domain");
     }
-    const std::int32_t columns = width * batch; // at most 16 x 12 when B > 1
+    const std::int32_t columns = width * batch; // at most 16 x 24 when B > 1
     require(q, DType::BF16, kGdpKeyDim, heads, width, batch, "q");
     require_token_operands(k, v, beta, heads, columns);
     require(g, DType::FP32, heads, width, batch, 1, "g");
@@ -131,7 +131,7 @@ void gated_delta_product_batch(const Tensor& q, const Tensor& k, const Tensor& v
         batch > kGdpSnapshotMaxBatch) {
         reject("unsupported batch H/W/B domain");
     }
-    const std::int32_t columns = width * batch; // at most 16 x 12
+    const std::int32_t columns = width * batch; // at most 16 x 24
     require(q, DType::BF16, kGdpKeyDim, heads, width, batch, "q");
     require_token_operands(k, v, beta, heads, columns);
     require(g, DType::FP32, heads, width, batch, 1, "g");

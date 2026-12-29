@@ -131,7 +131,7 @@ void require(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
 }
 
-void run() {
+void run(family::TokenMaskCopies copies) {
     auto owned     = resources();
     auto tokenizer = nlohmann::json::parse(owned.tokenizer_json);
     // Rendered tool declarations are literal client text, so every printable ASCII
@@ -181,7 +181,8 @@ void run() {
     auto updated_ids     = arena.alloc(DType::I32, {width_max, capacity});
     auto updated_parents = arena.alloc(DType::I32, {width_max, capacity});
     auto updated_counts  = arena.alloc(DType::I32, {capacity});
-    family::TokenMaskExchange exchange(masks, sampling, nodes, device.stream);
+    family::TokenMaskExchange exchange(masks, sampling, nodes, device.stream, family::kTokenDomain,
+                                       copies);
     PinnedHostBuffer result_masks(masks.bytes()), result_sampling(sampling.bytes());
     std::array<const family::OutputSession*, capacity> outputs{};
     std::array<ops::SamplingConfig, capacity> configs{};
@@ -377,7 +378,8 @@ void run() {
                     "captured matcher failure lost its row/node attribution");
             if (row < 4) {
                 const auto* begin = actual + row * width_max * words + row * words;
-                require(std::all_of(begin, actual + (row + 1) * width_max * words,
+                // The four columns of the submission.
+                require(std::all_of(begin, actual + (row * width_max + 4) * words,
                                     [](std::uint32_t word) { return word == ~std::uint32_t{0}; }),
                         "failed mask tail was unsafe for device completion");
             }
@@ -420,7 +422,8 @@ void run() {
 
 int main() {
     try {
-        run();
+        run(family::TokenMaskCopies::Dma);
+        run(family::TokenMaskCopies::Kernel);
         std::cout << "tool mask exchange eager/capture C1..8 and partial-fork drain passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

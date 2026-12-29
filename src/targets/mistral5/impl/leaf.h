@@ -12,9 +12,8 @@
 //   NINFER_MISTRAL5_LEAF_MODEL     the header of the leaf's LoadedModel, the resident model the
 //                                  forward pass reads.
 
-#ifndef NINFER_MISTRAL5_LEAF_NS
-#    error "a Mistral 5 family header needs its leaf: NINFER_MISTRAL5_LEAF_NS"
-#endif
+#include "targets/mistral5/impl/leaf_namespace.h"
+
 #ifndef NINFER_MISTRAL5_LEAF_GEOMETRY
 #    error "a Mistral 5 family header needs its leaf geometry: NINFER_MISTRAL5_LEAF_GEOMETRY"
 #endif

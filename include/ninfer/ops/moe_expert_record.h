@@ -214,8 +214,8 @@ static_assert(kFlashNextMoe.record_bytes(MoeExpertCodec::F3G32) == 1996800 &&
 static_assert(kQwen4Moe.record_bytes(MoeExpertCodec::Nvfp4G16) == 1769472);
 static_assert(kNanoMoe.record_bytes(MoeExpertCodec::Mxfp4G32) == 3342336);
 
-// The Flash-Next geometry as flat constants, the spelling of the R9700 expert helper (HIP), which
-// is Flash-Next only. The Qwen4-family runtime takes its leaf's geometry instead.
+// The Flash-Next geometry as flat constants, the spelling of the R9700 expert helper's Flash-Next
+// kernels (HIP). The Qwen4-family runtime takes its leaf's geometry instead.
 inline constexpr std::int32_t kMoeHidden        = kFlashNextMoe.hidden;
 inline constexpr std::int32_t kMoeIntermediate  = kFlashNextMoe.intermediate;
 inline constexpr std::int64_t kMoeGateUpChunks  = kFlashNextMoe.gate_up_chunks(); // 40 x 20

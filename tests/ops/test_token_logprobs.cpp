@@ -367,6 +367,16 @@ int main(int argc, char** argv) {
                                    ops::kMaximumTopLogprobs, LogitPattern::Peaked, 20));
         cases.push_back(dense_case("ordinary B=6", kRealRows, kRealDomain, 1, 6,
                                    ops::kMaximumTopLogprobs, LogitPattern::Uniform, 21));
+        // Mistral 5 Nano: sixteen lanes over its 262,144-row head.
+        cases.push_back(dense_case("ordinary B=16", 262144, 262144, 1, 16, ops::kMaximumTopLogprobs,
+                                   LogitPattern::Uniform, 28));
+        cases.push_back(dense_case("verify W=4 B=16", 262144, 262144, 4, 16,
+                                   ops::kMaximumTopLogprobs, LogitPattern::Peaked, 29));
+        // Its twenty-four lanes, without and with one draft.
+        cases.push_back(dense_case("ordinary B=24", 262144, 262144, 1, 24, ops::kMaximumTopLogprobs,
+                                   LogitPattern::Uniform, 30));
+        cases.push_back(dense_case("verify W=2 B=24", 262144, 262144, 2, 24,
+                                   ops::kMaximumTopLogprobs, LogitPattern::Peaked, 31));
         cases.push_back(chain_case("chain W=4 B=1", 4, 1, 22));
         cases.push_back(chain_case("chain W=8 B=3", 8, 3, 23));
         cases.push_back(chain_case("chain W=16 B=6", 16, 6, 24));

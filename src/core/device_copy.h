@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <span>
 
 namespace ninfer {
 
@@ -20,5 +21,24 @@ namespace ninfer {
 void copy_device_rows_async(void* destination, std::size_t destination_pitch_bytes,
                             const void* source, std::size_t source_pitch_bytes,
                             std::size_t row_bytes, std::size_t rows, cudaStream_t stream);
+
+// One row of a copy_device_row_list_async call.
+struct DeviceRowCopy {
+    void* destination  = nullptr;
+    const void* source = nullptr;
+};
+
+// The most rows of one copy_device_row_list_async call.
+inline constexpr std::size_t kMaxDeviceRowCopies = 32;
+
+// Copies row_bytes from each row's source to its destination with one kernel, in stream order: for
+// rows of equal length at addresses without a common pitch. The kernel takes the list by value, so
+// `rows` need not outlive the call. Every address must be 16-byte aligned device memory, or pinned
+// host memory as above, that stays valid until the stream completes; row_bytes must be a multiple
+// of 16 and at most INT32_MAX. No destination row may overlap another row of the call. At most
+// kMaxDeviceRowCopies rows; an empty copy enqueues no work. Invalid inputs throw
+// std::invalid_argument.
+void copy_device_row_list_async(std::span<const DeviceRowCopy> rows, std::size_t row_bytes,
+                                cudaStream_t stream);
 
 } // namespace ninfer

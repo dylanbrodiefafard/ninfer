@@ -67,8 +67,4 @@ struct ExpertHelperPlacement {
 plan_expert_helper(std::span<const ops::MoeExpertCodec> codecs,
                    std::span<const std::uint64_t> counts, std::array<std::int32_t, 2> fixed,
                    std::size_t free_bytes, std::size_t reserve_bytes, std::size_t flex_f3_slots);
-
-// Position-sensitive modular U64 checksum of an exact immutable record span, matching the raw
-// HIP checksum kernel. Host loads use memcpy, not potentially unaligned typed dereferences.
-[[nodiscard]] std::uint64_t expert_record_checksum(std::span<const std::byte> bytes);
 } // namespace ninfer::targets::NINFER_QWEN4_LEAF_NS

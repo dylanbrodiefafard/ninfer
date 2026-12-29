@@ -1011,7 +1011,7 @@ void test_expired_cell_falls_back_to_the_model() {
 
 void test_flash_next_primary_arm_table() {
     namespace prior = ninfer::targets::qwen3_8_flash_next::picker_prior;
-    for (std::size_t rows = 1; rows <= ninfer::kMaximumConcurrency; ++rows) {
+    for (std::size_t rows = 1; rows <= prior::kMaxRows; ++rows) {
         const auto fx1_arm = rows <= 2 ? 3 : rows <= 5 ? 2 : 1;
         for (std::int32_t ceiling = 0; ceiling <= 7; ++ceiling) {
             expect(prior::primary_arm(rows, ceiling) == std::min(ceiling, fx1_arm),

@@ -21,7 +21,8 @@
 //   admission_capacity                         {lanes, kv_capacity_tokens / 64, 0}
 //   start_prefill_lane, advance_prefill_lane   open_lane or reuse_lane, then prefill_step
 //                                              (one super-chunk) per call; masks re-armed before
-//                                              the completing step
+//                                              the completing step. Shared pace on a Program that
+//                                              overlaps prefill: starts the step or polls it
 //   prefill_remaining_tokens                   prompt tokens not yet appended
 //   prefill_suspendable / resume_prefill_lane  true / nothing to restage (per-lane state)
 //   prefill_mixable / decode_batch_with_prefill false / std::logic_error
@@ -55,6 +56,7 @@
 #include "ninfer/types.h"
 #include "runtime/contract/transient_region.h"
 #include "runtime/contract/types.h"
+#include "runtime/engine/idle_lane_policy.h"
 #include "targets/qwen3_6/impl/runtime/kv_disk_snapshot.h"
 #include "targets/qwen3_6/impl/runtime/kv_gpu_snapshot.h"
 #include "targets/qwen3_6/impl/runtime/kv_ram_snapshot.h"
@@ -219,8 +221,11 @@ public:
     // Opens or claims a retained Program lane, then prefills the first suffix super-chunk (an
     // exact hit only finalizes from retained logits). Internal rewrite captures do not create
     // scheduling boundaries. `output`
-    // must stay alive until the lane closes; `transient` is empty (no request transient) and
-    // `pace` is not used, because the super-chunk is the target's only interruption unit.
+    // must stay alive until the lane closes; `transient` is empty (no request transient). The
+    // super-chunk is the target's only interruption unit at either pace. On a Program that runs
+    // decode rounds beside a prefill step, Shared only starts the step and returns in_progress;
+    // decode_batch may then run for other lanes, and closing the lane or reverting it waits for the
+    // step and drops it.
     [[nodiscard]] runtime::PrefillStepResult
     start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt, RequestPlan&& plan,
                        runtime::TransientRegion transient, runtime::PrefillPace pace,
@@ -244,6 +249,9 @@ public:
     void resume_prefill_lane(std::uint32_t lane) const;
 
     [[nodiscard]] bool prefill_mixable(std::uint32_t /*lane*/) const noexcept { return false; }
+
+    // Whether a Shared prefill step runs beside decode rounds.
+    [[nodiscard]] bool overlaps_prefill() const noexcept;
 
     [[nodiscard]] runtime::MixedGeneratedRound
     decode_batch_with_prefill(std::span<const std::uint32_t> lanes,
@@ -288,9 +296,24 @@ public:
     // returns the delay after which an idle executor arranges its next control boundary
     // (Program::service_expert_refill).
     [[nodiscard]] std::optional<std::chrono::milliseconds> service_expert_refill(bool allow_refill);
+    // Whether rounds may refill slowly while service_expert_refill is not allowed; nothing for a
+    // Program without it (Program::allow_slow_expert_refill).
+    void allow_slow_expert_refill(bool allow) noexcept;
 
-    void evict_retained_lane(std::uint32_t lane);
+    // Releases a retained lane for the request that `for_lane` is meant for, which needs the lane
+    // itself or its pages.
+    void evict_retained_lane(std::uint32_t lane, std::uint32_t for_lane);
+    // For the idle log: when the request that starts in `lane` next arrived and was admitted.
+    void note_request_times(std::uint32_t lane, std::chrono::steady_clock::time_point arrived,
+                            std::chrono::steady_clock::time_point admitted);
+    // Writes the idle log's periodic record when it is due and returns when the next one is, or
+    // nullopt without a log or without a chat in VRAM. `waiting` counts the queued requests.
+    [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
+    service_idle_log(std::size_t waiting);
     void mark_turn_closed(std::uint32_t lane) noexcept;
+    // How the finished request's reply ended, known only after its lane was retained; decides how
+    // long the lane may stay idle. Without effect on a lane that was not retained.
+    void set_reply_ending(std::uint32_t lane, runtime::ReplyEnding ending);
 
     [[nodiscard]] bool capture_retained_lane(std::uint32_t lane,
                                              std::uint64_t* ram_entry_id = nullptr,

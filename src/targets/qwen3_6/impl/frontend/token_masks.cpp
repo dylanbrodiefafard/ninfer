@@ -1,5 +1,6 @@
 #include "targets/qwen3_6/impl/frontend/token_masks.h"
 #include "core/device.h"
+#include "core/device_copy.h"
 #include "core/nvtx.h"
 
 #include <algorithm>
@@ -78,10 +79,11 @@ TokenMaskResult fill_token_mask_row(const OutputSession& output, const ops::Samp
 }
 
 TokenMaskExchange::TokenMaskExchange(Tensor masks, Tensor sampling, Tensor nodes,
-                                     cudaStream_t compute, std::size_t token_domain)
+                                     cudaStream_t compute, std::size_t token_domain,
+                                     TokenMaskCopies copies)
     : masks_(masks), sampling_(sampling), nodes_(nodes), token_domain_(token_domain),
-      words_((token_domain + 31) / 32), width_(masks.ne[1]), capacity_(masks.ne[2]),
-      host_masks_(masks.bytes()), host_sampling_(sampling.bytes()),
+      copies_(copies), words_((token_domain + 31) / 32), width_(masks.ne[1]),
+      capacity_(masks.ne[2]), host_masks_(masks.bytes()), host_sampling_(sampling.bytes()),
       host_ids_(width_ * capacity_ * sizeof(TokenId)),
       host_parents_(width_ * capacity_ * sizeof(std::int32_t)),
       host_counts_(capacity_ * sizeof(std::int32_t)) {
@@ -130,6 +132,15 @@ const std::uint32_t* TokenMaskExchange::device_mask(std::size_t row) const {
     return static_cast<const std::uint32_t*>(masks_.data) + row * width_ * words_;
 }
 
+void TokenMaskExchange::copy(void* destination, const void* source, std::size_t bytes,
+                             cudaMemcpyKind kind, cudaStream_t stream) const {
+    if (copies_ == TokenMaskCopies::Kernel) {
+        copy_device_rows_async(destination, bytes, source, bytes, bytes, 1, stream);
+    } else {
+        CUDA_CHECK(cudaMemcpyAsync(destination, source, bytes, kind, stream));
+    }
+}
+
 ops::SamplingConfig TokenMaskExchange::root(std::size_t row, cudaStream_t stream) {
     auto config                        = configs_.at(row);
     config.allowed_token_words         = nullptr;
@@ -139,8 +150,8 @@ ops::SamplingConfig TokenMaskExchange::root(std::size_t row, cudaStream_t stream
         const std::array<std::int32_t, 1> parent{-1};
         outputs_[row]->fill_token_masks(token, parent, {host_mask(row), words_});
         validate_budget_domain(*outputs_[row], config, host_mask(row), 1, token_domain_);
-        CUDA_CHECK(cudaMemcpyAsync(const_cast<std::uint32_t*>(device_mask(row)), host_mask(row),
-                                   words_ * sizeof(std::uint32_t), cudaMemcpyHostToDevice, stream));
+        copy(const_cast<std::uint32_t*>(device_mask(row)), host_mask(row),
+             words_ * sizeof(std::uint32_t), cudaMemcpyHostToDevice, stream);
         config.allowed_token_words = device_mask(row);
     }
     return config;
@@ -168,21 +179,18 @@ TokenMaskExchange::Submission TokenMaskExchange::enqueue(const Tensor& ids, cons
     // some 2D memcpy parameter updates; row-wise 1D nodes support those updates.
     // Batch and width are fixed within each graph topology.
     for (std::size_t row = 0; row < batch; ++row) {
-        CUDA_CHECK(cudaMemcpyAsync(staged_ids + row * width_ * sizeof(TokenId),
-                                   static_cast<const std::uint8_t*>(ids.data) + row * ids.nb[1],
-                                   width * sizeof(TokenId), cudaMemcpyDeviceToDevice, stream));
+        copy(staged_ids + row * width_ * sizeof(TokenId),
+             static_cast<const std::uint8_t*>(ids.data) + row * ids.nb[1], width * sizeof(TokenId),
+             cudaMemcpyDeviceToDevice, stream);
     }
-    CUDA_CHECK(
-        cudaMemcpyAsync(host_ids_.data(), staged_ids, plane, cudaMemcpyDeviceToHost, stream));
+    copy(host_ids_.data(), staged_ids, plane, cudaMemcpyDeviceToHost, stream);
     if (parents) {
         for (std::size_t row = 0; row < batch; ++row) {
-            CUDA_CHECK(cudaMemcpyAsync(
-                staged_ids + plane + row * width_ * sizeof(std::int32_t),
-                static_cast<const std::uint8_t*>(parents->data) + row * parents->nb[1],
-                width * sizeof(std::int32_t), cudaMemcpyDeviceToDevice, stream));
+            copy(staged_ids + plane + row * width_ * sizeof(std::int32_t),
+                 static_cast<const std::uint8_t*>(parents->data) + row * parents->nb[1],
+                 width * sizeof(std::int32_t), cudaMemcpyDeviceToDevice, stream);
         }
-        CUDA_CHECK(cudaMemcpyAsync(host_parents_.data(), staged_ids + plane, plane,
-                                   cudaMemcpyDeviceToHost, stream));
+        copy(host_parents_.data(), staged_ids + plane, plane, cudaMemcpyDeviceToHost, stream);
     }
     // tree_ is engine-wide for a graph family, but cannot be assigned at capture
     // and assumed to change at replay. Encode it into the callback identity.
@@ -196,17 +204,22 @@ TokenMaskExchange::Submission TokenMaskExchange::enqueue(const Tensor& ids, cons
         self.tree_ = true;
         match(opaque);
     };
-    CUDA_CHECK(cudaMemcpyAsync(host_counts_.data(), valid_columns.data,
-                               batch * sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream));
+    copy(host_counts_.data(), valid_columns.data, batch * sizeof(std::int32_t),
+         cudaMemcpyDeviceToHost, stream);
     CUDA_CHECK(cudaLaunchHostFunc(stream, parents ? tree_callback : chain_callback, this));
     // Rows are contiguous at the fixed max-width pitch; a topology uploads only its
-    // own batch. Rows without a grammar are uploaded but never read.
-    CUDA_CHECK(cudaMemcpyAsync(masks_.data, host_masks_.data(),
-                               batch * width_ * words_ * sizeof(std::uint32_t),
-                               cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(sampling_.data, host_sampling_.data(),
-                               batch * sizeof(ops::SamplingConfig), cudaMemcpyHostToDevice,
-                               stream));
+    // own batch. Rows without a grammar are uploaded but never read. A kernel also leaves out the
+    // columns beyond the topology's width.
+    const std::size_t column_bytes = words_ * sizeof(std::uint32_t);
+    if (copies_ == TokenMaskCopies::Kernel) {
+        copy_device_rows_async(masks_.data, width_ * column_bytes, host_masks_.data(),
+                               width_ * column_bytes, width * column_bytes, batch, stream);
+    } else {
+        copy(masks_.data, host_masks_.data(), batch * width_ * column_bytes, cudaMemcpyHostToDevice,
+             stream);
+    }
+    copy(sampling_.data, host_sampling_.data(), batch * sizeof(ops::SamplingConfig),
+         cudaMemcpyHostToDevice, stream);
     CUDA_CHECK(cudaEventRecord(masks_ready_, stream));
     return {static_cast<const ops::SamplingConfig*>(sampling_.data), masks_ready_};
 }

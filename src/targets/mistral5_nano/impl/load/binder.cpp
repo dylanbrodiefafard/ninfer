@@ -22,6 +22,7 @@ using artifact::NumericFormat;
 using artifact::ObjectHandle;
 
 constexpr std::string_view kRecords    = "text/routed_experts/records";
+constexpr std::string_view kOutputHead = "text/output_head";
 constexpr NumericFormat kMxfp8         = NumericFormat::FP8_E4M3FN_G32_UE8M0;
 constexpr std::int32_t kH              = Geometry::hidden;
 constexpr std::int32_t kExpertMatrices = 3; // gate (unread at Nano), up, down
@@ -152,7 +153,7 @@ void bind_moe(Bindings& b, const std::string& p, MoeWeights& w) {
 } // namespace
 
 LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
-                         artifact::LoadProgress* progress) {
+                         artifact::LoadProgress* progress, OutputHeadPlacement output_head) {
     const artifact::ArtifactIdentity& identity = reader.identity();
     if (identity.model_id != kModelId || identity.weights_id != kWeightsId) {
         throw artifact::ArtifactError("artifact is " + identity.model_id + "/" +
@@ -187,7 +188,15 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
         }
     }
     bindings.wide_read("text/final_read", view_.final_read);
-    bindings.bf16_matrix("text/output_head", Geometry::vocab_rows, kH, view_.head);
+    const ObjectHandle head = artifact::bind_tensor(
+        binder, kOutputHead, NumericFormat::BF16, {u64(Geometry::vocab_rows), u64(kH)},
+        output_head == OutputHeadPlacement::Device ? artifact::TensorPlacement::Device
+                                                   : artifact::TensorPlacement::ValidateOnly);
+    const artifact::PayloadSpan head_payload = binder.payload(head);
+    head_file_                               = OutputHeadFile{
+        .path  = reader.path(),
+        .range = artifact::FileRange{head_payload.absolute_offset, head_payload.data.size()},
+    };
     MtpWeights& mtp = view_.mtp;
     bindings.vector("mtp/input/embedding_norm", NumericFormat::BF16, kH, mtp.embedding_norm);
     bindings.vector("mtp/input/hidden_norm", NumericFormat::BF16, kH, mtp.hidden_norm);
@@ -224,6 +233,10 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
     dense_    = artifact::materialize(reader, binder.finish(), device, progress);
     frontend_ = qwen3_6::take_mistral_frontend_resources(dense_, frontend);
     bindings.materialize(dense_);
+    if (output_head == OutputHeadPlacement::Device) {
+        view_.head = artifact::materialized_tensor(dense_, head, NumericFormat::BF16,
+                                                   {kH, Geometry::vocab_rows});
+    }
 
     const std::vector<float> unit_scales(static_cast<std::size_t>(kExpertMatrices) * kMoe.experts,
                                          1.0F);

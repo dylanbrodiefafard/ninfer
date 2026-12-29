@@ -113,10 +113,11 @@ std::vector<std::int32_t> parse_tokens(const char* raw) {
 }
 
 std::vector<std::int32_t> production_tokens(const ProfileSpec& spec) {
+    // The decode and packed verification shapes of the Qwen targets, which serve twelve lanes.
+    constexpr std::int32_t kMaxBatch = 12;
     std::set<std::int32_t> values;
-    for (std::int32_t batch = 1; batch <= static_cast<std::int32_t>(kMaximumConcurrency); ++batch)
-        values.insert(batch);
-    for (std::int32_t batch = 1; batch <= static_cast<std::int32_t>(kMaximumConcurrency); ++batch) {
+    for (std::int32_t batch = 1; batch <= kMaxBatch; ++batch) { values.insert(batch); }
+    for (std::int32_t batch = 1; batch <= kMaxBatch; ++batch) {
         for (std::int32_t k = 1; k <= spec.max_proposal_k; ++k) { values.insert(batch * (k + 1)); }
     }
     return {values.begin(), values.end()};

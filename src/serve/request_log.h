@@ -17,7 +17,7 @@
 
 namespace ninfer::serve {
 
-inline constexpr int kRequestLogSchemaVersion        = 24;
+inline constexpr int kRequestLogSchemaVersion        = 25;
 inline constexpr const char* kRequestLogArtifactType = "ninfer_serve_request_log";
 
 [[nodiscard]] inline const char* finish_reason_name(ninfer::FinishReason reason) {
@@ -119,6 +119,10 @@ struct RequestLogContext {
     bool enable_thinking                   = true;
     bool preserve_thinking                 = false;
     bool preserve_thinking_semantic_change = false;
+    // ResolvedRequestSemantics' fields of the same names.
+    bool hide_reasoning                  = false;
+    std::uint32_t output_token_allowance = 0;
+    bool schema_strict_defaulted         = false;
     ninfer::ResolvedSamplingParameters sampling;
     double synchronous_prepare_seconds = 0;
 };

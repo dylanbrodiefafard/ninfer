@@ -17,7 +17,7 @@ inline constexpr std::int32_t kGdpValueDim = 64;
 inline constexpr std::int32_t kGdpUpdates  = 3;
 
 // Widest packed lane batch and per-lane width of gated_delta_product_snapshot.
-inline constexpr std::int32_t kGdpSnapshotMaxBatch = 12;
+inline constexpr std::int32_t kGdpSnapshotMaxBatch = 24;
 inline constexpr std::int32_t kGdpSnapshotMaxWidth = 16;
 
 /**

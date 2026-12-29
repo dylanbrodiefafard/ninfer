@@ -13,6 +13,7 @@
 #include "core/tensor.h"
 
 #include <array>
+#include <cstdint>
 #include <filesystem>
 
 namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS {
@@ -114,7 +115,7 @@ struct MtpWeights {
     MoeWeights moe;       // shortcut_read null
     Tensor output_norm;   // BF16 [H]
     // NVFP4 [vocab_rows,H]: a copy of the output head that only the greedy draft steps read; the
-    // verification logits keep the BF16 head.
+    // verification logits come from `head` or its MXFP8 copy (Forward::round_logits).
     Weight draft_head;
 };
 
@@ -128,12 +129,24 @@ struct ExpertRecordFile {
     artifact::FileRange range;
 };
 
+// Whether a load copies the BF16 output head to device memory or leaves it in the artifact file,
+// for a Program that computes every logit with an MXFP8 copy (OutputHead::Mxfp8).
+enum class OutputHeadPlacement : std::uint8_t { Device, File };
+
+// Where the output head lives in the artifact file: BF16 [vocab_rows,H], row-major, the bytes of
+// ModelView::head.
+struct OutputHeadFile {
+    std::filesystem::path path;
+    artifact::FileRange range;
+};
+
 struct ModelView {
     // BF16 [vocab_rows,H] in device-mapped pinned host memory (ops::embedding reads it there).
     Weight embedding;
     std::array<BlockWeights, Geometry::blocks> blocks;
     WideReadWeights final_read;
-    // BF16 [vocab_rows,H] in device memory (bf16_projection, FP32 logits).
+    // BF16 [vocab_rows,H] in device memory (bf16_projection, FP32 logits); null after a load with
+    // OutputHeadPlacement::File.
     Tensor head;
     MtpWeights mtp;
 };

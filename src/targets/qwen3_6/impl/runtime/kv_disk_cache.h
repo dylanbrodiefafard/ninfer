@@ -359,6 +359,8 @@ public:
     [[nodiscard]] bool device_spill_pending() const;
     // Whether `entry_id` is indexed and not quarantined, so a plan can still select it.
     [[nodiscard]] bool entry_available(std::uint64_t entry_id) const;
+    // Execution frontier and prefix hash of every available entry.
+    [[nodiscard]] std::vector<std::pair<std::uint32_t, PrefixHash128>> held_prefixes() const;
     // Blocks until no direct spill is pending, so the next begin_device_spill starts one.
     void wait_device_spill_idle();
     // Forgets `ticket`. A pending spill is cancelled first; this returns only once the disk

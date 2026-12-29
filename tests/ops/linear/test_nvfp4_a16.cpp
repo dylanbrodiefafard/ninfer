@@ -215,14 +215,16 @@ int run_nvfp4_a16() {
                 problem.seed, width, drafter_batches, ops::LinearPolicy::AllowA4);
         }
     }
-    // The Mistral 5 Nano draft head reads one column per drafting lane, one to twelve: the GEMV at
-    // T=1 and the A16 MMA above it.
+    // The Mistral 5 Nano draft head reads one column per drafting lane, one to twenty-four: the
+    // GEMV at T=1 and the A16 MMA above it.
     constexpr std::array draft_head_invocations{
         Invocation{1, CallForm::Policy, ops::LinearPolicy::A16Only},
         Invocation{2, CallForm::Policy, ops::LinearPolicy::A16Only},
         Invocation{3, CallForm::Policy, ops::LinearPolicy::A16Only},
         Invocation{7, CallForm::Policy, ops::LinearPolicy::A16Only},
         Invocation{12, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{17, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{24, CallForm::Policy, ops::LinearPolicy::A16Only},
     };
     failures +=
         run_shape("NVFP4_A16 Mistral 5 draft head", ActivationCompute::A16, make_nvfp4_a16_weight,

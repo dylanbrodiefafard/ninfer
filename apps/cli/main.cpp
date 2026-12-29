@@ -442,6 +442,9 @@ int main(int argc, char** argv) {
         engine_options.kv_capacity              = cli.kv_capacity;
         engine_options.kv_idle_timeout          = cli.kv_idle_timeout;
         engine_options.kv_idle_headroom         = cli.kv_idle_headroom;
+        engine_options.kv_expert_floor          = cli.kv_expert_floor;
+        engine_options.kv_idle_floor_timeout    = cli.kv_idle_floor_timeout;
+        engine_options.kv_idle_tool_timeout     = cli.kv_idle_tool_timeout;
         engine_options.kv_ram_capacity_bytes    = cli.kv_ram_capacity_bytes;
         engine_options.kv_ram_system_prompts    = cli.kv_ram_system_prompts;
         engine_options.kv_disk_capacity_bytes   = cli.kv_disk_capacity_bytes;
@@ -458,18 +461,22 @@ int main(int argc, char** argv) {
         engine_options.xattn_tau   = cli.xattn_tau;
         engine_options.speculative = ninfer::product::resolve_speculative_startup(
             cli.artifact_path, cli.speculative_selection, cli.speculative, cli.expert_helper_pci);
-        engine_options.enable_vision             = cli.enable_vision;
-        engine_options.use_cuda_graph            = cli.use_cuda_graph;
-        engine_options.ngram_table_path          = cli.ngram_table_path;
-        engine_options.ngram_ram_capacity_bytes  = cli.ngram_ram_capacity_bytes;
-        engine_options.expert_ram_capacity_bytes = cli.expert_ram_capacity_bytes;
-        engine_options.expert_route_profile_path = cli.expert_route_profile_path;
-        engine_options.speculation_log_path      = cli.speculation_log_path;
-        engine_options.expert_helper_pci         = cli.expert_helper_pci;
-        engine_options.expert_residency          = cli.expert_residency;
-        engine_options.qsa_select_budget         = cli.qsa_select_budget;
-        engine_options.expert_prefill_activation = cli.expert_prefill_activation;
-        engine_options.load_progress             = load_progress.callback();
+        engine_options.enable_vision              = cli.enable_vision;
+        engine_options.use_cuda_graph             = cli.use_cuda_graph;
+        engine_options.ngram_table_path           = cli.ngram_table_path;
+        engine_options.ngram_ram_capacity_bytes   = cli.ngram_ram_capacity_bytes;
+        engine_options.expert_ram_capacity_bytes  = cli.expert_ram_capacity_bytes;
+        engine_options.expert_route_profile_path  = cli.expert_route_profile_path;
+        engine_options.speculation_log_path       = cli.speculation_log_path;
+        engine_options.expert_helper_pci          = cli.expert_helper_pci;
+        engine_options.expert_counts_path         = cli.expert_counts_path;
+        engine_options.expert_counts_history_path = cli.expert_counts_history_path;
+        engine_options.expert_mirror_any          = cli.expert_mirror_any;
+        engine_options.output_head                = cli.output_head;
+        engine_options.expert_residency           = cli.expert_residency;
+        engine_options.qsa_select_budget          = cli.qsa_select_budget;
+        engine_options.expert_prefill_activation  = cli.expert_prefill_activation;
+        engine_options.load_progress              = load_progress.callback();
 
         const auto load_started = Clock::now();
         ninfer::Engine engine(std::move(engine_options));

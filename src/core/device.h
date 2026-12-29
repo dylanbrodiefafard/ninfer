@@ -46,6 +46,11 @@ struct DeviceContext {
     void synchronize() const;
     void synchronize_all() const;
     void order_copy_after_compute() const;
+
+    // Replaces the compute stream with one a step above the default priority, so that its kernels
+    // go before those of streams left at the default. Comes before anything has taken `stream`:
+    // the old handle is destroyed.
+    void raise_compute_priority();
 };
 
 class CudaEventTimer {

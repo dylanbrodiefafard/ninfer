@@ -240,3 +240,75 @@ The binder (`src/targets/mistral5_nano/impl/load/binder.{h,cpp}`) binds every ob
 to 6 by name, format, layout and shape and rejects another identity and any missing, extra or
 mismatched object. The token embedding is bound in device-mapped pinned host memory. The routed
 records are not materialized by the binder: the Program reads each record once into its placement.
+With `--output-head mxfp8` the binder validates `text/output_head` and leaves it in the file, too
+(Section 9).
+
+## 9. The MXFP8 copy of the output head
+
+The artifact stores `text/output_head` in BF16. With `--output-head mxfp8-rescore` or `mxfp8` the
+engine makes an MXFP8 copy of it at startup (`ops::mxfp8_encode`, the converter's rule of Section 3,
+on the device; no second artifact). With `mxfp8-rescore` it computes the logits of speculative rounds
+of at most 45 columns in two steps:
+
+1. all logits from the MXFP8 copy, half the bytes of the BF16 matrix;
+2. every logit greater than the 193rd largest of its column, at most 192, again with its BF16 row
+   (`ops::rescore_logits`). The rule takes all tokens of one logit value or none, so nothing depends on
+   how a tie is cut. In rows with a token mask the same follows among the allowed tokens.
+
+Wider rounds, the last column of a prompt, `score()`, and a lane that samples again at its retained
+frontier use the BF16 head. The acceptance of drafts stays exact whatever the width: a round's
+columns all come from one head, chosen before their logits exist. Reported log probabilities are
+normalized over the mixed logits.
+
+**Quality criteria.** Qualification of an MXFP8 head requires both parts below.
+
+1. *Public texts* (`tools/reference/mistral5_nano/head_study.py`): 512 windows of 512 tokens, 128 each
+   from books, documentation, Python and C; 245,760 scored positions. Both heads are applied to the
+   same hidden states, so only the head differs. All must hold:
+   - the 95% interval of the loss in the next token's log probability ends below 0.001;
+   - no domain's interval begins at 0.002 or above;
+   - the mean absolute change of that log probability is below 0.040;
+   - the most likely token changes at fewer than 2% of the positions, and the 95% interval of the loss
+     in top-1 accuracy ends below 0.2 points.
+
+   The same figures for the BF16 head on hidden states from another prefill chunk size, and for
+   logits without their BF16 rounding, are reported beside them and decide nothing.
+2. *Controlled generation*: compare against BF16 on 80 simple questions with 25 draws and 300
+   trivia questions with two draws, at high and low reasoning effort. Include tool calls and JSON
+   schema responses.
+
+**Public-text benchmark (part 1).** The loss in the next token's log probability, in nats:
+
+| Head | Loss [95% interval] | Mean change | Other top-1 | Verdict |
+|---|---:|---:|---:|---|
+| MXFP8 alone | +0.00101 [+0.00081, +0.00121] | 0.0261 | 1.62% | failed: the interval ends above 0.001 |
+| 128 best rescored | +0.00008 [+0.00004, +0.00012] | 0.0010 | 0.00% | passed |
+| 256 best rescored | +0.00004 [+0.00001, +0.00008] | | 0.00% | passed |
+| Above the 193rd largest (the engine) | +0.00006 [+0.00003, +0.00009] | 0.0008 | 0.00% | passed |
+
+The rows with 128 and 256 cut ties at the last place by chance. The engine's rule is the only setting of
+its kind that was tried; it replaces 189 logits per position on average, and 1.05% of the BF16 head's
+probability lies outside them. Part 2 has not run, so `bf16` stays the default.
+
+**The MXFP8 copy alone.** `--output-head mxfp8` computes every logit with the copy (`ops::linear`, the
+A16 route): speculative rounds of every width up to 48 columns, decode rounds without the drafter, a
+prompt's last column, `score()`, and with them the retained tail logits and the reported log
+probabilities. No BF16 logit is computed, and the BF16 matrix is not in device memory: the binder
+leaves it in the artifact, and the Program reads it once at startup into a transient device buffer,
+encodes it and releases the buffer before it allocates the lane state, the KV pool and the expert
+slots.
+
+| Device memory of the head | Bytes | MiB |
+|---|---:|---:|
+| BF16 `[262144,3072]`, the `bf16` head | 1,610,612,736 | 1,536 |
+| MXFP8 codes and scale bytes, the `mxfp8` head | 830,472,192 | 792 |
+| Both, the `mxfp8-rescore` head, and the peak of `mxfp8` while it encodes | 2,441,084,928 | 2,328 |
+
+Against `bf16` the head frees 780,140,544 bytes (744 MiB), which is 5 KV extents of 153,225,216 bytes
+(26,112 tokens each in the 9 DSA layers) and 4 routed-expert records.
+
+This head is the first row of the table above. It failed the rule's first part by its first
+criterion alone, with an interval of the loss that ends at 0.00121 against the limit of 0.001. It is
+an explicit memory-saving option, not a qualified replacement for BF16. Part 2 also applies to
+this mode. SSD continuation images use a distinct snapshot version for each head, so a server
+refuses images written with another head.

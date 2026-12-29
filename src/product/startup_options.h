@@ -35,4 +35,13 @@ resolve_speculative_startup(const std::filesystem::path& artifact_path, StartupS
 resolve_prefill_chunk_startup(const std::filesystem::path& artifact_path,
                               StartupSelection selection, std::uint32_t requested);
 
+// Resolves the server's --kv-idle-log default from the artifact identity without reading weights:
+// for mistral5-nano a file beside the request log that is named after it, so that two servers do
+// not share one ("requests.jsonl": "requests.kv-idle.jsonl"), when the server writes a request log;
+// otherwise none. An explicit choice, empty for `off`, passes through. Reader errors propagate.
+[[nodiscard]] std::filesystem::path
+resolve_kv_idle_log_startup(const std::filesystem::path& artifact_path,
+                            const std::optional<std::filesystem::path>& requested,
+                            const std::filesystem::path& request_log);
+
 } // namespace ninfer::product

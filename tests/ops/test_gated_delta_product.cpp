@@ -608,7 +608,7 @@ int rejection_cases() {
             return 0;
         },
         "gated_delta_product accepted out aliasing q");
-    // B = 2 at W = 2 is valid; B > 12 and W > 16 with B > 1 are not.
+    // B = 2 at W = 2 is valid; B > 24 and W > 16 with B > 1 are not.
     auto snapshot = [&](int width, int batch) {
         const Tensor q(x.q.data, DType::BF16, {kKey, 1, width, batch});
         const Tensor k(x.k.data, DType::BF16, {kKey, kUpdates, 1, width * batch});
@@ -621,8 +621,8 @@ int rejection_cases() {
         ops::gated_delta_product_snapshot(q, k, v, g, beta, states, lanes, lanes, o, nullptr);
         return 0;
     };
-    failures += expect_invalid_argument([&] { return snapshot(1, 13); },
-                                        "gated_delta_product_snapshot accepted B = 13");
+    failures += expect_invalid_argument([&] { return snapshot(1, 25); },
+                                        "gated_delta_product_snapshot accepted B = 25");
     failures += expect_invalid_argument([&] { return snapshot(17, 2); },
                                         "gated_delta_product_snapshot accepted W = 17 at B = 2");
     return failures;
@@ -660,25 +660,38 @@ int main(int argc, char** argv) {
         failures += snapshot_case("nano single lane W=20", kNanoHeads, 20, {3}, {5}, 26, 8u);
         failures +=
             snapshot_case("nano decode B=4", kNanoHeads, 1, {9, 2, 7, 0}, {1, 3, 5, 8}, 10, 9u);
-        failures += snapshot_case("nano verify B=12 W=4", kNanoHeads, 4,
-                                  {48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59},
-                                  {0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44}, 60, 10u);
+        failures +=
+            snapshot_case("nano verify B=16 W=4", kNanoHeads, 4,
+                          {64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79},
+                          {0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60}, 80, 10u);
         failures +=
             snapshot_case("nano widest B=2 W=16", kNanoHeads, 16, {32, 33}, {0, 16}, 34, 11u);
         // Lane 0 starts from the slot it writes first; lane 1 starts from its last.
         failures += snapshot_case("nano own slots", kNanoHeads, 4, {0, 7}, {0, 4}, 8, 12u);
         // A Program decode round: every lane advances its own slot, one selector tensor for both.
-        const std::vector<int> lanes{11, 3, 0, 7, 9, 1, 4, 10, 2, 8, 6, 5};
-        failures += snapshot_case("nano decode in place B=12", kNanoHeads, 1, lanes, lanes, 12, 13u,
+        const std::vector<int> lanes{11, 3, 15, 0, 7, 9, 13, 1, 4, 10, 2, 14, 8, 6, 5, 12};
+        failures += snapshot_case("nano decode in place B=16", kNanoHeads, 1, lanes, lanes, 16, 13u,
                                   Selectors::Shared);
+        std::vector<int> widest(static_cast<std::size_t>(ops::kGdpSnapshotMaxBatch));
+        for (std::size_t row = 0; row < widest.size(); ++row) {
+            widest[row] = static_cast<int>((7 * row + 5) % widest.size());
+        }
+        failures += snapshot_case("nano decode in place B=24", kNanoHeads, 1, widest, widest, 24,
+                                  20u, Selectors::Shared);
         // Nano verification rounds: every accepted length, rejected rows and a lane's own slot.
         failures +=
             batch_fold_case("nano round B=4 W=4", 3, 4, {{2, 4}, {0, 1}, {7, 3}, {5, 0}}, 8, 14u);
         failures += batch_fold_case("nano round B=1 W=1", 2, 1, {{1, 1}}, 2, 15u);
         std::vector<FoldCaseRow> wide;
-        wide.reserve(12);
-        for (int lane = 0; lane < 12; ++lane) { wide.push_back({lane, 1 + lane % 4}); }
-        failures += batch_fold_case("nano round B=12 W=4", 2, 4, wide, 12, 16u);
+        wide.reserve(ops::kGdpFoldMaxRows);
+        for (int lane = 0; lane < ops::kGdpFoldMaxRows; ++lane) {
+            wide.push_back({lane, 1 + lane % 4});
+        }
+        failures += batch_fold_case("nano round B=24 W=4", 2, 4, wide, 24, 19u);
+        wide.resize(16);
+        failures += batch_fold_case("nano round B=16 W=4", 2, 4, wide, 16, 16u);
+        wide.resize(13);
+        failures += batch_fold_case("nano round B=13 W=4", 2, 4, wide, 16, 18u);
         failures += batch_fold_case("nano round B=2 W=16", 2, 16, {{0, 16}, {1, 9}}, 2, 17u);
     }
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gated_delta_product\n";

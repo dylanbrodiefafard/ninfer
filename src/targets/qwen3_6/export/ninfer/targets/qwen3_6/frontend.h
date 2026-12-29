@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -131,6 +132,8 @@ public:
     // Valid during preview. False for raw/schema-constrained output or once
     // native tool publication has selected a tool, including literal markup in arguments.
     [[nodiscard]] bool preview_free_text_content() const noexcept;
+    // Valid during preview: the round ended inside a Mistral tool call.
+    [[nodiscard]] bool preview_in_tool_block() const noexcept;
     [[nodiscard]] bool model_stop_tokens_allowed() const noexcept;
     // Chat sessions without a grammar exclude the dedicated close token after reasoning.
     // Grammar sessions enforce framing in their matcher and retain literal argument values.
@@ -186,6 +189,40 @@ public:
         const OutputOptions& output = {}, bool generation_recovery = false,
         const OutputSession* recovery_source = nullptr,
         runtime::ReasoningLimitAction action = runtime::ReasoningLimitAction::Close) const;
+
+    // An attempt resumed after a prefix of its generated tokens.
+    struct Continuation {
+        PreparedPrompt prompt;
+        OutputSession session;
+        // The kept tokens at the end of `prompt`, an appended reasoning close included.
+        std::vector<TokenId> kept;
+        // All reasoning text the kept tokens publish.
+        std::string reasoning;
+    };
+
+    // Whether continue_generation() is available: the Mistral dialect, whose generation has no
+    // clean retry (splice_recovery_prompt).
+    [[nodiscard]] bool can_continue_generation() const noexcept;
+    // Whether the text of a repeating token unit is a table of numbers, a dump or a ruler rather
+    // than words: it holds a digit or no letter at all, or all its words are hex-letter groups of
+    // even length that are either all uppercase (`CDCD`) or single bytes (`ff`).
+    [[nodiscard]] bool is_data_unit(std::span<const TokenId> unit) const;
+    /**
+     * Resumes `source`'s attempt as if it had generated only `kept`: the prompt is `prompt` (the
+     * attempt's own, before its first generated token) followed by those tokens, and the session
+     * has their exact parser, stop and grammar state. The checkpoint stays at the end of `prompt`,
+     * where the attempt's turn captured it. The reasoning limit keeps `source`'s count, so dropped
+     * reasoning stays charged. `close_reasoning` appends the reasoning close; `kept` must then end
+     * inside reasoning, and the turn cannot end before some content or a call follows.
+     * `caller_stop`, `output`, `generation_recovery` and `action` are the ones `source` was made
+     * with. Returns nullopt when the kept tokens end the turn, which only a caller stop on the
+     * appended close can cause.
+     */
+    [[nodiscard]] std::optional<Continuation>
+    continue_generation(std::vector<TokenId> prompt, std::vector<TokenId> kept,
+                        const OutputSession& source, bool close_reasoning,
+                        const StopPolicy& caller_stop, const OutputOptions& output,
+                        bool generation_recovery, runtime::ReasoningLimitAction action) const;
     [[nodiscard]] const StopPolicy& default_stop_policy() const noexcept;
     // The exact bytes of one vocabulary token, special tokens included; valid while a copy of
     // this Frontend lives. Throws std::out_of_range for an id outside the vocabulary.
@@ -208,7 +245,9 @@ private:
 [[nodiscard]] Frontend make_frontend(const FrontendResources& resources, bool vision_enabled);
 // The Mistral v15 dialect: Tekken tokenizer, v15 instruct format, and `[THINK]` reasoning and
 // `[TOOL_CALLS]`/`[ARGS]` call framing by token ID. Text only; its output constraints are JSON
-// responses, and it has no generation recovery.
+// responses. Its generation recovery resumes an attempt before a loop (continue_generation)
+// instead of retrying it: a v15 generation follows a user message or a tool result, so no engine
+// notice can stand between an abandoned attempt and its retry.
 [[nodiscard]] Frontend make_frontend(const MistralFrontendResources& resources);
 
 // Diagnostic only for requests without declared tools. Recognizes complete

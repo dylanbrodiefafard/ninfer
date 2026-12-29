@@ -65,7 +65,7 @@ constexpr std::size_t kRoles                         = 10;
 constexpr std::array<const char*, kRoles> kRoleNames = {
     "use",     "anchor",    "learn",      "challenge", "audit",
     "confirm", "reference", "acceptance", "excluded",  "compulsory"};
-constexpr std::uint32_t kMaxRows      = 12;
+constexpr std::uint32_t kMaxRows      = ninfer::kMaximumConcurrency;
 constexpr std::int64_t kContextTokens = std::int64_t{1} << 20;
 
 struct Options {

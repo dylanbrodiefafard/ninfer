@@ -23,7 +23,9 @@ inline constexpr std::string_view kWeightsId = "mxfp4-mxfp8";
 
 /**
  * The resident model: every dense tensor in device memory (materialized from the artifact) except
- * the BF16 token embedding, which stays in device-mapped pinned host memory. The routed-expert
+ * the BF16 token embedding, which stays in device-mapped pinned host memory, and, with
+ * OutputHeadPlacement::File, the BF16 output head, which stays in the artifact (ModelView::head is
+ * then null). The object keeps the output head's file location either way. The routed-expert
  * records are not loaded: the object keeps their file location, and the expert residency reads
  * each record into the VRAM slot its placement gives it. Every MoE block's matrix_scales view one
  * device FP32 [E,3] buffer of 1.0 this object owns. The tekken.json frontend resource is retained
@@ -39,7 +41,8 @@ inline constexpr std::string_view kWeightsId = "mxfp4-mxfp8";
 class LoadedModel {
 public:
     LoadedModel(const artifact::Reader& reader, DeviceContext& device,
-                artifact::LoadProgress* progress = nullptr);
+                artifact::LoadProgress* progress = nullptr,
+                OutputHeadPlacement output_head  = OutputHeadPlacement::Device);
 
     LoadedModel(const LoadedModel&)            = delete;
     LoadedModel& operator=(const LoadedModel&) = delete;
@@ -47,6 +50,8 @@ public:
     [[nodiscard]] const ModelView& view() const noexcept { return view_; }
 
     [[nodiscard]] const ExpertRecordFile& expert_records() const noexcept { return records_; }
+
+    [[nodiscard]] const OutputHeadFile& output_head_file() const noexcept { return head_file_; }
 
     [[nodiscard]] const qwen3_6::MistralFrontendResources& frontend_resources() const noexcept {
         return frontend_;
@@ -60,6 +65,7 @@ private:
     artifact::MaterializedArtifact dense_;
     DeviceBuffer matrix_scales_;
     ExpertRecordFile records_;
+    OutputHeadFile head_file_;
     qwen3_6::MistralFrontendResources frontend_;
     ModelView view_{};
 };

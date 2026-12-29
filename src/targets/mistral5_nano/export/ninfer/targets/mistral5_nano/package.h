@@ -46,16 +46,20 @@ struct Package {
     // The checkpoint's published sampling (README: temperature 1.0, top-p 1.0, min-p 0.005), for
     // both modes: reasoning cannot be disabled.
     [[nodiscard]] static ModelSamplingDefaults sampling_defaults(std::string_view model);
-    // Rejects speculation other than the MTP drafter (DFlash and its options, more than kMaxDrafts
-    // drafts, draft options without --spec mtp), context checkpoints, Vision, INT8 or BF16 KV (the
-    // DSA state is the model's FP8), sparse or Sage attention, a prefill chunk outside the
-    // Forward's bound and a context beyond the DSA capacity; std::invalid_argument names the
-    // option. The identity-owned options (validate_identity_options, startup_options.h), which
-    // reject the Qwen4-family and expert-helper options, are admitted before this runs.
+    // Rejects more than twenty-four concurrent requests, speculation other than the MTP drafter
+    // (DFlash and its options, more than kMaxDrafts drafts, draft options without --spec mtp),
+    // context checkpoints, Vision, INT8 or BF16 KV (the DSA state is the model's FP8), sparse or
+    // Sage attention, a prefill chunk outside the Forward's bound and a context beyond the DSA
+    // capacity; std::invalid_argument names the option. The identity-owned options
+    // (validate_identity_options, startup_options.h), which reject the Qwen4-family
+    // options and admit one expert helper in a HIP-enabled build, are checked before this runs.
     static void validate_options(const EngineOptions& options);
     // Reads the frontend resource and every dense tensor; the routed-expert records stay in the
-    // artifact until the Program places them. The Reader and device must outlive the LoadedModel.
+    // artifact until the Program places them, and so does the BF16 output head with
+    // OutputHead::Mxfp8, whose Program reads it once to make its MXFP8 copy. The Reader and device
+    // must outlive the LoadedModel.
     [[nodiscard]] static std::unique_ptr<LoadedModel> start_load(const artifact::Reader& reader,
+                                                                 const EngineOptions& options,
                                                                  DeviceContext& device,
                                                                  artifact::LoadProgress* progress);
     [[nodiscard]] static Frontend make_frontend(const LoadedModel& model);

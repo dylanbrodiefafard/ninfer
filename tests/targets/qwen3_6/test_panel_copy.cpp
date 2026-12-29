@@ -203,6 +203,43 @@ void check_fused_qkv(ninfer::DeviceContext& device, std::size_t columns) {
     });
 }
 
+// A list copy of rows that lie in reverse order at the source and at uneven distances at the
+// destination, whose gaps and tail keep their sentinel.
+void check_row_list(ninfer::DeviceContext& device, std::size_t rows, std::size_t row_bytes) {
+    std::vector<RowCopy> copies;
+    std::size_t end = 48;
+    for (std::size_t row = 0; row < rows; ++row) {
+        copies.push_back({end, (rows - 1 - row) * row_bytes, row_bytes, row_bytes, row_bytes, 1});
+        end += row_bytes + 16 * (row % 3);
+    }
+    const std::size_t source_bytes      = rows * row_bytes;
+    const std::size_t destination_bytes = end + 256;
+    std::vector<std::byte> source(source_bytes);
+    for (std::size_t i = 0; i < source.size(); ++i) {
+        source[i] = static_cast<std::byte>((i * 17 + i / 251) % 251);
+    }
+    std::vector<std::byte> expected(destination_bytes, std::byte{0xa5});
+    std::vector<std::byte> actual(destination_bytes);
+    ninfer::DeviceBuffer source_device(source_bytes);
+    ninfer::DeviceBuffer destination_device(destination_bytes);
+    source_device.copy_from_host(source.data(), source.size());
+    destination_device.copy_from_host(expected.data(), expected.size());
+    apply_oracle(expected, source, copies);
+    std::vector<ninfer::DeviceRowCopy> list;
+    for (const RowCopy& copy : copies) {
+        list.push_back(
+            {.destination = static_cast<std::byte*>(destination_device.p) + copy.destination_offset,
+             .source      = static_cast<const std::byte*>(source_device.p) + copy.source_offset});
+    }
+    ninfer::copy_device_row_list_async(list, row_bytes, device.stream);
+    device.synchronize();
+    destination_device.copy_to_host(actual.data(), actual.size());
+    if (actual != expected) {
+        throw std::runtime_error("row list of " + std::to_string(rows) + " x " +
+                                 std::to_string(row_bytes) + " bytes mismatch");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -213,6 +250,13 @@ int main() {
             check_replay_records(device, batch);
             check_fused_qkv(device, 4 * static_cast<std::size_t>(batch));
             check_fused_qkv(device, 12 * static_cast<std::size_t>(batch));
+        }
+        // Around one CTA's 8,192 bytes, a hidden column, and a row of logits.
+        for (const std::size_t rows :
+             {std::size_t{1}, std::size_t{5}, std::size_t{16}, ninfer::kMaxDeviceRowCopies}) {
+            for (const std::size_t row_bytes : {16U, 4096U, 6144U, 8192U, 8208U, 524288U}) {
+                check_row_list(device, rows, row_bytes);
+            }
         }
         return 0;
     } catch (const std::exception& error) {

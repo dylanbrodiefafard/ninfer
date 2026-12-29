@@ -738,8 +738,9 @@ ResponsesRequest parse_request_impl(const Json& body, const RequestLimits& limit
         body.at("text").contains("format") && !body.at("text").at("format").is_null()) {
         out.text_format                        = body.at("text").at("format");
         out.generation.output_constraint_param = "text.format";
-        out.generation.output_constraint =
-            parse_output_format(out.text_format, false, "text.format");
+        auto format = parse_output_format(out.text_format, false, "text.format");
+        out.generation.output_constraint     = std::move(format.constraint);
+        out.generation.schema_strict_omitted = format.strict_omitted;
     }
     if (!body.contains("model") || !body.at("model").is_string() ||
         body.at("model").get<std::string>().empty()) {

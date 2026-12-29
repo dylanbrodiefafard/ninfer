@@ -16,7 +16,7 @@ scheduler. Prefill also runs the helper-owned records on the R9700, through its 
 with a BF16 return (§11.2); exclusive placement means persistent routed-expert residency, and the
 host holds only the tail T (§11.1, §11.3).
 
-Use CUDA-owned mapped pinned mailboxes registered with HIP, separate request/response cache
+Use CUDA-pinned mapped mailboxes registered with HIP, separate request/response cache
 lines, and system-scope release/acquire. **Prequeue a HIP graph containing all 48 layer programs
 before launching CUDA graph A**, rather than implementing another persistent expert engine.
 There is no CPU per-layer dispatch. Decode/verification packets below 48 columns use vectorized
@@ -328,10 +328,13 @@ export; a mailbox round is either a decode round or a prefill round, never both.
 
 Per compact token the logical input is **5120 BF16 activation bytes + 80 metadata bytes = 5200**;
 the output is **5120 BF16 bytes**. The original-token map stays in CUDA, so it is not transmitted.
-Each decode header is one 64-bit **publication word** (`ExpertDecodeHeader`, wire version 4):
-the round sequence (bits 63..22, below 2^42), the layer (21..16), the status (15..14: Work, Skip
-or Failed), the packet width (13..7: T for an unsplit round, the half's columns for a pipelined
-one, §12) and N (6..0). One aligned 64-bit system-scope release store publishes a packet, so a
+The transport is shared by the expert families: an `ExpertMailboxGeometry` fixes the layers, routes,
+row bytes and prefill forms of one mailbox (`kHelperGeometry` here), and the prefill ring's entry
+count is a constructor value.
+Each decode header is one 64-bit **publication word** (`ExpertDecodeHeader`, wire version 6):
+the round sequence (bits 63..24, below 2^40), the layer (23..18), the status (17..16: Work, Skip
+or Failed), the packet width (15..8: T for an unsplit round, the half's columns for a pipelined
+one, §12) and N (7..0). One aligned 64-bit system-scope release store publishes a packet, so a
 consumer's matching poll load returns every field it checks and its payload reads follow the
 acquire fence without another mapped round trip (one R9700 round trip, R ≈ 1.9 µs idle, and one
 5090 round trip, r ≈ 0.63 µs idle, per packet; under a concurrent bulk copy on the same link they
@@ -403,8 +406,9 @@ group barrier → release store of the word; consumer leader acquire → group b
 read. For request DMA, the Op reads only after the stream-ordered copies complete. The publisher
 issues the ingress loads at entry, overlapped with its copy, and validates the packet only at
 publication: an ingress width other than the captured graph's, a ring narrower than it or N above
-it records CUDA Protocol and then publishes a Failed word, so HIP drains at once. The publisher
-reads no drain flags; a cancelled round's request may be published, which nothing licenses.
+it publishes a Failed word, for which HIP's import records Protocol and drains at once. The
+publisher never writes the CUDA failure line: a publish may run on another stream than the
+acquires, and that line has one writer. The publisher reads no drain flags; a cancelled round's request may be published, which nothing licenses.
 Responses: the import leader stages the response word (VRAM) before the Op in stream order; every
 Op thread's payload stores precede a workgroup barrier, after which one thread counts the
 workgroup out with an agent-scope acq_rel RMW; the last workgroup to count out then release-stores
@@ -416,12 +420,13 @@ release store is `global_wb scope:SCOPE_SYS`, `s_wait_storecnt 0`, then the stor
 leader acquire → group barrier → payload read. A response is staged Failed (zero width and count)
 when its import failed or was cancelled, after its failure record. Each consumer classifies a
 matched word without another load: a drain flag loaded in the matching poll drains it; a Failed
-word drains it as Cancelled (its writer recorded the cause before publishing, and a fatal record
-keeps `fail(Cancelled)` a no-op); any other mismatch is Protocol. A cancellation or failure that
+request makes the helper record Protocol (side Hip), the only record of an invalid packet; a Failed
+response drains the primary as Cancelled (the helper recorded the cause before publishing, and a
+fatal record keeps `fail(Cancelled)` a no-op); any other mismatch is Protocol. A cancellation or failure that
 arrives after the matching poll is reported by the host's cancellation and failure checks at
 finish; no such payload is licensed whatever the Op wrote. Abort/error status uses the same
 ordering. Use atomics with the measured supported system scope, never
-`volatile` as synchronization. Round sequences stop below 2^42 at an idle boundary rather than
+`volatile` as synchronization. Round sequences stop below 2^40 at an idle boundary rather than
 wrap into a stale packet. Each round has at most one outstanding request per layer slot.
 Each mapped load is a PCIe round trip on the layer's critical path, so a polling leader reads
 the round's ingress line once, together with its first poll, polls the word with relaxed loads
@@ -435,17 +440,39 @@ claimed writer before its DMA nodes run. The mapped route has no guard: HIP read
 only after a matching publication, and the slot is reused only after both runtimes join.
 Multi-CTA consumers (the CUDA response acquire and
 the HIP request import below T48) acquire in every CTA's leader: the first CTA's leader alone is
-bounded by the layer deadline, records failures and, on HIP, writes the count and stages the
+bounded by a deadline, records failures and, on HIP, writes the count and stages the
 response; the others only observe, and each of the first leader's early stops leaves a
 cancellation or failure code that ends their unbounded waits. A request import whose first leader
 sees a drain flag in the poll that matches licenses nothing: the count stays zero and the response
 is staged Failed (observer CTAs, the route-plane CTA included, may still have copied their rows
 or planes into staging, which nothing reads because the Op consumes only the zero count).
 
-All device polling is bounded: a **5-second layer wait deadline**, cancellation checks and a
-latched first-fatal-error record containing sequence/layer/side. One persistent host watchdog
-observes response completion and progress at coarse intervals while armed for a round, with a **30-second round deadline**;
-these are failure bounds, not performance targets. All 48 response words of the round's sequence disarm
+All device polling is bounded. The primary waits at most **20 seconds** for a layer's response,
+counted from its own published request, so a helper that stops answering is found within them. KFD
+can stop a healthy helper's queues for several seconds while the kernel moves memory that the card
+has mapped, and the bound must outlast that. A helper waits at most **90 seconds** for a layer's
+request, because the primary publishes none while its forward waits for n-gram rows from disk, and
+Linux aborts a stuck NVMe command after 30 seconds and resets the drive after 60; a helper that
+seals a request slot waits at most 5 seconds for the writer that claimed it. Every wait also checks
+cancellation and a latched first-fatal-error record containing sequence/layer/side. One persistent
+host watchdog observes response completion and progress at coarse intervals while armed for a round,
+with a **120-second round deadline**, 30 seconds past the request wait. In a decode round older than
+a second it also queries the CUDA stream once a second, so that a fault of the primary ends the
+helper's waits. These are failure bounds, not performance targets.
+
+A mirror readback or bank copy keeps its own 30-second deadline. If its HIP stream shares a
+hardware queue with an import that waits for a request, a disk stall of the primary over 30 seconds
+expires that deadline and poisons the helper, although the round itself would outlast the stall.
+
+The mailbox itself must not cause such a pause. KFD maps it without a pin of its own and stops
+the queues when the kernel unmaps one of its pages. Its backing is therefore private anonymous
+memory pinned with `cudaHostRegister`: compaction and reclaim skip pinned anonymous pages before
+they unmap them, while the pinned shared memory of `cudaHostAlloc` is unmapped first. The
+mailbox test's `reclaim` mode checks this. ROCr's own host buffers are unpinned anonymous memory
+and remain exposed unless the process runs with `HSA_USE_SVM=0` and `HSA_USERPTR_FOR_PAGED_MEM=0`
+(`require_hip_driver_memory`); Flash-Next does not require them.
+
+All 48 response words of the round's sequence disarm
 it even if the host has not called finish; a host stall after completion is not a deadline error.
 Finish blocks on the HIP stream and then the CUDA stream without a polling sleep. Runtime errors
 are latched as typed Host failures only after the watchdog is disarmed and the round marked
@@ -472,7 +499,7 @@ nodes execute to allow a bounded drain. Poison the Engine and fail outstanding r
 typed contextual error; do not reuse potentially advanced canonical state or retry on CUDA.
 
 Normal teardown: stop submissions, complete/cancel the active round, join both graphs and fill
-stream, destroy graph executables, unregister HIP, then free CUDA-owned pinned memory and
+stream, destroy graph executables, unregister HIP, then unpin and free the mailbox memory and
 helper VRAM. Check asynchronous runtime errors as well as launch results. If a driver/runtime
 is wedged and no longer honors bounded kernels or API calls, in-process recovery is not
 promised: use an external whole-process deadline, as in phase 0. No destructor may free mailbox
@@ -1268,7 +1295,7 @@ Above 48 columns the whole round takes the grouped route. `ExpertHelper` owns th
   (`ExpertHelper::split_capacity`).
 - The control line's `first_tokens` names the primary ring's packet width (0 for an unsplit round).
 - Both runtimes derive each ring's packet width (`expert_packet_tokens`), and publication words
-  carry it (wire version 4). Both packets use mapped request transfers, even when the full round is 48
+  carry it. Both packets use mapped request transfers, even when the full round is 48
   columns.
 - A split round completes when both rings' 48 responses are published.
 - The startup nonce exchange covers a split round.

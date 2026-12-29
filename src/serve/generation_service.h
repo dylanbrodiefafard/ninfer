@@ -118,6 +118,10 @@ struct PreparedRequest {
     bool enable_thinking                   = true;
     bool preserve_thinking                 = false;
     bool preserve_thinking_semantic_change = false;
+    // ResolvedRequestSemantics' fields of the same names.
+    bool hide_reasoning                  = false;
+    std::uint32_t output_token_allowance = 0;
+    bool schema_strict_defaulted         = false;
     std::shared_ptr<RequestLifetime> lifetime;
 };
 

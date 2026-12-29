@@ -73,7 +73,7 @@ or will be changed, proportionately and without performative apology or praise.
 
 NInfer is a from-scratch C++/CUDA inference engine for maximum inference performance on one
 NVIDIA primary GPU, compiled for `sm_120a` and tuned on an NVIDIA GeForce RTX 5090. Flash-Next
-alone may use one optional startup-selected gfx1201 expert-compute helper, as described below;
+and Mistral 5 Nano may use one optional startup-selected gfx1201 expert-compute helper, as described below;
 this is not a general ROCm port or multi-GPU Engine. Four identities are supported. The
 recommended one is `qwen3.8-27b/nvfp4`; its recommended artifact is the DFlash2 variant (NVFP4
 matrices, BF16 selector codebook) over the base Ostfralla NVFP4 shell. CLI/server default to
@@ -178,14 +178,18 @@ their copies) in place or stages the most-used records in the spare slots for on
 prefill step, whose sub-chunks of at most 4,096 tokens it serves alike. Its GDP and
 latent projections are MXFP8. Its sparse-attention (DSA) KV is FP8 only (`--kv-dtype fp8`, the
 CLI/server default for this identity) in a shared paged pool (automatic: every lane's context)
-serving one to twelve requests with the Flash-Next scheduling, retention and RAM/SSD continuation
+serving one to twenty-four requests with the Flash-Next scheduling, retention and RAM/SSD continuation
 contract; prefill interrupts at `--prefill-chunk` boundaries. It runs without CUDA Graphs. Its
 MTP head is its only drafter (`--spec mtp`, the CLI/server default when the artifact holds it):
-chain-only K0–3 greedy drafts verified as one-hot proposals, adaptive by the chain controller or
-fixed; the head's routed experts are a 29th routed
+chain-only K0–3 greedy drafts (at most K2 in a round of more than twelve requests and K1 above sixteen, which keeps
+every round within 48 packed columns) verified as one-hot proposals, adaptive by the chain
+controller or fixed; the head's routed experts are a 29th routed
 layer of the same record bank and residency, its attention rows are one more FP8 DSA plane set
 of the shared pool, and its draft steps read an NVFP4 copy of the output head while verification
-keeps the BF16 head. Session-backed eligibility is evaluated for each target prefix, including
+keeps the BF16 head. `--output-head` (default `bf16`) selects an MXFP8 copy of the output head made
+at startup instead: `mxfp8-rescore` for speculative rounds of at most 45 columns, with the best
+logits of every position recomputed from the BF16 head, or `mxfp8` for every logit, with the BF16
+head left in the artifact and its device memory free. Session-backed eligibility is evaluated for each target prefix, including
 the reasoning cap. A verification round is deferred: its lanes advance only when publication
 resolves it, and a discarded round leaves them unchanged. Retained, RAM and SSD continuations
 include the pending MTP hidden state and the request's drafting evidence. Reasoning effort is
@@ -193,14 +197,28 @@ low, high (its default) or max and cannot be disabled. Tool calls and JSON respo
 mistral-common's grammar after an optional `[THINK]` block (a tool's argument schema is enforced
 only when it is strict, a response schema only when strict); EBNF grammars and Vision are
 rejected.
+Its format has no place for a recovery notice, so it has no clean retries: a short exact loop in
+reasoning or tool arguments is cut and the same attempt continues from before it, and a persistent
+long loop closes the reasoning once. Units of data (a digit, no letter, or hex byte groups) in
+reasoning need 512 repeated tokens instead of 128 and do not close it by the short rule.
+Its experimental `--expert-helper-pci` option adds one gfx1201 R9700 in a HIP-enabled build. Every
+routed record then has one fixed home, chosen at startup from the compiled counts or, with
+`--expert-counts`, blended with the server's own: the RTX 5090 (the MTP head's experts and the most
+used trunk experts), the R9700's bank, or pinned host RAM. The R9700 computes its experts in decode,
+verification and prefill and returns FP32 partial sums, which the RTX 5090 adds in FP32 before the
+latent norm; the MTP head never uses it. The rest of the RTX 5090's record memory and the KV extents
+no request reserves hold an adaptive cache of host records and of copies of helper records, which
+then run on the RTX 5090; its contents follow earlier traffic, so greedy output with a helper can
+differ in the last bits between runs. A failed helper round, a non-finite partial sum or a changed
+bank record (checked while idle) ends the Engine; there is no fallback. Helper inference and
+performance qualification is pending; execution without the option is unchanged.
 Qwen4-35B-A3B DFlash2 and Mistral 5 Nano MTP share a host controller for adaptive chain width.
 Each compact batch selects a width from K0 through the applicable ceiling using per-request prefix
 acceptance and measured service times for each shape. The controller occasionally rechecks
 alternatives and requires no warm-up. Timing belongs to the Program. Acceptance evidence follows
 the logical request through live suspension and resets on a new turn.
 The workload is one NVIDIA primary, at most that one startup-selected helper, one resident model
-instance, and a startup-fixed one to twelve active
-requests. The Engine forms one compact decode batch per round boundary with bounded FIFO
+instance, and a startup-fixed one to twelve active requests (one to twenty-four on Mistral 5 Nano). The Engine forms one compact decode batch per round boundary with bounded FIFO
 ingress. A short text prefill may interrupt a large prefill at a completed chunk boundary only on a genuinely
 available spare lane with its own feasible resources; the suspended owner retains its lane
 and state and must advance another chunk before another interruption. With RAM caching enabled, output KV is reserved in windows of at most 8192 tokens. Settled
@@ -280,7 +298,7 @@ them, updating the corresponding authorities and implementation together.
 | `src/targets/qwen4` | the Qwen4-family runtime: Program (Forward, State, expert residency: the slot cache, or the resident placement behind the leaf's resident-experts trait, optional gfx1201 helper placement/round scheduling behind the leaf's helper trait, the n-gram row codec, hash and resident-tier policy over the core row store, and the PLE row feeder), the model view, and its side of the shared paged-Program `EngineProgram` (`impl/engine/program_adapter.h`: option mapping, startup, disk-identity and memory hooks); compiled once per leaf into the leaf's namespace at the leaf's compile-time geometry (`impl/leaf.h`); the Qwen3.6 family runtime does not apply to its hyper-connected MoE layers, and it reuses the shared Qwen3.6 frontend | target identity, registry entry, artifact binder, `LoadedModel`, geometry values; Ops remain in `src/ops` |
 | `src/targets/qwen3_8_flash_next` | the Flash-Next identity, binder and `LoadedModel`, its geometry with the expert-helper trait, the package, and its instantiation of the Qwen4-family runtime | a copied Program or any family runtime code, the Engine scheduler; Ops remain in `src/ops` |
 | `src/targets/qwen4_35b_a3b` | the Qwen4-35B-A3B identity, binder and `LoadedModel` (`docs/maintainer/qwen4-35b-a3b-artifact.md`), its geometry (resident experts, no helper) and compiled expert placement prior, the package and its registry entry, and its instantiation of the Qwen4-family runtime | a copied Program or any family runtime code; Ops remain in `src/ops` |
-| `src/targets/mistral5` | the Mistral 5 family runtime: Program, State (GDP slots, the shared paged DSA pool, continuation images), Forward, the two-tier expert residency (VRAM recency cache over a pinned host victim pool, extended by copy slots in lent KV extents), and its side of the shared paged-Program `EngineProgram` (`impl/engine/program_adapter.h`); compiled once per leaf into the leaf's namespace at the leaf's compile-time geometry (`impl/leaf.h`); it reuses the shared Qwen3.6 frontend in its Mistral v15 dialect | target identity, registry entry, artifact binder, `LoadedModel`, geometry values; Ops remain in `src/ops` |
+| `src/targets/mistral5` | the Mistral 5 family runtime: Program, State (GDP slots, the shared paged DSA pool, continuation images), Forward, the two-tier expert residency (VRAM recency cache over a pinned host victim pool, extended by copy slots in lent KV extents) or, with a helper, the expert placement, the gfx1201 helper and the adaptive expert cache, and its side of the shared paged-Program `EngineProgram` (`impl/engine/program_adapter.h`); compiled once per leaf into the leaf's namespace at the leaf's compile-time geometry (`impl/leaf.h`); it reuses the shared Qwen3.6 frontend in its Mistral v15 dialect | target identity, registry entry, artifact binder, `LoadedModel`, geometry values; Ops remain in `src/ops` |
 | `src/targets/mistral5_nano` | the mistral5-nano identity, binder and `LoadedModel`, its geometry and compiled expert placement prior, the package and its registry entry, and its instantiation of the Mistral 5 family runtime | a copied Program or any family runtime code; Ops remain in `src/ops` |
 | `src/runtime` | common contracts, generated-token transaction/publication policy, public Engine PIMPL, and the paged-Program `EngineProgram` (`runtime/engine/paged_program/`): the adapter that maps the ConcurrentExecutor's Program surface onto a family Program whose state is a shared paged KV pool plus per-lane continuation images (request bookkeeping, admission, retention, RAM/SSD tiers, windows, suspension), compiled once per leaf against the Program contract its impl header documents | model mathematics or target state |
 | `src/media/decode` | consuming already-owned bytes | URL/path/data acquisition, which belongs to `src/product/media_acquire`, CLI, or serving and is not linked into a target |

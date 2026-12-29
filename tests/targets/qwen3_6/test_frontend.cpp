@@ -757,11 +757,13 @@ int test_reasoning_effort_chat_template() {
     const fi::CompiledChatTemplate mistral = fi::CompiledChatTemplate::mistral_v15();
     const ninfer::ReasoningEffortCapabilities mistral_efforts =
         mistral.capabilities().reasoning_effort;
-    failures += check(!mistral.capabilities().enable_thinking && mistral_efforts.low &&
-                          mistral_efforts.high && mistral_efforts.max && !mistral_efforts.medium &&
-                          !mistral_efforts.xhigh &&
-                          mistral_efforts.default_effort == ninfer::ReasoningEffort::High,
-                      "Mistral v15 must offer low, high (the default) and max");
+    failures += check(
+        !mistral.capabilities().enable_thinking &&
+            mistral.capabilities().schema_enforcement_optional && mistral_efforts.low &&
+            mistral_efforts.high && mistral_efforts.max && !mistral_efforts.medium &&
+            !mistral_efforts.xhigh &&
+            mistral_efforts.default_effort == ninfer::ReasoningEffort::High,
+        "Mistral v15 must offer low, high (the default) and max, and optional schema enforcement");
     const auto render_mistral = [&](ninfer::ReasoningEffort effort) {
         fi::ChatRenderOptions options;
         options.reasoning_effort = effort;
@@ -1751,6 +1753,151 @@ int test_mistral5_tool_output() {
     return failures;
 }
 
+// A continuation has the state of a session that generated only the kept tokens, and a prompt whose
+// checkpoint stays at the end of the original one.
+int test_mistral5_continuation() {
+    const std::string tekken = mistral5_grammar_tekken();
+    const fi::Tokenizer tokenizer(fi::TekkenResources{.tekken_json = tekken});
+    const Frontend frontend = ninfer::targets::qwen3_6::make_frontend(
+        ninfer::targets::qwen3_6::MistralFrontendResources{.tekken_json = tekken});
+    constexpr ninfer::TokenId think_open  = 34;
+    constexpr ninfer::TokenId think_close = 35;
+    ninfer::PromptInput input;
+    input.messages.push_back({.role = ninfer::ChatRole::User, .parts = {{.text = "Hi"}}});
+    input.options.tool_jsons = {
+        R"({"type":"function","function":{"name":"f","strict":true,"parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}}})"};
+    const auto prompt = frontend.prepare(input);
+    const std::vector<ninfer::TokenId> resident =
+        ninfer::targets::qwen3_6::FrontendTestAccess::inspect(prompt).token_ids;
+    const ninfer::OutputOptions output{.thinking_token_budget = 64};
+    const auto action = ninfer::runtime::ReasoningLimitAction::Close;
+
+    std::vector<ninfer::TokenId> tokens{think_open};
+    const auto append = [&](std::string_view text) {
+        for (const int id : tokenizer.encode(text)) { tokens.push_back(id); }
+    };
+    append("Let me think.");
+    const std::size_t in_reasoning = tokens.size() - 1;
+    tokens.push_back(think_close);
+    append("Text.");
+    tokens.push_back(9);
+    append("f");
+    tokens.push_back(32);
+    append(R"({"city":"Par)");
+    const std::size_t in_arguments = tokens.size() - 1;
+
+    const auto feed = [&](ninfer::targets::qwen3_6::OutputSession& session,
+                          std::span<const ninfer::TokenId> round_tokens, std::size_t width) {
+        while (!round_tokens.empty()) {
+            const auto round    = round_tokens.first(std::min(width, round_tokens.size()));
+            const auto decision = session.preview(round, 1000, ninfer::FinishReason::OutputLimit);
+            (void)session.commit_preview();
+            round_tokens = round_tokens.subspan(decision.accepted_tokens);
+        }
+    };
+    const auto root_mask = [&](const ninfer::targets::qwen3_6::OutputSession& session) {
+        const std::array<ninfer::TokenId, 1> node{0};
+        const std::array<std::int32_t, 1> parent{-1};
+        std::vector<std::uint32_t> mask((tokenizer.token_domain_size() + 31) / 32);
+        session.fill_token_masks(node, parent, mask);
+        return mask;
+    };
+    int failures = 0;
+    auto source  = frontend.make_output_session(prompt, {}, output, true, nullptr, action);
+    feed(source, tokens, 3);
+    for (const std::size_t kept : {in_reasoning, in_arguments}) {
+        const auto prefix = std::span<const ninfer::TokenId>(tokens).first(kept);
+        auto reference    = frontend.make_output_session(prompt, {}, output, true, nullptr, action);
+        feed(reference, prefix, 1);
+        const auto resumed = frontend.continue_generation(resident, {prefix.begin(), prefix.end()},
+                                                          source, false, {}, output, true, action);
+        failures += check(resumed.has_value(), "a continuation refused kept tokens");
+        if (!resumed) { continue; }
+        const auto& data = ninfer::targets::qwen3_6::FrontendTestAccess::inspect(resumed->prompt);
+        auto expected    = resident;
+        expected.insert(expected.end(), prefix.begin(), prefix.end());
+        failures += check(data.token_ids == expected && data.identity.reusable &&
+                              data.identity.rewrite_checkpoint &&
+                              data.identity.rewrite_checkpoint->frontier == resident.size() &&
+                              data.positions.size() == 3 * expected.size(),
+                          "a continuation's prompt lost its tokens or checkpoint");
+        failures += check(root_mask(resumed->session) == root_mask(reference) &&
+                              resumed->session.in_reasoning() == reference.in_reasoning() &&
+                              resumed->session.reasoning_tokens() == reference.reasoning_tokens() &&
+                              resumed->session.model_stop_tokens_allowed() ==
+                                  reference.model_stop_tokens_allowed(),
+                          "a continuation's state differs from a run of its kept tokens");
+        failures += check(resumed->session.reasoning_limit_stats().used_tokens ==
+                              source.reasoning_limit_stats().used_tokens,
+                          "a continuation refunded dropped reasoning");
+        failures +=
+            check(resumed->reasoning == (kept == in_reasoning ? "Let me think" : "Let me think."),
+                  "a continuation reports the wrong reasoning text");
+    }
+    const auto closed = frontend.continue_generation(
+        resident, {tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(in_reasoning)},
+        source, true, {}, output, true, action);
+    failures += check(
+        closed && !closed->session.in_reasoning() && closed->kept.back() == think_close &&
+            !closed->session.model_stop_tokens_allowed() && closed->reasoning == "Let me think",
+        "a continuation did not close its reasoning");
+    // Without declared tools too, a closed continuation cannot end before it says something.
+    input.options.tool_jsons.clear();
+    const auto plain  = frontend.prepare(input);
+    auto plain_source = frontend.make_output_session(plain, {}, {}, true, nullptr, action);
+    const std::vector<ninfer::TokenId> thought(
+        tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(in_reasoning));
+    feed(plain_source, thought, 3);
+    auto plain_closed = frontend.continue_generation(
+        ninfer::targets::qwen3_6::FrontendTestAccess::inspect(plain).token_ids, thought,
+        plain_source, true, {}, {}, true, action);
+    failures += check(plain_closed && !plain_closed->session.model_stop_tokens_allowed(),
+                      "a closed continuation without tools may end empty");
+    if (plain_closed) {
+        const std::vector<ninfer::TokenId> word{tokenizer.encode("a").front()};
+        feed(plain_closed->session, word, 1);
+        failures += check(plain_closed->session.model_stop_tokens_allowed(),
+                          "a closed continuation cannot end after its answer");
+    }
+
+    const auto is_data = [&](std::string_view text) {
+        const auto ids = tokenizer.encode(text);
+        return frontend.is_data_unit(std::vector<ninfer::TokenId>(ids.begin(), ids.end()));
+    };
+    failures += check(is_data("0x00, ") && is_data("| 0 |") && is_data("--") && is_data("\n") &&
+                          is_data("\u2500") && is_data("a1") && !is_data(" wait") &&
+                          !is_data("go, ") && !is_data("\u00e4"),
+                      "loop units are not told apart as data and words");
+    for (const std::string_view text :
+         {"FF ", "ff ", "FF, ", "ff\n", "CDCD ", "DEADBEEF, ", "DEAD ", "FF FF\n", "Ff ", "FF",
+          "\\ FF", "D CDC", "f, f", " be", "\\xFF", "\\xff", "xFF\\", "\\xCD\\xCD"}) {
+        failures += check(is_data(text), "hex padding is not data");
+    }
+    for (const std::string_view text :
+         {"add ", "dead ", "face ", "dead beef ", "cdcd ", "ADD ", "ff add ", "FF wait ", "GG ",
+          "F ", "\\xadd ", "\\x", "xFF ", "a", "DEAD end "}) {
+        failures += check(!is_data(text), "a word of hex letters is data");
+    }
+    // The unit may start inside a character.
+    auto rotated = tokenizer.encode("\u2500");
+    std::ranges::rotate(rotated, rotated.begin() + (rotated.size() > 1 ? 1 : 0));
+    failures +=
+        check(frontend.is_data_unit(std::vector<ninfer::TokenId>(rotated.begin(), rotated.end())),
+              "a ruler split inside a character is not data");
+    // The byte tokens of "\u00e4", second byte first: only their next copy shows the letter.
+    const std::vector<ninfer::TokenId> split_letter{1000 + 0xa4, 1000 + 0xc3};
+    failures += check(frontend.token_bytes(split_letter[0]) == "\xa4" &&
+                          frontend.token_bytes(split_letter[1]) == "\xc3" &&
+                          !frontend.is_data_unit(split_letter),
+                      "a letter split between two copies is data");
+
+    const auto stopped = frontend.continue_generation(
+        resident, {tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(in_reasoning)},
+        source, true, {.token_ids = {think_close}}, output, true, action);
+    failures += check(!stopped, "a caller stop on the close must end the continuation");
+    return failures;
+}
+
 // A forced tool choice follows mistral-common's `think? content? fcall+`: the prompt keeps every
 // tool, EOS is admitted only after a complete call, a named choice admits only its tool, and a
 // reasoning close forced by the thinking budget leads into text or a call. Invalid choices are
@@ -1926,6 +2073,196 @@ int test_mistral5_forced_tool_choice() {
                   error_kind(constrained) == ninfer::RequestErrorKind::InvalidOutputConstraint &&
                   error_kind(no_generation) == ninfer::RequestErrorKind::InvalidToolSchema,
               "an invalid forced Mistral tool choice must be a typed request error");
+    return failures;
+}
+
+// A strict JSON schema under the Mistral v15 format, with the thinking it allows first: which
+// answers each assertion admits and refuses, and which keywords fail preparation. One tokenizer
+// round per token, so a refused token is the first that breaks the schema.
+int test_mistral5_strict_schema() {
+    using Json               = nlohmann::ordered_json;
+    const std::string tekken = mistral5_grammar_tekken();
+    const fi::Tokenizer tokenizer(fi::TekkenResources{.tekken_json = tekken});
+    const Frontend frontend = ninfer::targets::qwen3_6::make_frontend(
+        ninfer::targets::qwen3_6::MistralFrontendResources{.tekken_json = tekken});
+    constexpr ninfer::TokenId think_open  = 34;
+    constexpr ninfer::TokenId think_close = 35;
+    constexpr ninfer::TokenId end_of_text = 2;
+    const auto action                     = ninfer::runtime::ReasoningLimitAction::Close;
+    const auto prepare                    = [&](const Json& schema) {
+        ninfer::PromptInput input;
+        input.messages.push_back({.role = ninfer::ChatRole::User, .parts = {{.text = "Hi"}}});
+        input.options.reasoning_effort  = ninfer::ReasoningEffort::Low;
+        input.options.output_constraint = ninfer::OutputConstraint{
+            .kind = ninfer::OutputConstraintKind::JsonSchema, .source = schema.dump()};
+        return frontend.prepare(std::move(input));
+    };
+    const auto root_allows = [&](const ninfer::targets::qwen3_6::OutputSession& session,
+                                 ninfer::TokenId token) {
+        const std::array<ninfer::TokenId, 1> node{0};
+        const std::array<std::int32_t, 1> parent{-1};
+        std::vector<std::uint32_t> mask((tokenizer.token_domain_size() + 31) / 32);
+        session.fill_token_masks(node, parent, mask);
+        return (mask[static_cast<std::size_t>(token) / 32] >> (token % 32) & 1U) != 0;
+    };
+    // Publishes `answer` token by token; false at the first token its mask refuses.
+    const auto publish = [&](ninfer::targets::qwen3_6::OutputSession& session,
+                             std::vector<ninfer::TokenId> tokens, std::string& content) {
+        for (const ninfer::TokenId token : tokens) {
+            if (!root_allows(session, token)) { return false; }
+            (void)session.preview(std::array{token}, 1000, ninfer::FinishReason::OutputLimit);
+            content += channel_text(session.commit_preview(), ninfer::OutputChannel::Content);
+        }
+        return true;
+    };
+    const auto answer_tokens = [&](std::string_view answer) {
+        std::vector<ninfer::TokenId> tokens;
+        for (const int id : tokenizer.encode(answer)) { tokens.push_back(id); }
+        tokens.push_back(end_of_text);
+        return tokens;
+    };
+
+    struct Case {
+        const char* schema;
+        std::vector<const char*> admitted;
+        std::vector<const char*> refused;
+    };
+
+    const std::vector<Case> cases{
+        // Without additionalProperties, further keys are admitted; the required ones stay required.
+        {R"({"type":"object","properties":{"a":{"type":"string"}},"required":["a"]})",
+         {R"({"a":"x"})", R"({"a":"x","more":[1]})"},
+         {R"({})", R"({"a":1})", R"({"more":1})"}},
+        {R"({"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false})",
+         {R"({"a":"x"})"},
+         {R"({"a":"x","more":1})"}},
+        {R"({"type":"array","items":{"type":"string","enum":["fern","moss"]},"minItems":1,"maxItems":2})",
+         {R"(["fern"])", R"(["moss", "fern"])"},
+         {R"([])", R"(["oak"])", R"(["fern","fern","moss"])"}},
+        {R"({"type":"array","items":{"enum":["fern",3,null]}})",
+         {R"(["fern",3,null])", R"([])"},
+         {R"([4])"}},
+        {R"({"type":"array","items":{"type":"string","minLength":2,"maxLength":4}})",
+         {R"(["ab","abcd"])", "[\"\u00e4\u00f6\"]"},
+         {R"(["a"])", R"(["abcde"])", "[\"\u00e4\"]"}},
+        {R"({"type":"array","items":{"type":"integer","minimum":1,"maximum":20}})",
+         {R"([1,20,7])"},
+         {R"([0])", R"([21])", R"([-3])", R"([1.5])"}},
+        {R"({"type":"array","items":{"type":"number","minimum":0,"maximum":1}})",
+         {R"([0,0.25,1])"},
+         {R"([1.5])", R"([-0.5])", R"([2])"}},
+        // Assertions beside a nullable type hold for the other type.
+        {R"({"type":"array","items":{"type":["string","null"],"minLength":3,"maxLength":4}})",
+         {R"([null,"abc"])"},
+         {R"([""])", R"(["ab"])", R"(["abcde"])", R"([1])"}},
+        {R"({"type":"array","items":{"type":["integer","null"],"minimum":2,"maximum":5}})",
+         {R"([null,2,5])"},
+         {R"([1])", R"([6])", R"(["2"])"}},
+        {R"({"type":"array","items":{"type":["string","null"],"enum":["fern",null]}})",
+         {R"([null,"fern"])"},
+         {R"(["moss"])"}},
+        {R"({"type":["array","null"],"items":{"type":"boolean"},"minItems":2,"maxItems":2})",
+         {R"(null)", R"([true,false])"},
+         {R"([true])", R"([1,2])"}},
+        {R"({"type":"object","properties":{"beds":{"type":"array","minItems":1,"items":{"type":"object","properties":{"name":{"type":"string","minLength":1},"plants":{"type":"array","maxItems":1,"items":{"type":"object","properties":{"rows":{"type":"integer","minimum":1}},"required":["rows"]}}},"required":["name","plants"]}},"soil":{"type":["object","null"],"properties":{"ph":{"type":"number"}},"required":["ph"]}},"required":["beds","soil"]})",
+         {R"({"beds":[{"name":"north","plants":[{"rows":2}]},{"name":"s","plants":[]}],"soil":null})",
+          R"({"beds":[{"name":"n","plants":[]}],"soil":{"ph":6.5}})"},
+         {R"({"beds":[],"soil":null})", R"({"beds":[{"name":"n"}],"soil":null})",
+          R"({"beds":[{"name":"n","plants":[{"rows":0}]}],"soil":null})",
+          R"({"beds":[{"name":"n","plants":[]}],"soil":{}})"}},
+    };
+    int failures = 0;
+    for (const Case& item : cases) {
+        const auto prompt  = prepare(Json::parse(item.schema));
+        const auto accepts = [&](const char* answer, bool thinking) {
+            auto session = frontend.make_output_session(prompt, {}, {.thinking_token_budget = 64},
+                                                        true, nullptr, action);
+            std::vector<ninfer::TokenId> tokens;
+            if (thinking) {
+                tokens.push_back(think_open);
+                for (const int id : tokenizer.encode("Two beds.")) { tokens.push_back(id); }
+                tokens.push_back(think_close);
+            }
+            const auto rest = answer_tokens(answer);
+            tokens.insert(tokens.end(), rest.begin(), rest.end());
+            std::string content;
+            return publish(session, tokens, content) && session.terminal() && content == answer;
+        };
+        for (const bool thinking : {false, true}) {
+            for (const char* answer : item.admitted) {
+                if (!accepts(answer, thinking)) {
+                    std::cerr << answer << " refused by " << item.schema << "\n";
+                    failures += check(false, "a strict schema refused a valid answer");
+                }
+            }
+            for (const char* answer : item.refused) {
+                if (accepts(answer, thinking)) {
+                    std::cerr << answer << " admitted by " << item.schema << "\n";
+                    failures += check(false, "a strict schema admitted an invalid answer");
+                }
+            }
+        }
+    }
+
+    const auto rejected = [&](const char* schema) {
+        try {
+            (void)prepare(Json::parse(schema));
+        } catch (const ninfer::RequestError& error) {
+            return error.kind() == ninfer::RequestErrorKind::InvalidOutputConstraint;
+        }
+        return false;
+    };
+    for (const char* schema :
+         {R"({"type":"string","format":"date"})", R"({"type":"string","pattern":"^a"})",
+          R"({"type":"array","uniqueItems":true})", R"({"type":"integer","multipleOf":5})",
+          R"({"oneOf":[{"type":"string"}]})", R"({"allOf":[{"type":"string"}]})",
+          R"({"not":{"type":"string"}})", R"({"minLength":2})", R"({"required":["a"]})",
+          R"({"type":"string","enum":["a",null]})",
+          R"({"type":"string","enum":["ab"],"minLength":1})",
+          R"({"type":"object","patternProperties":{"a":{}}})",
+          R"({"anyOf":[{"type":"string"}],"minLength":1})"}) {
+        if (!rejected(schema)) {
+            std::cerr << schema << "\n";
+            failures += check(false, "a strict schema's unenforced keyword passed preparation");
+        }
+    }
+    // Annotations assert nothing.
+    failures += check(
+        !rejected(
+            R"({"$schema":"s","title":"t","description":"d","type":"string","default":"x","examples":["y"]})"),
+        "an annotation failed preparation");
+
+    // Reasoning that the cap or the loop guard closes: only the close fits at the cap, then the
+    // schema holds and the end of the answer still waits for the whole value.
+    const auto prompt   = prepare(Json::parse(cases[1].schema));
+    const auto resident = ninfer::targets::qwen3_6::FrontendTestAccess::inspect(prompt).token_ids;
+    const ninfer::OutputOptions capped{.thinking_token_budget = 3};
+    const auto word  = tokenizer.encode("a").front();
+    const auto brace = tokenizer.encode("{").front();
+    auto session     = frontend.make_output_session(prompt, {}, capped, true, nullptr, action);
+    std::string content;
+    failures += check(publish(session, {think_open, word, word}, content) &&
+                          root_allows(session, word) && root_allows(session, think_close),
+                      "constrained reasoning ended before its cap");
+    auto looped = frontend.continue_generation(resident, {think_open, word}, session, true, {},
+                                               capped, true, action);
+    failures += check(publish(session, {word}, content) && !root_allows(session, word) &&
+                          !root_allows(session, brace) && root_allows(session, think_close),
+                      "the cap does not force the close of constrained reasoning");
+    failures += check(looped.has_value(), "the loop guard cannot close constrained reasoning");
+    if (looped) {
+        for (const bool by_cap : {false, true}) {
+            auto& closed = by_cap ? session : looped->session;
+            std::string answer;
+            failures += check(!by_cap || publish(closed, {think_close}, answer),
+                              "the forced close was refused");
+            failures += check(!root_allows(closed, end_of_text) &&
+                                  !root_allows(closed, think_open) && !root_allows(closed, word) &&
+                                  publish(closed, answer_tokens(R"({"a":"x"})"), answer) &&
+                                  closed.terminal() && answer == R"({"a":"x"})",
+                              "a schema does not hold after a forced close");
+        }
+    }
     return failures;
 }
 
@@ -4823,7 +5160,9 @@ int main() {
     failures += test_mistral5_frontend_goldens();
     failures += test_mistral5_output_framing();
     failures += test_mistral5_tool_output();
+    failures += test_mistral5_continuation();
     failures += test_mistral5_forced_tool_choice();
+    failures += test_mistral5_strict_schema();
     failures += test_recovery_fragment(thinking_toggle_template(), false);
     failures += test_recovery_fragment(reasoning_effort_template(), true);
     failures += test_recovery_prompt_splice(frontend);

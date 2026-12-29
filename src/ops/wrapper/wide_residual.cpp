@@ -4,8 +4,10 @@
 
 #include "ops/launcher/wide_residual.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <span>
 #include <stdexcept>
 #include <string>
 
@@ -47,6 +49,43 @@ std::int32_t stream_tokens(const char* op, const Tensor& streams) {
     return static_cast<std::int32_t>(tokens);
 }
 
+// The operands of a write; returns T.
+std::int32_t validate_write(const char* op, const Tensor& streams, const Tensor& update,
+                            const Tensor& second_update, const Tensor& write_logits,
+                            const Tensor& retention_logits, const Tensor& streams_out) {
+    const std::int32_t tokens = stream_tokens(op, streams);
+    require(op, streams, DType::BF16, {kWideResidualHidden, kWideResidualStreams, tokens}, true,
+            "streams");
+    require(op, streams_out, DType::BF16, {kWideResidualHidden, kWideResidualStreams, tokens}, true,
+            "streams_out");
+    require(op, update, DType::BF16, {kWideResidualHidden, tokens}, true, "update");
+    const bool has_second = second_update.data != nullptr;
+    if (has_second) {
+        require(op, second_update, DType::BF16, {kWideResidualHidden, tokens}, true,
+                "second_update");
+    }
+    require(op, write_logits, DType::FP32, {kWideResidualStreams}, false, "write_logits");
+    require(op, retention_logits, DType::FP32, {kWideResidualStreams}, false, "retention_logits");
+    if (streams_out.data != streams.data && overlaps(streams_out, streams)) {
+        reject(op, "streams and streams_out must alias exactly or be disjoint");
+    }
+    for (const Tensor* input : {&update, &write_logits, &retention_logits}) {
+        if (overlaps(streams_out, *input)) { reject(op, "streams_out overlaps an input"); }
+    }
+    if (has_second && overlaps(streams_out, second_update)) {
+        reject(op, "streams_out overlaps second_update");
+    }
+    return tokens;
+}
+
+// The shapes of a reader's own operands.
+void validate_reader(const char* op, const Tensor& logits, const Tensor& norm, const Tensor& x,
+                     std::int32_t tokens) {
+    require(op, logits, DType::FP32, {kWideResidualStreams}, false, "logits");
+    require(op, norm, DType::BF16, {kWideResidualHidden}, true, "norm");
+    require(op, x, DType::BF16, {kWideResidualHidden, tokens}, true, "x");
+}
+
 } // namespace
 
 void wide_residual_broadcast(const Tensor& embedding, Tensor& streams, cudaStream_t stream) {
@@ -67,9 +106,7 @@ void wide_residual_read(const Tensor& streams, const Tensor& logits, const Tenso
     const std::int32_t tokens = stream_tokens(kOp, streams);
     require(kOp, streams, DType::BF16, {kWideResidualHidden, kWideResidualStreams, tokens}, true,
             "streams");
-    require(kOp, logits, DType::FP32, {kWideResidualStreams}, false, "logits");
-    require(kOp, norm, DType::BF16, {kWideResidualHidden}, true, "norm");
-    require(kOp, x, DType::BF16, {kWideResidualHidden, tokens}, true, "x");
+    validate_reader(kOp, logits, norm, x, tokens);
     for (const Tensor* input : {&streams, &logits, &norm}) {
         if (overlaps(x, *input)) { reject(kOp, "x overlaps an input"); }
     }
@@ -82,36 +119,61 @@ void wide_residual_read(const Tensor& streams, const Tensor& logits, const Tenso
 void wide_residual_write(const Tensor& streams, const Tensor& update, const Tensor& second_update,
                          const Tensor& write_logits, const Tensor& retention_logits,
                          Tensor& streams_out, cudaStream_t stream) {
-    constexpr const char* kOp = "wide_residual_write";
-    const std::int32_t tokens = stream_tokens(kOp, streams);
-    require(kOp, streams, DType::BF16, {kWideResidualHidden, kWideResidualStreams, tokens}, true,
-            "streams");
-    require(kOp, streams_out, DType::BF16, {kWideResidualHidden, kWideResidualStreams, tokens},
-            true, "streams_out");
-    require(kOp, update, DType::BF16, {kWideResidualHidden, tokens}, true, "update");
-    const bool has_second = second_update.data != nullptr;
-    if (has_second) {
-        require(kOp, second_update, DType::BF16, {kWideResidualHidden, tokens}, true,
-                "second_update");
+    const std::int32_t tokens =
+        validate_write("wide_residual_write", streams, update, second_update, write_logits,
+                       retention_logits, streams_out);
+    detail::wide_residual_write_launch(static_cast<const std::uint16_t*>(streams.data),
+                                       static_cast<const std::uint16_t*>(update.data),
+                                       static_cast<const std::uint16_t*>(second_update.data),
+                                       static_cast<const float*>(write_logits.data),
+                                       static_cast<const float*>(retention_logits.data),
+                                       static_cast<std::uint16_t*>(streams_out.data), tokens,
+                                       stream);
+}
+
+void wide_residual_write_read(const Tensor& streams, const Tensor& update,
+                              const Tensor& second_update, const Tensor& write_logits,
+                              const Tensor& retention_logits, Tensor& streams_out,
+                              std::span<const WideResidualReader> readers, cudaStream_t stream) {
+    constexpr const char* kOp = "wide_residual_write_read";
+    const std::int32_t tokens = validate_write(kOp, streams, update, second_update, write_logits,
+                                               retention_logits, streams_out);
+    if (readers.empty() || readers.size() > std::size_t{kWideResidualMaxReaders}) {
+        reject(kOp, "the call takes one or two readers");
     }
-    require(kOp, write_logits, DType::FP32, {kWideResidualStreams}, false, "write_logits");
-    require(kOp, retention_logits, DType::FP32, {kWideResidualStreams}, false, "retention_logits");
-    if (streams_out.data != streams.data && overlaps(streams_out, streams)) {
-        reject(kOp, "streams and streams_out must alias exactly or be disjoint");
+    detail::WideResidualWriteReadOperands operands{
+        .streams          = static_cast<const std::uint16_t*>(streams.data),
+        .update           = static_cast<const std::uint16_t*>(update.data),
+        .second_update    = static_cast<const std::uint16_t*>(second_update.data),
+        .write_logits     = static_cast<const float*>(write_logits.data),
+        .retention_logits = static_cast<const float*>(retention_logits.data),
+        .streams_out      = static_cast<std::uint16_t*>(streams_out.data),
+        .readers          = {},
+        .reader_count     = static_cast<std::int32_t>(readers.size())};
+    for (std::size_t r = 0; r < readers.size(); ++r) {
+        const Tensor& x = readers[r].x;
+        validate_reader(kOp, readers[r].logits, readers[r].norm, x, tokens);
+        for (const Tensor* other : {&streams, &update, &write_logits, &retention_logits,
+                                    static_cast<const Tensor*>(&streams_out)}) {
+            if (overlaps(x, *other)) { reject(kOp, "a reader's x overlaps another operand"); }
+        }
+        if (second_update.data != nullptr && overlaps(x, second_update)) {
+            reject(kOp, "a reader's x overlaps another operand");
+        }
+        for (std::size_t other = 0; other < readers.size(); ++other) {
+            if (overlaps(x, readers[other].logits) || overlaps(x, readers[other].norm) ||
+                (other != r && overlaps(x, readers[other].x))) {
+                reject(kOp, "a reader's x overlaps another operand");
+            }
+        }
+        if (overlaps(streams_out, readers[r].logits) || overlaps(streams_out, readers[r].norm)) {
+            reject(kOp, "streams_out overlaps an input");
+        }
+        operands.readers[r] = {.logits = static_cast<const float*>(readers[r].logits.data),
+                               .norm   = static_cast<const std::uint16_t*>(readers[r].norm.data),
+                               .x      = static_cast<std::uint16_t*>(x.data)};
     }
-    for (const Tensor* input : {&update, &write_logits, &retention_logits}) {
-        if (overlaps(streams_out, *input)) { reject(kOp, "streams_out overlaps an input"); }
-    }
-    if (has_second && overlaps(streams_out, second_update)) {
-        reject(kOp, "streams_out overlaps second_update");
-    }
-    detail::wide_residual_write_launch(
-        static_cast<const std::uint16_t*>(streams.data),
-        static_cast<const std::uint16_t*>(update.data),
-        has_second ? static_cast<const std::uint16_t*>(second_update.data) : nullptr,
-        static_cast<const float*>(write_logits.data),
-        static_cast<const float*>(retention_logits.data),
-        static_cast<std::uint16_t*>(streams_out.data), tokens, stream);
+    detail::wide_residual_write_read_launch(operands, tokens, stream);
 }
 
 } // namespace ninfer::ops

@@ -27,6 +27,16 @@ struct HipDeviceInfo {
     int wall_clock_khz = 0;
 };
 
+// Throws HipError unless HSA_USE_SVM=0 and HSA_USERPTR_FOR_PAGED_MEM=0 are in the environment. They
+// keep ROCr's own host buffers in driver memory. By default those are ordinary pages that KFD maps
+// for the device, and KFD stops every queue of the process whenever the kernel moves or reclaims
+// one. ROCr reads both variables when it opens the driver, so they must be set before the first HIP
+// call; any value but "0" counts as unset. AMD's list of environment variables omits both: the
+// source is libhsakmt's openclose.c and fmm.c (tag therock-10.0, the ROCm 10.0.0 build). Later
+// releases also read HSA_SVM_FOR_PAGED_MEM, so check the effect again after a ROCm update.
+// A helper start that requires the settings calls this before it creates its HipDevice.
+void require_hip_driver_memory();
+
 class HipDevice {
 public:
     // Selects exactly pci; requires gfx1201 and mapped host memory. The mailbox's startup
@@ -39,9 +49,13 @@ private:
     std::string pci_;
 };
 
+// High: work waiting for places on the device gets them before other streams' work; running work
+// keeps its places. A stream of either class never shares its hardware queue with the other's.
+enum class HipStreamPriority : std::uint8_t { Normal, High };
+
 class HipStream {
 public:
-    HipStream();
+    explicit HipStream(HipStreamPriority priority = HipStreamPriority::Normal);
     ~HipStream();
     HipStream(const HipStream&)            = delete;
     HipStream& operator=(const HipStream&) = delete;

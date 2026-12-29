@@ -153,8 +153,10 @@ void dsa_state_append(const Tensor& kv, const Tensor& index_key, const Tensor& k
  * Implementation profile: w accumulates its products in FP32 and rounds once to BF16 as the
  * model's projection does; the code dots are FP32 sums of exact E4M3 products; the head factors
  * w[h] * 2^eq[h] / sqrt(512) and the key scale are applied in FP32. Slots are ranked by that FP32
- * score, so slots whose FP64 scores lie within FP32 error of the 2048th may trade places. A query's
- * scores do not depend on the other columns of the call.
+ * score, so slots whose FP64 scores lie within FP32 error of the 2048th may trade places. The
+ * scores of long rows of many columns (prefill) are computed on tensor cores first and in scalar
+ * FP32 again wherever their error could change the selection, so a query's selection does not
+ * depend on the other columns of the call, nor on their number.
  *
  * Only the columns of ranking queries (n > 2048) are read from index_query and index_input, and
  * head_weight only when one exists: a caller whose call cannot rank (max_visible_tokens <= 2048)

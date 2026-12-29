@@ -131,7 +131,7 @@ constexpr std::size_t head_bytes(std::int32_t queries) {
 
 constexpr std::size_t score_bytes(std::int32_t queries, std::int32_t max_visible_tokens) {
     return static_cast<std::size_t>(detail::dsa_score_chunk_queries(queries, max_visible_tokens)) *
-           static_cast<std::size_t>(max_visible_tokens) * sizeof(float);
+           static_cast<std::size_t>(detail::dsa_score_stride(max_visible_tokens)) * sizeof(float);
 }
 
 std::size_t attention_accumulator_bytes(std::int32_t queries, std::int32_t splits) {
@@ -228,8 +228,9 @@ void dsa_index_select(const Tensor& index_query, const Tensor& index_input,
             workspace.alloc(DType::FP32, {kDsaIndexHeadDim, kDsaIndexHeads, queries}).data);
         scratch.head =
             static_cast<float*>(workspace.alloc(DType::FP32, {kDsaIndexHeads, queries}).data);
-        scratch.scores =
-            static_cast<float*>(workspace.alloc(DType::FP32, {max_visible_tokens, chunk}).data);
+        scratch.scores = static_cast<float*>(
+            workspace.alloc(DType::FP32, {detail::dsa_score_stride(max_visible_tokens), chunk})
+                .data);
     }
     detail::dsa_index_select_launch(
         bf16_data(index_query), bf16_data(index_input), bf16_data(head_weight), planes, columns,

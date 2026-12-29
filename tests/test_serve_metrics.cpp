@@ -347,7 +347,22 @@ int main() {
     limit_event.kind  = ninfer::RecoveryEventKind::RetryTriggered;
     limit_event.cause = "reasoning_limit";
     metrics.observe_recovery_event(limit_event);
+    ninfer::RecoveryEvent loop_event;
+    loop_event.kind  = ninfer::RecoveryEventKind::LoopCut;
+    loop_event.cause = "repeated_reasoning_closed";
+    metrics.observe_recovery_event(loop_event);
+    loop_event.kind  = ninfer::RecoveryEventKind::LoopKept;
+    loop_event.cause = "tool_argument_loop";
+    metrics.observe_recovery_event(loop_event);
     const auto replay_metrics = metrics.snapshot(inputs);
+    failures += check(
+        contains(replay_metrics.prometheus_text(),
+                 "ninfer_recovery_events_total{cause=\"repeated_reasoning_closed\",kind=\"loop_"
+                 "cut\"} 1\n") &&
+            contains(replay_metrics.prometheus_text(),
+                     "ninfer_recovery_events_total{cause=\"tool_argument_loop\",kind=\"loop_"
+                     "kept\"} 1\n"),
+        "loop events lost their metric labels");
     failures += check(
         contains(
             replay_metrics.prometheus_text(),

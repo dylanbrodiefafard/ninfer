@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from tools.bench import make_concurrency_panel as panel
 from tools.bench import run_serve_concurrency as bench
 from tools.bench import run_serve_corpus as corpus
 from tools.bench.run_serve_corpus import CampaignError
@@ -52,6 +53,52 @@ def test_modes_and_kv_storage_follow_the_target(tmp_path: Path) -> None:
         nano_args(tmp_path, "--mode", "dflash7")
     with pytest.raises(CampaignError, match="not supported"):
         nano_args(tmp_path, "--kv-dtype", "nvfp4")
+
+
+def test_concurrency_limit_follows_the_target(tmp_path: Path) -> None:
+    points, args = nano_args(tmp_path, "--concurrency", "16", "--mode", "ordinary")
+    assert [point.concurrency for point in points] == [1, 16]
+    command = bench.server_command(Path("ninfer-serve"), points[1], tmp_path / "log.jsonl", args)
+    assert command[command.index("--max-concurrency") + 1] == "16"
+    with pytest.raises(CampaignError, match=r"mistral5_nano must be in \[1, 24\]"):
+        nano_args(tmp_path, "--concurrency", "25")
+    args.concurrency = [13]
+    with pytest.raises(CampaignError, match=r"qwen3_8_27b must be in \[1, 12\]"):
+        bench.build_points([("qwen3_8_27b", tmp_path / "27b.ninfer")], args)
+
+
+def test_sixteen_requests_have_their_own_seeds(tmp_path: Path) -> None:
+    points, args = nano_args(tmp_path, "--concurrency", "12", "--concurrency", "16")
+    fixtures = corpus.load_fixtures()
+    seeds = {
+        point.concurrency: [job.seed for job in bench.build_jobs(point, fixtures, args)]
+        for point in points
+    }
+    assert len(set(seeds[16])) == 16
+    # A smaller point runs the same requests as the first slots of a larger one.
+    assert seeds[16][:12] == seeds[12] and seeds[12][:1] == seeds[1]
+
+
+def test_panel_gives_every_slot_its_own_conversation(tmp_path: Path) -> None:
+    slots = panel.build_panel(16, 1500, "HEAD", lambda text: len(text) // 3)
+    path = tmp_path / "panel.json"
+    path.write_text(json.dumps({"slots": slots}), encoding="utf-8")
+    assert [slot["kind"] for slot in slots[:12]].count("tools") == 3
+    points, args = nano_args(
+        tmp_path, "--concurrency", "12", "--concurrency", "16", "--saturation-panel", str(path)
+    )
+    jobs = {point.concurrency: bench.build_jobs(point, {}, args) for point in points}
+    prompts = [json.dumps(job.fixture.messages) for job in jobs[16]]
+    assert len(set(prompts)) == 16
+    assert prompts[:12] == [json.dumps(job.fixture.messages) for job in jobs[12]]
+    payload = bench.request_payload(points[-1], jobs[16][1])
+    assert payload["tools"] and payload["enable_thinking"]
+    path.write_text(json.dumps({"slots": slots[:15]}), encoding="utf-8")
+    with pytest.raises(CampaignError, match="C=16 needs one each"):
+        bench.build_jobs(points[-1], {}, args)
+    path.write_text(json.dumps({"slots": [*slots[:15], slots[0]]}), encoding="utf-8")
+    with pytest.raises(CampaignError, match="repeats a conversation"):
+        bench.build_jobs(points[-1], {}, args)
 
 
 def test_nano_mtp_serves_the_speculative_corpus(tmp_path: Path) -> None:
