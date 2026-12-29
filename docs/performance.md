@@ -23,6 +23,32 @@ Tested Git revisions:
   `c0f4ec2cfe234b3e3988f79f0399d077de8178b6`.
 - Qwen4-35B-A3B decode across concurrency: `3a7b2f19e`.
 - Adaptive chain controller, Qwen4-35B-A3B DFlash2 and Mistral 5 Nano MTP: `0776f7783`.
+- Mistral 5 Nano output head in host memory: against `e631d43bf`.
+
+## Mistral 5 Nano output head in host memory (2026-12-29)
+
+Every logit comes from the NVFP4 copy of the output head, and `ops::rescore_logits` replaces the best
+64 eligible ones per column by the BF16 head's, read from pinned host memory
+([artifact reference](maintainer/mistral5-nano-artifact.md#8-binding), which also gives the
+agreement with the BF16 head). The base computes them all with the BF16 head in VRAM and loads the
+NVFP4 copy for drafting only.
+
+Workload: six recorded coding-agent sessions of 128,000 tokens on average, replayed at once for ten
+turns each with strict tool schemas and at most 400 output tokens per turn, on an RTX 5090.
+`--max-context 409600 --max-concurrency 8 --kv-capacity 819200 --spec mtp --draft-tokens 3
+--adaptive-draft --kv-ram-capacity 4096`, and `--expert-ram-capacity` 30,000 for the base and 28,464
+here, so that both pin the same host memory. Four runs each, in alternating order:
+
+| | Base | Host head |
+|---|---:|---:|
+| Expert slots in VRAM | 7,033 | 7,516 |
+| Decode, tok/s, mean (range) | 249.6 (244.7–255.8) | 263.4 (254.2–270.0) |
+| Seconds for the same turns, mean (range) | 54.9 (53.9–55.6) | 50.8 (50.2–51.8) |
+| Expert hit rate in decode | 92.1–92.5% | 93.6–94.5% |
+
+The head step itself (`ninfer_rescore_logits_bench`, `ninfer_linear_bench`) takes 0.36–0.38 ms for
+the NVFP4 linear and 0.03 ms (one column) to 0.27 ms (32) for the exact rows, masked or not, against
+0.95–1.12 ms for the BF16 projection.
 
 ## Adaptive chain controller against the best fixed width (2026-12-21)
 

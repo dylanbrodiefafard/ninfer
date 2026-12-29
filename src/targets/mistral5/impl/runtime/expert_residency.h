@@ -10,8 +10,8 @@
 // together hold the whole bank, the file is read only at startup; a smaller pool drops its least
 // used record to make room for a record read from the file.
 //
-// The cache's entries are VRAM slots and copy slots, which lie in memory lent to the cache: idle KV
-// pages (kv_extents.h) and the region of a parked draft head (draft_head.h).
+// The cache's entries are VRAM slots and copy slots, which lie in idle KV pages lent to the
+// cache (kv_extents.h).
 // A cached record is clean when it also has a host slot and exclusive otherwise. Replacing a clean
 // record costs no transfer; replacing an exclusive one copies it to the host, and that traffic
 // takes host-to-device bandwidth from the promotions that decode waits for: on a Gen5 x16 link
@@ -123,7 +123,7 @@ public:
      * kSpareSlots < vram_slots and kExperts <= host_slots (so a call's routed records outside
      * VRAM fit the pool at once); throws std::invalid_argument otherwise.
      *
-     * `copy_slots` are device addresses of kRecordBytes each (KvExtents, DraftHead), all
+     * `copy_slots` are device addresses of kRecordBytes each (KvExtents), all
      * held by the residency at construction; they must stay valid for its lifetime. Their memory
      * may have pending writes on any stream, which construction joins with a device
      * synchronization before warming them with copies of the highest-ranked host records that a

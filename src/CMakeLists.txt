@@ -78,6 +78,7 @@ target_link_libraries(ninfer_nvfp4_tma PRIVATE ninfer_core CUDA::cudart CUDA::cu
 add_library(ninfer_ops STATIC
   ops/launcher/add_bias.cu
   ops/launcher/argmax.cu
+  ops/launcher/rescore_logits.cu
   ops/launcher/nll_from_logits.cu
   ops/launcher/token_logprobs.cu
   ops/launcher/cast.cu
@@ -225,6 +226,7 @@ add_library(ninfer_ops STATIC
   ops/linear/fp8/fp8_dispatch.cpp
   ops/wrapper/add_bias.cpp
   ops/wrapper/argmax.cpp
+  ops/wrapper/rescore_logits.cpp
   ops/wrapper/nll_from_logits.cpp
   ops/wrapper/token_logprobs.cpp
   ops/wrapper/cast.cpp

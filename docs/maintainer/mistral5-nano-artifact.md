@@ -38,7 +38,7 @@ a dense FFN's tensors are under its own sublayer, every MoE tensor under its mix
 |---|---|
 | `FP8_E4M3FN_G32_UE8M0` / `row-group-scale-v1` | every MXFP8 matrix (Section 5) |
 | `E2M1G32_UE8M0` / `moe-expert-tiles-ungated-v1` | the routed experts (Section 6) |
-| `NVFP4` / `blockscale-k16-m128x4-v1` | the MTP draft head (Section 5) |
+| `NVFP4` / `blockscale-k16-m128x4-v1` | the output head's copy, `mtp/draft_head` (Section 5) |
 | `BF16`, `FP32` / `contiguous-le-v1` | everything else |
 
 **`FP8_E4M3FN_G32_UE8M0`** (MXFP8). For a matrix `[N,K]`, `W[n,k] = decode_e4m3fn(c[n,k]) *
@@ -64,13 +64,13 @@ then the scale bytes `[N,K/32]` row-major from `align_up(N*K,256)`. Encoded size
 2^(s[n,floor(k/32)] - 127)` with scale bytes in `[2,252]` (no matrix multiplier). The checkpoint's
 codes and scales are copied exactly.
 
-**`NVFP4`** ([`tensor-formats.md`](tensor-formats.md), Section 3.3). The MTP draft head is the only
+**`NVFP4`** ([`tensor-formats.md`](tensor-formats.md), Section 3.3). `mtp/draft_head` is the only
 NVFP4 object. Its words come from the BF16 output head by the two-level max-abs encoder
 (`tools/convert/common/nvfp4_quantize.py`): divisor `d_w = 6 * 448 / amax` over the whole matrix,
 per 16-element group the E4M3FN round-to-nearest-even scale `min(group_amax * d_w / 6, 448)`, and
 each code a nearest E2M1 value to the FP32 evaluation of `(W * d_w) / scale` (either neighbour at
-an exact midpoint). It is a lossy copy for greedy drafting only;
-verification reads the BF16 head.
+an exact midpoint). It is a lossy copy; Section 8
+describes how the two heads work together.
 
 **`moe-expert-tiles-ungated-v1`.** The logical shape `[E,H,I]` is `E` routed experts without a
 gate: up `U` `[I,H]` and down `D` `[H,I]`. Record `e` is at `e * record_bytes`; a record is a
@@ -238,6 +238,22 @@ of every code (Section 3).
 
 The binder (`src/targets/mistral5_nano/impl/load/binder.{h,cpp}`) binds every object of Sections 4
 to 6 by name, format, layout and shape and rejects another identity and any missing, extra or
-mismatched object. The token embedding and the MTP draft head are bound in device-mapped pinned host
-memory; a Program that drafts uploads the head to device memory of its own. The routed
+mismatched object. The token embedding and `text/output_head` are bound in device-mapped pinned host
+memory (1.5 GiB each), every other dense object in device memory. The routed
 records are not materialized by the binder: the Program reads each record once into its placement.
+
+**The output head.** A sampled or verified column takes its logits from the NVFP4 copy
+`mtp/draft_head`; `ops::rescore_logits` then replaces the at most 64 largest of them, chosen among
+the tokens the column's eligibility mask allows, by the BF16 head's, reading only those rows of
+`text/output_head` over PCIe. When a round reports log probabilities, which describe the unmasked
+distribution, for a masked row, the 64 best of all tokens are replaced as well. Because the exact
+part depends on the mask, a lane retains the head's input for its last token, not its logits. Greedy
+draft steps use the NVFP4 logits alone, and teacher-forced scoring (`Program::score`) uses the BF16
+head alone.
+
+Against the BF16 head on the same hidden states, over 81,915 positions of recorded agent sessions,
+no column changes its most probable token (the NVFP4 copy alone changes 4.9% of them). The total
+variation between the two distributions at temperature 1 averages 0.04% where Nano generated the
+text and 0.8% over all of it, tool outputs included; what remains is the error of the tokens outside
+the 64, which enter only the normalizer. Under the p-less rule, over 8,192 generated positions, the
+candidate set never contained a token outside the 64 and differed from the BF16 head's in 3.

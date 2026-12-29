@@ -174,9 +174,9 @@ void teacher_forced(const Options& options, nano::Program& program,
         const auto start                             = Clock::now();
         const std::span<const std::int32_t> sequence = tokens.subspan(s * length, length);
         for (std::size_t begin = 0; begin < length; begin += chunk) {
-            const std::size_t count     = std::min(length - begin, chunk);
-            const ninfer::Tensor hidden = program.forward().prefill(
-                *lane, sequence.subspan(begin, count), program.experts(), nano::ChunkTail::Skip);
+            const std::size_t count = std::min(length - begin, chunk);
+            const ninfer::Tensor hidden =
+                program.forward().prefill(*lane, sequence.subspan(begin, count), program.experts());
             host.resize(static_cast<std::size_t>(hidden.numel()));
             CUDA_CHECK(cudaMemcpyAsync(host.data(), hidden.data, hidden.bytes(),
                                        cudaMemcpyDeviceToHost, stream));

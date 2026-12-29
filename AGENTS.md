@@ -188,12 +188,14 @@ contract; prefill interrupts at `--prefill-chunk` boundaries. It runs without CU
 MTP head is its only drafter (`--spec mtp`, the CLI/server default when the artifact holds it):
 chain-only K0–3 greedy drafts verified as one-hot proposals, adaptive by the chain controller or
 fixed; the head's routed experts are a 29th routed
-layer of the same record bank and residency, its attention rows are one more FP8 DSA plane set
-of the shared pool, and its draft steps read an NVFP4 copy of the output head while verification
-keeps the BF16 head. Session-backed eligibility is evaluated for each target prefix, including
+layer of the same record bank and residency, and its attention rows are one more FP8 DSA plane set
+of the shared pool. With or without drafting, the output head runs from its NVFP4 copy in VRAM, and
+the at most 64 best logits of each column, chosen among its eligible tokens, are replaced by those of
+the BF16 head, whose rows are read from pinned host memory; draft steps take the NVFP4 argmax. A lane
+retains its tail as the head's input, not as logits. Session-backed eligibility is evaluated for each target prefix, including
 the reasoning cap. A verification round is deferred: its lanes advance only when publication
 resolves it, and a discarded round leaves them unchanged. Retained, RAM and SSD continuations
-include the pending MTP hidden state and the request's drafting evidence. Reasoning effort is
+include the tail hidden state and the request's drafting evidence. Reasoning effort is
 low, high (its default) or max and cannot be disabled. Tool calls and JSON responses follow
 mistral-common's grammar after an optional `[THINK]` block (a tool's argument schema is enforced
 only when it is strict, a response schema only when strict); EBNF grammars and Vision are
@@ -201,9 +203,7 @@ rejected.
 Qwen4-35B-A3B DFlash2 and Mistral 5 Nano MTP share a host controller for adaptive chain width.
 Each compact batch selects a width from K0 through the applicable ceiling using per-request prefix
 acceptance and measured service times for each shape. The controller occasionally rechecks
-alternatives and requires no warm-up. While K0 keeps ranking best, Nano parks its draft head: the head's
-device memory joins the expert copy slots and every round runs K0, until the ranking prefers
-drafting again or a periodic review resumes it. Timing belongs to the Program. Acceptance evidence follows
+alternatives and requires no warm-up. Timing belongs to the Program. Acceptance evidence follows
 the logical request through live suspension and resets on a new turn.
 The workload is one NVIDIA primary, at most that one startup-selected helper, one resident model
 instance, and a startup-fixed one to twelve active

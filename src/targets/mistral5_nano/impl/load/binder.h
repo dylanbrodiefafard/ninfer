@@ -23,11 +23,12 @@ inline constexpr std::string_view kWeightsId = "mxfp4-mxfp8";
 
 /**
  * The resident model: every dense tensor in device memory (materialized from the artifact) except
- * the BF16 token embedding, which stays in device-mapped pinned host memory. The routed-expert
- * records are not loaded: the object keeps their file location, and the expert residency reads
- * each record into the VRAM slot its placement gives it. Every MoE block's matrix_scales view one
- * device FP32 [E,3] buffer of 1.0 this object owns. The tekken.json frontend resource is retained
- * as the shared frontend's Mistral resources.
+ * the BF16 token embedding and the BF16 output head, which stay in device-mapped pinned host
+ * memory; the head's NVFP4 copy is in device memory. The routed-expert records are not loaded: the
+ * object keeps their file location, and the expert residency reads each record into the VRAM slot
+ * its placement gives it. Every MoE block's matrix_scales view one device FP32 [E,3] buffer of 1.0
+ * this object owns. The tekken.json frontend resource is retained as the shared frontend's Mistral
+ * resources.
  *
  * Construction reads from an opened artifact (the caller owns the Reader, which must live through
  * the load), accepts only mistral5-nano/mxfp4-mxfp8, binds every artifact object by its

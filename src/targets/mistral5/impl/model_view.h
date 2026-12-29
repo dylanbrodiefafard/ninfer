@@ -113,10 +113,6 @@ struct MtpWeights {
     Tensor shortcut_norm; // BF16 [H]
     MoeWeights moe;       // shortcut_read null
     Tensor output_norm;   // BF16 [H]
-    // NVFP4 [vocab_rows,H]: a copy of the output head for the greedy draft steps only; the
-    // verification logits keep the BF16 head. It lies in device-mapped pinned host memory, from
-    // which a Program with the drafter uploads it (runtime/draft_head.h).
-    Weight draft_head;
 };
 
 // Where the routed-expert records live in the artifact file: Geometry::routed_layers x E records
@@ -134,8 +130,11 @@ struct ModelView {
     Weight embedding;
     std::array<BlockWeights, Geometry::blocks> blocks;
     WideReadWeights final_read;
-    // BF16 [vocab_rows,H] in device memory (bf16_projection, FP32 logits).
-    Tensor head;
+    // The output head [vocab_rows,H] twice. The NVFP4 copy in device memory computes every logit
+    // and the greedy draft steps. The BF16 head lies in device-mapped pinned host memory, where
+    // ops::rescore_logits reads the rows of each column's best tokens and score() reads all of it.
+    Weight head;
+    Tensor exact_head;
     MtpWeights mtp;
 };
 

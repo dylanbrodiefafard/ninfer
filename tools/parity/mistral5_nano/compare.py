@@ -2,7 +2,8 @@
 
 `tokens` writes the driver's input: the tokens of a llama-perplexity logits file with each chunk's
 first token replaced by BOS, exactly as the S1 reference ran them. `score` reads the driver's
-OUT/hidden.bf16, applies the artifact's BF16 output head in FP32 (the served head) and reports,
+OUT/hidden.bf16, applies the artifact's BF16 output head in FP32 to every token (serving takes only each position's
+best logits from it, which this comparison of the trunk leaves out) and reports,
 over llama-perplexity's scored positions, KL(llama || NInfer) and top-1 agreement, and the same
 against the S1 reference's saved hidden states (oracle A, the served function in PyTorch). See
 README.md for the commands.
@@ -65,7 +66,7 @@ def score(args: argparse.Namespace) -> None:
             positions = torch.arange(first + start, first + stop)
             mine_h = ours[chunk, positions].to(device).float()
             ref_h = oracle[chunk, positions].to(device)
-            # The served head reads the BF16-rounded hidden state with FP32 accumulation.
+            # The BF16 head reads the BF16-rounded hidden state with FP32 accumulation.
             mine = torch.log_softmax(mine_h @ head.T, dim=-1)
             reference = torch.log_softmax(ref_h.bfloat16().float() @ head.T, dim=-1)
             llama = decode_llama_rows(records[chunk, start:stop], n_vocab, device)

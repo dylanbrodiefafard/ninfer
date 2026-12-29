@@ -71,8 +71,7 @@ struct StateLayout {
     TensorRegion lane_ids;
     TensorRegion token_counts;
     TensorRegion allowed;
-    TensorRegion tail_logits;
-    std::optional<TensorRegion> mtp_hidden;
+    TensorRegion tail_hidden;
     std::size_t bytes = 0;
 };
 
@@ -146,15 +145,11 @@ StateLayout plan_state(std::int32_t lanes, std::int32_t lane_capacity, std::int6
     layout.token_counts =
         builder.add_tensor(DType::I32, {kVocabRows, lanes}, kAlignment, "sampling token counts");
     // U32 words held as I32 storage (DType has no U32).
-    layout.allowed = builder.add_tensor(DType::I32, {State::kAllowedTokenWordStride, lanes},
-                                        kAlignment, "token eligibility bitsets");
-    layout.tail_logits =
-        builder.add_tensor(DType::BF16, {kVocabRows, lanes}, kAlignment, "retained tail logits");
-    if (enabled(mtp)) {
-        layout.mtp_hidden = builder.add_tensor(DType::BF16, {Geometry::hidden, lanes}, kAlignment,
-                                               "pending MTP hidden states");
-    }
-    layout.bytes = builder.finish(kAlignment, "Mistral 5 lane state");
+    layout.allowed     = builder.add_tensor(DType::I32, {State::kAllowedTokenWordStride, lanes},
+                                            kAlignment, "token eligibility bitsets");
+    layout.tail_hidden = builder.add_tensor(DType::BF16, {Geometry::hidden, lanes}, kAlignment,
+                                            "tail hidden states");
+    layout.bytes       = builder.finish(kAlignment, "Mistral 5 lane state");
     return layout;
 }
 
@@ -237,14 +232,12 @@ State::State(std::int32_t lanes, std::int32_t context_tokens, std::int64_t pool_
     lane_ids_     = layout.lane_ids.bind(span);
     token_counts_ = layout.token_counts.bind(span);
     allowed_      = layout.allowed.bind(span);
-    tail_logits_  = layout.tail_logits.bind(span);
-    if (layout.mtp_hidden) { mtp_hidden_ = layout.mtp_hidden->bind(span); }
+    tail_hidden_  = layout.tail_hidden.bind(span);
     lane_states_.resize(static_cast<std::size_t>(lanes));
     // Host tiers size their slabs from the static image size; it must equal the bound image.
-    const std::size_t mtp_bytes =
-        enabled(mtp) ? mtp_hidden_.slice(1, 0, 1).bytes() + sizeof(MtpLaneState) : 0;
+    const std::size_t mtp_bytes = enabled(mtp) ? sizeof(MtpLaneState) : 0;
     if (gdp_.conv_host_image_bytes() + gdp_.recurrent_host_image_bytes() +
-            tail_logits_.slice(1, 0, 1).bytes() + mtp_bytes !=
+            tail_hidden_.slice(1, 0, 1).bytes() + mtp_bytes !=
         continuation_bytes(mtp)) {
         throw std::logic_error("mistral5 State: the bound continuation image differs from the "
                                "static size");
@@ -404,16 +397,14 @@ std::size_t State::continuation_bytes(MtpExecution mtp) noexcept {
                                           kConvHistory * sizeof(std::uint16_t) +
                                       static_cast<std::size_t>(ops::kGdpKeyDim) *
                                           ops::kGdpValueDim * ops::kGdpControlHeads * sizeof(float);
-    constexpr std::size_t mtp_bytes =
-        static_cast<std::size_t>(Geometry::hidden) * sizeof(std::uint16_t) + sizeof(MtpLaneState);
     return static_cast<std::size_t>(Geometry::gdp_blocks) * gdp_block +
-           static_cast<std::size_t>(kVocabRows) * sizeof(std::uint16_t) +
-           (enabled(mtp) ? mtp_bytes : 0);
+           static_cast<std::size_t>(Geometry::hidden) * sizeof(std::uint16_t) +
+           (enabled(mtp) ? sizeof(MtpLaneState) : 0);
 }
 
-Tensor State::tail_logits(std::int32_t lane) const {
+Tensor State::tail_hidden(std::int32_t lane) const {
     static_cast<void>(open_lane(lane));
-    return tail_logits_.slice(1, lane, 1);
+    return tail_hidden_.slice(1, lane, 1);
 }
 
 void State::pack_continuation(std::int32_t lane, void* destination, cudaStream_t stream,
@@ -423,12 +414,9 @@ void State::pack_continuation(std::int32_t lane, void* destination, cudaStream_t
     const std::size_t conv = gdp_.conv_host_image_bytes();
     gdp_.pack_slot_to_host(lane, bytes, bytes + conv, stream);
     bytes += conv + gdp_.recurrent_host_image_bytes();
-    const Tensor logits = tail_logits(lane);
-    CUDA_CHECK(cudaMemcpyAsync(bytes, logits.data, logits.bytes(), cudaMemcpyDeviceToHost, stream));
-    if (!enabled(mtp_)) { return; }
-    bytes += logits.bytes();
-    const Tensor hidden = mtp_hidden(lane);
+    const Tensor hidden = tail_hidden(lane);
     CUDA_CHECK(cudaMemcpyAsync(bytes, hidden.data, hidden.bytes(), cudaMemcpyDeviceToHost, stream));
+    if (!enabled(mtp_)) { return; }
     // Host data, written now, disjoint from the bytes the stream's copies write. A checkpoint
     // carries the lane's drafting law but none of its request's acceptance evidence.
     MtpLaneState image = lane_states_[static_cast<std::size_t>(lane)].mtp;
@@ -442,14 +430,12 @@ void State::unpack_continuation(std::int32_t lane, const void* source, cudaStrea
     static_cast<void>(open_lane(lane));
     const auto* bytes      = static_cast<const std::byte*>(source);
     const std::size_t conv = gdp_.conv_host_image_bytes();
-    const Tensor logits    = tail_logits(lane);
+    const Tensor hidden    = tail_hidden(lane);
     // The image is complete when it is handed over, so its host evidence is read and validated
     // before any of it replaces the lane's state.
     MtpLaneState image;
     if (enabled(mtp_)) {
-        std::memcpy(&image,
-                    bytes + conv + gdp_.recurrent_host_image_bytes() + logits.bytes() +
-                        mtp_hidden(lane).bytes(),
+        std::memcpy(&image, bytes + conv + gdp_.recurrent_host_image_bytes() + hidden.bytes(),
                     sizeof(MtpLaneState));
         std::uint8_t law = 0;
         std::memcpy(&law, &image.adaptive.law, sizeof(law));
@@ -463,11 +449,8 @@ void State::unpack_continuation(std::int32_t lane, const void* source, cudaStrea
     reset_row_caches(lane, stream);
     gdp_.unpack_slot_from_host(lane, bytes, bytes + conv, stream);
     bytes += conv + gdp_.recurrent_host_image_bytes();
-    CUDA_CHECK(cudaMemcpyAsync(logits.data, bytes, logits.bytes(), cudaMemcpyHostToDevice, stream));
-    if (!enabled(mtp_)) { return; }
-    bytes += logits.bytes();
-    const Tensor hidden = mtp_hidden(lane);
     CUDA_CHECK(cudaMemcpyAsync(hidden.data, bytes, hidden.bytes(), cudaMemcpyHostToDevice, stream));
+    if (!enabled(mtp_)) { return; }
     lane_states_[static_cast<std::size_t>(lane)].mtp = image;
 }
 
@@ -483,17 +466,11 @@ void State::copy_prefix(std::int32_t destination, std::int32_t source, std::int3
                              static_cast<std::uint32_t>(pages_of(frontier)), stream);
     reset_row_caches(destination, stream);
     gdp_.copy_slot(source, destination, stream);
-    const Tensor logits_from = tail_logits(source);
-    const Tensor logits_to   = tail_logits(destination);
-    CUDA_CHECK(cudaMemcpyAsync(logits_to.data, logits_from.data, logits_from.bytes(),
+    const Tensor hidden_from = tail_hidden(source);
+    const Tensor hidden_to   = tail_hidden(destination);
+    CUDA_CHECK(cudaMemcpyAsync(hidden_to.data, hidden_from.data, hidden_from.bytes(),
                                cudaMemcpyDeviceToDevice, stream));
-    if (enabled(mtp_)) {
-        const Tensor hidden_from = mtp_hidden(source);
-        const Tensor hidden_to   = mtp_hidden(destination);
-        CUDA_CHECK(cudaMemcpyAsync(hidden_to.data, hidden_from.data, hidden_from.bytes(),
-                                   cudaMemcpyDeviceToDevice, stream));
-        to.mtp = from.mtp;
-    }
+    if (enabled(mtp_)) { to.mtp = from.mtp; }
     to.committed = frontier;
 }
 
@@ -560,12 +537,6 @@ DsaLayer& State::dsa(std::int32_t attention_block) {
 DsaLayer& State::mtp_dsa() {
     require_mtp();
     return dsa_[static_cast<std::size_t>(kAttentionBlocks)];
-}
-
-Tensor State::mtp_hidden(std::int32_t lane) const {
-    require_mtp();
-    static_cast<void>(open_lane(lane));
-    return mtp_hidden_.slice(1, lane, 1);
 }
 
 MtpLaneState& State::mtp_lane(std::int32_t lane) {

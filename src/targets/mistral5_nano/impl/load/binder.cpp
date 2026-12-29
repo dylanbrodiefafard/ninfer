@@ -44,13 +44,12 @@ public:
         });
     }
 
-    // An NVFP4 matrix [rows,columns] in mapped host memory, read only through A16 routes, so it
-    // carries no activation divisor.
-    void host_nvfp4_matrix(const std::string& name, std::int32_t rows, std::int32_t columns,
-                           Weight& out) {
-        const ObjectHandle handle =
-            artifact::bind_tensor(binder_, name, NumericFormat::NVFP4, {u64(rows), u64(columns)},
-                                  artifact::TensorPlacement::MappedHost);
+    // An NVFP4 matrix [rows,columns] read only through A16 routes, so it carries no activation
+    // divisor.
+    void nvfp4_matrix(const std::string& name, std::int32_t rows, std::int32_t columns,
+                      Weight& out) {
+        const ObjectHandle handle = artifact::bind_device_tensor(
+            binder_, name, NumericFormat::NVFP4, {u64(rows), u64(columns)});
         const float divisor = artifact::nvfp4_weight_divisor(binder_, handle, rows, columns, name);
         pending_.emplace_back([handle, rows, columns, divisor, &out](const auto& dense) {
             out = artifact::materialized_nvfp4_weight(dense, handle, rows, columns, divisor, 0.0F);
@@ -84,6 +83,16 @@ public:
         pending_.emplace_back([handle, &out](const auto& dense) {
             out = artifact::materialized_weight(dense, handle, NumericFormat::BF16,
                                                 Geometry::vocab_rows, kH);
+        });
+    }
+
+    void exact_head(Tensor& out) {
+        const ObjectHandle handle = artifact::bind_tensor(
+            binder_, "text/output_head", NumericFormat::BF16, {u64(Geometry::vocab_rows), u64(kH)},
+            artifact::TensorPlacement::MappedHost);
+        pending_.emplace_back([handle, &out](const auto& dense) {
+            out = artifact::materialized_tensor(dense, handle, NumericFormat::BF16,
+                                                {kH, Geometry::vocab_rows});
         });
     }
 
@@ -188,7 +197,7 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
         }
     }
     bindings.wide_read("text/final_read", view_.final_read);
-    bindings.bf16_matrix("text/output_head", Geometry::vocab_rows, kH, view_.head);
+    bindings.exact_head(view_.exact_head);
     MtpWeights& mtp = view_.mtp;
     bindings.vector("mtp/input/embedding_norm", NumericFormat::BF16, kH, mtp.embedding_norm);
     bindings.vector("mtp/input/hidden_norm", NumericFormat::BF16, kH, mtp.hidden_norm);
@@ -199,7 +208,7 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
     bindings.vector("mtp/moe/shortcut_norm", NumericFormat::BF16, kH, mtp.shortcut_norm);
     bind_moe(bindings, "mtp/moe", mtp.moe);
     bindings.vector("mtp/output_norm", NumericFormat::BF16, kH, mtp.output_norm);
-    bindings.host_nvfp4_matrix("mtp/draft_head", Geometry::vocab_rows, kH, mtp.draft_head);
+    bindings.nvfp4_matrix("mtp/draft_head", Geometry::vocab_rows, kH, view_.head);
 
     // Records are read from the file into their residency slots, not materialized.
     constexpr ops::MoeGeometry kMoe = Geometry::moe;

@@ -137,17 +137,13 @@ tensors do not enable execution or affect the cache fingerprint.
 Mistral 5 Nano uses its MTP head when present (`--spec mtp`, selected by default): one layer
 applied up to three times. `--draft-tokens N` sets the ceiling in 0..3, where 0 selects 3. Adaptive
 MTP (`--adaptive-draft`, the default) chooses K0 through that ceiling. Draft steps use greedy
-proposals from the NVFP4 output-head copy. Verification uses the BF16 head and one-hot proposals
-under every sampler. Nano rejects `--lm-head-draft` and the DFlash options.
+proposals from the NVFP4 output-head copy. Verification uses one-hot proposals under every sampler
+and logits whose best 64 eligible tokens come from the BF16 head
+([artifact reference](maintainer/mistral5-nano-artifact.md#8-binding)). Nano rejects `--lm-head-draft` and the DFlash options.
 
 On these two models the [chain controller](maintainer/concurrent-inference-architecture.md#adaptive-chain-width)
 selects one width per compact batch. A K0 round still verifies the root, so the speculative
-allocation stays in place, with one exception: once K0 has ranked best for two seconds of decoding,
-Nano parks its draft head and lends the head's 432 MiB to its routed-expert cache as 136 copy
-slots. It uploads the head again, from pinned host memory in about 8 ms, when drafting ranks best
-for a quarter of a second. Nothing measures drafting while the head is parked, so a review also
-brings it back after 8 seconds of parked decoding and times the drafting widths again. The interval
-doubles up to 64 seconds while reviews keep confirming K0.
+allocation stays in place.
 The companion is text-only internally, but a `--vision` Engine supplies it target hidden
 features after Vision embedding composition and uses target MRoPE positions for verification.
 `--lm-head-draft` selects the optimized proposal head and requires `--spec dflash`.

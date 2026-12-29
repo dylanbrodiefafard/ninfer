@@ -217,7 +217,7 @@ public:
     // ---- Prefill and decode ------------------------------------------------------------------
 
     // Opens or claims a retained Program lane, then prefills the first suffix super-chunk (an
-    // exact hit only finalizes from retained logits). Internal rewrite captures do not create
+    // exact hit only finalizes from the retained tail). Internal rewrite captures do not create
     // scheduling boundaries. `output`
     // must stay alive until the lane closes; `transient` is empty (no request transient) and
     // `pace` is not used, because the super-chunk is the target's only interruption unit.

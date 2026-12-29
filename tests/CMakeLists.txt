@@ -669,6 +669,7 @@ set(ninfer_op_tests
   layer_norm
   embedding
   argmax
+  rescore_logits
   nll_from_logits
   token_logprobs
   gdn_gating
@@ -841,6 +842,7 @@ endforeach()
 # projection sweeps take 5 to 50 minutes each under it and stay outside that label.
 ninfer_add_sanitizer_cases(ninfer_sampling_test)
 ninfer_add_sanitizer_cases(ninfer_argmax_test)
+ninfer_add_sanitizer_cases(ninfer_rescore_logits_test)
 ninfer_add_sanitizer_cases(ninfer_token_logprobs_test)
 ninfer_add_sanitizer_cases(ninfer_speculative_round_test)
 ninfer_add_sanitizer_cases(ninfer_gqa_attention_test)

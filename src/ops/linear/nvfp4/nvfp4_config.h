@@ -159,8 +159,8 @@ using Nvfp4Qwen4DflashGateUpGeometry   = Nvfp4GemvGeometry<12288, 2048>;
 using Nvfp4Qwen4DflashDownGeometry     = Nvfp4GemvGeometry<2048, 6144>;
 using Nvfp4Qwen4DflashConvProjGeometry = Nvfp4GemvGeometry<512, 2048>;
 using Nvfp4Qwen4DflashSelectorGeometry = Nvfp4GemvGeometry<256, 2048>;
-// The Mistral 5 Nano MTP draft head: an NVFP4 copy of the BF16 output head [262144, 3072] that
-// only the greedy draft steps read, at one column per drafting lane.
+// The Mistral 5 Nano output head's NVFP4 copy [262144, 3072]: one column per drafting lane in a
+// draft step and up to four per lane, 48 in all, in a verification round.
 using Nvfp4Mistral5DraftHeadGeometry = Nvfp4GemvGeometry<262144, 3072>;
 
 inline constexpr std::int32_t kNvfp4A16KSplitLastTokens = 16;

@@ -88,11 +88,6 @@ inline void log_program_startup(const Program& program, const ProgramOptions& op
                   << (options.draft_selection == DraftSelection::Adaptive ? "adaptive K0-"
                                                                           : "fixed K")
                   << options.draft_tokens;
-        if (const DraftHead* head = program.draft_head();
-            head != nullptr && options.draft_selection == DraftSelection::Adaptive) {
-            std::clog << ", its head parked for " << head->slot_addresses().size()
-                      << " copy slots while K0 ranks best";
-        }
         std::clog << '\n';
     }
     if (!idle_eviction) { return; }

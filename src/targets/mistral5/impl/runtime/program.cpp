@@ -132,23 +132,6 @@ std::int32_t host_slots(const ProgramOptions& options, std::int32_t vram_slots) 
         std::clamp<std::int64_t>(requested, ExpertResidency::kExperts, ExpertResidency::kRecords));
 }
 
-// The head draft steps read, empty without the drafter.
-Weight draft_weight(const std::optional<DraftHead>& head) {
-    return head ? head->weight() : Weight{};
-}
-
-// The residency's copy slots: the KV extents' slots, then the draft head's region.
-std::vector<std::byte*> copy_slot_addresses(const KvExtents& extents,
-                                            const std::optional<DraftHead>& head) {
-    const std::span<std::byte* const> lent = extents.slot_addresses();
-    std::vector<std::byte*> addresses(lent.begin(), lent.end());
-    if (head) {
-        const std::span<std::byte* const> parked = head->slot_addresses();
-        addresses.insert(addresses.end(), parked.begin(), parked.end());
-    }
-    return addresses;
-}
-
 } // namespace
 
 Program::Program(const LoadedModel& model, const ProgramOptions& options, DeviceContext& device)
@@ -156,14 +139,11 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
       draft_selection_(options.draft_selection),
       state_(options.lanes, options.context_tokens, pool_tokens(options),
              draft_tokens_ > 0 ? MtpExecution::Enabled : MtpExecution::Disabled),
-      draft_head_(draft_tokens_ > 0 ? std::make_optional<DraftHead>(model.view().mtp.draft_head)
-                                    : std::nullopt),
-      forward_(model.view(), state_, options.prefill_chunk_tokens, draft_weight(draft_head_),
-               device.stream),
+      forward_(model.view(), state_, options.prefill_chunk_tokens, device.stream),
       extents_(state_.pool(), device.stream, device.copy_stream),
       vram_slots_(measured_vram_slots(options.kv_capacity_headroom_bytes)),
       experts_(model.expert_records(), vram_slots_, host_slots(options, vram_slots_), state_.mtp(),
-               copy_slot_addresses(extents_, draft_head_)),
+               extents_.slot_addresses()),
       controls_(static_cast<std::size_t>(options.lanes)),
       mask_staging_(sizeof(std::uint32_t) *
                     static_cast<std::size_t>(State::kAllowedTokenWordStride) *
@@ -173,9 +153,7 @@ Program::Program(const LoadedModel& model, const ProgramOptions& options, Device
       speculation_log_(options.speculation_log_path.empty()
                            ? nullptr
                            : std::make_unique<runtime::ChainLog>(options.speculation_log_path)) {
-    flex_demand_     = plan_flex_demand(experts_, extents_);
-    draft_copy_slot_ = static_cast<std::int32_t>(extents_.slot_addresses().size());
-    if (drafter_enabled()) { set_drafter_resident(forced_arm_.value_or(draft_tokens_) > 0); }
+    flex_demand_ = plan_flex_demand(experts_, extents_);
     if (speculation_log_) {
         const runtime::ChainLogRecord start =
             runtime::ChainLogStart{.backend        = runtime::ChainLogBackend::Mtp,
@@ -200,26 +178,7 @@ void Program::force_adaptive_arm(std::optional<std::int32_t> arm) {
             "mistral5 forced adaptive arm requires adaptive MTP and K in [0, draft tokens]");
     }
     forced_arm_ = arm;
-    parking_.restart();
-    drafter_wanted_ = true;
     note_lifecycle();
-}
-
-void Program::set_drafter_resident(bool resident) {
-    if (resident == drafter_resident_) { return; }
-    const DraftHead& head = draft_head_.value();
-    const auto slots      = static_cast<std::int32_t>(head.slot_addresses().size());
-    if (resident) {
-        // Every reader of the dropped copies precedes this on the compute stream, which also waits
-        // for the promotions that may still write them.
-        experts_.borrow_copy_slots(draft_copy_slot_, slots, stream_);
-        head.upload(stream_);
-    } else {
-        // The draft steps that read the head are enqueued on the compute stream ahead of the
-        // routed ids the next prepare waits for, so no promotion overwrites a head in use.
-        experts_.return_copy_slots(draft_copy_slot_, slots);
-    }
-    drafter_resident_ = resident;
 }
 
 Program::LaneControl& Program::open_control(Lane lane) {
@@ -408,7 +367,7 @@ ops::SamplingConfig Program::sampling_config(Lane lane) {
 }
 
 PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remaining,
-                                  std::int32_t token_limit, PrefillTail tail) {
+                                  std::int32_t token_limit, PrefillTail /*tail*/) {
     const LaneControl& control = open_control(lane);
     if (control.phase != LanePhase::Prompt) {
         throw std::logic_error("mistral5 Program: lane " + std::to_string(lane) +
@@ -427,10 +386,7 @@ PrefillStep Program::prefill_step(Lane lane, std::span<const std::int32_t> remai
         std::min(remaining.size(), static_cast<std::size_t>(forward_.max_chunk_tokens()));
     if (token_limit > 0) { count = std::min(count, static_cast<std::size_t>(token_limit)); }
     const bool complete = count == remaining.size();
-    // The completing step captures the tail it samples from; an internal boundary only on request.
-    static_cast<void>(forward_.prefill(lane, remaining.first(count), experts_,
-                                       complete || tail == PrefillTail::Capture ? ChunkTail::Capture
-                                                                                : ChunkTail::Skip));
+    static_cast<void>(forward_.prefill(lane, remaining.first(count), experts_));
     PrefillStep step;
     step.consumed = static_cast<std::int32_t>(count);
     // An internal step reports only its host count; its device work stays in stream order.
@@ -539,9 +495,8 @@ void Program::resolve_round(std::span<const std::int32_t> counts,
 
 std::int32_t Program::choose_drafts(std::span<const Lane> lanes, std::span<const std::int32_t> room,
                                     bool exchange, runtime::AdaptiveTimingSample timing_sample) {
-    pending_chain_      = false;
-    pending_legal_max_  = 0;
-    pending_preference_ = runtime::DraftPreference::None;
+    pending_chain_     = false;
+    pending_legal_max_ = 0;
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         pending_caps_.at(row) = static_cast<std::uint32_t>(room[row]);
         pending_legal_max_    = std::max(pending_legal_max_, pending_caps_.at(row));
@@ -549,11 +504,8 @@ std::int32_t Program::choose_drafts(std::span<const Lane> lanes, std::span<const
     if (draft_selection_ == DraftSelection::Fixed || forced_arm_) {
         // Fixed and forced counts keep their width until every row is root-only; output clipping
         // alone must not change a symmetric proposal's width.
-        const std::int32_t count = forced_arm_.value_or(draft_tokens_);
-        set_drafter_resident(count > 0);
-        return pending_legal_max_ == 0 ? 0 : count;
+        return pending_legal_max_ == 0 ? 0 : forced_arm_.value_or(draft_tokens_);
     }
-    set_drafter_resident(drafter_wanted_);
     std::array<runtime::ChainRow<static_cast<std::uint32_t>(kMaxDrafts)>, kMaxLanes> rows{};
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         rows.at(row) = {.evidence = &state_.mtp_lane(lanes[row]).adaptive,
@@ -562,29 +514,11 @@ std::int32_t Program::choose_drafts(std::span<const Lane> lanes, std::span<const
     const auto batch =
         std::span<const runtime::ChainRow<static_cast<std::uint32_t>(kMaxDrafts)>>(rows).first(
             lanes.size());
-    if (!drafter_resident_ && pending_legal_max_ > 0) {
-        // No row can draft, which the controller sees as rows without room: K0 outside its timing.
-        pending_preference_ =
-            chain_.preferred(batch, pending_legal_max_, pending_length_, exchange) == 0
-                ? runtime::DraftPreference::Zero
-                : runtime::DraftPreference::Draft;
-        pending_legal_max_ = 0;
-        for (std::size_t row = 0; row < lanes.size(); ++row) {
-            rows.at(row).cap      = 0;
-            pending_caps_.at(row) = 0;
-        }
-    }
     pending_chain_ = true;
-    const auto arm =
-        static_cast<std::int32_t>(chain_
-                                      .choose(batch, pending_legal_max_, pending_length_, exchange,
-                                              membership_, timing_sample)
-                                      .arm);
-    if (pending_legal_max_ > 0) {
-        pending_preference_ = chain_.trace().ranked == 0 ? runtime::DraftPreference::Zero
-                                                         : runtime::DraftPreference::Draft;
-    }
-    return arm;
+    return static_cast<std::int32_t>(chain_
+                                         .choose(batch, pending_legal_max_, pending_length_,
+                                                 exchange, membership_, timing_sample)
+                                         .arm);
 }
 
 RoundRows Program::speculative_round(std::span<const Lane> lanes,
@@ -754,19 +688,6 @@ void Program::resolve_speculative(std::span<const std::int32_t> counts,
                 .first(counts.size());
         if (pending_chain_) {
             chain_.resolve(seconds, pending_timing_sample_, rows);
-            switch (parking_.observe(drafter_resident_, pending_preference_, seconds)) {
-            case runtime::DrafterMove::Keep:
-                break;
-            case runtime::DrafterMove::Park:
-                drafter_wanted_ = false;
-                break;
-            case runtime::DrafterMove::Review:
-                chain_.remeasure();
-                [[fallthrough]];
-            case runtime::DrafterMove::Resume:
-                drafter_wanted_ = true;
-                break;
-            }
         } else {
             chain_.learn(k, rows);
         }
@@ -883,7 +804,7 @@ std::vector<float> Program::score(std::span<const std::int32_t> tokens) {
 ProgramMemory Program::memory() const noexcept {
     return ProgramMemory{
         .state_bytes      = state_.device_bytes(),
-        .activation_bytes = forward_.activation_bytes() + (draft_head_ ? draft_head_->bytes() : 0),
+        .activation_bytes = forward_.activation_bytes(),
         .workspace_bytes  = forward_.workspace_bytes(),
         .resident_expert_bytes =
             static_cast<std::size_t>(experts_.vram_slots()) * ExpertResidency::kRecordBytes,

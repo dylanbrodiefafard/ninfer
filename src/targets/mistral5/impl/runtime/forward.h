@@ -43,9 +43,6 @@ namespace ninfer::targets::NINFER_MISTRAL5_LEAF_NS {
 // Ranked alternatives a sampled token reports (the paged-Program contract's kTopLogprobs).
 inline constexpr std::int32_t kTopLogprobs = runtime::paged_program::kTopLogprobs;
 
-// Whether a prefill chunk computes the head of its last column into the lane's tail logits.
-enum class ChunkTail : std::uint8_t { Skip, Capture };
-
 /**
  * One speculative round's packet, valid until the next Forward call: per row, `width` licensed
  * tokens (row-major, the first counts[i] valid: the accepted drafts, then the correction or bonus
@@ -108,15 +105,23 @@ struct SampledRows {
  * overlap. The main stream waits for every side segment before the block ends and before any
  * main-stream write to what the segment reads, so completing the main stream completes all work.
  *
+ * A sampled or verified column's logits come from the NVFP4 head; ops::rescore_logits then replaces
+ * the best of them, chosen among the column's eligible tokens, by the BF16 head's. The
+ * other logits keep the NVFP4 head's values: they enter the normalizer, and only a sampling law
+ * that admits tokens beyond the ops::kRescoreMaxTokens best can choose one of them. A lane
+ * therefore keeps its tail as the head's input (State::tail_hidden) and its logits are computed
+ * under the configuration that samples them. Draft steps take the NVFP4 head's argmax, and score()
+ * uses the BF16 head alone.
+ *
  * The model and the state must outlive the object, which owns the chunk-wide activations of calls
  * of up to max(max_chunk_tokens, state.lanes() * kVerifyWidth) columns, the other activations for
  * max(min(max_chunk_tokens, kSubChunkTokens), state.lanes() * kVerifyWidth) columns, the head's
- * logits for max(kScoreColumns, lanes) columns, the routed-expert, attention and sampling
- * workspace, the side stream's projection workspace, and the pinned staging of each call's inputs
- * and results. Calls come from one thread; each returns with its device work enqueued, and the
- * sampling calls and score() return with it complete. Argument errors throw std::invalid_argument
- * before any work is enqueued; a CUDA failure throws and leaves the involved lanes' state
- * unspecified (they must be closed).
+ * logits for max(kScoreColumns, state.lanes() * kVerifyWidth) columns, the routed-expert, attention
+ * and sampling workspace, the side stream's projection workspace, and the pinned staging of each
+ * call's inputs and results. Calls come from one thread; each returns with its device work
+ * enqueued, and the sampling calls and score() return with it complete. Argument errors throw
+ * std::invalid_argument before any work is enqueued; a CUDA failure throws and leaves the involved
+ * lanes' state unspecified (they must be closed).
  */
 class Forward {
 public:
@@ -131,11 +136,9 @@ public:
         "a prefill chunk splits into at most kMaxChunkTokens / kSubChunkTokens sub-chunks");
 
     // max_chunk_tokens in [1, kMaxChunkTokens]; throws std::invalid_argument otherwise. `stream`
-    // is the compute stream every call enqueues on. `draft_head` is the head the draft steps read
-    // in place of the model's host copy; its contents must be in place on `stream` whenever
-    // speculate() runs with k > 0. A State without the drafter takes an empty Weight.
+    // is the compute stream every call enqueues on.
     Forward(const ModelView& model, State& state, std::int32_t max_chunk_tokens,
-            const Weight& draft_head, cudaStream_t stream);
+            cudaStream_t stream);
 
     ~Forward() { drain(); }
 
@@ -150,18 +153,18 @@ public:
 
     /**
      * Appends `tokens` (ids in [0, kVocabRows), 1 <= T <= max_chunk_tokens) to open `lane` at
-     * positions [committed, committed + T) and advances the lane by T. With ChunkTail::Capture the
-     * head of the last column replaces the lane's tail logits. Returns the chunk's final normed
-     * hidden states BF16 [H,T] (device memory, valid until the next call). Requires committed + T
-     * within the lane's reservation.
+     * positions [committed, committed + T) and advances the lane by T. The last column's final
+     * normed hidden state becomes the lane's tail. Returns the chunk's final normed hidden states
+     * BF16 [H,T] (device memory, valid until the next call). Requires committed + T within the
+     * lane's reservation.
      */
     Tensor prefill(std::int32_t lane, std::span<const std::int32_t> tokens,
-                   ExpertResidency& experts, ChunkTail tail);
+                   ExpertResidency& experts);
 
     /**
      * One decode round: lanes[i] (distinct open lanes, 1 <= B <= state.lanes()) appends tokens[i]
-     * at its committed position and advances by one; the head of every row replaces the row's lane
-     * tail logits and stays in the logits buffer for sample(). Requires a State without the
+     * at its committed position and advances by one; every row's final normed hidden state becomes
+     * its lane's tail and stays in place for sample(). Requires a State without the
      * drafter, whose rounds go through speculate().
      */
     void decode(std::span<const std::int32_t> lanes, std::span<const std::int32_t> tokens,
@@ -190,15 +193,15 @@ public:
 
     /**
      * Commits the pending speculative round: row i with counts[i] >= 1 (at most its packet count)
-     * keeps the effects of its first counts[i] columns: its GDP state, tail logits and pending
+     * keeps the effects of its first counts[i] columns: its GDP state and tail
      * hidden column become those after column counts[i] - 1, and it advances by counts[i]. A row
      * with count 0 keeps its state from before the round. Enqueued on the stream.
      */
     void settle_round(std::span<const std::int32_t> counts);
 
     /**
-     * Samples one token per row of the logits buffer's first configs.size() columns (the last
-     * decode round's rows) with ops::sample, row i's RNG keyed by positions[i] and `purpose`, then
+     * Computes the logits of the last decode round's rows, one per entry of configs, and samples
+     * one token per row with ops::sample, row i's RNG keyed by positions[i] and `purpose`, then
      * evaluates ops::token_logprobs for the rows whose `report` entry is nonzero. The
      * configurations' token-count and eligibility pointers are device pointers as
      * ops::SamplingConfig requires. Synchronizes the stream.
@@ -207,14 +210,16 @@ public:
                                      std::span<const std::int32_t> positions,
                                      std::span<const std::int32_t> report, std::int32_t purpose);
 
-    // Copies the lane's tail logits into the logits buffer's first column and samples it as
-    // sample() does, keyed by the lane's last committed position and kSamplePurposePrefill.
+    // Computes the logits of the lane's tail and samples them as sample() does, keyed by the lane's
+    // last committed position and kSamplePurposePrefill.
     [[nodiscard]] SampledRows sample_retained(std::int32_t lane, const ops::SamplingConfig& config,
                                               bool report);
 
     /**
      * Teacher-forced log-probabilities log p(tokens[i] | tokens[0..i)) for i >= 1, computed by
-     * appending tokens[0 .. n-2] to open, empty `lane` chunk by chunk. Synchronizes the stream.
+     * appending tokens[0 .. n-2] to open, empty `lane` chunk by chunk, under the BF16 head: a
+     * scored token may lie far from the best ones, whose logits alone the sampling path takes from
+     * it. Every head call reads that whole matrix from host memory. Synchronizes the stream.
      */
     [[nodiscard]] std::vector<float> score(std::int32_t lane, std::span<const std::int32_t> tokens,
                                            ExpertResidency& experts);
@@ -368,9 +373,15 @@ private:
 
     // Throws std::logic_error while a speculative round awaits settle_round.
     void require_resolved() const;
+    // Replaces the best logits of all tokens by the BF16 head's in the columns of every row that
+    // reports its log probabilities, which are those of the unmasked distribution, after sampling
+    // under a mask: such a row's sampling replaced only allowed tokens' logits. Row b owns columns
+    // [b * width, (b + 1) * width). Runs after sampling, which must not depend on the report.
+    void rescore_reported(const Tensor& hidden, std::span<const ops::SamplingConfig> configs,
+                          std::span<const std::int32_t> report, std::int32_t width, Tensor& logits);
     // prefill() with the choice of writing the MTP history rows (score() skips them).
     Tensor prefill_chunk(std::int32_t lane, std::span<const std::int32_t> tokens,
-                         ExpertResidency& experts, ChunkTail tail, MtpRows mtp_rows);
+                         ExpertResidency& experts, MtpRows mtp_rows);
 
     // Embeds the uploaded token ids of a pass's sub-chunks (in column order, together covering
     // its columns) and runs the block sequence and the final read over them, block by block,
@@ -428,12 +439,15 @@ private:
                                                  ExpertTraffic traffic, ExpertResidency& experts);
     // A sub-chunk's routed update into a.routed through the prepared table.
     void routed_update(const MoeWeights& w, const PreparedExperts& prepared, Activations& a);
-    // Samples the logits buffer's first `rows` columns with the configurations, positions and
-    // report flags of the uploaded Ingress, copies the results to the Egress and synchronizes.
-    [[nodiscard]] SampledRows sample_uploaded(std::int32_t rows, std::int32_t purpose);
+    // Computes the logits of the columns of `hidden`, one per configuration, samples them, copies
+    // the results to the Egress and synchronizes.
+    [[nodiscard]] SampledRows sample_hidden(const Tensor& hidden,
+                                            std::span<const ops::SamplingConfig> configs,
+                                            std::span<const std::int32_t> positions,
+                                            std::span<const std::int32_t> report,
+                                            std::int32_t purpose);
 
     const ModelView& model_;
-    Weight draft_head_;
     State& state_;
     cudaStream_t stream_           = nullptr;
     std::int32_t max_chunk_tokens_ = 0;
@@ -443,7 +457,7 @@ private:
     std::vector<DeviceBuffer> buffers_;
     std::size_t activation_bytes_ = 0;
     Activations full_{};
-    Tensor logits_; // BF16 [kVocabRows, max(kScoreColumns, lanes)]
+    Tensor logits_; // BF16 [kVocabRows, max(kScoreColumns, lanes * kVerifyWidth)]
     // Device images of Ingress and Egress, and score()'s per-column targets and results.
     Tensor ingress_device_;
     Tensor egress_device_;

@@ -1,7 +1,7 @@
 #pragma once
 
 // Persistent device state of the Mistral 5 family's lanes (concurrent requests): per lane the GDP
-// blocks' convolution windows and recurrent states, the retained tail logits, the sampling token
+// blocks' convolution windows and recurrent states, the tail hidden state, the sampling token
 // counts and an eligibility bitset, and the sparse-attention blocks' DSA state in one paged pool
 // shared by every lane.
 
@@ -73,8 +73,12 @@ struct DsaLayer {
  *                temperature (ops::sample's penalty counts).
  *   allowed      U32 [kAllowedTokenWordStride,lanes]: column l is lane l's token-eligibility
  *                bitset (ops::SamplingConfig::allowed_token_words).
- *   tail_logits  BF16 [kVocabRows,lanes]: column l is the head's output for lane l's last
- *                committed token, the distribution its next token is sampled from.
+ *   tail_hidden  BF16 [H,lanes]: column l is the final normed hidden state of lane l's last
+ *                committed token, the head's input for the distribution its next token is sampled
+ *                from. The logits are computed when the token is sampled, because the head's exact
+ *                part depends on the eligible tokens (Forward), which can be set after the tail.
+ *                It is also the history row the MTP drafter's next forward writes once the
+ *                following token is known (the pending MTP row).
  *
  * With MtpExecution::Enabled the State also holds the MTP drafter's state
  * (docs/maintainer/mistral5-nano-model.md, Section 6):
@@ -87,9 +91,6 @@ struct DsaLayer {
  *   dsa          one more set of DSA planes, after the attention blocks': the MTP head's own
  *                attention and indexer rows (mtp_dsa). Row s of lane l holds
  *                M(h[s], embed(token[s + 1])) for every committed s but the last.
- *   mtp_hidden   BF16 [H,lanes]: column l is the final normed hidden state of lane l's last
- *                committed token, the history row the next forward writes once the following
- *                token is known (the pending MTP row).
  *
  * Lanes are opened with a page reservation for their whole token bound: open() reserves and maps
  * ceil(reserve / 64) pages from the shared pool, publishes them in the lane's block-table row and
@@ -101,8 +102,8 @@ struct DsaLayer {
  *
  * The continuation image of a lane (pack/unpack_continuation, continuation_bytes) is its GDP slot
  * (every block's convolution image, then every block's recurrent image) followed by its tail
- * logits and, with the drafter, its pending MTP hidden column and its MtpLaneState: with its DSA
- * pages and committed tokens, the complete state of its token history. A verification round's
+ * hidden column and, with the drafter, its MtpLaneState: with its DSA pages and committed tokens,
+ * the complete state of its token history. A verification round's
  * records are folded into the lane slots when the round resolves, before any capture, so
  * settle_recurrent has nothing to fold. HazardEvidence::Checkpoint writes the MtpLaneState without
  * its request's acceptance evidence.
@@ -211,7 +212,8 @@ public:
     // the drafter; throws std::logic_error without it.
     void fold_round(std::int32_t width, std::span<const ops::GdpFoldRow> rows, cudaStream_t stream);
 
-    [[nodiscard]] Tensor tail_logits(std::int32_t lane) const;
+    // An open lane's tail hidden column, BF16 [H,1].
+    [[nodiscard]] Tensor tail_hidden(std::int32_t lane) const;
     // Raw transfer access for the shared host tiers; the allocation remains lane-owned.
     [[nodiscard]] PagedKVAllocation& pages(std::int32_t lane);
 
@@ -223,11 +225,9 @@ public:
     [[nodiscard]] Tensor gdp_convolution(std::int32_t gdp_block, std::int32_t lane) const;
     [[nodiscard]] Tensor gdp_recurrent(std::int32_t gdp_block, std::int32_t lane) const;
     [[nodiscard]] DsaLayer& dsa(std::int32_t attention_block);
-    // The MTP head's DSA planes and an open lane's pending MTP hidden column (BF16 [H,1]) and
-    // drafting evidence; require the drafter and throw std::logic_error without it.
+    // The MTP head's DSA planes and an open lane's drafting evidence; require the drafter and
+    // throw std::logic_error without it.
     [[nodiscard]] DsaLayer& mtp_dsa();
-
-    [[nodiscard]] Tensor mtp_hidden(std::int32_t lane) const;
     [[nodiscard]] MtpLaneState& mtp_lane(std::int32_t lane);
 
     // Copies `lane`'s K|V rows of slots [first, first + count) in `layer` into the row window. The
@@ -279,8 +279,7 @@ private:
     Tensor lane_ids_;
     Tensor token_counts_;
     Tensor allowed_;
-    Tensor tail_logits_;
-    Tensor mtp_hidden_; // null without the drafter
+    Tensor tail_hidden_;
     // Declared after pool_ so that every allocation is released before the pool is destroyed.
     std::vector<LaneState> lane_states_;
 };

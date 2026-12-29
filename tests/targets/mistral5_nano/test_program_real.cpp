@@ -1,5 +1,6 @@
 // Mistral 5 Nano Program on the real artifact: the lane
-// lifecycle the Engine adapter drives, checked through the lanes' retained tail logits.
+// lifecycle the Engine adapter drives, checked through the lanes' retained tail hidden states and
+// the BF16 output head's logits of them.
 //
 //   batched   A lane decoding teacher-forced among other lanes (one round of B = 3 columns, the
 //             snapshot GDP and convolution routes and B-column routed experts) follows the solo
@@ -7,9 +8,16 @@
 //             step and logits within a bounded difference. The two routes differ in reduction
 //             order, so the criterion is behavioral, not bitwise.
 //   fork      A lane forked by State::copy_prefix and reuse_lane continues exactly as its
-//             source: bitwise equal tail logits at every step of equal solo rounds.
+//             source: bitwise equal tail hidden states at every step of equal solo rounds.
 //   reuse     A lane rewound to its prompt frontier from a packed continuation image (reuse_lane
 //             after decoding past it) repeats its first continuation bitwise.
+//   masked    Under a random eligibility mask per step, whose tokens are mostly far from the
+//             distribution's best, every greedily sampled token, the first one from the retained
+//             tail included, is the BF16 head's best allowed one up to one rounding step of its
+//             logit. The reported alternatives carry the BF16 head's log probabilities. The case
+//             fails if the NVFP4 head alone would have passed either check. It also runs on
+//             the adaptive Program below, whose masked rounds are K0.
+//   score     Program::score gives the BF16 head's log probabilities of the prompt's tokens.
 //
 // Then, on a pool of six whole KV extents, all lent to the expert residency as copy slots at
 // startup:
@@ -33,9 +41,6 @@
 //
 // Then, on a Program with the adaptive MTP drafter (K0-3):
 //
-//   park      Forced counts alternate between K0, which parks the draft head, and K3, which resumes
-//             it. While parked, expert copies overwrite the head's region; after a resume it holds
-//             the head byte for byte, drafts are accepted, and the tokens are the solo ones.
 //   adaptive  Greedy decoding under the chain controller publishes the solo greedy continuation.
 //   forced    Forced counts K0, K3, K1 and K0 (one round each, repeated) run their own width
 //             with the drafter enabled (K0 included), switch freely, publish the solo greedy
@@ -61,7 +66,9 @@
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/paged_kv_cache.h"
+#include "ninfer/ops/bf16_projection.h"
 #include "ninfer/ops/dsa.h"
+#include "ninfer/ops/linear.h"
 
 #include <cuda_runtime.h>
 
@@ -74,7 +81,9 @@
 #include <cstring>
 #include <exception>
 #include <iostream>
+#include <limits>
 #include <optional>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -109,18 +118,48 @@ constexpr std::int32_t kLendExtents = 6;
 // largest logit magnitude: about five BF16 steps at that magnitude (the routes measure 0.0075).
 constexpr double kBatchedRelativeBound = 0.02;
 
-using Logits = std::vector<std::uint16_t>; // one BF16 tail-logit column
+// Bound on the mean absolute error of log probabilities taken from the BF16 head: different routes
+// round a logit to neighbouring BF16 values at times, a step of 0.0625 to 0.125 at the best logits.
+constexpr double kLogprobBound = 0.03;
+
+using Hidden = std::vector<std::uint16_t>; // one BF16 tail hidden column
+using Logits = std::vector<std::uint16_t>; // one BF16 logit column
 
 struct Trace {
     std::vector<std::int32_t> tokens; // the sampled token after each step, the first from prefill
-    std::vector<Logits> logits;       // the tail logits each token was sampled from
+    std::vector<Hidden> hidden;       // the tail hidden state each token was sampled from
 };
 
-Logits tail_logits(nano::Program& program, nano::Lane lane, cudaStream_t stream) {
-    const ninfer::Tensor tail = program.state().tail_logits(lane);
-    Logits host(static_cast<std::size_t>(tail.numel()));
+Hidden tail_hidden(nano::Program& program, nano::Lane lane, cudaStream_t stream) {
+    const ninfer::Tensor tail = program.state().tail_hidden(lane);
+    Hidden host(static_cast<std::size_t>(tail.numel()));
     CUDA_CHECK(
         cudaMemcpyAsync(host.data(), tail.data, tail.bytes(), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    return host;
+}
+
+enum class Head { Bf16, Nvfp4 };
+
+// One output head's logits of a tail hidden state, every token computed by that head.
+Logits head_logits(const nano::LoadedModel& model, Head head, const Hidden& hidden,
+                   cudaStream_t stream) {
+    const nano::ModelView& view = model.view();
+    ninfer::DeviceBuffer input(hidden.size() * sizeof(std::uint16_t));
+    input.copy_from_host(hidden.data(), input.bytes);
+    const std::int32_t rows = view.exact_head.ne[1];
+    ninfer::DeviceBuffer output(static_cast<std::size_t>(rows) * sizeof(std::uint16_t));
+    const ninfer::Tensor x(input.p, ninfer::DType::BF16,
+                           {static_cast<std::int32_t>(hidden.size()), 1});
+    ninfer::Tensor y(output.p, ninfer::DType::BF16, {rows, 1});
+    if (head == Head::Bf16) {
+        ninfer::ops::bf16_projection(x, view.exact_head, y, stream);
+    } else {
+        ninfer::ops::linear(x, view.head, y, stream);
+    }
+    Logits host(static_cast<std::size_t>(rows));
+    CUDA_CHECK(
+        cudaMemcpyAsync(host.data(), output.p, output.bytes, cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     return host;
 }
@@ -142,6 +181,20 @@ std::int32_t argmax(const Logits& logits) {
     return best;
 }
 
+// The log probabilities of a logit column over the token domain, in FP64.
+std::vector<double> log_softmax(const Logits& logits) {
+    std::vector<double> out(static_cast<std::size_t>(nano::kTokenDomain));
+    double top = -std::numeric_limits<double>::infinity();
+    for (std::size_t v = 0; v < out.size(); ++v) {
+        out[v] = static_cast<double>(bf16_value(logits[v]));
+        top    = std::max(top, out[v]);
+    }
+    double sum = 0.0;
+    for (const double value : out) { sum += std::exp(value - top); }
+    for (double& value : out) { value -= top + std::log(sum); }
+    return out;
+}
+
 // Opens a greedy lane and appends the whole prompt, which samples the first token.
 nano::Lane open_prompt(nano::Program& program, std::span<const std::int32_t> prompt, Trace& trace,
                        cudaStream_t stream) {
@@ -150,12 +203,12 @@ nano::Lane open_prompt(nano::Program& program, std::span<const std::int32_t> pro
     const nano::PrefillStep step = program.prefill_step(*lane, prompt);
     if (!step.complete) { throw std::runtime_error("the prompt took more than one step"); }
     trace.tokens.push_back(step.next_token);
-    trace.logits.push_back(tail_logits(program, *lane, stream));
+    trace.hidden.push_back(tail_hidden(program, *lane, stream));
     return *lane;
 }
 
 // One round over `lanes`; anchors[i] is lane i's input. Appends each lane's sampled token and
-// tail logits to its trace.
+// tail hidden state to its trace.
 void round(nano::Program& program, std::span<const nano::Lane> lanes,
            std::span<const std::int32_t> anchors, std::span<Trace* const> traces,
            cudaStream_t stream) {
@@ -166,7 +219,7 @@ void round(nano::Program& program, std::span<const nano::Lane> lanes,
     program.resolve_round(rows.counts);
     for (std::size_t i = 0; i < lanes.size(); ++i) {
         traces[i]->tokens.push_back(sampled[i]);
-        traces[i]->logits.push_back(tail_logits(program, lanes[i], stream));
+        traces[i]->hidden.push_back(tail_hidden(program, lanes[i], stream));
     }
 }
 
@@ -185,9 +238,10 @@ int expect_bitwise(const std::string& name, const Trace& got, const Trace& want)
         std::cerr << "FAIL: " << name << ": the sampled tokens differ\n";
         return 1;
     }
-    for (std::size_t step = 0; step < want.logits.size(); ++step) {
-        if (got.logits[step] != want.logits[step]) {
-            std::cerr << "FAIL: " << name << ": the tail logits differ at step " << step << '\n';
+    for (std::size_t step = 0; step < want.hidden.size(); ++step) {
+        if (got.hidden[step] != want.hidden[step]) {
+            std::cerr << "FAIL: " << name << ": the tail hidden states differ at step " << step
+                      << '\n';
             return 1;
         }
     }
@@ -204,7 +258,8 @@ Trace solo_reference(nano::Program& program, cudaStream_t stream) {
     return trace;
 }
 
-int batched_case(nano::Program& program, const Trace& solo, cudaStream_t stream) {
+int batched_case(nano::Program& program, const nano::LoadedModel& model, const Trace& solo,
+                 cudaStream_t stream) {
     // Lanes 0 and 2 decode the prose prompt teacher-forced by the solo continuation; lane 1
     // decodes the code prompt greedily between them.
     Trace first;
@@ -225,9 +280,9 @@ int batched_case(nano::Program& program, const Trace& solo, cudaStream_t stream)
     for (const Trace* trace : {&first, &last}) {
         double worst = 0.0;
         // Step 0 is the prefill tail, which the batched lanes compute exactly as the solo lane.
-        for (std::size_t step = 0; step < solo.logits.size(); ++step) {
-            const Logits& want = solo.logits[step];
-            const Logits& got  = trace->logits[step];
+        for (std::size_t step = 0; step < solo.hidden.size(); ++step) {
+            const Logits want = head_logits(model, Head::Bf16, solo.hidden[step], stream);
+            const Logits got  = head_logits(model, Head::Bf16, trace->hidden[step], stream);
             if (argmax(got) != argmax(want)) {
                 std::cerr << "FAIL: batched: the argmax differs from solo at step " << step << '\n';
                 ++failures;
@@ -260,7 +315,7 @@ int fork_case(nano::Program& program, const Trace& solo, cudaStream_t stream) {
     Trace forked;
     const nano::PrefillStep step = program.finish_prompt(*to);
     forked.tokens.push_back(step.next_token);
-    forked.logits.push_back(tail_logits(program, *to, stream));
+    forked.hidden.push_back(tail_hidden(program, *to, stream));
     decode_solo(program, from, source, stream);
     decode_solo(program, *to, forked, stream);
     program.close_lane(from);
@@ -278,7 +333,7 @@ Trace decode_prose(nano::Program& program, std::int64_t reserve, nano::Lane& lan
     if (!step.complete) { throw std::runtime_error("the prompt took more than one step"); }
     Trace trace;
     trace.tokens.push_back(step.next_token);
-    trace.logits.push_back(tail_logits(program, lane, stream));
+    trace.hidden.push_back(tail_hidden(program, lane, stream));
     decode_solo(program, lane, trace, stream);
     return trace;
 }
@@ -326,12 +381,12 @@ int reuse_case(nano::Program& program, const Trace& solo, cudaStream_t stream) {
     program.state().pack_continuation(lane, image.data(), stream, nano::HazardEvidence::Checkpoint);
     CUDA_CHECK(cudaStreamSynchronize(stream));
     decode_solo(program, lane, first, stream);
-    // The lane's GDP state and tail logits have moved past the prompt; the image rewinds them.
+    // The lane's GDP state and tail have moved past the prompt; the image rewinds them.
     program.reuse_lane(lane, kReserve, kProse, nano::LaneSampling{}, image.data());
     Trace again;
     const nano::PrefillStep step = program.finish_prompt(lane);
     again.tokens.push_back(step.next_token);
-    again.logits.push_back(tail_logits(program, lane, stream));
+    again.hidden.push_back(tail_hidden(program, lane, stream));
     decode_solo(program, lane, again, stream);
     program.close_lane(lane);
     return expect_bitwise("reuse", again, solo);
@@ -507,71 +562,137 @@ int adaptive_case(nano::Program& program, const Trace& solo, cudaStream_t stream
     return failures;
 }
 
-// Whether the draft head's device region holds the model's head.
-bool head_in_place(const nano::Program& program, const nano::LoadedModel& model,
-                   cudaStream_t stream) {
-    const ninfer::Weight& host = model.view().mtp.draft_head;
-    const auto bytes           = static_cast<std::size_t>(host.payload_bytes);
-    std::vector<std::byte> device(bytes);
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    CUDA_CHECK(cudaMemcpy(device.data(), program.draft_head()->weight().payload, bytes,
-                          cudaMemcpyDeviceToHost));
-    return std::memcmp(device.data(), host.payload, bytes) == 0;
+// Decodes the prose prompt greedily under a random mask per step and checks every sampled token
+// against both heads' logits of the tail it was sampled from.
+int masked_case(const std::string& name, nano::Program& program, const nano::LoadedModel& model,
+                cudaStream_t stream) {
+    constexpr std::size_t kAllowed = 300;
+    std::mt19937 random(7);
+    std::uniform_int_distribution<std::int32_t> pick(0, nano::kTokenDomain - 1);
+    const std::optional<nano::Lane> lane = program.open_lane(kReserve, nano::LaneSampling{});
+    if (!lane.has_value()) { throw std::runtime_error("no lane for a prompt"); }
+    std::vector<std::int32_t> allowed(kAllowed);
+    const auto arm_mask = [&] {
+        std::vector<std::uint32_t> words(static_cast<std::size_t>(nano::kAllowedTokenWords));
+        for (std::int32_t& token : allowed) {
+            token = pick(random);
+            words[static_cast<std::size_t>(token / 32)] |= 1U << (token % 32);
+        }
+        std::ranges::sort(allowed);
+        program.set_allowed_tokens(*lane, words);
+    };
+    const auto best = [&allowed](const Logits& logits) {
+        return *std::ranges::max_element(allowed, {}, [&logits](std::int32_t token) {
+            return bf16_value(logits[static_cast<std::size_t>(token)]);
+        });
+    };
+    int failures            = 0;
+    int nvfp4_differs       = 0;
+    double reported_error   = 0.0; // mean absolute log-probability error of the alternatives
+    double rough_error      = 0.0; // the same if the NVFP4 head alone computed them
+    double reported         = 0.0;
+    const auto check_sample = [&](std::int32_t token) {
+        const Hidden hidden = tail_hidden(program, *lane, stream);
+        const Logits exact  = head_logits(model, Head::Bf16, hidden, stream);
+        const auto value    = [&exact](std::int32_t id) {
+            return bf16_value(exact[static_cast<std::size_t>(id)]);
+        };
+        const float top = value(best(exact));
+        // The two BF16 routes round different FP32 reduction orders, so equal sums may differ by
+        // one step of the BF16 significand's eight bits.
+        const float step = std::ldexp(1.0F, std::ilogb(top) - 7);
+        if (!std::ranges::binary_search(allowed, token) || value(token) < top - step) {
+            std::cerr << "FAIL: " << name << ": sampled token " << token << " with logit "
+                      << value(token) << ", the best allowed one has " << top << '\n';
+            ++failures;
+        }
+        const Logits approximate = head_logits(model, Head::Nvfp4, hidden, stream);
+        nvfp4_differs += value(best(approximate)) < top - step ? 1 : 0;
+    };
+    arm_mask();
+    const nano::PrefillStep first = program.prefill_step(*lane, kProse);
+    check_sample(first.next_token);
+    std::int32_t anchor = first.next_token;
+    const std::array lanes{*lane};
+    constexpr std::array<std::uint32_t, 1> kLimits{4};
+    for (std::int32_t step = 0; step < kSteps; ++step) {
+        arm_mask();
+        const std::array anchors{anchor};
+        const nano::RoundRows rows =
+            program.decode_round(lanes, anchors, kLimits, nano::RoundLogprobs::Report);
+        if (rows.width != 1) {
+            throw std::runtime_error("a round under a mask without a session drafted");
+        }
+        anchor = rows.tokens[0];
+        const std::vector<std::int32_t> top_ids(rows.top_ids.begin(), rows.top_ids.end());
+        const std::vector<float> top_logprobs(rows.top_logprobs.begin(), rows.top_logprobs.end());
+        program.resolve_round(rows.counts);
+        check_sample(anchor);
+        // The reported alternatives describe the unmasked distribution.
+        const Hidden hidden = tail_hidden(program, *lane, stream);
+        const std::vector<double> want =
+            log_softmax(head_logits(model, Head::Bf16, hidden, stream));
+        const std::vector<double> rough =
+            log_softmax(head_logits(model, Head::Nvfp4, hidden, stream));
+        for (std::size_t i = 0; i < top_ids.size(); ++i) {
+            const auto id = static_cast<std::size_t>(top_ids[i]);
+            reported_error += std::abs(static_cast<double>(top_logprobs[i]) - want[id]);
+            rough_error += std::abs(rough[id] - want[id]);
+            ++reported;
+        }
+    }
+    reported_error /= reported;
+    rough_error /= reported;
+    if (reported_error > kLogprobBound || rough_error <= kLogprobBound) {
+        std::cerr << "FAIL: " << name << ": the reported alternatives' mean error is "
+                  << reported_error << ", the NVFP4 head's " << rough_error << '\n';
+        ++failures;
+    }
+    program.close_lane(*lane);
+    if (nvfp4_differs == 0) {
+        std::cerr << "FAIL: " << name
+                  << ": the NVFP4 head alone passes, so the case tests nothing\n";
+        ++failures;
+    }
+    std::cout << (failures == 0 ? "ok" : "FAIL") << ' ' << name << ": " << kSteps + 1
+              << " tokens, the NVFP4 head alone misses " << nvfp4_differs
+              << "; alternatives' mean log-probability error " << reported_error << ", NVFP4 alone "
+              << rough_error << '\n';
+    return failures;
 }
 
-// Runs K0 rounds with the head parked, then drafting rounds, twice over one continuation: parked,
-// the region takes expert copies; resumed, it holds the head again; the tokens are the solo ones.
-int park_case(nano::Program& program, const nano::LoadedModel& model, const Trace& solo,
-              cudaStream_t stream) {
-    int failures      = 0;
-    const auto expect = [&](bool condition, const char* what) {
-        if (condition) { return; }
-        std::cerr << "FAIL: park: " << what << '\n';
-        ++failures;
-    };
-    const auto head_slots =
-        static_cast<std::int32_t>(program.draft_head()->slot_addresses().size());
-    expect(program.drafter_resident() && head_in_place(program, model, stream),
-           "the head is not resident at startup");
-    const std::int32_t resident_slots = program.experts().held_copy_slots();
-    Trace trace;
-    const nano::Lane lane = open_prompt(program, kProse, trace, stream);
-    const std::array lanes{lane};
-    const auto wanted      = static_cast<std::size_t>(kSteps) + 1;
-    const std::size_t span = wanted / 4;
-    std::int32_t drafting  = 0;
-    for (std::size_t phase = 0; phase < 4; ++phase) {
-        const bool parked = phase % 2 == 0;
-        program.force_adaptive_arm(parked ? 0 : nano::kMaxDrafts);
-        const std::size_t end = phase == 3 ? wanted : (phase + 1) * span;
-        while (trace.tokens.size() < end) {
-            const std::array anchors{trace.tokens.back()};
-            const std::array limits{static_cast<std::uint32_t>(end - trace.tokens.size())};
-            const nano::RoundRows packet =
-                program.decode_round(lanes, anchors, limits, nano::RoundLogprobs::Skip);
-            expect(program.drafter_resident() != parked, "the residence does not follow the arm");
-            expect(!parked || packet.width == 1, "a parked round drafted");
-            drafting += packet.width > 1 ? 1 : 0;
-            const std::array counts{packet.counts[0]};
-            trace.tokens.insert(trace.tokens.end(), packet.tokens.begin(),
-                                packet.tokens.begin() + counts[0]);
-            program.resolve_round(counts);
-        }
-        const std::int32_t gained = program.experts().held_copy_slots() - resident_slots;
-        expect(gained == (parked ? head_slots : 0), "the residency holds the wrong slots");
-        expect(head_in_place(program, model, stream) != parked,
-               parked ? "no expert copy reached the parked region"
-                      : "the resumed region does not hold the head");
+// Program::score against the BF16 head's distributions of the same prefixes, computed one column at
+// a time.
+int score_case(nano::Program& program, const nano::LoadedModel& model, cudaStream_t stream) {
+    const std::vector<float> scores      = program.score(kProse);
+    const std::optional<nano::Lane> lane = program.open_lane(kReserve, nano::LaneSampling{});
+    if (!lane.has_value()) { throw std::runtime_error("no lane for a prompt"); }
+    const ninfer::Tensor states = program.forward().prefill(*lane, kProse, program.experts());
+    std::vector<Hidden> hidden(scores.size(), Hidden(static_cast<std::size_t>(states.ne[0])));
+    for (std::size_t i = 0; i < hidden.size(); ++i) {
+        const ninfer::Tensor column = states.slice(1, static_cast<std::int32_t>(i), 1);
+        CUDA_CHECK(cudaMemcpyAsync(hidden[i].data(), column.data, column.bytes(),
+                                   cudaMemcpyDeviceToHost, stream));
     }
-    program.force_adaptive_arm(std::nullopt);
-    const ninfer::SpeculativeStats stats = program.speculative_stats(lane);
-    program.close_lane(lane);
-    failures += expect_tokens("park", trace, solo);
-    expect(drafting > 0 && stats.accepted_tokens > 0, "no draft was accepted after a resume");
-    std::cout << (failures == 0 ? "ok" : "FAIL") << " park: " << head_slots << " slots lent twice, "
-              << stats.accepted_tokens << " of " << stats.drafted_tokens
-              << " drafts accepted after resuming\n";
-    return failures;
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    program.close_lane(*lane);
+    double error = 0.0;
+    double rough = 0.0;
+    for (std::size_t i = 0; i < scores.size(); ++i) {
+        const auto next   = static_cast<std::size_t>(kProse.at(i + 1));
+        const double want = log_softmax(head_logits(model, Head::Bf16, hidden[i], stream))[next];
+        error += std::abs(static_cast<double>(scores[i]) - want);
+        rough +=
+            std::abs(log_softmax(head_logits(model, Head::Nvfp4, hidden[i], stream))[next] - want);
+    }
+    error /= static_cast<double>(scores.size());
+    rough /= static_cast<double>(scores.size());
+    const bool ok =
+        scores.size() + 1 == kProse.size() && error <= kLogprobBound && rough > kLogprobBound;
+    std::cout << (ok ? "ok" : "FAIL") << " score: " << scores.size()
+              << " tokens, mean log-probability error " << error << ", NVFP4 alone " << rough
+              << '\n';
+    return ok ? 0 : 1;
 }
 
 int forced_case(nano::Program& program, const Trace& solo, cudaStream_t stream) {
@@ -753,9 +874,11 @@ int main() {
         {
             nano::Program program(model, options, device);
             solo = solo_reference(program, device.stream);
-            failures += batched_case(program, solo, device.stream);
+            failures += batched_case(program, model, solo, device.stream);
             failures += fork_case(program, solo, device.stream);
             failures += reuse_case(program, solo, device.stream);
+            failures += masked_case("masked", program, model, device.stream);
+            failures += score_case(program, model, device.stream);
         }
         {
             nano::ProgramOptions lend = options;
@@ -778,10 +901,9 @@ int main() {
             nano::ProgramOptions adaptive = options;
             adaptive.draft_selection      = nano::DraftSelection::Adaptive;
             nano::Program program(model, adaptive, device);
-            // First, while decoding still misses the startup placement and so fills free slots.
-            failures += park_case(program, model, solo, device.stream);
             failures += adaptive_case(program, solo, device.stream);
             failures += forced_case(program, solo, device.stream);
+            failures += masked_case("masked K0", program, model, device.stream);
         }
         {
             nano::ProgramOptions wide = options;
