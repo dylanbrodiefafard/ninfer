@@ -3678,7 +3678,7 @@ void KVDiskCache::rebuild_free_extents() {
         int punch_error  = 0;
         {
             ScopedFd fd(::open(probe.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644));
-            std::array<std::uint8_t, 2 * kDiskPageIoAlignment> bytes{};
+            std::array<std::uint8_t, std::size_t{2} * kDiskPageIoAlignment> bytes{};
             bytes.fill(0xa5);
             if (fd.value >= 0 && ::pwrite(fd.value, bytes.data(), bytes.size(), 0) ==
                                      static_cast<ssize_t>(bytes.size())) {
